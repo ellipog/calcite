@@ -607,7 +607,8 @@ pub struct Snapshot {
 /// compare them without one. Its type's attributes and their
 /// bases, its `AttributeSupplier`, are a player's where it's given none.
 pub struct Attributes {
-    pub instances: List<Instance> = List<Instance>()
+    instances: List<Instance> = List<Instance>()
+    shared_instances: Shared<List<Instance>>? = none
     to_sync: List<u32> = List<u32>()
     to_update: List<u32> = List<u32>()
     supplied_type: i32 = -1
@@ -615,6 +616,51 @@ pub struct Attributes {
 }
 
 impl Attributes {
+    /// Shares the attribute instance list so subsequent copies take an O(1) reference count
+    /// instead of cloning every instance and modifier. Mutations clone back on demand.
+    pub fn share(mut self) {
+        if self.shared_instances == none and not self.instances.is_empty() {
+            var owned = List<Instance>()
+            owned.reserve(self.instances.len())
+            self.instances.reverse()
+            while let inst = self.instances.pop() {
+                owned.push(inst)
+            }
+            self.shared_instances = some(Shared(owned))
+        }
+    }
+
+    fn ensure_own(mut self) {
+        if let s = self.shared_instances.take() {
+            self.instances = s.value.copy()
+        }
+    }
+
+    pub fn instance_count(self) -> usize {
+        if let s = self.shared_instances {
+            return s.value.len()
+        }
+        return self.instances.len()
+    }
+
+    pub fn all_instances(self) -> List<Instance> {
+        if let s = self.shared_instances {
+            return s.value.copy()
+        }
+        return self.instances.copy()
+    }
+
+    /// Exact equality for `CALCITE_CHECK_ENTITIES`.
+    pub fn equals_for_check(self, other: Attributes) -> bool {
+        if self.supplied_type != other.supplied_type or self.mod_count != other.mod_count or self.to_sync != other.to_sync or self.to_update != other.to_update {
+            return false
+        }
+        if self.instance_count() != other.instance_count() {
+            return false
+        }
+        return self.pack() == other.pack() and self.syncable().len() == other.syncable().len()
+    }
+
     /// Monotonic revision bumped whenever any instance is created or mutated.
     pub fn version(self) -> u64 {
         return self.mod_count
@@ -635,6 +681,14 @@ impl Attributes {
     }
 
     fn find(self, a: u32) -> usize? {
+        if let s = self.shared_instances {
+            for i in 0..s.value.len() {
+                if s.value[i].attribute == a {
+                    return some(i)
+                }
+            }
+            return none
+        }
         for i in 0..self.instances.len() {
             if self.instances[i].attribute == a {
                 return some(i)
@@ -658,6 +712,7 @@ impl Attributes {
             return some(at)
         }
         let base = self.supplied(a) else return none
+        self.ensure_own()
         self.instances.push(Instance.made(a, base))
         self.changed(a)
         return some(self.instances.len() - 1)
@@ -684,6 +739,9 @@ impl Attributes {
     /// its default for one its type hasn't, which vanilla throws for.
     pub fn value(self, a: u32) -> f64 {
         if let at = self.find(a) {
+            if let s = self.shared_instances {
+                return s.value[at].value()
+            }
             return self.instances[at].value()
         }
         let base = self.supplied(a) ?? attribute_default(a)
@@ -694,6 +752,9 @@ impl Attributes {
     /// default for one its type hasn't, which vanilla throws for.
     pub fn base(self, a: u32) -> f64 {
         if let at = self.find(a) {
+            if let s = self.shared_instances {
+                return s.value[at].base
+            }
             return self.instances[at].base
         }
         return self.supplied(a) ?? attribute_default(a)
@@ -708,7 +769,9 @@ impl Attributes {
     /// `setBaseValue` on `a`'s instance, made where it isn't.
     pub fn set_base(mut self, a: u32, base: f64) {
         let at = self.instance(a) else return
-        if self.instances[at].base != base {
+        let cur = if let s = self.shared_instances { s.value[at].base } else { self.instances[at].base }
+        if cur != base {
+            self.ensure_own()
             self.instances[at].base = base
             self.instances[at].recompute()
             self.changed(a)
@@ -719,6 +782,7 @@ impl Attributes {
     /// `collectEquipmentChanges` puts an item's modifiers on.
     pub fn replace(mut self, a: u32, m: Modifier) {
         let at = self.instance(a) else return
+        self.ensure_own()
         _ = self.instances[at].remove(m.id)
         if self.instances[at].add(m) {
             self.changed(a)
@@ -728,6 +792,7 @@ impl Attributes {
     /// `addOrUpdateTransientModifier` on `a`'s instance, made where it isn't.
     pub fn update(mut self, a: u32, m: Modifier) {
         let at = self.instance(a) else return
+        self.ensure_own()
         if self.instances[at].add_or_update(m) {
             self.changed(a)
         }
@@ -737,6 +802,7 @@ impl Attributes {
     /// ID, which vanilla throws for: on it and saved with it (CAL-156).
     pub fn add_permanent(mut self, a: u32, m: Modifier) {
         let at = self.instance(a) else return
+        self.ensure_own()
         if self.instances[at].add(m) {
             put_in(mut self.instances[at].permanent, m)
             self.changed(a)
@@ -747,6 +813,10 @@ impl Attributes {
     /// has none (CAL-159).
     pub fn modifier_amount(self, a: u32, id: Identifier) -> f64? {
         let at = self.find(a) else return none
+        if let s = self.shared_instances {
+            let i = place_of(s.value[at].modifiers, id) else return none
+            return some(s.value[at].modifiers[i].amount)
+        }
         let i = place_of(self.instances[at].modifiers, id) else return none
         return some(self.instances[at].modifiers[i].amount)
     }
@@ -754,12 +824,19 @@ impl Attributes {
     /// Whether `a`'s instance is made and has a modifier with the ID `id`, `hasModifier`.
     pub fn has_modifier(self, a: u32, id: Identifier) -> bool {
         let at = self.find(a) else return false
+        if let s = self.shared_instances {
+            return place_of(s.value[at].modifiers, id) != none
+        }
         return place_of(self.instances[at].modifiers, id) != none
     }
 
     /// `removeModifier` on `a`'s instance, made where it isn't.
     pub fn take_off(mut self, a: u32, id: Identifier) {
         let at = self.instance(a) else return
+        if not self.has_modifier(a, id) {
+            return
+        }
+        self.ensure_own()
         if self.instances[at].remove(id) {
             self.changed(a)
         }
@@ -767,6 +844,22 @@ impl Attributes {
 
     pub fn take_off_minecraft(mut self, a: u32, path: str) {
         let at = self.instance(a) else return
+        let present = if let s = self.shared_instances {
+            var found = false
+            for m in s.value[at].modifiers {
+                if m.id.namespace == "minecraft" and m.id.path == path {
+                    found = true
+                    break
+                }
+            }
+            found
+        } else {
+            true
+        }
+        if not present {
+            return
+        }
+        self.ensure_own()
         if self.instances[at].remove_minecraft(path) {
             self.changed(a)
         }
@@ -808,8 +901,11 @@ impl Attributes {
         var out = List<Snapshot>()
         for a in self.to_sync {
             if let at = self.find(a) {
-                let i = self.instances[at].copy()
-                out.push(Snapshot { attribute: a, base: i.base, modifiers: i.modifiers.copy() })
+                if let s = self.shared_instances {
+                    out.push(Snapshot { attribute: a, base: s.value[at].base, modifiers: s.value[at].modifiers.copy() })
+                } else {
+                    out.push(Snapshot { attribute: a, base: self.instances[at].base, modifiers: self.instances[at].modifiers.copy() })
+                }
             }
         }
         self.to_sync.clear()
@@ -821,9 +917,17 @@ impl Attributes {
     /// (CAL-155).
     pub fn syncable(self) -> List<Snapshot> {
         var out = List<Snapshot>()
-        for i in self.instances {
-            if is_synced_attribute(i.attribute) {
-                out.push(Snapshot { attribute: i.attribute, base: i.base, modifiers: i.modifiers.copy() })
+        if let s = self.shared_instances {
+            for i in s.value {
+                if is_synced_attribute(i.attribute) {
+                    out.push(Snapshot { attribute: i.attribute, base: i.base, modifiers: i.modifiers.copy() })
+                }
+            }
+        } else {
+            for i in self.instances {
+                if is_synced_attribute(i.attribute) {
+                    out.push(Snapshot { attribute: i.attribute, base: i.base, modifiers: i.modifiers.copy() })
+                }
             }
         }
         return out
@@ -833,8 +937,14 @@ impl Attributes {
     /// instance made.
     pub fn pack(self) -> Tag {
         var out = List<Tag>()
-        for i in self.instances {
-            out.push(i.pack())
+        if let s = self.shared_instances {
+            for i in s.value {
+                out.push(i.pack())
+            }
+        } else {
+            for i in self.instances {
+                out.push(i.pack())
+            }
         }
         return Tag.List(out)
     }
@@ -869,6 +979,7 @@ impl Attributes {
                 }
             }
             let at = self.instance(attribute) else continue
+            self.ensure_own()
             self.instances[at].apply(base, modifiers)
             self.changed(attribute)
         }

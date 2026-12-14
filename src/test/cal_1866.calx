@@ -1,0 +1,357 @@
+module test.cal_1866
+
+// CAL-1866: lazy CoW frozen entity rows across split-tick owners, unreachable omitted AI state on
+// frozen mobs, CALCITE_CHECK_ENTITIES whole-cut oracle verification (per-read, end_owner,
+// end_tick), negative controls, and 1 vs 4 worker byte-identical packet and entity output.
+
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.arrow.{Arrow, default_item}
+import world.brain.{GlobalPos, MEMORY_GOLEM_DETECTED_RECENTLY, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_JOB_SITE, MEMORY_LAST_SLEPT, MEMORY_LIKED_NOTEBLOCK_POSITION, MEMORY_LIKED_PLAYER, MEMORY_POTENTIAL_JOB_SITE, MEMORY_VIBRATION_COOLDOWN, Memo}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb}
+import world.entities.{Entities, parse_check_entities}
+import world.living.{LivingFacts}
+import world.mob.{ALLAY, COW, ENDER_DRAGON, Mob, PIG, PIGLIN, VILLAGER, WARDEN, ZOMBIE}
+import world.pos.{BlockPos}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn check_env_parsing() {
+    check(not parse_check_entities(none), String("unset CALCITE_CHECK_ENTITIES should be off"))
+    check(not parse_check_entities(some(String(""))), String("empty CALCITE_CHECK_ENTITIES should be off"))
+    check(not parse_check_entities(some(String("0"))), String("0 CALCITE_CHECK_ENTITIES should be off"))
+    check(parse_check_entities(some(String("1"))), String("1 CALCITE_CHECK_ENTITIES should be on"))
+    check(parse_check_entities(some(String("yes"))), String("yes CALCITE_CHECK_ENTITIES should be on"))
+}
+
+fn check_frozen_ai_and_shared_cow(lf: LivingFacts, mf: MobFacts) {
+    // 1. Villager with sleep/job/hurt memories + Shared EntityData/Attributes CoW.
+    var vil = Mob.made(lf, mf, VILLAGER, 0u32, 10, 100i64, 1.5, 64.0, 2.5)
+    vil.game_time = 1000
+    var vb = vil.take_live_brain() ?? panic("villager has no brain")
+    vb.set(MEMORY_LAST_SLEPT, Memo.Long(500))
+    vb.set(MEMORY_JOB_SITE, Memo.Place(GlobalPos { dimension: String("minecraft:overworld"), pos: BlockPos { x: 4, y: 64, z: 4 } }))
+    vb.set(MEMORY_POTENTIAL_JOB_SITE, Memo.Place(GlobalPos { dimension: String("minecraft:overworld"), pos: BlockPos { x: 6, y: 64, z: 6 } }))
+    vb.set(MEMORY_HURT_BY, Memo.Int(7))
+    vil.put_live_brain(some(vb))
+
+    let (live_v_init, snap_v) = vil.freeze_copy_own()
+    var live_v = live_v_init
+    check(not live_v.is_frozen_cut(), String("live mob must not be marked frozen"))
+    check(snap_v.is_frozen_cut(), String("snapshot mob must be marked frozen"))
+    check(snap_v.panicking() == live_v.panicking(), String("frozen panicking mismatch"))
+    check(snap_v.goal_panicking() == live_v.goal_panicking(), String("frozen goal_panicking mismatch"))
+    check(snap_v.defended() == live_v.defended(), String("frozen defended mismatch"))
+    check(snap_v.target_unchecked() == live_v.target_unchecked(), String("frozen target_unchecked mismatch"))
+    check(snap_v.brain_has(MEMORY_HURT_BY), String("frozen brain_has(HURT_BY) mismatch"))
+    check(not snap_v.brain_has(MEMORY_HUNTED_RECENTLY), String("frozen brain_has(HUNTED_RECENTLY) mismatch"))
+    check(snap_v.job_site_dimension() == some(String("minecraft:overworld")), String("frozen job_site_dimension mismatch"))
+    check(snap_v.wants_golem_at(1000), String("frozen villager should want golem at tick 1000"))
+    check(not snap_v.wants_golem_at(25000), String("frozen villager should not want golem past 24000 ticks"))
+    check(snap_v.saved() == live_v.saved(), String("frozen villager saved() NBT mismatch"))
+
+    var piglin = Mob.made(lf, mf, PIGLIN, 0u32, 14, 104i64, 3.5, 64.0, 3.5)
+    var pb = piglin.take_live_brain() ?? panic("piglin has no brain")
+    pb.set(MEMORY_HUNTED_RECENTLY, Memo.Flag(true))
+    piglin.put_live_brain(some(pb))
+    let (live_p, snap_p) = piglin.freeze_copy_own()
+    check(live_p.brain_has(MEMORY_HUNTED_RECENTLY) and snap_p.brain_has(MEMORY_HUNTED_RECENTLY), String("frozen piglin brain_has(HUNTED_RECENTLY) mismatch"))
+
+    // Mutate Shared EntityData and Attributes on `live_v`; `snap_v` must stay untouched.
+    let old_health = snap_v.living.health()
+    let old_max = snap_v.living.attributes.value(lf.max_health)
+    live_v.living.set_health(lf, 3.0f32)
+    live_v.living.attributes.set_base(lf.max_health, 42.0)
+    check(snap_v.living.health() == old_health, String("Shared EntityData CoW leaked write into frozen snapshot"))
+    check(snap_v.living.attributes.value(lf.max_health) == old_max, String("Shared Attributes CoW leaked write into frozen snapshot"))
+
+    // 2. Warden vibration_cooldown + Allay liked_player & liked_noteblock in FrozenMobAi.
+    var warden = Mob.made(lf, mf, WARDEN, 0u32, 11, 101i64, 5.5, 64.0, 5.5)
+    var wb = warden.take_live_brain() ?? panic("warden has no brain")
+    wb.set(MEMORY_VIBRATION_COOLDOWN, Memo.Flag(true))
+    warden.put_live_brain(some(wb))
+    let (live_w, snap_w) = warden.freeze_copy_own()
+    check(snap_w.listener() == live_w.listener(), String("frozen warden listener mismatch"))
+    check(snap_w.listener()!.deaf, String("frozen warden must remain deaf during vibration cooldown"))
+
+    var allay = Mob.made(lf, mf, ALLAY, 0u32, 12, 102i64, 8.5, 64.0, 8.5)
+    allay.dimension = String("minecraft:overworld")
+    var ab = allay.take_live_brain() ?? panic("allay has no brain")
+    ab.set(MEMORY_LIKED_PLAYER, Memo.Uuid((111i64, 222i64)))
+    ab.set(MEMORY_LIKED_NOTEBLOCK_POSITION, Memo.Place(GlobalPos { dimension: String("minecraft:overworld"), pos: BlockPos { x: 9, y: 64, z: 9 } }))
+    allay.put_live_brain(some(ab))
+    let (live_a, snap_a) = allay.freeze_copy_own()
+    check(snap_a.allegiance() == live_a.allegiance(), String("frozen allay allegiance mismatch"))
+    check(snap_a.listener() == live_a.listener(), String("frozen allay listener mismatch"))
+    check(snap_a.listener()!.liked == some((9, 64, 9)), String("frozen allay liked noteblock mismatch"))
+
+    // 3. mark_frozen_in_place preserves FrozenMobAi and marks frozen with zero copy.
+    var vil2 = Mob.made(lf, mf, VILLAGER, 0u32, 13, 103i64, 1.5, 64.0, 2.5)
+    var vb2 = vil2.take_live_brain() ?? panic("villager2 has no brain")
+    vb2.set(MEMORY_LAST_SLEPT, Memo.Long(100))
+    vb2.set(MEMORY_GOLEM_DETECTED_RECENTLY, Memo.Flag(true))
+    vil2.put_live_brain(some(vb2))
+    vil2.mark_frozen_in_place()
+    check(vil2.is_frozen_cut(), String("mark_frozen_in_place did not mark mob frozen"))
+    check(not vil2.wants_golem_at(200), String("frozen villager with golem_detected_recently should not want golem"))
+}
+
+fn build_split_store(lf: LivingFacts, mf: MobFacts) -> Entities {
+    var es = Entities.new()
+    es.set_check_entities(true)
+
+    // Owner 0 (GLOBAL): untouched cow (100)
+    let cow0 = Mob.made(lf, mf, COW, 0u32, 100, 1000i64, 500.5, 64.0, 500.5)
+    es.add_mob(cow0)
+
+    // Owner 1: pig to mutate + section-move (101), pig to remove (102), zombie rider (103), pig mount (104), dragon (105), arrow (106)
+    let pig1 = Mob.made(lf, mf, PIG, 0u32, 101, 1001i64, 2.5, 64.0, 2.5)
+    let pig2 = Mob.made(lf, mf, PIG, 0u32, 102, 1002i64, 6.5, 64.0, 6.5)
+    let rider = Mob.made(lf, mf, ZOMBIE, 0u32, 103, 1003i64, 10.5, 64.0, 10.5)
+    let mount = Mob.made(lf, mf, PIG, 0u32, 104, 1004i64, 10.5, 64.0, 10.5)
+    let dragon = Mob.made(lf, mf, ENDER_DRAGON, 0u32, 105, 1005i64, 20.5, 80.0, 20.5)
+    var arrow = Arrow.dispensed(106, 1006i64, 3.5, 65.0, 3.5, default_item(), false)
+    arrow.owner = some((1001i64, 0i64))
+    es.add_mob(pig1)
+    es.add_mob(pig2)
+    es.add_mob(rider)
+    es.add_mob(mount)
+    es.add_mob(dragon)
+    es.add_arrow(arrow)
+    check(es.start_riding(103, 104, true), String("failed to seat initial rider"))
+
+    // Owner 2: remote observer mob (201)
+    let pig_e = Mob.made(lf, mf, PIG, 0u32, 201, 2001i64, 1025.5, 64.0, 2.5)
+    es.add_mob(pig_e)
+
+    var homes = Map<i32, usize>()
+    homes.insert(100, 0)
+    homes.insert(101, 1)
+    homes.insert(102, 1)
+    homes.insert(103, 1)
+    homes.insert(104, 1)
+    homes.insert(105, 1)
+    homes.insert(106, 1)
+    homes.insert(201, 2)
+    es.migrate(homes, 3)
+    return es
+}
+
+fn check_lazy_cut_operations(lf: LivingFacts, mf: MobFacts) {
+    var es = build_split_store(lf, mf)
+    es.begin_tick()
+
+    // Owner 1 mutates 101 (position + section move + health), removes 102 (zero-copy into cut),
+    // dismounts 103 from 104, spawns new mob 199 mid-tick.
+    es.begin_owner(1)
+    var m101 = es.lend_mob(101) ?? panic("missing 101")
+    m101.living.snap_to(50.5, 96.0, 50.5, 45.0f32, 0.0f32)
+    m101.living.set_health(lf, 2.0f32)
+    es.give_back_mob(m101)
+    es.stop_riding(103)
+    es.remove(102)
+    let spawned = Mob.made(lf, mf, PIG, 0u32, 199, 1999i64, 2.5, 64.0, 2.5)
+    es.add_mob(spawned)
+    es.end_owner()
+
+    // Owner 2 reads owner 1's entities and owner 0's untouched entity through `read_cut(2)`.
+    // Every remote read checks the lazy frozen row and sparse section/chunk overlays against
+    // the deep-copy oracle!
+    es.begin_owner(2)
+    es.read_cut(2)
+    // Untouched owner 0 entity (100): shared live Box, zero copy, passes oracle check.
+    let p100 = es.place(100) ?? panic("remote missing untouched 100")
+    check(p100 == (500.5, 64.0, 500.5), String("untouched 100 position mismatch"))
+    // Mutated & section-moved owner 1 entity (101): remote sees pre-tick position & section!
+    let p101 = es.place(101) ?? panic("remote missing mutated 101")
+    check(p101 == (2.5, 64.0, 2.5), String("remote saw post-write position for 101"))
+    let near_old = es.found_in_cut(Aabb { min_x: 0.0, min_y: 62.0, min_z: 0.0, max_x: 8.0, max_y: 68.0, max_z: 8.0 }, -1, 8)
+    check(near_old.contains(101), String("remote cut_sections missed section-moved 101 at old pos"))
+    check(near_old.contains(102), String("remote cut_sections missed removed 102 at old pos"))
+    check(not near_old.contains(199), String("remote cut_sections exposed mid-tick spawned 199"))
+    // Removed owner 1 entity (102): moved into frozen cut with zero copy.
+    check(es.place(102) == some((6.5, 64.0, 6.5)), String("remote missed zero-copy removed 102"))
+    // Mid-tick spawned entity (199): hidden from remote cut.
+    let no_place: (f64, f64, f64)? = none
+    check(es.place(199) == no_place, String("remote saw mid-tick spawned 199"))
+    // Dismounted ride (103/104): remote still sees pre-tick ride.
+    check(es.vehicle_of(103) == some(104), String("remote saw post-dismount state for 103"))
+    // Dragon parts (105): remote sees pre-tick dragon parts.
+    let parts = es.parts_in_cut(Aabb { min_x: -40.0, min_y: -40.0, min_z: -40.0, max_x: 40.0, max_y: 100.0, max_z: 40.0 }, -1)
+    check(parts > 0, String("remote missed dragon parts"))
+    // Projectile (106): remote can read pre-tick arrow position.
+    check(es.place(106) == some((3.5, 65.0, 3.5)), String("remote missed arrow 106"))
+    es.close_cut()
+    es.end_owner()
+
+    // end_tick verifies the whole cut against the oracle and clears dirty rows + overlays.
+    es.end_tick()
+
+    // Post-tick: live mutations are visible normally.
+    check(es.place(101) == some((50.5, 96.0, 50.5)), String("post-tick 101 live position lost"))
+    check(not es.contains(102), String("post-tick removed 102 still present"))
+    check(es.contains(199), String("post-tick spawned 199 missing"))
+}
+
+// Negative control 1: write path that skips the CoW barrier must fail in check mode.
+fn run_neg_skip_barrier(lf: LivingFacts, mf: MobFacts) {
+    var es = build_split_store(lf, mf)
+    es.debug_skip_write_barrier = true
+    es.begin_tick()
+    es.begin_owner(1)
+    var m101 = es.lend_mob(101) ?? panic("missing 101")
+    m101.living.snap_to(99.5, 64.0, 99.5, 0.0f32, 0.0f32)
+    es.give_back_mob(m101)
+    es.end_owner()
+    es.end_tick()
+}
+
+// Negative control 2: remote reader handed the post-write live row must fail in check mode.
+fn run_neg_live_remote(lf: LivingFacts, mf: MobFacts) {
+    var es = build_split_store(lf, mf)
+    es.begin_tick()
+    es.begin_owner(1)
+    var m101 = es.lend_mob(101) ?? panic("missing 101")
+    m101.living.snap_to(99.5, 64.0, 99.5, 0.0f32, 0.0f32)
+    es.give_back_mob(m101)
+    es.end_owner()
+    es.debug_force_live_remote = true
+    es.begin_owner(2)
+    es.read_cut(2)
+    _ = es.place(101)
+    es.close_cut()
+    es.end_owner()
+    es.end_tick()
+}
+
+// Negative control 3: reading omitted AI state on a frozen mob snapshot must panic.
+fn run_neg_frozen_ai(lf: LivingFacts, mf: MobFacts) {
+    let vil = Mob.made(lf, mf, VILLAGER, 0u32, 10, 100i64, 1.5, 64.0, 2.5)
+    let (_, snap) = vil.freeze_copy_own()
+    _ = snap.live_navigation()
+}
+
+fn check_negative_control(mode: str, expected: str) {
+    let child = Command.new(current_exe()).arg("cal_1866").env("CALCITE_CAL1866_NEG", String(mode)).output()!
+    check(not child.status.success(), "negative control {mode} unexpectedly succeeded")
+    let combined = "{child.text()}\n{child.error_text()}"
+    check(combined.contains(expected), "negative control {mode} failed with unexpected output:\n{combined}")
+}
+
+fn load_facts(v: Vanilla) -> Facts {
+    let blocks = v.registries.value.find_builtin(String("block"))!
+    let fluids = v.registries.value.find_builtin(String("fluid"))!
+    return Facts.new(v.registries.value.builtin[blocks].copy(), v.registries.value.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+}
+
+// Full-server 2-player split-tick scenario exercising spawns, removals, section moves, rides,
+// projectiles, dragon parts, and departed entities under CALCITE_CHECK_ENTITIES, returning both
+// clients' exact raw play packet bytes plus entity data queries.
+fn run_split_server(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<(i32, List<u8>)>, List<(i32, List<u8>)>, String) {
+    set_workers(threads)
+    let (made, west) = one_player(v, rsa, "cal1866-{threads}", "West", true, some(100))
+    var rig = made
+    let east = rig.join("East", some(200))
+    rig.console(String("tp East 1024 -60 0"))
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    rig.server.check_entities(true)
+    rig.clients[west].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[east].play_bytes = some(List<(i32, List<u8>)>())
+
+    // Spawns: mobs, villagers, armor stands, rides, projectiles, dragon (with parts).
+    rig.console(String("summon pig 2 -60 2 \{Tags:[\"w_pig\"]\}"))
+    rig.console(String("summon pig 1026 -60 2 \{Tags:[\"e_pig\"]\}"))
+    rig.console(String("summon villager 4 -60 2 \{Tags:[\"w_vil\"]\}"))
+    rig.console(String("summon villager 1028 -60 2 \{Tags:[\"e_vil\"]\}"))
+    rig.console(String("summon armor_stand 5 -60 2"))
+    rig.console(String("summon armor_stand 1029 -60 2"))
+    rig.console(String("summon pig 6 -60 4 \{Passengers:[\{id:\"minecraft:zombie\",Tags:[\"w_rider\"]\}]\}"))
+    rig.console(String("summon pig 1030 -60 4 \{Passengers:[\{id:\"minecraft:zombie\",Tags:[\"e_rider\"]\}]\}"))
+    rig.console(String("summon arrow 3 -58 2 \{Motion:[0.4,0.0,0.0]\}"))
+    rig.console(String("summon arrow 1027 -58 2 \{Motion:[0.4,0.0,0.0]\}"))
+    rig.console(String("summon ender_dragon 10 -45 10 \{Tags:[\"w_dragon\"]\}"))
+    rig.console(String("summon zombie 12 -60 2 \{Tags:[\"w_kill\"]\}"))
+    rig.console(String("summon zombie 1036 -60 2 \{Tags:[\"e_kill\"]\}"))
+    rig.tick_n(5)
+
+    // Section moves + removals + cross-region departure (/tp across regions).
+    rig.console(String("tp @e[tag=w_pig] 22 -42 22"))
+    rig.console(String("tp @e[tag=e_pig] 1046 -42 22"))
+    rig.console(String("kill @e[tag=w_kill]"))
+    rig.console(String("kill @e[tag=e_kill]"))
+    rig.console(String("tp @e[tag=w_rider] 1032 -60 8"))
+    rig.tick_n(6)
+
+    // Mid-wave spawns + TNT + additional ticks across both owners.
+    rig.console(String("summon cow 8 -60 8 \{Tags:[\"w_late\"]\}"))
+    rig.console(String("summon cow 1032 -60 8 \{Tags:[\"e_late\"]\}"))
+    rig.console(String("summon tnt 14 -60 8 \{fuse:4\}"))
+    rig.console(String("summon tnt 1038 -60 8 \{fuse:4\}"))
+    rig.tick_n(8)
+
+    check(rig.server.mob_turn_width(0) == 2, String("CAL-1866 test never split into two mob waves"))
+    let summary = "{answer(mut rig, "data get entity @e[tag=w_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=w_vil,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_vil,limit=1] Pos")}"
+    let w_bytes = rig.clients[west].play_bytes.take() ?? List<(i32, List<u8>)>()
+    let e_bytes = rig.clients[east].play_bytes.take() ?? List<(i32, List<u8>)>()
+    stopped(mut rig)
+    return (w_bytes, e_bytes, summary)
+}
+
+pub fn main() {
+    let neg = variable("CALCITE_CAL1866_NEG")
+    if let mode = neg {
+        if not mode.is_empty() {
+            let v = load_vanilla_data()
+            let f = load_facts(v)
+            let lf = LivingFacts.new(f)
+            let mf = MobFacts.vanilla(4, [1], [2])
+            if mode == "skip_barrier" {
+                run_neg_skip_barrier(lf, mf)
+            } else if mode == "live_remote" {
+                run_neg_live_remote(lf, mf)
+            } else if mode == "frozen_ai" {
+                run_neg_frozen_ai(lf, mf)
+            } else {
+                panic("unknown negative control mode: {mode}")
+            }
+            return
+        }
+    }
+
+    check_env_parsing()
+    let v = load_vanilla_data()
+    let f = load_facts(v)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+
+    check_frozen_ai_and_shared_cow(lf, mf)
+    check_lazy_cut_operations(lf, mf)
+
+    check_negative_control("skip_barrier", "CALCITE_CHECK_ENTITIES")
+    check_negative_control("live_remote", "CALCITE_CHECK_ENTITIES")
+    check_negative_control("frozen_ai", "cannot access omitted AI state on frozen mob")
+
+    let original = unsafe { workers() }
+    let rsa = RsaKey.generate(1024)
+    let (w1, e1, s1) = run_split_server(v, rsa, 1usize)
+    let (w4, e4, s4) = run_split_server(v, rsa, 4usize)
+    set_workers(original)
+
+    check(not w1.is_empty() and not e1.is_empty(), String("clients received no play packets"))
+    check(w1 == w4, "1 worker vs 4 workers differed on West raw play packet bytes ({w1.len()} vs {w4.len()} packets)")
+    check(e1 == e4, "1 worker vs 4 workers differed on East raw play packet bytes ({e1.len()} vs {e4.len()} packets)")
+    check(s1 == s4, "1 worker vs 4 workers differed on entity state:\n{s1}\n----\n{s4}")
+    println("cal_1866: West {w1.len()} packets, East {e1.len()} packets identical (1 vs 4 workers), 3 negative controls failed as expected")
+    println("ok")
+}

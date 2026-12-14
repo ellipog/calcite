@@ -255,18 +255,77 @@ struct Item {
 /// An entity's values, by ID, and whether any changed since they were last sent, `isDirty`.
 pub struct EntityData {
     items: List<Item> = List<Item>()
+    shared_items: Shared<List<Item>>? = none
     dirty: bool = false
 }
 
 impl EntityData {
+    /// Shares the item list so subsequent copies take an O(1) reference count instead of
+    /// deep-copying every value. Mutations clone back into `items` on demand.
+    pub fn share(mut self) {
+        if self.shared_items == none and not self.items.is_empty() {
+            var owned = List<Item>()
+            owned.reserve(self.items.len())
+            self.items.reverse()
+            while let item = self.items.pop() {
+                owned.push(item)
+            }
+            self.shared_items = some(Shared(owned))
+        }
+    }
+
+    fn ensure_own(mut self) {
+        if let s = self.shared_items.take() {
+            self.items = s.value.copy()
+        }
+    }
+
+    /// Exact equality of every item and dirty flag for `CALCITE_CHECK_ENTITIES`.
+    pub fn equals_for_check(self, other: EntityData) -> bool {
+        if self.dirty != other.dirty {
+            return false
+        }
+        let a_len = if let s = self.shared_items { s.value.len() } else { self.items.len() }
+        let b_len = if let s = other.shared_items { s.value.len() } else { other.items.len() }
+        if a_len != b_len {
+            return false
+        }
+        for i in 0..a_len {
+            if let sa = self.shared_items {
+                if let sb = other.shared_items {
+                    if not item_exact(sa.value[i], sb.value[i]) {
+                        return false
+                    }
+                } else {
+                    if not item_exact(sa.value[i], other.items[i]) {
+                        return false
+                    }
+                }
+            } else {
+                if let sb = other.shared_items {
+                    if not item_exact(self.items[i], sb.value[i]) {
+                        return false
+                    }
+                } else {
+                    if not item_exact(self.items[i], other.items[i]) {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+
     /// `define`: the next value, its ID the count before it, as it starts, not changed.
     pub fn define(mut self, serializer: i32, value: own Value) {
+        self.ensure_own()
         self.items.push(Item { serializer: serializer, value: value.copy(), initial: value })
     }
 
     /// The value `id` defined again as `value`, what it was defined as too and not changed, as a
     /// type whose value is drawn as it's defined defines it, a zombie villager its villager data.
     pub fn redefine(mut self, id: usize, value: own Value) {
+        self.ensure_own()
         self.items[id].value = value.copy()
         self.items[id].initial = value
     }
@@ -274,18 +333,28 @@ impl EntityData {
     /// The first `n` of `from`'s values taken as they are, each as `from` had it, dirty or not
     /// (CAL-200), as a trident read as an arrow keeps what an arrow and a trident share.
     pub fn take_first(mut self, from: EntityData, n: usize) {
-        for i in 0..n {
-            self.items[i].value = from.items[i].value.copy()
-            self.items[i].dirty = from.items[i].dirty
+        self.ensure_own()
+        if let fs = from.shared_items {
+            for i in 0..n {
+                self.items[i].value = fs.value[i].value.copy()
+                self.items[i].dirty = fs.value[i].dirty
+            }
+        } else {
+            for i in 0..n {
+                self.items[i].value = from.items[i].value.copy()
+                self.items[i].dirty = from.items[i].dirty
+            }
         }
         self.dirty = from.dirty
     }
 
     /// `set`: the value `id` made `value`, changed if that's not what it was.
     pub fn set(mut self, id: usize, value: own Value) {
-        if same(self.items[id].value, value) {
+        let unchanged = if let s = self.shared_items { same(s.value[id].value, value) } else { same(self.items[id].value, value) }
+        if unchanged {
             return
         }
+        self.ensure_own()
         self.items[id].value = value
         self.items[id].dirty = true
         self.dirty = true
@@ -295,9 +364,17 @@ impl EntityData {
     /// the entity's data, saved and read again, wouldn't have as changed (CAL-575).
     pub fn changed_as_defined(self) -> List<i32> {
         var out = List<i32>()
-        for i in 0..self.items.len() {
-            if self.items[i].dirty and same(self.items[i].value, self.items[i].initial) {
-                out.push(i32.wrap(i))
+        if let s = self.shared_items {
+            for i in 0..s.value.len() {
+                if s.value[i].dirty and same(s.value[i].value, s.value[i].initial) {
+                    out.push(i32.wrap(i))
+                }
+            }
+        } else {
+            for i in 0..self.items.len() {
+                if self.items[i].dirty and same(self.items[i].value, self.items[i].initial) {
+                    out.push(i32.wrap(i))
+                }
             }
         }
         return out
@@ -305,7 +382,9 @@ impl EntityData {
 
     /// The value `id` marked changed as it is, as one `changed_as_defined` gave (CAL-575).
     pub fn mark_changed(mut self, id: usize) {
-        if id < self.items.len() {
+        let n = if let s = self.shared_items { s.value.len() } else { self.items.len() }
+        if id < n {
+            self.ensure_own()
             self.items[id].dirty = true
             self.dirty = true
         }
@@ -314,6 +393,7 @@ impl EntityData {
     /// `set(id, value, true)`, forced (CAL-484): the value `id` made `value` and changed whether
     /// or not that's what it was, as a display's interpolation delay is set.
     pub fn force(mut self, id: usize, value: own Value) {
+        self.ensure_own()
         self.items[id].value = value
         self.items[id].dirty = true
         self.dirty = true
@@ -322,6 +402,15 @@ impl EntityData {
     /// The value `id` as a vector's or quaternion's floats, none for a value of another kind
     /// (CAL-484).
     pub fn vector(self, id: usize) -> (f32, f32, f32)? {
+        if let s = self.shared_items {
+            if id >= s.value.len() {
+                return none
+            }
+            return match s.value[id].value {
+                Value.Vector(x, y, z) => some((x, y, z)),
+                _ => none,
+            }
+        }
         if id >= self.items.len() {
             return none
         }
@@ -332,6 +421,15 @@ impl EntityData {
     }
 
     pub fn quaternion(self, id: usize) -> (f32, f32, f32, f32)? {
+        if let s = self.shared_items {
+            if id >= s.value.len() {
+                return none
+            }
+            return match s.value[id].value {
+                Value.Quaternion(x, y, z, w) => some((x, y, z, w)),
+                _ => none,
+            }
+        }
         if id >= self.items.len() {
             return none
         }
@@ -352,6 +450,15 @@ impl EntityData {
     /// and the others like it give their default where there's no value `id`, as a player's data
     /// before it's in the world has none (#9).
     pub fn byte(self, id: usize) -> i8 {
+        if let s = self.shared_items {
+            if id >= s.value.len() {
+                return 0i8
+            }
+            return match s.value[id].value {
+                Value.Byte(b) => b,
+                _ => 0i8,
+            }
+        }
         if id >= self.items.len() {
             return 0i8
         }
@@ -362,6 +469,15 @@ impl EntityData {
     }
 
     pub fn number(self, id: usize) -> i32 {
+        if let s = self.shared_items {
+            if id >= s.value.len() {
+                return 0
+            }
+            return match s.value[id].value {
+                Value.Number(n) => n,
+                _ => 0,
+            }
+        }
         if id >= self.items.len() {
             return 0
         }
@@ -373,6 +489,15 @@ impl EntityData {
 
     /// The value `id` as a long, 0 for a value of another kind (CAL-177).
     pub fn long(self, id: usize) -> i64 {
+        if let s = self.shared_items {
+            if id >= s.value.len() {
+                return 0i64
+            }
+            return match s.value[id].value {
+                Value.Long(n) => n,
+                _ => 0i64,
+            }
+        }
         if id >= self.items.len() {
             return 0i64
         }
@@ -383,6 +508,15 @@ impl EntityData {
     }
 
     pub fn float(self, id: usize) -> f32 {
+        if let s = self.shared_items {
+            if id >= s.value.len() {
+                return 0.0f32
+            }
+            return match s.value[id].value {
+                Value.Float(v) => v,
+                _ => 0.0f32,
+            }
+        }
         if id >= self.items.len() {
             return 0.0f32
         }
@@ -394,6 +528,15 @@ impl EntityData {
 
     /// The value `id` as a bool, false for a value of another kind.
     pub fn flag(self, id: usize) -> bool {
+        if let s = self.shared_items {
+            if id >= s.value.len() {
+                return false
+            }
+            return match s.value[id].value {
+                Value.Bool(b) => b,
+                _ => false,
+            }
+        }
         if id >= self.items.len() {
             return false
         }
@@ -405,6 +548,15 @@ impl EntityData {
 
     /// The value `id` as a reference's UUID, none where it's empty or of another kind (CAL-201).
     pub fn uuid(self, id: usize) -> (i64, i64)? {
+        if let s = self.shared_items {
+            if id >= s.value.len() {
+                return none
+            }
+            return match s.value[id].value {
+                Value.Uuid(m, l) => some((m, l)),
+                _ => none,
+            }
+        }
         if id >= self.items.len() {
             return none
         }
@@ -416,6 +568,15 @@ impl EntityData {
 
     /// The value `id` as a block's place, none where it's empty or of another kind (D589).
     pub fn pos(self, id: usize) -> (i32, i32, i32)? {
+        if let s = self.shared_items {
+            if id >= s.value.len() {
+                return none
+            }
+            return match s.value[id].value {
+                Value.Pos(x, y, z) => some((x, y, z)),
+                _ => none,
+            }
+        }
         if id >= self.items.len() {
             return none
         }
@@ -427,6 +588,15 @@ impl EntityData {
 
     /// The value `id` as a rotation's three angles, none turned for a value of another kind.
     pub fn rotations(self, id: usize) -> (f32, f32, f32) {
+        if let s = self.shared_items {
+            if id >= s.value.len() {
+                return (0.0f32, 0.0f32, 0.0f32)
+            }
+            return match s.value[id].value {
+                Value.Rotations(x, y, z) => (x, y, z),
+                _ => (0.0f32, 0.0f32, 0.0f32),
+            }
+        }
         if id >= self.items.len() {
             return (0.0f32, 0.0f32, 0.0f32)
         }
@@ -439,6 +609,15 @@ impl EntityData {
     /// The value `id` as a villager's data, its type, profession and level, a plains villager of
     /// none at level 1 for a value of another kind.
     pub fn villager(self, id: usize) -> (i32, i32, i32) {
+        if let s = self.shared_items {
+            if id >= s.value.len() {
+                return (2, 0, 1)
+            }
+            return match s.value[id].value {
+                Value.Villager(t, p, l) => (t, p, l),
+                _ => (2, 0, 1),
+            }
+        }
         if id >= self.items.len() {
             return (2, 0, 1)
         }
@@ -450,6 +629,9 @@ impl EntityData {
 
     /// Whether the value `id` is what it was defined as, `isSetToDefault`.
     pub fn is_default(self, id: usize) -> bool {
+        if let s = self.shared_items {
+            return same(s.value[id].value, s.value[id].initial)
+        }
         return same(self.items[id].value, self.items[id].initial)
     }
 
@@ -462,6 +644,7 @@ impl EntityData {
         if not self.dirty {
             return
         }
+        self.ensure_own()
         for id in 0..self.items.len() {
             self.items[id].dirty = false
         }
@@ -469,6 +652,20 @@ impl EntityData {
     }
 
     pub fn only_tnt_fuse_non_default(self) -> bool {
+        if let s = self.shared_items {
+            if s.value.len() != 10 {
+                return false
+            }
+            for id in 0..10usize {
+                if id == TNT_FUSE {
+                    continue
+                }
+                if not same(s.value[id].value, s.value[id].initial) {
+                    return false
+                }
+            }
+            return true
+        }
         if self.items.len() != 10 {
             return false
         }
@@ -489,6 +686,7 @@ impl EntityData {
         if not self.dirty {
             return none
         }
+        self.ensure_own()
         var w = Writer.new()
         for id in 0..self.items.len() {
             if self.items[id].dirty {
@@ -537,12 +735,23 @@ impl EntityData {
     pub fn pack_non_default(self) -> List<u8>? {
         var w = Writer.new()
         var any = false
-        for id in 0..self.items.len() {
-            if not same(self.items[id].value, self.items[id].initial) {
-                any = true
-                w.u8(u8.wrap(id))
-                w.varint(self.items[id].serializer)
-                write_value(mut w, self.items[id].value)
+        if let s = self.shared_items {
+            for id in 0..s.value.len() {
+                if not same(s.value[id].value, s.value[id].initial) {
+                    any = true
+                    w.u8(u8.wrap(id))
+                    w.varint(s.value[id].serializer)
+                    write_value(mut w, s.value[id].value)
+                }
+            }
+        } else {
+            for id in 0..self.items.len() {
+                if not same(self.items[id].value, self.items[id].initial) {
+                    any = true
+                    w.u8(u8.wrap(id))
+                    w.varint(self.items[id].serializer)
+                    write_value(mut w, self.items[id].value)
+                }
             }
         }
         if not any {
@@ -551,6 +760,19 @@ impl EntityData {
         w.u8(255u8)
         return some(w.into_bytes())
     }
+}
+
+fn item_exact(a: Item, b: Item) -> bool {
+    return a.serializer == b.serializer and a.dirty == b.dirty and same_exact(a.value, b.value) and same_exact(a.initial, b.initial)
+}
+
+// Structural equality for `EntityData.equals_for_check`, matching wire encoding.
+fn same_exact(a: Value, b: Value) -> bool {
+    var wa = Writer.new()
+    write_value(mut wa, a)
+    var wb = Writer.new()
+    write_value(mut wb, b)
+    return wa.into_bytes() == wb.into_bytes()
 }
 
 // Whether two values are the same, as `ObjectUtils.notEqual` finds them, a float by its bits.
