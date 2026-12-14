@@ -18,10 +18,11 @@ import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, HANDLE_ENTITY, PROVIDER_MOB_AI, Vec3}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG}
+import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_MOB_EFFECT}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.permissions.{PermissionProvider}
-import plugin.service_host.{MAX_RANDOM_BYTES, ServiceHost}
+import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, StageInfo}
@@ -229,6 +230,8 @@ pub struct EventCall {
     // Fields this dispatch shows but won't take a change to, `STATUS_DENIED`: a late
     // `block_break`'s drops or XP of which some already spawned (CAL-1685).
     pub fixed: List<String> = []
+    // A plugin event's fields, as its plugin defined them (CAL-2085).
+    pub fields: List<EventField> = []
 }
 
 pub enum PlayerChange {
@@ -358,6 +361,7 @@ fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
 }
 
 fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>, bindings: Bindings) -> (List<u8>, Shared<Tag>?) ! i32 {
+    if call.event >= PLUGIN_EVENT_BASE { return (try changed_plugin_event(call, name, value, input), none) }
     let info = event_field(call.event, name) else fail STATUS_NOT_FOUND
     if not info.mutable or not call.mutable or call.fixed.contains(name) { fail STATUS_DENIED }
     if value.len() > MAX_PAYLOAD or (value.is_empty() and not info.optional) { fail STATUS_BAD_ARGUMENT }
@@ -411,6 +415,30 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
         }
     }
     return (try frame_event(fields), none)
+}
+
+// A plugin event's fields once a handler sets `name` to `value`, or leaves it out where `value` is
+// empty (CAL-2085): only a field its plugin made mutable, and to a value of the tag type it has.
+fn changed_plugin_event(call: EventCall, name: String, value: List<u8>, input: List<u8>) -> List<u8> ! i32 {
+    var mutable: bool? = none
+    for f in call.fields {
+        if f.name == name { mutable = some(f.mutable) }
+    }
+    let settable = mutable else fail STATUS_NOT_FOUND
+    if not settable or not call.mutable { fail STATUS_DENIED }
+    // A plugin event has each of its fields, and each keeps the NBT tag the firer gave it.
+    if value.is_empty() or value.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
+    var fields = JavaHashMap<String, Tag>()
+    if not input.is_empty() {
+        let ok(Tag.Compound(m)) = component_tag(input) else fail STATUS_BAD_LAYOUT
+        fields = m
+    }
+    let ok(tag) = component_tag(value) else fail STATUS_BAD_LAYOUT
+    if let was = fields.find(name.copy()) {
+        if was.id() != tag.id() { fail STATUS_BAD_ARGUMENT }
+    }
+    fields.insert(name.copy(), tag)
+    return try frame_event(fields)
 }
 
 /// Check the exact input a handler will read, including the surrounding
@@ -517,6 +545,14 @@ pub interface ServiceRouter {
     /// Calls function `function` of plugin `owner`'s `service` with `input`, in `scope`, for plugin
     /// `caller`, from the call whose token with the services is `parent`.
     fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed
+
+    /// Runs plugin `owner`'s handler of the plugin event `call` describes, at `target`, handed
+    /// `input`, as `route` runs a service's call (CAL-2085).
+    fn route_event(mut self, scope: u32, owner: String, call: EventCall, target: u64, input: List<u8>, parent: CtxToken) -> Routed
+
+    /// The plugins lent here that subscribe to plugin event `event`, in load order, each with its
+    /// priorities, one bit each (CAL-2085).
+    fn subscribers(self, event: u32) -> List<(String, u32)>
 
     /// Refuses every later call in this outermost call with `budget_exceeded`, as one that came
     /// back with it does.
@@ -1117,6 +1153,16 @@ impl CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         return got
+    }
+
+    // Plugin event `event` as its plugin defined it, where it can be found and fired (CAL-2085).
+    fn plugin_event(self, event: u32) -> PluginEvent? {
+        let (at, _) = self.services() else return none
+        let h = unsafe { services_at(at) }
+        let defined = h.value.plugin_event(event)
+        unsafe { _ = h.into_ptr() }
+        let e = defined else return none
+        return if e.live { some(e) } else { none }
     }
 
     fn permission_subject(self) -> PermissionSubject? {
@@ -1997,8 +2043,15 @@ impl HostV1 for CoreHost {
     }
 
     fn event_subscribe(mut self, ctx: CtxToken, event: u32, priority: u32, out: mut AbiHandle) -> i32 {
-        let info = event_info(event) else return STATUS_UNSUPPORTED
-        if self.has_feature(ctx, info.feature) == 0 { return STATUS_UNSUPPORTED }
+        if event >= PLUGIN_EVENT_BASE {
+            if self.has_feature(ctx, FEATURE_PLUGIN_EVENTS) == 0 { return STATUS_UNSUPPORTED }
+            let defined = self.plugin_event(event) else return STATUS_NOT_FOUND
+            // A plugin's call runs none of its own handlers, so it doesn't hear its own events.
+            if defined.owner == self.id { return STATUS_DENIED }
+        } else {
+            let info = event_info(event) else return STATUS_UNSUPPORTED
+            if self.has_feature(ctx, info.feature) == 0 { return STATUS_UNSUPPORTED }
+        }
         if priority > PRIORITY_OBSERVE { return STATUS_BAD_ARGUMENT }
         var s = unsafe { state_at(self.state) }
         if s.value.bindings == none {
@@ -2391,6 +2444,96 @@ impl HostV1 for CoreHost {
         let status = h.value.service_lookup(token, plugin, name, version, mut out)
         unsafe { _ = h.into_ptr() }
         return status
+    }
+
+    fn event_define(mut self, ctx: CtxToken, name: String, schema: List<u8>, out: mut u32) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.event_define(token, name, schema, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn event_lookup(mut self, ctx: CtxToken, plugin: String, name: String, out: mut u32) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.event_lookup(token, plugin, name, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    // The subscribers run before this returns, each lent from the loader as a service's call is
+    // (CAL-2085): in this scope, capped by what this call has left, and kept only if it is. Each
+    // gets the fields as the ones before it left them; one that fails or is refused changes
+    // nothing.
+    fn event_fire(mut self, ctx: CtxToken, event: u32, payload: List<u8>, out: mut List<u8>) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        if payload.len() > MAX_SERVICE_BYTES { return STATUS_BAD_ARGUMENT }
+        // A `mob_ai` call fires nothing, as it calls no service.
+        let (mob, _) = self.mob_phase()
+        if mob { return STATUS_DENIED }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let defined = self.plugin_event(event) else return STATUS_NOT_FOUND
+        if defined.owner != self.id { return STATUS_DENIED }
+        var fields = JavaHashMap<String, Tag>()
+        if not payload.is_empty() {
+            let ok(Tag.Compound(m)) = component_tag(payload) else return STATUS_BAD_ARGUMENT
+            fields = m
+        }
+        // Exactly the schema's fields, which subscribers read without checking.
+        if fields.len() != defined.fields.len() { return STATUS_BAD_ARGUMENT }
+        for (name, _) in fields {
+            let known: bool? = defined.mutable(name)
+            if known == none { return STATUS_BAD_ARGUMENT }
+        }
+        var current = match frame_event(fields) {
+            ok(bytes) => bytes,
+            err(status) => return status,
+        }
+        let s = unsafe { state_at(self.state) }
+        var router = if let b = s.value.bindings { b.router.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        var cancelled = false
+        if let r = mut router {
+            let subscribed = r.subscribers(event)
+            for priority in 0..=PRIORITY_OBSERVE {
+                let bit = 1u32 << priority
+                for (owner, mask) in subscribed {
+                    if mask & bit == 0 { continue }
+                    let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
+                    let observe = priority == PRIORITY_OBSERVE
+                    let call = EventCall { cancelled: cancelled, writable: not observe, event: event, mutable: not observe, fields: defined.fields.copy() }
+                    let h = unsafe { services_at(at) }
+                    let mark = h.value.service_mark(token)
+                    unsafe { _ = h.into_ptr() }
+                    let routed = r.route_event(ctx.scope(), owner.copy(), call, target, current, token)
+                    // Refused, failed, or lent no more: it changed nothing.
+                    if routed.status < 0 { continue }
+                    let cost = weigh(routed)
+                    if cost > 0 {
+                        var st = unsafe { state_at(self.state) }
+                        if not st.value.reserve(cost) {
+                            unsafe { _ = st.into_ptr() }
+                            var back = unsafe { services_at(at) }
+                            back.value.rewind(token, mark)
+                            unsafe { _ = back.into_ptr() }
+                            r.refuse_rest()
+                            continue
+                        }
+                        var e = st.value.changes()
+                        absorb(mut e.value, routed)
+                        _ = leave(st, e, STATUS_OK)
+                    }
+                    cancelled = routed.effects.cancelled ?? cancelled
+                    if not routed.effects.event_input.is_empty() { current = routed.effects.event_input.copy() }
+                }
+            }
+        }
+        var result = List<u8>()
+        result.push(if cancelled { 1u8 } else { 0u8 })
+        result.extend(current)
+        out = result
+        return STATUS_OK
     }
 
     // The service runs as its plugin's own call, with the loader's other plugins lent to the

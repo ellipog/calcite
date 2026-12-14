@@ -12,11 +12,12 @@
 module plugin.service_host
 
 import java.uuid.{Uuid}
+import nbt.tag.{Tag}
 import plugin.abi_v1.{
     ABI_VERSION, AbiHandle, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
-    DATA_OWNER_WORLD, FEATURES_ALL, FEATURE_PLUGIN_EVENTS, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_SERVICE, HANDLE_TASK,
+    DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
-    MESSAGE_TARGET_PLAYER, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
+    MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
     STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, TASK_OWNER_CHUNK,
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
 }
@@ -27,7 +28,7 @@ import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, valid_node}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
 import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
-import plugin.text.{checked_wire, component_bytes, markup as parse_markup, plain, read_component}
+import plugin.text.{checked_wire, component_bytes, component_tag, markup as parse_markup, plain, read_component}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import server.saving.{Save, Saving}
@@ -164,6 +165,9 @@ pub const MAX_RANDOM_BYTES: u32 = 65536
 // Pending exports reserve names and count against the same per-provider limit.
 const MAX_SERVICES: usize = 256
 
+// The most events a plugin defines (CAL-2085).
+const MAX_PLUGIN_EVENTS: usize = 256
+
 // The most requirements a caller's lookups of one service are kept by. Past them its new versions
 // must be the same as the one it found.
 const MOST_ASKED: usize = 16
@@ -257,6 +261,85 @@ pub struct Call {
     root: u32? = none
 }
 
+/// A field of a plugin's own event (CAL-2085): its name, the type its plugin names it to
+/// subscribers, and whether a subscriber may change it.
+pub struct EventField {
+    pub name: String
+    pub ty: String
+    pub mutable: bool
+}
+
+/// An event a plugin defined (CAL-2085), at its ID less `PLUGIN_EVENT_BASE`. It keeps its ID for
+/// the run, across its plugin's reloads, and its fields are sorted by name.
+pub struct PluginEvent {
+    pub owner: String
+    pub name: String
+    pub fields: List<EventField>
+    /// Whether it can be found and fired: its plugin is loaded and, while a live reload's new
+    /// version loads, has defined it again.
+    pub live: bool
+    /// Whether a live reload of its plugin set it aside, for the new version to define again
+    /// with fields its subscribers still read. A name only a refused version defined isn't.
+    pub swapped: bool = false
+}
+
+impl PluginEvent {
+    /// Whether subscribers may change the field `name`, or none where it has no such field.
+    pub fn mutable(self, name: String) -> bool? {
+        for f in self.fields {
+            if f.name == name { return some(f.mutable) }
+        }
+        return none
+    }
+}
+
+// The most fields a plugin event has.
+const MAX_EVENT_FIELDS: usize = 64
+
+// The longest name a plugin event's field or a field's type has.
+const MAX_EVENT_WORD: usize = 128
+
+// The fields `schema` names, sorted by name, or none for a schema `event_define` refuses: one
+// that isn't a compound of at most 64 fields, each a compound of a `type` string and, optionally,
+// a `mutable` byte of 0 or 1, and nothing else.
+fn event_fields(schema: List<u8>) -> List<EventField>? {
+    let ok(Tag.Compound(m)) = component_tag(schema) else return none
+    if m.len() > MAX_EVENT_FIELDS { return none }
+    var fields = List<EventField>()
+    for (name, entry) in m {
+        if name.is_empty() or name.len() > MAX_EVENT_WORD { return none }
+        let Tag.Compound(e) = entry else return none
+        let t = e.find(String("type")) else return none
+        let Tag.Str(ty) = t else return none
+        if ty.is_empty() or ty.len() > MAX_EVENT_WORD { return none }
+        var mutable = false
+        var keys = 1usize
+        if let flag = e.find(String("mutable")) {
+            let Tag.Byte(b) = flag else return none
+            if b != 0 and b != 1 { return none }
+            mutable = b == 1
+            keys += 1
+        }
+        if e.len() != keys { return none }
+        fields.push(EventField { name: name.copy(), ty: ty.copy(), mutable: mutable })
+    }
+    fields.sort_by(|a, b| a.name.cmp(b.name))
+    return some(fields)
+}
+
+// Whether a reload's `fields` keep every field of `old`, each with its type and whether it's
+// mutable. Fields it adds are fine.
+fn keeps_fields(old: List<EventField>, fields: List<EventField>) -> bool {
+    for f in old {
+        var kept = false
+        for g in fields {
+            if g.name == f.name and g.ty == f.ty and g.mutable == f.mutable { kept = true }
+        }
+        if not kept { return false }
+    }
+    return true
+}
+
 /// What `ServiceHost.set_aside` kept of a plugin as a live reload swaps its versions.
 pub struct Aside {
     commands: CommandRegistry
@@ -270,6 +353,8 @@ pub struct Aside {
     targets: List<u8> = []
     // Its lookups of other plugins' services: each service's owner and name, and the lookup.
     looked: List<(String, String, Caller)> = []
+    // The events it defined, by place in `ServiceHost.events`, with their fields (CAL-2085).
+    events: List<(usize, List<EventField>)> = []
 }
 
 /// The services, behind `HostV1`.
@@ -315,6 +400,11 @@ pub struct ServiceHost {
     // that wait for that call to end, with their places and regions.
     next_sent: u64 = 0
     held: List<(u64, u32?, Message)> = []
+    /// The events plugins defined, by ID less `PLUGIN_EVENT_BASE` (CAL-2085).
+    pub events: List<PluginEvent> = []
+    // The events a reload's new version defined again with a field dropped, or a field's type
+    // or whether it's mutable changed: the plugin and the event's name.
+    changed_events: List<(String, String)> = []
 }
 
 // The region key the global phase's permission answers are cached under.
@@ -368,8 +458,7 @@ impl ServiceHost {
             next_service: 1,
             queues: SortedMap<u32, IoQueue>(),
             caches: Map<u32, RegionCache>(),
-            // Every feature but `plugin_events`, which no host offers yet.
-            features: FEATURES_ALL & ~(1u64 << u64(FEATURE_PLUGIN_EVENTS)),
+            features: FEATURES_ALL,
         }
     }
 
@@ -429,6 +518,7 @@ impl ServiceHost {
         }
         self.io.drop_plugin(id)
         self.randoms.forget(id)
+        self.drop_events(id)
     }
 
     // Takes plugin `id`'s lookups off the services of every other plugin: each service's owner and
@@ -522,6 +612,14 @@ impl ServiceHost {
             io: self.io.handles_of(id),
         }
         aside.looked = self.take_lookups(id)
+        // Its events stay found by their IDs, but the new version defines them again.
+        for k in 0..self.events.len() {
+            if self.events[k].owner == id and self.events[k].live {
+                aside.events.push((k, self.events[k].fields.copy()))
+                self.events[k].live = false
+                self.events[k].swapped = true
+            }
+        }
         var old = List<Service>()
         if let p = mut self.plugins.find(id) {
             aside.config = some(p.config.copy())
@@ -565,6 +663,13 @@ impl ServiceHost {
             }
         }
         self.recount_exports()
+        // The old version's events as they were; the new version's own go with it.
+        self.drop_events(id)
+        for (k, fields) in aside.events {
+            self.events[k].fields = fields.copy()
+            self.events[k].live = true
+            self.events[k].swapped = false
+        }
     }
 
     /// Keeps the new version of plugin `id` that took over: what it started of async I/O goes
@@ -575,7 +680,42 @@ impl ServiceHost {
         for queue in mut self.queues.values() {
             queue.drop_plugin(id)
         }
-        _ = self.swapping.remove(id)
+        _ = self.swapping.remove(id.copy())
+        // An event the new version didn't define again stays, as the old one defined it.
+        self.changed_events.retain(|c| c.0 != id)
+        for (k, _) in aside.events {
+            self.events[k].live = true
+            self.events[k].swapped = false
+        }
+    }
+
+    // Plugin `id`'s events can't be found or fired: it's gone, or the version that defined them
+    // is. They keep their IDs.
+    fn drop_events(mut self, id: String) {
+        for e in mut self.events {
+            if e.owner == id {
+                e.live = false
+                e.swapped = false
+            }
+        }
+        self.changed_events.retain(|c| c.0 != id)
+    }
+
+    /// Plugin event `id`, where a plugin defined it (CAL-2085).
+    pub fn plugin_event(self, id: u32) -> PluginEvent? {
+        if id < PLUGIN_EVENT_BASE { return none }
+        let k = usize(id - PLUGIN_EVENT_BASE)
+        if k >= self.events.len() { return none }
+        return some(self.events[k].copy())
+    }
+
+    /// The first event a live reload's new version of plugin `id` defined again with a field
+    /// dropped, or a field's type or whether it's mutable changed, which refuses the reload.
+    pub fn changed_event(self, id: String) -> String? {
+        for (plugin, name) in self.changed_events {
+            if plugin == id { return some(name.copy()) }
+        }
+        return none
     }
 
     /// Loads what every plugin keeps for `owner`, as a player joins or a chunk loads: why a file
@@ -1508,6 +1648,47 @@ impl HostV1 for ServiceHost {
                 // version (CAL-2045). A plugin's own lookups and requirements it asked already
                 // aren't kept again.
                 if caller != plugin { found_by(mut service.callers, caller, req) }
+                return STATUS_OK
+            }
+        }
+        return STATUS_NOT_FOUND
+    }
+
+    // A name the plugin defined before keeps its ID: in a live reload's new version, if it keeps
+    // every field as it was, or once the plugin loads again (CAL-2085).
+    fn event_define(mut self, ctx: CtxToken, name: String, schema: List<u8>, out: mut u32) -> i32 {
+        if not valid_node(name) { return STATUS_BAD_ARGUMENT }
+        let fields = event_fields(schema) else return STATUS_BAD_ARGUMENT
+        let owner = self.plugin_of(ctx)
+        var mine = 0usize
+        for k in 0..self.events.len() {
+            if self.events[k].owner != owner { continue }
+            mine += 1
+            if self.events[k].name != name { continue }
+            if self.events[k].live { return STATUS_CONFLICT }
+            if self.events[k].swapped and not keeps_fields(self.events[k].fields, fields) {
+                self.changed_events.push((owner.copy(), name.copy()))
+                return STATUS_CONFLICT
+            }
+            self.events[k].fields = fields
+            self.events[k].live = true
+            out = PLUGIN_EVENT_BASE + u32.wrap(k)
+            return STATUS_OK
+        }
+        if mine >= MAX_PLUGIN_EVENTS or self.events.len() >= usize(u32.MAX - PLUGIN_EVENT_BASE) { return STATUS_BUDGET_EXCEEDED }
+        out = PLUGIN_EVENT_BASE + u32.wrap(self.events.len())
+        self.events.push(PluginEvent { owner: owner, name: name.copy(), fields: fields, live: true })
+        return STATUS_OK
+    }
+
+    fn event_lookup(mut self, ctx: CtxToken, plugin: String, name: String, out: mut u32) -> i32 {
+        _ = ctx
+        if plugin.len() > ID_MAX or id_problem(plugin) != none or not valid_node(name) {
+            return STATUS_BAD_ARGUMENT
+        }
+        for k in 0..self.events.len() {
+            if self.events[k].live and self.events[k].owner == plugin and self.events[k].name == name {
+                out = PLUGIN_EVENT_BASE + u32.wrap(k)
                 return STATUS_OK
             }
         }

@@ -1,0 +1,722 @@
+/// Plugin events (CAL-2085): a plugin defines events of its own, which other plugins look up and
+/// subscribe to, and fires them, each subscriber's handler running before the fire returns, as a
+/// service call does. Checked with a native definer and WebAssembly subscribers, and the reverse.
+/// Handlers run by priority, then in load order, dependencies first; a cancel carries to later
+/// handlers, which can uncancel it; a later handler sees the mutable fields an earlier one
+/// changed, and the firer gets them back, while a read-only field, an `observe` handler and
+/// another plugin's event are refused. A payload without exactly the schema's fields is refused, a
+/// plugin can't subscribe to its own event, nothing fires during a load, and a handler stopped at
+/// its cap changes nothing. A subscriber that fires its own event counts toward the same chain of
+/// 4 calls, past which the next subscriber is skipped. A reload of the definer keeps its event's
+/// ID and subscribers, and one that drops a field or changes whether a field is mutable is
+/// refused; a subscriber's reload subscribes it again. A server's recording of a fire in a region
+/// replays the same on 1 and 4 workers.
+module test.plugin_defined_events
+
+import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL}
+import plugin.bundle.{native_ext}
+import plugin.isolation.{Budget}
+import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, exists, is_dir, make_dir_all, read, read_text, remove_dir_all, rename, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{which}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.support.hostile.{Rig, load_vanilla_data, open_server_on, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, run_child, run_child_on}
+
+const RUNTIMES: [str; 2] = ["native", "wasm"]
+
+// The plugins, in the order their log lines are compared.
+const ORDER: [str; 8] = ["beacon", "moth", "lamp", "hop1", "hop2", "hop3", "hop4", "hop5"]
+
+// The definer. Its `lit` event has a read-only `mode` and `source` and a mutable `power`; @NOTE@
+// is its `note` field, mutable in the first version, and @ADDED@ a field a later version adds.
+// Its checks part logs what its load was refused, and its tasks fire: 1 `lit` in the mode the
+// input's first byte gives, 2 payloads without the schema's fields, 3 `relay`, which the hops
+// pass along. A player who joins fires `lit` in a region and is told what came of it.
+const BEACON: str = #"
+import calcite.{AbiError, CALL_KIND_TASK, GlobalCtx, LOG_LEVEL_INFO, PRIORITY_NORMAL, RegionCtx}
+import calcite.attrs.{event, on, plugin}
+import calcite.kit.{Event, Part, registered_target, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "beacon", version: "@VERSION@")
+pub struct Beacon {
+    lit: Lit
+    relay: Relay
+    checks: Checks
+    joined: Joined
+}
+
+@event("lit")
+pub struct Lit {
+    pub mode: i32 = 0
+    pub source: String = ""
+    @mutable
+    pub power: i32 = 0
+@NOTE@@ADDED@}
+
+@event("relay")
+pub struct Relay {
+    @mutable
+    pub n: i32 = 0
+}
+
+// A compound's entries, each `name=value`.
+fn show(t: Tag) -> String {
+    let Tag.Compound(m) = t else return String("?")
+    var out = List<String>()
+    for (k, v) in m {
+        let text = match v {
+            Tag.Int(i) => "{i}",
+            Tag.String(s) => s.copy(),
+            _ => String("?"),
+        }
+        out.push("{k}={text}")
+    }
+    return out.join(" ")
+}
+
+fn status(r: AbiError?) -> String {
+    let e = r else return String("ok")
+    return "{e.name()}"
+}
+
+fn defined(ctx: GlobalCtx, name: str, schema: List<u8>) -> String {
+    return match ctx.event_define(String(name), schema) {
+        ok(_) => String("ok"),
+        err(e) => status(some(e)),
+    }
+}
+
+fn fired(ctx: GlobalCtx, id: u32, payload: List<u8>) -> String {
+    return match ctx.event_fire(id, payload) {
+        ok(_) => String("ok"),
+        err(e) => status(some(e)),
+    }
+}
+
+pub struct Checks {}
+
+impl Part for Checks {
+    // After `Lit` and `Relay` defined theirs: a name defined already, a bad name and a schema
+    // that isn't a compound are refused, the plugin can't subscribe to its own event, and nothing
+    // fires during the load.
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let empty = to_bytes(Tag.Compound(LinkedMap<String, Tag>()))
+        let again = defined(ctx, "lit", empty.copy())
+        let bad_name = defined(ctx, "Lit!", empty.copy())
+        let bad_schema = defined(ctx, "odd", to_bytes(Tag.Int(1)))
+        let mine = try ctx.event_lookup(String("beacon"), String("lit"))
+        let subscribed = match ctx.event_subscribe(mine, PRIORITY_NORMAL) {
+            ok(_) => String("ok"),
+            err(e) => status(some(e)),
+        }
+        let early = fired(ctx, mine, empty)
+        try ctx.log(LOG_LEVEL_INFO, "load {again} {bad_name} {bad_schema} {subscribed} {early}")
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_TASK {
+            return none
+        }
+        let ctx = GlobalCtx { token: token }
+        if target == 1 {
+            let mode = if data.is_empty() { 0 } else { i32(data[0]) }
+            let lit = Lit { mode: mode, source: String("task"), power: 1 }
+            let got = lit.fire(ctx)!
+            ctx.log(LOG_LEVEL_INFO, "fired {got.cancelled} {show(got.event.to_nbt())}")!
+        } else if target == 2 {
+            // A field the schema hasn't, one missing, no compound, and an event nobody defined.
+            let id = u32.wrap(registered_target(token, String("calcite:event:lit"))!)
+            let Tag.Compound(whole) = Lit().to_nbt() else return some(-1)
+            var extra = whole.copy()
+            extra.insert(String("extra"), Tag.Int(1))
+            var short = whole.copy()
+            _ = short.remove(String("power"))
+            let answers = [
+                fired(ctx, id, to_bytes(Tag.Compound(extra))),
+                fired(ctx, id, to_bytes(Tag.Compound(short))),
+                fired(ctx, id, to_bytes(Tag.Int(3))),
+                fired(ctx, id + 1000, to_bytes(Tag.Compound(whole))),
+            ]
+            ctx.log(LOG_LEVEL_INFO, "payloads {answers.join(" ")}")!
+        } else {
+            let relay = Relay { n: 0 }
+            let got = relay.fire(ctx)!
+            ctx.log(LOG_LEVEL_INFO, "relay got back {got.event.n}")!
+        }
+        return some(0)
+    }
+}
+
+@on("player_join")
+pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let name = try ctx.player_name(player)
+    let lit = Lit { mode: 3, source: name.copy(), power: 1 }
+    let got = try lit.fire(ctx)
+    let told = "{name}: {got.cancelled} {show(got.event.to_nbt())}"
+    try ctx.log(LOG_LEVEL_INFO, told.copy())
+    try ctx.player_send(player, to_bytes(Tag.String(told)), false)
+}
+"#
+
+const NOTE_MUTABLE: str = "    @mutable\n    pub note: String = \"\"\n"
+const NOTE_FIXED: str = "    pub note: String = \"\"\n"
+const ADDED: str = "    pub added: i32 = 0\n"
+
+// The first subscriber, which depends on the definer. Early, it cancels and raises the power;
+// at normal, it adds to the note; as an observer it sees the end and can change nothing. Its task
+// fires the definer's event, which isn't its own. In a region, early, it cancels and raises the
+// power.
+const MOTH: str = #"
+import calcite.{AbiError, CALL_KIND_TASK, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, Part, registered_target, str_field, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "moth", version: "@VERSION@")
+pub struct Moth {
+    early: Early
+    early_region: EarlyRegion
+    normal: Normal
+    watch: Watch
+    checks: Checks
+}
+
+fn int(e: Event, name: str) -> i32 {
+    let v: i32? = e.get(name)
+    return v ?? -1
+}
+
+fn text(e: Event, name: str) -> String {
+    let v: String? = match str_field(e.fields, [name]) { ok(s) => s, err(_) => none }
+    return v ?? String("-")
+}
+
+@on("beacon:lit", priority: Priority.Early)
+pub fn early(ctx: GlobalCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "early power {int(e, "power")} cancelled {try ctx.event_cancelled()}")
+    try Event.cancel(ctx, true)
+    try ctx.event_set_field(String("power"), to_bytes(Tag.Int(int(e, "power") * 10 + 1)))
+}
+
+@on("beacon:lit", priority: Priority.Early)
+pub fn early_region(ctx: RegionCtx, e: Event) ! AbiError {
+    try Event.cancel(ctx, true)
+    try ctx.event_set_field(String("power"), to_bytes(Tag.Int(int(e, "power") * 10 + 1)))
+}
+
+@on("beacon:lit")
+pub fn normal(ctx: GlobalCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "normal power {int(e, "power")} cancelled {try ctx.event_cancelled()}")
+    try ctx.event_set_field(String("note"), to_bytes(Tag.String("{text(e, "note")}moth")))
+}
+
+@on("beacon:lit", priority: Priority.Observe)
+pub fn watch(ctx: GlobalCtx, e: Event) ! AbiError {
+    let cancel = match Event.cancel(ctx, false) {
+        ok => String("ok"),
+        err(f) => "{f.name()}",
+    }
+    let set = match ctx.event_set_field(String("note"), to_bytes(Tag.String("x"))) {
+        ok => String("ok"),
+        err(f) => "{f.name()}",
+    }
+    try ctx.log(LOG_LEVEL_INFO, "observe power {int(e, "power")} note {text(e, "note")} cancelled {try ctx.event_cancelled()} {cancel} {set}")
+}
+
+pub struct Checks {}
+
+impl Part for Checks {
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_TASK {
+            return none
+        }
+        _ = target
+        _ = data
+        let ctx = GlobalCtx { token: token }
+        let id = u32.wrap(registered_target(token, String("calcite:on:beacon:lit"))!)
+        let answer = match ctx.event_fire(id, to_bytes(Tag.Compound(LinkedMap<String, Tag>()))) {
+            ok(_) => String("ok"),
+            err(e) => "{e.name()}",
+        }
+        ctx.log(LOG_LEVEL_INFO, "fired beacon's {answer}")!
+        return some(0)
+    }
+}
+"#
+
+// The second subscriber, which depends on the definer and the first. At normal it tries the
+// fields it can't change and adds to the note, or in mode 2 changes the note and runs till it's
+// stopped; late it uncancels in mode 0. In a region, at normal, it sets the note.
+const LAMP: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, str_field, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "lamp", version: "1.0.0")
+pub struct Lamp {
+    normal: Normal
+    normal_region: NormalRegion
+    late: Late
+}
+
+fn int(e: Event, name: str) -> i32 {
+    let v: i32? = e.get(name)
+    return v ?? -1
+}
+
+fn text(e: Event, name: str) -> String {
+    let v: String? = match str_field(e.fields, [name]) { ok(s) => s, err(_) => none }
+    return v ?? String("-")
+}
+
+fn tried(ctx: GlobalCtx, field: str, value: List<u8>) -> String {
+    return match ctx.event_set_field(String(field), value) {
+        ok => String("ok"),
+        err(e) => "{e.name()}",
+    }
+}
+
+@on("beacon:lit")
+pub fn normal(ctx: GlobalCtx, e: Event) ! AbiError {
+    if int(e, "mode") == 2 {
+        try ctx.event_set_field(String("note"), to_bytes(Tag.String("slow")))
+        var turns: u64 = 0
+        while turns < u64.MAX {
+            turns += 1
+        }
+        return
+    }
+    let source = tried(ctx, "source", to_bytes(Tag.String("lamp")))
+    let wrong = tried(ctx, "power", to_bytes(Tag.String("high")))
+    let unknown = tried(ctx, "nope", to_bytes(Tag.Int(1)))
+    let gone = tried(ctx, "note", [])
+    try ctx.log(LOG_LEVEL_INFO, "normal note {text(e, "note")} cancelled {try ctx.event_cancelled()} {source} {wrong} {unknown} {gone}")
+    try ctx.event_set_field(String("note"), to_bytes(Tag.String("{text(e, "note")}lamp")))
+}
+
+@on("beacon:lit")
+pub fn normal_region(ctx: RegionCtx, e: Event) ! AbiError {
+    try ctx.event_set_field(String("note"), to_bytes(Tag.String("{text(e, "source")} lamp")))
+}
+
+@on("beacon:lit", priority: Priority.Late)
+pub fn late(ctx: GlobalCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "late cancelled {try ctx.event_cancelled()}")
+    if int(e, "mode") == 0 {
+        try Event.cancel(ctx, false)
+    }
+}
+"#
+
+// A hop, @ID@, hears @PREV@'s `relay` and fires its own one further on, then gives the one it
+// heard what came back. Its task fires its own from the start.
+const HOP: str = #"
+import calcite.{AbiError, CALL_KIND_TASK, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{event, on, plugin}
+import calcite.kit.{Event, Part, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "@ID@", version: "1.0.0")
+pub struct Hop {
+    relay: Relay
+    heard: Heard
+    checks: Checks
+}
+
+@event("relay")
+pub struct Relay {
+    @mutable
+    pub n: i32 = 0
+}
+
+@on("@PREV@:relay")
+pub fn heard(ctx: GlobalCtx, e: Event) ! AbiError {
+    let got: i32? = e.get("n")
+    let n = got ?? -1
+    let next = Relay { n: n + 1 }
+    let back = try next.fire(ctx)
+    try ctx.log(LOG_LEVEL_INFO, "heard {n}, got back {back.event.n}")
+    try ctx.event_set_field(String("n"), to_bytes(Tag.Int(back.event.n)))
+}
+
+pub struct Checks {}
+
+impl Part for Checks {
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_TASK {
+            return none
+        }
+        _ = target
+        _ = data
+        let ctx = GlobalCtx { token: token }
+        let first = Relay { n: 0 }
+        let back = first.fire(ctx)!
+        ctx.log(LOG_LEVEL_INFO, "fired, got back {back.event.n}")!
+        return some(0)
+    }
+}
+"#
+
+fn ext_of(runtime: String) -> String {
+    return String(if runtime == "wasm" { "wasm" } else { native_ext() })
+}
+
+// A plugin's manifest, depending on `depends`, each at any version.
+fn manifest(id: str, version: str, depends: List<str>) -> String {
+    var text = "id = \"{id}\"\nversion = \"{version}\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"messaging\"]\n"
+    if not depends.is_empty() {
+        text.push_str("\n[dependencies]\n")
+        for d in depends {
+            text.push_str("{d} = \">=1.0.0\"\n")
+        }
+    }
+    return text
+}
+
+// The stages each plugin version is built into: `v1` holds every plugin's first version, and the
+// others the versions the reloads put in place.
+fn sources() -> List<(str, str, String, String)> {
+    let beacon = String(BEACON)
+    var out: List<(str, str, String, String)> = [
+        ("v1", "beacon", beacon.replace("@VERSION@", "1.0.0").replace("@NOTE@", NOTE_MUTABLE).replace("@ADDED@", ""), manifest("beacon", "1.0.0", [])),
+        ("v1", "moth", String(MOTH).replace("@VERSION@", "1.0.0"), manifest("moth", "1.0.0", ["beacon"])),
+        ("v1", "lamp", String(LAMP), manifest("lamp", "1.0.0", ["beacon", "moth"])),
+        ("beacon2", "beacon", beacon.replace("@VERSION@", "2.0.0").replace("@NOTE@", NOTE_MUTABLE).replace("@ADDED@", ADDED), manifest("beacon", "2.0.0", [])),
+        ("beacon3", "beacon", beacon.replace("@VERSION@", "3.0.0").replace("@NOTE@", "").replace("@ADDED@", ADDED), manifest("beacon", "3.0.0", [])),
+        ("beacon4", "beacon", beacon.replace("@VERSION@", "4.0.0").replace("@NOTE@", NOTE_FIXED).replace("@ADDED@", ADDED), manifest("beacon", "4.0.0", [])),
+        ("moth2", "moth", String(MOTH).replace("@VERSION@", "1.1.0"), manifest("moth", "1.1.0", ["beacon"])),
+    ]
+    var prev = "beacon"
+    for id in ["hop1", "hop2", "hop3", "hop4", "hop5"] {
+        out.push(("v1", id, String(HOP).replace("@ID@", id).replace("@PREV@", prev), manifest(id, "1.0.0", [prev])))
+        prev = id
+    }
+    return out
+}
+
+// Builds every stage for `runtime` under `fixtures/<runtime>/<stage>`.
+fn build_fixtures(work: String, fixtures: String, runtime: str) {
+    let ext = ext_of(String(runtime))
+    for (stage, id, code, toml) in sources() {
+        let at = join(join(work.copy(), String(runtime)), "{stage}-{id}")
+        assert(build_plugin(at.copy(), id, code, "", runtime == "wasm"), "building the fixtures needs calx")
+        let out = join(join(fixtures.copy(), String(runtime)), String(stage))
+        make_dir_all(out.copy())!
+        copy(join(join(at, "plugins"), "{id}.{ext}"), join(out.copy(), "{id}.{ext}"))!
+        write_text(join(out, "{id}.toml"), toml)!
+    }
+}
+
+// Puts plugin `id` from `stage` in the plugins folder `plugins`. A library there already is moved
+// aside, not written over: Windows lets a mapped library be renamed but not replaced.
+fn put(id: str, stage: String, plugins: String, runtime: String, n: mut u32) {
+    make_dir_all(plugins.copy())!
+    let ext = ext_of(runtime.copy())
+    let library = join(plugins.copy(), "{id}.{ext}")
+    if exists(library.copy()) {
+        n += 1
+        rename(library.copy(), "{library}.old{n}")!
+    }
+    copy(join(stage.copy(), "{id}.{ext}"), library)!
+    write_text(join(plugins, "{id}.toml"), read_text(join(stage, "{id}.toml"))!!)!
+}
+
+// A run's folder: the definer from `definer`'s fixtures and the rest from `subscribers`', its
+// `plugins` folder holding `ids`, and `runtimes.txt` naming the two.
+fn lay_out(fixtures: String, run: String, definer: str, subscribers: str, ids: List<str>) {
+    var moved = 0u32
+    for id in ids {
+        let runtime = if id == "beacon" { definer } else { subscribers }
+        put(id, join(join(fixtures.copy(), String(runtime)), "v1"), join(run.copy(), "plugins"), String(runtime), mut moved)
+    }
+    write_text(join(run.copy(), "runtimes.txt"), "{definer} {subscribers}")!
+    // The lamp's own budget is short, so a handler of its that runs on is stopped there.
+    write_text(join(join(run, "plugins"), "capabilities.toml"), "[plugins.lamp]\ntick-budget-ms = 50\n")!
+}
+
+fn settings(run: String, replays: bool) -> Settings {
+    var trusted = List<String>()
+    for id in ORDER {
+        trusted.push(String(id))
+    }
+    var s = Settings { dir: join(run.copy(), "plugins"), cache: join(run.copy(), "cache"), reports: join(run.copy(), "reports"), universe: run.copy(), trusted: trusted, fault_limit: 100, replays: replays }
+    // Far past what any call takes but the lamp's stopped one, so a slow machine changes nothing.
+    s.budgets.tick_ms = 60000
+    s.fault_window_seconds = 3600
+    s.wasm = some(WasmConfig { allow_download: true })
+    return s
+}
+
+fn started(run: String, replays: bool) -> PluginHost {
+    var host = PluginHost.start(settings(run, replays), [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n {
+            panic("{id}: {why(problem, Locale.En)}")
+        }
+    }
+    return host
+}
+
+// What each plugin logged since the host was last asked, as `id: line`, a plugin's lines in the
+// order it logged them and the plugins in `ORDER`, then each fault, `id faulted`.
+fn heard(host: mut PluginHost) -> List<String> {
+    var by = List<List<String>>()
+    for _ in ORDER {
+        by.push([])
+    }
+    var faults = List<String>()
+    for n in host.take_notices() {
+        match n {
+            Notice.Log(id, _, text) => {
+                for k in 0..ORDER.len() {
+                    if id == ORDER[k] {
+                        by[k].push("{id}: {text}")
+                    }
+                }
+            },
+            Notice.Faulted(f) => faults.push("{f.plugin} faulted"),
+            _ => {},
+        }
+    }
+    var out = List<String>()
+    for lines in by {
+        out.extend(lines)
+    }
+    out.extend(faults)
+    return out
+}
+
+// Runs plugin `id`'s task `target` with `input` in a tick of its own: what each plugin logged.
+fn task(host: mut PluginHost, id: str, target: u64, input: List<u8>) -> List<String> {
+    host.new_tick()
+    let p = host.find(String(id))!
+    let out = host.call(p, String("task"), SCOPE_GLOBAL, Budget.Tick, CALL_KIND_TASK, target, input)
+    assert(out.fault == none and out.status == some(0), "{id}'s task {target}: {out.status} {out.fault}")
+    return heard(mut host)
+}
+
+fn same(got: List<String>, want: List<String>, what: String, runtimes: String) {
+    assert(got == want, "{runtimes}, {what}:\n  got  {got.join("\n       ")}\n  want {want.join("\n       ")}")
+}
+
+// Puts the new version in `stage` of plugin `id` in place, live: the host's notices of it.
+fn reload(host: mut PluginHost, id: str, stage: String, plugins: String, runtime: String, n: mut u32) -> List<Notice> {
+    put(id, stage, plugins, runtime, mut n)
+    let ReloadAsked.Readying(_) = host.ask_reload(some([String(id)]), false) else panic("{id} isn't reloading")
+    let start = unsafe { Instant.now() }
+    while host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload of {id} never finished")
+        _ = host.finish_reloads()
+        unsafe { sleep(5000000) }
+    }
+    var out = List<Notice>()
+    for notice in host.take_notices() {
+        match notice {
+            Notice.Reloaded(_, _, _, _, _) => out.push(notice.copy()),
+            Notice.NotReloaded(_, _, _) => out.push(notice.copy()),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn reloaded(notices: List<Notice>, id: str, from_version: str, to_version: str) {
+    assert(notices.len() == 1, "{id}: {notices}")
+    let Notice.Reloaded(got, from, to, _, _) = notices[0] else panic("{id} wasn't reloaded: {notices}")
+    assert(got == id and from == from_version and to == to_version, "{notices}")
+}
+
+// The lines task 1 of the definer logs in mode 0 once every plugin is loaded, `lit` ending with
+// `fields`.
+fn mode_zero(fields: str) -> List<String> {
+    return [
+        "beacon: fired false mode=0 source=task power=11 note=mothlamp{fields}",
+        "moth: early power 1 cancelled false",
+        "moth: normal power 11 cancelled true",
+        "moth: observe power 11 note mothlamp cancelled false denied denied",
+        "lamp: normal note moth cancelled true denied bad_argument not_found bad_argument",
+        "lamp: late cancelled true",
+    ]
+}
+
+// The checks on the plugins laid out in `run`, in a process of their own.
+fn checks(run: String) {
+    let runtimes = read_text(join(run.copy(), "runtimes.txt"))!!
+    let parts = runtimes.split(" ")
+    let (definer, subscribers) = (parts[0].copy(), parts[1].copy())
+    var host = started(run.copy(), false)
+    let order = host.load_order.copy()
+    assert(order == ["beacon", "moth", "lamp", "hop1", "hop2", "hop3", "hop4", "hop5"], "{runtimes}: load order {order}")
+    same(heard(mut host), ["beacon: load conflict bad_argument bad_argument denied wrong_phase"], "the load", runtimes)
+
+    // Early, normal in load order, late, observe; the moth's cancel carries, the lamp uncancels.
+    same(task(mut host, "beacon", 1, [0]), mode_zero(""), "mode 0", runtimes)
+    // Left cancelled.
+    same(task(mut host, "beacon", 1, [1]), [
+        "beacon: fired true mode=1 source=task power=11 note=mothlamp",
+        "moth: early power 1 cancelled false",
+        "moth: normal power 11 cancelled true",
+        "moth: observe power 11 note mothlamp cancelled true denied denied",
+        "lamp: normal note moth cancelled true denied bad_argument not_found bad_argument",
+        "lamp: late cancelled true",
+    ], "mode 1", runtimes)
+    // The lamp, stopped at its cap, changed nothing.
+    same(task(mut host, "beacon", 1, [2]), [
+        "beacon: fired true mode=2 source=task power=11 note=moth",
+        "moth: early power 1 cancelled false",
+        "moth: normal power 11 cancelled true",
+        "moth: observe power 11 note moth cancelled true denied denied",
+        "lamp: late cancelled true",
+        "lamp faulted",
+    ], "a stopped handler", runtimes)
+    same(task(mut host, "beacon", 2, []), ["beacon: payloads bad_argument bad_argument bad_argument not_found"], "payloads", runtimes)
+    same(task(mut host, "moth", 1, []), ["moth: fired beacon's denied"], "another's event", runtimes)
+    // Four calls deep the fourth hop fires, and the fifth isn't run; fired from the fourth, it is.
+    same(task(mut host, "beacon", 3, []), [
+        "beacon: relay got back 4",
+        "hop1: heard 0, got back 4",
+        "hop2: heard 1, got back 4",
+        "hop3: heard 2, got back 4",
+        "hop4: heard 3, got back 4",
+    ], "a chain", runtimes)
+    same(task(mut host, "hop4", 1, []), ["hop4: fired, got back 1", "hop5: heard 0, got back 1"], "a short chain", runtimes)
+
+    // The definer's reloads: a field added keeps the event and its subscribers; a field dropped,
+    // or made read-only, is refused.
+    let plugins = join(run.copy(), "plugins")
+    let from_definer = join(join(run.copy(), "fixtures"), definer.copy())
+    let from_subscribers = join(join(run.copy(), "fixtures"), subscribers.copy())
+    var moved = 0u32
+    reloaded(reload(mut host, "beacon", join(from_definer.copy(), "beacon2"), plugins.copy(), definer.copy(), mut moved), "beacon", "1.0.0", "2.0.0")
+    same(heard(mut host), ["beacon: load conflict bad_argument bad_argument denied wrong_phase"], "the second version's load", runtimes)
+    same(task(mut host, "beacon", 1, [0]), mode_zero(" added=0"), "after the reload", runtimes)
+    for stage in ["beacon3", "beacon4"] {
+        let refused = reload(mut host, "beacon", join(from_definer.copy(), stage), plugins.copy(), definer.copy(), mut moved)
+        assert(refused == [Notice.NotReloaded(String("beacon"), String("2.0.0"), Problem.ReloadEventChanged(String("lit")))], "{runtimes}, {stage}: {refused}")
+        _ = heard(mut host)
+        same(task(mut host, "beacon", 1, [0]), mode_zero(" added=0"), "after {stage} was refused", runtimes)
+    }
+    // A subscriber's reload subscribes it again, in its place.
+    reloaded(reload(mut host, "moth", join(from_subscribers, "moth2"), plugins, subscribers.copy(), mut moved), "moth", "1.0.0", "1.1.0")
+    _ = heard(mut host)
+    same(task(mut host, "beacon", 1, [0]), mode_zero(" added=0"), "after the moth's reload", runtimes)
+    host.shutdown()
+    println("{runtimes} ok")
+}
+
+// A server recording two players joining, which fires the definer's event in their regions.
+fn record(run: String) {
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.record(net), join(run.copy(), "world"), true)
+    server.install_plugins(started(run.copy(), false))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join("Alex")
+    _ = rig.join("Bea")
+    rig.tick()
+    var told = List<String>()
+    for e in rig.server.take_logs() {
+        for name in ["Alex", "Bea"] {
+            if e.message.contains("{name}: ") and e.message.contains(" mode=3 ") { told.push(e.message.copy()) }
+        }
+    }
+    for name in ["Alex", "Bea"] {
+        let want = "{name}: true mode=3 source={name} power=11 note={name} lamp"
+        assert(told.any(|line| line.ends_with(want)), "{want} not in {told}")
+    }
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(run.copy(), "lit.log"), rig.server.take_log())!
+    if let d = mut rig.server.driver {
+        d.host.shutdown()
+    }
+}
+
+// The recording replayed on `case_workers()` workers.
+fn replayed(run: String) {
+    let threads = case_workers()
+    let prior = unsafe { workers() }
+    set_workers(threads)
+    let log = read(join(run.copy(), "lit.log"))!
+    var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(run.copy(), "replay-{threads}"), true, false)
+    server.install_plugins(started(run, true))
+    let report = server.replay_all()
+    assert(report.same(), "{threads} workers: {report.to_string()}")
+    if let d = mut server.driver {
+        d.host.shutdown()
+    }
+    set_workers(prior)
+    println("replay on {threads} workers ok")
+}
+
+pub fn main() {
+    if let run = variable("CALCITE_DEFINED_EVENTS_DIR") {
+        checks(run)
+        return
+    }
+    if let run = variable("CALCITE_DEFINED_EVENTS_RECORD_DIR") {
+        record(run)
+        return
+    }
+    if let run = variable("CALCITE_DEFINED_EVENTS_REPLAY_DIR") {
+        replayed(run)
+        return
+    }
+    // Release workers get the suite and its fixtures, not the compiler.
+    let dir = temp_dir()!
+    let fixtures = join(dir.copy(), "fixtures")
+    var runtimes: List<str> = ["native"]
+    if let root = variable("CALCITE_DEFINED_EVENT_FIXTURES") {
+        for runtime in RUNTIMES {
+            assert(is_dir(join(root.copy(), String(runtime))), "missing {runtime} fixtures in {root}")
+        }
+        copy_dir_all(root, fixtures.copy())!
+        runtimes.push("wasm")
+    } else {
+        if which("wasm-ld") != none {
+            runtimes.push("wasm")
+        } else {
+            assert(variable("CALCITE_BUILD_DEFINED_EVENT_FIXTURES") == none, "building the fixtures needs wasm-ld")
+            println("no wasm-ld, skipped plugin_defined_events on Wasmtime")
+        }
+        for runtime in runtimes {
+            build_fixtures(join(dir.copy(), "build"), fixtures.copy(), runtime)
+        }
+        if let root = variable("CALCITE_BUILD_DEFINED_EVENT_FIXTURES") {
+            copy_dir_all(fixtures, root)!
+            remove_dir_all(dir)!
+            return
+        }
+    }
+    // A native definer with WebAssembly subscribers, and the reverse; without Wasmtime, all native.
+    let pairs: List<(str, str)> = if runtimes.len() == 2 { [("native", "wasm"), ("wasm", "native")] } else { [("native", "native")] }
+    for (definer, subscribers) in pairs {
+        let run = join(dir.copy(), "{definer}-{subscribers}")
+        lay_out(fixtures.copy(), run.copy(), definer, subscribers, ORDER.to_list())
+        copy_dir_all(fixtures.copy(), join(run.copy(), "fixtures"))!
+        run_child("plugin_defined_events", "CALCITE_DEFINED_EVENTS_DIR", run)
+    }
+    // A recording of the first pair's definer and two subscribers, replayed.
+    let (definer, subscribers) = pairs[0]
+    let live = join(dir.copy(), "live")
+    lay_out(fixtures, live.copy(), definer, subscribers, ["beacon", "moth", "lamp"])
+    run_child("plugin_defined_events", "CALCITE_DEFINED_EVENTS_RECORD_DIR", live.copy(), true)
+    for threads in [1usize, 4] {
+        run_child_on("plugin_defined_events", "CALCITE_DEFINED_EVENTS_REPLAY_DIR", live.copy(), threads, true)
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}

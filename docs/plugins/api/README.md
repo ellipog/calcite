@@ -135,7 +135,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `raw_packets` | 7 | 1.0 | Protocol-pinned access to raw packets and the handshake. A plugin using it declares its `protocol` range in `plugin.toml`. |
 | `modded_clients` | 8 | 1.0 | Configuration tasks, custom payload channels and per-connection registry remapping, for server-side ports of client mods. |
 | `services` | 9 | 1.0 | Services one plugin exports and others call, across native and WASM plugins. |
-| `plugin_events` | 10 | 1.0 | Events one plugin defines and fires, which other plugins subscribe to. No host offers it yet: `has_feature` reports it absent and `event_define` and `event_fire` return `unsupported`. |
+| `plugin_events` | 10 | 1.0 | Events one plugin defines and fires, which other plugins subscribe to. Native and WebAssembly plugins have it; a plugin on another runtime doesn't. |
 
 ## Capabilities
 
@@ -169,7 +169,7 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 
 | Capability | Imports |
 | --- | --- |
-| `events` | `event_subscribe` |
+| `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
 | `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |

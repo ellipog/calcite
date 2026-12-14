@@ -21,7 +21,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 153
+pub const FN_COUNT: u32 = 154
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 52
 /// How many providers the ABI defines.
@@ -132,8 +132,8 @@ pub const FEATURE_MODDED_CLIENTS: u32 = 8
 /// across native and WASM plugins.
 pub const FEATURE_SERVICES: u32 = 9
 /// The `plugin_events` feature's bit, for `has_feature`. Events one plugin defines and fires, which
-/// other plugins subscribe to. No host offers it yet: `has_feature` reports it absent and
-/// `event_define` and `event_fire` return `unsupported`.
+/// other plugins subscribe to. Native and WebAssembly plugins have it; a plugin on another runtime
+/// doesn't.
 pub const FEATURE_PLUGIN_EVENTS: u32 = 10
 /// Every feature this version of the ABI defines, as a bit set.
 pub const FEATURES_ALL: u64 = 0x7ff
@@ -1081,6 +1081,8 @@ pub const FN_MOB_SET_TARGET: u32 = 150
 pub const FN_MOB_ATTACK: u32 = 151
 /// The `entity_remove_effect` function's ID.
 pub const FN_ENTITY_REMOVE_EFFECT: u32 = 152
+/// The `event_lookup` function's ID.
+pub const FN_EVENT_LOOKUP: u32 = 153
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -2268,7 +2270,7 @@ pub fn fn_info(id: u32) -> FnInfo? {
         76 => some(FnInfo { id: 76, name: "event_cancelled", group: "event", scopes: 11, load_only: false, feature: 0, capability: -1, since_minor: 0, protocol: false, arity: 0, wire: "u64" }),
         77 => some(FnInfo { id: 77, name: "event_set_field", group: "event", scopes: 11, load_only: false, feature: 0, capability: -1, since_minor: 0, protocol: false, arity: 4, wire: "u64 cptr len cptr len" }),
         78 => some(FnInfo { id: 78, name: "event_define", group: "event", scopes: 2, load_only: true, feature: 10, capability: 5, since_minor: 0, protocol: false, arity: 5, wire: "u64 cptr len cptr len out_u32" }),
-        79 => some(FnInfo { id: 79, name: "event_fire", group: "event", scopes: 3, load_only: false, feature: 10, capability: 5, since_minor: 0, protocol: false, arity: 3, wire: "u64 u32 cptr len" }),
+        79 => some(FnInfo { id: 79, name: "event_fire", group: "event", scopes: 3, load_only: false, feature: 10, capability: 5, since_minor: 0, protocol: false, arity: 5, wire: "u64 u32 cptr len mptr len" }),
         80 => some(FnInfo { id: 80, name: "command_register", group: "command", scopes: 2, load_only: true, feature: 0, capability: 1, since_minor: 0, protocol: false, arity: 3, wire: "u64 cptr len out_u64" }),
         81 => some(FnInfo { id: 81, name: "command_reply", group: "command", scopes: 3, load_only: false, feature: 0, capability: -1, since_minor: 0, protocol: false, arity: 3, wire: "u64 cptr len u32" }),
         82 => some(FnInfo { id: 82, name: "command_run_console", group: "command", scopes: 2, load_only: false, feature: 0, capability: 12, since_minor: 0, protocol: false, arity: 2, wire: "u64 cptr len" }),
@@ -2342,6 +2344,7 @@ pub fn fn_info(id: u32) -> FnInfo? {
         150 => some(FnInfo { id: 150, name: "mob_set_target", group: "entity", scopes: 1, load_only: false, feature: 4, capability: 10, since_minor: 0, protocol: false, arity: 2, wire: "u64 u64 u64" }),
         151 => some(FnInfo { id: 151, name: "mob_attack", group: "entity", scopes: 1, load_only: false, feature: 4, capability: 10, since_minor: 0, protocol: false, arity: 2, wire: "u64 u64 u64" }),
         152 => some(FnInfo { id: 152, name: "entity_remove_effect", group: "entity", scopes: 1, load_only: false, feature: 0, capability: 2, since_minor: 0, protocol: false, arity: 2, wire: "u64 u64 u64" }),
+        153 => some(FnInfo { id: 153, name: "event_lookup", group: "event", scopes: 2, load_only: true, feature: 10, capability: 0, since_minor: 0, protocol: false, arity: 5, wire: "u64 cptr len cptr len out_u32" }),
         _ => none,
     }
 }
@@ -2502,6 +2505,7 @@ pub fn fn_by_name(name: String) -> u32? {
         "mob_set_target" => some(150),
         "mob_attack" => some(151),
         "entity_remove_effect" => some(152),
+        "event_lookup" => some(153),
         _ => none,
     }
 }
@@ -3429,20 +3433,32 @@ pub interface HostV1 {
         return STATUS_UNSUPPORTED
     }
 
-    /// Changes one of the current event's mutable fields, which later handlers see. Returns
-    /// `denied` in an `observe` handler, or for a field that can't be changed any more, such as a
-    /// `block_break`'s `drops` once some have spawned.
+    /// Changes one of the current event's mutable fields, which later handlers see, and for a
+    /// plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's
+    /// read-only field, or for a field that can't be changed any more, such as a `block_break`'s
+    /// `drops` once some have spawned. For a plugin event, returns `not_found` for a field its
+    /// schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
     fn event_set_field(mut self, ctx: CtxToken, field: String, value: List<u8>) -> i32 {
         return STATUS_UNSUPPORTED
     }
 
-    /// Defines a plugin event other plugins can subscribe to.
+    /// Defines a plugin event other plugins can subscribe to. An event keeps its ID across the
+    /// plugin's live reloads: a new version that defines it again may add fields, and one that
+    /// drops a field or changes a field's type or whether it's mutable isn't reloaded. Returns
+    /// `bad_argument` for a bad name or schema, `conflict` for a name the plugin already defined in
+    /// this load and `budget_exceeded` past 256 events a plugin defined in this run.
     fn event_define(mut self, ctx: CtxToken, name: String, schema: List<u8>, out: mut u32) -> i32 {
         return STATUS_UNSUPPORTED
     }
 
-    /// Fires a plugin event the plugin defined, running its subscribers in this scope.
-    fn event_fire(mut self, ctx: CtxToken, event: u32, payload: List<u8>) -> i32 {
+    /// Fires a plugin event the plugin defined, running its subscribers in this scope before it
+    /// returns, in the order and with the cancelling built-in events have. Each handler runs as a
+    /// service call does: capped at the firer's time left, at most 4 calls deep counting service
+    /// calls and fires, and kept only if the firer's call succeeds. A handler refused for time, or
+    /// whose plugin is in the chain already, is skipped. Returns `denied` for another plugin's
+    /// event and in a `mob_ai` call, `not_found` for an unknown one, `bad_argument` for a payload
+    /// without exactly the schema's fields and `wrong_phase` in `on_load`.
+    fn event_fire(mut self, ctx: CtxToken, event: u32, payload: List<u8>, out: mut List<u8>) -> i32 {
         return STATUS_UNSUPPORTED
     }
 
@@ -3860,6 +3876,13 @@ pub interface HostV1 {
     fn entity_remove_effect(mut self, ctx: CtxToken, entity: AbiHandle, effect: AbiHandle) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Finds another plugin's event by its name, to subscribe to with `event_subscribe`. The plugin
+    /// that defines it loads first where the caller depends on it, hard or soft. Returns
+    /// `not_found` where that plugin isn't loaded or defines no such event.
+    fn event_lookup(mut self, ctx: CtxToken, plugin: String, name: String, out: mut u32) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -4012,7 +4035,7 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         76 => call_event_cancelled(mut host, ctx),
         77 => call_event_set_field(mut host, mem, ctx, args),
         78 => call_event_define(mut host, mut mem, ctx, args),
-        79 => call_event_fire(mut host, mem, ctx, args),
+        79 => call_event_fire(mut host, mut mem, ctx, args),
         80 => call_command_register(mut host, mut mem, ctx, args),
         81 => call_command_reply(mut host, mem, ctx, args),
         82 => call_command_run_console(mut host, mem, ctx, args),
@@ -4086,6 +4109,7 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         150 => call_mob_set_target(mut host, ctx, args),
         151 => call_mob_attack(mut host, ctx, args),
         152 => call_entity_remove_effect(mut host, ctx, args),
+        153 => call_event_lookup(mut host, mut mem, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -5186,10 +5210,15 @@ fn call_event_define(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, a
     return status
 }
 
-fn call_event_fire(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+fn call_event_fire(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
     let event = u32.wrap(args[0])
     let payload = mem.read(args[1], args[2]) else return STATUS_BAD_ARGUMENT
-    return host.event_fire(ctx, event, payload)
+    if not mem.fits(args[3], args[4]) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out: List<u8> = []
+    let status = host.event_fire(ctx, event, payload, mut out)
+    return give(mut host, mut mem, ctx, status, args[3], args[4], out)
 }
 
 fn call_command_register(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
@@ -6112,4 +6141,23 @@ fn call_entity_remove_effect(host: mut dyn HostV1, ctx: CtxToken, args: List<u64
         return STATUS_BAD_HANDLE
     }
     return host.entity_remove_effect(ctx, entity, effect)
+}
+
+fn call_event_lookup(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let plugin_bytes = mem.read(args[0], args[1]) else return STATUS_BAD_ARGUMENT
+    let plugin = String.from_utf8(plugin_bytes) else return STATUS_BAD_UTF8
+    let name_bytes = mem.read(args[2], args[3]) else return STATUS_BAD_ARGUMENT
+    let name = String.from_utf8(name_bytes) else return STATUS_BAD_UTF8
+    if not mem.fits(args[4], 4) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out: u32 = 0
+    let status = host.event_lookup(ctx, plugin, name, mut out)
+    if status < 0 {
+        return status
+    }
+    if not mem.write(args[4], le_u32(out)) {
+        return STATUS_BAD_ARGUMENT
+    }
+    return status
 }

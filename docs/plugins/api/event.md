@@ -62,7 +62,7 @@ Returns 1 for yes and 0 for no.
 
 ## event_set_field
 
-Changes one of the current event's mutable fields, which later handlers see. Returns `denied` in an `observe` handler, or for a field that can't be changed any more, such as a `block_break`'s `drops` once some have spawned.
+Changes one of the current event's mutable fields, which later handlers see, and for a plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's read-only field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once some have spawned. For a plugin event, returns `not_found` for a field its schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -75,13 +75,13 @@ int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `field` | `str` | The field's name. |
-| `value` | `bytes` | The new value, as the NBT tag its type uses. Empty leaves an optional field out. |
+| `value` | `bytes` | The new value, as the NBT tag its type uses. Empty leaves an optional field out; a plugin event's fields can't be left out. |
 
 Returns 0 on success.
 
 ## event_define
 
-Defines a plugin event other plugins can subscribe to.
+Defines a plugin event other plugins can subscribe to. An event keeps its ID across the plugin's live reloads: a new version that defines it again may add fields, and one that drops a field or changes a field's type or whether it's mutable isn't reloaded. Returns `bad_argument` for a bad name or schema, `conflict` for a name the plugin already defined in this load and `budget_exceeded` past 256 events a plugin defined in this run.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -93,26 +93,45 @@ int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `name` | `str` | The event's name, in the plugin's namespace. |
-| `schema` | `bytes` | An NBT compound naming each field's type. |
+| `name` | `str` | The event's name, in the plugin's namespace: 1 to 128 of `a-z`, `0-9`, `_`, `-` and `.`, as a service's. |
+| `schema` | `bytes` | An NBT compound with an entry for each field, at most 64: a compound with `type`, a string naming the field's type to subscribers, and `mutable`, a byte, 1 where subscribers may change the field with `event_set_field`. A field without `mutable` is read-only. |
 
 Result: `u32`. The event's ID, at or above `plugin_event_base`.
 
 ## event_fire
 
-Fires a plugin event the plugin defined, running its subscribers in this scope.
+Fires a plugin event the plugin defined, running its subscribers in this scope before it returns, in the order and with the cancelling built-in events have. Each handler runs as a service call does: capped at the firer's time left, at most 4 calls deep counting service calls and fires, and kept only if the firer's call succeeds. A handler refused for time, or whose plugin is in the chain already, is skipped. Returns `denied` for another plugin's event and in a `mob_ai` call, `not_found` for an unknown one, `bad_argument` for a payload without exactly the schema's fields and `wrong_phase` in `on_load`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
 | 79 | 1.0 | region, global | `messaging` | `plugin_events` | version-resilient |
 
 ```c
-int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len);
+int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `event` | `u32` | The ID `event_define` gave. |
-| `payload` | `bytes` | The fields, as an NBT compound. |
+| `payload` | `bytes` | The fields, as an NBT compound with each of the schema's. |
 
-Returns 0 on success.
+Result: `bytes`. One byte, 1 where the event ended cancelled and 0 where not, then its fields as the handlers left them, as an NBT compound.
+
+## event_lookup
+
+Finds another plugin's event by its name, to subscribe to with `event_subscribe`. The plugin that defines it loads first where the caller depends on it, hard or soft. Returns `not_found` where that plugin isn't loaded or defines no such event.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 153 | 1.0 | global, load phase only | `events` | `plugin_events` | version-resilient |
+
+```c
+int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `plugin` | `str` | The defining plugin's ID. |
+| `name` | `str` | The event's name. |
+
+Result: `u32`. The event's ID.

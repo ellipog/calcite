@@ -20,7 +20,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 153
+pub const FN_COUNT: u32 = 154
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 52
 /// How many providers the ABI defines.
@@ -131,8 +131,8 @@ pub const FEATURE_MODDED_CLIENTS: u32 = 8
 /// across native and WASM plugins.
 pub const FEATURE_SERVICES: u32 = 9
 /// The `plugin_events` feature's bit, for `has_feature`. Events one plugin defines and fires, which
-/// other plugins subscribe to. No host offers it yet: `has_feature` reports it absent and
-/// `event_define` and `event_fire` return `unsupported`.
+/// other plugins subscribe to. Native and WebAssembly plugins have it; a plugin on another runtime
+/// doesn't.
 pub const FEATURE_PLUGIN_EVENTS: u32 = 10
 /// Every feature this version of the ABI defines, as a bit set.
 pub const FEATURES_ALL: u64 = 0x7ff
@@ -2468,11 +2468,13 @@ fn do_event_define(token: u64, name: String, schema: List<u8>) -> u32 ! AbiError
     return out
 }
 
-fn do_event_fire(token: u64, event: u32, payload: List<u8>) ! AbiError {
-    let status = abi.event_fire(token, event, payload)
+fn do_event_fire(token: u64, event: u32, payload: List<u8>) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.event_fire(token, event, payload, mut out)
     if status < 0 {
         fail AbiError { code: status }
     }
+    return out
 }
 
 fn do_command_register(token: u64, spec: List<u8>) -> Command ! AbiError {
@@ -3058,6 +3060,15 @@ fn do_entity_remove_effect(token: u64, entity: Entity, effect: RegistryEntry) ! 
     }
 }
 
+fn do_event_lookup(token: u64, plugin: String, name: String) -> u32 ! AbiError {
+    var out: u32 = 0
+    let status = abi.event_lookup(token, plugin, name, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -3476,16 +3487,24 @@ impl RegionCtx {
         return try do_event_cancelled(self.token)
     }
 
-    /// Changes one of the current event's mutable fields, which later handlers see. Returns
-    /// `denied` in an `observe` handler, or for a field that can't be changed any more, such as a
-    /// `block_break`'s `drops` once some have spawned.
+    /// Changes one of the current event's mutable fields, which later handlers see, and for a
+    /// plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's
+    /// read-only field, or for a field that can't be changed any more, such as a `block_break`'s
+    /// `drops` once some have spawned. For a plugin event, returns `not_found` for a field its
+    /// schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
     pub fn event_set_field(self, field: String, value: List<u8>) ! AbiError {
         try do_event_set_field(self.token, field, value)
     }
 
-    /// Fires a plugin event the plugin defined, running its subscribers in this scope.
-    pub fn event_fire(self, event: u32, payload: List<u8>) ! AbiError {
-        try do_event_fire(self.token, event, payload)
+    /// Fires a plugin event the plugin defined, running its subscribers in this scope before it
+    /// returns, in the order and with the cancelling built-in events have. Each handler runs as a
+    /// service call does: capped at the firer's time left, at most 4 calls deep counting service
+    /// calls and fires, and kept only if the firer's call succeeds. A handler refused for time, or
+    /// whose plugin is in the chain already, is skipped. Returns `denied` for another plugin's
+    /// event and in a `mob_ai` call, `not_found` for an unknown one, `bad_argument` for a payload
+    /// without exactly the schema's fields and `wrong_phase` in `on_load`.
+    pub fn event_fire(self, event: u32, payload: List<u8>) -> List<u8> ! AbiError {
+        return try do_event_fire(self.token, event, payload)
     }
 
     /// Replies to the sender of the current command.
@@ -3976,21 +3995,33 @@ impl GlobalCtx {
         return try do_event_cancelled(self.token)
     }
 
-    /// Changes one of the current event's mutable fields, which later handlers see. Returns
-    /// `denied` in an `observe` handler, or for a field that can't be changed any more, such as a
-    /// `block_break`'s `drops` once some have spawned.
+    /// Changes one of the current event's mutable fields, which later handlers see, and for a
+    /// plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's
+    /// read-only field, or for a field that can't be changed any more, such as a `block_break`'s
+    /// `drops` once some have spawned. For a plugin event, returns `not_found` for a field its
+    /// schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
     pub fn event_set_field(self, field: String, value: List<u8>) ! AbiError {
         try do_event_set_field(self.token, field, value)
     }
 
-    /// Defines a plugin event other plugins can subscribe to.
+    /// Defines a plugin event other plugins can subscribe to. An event keeps its ID across the
+    /// plugin's live reloads: a new version that defines it again may add fields, and one that
+    /// drops a field or changes a field's type or whether it's mutable isn't reloaded. Returns
+    /// `bad_argument` for a bad name or schema, `conflict` for a name the plugin already defined in
+    /// this load and `budget_exceeded` past 256 events a plugin defined in this run.
     pub fn event_define(self, name: String, schema: List<u8>) -> u32 ! AbiError {
         return try do_event_define(self.token, name, schema)
     }
 
-    /// Fires a plugin event the plugin defined, running its subscribers in this scope.
-    pub fn event_fire(self, event: u32, payload: List<u8>) ! AbiError {
-        try do_event_fire(self.token, event, payload)
+    /// Fires a plugin event the plugin defined, running its subscribers in this scope before it
+    /// returns, in the order and with the cancelling built-in events have. Each handler runs as a
+    /// service call does: capped at the firer's time left, at most 4 calls deep counting service
+    /// calls and fires, and kept only if the firer's call succeeds. A handler refused for time, or
+    /// whose plugin is in the chain already, is skipped. Returns `denied` for another plugin's
+    /// event and in a `mob_ai` call, `not_found` for an unknown one, `bad_argument` for a payload
+    /// without exactly the schema's fields and `wrong_phase` in `on_load`.
+    pub fn event_fire(self, event: u32, payload: List<u8>) -> List<u8> ! AbiError {
+        return try do_event_fire(self.token, event, payload)
     }
 
     /// Registers a command tree. The host sends it to clients inside vanilla's tree, filtered by
@@ -4245,6 +4276,13 @@ impl GlobalCtx {
     /// Queue removal of your override, restoring the current persistent operator level.
     pub fn player_clear_op_level(self, player: Player) ! AbiError {
         try do_player_clear_op_level(self.token, player)
+    }
+
+    /// Finds another plugin's event by its name, to subscribe to with `event_subscribe`. The plugin
+    /// that defines it loads first where the caller depends on it, hard or soft. Returns
+    /// `not_found` where that plugin isn't loaded or defines no such event.
+    pub fn event_lookup(self, plugin: String, name: String) -> u32 ! AbiError {
+        return try do_event_lookup(self.token, plugin, name)
     }
 }
 
@@ -4623,9 +4661,11 @@ impl NetCtx {
         return try do_event_cancelled(self.token)
     }
 
-    /// Changes one of the current event's mutable fields, which later handlers see. Returns
-    /// `denied` in an `observe` handler, or for a field that can't be changed any more, such as a
-    /// `block_break`'s `drops` once some have spawned.
+    /// Changes one of the current event's mutable fields, which later handlers see, and for a
+    /// plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's
+    /// read-only field, or for a field that can't be changed any more, such as a `block_break`'s
+    /// `drops` once some have spawned. For a plugin event, returns `not_found` for a field its
+    /// schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
     pub fn event_set_field(self, field: String, value: List<u8>) ! AbiError {
         try do_event_set_field(self.token, field, value)
     }

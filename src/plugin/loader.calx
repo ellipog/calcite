@@ -27,7 +27,7 @@
 module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
-import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PROVIDERS, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_TASK, CtxToken, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
@@ -214,6 +214,9 @@ pub enum Problem {
     /// A live reload's (CAL-2045): a plugin, by ID, looked up its service, by name, which the
     /// new version doesn't export at a version that plugin asked for, and isn't reloaded after it.
     ReloadBreaks(String, String)
+    /// A live reload's (CAL-2085): the new version defined this event of its own again with a
+    /// field dropped, or a field's type or whether it's mutable changed.
+    ReloadEventChanged(String)
     /// A live reload's: it added registry entries, channels, configuration tasks or a handshake
     /// interception, which clients were set up with, or its new version asks to.
     ReloadRegistries
@@ -1098,6 +1101,8 @@ struct ServiceFrame {
     exhausted: bool = false
     // The address of the loader's `RouteTape`, 0 for none.
     tape: u64 = 0
+    // The plugins subscribed to each plugin event, by load-order slot (CAL-2085).
+    subs: Shared<Map<u32, List<(usize, u32)>>>
 }
 
 // The charged time of the call `frame` lends for, now: see `ServiceFrame.deadline_ns`.
@@ -1217,8 +1222,11 @@ struct Router {
     at: u64
 }
 
-impl ServiceRouter for Router {
-    fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed {
+impl Router {
+    // Runs plugin `owner`'s call of `kind` at `subject`, handed `given`, as its `handler`, from
+    // the call whose token with the services is `parent`: a service's call or, where `event` is
+    // set, a plugin event's handler (CAL-1760, CAL-2085).
+    fn lend(self, scope: u32, owner: String, given: List<u8>, parent: CtxToken, event: EventCall?, kind: u32, subject: u64, handler: String) -> Routed {
         let cell: [u64; 1] = [self.at]
         var frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
         var found: usize? = none
@@ -1297,11 +1305,6 @@ impl ServiceRouter for Router {
         // Release the frame before the service runs: its own calls take it again.
         unsafe { _ = frame.into_ptr() }
         let clock = b.service_clock
-        var given = List<u8>()
-        put_u32_le(mut given, function)
-        given.push(u8.wrap(caller.len()))
-        given.extend(caller.to_bytes())
-        given.extend(input)
         var services = unsafe { services_at(b.services) }
         let mark = services.value.service_mark(parent)
         let begun = services.value.begin_service(parent, owner, given)
@@ -1311,7 +1314,7 @@ impl ServiceRouter for Router {
         var ran: Outcome? = none
         if let token = begun {
             b.plugin = u32.wrap(lent.slot)
-            b.event = none
+            b.event = event.copy()
             b.net = NetCall()
             b.service_ctx = token.raw
             b.router = some(Router { at: self.at })
@@ -1331,7 +1334,7 @@ impl ServiceRouter for Router {
             let outer_ns = clock_ns(b.nest)
             set_clock(b.nest, 0)
             let called = timer.now()
-            let out = invoke_backend(mut lent.plugin, mut runtimes, b, String("service"), Entry.Call, scope, false, Budget.Service, CALL_KIND_SERVICE, service.raw, given, false)
+            let out = invoke_backend(mut lent.plugin, mut runtimes, b, handler.copy(), Entry.Call, scope, false, Budget.Service, kind, subject, given, false)
             let ran_ns = timer.since(called)
             let nested_ns = clock_ns(b.nest)
             let clocked = lent.plugin.guard.take_clock()
@@ -1341,7 +1344,7 @@ impl ServiceRouter for Router {
             let end = if forced { verdict.end } else if out.outer { ROUTE_CAPPED } else if out.fault != none or run_ns <= cap_ns { ROUTE_RAN } else if run_ns > cap_ns + service_grace_ns(lent.plugin) { ROUTE_OVERRAN } else { ROUTE_LATE }
             var failed = out.fault.copy()
             if end == ROUTE_OVERRAN and failed == none {
-                failed = some(lent.plugin.guard.overran(String("service"), run_ns, cap_ns))
+                failed = some(lent.plugin.guard.overran(handler.copy(), run_ns, cap_ns))
             }
             // Stopping a WASM service poisons its instance: it gets a fresh one, as a pooled
             // worker does. A replay's gets one too, whether or not its own run was stopped.
@@ -1411,6 +1414,36 @@ impl ServiceRouter for Router {
         back.value.plugins.insert(k, lent)
         unsafe { _ = back.into_ptr() }
         return routed
+    }
+}
+
+impl ServiceRouter for Router {
+    fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed {
+        var given = List<u8>()
+        put_u32_le(mut given, function)
+        given.push(u8.wrap(caller.len()))
+        given.extend(caller.to_bytes())
+        given.extend(input)
+        return self.lend(scope, owner, given, parent, none, CALL_KIND_SERVICE, service.raw, String("service"))
+    }
+
+    fn route_event(mut self, scope: u32, owner: String, call: EventCall, target: u64, input: List<u8>, parent: CtxToken) -> Routed {
+        return self.lend(scope, owner, input, parent, some(call.copy()), CALL_KIND_EVENT, target, String("event"))
+    }
+
+    fn subscribers(self, event: u32) -> List<(String, u32)> {
+        let cell: [u64; 1] = [self.at]
+        let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        var out = List<(String, u32)>()
+        if let listeners = frame.value.subs.value.find(event) {
+            for (slot, mask) in listeners {
+                for l in frame.value.plugins {
+                    if l.slot == slot { out.push((l.plugin.manifest.id.copy(), mask)) }
+                }
+            }
+        }
+        unsafe { _ = frame.into_ptr() }
+        return out
     }
 
     fn refuse_rest(mut self) {
@@ -1715,6 +1748,9 @@ pub struct PluginHost {
     terrain_scratch: TerrainScratch? = none
     // Plugin index and priority mask in successful load order, per built-in event, at its ID.
     events: List<List<(usize, u32)>> = []
+    // Plugin index and priority mask in load order, per plugin event, by its ID (CAL-2085). Each
+    // change makes a new map, so a copy taken before a reload stays as it was.
+    plugin_subs: Shared<Map<u32, List<(usize, u32)>>> = Shared(Map<u32, List<(usize, u32)>>())
     /// The built-in events an enabled plugin subscribes to (D2315).
     pub hooks: ActiveHooks = ActiveHooks()
     pub bindings: Bindings
@@ -1842,7 +1878,7 @@ impl PluginHost {
     fn load<T: IoTape>(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, tape: mut T, before_packs: bool = false) -> PluginHost {
         let began = unsafe { Instant.now() }
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
-        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES)
+        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
@@ -2170,9 +2206,9 @@ impl PluginHost {
                     self.mob_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.mob_ai.copy() })
                 }
                 for (event, mask) in registration.events {
-                    while self.events.len() <= usize(event) { self.events.push([]) }
-                    self.events[usize(event)].push((self.plugins.len(), mask))
-                    _ = self.hooks.add(event)
+                    let slot = self.plugins.len()
+                    self.subscribe_at(slot, event, mask)
+                    if event < PLUGIN_EVENT_BASE { _ = self.hooks.add(event) }
                 }
                 self.bindings.commit(registration)
             }
@@ -3147,6 +3183,7 @@ impl PluginHost {
         self.mob_ai_conflicts.clear()
         self.mob_resolved = 0
         self.events.clear()
+        self.plugin_subs = Shared(Map<u32, List<(usize, u32)>>())
         self.hooks = ActiveHooks()
         if let s = mut self.services { s.value.stop() }
     }
@@ -3389,7 +3426,8 @@ impl PluginHost {
         if scope == SCOPE_WORLDGEN or self.bindings.services == 0 { return false }
         if self.plugins[i].granted & (1u64 << CAP_MESSAGING) == 0 { return false }
         let s = self.services else return false
-        return s.value.exports_services()
+        // A plugin event's subscribers are lent as services are (CAL-2085).
+        return s.value.exports_services() or not self.plugin_subs.value.is_empty()
     }
 
     // Runs plugin `i`'s call with the other plugins lent to a service frame (CAL-1760), the
@@ -3411,7 +3449,7 @@ impl PluginHost {
         var clock: [u64; 3] = [0, 0, 0]
         self.bindings.service_clock = unsafe { u64(clock.as_mut_ptr().addr()) }
         let left = caller.guard.left_ns(budget)
-        let lent = ServiceFrame { plugins: others, bindings: self.bindings.copy(), call_clock: self.call_clock, began: self.call_clock.now(), deadline_ns: left, tape: self.routes_at }
+        let lent = ServiceFrame { plugins: others, bindings: self.bindings.copy(), call_clock: self.call_clock, began: self.call_clock.now(), deadline_ns: left, tape: self.routes_at, subs: self.plugin_subs.copy() }
         var lent_at = 0u64
         var frame = unsafe {
             let ptr = Box(lent).into_ptr()
@@ -4703,6 +4741,7 @@ impl PluginHost {
             return self.not_reloaded(id, from, Problem.ReloadBusy)
         }
         let events = self.events.copy()
+        let subs = self.plugin_subs.copy()
         let custom = self.bindings.custom.copy()
         let hooks = self.bindings.hooks.copy()
         let subscription = self.bindings.next_subscription
@@ -4741,6 +4780,13 @@ impl PluginHost {
         } else if out.code() < 0 {
             problem = some(Problem.OnLoad(out.code()))
         }
+        // An event changed in a way its subscribers can't read is the reason, whatever `on_load`
+        // made of the `conflict` it got (CAL-2085).
+        if out.fault == none {
+            if let s = self.services {
+                if let name = s.value.changed_event(id.copy()) { problem = some(Problem.ReloadEventChanged(name)) }
+            }
+        }
         let registration = out.effects.load.take()
         if problem == none {
             if let reg = registration {
@@ -4771,6 +4817,7 @@ impl PluginHost {
             self.retire(fresh.backend)
             self.plugins.insert(i, old)
             self.events = events
+            self.plugin_subs = subs
             self.rebuild_hooks()
             self.bindings.custom = custom
             self.bindings.hooks = hooks
@@ -4949,11 +4996,29 @@ impl PluginHost {
         for listeners in mut self.events {
             listeners.retain(|e| e.0 != i)
         }
+        var subs = self.plugin_subs.value.copy()
+        for listeners in mut subs.values() {
+            listeners.retain(|e| e.0 != i)
+        }
+        self.plugin_subs = Shared(subs)
     }
 
     // Subscribes plugin `i` to `event` at `mask`, in its place by load order among the others.
-    // The hook set is left to `rebuild_hooks`.
+    // The hook set is left to `rebuild_hooks`; a plugin event has none.
     fn subscribe_at(mut self, i: usize, event: u32, mask: u32) {
+        if event >= PLUGIN_EVENT_BASE {
+            var subs = self.plugin_subs.value.copy()
+            var listeners = List<(usize, u32)>()
+            if let l = subs.find(event) { listeners = l.copy() }
+            var place = 0usize
+            for (j, _) in listeners {
+                if j < i { place += 1 }
+            }
+            listeners.insert(place, (i, mask))
+            subs.insert(event, listeners)
+            self.plugin_subs = Shared(subs)
+            return
+        }
         let at = usize(event)
         while self.events.len() <= at { self.events.push([]) }
         var place = 0usize

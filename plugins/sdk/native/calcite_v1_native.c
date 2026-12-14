@@ -663,12 +663,12 @@ int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t na
     return t->event_define(t->host, ctx, name_ptr, name_len, schema_ptr, schema_len, out);
 }
 
-int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len) {
+int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 79u || (size_t)t->struct_size < offsetof(CalciteHostV1, event_fire) + sizeof(t->event_fire) || t->event_fire == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
-    return t->event_fire(t->host, ctx, event, payload_ptr, payload_len);
+    return t->event_fire(t->host, ctx, event, payload_ptr, payload_len, out_ptr, out_cap);
 }
 
 int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out) {
@@ -1253,6 +1253,14 @@ int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t 
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->entity_remove_effect(t->host, ctx, entity, effect);
+}
+
+int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 153u || (size_t)t->struct_size < offsetof(CalciteHostV1, event_lookup) + sizeof(t->event_lookup) || t->event_lookup == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->event_lookup(t->host, ctx, plugin_ptr, plugin_len, name_ptr, name_len, out);
 }
 
 #endif
