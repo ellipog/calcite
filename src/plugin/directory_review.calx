@@ -1,8 +1,16 @@
 /// Offline manual review prerequisite for directory releases, including mod ports.
+///
+/// A release is keyed on its plugin ID, its release version and its SHA-256. The release version
+/// is plugin.toml's semver version without build metadata, so `1.0.0+a` and `1.0.0+b` are one
+/// release, and the SHA-256 names the exact bytes. The store, the index, entries and pins all
+/// compare release versions (CAL-1870).
 module plugin.directory_review
 
 import plugin.bundle.{Artifact, read_bundle_bytes}
 import plugin.manifest.{Manifest}
+
+/// The longest version plugin.toml may give, in bytes, which entry-v1 allows too.
+pub const RELEASE_VERSION_MAX: usize = 128
 
 pub enum Decision {
     Pending
@@ -12,6 +20,7 @@ pub enum Decision {
 
 pub struct Review {
     pub id: String
+    /// The release version: plugin.toml's semver version without build metadata.
     pub version: String
     pub sha256: String
     pub decision: Decision
@@ -23,15 +32,111 @@ impl Review {
     }
 }
 
-/// Derive the review key from an inspected bundle, not the uploader's claims.
+/// A release version, such as `1.2.0` or `2.0.0-rc.1`. Only `parse` makes one, so a pin never
+/// holds a version no release has, such as `1.2`, `1+ci` or `1.2.0+ci.7`.
+pub struct ReleaseVersion {
+    release: String
+}
+
+impl ReleaseVersion {
+    /// `text` as a release version, or none when it isn't one: a semver 2.0.0 version of at most
+    /// `RELEASE_VERSION_MAX` bytes, without build metadata.
+    pub fn parse(text: String) -> ReleaseVersion? {
+        let release = release_version(text.copy()) else return none
+        if release != text {
+            return none
+        }
+        return some(ReleaseVersion { release: release })
+    }
+
+    pub fn text(self) -> String {
+        return self.release.copy()
+    }
+}
+
+/// `text`, a plugin.toml version, without its build metadata, if it's a semver 2.0.0 version of
+/// at most `RELEASE_VERSION_MAX` bytes: MAJOR.MINOR.PATCH, each below 2^64 and without a leading
+/// zero, then optionally `-` and pre-release identifiers, then optionally `+` and build
+/// identifiers. Identifiers are dot-separated, not empty, and of ASCII letters, digits and `-`,
+/// and a numeric pre-release one has no leading zero. So no `v`, no spaces and nothing a terminal
+/// or a review would show as something else.
+pub fn release_version(text: String) -> String? {
+    if text.len() > RELEASE_VERSION_MAX {
+        return none
+    }
+    let plus = text.find("+")
+    let release = if let at = plus { text[..at].copy() } else { text.copy() }
+    if let at = plus {
+        if not identifiers(text[at + 1..].copy(), false) {
+            return none
+        }
+    }
+    let dash = release.find("-")
+    let core = if let at = dash { release[..at].copy() } else { release.copy() }
+    if let at = dash {
+        if not identifiers(release[at + 1..].copy(), true) {
+            return none
+        }
+    }
+    var parts: usize = 0
+    for part in core.split(".") {
+        let b = part.to_bytes()
+        if b.is_empty() or (b[0] == 0x30 and b.len() > 1) {
+            return none
+        }
+        for c in b {
+            if c < 0x30 or c > 0x39 {
+                return none
+            }
+        }
+        if u64.parse(part.copy()) == none {
+            return none
+        }
+        parts += 1
+    }
+    if parts != 3 {
+        return none
+    }
+    return some(release)
+}
+
+// Whether `text` is semver identifiers. `pre`: pre-release ones, where a number has no leading
+// zero.
+fn identifiers(text: String, pre: bool) -> bool {
+    for part in text.split(".") {
+        let b = part.to_bytes()
+        if b.is_empty() {
+            return false
+        }
+        var number = true
+        for c in b {
+            let digit = c >= 0x30 and c <= 0x39
+            let letter = (c >= 0x41 and c <= 0x5A) or (c >= 0x61 and c <= 0x7A)
+            if not digit and not letter and c != 0x2D {
+                return false
+            }
+            if not digit {
+                number = false
+            }
+        }
+        if pre and number and b[0] == 0x30 and b.len() > 1 {
+            return false
+        }
+    }
+    return true
+}
+
+/// Derive the review key from an inspected bundle, not the uploader's claims: its ID, its release
+/// version and its SHA-256. None when plugin.toml doesn't parse or its version isn't a semver
+/// version.
 pub fn submission(bundle: Artifact) -> Review? {
     let text = bundle.manifest else return none
     let manifest = match Manifest.parse(text) {
         ok(m) => m,
         err(_) => return none,
     }
-    // Manifest.version is for ordering. Keep the TOML string's build suffix and spelling.
-    return some(Review { id: manifest.id, version: manifest.version_text.copy(), sha256: bundle.hash.copy(), decision: Decision.Pending })
+    let release = release_version(manifest.version_text.copy()) else return none
+    return some(Review { id: manifest.id, version: release, sha256: bundle.hash.copy(), decision: Decision.Pending })
 }
 
 /// Supply current decisions from a trusted source, never from the upload. Exactly one
