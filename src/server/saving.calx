@@ -140,6 +140,7 @@ struct Saver {
     flush_trim_nanos: u64 = SAVER_FLUSH_TRIM_INTERVAL_NANOS
     last_trim: Instant? = none
     trimmed: Sender<u32>? = none
+    exited: Sender<bool>? = none
     trims: u32 = 0
 }
 
@@ -153,6 +154,12 @@ pub const SAVER_IDLE_NANOS: u64 = 2000000000
 /// flushes so sustained bursts do not trim 4x/sec while still reclaiming ephemeral writer-thread
 /// slabs (CAL-1766).
 pub const SAVER_FLUSH_TRIM_INTERVAL_NANOS: u64 = 5000000000
+
+/// Whether enough time (`elapsed_nanos`) has passed since the last saver trim for a large flush
+/// to trigger a rate-limited `cx_alloc_idle()` trim (CAL-1766).
+pub fn saver_flush_trim_due(elapsed_nanos: u64, interval_nanos: u64) -> bool {
+    return interval_nanos == 0 or elapsed_nanos >= interval_nanos
+}
 
 impl Task for Saver {
     fn run(own self) {
@@ -173,7 +180,13 @@ impl Task for Saver {
             } else {
                 first = me.asks.wait()
             }
-            let head = first else return
+            let head = first else {
+                if let tx = me.exited.take() {
+                    var s = tx
+                    s.send(true)
+                }
+                return
+            }
             dirty_mem = true
             var group = Deque<Ask>()
             var held = false
@@ -190,11 +203,8 @@ impl Task for Saver {
 
 impl Saver {
     fn flush_trim_due(self) -> bool {
-        if self.flush_trim_nanos == 0 {
-            return true
-        }
         if let prev = self.last_trim {
-            return unsafe { Instant.now() }.nanos_since(prev) >= self.flush_trim_nanos
+            return saver_flush_trim_due(unsafe { Instant.now() }.nanos_since(prev), self.flush_trim_nanos)
         }
         return true
     }
@@ -682,17 +692,18 @@ impl Saving {
     /// Starts the saver, which writes players' data to `players` and `level.dat` to the world's
     /// folder at `world`, and wakes the server's poll with `waker` as each save is written.
     pub fn start(players: own PlayerFiles, world: own String, waker: Waker, coalesce: bool = true) -> Saving {
-        return Saving.start_with_idle_trim(players, world, waker, coalesce, SAVER_IDLE_NANOS, none)
+        return Saving.start_with_idle_trim(players, world, waker, coalesce, SAVER_IDLE_NANOS, none, SAVER_FLUSH_TRIM_INTERVAL_NANOS, none)
     }
 
-    /// Starts the saver with an explicit idle trim timeout and optional trim notification channel.
-    pub fn start_with_idle_trim(players: own PlayerFiles, world: own String, waker: Waker, coalesce: bool, idle_nanos: u64, trimmed: own Sender<u32>?) -> Saving {
+    /// Starts the saver with an explicit idle trim timeout, flush-trim interval, and optional
+    /// trim/exit notification channels.
+    pub fn start_with_idle_trim(players: own PlayerFiles, world: own String, waker: Waker, coalesce: bool, idle_nanos: u64, trimmed: own Sender<u32>?, flush_trim_nanos: u64, exited: own Sender<bool>?) -> Saving {
         let asks = Receiver<Ask>()
         let to = asks.sender()
         let done = Receiver<List<Entry>>()
         let back = done.sender()
         let folder = world.copy()
-        _ = unsafe { Thread.spawn(Saver { players: players, world: world, coalesce: coalesce, asks: asks, done: back, waker: waker, idle_nanos: idle_nanos, trimmed: trimmed }) }
+        _ = unsafe { Thread.spawn(Saver { players: players, world: world, coalesce: coalesce, asks: asks, done: back, waker: waker, idle_nanos: idle_nanos, flush_trim_nanos: flush_trim_nanos, trimmed: trimmed, exited: exited }) }
         return Saving { to: to, done: done, held: Deque<List<Entry>>(), pending: 0, world: folder }
     }
 
