@@ -1646,6 +1646,8 @@ struct Player {
     // they've changed since they were last sent, `postEffectsDirty` (CAL-165).
     post_effects: List<Identifier> = List<Identifier>()
     post_effects_dirty: bool = false
+    // Cached near-boundary tracker watchlists for `Network.items_see` (CAL-1848).
+    see_cache: Box<SeeCache>? = none
 }
 
 // What a nether portal's way reads of what it takes, a player or an entity (D578): the dimension
@@ -1821,6 +1823,143 @@ struct MobViews {
     terrain: Shared<MobTerrain>? = none
 }
 
+const SEE_BAND: f64 = 12.0
+const SEE_STEP_CAP: f64 = 1.5
+const SEE_EPS: f64 = 1.0e-5
+const SEE_DIRTY_RING: usize = 512
+const SEE_DIRTY_MASK: u64 = 511
+
+struct PlayerSnap {
+    x: f64
+    z: f64
+    chunk: i64
+    view: i32
+    spec: bool
+    cam_none: bool
+    in_world: bool
+    sender_gen: u64
+    slot: usize
+    tick_id: i32
+    tick_disp: f64
+    seen_sync: u64
+}
+
+struct TrackSeeState {
+    mut_epoch: u64 = 1
+    snap_epoch: u64 = 0
+    snap_ok: bool = false
+    vis_reset_gen: u64 = 1
+    entity_drift: f64 = 0.0
+    player_drift_base: f64 = 0.0
+    player_drift_tick: i32 = -1
+    tick_max_player_step: f64 = 0.0
+    player_sync_tick: i32 = -1
+    player_sync_epoch: u64 = 0
+    player_sync_seq: u64 = 0
+    player_snap: OpenHashMap<i32, PlayerSnap> = OpenHashMap<i32, PlayerSnap>()
+    dirty_seq: u64 = 0
+    dirty_ring: List<(i32, bool)> = List<(i32, bool)>()
+}
+
+impl TrackSeeState {
+    fn roll_player_tick(mut self, tick: i32) {
+        if self.player_drift_tick != tick {
+            self.player_drift_base += self.tick_max_player_step
+            self.tick_max_player_step = 0.0
+            self.player_drift_tick = tick
+        }
+    }
+
+    fn dirty_floor(self) -> u64 {
+        return if self.dirty_seq > u64(SEE_DIRTY_RING) { self.dirty_seq - u64(SEE_DIRTY_RING) } else { 0u64 }
+    }
+
+    fn push_dirty(mut self, id: i32, is_player: bool) {
+        if self.dirty_ring.len() < SEE_DIRTY_RING {
+            while self.dirty_ring.len() < SEE_DIRTY_RING {
+                self.dirty_ring.push((0, false))
+            }
+        }
+        self.dirty_seq += 1
+        self.dirty_ring[usize.wrap(self.dirty_seq & SEE_DIRTY_MASK)] = (id, is_player)
+    }
+
+    fn note_player(mut self, tick: i32, sync_seq: u64, id: i32, x: f64, z: f64, chunk: i64, view: i32, spec: bool, cam_none: bool, in_w: bool, sender_gen: u64, slot: usize) {
+        self.roll_player_tick(tick)
+        if let prev = self.player_snap.get(id) {
+            let meta_changed = prev.chunk != chunk or prev.view != view or prev.spec != spec or prev.cam_none != cam_none or prev.in_world != in_w or prev.sender_gen != sender_gen or prev.slot != slot
+            if not meta_changed and prev.x == x and prev.z == z and (sync_seq == 0 or prev.seen_sync == sync_seq) {
+                return
+            }
+            var disp = if prev.tick_id == tick { prev.tick_disp } else { 0.0 }
+            var dirty = meta_changed
+            if not dirty and (prev.x != x or prev.z != z) {
+                let dx = x - prev.x
+                let dz = z - prev.z
+                let d2 = dx * dx + dz * dz
+                if d2 > SEE_STEP_CAP * SEE_STEP_CAP {
+                    dirty = true
+                } else {
+                    disp += d2.sqrt()
+                    if disp > SEE_STEP_CAP {
+                        dirty = true
+                    } else if disp > self.tick_max_player_step {
+                        self.tick_max_player_step = disp
+                    }
+                }
+            }
+            if dirty {
+                self.push_dirty(id, true)
+                disp = 0.0
+            }
+            let keep_sync = if sync_seq != 0 { sync_seq } else { prev.seen_sync }
+            self.player_snap.insert(id, PlayerSnap { x: x, z: z, chunk: chunk, view: view, spec: spec, cam_none: cam_none, in_world: in_w, sender_gen: sender_gen, slot: slot, tick_id: tick, tick_disp: disp, seen_sync: keep_sync })
+        } else {
+            self.player_snap.insert(id, PlayerSnap { x: x, z: z, chunk: chunk, view: view, spec: spec, cam_none: cam_none, in_world: in_w, sender_gen: sender_gen, slot: slot, tick_id: tick, tick_disp: 0.0, seen_sync: sync_seq })
+            self.push_dirty(id, true)
+        }
+    }
+}
+
+struct SeeCache {
+    dim: usize
+    me_id: i32
+    me_tracked: bool
+    me_in_world: bool
+    me_view: i32
+    me_spec: bool
+    me_cam_none: bool
+    me_chunk: i64
+    me_sender_gen: u64
+    me_riders: i32
+    pct: i32
+    level_vis_gen: u64
+    vis_reset_gen: u64
+    x0: f64
+    z0: f64
+    last_x: f64
+    last_z: f64
+    me_travel: f64
+    e_drift0: f64
+    p_drift0: f64
+    dirty_seq: u64
+    watch_entities: List<i32>
+    watch_players: List<i32>
+    watch_viewers: List<i32>
+    watch_e_prune_at: usize
+    watch_p_prune_at: usize
+    watch_v_prune_at: usize
+    e_inner: f64
+    e_travel0: f64
+    e_drift_inner0: f64
+    p_inner: f64
+    p_travel0: f64
+    p_drift_inner0: f64
+    v_inner: f64
+    v_travel0: f64
+    v_drift_inner0: f64
+}
+
 // A level's item entities and its entities' trackers (CAL-148): the items, as `world.entities`
 // keeps them; each entity's tracker in `ChunkMap.entityMap`'s order, by its ID, `true` for a
 // player's; and each entity's tracker, a player's too (CAL-174).
@@ -1840,6 +1979,7 @@ struct LevelEntities {
     // on the nested damage and game event path (Windows debug frames).
     regions: Box<EntityRegions>? = none
     tracked: OpenHashMap<i32, bool> = OpenHashMap<i32, bool>()
+    see_state: Box<TrackSeeState>? = none
     recording_adds: bool = false
     recorded_adds: List<(i32, bool)> = List<(i32, bool)>()
     // What each chunk's coming to be full added, waiting for its promotion to be tracked, in the
@@ -1882,8 +2022,36 @@ impl LevelEntities {
     fn track_add(mut self, id: i32, player: bool) {
         let existed = self.tracked.contains(id)
         self.tracked.insert(id, player)
+        if let state = mut self.see_state {
+            state.value.push_dirty(id, player)
+        }
         if self.recording_adds and not existed {
             self.recorded_adds.push((id, player))
+        }
+    }
+
+    fn track_remove(mut self, id: i32) -> bool? {
+        let cur = self.tracked.remove(id)
+        if let was_player = cur {
+            if let state = mut self.see_state {
+                if was_player {
+                    _ = state.value.player_snap.remove(id)
+                    state.value.push_dirty(id, true)
+                }
+            }
+        }
+        return cur
+    }
+
+    fn bump_see_mut(mut self) {
+        if let state = mut self.see_state {
+            state.value.mut_epoch += 1
+        }
+    }
+
+    fn bump_see_vis_reset(mut self) {
+        if let state = mut self.see_state {
+            state.value.vis_reset_gen += 1
         }
     }
 }
@@ -4421,6 +4589,14 @@ pub struct Network {
     waypoint_defaults_dim: List<bool> = List<bool>()
     waypoint_bounds_dim: List<DimBounds?> = List<DimBounds?>()
     waypoint_defaults_valid: bool = false
+    pub see_cache_enabled: bool = true
+    pub items_see_full_scans: u64 = 0
+    pub items_see_snap_scans: u64 = 0
+    pub items_see_cache_hits: u64 = 0
+    pub items_see_fast_skips: u64 = 0
+    pub items_see_multi_fallbacks: u64 = 0
+    player_sync_trusted: bool = false
+    player_state_epoch: u64 = 1
     // Entity slices interleave with player ticks. Reuse only within begin_items..end_items;
     // changes to follower_of_with inputs must refresh that slot or clear the snapshot.
     tick_followers_dim: usize? = none
@@ -6561,6 +6737,7 @@ impl Network {
                 tr.reset_viewers(kept, kept_set, kept_slots)
                 es.trackers.insert(id, tr)
             }
+            es.bump_see_vis_reset()
             self.put_entities(d, es)
         }
     }
@@ -12773,7 +12950,7 @@ impl Network {
                 self.logs.push(Entry.info(String("But we didn't have a portal, let's remove it.")))
                 es.list.remove(id)
                 _ = es.list.take_gone()
-                _ = es.tracked.remove(id)
+                _ = es.track_remove(id)
                 if let tr = es.trackers.remove(id) {
                     self.send_to_seen(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
                 }
@@ -14460,6 +14637,11 @@ impl Network {
         self.waypoint_bounds_dim.clear()
     }
 
+    fn clear_player_sync(mut self) {
+        self.player_sync_trusted = false
+        self.player_state_epoch += 1
+    }
+
     fn expand_waypoint_bounds(mut self, d: usize, con: Connection) {
         if not self.waypoint_defaults_valid or d >= self.waypoint_bounds_dim.len() {
             return
@@ -14536,9 +14718,10 @@ impl Network {
         if not con.player.removed and ((was_bx >> 4) != (now_bx >> 4) or (was_by >> 4) != (now_by >> 4) or (was_bz >> 4) != (now_bz >> 4)) {
             var moving = self.take_entities(con.player.dim)
             moving.list.move_player(con.player.entity_id, con.player.x, con.player.y, con.player.z)
-            self.put_entities(con.player.dim, moving)
+            self.put_entities_inner(con.player.dim, moving, false)
         }
         let d = con.player.dim
+        self.note_player_tracking(con)
         self.expand_waypoint_bounds(d, con)
         if not con.player.based or con.player.removed or not self.world.locator_bar {
             return false
@@ -18825,6 +19008,7 @@ impl Network {
         var mob = es.list.lend_mob(id) else return
         mob.living.show(what, 0)
         es.list.give_back_mob(mob)
+        es.bump_see_mut()
     }
 
     /// Lockstep state on either side of mail delivery: RNG, health, x and mount.
@@ -18879,6 +19063,45 @@ impl Network {
         if not es.list.is_mob(id) { return none }
         let found = es.list.mob(id).owner_found else return none
         return some(found.value.id)
+    }
+
+    pub fn see_cache_watch_lens_for_test(self, entity_id: i32) -> (usize, usize, usize)? {
+        let slot = self.slot_of_entity(entity_id) else return none
+        let con = self.connections[slot] else return none
+        let cache = con.player.see_cache else return none
+        return some((cache.value.watch_entities.len(), cache.value.watch_players.len(), cache.value.watch_viewers.len()))
+    }
+
+    pub fn level_track_vis_gen_for_test(self, d: usize) -> u64 {
+        return self.levels[d].track_vis_gen
+    }
+
+    pub fn bump_level_track_vis_for_test(mut self, d: usize, pos: ChunkPos) {
+        self.levels[d].bump_track_vis(pos.pack())
+    }
+
+    pub fn track_vis_changed_near_for_test(self, d: usize, since: u64, cx: i32, cz: i32, radius: i32) -> bool {
+        return self.levels[d].track_vis_changed_near(since, cx, cz, radius)
+    }
+
+    pub fn push_see_dirty_for_test(mut self, d: usize, id: i32, is_player: bool) {
+        if let es = mut self.entities[d] {
+            if es.see_state == none {
+                es.see_state = some(Box(TrackSeeState()))
+            }
+            if let st = mut es.see_state {
+                st.value.push_dirty(id, is_player)
+            }
+        }
+    }
+
+    pub fn see_dirty_seq_for_test(self, d: usize) -> (u64, u64) {
+        if let es = self.entities[d] {
+            if let st = es.see_state {
+                return (st.value.dirty_seq, st.value.dirty_floor())
+            }
+        }
+        return (0u64, 0u64)
     }
 
     /// For tests: whether the mob `id` of the level `d` has the effect `name`, as `effect_id`
@@ -33165,6 +33388,7 @@ impl Network {
         if dispatch {
             if let es = mut self.entities[d] {
                 let samples = es.list.tick_props_timed(before, self.levels[d], self.profiler.active)
+                es.bump_see_mut()
                 for (kind, cx, cz, ns) in samples {
                     self.profiler.record_actor(false, d, kind, cx, cz, ns)
                 }
@@ -33399,6 +33623,7 @@ impl Network {
                 if let current = mut self.entities[d] {
                     if current.list.has_pending_rider() {
                         _ = current.list.prepare_next_rider(f, self.movement!, self.levels[d])
+                        current.bump_see_mut()
                     }
                     more = current.list.continuing()
                 }
@@ -35593,7 +35818,7 @@ impl Network {
         self.put_entities(d, es)
         self.creeper_explodes(d, id, c)
         var all = self.take_entities(d)
-        _ = all.tracked.remove(id)
+        _ = all.track_remove(id)
         let seen = match all.trackers.remove(id) {
             some(tr) => tr.seen_by.copy(),
             none => List<i32>(),
@@ -35727,7 +35952,7 @@ impl Network {
         }
         all.list.remove(cloud_id)
         _ = all.list.take_gone()
-        _ = all.tracked.remove(cloud_id)
+        _ = all.track_remove(cloud_id)
         let seen = match all.trackers.remove(cloud_id) {
             some(tr) => tr.seen_by.copy(),
             none => List<i32>(),
@@ -50887,7 +51112,7 @@ impl Network {
         if let b = h.broken {
             all.list.remove(target)
             _ = all.list.take_gone()
-            _ = all.tracked.remove(target)
+            _ = all.track_remove(target)
             let seen = match all.trackers.remove(target) {
                 some(tr) => tr.seen_by.copy(),
                 none => List<i32>(),
@@ -51018,7 +51243,7 @@ impl Network {
                 i += 1
             }
         }
-        _ = all.tracked.remove(id)
+        _ = all.track_remove(id)
         self.levels[d].drop_frame(id)
         var bar: (i64, i64)? = none
         let seen = match all.trackers.remove(id) {
@@ -55850,7 +56075,7 @@ impl Network {
     // An item gone, `ChunkMap.removeEntity`: its tracker goes, and those who saw it are told.
     fn item_gone(mut self, es: mut LevelEntities, d: usize, id: i32) {
         self.levels[d].drop_frame(id)
-        _ = es.tracked.remove(id)
+        _ = es.track_remove(id)
         if let tr = es.trackers.remove(id) {
             self.bar_gone(tr.seen_by, tr.bar)
             self.send_to_seen(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
@@ -55872,7 +56097,7 @@ impl Network {
                 others.push(other)
             }
         }
-        _ = es.tracked.remove(id)
+        _ = es.track_remove(id)
         for other in others {
             var saw_other = false
             if let tr_ref = es.trackers.find(other) {
@@ -55893,6 +56118,206 @@ impl Network {
         return out
     }
 
+    fn note_player_tracking(mut self, con: Connection) {
+        let d = con.player.dim
+        if d >= self.entities.len() {
+            return
+        }
+        let es = mut self.entities[d] else return
+        let state_box = mut es.see_state else return
+        if con.phase != Phase.Play or con.gone {
+            return
+        }
+        state_box.value.note_player(self.ticks, 0, con.player.entity_id, con.player.x, con.player.z, ChunkPos.containing(con.player.x, con.player.z).pack(), con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender.gen, con.conn.slot())
+    }
+
+    fn sync_see_snapshots(mut self, d: usize, con: Connection) {
+        if d >= self.entities.len() {
+            return
+        }
+        var did_entity_sync = false
+        if let es = mut self.entities[d] {
+            if es.see_state == none {
+                es.see_state = some(Box(TrackSeeState()))
+            }
+            let need_entity_sync = es.see_state!.value.snap_epoch != es.see_state!.value.mut_epoch
+            var max_step = 0.0
+            var all_ok = true
+            var dirty_new = List<(i32, bool)>()
+            if need_entity_sync {
+                did_entity_sync = true
+                if es.list.has_any_riders() {
+                    riders_ranges(mut es)
+                }
+                for (id, is_player) in es.tracked {
+                    if not es.trackers.contains(id) {
+                        all_ok = false
+                        break
+                    }
+                    var dirty_id = false
+                    let r_now = es.trackers[id].riders
+                    if r_now != es.trackers[id].see_snap_riders {
+                        es.trackers[id].see_snap_riders = r_now
+                        dirty_id = true
+                    }
+                    let vg_now = es.trackers[id].see_vis_gen
+                    if vg_now != es.trackers[id].see_snap_vis_gen {
+                        es.trackers[id].see_snap_vis_gen = vg_now
+                        dirty_id = true
+                    }
+                    if not is_player {
+                        let (ex, ez, needs) = es.list.track_place(id) else {
+                            all_ok = false
+                            break
+                        }
+                        if needs {
+                            es.list.settle(id)
+                        }
+                        let ec = ChunkPos.containing(ex, ez).pack()
+                        if es.trackers[id].see_snap_valid {
+                            let ox = es.trackers[id].see_snap_x
+                            let oz = es.trackers[id].see_snap_z
+                            let oc = es.trackers[id].see_snap_ck
+                            if ex != ox or ez != oz or ec != oc {
+                                es.trackers[id].see_snap_x = ex
+                                es.trackers[id].see_snap_z = ez
+                                es.trackers[id].see_snap_ck = ec
+                                if ec != oc {
+                                    dirty_id = true
+                                } else {
+                                    let dx = ex - ox
+                                    let dz = ez - oz
+                                    let d2 = dx * dx + dz * dz
+                                    if d2 > SEE_STEP_CAP * SEE_STEP_CAP {
+                                        dirty_id = true
+                                    } else {
+                                        let step = d2.sqrt()
+                                        if step > max_step {
+                                            max_step = step
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            es.trackers[id].see_snap_x = ex
+                            es.trackers[id].see_snap_z = ez
+                            es.trackers[id].see_snap_ck = ec
+                            es.trackers[id].see_snap_valid = true
+                            dirty_id = true
+                        }
+                    }
+                    if dirty_id {
+                        dirty_new.push((id, is_player))
+                    }
+                }
+            }
+            if let state_box = mut es.see_state {
+                let need_player_sync = not self.player_sync_trusted or state_box.value.player_sync_tick != self.ticks or state_box.value.player_sync_epoch != self.player_state_epoch
+                if need_entity_sync {
+                    state_box.value.snap_epoch = state_box.value.mut_epoch
+                    for (did, dp) in dirty_new {
+                        state_box.value.push_dirty(did, dp)
+                    }
+                    if all_ok {
+                        state_box.value.entity_drift += max_step
+                        state_box.value.snap_ok = true
+                    } else {
+                        state_box.value.snap_ok = false
+                        state_box.value.vis_reset_gen += 1
+                    }
+                }
+                if need_player_sync {
+                    state_box.value.player_sync_seq += 1
+                    let seq = state_box.value.player_sync_seq
+                    var present: usize = 0
+                    if con.phase == Phase.Play and not con.gone and con.player.dim == d {
+                        state_box.value.note_player(self.ticks, seq, con.player.entity_id, con.player.x, con.player.z, ChunkPos.containing(con.player.x, con.player.z).pack(), con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender.gen, con.conn.slot())
+                        present += 1
+                    }
+                    let my_slot = con.conn.slot()
+                    for slot in 0..self.connections.len() {
+                        if slot == my_slot {
+                            continue
+                        }
+                        let c = self.connections[slot] else continue
+                        if c.phase != Phase.Play or c.gone or c.player.dim != d {
+                            continue
+                        }
+                        state_box.value.note_player(self.ticks, seq, c.player.entity_id, c.player.x, c.player.z, ChunkPos.containing(c.player.x, c.player.z).pack(), c.player.view, c.player.mode == GameType.Spectator, c.player.camera == none, in_world(c), c.player.sender.gen, slot)
+                        present += 1
+                    }
+                    if present != state_box.value.player_snap.len() {
+                        var gone = List<i32>()
+                        for (pid, snap) in state_box.value.player_snap {
+                            if snap.seen_sync != seq {
+                                gone.push(pid)
+                            }
+                        }
+                        for pid in gone {
+                            _ = state_box.value.player_snap.remove(pid)
+                            state_box.value.push_dirty(pid, true)
+                        }
+                    }
+                    state_box.value.player_sync_tick = self.ticks
+                    state_box.value.player_sync_epoch = self.player_state_epoch
+                } else if con.phase == Phase.Play and not con.gone and con.player.dim == d {
+                    state_box.value.note_player(self.ticks, 0, con.player.entity_id, con.player.x, con.player.z, ChunkPos.containing(con.player.x, con.player.z).pack(), con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender.gen, con.conn.slot())
+                }
+            }
+        }
+        if did_entity_sync {
+            self.items_see_snap_scans += 1
+        }
+    }
+
+    fn apply_items_see_changes(mut self, d: usize, con: mut Connection, changed: List<(i32, bool)>, changed_self: List<(u64, usize)>) {
+        if changed.is_empty() {
+            return
+        }
+        var self_sorted = changed_self.copy()
+        if self_sorted.len() > 1 {
+            self_sorted.sort()
+        }
+        var es = self.take_entities(d)
+        for (id, player) in changed {
+            if not player {
+                var tr = es.trackers.remove(id) else continue
+                let synced_vg = tr.see_snap_vis_gen == tr.see_vis_gen
+                self.update_tracked_entity(d, mut es, id, mut tr, mut con)
+                if synced_vg {
+                    tr.see_snap_vis_gen = tr.see_vis_gen
+                }
+                es.trackers.insert(id, tr)
+            } else if id == con.player.entity_id {
+                var tr = es.trackers.remove(id) else continue
+                let synced_vg = tr.see_snap_vis_gen == tr.see_vis_gen
+                let riding = rides_in(es.list, con)
+                for (_, slot) in self_sorted {
+                    var viewer = self.connections[slot].take() else continue
+                    self.player_seen_riding(mut tr, con, mut viewer, riding.copy())
+                    self.connections[slot] = some(viewer)
+                }
+                if synced_vg {
+                    tr.see_snap_vis_gen = tr.see_vis_gen
+                }
+                es.trackers.insert(id, tr)
+            } else {
+                let slot = self.slot_of_entity(id) else continue
+                var tr = es.trackers.remove(id) else continue
+                let synced_vg = tr.see_snap_vis_gen == tr.see_vis_gen
+                if let target = self.connections[slot].take() {
+                    self.player_seen_riding(mut tr, target, mut con, rides_in(es.list, target))
+                    self.connections[slot] = some(target)
+                }
+                if synced_vg {
+                    tr.see_snap_vis_gen = tr.see_vis_gen
+                }
+                es.trackers.insert(id, tr)
+            }
+        }
+        self.put_entities_inner(d, es, false)
+    }
+
     // `ChunkMap.move`'s look, for each tracker of the player's level in their order, at whether
     // they see its entity, another player's too (CAL-174); their own, where `mine`, looks at which
     // of the level's players see them, as a move has it, where coming into the level their own
@@ -55902,21 +56327,497 @@ impl Network {
         // Zero-take fast check: when no entity has passengers and no tracker's sight or section
         // changed (99.9% of sub-block moves), return without taking `entities[d]` or allocating.
         if d < self.entities.len() {
+            var can_fast = false
+            var has_riders = false
+            if let es_ref = self.entities[d] {
+                has_riders = es_ref.list.has_any_riders()
+                if self.group_ranges.is_empty() and self.opening.is_empty() and self.pairs_held != some(d) {
+                    can_fast = true
+                }
+            }
+            let synced_riders = can_fast and mine and self.see_cache_enabled and self.coming_full == none
+            if synced_riders {
+                self.sync_see_snapshots(d, con)
+                var cache_done = false
+                var fast_skip = false
+                var multi_fallback = false
+                var cache_changed = List<(i32, bool)>()
+                var cache_self = List<(u64, usize)>()
+                if let es_ref = self.entities[d] {
+                    if let state_box = es_ref.see_state {
+                        if state_box.value.snap_ok {
+                            let me_id = con.player.entity_id
+                            let me_tracked = es_ref.tracked.contains(me_id)
+                            var me_riders = 0
+                            if let tr = es_ref.trackers.find(me_id) {
+                                me_riders = tr.riders
+                            }
+                            let me_in_world = in_world(con)
+                            let me_view = con.player.view
+                            let me_view_blocks = me_view * 16
+                            let me_spec = con.player.mode == GameType.Spectator
+                            let me_cam_none = con.player.camera == none
+                            let me_x = con.player.x
+                            let me_z = con.player.z
+                            let me_chunk_pos = ChunkPos.containing(me_x, me_z)
+                            let me_chunk = me_chunk_pos.pack()
+                            let me_sender_gen = con.player.sender.gen
+                            let pct = self.world.settings.entity_broadcast_range_percentage
+                            let level_vis_gen = self.levels[d].track_vis_gen
+                            let cur_e_drift = state_box.value.entity_drift
+                            let cur_p_base = state_box.value.player_drift_base
+                            let cur_p_drift = cur_p_base + state_box.value.tick_max_player_step
+                            let dirty_floor = state_box.value.dirty_floor()
+                            if let taken_cache = con.player.see_cache.take() {
+                                var cache_box = taken_cache
+                                if cache_box.value.dim == d and cache_box.value.me_id == me_id and cache_box.value.me_tracked == me_tracked and cache_box.value.me_riders == me_riders and cache_box.value.me_in_world == me_in_world and cache_box.value.me_view == me_view and cache_box.value.me_spec == me_spec and cache_box.value.me_cam_none == me_cam_none and cache_box.value.me_chunk == me_chunk and cache_box.value.me_sender_gen == me_sender_gen and cache_box.value.pct == pct and cache_box.value.vis_reset_gen == state_box.value.vis_reset_gen and cache_box.value.dirty_seq >= dirty_floor and not self.levels[d].track_vis_changed_near(cache_box.value.level_vis_gen, me_chunk_pos.x, me_chunk_pos.z, me_view + 1) {
+                                    cache_box.value.level_vis_gen = level_vis_gen
+                                    let dx0 = me_x - cache_box.value.x0
+                                    let dz0 = me_z - cache_box.value.z0
+                                    let me_moved = if dx0 == 0.0 and dz0 == 0.0 { 0.0 } else { (dx0 * dx0 + dz0 * dz0).sqrt() }
+                                    let e_budget = me_moved + (cur_e_drift - cache_box.value.e_drift0) + SEE_EPS
+                                    let p_budget = me_moved + (cur_p_drift - cache_box.value.p_drift0) + SEE_EPS
+                                    if e_budget < SEE_BAND and p_budget < SEE_BAND {
+                                        let dxl = me_x - cache_box.value.last_x
+                                        let dzl = me_z - cache_box.value.last_z
+                                        if dxl != 0.0 or dzl != 0.0 {
+                                            cache_box.value.me_travel += (dxl * dxl + dzl * dzl).sqrt()
+                                            cache_box.value.last_x = me_x
+                                            cache_box.value.last_z = me_z
+                                        }
+                                        let e_since = (cache_box.value.me_travel - cache_box.value.e_travel0) + (cur_e_drift - cache_box.value.e_drift_inner0) + SEE_EPS
+                                        let p_since = (cache_box.value.me_travel - cache_box.value.p_travel0) + (cur_p_drift - cache_box.value.p_drift_inner0) + SEE_EPS
+                                        let v_since = (cache_box.value.me_travel - cache_box.value.v_travel0) + (cur_p_drift - cache_box.value.v_drift_inner0) + SEE_EPS
+                                        if cache_box.value.dirty_seq == state_box.value.dirty_seq and e_since < cache_box.value.e_inner and p_since < cache_box.value.p_inner and v_since < cache_box.value.v_inner {
+                                            cache_done = true
+                                            fast_skip = true
+                                        } else {
+                                            var need_watch_e = e_since >= cache_box.value.e_inner and not cache_box.value.watch_entities.is_empty()
+                                            var need_watch_p = p_since >= cache_box.value.p_inner and not cache_box.value.watch_players.is_empty()
+                                            var need_watch_v = v_since >= cache_box.value.v_inner and not cache_box.value.watch_viewers.is_empty()
+                                            var extra_e = List<i32>()
+                                            var extra_p = List<i32>()
+                                            var extra_v = List<i32>()
+                                            if cache_box.value.dirty_seq < state_box.value.dirty_seq {
+                                                var seq = cache_box.value.dirty_seq + 1
+                                                while seq <= state_box.value.dirty_seq {
+                                                    let (did, is_player) = state_box.value.dirty_ring[usize.wrap(seq & SEE_DIRTY_MASK)]
+                                                    seq += 1
+                                                    if did == me_id {
+                                                        continue
+                                                    }
+                                                    if not is_player {
+                                                        if cache_box.value.watch_entities.contains(did) {
+                                                            need_watch_e = true
+                                                        } else if not extra_e.contains(did) {
+                                                            extra_e.push(did)
+                                                        }
+                                                    } else {
+                                                        if cache_box.value.watch_players.contains(did) {
+                                                            need_watch_p = true
+                                                        } else if not extra_p.contains(did) {
+                                                            extra_p.push(did)
+                                                        }
+                                                        if cache_box.value.watch_viewers.contains(did) {
+                                                            need_watch_v = true
+                                                        } else if not extra_v.contains(did) {
+                                                            extra_v.push(did)
+                                                        }
+                                                    }
+                                                }
+                                                cache_box.value.dirty_seq = state_box.value.dirty_seq
+                                            }
+                                            let promo_band = SEE_BAND + me_moved
+                                            var last_ck: i64? = none
+                                            var last_ok = false
+                                            var ok_cache = true
+                                            if me_in_world and need_watch_e {
+                                                var min_m = SEE_BAND + 1.0
+                                                var w_e: usize = 0
+                                                for r_e in 0..cache_box.value.watch_entities.len() {
+                                                    let id = cache_box.value.watch_entities[r_e]
+                                                    if not es_ref.tracked.contains(id) {
+                                                        continue
+                                                    }
+                                                    let tr_ref = es_ref.trackers.find(id) else {
+                                                        ok_cache = false
+                                                        break
+                                                    }
+                                                    let (ex, ez, _) = es_ref.list.track_place(id) else {
+                                                        ok_cache = false
+                                                        break
+                                                    }
+                                                    let range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
+                                                    let dx = me_x - ex
+                                                    let dz = me_z - ez
+                                                    let d2 = dx * dx + dz * dz
+                                                    var vis = false
+                                                    if d2 <= range * range {
+                                                        let ec = ChunkPos.containing(ex, ez)
+                                                        let ek = ec.pack()
+                                                        if last_ck != some(ek) {
+                                                            last_ck = some(ek)
+                                                            last_ok = self.levels[d].accessible(ec) and self.chunk_tracked(con, ec)
+                                                        }
+                                                        vis = last_ok
+                                                    }
+                                                    if vis != tr_ref.seen_set.contains(me_id) {
+                                                        cache_changed.push((id, false))
+                                                    }
+                                                    let m = (d2.sqrt() - range).abs()
+                                                    if m < min_m {
+                                                        min_m = m
+                                                    }
+                                                    cache_box.value.watch_entities[w_e] = id
+                                                    w_e += 1
+                                                }
+                                                if ok_cache {
+                                                    while cache_box.value.watch_entities.len() > w_e {
+                                                        _ = cache_box.value.watch_entities.pop()
+                                                    }
+                                                    cache_box.value.watch_e_prune_at = if w_e * 2 > 32 { w_e * 2 } else { 32 }
+                                                }
+                                                cache_box.value.e_inner = min_m
+                                                cache_box.value.e_travel0 = cache_box.value.me_travel
+                                                cache_box.value.e_drift_inner0 = cur_e_drift
+                                            }
+                                            if ok_cache and me_in_world and not extra_e.is_empty() {
+                                                let e_base = (cache_box.value.me_travel - cache_box.value.e_travel0) + (cur_e_drift - cache_box.value.e_drift_inner0)
+                                                for id in extra_e {
+                                                    if not es_ref.tracked.contains(id) {
+                                                        continue
+                                                    }
+                                                    let tr_ref = es_ref.trackers.find(id) else {
+                                                        ok_cache = false
+                                                        break
+                                                    }
+                                                    let (ex, ez, _) = es_ref.list.track_place(id) else {
+                                                        ok_cache = false
+                                                        break
+                                                    }
+                                                    let range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
+                                                    let dx = me_x - ex
+                                                    let dz = me_z - ez
+                                                    let d2 = dx * dx + dz * dz
+                                                    var vis = false
+                                                    if d2 <= range * range {
+                                                        let ec = ChunkPos.containing(ex, ez)
+                                                        let ek = ec.pack()
+                                                        if last_ck != some(ek) {
+                                                            last_ck = some(ek)
+                                                            last_ok = self.levels[d].accessible(ec) and self.chunk_tracked(con, ec)
+                                                        }
+                                                        vis = last_ok
+                                                    }
+                                                    if vis != tr_ref.seen_set.contains(me_id) {
+                                                        cache_changed.push((id, false))
+                                                    }
+                                                    let lo = if range > promo_band { range - promo_band } else { 0.0 }
+                                                    let hi = range + promo_band
+                                                    if d2 >= lo * lo and d2 <= hi * hi {
+                                                        let m = (d2.sqrt() - range).abs()
+                                                        cache_box.value.watch_entities.push(id)
+                                                        let lim = e_base + m
+                                                        if lim < cache_box.value.e_inner {
+                                                            cache_box.value.e_inner = lim
+                                                        }
+                                                    }
+                                                }
+                                                if ok_cache and cache_box.value.watch_entities.len() >= cache_box.value.watch_e_prune_at {
+                                                    var w_e: usize = 0
+                                                    for r_e in 0..cache_box.value.watch_entities.len() {
+                                                        let wid = cache_box.value.watch_entities[r_e]
+                                                        if es_ref.tracked.contains(wid) {
+                                                            cache_box.value.watch_entities[w_e] = wid
+                                                            w_e += 1
+                                                        }
+                                                    }
+                                                    while cache_box.value.watch_entities.len() > w_e {
+                                                        _ = cache_box.value.watch_entities.pop()
+                                                    }
+                                                    cache_box.value.watch_e_prune_at = if w_e * 2 > 32 { w_e * 2 } else { 32 }
+                                                }
+                                            }
+                                            if ok_cache and me_in_world and need_watch_p {
+                                                var min_m = SEE_BAND + 1.0
+                                                var w_p: usize = 0
+                                                for r_p in 0..cache_box.value.watch_players.len() {
+                                                    let id = cache_box.value.watch_players[r_p]
+                                                    if not es_ref.tracked.contains(id) {
+                                                        continue
+                                                    }
+                                                    let tr_ref = es_ref.trackers.find(id) else {
+                                                        ok_cache = false
+                                                        break
+                                                    }
+                                                    let slot = self.slot_of_entity(id) else continue
+                                                    let target_ref = self.connections[slot] else continue
+                                                    let shown = if me_spec { target_ref.player.camera == none } else { target_ref.player.mode != GameType.Spectator }
+                                                    var vis = false
+                                                    if shown {
+                                                        let range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
+                                                        let dx = me_x - target_ref.player.x
+                                                        let dz = me_z - target_ref.player.z
+                                                        let d2 = dx * dx + dz * dz
+                                                        if d2 <= range * range {
+                                                            let tc = ChunkPos.containing(target_ref.player.x, target_ref.player.z)
+                                                            let tk = tc.pack()
+                                                            if last_ck != some(tk) {
+                                                                last_ck = some(tk)
+                                                                last_ok = self.levels[d].accessible(tc) and self.chunk_tracked(con, tc)
+                                                            }
+                                                            vis = last_ok
+                                                        }
+                                                        let m = (d2.sqrt() - range).abs()
+                                                        if m < min_m {
+                                                            min_m = m
+                                                        }
+                                                    }
+                                                    if vis != tr_ref.seen_set.contains(me_id) {
+                                                        cache_changed.push((id, true))
+                                                    }
+                                                    cache_box.value.watch_players[w_p] = id
+                                                    w_p += 1
+                                                }
+                                                if ok_cache {
+                                                    while cache_box.value.watch_players.len() > w_p {
+                                                        _ = cache_box.value.watch_players.pop()
+                                                    }
+                                                    cache_box.value.watch_p_prune_at = if w_p * 2 > 32 { w_p * 2 } else { 32 }
+                                                }
+                                                cache_box.value.p_inner = min_m
+                                                cache_box.value.p_travel0 = cache_box.value.me_travel
+                                                cache_box.value.p_drift_inner0 = cur_p_base
+                                            }
+                                            if ok_cache and me_in_world and not extra_p.is_empty() {
+                                                let p_base = (cache_box.value.me_travel - cache_box.value.p_travel0) + (cur_p_base - cache_box.value.p_drift_inner0)
+                                                for id in extra_p {
+                                                    if not es_ref.tracked.contains(id) {
+                                                        continue
+                                                    }
+                                                    let tr_ref = es_ref.trackers.find(id) else {
+                                                        ok_cache = false
+                                                        break
+                                                    }
+                                                    let slot = self.slot_of_entity(id) else continue
+                                                    let target_ref = self.connections[slot] else continue
+                                                    let shown = if me_spec { target_ref.player.camera == none } else { target_ref.player.mode != GameType.Spectator }
+                                                    var vis = false
+                                                    if shown {
+                                                        let range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
+                                                        let dx = me_x - target_ref.player.x
+                                                        let dz = me_z - target_ref.player.z
+                                                        let d2 = dx * dx + dz * dz
+                                                        if d2 <= range * range {
+                                                            let tc = ChunkPos.containing(target_ref.player.x, target_ref.player.z)
+                                                            let tk = tc.pack()
+                                                            if last_ck != some(tk) {
+                                                                last_ck = some(tk)
+                                                                last_ok = self.levels[d].accessible(tc) and self.chunk_tracked(con, tc)
+                                                            }
+                                                            vis = last_ok
+                                                        }
+                                                        let lo = if range > promo_band { range - promo_band } else { 0.0 }
+                                                        let hi = range + promo_band
+                                                        if d2 >= lo * lo and d2 <= hi * hi {
+                                                            let m = (d2.sqrt() - range).abs()
+                                                            cache_box.value.watch_players.push(id)
+                                                            let lim = p_base + m
+                                                            if lim < cache_box.value.p_inner {
+                                                                cache_box.value.p_inner = lim
+                                                            }
+                                                        }
+                                                    }
+                                                    if vis != tr_ref.seen_set.contains(me_id) {
+                                                        cache_changed.push((id, true))
+                                                    }
+                                                }
+                                                if ok_cache and cache_box.value.watch_players.len() >= cache_box.value.watch_p_prune_at {
+                                                    var w_p: usize = 0
+                                                    for r_p in 0..cache_box.value.watch_players.len() {
+                                                        let wid = cache_box.value.watch_players[r_p]
+                                                        if es_ref.tracked.contains(wid) {
+                                                            if let slot = self.slot_of_entity(wid) {
+                                                                if self.connections[slot] != none {
+                                                                    cache_box.value.watch_players[w_p] = wid
+                                                                    w_p += 1
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    while cache_box.value.watch_players.len() > w_p {
+                                                        _ = cache_box.value.watch_players.pop()
+                                                    }
+                                                    cache_box.value.watch_p_prune_at = if w_p * 2 > 32 { w_p * 2 } else { 32 }
+                                                }
+                                            }
+                                            if ok_cache and me_tracked and (need_watch_v or not extra_v.is_empty()) {
+                                                if let me_tr = es_ref.trackers.find(me_id) {
+                                                    let me_acc = self.levels[d].accessible(me_chunk_pos)
+                                                    let base_r = pct * (me_tr.reach() * 16) / 100
+                                                    var any_self = false
+                                                    if need_watch_v {
+                                                        var min_m = SEE_BAND + 1.0
+                                                        var w_v: usize = 0
+                                                        for r_v in 0..cache_box.value.watch_viewers.len() {
+                                                            let vid = cache_box.value.watch_viewers[r_v]
+                                                            let slot = self.slot_of_entity(vid) else continue
+                                                            let viewer_ref = self.connections[slot] else continue
+                                                            if viewer_ref.phase != Phase.Play or viewer_ref.gone or viewer_ref.player.dim != d or viewer_ref.player.entity_id == me_id or not in_world(viewer_ref) {
+                                                                continue
+                                                            }
+                                                            let shown = if viewer_ref.player.mode == GameType.Spectator { me_cam_none } else { not me_spec }
+                                                            var vis = false
+                                                            if shown and me_acc {
+                                                                let r = f64(min(base_r, viewer_ref.player.view * 16))
+                                                                let dx = viewer_ref.player.x - me_x
+                                                                let dz = viewer_ref.player.z - me_z
+                                                                let d2 = dx * dx + dz * dz
+                                                                if d2 <= r * r and self.chunk_tracked(viewer_ref, me_chunk_pos) {
+                                                                    vis = true
+                                                                }
+                                                                let m = (d2.sqrt() - r).abs()
+                                                                if m < min_m {
+                                                                    min_m = m
+                                                                }
+                                                            }
+                                                            if vis != me_tr.seen_set.contains(viewer_ref.player.entity_id) {
+                                                                cache_self.push((viewer_ref.player.entered, slot))
+                                                                any_self = true
+                                                            }
+                                                            cache_box.value.watch_viewers[w_v] = vid
+                                                            w_v += 1
+                                                        }
+                                                        while cache_box.value.watch_viewers.len() > w_v {
+                                                            _ = cache_box.value.watch_viewers.pop()
+                                                        }
+                                                        cache_box.value.watch_v_prune_at = if w_v * 2 > 32 { w_v * 2 } else { 32 }
+                                                        cache_box.value.v_inner = min_m
+                                                        cache_box.value.v_travel0 = cache_box.value.me_travel
+                                                        cache_box.value.v_drift_inner0 = cur_p_base
+                                                    }
+                                                    if not extra_v.is_empty() {
+                                                        let v_base = (cache_box.value.me_travel - cache_box.value.v_travel0) + (cur_p_base - cache_box.value.v_drift_inner0)
+                                                        for vid in extra_v {
+                                                            let slot = self.slot_of_entity(vid) else continue
+                                                            let viewer_ref = self.connections[slot] else continue
+                                                            if viewer_ref.phase != Phase.Play or viewer_ref.gone or viewer_ref.player.dim != d or viewer_ref.player.entity_id == me_id or not in_world(viewer_ref) {
+                                                                continue
+                                                            }
+                                                            let shown = if viewer_ref.player.mode == GameType.Spectator { me_cam_none } else { not me_spec }
+                                                            var vis = false
+                                                            if shown and me_acc {
+                                                                let r = f64(min(base_r, viewer_ref.player.view * 16))
+                                                                let dx = viewer_ref.player.x - me_x
+                                                                let dz = viewer_ref.player.z - me_z
+                                                                let d2 = dx * dx + dz * dz
+                                                                if d2 <= r * r and self.chunk_tracked(viewer_ref, me_chunk_pos) {
+                                                                    vis = true
+                                                                }
+                                                                let lo = if r > promo_band { r - promo_band } else { 0.0 }
+                                                                let hi = r + promo_band
+                                                                if d2 >= lo * lo and d2 <= hi * hi {
+                                                                    let m = (d2.sqrt() - r).abs()
+                                                                    cache_box.value.watch_viewers.push(vid)
+                                                                    let lim = v_base + m
+                                                                    if lim < cache_box.value.v_inner {
+                                                                        cache_box.value.v_inner = lim
+                                                                    }
+                                                                }
+                                                            }
+                                                            if vis != me_tr.seen_set.contains(viewer_ref.player.entity_id) {
+                                                                cache_self.push((viewer_ref.player.entered, slot))
+                                                                any_self = true
+                                                            }
+                                                        }
+                                                        if cache_box.value.watch_viewers.len() >= cache_box.value.watch_v_prune_at {
+                                                            var w_v: usize = 0
+                                                            for r_v in 0..cache_box.value.watch_viewers.len() {
+                                                                let vid = cache_box.value.watch_viewers[r_v]
+                                                                if let slot = self.slot_of_entity(vid) {
+                                                                    if let viewer_ref = self.connections[slot] {
+                                                                        if viewer_ref.phase == Phase.Play and not viewer_ref.gone and viewer_ref.player.dim == d and viewer_ref.player.entity_id != me_id and in_world(viewer_ref) {
+                                                                            cache_box.value.watch_viewers[w_v] = vid
+                                                                            w_v += 1
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            while cache_box.value.watch_viewers.len() > w_v {
+                                                                _ = cache_box.value.watch_viewers.pop()
+                                                            }
+                                                            cache_box.value.watch_v_prune_at = if w_v * 2 > 32 { w_v * 2 } else { 32 }
+                                                        }
+                                                    }
+                                                    if any_self {
+                                                        cache_changed.push((me_id, true))
+                                                    }
+                                                } else {
+                                                    ok_cache = false
+                                                }
+                                            }
+                                            // Exact `es.tracked` order is trivially preserved for 0 or 1 changed entry;
+                                            // if >= 2 entries changed simultaneously, fall through to the exact full scan.
+                                            if ok_cache {
+                                                if cache_changed.len() <= 1 {
+                                                    cache_done = true
+                                                } else {
+                                                    multi_fallback = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if cache_done {
+                                    con.player.see_cache = some(cache_box)
+                                }
+                            }
+                        }
+                    }
+                }
+                if multi_fallback {
+                    self.items_see_multi_fallbacks += 1
+                }
+                if cache_done {
+                    self.items_see_cache_hits += 1
+                    if fast_skip {
+                        self.items_see_fast_skips += 1
+                        return
+                    }
+                    self.apply_items_see_changes(d, mut con, cache_changed, cache_self)
+                    return
+                }
+            }
             var fast_scanned = false
+            var did_full = false
             var changed = List<(i32, bool)>()
             var changed_self = List<(u64, usize)>()
+            var built_cache: SeeCache? = none
             if let es_ref = self.entities[d] {
-                if not es_ref.list.has_any_riders() and self.group_ranges.is_empty() and self.opening.is_empty() and self.pairs_held != some(d) {
+                if can_fast and (synced_riders or not has_riders) {
+                    did_full = true
+                    let build_cache = mine and self.see_cache_enabled and self.coming_full == none and es_ref.see_state != none and es_ref.see_state!.value.snap_ok
                     let me_id = con.player.entity_id
+                    var me_riders = 0
+                    if let tr = es_ref.trackers.find(me_id) {
+                        me_riders = tr.riders
+                    }
                     let me_in_world = in_world(con)
                     let pct = self.world.settings.entity_broadcast_range_percentage
-                    let me_view_blocks = con.player.view * 16
+                    let me_view = con.player.view
+                    let me_view_blocks = me_view * 16
                     let me_x = con.player.x
                     let me_z = con.player.z
                     let me_chunk = ChunkPos.containing(me_x, me_z)
                     let me_acc = self.levels[d].accessible(me_chunk)
                     let me_spec = con.player.mode == GameType.Spectator
                     let me_cam_none = con.player.camera == none
+                    var watch_e = List<i32>()
+                    var watch_p = List<i32>()
+                    var watch_v = List<i32>()
+                    var e_inner = SEE_BAND + 1.0
+                    var p_inner = SEE_BAND + 1.0
+                    var v_inner = SEE_BAND + 1.0
                     var last_ck: i64? = none
                     var last_ok = false
                     var ok_fast = true
@@ -55925,16 +56826,16 @@ impl Network {
                             ok_fast = false
                             break
                         }
-                        if tr_ref.riders != 0 {
+                        if not synced_riders and tr_ref.riders != 0 {
                             ok_fast = false
                             break
                         }
                         if not player {
-                            let (ex, ey, ez, removed) = es_ref.list.place_at_checked(id) else {
+                            let (ex, ez, needs) = es_ref.list.track_place(id) else {
                                 ok_fast = false
                                 break
                             }
-                            if not removed and es_ref.list.needs_settle(id, ex, ey, ez) {
+                            if needs {
                                 ok_fast = false
                                 break
                             }
@@ -55944,8 +56845,9 @@ impl Network {
                             let range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
                             let dx = me_x - ex
                             let dz = me_z - ez
+                            let d2 = dx * dx + dz * dz
                             var vis = false
-                            if dx * dx + dz * dz <= range * range {
+                            if d2 <= range * range {
                                 let ec = ChunkPos.containing(ex, ez)
                                 let ek = ec.pack()
                                 if last_ck != some(ek) {
@@ -55956,6 +56858,17 @@ impl Network {
                             }
                             if vis != tr_ref.seen_set.contains(me_id) {
                                 changed.push((id, false))
+                            }
+                            if build_cache {
+                                let lo = if range > SEE_BAND { range - SEE_BAND } else { 0.0 }
+                                let hi = range + SEE_BAND
+                                if d2 >= lo * lo and d2 <= hi * hi {
+                                    watch_e.push(id)
+                                    let m = (d2.sqrt() - range).abs()
+                                    if m < e_inner {
+                                        e_inner = m
+                                    }
+                                }
                             }
                         } else if id == me_id {
                             if not mine {
@@ -55974,8 +56887,20 @@ impl Network {
                                     let r = f64(min(base_r, viewer_ref.player.view * 16))
                                     let dx = viewer_ref.player.x - me_x
                                     let dz = viewer_ref.player.z - me_z
-                                    if dx * dx + dz * dz <= r * r and self.chunk_tracked(viewer_ref, me_chunk) {
+                                    let d2 = dx * dx + dz * dz
+                                    if d2 <= r * r and self.chunk_tracked(viewer_ref, me_chunk) {
                                         vis = true
+                                    }
+                                    if build_cache {
+                                        let lo = if r > SEE_BAND { r - SEE_BAND } else { 0.0 }
+                                        let hi = r + SEE_BAND
+                                        if d2 >= lo * lo and d2 <= hi * hi {
+                                            watch_v.push(viewer_ref.player.entity_id)
+                                            let m = (d2.sqrt() - r).abs()
+                                            if m < v_inner {
+                                                v_inner = m
+                                            }
+                                        }
                                     }
                                 }
                                 if vis != tr_ref.seen_set.contains(viewer_ref.player.entity_id) {
@@ -55998,7 +56923,8 @@ impl Network {
                                 let range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
                                 let dx = me_x - target_ref.player.x
                                 let dz = me_z - target_ref.player.z
-                                if dx * dx + dz * dz <= range * range {
+                                let d2 = dx * dx + dz * dz
+                                if d2 <= range * range {
                                     let tc = ChunkPos.containing(target_ref.player.x, target_ref.player.z)
                                     let tk = tc.pack()
                                     if last_ck != some(tk) {
@@ -56007,6 +56933,17 @@ impl Network {
                                     }
                                     vis = last_ok
                                 }
+                                if build_cache {
+                                    let lo = if range > SEE_BAND { range - SEE_BAND } else { 0.0 }
+                                    let hi = range + SEE_BAND
+                                    if d2 >= lo * lo and d2 <= hi * hi {
+                                        watch_p.push(id)
+                                        let m = (d2.sqrt() - range).abs()
+                                        if m < p_inner {
+                                            p_inner = m
+                                        }
+                                    }
+                                }
                             }
                             if vis != tr_ref.seen_set.contains(me_id) {
                                 changed.push((id, true))
@@ -56014,44 +56951,69 @@ impl Network {
                         }
                     }
                     fast_scanned = ok_fast
-                }
-            }
-            if fast_scanned {
-                if changed.is_empty() {
-                    return
-                }
-                if changed_self.len() > 1 {
-                    changed_self.sort()
-                }
-                var es = self.take_entities(d)
-                for (id, player) in changed {
-                    if not player {
-                        var tr = es.trackers.remove(id) else continue
-                        self.update_tracked_entity(d, mut es, id, mut tr, mut con)
-                        es.trackers.insert(id, tr)
-                    } else if id == con.player.entity_id {
-                        var tr = es.trackers.remove(id) else continue
-                        let riding = rides_in(es.list, con)
-                        for (_, slot) in changed_self {
-                            var viewer = self.connections[slot].take() else continue
-                            self.player_seen_riding(mut tr, con, mut viewer, riding.copy())
-                            self.connections[slot] = some(viewer)
-                        }
-                        es.trackers.insert(id, tr)
-                    } else {
-                        let slot = self.slot_of_entity(id) else continue
-                        var tr = es.trackers.remove(id) else continue
-                        if let target = self.connections[slot].take() {
-                            self.player_seen_riding(mut tr, target, mut con, rides_in(es.list, target))
-                            self.connections[slot] = some(target)
-                        }
-                        es.trackers.insert(id, tr)
+                    if ok_fast and build_cache {
+                        let p_drift0 = es_ref.see_state!.value.player_drift_base
+                        let e_drift0 = es_ref.see_state!.value.entity_drift
+                        built_cache = some(SeeCache {
+                            dim: d,
+                            me_id: me_id,
+                            me_tracked: es_ref.tracked.contains(me_id),
+                            me_in_world: me_in_world,
+                            me_view: me_view,
+                            me_spec: me_spec,
+                            me_cam_none: me_cam_none,
+                            me_chunk: me_chunk.pack(),
+                            me_sender_gen: con.player.sender.gen,
+                            me_riders: me_riders,
+                            pct: pct,
+                            level_vis_gen: self.levels[d].track_vis_gen,
+                            vis_reset_gen: es_ref.see_state!.value.vis_reset_gen,
+                            x0: me_x,
+                            z0: me_z,
+                            last_x: me_x,
+                            last_z: me_z,
+                            me_travel: 0.0,
+                            e_drift0: e_drift0,
+                            p_drift0: p_drift0,
+                            dirty_seq: es_ref.see_state!.value.dirty_seq,
+                            watch_e_prune_at: if watch_e.len() * 2 > 32 { watch_e.len() * 2 } else { 32 },
+                            watch_p_prune_at: if watch_p.len() * 2 > 32 { watch_p.len() * 2 } else { 32 },
+                            watch_v_prune_at: if watch_v.len() * 2 > 32 { watch_v.len() * 2 } else { 32 },
+                            watch_entities: watch_e,
+                            watch_players: watch_p,
+                            watch_viewers: watch_v,
+                            e_inner: e_inner,
+                            e_travel0: 0.0,
+                            e_drift_inner0: e_drift0,
+                            p_inner: p_inner,
+                            p_travel0: 0.0,
+                            p_drift_inner0: p_drift0,
+                            v_inner: v_inner,
+                            v_travel0: 0.0,
+                            v_drift_inner0: p_drift0,
+                        })
                     }
                 }
-                self.put_entities(d, es)
+            }
+            if did_full {
+                self.items_see_full_scans += 1
+            }
+            if fast_scanned {
+                if let built = built_cache {
+                    con.player.see_cache = some(Box(built))
+                } else {
+                    con.player.see_cache = none
+                }
+                self.apply_items_see_changes(d, mut con, changed, changed_self)
                 return
             }
+            if not did_full {
+                self.items_see_full_scans += 1
+            }
+        } else {
+            self.items_see_full_scans += 1
         }
+        con.player.see_cache = none
         var es = self.take_entities(d)
         riders_ranges(mut es)
         var ids = List<(i32, bool)>()
@@ -57310,7 +58272,14 @@ impl Network {
     }
 
     fn put_entities(mut self, d: usize, es: own LevelEntities) {
+        self.put_entities_inner(d, es, true)
+    }
+
+    fn put_entities_inner(mut self, d: usize, es: own LevelEntities, bump_mut: bool) {
         var all = es
+        if bump_mut {
+            all.bump_see_mut()
+        }
         self.crossbow_sounds = all.list.crossbow_sounds
         // What moved into a chunk that ticks its entities while they were out, at the tick list's
         // end, came then, after the players there are, as `tick_again` has it (CAL-1108).
@@ -60137,7 +61106,7 @@ impl Network {
         var es = self.take_entities(d)
         var added = List<(i32, bool)>()
         for (id, _) in recorded {
-            if let cur = es.tracked.remove(id) {
+            if let cur = es.track_remove(id) {
                 added.push((id, cur))
             }
         }
@@ -60805,7 +61774,7 @@ impl Network {
             if id < 0 or es.list.is_player(id) {
                 continue
             }
-            _ = es.tracked.remove(id)
+            _ = es.track_remove(id)
             if let tr = es.trackers.remove(id) {
                 removed.push((id, tr))
             }
@@ -60837,7 +61806,7 @@ impl Network {
             self.put_entities(d, es)
             return
         }
-        _ = es.tracked.remove(id)
+        _ = es.track_remove(id)
         let dropped = es.trackers.remove(id)
         var had_mob = false
         if let mb = es.list.lend_mob(id) {
@@ -67344,7 +68313,7 @@ impl Network {
         es.list.give_back_arrow(a)
         es.list.remove(id)
         _ = es.list.take_gone()
-        _ = es.tracked.remove(id)
+        _ = es.track_remove(id)
         if let tr = es.trackers.remove(id) {
             self.send_to_seen_with(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }), mut con)
         }
@@ -67396,7 +68365,7 @@ impl Network {
         if gone {
             after.list.remove(id)
             _ = after.list.take_gone()
-            _ = after.tracked.remove(id)
+            _ = after.track_remove(id)
             if let tr = after.trackers.remove(id) {
                 self.send_to_seen_with(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }), mut con)
             }
@@ -67634,7 +68603,7 @@ impl Network {
         es = self.take_entities(d)
         es.list.remove(id)
         _ = es.list.take_gone()
-        _ = es.tracked.remove(id)
+        _ = es.track_remove(id)
         if let tr = es.trackers.remove(id) {
             self.send_to_seen_with(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }), mut con)
         }
@@ -82532,7 +83501,7 @@ impl Network {
         }
         es.list.give_back_players_off(later)
         _ = es.list.take_gone()
-        _ = es.tracked.remove(id)
+        _ = es.track_remove(id)
         let seen = match es.trackers.remove(id) {
             some(tr) => tr.seen_by.copy(),
             none => List<i32>(),
@@ -82959,7 +83928,7 @@ impl Network {
         }
         es.list.give_back_players_off(later)
         _ = es.list.take_gone()
-        _ = es.tracked.remove(id)
+        _ = es.track_remove(id)
         let seen = match es.trackers.remove(id) {
             some(tr) => tr.seen_by.copy(),
             none => List<i32>(),
@@ -83305,7 +84274,7 @@ impl Network {
         es.list.give_back_crystal(c.copy())
         es.list.remove(id)
         _ = es.list.take_gone()
-        _ = es.tracked.remove(id)
+        _ = es.track_remove(id)
         let seen = match es.trackers.remove(id) {
             some(tr) => tr.seen_by.copy(),
             none => List<i32>(),
@@ -83600,7 +84569,7 @@ impl Network {
             }
             es.list.remove(id)
             _ = es.list.take_gone()
-            _ = es.tracked.remove(id)
+            _ = es.track_remove(id)
             let seen = match es.trackers.remove(id) {
                 some(tr) => tr.seen_by.copy(),
                 none => List<i32>(),
@@ -84177,7 +85146,7 @@ impl Network {
                 if not gone {
                     es.list.remove(cloud)
                     _ = es.list.take_gone()
-                    _ = es.tracked.remove(cloud)
+                    _ = es.track_remove(cloud)
                     let seen = match es.trackers.remove(cloud) {
                         some(tr) => tr.seen_by.copy(),
                         none => List<i32>(),
@@ -87696,10 +88665,21 @@ impl Network {
             }
             let wp_dim = con.player.dim
             let wp_attr_ver = con.player.attributes.version()
+            let keeps_player_sync = is_move_packet or match s.packet {
+                Inbound.Play(PlayIn.ClientTickEnd(_)) => true,
+                Inbound.Play(PlayIn.KeepAlive(_)) => true,
+                Inbound.Play(PlayIn.Pong(_)) => true,
+                Inbound.Play(PlayIn.PlayerInput(_)) => true,
+                _ => false,
+            }
             if is_move_packet {
                 self.waypoint_defaults_valid = true
+                self.player_sync_trusted = true
             } else {
                 self.clear_waypoint_defaults()
+                if not keeps_player_sync {
+                    self.clear_player_sync()
+                }
             }
             self.sequences_to(con.player.dim)
             self.playing_slot = some(slot)
@@ -87731,15 +88711,23 @@ impl Network {
             if not open {
                 self.close(mut con)
             }
-            let keep_wp_cache = is_move_packet and open and not con.closing and not con.gone and con.player.dim == wp_dim and con.player.attributes.version() == wp_attr_ver and Network.is_default_waypoint_player(con) and not self.has_pending_cleanup()
+            let keep_see_sync = is_move_packet and open and not con.closing and not con.gone and con.player.dim == wp_dim and not self.has_pending_cleanup()
+            let keep_wp_cache = keep_see_sync and con.player.attributes.version() == wp_attr_ver and Network.is_default_waypoint_player(con)
+            if keep_see_sync {
+                self.note_player_tracking(con)
+            }
             self.connections[slot] = some(con)
             if not is_play { self.expire_network_changes() }
             if not keep_wp_cache {
                 self.clear_waypoint_defaults()
             }
+            if not keep_see_sync {
+                self.clear_player_sync()
+            }
             if not self.held_grants.is_empty() {
                 self.grants_due_slots()
                 self.clear_waypoint_defaults()
+                self.clear_player_sync()
             }
             // What its entities heard as it ran, told them now, as `GameEventDispatcher.post` has
             // each listener handle it there and then, not as the next tick starts: an allay a
@@ -87762,12 +88750,14 @@ impl Network {
             if ran_deferred {
                 self.hear_all_entities()
                 self.clear_waypoint_defaults()
+                self.clear_player_sync()
             }
             if not is_play or not open or self.world.settings.rig_gate {
                 self.flush()
             }
         }
         self.clear_waypoint_defaults()
+        self.clear_player_sync()
         self.flush()
     }
 
@@ -115517,7 +116507,7 @@ impl Network {
                 i += 1
             }
         }
-        _ = after.tracked.remove(id)
+        _ = after.track_remove(id)
         let seen = match after.trackers.remove(id) {
             some(tr) => tr.seen_by.copy(),
             none => List<i32>(),
@@ -122094,11 +123084,13 @@ impl Network {
             con.player.section_y = height
             con.player.section_z = chunk.z
             self.track(mut con, false)
+            self.note_player_tracking(con)
             self.waypoints_seek(mut con)
             return
         }
         // The chunks that came to be ready again are taken, as `track` took them here before.
         self.take_ready(mut con)
+        self.note_player_tracking(con)
         if not waypoints_already_updated {
             self.waypoints_seek(mut con)
         }
