@@ -13,7 +13,7 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.common.{ClientboundTransfer}
+import protocol.common.{ClientboundTransfer, ServerboundCustomPayload}
 import protocol.frame.{FrameReader, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
@@ -22,6 +22,7 @@ import protocol.play.{ClientboundCommandSuggestions, ClientboundPlayerPosition, 
 import protocol.state.{State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import resources.identifier.{Identifier}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.network.{NET_EVENTS_PER_TICK, Network, origin_key}
@@ -426,14 +427,15 @@ pub fn completed(ctx: RegionCtx, e: Event) ! AbiError {
 }
 "#
 
-// The warden, native, with a handler for each event a client fires as often as it likes and a
-// command a player runs as often as they like. Each calls the server `ROUNDS` times, a few
-// milliseconds natively, and logs whom it ran for; the completion of `msg slow` calls it 128
-// times as often, slow on every call.
+// The warden, native, with a handler for each event a client fires as often as it likes, a
+// command a player runs as often as they like, and a channel a client sends payloads on as often
+// as it likes. Each calls the server `ROUNDS` times, a few milliseconds natively, and logs whom
+// or what it ran for; the completion of `msg slow` calls it 128 times as often, slow on every
+// call.
 const WARDEN: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx, Player, RegionCtx}
+import calcite.{AbiError, CALL_KIND_MESSAGE, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PROTOCOL_STATE_PLAY, Player, RegionCtx}
 import calcite.attrs.{command, on, plugin}
-import calcite.kit.{Event, Source, Text}
+import calcite.kit.{Event, Part, Source, Text}
 import std.nbt.{Tag}
 
 @plugin(id: "warden")
@@ -447,9 +449,30 @@ pub struct Warden {
     completed: Completed
     broke: Broke
     ward: Ward
+    payloads: Payloads
 }
 
 const ROUNDS: i32 = 100000
+
+// Each payload a client sends on `warden:ward` in play, logged as its text.
+pub struct Payloads {}
+
+impl Part for Payloads {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.channel_register(String("warden:ward"), 1u32 << PROTOCOL_STATE_PLAY)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        // The warden has one channel, so whichever the call names is it.
+        _ = target
+        if kind != CALL_KIND_MESSAGE { return none }
+        let ctx = NetCtx { token: token }
+        let said = String.from_utf8(data.copy()) ?? String("?")
+        if let err(e) = waits(ctx, 1) { return some(e.code) }
+        if let err(e) = ctx.log(LOG_LEVEL_INFO, "payload {said}") { return some(e.code) }
+        return some(0)
+    }
+}
 
 fn waits(ctx: NetCtx, times: i32) ! AbiError {
     for _ in 0..times * ROUNDS {
@@ -1569,6 +1592,26 @@ fn steps(rig: mut Rig, c: usize, z: f64, times: usize) {
     rig.settle()
 }
 
+// `times` payloads on the warden's channel from the client at `c`, `{name} 0` and on, sent at
+// once.
+fn payloads(rig: mut Rig, c: usize, name: str, times: usize) {
+    let net = rig.net
+    for i in 0..times {
+        rig.clients[c].send(net, packet(ServerboundCustomPayload { channel: Identifier { namespace: String("warden"), path: String("ward") }, payload: "{name} {i}".to_bytes() }, State.Play))
+    }
+    rig.settle()
+}
+
+// The lines in `lines` for payloads from `name`, in the order the warden heard them.
+fn heard_payloads(lines: List<String>, name: str) -> List<String> {
+    var out = List<String>()
+    let prefix = "payload {name} "
+    for line in lines {
+        if line.starts_with(prefix) { out.push(line.copy()) }
+    }
+    return out
+}
+
 // `times` runs of `/ward` by the client at `c`, sent at once.
 fn wards(rig: mut Rig, c: usize, times: usize) {
     let net = rig.net
@@ -1597,10 +1640,11 @@ fn breaks(rig: mut Rig, c: usize, pos: BlockPos, sequence: i32) {
 // is given a tick budget of 32 of its calls here, a ping's for net events and a turn's for region
 // events. One client's calls past a quarter of that are skipped, with no fault: a ping gets the
 // server's own status, a login waits for a later tick's turn or is refused, and a move or a break
-// is refused as if cancelled, so none goes on unchecked. Another player's handlers run in the
-// tick, the flooder's again in a later one, and the warden's own budget is untouched. A handler
-// slow on every call, past the whole budget, is still disabled after five. Recorded in
-// `warden.log` for `warden_replayed` (CAL-2019).
+// is refused as if cancelled, so none goes on unchecked. Payloads on the warden's channel all
+// reach it, but a client's past its quarter wait for later ticks, in order. Another player's
+// handlers run in the tick, the flooder's again in a later one, and the warden's own budget is
+// untouched. A handler slow on every call, past the whole budget, is still disabled after five.
+// Recorded in `warden.log` for `warden_replayed` (CAL-2019).
 fn flooded(dir: String) {
     let net = Net.new()!
     var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world"), true)
@@ -1783,6 +1827,42 @@ fn flooded(dir: String) {
     assert(gone == steve_breaks, "{gone} of Steve's blocks broken, {steve_breaks} of his breaks heard")
     let anns = replied(mut rig, "execute if block 0 -60 6 minecraft:air")
     assert(anns.contains("passed"), "Ann's break: {anns}")
+    // Payloads on the warden's channel, a ping's call each, whose calls always run: once Steve's
+    // pass his quarter, what else he sent waits for a later tick, so the warden's time on him in a
+    // tick stays under his quarter and one call, and Ann's is heard as his wait. Each tick takes
+    // more of his, till all are heard, in the order he sent them.
+    warden_budget(mut rig, budget_of(pinging))
+    repaid(mut rig)
+    _ = warden_lines(mut rig)
+    let whole = u64.wrap(budget_of(pinging)) * 1000000
+    let many = 200usize
+    let (_, busy) = warden_spent(rig)
+    payloads(mut rig, steve, "steve", many)
+    payloads(mut rig, ann, "ann", 1)
+    let (_, busy_after) = warden_spent(rig)
+    var heard = warden_lines(mut rig)
+    let first = heard_payloads(heard, "steve").len()
+    assert(first >= 1 and first < many and heard_payloads(heard, "ann").len() == 1, "a flood of payloads, {first} of Steve's heard at once: {heard}")
+    assert(busy_after - busy < 2 * whole, "a flood of payloads took {busy_after - busy} ns at once, of a {whole} ns budget")
+    var ticks = 0
+    while heard_payloads(heard, "steve").len() < many {
+        assert(ticks < 400, "{heard_payloads(heard, "steve").len()} of Steve's {many} payloads heard in {ticks} ticks")
+        let (_, before) = warden_spent(rig)
+        rig.tick()
+        let (_, after) = warden_spent(rig)
+        assert(after - before < 2 * whole, "a tick of Steve's payloads took {after - before} ns, of a {whole} ns budget")
+        heard.extend(warden_lines(mut rig))
+        ticks += 1
+    }
+    var sent = List<String>()
+    for i in 0..many {
+        sent.push("payload steve {i}")
+    }
+    assert(heard_payloads(heard, "steve") == sent, "Steve's payloads, in {ticks} ticks: {heard}")
+    unharmed(rig, "a flood of payloads")
+    warden_budget(mut rig, budget_of(one))
+    repaid(mut rig)
+    _ = warden_lines(mut rig)
     // A completion slow on every call, four times the budget: each that runs is a fault, and the
     // fifth disables the warden. Steve owes what each ran past his quarter, so his next waits
     // some ticks.
@@ -1863,7 +1943,7 @@ fn wardens(prebuilt: String?, publish: String?) {
         let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
         make_dir_all(plugins.copy())!
         copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
-        build(dir.copy(), calx, "warden", WARDEN, "", false, caps: "\"events\", \"commands\"")
+        build(dir.copy(), calx, "warden", WARDEN, "", false, caps: "\"events\", \"commands\", \"modded_clients\"")
     }
     if let root = publish {
         copy_dir_all(plugins, join(root.copy(), "warden"))!

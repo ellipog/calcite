@@ -70,7 +70,7 @@ Em uma chamada net, o handle `Connection { raw: 0x0900000000000000 }` nomeia a c
 
 Substituições, envios, tarefas concluídas e remapeamentos são reunidos durante a chamada e aplicados à conexão quando ela retorna. Se a chamada retornar um status negativo ou parar com uma falha (fault), nada disso é aplicado, e o cliente de uma tarefa de configuração é recusado.
 
-Uma chamada net roda não importa quanto o cliente dela envie. Ela usa o orçamento para clientes do plugin em vez do orçamento do tick, e só é uma falha se ela sozinha passar do orçamento do tick. O tempo dela conta para o que os handlers de eventos desse cliente podem levar no tick: veja [Enxurradas](events.md#floods).
+Uma chamada net roda para cada pacote que o cliente dela envia. Ela usa o orçamento para clientes do plugin em vez do orçamento do tick, e só é uma falha se ela sozinha passar do orçamento do tick. O tempo dela conta para o que esse cliente pode levar no tick, e assim que as chamadas dele passam disso, os outros pacotes do cliente esperam, em ordem, por um tick posterior: veja [Enxurradas](events.md#floods).
 
 ## Capacidades e recursos {#capabilities-and-features}
 
