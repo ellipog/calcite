@@ -20,8 +20,9 @@ import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import server.chunk_jobs.{Ask, Done, IoGenReader, IoState, PendingWrites, Scanned, WRITE_HELD_BYTES, WRITE_WAIT_NS, Work, open_io_state, pending_read, step_io, writes_first_due}
 import server.log.{Entry}
-import std.fs.{exists, remove_dir_all, temp_dir}
+import std.fs.{exists, make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Net}
+import std.thread.{sleep}
 import storage.region.{Compression, unpack}
 import storage.regions.{RegionStorage, encode_tag, unpack_root}
 import storage.store.{RecordKind, RecordStore, StoreId}
@@ -62,6 +63,10 @@ impl IoLoopHarness {
 
     fn put_clear(mut self, pos: ChunkPos) {
         self.state.write(pos, none)
+    }
+
+    fn put_ready_at(mut self, pos: ChunkPos, bytes: own List<u8>, now: u64) {
+        _ = self.state.writes.put(pos, some(bytes), now)
     }
 
     fn send_gate(mut self) {
@@ -154,6 +159,10 @@ impl IoLoopHarness {
 
     fn next_gen_event(mut self) -> String? {
         return self.gen.next_event()
+    }
+
+    fn next_written(mut self) -> (List<i64>, List<i64>)? {
+        return self.gen.next_written()
     }
 
     fn next_done_closed(mut self) -> bool {
@@ -338,8 +347,23 @@ fn verify_take_ready_region(shadow: ShadowModel, prefer_largest: bool, got: List
     }
 }
 
+fn ready_by_search(pw: PendingWrites) -> (usize, usize) {
+    var n: usize = 0
+    var b: usize = 0
+    for (pos, bytes) in pw.list {
+        if pw.may_go(chunk_key(pos.x, pos.z)) {
+            n += 1
+            b += match bytes {
+                some(data) => data.len(),
+                none => 0,
+            }
+        }
+    }
+    return (n, b)
+}
+
 fn verify_model(pw: PendingWrites, shadow: ShadowModel, step: str) {
-    let (want_ready, want_ready_bytes) = pw.ready_by_search()
+    let (want_ready, want_ready_bytes) = ready_by_search(pw)
     check(pw.len() == shadow.held.len(), "{step}: len {pw.len()} != shadow {shadow.held.len()}")
     check(pw.ready_len() == want_ready, "{step}: ready_len {pw.ready_len()} != scan {want_ready}")
     check(pw.ready_len() == shadow.ready_at.len(), "{step}: ready_len {pw.ready_len()} != shadow {shadow.ready_at.len()}")
@@ -928,6 +952,120 @@ fn io_starts_held_on_encode_read_held() {
     remove_dir_all(dir)!
 }
 
+// Region-by-region flush under read pressure (`writes_first` -> `write_ready` -> `take_ready_region`
+// -> `flush_batch` -> `write_out`) reports the failed chunk keys in `GenIn.Written`'s `failed` list
+// when a region file is blocked by a directory, while leaving other regions held until after the
+// waiting read runs.
+fn io_region_flush_reports_failed_keys() {
+    let dir = temp_dir()!
+    make_dir_all("{dir}/r.1.0.mca")!
+    var h = IoLoopHarness.new(dir.copy())
+    let p_bad_a = ChunkPos { x: 32, z: 0 }
+    let p_bad_b = ChunkPos { x: 33, z: 0 }
+    let p_ok = ChunkPos { x: 64, z: 0 }
+    let key_bad_a = chunk_key(p_bad_a.x, p_bad_a.z)
+    let key_bad_b = chunk_key(p_bad_b.x, p_bad_b.z)
+    let key_ok = chunk_key(p_ok.x, p_ok.z)
+
+    // Hold two ready chunks in blocked region (1,0) at timestamp 0 and one ready chunk in healthy
+    // region (2,0) stamped far in the future (`3600 * WRITE_WAIT_NS`) so a single wait past
+    // `WRITE_WAIT_NS` makes only region (1,0) overdue regardless of runner scheduling jitter.
+    h.put_ready_at(p_bad_a, parked(p_bad_a, 5), 0)
+    h.put_ready_at(p_bad_b, parked(p_bad_b, 5), 0)
+    h.put_ready_at(p_ok, parked(p_ok, 5), WRITE_WAIT_NS * 3600)
+    check(h.writes_len() == 3 and h.ready_len() == 3, String("expected 3 held ready writes"))
+
+    // Cross `WRITE_WAIT_NS` for region (1,0) while region (2,0) stays non-overdue: loop-top
+    // `writes_first` fires with a read waiting and flushes only blocked region (1,0).
+    unsafe { sleep(1050000000) }
+    h.send_peek(ChunkPos { x: 0, z: 0 })
+    check(h.step(), String("expected overdue region flush step"))
+    check(h.writes_len() == 1, String("expected only blocked region (1,0) to flush"))
+    check(h.inbox_reads() == 1, String("expected waiting Ask.Peek to remain queued after one-region pass"))
+    let (keys_bad, failed_bad) = h.next_written() ?? panic("expected GenIn.Written from blocked region flush")
+    check(keys_bad.is_empty(), String("blocked region flush unexpectedly acknowledged succeeded keys"))
+    check(failed_bad.len() == 2, String("blocked region flush did not report both failed keys"))
+    var saw_a = false
+    var saw_b = false
+    for k in failed_bad {
+        if k == key_bad_a {
+            saw_a = true
+        } else if k == key_bad_b {
+            saw_b = true
+        }
+    }
+    check(saw_a and saw_b, String("blocked region flush failed list missing expected chunk keys"))
+
+    // Next step yields back to the waiting read (region (2,0) is still fresh < 1 s), then idle
+    // step flushes healthy region (2,0).
+    check(h.step(), String("expected waiting Ask.Peek to run"))
+    check(h.writes_len() == 1, String("healthy region (2,0) should still wait until after read"))
+    check(h.next_gen_event() == some(String("peek_nothing:0,0")), String("expected peek_nothing:0,0"))
+    check(h.step(), String("expected idle flush of healthy region (2,0)"))
+    check(h.writes_len() == 0 and exists("{dir}/r.2.0.mca"), String("healthy region (2,0) did not flush"))
+    let (keys_ok, failed_ok) = h.next_written() ?? panic("expected GenIn.Written from healthy region flush")
+    check(keys_ok.len() == 1 and keys_ok[0] == key_ok and failed_ok.is_empty(), String("healthy region flush ack mismatch"))
+
+    h.send_close()
+    check(h.step(), String("expected close"))
+    remove_dir_all(dir)!
+}
+
+// Pins the current bug (tracked for follow-up fix): a failed parking encode
+// (`Ask.Saved(_, _, none)`) is suppressed when an older held write for the same key exists in
+// `PendingWrites`, so the older bytes reach disk and are acknowledged as success by key while the
+// newer failed update is not retried. When no older held write exists for the key, the failed
+// parking encode reports the key in `failed`.
+fn io_failed_encode_swallowed_with_older_held_write() {
+    let dir = temp_dir()!
+    var h = IoLoopHarness.new(dir.copy())
+    let p_held = ChunkPos { x: 5, z: 5 }
+    let key_held = chunk_key(p_held.x, p_held.z)
+    let p_empty = ChunkPos { x: 6, z: 6 }
+    let key_empty = chunk_key(p_empty.x, p_empty.z)
+
+    // Hold an older write for p_held, then fail a newer parking encode for the same key.
+    h.send_write(p_held, chunk_with_start(p_held))
+    check(h.step(), String("expected older write for p_held"))
+    let empty_structures = parse_compound("\{starts: \{\}, References: \{\}\}")!
+    h.send_park_starts(p_held, empty_structures.copy())
+    check(h.step(), String("expected park_starts for p_held"))
+    h.send_saved(p_held, 1, none)
+    check(h.step(), String("expected failed Ask.Saved for p_held"))
+    check(h.next_written() == none, String("failed encode with older held write should be swallowed"))
+    check(h.writes_len() == 1, String("older held write should remain in PendingWrites"))
+
+    // Reads after the swallowed failure see the same older held bytes.
+    var r_mem = h.send_starts(p_held)
+    check(h.step(), String("expected in-memory starts read for p_held"))
+    let s_mem = r_mem.next() ?? panic("no in-memory starts reply for p_held")
+    check(s_mem.stored and not s_mem.failed and s_mem.fields != none, String("in-memory starts read failed"))
+
+    // Flushing writes those older bytes to disk and acknowledges key_held as succeeded.
+    var rf = h.send_flush()
+    check(h.step(), String("expected flush for p_held"))
+    check(rf.next() == some(true) and h.writes_len() == 0, String("flush did not drain p_held"))
+    let (keys_held, failed_held) = h.next_written() ?? panic("expected GenIn.Written after flush")
+    check(keys_held.len() == 1 and keys_held[0] == key_held and failed_held.is_empty(), String("older held write ack mismatch"))
+
+    var r_disk = h.send_starts(p_held)
+    check(h.step(), String("expected disk starts read for p_held"))
+    let s_disk = r_disk.next() ?? panic("no disk starts reply for p_held")
+    check(s_disk.stored and not s_disk.failed and s_disk.fields == s_mem.fields, String("disk starts differed from older held bytes"))
+
+    // Contrast: with no older held write for p_empty, a failed parking encode reports key_empty.
+    h.send_park_starts(p_empty, empty_structures)
+    check(h.step(), String("expected park_starts for p_empty"))
+    h.send_saved(p_empty, 2, none)
+    check(h.step(), String("expected failed Ask.Saved for p_empty"))
+    let (keys_empty, failed_empty) = h.next_written() ?? panic("expected GenIn.Written for unheld failed encode")
+    check(keys_empty.is_empty() and failed_empty.len() == 1 and failed_empty[0] == key_empty, String("unheld failed encode did not report failed key"))
+
+    h.send_close()
+    check(h.step(), String("expected close"))
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
     decisions()
     pending_model()
@@ -935,5 +1073,7 @@ pub fn main() {
     io_starts_from_held()
     io_starts_held_on_encode_read_held()
     io_loop_and_seal_ordering()
+    io_region_flush_reports_failed_keys()
+    io_failed_encode_swallowed_with_older_held_write()
     println("ok")
 }

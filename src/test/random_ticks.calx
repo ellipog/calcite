@@ -1,12 +1,157 @@
 /// Checks `world.random_ticks` (D318): `BlockRandom`, the level's `getBlockRandomPos`, against
-/// Java's `int` arithmetic worked out by hand from the same values.
+/// Java's `int` arithmetic worked out by hand from the same values; `Chunk.scan_random_ticks`
+/// against an unmasked 4,096-state-per-section reference across live, zero-bit, fluid-only,
+/// state-family transition, and disk-loaded chunks; `TapedRandom.next_int_below_48` including the
+/// rejection branch; and `Level.precipitate_resolved` parity against `Level.precipitate` on live,
+/// saved, and flat chunks across warm clear, freezing clear, snow, and rain weather.
 module test.random_ticks
 
-import world.random_ticks.{BlockRandom}
+import nbt.tag.{Tag as NbtTag}
+import random.legacy.{LegacyRandom}
+import random.taped.{TapedRandom}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries}
+import registry.registry.{Registry, Tag}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded, SavedChunk}
+import server.level.{Level, SPAWN_RADIUS}
+import std.palette.{PalettedContainer}
+import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, LoadCache}
+import world.biome_palette.{BiomeContainer}
+import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, Section}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL, UPDATE_KNOWN_SHAPE, UPDATE_SKIP_ON_PLACE}
+import world.pos.{ChunkPos}
+import world.precipitation.{Precipitation}
+import world.random_ticks.{BlockRandom, TickPlace}
+import world.tickets.{TicketType}
+import world.vibrations.{Carried}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+import worldgen.temperature.{Temperatures}
 
 fn check(got: String, want: String) {
     if got != want {
         panic("got {got}, want {want}")
+    }
+}
+
+fn check_bool(got: bool, what: str) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn motion_table() -> BlockStates {
+    var motion = List<i32>()
+    let entries = builtin_entries(5)
+    for name in ["stone", "grass_block", "dirt", "bedrock", "ice", "cauldron", "water_cauldron", "powder_snow_cauldron"] {
+        var found = false
+        for i in 0..entries.len() {
+            if full(entries[i].copy()).path == String(name) {
+                motion.push(i32.wrap(i))
+                found = true
+            }
+        }
+        if not found {
+            panic("no block {name}")
+        }
+    }
+    return BlockStates.new(motion.copy(), motion, 1)
+}
+
+fn make_context(table: BlockStates) -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: table.copy(), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn make_facts() -> Facts {
+    let plain = match Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+    var washed = List<i32>()
+    for name in ["air", "cave_air", "void_air", "water", "lava", "poppy"] {
+        washed.push(i32.wrap(plain.block(named(plain, name))))
+    }
+    var snow = List<i32>()
+    for name in ["snow", "snow_block", "powder_snow"] {
+        snow.push(i32.wrap(plain.block(named(plain, name))))
+    }
+    var blocks = registry(5, "block")
+    blocks.tags.push(Tag { name: full("washed_away_by_fluids"), values: washed })
+    blocks.tags.push(Tag { name: full("snow"), values: snow })
+    blocks.tags.push(Tag { name: full("enables_bubble_column_drag_down"), values: [i32.wrap(plain.block(named(plain, "magma_block")))] })
+    blocks.tags.push(Tag { name: full("enables_bubble_column_push_up"), values: [i32.wrap(plain.block(named(plain, "soul_sand")))] })
+    blocks.tags.push(Tag { name: full("nether_portal_frame"), values: [i32.wrap(plain.block(named(plain, "obsidian")))] })
+    blocks.tags.push(Tag { name: full("supports_crops"), values: [i32.wrap(plain.block(named(plain, "farmland")))] })
+    blocks.tags.push(Tag { name: full("supports_vegetation"), values: [i32.wrap(plain.block(named(plain, "grass_block"))), i32.wrap(plain.block(named(plain, "dirt")))] })
+    blocks.tags.push(Tag { name: full("prevents_nearby_leaf_decay"), values: [i32.wrap(plain.block(named(plain, "oak_log")))] })
+    var fires = List<i32>()
+    for name in ["fire", "soul_fire"] {
+        fires.push(i32.wrap(plain.block(named(plain, name))))
+    }
+    blocks.tags.push(Tag { name: full("fire"), values: fires })
+    blocks.tags.push(Tag { name: full("infiniburn_overworld"), values: [i32.wrap(plain.block(named(plain, "netherrack")))] })
+    blocks.tags.push(Tag { name: full("speleothems"), values: [i32.wrap(plain.block(named(plain, "pointed_dripstone")))] })
+    var fluids = registry(2, "fluid")
+    fluids.tags.push(Tag { name: full("water"), values: [1] })
+    fluids.tags.push(Tag { name: full("lava"), values: [2] })
+    fluids.tags.push(Tag { name: full("bubble_column_can_occupy"), values: [1] })
+    fluids.tags.push(Tag { name: full("swimmable"), values: [1] })
+    return match Facts.new(blocks, fluids, BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => f.default_state(b),
+        err(_) => panic("no block {name}"),
+    }
+}
+
+fn with_prop(f: Facts, state: u32, prop: str, value: str) -> u32 {
+    return match f.with_name(state, String(prop), String(value)) {
+        ok(s) => s,
+        err(_) => panic("state {state} has no {prop}={value}"),
+    }
+}
+
+fn with_int(f: Facts, state: u32, prop: str, value: i32) -> u32 {
+    return match f.with_int(state, String(prop), value) {
+        ok(s) => s,
+        err(_) => panic("state {state} has no {prop}={value}"),
     }
 }
 
@@ -29,7 +174,617 @@ fn block_random() {
     check(places(7, 0, 0, 0, 255, 3), "13,27,12 14,110,3 4,104,7 295853200")
 }
 
+// Independent unmasked reference: inspects all 4,096 positions of `sec` directly for block or
+// fluid random-tick flags without touching `Chunk.ticking_mask()`.
+fn section_has_ticking_unmasked(chunk: Chunk, table: BlockStates, sec: usize) -> bool {
+    for ly in 0..16 {
+        for lz in 0..16 {
+            for lx in 0..16 {
+                let st = chunk.section_block(sec, lx, ly, lz)
+                if st != AIR_STATE and (table.flags(st) & (RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING)) != 0u32 {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn assert_scan_matches_unmasked(chunk: Chunk, table: BlockStates, seeds: List<i32>, speeds: List<i32>) {
+    var sec_active = List<bool>()
+    for sec in 0usize..chunk.section_count() {
+        sec_active.push(section_has_ticking_unmasked(chunk, table, sec))
+    }
+    for seed in seeds {
+        for speed in speeds {
+            var ref_rng = BlockRandom { value: seed }
+            var ref_hits = String()
+            for sec in 0usize..chunk.section_count() {
+                if not sec_active[sec] {
+                    continue
+                }
+                for roll in 0..speed {
+                    let (lx, ly, lz) = ref_rng.next_pos(0, 0, 0, 15)
+                    let st = chunk.section_block(sec, lx, ly, lz)
+                    if st != AIR_STATE {
+                        let fl = table.flags(st)
+                        if (fl & (RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING)) != 0u32 {
+                            ref_hits.push_str("{sec}:{roll}:{lx},{ly},{lz}:{st}:{fl} ")
+                        }
+                    }
+                }
+            }
+            ref_hits.push_str("end={ref_rng.value}")
+
+            var got_rv = seed
+            var got_hits = String()
+            var cur_sec: usize = 0
+            var cur_roll = 0
+            while cur_sec < chunk.section_count() {
+                let (next_rv, hit_sec, hit_roll, lx, ly, lz, st, fl) = chunk.scan_random_ticks(table, cur_sec, cur_roll, speed, got_rv)
+                got_rv = next_rv
+                if hit_roll < 0 {
+                    break
+                }
+                got_hits.push_str("{hit_sec}:{hit_roll}:{lx},{ly},{lz}:{st}:{fl} ")
+                if hit_roll + 1 < speed {
+                    cur_sec = hit_sec
+                    cur_roll = hit_roll + 1
+                } else {
+                    cur_sec = hit_sec + 1
+                    cur_roll = 0
+                }
+            }
+            got_hits.push_str("end={got_rv}")
+            check(got_hits, ref_hits)
+        }
+    }
+}
+
+// Reconstructs a `Chunk` from serialized region-style NBT bytes via `ChunkData.parse_bytes` +
+// `Section.from` + `Chunk.of_with_empty`, exercising the disk-load path.
+fn roundtrip_disk_chunk(ctx: ChunkContext, chunk: Chunk) -> Chunk {
+    var raw = List<u8>()
+    let data = ChunkData.generated(ctx.format, ChunkPos { x: 0, z: 0 }, chunk, ChunkRest.empty(chunk.section_count()))
+    match data.write_bytes(ctx.format, mut raw) {
+        ok => {},
+        err(e) => panic("write_bytes failed: {e.message}"),
+    }
+    var cache = LoadCache.uncached()
+    var parsed = ChunkData.parse_bytes(ctx.format, ctx.min_section, ctx.sections, raw, mut cache) else panic("parse_bytes returned none")
+    let count = usize.wrap(ctx.sections)
+    var placed: List<Section?> = List<Section?>()
+    for _ in 0..count {
+        placed.push(none)
+    }
+    for j in 0..parsed.sections.len() {
+        let i = parsed.sections[j].y - ctx.min_section
+        if i >= 0 and usize.wrap(i) < count {
+            if let states = parsed.sections[j].blocks.take() {
+                if let biomes = parsed.sections[j].biomes.take() {
+                    placed[usize.wrap(i)] = some(Section.from(ctx.table, states, biomes))
+                }
+            }
+        }
+    }
+    var secs = List<Section?>()
+    var empty_biomes = List<u32>()
+    for i in 0..count {
+        match placed[i].take() {
+            some(s) => {
+                secs.push(some(s))
+                empty_biomes.push(0u32)
+            },
+            none => {
+                secs.push(none)
+                empty_biomes.push(ctx.format.plains)
+            },
+        }
+    }
+    return Chunk.of_with_empty(ctx.min_section * 16, secs, empty_biomes, ctx.table)
+}
+
+// Verifies `Chunk.scan_random_ticks` matches the unmasked 4,096-state-per-section reference across:
+// - direct single-entry zero-bit palettes (ticking, non-ticking, air), asserting bits == 0,
+// - a fluid-only ticking section (lava, FLUID_RANDOMLY_TICKING without RANDOMLY_TICKING),
+// - state families (leaves persistent/decaying, farmland, budding amethyst),
+// - blocks transitioning between ticking and non-ticking states,
+// - and a chunk loaded back from disk bytes.
+fn scan_random_ticks_unmasked_parity() {
+    let f = make_facts()
+    let table = motion_table()
+    let ctx = make_context(table)
+    let stone = named(f, "stone")
+    let dirt = named(f, "dirt")
+    let grass = named(f, "grass_block")
+    let lava = named(f, "lava")
+    let leaves_decay = with_prop(f, with_int(f, named(f, "oak_leaves"), "distance", 7), "persistent", "false")
+    let leaves_persist = with_prop(f, with_int(f, named(f, "oak_leaves"), "distance", 7), "persistent", "true")
+    let farmland_dry = with_int(f, named(f, "farmland"), "moisture", 0)
+    let farmland_wet = with_int(f, named(f, "farmland"), "moisture", 7)
+    let budding = named(f, "budding_amethyst")
+    let amethyst = named(f, "amethyst_block")
+
+    check_bool((table.flags(grass) & RANDOMLY_TICKING) != 0u32, "grass_block must be RANDOMLY_TICKING")
+    check_bool((table.flags(lava) & FLUID_RANDOMLY_TICKING) != 0u32, "lava must have FLUID_RANDOMLY_TICKING")
+    check_bool((table.flags(leaves_decay) & RANDOMLY_TICKING) != 0u32, "non-persistent oak_leaves at distance 7 must be RANDOMLY_TICKING")
+    check_bool((table.flags(leaves_persist) & RANDOMLY_TICKING) == 0u32, "persistent oak_leaves must not be RANDOMLY_TICKING")
+    check_bool((table.flags(farmland_dry) & RANDOMLY_TICKING) != 0u32, "farmland must be RANDOMLY_TICKING")
+    check_bool((table.flags(budding) & RANDOMLY_TICKING) != 0u32, "budding_amethyst must be RANDOMLY_TICKING")
+    check_bool((table.flags(amethyst) & RANDOMLY_TICKING) == 0u32, "amethyst_block must not be RANDOMLY_TICKING")
+
+    // Build sections directly so section 4 is a true 0-bit single-entry ticking palette and
+    // section 5 is a true 0-bit single-entry non-ticking stone palette.
+    let single_ticking = Section.from(table, PalettedContainer.new(grass, table.block_strategy()), BiomeContainer.new(0u32, table.biome_count()))
+    check_bool(single_ticking.states().bits() == 0, "single-entry ticking palette must have bits == 0")
+    let single_stone = Section.from(table, PalettedContainer.new(stone, table.block_strategy()), BiomeContainer.new(0u32, table.biome_count()))
+    check_bool(single_stone.states().bits() == 0, "single-entry non-ticking palette must have bits == 0")
+    let single_air = Section.new(table, 0u32)
+    check_bool(single_air.states().bits() == 0, "single-entry air palette must have bits == 0")
+
+    var secs = List<Section>()
+    for idx in 0..24 {
+        if idx == 4 {
+            secs.push(single_ticking.copy())
+        } else if idx == 5 {
+            secs.push(single_stone.copy())
+        } else {
+            secs.push(Section.new(table, 0u32))
+        }
+    }
+    var chunk = Chunk.of(-64, secs)
+
+    // Section 0 (y=-64..-49): mixed grass + stone.
+    _ = chunk.set_block(table, 3, -62, 5, stone)
+    _ = chunk.set_block(table, 7, -53, 12, grass)
+    // Section 1 (y=-48..-33): non-ticking stone only.
+    _ = chunk.set_block(table, 1, -46, 1, stone)
+    // Section 2 (y=-32..-17): fluid-only ticking section (lava + stone, zero RANDOMLY_TICKING blocks).
+    _ = chunk.set_block(table, 2, -30, 3, stone)
+    _ = chunk.set_block(table, 15, -32, 1, lava)
+    _ = chunk.set_block(table, 8, -24, 9, lava)
+    // Section 3 (y=-16..-1): leaves (decaying + persistent), farmland, and budding amethyst.
+    _ = chunk.set_block(table, 4, -12, 4, leaves_decay)
+    _ = chunk.set_block(table, 5, -12, 4, leaves_persist)
+    _ = chunk.set_block(table, 6, -12, 4, farmland_dry)
+    _ = chunk.set_block(table, 7, -12, 4, budding)
+    // Section 6 (y=32..47): single ticking block that will toggle between ticking and non-ticking states.
+    _ = chunk.set_block(table, 9, 35, 10, leaves_decay)
+
+    let seeds: List<i32> = [0, -123456789, 2147483647, 42, 999991]
+    let speeds: List<i32> = [1, 3, 7]
+
+    // 1. Live chunk with zero-bit ticking, zero-bit non-ticking, fluid-only, and state families.
+    assert_scan_matches_unmasked(chunk, table, seeds, speeds)
+
+    // 2. Same chunk loaded back from disk bytes (`parse_bytes` + `Section.from` + `Chunk.of_with_empty`).
+    let disk_chunk = roundtrip_disk_chunk(ctx, chunk)
+    check_bool(disk_chunk.section(4usize).states().bits() == 0, "disk-loaded single-entry ticking section must keep bits == 0")
+    assert_scan_matches_unmasked(disk_chunk, table, seeds, speeds)
+
+    // 3. State transitions on section 6: ticking <-> non-ticking across leaves, farmland, amethyst.
+    // Decaying leaves -> persistent leaves (section 6 becomes non-ticking).
+    _ = chunk.set_block(table, 9, 35, 10, leaves_persist)
+    check_bool(not section_has_ticking_unmasked(chunk, table, 6usize), "section 6 should have no ticking states after persistent leaves")
+    assert_scan_matches_unmasked(chunk, table, [0, 42], [1, 3])
+    // Persistent leaves -> farmland (section 6 becomes ticking again).
+    _ = chunk.set_block(table, 9, 35, 10, farmland_wet)
+    check_bool(section_has_ticking_unmasked(chunk, table, 6usize), "section 6 should tick with farmland")
+    assert_scan_matches_unmasked(chunk, table, [0, 42], [1, 3])
+    // Farmland -> dirt (non-ticking).
+    _ = chunk.set_block(table, 9, 35, 10, dirt)
+    check_bool(not section_has_ticking_unmasked(chunk, table, 6usize), "section 6 should not tick with dirt")
+    assert_scan_matches_unmasked(chunk, table, [0, 42], [1, 3])
+    // Dirt -> budding amethyst (ticking) -> amethyst block (non-ticking).
+    _ = chunk.set_block(table, 9, 35, 10, budding)
+    check_bool(section_has_ticking_unmasked(chunk, table, 6usize), "section 6 should tick with budding amethyst")
+    assert_scan_matches_unmasked(chunk, table, [0, 42], [1, 3])
+    _ = chunk.set_block(table, 9, 35, 10, amethyst)
+    check_bool(not section_has_ticking_unmasked(chunk, table, 6usize), "section 6 should not tick with amethyst block")
+    assert_scan_matches_unmasked(chunk, table, [0, 42], [1, 3])
+    println("ok 1 scan_random_ticks unmasked parity (live, disk, fluid, zero-bit, state transitions)")
+}
+
+// Verifies mid-pass section mutations preserve exact vanilla semantics:
+// 1. If roll 0 clears the last ticking block in section `s`, remaining rolls `1..speed` in `s`
+//    still advance `BlockRandom`.
+// 2. If a tick grows a ticking block into a higher section `s + 1` (CAL-1394), `s + 1` ticks in
+//    the same pass.
+fn scan_random_ticks_dynamic_mask() {
+    let f = make_facts()
+    let table = motion_table()
+    let stone = named(f, "stone")
+    let grass = named(f, "grass_block")
+    var chunk = Chunk.new(table, 0, 4, 0u32)
+    // Seed 0 roll 0 hits (7, 11, 12) in section 0.
+    _ = chunk.set_block(table, 7, 11, 12, grass)
+    let speed = 3
+    let (rv1, hit_sec, hit_roll, lx, ly, lz, st, _) = chunk.scan_random_ticks(table, 0usize, 0, speed, 0)
+    if hit_sec != 0usize or hit_roll != 0 or lx != 7 or ly != 11 or lz != 12 or st != grass {
+        panic("expected first hit at (0, 0, 7, 11, 12)")
+    }
+    // Clear the only ticking block in section 0 AND grow a ticking block into section 1 at roll 0 of sec 1.
+    _ = chunk.set_block(table, 7, 11, 12, stone)
+    if section_has_ticking_unmasked(chunk, table, 0usize) {
+        panic("section 0 should no longer have any ticking block")
+    }
+    var expected_rng = BlockRandom { value: 0 }
+    _ = expected_rng.next_pos(0, 0, 0, 15)
+    _ = expected_rng.next_pos(0, 0, 0, 15)
+    _ = expected_rng.next_pos(0, 0, 0, 15)
+    let (s1x, s1y, s1z) = expected_rng.next_pos(0, 0, 0, 15)
+    let rv_after_s1_r0 = expected_rng.value
+    _ = expected_rng.next_pos(0, 0, 0, 15)
+    _ = expected_rng.next_pos(0, 0, 0, 15)
+    let rv_final = expected_rng.value
+
+    _ = chunk.set_block(table, s1x, 16 + s1y, s1z, grass)
+    let (rv2, hs2, hr2, lx2, ly2, lz2, st2, _) = chunk.scan_random_ticks(table, 0usize, 1, speed, rv1)
+    if hs2 != 1usize or hr2 != 0 or lx2 != s1x or ly2 != s1y or lz2 != s1z or st2 != grass or rv2 != rv_after_s1_r0 {
+        panic("expected CAL-1394 hit in newly ticking section 1 after finishing section 0 rolls: got sec={hs2} roll={hr2} rv={rv2} want_rv={rv_after_s1_r0}")
+    }
+    let (rv3, _, hr3, _, _, _, _, _) = chunk.scan_random_ticks(table, 1usize, 1, speed, rv2)
+    if hr3 != -1 or rv3 != rv_final {
+        panic("expected remaining section 1 rolls to finish cleanly: got hr={hr3} rv={rv3} want_rv={rv_final}")
+    }
+    println("ok 2 scan_random_ticks dynamic mask")
+}
+
+// Verifies `TapedRandom.next_int_below_48` matches `LegacyRandom.next_int_below(48)` and generic
+// `TapedRandom.next_int_below(48)` on every draw, including a known raw seed that forces the
+// rejection-sampling branch on its very first step.
+fn next_int_below_48_parity() {
+    // Constructed via modular inverse of 0x5DEECE66D mod 2^48 so step 1 yields sample=2147483630,
+    // where sample - (sample % 48) + 47 overflows i32 negative and must reject.
+    let reject_raw: i64 = 108816619039782
+    let step1 = (reject_raw * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+    let sample1 = i32.wrap(step1 >> 17)
+    check_bool(sample1 - (sample1 % 48) + 47 < 0, "reject_raw must force the rejection branch on step 1")
+
+    var legacy_rej = LegacyRandom.from_raw(reject_raw)
+    var gen_untaped = TapedRandom.new(0)
+    gen_untaped.set_raw_seed_untaped(reject_raw)
+    var fast_untaped = TapedRandom.new(0)
+    fast_untaped.set_raw_seed_untaped(reject_raw)
+    var fast_taped = TapedRandom.new(0)
+    fast_taped.set_raw_seed_untaped(reject_raw)
+    fast_taped.tape(String("rej"))
+    var gen_taped = TapedRandom.new(0)
+    gen_taped.set_raw_seed_untaped(reject_raw)
+    gen_taped.tape(String("rej"))
+
+    let r_leg = legacy_rej.next_int_below(48)
+    let r_gen = gen_untaped.next_int_below(48)
+    let r_fast = fast_untaped.next_int_below_48()
+    let r_ftaped = fast_taped.next_int_below_48()
+    let r_gtaped = gen_taped.next_int_below(48)
+    if r_leg != r_gen or r_leg != r_fast or r_leg != r_ftaped or r_leg != r_gtaped {
+        panic("rejection draw mismatch: leg={r_leg} gen={r_gen} fast={r_fast} ftaped={r_ftaped} gtaped={r_gtaped}")
+    }
+    if fast_untaped.raw_seed_if_untaped() != some(legacy_rej.raw_seed()) or gen_untaped.raw_seed_if_untaped() != some(legacy_rej.raw_seed()) {
+        panic("rejection final raw_seed mismatch")
+    }
+    if fast_taped.take_lines() != gen_taped.take_lines() {
+        panic("rejection taped lines mismatch")
+    }
+
+    let seeds: List<i64> = [0, 1, 20261103, -987654321, 0x7FFFFFFF0000]
+    for s in seeds {
+        var legacy = LegacyRandom.new(s)
+        var untaped = TapedRandom.new(s)
+        var taped = TapedRandom.new(s)
+        taped.tape(String("test"))
+        for i in 0..5000 {
+            let a = legacy.next_int_below(48)
+            let b = untaped.next_int_below_48()
+            let c = taped.next_int_below_48()
+            if a != b or a != c {
+                panic("seed {s} draw {i}: legacy={a} untaped={b} taped={c}")
+            }
+        }
+        if untaped.raw_seed_if_untaped() != some(legacy.raw_seed()) {
+            panic("seed {s}: final raw_seed mismatch")
+        }
+    }
+    println("ok 3 next_int_below_48 parity (including rejection branch)")
+}
+
+fn event_tagged(level: mut Level) {
+    let vibrating: List<str> = ["block_attach", "block_change", "block_close", "block_destroy", "block_detach", "block_open", "block_place", "block_activate", "block_deactivate", "bounce", "container_close", "container_open", "drink", "eat", "elytra_glide", "entity_damage", "entity_die", "entity_dismount", "entity_interact", "entity_mount", "entity_place", "entity_action", "equip", "explode", "fluid_pickup", "fluid_place", "hit_ground", "instrument_play", "item_interact_finish", "lightning_strike", "note_block_play", "prime_fuse", "projectile_land", "projectile_shoot", "shear", "splash", "step", "swim", "teleport", "unequip", "resonate_1", "resonate_2", "resonate_3", "resonate_4", "resonate_5", "resonate_6", "resonate_7", "resonate_8", "resonate_9", "resonate_10", "resonate_11", "resonate_12", "resonate_13", "resonate_14", "resonate_15", "flap"]
+    let sneaking: List<str> = ["hit_ground", "projectile_shoot", "step", "swim", "item_interact_start", "item_interact_finish"]
+    let shrieker: List<str> = ["sculk_sensor_tendrils_clicking"]
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        if names[i] == "game_event" {
+            for (tag, values) in [("vibrations", vibrating.copy()), ("shrieker_can_listen", shrieker.copy()), ("ignore_vibrations_sneaking", sneaking.copy())] {
+                var ids = List<i32>()
+                for v in values {
+                    ids.push(r.id(full(String(v))) ?? panic("no game event {v}"))
+                }
+                r.tags.push(Tag { name: full(String(tag)), values: ids })
+            }
+        }
+        builtin.push(r)
+    }
+    level.shared_items = some(Shared(ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin }))))
+}
+
+fn flat_chunk(table: BlockStates) -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, table)
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+fn build_saved_precip_chunk(f: Facts, table: BlockStates) -> SavedChunk {
+    var base = flat_chunk(table).chunk.copy()
+    _ = base.set_block(table, 2, -61, 2, f.ids.water_state)
+    _ = base.set_block(table, 12, -60, 12, named(f, "cauldron"))
+    return SavedChunk { chunk: base.into_shared(), sources: none, sky: [], block: [], lighted: true, whole: true }
+}
+
+fn make_precip_level(f: Facts, table: BlockStates, seed: i64) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk(table))
+    level.open(none, make_context(table), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    let saved_pos = ChunkPos { x: 0, z: 1 }
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            let p = ChunkPos { x: x, z: z }
+            if p == saved_pos {
+                check_bool(level.read_chunk(p, [], Loaded.Saved(build_saved_precip_chunk(f, table)), []), "saved chunk wasn't asked for")
+            } else {
+                check_bool(level.read_chunk(p, [], Loaded.Generate, []), "spawn chunk wasn't asked for")
+            }
+        }
+    }
+    check_bool(level.full_around(spawn, SPAWN_RADIUS), "spawn isn't full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    event_tagged(mut level)
+    let quiet = UPDATE_KNOWN_SHAPE | UPDATE_SKIP_ON_PLACE
+    // Live chunk (0, 0): water by land, 3x3 water pool, grass at (4, -61, 2), cauldrons, sculk sensor.
+    check_bool(level.set_block(2, -61, 2, f.ids.water_state, quiet), "live water")
+    for x in 6..9 {
+        for z in 6..9 {
+            check_bool(level.set_block(x, -61, z, f.ids.water_state, quiet), "live pool")
+        }
+    }
+    check_bool(level.set_block(12, -60, 12, named(f, "cauldron"), quiet), "live cauldron 1")
+    check_bool(level.set_block(14, -60, 12, named(f, "water_cauldron"), quiet), "live water cauldron")
+    check_bool(level.set_block(12, -60, 15, named(f, "sculk_sensor"), UPDATE_ALL), "live sensor")
+    // Chunk (1, 0) stays unmodified `Body.Flat`; chunk (0, 1) stays unmodified `Body.Saved`.
+    var rng = level.lend_random()
+    rng.set_seed(seed)
+    level.give_back_random(rng)
+    return level
+}
+
+fn unknown_summary(level: Level, chunks: List<ChunkPos>) -> String {
+    var out = String()
+    for p in chunks {
+        out.push_str("{p.x},{p.z}:")
+        for t in level.dm.tickets.tickets_at(p.pack()) {
+            if t.kind == TicketType.Unknown {
+                out.push_str("{t.level},")
+            }
+        }
+        out.push_str(";")
+    }
+    return out
+}
+
+fn vibration(level: Level, x: i32, y: i32, z: i32) -> String {
+    let NbtTag.Compound(tags) = level.block_entity_tag(x, y, z) ?? NbtTag.End else return String("-")
+    if not tags.contains("listener") {
+        return String("-")
+    }
+    let carried = Carried.from_tag(tags["listener"].copy())
+    var taken = carried.selector.chosen
+    if carried.current != none {
+        taken = carried.current
+    }
+    let v = taken else return String("-")
+    return if v.source == none { "{v.event} by nothing" } else { "{v.event} by something" }
+}
+
+fn level_events_summary(level: mut Level) -> String {
+    var out = String()
+    for ev in level.take_events() {
+        out.push_str("{ev.kind}@{ev.x},{ev.y},{ev.z}:{ev.data};")
+    }
+    return out
+}
+
+fn level_random_raw(level: mut Level) -> i64 {
+    let r = level.lend_random()
+    let s = r.raw_seed_if_untaped() else panic("level random must be untaped")
+    level.give_back_random(r)
+    return s
+}
+
+// Primes 3 distinct chunks `(2,0), (2,1), (2,2)` into the 4-slot `asked_chunks` cache so that a
+// subsequent `ask_chunk(pos)` + `ask_biomes(x >> 2, z >> 2)` (2 distinct statuses) evicts `(2,0)`
+// from the 4-slot cache, while omitting `ask_biomes` leaves `(2,0)` cached in slot 3.
+fn prime_cache_for_ask_check(level: mut Level) {
+    level.tick_tickets()
+    level.tick_tickets()
+    level.clear_reads()
+    _ = level.spawn_state(32, -60, 0)
+    _ = level.spawn_state(32, -60, 16)
+    _ = level.spawn_state(32, -60, 32)
+    level.take_reads()
+    level.tick_tickets()
+    level.tick_tickets()
+}
+
+fn compare_precip_call(label: str, old_lvl: mut Level, new_lvl: mut Level, p: Precipitation, env: Shared<Env>, clim: Shared<Temperatures>, x: i32, z: i32, repeats: i32, check_sensor: bool) {
+    let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+    let k = pos.pack()
+    let probe_chunks: List<ChunkPos> = [pos, ChunkPos { x: 2, z: 0 }, ChunkPos { x: 2, z: 1 }, ChunkPos { x: 2, z: 2 }]
+
+    // First call checks chunk-ask AND biome-ask eviction parity on fresh 3-slot primed cache.
+    prime_cache_for_ask_check(mut old_lvl)
+    prime_cache_for_ask_check(mut new_lvl)
+
+    old_lvl.precipitate(p, x, z)
+    let new_flag = new_lvl.precipitate_resolved(p, some(env.copy()), some(clim.copy()), pos, k, x, z)
+    let old_flag = old_lvl.has_drops() or old_lvl.has_events()
+    if old_flag != new_flag {
+        panic("{label}: flush flag mismatch old={old_flag} new={new_flag}")
+    }
+
+    let old_snap = old_lvl.asked_chunks_snapshot()
+    let new_snap = new_lvl.asked_chunks_snapshot()
+    if old_snap != new_snap {
+        panic("{label}: asked_chunks snapshot mismatch\nold={old_snap}\nnew={new_snap}")
+    }
+
+    let old_waiting = old_lvl.reads_waiting()
+    let new_waiting = new_lvl.reads_waiting()
+    if old_waiting != new_waiting {
+        panic("{label}: reads_waiting mismatch old={old_waiting} new={new_waiting}")
+    }
+    // Probe `(2, 0)` (oldest primed slot): misses iff `ask_biomes` ran alongside `ask_chunk`.
+    _ = old_lvl.spawn_state(32, -60, 0)
+    _ = new_lvl.spawn_state(32, -60, 0)
+    let old_after_probe = old_lvl.reads_waiting()
+    let new_after_probe = new_lvl.reads_waiting()
+    if old_after_probe != new_after_probe {
+        panic("{label}: biome-ask cache eviction mismatch old={old_after_probe} new={new_after_probe}")
+    }
+    // Verify `(2, 0)` actually was evicted on our tested chunks (both `ask_chunk` and `ask_biomes` ran).
+    if new_after_probe != new_waiting + 1usize {
+        panic("{label}: expected biome ask to evict primed slot (2,0), before={new_waiting} after={new_after_probe}")
+    }
+
+    old_lvl.take_reads()
+    new_lvl.take_reads()
+    check(unknown_summary(new_lvl, probe_chunks), unknown_summary(old_lvl, probe_chunks))
+
+    for _ in 1..repeats {
+        old_lvl.precipitate(p, x, z)
+        _ = new_lvl.precipitate_resolved(p, some(env.copy()), some(clim.copy()), pos, k, x, z)
+    }
+
+    // Compare blocks across the column `y = -62..-57` and immediate neighbors.
+    for dy in -62..-57 {
+        let a = old_lvl.spawn_state(x, dy, z)
+        let b = new_lvl.spawn_state(x, dy, z)
+        if a != b {
+            panic("{label}: block mismatch at ({x},{dy},{z}) old={a} new={b}")
+        }
+    }
+    check(level_events_summary(mut new_lvl), level_events_summary(mut old_lvl))
+    if old_lvl.has_drops() != new_lvl.has_drops() {
+        panic("{label}: has_drops mismatch")
+    }
+    if check_sensor {
+        check(vibration(new_lvl, 12, -60, 15), vibration(old_lvl, 12, -60, 15))
+    }
+    let old_rng = level_random_raw(mut old_lvl)
+    let new_rng = level_random_raw(mut new_lvl)
+    if old_rng != new_rng {
+        panic("{label}: random state mismatch old={old_rng} new={new_rng}")
+    }
+}
+
+// Verifies `Level.precipitate_resolved` matches `Level.precipitate` on live, saved, and flat chunks
+// across warm clear weather (early return), freezing clear weather (ice freezing), snow (snow
+// layers + powder snow cauldron + game event), and rain (water cauldron + game event).
+fn precipitate_resolved_parity() {
+    let f = make_facts()
+    let table = motion_table()
+    let p = match Precipitation.new(f) {
+        ok(made) => made,
+        err(e) => panic("the precipitation: {e}"),
+    }
+    let shared_env = Shared(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    let warm = Shared(Temperatures.of([0.8f32], [false], [true]))
+    let cold = Shared(Temperatures.of([-0.5f32], [false], [true]))
+
+    var old_lvl = make_precip_level(f, table, 777123)
+    var new_lvl = make_precip_level(f, table, 777123)
+
+    // 1. Warm clear weather (hits early return): live (0,0), saved (0,1), flat (1,0).
+    old_lvl.climate = some(warm.copy())
+    new_lvl.climate = some(warm.copy())
+    old_lvl.place = TickPlace { raining: false, max_snow: 3 }
+    new_lvl.place = TickPlace { raining: false, max_snow: 3 }
+    compare_precip_call("warm_clear_flat", mut old_lvl, mut new_lvl, p, shared_env, warm, 18, 2, 1, false)
+    compare_precip_call("warm_clear_saved", mut old_lvl, mut new_lvl, p, shared_env, warm, 2, 18, 1, false)
+    compare_precip_call("warm_clear_live", mut old_lvl, mut new_lvl, p, shared_env, warm, 2, 2, 1, false)
+    check_bool(new_lvl.spawn_state(2, -61, 2) == f.ids.water_state, "warm clear weather must not freeze water")
+
+    // 2. Freezing clear weather: must NOT early-return; freezes water by land on both live and saved chunks.
+    old_lvl.climate = some(cold.copy())
+    new_lvl.climate = some(cold.copy())
+    old_lvl.place = TickPlace { raining: false, max_snow: 3 }
+    new_lvl.place = TickPlace { raining: false, max_snow: 3 }
+    compare_precip_call("cold_clear_flat", mut old_lvl, mut new_lvl, p, shared_env, cold, 20, 2, 1, false)
+    compare_precip_call("cold_clear_saved_water", mut old_lvl, mut new_lvl, p, shared_env, cold, 2, 18, 1, false)
+    compare_precip_call("cold_clear_live_water", mut old_lvl, mut new_lvl, p, shared_env, cold, 2, 2, 1, false)
+    compare_precip_call("cold_clear_live_pool", mut old_lvl, mut new_lvl, p, shared_env, cold, 7, 7, 1, false)
+    check_bool(new_lvl.spawn_state(2, -61, 2) == f.default_state(f.ids.ice), "freezing clear must freeze live water by land")
+    check_bool(new_lvl.spawn_state(2, -61, 18) == f.default_state(f.ids.ice), "freezing clear must freeze saved water by land")
+    check_bool(new_lvl.spawn_state(7, -61, 7) == f.ids.water_state, "freezing clear must leave pool center liquid")
+    check_bool(new_lvl.spawn_state(20, -60, 2) == AIR_STATE, "freezing clear must not lay snow")
+
+    // 3. Snow (raining + cold) on a fresh level pair so chunk (0, 1) starts unmodified `Body.Saved`.
+    var old_snow = make_precip_level(f, table, 888234)
+    var new_snow = make_precip_level(f, table, 888234)
+    old_snow.climate = some(cold.copy())
+    new_snow.climate = some(cold.copy())
+    old_snow.place = TickPlace { raining: true, max_snow: 3 }
+    new_snow.place = TickPlace { raining: true, max_snow: 3 }
+    compare_precip_call("snow_flat", mut old_snow, mut new_snow, p, shared_env, cold, 20, 4, 4, false)
+    compare_precip_call("snow_saved_grass", mut old_snow, mut new_snow, p, shared_env, cold, 4, 18, 4, false)
+    compare_precip_call("snow_live_grass", mut old_snow, mut new_snow, p, shared_env, cold, 4, 2, 4, false)
+    compare_precip_call("snow_live_cauldron", mut old_snow, mut new_snow, p, shared_env, cold, 12, 12, 300, true)
+    check_bool(new_snow.spawn_state(4, -60, 2) == with_int(f, f.default_state(f.ids.snow), "layers", 3), "snow layers must reach max_snow=3")
+    check_bool(new_snow.spawn_state(4, -60, 18) == with_int(f, f.default_state(f.ids.snow), "layers", 3), "saved chunk snow layers must reach max_snow=3")
+    check_bool(new_snow.spawn_state(20, -60, 4) == with_int(f, f.default_state(f.ids.snow), "layers", 3), "flat chunk snow layers must reach 3")
+    check_bool(new_snow.spawn_state(12, -60, 12) == with_int(f, named(f, "powder_snow_cauldron"), "level", 3), "live cauldron must fill with powder snow")
+    check(vibration(new_snow, 12, -60, 15), "minecraft:block_change by nothing")
+
+    var old_snow_saved_c = make_precip_level(f, table, 888235)
+    var new_snow_saved_c = make_precip_level(f, table, 888235)
+    old_snow_saved_c.climate = some(cold.copy())
+    new_snow_saved_c.climate = some(cold.copy())
+    old_snow_saved_c.place = TickPlace { raining: true, max_snow: 3 }
+    new_snow_saved_c.place = TickPlace { raining: true, max_snow: 3 }
+    compare_precip_call("snow_saved_cauldron", mut old_snow_saved_c, mut new_snow_saved_c, p, shared_env, cold, 12, 28, 300, false)
+    check_bool(new_snow_saved_c.spawn_state(12, -60, 28) == with_int(f, named(f, "powder_snow_cauldron"), "level", 3), "saved cauldron must fill with powder snow")
+
+    // 4. Rain (raining + warm): water cauldron fill on fresh live + saved + flat chunks.
+    var old_rain = make_precip_level(f, table, 998877)
+    var new_rain = make_precip_level(f, table, 998877)
+    old_rain.climate = some(warm.copy())
+    new_rain.climate = some(warm.copy())
+    old_rain.place = TickPlace { raining: true, max_snow: 3 }
+    new_rain.place = TickPlace { raining: true, max_snow: 3 }
+    compare_precip_call("rain_flat", mut old_rain, mut new_rain, p, shared_env, warm, 18, 2, 5, false)
+    compare_precip_call("rain_saved_cauldron", mut old_rain, mut new_rain, p, shared_env, warm, 12, 28, 300, false)
+    compare_precip_call("rain_live_cauldron", mut old_rain, mut new_rain, p, shared_env, warm, 12, 12, 300, true)
+    check_bool(new_rain.spawn_state(12, -60, 12) == with_int(f, named(f, "water_cauldron"), "level", 3), "live cauldron must fill with water in rain")
+    check_bool(new_rain.spawn_state(12, -60, 28) == with_int(f, named(f, "water_cauldron"), "level", 3), "saved cauldron must fill with water in rain")
+    check(vibration(new_rain, 12, -60, 15), "minecraft:block_change by nothing")
+    println("ok 4 precipitate_resolved parity (live, saved, flat x warm/cold clear, snow, rain)")
+}
+
 pub fn main() {
     block_random()
+    scan_random_ticks_unmasked_parity()
+    scan_random_ticks_dynamic_mask()
+    next_int_below_48_parity()
+    precipitate_resolved_parity()
     println("ok")
 }
