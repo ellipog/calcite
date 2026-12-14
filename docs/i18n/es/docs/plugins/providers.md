@@ -126,6 +126,8 @@ Las órdenes que se aplican al volver la llamada van en el orden de sus últimas
 
 Cuando ningún plugin reclama ya un tipo, u otro plugin se queda con él, sus mobs sueltan el objetivo que el plugin les dio al empezar el siguiente tick; hasta entonces, un plugin desactivado durante el tick conserva su reclamación, sin órdenes. Los efectos que dio un plugin persisten, como los deja `/effect give`.
 
+Ninguna de las dos llamadas puede llamar a un servicio: `service_call` devuelve `denied`.
+
 ## Proveedores {#providers}
 
 Cada proveedor indica la característica que necesita. Un plugin puede comprobar una característica con `has_feature` antes de depender de ella.
