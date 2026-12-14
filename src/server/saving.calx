@@ -35,12 +35,13 @@ import std.time.{Instant, Timestamp}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
 import server.chunk_jobs.{ChunkContext, ChunkGate, Whole, journal_bytes_cached}
+import server.entity_io.{EntityGate}
 import storage.chunk.{SaveCache}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
 import storage.rescue.{Journal, JournalSetup, remove_journals, spatial_key}
 import storage.saved.{SavedFiles}
-import storage.world.{gzipped, join, replace_file, save_level_in}
+import storage.world.{gzipped, join, replace_file, save_level_in_checked}
 import world.pos.{ChunkPos}
 
 /// Something to save.
@@ -94,7 +95,7 @@ impl SaverFlush {
 enum Ask {
     Live(Save, u64)
     Open(JournalSetup)
-    Snapshot(u64, List<Save>, List<Save>)
+    Snapshot(u64, u64, List<Save>, List<Save>)
     Base
     StopGate(u64)
     Clean
@@ -102,6 +103,11 @@ enum Ask {
     // and the files, for the crash keeper, which waits for it (CAL-1044). It isn't counted among
     // the saves handed over.
     Barrier(Sender<bool>)
+    // After flushing what came before, forwards `FlushUpTo(limit, to)` to each chunk gate if the
+    // journal synced without failure (or replies `false` if failed), for frozen-tick autosave
+    // probes where `world.game_time` cannot advance to `at + 1` (CAL-1761, CAL-1945). Not counted
+    // among the saves handed over.
+    FlushGates(u64, List<Sender<bool>>)
     // How the chunks of the region folder named are saved, for the journal's chunks; and the
     // chunks' records of the tick given and before to let go of, as they're on the disk, with
     // whether the journal holds no file but its own after (CAL-1945).
@@ -109,6 +115,8 @@ enum Ask {
     Prune(u64, Sender<bool>)
     // A level's chunk IO thread, told after each batch how far the journal is on the disk.
     Gate(ChunkGate)
+    // A level's entity IO thread, told after each atomic batch how far the journal is on the disk.
+    EntityGate(EntityGate)
     // What's handed over from here to `Release` is one group, `Saving.hold`: the saver waits for
     // all of it before it writes (CAL-909). Neither is counted among the saves handed over.
     Hold
@@ -125,6 +133,7 @@ struct Saver {
     coalesce: bool
     asks: Receiver<Ask>
     done: Sender<List<Entry>>
+    journal_durable: Sender<u64>
     waker: Waker
     journal: Journal? = none
     // The journal's folder, and how each region folder's chunks are saved (CAL-1040).
@@ -135,6 +144,9 @@ struct Saver {
     // they were last told its batches are on the disk up to (CAL-1040).
     gates: List<ChunkGate> = List<ChunkGate>()
     told: u64 = 0
+    // The levels' entity IO threads, gated behind atomic rescue-journal batch sequence (CAL-1761).
+    entity_gates: List<EntityGate> = List<EntityGate>()
+    told_entity: u64 = 0
     // The server's locale, for the lines the saver writes itself, as the journal's setup gives it.
     locale: Locale = Locale.En
     // Whether a save to a file the journal holds logged a failure since it opened: the journal
@@ -230,6 +242,9 @@ impl Saver {
         var entries = List<(String, u64, List<u8>)>()
         var held = Deque<(Ask, bool)>()
         var tick: u64 = 0
+        var first_tick: u64 = 0
+        var entity_seq: u64 = 0
+        var first_entity_seq: u64 = 0
         while let ask = asks.pop_first() {
             match ask {
                 Ask.Live(save, t) => {
@@ -239,18 +254,34 @@ impl Saver {
                             entries.push(e)
                             journaled = true
                         }
-                        tick = t
+                        if t > 0 and (first_tick == 0 or t < first_tick) {
+                            first_tick = t
+                        }
+                        if t > tick {
+                            tick = t
+                        }
                     }
                     held.push_last((Ask.Live(save, t), journaled))
                 },
-                Ask.Snapshot(t, saves, live) => {
+                Ask.Snapshot(t, seq, saves, live) => {
                     for s in saves {
                         if let e = self.entry(s, t) {
                             entries.push(e)
                         }
                     }
-                    tick = t
-                    held.push_last((Ask.Snapshot(t, [], []), false))
+                    if t > 0 and (first_tick == 0 or t < first_tick) {
+                        first_tick = t
+                    }
+                    if t > tick {
+                        tick = t
+                    }
+                    if seq > 0 and (first_entity_seq == 0 or seq < first_entity_seq) {
+                        first_entity_seq = seq
+                    }
+                    if seq > entity_seq {
+                        entity_seq = seq
+                    }
+                    held.push_last((Ask.Snapshot(t, seq, [], []), false))
                     // Process the attached files as ordinary saves, in order, before
                     // any later request (including a crash-keeper barrier).
                     var files = live
@@ -259,9 +290,13 @@ impl Saver {
                     }
                 },
                 Ask.Open(setup) => {
-                    _ = self.flush(tick, entries, held)
+                    _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
                     var lines = List<Entry>()
                     self.rescue = setup.folder.copy()
                     self.locale = setup.locale
@@ -270,6 +305,8 @@ impl Saver {
                     // anew, as the clean before it let every one go (CAL-1054).
                     self.gates = List<ChunkGate>()
                     self.told = 0
+                    self.entity_gates = List<EntityGate>()
+                    self.told_entity = 0
                     self.journal = some(Journal.open(setup, self.world.copy(), mut lines))
                     if not lines.is_empty() {
                         self.failed = true
@@ -277,9 +314,13 @@ impl Saver {
                     self.reply(lines)
                 },
                 Ask.Base => {
-                    _ = self.flush(tick, entries, held)
+                    _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
                     var lines = List<Entry>()
                     if not self.failed {
                         if let j = self.journal.take() {
@@ -291,14 +332,48 @@ impl Saver {
                     self.reply(lines)
                 },
                 Ask.Barrier(to) => {
-                    _ = self.flush(tick, entries, held)
+                    let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
                     var reply = to
-                    reply.send(true)
+                    reply.send(flushed_ok and not self.failed)
+                },
+                Ask.FlushGates(limit, senders) => {
+                    let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+                    entries = []
+                    held = Deque<(Ask, bool)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
+                    let good = flushed_ok and not self.failed
+                    var out = senders
+                    out.reverse()
+                    var idx: usize = 0
+                    while let to = out.pop() {
+                        if good and idx < self.gates.len() {
+                            self.gates[idx].flush_up_to(limit, to)
+                        } else {
+                            var reply = to
+                            reply.send(good)
+                        }
+                        idx += 1
+                    }
                 },
                 Ask.Gate(g) => {
                     self.gates.push(g)
+                    if held.is_empty() {
+                        self.reply([])
+                    } else {
+                        held.push_last((Ask.Hold, false))
+                    }
+                },
+                Ask.EntityGate(g) => {
+                    self.entity_gates.push(g)
                     if held.is_empty() {
                         self.reply([])
                     } else {
@@ -314,9 +389,13 @@ impl Saver {
                     }
                 },
                 Ask.Prune(t, to) => {
-                    _ = self.flush(tick, entries, held)
+                    _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
                     var lines = List<Entry>()
                     var only_its_own = false
                     if not self.failed {
@@ -347,9 +426,13 @@ impl Saver {
                 },
                 Ask.Hold | Ask.Release => {},
                 Ask.FailNextJournalSync => {
-                    _ = self.flush(tick, entries, held)
+                    _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
                     if let j = self.journal.take() {
                         var journal = j
                         journal.fail_next_sync()
@@ -357,18 +440,26 @@ impl Saver {
                     }
                 },
                 Ask.StopGate(stop_tick) => {
-                    _ = self.flush(tick, entries, held)
+                    _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
                     if not self.failed {
                         self.tell_stop_gates(stop_tick)
                     }
                     self.reply([])
                 },
                 Ask.Clean => {
-                    _ = self.flush(tick, entries, held)
+                    _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
                     var lines = List<Entry>()
                     if not self.failed {
                         if let j = self.journal.take() {
@@ -382,14 +473,15 @@ impl Saver {
                     // journaled either, which would start a journal file again, and remove those
                     // before it, beside the one a hot restart's new process writes (CAL-1054).
                     self.journal = none
-                    self.tell_gates(u64.wrap(-1i64))
+                    if not self.failed {
+                        self.tell_gates(u64.wrap(-1i64))
+                        self.tell_entity_gates(u64.wrap(-1i64))
+                    }
                     self.reply(lines)
                 },
             }
         }
-        if self.flush(tick, entries, held) and not self.failed {
-            self.tell_gates(tick)
-        }
+        _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
     }
 
     // Tells each level's chunk IO thread the journal's batches are on the disk up to `tick`, once
@@ -401,6 +493,34 @@ impl Saver {
         self.told = tick
         for i in 0..self.gates.len() {
             self.gates[i].durable(tick)
+        }
+    }
+
+    fn fail_gates(mut self, tick: u64) {
+        if tick == 0 {
+            return
+        }
+        for i in 0..self.gates.len() {
+            self.gates[i].failed(tick)
+        }
+    }
+
+    fn tell_entity_gates(mut self, seq: u64) {
+        if seq <= self.told_entity {
+            return
+        }
+        self.told_entity = seq
+        for i in 0..self.entity_gates.len() {
+            self.entity_gates[i].durable(seq)
+        }
+    }
+
+    fn fail_entity_gates(mut self, seq: u64) {
+        if seq == 0 {
+            return
+        }
+        for i in 0..self.entity_gates.len() {
+            self.entity_gates[i].failed(seq)
         }
     }
 
@@ -418,7 +538,7 @@ impl Saver {
     // handed over; what each logged goes back in that order (CAL-909). Once the files are written
     // and every writer thread has joined, the levels' chunk IO threads are told how far the
     // journal is on disk, so chunk syncs never race with writer threads or outrun a failed save.
-    fn flush(mut self, tick: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool)>) -> bool {
+    fn flush(mut self, tick: u64, first_tick: u64, entity_seq: u64, first_entity_seq: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool)>) -> bool {
         var journal_lines = List<Entry>()
         let entry_count = entries.len()
         var journal_ok = true
@@ -429,6 +549,9 @@ impl Saver {
                 journal_ok = journal.active()
                 self.journal = some(journal)
             }
+        }
+        if not journal_ok or not journal_lines.is_empty() {
+            self.failed = true
         }
         var waiting = held
         var journaled = List<bool>()
@@ -445,24 +568,37 @@ impl Saver {
             journaled.push(j)
         }
         var logged = List<List<Entry>?>()
+        var write_ok = List<bool>()
         for _ in 0..journaled.len() {
             logged.push(none)
+            write_ok.push(true)
         }
         if not saves.is_empty() {
-            write_all(self.players, self.world, self.locale, saves, mut logged)
+            write_all(self.players, self.world, self.locale, saves, mut logged, mut write_ok)
         }
-        if not journal_ok or not journal_lines.is_empty() {
-            self.failed = true
-        }
+        var live_ok = true
         for i in 0..journaled.len() {
-            if let written = logged[i] {
-                if journaled[i] and not written.is_empty() {
-                    self.failed = true
-                }
+            if journaled[i] and not write_ok[i] {
+                self.failed = true
+                live_ok = false
             }
         }
-        if entry_count > 0 and not self.failed {
-            self.tell_gates(tick)
+        let fail_tick = if first_tick > 0 { first_tick } else { tick }
+        let fail_seq = if first_entity_seq > 0 { first_entity_seq } else { entity_seq }
+        let batch_ok = journal_ok and live_ok and not self.failed
+        if batch_ok and entity_seq > 0 {
+            self.journal_durable.send(entity_seq)
+        }
+        if batch_ok {
+            if tick > 0 {
+                self.tell_gates(tick)
+            }
+            if entity_seq > 0 {
+                self.tell_entity_gates(entity_seq)
+            }
+        } else {
+            self.fail_gates(fail_tick)
+            self.fail_entity_gates(fail_seq)
         }
         for i in 0..journaled.len() {
             var lines = List<Entry>()
@@ -482,7 +618,7 @@ impl Saver {
         if entry_count >= 32 and self.flush_trim_due() {
             self.trim_idle()
         }
-        return journal_ok
+        return journal_ok and live_ok
     }
 
     fn reply(mut self, lines: own List<Entry>) {
@@ -555,6 +691,11 @@ fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
             held = false
             return true
         },
+        Ask.FlushGates(limit, senders) => {
+            group.push_last(Ask.FlushGates(limit, senders))
+            held = false
+            return true
+        },
         Ask.StopGate(t) => {
             group.push_last(Ask.StopGate(t))
             held = false
@@ -581,26 +722,50 @@ fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
 const WRITERS: usize = 8
 
 // Writes `save` to its file, with the players' data in `players` and the world's folder at
-// `world`.
-fn write_save(players: PlayerFiles, world: String, loc: Locale, save: own Save, lines: mut List<Entry>) {
+// `world`. Returns `true` when the file was written (including after transient `safe_replace`
+// retries that ultimately succeeded).
+fn write_save(players: PlayerFiles, world: String, loc: Locale, save: own Save, lines: mut List<Entry>) -> bool {
     match save {
-        Save.Player(id, name, data) => players.save(id, name, data, mut lines),
-        Save.Level(data) => save_level_in(world, data, mut lines),
-        Save.Data(id, data) => match SavedFiles.at(join(world, "data")).save(id, data, mut lines) {
-            ok => {},
-            err(e) => lines.push(Entry.error(e)),
+        Save.Player(id, name, data) => return players.save_checked(id, name, data, mut lines),
+        Save.Level(data) => return save_level_in_checked(world, data, mut lines),
+        Save.Data(id, data) => {
+            let before = lines.len()
+            match SavedFiles.at(join(world, "data")).save(id, data, mut lines) {
+                ok => return lines.len() == before,
+                err(e) => {
+                    lines.push(Entry.error(e))
+                    return false
+                },
+            }
         },
-        Save.DimensionData(dim, id, data) => match SavedFiles.at(dimension_data(world, dim)).save(id, data, mut lines) {
-            ok => {},
-            err(e) => lines.push(Entry.error(e)),
+        Save.DimensionData(dim, id, data) => {
+            let before = lines.len()
+            match SavedFiles.at(dimension_data(world, dim)).save(id, data, mut lines) {
+                ok => return lines.len() == before,
+                err(e) => {
+                    lines.push(Entry.error(e))
+                    return false
+                },
+            }
         },
-        Save.Progress(_, files, path, members) => files.save(path, members, mut lines),
-        Save.Properties(p) => store_properties(p, mut lines),
-        Save.Chunk(_, _, _) => {},
-        Save.Entities(_, _, _) => {},
+        Save.Progress(_, files, path, members) => {
+            let before = lines.len()
+            files.save(path, members, mut lines)
+            return lines.len() == before
+        },
+        Save.Properties(p) => {
+            let before = lines.len()
+            store_properties(p, mut lines)
+            return lines.len() == before
+        },
+        Save.Chunk(_, _, _) => return true,
+        Save.Entities(_, _, _) => return true,
         Save.Plugin(key, bytes, receipt) => {
+            let before = lines.len()
             write_plugin_file(world, loc, key, bytes, mut lines)
-            receipt.finish(key, lines.is_empty())
+            let wrote = lines.len() == before
+            receipt.finish(key, wrote)
+            return wrote
         },
     }
 }
@@ -644,7 +809,7 @@ fn file_key(save: Save) -> String {
 // `logged` at that place. Saves to one file are written in the order given, on one lane; the
 // lanes are written side by side, on up to `WRITERS` threads, as each file's write waits on the
 // disk by itself.
-fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<(usize, Save)>, logged: mut List<List<Entry>?>) {
+fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<(usize, Save)>, logged: mut List<List<Entry>?>, write_ok: mut List<bool>) {
     var left = saves
     var key_to_lane = Map<String, usize>()
     var lanes = List<Deque<(usize, Save)>>()
@@ -665,8 +830,9 @@ fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<
         for i in 0..lanes.len() {
             while let (at, save) = lanes[i].pop_first() {
                 var lines = List<Entry>()
-                write_save(players, world, loc, save, mut lines)
+                let wrote = write_save(players, world, loc, save, mut lines)
                 logged[at] = some(lines)
+                write_ok[at] = wrote
             }
         }
         return
@@ -681,7 +847,7 @@ fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<
             shares[i % threads].push_last(s)
         }
     }
-    var back = Receiver<(usize, List<Entry>)>()
+    var back = Receiver<(usize, List<Entry>, bool)>()
     var handles = List<Thread>()
     var count: usize = 0
     while let share = shares.pop() {
@@ -690,8 +856,9 @@ fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<
     }
     var got: usize = 0
     while got < count {
-        let (at, lines) = back.wait() else break
+        let (at, lines, wrote) = back.wait() else break
         logged[at] = some(lines)
+        write_ok[at] = wrote
         got += 1
     }
     while let h = handles.pop() {
@@ -706,7 +873,7 @@ struct Writer {
     world: String
     locale: Locale
     saves: Deque<(usize, Save)>
-    back: Sender<(usize, List<Entry>)>
+    back: Sender<(usize, List<Entry>, bool)>
 }
 
 impl Task for Writer {
@@ -715,8 +882,8 @@ impl Task for Writer {
         var me = self
         while let (at, save) = me.saves.pop_first() {
             var lines = List<Entry>()
-            write_save(me.players, me.world, me.locale, save, mut lines)
-            me.back.send((at, lines))
+            let wrote = write_save(me.players, me.world, me.locale, save, mut lines)
+            me.back.send((at, lines, wrote))
         }
     }
 }
@@ -783,6 +950,7 @@ fn save_legacy_progress_path(save: Save) -> String? {
 pub struct Saving {
     to: Sender<Ask>
     done: Receiver<List<Entry>>
+    journal_durable: Receiver<u64>
     // What came back while the tick thread waited, not taken yet, and how many saves were handed
     // over whose lines haven't been taken.
     held: Deque<List<Entry>>
@@ -799,6 +967,8 @@ pub struct Saving {
     pub journaling: bool = false
     // Whether the saver's told to hold what's handed over, `hold`, till `release`.
     holding: bool = false
+    // Number of chunk gates registered via `gate(...)`.
+    gate_count: usize = 0
 }
 
 impl Saving {
@@ -815,9 +985,23 @@ impl Saving {
         let to = asks.sender()
         let done = Receiver<List<Entry>>()
         let back = done.sender()
+        let journal_durable = Receiver<u64>()
+        let jd_tx = journal_durable.sender()
         let folder = world.copy()
-        _ = unsafe { Thread.spawn(Saver { players: players, world: world, coalesce: coalesce, asks: asks, done: back, waker: waker, idle_nanos: idle_nanos, flush_trim_nanos: flush_trim_nanos, trimmed: trimmed, exited: exited }) }
-        return Saving { to: to, done: done, held: Deque<List<Entry>>(), pending: 0, world: folder }
+        _ = unsafe { Thread.spawn(Saver { players: players, world: world, coalesce: coalesce, asks: asks, done: back, journal_durable: jd_tx, waker: waker, idle_nanos: idle_nanos, flush_trim_nanos: flush_trim_nanos, trimmed: trimmed, exited: exited }) }
+        return Saving { to: to, done: done, journal_durable: journal_durable, held: Deque<List<Entry>>(), pending: 0, world: folder }
+    }
+
+    /// Highest atomic batch sequence confirmed durably written to the rescue journal since the
+    /// last call, or `0` if none completed durably (CAL-1761).
+    pub fn take_journal_durable(mut self) -> u64 {
+        var seq: u64 = 0
+        while let s = self.journal_durable.next() {
+            if s > seq {
+                seq = s
+            }
+        }
+        return seq
     }
 
     /// What the crash keeper holds to ask the saver to finish what it was handed (CAL-1044).
@@ -876,7 +1060,7 @@ impl Saving {
 
     /// One indivisible request: journal `saves` and `live` together, then write only
     /// `live` to the world's files, with a reply for the snapshot and each file.
-    pub fn snapshot(mut self, tick: u64, saves: own List<Save>, live: own List<Save> = []) {
+    pub fn snapshot(mut self, tick: u64, saves: own List<Save>, live: own List<Save> = [], batch_seq: u64 = 0) {
         if not self.journaling {
             return
         }
@@ -886,7 +1070,7 @@ impl Saving {
             self.record_player_save(s)
         }
         self.pending += 1 + live.len()
-        self.to.send(Ask.Snapshot(tick, saves, live))
+        self.to.send(Ask.Snapshot(tick, batch_seq, saves, live))
     }
 
     /// How the chunks of the region folder `key` are saved, for the journal's records of them
@@ -907,6 +1091,36 @@ impl Saving {
             return
         }
         self.to.send(Ask.Gate(g))
+        self.gate_count += 1
+        self.issued += 1
+        self.pending += 1
+    }
+
+    /// Once the preceding journal snapshot has durably synced without failure, asks every
+    /// registered chunk gate to flush held chunks with `need <= limit` without advancing
+    /// `ChunkGate.durable` (CAL-1761, CAL-1945).
+    pub fn flush_gates_after(mut self, limit: u64) -> List<Receiver<bool>> {
+        var probes = List<Receiver<bool>>()
+        if not self.journaling or self.gate_count == 0 {
+            return probes
+        }
+        var senders = List<Sender<bool>>()
+        for _ in 0..self.gate_count {
+            let reply = Receiver<bool>()
+            senders.push(reply.sender())
+            probes.push(reply)
+        }
+        self.to.send(Ask.FlushGates(limit, senders))
+        return probes
+    }
+
+    /// A level's entity IO thread, to be told after each atomic batch how far the journal is on
+    /// disk, so entity unloads cannot overtake an in-progress staging recovery point (CAL-1761).
+    pub fn entity_gate(mut self, g: own EntityGate) {
+        if not self.journaling {
+            return
+        }
+        self.to.send(Ask.EntityGate(g))
         self.issued += 1
         self.pending += 1
     }
@@ -945,6 +1159,7 @@ impl Saving {
             return
         }
         self.to.send(Ask.StopGate(tick))
+        self.issued += 1
         self.pending += 1
     }
 
