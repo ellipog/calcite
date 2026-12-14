@@ -103,9 +103,26 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 Each tick the provider gets two calls for every mob it claims:
 
 - `sense`, op 0, before any entity moves, with the mob's `EntitySnapshot`. It only reads: the mobs it sees are as they were when the tick's `sense` calls began, and functions that change something return `wrong_phase`. What it returns, up to 4 KiB, is handed to `act`.
-- `act`, op 1, at the start of the mob's own turn, with its snapshot as it is then, followed by what `sense` returned. Its orders, `mob_navigate`, `mob_stop`, `mob_look_at` and `entity_set_velocity` on the mob itself, apply where its goals would have run, and only if the call succeeds. Only the last of each kind counts: the last `mob_navigate` or `mob_stop`, the last `mob_look_at` and the last `entity_set_velocity`.
+- `act`, op 1, at the start of the mob's own turn, with its snapshot as it is then, followed by what `sense` returned. Its orders, below, apply only if the call succeeds, and only the last of each kind counts, so a `mob_stop` followed by a `mob_navigate` in one `act` counts as the `mob_navigate`.
 
-A mob whose `sense` fails, is skipped or returns more than 4 KiB, or that dies after it, gets no `act` that tick. In both calls `entity_snapshot` and `entities_in_box` read mobs, and `random_u64` draws from a stream of the plugin's own, apart from vanilla's randoms, so a recording replays the same. `[mob_ai]` in `plugins/overrides.toml` pins a type to a plugin, as `"minecraft:zombie" = "homing"`. When the plugin in use is disabled, the next claim takes the type over, or its mobs go back to their goals.
+A mob whose `sense` fails, is skipped or returns more than 4 KiB, or that dies after it, gets no `act` that tick. In both calls `entity_snapshot` and `entities_in_box` read mobs, and `random_u64` draws from a stream of the plugin's own, apart from vanilla's randoms, so a recording replays the same. `[mob_ai]` in `plugins/overrides.toml` pins a type to a plugin, as `"minecraft:zombie" = "homing"`. Claims change only between ticks: when the plugin in use is disabled, its mobs keep its claim, with no orders, until the next tick, and then the next claim takes the type over, or they go back to their goals.
+
+The orders, all on the mob itself:
+
+| Order | Does | Applies |
+| --- | --- | --- |
+| `mob_navigate` or `mob_stop` | Walks to a point, or drops its path. | Where its goals would run. |
+| `mob_look_at` | Turns its head toward a point. | Where its goals would run. |
+| `entity_set_velocity` | Sets its motion. | Where its goals would run. |
+| `mob_set_target` | Takes up a target, or drops it. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is offline. A target it may not take still returns `ok`, and leaves it with no target. A creeper ordered to take a goat keeps the target it had, as in vanilla. | Where its goals would run. |
+| `mob_attack` | Hits an entity it could take as a target, within its reach and in sight, as a melee goal does. An entity it may not take, or one out of reach or sight, still returns `ok`, and nothing is hit. The host adds no cooldown between hits. A mob whose type has no attack damage, such as a cow or a horse, gets `unsupported`, as does a tiny slime, which hurts nothing. A mob with an attack damage but no melee attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and deals nothing. A magma cube's ordered strike deals its size, without the 2 its touch adds. | Where its goals would run. |
+| `entity_damage` | Hurts it as `/damage` does, by the attacking mob if one is given. | As the call returns. |
+| `entity_heal` | Heals it. | As the call returns. |
+| `entity_add_effect` or `entity_remove_effect` | Gives it an effect as `/effect give` does, or takes one off. Each effect is its own kind. | As the call returns. |
+
+Orders that apply as the call returns go in the order of their last calls, and once one kills the mob, none of its other orders apply. A target or attacker is a mob or player in the region: one in another region is `out_of_region`, one that's gone is `stale_handle`, and the mob itself as a target is `bad_argument`. No player is credited with a plugin's damage or with a hit it orders: an attacker that is a player, or a tame animal or horse with an owner, is `bad_argument`, and a tame wolf whose type a plugin claims gives its owner nothing for what it deals. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla.
+
+When no plugin claims a type any more, or another plugin takes it over, its mobs drop the target the plugin gave them as the next tick begins; until then, a plugin disabled during the tick keeps its claim, with no orders. Effects a plugin gave persist, as `/effect give` leaves them.
 
 ## Providers
 

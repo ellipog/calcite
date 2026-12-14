@@ -17,7 +17,8 @@ import std.json.{Json, parse as parse_json}
 import std.path
 import std.process.{Command}
 import std.regex.{Regex}
-import std.time.{Timestamp}
+import std.thread
+import std.time.{Instant, Timestamp}
 import tools.ci_suite_groups.{classify_all_test_groups, packet_check_tests, parse_module_source, plugin_fixture_tests, test_group}
 import tools.repo.{die, root, under}
 
@@ -482,15 +483,21 @@ struct Plan {
     release_shards: List<String>
 }
 
-fn plan_release_shards(run_tests: bool, test_scope: String, test_count: usize) -> List<String> {
-    if run_tests and (test_scope == "all" or test_count >= 40) {
+fn plan_release_shards(run_tests: bool, mode: String, test_scope: String, test_count: usize) -> List<String> {
+    if run_tests and mode == "full" and (test_scope == "all" or test_count >= 40) {
         return [String("1/2"), String("2/2")]
     }
     return [String("1/1")]
 }
 
-fn plan_inline_release(run_ci: bool, mode: String, release_shards: List<String>) -> bool {
-    return run_ci and mode == "smart" and release_shards.len() == 1
+fn plan_inline_release(run_ci: bool, mode: String, release_shards: List<String>, force_inline: bool) -> bool {
+    if not run_ci {
+        return false
+    }
+    if force_inline {
+        return true
+    }
+    return mode == "smart" and release_shards.len() == 1
 }
 
 fn plan_need_plugin_fixtures(g: Graph, run_tests: bool, test_scope: String, tests: List<String>) -> bool {
@@ -1107,7 +1114,7 @@ fn compute_plan_with_revisions_in(repo_dir: String, changed: List<String>, calx_
     let run_debug = run_tests or run_docs or run_rig_tests or run_oracle_tests or run_bot_build
     let need_plugin_fixtures = plan_need_plugin_fixtures(g, run_tests, test_scope.copy(), selected_tests.copy())
     let need_compiler_tests = plan_need_compiler_tests(run_tests, test_scope.copy(), selected_tests.copy())
-    let release_shards = plan_release_shards(run_tests, test_scope.copy(), selected_tests.len())
+    let release_shards = plan_release_shards(run_tests, String("smart"), test_scope.copy(), selected_tests.len())
 
     let tests_desc = if test_scope == "all" { String("all tests") } else { "{selected_tests.len()} tests" }
     let probes_desc = if score_scope == "all" { String("all probes") } else { "{selected_probes.len()} probes" }
@@ -1787,6 +1794,19 @@ fn job_has_started_steps(obj: LinkedMap<String, Json>) -> bool {
     return not steps.is_empty()
 }
 
+fn job_has_plan_step(obj: LinkedMap<String, Json>) -> bool {
+    let steps_val = obj.find(String("steps")) else return false
+    let Json.Array(steps) = steps_val else return false
+    for s in steps {
+        let Json.Object(sobj) = s else continue
+        let sname = json_str_field(sobj, String("name")) ?? String()
+        if sname == "Compute smart CI plan" or sname == "Resolve Calx commit and baseline" {
+            return true
+        }
+    }
+    return false
+}
+
 fn inspect_rig_run_jobs_checked(jobs_json: String, allow_empty_jobs: bool) -> RigRunGateInfo ! String {
     let parsed = match parse_json(jobs_json) {
         ok(v) => v,
@@ -1831,6 +1851,13 @@ fn inspect_rig_run_jobs_checked(jobs_json: String, allow_empty_jobs: bool) -> Ri
     var linux_build_started = false
     var linux_build_has_refresh = false
     var linux_build_has_prov = false
+    var folded_gate_job: i64? = none
+    var folded_gate_status = String()
+    var folded_gate_conclusion = String()
+    var folded_gate_started = false
+    var folded_gate_has_refresh = false
+    var folded_gate_has_prov = false
+    var folded_gate_ok = false
     var debug_count: i64 = 0
     var stack_count: i64 = 0
     var deep_all_ok = true
@@ -1861,6 +1888,19 @@ fn inspect_rig_run_jobs_checked(jobs_json: String, allow_empty_jobs: bool) -> Ri
             gate_count += 1
             if conclusion != "success" {
                 gate_all_ok = false
+            }
+            if job_has_plan_step(obj.copy()) {
+                if conclusion == "success" {
+                    folded_gate_ok = true
+                }
+                if folded_gate_job == none {
+                    folded_gate_job = some(id)
+                    folded_gate_status = effective_status.copy()
+                    folded_gate_conclusion = conclusion.copy()
+                    folded_gate_started = started
+                    folded_gate_has_refresh = job_has_baseline_refresh_step(obj.copy())
+                    folded_gate_has_prov = job_has_refresh_provenance(obj.copy(), effective_status.copy())
+                }
             }
         }
         if name == "Plan" {
@@ -1911,17 +1951,19 @@ fn inspect_rig_run_jobs_checked(jobs_json: String, allow_empty_jobs: bool) -> Ri
         }
     }
 
-    let gate_passed = if gate_count > 0 { gate_all_ok } else { linux_build_ok and windows_build_ok and not any_bad }
+    let effective_linux_build_ok = linux_build_ok or folded_gate_ok
+    let gate_passed = if gate_count > 0 { gate_all_ok } else { effective_linux_build_ok and windows_build_ok and not any_bad }
     let use_plan_job = plan_job != none
-    let chosen_plan_job = if use_plan_job { plan_job } else { linux_build_job }
-    let chosen_status = if use_plan_job { plan_job_status } else { linux_build_status }
-    let chosen_conclusion = if use_plan_job { plan_job_conclusion } else { linux_build_conclusion }
-    let chosen_started = if use_plan_job { plan_job_started } else { linux_build_started }
-    let chosen_has_refresh = plan_job_has_refresh or linux_build_has_refresh
-    let chosen_has_prov = plan_job_has_prov or linux_build_has_prov
+    let use_linux_build = not use_plan_job and linux_build_job != none
+    let chosen_plan_job = if use_plan_job { plan_job } else if use_linux_build { linux_build_job } else { folded_gate_job }
+    let chosen_status = if use_plan_job { plan_job_status } else if use_linux_build { linux_build_status } else { folded_gate_status }
+    let chosen_conclusion = if use_plan_job { plan_job_conclusion } else if use_linux_build { linux_build_conclusion } else { folded_gate_conclusion }
+    let chosen_started = if use_plan_job { plan_job_started } else if use_linux_build { linux_build_started } else { folded_gate_started }
+    let chosen_has_refresh = plan_job_has_refresh or linux_build_has_refresh or folded_gate_has_refresh
+    let chosen_has_prov = plan_job_has_prov or linux_build_has_prov or folded_gate_has_prov
     let has_inline_deep = debug_count > 0 or stack_count > 0
     let inline_deep_passed = debug_count > 0 and stack_count > 0 and deep_all_ok
-    let is_skip_run = gate_passed and linux_build_ok and windows_build_ok and saw_score_or_tests and all_score_and_tests_skipped
+    let is_skip_run = gate_passed and effective_linux_build_ok and windows_build_ok and saw_score_or_tests and all_score_and_tests_skipped
     return RigRunGateInfo {
         gate_passed: gate_passed,
         plan_job_id: chosen_plan_job,
@@ -2623,6 +2665,294 @@ fn run_inspect_rig_run(args: Args) {
         "inline_deep_passed={bstr(inline_deep_passed)}",
     ]
     write_kv_output(kv, args.github_output)
+}
+
+enum PeerPollState {
+    Missing(String)
+    Pending(String)
+    Ready(i64)
+    Failed(String)
+}
+
+struct PeerPlanMarkers {
+    calx_sha: String
+    mode: String
+    inline_release: String
+    build_server_suite: String
+    build_unit_suite: String
+}
+
+fn evaluate_peer_jobs_json(jobs_json: String, peer_job_name: String, self_job_name: String) -> PeerPollState {
+    let parsed = match parse_json(jobs_json) {
+        ok(v) => v,
+        err(e) => return PeerPollState.Failed("failed to parse attempt jobs JSON: {e}"),
+    }
+    let Json.Object(root_obj) = parsed else return PeerPollState.Failed(String("attempt jobs JSON is not an object"))
+    let jobs_val = root_obj.find(String("jobs")) else return PeerPollState.Failed(String("attempt jobs JSON missing jobs array"))
+    let Json.Array(items) = jobs_val else return PeerPollState.Failed(String("attempt jobs field is not an array"))
+    if let tc = json_int_field(root_obj, String("total_count")) {
+        if tc > i64.wrap(items.len()) {
+            return PeerPollState.Failed("attempt jobs response truncated ({items.len()} of {tc})")
+        }
+    }
+
+    var peer_count: i64 = 0
+    var peer_id: i64 = 0
+    var peer_pending = false
+    var peer_status_note = String()
+    var other_pending = false
+    var other_pending_name = String()
+
+    for item in items {
+        let Json.Object(obj) = item else return PeerPollState.Failed(String("malformed job entry in attempt jobs JSON"))
+        let name = json_str_field(obj.copy(), String("name")) else return PeerPollState.Failed(String("job entry missing string name"))
+        let id = json_int_field(obj.copy(), String("id")) else return PeerPollState.Failed(String("job entry missing integer id"))
+        if id <= 0 {
+            return PeerPollState.Failed("job entry '{name}' has non-positive id {id}")
+        }
+        let status = json_str_field(obj.copy(), String("status")) ?? String()
+        let conclusion = json_str_field(obj, String("conclusion")) ?? String()
+
+        if name == self_job_name {
+            continue
+        }
+        if name == peer_job_name {
+            peer_count += 1
+            if peer_count > 1 {
+                return PeerPollState.Failed("multiple peer jobs named '{peer_job_name}'")
+            }
+            if status != "completed" {
+                peer_pending = true
+                peer_status_note = if status.is_empty() { String("unknown") } else { status }
+            } else if conclusion == "success" {
+                peer_id = id
+            } else {
+                return PeerPollState.Failed("peer job '{peer_job_name}' concluded '{conclusion}' (expected 'success')")
+            }
+            continue
+        }
+        if name == "Rig gate (sharded)" or name == "Rig gate (ignored label)" {
+            if status == "completed" and conclusion != "skipped" and conclusion != "success" {
+                return PeerPollState.Failed("gate sibling '{name}' concluded '{conclusion}'")
+            }
+            continue
+        }
+        if status == "completed" {
+            if conclusion != "skipped" and conclusion != "success" {
+                return PeerPollState.Failed("sibling job '{name}' concluded '{conclusion}'")
+            }
+        } else {
+            other_pending = true
+            if other_pending_name.is_empty() {
+                other_pending_name = "{name} ({status})"
+            }
+        }
+    }
+
+    if peer_count == 0 {
+        return PeerPollState.Missing("waiting for peer job '{peer_job_name}' to appear")
+    }
+    if peer_pending {
+        return PeerPollState.Pending("peer job '{peer_job_name}' is {peer_status_note}")
+    }
+    if other_pending {
+        return PeerPollState.Pending("sibling job still active: {other_pending_name}")
+    }
+    return PeerPollState.Ready(peer_id)
+}
+
+fn parse_peer_plan_markers(log: String) -> PeerPlanMarkers {
+    var calx_sha = String()
+    var mode = String()
+    var inline_release = String()
+    var build_server_suite = String()
+    var build_unit_suite = String()
+    for raw_line in log.lines() {
+        let rest = strip_gh_timestamp(raw_line.copy()).trim().copy()
+        if calx_sha.is_empty() and rest.starts_with("calx-commit=") and rest.len() == 52 {
+            let cand = rest[12..].copy()
+            if is_hex_sha(cand.copy()) {
+                calx_sha = cand
+            }
+        } else if mode.is_empty() and (rest == "mode=full" or rest == "mode=smart" or rest == "mode=skip") {
+            mode = rest[5..].copy()
+        } else if inline_release.is_empty() and (rest == "inline_release=true" or rest == "inline_release=false") {
+            inline_release = rest[15..].copy()
+        } else if build_server_suite.is_empty() and (rest == "build_server_suite=true" or rest == "build_server_suite=false") {
+            build_server_suite = rest[19..].copy()
+        } else if build_unit_suite.is_empty() and (rest == "build_unit_suite=true" or rest == "build_unit_suite=false") {
+            build_unit_suite = rest[17..].copy()
+        }
+    }
+    return PeerPlanMarkers {
+        calx_sha: calx_sha,
+        mode: mode,
+        inline_release: inline_release,
+        build_server_suite: build_server_suite,
+        build_unit_suite: build_unit_suite,
+    }
+}
+
+enum PeerLogCheck {
+    Ok(String)
+    Incomplete(String)
+    Mismatch(String)
+}
+
+fn classify_peer_log_check(
+    log: String,
+    expected_calx_sha: String,
+    expected_mode: String,
+    expected_inline: String,
+    expected_suites: String,
+) -> PeerLogCheck {
+    if not is_hex_sha(expected_calx_sha.copy()) {
+        return PeerLogCheck.Mismatch("invalid expected Calx SHA: '{expected_calx_sha}'")
+    }
+    if expected_mode != "full" and expected_mode != "smart" and expected_mode != "skip" {
+        return PeerLogCheck.Mismatch("invalid expected CI plan mode: '{expected_mode}'")
+    }
+    if expected_inline != "true" and expected_inline != "false" {
+        return PeerLogCheck.Mismatch("invalid expected inline_release value: '{expected_inline}'")
+    }
+    let suite_parts = expected_suites.split("/")
+    if suite_parts.len() != 2 or (suite_parts[0] != "true" and suite_parts[0] != "false") or (suite_parts[1] != "true" and suite_parts[1] != "false") {
+        return PeerLogCheck.Mismatch("invalid expected suites value: '{expected_suites}'")
+    }
+    if log.is_empty() {
+        return PeerLogCheck.Incomplete(String("empty job log response"))
+    }
+    let markers = parse_peer_plan_markers(log)
+    if not markers.calx_sha.is_empty() and markers.calx_sha != expected_calx_sha {
+        return PeerLogCheck.Mismatch("Linux and Windows resolved different Calx commits (expected={expected_calx_sha}, peer={markers.calx_sha})")
+    }
+    if not markers.mode.is_empty() and markers.mode != expected_mode {
+        return PeerLogCheck.Mismatch("Linux and Windows computed different CI plan modes (expected={expected_mode}, peer={markers.mode})")
+    }
+    if not markers.inline_release.is_empty() and markers.inline_release != expected_inline {
+        return PeerLogCheck.Mismatch("Linux and Windows computed different inline execution flags (expected={expected_inline}, peer={markers.inline_release})")
+    }
+    if not markers.build_server_suite.is_empty() and markers.build_server_suite != suite_parts[0] {
+        return PeerLogCheck.Mismatch("Linux and Windows planned different release suites (server/unit: expected={expected_suites}, peer={markers.build_server_suite}/{markers.build_unit_suite})")
+    }
+    if not markers.build_unit_suite.is_empty() and markers.build_unit_suite != suite_parts[1] {
+        return PeerLogCheck.Mismatch("Linux and Windows planned different release suites (server/unit: expected={expected_suites}, peer={markers.build_server_suite}/{markers.build_unit_suite})")
+    }
+    if markers.calx_sha.is_empty() or markers.mode.is_empty() or markers.inline_release.is_empty() or markers.build_server_suite.is_empty() or markers.build_unit_suite.is_empty() {
+        return PeerLogCheck.Incomplete(String("peer job log missing plan markers (calx/mode/inline/suites)"))
+    }
+    let peer_suites = "{markers.build_server_suite}/{markers.build_unit_suite}"
+    return PeerLogCheck.Ok("calx={markers.calx_sha[..9]}, mode={markers.mode}, inline={markers.inline_release}, suites={peer_suites}")
+}
+
+fn verify_peer_plan_parity(
+    markers: PeerPlanMarkers,
+    expected_calx_sha: String,
+    expected_mode: String,
+    expected_inline: String,
+    expected_suites: String,
+) -> String ! String {
+    let synthetic = "calx-commit={markers.calx_sha}\nmode={markers.mode}\ninline_release={markers.inline_release}\nbuild_server_suite={markers.build_server_suite}\nbuild_unit_suite={markers.build_unit_suite}\n"
+    match classify_peer_log_check(synthetic, expected_calx_sha, expected_mode, expected_inline, expected_suites) {
+        PeerLogCheck.Ok(summary) => return summary,
+        PeerLogCheck.Mismatch(reason) => fail reason,
+        PeerLogCheck.Incomplete(reason) => fail reason,
+    }
+}
+
+fn run_verify_peer_job(args: Args) {
+    let repo = args.repo.copy() else fail_plan(String("ci_plan: --verify-peer-job requires --repo OWNER/NAME"))
+    let run_id = args.run_id.copy() else fail_plan(String("ci_plan: --verify-peer-job requires --run-id ID"))
+    if not is_digits(run_id.copy()) {
+        fail_plan("ci_plan: --run-id must be numeric: '{run_id}'")
+    }
+    let attempt = args.run_attempt.copy() ?? String("1")
+    if not is_digits(attempt.copy()) {
+        fail_plan("ci_plan: --run-attempt must be numeric: '{attempt}'")
+    }
+    let peer_job = args.peer_job.copy() ?? String("Build release (windows-latest)")
+    let self_job = args.self_job.copy() ?? String("Rig gate")
+    let expected_calx_sha = args.expected_calx_sha.copy() else fail_plan(String("ci_plan: --verify-peer-job requires --expected-calx-sha SHA"))
+    let expected_mode = args.expected_mode.copy() else fail_plan(String("ci_plan: --verify-peer-job requires --expected-mode MODE"))
+    let expected_inline = args.expected_inline.copy() else fail_plan(String("ci_plan: --verify-peer-job requires --expected-inline BOOL"))
+    let expected_suites = args.expected_suites.copy() else fail_plan(String("ci_plan: --verify-peer-job requires --expected-suites SERVER/UNIT"))
+
+    let endpoint = "repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
+    let start = unsafe { Instant.now() }
+    let max_wait_secs = 1500.0
+    let missing_grace_secs = 180.0
+    var consecutive_api_errors: i64 = 0
+    var last_note = String()
+    var peer_job_id: i64 = 0
+
+    loop {
+        let elapsed = unsafe { Instant.now() }.secs_since(start)
+        if elapsed >= max_wait_secs {
+            fail_plan("ci_plan: timed out after {i64.saturate(elapsed)}s waiting for peer job '{peer_job}' in run {run_id} attempt {attempt}")
+        }
+        match gh_api_raw(endpoint.copy()) {
+            ApiValue.Err(e) => {
+                consecutive_api_errors += 1
+                if consecutive_api_errors >= 6 {
+                    fail_plan("ci_plan: failed polling {endpoint} after {consecutive_api_errors} attempts: {e}")
+                }
+                println("Transient error polling peer job ({consecutive_api_errors}/6): {e}")
+            }
+            ApiValue.Ok(raw_jobs) => {
+                consecutive_api_errors = 0
+                match evaluate_peer_jobs_json(raw_jobs, peer_job.copy(), self_job.copy()) {
+                    PeerPollState.Ready(id) => {
+                        peer_job_id = id
+                        break
+                    }
+                    PeerPollState.Failed(reason) => fail_plan("Rig gate failed: {reason}"),
+                    PeerPollState.Missing(note) => {
+                        if elapsed >= missing_grace_secs {
+                            fail_plan("Rig gate failed: peer job '{peer_job}' never appeared after {i64.saturate(elapsed)}s")
+                        }
+                        if note != last_note {
+                            println("Waiting for peer job: {note}")
+                            last_note = note
+                        }
+                    }
+                    PeerPollState.Pending(note) => {
+                        if note != last_note {
+                            println("Waiting for peer job: {note}")
+                            last_note = note
+                        }
+                    }
+                }
+            }
+        }
+        unsafe { thread.sleep(5000000000) }
+    }
+
+    var last_log_err = String()
+    var try_num: i64 = 0
+    while try_num < 12 {
+        match gh_api_job_log(repo.copy(), peer_job_id) {
+            ApiValue.Ok(text) => {
+                match classify_peer_log_check(text, expected_calx_sha.copy(), expected_mode.copy(), expected_inline.copy(), expected_suites.copy()) {
+                    PeerLogCheck.Ok(summary) => {
+                        println("Rig gate verified peer '{peer_job}' (job {peer_job_id}) succeeded with matching plan ({summary}).")
+                        return
+                    }
+                    PeerLogCheck.Mismatch(reason) => fail_plan("Rig gate failed: {reason}"),
+                    PeerLogCheck.Incomplete(reason) => {
+                        last_log_err = reason
+                    }
+                }
+            }
+            ApiValue.Err(e) => {
+                last_log_err = e
+            }
+        }
+        try_num += 1
+        if try_num < 12 {
+            unsafe { thread.sleep(3000000000) }
+        }
+    }
+    fail_plan("Rig gate failed: could not verify completed peer job {peer_job_id} log for parity check: {last_log_err}")
 }
 
 fn parse_pos_i64(s: String) -> i64? {
@@ -4106,6 +4436,8 @@ struct Args {
     verify_refresh_target: bool = false
     /// Inspect a rig.yml workflow run's Rig gate status, plan mode, and Calx commit.
     inspect_rig_run: bool = false
+    /// Poll and verify the peer OS job and plan parity for a folded PR Rig gate run.
+    verify_peer_job: bool = false
     /// Find the oldest untested split rig.yml push run on main/26.* for rig-deep.yml FIFO draining.
     next_deep_rig_run: bool = false
     /// Force baseline refresh dispatch or bypass receiver completed-run suppression.
@@ -4114,7 +4446,7 @@ struct Args {
     releases_json: String?
     /// Optional ISO-8601 UTC cutoff timestamp (YYYY-MM-DDTHH:MM:SSZ) for deterministic resolution.
     as_of: String?
-    /// GitHub repository (owner/name) for --resolve-calx-baseline / --inspect-rig-run / --next-deep-rig-run.
+    /// GitHub repository (owner/name) for --resolve-calx-baseline / --inspect-rig-run / --verify-peer-job / --next-deep-rig-run.
     repo: String?
     /// Branch name for --resolve-calx-baseline.
     branch: String?
@@ -4122,14 +4454,26 @@ struct Args {
     sha: String?
     /// Deprecated CLI compatibility no-op (baseline lookup now uses branch + created_at floor).
     base_sha: String?
-    /// Expected 40-hex Calx commit SHA bound at dispatch time for --verify-refresh-target.
+    /// Expected 40-hex Calx commit SHA for --verify-refresh-target / --verify-peer-job.
     expected_calx_sha: String?
     /// Expected 40-hex main commit SHA bound at dispatch time for --verify-refresh-target.
     expected_main_sha: String?
     /// Emit a canonical mode=skip plan with the given reason without inspecting git diffs.
     skip_reason: String?
-    /// Workflow run ID for --inspect-rig-run.
+    /// Workflow run ID for --inspect-rig-run / --verify-peer-job.
     run_id: String?
+    /// Workflow run attempt number for --verify-peer-job (defaults to 1).
+    run_attempt: String?
+    /// Peer job name to wait on for --verify-peer-job (defaults to Build release (windows-latest)).
+    peer_job: String?
+    /// Current job name to skip when polling --verify-peer-job (defaults to Rig gate).
+    self_job: String?
+    /// Expected CI plan mode (smart/full/skip) for --verify-peer-job parity check.
+    expected_mode: String?
+    /// Expected inline_release flag (true/false) for --verify-peer-job parity check.
+    expected_inline: String?
+    /// Expected release suites pair (server/unit) for --verify-peer-job parity check.
+    expected_suites: String?
     /// Optional rig.yml run ID to exclude in --next-deep-rig-run (e.g. currently finalizing run).
     exclude_run_id: String?
     /// Optional rig-deep.yml run ID to exclude in --next-deep-rig-run (e.g. current GITHUB_RUN_ID during plan).
@@ -4154,6 +4498,8 @@ struct Args {
     main_push: bool = false
     /// Escalate to a full run if any code file changed (docs-only PRs still skip).
     calx_changed: bool = false
+    /// Run release tests, Score, Lockstep, and Signals inline in Build release even for full plans (folded PR gate).
+    inline_all: bool = false
     /// Write GitHub Actions key=value outputs to this path.
     github_output: String?
     /// Append a Markdown summary table to this path.
@@ -4222,6 +4568,10 @@ pub fn main() {
         run_inspect_rig_run(args)
         return
     }
+    if args.verify_peer_job {
+        run_verify_peer_job(args)
+        return
+    }
     if args.next_deep_rig_run {
         run_next_deep_rig_run(args)
         return
@@ -4244,7 +4594,11 @@ pub fn main() {
 
     let need_release_bin = plan_need_release_bin(plan)
     let (build_server_suite, build_unit_suite) = plan_suite_builds_here(plan)
-    let inline_release = plan_inline_release(plan.run_ci, plan.mode.copy(), plan.release_shards.copy())
+    let inline_release = plan_inline_release(plan.run_ci, plan.mode.copy(), plan.release_shards.copy(), args.inline_all)
+    var effective_shards: List<String> = plan.release_shards.copy()
+    if inline_release {
+        effective_shards = [String("1/1")]
+    }
     let kv = [
         "run_ci={bstr(plan.run_ci)}",
         "mode={plan.mode}",
@@ -4276,7 +4630,7 @@ pub fn main() {
         "build_server_suite={bstr(build_server_suite)}",
         "build_unit_suite={bstr(build_unit_suite)}",
         "inline_release={bstr(inline_release)}",
-        "release_shards={json_string_array(plan.release_shards.copy())}",
+        "release_shards={json_string_array(effective_shards.copy())}",
     ]
 
     for line in kv {
@@ -4301,7 +4655,7 @@ pub fn main() {
         }
         let tests_cell = if not plan.run_tests { String("skip") } else if plan.test_scope == "all" { String("all") } else { "{plan.tests.len()} affected" }
         let score_cell = if not plan.run_score { String("skip") } else if plan.score_scope == "all" { String("all") } else { plan.score_probes.join(", ") }
-        let md = "{existing}### CI Plan ({plan.mode})\n\n| Check | Scope |\n|---|---|\n| Reason | {plan.reason} |\n| Unit tests | {tests_cell} (shards={plan.release_shards.join(",")}) |\n| Doc examples | {bstr(plan.run_docs)} |\n| Packet codecs | {bstr(plan.run_packets)} |\n| Rig score | {score_cell} |\n| Rig & oracle tests | rig={bstr(plan.run_rig_tests)}, oracle={bstr(plan.run_oracle_tests)} |\n| Protocol bot build | {bstr(plan.run_bot_build)} |\n| Lockstep & signals | lockstep={bstr(plan.run_lockstep)}, signals={bstr(plan.run_signals)} |\n| Release suites | server={bstr(build_server_suite)}, unit={bstr(build_unit_suite)} |\n| Debug | {bstr(plan.run_debug)} |\n| Stack depth | {if plan.run_stack { plan.stack_scope.copy() } else { String("skip") }} |\n\n"
+        let md = "{existing}### CI Plan ({plan.mode})\n\n| Check | Scope |\n|---|---|\n| Reason | {plan.reason} |\n| Unit tests | {tests_cell} (shards={effective_shards.join(",")}) |\n| Doc examples | {bstr(plan.run_docs)} |\n| Packet codecs | {bstr(plan.run_packets)} |\n| Rig score | {score_cell} |\n| Rig & oracle tests | rig={bstr(plan.run_rig_tests)}, oracle={bstr(plan.run_oracle_tests)} |\n| Protocol bot build | {bstr(plan.run_bot_build)} |\n| Lockstep & signals | lockstep={bstr(plan.run_lockstep)}, signals={bstr(plan.run_signals)} |\n| Release suites | server={bstr(build_server_suite)}, unit={bstr(build_unit_suite)} |\n| Debug | {bstr(plan.run_debug)} |\n| Stack depth | {if plan.run_stack { plan.stack_scope.copy() } else { String("skip") }} |\n\n"
         if let err(e) = write_text(sum_path.copy(), md) {
             die("ci_plan: writing {sum_path}: {e}")
         }
@@ -4809,6 +5163,12 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         expected_main_sha: none,
         skip_reason: none,
         run_id: none,
+        run_attempt: none,
+        peer_job: none,
+        self_job: none,
+        expected_mode: none,
+        expected_inline: none,
+        expected_suites: none,
         exclude_run_id: none,
         exclude_deep_run_id: none,
         current_deep_run_id: none,
@@ -4842,6 +5202,12 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         expected_main_sha: none,
         skip_reason: some(String("stale baseline refresh")),
         run_id: none,
+        run_attempt: none,
+        peer_job: none,
+        self_job: none,
+        expected_mode: none,
+        expected_inline: none,
+        expected_suites: none,
         exclude_run_id: none,
         exclude_deep_run_id: none,
         current_deep_run_id: none,
@@ -5202,12 +5568,19 @@ fn pr_policy_defers_debug_and_stack_by_default_and_main_push_runs_full() {
     let main_code = compute_main_push_plan([String("src/world/anvil.calx")])
     assert(main_code.run_ci and main_code.mode == "full" and main_code.run_debug and main_code.run_stack and main_code.test_scope == "all" and main_code.score_scope == "all", "code main push runs full matrix")
 
-    // Inline release execution applies only to 1-shard smart PR runs, never full/2-shard/skip.
-    assert(plan_inline_release(anvil_test.run_ci, anvil_test.mode.copy(), anvil_test.release_shards.copy()), "1-shard smart PR runs inline")
-    assert(not plan_inline_release(wf.run_ci, wf.mode.copy(), wf.release_shards.copy()), "full PR keeps separate shards")
-    assert(not plan_inline_release(main_code.run_ci, main_code.mode.copy(), main_code.release_shards.copy()), "main push keeps separate shards")
-    assert(not plan_inline_release(main_docs.run_ci, main_docs.mode.copy(), main_docs.release_shards.copy()), "skip plan does not run inline")
-    assert(not plan_inline_release(true, String("smart"), [String("1/2"), String("2/2")]), "2-shard smart PR keeps separate shards")
+    // All smart PR runs execute inline (1 job per OS, 1 shard) regardless of subset size,
+    // while full/main runs keep 2-shard parallelism unless --inline-all is requested (folded PR gate).
+    assert(anvil.release_shards == [String("1/1")], "smart PR runs inline in 1 shard even with large subsets")
+    assert(plan_inline_release(anvil.run_ci, anvil.mode.copy(), anvil.release_shards.copy(), false), "smart PR runs inline")
+    assert(plan_inline_release(anvil_test.run_ci, anvil_test.mode.copy(), anvil_test.release_shards.copy(), false), "1-shard smart PR runs inline")
+    assert(plan_release_shards(true, String("smart"), String("subset"), 200) == [String("1/1")], "large smart subset stays 1 shard inline")
+    assert(plan_release_shards(true, String("smart"), String("all"), 0) == [String("1/1")], "smart mode stays 1 shard inline")
+    assert(plan_release_shards(true, String("full"), String("all"), 0) == [String("1/2"), String("2/2")], "full mode keeps 2 shards")
+    assert(not plan_inline_release(wf.run_ci, wf.mode.copy(), wf.release_shards.copy(), false), "full PR keeps separate shards when not forced inline")
+    assert(plan_inline_release(wf.run_ci, wf.mode.copy(), wf.release_shards.copy(), true), "folded PR gate forces full PR inline so Rig gate waits for all tests")
+    assert(not plan_inline_release(main_code.run_ci, main_code.mode.copy(), main_code.release_shards.copy(), false), "main push keeps separate shards")
+    assert(not plan_inline_release(main_docs.run_ci, main_docs.mode.copy(), main_docs.release_shards.copy(), false), "skip plan does not run inline")
+    assert(not plan_inline_release(main_docs.run_ci, main_docs.mode.copy(), main_docs.release_shards.copy(), true), "skip plan never runs inline even with force_inline")
 
     // Editing rig-deep.yml triggers full CI plus Debug and Stack depth on PRs.
     let deep_wf = compute_pr_plan([String(".github/workflows/rig-deep.yml")], false)
@@ -5254,7 +5627,7 @@ fn as_of_cutoff_and_rig_gate_baseline_inspection() {
     assert(mixed.plan_job_id == some(10i64), "legacy Plan job preferred when present")
     assert(mixed.has_inline_deep and not mixed.inline_deep_passed, "inline deep failure must still be detected for nightly")
 
-    // Folded run without Plan job picks Build release (ubuntu-latest), and ignores ignored-label gate.
+    // Sharded run without Plan job picks Build release (ubuntu-latest), and ignores ignored-label gate.
     let folded_jobs = String(#"
       {"jobs":[
         {"id":21,"name":"Build release (ubuntu-latest)","conclusion":"success"},
@@ -5264,7 +5637,36 @@ fn as_of_cutoff_and_rig_gate_baseline_inspection() {
       ]}
     "#)
     let folded = inspect_rig_run_jobs(folded_jobs)!
-    assert(folded.gate_passed and folded.plan_job_id == some(21i64) and not folded.has_inline_deep, "folded run selects Linux build log")
+    assert(folded.gate_passed and folded.plan_job_id == some(21i64) and not folded.has_inline_deep, "sharded run selects Linux build log")
+
+    // Folded ordinary PR run (CAL-1936): Linux job runs as "Rig gate" with planning steps,
+    // Windows runs as "Build release (windows-latest)", and standalone gate is skipped as "Rig gate (sharded)".
+    let pr_folded_jobs = String(#"
+      {"jobs":[
+        {"id":61,"name":"Rig gate","status":"completed","conclusion":"success","steps":[
+          {"name":"Resolve Calx commit and baseline","status":"completed","conclusion":"success"},
+          {"name":"Compute smart CI plan","status":"completed","conclusion":"success"},
+          {"name":"Verify Windows peer (Rig gate)","status":"completed","conclusion":"success"}
+        ]},
+        {"id":62,"name":"Build release (windows-latest)","status":"completed","conclusion":"success","steps":[
+          {"name":"Compute smart CI plan","status":"completed","conclusion":"success"}
+        ]},
+        {"id":63,"name":"Rig gate (sharded)","status":"completed","conclusion":"skipped","steps":[]}
+      ]}
+    "#)
+    let pr_folded = inspect_rig_run_jobs(pr_folded_jobs)!
+    assert(pr_folded.gate_passed and pr_folded.plan_job_id == some(61i64) and pr_folded.plan_job_started, "folded PR run recovers plan metadata from folded Rig gate job")
+
+    // Standalone Rig gate without planning steps is NOT misclassified as a plan-bearing job.
+    let standalone_gate_only = inspect_rig_run_jobs(String(#"
+      {"jobs":[
+        {"id":71,"name":"Build release (windows-latest)","status":"completed","conclusion":"success","steps":[]},
+        {"id":72,"name":"Rig gate","status":"completed","conclusion":"success","steps":[
+          {"name":"Verify required checks","status":"completed","conclusion":"success"}
+        ]}
+      ]}
+    "#))!
+    assert(standalone_gate_only.gate_passed and standalone_gate_only.plan_job_id == none, "standalone Rig gate without plan steps must not be chosen as plan_job_id")
 
     // Failed Rig gate must NOT pass baseline even if builds passed.
     let failed_gate = inspect_rig_run_jobs(String(#"
@@ -6244,4 +6646,177 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
     assert(not rec_earlier_wd.should_run, "receiver skips when an earlier serialized refresh run already passed")
     let rec_force = decide_refresh_receiver(some(m1.copy()), some(sha_x.copy()), m1.copy(), sha_x.copy(), some(2000i64), 900i64, 2200i64, [racing_push], false, [earlier_green_wd], true)
     assert(rec_force.should_run, "force_refresh bypasses earlier-run receiver suppression when targets still match")
+}
+
+@test
+fn folded_pr_rig_gate_peer_verification_fails_closed_on_red_cancelled_skipped_and_mismatch() {
+    let peer = String("Build release (windows-latest)")
+    let self_name = String("Rig gate")
+
+    // Green: peer completed with success, self still in_progress, sharded gate skipped.
+    let green_json = String(#"
+      {"total_count":3,"jobs":[
+        {"id":101,"name":"Rig gate","status":"in_progress","conclusion":null},
+        {"id":102,"name":"Build release (windows-latest)","status":"completed","conclusion":"success"},
+        {"id":103,"name":"Rig gate (sharded)","status":"completed","conclusion":"skipped"}
+      ]}
+    "#)
+    assert(match evaluate_peer_jobs_json(green_json, peer.copy(), self_name.copy()) {
+        PeerPollState.Ready(id) => id == 102i64,
+        _ => false,
+    }, "completed successful peer returns Ready(102)")
+
+    // Pending: peer still queued or in_progress keeps waiting.
+    let queued_json = String(#"
+      {"total_count":2,"jobs":[
+        {"id":101,"name":"Rig gate","status":"in_progress","conclusion":null},
+        {"id":102,"name":"Build release (windows-latest)","status":"queued","conclusion":null}
+      ]}
+    "#)
+    assert(match evaluate_peer_jobs_json(queued_json, peer.copy(), self_name.copy()) {
+        PeerPollState.Pending(_) => true,
+        _ => false,
+    }, "queued peer remains Pending")
+
+    // Missing peer returns Missing so caller enforces grace timeout and fails closed.
+    let missing_json = String(#"
+      {"total_count":1,"jobs":[
+        {"id":101,"name":"Rig gate","status":"in_progress","conclusion":null}
+      ]}
+    "#)
+    assert(match evaluate_peer_jobs_json(missing_json, peer.copy(), self_name.copy()) {
+        PeerPollState.Missing(_) => true,
+        _ => false,
+    }, "missing peer returns Missing")
+
+    // Red, cancelled, timed_out, skipped, neutral, and empty peer conclusions all fail closed.
+    for bad_conc in ["failure", "cancelled", "timed_out", "skipped", "neutral", "action_required", ""] {
+        let bad_json = "\{\"total_count\":2,\"jobs\":[\{\"id\":101,\"name\":\"Rig gate\",\"status\":\"in_progress\",\"conclusion\":null\},\{\"id\":102,\"name\":\"Build release (windows-latest)\",\"status\":\"completed\",\"conclusion\":\"{bad_conc}\"\}]\}"
+        assert(match evaluate_peer_jobs_json(bad_json, peer.copy(), self_name.copy()) {
+            PeerPollState.Failed(_) => true,
+            _ => false,
+        }, "peer conclusion '{bad_conc}' must fail Rig gate")
+    }
+
+    // Sibling failure or cancellation fails closed even if peer succeeded.
+    let sibling_fail_json = String(#"
+      {"total_count":3,"jobs":[
+        {"id":101,"name":"Rig gate","status":"in_progress","conclusion":null},
+        {"id":102,"name":"Build release (windows-latest)","status":"completed","conclusion":"success"},
+        {"id":103,"name":"Release tests (windows-latest 1/2)","status":"completed","conclusion":"cancelled"}
+      ]}
+    "#)
+    assert(match evaluate_peer_jobs_json(sibling_fail_json, peer.copy(), self_name.copy()) {
+        PeerPollState.Failed(_) => true,
+        _ => false,
+    }, "cancelled sibling job fails Rig gate")
+
+    // Active sibling waits instead of turning gate green early.
+    let sibling_active_json = String(#"
+      {"total_count":3,"jobs":[
+        {"id":101,"name":"Rig gate","status":"in_progress","conclusion":null},
+        {"id":102,"name":"Build release (windows-latest)","status":"completed","conclusion":"success"},
+        {"id":103,"name":"Release tests (windows-latest 1/2)","status":"in_progress","conclusion":null}
+      ]}
+    "#)
+    assert(match evaluate_peer_jobs_json(sibling_active_json, peer.copy(), self_name.copy()) {
+        PeerPollState.Pending(_) => true,
+        _ => false,
+    }, "active sibling keeps gate Pending")
+
+    // Truncated jobs response or malformed JSON fails closed.
+    let trunc_json = String(#"
+      {"total_count":5,"jobs":[
+        {"id":101,"name":"Rig gate","status":"in_progress","conclusion":null},
+        {"id":102,"name":"Build release (windows-latest)","status":"completed","conclusion":"success"}
+      ]}
+    "#)
+    assert(match evaluate_peer_jobs_json(trunc_json, peer.copy(), self_name.copy()) {
+        PeerPollState.Failed(_) => true,
+        _ => false,
+    }, "truncated jobs response fails closed")
+    assert(match evaluate_peer_jobs_json(String("not json"), peer.copy(), self_name.copy()) {
+        PeerPollState.Failed(_) => true,
+        _ => false,
+    }, "malformed JSON fails closed")
+
+    // Plan parity parsing and verification (exact match passes; any drift or missing marker fails closed).
+    let sha = String("a5114fb430123456789abcdef0123456789abcde")
+    let other_sha = String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    let good_log = String("2026-12-14T13:00:00.100Z echo calx-commit=0000000000000000000000000000000000000000\n2026-12-14T13:00:01.200Z calx-commit=a5114fb430123456789abcdef0123456789abcde\n2026-12-14T13:00:02.300Z mode=smart\n2026-12-14T13:00:02.301Z build_server_suite=true\n2026-12-14T13:00:02.302Z build_unit_suite=false\n2026-12-14T13:00:02.303Z inline_release=true\n")
+    let markers = parse_peer_plan_markers(good_log)
+    assert(match verify_peer_plan_parity(markers.copy(), sha.copy(), String("smart"), String("true"), String("true/false")) {
+        ok(_) => true,
+        err(_) => false,
+    }, "matching peer plan markers pass parity")
+    assert(match verify_peer_plan_parity(markers.copy(), other_sha, String("smart"), String("true"), String("true/false")) {
+        err(_) => true,
+        ok(_) => false,
+    }, "Calx SHA mismatch fails parity")
+    assert(match verify_peer_plan_parity(markers.copy(), sha.copy(), String("full"), String("true"), String("true/false")) {
+        err(_) => true,
+        ok(_) => false,
+    }, "mode mismatch fails parity")
+    assert(match verify_peer_plan_parity(markers.copy(), sha.copy(), String("smart"), String("false"), String("true/false")) {
+        err(_) => true,
+        ok(_) => false,
+    }, "inline_release mismatch fails parity")
+    assert(match verify_peer_plan_parity(markers, sha.copy(), String("smart"), String("true"), String("true/true")) {
+        err(_) => true,
+        ok(_) => false,
+    }, "suite split mismatch fails parity")
+
+    // Docs-only skip parity also verifies cleanly and fails on missing markers.
+    let skip_log = String("2026-12-14T13:00:01.200Z calx-commit=a5114fb430123456789abcdef0123456789abcde\n2026-12-14T13:00:02.300Z mode=skip\n2026-12-14T13:00:02.301Z build_server_suite=false\n2026-12-14T13:00:02.302Z build_unit_suite=false\n2026-12-14T13:00:02.303Z inline_release=false\n")
+    let skip_markers = parse_peer_plan_markers(skip_log)
+    assert(match verify_peer_plan_parity(skip_markers, sha.copy(), String("skip"), String("false"), String("false/false")) {
+        ok(_) => true,
+        err(_) => false,
+    }, "docs-only skip parity passes")
+    let empty_markers = parse_peer_plan_markers(String(""))
+    assert(match verify_peer_plan_parity(empty_markers, sha.copy(), String("skip"), String("false"), String("false/false")) {
+        err(_) => true,
+        ok(_) => false,
+    }, "empty peer log fails closed")
+
+    // Incomplete logs (e.g. still finalizing on GitHub) return Incomplete for retry,
+    // whereas explicit mismatches fail immediately without waiting out retries.
+    let partial_ok_log = String("2026-12-14T13:00:01.200Z calx-commit=a5114fb430123456789abcdef0123456789abcde\n")
+    assert(match classify_peer_log_check(partial_ok_log, sha.copy(), String("smart"), String("true"), String("true/false")) {
+        PeerLogCheck.Incomplete(_) => true,
+        _ => false,
+    }, "partial log missing markers returns Incomplete for retry")
+    let partial_bad_sha = String("2026-12-14T13:00:01.200Z calx-commit=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n")
+    assert(match classify_peer_log_check(partial_bad_sha, sha.copy(), String("smart"), String("true"), String("true/false")) {
+        PeerLogCheck.Mismatch(_) => true,
+        _ => false,
+    }, "explicit Calx SHA mismatch fails immediately without retrying")
+    let partial_bad_suite = String("2026-12-14T13:00:01.200Z calx-commit=a5114fb430123456789abcdef0123456789abcde\n2026-12-14T13:00:02.301Z build_server_suite=false\n")
+    assert(match classify_peer_log_check(partial_bad_suite, sha, String("smart"), String("true"), String("true/false")) {
+        PeerLogCheck.Mismatch(_) => true,
+        _ => false,
+    }, "explicit partial suite mismatch fails immediately without retrying")
+
+    // Reverse direction (Windows-only rerun verifying Linux Rig gate peer) also passes and fails closed.
+    let win_rerun_ok = String(#"
+      {"total_count":3,"jobs":[
+        {"id":101,"name":"Rig gate","status":"completed","conclusion":"success"},
+        {"id":102,"name":"Build release (windows-latest)","status":"in_progress","conclusion":null},
+        {"id":103,"name":"Rig gate (sharded)","status":"completed","conclusion":"skipped"}
+      ]}
+    "#)
+    assert(match evaluate_peer_jobs_json(win_rerun_ok, self_name.copy(), peer.copy()) {
+        PeerPollState.Ready(id) => id == 101i64,
+        _ => false,
+    }, "Windows-only rerun verifies completed Linux Rig gate peer")
+    let win_rerun_bad = String(#"
+      {"total_count":2,"jobs":[
+        {"id":101,"name":"Rig gate","status":"completed","conclusion":"failure"},
+        {"id":102,"name":"Build release (windows-latest)","status":"in_progress","conclusion":null}
+      ]}
+    "#)
+    assert(match evaluate_peer_jobs_json(win_rerun_bad, self_name, peer) {
+        PeerPollState.Failed(_) => true,
+        _ => false,
+    }, "Windows-only rerun fails closed if Linux Rig gate peer failed")
 }
