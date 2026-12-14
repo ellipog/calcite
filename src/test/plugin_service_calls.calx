@@ -11,7 +11,7 @@ module test.plugin_service_calls
 import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL}
 import plugin.bundle.{native_ext}
 import plugin.host.{OnlinePlayer, PlayerChange}
-import plugin.isolation.{Budget, FaultKind}
+import plugin.isolation.{Budget, FUEL_PER_MS, FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
@@ -843,12 +843,12 @@ fn tight(dir: String) {
     panic("tight: late on all {tries} tries, never refused the bank in time")
 }
 
-// How long the desk's task `target` takes with `input` on these budgets, the least of three tries,
-// in milliseconds, each answering `want` and leaving `faults`.
-fn stop_ms(dir: String, name: str, budgets: List<(str, i32)>, target: u64, input: str, want: List<String>, faults: List<String>) -> f64 {
+// How long the desk's task `target` takes with `input` on these budgets, the least of `tries`, in
+// milliseconds, each answering `want` and leaving `faults`.
+fn stop_ms(dir: String, name: str, budgets: List<(str, i32)>, target: u64, input: str, want: List<String>, faults: List<String>, tries: u32 = 3) -> f64 {
     var host = budgeted(dir.copy(), name, budgets)
     var least = 1000000.0
-    for _ in 0..3 {
+    for _ in 0..tries {
         var lines = List<String>()
         let begun = unsafe { Instant.now() }
         let faulted = task(mut host, target, input.to_bytes(), mut lines)
@@ -860,11 +860,25 @@ fn stop_ms(dir: String, name: str, budgets: List<(str, i32)>, target: u64, input
     return least
 }
 
-// A native service stopped at its cap stops within a few times its cap, and no later for being
-// deeper in a chain (CAL-1760). Stopping it costs no fault report: a caught stop that wrote one
-// took over half a second, the whole bound many times over.
+// The turns of the bank's loop that `stops` times uncapped: as many as nine milliseconds of fuel.
+const RATE_TURNS: i64 = 9 * FUEL_PER_MS
+
+// The longest a stop at a cap of `cap_ms` may take on a machine that runs `RATE_TURNS` turns of
+// the bank's loop in `rate_ms`: what the cap's fuel takes in turns of that loop, four times over
+// for a shared runner's swings, and 10 ms.
+fn stop_bound(cap_ms: f64, rate_ms: f64) -> f64 {
+    return cap_ms * f64.nearest(FUEL_PER_MS) / f64.nearest(RATE_TURNS) * rate_ms * 4.0 + 10.0
+}
+
+// A native service stopped at its cap stops when its cap's fuel runs out, and no later for being
+// deeper in a chain (CAL-1760). Fuel counts loop turns, not time, so how long that takes is how
+// fast this machine runs the loop: a debug-built bank takes several times its cap on a slow runner.
+// So the bank's loop is timed uncapped first, and each stop is judged against that. Stopping it
+// costs no fault report: a caught stop that wrote one took over half a second.
 fn stops(dir: String) {
     let none_faulted = List<String>()
+    // Nine milliseconds of fuel's turns, run to the end on budgets of a second.
+    let rate = stop_ms(dir.copy(), "stop-rate", [("desk", 1000), ("bank", 1000)], 22, "spin,9000000", [String("spun [1, 13]")], none_faulted.copy())
     // The bank capped at the desk's nine milliseconds past its reserve, on its own budget of a
     // second, then of 100 ms with six times the work; then at the one millisecond a relay on two
     // has past its reserve.
@@ -873,14 +887,18 @@ fn stops(dir: String) {
     let relayed = stop_ms(dir.copy(), "stop-relayed", [("desk", 1000), ("hop1", 2), ("bank", 1000)], 22, "hop1,spin,500000000", [String("spun [1, 1, 15]")], none_faulted.copy())
     // Two and three deep, each on the desk's ten.
     let two = stop_ms(dir.copy(), "stop-two", [("desk", 10), ("hop1", 1000), ("bank", 1000)], 22, "hop1,spin,500000000", [String("spun [1, 1, 15]")], none_faulted.copy())
-    let three = stop_ms(dir.copy(), "stop-three", [("desk", 10), ("hop1", 1000), ("hop2", 1000), ("bank", 1000)], 22, "hop1,hop2,spin,500000000", [String("spun [1, 1, 1, 15]")], none_faulted)
-    let took = "capped at 9 ms {spin:.1} and {more:.1} ms, at 1 ms {relayed:.1} ms, two deep {two:.1} ms, three {three:.1} ms"
+    let three = stop_ms(dir.copy(), "stop-three", [("desk", 10), ("hop1", 1000), ("hop2", 1000), ("bank", 1000)], 22, "hop1,hop2,spin,500000000", [String("spun [1, 1, 1, 15]")], none_faulted.copy())
+    // A stop that ignored its cap would run on past it: twenty times the turns of the cap at 9 ms,
+    // on budgets of 30 seconds so nothing stops it.
+    let ignored = stop_ms(dir.copy(), "stop-ignored", [("desk", 30000), ("bank", 30000)], 22, "spin,180000000", [String("spun [1, 13]")], none_faulted, 1)
+    let nine = stop_bound(9.0, rate)
+    let one = stop_bound(1.0, rate)
+    let took = "{rate:.1} ms uncapped for 9 ms of fuel, so at most {nine:.1} ms at a 9 ms cap and {one:.1} ms at 1 ms; capped at 9 ms {spin:.1} and {more:.1} ms, at 1 ms {relayed:.1} ms, two deep {two:.1} ms, three {three:.1} ms; twenty times the turns {ignored:.1} ms"
     println("stops: {took}")
     var wrong = List<String>()
-    // Fuel is counted, not time, so a stop lands past its cap by however much slower than the
-    // fuel's rate the loop runs: four times the cap and 20 ms more leaves room for a loaded runner.
-    if spin > 9.0 * 4.0 + 20.0 or more > 9.0 * 4.0 + 20.0 or relayed > 1.0 * 4.0 + 20.0 { wrong.push(String("a capped stop takes too long past its cap")) }
+    if spin > nine or more > nine or relayed > one or two > nine or three > nine { wrong.push(String("a capped stop takes too long past its cap")) }
     if two > spin * 1.2 + 20.0 or three > spin * 1.2 + 20.0 { wrong.push(String("a deeper stop takes longer")) }
+    if ignored <= nine { wrong.push(String("the bound passes twenty times a cap's turns, so it can't tell a stop that ignores its cap")) }
     assert(wrong.is_empty(), "stops: {wrong}: {took}")
 }
 
@@ -909,10 +927,18 @@ fn routes(dir: String, name: str) {
     let budgets: List<(str, i32)> = if kind == "-tight" { [("desk", 10), ("sleeper", 1000)] } else if kind == "-wasm" { [("desk", 1000), ("bank", 5)] } else { [("desk", 1000), ("hop1", 5), ("sleeper", 1000)] }
     var host = budgeted(dir.copy(), name, budgets, if kind == "-wasm" { 1000000000000u64 } else { 0u64 })
     var link = if replay { Link.replay(read(log.copy())!)! } else { Link.record(Net.new()!) }
+    // The clock's decisions of the desk's own calls go in the same log, beside the routes, as a
+    // server's recording keeps them, and each replays as the other has it (CAL-1737).
     if replay {
-        assert(host.replay_routes(link.take_routes()), "{name}: the verdicts don't read")
+        let verdicts = link.take_routes()
+        assert(not verdicts.is_empty(), "{name}: the log kept no service call verdicts")
+        assert(host.replay_routes(verdicts), "{name}: the verdicts don't read")
+        let clocks = link.take_clocks() ?? List<u8>()
+        assert(not clocks.is_empty(), "{name}: the log kept no clock decisions beside the routes")
+        assert(host.replay_clocks(clocks), "{name}: the clock decisions don't read")
     } else {
         host.record_routes()
+        host.record_clocks()
     }
     var lines = List<String>()
     var faulted = List<String>()
@@ -934,6 +960,8 @@ fn routes(dir: String, name: str) {
     if replay {
         let (missing, left) = host.routes_unmatched()
         link.routes_unmatched(missing, left)
+        let (unclocked, clocks_left) = host.clocks_unmatched()
+        link.clocks_unmatched(unclocked, clocks_left)
         link.finish()
         assert(link.report().same(), "{name}: {link.report().to_string()}")
         let recorded = read_text(seen)! ?? String()
@@ -952,6 +980,7 @@ fn routes(dir: String, name: str) {
         }
         assert(ran == want, "{name}: {ran}")
         link.keep_routes(host.take_routes())
+        link.keep_clocks(host.take_clocks())
         write(log, link.take_log())!
         write_text(seen, ran)!
     }

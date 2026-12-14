@@ -29,11 +29,11 @@ fn h(seed: str) -> String {
 }
 
 fn same(a: Seen, b: Seen) -> bool {
-    return a.keys == b.keys and a.keys_sha256 == b.keys_sha256 and a.index == b.index and a.index_sha256 == b.index_sha256 and a.index_key == b.index_key
+    return a.keys == b.keys and a.keys_sha256 == b.keys_sha256 and a.index == b.index and a.index_sha256 == b.index_sha256 and a.index_key == b.index_key and a.issued == b.issued
 }
 
 fn sample() -> Seen {
-    return Seen { keys: 3, keys_sha256: h("keys"), index: 10, index_sha256: h("index"), index_key: h("key") }
+    return Seen { keys: 3, keys_sha256: h("keys"), index: 10, index_sha256: h("index"), index_key: h("key"), issued: NOW - DAY }
 }
 
 // What loading `id` from `dir` says: "seen <index>" or the damage.
@@ -70,7 +70,7 @@ fn not_saved(dir: String, state: Seen, want: str) {
 
 // The saved form of `sample()` for DIR with `from` replaced by `to`.
 fn edited(from: String, to: String) -> String {
-    let text = #"{"schema_version":1,"directory":"test","keys":3,"keys_sha256":"KS","index":10,"index_sha256":"IS","index_key":"IK"}"#
+    let text = #"{"schema_version":1,"directory":"test","keys":3,"keys_sha256":"KS","index":10,"index_sha256":"IS","index_key":"IK","issued":1797120000}"#
     return String(text).replace("KS", h("keys")).replace("IS", h("index")).replace("IK", h("key")).replace(from, to)
 }
 
@@ -117,6 +117,15 @@ fn files() {
     damaged(dir.copy(), edited(String("\"keys\":3"), String("\"keys\":0")), "a hash with no sequence")
     damaged(dir.copy(), edited(h("index"), String()), "a sequence with no hash")
     damaged(dir.copy(), "{edited(String(), String())}{String(" ").repeat(5000)}", "too long")
+
+    // A state saved before the clock floor has no `issued`, and reads as 0 (CAL-1835).
+    let old = edited(String(",\"issued\":1797120000"), String())
+    check(reloaded(dir.copy(), old.copy()) == "seen 10" and load_seen(dir.copy(), String(DIR))!.issued == 0, "a state with no floor")
+    damaged(dir.copy(), old.replace("\"index_key\"", "\"extra\":1,\"index_key\""), "another member in place of issued")
+    let out_of_range = "damaged the state's issued is out of range"
+    check(reloaded(dir.copy(), edited(String("\"issued\":1797120000"), String("\"issued\":-1"))) == out_of_range, "a negative floor")
+    check(reloaded(dir.copy(), edited(String("\"issued\":1797120000"), String("\"issued\":9007199254740992"))) == out_of_range, "a floor past 2^53 - 1")
+    check(reloaded(dir.copy(), edited(String("\"issued\":1797120000"), String("\"issued\":\"1\""))) == "damaged the state's issued isn't an integer", "a floor that isn't a number")
 
     // An index always has the key that signed it, which the stolen-key reset looks for
     // (CAL-1852). Without one the reset would never fire, so the file is refused, never reset.
@@ -165,7 +174,7 @@ fn keys_text() -> String {
 }
 
 fn index_text(sequence: i64) -> String {
-    return signed(index_document(sequence, NOW - DAY, NOW + 7 * DAY, List<Release>(), List<Withdrawn>()), key(2), "online-1", DocType.Index)
+    return signed(index_document(sequence, NOW - DAY, NOW + 6 * DAY, List<Release>(), List<Withdrawn>()), key(2), "online-1", DocType.Index)
 }
 
 fn directory() -> Directory {
@@ -188,6 +197,15 @@ fn accepting() {
     let first = load_seen(dir.copy(), String(DIR))!
     check(first.keys == 3 and first.index == 10 and first.index_key == hex(key(2).public_key().bytes()), "saved before it was given back")
     check(accepted(dir.copy(), directory(), 10) == "index 10", "the same index again")
+
+    // The clock floor is the latest `issued` trusted, and is saved, so a clock that went back,
+    // even across a restart, never lowers it (CAL-1835).
+    check(first.issued == NOW - DAY, "the floor: {first.issued}")
+    let back = match accept_index(dir.copy(), directory(), keys_text(), index_text(10), NOW - 2 * DAY) {
+        ok(i) => i.seen.issued,
+        err(_) => -1,
+    }
+    check(back == NOW - DAY and load_seen(dir.copy(), String(DIR))!.issued == NOW - DAY, "a clock that went back keeps the floor: {back}")
 
     // An older index is refused, from the file, as after a restart, and the file is unchanged.
     let before = read(path.copy())!
@@ -244,6 +262,9 @@ fn saving() {
     no_keys.keys = 0
     no_keys.keys_sha256 = String()
     not_saved(dir.copy(), no_keys, "the state has index 10 but no keys")
+    var early = sample()
+    early.issued = -1
+    not_saved(dir.copy(), early, "the state's issued is out of range")
     check(same(load_seen(dir.copy(), String(DIR))!, sample()), "the saved state stays")
     remove_dir_all(dir)!
 }

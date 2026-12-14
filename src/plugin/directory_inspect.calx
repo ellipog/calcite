@@ -5,8 +5,9 @@
 /// target with its trust badge, the capabilities plugin.toml asks for and the ones
 /// `plugin.wasm`'s imports need, plugin.toml's name and `[directory]` table, and every problem
 /// that keeps the upload out of the directory. A reviewer still decides; an upload without
-/// problems is only consistent, not approved. Once a reviewer approves it, `entry_for` builds
-/// its entry from the inspection alone (CAL-1927).
+/// problems is only consistent, not approved. The inspection keeps a draft entry, built from the
+/// bundle alone, where callers can't change it (CAL-1927, CAL-1989). Once a reviewer approves the
+/// upload, `finish_entry`, or `entry_for` with the reviews, makes the entry from that draft.
 ///
 /// A native library's host calls aren't visible in its file, so only `plugin.wasm` is checked
 /// against the capabilities it asks for. Native libraries are checked at run time, as always. A
@@ -41,7 +42,7 @@ module plugin.directory_inspect
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, fn_by_name, fn_info}
 import plugin.bundle.{ReadError, WASM_ENTRY, name_problem, names_clash, open_upload}
 import plugin.capabilities.{CAPABILITY_NAMES, capability_bit, capability_names}
-import plugin.directory_listing.{Listing, VERIFIED_CI_BUILD, listed_members, listing_of}
+import plugin.directory_listing.{Listing, VERIFIED_CI_BUILD, description_problem, description_size_problem, listed_members, listing_of}
 import plugin.directory_review.{Decision, RELEASE_VERSION_MAX, Review, approved, release_version}
 import plugin.escape.{clipped, escaped}
 import plugin.manifest.{Manifest}
@@ -256,8 +257,37 @@ pub struct Inspection {
     pub problems: List<String> = List<String>()
     // Problems past PROBLEMS_MAX, counted, not listed.
     left_out: usize = 0
-    // plugin.toml as it was read, which `entry_for` builds the entry from.
-    manifest: Manifest? = none
+    // What `inspect_upload` found, kept where callers can't change it, which `draft` gives.
+    sealed: Sealed? = none
+}
+
+// The review key, size, and the draft entry or the problems that keep the upload out, as
+// `inspect_upload` found them.
+struct Sealed {
+    key: Review
+    size: u64
+    entry: Json? = none
+    problems: List<String> = List<String>()
+}
+
+/// An upload's entry before review: the review key and size it was inspected with, and the
+/// entry-v1 entry without its approval, submission route, provenance badge, port status and
+/// signature, which `finish_entry` adds.
+pub struct Draft {
+    pub key: Review
+    pub size: u64
+    pub entry: Json
+}
+
+impl Inspection {
+    /// The draft `inspect_upload` built from the bundle alone. Changing the inspection's fields
+    /// afterwards changes nothing in it. Fails with the problems that keep the upload out, or when
+    /// `inspect_upload` didn't make the inspection.
+    pub fn draft(self) -> Draft ! List<String> {
+        let s = self.sealed else fail [String("the upload wasn't inspected")]
+        let entry = s.entry else fail s.problems.copy()
+        return Draft { key: s.key.copy(), size: s.size, entry: entry.copy() }
+    }
 }
 
 /// How a release reached the directory.
@@ -283,44 +313,80 @@ pub enum Route {
 /// manual approval in `reviews` covers the ID, release version and SHA-256, or `official` is set
 /// for a release that isn't a port.
 pub fn entry_for(r: Inspection, route: Route, official: bool, reviews: List<Review>) -> Json ! String {
-    if not r.problems.is_empty() {
-        fail "the upload has {r.problems.len()} problems, and an entry needs none"
+    if r.sealed == none {
+        fail String("the upload wasn't inspected")
     }
-    let m = r.manifest else fail String("the upload wasn't inspected")
-    let listing = r.listing else fail String("plugin.toml has no [directory] table")
-    let key = Review { id: r.id.copy(), version: r.version.copy(), sha256: r.sha256.copy(), decision: Decision.Pending }
-    if not approved(key, reviews) {
-        fail "no single manual approval covers {r.id} {r.version} with SHA-256 {r.sha256}"
+    let d = match r.draft() {
+        ok(found) => found,
+        err(problems) => fail "the upload has {problems.len()} problems, and an entry needs none",
     }
-    if official and listing.port == none {
-        fail String("only a port is confirmed official, and this release isn't one")
+    if not approved(d.key, reviews) {
+        fail "no single manual approval covers {d.key.id} {d.key.version} with SHA-256 {d.key.sha256}"
     }
+    return try finish_entry(d, route, official)
+}
+
+/// The entry-v1 entry of `draft`, unsigned: the draft with its approval, which `draft.key` and
+/// `draft.size` give, its submission route, the provenance badge for `VerifiedCi`, and for a
+/// port its status, `confirmed_official` only when `official`. The caller has checked the
+/// approval. Fails when `official` is set for a release that isn't a port, or the draft's port
+/// isn't an object.
+pub fn finish_entry(draft: Draft, route: Route, official: bool) -> Json ! String {
+    let Json.Object(members) = draft.entry else fail String("a draft entry is an object")
     var approval = LinkedMap<String, Json>()
     approval.insert(String("decision"), Json.Str(String("manually_approved")))
-    approval.insert(String("id"), Json.Str(r.id.copy()))
-    approval.insert(String("version"), Json.Str(r.version.copy()))
-    approval.insert(String("sha256"), Json.Str(r.sha256.copy()))
+    approval.insert(String("id"), Json.Str(draft.key.id.copy()))
+    approval.insert(String("version"), Json.Str(draft.key.version.copy()))
+    approval.insert(String("sha256"), Json.Str(draft.key.sha256.copy()))
     // At most UPLOAD_MAX, so it fits.
-    approval.insert(String("size"), Json.Int(i64.wrap(r.size)))
+    approval.insert(String("size"), Json.Int(i64.wrap(draft.size)))
+    // In the order entry-v1's example has them: approval before the name, and the route before
+    // the API version.
+    var e = LinkedMap<String, Json>()
+    for (k, v) in members {
+        if k == "name" {
+            e.insert(String("approval"), Json.Object(approval.copy()))
+        }
+        if k == "api_version" {
+            e.insert(String("submission"), Json.Str(String(if route == Route.Manual { "manual" } else { "byo_ci" })))
+            if route == Route.VerifiedCi {
+                e.insert(String("provenance_badge"), Json.Str(String(VERIFIED_CI_BUILD)))
+            }
+        }
+        if k == "port" {
+            let Json.Object(p) = v else fail String("a draft entry's port is an object")
+            var port = p.copy()
+            port.insert(String("status"), Json.Str(String(if official { "confirmed_official" } else { "unofficial" })))
+            e.insert(k.copy(), Json.Object(port))
+            continue
+        }
+        e.insert(k.copy(), v.copy())
+    }
+    if official and not members.contains("port") {
+        fail String("only a port is confirmed official, and this release isn't one")
+    }
+    if not e.contains("approval") or not e.contains("submission") {
+        fail String("the draft entry has no name or no API version")
+    }
+    return Json.Object(e)
+}
+
+// The draft entry of an upload `inspect_upload` read as `m`, with `listing`, `targets` and no
+// problems.
+fn draft_of(m: Manifest, listing: Listing, targets: List<Target>) -> Json {
     var e = LinkedMap<String, Json>()
     e.insert(String("schema_version"), Json.Int(1))
     e.insert(String("free"), Json.Bool(true))
-    e.insert(String("approval"), Json.Object(approval))
     e.insert(String("name"), Json.Str(m.name.copy()))
-    let status = if official { "confirmed_official" } else { "unofficial" }
-    for (k, v) in listed_members(listing, m, some(String(status))) {
+    for (k, v) in listed_members(listing, m, none) {
         e.insert(k.copy(), v.copy())
     }
-    e.insert(String("submission"), Json.Str(String(if route == Route.Manual { "manual" } else { "byo_ci" })))
-    if route == Route.VerifiedCi {
-        e.insert(String("provenance_badge"), Json.Str(String(VERIFIED_CI_BUILD)))
-    }
     e.insert(String("api_version"), Json.Str("{m.api_major}.{m.api_minor}"))
-    var targets = LinkedMap<String, Json>()
-    for t in r.targets {
-        targets.insert(t.key.copy(), Json.Str(String(t.badge)))
+    var t = LinkedMap<String, Json>()
+    for target in targets {
+        t.insert(target.key.copy(), Json.Str(String(target.badge)))
     }
-    e.insert(String("targets"), Json.Object(targets))
+    e.insert(String("targets"), Json.Object(t))
     var capabilities: List<Json> = []
     for c in m.capabilities {
         capabilities.push(Json.Str(c.copy()))
@@ -424,16 +490,51 @@ pub fn inspect_upload(bytes: own List<u8>) -> (Inspection, List<u8>) ! String {
 
     names(files, mut r)
     // Every other file and folder is read too, so that the whole upload reads back as its
-    // records say.
+    // records say. The description file the listing names is kept while it's checked.
+    let description = if let l = r.listing { l.description_file.copy() } else { none }
+    var described = false
     for f in files {
-        if not builds.contains(f.name.copy()) {
-            _ = try read_file(kept, f, false, mut left)
+        if builds.contains(f.name.copy()) {
+            continue
+        }
+        let named = description == some(f.name.copy())
+        // An oversized one is still read and verified, but not kept.
+        let big = if named { description_size_problem(f.size) } else { none }
+        let read = try read_file(kept, f, named and big == none, mut left)
+        if not named {
+            continue
+        }
+        described = true
+        let why = if let b = big {
+            some(b.copy())
+        } else {
+            match isolate(|| description_problem(read.copy())) {
+                ok(w) => w,
+                err(_) => some(String("can't be read")),
+            }
+        }
+        if let w = why {
+            problem(mut r, "plugin.toml: directory.description_file: `{escaped(f.name.copy())}`: {w}")
+        }
+    }
+    if let d = description {
+        if not described {
+            problem(mut r, "plugin.toml: directory.description_file: `{escaped(d.copy())}` isn't in the bundle")
         }
     }
     if r.left_out > 0 {
         r.problems.push("and {r.left_out} more problems")
     }
-    r.manifest = some(manifest)
+    let key = Review { id: r.id.copy(), version: r.version.copy(), sha256: r.sha256.copy(), decision: Decision.Pending }
+    var sealed = Sealed { key: key, size: size, problems: r.problems.copy() }
+    if r.problems.is_empty() {
+        if let l = r.listing {
+            sealed.entry = some(draft_of(manifest, l, r.targets))
+        } else {
+            sealed.problems = [String("plugin.toml has no [directory] table")]
+        }
+    }
+    r.sealed = some(sealed)
     return (r, kept)
 }
 

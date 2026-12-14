@@ -3,11 +3,13 @@ module test.plugin_directory_review
 import plugin.directory_handover.{Owner}
 import plugin.directory_review.{Decision, ReleaseVersion, Review, eligible}
 import plugin.directory_store.{DirectoryStore, ReleasePin, Staged}
+import server.i18n.{Locale}
 import std.bytes.{hex}
 import std.fs.{exists, list, read, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
 import std.sqlite.{Database}
 import std.zip.{Writer}
+import test.support.directory_uploads.{NOW, admin, inspected, stage_by, unlisted, upload}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -33,7 +35,7 @@ fn publisher() -> Owner {
 }
 
 fn staged(store: DirectoryStore, bytes: List<u8>) -> Review {
-    return match store.stage(bytes.copy(), publisher())! {
+    return match stage_by(store, bytes, publisher()) {
         Staged.Accepted(r) => r,
         Staged.Refused(why) => panic("refused: {why}"),
     }
@@ -114,13 +116,15 @@ fn publication() {
         second.close()!
         panic("two directory writers")
     }
-    let bytes = bundle("1.0.0+ci", "approved = true", "original")
+    let signer = unlisted(7, "online-1")
+    let bytes = upload("sample", "1.0.0+ci", "original")
     let first = staged(store, bytes)
     let digest = first.sha256.copy()
     let public = "{dir}/blobs/{digest}.calcite"
     check(first.id == "sample" and first.version == "1.0.0" and digest == hex(sha256(bytes)), "identity from upload")
-    check(first.decision == Decision.Pending and not store.publish(digest)!, "starts pending")
-    let junk = match store.stage([1, 2, 3], publisher())! {
+    check(first.decision == Decision.Pending and not store.publish(digest, signer, NOW)!, "starts pending")
+    // Bytes other than the ones inspected.
+    let junk = match store.stage(inspected(upload("sample", "1.0.0", "other")), bytes.copy(), publisher(), none, NOW, Locale.En)! {
         Staged.Accepted(_) => false,
         Staged.Refused(_) => true,
     }
@@ -131,49 +135,49 @@ fn publication() {
     check(reopened.review(digest)!!.decision == Decision.Pending, "durable pending")
     var wrong = first.copy()
     wrong.id = String("Sample")
-    check(not reopened.decide(wrong, Decision.ManuallyApproved)!, "literal ID")
+    check(not reopened.decide(wrong, Decision.ManuallyApproved, false, admin(), NOW)!, "literal ID")
     for version in ["1.0.0+ci", "1.0.0+CI", " 1.0.0 ", "1.0", "1.0.1"] {
         var alias = first.copy()
         alias.version = String(version)
-        check(not reopened.decide(alias, Decision.ManuallyApproved)!, "release version {version}")
+        check(not reopened.decide(alias, Decision.ManuallyApproved, false, admin(), NOW)!, "release version {version}")
     }
-    check(not reopened.decide(approval(bundle("1.0.0", "", "other"), "1.0.0"), Decision.ManuallyApproved)!, "unknown digest")
-    check(reopened.decide(first, Decision.ManuallyApproved)!, "manual approval")
-    check(not reopened.decide(first, Decision.ManuallyApproved)! and not reopened.decide(first, Decision.Rejected)!, "one decision")
-    check(not reopened.publish("../staging/{digest}")!, "only canonical digest paths")
+    check(not reopened.decide(approval(upload("sample", "1.0.0", "other"), "1.0.0"), Decision.ManuallyApproved, false, admin(), NOW)!, "unknown digest")
+    check(reopened.decide(first, Decision.ManuallyApproved, false, admin(), NOW)!, "manual approval")
+    check(not reopened.decide(first, Decision.ManuallyApproved, false, admin(), NOW)! and not reopened.decide(first, Decision.Rejected, false, admin(), NOW)!, "one decision")
+    check(not reopened.publish("../staging/{digest}", signer, NOW)!, "only canonical digest paths")
     check(not exists(public) and reopened.lookup("sample")! == none, "approval alone is private")
     check(reopened.download(digest)! == none, "no download from staging")
-    check(reopened.publish(digest)!, "publish after restart")
+    check(reopened.publish(digest, signer, NOW)!, "publish after restart")
     check(served(reopened, first, bytes), "download published bytes")
     check(reopened.download("../blobs/{digest}")! == none and reopened.download(digest.to_upper_root())! == none, "only canonical download paths")
     check(staged(reopened, bytes).decision == Decision.ManuallyApproved, "resubmission")
-    check(reopened.publish(digest)! and list("{dir}/staging")!.is_empty(), "idempotent promotion")
-    let held = bundle("2.0.0", "", "held")
+    check(reopened.publish(digest, signer, NOW)! and list("{dir}/staging")!.is_empty(), "idempotent promotion")
+    let held = upload("sample", "2.0.0", "held")
     let pending = staged(reopened, held)
     unavailable(reopened, first, pending)
-    check(not reopened.publish(pending.sha256)! and reopened.lookup("sample")!!.matches(first), "pending replacement")
-    check(reopened.decide(pending, Decision.Rejected)!, "reject")
+    check(not reopened.publish(pending.sha256, signer, NOW)! and reopened.lookup("sample")!!.matches(first), "pending replacement")
+    check(reopened.decide(pending, Decision.Rejected, false, admin(), NOW)!, "reject")
     check(staged(reopened, held).decision == Decision.Rejected, "resubmitted rejection")
-    check(not reopened.decide(pending, Decision.ManuallyApproved)! and not reopened.publish(pending.sha256)!, "final rejection")
+    check(not reopened.decide(pending, Decision.ManuallyApproved, false, admin(), NOW)! and not reopened.publish(pending.sha256, signer, NOW)!, "final rejection")
     check(reopened.lookup("sample")!!.matches(first), "rejected replacement")
     unavailable(reopened, first, pending)
     check(list("{dir}/blobs")!.len() == 1 and read(public)! == bytes, "last approved remains available")
-    let late = bundle("1.1.0", "", "delayed replacement")
+    let late = upload("sample", "1.1.0", "delayed replacement")
     let delayed = staged(reopened, late)
-    check(reopened.decide(delayed, Decision.ManuallyApproved)!, "approve earlier replacement")
-    let changed = bundle("1.2.0+ci", "", "replacement")
+    check(reopened.decide(delayed, Decision.ManuallyApproved, false, admin(), NOW)!, "approve earlier replacement")
+    let changed = upload("sample", "1.2.0+ci", "replacement")
     let update = staged(reopened, changed)
-    check(reopened.decide(update, Decision.ManuallyApproved)!, "fresh approval")
+    check(reopened.decide(update, Decision.ManuallyApproved, false, admin(), NOW)!, "fresh approval")
     let private_path = "{dir}/staging/{update.sha256}.calcite"
     write(private_path, bytes.copy())!
-    check(not reopened.publish(update.sha256)!, "different approved bytes under staged key")
+    check(not reopened.publish(update.sha256, signer, NOW)!, "different approved bytes under staged key")
     _ = staged(reopened, changed)
     // Interrupt the real publish between the synced move and catalog commit.
     let db = Database.open("{dir}/catalog.sqlite")!
     db.execute_script("CREATE TRIGGER interrupt BEFORE UPDATE OF published ON reviews BEGIN SELECT RAISE(ABORT,'stop'); END;")!
-    if let ok(_) = reopened.publish(delayed.sha256) { panic("expected interrupted earlier publish") }
+    if let ok(_) = reopened.publish(delayed.sha256, signer, NOW) { panic("expected interrupted earlier publish") }
     check(exists("{dir}/blobs/{delayed.sha256}.calcite"), "earlier replacement moved")
-    if let ok(_) = reopened.publish(update.sha256) { panic("expected interrupted publish") }
+    if let ok(_) = reopened.publish(update.sha256, signer, NOW) { panic("expected interrupted publish") }
     check(read("{dir}/blobs/{update.sha256}.calcite")! == changed, "approved bytes")
     check(reopened.download(update.sha256)! == none and reopened.download(delayed.sha256)! == none, "moved blob before commit")
     check(served(reopened, first, bytes), "interrupted publish keeps prior download")
@@ -184,19 +188,19 @@ fn publication() {
     let retry = DirectoryStore.open(dir)!
     unavailable(retry, first, update)
     check(retry.lookup("sample")!!.matches(first), "uncommitted move did not displace release")
-    check(retry.review(hex(sha256(bundle("2.0.0", "", "held"))))!!.decision == Decision.Rejected, "durable rejection")
+    check(retry.review(hex(sha256(upload("sample", "2.0.0", "held"))))!!.decision == Decision.Rejected, "durable rejection")
     check(retry.download(delayed.sha256)! == none, "moved blob after restart")
-    check(retry.publish(update.sha256)! and retry.lookup("sample")!!.matches(update), "recover moved blob")
+    check(retry.publish(update.sha256, signer, NOW)! and retry.lookup("sample")!!.matches(update), "recover moved blob")
     check(served(retry, update, changed) and served(retry, first, bytes), "download after retry")
     let pinned = ReleasePin.Version(release("1.2.0"))
     check(retry.update_candidate(first, pinned)!!.matches(update), "version pin")
     check(retry.update_candidate(first, ReleasePin.Version(release("1.0.0")))! == none, "one release version is one set of bytes")
     check(retry.update_candidate(first, exact(first))! == none, "exact pin stays put")
     check(retry.update_candidate(first, exact(update))!!.matches(update), "explicit replacement")
-    check(retry.publish(digest)! and retry.lookup("sample")!!.matches(update), "old retry cannot roll back")
-    let next = staged(retry, bundle("2.0.0", "", "new version"))
-    check(retry.decide(next, Decision.ManuallyApproved)! and retry.publish(next.sha256)!, "ordinary update")
-    check(retry.publish(delayed.sha256)!, "finish interrupted publication out of order")
+    check(retry.publish(digest, signer, NOW)! and retry.lookup("sample")!!.matches(update), "old retry cannot roll back")
+    let next = staged(retry, upload("sample", "2.0.0", "new version"))
+    check(retry.decide(next, Decision.ManuallyApproved, false, admin(), NOW)! and retry.publish(next.sha256, signer, NOW)!, "ordinary update")
+    check(retry.publish(delayed.sha256, signer, NOW)!, "finish interrupted publication out of order")
     check(retry.lookup("sample")!!.matches(next), "late recovery cannot roll back latest version")
     check(retry.install_candidate("sample", ReleasePin.Version(release("1.1.0")))!!.matches(delayed), "late recovery publishes its own version")
     check(retry.update_candidate(update, ReleasePin.Latest)!!.matches(next), "late recovery isn't an update")
@@ -225,12 +229,12 @@ fn publication() {
     catalog.execute_script("UPDATE reviews SET release='2.0.0', id='other' WHERE sha256='{next.sha256}';")!
     check(last.download(next.sha256)! == none, "stale catalog ID")
     catalog.execute_script("UPDATE reviews SET id='sample' WHERE sha256='{next.sha256}';")!
-    check(served(last, next, bundle("2.0.0", "", "new version")), "restored catalog row")
-    let unpublished = staged(last, bundle("4.0.0", "", "staged only"))
-    check(last.decide(unpublished, Decision.ManuallyApproved)!, "approve staged only")
-    catalog.execute_script("UPDATE reviews SET publication_order=99, published=1 WHERE sha256='{unpublished.sha256}';")!
+    check(served(last, next, upload("sample", "2.0.0", "new version")), "restored catalog row")
+    let unpublished = staged(last, upload("sample", "4.0.0", "staged only"))
+    check(last.decide(unpublished, Decision.ManuallyApproved, false, admin(), NOW)!, "approve staged only")
+    catalog.execute_script("UPDATE reviews SET publication_order=99, entry=(SELECT entry FROM reviews WHERE sha256='{next.sha256}'), entry_key='online-1', published=1 WHERE sha256='{unpublished.sha256}';")!
     check(last.download(unpublished.sha256)! == none, "committed row without a public blob")
-    catalog.execute_script("UPDATE reviews SET published=0, publication_order=NULL WHERE sha256='{unpublished.sha256}';")!
+    catalog.execute_script("UPDATE reviews SET published=0, entry=NULL, entry_key=NULL, publication_order=NULL WHERE sha256='{unpublished.sha256}';")!
     catalog.close()!
     let latest = "{dir}/blobs/{next.sha256}.calcite"
     remove_file(latest)!
@@ -244,11 +248,11 @@ fn publication() {
     check(last.install_candidate("sample", exact(update))! == none, "no substitution with approved bytes")
     check(last.download(update.sha256)! == none, "no download of substituted bytes")
     check(read(public)! == bytes and served(last, first, bytes), "original remains intact")
-    check(last.lookup("sample")! == none and not last.publish(next.sha256)!, "tampered public blob")
-    let third = staged(last, bundle("3.0.0", "", "third"))
+    check(last.lookup("sample")! == none and not last.publish(next.sha256, signer, NOW)!, "tampered public blob")
+    let third = staged(last, upload("sample", "3.0.0", "third"))
     let occupied = "{dir}/blobs/{third.sha256}.calcite"
     write(occupied, bytes.copy())!
-    check(last.decide(third, Decision.ManuallyApproved)! and not last.publish(third.sha256)! and read(occupied)! == bytes, "do not replace existing blobs")
+    check(last.decide(third, Decision.ManuallyApproved, false, admin(), NOW)! and not last.publish(third.sha256, signer, NOW)! and read(occupied)! == bytes, "do not replace existing blobs")
     check(last.download(third.sha256)! == none, "occupied blob is not published")
     last.close()!
     remove_dir_all(dir)!
