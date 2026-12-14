@@ -5,13 +5,10 @@
 module server.watchdog
 
 import java.text.{format_fixed}
-import server.chunk_jobs.{GenDiag}
 import server.crash.{CrashReport, ReportKind, ServerNow, crash_file, system_details}
 import server.i18n.{log_watchdog_stop}
 import server.log.{Level, Log, Look}
-import std.net.{Event, Net, close_socket}
 import std.process.{exit}
-import std.text.utf8.{decode_lossy}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 
@@ -25,119 +22,8 @@ pub enum Watch {
     Next(u64, f32)
     /// What the crash report says of the server now (CAL-958, CAL-1131).
     Details(ServerNow)
-    /// Generator probe handles for started dimensions, read only if a hang report is written
-    /// (CAL-1795).
-    Probes(List<(String, GenDiag)>)
     /// The server's stopping, so the watchdog ends, as vanilla's does once it isn't running.
     Stop
-}
-
-/// Formats generator ask-sequence snapshots for a watchdog or supervisor hang report (CAL-1795).
-pub fn gen_diag_details(probes: List<(String, GenDiag)>, timeout_ms: u64) -> List<(String, String)> {
-    var out = List<(String, String)>()
-    for (dim, probe) in probes {
-        out.push((dim.copy(), probe.snapshot(timeout_ms).summary()))
-    }
-    return out
-}
-
-/// Commands sent from the server thread to `HangResponder` (`--hang-diag`).
-pub enum HangDiagCmd {
-    Probes(List<(String, GenDiag)>)
-    Stop
-}
-
-/// Responds on the supervisor's `--hang-diag` socket when the hang guard probes before SIGQUIT
-/// (CAL-1795). Sleeps in `Net.poll` at zero CPU until probed or stopped.
-pub struct HangResponder {
-    pub fd: i64
-    pub cmds: Receiver<HangDiagCmd>
-}
-
-impl Task for HangResponder {
-    fn run(own self) {
-        thread_name("Hang diag")
-        let HangResponder { fd: fd, cmds: rx } = self
-        var cmds = rx
-        let net = match Net.new() {
-            ok(n) => n,
-            err(_) => {
-                close_socket(fd)
-                return
-            },
-        }
-        let conn = match net.adopt(fd) {
-            ok(c) => c,
-            err(_) => {
-                close_socket(fd)
-                net.free()
-                return
-            },
-        }
-        var probes = List<(String, GenDiag)>()
-        var buf = List<u8>()
-        var events = List<Event>()
-        var running = true
-        while running {
-            while let cmd = cmds.next() {
-                match cmd {
-                    HangDiagCmd.Probes(p) => probes = p,
-                    HangDiagCmd.Stop => running = false,
-                }
-            }
-            if not running {
-                break
-            }
-            net.poll(250, mut events)
-            while let cmd = cmds.next() {
-                match cmd {
-                    HangDiagCmd.Probes(p) => probes = p,
-                    HangDiagCmd.Stop => running = false,
-                }
-            }
-            if not running {
-                break
-            }
-            for e in events {
-                match e {
-                    Event.Received(c) => {
-                        if c == conn {
-                            _ = net.read(conn, mut buf)
-                            var has_line = false
-                            for b in buf {
-                                if b == 10 {
-                                    has_line = true
-                                    break
-                                }
-                            }
-                            if has_line {
-                                let text = decode_lossy(buf, 0, buf.len())
-                                buf.clear()
-                                if text.contains("probe") {
-                                    let details = gen_diag_details(probes, 250)
-                                    var line = String("gen-diag")
-                                    for (k, v) in details {
-                                        line.push_str("\u{1E}{k}\u{1F}{v}")
-                                    }
-                                    line.push('\n')
-                                    net.write(conn, line.to_bytes())
-                                    net.flush()
-                                }
-                            }
-                        }
-                    },
-                    Event.Closed(c) => {
-                        if c == conn {
-                            running = false
-                        }
-                    },
-                    _ => {},
-                }
-            }
-        }
-        net.close(conn)
-        net.free()
-    }
 }
 
 /// The watchdog, as `initServer` starts it where `max-tick-time` is more than 0.
@@ -165,7 +51,6 @@ impl Task for Watchdog {
         var next = unsafe { Instant.now() }.nanos_since(self.start)
         var ms_per_tick = 50.0f32
         var server = ServerNow()
-        var probes = List<(String, GenDiag)>()
         loop {
             while let m = watch.next() {
                 match m {
@@ -174,7 +59,6 @@ impl Task for Watchdog {
                         ms_per_tick = ms
                     },
                     Watch.Details(d) => server = d,
-                    Watch.Probes(p) => probes = p,
                     Watch.Stop => return,
                 }
             }
@@ -186,10 +70,6 @@ impl Task for Watchdog {
                     report.system_detail(k.copy(), v.copy())
                 }
                 report.add_category(String("Performance stats"), [(String("Random tick rate"), server.tick_speed.copy())])
-                let gen_details = gen_diag_details(probes, 250)
-                if not gen_details.is_empty() {
-                    report.add_category(String("Chunk generator"), gen_details)
-                }
                 crash(mut out, report, now - next, ms_per_tick)
             }
             let wait = if next + max > now { next + max - now } else { 1000000 }
@@ -201,7 +81,6 @@ impl Task for Watchdog {
                         ms_per_tick = ms
                     },
                     Watch.Details(d) => server = d,
-                    Watch.Probes(p) => probes = p,
                     Watch.Stop => return,
                 },
                 none => {

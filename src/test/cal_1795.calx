@@ -8,11 +8,9 @@ import pack.vanilla.{vanilla_jar}
 import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, SavedChunk, Whole}
 import server.play.{block_states}
-import server.watchdog.{HangDiagCmd, HangResponder}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Event, Net}
 import std.path.{join}
-import std.text.utf8.{decode_lossy}
 import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
 import world.difficulty.{Moon}
@@ -688,98 +686,6 @@ fn run_refs_saved_seq(setup: own GenSetup, ctx: ChunkContext, workers: i32) {
     assert(refs_stage == 0u8, "expected RefsSaved stage 0 after INIT_GONE/Drop, got {refs_stage}")
 }
 
-// Exercises `GenDiag.snapshot` and `HangResponder` deterministically while an ask is deferred
-// under `seal()` and later sequenced messages wait in `GenState.pending_seq`.
-fn run_gen_diag(setup: own GenSetup, ctx: ChunkContext) {
-    let root = temp_dir()!
-    let dir = join(root.copy(), "world")
-    make_dir_all(dir.copy())!
-    let net = Net.new()!
-    var events = List<Event>()
-    var jobs = ChunkJobs.new(join(dir.copy(), "region"), ctx.copy(), some(setup), net.waker()!, 1, false)
-    jobs.set_gen_time(fixed_time())
-    assert(jobs.gen_diag() == none, "gen_diag should be none before threads start")
-
-    var fin0 = Map<i64, bool>()
-    let empty_dec = Map<i64, bool>()
-    fin0.insert(key(0, 0), true)
-    jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
-    var last0 = Map<i64, List<u8>>()
-    var saved0 = Map<i64, SavedChunk>()
-    collect_within(mut jobs, net, mut events, ctx, fin0, empty_dec, mut last0, mut saved0, SMALL_MOST)
-
-    let probe = jobs.gen_diag() ?? panic("gen_diag missing after start")
-    let idle = probe.snapshot(2000)
-    assert(not idle.unresponsive, "idle diag timed out")
-    assert(idle.next_ask_seq == 2, "expected idle next_ask_seq=2, got {idle.next_ask_seq}")
-    assert(idle.lowest_seq == 0 and idle.pending_seq_len == 0 and idle.asked_len == 0, "unexpected idle diag: {idle.summary()}")
-
-    _ = jobs.seal()
-    jobs.ask_chunk(ChunkPos { x: 1, z: 0 })
-    jobs.init_only(ChunkPos { x: 2, z: 0 }, INIT_WANT)
-    jobs.drop_chunk(ChunkPos { x: 2, z: 0 })
-
-    var snap = probe.snapshot(2000)
-    let wait_start = unsafe { Instant.now() }
-    while snap.pending_seq_len < 2 {
-        assert(unsafe { Instant.now() }.nanos_since(wait_start) < 5000000000, "pending_seq diag never reached 2: {snap.summary()}")
-        net.poll(10, mut events)
-        snap = probe.snapshot(2000)
-    }
-    let summary = snap.summary()
-    assert(not snap.unresponsive, "pending diag timed out")
-    assert(snap.next_ask_seq == 2 and snap.lowest_seq == 2, "expected lowest_seq=2, got {summary}")
-    assert(snap.kind == "Chunk" and snap.chunk_x == 1 and snap.chunk_z == 0, "wrong chunk/kind: {summary}")
-    assert(snap.io_state == "deferred", "expected io=deferred, got {summary}")
-    assert(snap.pending_seq_len == 2 and snap.lowest_buffered_seq == 3 and snap.lowest_buffered_kind == "InitOnly", "wrong pending_seq detail: {summary}")
-    assert(summary.contains("lowest_seq=2") and summary.contains("pending_seq=2") and summary.contains("chunk=(1, 0)"), "summary missing fields: {summary}")
-
-    // Verify HangResponder replies over the supervisor's socket pair.
-    let (sup_conn, child_fd) = net.pair()!
-    let cmds = Receiver<HangDiagCmd>()
-    var tx = cmds.sender()
-    let thread = unsafe { Thread.spawn(HangResponder { fd: child_fd, cmds: cmds }) }
-    tx.send(HangDiagCmd.Probes([(String("minecraft:overworld"), probe.copy())]))
-    net.write(sup_conn, String("probe\n").to_bytes())
-    net.flush()
-    var reply_buf = List<u8>()
-    let probe_start = unsafe { Instant.now() }
-    var got_line = String()
-    while got_line.is_empty() {
-        assert(unsafe { Instant.now() }.nanos_since(probe_start) < 5000000000, "HangResponder did not reply")
-        net.poll(20, mut events)
-        for e in events {
-            if let Event.Received(c) = e {
-                if c == sup_conn {
-                    _ = net.read(sup_conn, mut reply_buf)
-                }
-            }
-        }
-        for i in 0..reply_buf.len() {
-            if reply_buf[i] == 10 {
-                got_line = decode_lossy(reply_buf, 0, i)
-                break
-            }
-        }
-    }
-    assert(got_line.starts_with("gen-diag\u{1E}minecraft:overworld\u{1F}") and got_line.contains("lowest_seq=2") and got_line.contains("pending_seq=2"), "bad HangResponder reply: {got_line}")
-    tx.send(HangDiagCmd.Stop)
-    net.close(sup_conn)
-    thread.join()
-
-    jobs.unseal()
-    var fin1 = Map<i64, bool>()
-    fin1.insert(key(1, 0), true)
-    var last1 = Map<i64, List<u8>>()
-    var saved1 = Map<i64, SavedChunk>()
-    collect_within(mut jobs, net, mut events, ctx, fin1, empty_dec, mut last1, mut saved1, SMALL_MOST)
-    let after = probe.snapshot(2000)
-    assert(after.pending_seq_len == 0 and after.next_ask_seq == 5, "pending_seq did not drain after unseal: {after.summary()}")
-
-    close_jobs(mut jobs, net, mut events)
-    remove_dir_all(root)!
-}
-
 // Exercises an out-of-order `GenIn.AskDone` arriving ahead of an earlier in-flight ask: `(0, 0)` is
 // held behind an active save encode while `(1, 0)` hits `IoState.recent` straight on `IoThread`,
 // emitting `AskDone(seq+1)` before `(0, 0)` reaches `GenThread`. A fresh ask `(2, 0)` at `seq+2`
@@ -873,6 +779,5 @@ fn main() {
     run_refs_saved_seq(setup.copy(), ctx.copy(), 1)
     run_refs_saved_seq(setup.copy(), ctx.copy(), 4)
     run_early_ask_done(setup.copy(), ctx.copy())
-    run_gen_diag(setup.copy(), ctx.copy())
     println("ok")
 }
