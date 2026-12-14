@@ -302,61 +302,97 @@ fn journals_under(dir: String, at: String, out: mut List<String>) {
     }
 }
 
-// What `case` must hold once recovered as `c` says: the entity chunks as `c` leaves them; no
-// journal left in the rescue folder to replay; and the two journals kept together in one folder
-// where they were applied or refused, none where they matched.
-fn check_left(case: String, c: Case, what: String) {
+// What `case` must hold once recovered as `c` says, and what it doesn't, if anything: the entity
+// chunks as `c` leaves them; no journal left in the rescue folder to replay; and the two journals
+// kept together in one folder where they were applied or refused, none where they matched.
+fn left_wrong(case: String, c: Case, what: String) -> String? {
     let (e1, e2) = c.left.copy()
     let got1 = name_in(case.copy(), c.through_store, E1)
     let got2 = name_in(case.copy(), c.through_store, E2)
-    check(got1 == e1, "{what}: E1 holds {got1}, not {e1}")
-    check(got2 == e2, "{what}: E2 holds {got2}, not {e2}")
+    if got1 != e1 {
+        return some("{what}: E1 holds {got1}, not {e1}")
+    }
+    if got2 != e2 {
+        return some("{what}: E2 holds {got2}, not {e2}")
+    }
     var kept = List<String>()
     journals_under("{case}/rescue", String(), mut kept)
     if c.want == "matched" {
-        check(kept.is_empty(), "{what}: journals kept: {kept}")
-        return
+        if not kept.is_empty() {
+            return some("{what}: journals kept: {kept}")
+        }
+        return none
     }
-    check(kept.len() == 2, "{what}: journals kept: {kept}")
+    if kept.len() != 2 {
+        return some("{what}: journals kept: {kept}")
+    }
     for k in kept {
-        check(k.contains("/"), "{what}: {k} left to replay")
+        if not k.contains("/") {
+            return some("{what}: {k} left to replay")
+        }
     }
     let folder = kept[0][..kept[0].find("/") ?? 0].copy()
-    check(kept[1].starts_with("{folder}/"), "{what}: the journals kept apart: {kept}")
+    if not kept[1].starts_with("{folder}/") {
+        return some("{what}: the journals kept apart: {kept}")
+    }
     let wants_folder = if c.want == "applied" { "applied-" } else { "refused-" }
-    check(folder.starts_with(wants_folder), "{what}: the journals kept in {folder}")
+    if not folder.starts_with(wants_folder) {
+        return some("{what}: the journals kept in {folder}")
+    }
+    return none
 }
 
-fn run_child(c: Case, case: String, die_at: u32, what: String) {
-    let out = Command.new(current_exe()).arg("cal_1938").env("CAL_1938_CHILD", c.tag.copy()).env("CAL_1938_CASE", case).env("CAL_1938_DIE", "{die_at}").output()!
-    check(out.status.code == some(i32(KILLED)), "{what}: {out.status}, not cut off: {out.text()}{out.error_text()}")
+// A child recovering `case` as `c`, cut off before its `die_at`th step; why not, where it wasn't.
+fn run_child(tag: String, case: String, die_at: u32, what: String) -> String? {
+    let out = Command.new(current_exe()).arg("cal_1938").env("CAL_1938_CHILD", tag).env("CAL_1938_CASE", case).env("CAL_1938_DIE", "{die_at}").output()!
+    if out.status.code != some(i32(KILLED)) {
+        return some("{what}: {out.status}, not cut off: {out.text()}{out.error_text()}")
+    }
+    return none
 }
 
-// `c` recovered whole, then cut off at each point, each then started again.
-fn cut_each_step(dir: String, c: Case) {
+// `c` recovered whole, then cut off at each point, each then started again, each failure added
+// to `fails`.
+fn cut_each_step(dir: String, c: Case, fails: mut List<String>) {
     let whole = "{dir}/{c.tag}-whole"
     set_up(whole.copy(), c.copy())
     var stores = cut_stores(whole.copy(), c.through_store, 0)
     var lines = List<Entry>()
     let r = recover_case(whole.copy(), mut stores, "2026-12-14_15-00-00", mut lines)
     stores.let_go()
-    check(outcome(r) == c.want, "{c.tag}: recovered whole: {outcome(r)}, not {c.want}: {lines}")
-    check_left(whole.copy(), c.copy(), "{c.tag}: recovered whole")
     let steps = stores.steps
-    check(steps >= 2, "{c.tag}: recovered whole in {steps} steps")
+    if outcome(r) != c.want {
+        fails.push("{c.tag}: recovered whole: {outcome(r)}, not {c.want}: {lines}")
+        return
+    }
+    if let wrong = left_wrong(whole.copy(), c.copy(), "{c.tag}: recovered whole") {
+        fails.push(wrong)
+        return
+    }
+    if steps < 2 {
+        fails.push("{c.tag}: recovered whole in {steps} steps")
+        return
+    }
     remove_dir_all(whole)!
     for k in 1..steps + 1 {
         let case = "{dir}/{c.tag}-{k}"
         let what = "{c.tag}: cut off before step {k} of {steps}, then started again"
         set_up(case.copy(), c.copy())
-        run_child(c.copy(), case.copy(), k, what.copy())
+        if let wrong = run_child(c.tag.copy(), case.copy(), k, what.copy()) {
+            fails.push(wrong)
+            remove_dir_all(case)!
+            continue
+        }
         var again = cut_stores(case.copy(), c.through_store, 0)
         var next = List<Entry>()
         let r2 = recover_case(case.copy(), mut again, "2026-12-14_15-00-01", mut next)
         again.let_go()
         let k2 = outcome(r2)
-        check(not k2.starts_with("retry"), "{what}: {k2}: {next}")
-        check_left(case.copy(), c.copy(), what)
+        if k2.starts_with("retry") {
+            fails.push("{what}: {k2}: {next}")
+        } else if let wrong = left_wrong(case.copy(), c.copy(), what) {
+            fails.push(wrong)
+        }
         remove_dir_all(case)!
     }
 }
@@ -365,7 +401,7 @@ fn cut_each_step(dir: String, c: Case) {
 // first journal the player as of tick 10, its second as of tick 20, which the world holds, so
 // recovery matches. Cut off at each point it lets a journal go, the next start matches too, with
 // the player as it was.
-fn anvil_matched(dir: String) {
+fn anvil_matched(dir: String, fails: mut List<String>) {
     var steps: u32 = 0
     var k: u32 = 0
     while k == 0 or k <= steps {
@@ -383,23 +419,38 @@ fn anvil_matched(dir: String) {
         second.close()
         check(lines.is_empty(), "anvil-matched: the journals written: {lines}")
         let what = "anvil-matched: cut off before step {k} of {steps}, then started again"
+        var wrong: String? = none
         if k == 0 {
             var stores = cut_stores(case.copy(), false, 0)
             let r = recover_case(case.copy(), mut stores, "2026-12-14_15-00-00", mut lines)
-            check(r == Recovery.Matched, "anvil-matched: recovered whole: {outcome(r)}: {lines}")
             steps = stores.steps
-            check(steps == 2, "anvil-matched: recovered whole in {steps} steps")
+            if r != Recovery.Matched {
+                fails.push("anvil-matched: recovered whole: {outcome(r)}: {lines}")
+                return
+            }
         } else {
-            let out = Command.new(current_exe()).arg("cal_1938").env("CAL_1938_CHILD", String("anvil-matched")).env("CAL_1938_CASE", case.copy()).env("CAL_1938_DIE", "{k}").output()!
-            check(out.status.code == some(i32(KILLED)), "{what}: {out.status}, not cut off: {out.text()}{out.error_text()}")
-            var again = cut_stores(case.copy(), false, 0)
-            let r = recover_case(case.copy(), mut again, "2026-12-14_15-00-01", mut lines)
-            check(r == Recovery.Matched or r == Recovery.Nothing, "{what}: {outcome(r)}: {lines}")
+            wrong = run_child(String("anvil-matched"), case.copy(), k, what.copy())
+            if wrong == none {
+                var again = cut_stores(case.copy(), false, 0)
+                let r = recover_case(case.copy(), mut again, "2026-12-14_15-00-01", mut lines)
+                if r != Recovery.Matched and r != Recovery.Nothing {
+                    wrong = some("{what}: {outcome(r)}: {lines}")
+                }
+            }
         }
-        check(read("{case}/world/players/data/{UUID}.dat")! == player(12.0), "{what}: the player isn't as the world held it")
-        var kept = List<String>()
-        journals_under("{case}/rescue", String(), mut kept)
-        check(kept.is_empty(), "{what}: journals kept: {kept}")
+        if wrong == none and read("{case}/world/players/data/{UUID}.dat")! != player(12.0) {
+            wrong = some("{what}: the player isn't as the world held it")
+        }
+        if wrong == none {
+            var kept = List<String>()
+            journals_under("{case}/rescue", String(), mut kept)
+            if not kept.is_empty() {
+                wrong = some("{what}: journals kept: {kept}")
+            }
+        }
+        if let w = wrong {
+            fails.push(w)
+        }
         remove_dir_all(case)!
         k += 1
     }
@@ -420,10 +471,17 @@ pub fn main() {
         return
     }
     let dir = temp_dir()!
+    var fails = List<String>()
     for c in cases() {
-        cut_each_step(dir.copy(), c)
+        cut_each_step(dir.copy(), c, mut fails)
     }
-    anvil_matched(dir.copy())
+    anvil_matched(dir.copy(), mut fails)
     remove_dir_all(dir)!
+    for f in fails {
+        eprintln("cal_1938: {f}")
+    }
+    if not fails.is_empty() {
+        panic("cal_1938: {fails.len()} failures: {fails.join("; ")}")
+    }
     println("ok")
 }
