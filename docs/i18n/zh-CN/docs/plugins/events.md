@@ -5,7 +5,7 @@ description: 用 @on 处理服务器事件，修改和取消事件，以及定�
 
 # 事件
 
-处理函数是带有 `@on` 和事件名称的函数。它在事件的作用域中运行，即事件发生的区域或全局实例，并以 `Event` 的形式接收事件：`e.get` 和 `e.player` 读取其字段，`ctx.event_set_field` 修改可变字段，`Event.cancel` 取消可取消的事件。宿主只分发有插件处理的事件，因此未使用的事件没有任何开销。
+处理函数是带有 `@on` 和事件名称的函数。它在事件的作用域中运行，即事件发生的区域或全局实例，并以 `Event` 的形式接收事件：`e.get` 和 `e.player` 读取其字段，`ctx.event_set_field` 修改可变字段，`Event.cancel` 取消可取消的事件。宿主只分发已启用的插件处理的事件：未使用的事件只需一次位测试。
 
 ## 示例 {#example}
 
@@ -180,4 +180,4 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 
 `"tick_start"` 和 `"tick_end"` 为每个区域和全局实例分别定义。其余事件在全局实例中运行。
 
-当前已触发：`"block_break"`、`"player_join"`、`"player_move_block"`、`"player_quit"`、`"tick_start"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
+当前已触发：`"block_break"`、`"configuration_start"`、`"player_join"`、`"player_move_block"`、`"player_quit"`、`"pre_auth"`、`"status_ping"`、`"tick_start"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。

@@ -5,7 +5,7 @@ description: Cómo gestionar los eventos del servidor con @on, modificarlos y ca
 
 # Eventos
 
-Un manejador es una función con `@on` y el nombre del evento. Se ejecuta en el ámbito del evento, en la región donde ocurrió o en la instancia global, y recibe el evento como un `Event`: `e.get` y `e.player` leen sus campos, `ctx.event_set_field` cambia uno modificable, y `Event.cancel` cancela uno que sea cancelable. El host solo despacha los eventos que gestiona algún plugin, así que un evento sin usar no cuesta nada.
+Un manejador es una función con `@on` y el nombre del evento. Se ejecuta en el ámbito del evento, en la región donde ocurrió o en la instancia global, y recibe el evento como un `Event`: `e.get` y `e.player` leen sus campos, `ctx.event_set_field` cambia uno modificable, y `Event.cancel` cancela uno que sea cancelable. El host solo despacha los eventos que gestiona algún plugin activado: un evento sin usar cuesta la comprobación de un bit.
 
 ## Ejemplo {#example}
 
@@ -180,4 +180,4 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 
 `"tick_start"` y `"tick_end"` están definidos para cada región y para la instancia global. Los demás se ejecutan en la instancia global.
 
-Se disparan hoy: `"block_break"`, `"player_join"`, `"player_move_block"`, `"player_quit"`, `"tick_start"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
+Se disparan hoy: `"block_break"`, `"configuration_start"`, `"player_join"`, `"player_move_block"`, `"player_quit"`, `"pre_auth"`, `"status_ping"`, `"tick_start"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.

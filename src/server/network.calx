@@ -63,6 +63,9 @@ import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, MOVE_CAUSE_WALK}
 import plugin.loader.{EventOutcome}
+import plugin.hooks.{ActiveHooks}
+import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
+import plugin.host.{NetCall}
 import plugin.host.{InventoryChange, PLAYER_SLOTS, PlayerItems, player_slot_id}
 import plugin.host.{MobCall, MobView, mob_handle}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE}
@@ -540,6 +543,8 @@ struct Connection {
     // Whether anything has arrived yet, since only the first read can be an old ping.
     started: bool
     status_requested: bool
+    // The protocol version a status connection's handshake gave, for `status_ping` (D2315).
+    status_protocol: i32 = 0
     // When the connection last sent something, in the caller's nanoseconds.
     last_read: u64
     // How many connections the server accepted before it, as its place in
@@ -3857,6 +3862,9 @@ pub struct Network {
     net_hooks: NetHooks = NetHooks()
     net_tick_started: bool = false
     pub driver: Driver? = none
+    // The plugin host's set of events an enabled plugin subscribes to, as it was installed: a
+    // plugin can be disabled since, but none subscribes since (D2315).
+    hooks: ActiveHooks = ActiveHooks()
     permission_paths: Paths? = none
     plugin_commands: Merged? = none
     command_version: u64 = 0
@@ -18707,7 +18715,8 @@ impl Network {
                             return false
                         }
                         con.status_requested = true
-                        let answer = ClientboundStatusResponse { json: self.status_json.copy() }
+                        let json = if self.plugins_listen(EVENT_STATUS_PING) { self.pinged(mut con) } else { self.status_json.copy() }
+                        let answer = ClientboundStatusResponse { json: json }
                         self.send(mut con, answer, State.Status)
                         return true
                     },
@@ -18834,6 +18843,7 @@ impl Network {
                     return false
                 }
                 con.phase = Phase.Status
+                con.status_protocol = p.protocol_version
                 return true
             },
             ClientIntent.Login => {
@@ -18916,6 +18926,84 @@ impl Network {
         self.send(mut con, ClientboundLoginDisconnect { reason_json: reason.to_json() }, State.Login)
     }
 
+    // Fires the net-scope event `event` on `con`, in the protocol state `state`, and gives what
+    // its handlers made of it, once what they asked of the connection is done (D2315).
+    fn net_event(mut self, con: mut Connection, state: u32, event: u32, fields: own JavaHashMap<String, Tag>) -> EventOutcome {
+        let input = match frame_event(fields) {
+            ok(bytes) => bytes,
+            err(_) => return EventOutcome(),
+        }
+        let handle = connection_handle(con.conn.slot(), con.accepted).raw
+        var outcome = EventOutcome()
+        if let d = mut self.driver {
+            // As at a handshake: until gameplay starts, profiles expire at the event's time.
+            if not self.net_tick_started {
+                d.host.bindings.net_profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+            }
+            d.host.bindings.net = NetCall { connection: handle, state: state, kind: CALL_KIND_EVENT, target: u64(event) }
+            outcome = d.host.dispatch_fields(event, SCOPE_NET, input)
+            d.host.bindings.net = NetCall()
+            // The receive loop expires what a plugin disabled here had changed.
+            if outcome.disabled { d.disabled_during_dispatch = true }
+        }
+        if outcome.actions.is_empty() { return outcome }
+        con.hooks.handle = handle
+        for (plugin, actions) in outcome.actions {
+            _ = self.net_hooks.apply(mut con.hooks, u32.wrap(plugin), state, actions)
+        }
+        self.flush_hooks(mut con)
+        return outcome
+    }
+
+    // The status a ping is answered with where a plugin handles `status_ping` (D2315): the
+    // server's, with the description, counts and version name its handlers left.
+    fn pinged(mut self, con: mut Connection) -> String {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("connection"), Tag.Long(i64.wrap(connection_handle(con.conn.slot(), con.accepted).raw)))
+        fields.insert(String("protocol"), Tag.Int(con.status_protocol))
+        fields.insert(String("motd"), self.status.status.description.to_nbt())
+        fields.insert(String("online"), Tag.Int(self.status.status.online))
+        fields.insert(String("max_players"), Tag.Int(self.status.status.max_players))
+        fields.insert(String("version_name"), Tag.Str(self.status.status.version_name.copy()))
+        let outcome = self.net_event(mut con, PROTOCOL_STATE_STATUS, EVENT_STATUS_PING, fields)
+        if outcome.touched.is_empty() { return self.status_json.copy() }
+        var shown = self.status.status.copy()
+        if let tag = outcome.field("motd") {
+            if let ok(c) = Component.from_nbt(tag) { shown.description = c }
+        }
+        if let Tag.Int(n) = outcome.field("online") ?? Tag.End { shown.online = n }
+        if let Tag.Int(n) = outcome.field("max_players") ?? Tag.End { shown.max_players = n }
+        if let Tag.Str(s) = outcome.field("version_name") ?? Tag.End { shown.version_name = s.copy() }
+        return shown.to_json()
+    }
+
+    // `pre_auth` (D2315): whether the plugins let `con`'s login go on, before it's
+    // authenticated. One they refuse is told why, as a refused login is, and logged.
+    fn pre_auth(mut self, con: mut Connection) -> bool {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("connection"), Tag.Long(i64.wrap(connection_handle(con.conn.slot(), con.accepted).raw)))
+        fields.insert(String("name"), Tag.Str(con.name.copy() ?? String()))
+        fields.insert(String("address"), Tag.Str(con.ip.copy()))
+        let given = Component.translatable("multiplayer.disconnect.generic", [])
+        fields.insert(String("reason"), given.to_nbt())
+        let outcome = self.net_event(mut con, PROTOCOL_STATE_LOGIN, EVENT_PRE_AUTH, fields)
+        if not outcome.cancelled { return true }
+        var reason = given
+        if let tag = outcome.field("reason") {
+            if let ok(c) = Component.from_nbt(tag) { reason = c }
+        }
+        self.disconnect(mut con, reason)
+        return false
+    }
+
+    // `configuration_start` (D2315), as `con` enters the configuration state.
+    fn configuration_started(mut self, con: mut Connection) {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("connection"), Tag.Long(i64.wrap(connection_handle(con.conn.slot(), con.accepted).raw)))
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        _ = self.net_event(mut con, PROTOCOL_STATE_CONFIGURATION, EVENT_CONFIGURATION_START, fields)
+    }
+
     // A login packet, as `ServerLoginPacketListenerImpl`'s handlers. False when it's to close.
     fn login_packet(mut self, con: mut Connection, p: LoginIn, now: u64) -> bool {
         match p {
@@ -18993,6 +19081,11 @@ impl Network {
             self.send(mut con, query, State.Login)
             return true
         }
+        // Plugins may refuse the login before it's authenticated; behind Velocity, once the
+        // proxy has said where the player connects from (D2315).
+        if self.plugins_listen(EVENT_PRE_AUTH) and not self.pre_auth(mut con) {
+            return false
+        }
         if self.settings.online_mode {
             self.take_xdh_key(now)
             let salt_bytes = self.link.random(8)
@@ -19065,9 +19158,13 @@ impl Network {
                 if self.settings.log_ips {
                     con.address = socket_text(f.address, port)
                 }
+                // The player is the one the proxy forwards, to plugins too.
+                con.name = some(f.profile.name.copy())
+                if self.plugins_listen(EVENT_PRE_AUTH) and not self.pre_auth(mut con) {
+                    return false
+                }
                 self.logs.push(Entry.info("UUID of player {f.profile.name} is {f.profile.id.to_string()}").calcite(Look.Quiet))
                 self.rpc_activity()
-                con.name = some(f.profile.name.copy())
                 con.profile = some(f.profile)
                 con.login = LoginState.Verifying
                 return true
@@ -19311,6 +19408,9 @@ impl Network {
             if self.net_hooks.has_tasks() {
                 con.tasks.push(Task.Plugins)
             }
+        }
+        if self.plugins_listen(EVENT_CONFIGURATION_START) {
+            self.configuration_started(mut con)
         }
         if not self.configuration.codes.is_empty() {
             con.tasks.push(Task.CodeOfConduct)
@@ -19825,6 +19925,7 @@ impl Network {
     }
 
     pub fn install_plugins(mut self, host: own PluginHost) {
+        self.hooks = host.hooks
         if self.plugin_commands != none {
             self.permission_restore = self.connections.len()
             self.plugin_commands = none
@@ -20490,7 +20591,10 @@ impl Network {
         self.expire_player_changes(slots)
     }
 
+    // Whether an enabled plugin subscribes to `event`. Where none ever did, as with no plugins,
+    // that's one test of a bit; the host is asked only where one did, as it may be disabled now.
     fn plugins_listen(self, event: u32) -> bool {
+        if not self.hooks.has(event) { return false }
         let d = self.driver else return false
         return d.host.listens(event)
     }
