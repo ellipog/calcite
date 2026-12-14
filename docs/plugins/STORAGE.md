@@ -5,21 +5,21 @@ description: Phase 7 requirements for plugin world storage providers (P7.13f): p
 
 # World Storage Provider Contract (`P7.13f`)
 
-Status: design only (`D2280`, `D2281`, [CAL-1715](https://acta.aaenz.no/aaen-studios/calcite#CAL-1715), [CAL-1723](https://acta.aaenz.no/aaen-studios/calcite#CAL-1723)). Nothing on this page is implemented, and no part of it is a passed gate. It splits world storage out of the worldgen and dynamic worlds provider (`P7.13c`, [CAL-1567](https://acta.aaenz.no/aaen-studios/calcite#CAL-1567)) in the [plugin host design](DESIGN.md) (`D2274`).
+Status: design only (`D2280`, `D2281`, CAL-1715, CAL-1723). Nothing on this page is implemented, and no part of it is a passed gate. It splits world storage out of the worldgen and dynamic worlds provider (`P7.13c`, CAL-1567) in the [plugin host design](DESIGN.md) (`D2274`).
 
-| Level | Card | Needed for |
+| Level | Task | Needed for |
 | --- | --- | --- |
-| P0: pinned providers and crash recovery | [CAL-1716](https://acta.aaenz.no/aaen-studios/calcite#CAL-1716) | Phase 7, gate G7.9 |
-| P1: lossless section deltas and bounded I/O | [CAL-1717](https://acta.aaenz.no/aaen-studios/calcite#CAL-1717) | Phase 7, gate G7.9 |
-| P2: conversion, maintenance and profiling | [CAL-1718](https://acta.aaenz.no/aaen-studios/calcite#CAL-1718) | Recommending a provider for production. Not a gate |
-| P3: snapshots and copy-on-write clones | [CAL-1719](https://acta.aaenz.no/aaen-studios/calcite#CAL-1719) | Optional. Not a gate, not required of any backend |
+| P0: pinned providers and crash recovery | CAL-1716 | Phase 7, gate G7.9 |
+| P1: lossless section deltas and bounded I/O | CAL-1717 | Phase 7, gate G7.9 |
+| P2: conversion, maintenance and profiling | CAL-1718 | Recommending a provider for production. Not a gate |
+| P3: snapshots and copy-on-write clones | CAL-1719 | Optional. Not a gate, not required of any backend |
 
 ## 1. What exists today
 
 - **Default storage.** Chunks, entities and POIs are Anvil region files under each dimension's folder (`region/`, `entities/`, `poi/`), read and written by `storage.region` and `storage.regions` in vanilla's write order (D165, D166).
 - **Rescue journal.** `storage.rescue` writes every chunk changed in play to a synced batch before its region file is written. A level's IO thread writes a chunk only after `ChunkGate` (`src/server/chunk_jobs.calx`) says a later batch is durable. Recovery runs on every start, before the world is read.
 - **ABI 1.0.** `plugins/api/v1/calcite_v1.toml` declares a `chunk_storage` provider (exclusive, `dynamic_worlds` feature, `worldgen` scope) with three ops. `load` and `save` take only a chunk's X and Z and the whole chunk NBT as Anvil saves it, and `flush` makes earlier saves durable. `world_create` takes a `storage` setting of `anvil`, `memory` or a plugin's target.
-- **Record stores.** The chunk and entity IO threads read and write through `storage.store.RecordStore`, one per world, dimension and record kind, with Anvil behind it and its files unchanged (D2288). `StoreOwners` lets each world and dimension open once at a time. A store can also run an internal `StorageInstance` on a thread of its own, which tests use. A hot restart's seal and a stop drain every kind's store, so an instance is flushed and closed before the new process has the world. An instance gets a batch split where it names a key twice, so a crash can leave it at a revision Anvil never shows (A1, B1, A2 leaving A1 and B1). Provider recovery has to handle that before a world can select a provider. Rescue recovery and the offline tools still use `RegionStorage` directly.
+- **Record stores.** The chunk and entity IO threads read and write through `storage.store.RecordStore`, one per world, dimension and record kind, with Anvil behind it and its files unchanged (D2289). `StoreOwners` lets each world and dimension open once at a time. A store can also run an internal `StorageInstance` on a thread of its own, which tests use. A hot restart's seal and a stop drain every kind's store, so an instance is flushed and closed before the new process has the world. An instance gets a batch split where it names a key twice, so a crash can leave it at a revision Anvil never shows (A1, B1, A2 leaving A1 and B1). Provider recovery has to handle that before a world can select a provider. Rescue recovery and the offline tools still use `RegionStorage` directly.
 - **Not routed.** `provider_claim` in `src/plugin/host.calx` accepts only the permissions and worldgen providers and returns `unsupported` for `chunk_storage`. The host does not implement `world_create`, so it returns `unsupported` too.
 - **No state between calls.** `src/plugin/isolation.calx` runs a native plugin's load with `Slots.start`, its registered callbacks with `Slots.run` and other calls with `Heap.run`. Each call's heap is reset when it returns. Only the registration handles frozen at load survive between calls, and Calx has no global variables, so a native plugin has no mutable instance state that persists. A WASM plugin's calls, worldgen stages included, go to its global store, which keeps its linear memory. Per-worker WASM store pools exist in `src/plugin/wasm.calx`, but nothing dispatches to them yet, and terrain workers take native plugins only.
 
@@ -30,7 +30,7 @@ The 1.0 ops cannot tell two worlds with the same coordinates apart, carry no ent
 - The 1.0 ops keep their meaning, and none gains a required argument. A backend that implements only whole-NBT `load`, `save` and `flush` stays valid.
 - Everything below is added under D35: appended functions, ops, statuses and features with a later `since`, which a provider opts into and the host offers. The host never assumes an extension the provider did not accept.
 - Anvil stays the default and is unchanged. A world without a storage provider is written byte for byte as it is now.
-- No runtime or ABI change comes with this page. Each extension's schema entries land with the card that implements it, through `calx tools/gen_plugin_abi.calx`.
+- No runtime or ABI change comes with this page. Each extension's schema entries land with the task that implements it, through `calx tools/gen_plugin_abi.calx`.
 
 ## 3. P0: pinned providers and crash recovery (CAL-1716)
 
