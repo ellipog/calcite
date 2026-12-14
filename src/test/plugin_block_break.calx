@@ -517,6 +517,67 @@ fn committed(rig: mut Rig) {
     }
 }
 
+// A sign whose break the miner cancels (CAL-1685): Steve, from `committed`, is sent the sign
+// back, then its block entity, as a chunk's sign is sent, so its text isn't lost. Broken at
+// once, the data follows the dig's ack, as the client has the block back only then; broken by a
+// delayed dig, whose STOP was acked before, it follows the block at once. Each time it's the
+// packet the sign was first sent with.
+fn kept_signs(rig: mut Rig) {
+    let client = 0usize
+    let at = BlockPos { x: 0, y: -60, z: 11 }
+    for delayed in [false, true] {
+        // At 3, the dig takes 10 ticks on the ground and 50 off it, so the STOP a tick in is early.
+        let speed = if delayed { 3 } else { 1024 }
+        rig.console("attribute Steve minecraft:block_break_speed base set {speed}")
+        rig.clients[client].block_entities.clear()
+        rig.console(#"setblock 0 -60 11 minecraft:oak_sign{front_text:{messages:["kept","","",""]}}"#)
+        rig.tick()
+        let first = rig.clients[client].block_entities.copy()
+        assert(first.len() == 1 and first[0].pos == at and first[0].tag.to_snbt().contains("kept"), "sign {delayed}: placed with {first.len()} block entities")
+        let sent = first[0].copy()
+        _ = notices(mut rig)
+        rig.clients[client].heard.clear()
+        rig.clients[client].block_entities.clear()
+        rig.clients[client].acks.clear()
+        let sequence = if delayed { 70 } else { 60 }
+        dig(mut rig, client, 0, START_DESTROY_BLOCK, sequence, 11)
+        if delayed { dig(mut rig, client, 0, STOP_DESTROY_BLOCK, sequence + 1, 11) }
+        var lines = notices(mut rig)
+        var waited = 0
+        while lines.is_empty() and waited < 200 {
+            rig.tick()
+            lines = notices(mut rig)
+            waited += 1
+        }
+        rig.tick_n(2)
+        assert(lines.len() == 2 and lines[0].starts_with("Steve 0 -60 11 ") and lines[1].starts_with("true "), "sign {delayed}: {lines}")
+        assert(answer(mut rig, "data get block 0 -60 11 front_text.messages[0]").contains("kept"), "sign {delayed}: text lost")
+        let heard = rig.clients[client].heard.copy()
+        let entities = rig.clients[client].block_entities.copy()
+        let resent = entities.len() == 1 and entities[0].pos == sent.pos and entities[0].kind == sent.kind and entities[0].tag == sent.tag
+        assert(resent and heard_count(heard, "block_update") == 1 and heard_count(heard, "block_entity_data") == 1, "sign {delayed}: {heard}, {entities.len()} block entities")
+        let update = heard.position(|name| name == "block_update") ?? panic("sign {delayed}: no block update")
+        let data = heard.position(|name| name == "block_entity_data") ?? panic("sign {delayed}: no block entity")
+        var acked = 0
+        var last_ack = 0usize
+        for i in 0..heard.len() {
+            if heard[i] == "block_changed_ack" {
+                acked += 1
+                last_ack = i
+            }
+        }
+        if delayed {
+            let acks: List<i32> = [sequence, sequence + 1]
+            assert(rig.clients[client].acks == acks and acked == 2 and last_ack < update and update + 1 == data, "sign delayed: {heard}")
+        } else {
+            assert(rig.clients[client].acks == [sequence] and acked == 1 and update < last_ack and last_ack < data, "sign at once: {heard}")
+        }
+    }
+    rig.console("attribute Steve minecraft:block_break_speed base set 1")
+    rig.console("setblock 0 -60 11 minecraft:air")
+    rig.tick()
+}
+
 // Alex, joined and put in creative at 0.5 -60 4.5, by the netherrack at z 6: the client's place.
 fn alex(rig: mut Rig) -> usize {
     let client = rig.join("Alex")
@@ -1594,6 +1655,7 @@ fn exercise(dir: String) {
     containers(mut rig)
     edge(mut rig)
     committed(mut rig)
+    kept_signs(mut rig)
     held(mut rig, dir)
     stopped(mut rig)
 }
@@ -2126,13 +2188,15 @@ pub fn darkness_cases(name: str, cases: List<(str, str, str)>) {
 }
 
 // The line of the reward function a break's dry run stops at, by what stops it (CAL-1685): a
-// guest's command, another dimension, another player, an entity that isn't a player, or a
-// command that can't be taken back, which stops it before the function's first line.
+// guest's command, another dimension, another player, a predicate tested of another player,
+// which draws from their level's random, an entity that isn't a player, or a command that can't
+// be taken back, which stops it before the function's first line.
 fn abort_line(kind: str) -> str {
     return match kind {
         "guest" | "wear" => "function test:ping",
         "dimension" => "execute in minecraft:the_nether run scoreboard players add @s runs 10",
         "stranger" => "execute as @a run scoreboard players add @s runs 10",
+        "predicate" => "give @a[predicate=test:coin] minecraft:emerald",
         "entity" => "tag @e add seen",
         "save" => "save-all",
         _ => panic("no abort kind {kind}"),
@@ -2142,17 +2206,29 @@ fn abort_line(kind: str) -> str {
 // The shrieker's apple at level one, as `darkness_tables` has it; the darkness advancement
 // rewarding seven points, a map of the mineshaft in Steve's chunk, which takes a map ID, and
 // the function; and a loot shulker's and a loot chest's container loot rewarding the function
-// too. An item component of the plugins' own makes each container's roll a checked one, which
-// has a dry run of its own (CAL-1685).
-fn aborted_tables(kind: str) -> Vanilla {
+// too. With `checked`, an item component of the plugins' own makes each break and container
+// roll a checked one, which has a dry run of its own (CAL-1685); without, none has one. For
+// "predicate", `test:coin` passes half the time, and the Nether's chunks are air, as a flat
+// world's other dimensions' are, so a player there makes none of its terrain.
+fn aborted_tables(kind: str, checked: bool = true) -> Vanilla {
     let base = load_vanilla_data()
-    var plugins = PluginRegistries.of(base.registries.value, 0)
-    var codec = List<u8>()
-    parse(#"{codec:nbt}"#)!.write_any(mut codec)!
-    let (status, _) = plugins.register(1, "test", REGISTRY_DATA_COMPONENT_TYPE, "raw", codec)
-    assert(status == 0, plugins.last_error)
-    plugins.freeze()
-    var regs = plugins.with_items(base.registries)!.value.copy()
+    var regs = base.registries.value.copy()
+    if checked {
+        var plugins = PluginRegistries.of(base.registries.value, 0)
+        var codec = List<u8>()
+        parse(#"{codec:nbt}"#)!.write_any(mut codec)!
+        let (status, _) = plugins.register(1, "test", REGISTRY_DATA_COMPONENT_TYPE, "raw", codec)
+        assert(status == 0, plugins.last_error)
+        plugins.freeze()
+        regs = plugins.with_items(base.registries)!.value.copy()
+    }
+    if kind == "predicate" {
+        let predicates = regs.find_reloadable("predicate")!
+        var coin = List<u8>()
+        parse(#"{type:"minecraft:random_chance",chance:0.5f}"#)!.write_any(mut coin)!
+        regs.reloadable[predicates].add(Identifier.parse("test:coin")!, none)
+        regs.reloadable[predicates].contents.push(coin)
+    }
     let tables = regs.find_reloadable("loot_table")!
     let id = regs.reloadable[tables].id_named("minecraft:blocks/sculk_shrieker")!
     let level = #"{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:type_specific/player":{level:1}}}"#
@@ -2175,6 +2251,10 @@ fn aborted_tables(kind: str) -> Vanilla {
     v.world.functions.files.push((Identifier.parse("test:ping")!, String("minerping")))
     v.advancements = Shared(Advancements.made(all, mut lines))
     v.world.advancements = some(v.advancements.copy())
+    if kind == "predicate" {
+        assert(v.world.dims[1].id.path == "the_nether", "the Nether isn't the second level")
+        v.world.dims[1].gen = none
+    }
     return v
 }
 
@@ -2247,6 +2327,17 @@ fn aborted_loot(rig: mut Rig, listening: bool, kind: str) -> String {
         rig.accept_pending(other)
         rig.console("gamemode survival Alex")
     }
+    if kind == "predicate" {
+        // Alex in the Nether, in creative so standing in its air keeps him, and no random ticks,
+        // which draw from each level's random for each chunk it has: the Nether's draws are then
+        // Alex's coins alone.
+        rig.console("gamerule random_tick_speed 0")
+        let other = steady_join(mut rig, "Alex")
+        rig.console("gamemode creative Alex")
+        rig.console("execute in minecraft:the_nether run tp Alex 0.5 64 0.5")
+        rig.accept_pending(other)
+        rig.tick_n(20)
+    }
     rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_hoe")
     rig.console("setblock 0 -60 -2 minecraft:sculk_shrieker[can_summon=true,shrieking=true]\{warning_level:1\}")
     rig.tick_n(2)
@@ -2290,6 +2381,11 @@ fn aborted_loot(rig: mut Rig, listening: bool, kind: str) -> String {
     queries.extend(["random value 0..1000000 test:abort", "random value 0..1000000 minecraft:blocks/sculk_shrieker", "random value 0..1000000 minecraft:chests/simple_dungeon", "random value 0..1000000 minecraft:chests/abandoned_mineshaft"])
     if kind == "stranger" {
         queries.extend(["data get entity Alex XpTotal", "scoreboard players list Alex", "data get entity Alex Inventory"])
+    }
+    if kind == "predicate" {
+        // Where the Nether's random is now: its next draws, a coin's each.
+        let coin = "execute as Alex if entity @s[predicate=test:coin]"
+        queries.extend(["data get entity Alex Inventory", "data get entity Alex Dimension", coin, coin, coin, coin, "execute in minecraft:the_nether run random value 0..1000000"])
     }
     for query in queries {
         result.push_str("{query}: {answer(mut rig, "{query}")}\n")
@@ -2371,26 +2467,37 @@ fn worn_spills(rig: mut Rig, listening: bool) -> String {
     return result
 }
 
-// Each abort case of `cases` recorded in a child of its own with one worker and several, with
-// the miner listening and with no plugins, then replayed in another, as `darkness_cases` runs
-// its own (CAL-1685).
+// `aborted_loot` of `kind`, or `worn_spills` for "wear", on `rig`.
+fn abort_case(rig: mut Rig, listening: bool, kind: str) -> String {
+    return if kind == "wear" { worn_spills(mut rig, listening) } else { aborted_loot(mut rig, listening, kind) }
+}
+
+// Each abort case of `cases` recorded in a child of its own with one worker and several, as
+// `rerolls` runs its own: on a server that checks nothing, then on two that check, with no
+// plugins and with the miner listening; then replayed in another, as `darkness_cases` runs its
+// own (CAL-1685). Checking must leave, send and draw nothing the unchecked server doesn't.
 pub fn abort_cases(name: str, cases: List<(str, str, str)>) {
     let threads = case_workers()
     for (kind, record_key, replay_key) in cases {
         if let dir = variable(record_key) {
             set_workers(threads)
+            let reference_folder = "{dir}/abort-unchecked-{kind}-{threads}"
+            var reference = abort_server(dir.copy(), false, aborted_tables(kind, false), reference_folder.copy())
+            let unchecked = abort_case(mut reference, false, kind)
+            stopped(mut reference)
             let v = aborted_tables(kind)
             let plain_folder = "{dir}/abort-plain-{kind}-{threads}"
             var plain = abort_server(dir.copy(), false, v, plain_folder.copy())
-            let baseline = if kind == "wear" { worn_spills(mut plain, false) } else { aborted_loot(mut plain, false, kind) }
+            let baseline = abort_case(mut plain, false, kind)
             stopped(mut plain)
             let folder = "{dir}/abort-{kind}-{threads}"
             var rig = abort_server(dir.copy(), true, v, folder.copy())
-            let observed = if kind == "wear" { worn_spills(mut rig, true) } else { aborted_loot(mut rig, true, kind) }
+            let observed = abort_case(mut rig, true, kind)
             stopped(mut rig)
-            assert(observed == baseline, "abort {kind} with {threads} workers: {observed}\nvs\n{baseline}")
-            let (plain_maps, maps) = (saved_maps(plain_folder), saved_maps(folder))
-            assert(maps == plain_maps, "abort {kind} with {threads} workers: {maps} vs {plain_maps}")
+            assert(baseline == unchecked, "abort {kind} with {threads} workers, checked: {baseline}\nvs unchecked\n{unchecked}")
+            assert(observed == unchecked, "abort {kind} with {threads} workers, listening: {observed}\nvs unchecked\n{unchecked}")
+            let (reference_maps, plain_maps, maps) = (saved_maps(reference_folder), saved_maps(plain_folder), saved_maps(folder))
+            assert(plain_maps == reference_maps and maps == reference_maps, "abort {kind} with {threads} workers: {maps}, {plain_maps} vs {reference_maps}")
             _ = rig.server.take_logs()
             write("{dir}/abort-{kind}-{threads}.log", rig.server.take_log())!
             return

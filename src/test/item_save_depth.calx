@@ -606,6 +606,70 @@ fn map_retry(v: Vanilla, retry: Vanilla, rsa: RsaKey, kind: str) {
     }
 }
 
+// Container loot whose only pool needs a fortress where it's rolled: a 257th stack for the
+// desert pyramid's, refused, and coal for the mineshaft's; both listened for, so each roll is
+// dry run first (CAL-1685).
+fn cold_tables(v: Vanilla) -> Vanilla {
+    var regs = v.registries.value.copy()
+    let place = regs.find_reloadable("loot_table")!
+    let fortress = #"{type:"minecraft:location_check",predicate:{structures:"minecraft:fortress"}}"#
+    let overflow = #"{type:"minecraft:item",name:"minecraft:chest",modifier:{type:"minecraft:set_contents",component:"minecraft:container",entries:[{type:"minecraft:item",name:"minecraft:stone",modifier:{type:"minecraft:set_count",count:16448}}]}}"#
+    let coal = #"{type:"minecraft:item",name:"minecraft:coal"}"#
+    let entries: List<(str, str)> = [("chests/desert_pyramid", overflow), ("chests/abandoned_mineshaft", coal)]
+    for (name, entry) in entries {
+        let id = regs.reloadable[place].id_named("minecraft:{name}")!
+        var bytes = List<u8>()
+        parse(#"{pools:[{rolls:1,conditions:[#{fortress}],entries:[#{entry}]}]}"#)!.write_any(mut bytes)!
+        regs.reloadable[place].contents[usize.wrap(id)] = bytes
+    }
+    var out = with_registries(v, regs)
+    var all = v.advancements.value.all.copy()
+    all.push(Advancement.of("test:cold", parse(#"{criteria:{used:{trigger:"minecraft:player_generates_container_loot",conditions:{loot_tables:["minecraft:chests/desert_pyramid","minecraft:chests/abandoned_mineshaft"]}}},requirements:[["used"]]}"#)!))
+    var logs = List<Entry>()
+    out.advancements = Shared(Advancements.made(all, mut logs))
+    out.world.advancements = some(out.advancements.copy())
+    return out
+}
+
+// The fortress of `cold_tables` starts in chunk 20 0, which no player's near, and reaches the
+// chests at 1 -60 2 and 3 -60 2 (CAL-1685). The refused roll's dry run reads the start where it
+// isn't held; its answer goes with the dry run, so the level holds none after. The mineshaft's
+// roll then reads the start itself and finds the fortress.
+fn cold_refusal(v: Vanilla, rsa: RsaKey) {
+    let folder = "build/test_cold_refusal"
+    var first = saving(v, rsa, folder, true)
+    _ = first.join("Tester")
+    first.console(#"setblock 1 -60 2 chest{LootTable:"minecraft:chests/desert_pyramid",LootTableSeed:42L}"#)
+    first.console(#"setblock 3 -60 2 chest{LootTable:"minecraft:chests/abandoned_mineshaft",LootTableSeed:42L}"#)
+    stopped(mut first)
+    let wing = ChunkPos { x: 0, z: 0 }
+    let at = ChunkPos { x: 20, z: 0 }
+    var lines = List<Entry>()
+    var regions = RegionStorage.new("{folder}/dim0/region", false)
+    let stored = regions.read_stored(wing, mut lines)!!
+    let Tag.Compound(root) = unpack_root(wing, stored, mut lines)!! else panic("missing chunk")
+    var chunk = root.copy()
+    let key = at.pack()
+    chunk.insert("structures", parse(#"{References:{"minecraft:fortress":[L;#{key}L]},starts:{}}"#)!)
+    let start = parse(#"{DataVersion:#{DATA_VERSION},status:"minecraft:structure_starts",xPos:20,zPos:0,sections:[],structures:{References:{},starts:{"minecraft:fortress":{id:"minecraft:fortress",ChunkX:20,ChunkZ:0,references:0,Children:[{id:"minecraft:nebcr",BB:[I;-16,-64,-16,336,128,16],O:0,GD:0}]}}}}"#)!
+    regions.write([(wing, some(encode_tag(Tag.Compound(chunk), Compression.Deflate))), (at, some(encode_tag(start, Compression.Deflate)))], 0, mut lines)!
+    regions.close()!
+    var rig = saving(v, rsa, folder, false)
+    let c = rig.join("Tester")
+    rig.send(c, use_on(BlockPos { x: 1, y: -60, z: 2 }, 1))
+    rig.tick()
+    assert(answer(mut rig, "execute if data block 1 -60 2 LootTable unless data block 1 -60 2 Items[0]").contains("Test passed"), "the fortress's roll wasn't refused")
+    awarded(mut rig, "cold", false)
+    let held = rig.server.mined_answers(0)
+    assert(held == 0, "the refused roll left {held} structure starts' answers")
+    rig.send(c, use_on(BlockPos { x: 3, y: -60, z: 2 }, 2))
+    rig.tick()
+    awarded(mut rig, "cold", true)
+    assert(answer(mut rig, #"execute if data block 3 -60 2 Items[{id:"minecraft:coal"}]"#).contains("Test passed"), "the mineshaft's roll didn't see the fortress")
+    assert(rig.server.mined_answers(0) == 0, "the mineshaft's roll left structure starts' answers")
+    stopped(mut rig)
+}
+
 fn function_order(v: Vanilla, rsa: RsaKey, retry: bool, selector: bool = false, score_first: bool = false) {
     let folder = "build/test_function_order_{retry}_{selector}_{score_first}"
     for attempt in 0..(if retry { 2 } else { 1 }) {
@@ -1878,6 +1942,7 @@ pub fn main() {
     for kind in ["hopper", "cart", "chest", "pumpkin", "reward"] {
         map_retry(rejected, accepted, rsa, kind)
     }
+    cold_refusal(cold_tables(v), rsa)
     for refuse in [false, true] {
         let ordered = ordered_tables(v, refuse)
         for damage in [0, 58] {

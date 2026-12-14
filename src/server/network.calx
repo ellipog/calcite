@@ -1135,6 +1135,10 @@ struct Player {
     eye_in_swimmable: bool = false
     digging: Digging = Digging()
     ack: i32 = -1
+    // The blocks, by level, whose block entities are sent again just after that ack, where a
+    // plugin cancelled their break: the client keeps its predicted air till the ack, and drops
+    // block entity data for a block it doesn't have (CAL-1685).
+    kept_entities: List<(usize, BlockPos)> = List<(usize, BlockPos)>()
     // Whether they hold shift, as their last input said, `isShiftKeyDown` (CAL-139).
     shift: bool = false
     // The keys their client last said it holds, `lastClientInput`, `Input`'s flags (CAL-315).
@@ -17282,6 +17286,11 @@ impl Network {
         return some(regions.value.ids[k])
     }
 
+    /// The level `d`'s `mined_answers`, for tests (CAL-1685).
+    pub fn mined_answers(self, d: usize) -> usize {
+        return self.levels[d].mined_answers()
+    }
+
     pub fn mob_turn_width(self, d: usize) -> usize {
         let es = self.entities[d] else return 0
         let regions = es.regions else return 0
@@ -28685,6 +28694,9 @@ impl Network {
             let sequence = con.player.ack
             self.send(mut con, ClientboundBlockChangedAck { sequence: sequence }, State.Play)
             con.player.ack = -1
+        }
+        if con.player.kept_entities.len() > 0 {
+            self.send_kept_entities(mut con)
         }
         reset_position(mut con)
         // Back from a restart by transfer, on what they sat on once it's loaded (CAL-910).
@@ -75298,13 +75310,42 @@ impl Network {
     }
 
     // `destroyAndAck`: the block broken, or, where it isn't, sent the player again (D376).
+    // Where a plugin cancelled the break, its block entity follows the ack, as the client has
+    // the block back only then (CAL-1685).
     fn destroy_and_ack(mut self, con: mut Connection, x: i32, y: i32, z: i32) {
-        if self.destroy_block(mut con, x, y, z) {
+        var cancelled = false
+        if self.destroy_block(mut con, x, y, z, mut cancelled) {
             return
         }
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return
         self.send_block(mut con, shared.value.facts, x, y, z)
+        if cancelled {
+            con.player.kept_entities.push((d, BlockPos { x: x, y: y, z: z }))
+        }
+    }
+
+    // The block entity at `x`, `y`, `z` in the player's level sent them again, its
+    // `getUpdatePacket`, where its block has one whose class sends one (CAL-1685).
+    fn send_kept_entity(mut self, con: mut Connection, f: Facts, x: i32, y: i32, z: i32) {
+        let d = con.player.dim
+        let state = self.block_at(d, f, x, y, z) else return
+        let packet = self.levels[d].block_entity_update(x, y, z, state) else return
+        self.send(mut con, packet, State.Play)
+    }
+
+    // The block entities `destroy_and_ack` kept for after the ack sent again, those of the
+    // level the player is in now, as it is now (CAL-1685).
+    fn send_kept_entities(mut self, con: mut Connection) {
+        let kept = con.player.kept_entities.copy()
+        con.player.kept_entities.clear()
+        let d = con.player.dim
+        let shared = self.levels[d].shared_env() else return
+        for (level, pos) in kept {
+            if level == d {
+                self.send_kept_entity(mut con, shared.value.facts, pos.x, pos.y, pos.z)
+            }
+        }
     }
 
     // The block at `x`, `y`, `z` sent the player as it is, `ClientboundBlockUpdatePacket`, unless
@@ -75603,7 +75644,8 @@ impl Network {
             let spent = con.player.digging.ticks - con.player.digging.delayed_start
             if self.increment_destroy(mut con, f, state, x, y, z, spent) >= 1.0f32 {
                 con.player.digging.delayed = false
-                _ = self.destroy_block(mut con, x, y, z, delayed: true)
+                var cancelled = false
+                _ = self.destroy_block(mut con, x, y, z, mut cancelled, delayed: true)
                 // What it drops is added as it breaks, `addFreshEntity`, before the player's
                 // menu sends the tool's damage (CAL-154).
                 self.make_drops_for(mut con)
@@ -75693,9 +75735,10 @@ impl Network {
 
     // Commit callback writes only once the mining transaction has released the
     // level and tool. A teleport or slot replacement must not redirect the break.
-    fn destroy_block(mut self, con: mut Connection, x: i32, y: i32, z: i32, delayed: bool = false) -> bool {
+    // `cancelled` where a plugin cancelled the break (CAL-1685).
+    fn destroy_block(mut self, con: mut Connection, x: i32, y: i32, z: i32, cancelled: mut bool, delayed: bool = false) -> bool {
         var dispatched = false
-        let mined = self.mine_target(mut con, x, y, z, delayed, mut dispatched)
+        let mined = self.mine_target(mut con, x, y, z, delayed, mut dispatched, mut cancelled)
         if not dispatched { return mined }
         var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver {
@@ -75971,9 +76014,9 @@ impl Network {
     // made no awards (CAL-1685). Where the dry run stops, they're made as they come.
     fn loot_refused(mut self, con: Connection, x: i32, z: i32, task: DryTask) -> bool {
         let out = self.dry_run(con, x, z, task)
-        if out.staged {
-            self.end_mined(con.player.dim, true, false)
-        }
+        // Ended whether a map's search was staged or not: the structure starts the dry run read
+        // where they weren't held go with it, so nothing later takes its answers for the level's.
+        self.end_mined(con.player.dim, out.staged, false)
         return out.refused
     }
 
@@ -75997,8 +76040,8 @@ impl Network {
     // in a dry run (CAL-1685): refused there, it doesn't happen; else its event's dispatched with
     // what it drops before anything of it happens, and cancelled, nothing does. Where the dry
     // run stops, at what it can't undo, the break happens, its event dispatched once what it
-    // drops is queued, and it can't be cancelled.
-    fn mine_target(mut self, con: mut Connection, x: i32, y: i32, z: i32, delayed: bool, dispatched: mut bool) -> bool {
+    // drops is queued, and it can't be cancelled. `cancelled` where a plugin cancelled it.
+    fn mine_target(mut self, con: mut Connection, x: i32, y: i32, z: i32, delayed: bool, dispatched: mut bool, cancelled: mut bool) -> bool {
         if not self.items_ready() {
             return false
         }
@@ -76050,6 +76093,7 @@ impl Network {
                     dispatched = true
                     let result = self.break_event(mut con, x, y, z, state, rewards, true)
                     if result.cancelled {
+                        cancelled = true
                         self.end_mined(d, staged, false)
                         // STOP can finish a delayed dig even after destroying went
                         // false. Retire only the cancelled target until a new START.
@@ -76062,8 +76106,11 @@ impl Network {
                             con.player.digging.delayed = false
                         }
                         if delayed {
+                            // Its block changes were acked as the tick began, so its block
+                            // entity follows the block at once.
                             self.destruction(d, con.player.entity_id, x, y, z, -1)
                             self.send_block(mut con, f, x, y, z)
+                            self.send_kept_entity(mut con, f, x, y, z)
                         }
                         return false
                     }
@@ -103441,11 +103488,19 @@ impl Network {
 
     // Whether the player in `slot` passes `s`'s tests, in the order its options gave them, then
     // meets its box from `x`, `y`, `z` and is as far from there as it says, `getPredicate`
-    // (CAL-165).
+    // (CAL-165). In a dry run (CAL-1685) a predicate isn't tested of anyone but the acting player:
+    // it draws from their level's random, which the dry run can't put back where it's another
+    // level, so the run stops first and they don't pass.
     fn selects(mut self, s: Selector, slot: usize, x: f64, y: f64, z: f64) -> bool {
         for t in s.tests {
             let passes = match t {
-                Test.Predicate(id, inverted) => self.player_predicate(slot, id, inverted),
+                Test.Predicate(id, inverted) => {
+                    if self.dry_stranger(slot) {
+                        _ = self.dry_stop(DryStop.OtherEntity)
+                        return false
+                    }
+                    self.player_predicate(slot, id, inverted)
+                },
                 _ => self.player_passes(slot, t),
             }
             if not passes {
