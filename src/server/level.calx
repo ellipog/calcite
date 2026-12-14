@@ -112,7 +112,7 @@ import world.post_process.{post_process}
 import world.upgrade_data.{upgrade_chunk}
 import world.precipitation.{Precipitation}
 import world.push_ups.{PushUps}
-import world.random_ticks.{RandomTicks, TickPlace}
+import world.random_ticks.{BlockRandom, RandomTicks, TickPlace}
 import world.rails.{CartLoot, CartOutput, detector_read}
 import world.analog_output.{slots_signal}
 import world.sources.{arrow_press, arrows_press, button_bounds, plate_entered, rail_entered, rod_struck, tripwire_entered}
@@ -268,7 +268,7 @@ struct Columns {
     rests: RestStore = RestStore()
     live_chunks: List<Chunk> = List<Chunk>()
     live_keys: List<i64> = List<i64>()
-    live_idx: Map<i64, usize> = Map<i64, usize>()
+    live_idx: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     // 1-entry center-chunk cache for `ticking_chunk_mask`, `random_tick`, and `state_here`:
     // populated on first lookup of a full chunk and invalidated on any chunk/block/level mutation.
     rtick_key: i64 = 0
@@ -4810,7 +4810,10 @@ impl Level {
 
     /// Whether the chunk at `pos` is full, as a chunk's future for `FULL` is done.
     pub fn full(self, pos: ChunkPos) -> bool {
-        let k = pos.pack()
+        return self.full_k(pos.pack())
+    }
+
+    fn full_k(self, k: i64) -> bool {
         if let t = self.terrain {
             return t.value.full.contains(k)
         }
@@ -5969,6 +5972,228 @@ impl Level {
         }
     }
 
+    /// Precipitation in `(x, z)` of chunk `(pos, k)` using caller-hoisted `env`/`climate`.
+    /// Fast-paths clear weather in warm biomes while preserving exact `asked_chunks` parity,
+    /// returning `true` iff drops or level events are queued to flush.
+    pub fn precipitate_resolved(mut self, p: Precipitation, env: Shared<Env>?, climate: Shared<Temperatures>?, pos: ChunkPos, k: i64, x: i32, z: i32) -> bool {
+        let is_full = self.full_k(k)
+        if is_full {
+            self.ask_chunk(pos)
+        }
+        let shared = env else return false
+        let clim = climate else return false
+        if is_full and self.terrain == none and self.region == none {
+            var found = false
+            var top = 0
+            var biome = -1
+            let lx = x & 15
+            let lz = z & 15
+            if not self.columns.live_chunks.is_empty() {
+                if let idx = self.columns.live_idx.get(k) {
+                    top = self.columns.live_chunks[idx].height(MOTION_BLOCKING, lx, lz)
+                    biome = i32.wrap(self.columns.live_chunks[idx].biome_at(lx, top, lz))
+                    found = true
+                }
+            }
+            if not found {
+                if let slot_body = self.columns.slots.find(k) {
+                    match slot_body {
+                        Body.Saved(s) => {
+                            top = s.chunk.value.height(MOTION_BLOCKING, lx, lz)
+                            biome = i32.wrap(s.chunk.value.biome_at(lx, top, lz))
+                            found = true
+                        },
+                        Body.Flat => {
+                            if let f = self.columns.flat {
+                                top = f.chunk.height(MOTION_BLOCKING, lx, lz)
+                                biome = i32.wrap(f.chunk.biome_at(lx, top, lz))
+                                found = true
+                            }
+                        },
+                        Body.Loading => {},
+                    }
+                }
+            }
+            if found {
+                self.ask_biomes(x >> 2, z >> 2)
+                if biome >= 0 {
+                    if not self.place.raining and clim.value.warm_enough_to_rain(biome, x, top - 1, z, shared.value.ctx.sea) {
+                        return false
+                    }
+                    let max_snow = self.place.max_snow
+                    match p.tick_at_surface(shared.value, mut self, clim.value, max_snow, x, z, top, biome) {
+                        ok => {},
+                        err(thrown) => self.report(thrown.message),
+                    }
+                    return self.has_drops() or self.has_events()
+                }
+            }
+        }
+        let max_snow = self.place.max_snow
+        match p.tick(shared.value, mut self, clim.value, max_snow, x, z) {
+            ok => {},
+            err(thrown) => self.report(thrown.message),
+        }
+        return self.has_drops() or self.has_events()
+    }
+
+    /// Scans and runs random ticks for chunk `(pos, k)` starting at `(start_sec, start_roll)`.
+    /// Returns `(next_sec, next_roll, needs_flush, tall_fallback)`:
+    /// - `tall_fallback == true`: chunk has >64 sections; caller falls back to `ticking_section`.
+    /// - `needs_flush == true`: an active tick produced drops, events, or a portal spawn that
+    ///   the caller must flush before resuming at `(next_sec, next_roll)`.
+    /// - `needs_flush == false`: chunk random ticks are finished.
+    pub fn tick_chunk_random_step(mut self, ticks: RandomTicks?, env: Shared<Env>?, pos: ChunkPos, k: i64, speed: i32, block_random: mut BlockRandom, start_sec: usize, start_roll: i32) -> (usize, i32, bool, bool) {
+        let min_x = pos.x * 16
+        let min_z = pos.z * 16
+        var cur_sec = start_sec
+        var cur_roll = start_roll
+        loop {
+            if not self.full_k(k) {
+                return (cur_sec, cur_roll, false, false)
+            }
+            var found = false
+            var min_y = 0
+            var sec_count: usize = 0
+            var next_rv = block_random.value
+            var hit_sec: usize = 0
+            var hit_roll = -1
+            var lx = 0
+            var ly = 0
+            var lz = 0
+            var state = AIR_STATE
+            var flags = 0u32
+            if not self.columns.live_chunks.is_empty() {
+                if let idx = self.columns.live_idx.get(k) {
+                    sec_count = self.columns.live_chunks[idx].section_count()
+                    if sec_count > 64usize {
+                        return (0usize, 0, false, true)
+                    }
+                    min_y = self.columns.live_chunks[idx].min_y()
+                    found = true
+                    if let shared = env {
+                        if ticks != none {
+                            let res = self.columns.live_chunks[idx].scan_random_ticks(shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
+                            next_rv = res.0
+                            hit_sec = res.1
+                            hit_roll = res.2
+                            lx = res.3
+                            ly = res.4
+                            lz = res.5
+                            state = res.6
+                            flags = res.7
+                        } else {
+                            next_rv = self.columns.live_chunks[idx].advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
+                        }
+                    } else {
+                        next_rv = self.columns.live_chunks[idx].advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
+                    }
+                }
+            }
+            if not found {
+                if let slot_body = self.columns.slots.find(k) {
+                    match slot_body {
+                        Body.Saved(s) => {
+                            sec_count = s.chunk.value.section_count()
+                            if sec_count > 64usize {
+                                return (0usize, 0, false, true)
+                            }
+                            min_y = s.chunk.value.min_y()
+                            found = true
+                            if let shared = env {
+                                if ticks != none {
+                                    let res = s.chunk.value.scan_random_ticks(shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
+                                    next_rv = res.0
+                                    hit_sec = res.1
+                                    hit_roll = res.2
+                                    lx = res.3
+                                    ly = res.4
+                                    lz = res.5
+                                    state = res.6
+                                    flags = res.7
+                                } else {
+                                    next_rv = s.chunk.value.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
+                                }
+                            } else {
+                                next_rv = s.chunk.value.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
+                            }
+                        },
+                        Body.Flat => {
+                            if let f = self.columns.flat {
+                                sec_count = f.chunk.section_count()
+                                if sec_count > 64usize {
+                                    return (0usize, 0, false, true)
+                                }
+                                min_y = f.chunk.min_y()
+                                found = true
+                                if let shared = env {
+                                    if ticks != none {
+                                        let res = f.chunk.scan_random_ticks(shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
+                                        next_rv = res.0
+                                        hit_sec = res.1
+                                        hit_roll = res.2
+                                        lx = res.3
+                                        ly = res.4
+                                        lz = res.5
+                                        state = res.6
+                                        flags = res.7
+                                    } else {
+                                        next_rv = f.chunk.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
+                                    }
+                                } else {
+                                    next_rv = f.chunk.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
+                                }
+                            }
+                        },
+                        Body.Loading => {},
+                    }
+                }
+            }
+            if not found {
+                return (cur_sec, cur_roll, false, false)
+            }
+            block_random.value = next_rv
+            if hit_roll < 0 {
+                return (sec_count, 0, false, false)
+            }
+            let next_sec = if hit_roll + 1 < speed { hit_sec } else { hit_sec + 1 }
+            let next_roll = if hit_roll + 1 < speed { hit_roll + 1 } else { 0 }
+            let wx = min_x + lx
+            let wy = min_y + 16 * i32.wrap(hit_sec) + ly
+            let wz = min_z + lz
+            let p = BlockPos { x: wx, y: wy, z: wz }.pack()
+            if not self.quarantined.is_empty() and self.quarantined.contains(p) {
+                cur_sec = next_sec
+                cur_roll = next_roll
+                if cur_sec >= sec_count {
+                    return (sec_count, 0, false, false)
+                }
+                continue
+            }
+            if self.columns.rtick_kind == RTICK_NONE or self.columns.rtick_key != k {
+                _ = self.cache_rtick_chunk(k)
+            }
+            if let t = ticks {
+                if let shared = env {
+                    push_context_values("random_tick", [p])
+                    match t.tick_flagged(shared.value, mut self, state, flags, wx, wy, wz) {
+                        ok => {},
+                        err(thrown) => self.report(thrown.message),
+                    }
+                    pop_context()
+                }
+            }
+            if self.has_drops() or self.has_events() or self.portal_spawned != none {
+                return (next_sec, next_roll, true, false)
+            }
+            cur_sec = next_sec
+            cur_roll = next_roll
+            if cur_sec >= sec_count {
+                return (sec_count, 0, false, false)
+            }
+        }
+    }
+
     /// The top of what blocks motion in the column at `x`, `z`, as `precipitationAt` reads it,
     /// `getHeightmapPos`'s `Level.getHeight`: within the world's 30,000,000, where the chunk's held
     /// full, `hasChunk`, it's asked for first, `getChunk(x, z)`, as `precipitate` asks (CAL-848).
@@ -6292,6 +6517,19 @@ impl Level {
     /// What `set_env` gave it, shared, or none before (D376).
     pub fn shared_env(self) -> Shared<Env>? {
         return self.env.copy()
+    }
+
+    /// Shared climate temperatures, or none before climate is loaded.
+    pub fn shared_climate(self) -> Shared<Temperatures>? {
+        return self.climate.copy()
+    }
+
+    /// Fast 1-in-48 precipitation roll directly on the level's random source.
+    pub fn roll_precip_48(mut self) -> bool {
+        if self.random_slot.is_empty() {
+            panic("the level's random is lent out already")
+        }
+        return self.random_slot[0].next_int_below_48() == 0
     }
 
     pub fn block_table(self) -> BlockStates? {
