@@ -314,6 +314,9 @@ fn read_stack(item: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?) {
 pub struct Effects {
     pub sections: SectionEdits = SectionEdits()
     pub players: List<PlayerChange> = []
+    /// The player changes the services this call called made, each owned by the plugin whose
+    /// service made it: where among `players` it came, its plugin's load-order slot, the change.
+    pub service_players: List<(usize, usize, PlayerChange)> = []
     pub inventory: List<InventoryChange> = []
     pub invalidate: bool = false
     pub cancelled: bool? = none
@@ -324,6 +327,9 @@ pub struct Effects {
     pub load: Registration? = none
     pub actions: NetActions = NetActions()
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
+    /// The effect bytes the call reserved, the services it called included: what a service's
+    /// caller reserves again to take its effects on (CAL-1760).
+    pub reserved: usize = 0
     /// The command replies the call gave, each with whether it's a failure.
     pub replies: List<(List<u8>, bool)> = List<(List<u8>, bool)>()
     /// The orders a `mob_ai` `act` gave its mob, in call order (CAL-1568).
@@ -480,6 +486,49 @@ pub struct PermissionSubject {
     pub dimension: String
 }
 
+/// The most a service's call takes in or gives back, in bytes (CAL-1760).
+pub const MAX_SERVICE_BYTES: usize = 1048576
+
+/// What a service's call came to (CAL-1760): its status, its result, and what it changed, which
+/// the caller's call takes on. Its player changes stay the service's plugin's, by load-order slot,
+/// in the order they were made.
+pub struct Routed {
+    pub status: i32
+    pub output: List<u8> = []
+    pub effects: Effects = Effects()
+    pub players: List<(usize, PlayerChange)> = []
+}
+
+/// Where a plugin's `service_call` goes: the loader's other plugins, lent for the call (CAL-1760).
+pub interface ServiceRouter {
+    /// Calls function `function` of plugin `owner`'s `service` with `input`, in `scope`, for plugin
+    /// `caller`, from the call whose token with the services is `parent`.
+    fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed
+
+    /// Refuses every later call in this outermost call with `budget_exceeded`, as one that came
+    /// back with it does.
+    fn refuse_rest(mut self)
+}
+
+/// A call's player changes in the order they were made, each with its owner's load-order slot:
+/// `slot` for the call's own, and the slot of the plugin whose service made each of the others.
+pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
+    var out = List<(usize, PlayerChange)>()
+    var next = 0usize
+    for (k, change) in e.players.enumerate() {
+        while next < e.service_players.len() and e.service_players[next].0 <= k {
+            out.push((e.service_players[next].1, e.service_players[next].2.copy()))
+            next += 1
+        }
+        out.push((slot, change.copy()))
+    }
+    while next < e.service_players.len() {
+        out.push((e.service_players[next].1, e.service_players[next].2.copy()))
+        next += 1
+    }
+    return out
+}
+
 pub struct Bindings {
     pub generation: Shared<Generation>? = none
     pub online: Shared<List<OnlinePlayer>>? = none
@@ -494,6 +543,18 @@ pub struct Bindings {
     pub region_player: u64 = 0
     pub permissions: u32? = none
     pub voter: dyn PermissionProvider? = none
+    pub router: dyn ServiceRouter? = none
+    /// The address of the service clock of the call running, 0 outside a call that routes services:
+    /// the time of its service calls that faulted, which isn't the call's own.
+    pub service_clock: u64 = 0
+    /// The fuel a service's call may use at most, -1 for its own budget: its cap, what its caller
+    /// has left past the caller's reserve where that's less (CAL-1760).
+    pub service_fuel: i64 = -1
+    /// The time a service's call may take at most, 0 for its own budget: its cap. A replay stops
+    /// it on fuel alone, as its recording decided the rest.
+    pub service_cap_ns: u64 = 0
+    /// Whether this is a service's call, in which `mob_ai` orders get `wrong_phase`.
+    pub serving: bool = false
     pub subject: PermissionSubject? = none
     pub permission_version: u64 = 0
     pub before_packs: bool = false
@@ -863,6 +924,7 @@ pub fn collect_effects(addr: u64, keep: bool) -> Effects {
         s.value.effects = 0
         if keep { result = e.value.copy() }
     }
+    if keep { result.reserved = EFFECT_BYTES - s.value.effect_left }
     unsafe { _ = s.into_ptr() }
     return result
 }
@@ -878,6 +940,30 @@ fn leave(s: own Box<CoreState>, e: own Box<Effects>, status: i32) -> i32 {
         _ = s.into_ptr()
     }
     return status
+}
+
+// What a service's effects cost the call that takes them on, in effect bytes: what the service
+// reserved for them, its own services' included, so a chain of calls stays within the caller's
+// one allowance; none for none.
+fn weigh(r: Routed) -> usize {
+    var bytes = (r.players.len() + r.effects.inventory.len()) * EFFECT_OVERHEAD
+    for (_, channel, payload) in r.effects.posts {
+        bytes += EFFECT_OVERHEAD + channel.len() + payload.len()
+    }
+    if r.effects.invalidate { bytes += EFFECT_OVERHEAD }
+    return bytes.max(r.effects.reserved)
+}
+
+// A service's effects, after the caller's own so far. Its player changes stay its plugin's. A
+// service gets no event, packet or command of its caller's, so it has none of those effects.
+fn absorb(into: mut Effects, from: Routed) {
+    let at = into.players.len()
+    for (slot, change) in from.players {
+        into.service_players.push((at, slot, change.copy()))
+    }
+    into.inventory.extend(from.effects.inventory)
+    into.posts.extend(from.effects.posts)
+    if from.effects.invalidate { into.invalidate = true }
 }
 
 /// The core functions for one plugin: its ID, grants and features, and the address of its
@@ -1103,7 +1189,10 @@ impl CoreHost {
         var s = unsafe { state_at(self.state) }
         var status = outside
         if let b = s.value.bindings {
-            if let m = b.mob {
+            // A service's call gives no mob orders, whoever called it (CAL-1760).
+            if b.serving {
+                status = STATUS_WRONG_PHASE
+            } else if let m = b.mob {
                 status = if not m.acting {
                     STATUS_WRONG_PHASE
                 } else if entity.raw != m.entity {
@@ -2231,6 +2320,65 @@ impl HostV1 for CoreHost {
         let status = h.value.message_send_plugin(token, plugin, channel, payload)
         unsafe { _ = h.into_ptr() }
         return status
+    }
+
+    fn service_export(mut self, ctx: CtxToken, name: String, version: String, out: mut AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.service_export(token, name, version, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn service_lookup(mut self, ctx: CtxToken, plugin: String, name: String, version: String, out: mut AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.service_lookup(token, plugin, name, version, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    // The service runs as its plugin's own call, with the loader's other plugins lent to the
+    // router (CAL-1760). Its effects join this call's and stand only if this call does.
+    fn service_call(mut self, ctx: CtxToken, service: AbiHandle, function: u32, input: List<u8>, out: mut List<u8>) -> i32 {
+        if input.len() > MAX_SERVICE_BYTES { return STATUS_BAD_ARGUMENT }
+        // A `mob_ai` call calls no service: the route decides by the clock, which a replay of the
+        // mob's tick doesn't record (CAL-1760).
+        let (mob, _) = self.mob_phase()
+        if mob { return STATUS_DENIED }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let h = unsafe { services_at(at) }
+        let owner = h.value.service_owner(service)
+        let mark = h.value.service_mark(token)
+        unsafe { _ = h.into_ptr() }
+        let id = owner else return STATUS_STALE_HANDLE
+        if id == self.id { return STATUS_DENIED }
+        let s = unsafe { state_at(self.state) }
+        var router = if let b = s.value.bindings { b.router.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        var routed = Routed { status: STATUS_DENIED }
+        if let r = mut router {
+            routed = r.route(ctx.scope(), id, service, function, input, self.id.copy(), token)
+        }
+        if routed.status < 0 { return routed.status }
+        let cost = weigh(routed)
+        if cost > 0 {
+            var st = unsafe { state_at(self.state) }
+            if not st.value.reserve(cost) {
+                unsafe { _ = st.into_ptr() }
+                var back = unsafe { services_at(at) }
+                back.value.rewind(token, mark)
+                unsafe { _ = back.into_ptr() }
+                // `budget_exceeded` here refuses the rest as the router's does.
+                if let r = mut router { r.refuse_rest() }
+                return STATUS_BUDGET_EXCEEDED
+            }
+            var e = st.value.changes()
+            absorb(mut e.value, routed)
+            _ = leave(st, e, STATUS_OK)
+        }
+        out = routed.output
+        return STATUS_OK
     }
 
     fn async_http(mut self, ctx: CtxToken, request: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
