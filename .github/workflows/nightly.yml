@@ -17,7 +17,7 @@ on:
   # 03:00 UTC builds, and the others that day find a nightly made since then (CAL-475). Maintenance
   # branches (26.*) have no schedule and only build when a new green bugfix commit lands.
   workflow_run:
-    workflows: [rig]
+    workflows: [rig-deep]
     types: [completed]
     branches: [main, '26.*']
   # For a day when no rig run passes on main after 03:00 UTC.
@@ -49,7 +49,7 @@ concurrency:
 
 jobs:
   pick:
-    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.pick.outputs.build }}
@@ -160,13 +160,14 @@ jobs:
               skip "A nightly ($latest_tag) was already made at $latest_published, since 03:00 UTC."
             fi
           fi
-          runs_json=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch "$BRANCH" --event push --status success --limit 20 --json databaseId,headSha)
+          runs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rig.yml/runs?branch=$BRANCH&event=push&status=completed&per_page=20" --jq '.workflow_runs')
           run=""
           sha=""
           plan_job=""
           plan_log=""
           while IFS=$'\t' read -r cand_run cand_sha; do
             [ -n "$cand_run" ] || continue
+            cand_plan_log=""
             if ! cand_jobs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$cand_run/jobs?per_page=100"); then
               continue
             fi
@@ -174,7 +175,21 @@ jobs:
             if [ "$cand_valid_jobs" != "1" ]; then
               continue
             fi
-            if ! cand_plan_job=$(jq -r '.jobs[] | select(.name == "Plan") | .id' <<< "$cand_jobs_json" 2>/dev/null | head -1); then
+            cand_gate_ok=$(jq -r '
+              (.jobs | map(select(.name == "Rig gate"))) as $gates |
+              if ($gates | length) > 0 then
+                if ($gates | all(.conclusion == "success")) then "1" else "0" end
+              else
+                if (.jobs | any(.name == "Build release (ubuntu-latest)" and .conclusion == "success"))
+                   and (.jobs | any(.name == "Build release (windows-latest)" and .conclusion == "success"))
+                   and (.jobs | all(.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))
+                then "1" else "0" end
+              end
+            ' <<< "$cand_jobs_json" 2>/dev/null) || continue
+            if [ "$cand_gate_ok" != "1" ]; then
+              continue
+            fi
+            if ! cand_plan_job=$(jq -r '(.jobs[] | select(.name == "Plan") | .id), (.jobs[] | select(.name == "Build release (ubuntu-latest)") | .id)' <<< "$cand_jobs_json" 2>/dev/null | head -1); then
               continue
             fi
             if [ -n "$cand_plan_job" ]; then
@@ -184,20 +199,66 @@ jobs:
               if ! cand_plan_log=$(curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$cand_plan_job/logs" | tr -d '\r\0'); then
                 continue
               fi
-              if ! grep -a -q -E '(^|[[:space:]])mode=full([[:space:]]|$)' <<< "$cand_plan_log"; then
+              if ! grep -a -q -E '^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z[[:space:]]+)?mode=full$' <<< "$cand_plan_log"; then
                 continue
               fi
-              run="$cand_run"
-              sha="$cand_sha"
-              plan_job="$cand_plan_job"
-              plan_log="$cand_plan_log"
-              break
-            else
-              run="$cand_run"
-              sha="$cand_sha"
-              break
             fi
-          done < <(jq -r '.[] | "\(.databaseId)\t\(.headSha)"' <<< "$runs_json")
+            cand_has_inline_deep=$(jq -r 'if (.jobs | any((.name | startswith("Debug (")) or (.name | startswith("Stack depth (")))) then "1" else "0" end' <<< "$cand_jobs_json" 2>/dev/null) || continue
+            if [ "$cand_has_inline_deep" = "1" ]; then
+              cand_inline_deep_ok=$(jq -r '
+                (.jobs | map(select(.name | startswith("Debug (")))) as $d |
+                (.jobs | map(select(.name | startswith("Stack depth (")))) as $s |
+                if ($d | length) > 0 and ($s | length) > 0 and ($d | all(.conclusion == "success")) and ($s | all(.conclusion == "success")) then "1" else "0" end
+              ' <<< "$cand_jobs_json" 2>/dev/null) || continue
+              if [ "$cand_inline_deep_ok" != "1" ]; then
+                continue
+              fi
+            else
+              if ! deep_runs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rig-deep.yml/runs?status=completed&per_page=30" 2>/dev/null); then
+                continue
+              fi
+              deep_ok="0"
+              expected_title="rig-deep $cand_sha ($BRANCH)"
+              while IFS= read -r deep_run_id; do
+                [ -n "$deep_run_id" ] || continue
+                if ! [[ "$deep_run_id" =~ ^[0-9]+$ ]]; then
+                  continue
+                fi
+                if ! deep_jobs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$deep_run_id/jobs?per_page=100" 2>/dev/null); then
+                  continue
+                fi
+                deep_valid=$(jq -r '
+                  if (.jobs | type) == "array" and (.jobs | length) > 0 and (.jobs | all(type == "object" and (.name | type) == "string" and (.id | type) == "number" and (.id > 0) and (.id == (.id | floor)))) then
+                    (.jobs | map(select(.name | startswith("Debug (")))) as $d |
+                    (.jobs | map(select(.name | startswith("Stack depth (")))) as $s |
+                    if ($d | length) > 0 and ($s | length) > 0 and ($d | all(.conclusion == "success")) and ($s | all(.conclusion == "success")) then "1" else "0" end
+                  else "0" end
+                ' <<< "$deep_jobs_json" 2>/dev/null) || continue
+                if [ "$deep_valid" != "1" ]; then
+                  continue
+                fi
+                deep_plan_job=$(jq -r '.jobs[] | select(.name == "Plan deep checks") | .id' <<< "$deep_jobs_json" 2>/dev/null | head -1) || continue
+                if ! [[ "$deep_plan_job" =~ ^[0-9]+$ ]]; then
+                  continue
+                fi
+                if ! deep_plan_log=$(curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$deep_plan_job/logs" | tr -d '\r\0'); then
+                  continue
+                fi
+                if grep -a -q -E "^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z[[:space:]]+)?target-sha=$cand_sha$" <<< "$deep_plan_log"; then
+                  deep_ok="1"
+                  break
+                fi
+              done < <(jq -r --arg title "$expected_title" --arg sha "$cand_sha" '.workflow_runs[]? | select(.conclusion == "success" and (.display_title == $title or .head_sha == $sha)) | .id' <<< "$deep_runs_json" 2>/dev/null)
+              if [ "$deep_ok" != "1" ]; then
+                continue
+              fi
+            fi
+            run="$cand_run"
+            sha="$cand_sha"
+            plan_job="$cand_plan_job"
+            plan_log="$cand_plan_log"
+            break
+          done < <(jq -r '.[] | "\(.id)\t\(.head_sha)"' <<< "$runs_json")
           if [ -z "$run" ]; then
             skip "No commit on $BRANCH has a passing full rig run, so there's nothing to build."
           fi

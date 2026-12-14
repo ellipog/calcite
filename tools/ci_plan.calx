@@ -11,12 +11,13 @@ module tools.ci_plan
 //                             [--github-output PATH]
 
 import std.cli.{cli}
-import std.env.{os}
+import std.env.{os, variable}
 import std.fs.{Kind, glob, is_dir, kind, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.json.{Json, parse as parse_json}
 import std.path
 import std.process.{Command}
 import std.regex.{Regex}
+import std.time.{Timestamp}
 import tools.repo.{die, root, under}
 
 struct Graph {
@@ -178,7 +179,7 @@ fn is_non_code_path(p: String) -> bool {
 }
 
 fn is_global_trigger(p: String) -> bool {
-    return p == ".github/workflows/rig.yml" or p == ".github/calx-min-commit" or p == "tools/ci_plan.calx" or p == "tools/ci_cc.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx"
+    return p == ".github/workflows/rig.yml" or p == ".github/workflows/rig-deep.yml" or p == ".github/calx-min-commit" or p == "tools/ci_plan.calx" or p == "tools/ci_cc.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx"
 }
 
 fn is_plugin_directory_path(p: String) -> bool {
@@ -491,6 +492,10 @@ fn plan_release_shards(run_tests: bool, test_scope: String, test_count: usize) -
     return [String("1/1")]
 }
 
+fn plan_inline_release(run_ci: bool, mode: String, release_shards: List<String>) -> bool {
+    return run_ci and mode == "smart" and release_shards.len() == 1
+}
+
 fn plan_need_plugin_fixtures(run_tests: bool, test_scope: String, tests: List<String>) -> bool {
     if not run_tests {
         return false
@@ -524,11 +529,11 @@ fn json_string_array(items: List<String>) -> String {
 }
 
 fn is_pr_debug_trigger(p: String) -> bool {
-    return p == "src/test/run.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/ci_cc.calx" or p == ".github/calx-min-commit"
+    return p == "src/test/run.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/ci_cc.calx" or p == ".github/calx-min-commit" or p == ".github/workflows/rig-deep.yml"
 }
 
 fn is_pr_stack_tools_trigger(p: String) -> bool {
-    return p == "tools/stack_depth.calx" or p == "tools/stack_cc.calx" or p == "tools/stack_hook.c"
+    return p == "tools/stack_depth.calx" or p == "tools/stack_cc.calx" or p == "tools/stack_hook.c" or p == ".github/workflows/rig-deep.yml"
 }
 
 fn is_pr_stack_test_trigger(p: String) -> bool {
@@ -1154,7 +1159,35 @@ fn json_bool_field(obj: LinkedMap<String, Json>, key: String) -> bool {
     return false
 }
 
+fn json_int_field(obj: LinkedMap<String, Json>, key: String) -> i64? {
+    let val = obj.find(key) else return none
+    if let Json.Int(n) = val {
+        return some(n)
+    }
+    return none
+}
+
+fn parse_iso_utc(ts: String) -> i64 ! String {
+    if ts.len() != 20 or not ts.ends_with("Z") {
+        fail "invalid ISO-8601 UTC timestamp: '{ts}'"
+    }
+    return match Timestamp.parse(ts.copy(), "%Y-%m-%dT%H:%M:%S%z") {
+        some(t) => t.unix_ms,
+        none => fail "invalid ISO-8601 UTC timestamp: '{ts}'",
+    }
+}
+
 fn complete_releases_from_json(raw_json: String) -> List<CalxRelease> ! String {
+    return try complete_releases_from_json_as_of(raw_json, none)
+}
+
+fn complete_releases_from_json_as_of(raw_json: String, as_of: String?) -> List<CalxRelease> ! String {
+    var cutoff_ms: i64? = none
+    if let ts = as_of {
+        if not ts.is_empty() {
+            cutoff_ms = some(try parse_iso_utc(ts))
+        }
+    }
     let parsed = match parse_json(raw_json) {
         ok(v) => v,
         err(e) => fail "failed to parse ellipog/calx releases JSON: {e}",
@@ -1165,6 +1198,20 @@ fn complete_releases_from_json(raw_json: String) -> List<CalxRelease> ! String {
         let Json.Object(obj) = item else continue
         if json_bool_field(obj.copy(), String("draft")) {
             continue
+        }
+        if let limit_ms = cutoff_ms {
+            let rel_ts = json_str_field(obj.copy(), String("published_at")) ?? json_str_field(obj.copy(), String("created_at"))
+            if let rts = rel_ts {
+                if not rts.is_empty() {
+                    if let ok(rel_ms) = parse_iso_utc(rts) {
+                        if rel_ms > limit_ms {
+                            continue
+                        }
+                    } else {
+                        continue
+                    }
+                }
+            }
         }
         let tag = json_str_field(obj.copy(), String("tag_name")) else continue
         if not tag.starts_with("v") or tag.len() < 2 {
@@ -1337,6 +1384,449 @@ fn decide_calx_dispatch(calx_ref: String, ref_sha_lookup: ApiValue, matched_rele
     }
 }
 
+fn gh_api_raw(endpoint: String) -> ApiValue {
+    let out = match Command.new("gh").args(["api", endpoint.copy()]).output() {
+        ok(o) => o,
+        err(e) => return ApiValue.Err("spawning gh api {endpoint}: {e}"),
+    }
+    if not out.status.success() {
+        let code = out.status.code ?? -1
+        let err_msg = out.error_text().trim().copy()
+        let std_msg = out.text().trim().copy()
+        let detail = if not err_msg.is_empty() { err_msg } else { std_msg }
+        return ApiValue.Err("gh api {endpoint} failed (exit {code}): {detail}")
+    }
+    return ApiValue.Ok(out.text())
+}
+
+fn sanitize_log_bytes(bytes: List<u8>) -> String {
+    var clean: List<u8> = []
+    for b in bytes {
+        if b == 10u8 or b == 9u8 or (b >= 32u8 and b <= 126u8) {
+            clean.push(b)
+        }
+    }
+    return String.from_utf8(clean) ?? String()
+}
+
+fn github_auth_token() -> String {
+    if let t = variable("GH_TOKEN") {
+        if not t.trim().is_empty() {
+            return t.trim().copy()
+        }
+    }
+    if let t = variable("GITHUB_TOKEN") {
+        if not t.trim().is_empty() {
+            return t.trim().copy()
+        }
+    }
+    if let ok(out) = Command.new("gh").args(["auth", "token"]).output() {
+        if out.status.success() {
+            let tok = out.text().trim().copy()
+            if not tok.is_empty() {
+                return tok
+            }
+        }
+    }
+    return String()
+}
+
+fn gh_api_job_log(repo: String, job_id: i64) -> ApiValue {
+    let url = "https://api.github.com/repos/{repo}/actions/jobs/{job_id}/logs"
+    let token = github_auth_token()
+    var args: List<String> = [String("-fsSL"), String("--retry"), String("2")]
+    if not token.is_empty() {
+        args.push(String("-H"))
+        args.push("Authorization: Bearer {token}")
+    }
+    args.push(url.copy())
+    let out = match Command.new("curl").args(args).output() {
+        ok(o) => o,
+        err(e) => return ApiValue.Err("spawning curl {url}: {e}"),
+    }
+    if not out.status.success() {
+        let code = out.status.code ?? -1
+        let err_msg = out.error_text().trim().copy()
+        return ApiValue.Err("curl {url} failed (exit {code}): {err_msg}")
+    }
+    return ApiValue.Ok(sanitize_log_bytes(out.stdout))
+}
+
+struct WorkflowRunSummary {
+    id: i64
+    head_sha: String
+    created_at: String
+    created_ms: i64
+}
+
+struct RigRunGateInfo {
+    gate_passed: bool
+    plan_job_id: i64?
+    has_inline_deep: bool
+    inline_deep_passed: bool
+}
+
+struct PlanLogSummary {
+    mode: String
+    calx_sha: String
+}
+
+fn parse_workflow_runs_json(raw_json: String, before_as_of: String?) -> List<WorkflowRunSummary> ! String {
+    var cutoff_ms: i64? = none
+    if let ts = before_as_of {
+        if not ts.is_empty() {
+            cutoff_ms = some(try parse_iso_utc(ts))
+        }
+    }
+    let parsed = match parse_json(raw_json) {
+        ok(v) => v,
+        err(e) => fail "failed to parse workflow runs JSON: {e}",
+    }
+    let Json.Object(root_obj) = parsed else fail "workflow runs JSON is not an object"
+    let runs_val = root_obj.find(String("workflow_runs")) else fail "workflow runs JSON missing workflow_runs"
+    let Json.Array(items) = runs_val else fail "workflow_runs is not an array"
+    var out: List<WorkflowRunSummary> = []
+    for item in items {
+        let Json.Object(obj) = item else continue
+        let id = json_int_field(obj.copy(), String("id")) else continue
+        if id <= 0 {
+            continue
+        }
+        let created = json_str_field(obj.copy(), String("created_at")) else continue
+        let created_ms = match parse_iso_utc(created.copy()) {
+            ok(ms) => ms,
+            err(_) => continue,
+        }
+        if let limit_ms = cutoff_ms {
+            if created_ms >= limit_ms {
+                continue
+            }
+        }
+        let head_sha = json_str_field(obj, String("head_sha")) ?? String()
+        out.push(WorkflowRunSummary {
+            id: id,
+            head_sha: head_sha,
+            created_at: created,
+            created_ms: created_ms,
+        })
+    }
+    return out
+}
+
+fn is_ok_job_conclusion(c: String) -> bool {
+    return c == "success" or c == "skipped" or c == "neutral"
+}
+
+fn is_digits(s: String) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    var i: usize = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b < 48 or b > 57 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn inspect_rig_run_jobs(jobs_json: String) -> RigRunGateInfo ! String {
+    let parsed = match parse_json(jobs_json) {
+        ok(v) => v,
+        err(e) => fail "failed to parse jobs JSON: {e}",
+    }
+    let Json.Object(root_obj) = parsed else fail "jobs JSON is not an object"
+    let jobs_val = root_obj.find(String("jobs")) else fail "jobs JSON missing jobs array"
+    let Json.Array(items) = jobs_val else fail "jobs is not an array"
+    if items.is_empty() {
+        fail "jobs array is empty"
+    }
+
+    var gate_count: i64 = 0
+    var gate_all_ok = true
+    var linux_build_ok = false
+    var windows_build_ok = false
+    var any_bad = false
+    var plan_job: i64? = none
+    var linux_build_job: i64? = none
+    var debug_count: i64 = 0
+    var stack_count: i64 = 0
+    var deep_all_ok = true
+
+    for item in items {
+        let Json.Object(obj) = item else fail "malformed job entry: not an object"
+        let name = json_str_field(obj.copy(), String("name")) else fail "malformed job entry: missing string name"
+        let id = json_int_field(obj.copy(), String("id")) else fail "malformed job entry: missing integer id"
+        if id <= 0 {
+            fail "malformed job entry: non-positive id"
+        }
+        let conclusion = json_str_field(obj, String("conclusion")) ?? String()
+        if not is_ok_job_conclusion(conclusion.copy()) {
+            any_bad = true
+        }
+        if name == "Rig gate" {
+            gate_count += 1
+            if conclusion != "success" {
+                gate_all_ok = false
+            }
+        }
+        if name == "Plan" {
+            if plan_job == none {
+                plan_job = some(id)
+            }
+        }
+        if name == "Build release (ubuntu-latest)" {
+            if conclusion == "success" {
+                linux_build_ok = true
+            }
+            if linux_build_job == none {
+                linux_build_job = some(id)
+            }
+        }
+        if name == "Build release (windows-latest)" {
+            if conclusion == "success" {
+                windows_build_ok = true
+            }
+        }
+        if name.starts_with("Debug (") {
+            debug_count += 1
+            if conclusion != "success" {
+                deep_all_ok = false
+            }
+        }
+        if name.starts_with("Stack depth (") {
+            stack_count += 1
+            if conclusion != "success" {
+                deep_all_ok = false
+            }
+        }
+    }
+
+    let gate_passed = if gate_count > 0 { gate_all_ok } else { linux_build_ok and windows_build_ok and not any_bad }
+    let chosen_plan_job = match plan_job {
+        some(id) => some(id),
+        none => linux_build_job,
+    }
+    let has_inline_deep = debug_count > 0 or stack_count > 0
+    let inline_deep_passed = debug_count > 0 and stack_count > 0 and deep_all_ok
+    return RigRunGateInfo {
+        gate_passed: gate_passed,
+        plan_job_id: chosen_plan_job,
+        has_inline_deep: has_inline_deep,
+        inline_deep_passed: inline_deep_passed,
+    }
+}
+
+fn strip_gh_timestamp(line: String) -> String {
+    // GitHub Actions prefixes each log line with `YYYY-MM-DDTHH:MM:SS.nnnnnnnZ `.
+    if line.len() >= 21 and line.byte_at(4) == 45 and line.byte_at(7) == 45 and line.byte_at(10) == 84 and line.byte_at(13) == 58 and line.byte_at(16) == 58 {
+        var i: usize = 19
+        while i < line.len() and i < 36 {
+            if line.byte_at(i) == 90 and i + 1 < line.len() and line.byte_at(i + 1) == 32 {
+                return line[(i + 2)..].copy()
+            }
+            i += 1
+        }
+    }
+    return line.copy()
+}
+
+fn parse_plan_log_summary(log: String) -> PlanLogSummary {
+    var mode = String()
+    var calx_sha = String()
+    for raw_line in log.lines() {
+        let rest = strip_gh_timestamp(raw_line.copy()).trim().copy()
+        if mode.is_empty() and (rest == "mode=full" or rest == "mode=smart" or rest == "mode=skip") {
+            mode = rest[5..].copy()
+        }
+        if calx_sha.is_empty() and rest.starts_with("calx-commit=") and rest.len() == 52 {
+            let cand = rest[12..].copy()
+            if is_hex_sha(cand.copy()) {
+                calx_sha = cand
+            }
+        }
+    }
+    return PlanLogSummary { mode: mode, calx_sha: calx_sha }
+}
+
+fn decide_calx_changed(resolved_sha: String, baseline_calx_sha: String?, wd_matched_sha: bool) -> bool {
+    let last_sha = baseline_calx_sha else return false
+    if last_sha.is_empty() or last_sha == resolved_sha {
+        return false
+    }
+    return not wd_matched_sha
+}
+
+fn find_last_full_rig_push(repo: String, branch: String, before_as_of: String?) -> (i64, i64, String)? {
+    let endpoint = "repos/{repo}/actions/workflows/rig.yml/runs?branch={branch}&event=push&status=completed&per_page=20"
+    let raw_runs = match gh_api_raw(endpoint) {
+        ApiValue.Ok(s) => s,
+        ApiValue.Err(_) => return none,
+    }
+    let runs = match parse_workflow_runs_json(raw_runs, before_as_of) {
+        ok(r) => r,
+        err(_) => return none,
+    }
+    for run in runs {
+        let raw_jobs = match gh_api_raw("repos/{repo}/actions/runs/{run.id}/jobs?per_page=100") {
+            ApiValue.Ok(s) => s,
+            ApiValue.Err(_) => continue,
+        }
+        let info = match inspect_rig_run_jobs(raw_jobs) {
+            ok(i) => i,
+            err(_) => continue,
+        }
+        if not info.gate_passed {
+            continue
+        }
+        let pid = info.plan_job_id else continue
+        let log = match gh_api_job_log(repo.copy(), pid) {
+            ApiValue.Ok(s) => s,
+            ApiValue.Err(_) => continue,
+        }
+        let summary = parse_plan_log_summary(log)
+        if summary.mode == "full" and is_hex_sha(summary.calx_sha.copy()) {
+            return some((run.id, run.created_ms, summary.calx_sha))
+        }
+    }
+    return none
+}
+
+fn check_wd_calx_override(repo: String, branch: String, resolved_sha: String, base_sha: String, before_as_of: String?, last_push_ms: i64) -> bool {
+    if base_sha.is_empty() {
+        return false
+    }
+    let endpoint = "repos/{repo}/actions/workflows/rig.yml/runs?branch={branch}&event=workflow_dispatch&status=completed&per_page=5"
+    let raw_runs = match gh_api_raw(endpoint) {
+        ApiValue.Ok(s) => s,
+        ApiValue.Err(_) => return false,
+    }
+    let runs = match parse_workflow_runs_json(raw_runs, before_as_of) {
+        ok(r) => r,
+        err(_) => return false,
+    }
+    for run in runs {
+        if run.head_sha != base_sha or run.created_ms < last_push_ms {
+            continue
+        }
+        let raw_jobs = match gh_api_raw("repos/{repo}/actions/runs/{run.id}/jobs?per_page=100") {
+            ApiValue.Ok(s) => s,
+            ApiValue.Err(_) => continue,
+        }
+        let info = match inspect_rig_run_jobs(raw_jobs) {
+            ok(i) => i,
+            err(_) => continue,
+        }
+        if not info.gate_passed {
+            continue
+        }
+        let pid = info.plan_job_id else continue
+        let log = match gh_api_job_log(repo.copy(), pid) {
+            ApiValue.Ok(s) => s,
+            ApiValue.Err(_) => continue,
+        }
+        let summary = parse_plan_log_summary(log)
+        if summary.mode == "full" and summary.calx_sha == resolved_sha {
+            return true
+        }
+    }
+    return false
+}
+
+fn write_kv_output(kv: List<String>, gh_out_opt: String?) {
+    if let gh_out = gh_out_opt {
+        let existing = match read_text(gh_out.copy()) {
+            ok(t) => t ?? String(),
+            err(_) => String(),
+        }
+        let joined = "{existing}{kv.join("\n")}\n"
+        if let err(e) = write_text(gh_out.copy(), joined) {
+            die("ci_plan: writing {gh_out}: {e}")
+        }
+    } else {
+        for line in kv {
+            println(line)
+        }
+    }
+}
+
+fn run_resolve_calx_baseline(args: Args) {
+    let repo = args.repo.copy() else fail_plan(String("ci_plan: --resolve-calx-baseline requires --repo OWNER/NAME"))
+    let branch = args.branch.copy() else fail_plan(String("ci_plan: --resolve-calx-baseline requires --branch NAME"))
+    let sha = args.sha.copy() else fail_plan(String("ci_plan: --resolve-calx-baseline requires --sha 40HEX"))
+    if not is_hex_sha(sha.copy()) {
+        fail_plan("ci_plan: --sha must be a 40-character lowercase hex SHA: '{sha}'")
+    }
+    if let ts = args.as_of.copy() {
+        if not ts.is_empty() {
+            if let err(e) = parse_iso_utc(ts) {
+                fail_plan("ci_plan: {e}")
+            }
+        }
+    }
+    var found = find_last_full_rig_push(repo.copy(), branch.copy(), args.as_of.copy())
+    if found == none and branch != "main" {
+        found = find_last_full_rig_push(repo.copy(), String("main"), args.as_of.copy())
+    }
+    var baseline_run = String()
+    var baseline_sha: String? = none
+    var wd_matched = false
+    if let (run_id, created_ms, last_sha) = found {
+        baseline_run = "{run_id}"
+        baseline_sha = some(last_sha.copy())
+        if last_sha != sha {
+            let base_sha = args.base_sha.copy() ?? String()
+            wd_matched = check_wd_calx_override(repo, branch, sha.copy(), base_sha, args.as_of.copy(), created_ms)
+        }
+    }
+    let changed = decide_calx_changed(sha, baseline_sha.copy(), wd_matched)
+    let kv: List<String> = [
+        "changed={bstr(changed)}",
+        "baseline_run={baseline_run}",
+        "baseline_calx_sha={baseline_sha ?? String()}",
+    ]
+    write_kv_output(kv, args.github_output)
+}
+
+fn run_inspect_rig_run(args: Args) {
+    let repo = args.repo.copy() else fail_plan(String("ci_plan: --inspect-rig-run requires --repo OWNER/NAME"))
+    let run_id = args.run_id.copy() else fail_plan(String("ci_plan: --inspect-rig-run requires --run-id ID"))
+    if not is_digits(run_id.copy()) {
+        fail_plan("ci_plan: --run-id must be numeric: '{run_id}'")
+    }
+    var gate_passed = false
+    var mode = String("unknown")
+    var calx_sha = String()
+    var has_inline_deep = false
+    var inline_deep_passed = false
+    if let ApiValue.Ok(raw_jobs) = gh_api_raw("repos/{repo}/actions/runs/{run_id}/jobs?per_page=100") {
+        if let ok(info) = inspect_rig_run_jobs(raw_jobs) {
+            gate_passed = info.gate_passed
+            has_inline_deep = info.has_inline_deep
+            inline_deep_passed = info.inline_deep_passed
+            if let pid = info.plan_job_id {
+                if let ApiValue.Ok(log) = gh_api_job_log(repo, pid) {
+                    let summary = parse_plan_log_summary(log)
+                    if not summary.mode.is_empty() {
+                        mode = summary.mode
+                    }
+                    calx_sha = summary.calx_sha
+                }
+            }
+        }
+    }
+    let kv: List<String> = [
+        "gate_passed={bstr(gate_passed)}",
+        "mode={mode}",
+        "calx_sha={calx_sha}",
+        "has_inline_deep={bstr(has_inline_deep)}",
+        "inline_deep_passed={bstr(inline_deep_passed)}",
+    ]
+    write_kv_output(kv, args.github_output)
+}
+
 fn gh_api_jq(endpoint: String, jq_expr: String) -> ApiValue {
     let out = match Command.new("gh").args(["api", endpoint.copy(), "--jq", jq_expr.copy()]).output() {
         ok(o) => o,
@@ -1395,7 +1885,7 @@ fn run_resolve_calx(args: Args) {
         ok(none) => fail_plan("ci_plan: releases JSON is not valid UTF-8: {rel_path_opt}"),
         err(e) => fail_plan("ci_plan: reading {rel_path_opt}: {e}"),
     }
-    let releases = match complete_releases_from_json(raw_json) {
+    let releases = match complete_releases_from_json_as_of(raw_json, args.as_of.copy()) {
         ok(r) => r,
         err(e) => fail_plan(e),
     }
@@ -1514,8 +2004,24 @@ fn run_resolve_calx(args: Args) {
 struct Args {
     /// Resolve the Calx commit/release instead of computing a file-diff CI plan.
     resolve_calx: bool = false
+    /// Resolve whether the Calx commit changed since the last Rig-gate-green full push.
+    resolve_calx_baseline: bool = false
+    /// Inspect a rig.yml workflow run's Rig gate status, plan mode, and Calx commit.
+    inspect_rig_run: bool = false
     /// Path to GitHub releases JSON for ellipog/calx (used with --resolve-calx).
     releases_json: String?
+    /// Optional ISO-8601 UTC cutoff timestamp (YYYY-MM-DDTHH:MM:SSZ) for deterministic resolution.
+    as_of: String?
+    /// GitHub repository (owner/name) for --resolve-calx-baseline / --inspect-rig-run.
+    repo: String?
+    /// Branch name for --resolve-calx-baseline.
+    branch: String?
+    /// Resolved 40-hex Calx commit SHA for --resolve-calx-baseline.
+    sha: String?
+    /// Optional base git commit SHA for workflow_dispatch baseline override.
+    base_sha: String?
+    /// Workflow run ID for --inspect-rig-run.
+    run_id: String?
     /// Optional workflow_dispatch Calx ref override (used with --resolve-calx).
     calx_ref: String?
     /// Path to the optional minimum Calx commit floor file (defaults to .github/calx-min-commit).
@@ -1581,6 +2087,14 @@ pub fn main() {
         run_resolve_calx(args)
         return
     }
+    if args.resolve_calx_baseline {
+        run_resolve_calx_baseline(args)
+        return
+    }
+    if args.inspect_rig_run {
+        run_inspect_rig_run(args)
+        return
+    }
     let plan = plan_from_args(args)
 
     if let out_path = args.tests_out {
@@ -1598,6 +2112,7 @@ pub fn main() {
     }
 
     let need_release_bin = plan.run_tests or plan.run_packets or plan.run_score or plan.run_lockstep or plan.run_signals or plan.run_build_checks or plan.run_bot_build
+    let inline_release = plan_inline_release(plan.run_ci, plan.mode.copy(), plan.release_shards.copy())
     let kv = [
         "run_ci={bstr(plan.run_ci)}",
         "mode={plan.mode}",
@@ -1626,6 +2141,7 @@ pub fn main() {
         "need_plugin_fixtures={bstr(plan.need_plugin_fixtures)}",
         "need_compiler_tests={bstr(plan.need_compiler_tests)}",
         "need_release_bin={bstr(need_release_bin)}",
+        "inline_release={bstr(inline_release)}",
         "release_shards={json_string_array(plan.release_shards.copy())}",
     ]
 
@@ -2094,7 +2610,15 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
     write_text(cf.copy(), String("rig/differences/brand.md\n"))!
     let empty_head_cli = plan_from_args(Args {
         resolve_calx: false,
+        resolve_calx_baseline: false,
+        inspect_rig_run: false,
         releases_json: none,
+        as_of: none,
+        repo: none,
+        branch: none,
+        sha: none,
+        base_sha: none,
+        run_id: none,
         calx_ref: none,
         min_commit_file: none,
         base: String("HEAD"),
@@ -2446,4 +2970,119 @@ fn pr_policy_defers_debug_and_stack_by_default_and_main_push_runs_full() {
     assert(not main_docs.run_ci and main_docs.mode == "skip", "docs-only main push skips CI")
     let main_code = compute_main_push_plan([String("src/world/anvil.calx")])
     assert(main_code.run_ci and main_code.mode == "full" and main_code.run_debug and main_code.run_stack and main_code.test_scope == "all" and main_code.score_scope == "all", "code main push runs full matrix")
+
+    // Inline release execution applies only to 1-shard smart PR runs, never full/2-shard/skip.
+    assert(plan_inline_release(anvil_test.run_ci, anvil_test.mode.copy(), anvil_test.release_shards.copy()), "1-shard smart PR runs inline")
+    assert(not plan_inline_release(wf.run_ci, wf.mode.copy(), wf.release_shards.copy()), "full PR keeps separate shards")
+    assert(not plan_inline_release(main_code.run_ci, main_code.mode.copy(), main_code.release_shards.copy()), "main push keeps separate shards")
+    assert(not plan_inline_release(main_docs.run_ci, main_docs.mode.copy(), main_docs.release_shards.copy()), "skip plan does not run inline")
+    assert(not plan_inline_release(true, String("smart"), [String("1/2"), String("2/2")]), "2-shard smart PR keeps separate shards")
+
+    // Editing rig-deep.yml triggers full CI plus Debug and Stack depth on PRs.
+    let deep_wf = compute_pr_plan([String(".github/workflows/rig-deep.yml")], false)
+    assert(deep_wf.run_ci and deep_wf.mode == "full" and deep_wf.run_debug and deep_wf.run_stack and deep_wf.stack_scope == "all", "rig-deep.yml change runs Debug and Stack depth on PR")
+}
+
+@test
+fn as_of_cutoff_and_rig_gate_baseline_inspection() {
+    let raw_rels = String(#"
+      [
+        {"tag_name":"v0.1.0-new","draft":false,"published_at":"2026-12-14T01:05:00Z","target_commitish":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","assets":[
+          {"name":"calx-0.1.0-new-linux-x64.tar.gz"},{"name":"calx-0.1.0-new-linux-x64.tar.gz.sha256"},
+          {"name":"calx-0.1.0-new-windows-x64.zip"},{"name":"calx-0.1.0-new-windows-x64.zip.sha256"}
+        ]},
+        {"tag_name":"v0.1.0-old","draft":false,"published_at":"2026-12-14T00:55:00Z","target_commitish":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","assets":[
+          {"name":"calx-0.1.0-old-linux-x64.tar.gz"},{"name":"calx-0.1.0-old-linux-x64.tar.gz.sha256"},
+          {"name":"calx-0.1.0-old-windows-x64.zip"},{"name":"calx-0.1.0-old-windows-x64.zip.sha256"}
+        ]}
+      ]
+    "#)
+    let before = complete_releases_from_json_as_of(raw_rels.copy(), some(String("2026-12-14T01:00:00Z")))!
+    assert(before.len() == 1 and before[0].tag == "v0.1.0-old", "cutoff excludes releases published after run start")
+    let exact = complete_releases_from_json_as_of(raw_rels.copy(), some(String("2026-12-14T01:05:00Z")))!
+    assert(exact.len() == 2 and exact[0].tag == "v0.1.0-new", "cutoff includes releases published at exact run start")
+    assert(match complete_releases_from_json_as_of(raw_rels, some(String("not-a-timestamp"))) { err(_) => true, ok(_) => false }, "malformed as_of fails loud")
+
+    // Rig gate passed even though non-gating Stack depth failed (exact post-#253 main scenario).
+    let mixed_jobs = String(#"
+      {"jobs":[
+        {"id":10,"name":"Plan","conclusion":"success"},
+        {"id":11,"name":"Build release (ubuntu-latest)","conclusion":"success"},
+        {"id":12,"name":"Build release (windows-latest)","conclusion":"success"},
+        {"id":13,"name":"Debug (ubuntu-latest 1/2)","conclusion":"success"},
+        {"id":14,"name":"Stack depth (1/3)","conclusion":"failure"},
+        {"id":15,"name":"Rig gate","conclusion":"success"}
+      ]}
+    "#)
+    let mixed = inspect_rig_run_jobs(mixed_jobs)!
+    assert(mixed.gate_passed, "Rig gate success must pass baseline even when Stack depth failed")
+    assert(mixed.plan_job_id == some(10i64), "legacy Plan job preferred when present")
+    assert(mixed.has_inline_deep and not mixed.inline_deep_passed, "inline deep failure must still be detected for nightly")
+
+    // Folded run without Plan job picks Build release (ubuntu-latest), and ignores ignored-label gate.
+    let folded_jobs = String(#"
+      {"jobs":[
+        {"id":21,"name":"Build release (ubuntu-latest)","conclusion":"success"},
+        {"id":22,"name":"Build release (windows-latest)","conclusion":"success"},
+        {"id":23,"name":"Rig gate (ignored label)","conclusion":"skipped"},
+        {"id":24,"name":"Rig gate","conclusion":"success"}
+      ]}
+    "#)
+    let folded = inspect_rig_run_jobs(folded_jobs)!
+    assert(folded.gate_passed and folded.plan_job_id == some(21i64) and not folded.has_inline_deep, "folded run selects Linux build log")
+
+    // Failed Rig gate must NOT pass baseline even if builds passed.
+    let failed_gate = inspect_rig_run_jobs(String(#"
+      {"jobs":[
+        {"id":31,"name":"Build release (ubuntu-latest)","conclusion":"success"},
+        {"id":32,"name":"Build release (windows-latest)","conclusion":"success"},
+        {"id":33,"name":"Rig gate","conclusion":"failure"}
+      ]}
+    "#))!
+    assert(not failed_gate.gate_passed, "failed Rig gate must fail baseline")
+
+    // Post-ruleset run without Rig gate requires both OS builds green and no failed jobs.
+    let no_gate_ok = inspect_rig_run_jobs(String(#"
+      {"jobs":[
+        {"id":41,"name":"Build release (ubuntu-latest)","conclusion":"success"},
+        {"id":42,"name":"Build release (windows-latest)","conclusion":"success"},
+        {"id":43,"name":"Release tests (ubuntu-latest 1/2)","conclusion":"skipped"}
+      ]}
+    "#))!
+    assert(no_gate_ok.gate_passed, "8-check static layout passes when both builds pass and no job failed")
+    let no_gate_bad = inspect_rig_run_jobs(String(#"
+      {"jobs":[
+        {"id":51,"name":"Build release (ubuntu-latest)","conclusion":"success"},
+        {"id":52,"name":"Build release (windows-latest)","conclusion":"success"},
+        {"id":53,"name":"Release tests (windows-latest 2/2)","conclusion":"failure"}
+      ]}
+    "#))!
+    assert(not no_gate_bad.gate_passed, "8-check static layout fails if any downstream job failed")
+
+    // Malformed jobs payloads fail loud.
+    assert(match inspect_rig_run_jobs(String(#"{"jobs":[]}"#)) { err(_) => true, ok(_) => false }, "empty jobs fails loud")
+    assert(match inspect_rig_run_jobs(String(#"{"jobs":["bad"]}"#)) { err(_) => true, ok(_) => false }, "non-object job fails loud")
+    assert(match inspect_rig_run_jobs(String(#"{"jobs":[{"name":"Plan"}]}"#)) { err(_) => true, ok(_) => false }, "missing id fails loud")
+    assert(match inspect_rig_run_jobs(String(#"{"jobs":[{"id":0,"name":"Plan","conclusion":"success"}]}"#)) { err(_) => true, ok(_) => false }, "non-positive id fails loud")
+
+    // Workflow runs cutoff strictly excludes runs at or after as_of.
+    let runs_json = String(#"
+      {"workflow_runs":[
+        {"id":200,"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","created_at":"2026-12-14T01:00:00Z"},
+        {"id":199,"head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","created_at":"2026-12-14T00:59:59Z"}
+      ]}
+    "#)
+    let runs = parse_workflow_runs_json(runs_json, some(String("2026-12-14T01:00:00Z")))!
+    assert(runs.len() == 1 and runs[0].id == 199i64, "runs at or after current run creation time must be excluded")
+
+    // Plan log parser ignores echoed script lines and extracts exact line-anchored mode and calx-commit.
+    let log = String("2026-12-14T01:07:36.1736689Z [36;1m  if grep mode=full; then echo calx-commit=$sha; fi[0m\n2026-12-14T01:07:44.9356134Z calx-commit=411ba4fce5b222b721fbfb8cbfaf5f6fd0f78b26\n2026-12-14T01:07:45.0259512Z mode=skip\n")
+    let parsed_log = parse_plan_log_summary(log)
+    assert(parsed_log.mode == "skip", "must not match echoed grep mode=full: {parsed_log.mode}")
+    assert(parsed_log.calx_sha == "411ba4fce5b222b721fbfb8cbfaf5f6fd0f78b26", parsed_log.calx_sha)
+
+    assert(not decide_calx_changed(String("411ba4fce5b222b721fbfb8cbfaf5f6fd0f78b26"), some(String("411ba4fce5b222b721fbfb8cbfaf5f6fd0f78b26")), false), "same baseline SHA means unchanged")
+    assert(decide_calx_changed(String("411ba4fce5b222b721fbfb8cbfaf5f6fd0f78b26"), some(String("1111111111111111111111111111111111111111")), false), "different baseline SHA means changed")
+    assert(not decide_calx_changed(String("411ba4fce5b222b721fbfb8cbfaf5f6fd0f78b26"), some(String("1111111111111111111111111111111111111111")), true), "matching workflow_dispatch override clears changed")
+    assert(not decide_calx_changed(String("411ba4fce5b222b721fbfb8cbfaf5f6fd0f78b26"), none, false), "no baseline means unchanged")
 }
