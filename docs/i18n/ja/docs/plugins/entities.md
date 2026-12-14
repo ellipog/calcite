@@ -28,7 +28,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-ホストはプレイヤーのエンティティを `player_entity` を通じて見つけ、モブは [モブ AI プロバイダー](providers.md#mob-ai)の呼び出しの中でだけ見つけます。その呼び出しでは `entity_snapshot` のほかに `entities_in_box` が使え、`act` では自分のモブに対して `entity_set_velocity` も使えます。残りはすべて `unsupported` を返します。
+ホストはプレイヤーのエンティティを `player_entity` を通じて見つけ、モブは [モブ AI プロバイダー](providers.md#mob-ai)の呼び出しの中でだけ見つけます。その呼び出しでは `entity_snapshot` のほかに `entities_in_box` が使え、`act` では自分のモブに対して `entity_set_velocity`、`entity_damage`、`entity_heal`、`entity_add_effect`、`entity_remove_effect` も使えます。残りはすべて `unsupported` を返します。
 
 ## スナップショット {#snapshots}
 
@@ -56,13 +56,14 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | `entity_spawn(world, kind, at, nbt)` | `/summon` と同じようにエンティティをスポーンさせ、それを返します。`nbt` は追加のエンティティ NBT、または空です。`world_write` が必要です。 | `unsupported`。 |
 | `entity_remove(entity)` | エンティティを倒さずに削除します。そのため何もドロップしません。`world_write` が必要です。 | `unsupported`。 |
 | `entity_teleport(entity, to)` | エンティティを `Location` に移動します。移動先がほかのリージョンにあれば、そのリージョンに引き渡します。`world_write` が必要です。 | `unsupported`。 |
-| `entity_set_velocity(entity, velocity)` | 動きを 1 ティックあたりのブロック数で設定します。`world_write` が必要です。モブ AI プロバイダーの `act` で、行動中のモブに対してだけ使え、そのモブのほかの命令と一緒に適用されます。 | それ以外では `unsupported`。 |
-| `entity_damage(entity, amount, source, attacker)` | バニラのルールと戦闘プロバイダーに従って、エンティティにダメージを与えます。`source` はダメージタイプ、`attacker` はエンティティまたはなしです。`world_write` が必要です。 | `unsupported`。 |
-| `entity_heal(entity, amount)` | 生物のエンティティを、最大体力を上限として回復します。`world_write` が必要です。 | `unsupported`。 |
-| `entity_add_effect(entity, effect, duration, amplifier, flags)` | 生物のエンティティに `duration` ティック（無期限は -1）のステータス効果を与えます。`flags`：1 アンビエント、2 パーティクルを表示、4 アイコンを表示。`world_write` が必要です。 | `unsupported`。 |
+| `entity_set_velocity(entity, velocity)` | 動きを 1 ティックあたりのブロック数で設定します。`world_write` が必要です。モブ AI プロバイダーの `act` で、行動中のモブに対してだけ使え、そのモブのほかの命令と一緒に適用されます。 | `sense` では `wrong_phase`、ほかのエンティティには `denied`、モブ AI の呼び出しの外では `unsupported`。 |
+| `entity_damage(entity, amount, source, attacker)` | バニラのルールと戦闘プロバイダーに従って、`/damage` と同じようにエンティティにダメージを与えます。`source` はダメージタイプ、`attacker` はモブまたはなしです。`world_write` が必要です。モブ AI プロバイダーの `act` で、行動中のモブに対してだけ使え、呼び出しが戻るときに適用されます。`attacker` はそのリージョンにいるモブ、またはそのモブ自身です。 | 0 未満または有限でない量、ダメージタイプでない `source`、プレイヤーか飼い主のいる飼いならされた動物や馬である攻撃者では `bad_argument`。攻撃者には `stale_handle` または `out_of_region`。`sense` では `wrong_phase`、ほかのエンティティには `denied`、モブ AI の呼び出しの外では `unsupported`。 |
+| `entity_heal(entity, amount)` | 生物のエンティティを、最大体力を上限として回復します。`world_write` が必要です。モブ AI プロバイダーの `act` で、行動中のモブに対してだけ使え、呼び出しが戻るときに適用されます。 | 0 未満または有限でない量では `bad_argument`。`sense` では `wrong_phase`、ほかのエンティティには `denied`、モブ AI の呼び出しの外では `unsupported`。 |
+| `entity_add_effect(entity, effect, duration, amplifier, flags)` | 生物のエンティティに、`/effect give` と同じように `duration` ティック（無期限は -1）のステータス効果を与えます。`flags`：1 アンビエント、2 パーティクルを表示、4 アイコンを表示。`world_write` が必要です。モブ AI プロバイダーの `act` で、行動中のモブに対してだけ使え、呼び出しが戻るときに適用されます。 | ステータス効果でない `effect`、0 または -1 未満の `duration`、0 から 255 の範囲外の `amplifier`、ほかのビットを含む `flags` では `bad_argument`。`sense` では `wrong_phase`、ほかのエンティティには `denied`、モブ AI の呼び出しの外では `unsupported`。 |
+| `entity_remove_effect(entity, effect)` | 生物のエンティティからステータス効果を取り除きます。`world_write` が必要です。モブ AI プロバイダーの `act` で、行動中のモブに対してだけ使え、呼び出しが戻るときに適用されます。 | ステータス効果でない `effect` では `bad_argument`。`sense` では `wrong_phase`、ほかのエンティティには `denied`、モブ AI の呼び出しの外では `unsupported`。 |
 | `entity_nbt_read(entity)` | `/data get entity` で表示されるエンティティの NBT。 | `unsupported`。 |
 | `entity_nbt_merge(entity, nbt)` | `/data merge entity` と同じように、NBT をエンティティにマージします。`world_write` が必要です。 | `unsupported`。 |
 
-まだホストにないもの：`entity_spawn`、`entity_remove`、`entity_teleport`、`entity_damage`、`entity_heal`、`entity_add_effect`、`entity_nbt_read`、`entity_nbt_merge`。これらは `unsupported` を返します。
+まだホストにないもの：`entity_spawn`、`entity_remove`、`entity_teleport`、`entity_nbt_read`、`entity_nbt_merge`。これらは `unsupported` を返します。
 
 リファレンス（英語）：[エンティティ](../../../../../docs/plugins/api/entity.md)。
