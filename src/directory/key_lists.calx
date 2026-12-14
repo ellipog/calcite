@@ -4,8 +4,9 @@ module directory.key_lists
 // tests reach every refusal. `directory.keys` reads the keys and files and writes the result.
 
 import plugin.directory_canonical.{SAFE_INTEGER}
-import plugin.directory_index.{Directory, KEYS_MAX, key_list, published_keys_sequence}
+import plugin.directory_index.{Directory, KEYS_MAX, key_list, published_keys}
 import plugin.directory_sign.{Context, DocType, KeySet, TrustedKey, key_id_ok, lower_hex, sign}
+import std.bytes.{hex}
 import std.crypto.{Ed25519Key}
 import std.json.{pretty}
 
@@ -15,13 +16,37 @@ pub struct Previous {
     pub text: String
 }
 
+/// The file of every key a key list dropped, one per line, each line its public key as 64
+/// lowercase hex digits, then optionally a space and anything: the file, for messages, and its
+/// text.
+pub struct DroppedKeys {
+    pub file: String
+    pub text: String
+}
+
+/// What `sign_keys` makes: the signed key list, and the lines to add to the dropped-keys file for
+/// the keys it drops, empty when it drops none.
+pub struct SignedKeys {
+    pub text: String
+    pub dropped: String
+}
+
 /// The key list `root` signs under `root_id` for `directory` at `issued`, as `sign-keys` writes
 /// it, or why not. It names an online key for each of `specs`, `ID=PUBLIC_HEX@NOT_AFTER`, at most
-/// `KEYS_MAX`. Without `previous` its sequence must be 1. With it, `previous` must be a list
-/// Calcite takes from `root` for `directory` but for its expiry, and `sequence` one above its own:
-/// a server never takes a list below one it took, so a list numbered far ahead by mistake would
-/// stop every later one.
-pub fn sign_keys(root: Ed25519Key, root_id: String, directory: String, sequence: i64, previous: Previous?, days: i64, specs: List<String>, issued: i64) -> String ! String {
+/// `KEYS_MAX`, and none in `dropped`, whatever ID it's given.
+///
+/// Without `previous` its sequence must be 1. With it, `previous` must be a list Calcite takes
+/// from `root` for `directory` but for its expiry, `sequence` one above its own, and `dropped`
+/// given: a server never takes a list below one it took, so a list numbered far ahead by mistake
+/// would stop every later one. A key `previous` lists and `specs` don't, by public key, is
+/// dropped by this list, and goes into the dropped-keys file, since an index it signed would
+/// verify again if it were listed again.
+///
+/// `index_floor` is the lowest index sequence servers take under this list: `previous`'s, 1 for
+/// the first list, when not given, and never below `previous`'s. A list that drops a key needs
+/// it given, above `previous`'s and every index signed before it, so that no older index a key
+/// still listed signed is taken once servers stop counting the dropped key's.
+pub fn sign_keys(root: Ed25519Key, root_id: String, directory: String, sequence: i64, previous: Previous?, dropped: DroppedKeys?, index_floor: i64?, days: i64, specs: List<String>, issued: i64) -> SignedKeys ! String {
     if not key_id_ok(root_id.copy()) {
         fail "`{root_id}` can't name a key"
     }
@@ -31,30 +56,100 @@ pub fn sign_keys(root: Ed25519Key, root_id: String, directory: String, sequence:
     if specs.len() > KEYS_MAX {
         fail "--key is given {specs.len()} times, and a key list holds at most {KEYS_MAX}"
     }
+    var floor_before: i64 = 1
+    var listed_before: List<TrustedKey> = []
     if let p = previous {
+        if dropped == none {
+            fail "--previous needs --dropped, the file of every key a key list dropped, empty before the first is"
+        }
         let pinned = TrustedKey { key_id: root_id.copy(), public: root.public_key().bytes(), not_after: none }
-        let before = match published_keys_sequence(Directory { id: directory.copy(), roots: [pinned] }, p.text.copy(), issued) {
-            ok(n) => n,
+        let before = match published_keys(Directory { id: directory.copy(), roots: [pinned] }, p.text.copy(), issued) {
+            ok(b) => b,
             err(e) => fail "--previous {p.file}: {e.describe()}",
         }
-        if sequence != before + 1 {
-            fail "--sequence {sequence} isn't {before + 1}, one above {p.file}'s {before}"
+        if before.sequence >= SAFE_INTEGER {
+            fail "--previous {p.file} has sequence {before.sequence}, the last a key list can have"
         }
+        if sequence != before.sequence + 1 {
+            fail "--sequence {sequence} isn't {before.sequence + 1}, one above {p.file}'s {before.sequence}"
+        }
+        floor_before = before.index_floor
+        listed_before = before.keys
     } else if sequence != 1 {
         fail "--sequence is 1 for the first key list; pass --previous with the last one published"
     }
-    var keys: List<TrustedKey> = []
-    for spec in specs {
-        keys.push(try parse_key(spec.copy(), issued))
+    var refused = Set<String>()
+    if let d = dropped {
+        refused = try dropped_keys(d)
     }
-    return try signed_list(root, root_id, directory, sequence, issued, days, keys)
+    var keys: List<TrustedKey> = []
+    var publics = Set<String>()
+    for spec in specs {
+        let k = try parse_key(spec.copy(), issued)
+        let public = hex(k.public.copy())
+        if refused.contains(public.copy()) {
+            fail "--key {spec}: a key list dropped this key, so it's never listed again"
+        }
+        publics.insert(public)
+        keys.push(k)
+    }
+    var lines = String()
+    var names: List<String> = []
+    for k in listed_before {
+        let public = hex(k.public.copy())
+        if not publics.contains(public.copy()) {
+            lines.push_str("{public} {k.key_id} {sequence}\n")
+            names.push(k.key_id.copy())
+        }
+    }
+    let floor = match index_floor {
+        some(f) => f,
+        none => {
+            if not names.is_empty() {
+                fail "--index-floor is needed: this list drops {names.join(", ")}, so give the sequence of the directory's next index"
+            }
+            floor_before
+        },
+    }
+    if floor < floor_before {
+        fail "--index-floor {floor} is below {floor_before}, the last list's"
+    }
+    if not names.is_empty() and floor == floor_before {
+        fail "--index-floor {floor} is the last list's, and a list that drops a key raises it to the sequence of the directory's next index"
+    }
+    let text = try signed_list(root, root_id, directory, sequence, issued, days, floor, keys)
+    return SignedKeys { text: text, dropped: lines }
 }
 
-/// `keys` as a key list from `sequence` at `issued` for `days`, signed by `root` under `root_id`
-/// for `directory`, as pretty JSON with a closing newline, or why not.
-pub fn signed_list(root: Ed25519Key, root_id: String, directory: String, sequence: i64, issued: i64, days: i64, keys: List<TrustedKey>) -> String ! String {
+// The public keys, in lowercase hex, the dropped-keys file `d` names.
+fn dropped_keys(d: DroppedKeys) -> Set<String> ! String {
+    var out = Set<String>()
+    var n: usize = 0
+    for raw in d.text.split("\n") {
+        n += 1
+        var line = raw.copy()
+        if line.ends_with("\r") {
+            line = line[..line.len() - 1].copy()
+        }
+        if line.trim().is_empty() {
+            continue
+        }
+        let end = line.find(" ") ?? line.len()
+        let public = lower_hex(line[..end].copy(), 32) else fail "--dropped {d.file}: line {n} doesn't start with a public key as 64 lowercase hex digits"
+        out.insert(hex(public))
+    }
+    return out
+}
+
+/// `keys` as a key list from `sequence` at `issued` for `days`, taking no index below
+/// `index_floor`, signed by `root` under `root_id` for `directory`, as pretty JSON with a closing
+/// newline, or why not.
+pub fn signed_list(root: Ed25519Key, root_id: String, directory: String, sequence: i64, issued: i64, days: i64, index_floor: i64, keys: List<TrustedKey>) -> String ! String {
     if sequence < 1 or sequence > SAFE_INTEGER or days < 1 or keys.is_empty() {
         fail "a key list needs a sequence and days of at least 1, and at least one key"
+    }
+    if index_floor < 1 or index_floor > SAFE_INTEGER {
+        fail "--index-floor {index_floor} isn't from 1 to {SAFE_INTEGER}"
     }
     if keys.len() > KEYS_MAX {
         fail "--key is given {keys.len()} times, and a key list holds at most {KEYS_MAX}"
@@ -73,7 +168,7 @@ pub fn signed_list(root: Ed25519Key, root_id: String, directory: String, sequenc
             fail "--key {k.key_id}: the root key can't be an online key"
         }
     }
-    let doc = key_list(sequence, issued, expires, keys)
+    let doc = key_list(sequence, issued, expires, index_floor, keys)
     let signed = try sign(doc, root, root_id, Context { doc: DocType.Keys, directory: directory.copy() })
     var text = pretty(signed, 2)
     text.push_str("\n")

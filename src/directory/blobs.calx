@@ -1,0 +1,216 @@
+/// Content-addressed blob storage for the plugin directory (CAL-1928). A blob is a published
+/// bundle, named only by its SHA-256 as `blobs/<sha256>.calcite`, and never changes once stored.
+/// Every backend gives a blob's bytes only after their SHA-256 matches its name, and none
+/// replaces a blob it holds. The directory service serves each one at that same path with
+/// `Cache-Control: public, max-age=31536000, immutable`.
+///
+/// Unapproved uploads never come here: the store keeps them in its private staging folder, and
+/// only its publish step hands a blob to a backend.
+module directory.blobs
+
+import std.bytes.{from_hex, hex}
+import std.crypto.{random_bytes}
+import std.fs.{FsError, Kind, create_new, kind, make_dir_all, open_read, remove_file, rename_synced}
+import std.hash.{Algorithm, file_digest, sha256}
+import std.sqlite.{SqliteError}
+
+/// Why a blob couldn't be read or stored.
+pub enum BlobError {
+    /// The digest isn't a SHA-256 in lowercase hex.
+    BadDigest
+    /// What's stored under the blob's name isn't the blob: other bytes, a folder or a link. It's
+    /// never served, never cached and never replaced.
+    Mismatch
+    /// The blob is longer than the reader's limit.
+    TooLarge
+    /// A local file or folder failed.
+    Files(FsError)
+    /// The remote store answered with this HTTP status.
+    Status(u32)
+    /// The remote store couldn't be reached, or broke off: why.
+    Unreachable(String)
+    /// The cache's index failed.
+    Index(SqliteError)
+    /// Another process has the cache open.
+    Busy
+    /// The cache's folder holds something the cache didn't make.
+    NotACache
+    /// The operator's settings can't be used: why.
+    Settings(String)
+}
+
+impl From<FsError> for BlobError {
+    fn from(value: own FsError) -> BlobError {
+        return BlobError.Files(value)
+    }
+}
+
+impl From<SqliteError> for BlobError {
+    fn from(value: own SqliteError) -> BlobError {
+        return BlobError.Index(value)
+    }
+}
+
+impl BlobError {
+    /// In English, for tests. Operators get translated lines from the service.
+    pub fn describe(self) -> String {
+        return match self {
+            BlobError.BadDigest => String("not a lowercase SHA-256"),
+            BlobError.Mismatch => String("what's stored under the blob's name isn't the blob"),
+            BlobError.TooLarge => String("the blob is over the limit"),
+            BlobError.Files(e) => "files: {e}",
+            BlobError.Status(s) => "the remote store answered {s}",
+            BlobError.Unreachable(why) => "the remote store: {why}",
+            BlobError.Index(e) => "cache index: {e}",
+            BlobError.Busy => String("another process has the cache open"),
+            BlobError.NotACache => String("the cache's folder holds files the cache didn't make"),
+            BlobError.Settings(why) => why.copy(),
+        }
+    }
+}
+
+/// Where blobs are kept. A backend is used by one writer at a time: the directory store holds
+/// its writer lock around every `take`.
+pub interface BlobBackend {
+    /// The blob named `digest`, once its bytes are at most `limit` long and their SHA-256 is
+    /// `digest`, or none when nothing is stored under its name. Anything else under its name
+    /// fails with `Mismatch`, and a longer blob with `TooLarge`; neither gives any bytes.
+    fn get(self, digest: String, limit: u64) -> List<u8>? ! BlobError
+
+    /// Stores the file at `from`, whose SHA-256 must be `digest`, as that blob, then removes
+    /// `from`. `from` goes only once the blob is stored whole. A blob already stored with these
+    /// bytes counts as stored; any other file under its name fails with `Mismatch` and stays.
+    fn take(self, digest: String, from: String) ! BlobError
+}
+
+/// Whether `digest` is a SHA-256 in lowercase hex, the only way a blob is named.
+pub fn canonical_digest(digest: String) -> bool {
+    if digest.len() != 64 {
+        return false
+    }
+    let bytes = from_hex(digest) else return false
+    return hex(bytes) == digest
+}
+
+/// The blob's path under a backend's root or base URL, `blobs/<sha256>.calcite`, or none when
+/// `digest` isn't canonical. No other name reaches a blob.
+pub fn blob_path(digest: String) -> String? {
+    if not canonical_digest(digest) {
+        return none
+    }
+    return some("blobs/{digest}.calcite")
+}
+
+/// The file at `path` as the blob `digest`: none when nothing is there, and the bytes once they
+/// are at most `limit` long and hash to `digest`. A link, a folder or other bytes are `Mismatch`.
+pub fn read_checked(path: String, digest: String, limit: u64) -> List<u8>? ! BlobError {
+    let found = try kind(path.copy()) else return none
+    if found != Kind.File {
+        fail BlobError.Mismatch
+    }
+    let file = match open_read(path) {
+        ok(f) => f,
+        err(FsError.NotFound) => return none,
+        err(e) => fail BlobError.Files(e),
+    }
+    let size = match file.size() {
+        ok(n) => n,
+        err(e) => {
+            if let err(_) = file.close() {}
+            fail BlobError.Files(e)
+        },
+    }
+    if size > limit {
+        if let err(_) = file.close() {}
+        fail BlobError.TooLarge
+    }
+    let bytes = match file.read_part(0, usize.wrap(size)) {
+        ok(b) => b,
+        err(e) => {
+            if let err(_) = file.close() {}
+            fail BlobError.Files(e)
+        },
+    }
+    try file.close()
+    if u64(bytes.len()) != size or hex(sha256(bytes)) != digest {
+        fail BlobError.Mismatch
+    }
+    return some(bytes)
+}
+
+/// Whether the regular file at `path` hashes to `digest`, read a mebibyte at a time.
+pub fn file_is(path: String, digest: String) -> bool ! BlobError {
+    if try kind(path.copy()) != some(Kind.File) {
+        return false
+    }
+    return hex(try file_digest(Algorithm.Sha256, path)) == digest
+}
+
+/// Puts `bytes` at `dest` whole or not at all: written to `temp`, synced, then moved over with a
+/// synced rename. `temp` must be on `dest`'s volume and named so nothing reads it as `dest`. A
+/// file left at `temp` by an earlier writer that stopped partway is removed first.
+pub fn write_whole(temp: String, dest: String, bytes: own List<u8>) ! FsError {
+    if try kind(temp.copy()) == some(Kind.File) {
+        try remove_file(temp.copy())
+    }
+    let file = try create_new(temp.copy(), 0o600)
+    if let err(e) = file.write_parts([(0u64, bytes)], true) {
+        if let err(_) = file.close() {}
+        if let err(_) = remove_file(temp) {}
+        fail e
+    }
+    if let err(e) = file.close() {
+        if let err(_) = remove_file(temp) {}
+        fail e
+    }
+    if let err(e) = rename_synced(temp.copy(), dest) {
+        if let err(_) = remove_file(temp) {}
+        fail e
+    }
+}
+
+/// A random name part, 16 hex digits, for temporary files.
+pub fn temp_suffix() -> String {
+    return hex(random_bytes(8))
+}
+
+/// Blobs on a local disk, as `<root>/blobs/<sha256>.calcite`. `take` moves a file in with a
+/// synced rename, so `from` must be on the same volume: the store's staging folder is.
+pub struct DiskBlobs {
+    root: String
+}
+
+impl DiskBlobs {
+    /// Blobs under `root`, making `<root>/blobs` if it isn't there.
+    pub fn open(root: String) -> DiskBlobs ! BlobError {
+        let dir = "{root}/blobs"
+        try make_dir_all(dir.copy())
+        if try kind(dir) != some(Kind.Dir) {
+            fail BlobError.Files(FsError.BadPath)
+        }
+        return DiskBlobs { root: root.copy() }
+    }
+}
+
+impl BlobBackend for DiskBlobs {
+    fn get(self, digest: String, limit: u64) -> List<u8>? ! BlobError {
+        let name = blob_path(digest) else fail BlobError.BadDigest
+        return try read_checked("{self.root}/{name}", digest, limit)
+    }
+
+    fn take(self, digest: String, from: String) ! BlobError {
+        let name = blob_path(digest) else fail BlobError.BadDigest
+        if not try file_is(from.copy(), digest) {
+            fail BlobError.Mismatch
+        }
+        let dest = "{self.root}/{name}"
+        if let current = try kind(dest.copy()) {
+            if current != Kind.File or not try file_is(dest, digest) {
+                fail BlobError.Mismatch
+            }
+            try remove_file(from)
+            return
+        }
+        try rename_synced(from, dest)
+    }
+}
