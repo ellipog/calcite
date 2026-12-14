@@ -1,0 +1,202 @@
+module test.plugin_pack
+
+// Packing a plugin's folder into a bundle with `calcite --pack-plugin` (CAL-1574): what goes in,
+// that the same files pack to the same bytes, that the plugin directory inspects the result with
+// no problems and the loader reads it, and what stops the packing.
+
+import plugin.bundle.{read_bundle}
+import plugin.directory_inspect.{inspect_upload}
+import plugin.pack.{PackError, describe, pack_folder, pack_plugin}
+import server.i18n.{Locale}
+import std.fs.{FsError, exists, make_dir_all, make_link, read, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.zip.{Zip}
+
+const TOML: str = #"
+id = "packed"
+name = "Packed"
+version = "1.0.0"
+api_version = "1.0"
+"#
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// A module whose one import is `calcite_v1.abi_version`, a `() -> ()` function.
+fn wasm() -> List<u8> {
+    var out = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8].to_list()
+    out.extend([1u8, 4u8, 1u8, 0x60u8, 0u8, 0u8].to_list())
+    var body = [1u8].to_list()
+    body.push(10)
+    body.extend(String("calcite_v1").to_bytes())
+    body.push(11)
+    body.extend(String("abi_version").to_bytes())
+    body.extend([0u8, 0u8].to_list())
+    out.push(2)
+    out.push(u8.wrap(body.len()))
+    out.extend(body)
+    return out
+}
+
+// Writes `bytes` to the file `name`, with `/` between its parts, under `root`, making the folders
+// on the way.
+fn put(root: String, name: str, bytes: List<u8>) {
+    make_dir_all(root.copy())!
+    var path = root.copy()
+    let parts = name.split("/")
+    for (i, part) in parts.enumerate() {
+        path = join(path, part)
+        if i + 1 < parts.len() {
+            make_dir_all(path.copy())!
+        }
+    }
+    write(path, bytes)!
+}
+
+// A plugin folder with every part a bundle can have, and files beside them it can't.
+fn plugin_folder(root: String) {
+    put(root.copy(), "plugin.toml", String(TOML).to_bytes())
+    put(root.copy(), "plugin.wasm", wasm())
+    put(root.copy(), "src/packed.calx", String("// source\n").repeat(40).to_bytes())
+    put(root.copy(), "src/sub/more.calx", String("// more\n").to_bytes())
+    put(root.copy(), "data/packed/recipe/item.json", String("\{\}").to_bytes())
+    put(root.copy(), "data/empty.txt", List<u8>())
+    put(root.copy(), "assets/packed/lang/en_us.json", String("\{\}").to_bytes())
+    make_dir_all(join(root.copy(), "assets/packed/textures"))!
+    put(root.copy(), "README.md", String("# notes\n").to_bytes())
+    put(root.copy(), ".git/HEAD", String("ref\n").to_bytes())
+    put(root.copy(), "build/libpacked.so", [1u8, 2u8].to_list())
+}
+
+fn entry_names(bytes: own List<u8>) -> List<String> {
+    let zip = match Zip.open(bytes) {
+        ok(z) => z,
+        err(e) => panic("the bundle isn't a zip: {e}"),
+    }
+    var names = List<String>()
+    for e in zip.entries() {
+        names.push(e.name.copy())
+    }
+    return names
+}
+
+fn packed(root: String) -> List<u8> {
+    return match pack_folder(root) {
+        ok((bytes, _)) => bytes,
+        err(e) => panic("packing: {describe(Locale.En, e)}"),
+    }
+}
+
+// Why packing `root` stops, in English.
+fn stopped(root: String, what: str) -> String {
+    return match pack_folder(root) {
+        ok(_) => panic("packed {what}"),
+        err(e) => describe(Locale.En, e),
+    }
+}
+
+fn packs(scratch: String) {
+    let root = join(scratch.copy(), "packed")
+    plugin_folder(root.copy())
+    let (bytes, count) = match pack_folder(root.copy()) {
+        ok(r) => r,
+        err(e) => panic("packing: {describe(Locale.En, e)}"),
+    }
+    let want = [
+        String("assets/packed/lang/en_us.json"),
+        String("data/empty.txt"),
+        String("data/packed/recipe/item.json"),
+        String("plugin.toml"),
+        String("plugin.wasm"),
+        String("src/packed.calx"),
+        String("src/sub/more.calx"),
+    ].to_list()
+    let names = entry_names(bytes.copy())
+    check(names == want and count == want.len(), "the bundle holds the plugin's files, in byte order, and nothing beside them: {names}")
+    check(packed(root.copy()) == bytes, "the same files pack to the same bytes")
+    let (r, back) = match inspect_upload(bytes.copy()) {
+        ok(got) => got,
+        err(e) => panic("the plugin directory refused a packed bundle: {e}"),
+    }
+    check(r.problems.is_empty() and back == bytes, "the plugin directory inspects a packed bundle with no problems: {r.problems}")
+    let (path, written) = match pack_plugin(root.copy()) {
+        ok(got) => got,
+        err(e) => panic("packing to a file: {describe(Locale.En, e)}"),
+    }
+    check(path.ends_with("packed.calcite") and written == want.len(), "the bundle goes beside the folder: {path}")
+    check(read("{root}.calcite")! == bytes and not exists("{root}.calcite.part"), "the bundle's file holds the packed bytes and nothing is left beside it")
+    let a = match read_bundle(path.copy()) {
+        ok(a) => a,
+        err(e) => panic("the loader refused a packed bundle: {e}"),
+    }
+    check(a.manifest != none and a.wasm and a.source and a.data.len() == 2 and a.assets.len() == 1, "the loader reads every part of a packed bundle")
+    put(root.copy(), "data/more.txt", String("more").to_bytes())
+    match pack_plugin(root.copy()) {
+        ok((p, n)) => check(p == path and n == want.len() + 1, "packing again replaces the bundle: {n}"),
+        err(e) => panic("packing again: {describe(Locale.En, e)}"),
+    }
+    check(entry_names(read("{root}.calcite")!).contains(String("data/more.txt")), "the replaced bundle has the new file")
+}
+
+fn stops(scratch: String) {
+    let missing = join(scratch.copy(), "missing")
+    check(stopped(missing.copy(), "a folder that isn't there") == "{missing} isn't a folder", "no folder")
+    let none_here = join(scratch.copy(), "no-manifest")
+    put(none_here.copy(), "plugin.wasm", wasm())
+    check(stopped(none_here, "a folder with no plugin.toml") == "the folder has no plugin.toml", "no plugin.toml")
+    let folder_manifest = join(scratch.copy(), "folder-manifest")
+    put(folder_manifest.copy(), "plugin.toml/x", List<u8>())
+    check(stopped(folder_manifest, "plugin.toml as a folder") == "`plugin.toml` isn't the plain file or folder a .calcite archive can hold there", "plugin.toml as a folder")
+    let file_src = join(scratch.copy(), "file-src")
+    put(file_src.copy(), "plugin.toml", String(TOML).to_bytes())
+    put(file_src.copy(), "src", List<u8>())
+    check(stopped(file_src, "src as a file") == "`src/` isn't the plain file or folder a .calcite archive can hold there", "src as a file")
+    let cases: List<(str, str)> = [
+        ("data/a b.txt", "`data/a b.txt` can't be a name in a .calcite archive: it has a character other than ASCII letters, digits, `.`, `_`, `-` and `/`"),
+        ("data/a~b.txt", "`data/a~b.txt` can't be a name in a .calcite archive: it has a character other than ASCII letters, digits, `.`, `_`, `-` and `/`"),
+        ("data/.hidden", "`data/.hidden` can't be a name in a .calcite archive: a part of it starts or ends with `.`"),
+        ("src/café.calx", "`src/café.calx` can't be a name in a .calcite archive: it has a character other than ASCII letters, digits, `.`, `_`, `-` and `/`"),
+        ("data/x y/z.json", "`data/x y/` can't be a name in a .calcite archive: it has a character other than ASCII letters, digits, `.`, `_`, `-` and `/`"),
+    ].to_list()
+    for (i, (name, want)) in cases.enumerate() {
+        let root = join(scratch.copy(), "name-{i}")
+        put(root.copy(), "plugin.toml", String(TOML).to_bytes())
+        put(root.copy(), name, List<u8>())
+        let got = stopped(root, name)
+        check(got == want, "{name}: {got}")
+    }
+    let case = join(scratch.copy(), "case")
+    put(case.copy(), "plugin.toml", String(TOML).to_bytes())
+    put(case.copy(), "data/A.txt", String("a").to_bytes())
+    put(case.copy(), "data/a.txt", String("b").to_bytes())
+    if read(join(case.copy(), "data/A.txt"))! == String("b").to_bytes() {
+        println("skipped: this file system ignores case, so data/A.txt and data/a.txt are one file")
+    } else {
+        let got = stopped(case, "two names that differ in case")
+        check(got == "the names can't all be in one .calcite archive: two entries are named `data/a.txt` when case is ignored", "case: {got}")
+    }
+    let linked = join(scratch.copy(), "linked")
+    put(linked.copy(), "plugin.toml", String(TOML).to_bytes())
+    put(linked.copy(), "data/real.txt", String("x").to_bytes())
+    match make_link(join(linked.copy(), "data/real.txt"), join(linked.copy(), "data/link.txt")) {
+        ok => {
+            let got = stopped(linked, "a link")
+            check(got == "`data/link.txt` isn't the plain file or folder a .calcite archive can hold there", "link: {got}")
+        },
+        err(FsError.Denied) => println("skipped: this system doesn't let the test make a link"),
+        err(e) => panic("making a link: {e}"),
+    }
+    check(describe(Locale.En, PackError.TooMany) == "it has more than 65534 files", "the file cap's message")
+    check(describe(Locale.En, PackError.TooLarge) == "its files are over 536870912 bytes", "the size cap's message")
+}
+
+pub fn main() {
+    let scratch = temp_dir()!
+    packs(scratch.copy())
+    stops(scratch.copy())
+    remove_dir_all(scratch)!
+    println("ok")
+}

@@ -18,6 +18,10 @@
 /// └── assets/                  # optional resource pack entries
 /// ```
 ///
+/// Every entry's name passes `name_problem`, and all of them `names_clash`, so a bundle unpacks
+/// to the same files on every system. `calcite --pack-plugin` packs a folder into one
+/// (`plugin.pack`).
+///
 /// A loose `.so`, `.dll` or `.dylib` in `plugins/` is a native plugin, with its manifest in a
 /// `<name>.toml` beside it, or made from the library's descriptor where there's none. A loose
 /// `.wasm` is a WASM plugin, with the same sidecar. A folder with a `plugin.toml` and a
@@ -171,18 +175,81 @@ fn device_name(part: String) -> bool {
     return false
 }
 
-// A directory record has one trailing slash. Windows also strips trailing dots and spaces.
-fn safe_entry(name: String) -> bool {
-    if name.is_empty() or name.starts_with("/") or name.contains("//") or name.contains("\\") or name.contains(":") or name.to_bytes().contains(0u8) {
-        return false
+/// The longest name an entry in a bundle may have, in bytes.
+pub const NAME_MAX: usize = 200
+/// The longest part of an entry's name between its `/`, in bytes.
+pub const NAME_PART_MAX: usize = 100
+
+/// Why `name` can't name an entry in a bundle, or none if it can. A name is parts between `/`,
+/// with one more `/` at the end for a folder. Each part is ASCII letters, digits, `.`, `_` and
+/// `-`, doesn't start or end with `.`, and isn't a name Windows opens as a device, such as `con`
+/// or `com1.txt`. So every system and zip tool reads a name as the same one file: no other
+/// separator, drive, `..`, `~` short name, space, control or lookalike character, and nothing
+/// Windows strips from the end.
+pub fn name_problem(name: String) -> String? {
+    if name.is_empty() {
+        return some(String("it's empty"))
+    }
+    if name.len() > NAME_MAX {
+        return some("it's over {NAME_MAX} bytes")
     }
     let path = if name.ends_with("/") { name[..name.len() - 1].copy() } else { name.copy() }
     for part in path.split("/") {
-        if part.is_empty() or part.ends_with(".") or part.ends_with(" ") or device_name(part) {
-            return false
+        if part.is_empty() {
+            return some(String("it has an empty part between `/`"))
+        }
+        if part.len() > NAME_PART_MAX {
+            return some("a part of it is over {NAME_PART_MAX} bytes")
+        }
+        for b in part.to_bytes() {
+            let plain = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'.' or b == b'_' or b == b'-'
+            if not plain {
+                return some(String("it has a character other than ASCII letters, digits, `.`, `_`, `-` and `/`"))
+            }
+        }
+        if part.starts_with(".") or part.ends_with(".") {
+            return some(String("a part of it starts or ends with `.`"))
+        }
+        if device_name(part.copy()) {
+            return some("`{part}` is a name Windows opens as a device")
         }
     }
-    return true
+    return none
+}
+
+/// Why `names`, the entries of one bundle, each a name `name_problem` passes, can't be in one
+/// bundle, or none if they can: two that are the same when ASCII case is ignored, which a file
+/// system that ignores case makes one file, or a file named as a folder another entry is in.
+pub fn names_clash(names: List<String>) -> String? {
+    var seen = Set<String>()
+    var folders = Set<String>()
+    for name in names {
+        let low = name.to_lower_root()
+        if seen.contains(low.copy()) {
+            return some("two entries are named `{escaped(name.copy())}` when case is ignored")
+        }
+        seen.insert(low.copy())
+        let path = if low.ends_with("/") { low[..low.len() - 1].copy() } else { low.copy() }
+        if low.ends_with("/") {
+            folders.insert(path.copy())
+        }
+        for (i, b) in path.to_bytes().enumerate() {
+            if b == b'/' {
+                folders.insert(path[..i].copy())
+            }
+        }
+    }
+    for name in names {
+        if not name.ends_with("/") and folders.contains(name.to_lower_root()) {
+            return some("`{escaped(name.copy())}` is a file, and other entries are in a folder of that name")
+        }
+    }
+    return none
+}
+
+// Whether a bundle may have an entry named `name`.
+fn safe_entry(name: String) -> bool {
+    return name_problem(name) == none
 }
 
 /// A bundle file's bytes, read once within the bundle limit.
@@ -301,11 +368,18 @@ fn open_bundle(path: String, bytes: own List<u8>, budget: u64, manifest_max: u64
 fn inspect(path: String, zip: Zip, entries: List<Entry>, hash: own String) -> Artifact ! String {
     var a = Artifact { kind: Kind.Bundle, path: path.copy(), hash: hash }
     let want = "native/{target()}.{native_ext()}"
+    var names = List<String>()
+    for e in entries {
+        if let why = name_problem(e.name.copy()) {
+            fail "{path}: the entry `{escaped(e.name.copy())}` has a name a bundle can't have: {why}"
+        }
+        names.push(e.name.copy())
+    }
+    if let why = names_clash(names) {
+        fail "{path}: {why}"
+    }
     for e in entries {
         let name = e.name.copy()
-        if not safe_entry(name.copy()) {
-            fail "{path}: the entry `{escaped(name)}` would land outside the plugin"
-        }
         if e.is_dir() {
             continue
         }
@@ -471,7 +545,7 @@ fn unpack(zip: Zip, path: String, prefix: str, staging: String) ! String {
             continue
         }
         if not safe_entry(rel.copy()) {
-            fail "{path}: the entry `{escaped(e.name.copy())}` would land outside the plugin"
+            fail "{path}: the entry `{escaped(e.name.copy())}` has a name a bundle can't have"
         }
         if e.is_dir() {
             continue

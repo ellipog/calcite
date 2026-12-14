@@ -2,11 +2,11 @@ module test.plugin_directory_inspect
 
 // Static inspection of directory uploads (CAL-1574): reading a WASM module's imports from its
 // bytes, refusing modules the reader can't account for, and checking an upload's builds,
-// capabilities, imports, files and zip layout without loading anything, within its limits and
+// capabilities, imports, files and zip form without loading anything, within its limits and
 // with what the upload names escaped.
 
 import plugin.abi_v1.{ABI_MINOR}
-import plugin.directory_inspect.{Inspection, NativeHead, PROBLEMS_MAX, SAFE_NATIVE_CALX, TRUSTED_NATIVE, UPLOAD_DIRECTORY_MAX, UPLOAD_ENTRIES_MAX, UPLOAD_MANIFEST_MAX, WASM_SANDBOXED, inspect_upload, native_badge, native_head, target_entry}
+import plugin.directory_inspect.{Inspection, NativeHead, PROBLEMS_MAX, SAFE_NATIVE_CALX, TRUSTED_NATIVE, UPLOAD_DIRECTORY_MAX, UPLOAD_ENTRIES_MAX, UPLOAD_MANIFEST_MAX, VERSION_MAX, WASM_SANDBOXED, inspect_upload, native_badge, native_head, target_entry}
 import plugin.escape.{escaped}
 import plugin.wasm_imports.{IMPORTS_MAX, KIND_FUNCTION, KIND_GLOBAL, KIND_MEMORY, KIND_TABLE, KIND_TAG, NAMES_MAX, NAME_MAX, WasmImport, wasm_imports}
 import std.bytes.{hex}
@@ -601,12 +601,15 @@ fn escaping() {
         check(escaped(cp(c)) == cp(c), "U+{c:X} is kept")
     }
 
+    // A name with a terminal escape and a newline is refused, escaped in the refusal.
     var name = String("native/x")
     name.push_str(cp(0x1B))
     name.push_str("[2J")
     name.push_str(cp(0x0A))
     name.push_str("approved.so")
     let shown = "native/x{esc(0x1B)}[2J{esc(0x0A)}approved.so"
+    let named = refusal(bundle(toml(""), [empty_wasm(), (name.copy(), String("lib").to_bytes())].to_list()), "a name with an escape")
+    check(not raw_control(named.copy()) and named.starts_with("`{shown}` isn't a name a bundle can have"), "a refused name: {escaped(named.copy())}")
     var wasm = header()
     var body = List<u8>()
     leb(1, mut body)
@@ -615,29 +618,24 @@ fn escaping() {
     body.extend([KIND_FUNCTION, 0u8].to_list())
     section(2, body, mut wasm)
     let text = "{TOML}\ncapabilities = [\"evil{bs}nINFO fake line\", \"{bs}u202Eexe.txt\"]\n"
-    let r = inspected(bundle(text, [(name.copy(), String("lib").to_bytes()), (String("plugin.wasm"), wasm)].to_list()))
+    let r = inspected(bundle(text, [(String("plugin.wasm"), wasm)].to_list()))
     for p in r.problems {
         check(not raw_control(p.copy()), "a problem with a raw control character: {escaped(p.copy())}")
     }
-    check(has(r.problems, "targets: `{shown}` isn't a build"), "an archive name: {r.problems}")
-    check(has(r.problems, "files: `{shown}` has a control, invisible or bidirectional character"), "a name a file system shows as another")
     check(has(r.problems, "capabilities: `evil{esc(0x0A)}INFO fake line` isn't a capability"), "a capability name")
     check(has(r.problems, "capabilities: `{esc(0x202E)}exe.txt` isn't a capability"), "a bidirectional override")
     check(has(r.problems, "`calcite_v1.a{esc(0x1B)}]0;b` isn't in calcite_v1"), "an import name")
-    check(r.problems.len() == 5, "five problems: {r.problems}")
+    check(r.problems.len() == 3, "three problems: {r.problems}")
     check(r.declared == ["evil{esc(0x0A)}INFO fake line", "{esc(0x202E)}exe.txt"].to_list(), "declared capabilities are escaped: {r.declared}")
 
     // Characters that don't show: a zero-width space in a capability, a joiner in a file's name.
     let quiet = "{TOML}\ncapabilities = [\"comm{cp(0x200B)}ands\"]\n"
-    let z = inspected(bundle(quiet, [(String("plugin.wasm"), wasm_module(List<List<u8>>())), ("data/a{cp(0x200D)}b.txt", String("x").to_bytes())].to_list()))
+    let z = inspected(bundle(quiet, [empty_wasm()].to_list()))
     check(z.declared == ["comm{esc(0x200B)}ands"].to_list(), "a zero-width space: {z.declared}")
-    check(has(z.problems, "capabilities: `comm{esc(0x200B)}ands` isn't a capability"), "a capability with a zero-width space: {z.problems}")
-    check(has(z.problems, "files: `data/a{esc(0x200D)}b.txt` has a control, invisible or bidirectional character"), "a name with a joiner: {z.problems}")
-    check(z.problems.len() == 2, "two problems: {z.problems}")
+    check(z.problems == ["capabilities: `comm{esc(0x200B)}ands` isn't a capability"].to_list(), "a capability with a zero-width space: {z.problems}")
+    let joined = refusal(bundle(toml(""), [empty_wasm(), ("data/a{cp(0x200D)}b.txt", String("x").to_bytes())].to_list()), "a name with a joiner")
+    check(joined.starts_with("`data/a{esc(0x200D)}b.txt` isn't a name a bundle can have"), "a name with a joiner: {escaped(joined.copy())}")
 
-    let outside = "data/a{cp(0x1B)}[31m."
-    let e = refusal(bundle(toml(""), [(outside, String("x").to_bytes())].to_list()), "a name that lands outside")
-    check(not raw_control(e.copy()) and e.contains("`data/a{esc(0x1B)}[31m.` would land outside"), "a refusal: {escaped(e.copy())}")
     let broken = "{TOML}\n[x{cp(0x1B)}]\n"
     let why = refusal(bundle(broken, List<(String, List<u8>)>()), "plugin.toml that doesn't parse")
     check(not raw_control(why.copy()), "a parser message: {escaped(why.copy())}")
@@ -709,12 +707,6 @@ fn limits() {
     }
     let w = refusal(wide.finish(), "a central directory over its limit")
     check(w == "the upload's central directory is over {UPLOAD_DIRECTORY_MAX} bytes", w)
-
-    var zip64 = wasm_bundle("", List<List<u8>>())
-    let end = zip64.len() - 22
-    zip64[end + 10] = 0xFF
-    zip64[end + 11] = 0xFF
-    check(refusal(zip64, "a Zip64 count").contains("Zip64 end record"), "Zip64")
 
     // Import names past NAMES_MAX in all, each under NAME_MAX.
     var name = String()
@@ -799,99 +791,16 @@ fn shifted(b: List<u8>, by: usize) -> List<u8> {
     return out
 }
 
-// What other zip tools would read differently from std.zip, and files a bundle doesn't have.
-fn archives() {
-    let files = [(String("plugin.wasm"), wasm_module(List<List<u8>>())), (String("data/x.txt"), String("hello hello hello hello").to_bytes())].to_list()
-    let clean = bundle(toml(""), files.copy())
-    let (r, back) = match inspect_upload(clean.copy()) {
-        ok(got) => got,
-        err(e) => panic("inspect: {e}"),
-    }
-    check(back == clean and r.size == u64(clean.len()) and r.problems.is_empty(), "the same bytes back, and the size: {r.problems}")
-
-    let odd = inspected(bundle(toml(""), [
-        (String("plugin.wasm"), wasm_module(List<List<u8>>())),
-        (String("PLUGIN.TOML"), String("id = 1").to_bytes()),
-        (String("Plugin.wasm"), String("not wasm").to_bytes()),
-        (String("Native/linux-x64.so"), String("x").to_bytes()),
-        (String("payload.exe"), String("MZ").to_bytes()),
-        (String("data/A.txt"), String("a").to_bytes()),
-        (String("data/a.txt"), String("a").to_bytes()),
-    ].to_list()))
-    check(has(odd.problems, "files: `PLUGIN.TOML` is `plugin.toml` in another case"), "the manifest's name in capitals")
-    check(has(odd.problems, "files: `Plugin.wasm` is `plugin.wasm` in another case"), "the module's name in another case")
-    check(has(odd.problems, "files: `Native/linux-x64.so` is `native/` in another case"), "a folder in another case")
-    check(has(odd.problems, "files: `payload.exe` isn't part of a bundle"), "an unlisted file")
-    check(has(odd.problems, "files: `plugin.toml` and `PLUGIN.TOML` are one file where case is ignored"), "manifest collision")
-    check(has(odd.problems, "files: `plugin.wasm` and `Plugin.wasm` are one file"), "module collision")
-    check(has(odd.problems, "files: `data/A.txt` and `data/a.txt` are one file"), "data collision")
-    check(odd.problems.len() == 7, "seven problems: {odd.problems}")
-
-    var trailing = clean.copy()
-    trailing.extend(String("trailing").to_bytes())
-    let t = inspected(trailing)
-    check(t.problems == [String("archive: 8 bytes after its end record belong to no file")].to_list(), "trailing bytes: {t.problems}")
-
-    var commented = clean.copy()
-    let comment_at = commented.len() - 2
-    put16(mut commented, comment_at, 5)
-    commented.extend(String("hello").to_bytes())
-    let c = inspected(commented)
-    check(c.problems == [String("archive: it has a comment of 5 bytes")].to_list(), "a comment: {c.problems}")
-
-    let stub = inspected(shifted(clean, 16))
-    check(stub.problems == [String("archive: 16 bytes before `plugin.toml` belong to no file")].to_list(), "prepended bytes: {stub.problems}")
-    var prepended = zeros(16)
-    prepended.extend(clean.copy())
-    let p = refusal(prepended, "prepended bytes, offsets kept")
-    check(p == "the upload's central directory doesn't hold the 3 records its end record lists", p)
-
-    var method = clean.copy()
-    let m = record(method, "data/x.txt")
-    put16(mut method, m.central + 10, 12)
-    put16(mut method, m.local + 8, 12)
-    let unsupported = inspected(method)
-    check(unsupported.problems.len() == 1 and has(unsupported.problems, "`data/x.txt`: it's compressed with method 12, which Calcite can't read"), "an unsupported method: {unsupported.problems}")
-
-    var crc = clean.copy()
-    let x = record(crc, "data/x.txt")
-    crc[x.central + 16] = crc[x.central + 16] ^ 0xFF
-    crc[x.local + 14] = crc[x.local + 14] ^ 0xFF
-    let corrupt = inspected(crc)
-    check(corrupt.problems.len() == 1 and has(corrupt.problems, "`data/x.txt`: its CRC-32 isn't the central directory's"), "a corrupt data file: {corrupt.problems}")
-
-    var local_crc = clean.copy()
-    local_crc[x.local + 14] = local_crc[x.local + 14] ^ 0xFF
-    let crc_differs = refusal(local_crc, "a local CRC-32")
-    check(crc_differs == "the local header of `data/x.txt` gives another CRC-32 or size than the central directory", crc_differs)
-
-    var local_method = clean.copy()
-    let flags = get16(local_method, x.local + 6) | 1
-    put16(mut local_method, x.local + 6, flags)
-    let encrypted = refusal(local_method, "an encrypted local header")
-    check(encrypted == "the local header of `data/x.txt` gives another method or encryption than the central directory", encrypted)
-
-    var renamed = clean.copy()
-    renamed[x.local + 30 + 5] = 0x79
-    let e = refusal(renamed, "a local header naming another file")
-    check(e == "the local header of `data/x.txt` names it `data/y.txt`, so other zip tools would show another file", e)
-
-    // A central directory record the end record doesn't count, which std.zip never reads.
-    var hidden = clean.copy()
-    let end = hidden.len() - 22
-    let counted = get16(hidden, end + 10) - 1
-    put16(mut hidden, end + 8, counted)
-    put16(mut hidden, end + 10, counted)
-    let h = refusal(hidden, "an uncounted record")
-    check(h.contains("the 2 files its end record lists take"), h)
-
-    // Windows drops a name's trailing spaces and dots, so these would land as other names.
-    for bad in [String("/abs.txt"), String("data\\x.txt"), "data/a{cp(0)}b", String("C:x.txt"), String("data/../x"), String("data/a.txt "), String("data/a /b.txt"), String("data/a./b.txt")] {
-        check(refusal(bundle(toml(""), [(bad.copy(), String("x").to_bytes())].to_list()), "an unsafe name").contains("would land outside the plugin"), "refused: {escaped(bad.copy())}")
-    }
+// Why `bytes` aren't inspected, which must be that they aren't in the form `calcite --pack-plugin`
+// writes, saying so and how to pack them.
+fn not_packed(bytes: own List<u8>, what: str) -> String {
+    let e = refusal(bytes, what)
+    check(e.starts_with("the upload isn't in the form `calcite --pack-plugin` writes: ") and e.ends_with(". Pack the plugin with `calcite --pack-plugin`"), "{what}: {escaped(e.copy())}")
+    return e
 }
 
-// A zip entry as `raw_zip` writes it, field by field, for what std.zip's writer never writes.
+// A zip entry as `raw_zip` writes it, field by field, by default as std.zip's Writer writes it
+// with its defaults, for what that writer never writes.
 struct Raw {
     name: String
     // The bytes the archive holds as its data, as they are.
@@ -905,6 +814,7 @@ struct Raw {
     external: usize = 0x81A40000
     central_extra: List<u8> = List<u8>()
     local_extra: List<u8> = List<u8>()
+    comment: List<u8> = List<u8>()
     // What follows the data, such as a data descriptor.
     after: List<u8> = List<u8>()
 }
@@ -915,6 +825,20 @@ fn stored_raw(name: own String, content: List<u8>) -> Raw {
 
 fn deflated_raw(name: own String, content: List<u8>) -> Raw {
     return Raw { name: name, data: compress(content, Format.Raw, 6), method: 8, size: content.len(), crc: crc32(content) }
+}
+
+// `content` as std.zip's Writer adds it with its defaults: deflated at level 6 where that's
+// smaller, else stored.
+fn packed_raw(name: own String, content: List<u8>) -> Raw {
+    if not content.is_empty() and compress(content, Format.Raw, 6).len() < content.len() {
+        return deflated_raw(name, content)
+    }
+    return stored_raw(name, content)
+}
+
+// A folder, as std.zip's Writer adds one with `add_dir`.
+fn folder_raw(name: own String) -> Raw {
+    return Raw { name: name, data: List<u8>(), external: 0x41ED0010 }
 }
 
 fn push16(out: mut List<u8>, v: usize) {
@@ -946,7 +870,7 @@ fn local_header(e: Raw) -> List<u8> {
     push16(mut out, e.local_flags)
     push16(mut out, e.method)
     push16(mut out, 0)
-    push16(mut out, 0x21)
+    push16(mut out, 33)
     push32(mut out, if described { 0 } else { usize(e.crc) })
     push32(mut out, if described { 0 } else { e.data.len() })
     push32(mut out, if described { 0 } else { e.size })
@@ -961,24 +885,25 @@ fn local_header(e: Raw) -> List<u8> {
 fn central_record(e: Raw, at: usize) -> List<u8> {
     var out = List<u8>()
     push32(mut out, 0x02014b50)
-    push16(mut out, 0x031E)
+    push16(mut out, 0x0314)
     push16(mut out, 20)
     push16(mut out, e.flags)
     push16(mut out, e.method)
     push16(mut out, 0)
-    push16(mut out, 0x21)
+    push16(mut out, 33)
     push32(mut out, usize(e.crc))
     push32(mut out, e.data.len())
     push32(mut out, e.size)
     push16(mut out, e.name.to_bytes().len())
     push16(mut out, e.central_extra.len())
-    push16(mut out, 0)
+    push16(mut out, e.comment.len())
     push16(mut out, 0)
     push16(mut out, 0)
     push32(mut out, e.external)
     push32(mut out, at)
     out.extend(e.name.to_bytes())
     out.extend(e.central_extra.copy())
+    out.extend(e.comment.copy())
     return out
 }
 
@@ -1011,22 +936,284 @@ fn raw_zip(entries: List<Raw>) -> List<u8> {
     return finish_zip(files, directory, entries.len())
 }
 
-// plugin.toml and an empty plugin.wasm, both stored, then `more`, as `raw_zip` writes them.
+// plugin.toml and an empty plugin.wasm, as std.zip's Writer adds them, then `more`, as `raw_zip`
+// writes them.
 fn raw_bundle(more: List<Raw>) -> List<u8> {
-    var all = [stored_raw(String("plugin.toml"), toml("").to_bytes()), stored_raw(String("plugin.wasm"), wasm_module(List<List<u8>>()))].to_list()
+    var all = [packed_raw(String("plugin.toml"), toml("").to_bytes()), packed_raw(String("plugin.wasm"), wasm_module(List<List<u8>>()))].to_list()
     for e in more {
         all.push(e.copy())
     }
     return raw_zip(all)
 }
 
-// Files that overlap or are out of order are refused before any is inflated. The chain: local
-// headers each inside the extra field of the one before, whose data all starts at one deflate
-// stream of thousands of empty stored blocks. Read one by one, each file inflates the whole
-// stream again, so the work would grow as the files times the upload's size.
-fn overlap() {
-    check(inspected(raw_bundle(List<Raw>())).problems.is_empty(), "the raw writer writes a clean bundle")
+// The writer's form is accepted, and the raw writer writes it byte for byte as std.zip's does, a
+// folder as `add_dir` adds one. A folder entry is refused, as the tool writes none.
+fn canonical() {
+    let files = [(String("plugin.wasm"), wasm_module(List<List<u8>>())), (String("data/x.txt"), String("hello hello hello hello").to_bytes()), (String("data/empty"), List<u8>())].to_list()
+    let clean = bundle(toml(""), files.copy())
+    let (r, back) = match inspect_upload(clean.copy()) {
+        ok(got) => got,
+        err(e) => panic("inspect: {e}"),
+    }
+    check(back == clean and r.size == u64(clean.len()) and r.problems.is_empty(), "the same bytes back, and the size: {r.problems}")
+    var raws = [packed_raw(String("plugin.toml"), toml("").to_bytes())].to_list()
+    for (name, bytes) in files {
+        raws.push(packed_raw(name.copy(), bytes.copy()))
+    }
+    check(raw_zip(raws) == clean, "the raw writer writes what std.zip's does")
+    check(record(clean, "data/x.txt").central > 0 and get16(clean, record(clean, "data/x.txt").central + 10) == 8, "data/x.txt is deflated")
 
+    var with_folder = Writer.new()
+    with_folder.add(String("plugin.toml"), toml("").to_bytes())
+    with_folder.add(String("plugin.wasm"), wasm_module(List<List<u8>>()))
+    with_folder.add_dir(String("data/d"))
+    with_folder.add(String("data/d/x.txt"), String("x").to_bytes())
+    let folder_zip = with_folder.finish()
+    check(raw_bundle([folder_raw(String("data/d/")), packed_raw(String("data/d/x.txt"), String("x").to_bytes())].to_list()) == folder_zip, "the raw writer writes a folder as add_dir does")
+    let folder = not_packed(folder_zip, "a folder as add_dir adds one")
+    check(folder.contains("`data/d/` is a folder entry, and the tool writes only files"), folder)
+}
+
+// One field of `clean`'s record or end record changed at a time, each refused for the byte that
+// differs from the writer's.
+fn fields() {
+    let clean = bundle(toml(""), [(String("plugin.wasm"), wasm_module(List<List<u8>>())), (String("data/x.txt"), String("hello hello hello hello").to_bytes())].to_list())
+    let x = record(clean, "data/x.txt")
+    let end = clean.len() - 22
+
+    var trailing = clean.copy()
+    trailing.extend(String("trailing").to_bytes())
+    check(not_packed(trailing, "trailing bytes").contains("it doesn't end with a zip end record"), "trailing bytes")
+    var commented = clean.copy()
+    put16(mut commented, end + 20, 5)
+    commented.extend(String("hello").to_bytes())
+    check(not_packed(commented, "an end record comment").contains("it doesn't end with a zip end record"), "an end record comment")
+    let stub = shifted(clean, 16)
+    check(not_packed(stub, "bytes before the first file").contains("the central directory record of `plugin.toml` differs at byte {16 + record(clean, "plugin.toml").central + 42}"), "a stub")
+    var prepended = zeros(16)
+    prepended.extend(clean.copy())
+    _ = not_packed(prepended, "bytes before the first file, offsets kept")
+    var padded = clean[..end]
+    padded.extend(String("padding").to_bytes())
+    padded.extend(clean[end..])
+    check(not_packed(padded, "bytes before the end record").contains("its central directory doesn't end where its end record starts"), "padding")
+    var hidden = clean.copy()
+    put16(mut hidden, end + 8, 2)
+    put16(mut hidden, end + 10, 2)
+    check(not_packed(hidden, "an uncounted record").contains("its central directory holds more than the 2 records its end record lists"), "an uncounted record")
+
+    var method = clean.copy()
+    put16(mut method, x.central + 10, 12)
+    put16(mut method, x.local + 8, 12)
+    check(not_packed(method, "method 12").contains("`data/x.txt` is compressed with method 12"), "method 12")
+    var local_method = clean.copy()
+    put16(mut local_method, x.local + 8, 0)
+    check(not_packed(local_method, "the local header's method alone").contains("the local header of `data/x.txt` differs at byte {x.local + 8}"), "the local method alone")
+    var central_method = clean.copy()
+    put16(mut central_method, x.central + 10, 0)
+    _ = not_packed(central_method, "the central record's method alone")
+    var local_crc = clean.copy()
+    local_crc[x.local + 14] = local_crc[x.local + 14] ^ 0xFF
+    check(not_packed(local_crc, "a local CRC-32").contains("the local header of `data/x.txt` differs at byte {x.local + 14}"), "a local CRC-32")
+    var renamed = clean.copy()
+    renamed[x.local + 30 + 5] = 0x79
+    check(not_packed(renamed, "a local header naming another file").contains("the local header of `data/x.txt` differs at byte {x.local + 35}"), "a local name")
+    var crc = clean.copy()
+    crc[x.central + 16] = crc[x.central + 16] ^ 0xFF
+    crc[x.local + 14] = crc[x.local + 14] ^ 0xFF
+    let corrupt = refusal(crc, "a wrong CRC-32 in both records")
+    check(corrupt == "upload.calcite: `data/x.txt` doesn't have the CRC-32 its records give", corrupt)
+
+    // Each field the writer fixes, in the central record (C), the local header (L) or both, and
+    // the end record (E): versions, flags such as encryption (bit 0), a data descriptor (3),
+    // strong encryption (6) and a masked local header (13), time and date, disks and attributes.
+    let central_fields: List<(usize, usize, str)> = [
+        (4usize, 0x031Eusize, "made by zip 3.0"), (4usize, 0x0014usize, "made by MS-DOS"), (6usize, 45usize, "version needed 4.5"),
+        (8usize, 0x0801usize, "C flag 0"), (8usize, 0x0808usize, "C flag 3"), (8usize, 0x0840usize, "C flag 6"), (8usize, 0x2800usize, "C flag 13"), (8usize, 0usize, "C no UTF-8 flag"),
+        (12usize, 0x6000usize, "C time"), (14usize, 0x5A21usize, "C date"),
+        (34usize, 1usize, "C disk 1"), (36usize, 1usize, "C text"),
+        (38usize, 0xA1FF0000usize, "C a link"), (38usize, 0x11A40000usize, "C a pipe"), (38usize, 0x21A40000usize, "C a device"), (38usize, 0x89ED0000usize, "C setuid"),
+        (38usize, 0x85ED0000usize, "C setgid"), (38usize, 0x81ED0000usize, "C mode 0o755"), (38usize, 0x81A40001usize, "C read-only"), (38usize, 0x81A40020usize, "C archive bit"),
+        (38usize, 0x00000020usize, "C Windows' file"), (38usize, 0x41ED0010usize, "C a folder"),
+    ].to_list()
+    for (off, value, what) in central_fields {
+        var bad = clean.copy()
+        if off == 38 {
+            put32(mut bad, x.central + off, value)
+        } else {
+            put16(mut bad, x.central + off, value)
+        }
+        let at = first_difference(clean, bad)
+        let e = not_packed(bad, what)
+        check(e.contains("the central directory record of `data/x.txt` differs at byte {at}."), "{what}: {e}")
+    }
+    let local_fields: List<(usize, usize, str)> = [
+        (4usize, 45usize, "L version needed 4.5"), (6usize, 0x0801usize, "L flag 0"), (6usize, 0x0808usize, "L flag 3"), (6usize, 0x0840usize, "L flag 6"),
+        (6usize, 0x2800usize, "L flag 13"), (6usize, 0usize, "L no UTF-8 flag"), (10usize, 0x6000usize, "L time"), (12usize, 0x5A21usize, "L date"),
+    ].to_list()
+    for (off, value, what) in local_fields {
+        var bad = clean.copy()
+        put16(mut bad, x.local + off, value)
+        let at = first_difference(clean, bad)
+        check(not_packed(bad, what).contains("the local header of `data/x.txt` differs at byte {at}."), what)
+    }
+    for flag in [0x0040usize, 0x2000usize] {
+        var both = clean.copy()
+        put16(mut both, x.central + 8, 0x0800 | flag)
+        put16(mut both, x.local + 6, 0x0800 | flag)
+        _ = not_packed(both, "a flag in both records")
+    }
+    let end_fields: List<(usize, usize, str)> = [(4usize, 1usize, "E this disk"), (6usize, 1usize, "E the directory's disk"), (8usize, 2usize, "E entries on this disk")].to_list()
+    for (off, value, what) in end_fields {
+        var bad = clean.copy()
+        put16(mut bad, end + off, value)
+        check(not_packed(bad, what).contains("its end record differs at byte {end + off}."), what)
+    }
+}
+
+// Where `a` and `b`, of one length, first differ.
+fn first_difference(a: List<u8>, b: List<u8>) -> usize {
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return i
+        }
+    }
+    panic("no difference")
+}
+
+// Bytes other tools read that std.zip's Writer never writes: extra fields, comments, data
+// descriptors, Zip64 records, gaps, other methods, and files out of order or overlapping.
+fn framing() {
+    // A Zip64 locator before the end record, which Python's zipfile and libarchive follow to a
+    // second central directory, refused even where nothing else differs.
+    let clean = raw_bundle(List<Raw>())
+    var located = clean.copy()
+    let before_end = located.len() - 42
+    put32(mut located, before_end, 0x07064b50)
+    check(not_packed(located, "a Zip64 locator").contains("it has a Zip64 locator before its end record"), "a Zip64 locator")
+    check(not_packed(hidden_directory(true), "a second central directory in a comment, found by a Zip64 locator").contains("it has a Zip64 locator before its end record"), "a second central directory and a locator")
+    let comment_at = record(hidden_directory(false), "data/blob.bin").central + 32
+    check(not_packed(hidden_directory(false), "a second central directory in a comment").contains("the central directory record of `data/blob.bin` differs at byte {comment_at}."), "a second central directory in a comment")
+    var zip64 = clean.copy()
+    let end = zip64.len() - 22
+    put16(mut zip64, end + 8, 0xFFFF)
+    put16(mut zip64, end + 10, 0xFFFF)
+    let many = refusal(zip64, "a Zip64 count")
+    check(many == "the upload has 65535 entries, more than {UPLOAD_ENTRIES_MAX}", many)
+
+    // libarchive's 0x6c78 field, which makes a regular file a link to its payload's target, and
+    // others: Windows NT security (0x4453), Info-ZIP Unicode path and comment, Zip64, timestamps.
+    let xl = [0x05u8, 0x1Eu8, 0x03u8, 0x00u8, 0x00u8, 0xFFu8, 0xA1u8].to_list()
+    let extras: List<(usize, List<u8>, str)> = [
+        (0x6c78usize, xl.copy(), "a libarchive link field"), (0x4453usize, zeros(8), "a Windows NT security field"),
+        (0x7075usize, zeros(9), "an Info-ZIP Unicode path"), (0x6375usize, zeros(9), "an Info-ZIP Unicode comment"),
+        (0x0001usize, zeros(8), "a Zip64 field"), (0x5455usize, zeros(5), "a timestamp field"),
+    ].to_list()
+    for (id, payload, what) in extras {
+        var local = stored_raw(String("data/link"), String("target-of-the-link").to_bytes())
+        local.local_extra = field(id, payload)
+        check(not_packed(raw_bundle([local].to_list()), what).contains("the local header of `data/link` differs at byte"), "local {what}")
+        var central = stored_raw(String("data/link"), String("target-of-the-link").to_bytes())
+        central.central_extra = field(id, payload)
+        check(not_packed(raw_bundle([central].to_list()), what).contains("the central directory record of `data/link` differs at byte"), "central {what}")
+        var both = stored_raw(String("data/link"), String("target-of-the-link").to_bytes())
+        both.local_extra = field(id, payload)
+        both.central_extra = field(id, payload)
+        _ = not_packed(raw_bundle([both].to_list()), what)
+    }
+    var commented = stored_raw(String("data/c.txt"), String("c").to_bytes())
+    commented.comment = String("a comment").to_bytes()
+    check(not_packed(raw_bundle([commented].to_list()), "a file comment").contains("the central directory record of `data/c.txt` differs at byte"), "a file comment")
+
+    // A data descriptor, signed or not, after deflated or stored data.
+    let content = String("described in a descriptor, described in a descriptor").to_bytes()
+    for signed in [true, false] {
+        for stored in [true, false] {
+            var d = if stored { stored_raw(String("data/d.txt"), content.copy()) } else { deflated_raw(String("data/d.txt"), content.copy()) }
+            d.local_flags = 0x0808
+            d.flags = 0x0808
+            d.after = descriptor(signed, usize(d.crc), d.data.len(), d.size)
+            _ = not_packed(raw_bundle([d].to_list()), "a data descriptor")
+        }
+    }
+
+    // Gaps before the first file and between two, with every offset moved to match.
+    let a = packed_raw(String("data/a.txt"), String("a").to_bytes())
+    let b = packed_raw(String("data/b.txt"), String("b").to_bytes())
+    check(not_packed(shifted(raw_bundle([a.copy(), b.copy()].to_list()), 1), "a byte before the first file").contains("the central directory record of `plugin.toml` differs at byte"), "a gap before")
+    var gapped = a.copy()
+    gapped.after = String("gap").to_bytes()
+    check(not_packed(raw_bundle([gapped, b.copy()].to_list()), "bytes between two files").contains("the central directory record of `data/b.txt` differs at byte"), "a gap between")
+    var last_gap = b.copy()
+    last_gap.after = String("gap").to_bytes()
+    check(not_packed(raw_bundle([a.copy(), last_gap].to_list()), "bytes after the last file").contains("3 bytes between its last file and its central directory belong to no file"), "a gap after")
+
+    // Methods: stored with sizes that differ, deflated to no fewer bytes, another method, and
+    // bytes after a deflate stream inside the compressed size.
+    var sized = stored_raw(String("data/s.txt"), String("abcd").to_bytes())
+    sized.size = 3
+    check(not_packed(raw_bundle([sized].to_list()), "stored sizes that differ").contains("`data/s.txt` is stored, and its two sizes differ"), "stored sizes")
+    check(not_packed(raw_bundle([deflated_raw(String("data/a.txt"), String("a").to_bytes())].to_list()), "deflate that's larger").contains("`data/a.txt` is deflated to no fewer bytes than it has"), "larger deflate")
+    var lzma = stored_raw(String("data/l.txt"), String("l").to_bytes())
+    lzma.method = 14
+    check(not_packed(raw_bundle([lzma].to_list()), "LZMA").contains("`data/l.txt` is compressed with method 14"), "LZMA")
+    let tail = String("ABC").to_bytes()
+    var data = deflated_raw(String("data/x.txt"), String("hello hello hello hello").to_bytes())
+    data.data.extend(tail.copy())
+    let d = refusal(raw_bundle([data].to_list()), "bytes after a data file's deflate stream")
+    check(d == "upload.calcite: `data/x.txt` has 3 bytes after its deflate data, inside its compressed size", d)
+    var manifest = deflated_raw(String("plugin.toml"), toml(PADDING).to_bytes())
+    manifest.data.extend(tail.copy())
+    let m = refusal(raw_zip([manifest].to_list()), "bytes after plugin.toml's deflate stream")
+    check(m.starts_with("upload.calcite: `plugin.toml` has 3 bytes after its deflate data"), m)
+    var code = deflated_raw(String("plugin.wasm"), wasm_module(repeated_imports(10)))
+    code.data.extend(tail.copy())
+    let w = refusal(raw_zip([packed_raw(String("plugin.toml"), toml("").to_bytes()), code].to_list()), "bytes after plugin.wasm's deflate stream")
+    check(w.starts_with("upload.calcite: `plugin.wasm` has 3 bytes after its deflate data"), w)
+
+    // A deflated file whose records give more or fewer bytes than it inflates to, and a stored
+    // file whose CRC-32 isn't its data's.
+    let words = String("hello hello hello hello").to_bytes()
+    var larger = deflated_raw(String("data/m.txt"), words.copy())
+    larger.size = words.len() + 1
+    let fewer_bytes = refusal(raw_bundle([larger].to_list()), "a deflated file that inflates to fewer bytes")
+    check(fewer_bytes == "upload.calcite: `data/m.txt` inflates to 23 bytes, and its records give 24", fewer_bytes)
+    var smaller = deflated_raw(String("data/f.txt"), words.copy())
+    smaller.size = words.len() - 1
+    let more_bytes = refusal(raw_bundle([smaller].to_list()), "a deflated file that inflates to more bytes")
+    check(more_bytes == "upload.calcite: `data/f.txt` inflates to more than the 22 bytes its records give", more_bytes)
+    var stored_crc = stored_raw(String("data/c.txt"), String("c").to_bytes())
+    stored_crc.crc = stored_crc.crc ^ 1
+    let wrong_crc = refusal(raw_bundle([stored_crc].to_list()), "a stored file with another CRC-32")
+    check(wrong_crc == "upload.calcite: `data/c.txt` doesn't have the CRC-32 its records give", wrong_crc)
+
+    // Folder entries, which the tool never writes: Java's deflated to two bytes, one with a
+    // regular file's attributes, one with data.
+    var java = deflated_raw(String("data/j/"), List<u8>())
+    java.external = 0x41ED0010
+    check(not_packed(raw_bundle([java].to_list()), "a deflated folder").contains("`data/j/` is a folder entry, and the tool writes only files"), "a deflated folder")
+    var file_folder = folder_raw(String("data/f/"))
+    file_folder.external = 0x81A40000
+    check(not_packed(raw_bundle([file_folder].to_list()), "a folder with a file's attributes").contains("`data/f/` is a folder entry, and the tool writes only files"), "a folder with a file's attributes")
+    var full = folder_raw(String("data/g/"))
+    full.data = String("x").to_bytes()
+    full.size = 1
+    full.crc = crc32(full.data)
+    check(not_packed(raw_bundle([full].to_list()), "a folder with data").contains("`data/g/` is a folder entry, and the tool writes only files"), "a folder with data")
+    var setuid = Writer.new()
+    setuid.add(String("plugin.toml"), toml("").to_bytes())
+    setuid.add(String("data/run"), String("x").to_bytes(), 6, 0o4755)
+    check(not_packed(setuid.finish(), "a setuid file from std.zip").contains("the central directory record of `data/run` differs at byte"), "setuid through std.zip")
+
+    overlap()
+}
+
+// Files whose local headers nest, out of order, or over the central directory are refused before
+// any is inflated. The chain: local headers each inside the extra field of the one before, whose
+// data all starts at one deflate stream of thousands of empty stored blocks. Read one by one,
+// each file would inflate the whole stream again, so the work would grow as the files times the
+// upload's size.
+fn overlap() {
     var kernel = List<u8>()
     for _ in 0..2000 {
         kernel.extend([0u8, 0u8, 0u8, 0xFFu8, 0xFFu8].to_list())
@@ -1048,8 +1235,8 @@ fn overlap() {
         outer.local_extra = field(0xCAFE, nested)
         nested = local_header(outer)
     }
-    let toml_raw = stored_raw(String("plugin.toml"), toml("").to_bytes())
-    let wasm_raw = stored_raw(String("plugin.wasm"), wasm_module(List<List<u8>>()))
+    let toml_raw = packed_raw(String("plugin.toml"), toml("").to_bytes())
+    let wasm_raw = packed_raw(String("plugin.wasm"), wasm_module(List<List<u8>>()))
     var files = local_header(toml_raw)
     files.extend(toml_raw.data.copy())
     var directory = central_record(toml_raw, 0)
@@ -1063,12 +1250,11 @@ fn overlap() {
     directory.extend(central_record(wasm_raw, files.len()))
     files.extend(local_header(wasm_raw))
     files.extend(wasm_raw.data.copy())
-    let chained = refusal(finish_zip(files, directory, count + 2), "files whose local headers nest")
-    check(chained == "`data/k1.txt` starts inside the file before it, or the central directory lists files out of their order", chained)
+    _ = not_packed(finish_zip(files, directory, count + 2), "files whose local headers nest")
 
     // Two files that don't overlap, listed in the other order.
-    let a = stored_raw(String("data/a.txt"), String("a").to_bytes())
-    let b = stored_raw(String("data/b.txt"), String("b").to_bytes())
+    let a = packed_raw(String("data/a.txt"), String("a").to_bytes())
+    let b = packed_raw(String("data/b.txt"), String("b").to_bytes())
     var swapped = List<u8>()
     var listed = List<u8>()
     var offsets = List<usize>()
@@ -1081,116 +1267,198 @@ fn overlap() {
     listed.extend(central_record(wasm_raw, offsets[1]))
     listed.extend(central_record(b, offsets[3]))
     listed.extend(central_record(a, offsets[2]))
-    let order = refusal(finish_zip(swapped, listed, 4), "files out of order")
-    check(order == "`data/a.txt` starts inside the file before it, or the central directory lists files out of their order", order)
+    check(not_packed(finish_zip(swapped, listed, 4), "files out of order").contains("the central directory record of `data/b.txt` differs at byte"), "files out of order")
 
     // A file whose compressed size takes in the central directory.
-    var covering = raw_bundle([deflated_raw(String("data/z.txt"), String("zzzz").to_bytes())].to_list())
+    var covering = raw_bundle([stored_raw(String("data/z.txt"), String("zzzz").to_bytes())].to_list())
     let z = record(covering, "data/z.txt")
     let end = covering.len() - 22
     let grown = get32(covering, z.central + 20) + get32(covering, end + 12)
     put32(mut covering, z.central + 20, grown)
+    put32(mut covering, z.central + 24, grown)
     put32(mut covering, z.local + 18, grown)
-    let inside = refusal(covering, "a file over the central directory")
-    check(inside == "the upload's central directory starts inside its files", inside)
+    put32(mut covering, z.local + 22, grown)
+    check(not_packed(covering, "a file over the central directory").contains("the data of `data/z.txt` runs into the central directory"), "a file over the central directory")
 }
 
-// An Info-ZIP Unicode path or comment field, which other tools show in place of the name checked,
-// and a name outside ASCII without the flag that says it's UTF-8 are refused; other extra fields
-// are read and kept to their bounds.
-fn unicode_fields() {
-    let name = String("data/a.txt")
-    var path = [1u8].to_list()
-    le32(crc32(name.to_bytes()), mut path)
-    path.extend(String("plugin.toml").to_bytes())
-    for id in [0x7075usize, 0x6375usize] {
-        var central = stored_raw(name.copy(), String("a").to_bytes())
-        central.central_extra = field(id, path)
-        let c = refusal(raw_bundle([central].to_list()), "a central Unicode field")
-        check(c == "`data/a.txt` has an Info-ZIP Unicode extra field, whose name other zip tools show in place of this one", c)
-        var local = stored_raw(name.copy(), String("a").to_bytes())
-        local.local_extra = field(id, path)
-        let l = refusal(raw_bundle([local].to_list()), "a local Unicode field")
-        check(l == c, l)
+// A line for plugin.toml that deflate makes smaller.
+const PADDING: str = "# padding padding padding padding padding padding padding padding padding padding"
+
+// `n` imports of one function, which deflate makes smaller.
+fn repeated_imports(n: usize) -> List<List<u8>> {
+    var out: List<List<u8>> = []
+    for _ in 0..n {
+        out.push(func("env", "calx_write"))
     }
-
-    var zip64 = stored_raw(name.copy(), String("a").to_bytes())
-    zip64.central_extra = field(1, zeros(8))
-    check(refusal(raw_bundle([zip64].to_list()), "a Zip64 field").contains("has a Zip64 extra field"), "Zip64 extra field")
-    var broken = stored_raw(name.copy(), String("a").to_bytes())
-    broken.local_extra = field(0xCAFE, zeros(4))
-    broken.local_extra.push(0)
-    let b = refusal(raw_bundle([broken].to_list()), "a broken extra field")
-    check(b == "the extra fields of `data/a.txt` are broken", b)
-    var past = stored_raw(name.copy(), String("a").to_bytes())
-    past.central_extra = field(0xCAFE, zeros(4))
-    past.central_extra[2] = 9
-    check(refusal(raw_bundle([past].to_list()), "an extra field past the others' end").contains("are broken"), "an extra field's length")
-    var known = stored_raw(name.copy(), String("a").to_bytes())
-    known.central_extra = field(0x5455, zeros(5))
-    known.local_extra = field(0xCAFE, zeros(4))
-    let k = inspected(raw_bundle([known].to_list()))
-    check(k.problems.is_empty(), "other extra fields: {k.problems}")
-
-    let accented = "data/{cp(0xE9)}.txt"
-    var plain = stored_raw(accented.copy(), String("a").to_bytes())
-    plain.flags = 0
-    plain.local_flags = 0
-    let p = refusal(raw_bundle([plain].to_list()), "a name outside ASCII without the UTF-8 flag")
-    check(p == "`{accented}` has a name outside ASCII without the flag that says it's UTF-8, so other zip tools may read another name", p)
-    var half = stored_raw(accented.copy(), String("a").to_bytes())
-    half.local_flags = 0
-    let h = refusal(raw_bundle([half].to_list()), "the UTF-8 flag in the central directory only")
-    check(h.contains("doesn't have the flag that says its name is UTF-8"), h)
-    let flagged = inspected(raw_bundle([stored_raw(accented.copy(), String("a").to_bytes())].to_list()))
-    check(flagged.problems.is_empty(), "a name outside ASCII with the UTF-8 flag: {flagged.problems}")
-    var ascii = stored_raw(name.copy(), String("a").to_bytes())
-    ascii.flags = 0
-    ascii.local_flags = 0
-    check(inspected(raw_bundle([ascii].to_list())).problems.is_empty(), "an ASCII name without the flag")
+    return out
 }
 
-// Links, devices and other special files, folders a name doesn't say are folders and folders with
-// data are refused; plain files and folders as Unix, Windows and Java tools write them aren't.
-fn special_files() {
-    let refused_kinds: List<(String, usize, str)> = [
-        (String("data/link"), 0xA1FF0000usize, "is a link or another special file"),
-        (String("data/pipe"), 0x11A40000usize, "is a link or another special file"),
-        (String("data/dev"), 0x21A40000usize, "is a link or another special file"),
-        (String("data/dir"), 0x00000010usize, "is marked as a folder, and its name doesn't end in `/`"),
-        (String("data/dir"), 0x41ED0000usize, "is marked as a folder, and its name doesn't end in `/`"),
-        (String("data/setuid"), 0x89ED0000usize, "has the setuid or setgid bit"),
-        (String("data/setgid"), 0x85ED0000usize, "has the setuid or setgid bit"),
+// A data descriptor: its signature if `signed`, then the CRC-32 and the sizes.
+fn descriptor(signed: bool, crc: usize, compressed: usize, size: usize) -> List<u8> {
+    var out = List<u8>()
+    if signed {
+        push32(mut out, 0x08074b50)
+    }
+    push32(mut out, crc)
+    push32(mut out, compressed)
+    push32(mut out, size)
+    return out
+}
+
+// The archive a reviewer built: plugin.toml and data/blob.bin, which holds a second plugin.toml's
+// and data/hidden.txt's local headers and data; in the comment of blob.bin's central record, a
+// second central directory listing those two, a Zip64 end record pointing at it and a Zip64
+// locator pointing at that, right before the end record. Python's zipfile and bsdtar list and
+// extract the hidden files. Without `locator`, the comment holds only the second directory.
+fn hidden_directory(locator: bool) -> List<u8> {
+    let manifest = stored_raw(String("plugin.toml"), toml("").to_bytes())
+    let other = stored_raw(String("plugin.toml"), versioned(String("6.6.6"), String("1.0")).to_bytes())
+    let secret = stored_raw(String("data/hidden.txt"), String("hidden").to_bytes())
+    let blob_at = 30 + manifest.name.len() + manifest.data.len()
+    let blob_data_at = blob_at + 30 + String("data/blob.bin").len()
+    var blob = local_header(other)
+    blob.extend(other.data.copy())
+    let secret_at = blob.len()
+    blob.extend(local_header(secret))
+    blob.extend(secret.data.copy())
+    var second = central_record(other, blob_data_at)
+    second.extend(central_record(secret, blob_data_at + secret_at))
+    let blob_raw = stored_raw(String("data/blob.bin"), blob)
+    var files = local_header(manifest)
+    files.extend(manifest.data.copy())
+    files.extend(local_header(blob_raw))
+    files.extend(blob_raw.data.copy())
+    let directory_at = files.len()
+    let first_len = 46 + manifest.name.len()
+    // The comment starts after blob.bin's record's fixed part and name.
+    let comment_at = directory_at + first_len + 46 + blob_raw.name.len()
+    var comment = second.copy()
+    if locator {
+        let end64_at = comment_at + comment.len()
+        for v in [0x06064b50usize, 44, 0, 0x002D031E, 0, 0, 2, 0, 2, 0, second.len(), 0, comment_at, 0] {
+            push32(mut comment, v)
+        }
+        for v in [0x07064b50usize, 0, end64_at, 0, 1] {
+            push32(mut comment, v)
+        }
+    }
+    var with_comment = blob_raw.copy()
+    with_comment.comment = comment
+    var directory = central_record(manifest, 0)
+    directory.extend(central_record(with_comment, blob_at))
+    return finish_zip(files, directory, 2)
+}
+
+// Names: plain ASCII parts of letters, digits, `.`, `_` and `-`, none that starts or ends with
+// `.` or that Windows opens as a device, within their lengths; one file where case is ignored,
+// and no file named as a folder. Refused, with the name escaped, when they aren't.
+fn entry_names() {
+    let fine = inspected(bundle(toml(""), [empty_wasm(), (String("data/A-b_c.9.txt"), String("a").to_bytes()), (String("src/longmodulename.calx"), String("b").to_bytes()), (String("data/con-fig.json"), String("c").to_bytes()), (String("data/com10"), String("d").to_bytes())].to_list()))
+    check(fine.problems.is_empty(), "plain names: {fine.problems}")
+
+    let long_part = String("x").repeat(101)
+    let deep = String("x/").repeat(98)
+    let refused_names: List<(String, str)> = [
+        (String("src/LONGMO~1.CAL"), "it has a character other than ASCII letters, digits, `.`, `_`, `-` and `/`"),
+        ("data/a{cp(0xA0)}b.txt", "it has a character other than"),
+        ("data/a{cp(0x3000)}b.txt", "it has a character other than"),
+        ("data/{cp(0xE9)}.txt", "it has a character other than"),
+        ("data/e{cp(0x0301)}.txt", "it has a character other than"),
+        (String("data/a`b.txt"), "it has a character other than"),
+        (String("data/a b.txt"), "it has a character other than"),
+        (String("data/a.txt "), "it has a character other than"),
+        (String("data\\x.txt"), "it has a character other than"),
+        (String("C:x.txt"), "it has a character other than"),
+        ("data/a{cp(0)}b", "it has a character other than"),
+        (String("/abs.txt"), "it has an empty part between `/`"),
+        (String("data//x.txt"), "it has an empty part between `/`"),
+        (String("data/../x"), "a part of it starts or ends with `.`"),
+        (String("data/./x"), "a part of it starts or ends with `.`"),
+        (String("data/.hidden"), "a part of it starts or ends with `.`"),
+        (String("data/a./b.txt"), "a part of it starts or ends with `.`"),
+        (String("data/CON"), "`CON` is a name Windows opens as a device"),
+        (String("data/nul.txt"), "`nul.txt` is a name Windows opens as a device"),
+        (String("data/Com1.log"), "`Com1.log` is a name Windows opens as a device"),
+        (String("data/LPT9"), "`LPT9` is a name Windows opens as a device"),
+        (String("data/aux/x.txt"), "`aux` is a name Windows opens as a device"),
+        ("data/{long_part}", "a part of it is over 100 bytes"),
+        ("data/{deep}x", "it's over 200 bytes"),
     ].to_list()
-    for (name, external, why) in refused_kinds {
-        var e = stored_raw(name.copy(), String("../x").to_bytes())
-        e.external = external
-        let got = refusal(raw_bundle([e].to_list()), "a special file")
-        check(got.starts_with("`{name}` {why}"), got)
+    for (name, why) in refused_names {
+        let e = refusal(bundle(toml(""), [empty_wasm(), (name.copy(), String("x").to_bytes())].to_list()), "an unsafe name")
+        check(not raw_control(e.copy()) and e.starts_with("`{escaped(name.copy())}` isn't a name a bundle can have: ") and e.contains(why), "{escaped(name.copy())}: {escaped(e.copy())}")
     }
-    var file_folder = stored_raw(String("data/d/"), List<u8>())
-    let f = refusal(raw_bundle([file_folder.copy()].to_list()), "a file's type on a folder's name")
-    check(f == "`data/d/` is marked as a file, and its name ends in `/`", f)
-    file_folder.external = 0x41ED0010
-    check(inspected(raw_bundle([file_folder.copy()].to_list())).problems.is_empty(), "an empty folder")
-    var full = stored_raw(String("data/d/"), String("x").to_bytes())
-    full.external = 0x41ED0010
-    let d = refusal(raw_bundle([full].to_list()), "a folder with data")
-    check(d == "the folder `data/d/` holds data", d)
 
-    // Java writes a folder deflated, as two bytes that inflate to nothing; Windows leaves the Unix
-    // mode out.
-    var java = deflated_raw(String("data/j/"), List<u8>())
-    java.external = 0x10
-    var windows = stored_raw(String("data/w.txt"), String("w").to_bytes())
-    windows.external = 0x20
-    let fine = inspected(raw_bundle([java, windows].to_list()))
-    check(fine.problems.is_empty(), "a Java folder and a Windows file: {fine.problems}")
+    let pair = refusal(bundle(toml(""), [empty_wasm(), (String("src/longmodulename.calx"), String("a").to_bytes()), (String("src/LONGMO~1.CAL"), String("b").to_bytes())].to_list()), "an 8.3 alias")
+    check(pair.starts_with("`src/LONGMO~1.CAL` isn't a name a bundle can have"), pair)
+    let cased = refusal(bundle(toml(""), [empty_wasm(), (String("data/A.txt"), String("a").to_bytes()), (String("data/a.txt"), String("b").to_bytes())].to_list()), "one name in two cases")
+    check(cased == "two entries are named `data/a.txt` when case is ignored", cased)
+    let manifests = refusal(bundle(toml(""), [empty_wasm(), (String("PLUGIN.TOML"), String("id = 1").to_bytes())].to_list()), "plugin.toml in two cases")
+    check(manifests == "two entries are named `PLUGIN.TOML` when case is ignored", manifests)
+    let nested = refusal(bundle(toml(""), [empty_wasm(), (String("data/x"), String("a").to_bytes()), (String("data/x/y"), String("b").to_bytes())].to_list()), "a file and a folder of one name")
+    check(nested == "`data/x` is a file, and other entries are in a folder of that name", nested)
+    let folded = refusal(bundle(toml(""), [empty_wasm(), (String("data/X/y"), String("a").to_bytes()), (String("data/x"), String("b").to_bytes())].to_list()), "a file and a folder of one name in two cases")
+    check(folded == "`data/x` is a file, and other entries are in a folder of that name", folded)
 
-    var setuid = Writer.new()
-    setuid.add(String("plugin.toml"), toml("").to_bytes())
-    setuid.add(String("data/run"), String("x").to_bytes(), 6, 0o4755)
-    check(refusal(setuid.finish(), "a setuid file from std.zip").contains("has the setuid or setgid bit"), "setuid through std.zip")
+    let odd = inspected(bundle(toml(""), [empty_wasm(), (String("Native/linux-x64.so"), String("x").to_bytes()), (String("payload.exe"), String("MZ").to_bytes()), (String("Data/x.txt"), String("x").to_bytes())].to_list()))
+    check(has(odd.problems, "files: `Native/linux-x64.so` is `native/` in another case"), "a folder in another case: {odd.problems}")
+    check(has(odd.problems, "files: `Data/x.txt` is `data/` in another case"), "data in another case")
+    check(has(odd.problems, "files: `payload.exe` isn't part of a bundle"), "an unlisted file")
+    check(odd.problems.len() == 3, "three problems: {odd.problems}")
+}
+
+// Every single-bit flip of every byte outside the files' compressed data refuses the upload: the
+// writer's records leave no byte to choose, and each byte a file's records give twice, its name,
+// method, CRC-32 and sizes, must agree between them.
+fn flips() {
+    var w = Writer.new()
+    w.add(String("plugin.toml"), toml("").to_bytes())
+    w.add(String("plugin.wasm"), wasm_module([func("env", "calx_write")].to_list()))
+    w.add(String("data/d/x.txt"), String("hello hello hello hello").to_bytes())
+    w.add(String("data/empty"), List<u8>())
+    w.add(String("data/z"), String("z").to_bytes())
+    let good = w.finish()
+    check(inspected(good.copy()).problems.is_empty(), "the bundle flipped is clean")
+    var methods = Set<usize>()
+    var stream = List<bool>()
+    for _ in 0..good.len() {
+        stream.push(false)
+    }
+    for r in records(good) {
+        methods.insert(get16(good, r.central + 10))
+        let data = r.local + 30 + get16(good, r.local + 26)
+        for i in data..data + get32(good, r.central + 20) {
+            stream[i] = true
+        }
+    }
+    check(methods.contains(0) and methods.contains(8), "stored and deflated files")
+    var flipped: usize = 0
+    for at in 0..good.len() {
+        if stream[at] {
+            continue
+        }
+        for bit in 0u32..8 {
+            var bad = good.copy()
+            bad[at] = bad[at] ^ u8.wrap(1u32 << bit)
+            match inspect_upload(bad) {
+                ok((r, _)) => panic("with bit {bit} of byte {at} flipped, the upload was inspected: {r.problems}"),
+                err(_) => {},
+            }
+            flipped += 1
+        }
+    }
+    check(flipped == 8 * (good.len() - stream_bytes(stream)), "every byte outside the streams: {flipped}")
+    println("{flipped} flips of {good.len() - stream_bytes(stream)} bytes outside the streams of a {good.len()} byte bundle refused")
+}
+
+fn stream_bytes(stream: List<bool>) -> usize {
+    var n: usize = 0
+    for s in stream {
+        if s {
+            n += 1
+        }
+    }
+    return n
 }
 
 // plugin.toml for the version `version` and api_version `api`.
@@ -1218,6 +1486,17 @@ fn versions() {
         check(got.starts_with("plugin.toml: version: "), "{v}: {got}")
         check(not raw_control(got.copy()), "{v}: {escaped(got.copy())}")
     }
+
+    // A version up to VERSION_MAX bytes is read; one byte more, or 12 KiB, is refused before it's
+    // parsed or shown.
+    let pre = String("a").repeat(VERSION_MAX - 6)
+    let longest = "1.0.0-{pre}"
+    let at_cap = inspected(bundle(versioned(longest.copy(), String("1.0")), wasm.copy()))
+    check(at_cap.version == longest and at_cap.problems.is_empty(), "a version of {VERSION_MAX} bytes: {at_cap.problems}")
+    let over = refusal(bundle(versioned("{longest}a", String("1.0")), wasm.copy()), "a version one byte over")
+    check(over == "plugin.toml: version: it's over {VERSION_MAX} bytes", over)
+    let huge = refusal(bundle(versioned("1.0.0+{String("b").repeat(12282)}", String("1.0")), wasm.copy()), "a version of 12 KiB")
+    check(huge == over, huge)
 }
 
 // api_version is checked against the calcite_v1 this Calcite has.
@@ -1231,103 +1510,17 @@ fn api_versions() {
     check(current.problems.is_empty(), "this minor: {current.problems}")
 }
 
-// Bytes inside a file's compressed size that its deflate stream doesn't take are refused, in
-// plugin.toml, a build or any other file, as is a stored file whose sizes differ.
-fn streams() {
-    let tail = String("ABC").to_bytes()
-    var data = deflated_raw(String("data/x.txt"), String("hello hello").to_bytes())
-    data.data.extend(tail.copy())
-    let d = refusal(raw_bundle([data].to_list()), "bytes after a data file's deflate stream")
-    check(d == "`data/x.txt` has 3 bytes after its deflate data, inside its compressed size, which other zip tools may read", d)
-
-    var manifest = deflated_raw(String("plugin.toml"), toml("").to_bytes())
-    manifest.data.extend(tail.copy())
-    var code = deflated_raw(String("plugin.wasm"), wasm_module(List<List<u8>>()))
-    let m = refusal(raw_zip([manifest, code.copy()].to_list()), "bytes after plugin.toml's deflate stream")
-    check(m.starts_with("`plugin.toml` has 3 bytes after its deflate data"), m)
-    code.data.extend(tail.copy())
-    let w = refusal(raw_zip([stored_raw(String("plugin.toml"), toml("").to_bytes()), code].to_list()), "bytes after plugin.wasm's deflate stream")
-    check(w.starts_with("`plugin.wasm` has 3 bytes after its deflate data"), w)
-
-    var sized = stored_raw(String("data/s.txt"), String("abcd").to_bytes())
-    sized.size = 3
-    let s = refusal(raw_bundle([sized].to_list()), "a stored file whose sizes differ")
-    check(s == "`data/s.txt` is stored, and the central directory gives it 4 bytes in the archive and 3 read", s)
-
-    let fine = inspected(raw_bundle([deflated_raw(String("data/y.txt"), String("hello hello").to_bytes())].to_list()))
-    check(fine.problems.is_empty(), "a deflated file that ends where its size does: {fine.problems}")
-}
-
 // An empty plugin.wasm, as `bundle` takes a file.
 fn empty_wasm() -> (String, List<u8>) {
     return (String("plugin.wasm"), wasm_module(List<List<u8>>()))
 }
 
-// A name not in NFC is refused, so one name's NFC and NFD forms can't both be in an upload; names
-// one case apart after NFC are one file.
-fn normal_forms() {
-    let nfd = "data/e{cp(0x0301)}.txt"
-    let nfc = "data/{cp(0xE9)}.txt"
-    let one = refusal(bundle(toml(""), [empty_wasm(), (nfd.copy(), String("a").to_bytes())].to_list()), "a name in NFD")
-    check(one == "`{nfd}` isn't in Unicode NFC, so a file system that normalises names may make it another file", one)
-    let both = refusal(bundle(toml(""), [empty_wasm(), (nfc.copy(), String("a").to_bytes()), (nfd.copy(), String("b").to_bytes())].to_list()), "a name in NFC and NFD")
-    check(both == one, both)
-    let fine = inspected(bundle(toml(""), [empty_wasm(), (nfc.copy(), String("a").to_bytes())].to_list()))
-    check(fine.problems.is_empty(), "a name in NFC: {fine.problems}")
-    let upper = "data/{cp(0xC9)}.txt"
-    let cased = inspected(bundle(toml(""), [empty_wasm(), (nfc.copy(), String("a").to_bytes()), (upper.copy(), String("b").to_bytes())].to_list()))
-    check(cased.problems == ["files: `{nfc}` and `{upper}` are one file where case is ignored"].to_list(), "one name in two cases: {cased.problems}")
-}
-
-// A data descriptor: its signature if `signed`, then the CRC-32 and the sizes.
-fn descriptor(signed: bool, crc: usize, compressed: usize, size: usize) -> List<u8> {
-    var out = List<u8>()
-    if signed {
-        push32(mut out, 0x08074b50)
-    }
-    push32(mut out, crc)
-    push32(mut out, compressed)
-    push32(mut out, size)
-    return out
-}
-
-// A data descriptor after deflated data, with or without its signature, takes the bytes it says;
-// one that doesn't match is a problem, and a stored file with one is refused.
-fn descriptors() {
-    let content = String("described in a descriptor").to_bytes()
-    for signed in [true, false] {
-        var d = deflated_raw(String("data/d.txt"), content.copy())
-        d.local_flags = 0x0808
-        d.after = descriptor(signed, usize(d.crc), d.data.len(), d.size)
-        let r = inspected(raw_bundle([d, stored_raw(String("data/e.txt"), String("e").to_bytes())].to_list()))
-        check(r.problems.is_empty(), "a data descriptor, signed {signed}: {r.problems}")
-    }
-    var wrong = deflated_raw(String("data/d.txt"), content.copy())
-    wrong.local_flags = 0x0808
-    wrong.after = descriptor(true, usize(wrong.crc) ^ 1, wrong.data.len(), wrong.size)
-    let w = inspected(raw_bundle([wrong].to_list()))
-    check(has(w.problems, "archive: the data descriptor of `data/d.txt` doesn't match the central directory"), "a descriptor that doesn't match: {w.problems}")
-    var stored = stored_raw(String("data/s.txt"), String("stored").to_bytes())
-    stored.local_flags = 0x0808
-    stored.after = descriptor(true, usize(stored.crc), 6, 6)
-    let s = refusal(raw_bundle([stored].to_list()), "a stored file with a data descriptor")
-    check(s == "`data/s.txt` is stored with a data descriptor, so only the central directory says where it ends", s)
-}
-
-// Bytes between the central directory and its end record belong to no file.
-fn between() {
-    let clean = bundle(toml(""), [(String("plugin.wasm"), wasm_module(List<List<u8>>()))].to_list())
-    let end = clean.len() - 22
-    var padded = clean[..end]
-    padded.extend(String("padding").to_bytes())
-    padded.extend(clean[end..])
-    let r = inspected(padded)
-    check(r.problems == [String("archive: 7 bytes between the central directory and its end record belong to no file")].to_list(), "bytes before the end record: {r.problems}")
-}
-
 pub fn main() {
     reader()
     uploads()
+    // Before the tests that name the bytes that differ, so that with the byte comparison taken
+    // out this is the one that fails.
+    flips()
     heads()
     badges()
     quadratic()
@@ -1335,16 +1528,12 @@ pub fn main() {
     escaping()
     formats()
     limits()
-    archives()
-    overlap()
-    unicode_fields()
-    special_files()
+    canonical()
+    fields()
+    framing()
+    entry_names()
     versions()
     api_versions()
-    streams()
-    normal_forms()
-    descriptors()
-    between()
     println("ok")
 }
 

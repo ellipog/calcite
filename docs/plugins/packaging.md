@@ -21,19 +21,17 @@ Approval covers the exact plugin ID, manifest version string (including any `+bu
 
 ## Create and inspect the archive
 
-Run these commands with Info-ZIP `zip` and `unzip`. Use a new `package/` directory each time: updating an existing ZIP can leave old binaries in it. If `mkdir` fails, stop and choose a fresh directory.
+Lay the files out in a new `package/` directory as the archive holds them, then pack it with the Calcite binary's `--pack-plugin` option, which writes `package.calcite` beside the directory and exits. If `mkdir` fails, stop and choose a fresh directory.
 
 ```sh
 mkdir package && mkdir package/native &&
 cp plugin.toml package/ &&
 cp libhello.so package/native/linux-x64.so &&
-(cd package && zip hello.calcite plugin.toml native/linux-x64.so) &&
-unzip -t package/hello.calcite &&
-unzip -Z1 package/hello.calcite &&
-unzip -p package/hello.calcite plugin.toml
+path/to/calcite --pack-plugin package &&
+unzip -Z1 package.calcite
 ```
 
-Check that the integrity test passes and the printed manifest matches the original. The listing should contain exactly these two paths, with no `package/` prefix:
+The listing should contain exactly these two paths, with no `package/` prefix:
 
 ```text
 plugin.toml
@@ -42,7 +40,7 @@ native/linux-x64.so
 
 ## Choose the target
 
-Calcite looks for the exact path for the server's OS and CPU. For a multi-platform bundle, copy a separate build to each applicable path and list each file in the `zip` command. Renaming a library does not change its target.
+Calcite looks for the exact path for the server's OS and CPU. For a multi-platform bundle, copy a separate build to each applicable path under `package/native/` before packing. Renaming a library does not change its target.
 
 | OS | x86-64 | ARM64 |
 | --- | --- | --- |
@@ -50,9 +48,22 @@ Calcite looks for the exact path for the server's OS and CPU. For a multi-platfo
 | Windows | `native/windows-x64.dll` | `native/windows-arm64.dll` |
 | macOS | `native/macos-x64.dylib` | `native/macos-arm64.dylib` |
 
+## Accepted form and names
+
+`--pack-plugin` packs `plugin.toml`, `plugin.wasm` and the `native/`, `src/`, `data/` and `assets/` directories, and leaves out everything else. It stops at a link or other special file.
+
+Calcite loads a bundle only if every path in it follows these rules:
+
+- Each part between `/` has only ASCII letters, digits, `.`, `_` and `-`, and doesn't start or end with `.`.
+- No part is a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM0` to `COM9`, `LPT0` to `LPT9`), with or without an extension.
+- A part is at most 100 bytes and a path at most 200.
+- No two paths differ only in case, and no file has the name of a directory.
+
+The plugin directory accepts only archives in the form `--pack-plugin` writes. It refuses an archive made with another zip tool, even one holding the same files. The `version` in `plugin.toml` can be at most 128 bytes there.
+
 ## Install and check trust
 
-With the server stopped, copy only `package/hello.calcite` to `plugins/hello.calcite` in the server directory. Do not unpack it. Keep loose libraries, source directories and older bundles with the same ID outside `plugins/` to avoid duplicate discovery.
+With the server stopped, copy only `package.calcite` to `plugins/hello.calcite` in the server directory. Do not unpack it. Keep loose libraries, source directories and older bundles with the same ID outside `plugins/` to avoid duplicate discovery.
 
 If Calcite refuses the prebuilt library, check the manifest ID in [calcite.properties](../guide/configuration.md). `trusted-source-plugins` permits local `--safe-only` builds when source compilation is enabled. It does not authorize prebuilt libraries, even with `--dev`.
 
