@@ -1,7 +1,8 @@
 /// What a hot restart carries of the plugins' services to the new process (CAL-909, CAL-1570):
-/// the session records, the tasks as the last barrier settled them, and the mail, kept for a
-/// target that's away, sent and not yet routed, or routed and not yet delivered. Saved records
-/// aren't among them, as the freeze saves them beside the world.
+/// the session records, the tasks as the last barrier settled them, the mail, kept for a
+/// target that's away, sent and not yet routed, or routed and not yet delivered, and the
+/// packet-only objects with who sees them. Saved records aren't among them, as the freeze saves
+/// them beside the world.
 ///
 /// It goes in the handoff's blob as one byte array, which starts with its own `VERSION`, so what
 /// it holds can change without a new handoff format.
@@ -9,12 +10,16 @@ module plugin.carry
 
 import java.uuid.{Uuid}
 import plugin.services.{Delivery, Firing, Follows, Message, Place, PostSnapshot, Scheduled, SchedulerSnapshot, Target}
+import plugin.abi_v1.{VIRTUAL_KIND_FAKE_BLOCK}
 import plugin.storage.{Owner, SessionRecord}
+import plugin.virtual.{Live, read_carried_spec, write_spec}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.random.{Random}
 
-/// The version of what's carried, its first byte.
-pub const VERSION: u8 = 2
+/// The version of what's carried, its first byte. Each version adds a section after the last
+/// one's, written only where it holds something, so a server that has none writes the version
+/// before it.
+pub const VERSION: u8 = 3
 
 // The most of anything one list or byte array may hold, past what the bytes left already bound.
 const MOST: usize = 268435456
@@ -36,6 +41,9 @@ pub struct Carried {
     // Only allocation watermarks cross the process boundary, never requests or results.
     pub global_io: u32 = 0
     pub regional_io: List<(u32, u32)> = []
+    /// The next packet-only object's ID, 1 where none was ever made, and the objects, by ID.
+    pub virtual_next: u64 = 1
+    pub virtuals: List<(u64, Live)> = []
 }
 
 impl Carried {
@@ -46,13 +54,21 @@ impl Carried {
     }
 
     fn extended(self) -> bool {
-        return not self.due.is_empty() or not self.streams.is_empty() or self.global_io != 0 or not self.regional_io.is_empty()
+        return self.version() > 1
+    }
+
+    // The version its bytes need: the oldest that holds all of it.
+    fn version(self) -> u8 {
+        if self.virtual_next != 1 or not self.virtuals.is_empty() { return 3 }
+        if not self.due.is_empty() or not self.streams.is_empty() or self.global_io != 0 or not self.regional_io.is_empty() { return 2 }
+        return 1
     }
 
     /// Its bytes, `VERSION` first.
     pub fn encode(self) -> List<u8> {
         var w = Writer.new()
-        w.u8(if self.extended() { VERSION } else { 1 })
+        let version = self.version()
+        w.u8(version)
         w.i64(self.elapsed)
         w.count(self.sessions.len())
         for r in self.sessions {
@@ -104,7 +120,7 @@ impl Carried {
             write_from(mut w, d.from)
             write_message(mut w, d.message)
         }
-        if self.extended() {
+        if version >= 2 {
             w.count(self.due.len())
             for f in self.due {
                 w.i64(i64.wrap(f.id))
@@ -125,6 +141,18 @@ impl Carried {
                 w.i32(i32.wrap(serial))
             }
         }
+        if version >= 3 {
+            w.i64(i64.wrap(self.virtual_next))
+            w.count(self.virtuals.len())
+            for (id, o) in self.virtuals {
+                w.i64(i64.wrap(id))
+                w.raw_string(o.plugin)
+                w.i32(i32.wrap(o.kind))
+                write_spec(mut w, o.spec)
+                w.count(o.viewers.len())
+                for v in o.viewers { w.uuid(v) }
+            }
+        }
         return w.into_bytes()
     }
 
@@ -132,7 +160,7 @@ impl Carried {
     pub fn decode(bytes: own List<u8>) -> Carried ! DecodeError {
         var r = Reader.new(bytes)
         let version = try r.u8()
-        if version != 1 and version != VERSION {
+        if version < 1 or version > VERSION {
             fail DecodeError { message: "the plugins' services were carried as version {version}, and this server reads version {VERSION}" }
         }
         let elapsed = try r.i64()
@@ -228,6 +256,32 @@ impl Carried {
                 }
                 regions.insert(region)
                 carried.regional_io.push((region, serial))
+            }
+        }
+        if version >= 3 {
+            carried.virtual_next = u64.wrap(try r.i64())
+            if carried.virtual_next == 0 {
+                fail DecodeError { message: "a next packet-only object ID of 0" }
+            }
+            let n_objects = try r.count(MOST)
+            var ids = Set<u64>()
+            for _ in 0..n_objects {
+                let id = u64.wrap(try r.i64())
+                let plugin = try r.raw_string(MOST_TEXT)
+                let kind = u32.wrap(try r.i32())
+                let spec = try read_carried_spec(mut r)
+                let n_viewers = try r.count(MOST)
+                var viewers = List<Uuid>()
+                for _ in 0..n_viewers {
+                    let v = try r.uuid()
+                    if viewers.contains(v) { fail DecodeError { message: "a packet-only object shown twice to one player" } }
+                    viewers.push(v)
+                }
+                if id == 0 or id >= carried.virtual_next or ids.contains(id) or kind != VIRTUAL_KIND_FAKE_BLOCK {
+                    fail DecodeError { message: "invalid packet-only object {id}" }
+                }
+                ids.insert(id)
+                carried.virtuals.push((id, Live { plugin: plugin, kind: kind, spec: spec, viewers: viewers }))
             }
         }
         if r.left() != 0 {
