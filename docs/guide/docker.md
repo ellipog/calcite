@@ -181,9 +181,13 @@ If you turn hot restart back on outside the image and upload a new `calcite` (th
 
 ### CPU limits
 
-In current builds, Calcite sizes its thread pools from the processors the host has, not from a container's CPU limit. On a 32-thread host, Calcite may use up to 31 generation workers even with a four-CPU limit (`--cpus 4`, or 400% in a panel), and the kernel then throttles the whole process, the tick thread too, so TPS drops.
+Calcite sizes its thread pools from the processors it may use: the host's, or fewer under a container's CPU limit (`--cpus 4`, or 400% in a panel) or CPU pinning (`--cpuset-cpus 0-3`). A limit that isn't whole counts up, so `--cpus 2.5` is 3. The limit is read once at start, so changing a running container's CPU limit needs a server restart to take effect. Under a four-CPU limit, Calcite runs 3 generation workers, up to 3 chunk readers and 3 savers per dimension, and up to 3 packet encoders in total (1 for small batches and up to 2 for larger ones; under a 1-CPU or 2-CPU limit, 1 shared encoder). It logs what it chose at start:
 
-Set `chunk-workers` to one fewer than your CPU limit, with a minimum of 1: `CALCITE_PROPERTY_CHUNK_WORKERS=3` for 4 CPUs, or `chunk-workers=3` in `calcite.properties` on a panel. Calcite's other pools follow the processor count. Limiting the processors with `--cpuset-cpus 0-3` (a panel's CPU pinning) also works, since Calcite counts those.
+```
+Threads for 4 processors: per dimension 3 world generators and up to 3 chunk readers and 3 savers; up to 3 packet encoders; 4 for parallel work
+```
+
+`chunk-workers` still sets the generation workers, and the chunk readers and savers follow it up to 10. Older builds sized their pools from the host's processors and don't log that line. On those, set `chunk-workers` to one fewer than the CPU limit: `CALCITE_PROPERTY_CHUNK_WORKERS=3` for 4 CPUs, or `chunk-workers=3` in `calcite.properties` on a panel.
 
 ### Your own image
 
