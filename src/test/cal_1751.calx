@@ -11,7 +11,7 @@ module test.cal_1751
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
 import rig.registries.{load_vanilla}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, check_partial_batch_park_read}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, check_close_race_failure_retried_before_close, check_drain_finishes_when_parked_pending_empties_outside_written, check_failed_park_encode_retried_on_stop, check_full_save_failure_and_hold_clear_state, check_held_peek_during_failed_park_retries_newer_save, check_init_gone_gen0_ack_preserves_init_saved_during_park, check_level_write_replacing_park_clears_pending_and_drains, check_look_and_peeked_honor_retry_backoff, check_ordinary_encode_error_sends_not_saved, check_partial_batch_park_read, check_settle_retries_failed_park_with_backoff_and_cap, check_stale_ack_does_not_clear_newer_park, check_stale_older_gen_failure_ignored}
 import server.log.{Entry}
 import server.play.{block_states}
 import std.fs.{is_file, make_dir_all, read_text, remove_dir, remove_dir_all, temp_dir}
@@ -24,7 +24,9 @@ import world.chunk.{Chunk, Section}
 import world.difficulty.{Moon}
 import world.modes.{Difficulty}
 import world.pos.{ChunkPos}
+import worldgen.facts.{Facts}
 import worldgen.generator.{GenSetup, GenTime, Worker}
+import worldgen.region.{RegionChunk}
 import worldgen.scheduler.{Saved, Scheduler}
 
 // How long the stage times must go unchanged, and the longest the test waits for the chunks and
@@ -309,6 +311,84 @@ fn test_partial_batch_park_read(setup: GenSetup, ctx: ChunkContext) {
     remove_dir_all(root)!
 }
 
+// A failed parking encode (`ParkStarts`, `ParkBiomes`, `Park`) while an older write is held in
+// `PendingWrites` must never be acknowledged by the older write and must retry on clean stop so
+// the newer structure starts land in the region file (CAL-1879).
+fn test_failed_park_encode_retried_on_stop(setup: own GenSetup, ctx: own ChunkContext) {
+    let root = temp_dir()!
+    let region_dir = join(root.copy(), "region")
+    make_dir_all(region_dir.copy())!
+    let facts = Facts.new(setup.blocks.copy(), setup.fluids.copy(), setup.table.copy())!
+    let pos_chunk = ChunkPos { x: 6, z: 4 }
+    var secs_old = List<Section>()
+    var secs_new = List<Section>()
+    for _ in 0..usize.wrap(ctx.sections) {
+        secs_old.push(Section.new(ctx.table, ctx.format.plains))
+        secs_new.push(Section.new(ctx.table, ctx.format.plains))
+    }
+    var data_old = ChunkData.generated(ctx.format, pos_chunk, Chunk.of(ctx.min_section * 16, secs_old), ChunkRest.empty(usize.wrap(ctx.sections)))
+    data_old.status = ctx.format.part_way_status(false)
+    var data_new = ChunkData.generated(ctx.format, pos_chunk, Chunk.of(ctx.min_section * 16, secs_new), ChunkRest.empty(usize.wrap(ctx.sections)))
+    data_new.status = ctx.format.part_way_status(false)
+    let made_old = RegionChunk.saved(facts, data_old, ctx.min_section * 16, ctx.sections * 16)
+    let made_new = RegionChunk.saved(facts, data_new, ctx.min_section * 16, ctx.sections * 16)
+    let zip = setup.data.copy()!.value.copy()
+    let worker = Worker.new(zip, setup)!
+    var sched = Scheduler.new(worker.structures(), worker.ring_searches())
+    let net = Net.new()!
+    check_failed_park_encode_retried_on_stop(region_dir, ctx, mut sched, made_old, made_new, net.waker()!)
+    remove_dir_all(root)!
+}
+
+fn test_cal_1879_regressions(setup: own GenSetup, ctx: ChunkContext) {
+    let root = temp_dir()!
+    let net = Net.new()!
+    let waker = net.waker()!
+    let dir_stale = join(root.copy(), "stale_ack")
+    make_dir_all(dir_stale.copy())!
+    check_stale_ack_does_not_clear_newer_park(dir_stale, ctx.copy(), waker)
+    check_ordinary_encode_error_sends_not_saved(ctx.copy(), waker)
+    check_settle_retries_failed_park_with_backoff_and_cap(waker)
+    let dir_close = join(root.copy(), "close_race")
+    make_dir_all(dir_close.copy())!
+    check_close_race_failure_retried_before_close(dir_close, ctx.copy(), waker)
+    let dir_peek = join(root.copy(), "held_peek")
+    make_dir_all(dir_peek.copy())!
+    check_held_peek_during_failed_park_retries_newer_save(dir_peek, ctx.copy(), waker)
+    let dir_state = join(root.copy(), "state_clear")
+    make_dir_all(dir_state.copy())!
+    check_full_save_failure_and_hold_clear_state(dir_state, ctx.copy(), waker)
+    let dir_s1 = join(root.copy(), "level_replace")
+    make_dir_all(dir_s1.copy())!
+    check_level_write_replacing_park_clears_pending_and_drains(dir_s1, ctx.copy(), waker)
+    let facts = Facts.new(setup.blocks.copy(), setup.fluids.copy(), setup.table.copy())!
+    let pos_b1 = ChunkPos { x: 0, z: 0 }
+    var secs_a = List<Section>()
+    var secs_b = List<Section>()
+    for _ in 0..usize.wrap(ctx.sections) {
+        secs_a.push(Section.new(ctx.table, ctx.format.plains))
+        secs_b.push(Section.new(ctx.table, ctx.format.plains))
+    }
+    var data_a = ChunkData.generated(ctx.format, pos_b1, Chunk.of(ctx.min_section * 16, secs_a), ChunkRest.empty(usize.wrap(ctx.sections)))
+    data_a.status = ctx.format.part_way_status(false)
+    var data_b = ChunkData.generated(ctx.format, pos_b1, Chunk.of(ctx.min_section * 16, secs_b), ChunkRest.empty(usize.wrap(ctx.sections)))
+    data_b.status = ctx.format.part_way_status(false)
+    let made_a = RegionChunk.saved(facts, data_a, ctx.min_section * 16, ctx.sections * 16)
+    let made_b = RegionChunk.saved(facts, data_b, ctx.min_section * 16, ctx.sections * 16)
+    let zip = setup.data.copy()!.value.copy()
+    let worker = Worker.new(zip, setup)!
+    var empty_rings = worker.ring_searches()
+    empty_rings.clear()
+    check_init_gone_gen0_ack_preserves_init_saved_during_park(Scheduler.new(worker.structures(), empty_rings.copy()), Scheduler.new(worker.structures(), empty_rings), made_a, made_b, waker)
+    var sched = Scheduler.new(worker.structures(), worker.ring_searches())
+    check_look_and_peeked_honor_retry_backoff(mut sched, waker)
+    let dir_s3 = join(root.copy(), "drain_flush")
+    make_dir_all(dir_s3.copy())!
+    check_drain_finishes_when_parked_pending_empties_outside_written(dir_s3, ctx, waker)
+    check_stale_older_gen_failure_ignored(waker)
+    remove_dir_all(root)!
+}
+
 pub fn main() {
     let vanilla = load_vanilla()!
     let regs = vanilla.registries
@@ -322,7 +402,9 @@ pub fn main() {
         biomes: regs.synced[regs.find("worldgen/biome")!].copy(),
     }
     let ctx = ChunkContext { format: ChunkFormat.new(regs)!, table: table, min_section: -4, sections: 24, sky_light: true }
+    test_cal_1879_regressions(setup.copy(), ctx.copy())
     test_partial_batch_park_read(setup.copy(), ctx.copy())
+    test_failed_park_encode_retried_on_stop(setup.copy(), ctx.copy())
     test_quiet_then_new_chunk(setup.copy(), ctx.copy())
     test_retry_failed_park_write(setup, ctx)
     println("ok")
