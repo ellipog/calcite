@@ -640,6 +640,21 @@ fn save_player_id(save: Save) -> Uuid? {
     }
 }
 
+fn save_legacy_progress_path(save: Save) -> String? {
+    return match save {
+        Save.Progress(id, _, path, _) => {
+            let norm = path.replace("\\", "/")
+            let file = "{id.to_string()}.json"
+            if norm == file or norm.ends_with("/{file}") {
+                none
+            } else {
+                some(norm)
+            }
+        },
+        _ => none,
+    }
+}
+
 /// The saver, and the queues to and from it.
 pub struct Saving {
     to: Sender<Ask>
@@ -651,6 +666,7 @@ pub struct Saving {
     issued: u64 = 0
     completed: u64 = 0
     player_seq: Map<Uuid, u64> = Map<Uuid, u64>()
+    legacy_progress_seq: Map<String, u64> = Map<String, u64>()
     /// The world's folder, whose disk's room `warnOnLowDiskSpace` reads (CAL-505).
     pub world: String = String()
     /// The tick the saves handed over now are of, for the journal's batches.
@@ -697,12 +713,19 @@ impl Saving {
         }
     }
 
-    /// Hands `save` to the saver.
-    pub fn save(mut self, save: own Save) {
-        self.issued += 1
+    fn record_player_save(mut self, save: Save) {
         if let id = save_player_id(save) {
             self.player_seq.insert(id, self.issued)
         }
+        if let legacy = save_legacy_progress_path(save) {
+            self.legacy_progress_seq.insert(legacy, self.issued)
+        }
+    }
+
+    /// Hands `save` to the saver.
+    pub fn save(mut self, save: own Save) {
+        self.issued += 1
+        self.record_player_save(save)
         self.to.send(Ask.Live(save, self.tick))
         self.pending += 1
     }
@@ -730,9 +753,7 @@ impl Saving {
         self.issued += 1
         for s in live {
             self.issued += 1
-            if let id = save_player_id(s) {
-                self.player_seq.insert(id, self.issued)
-            }
+            self.record_player_save(s)
         }
         self.pending += 1 + live.len()
         self.to.send(Ask.Snapshot(tick, saves, live))
@@ -799,11 +820,12 @@ impl Saving {
     }
 
     fn prune_completed_players(mut self) {
-        if self.player_seq.is_empty() {
+        if self.player_seq.is_empty() and self.legacy_progress_seq.is_empty() {
             return
         }
         if self.completed >= self.issued {
             self.player_seq.clear()
+            self.legacy_progress_seq.clear()
             return
         }
         var done_ids = List<Uuid>()
@@ -815,26 +837,53 @@ impl Saving {
         for id in done_ids {
             _ = self.player_seq.remove(id)
         }
-    }
-
-    /// Whether a file save for player `id` is still in flight on the saver.
-    pub fn has_pending_player_save(mut self, id: Uuid) -> bool {
-        self.drain_done()
-        let need = self.player_seq.get(id) else return false
-        if self.completed >= need {
-            _ = self.player_seq.remove(id)
-            return false
+        var done_paths = List<String>()
+        for (path, seq) in self.legacy_progress_seq {
+            if seq <= self.completed {
+                done_paths.push(path.copy())
+            }
         }
-        return true
+        for path in done_paths {
+            _ = self.legacy_progress_seq.remove(path)
+        }
     }
 
-    /// Waits only until any in-flight save for player `id` is written, without blocking on
-    /// unrelated saves when `id` has none pending.
-    pub fn wait_player(mut self, id: Uuid) {
+    fn pending_seq_for(mut self, id: Uuid, legacy_path: String?) -> u64 {
+        var need: u64 = 0
+        if let seq = self.player_seq.get(id) {
+            if self.completed >= seq {
+                _ = self.player_seq.remove(id)
+            } else {
+                need = seq
+            }
+        }
+        if not self.legacy_progress_seq.is_empty() {
+            if let raw = legacy_path {
+                let norm = raw.replace("\\", "/")
+                if let seq = self.legacy_progress_seq.get(norm) {
+                    if self.completed >= seq {
+                        _ = self.legacy_progress_seq.remove(norm)
+                    } else if seq > need {
+                        need = seq
+                    }
+                }
+            }
+        }
+        return need
+    }
+
+    /// Whether a file save for player `id` or `legacy_path` is still in flight on the saver.
+    pub fn has_pending_player_save(mut self, id: Uuid, legacy_path: String? = none) -> bool {
         self.drain_done()
-        let need = self.player_seq.get(id) else return
-        if self.completed >= need {
-            _ = self.player_seq.remove(id)
+        return self.pending_seq_for(id, legacy_path) != 0
+    }
+
+    /// Waits only until any in-flight save for player `id` (or `legacy_path`, if given) is written,
+    /// without blocking on unrelated saves when none is pending.
+    pub fn wait_player(mut self, id: Uuid, legacy_path: String? = none) {
+        self.drain_done()
+        let need = self.pending_seq_for(id, legacy_path)
+        if need == 0 {
             return
         }
         self.release()
@@ -868,6 +917,7 @@ impl Saving {
             self.completed += 1
         }
         self.player_seq.clear()
+        self.legacy_progress_seq.clear()
     }
 
     /// How many saves were handed over whose lines haven't been taken.

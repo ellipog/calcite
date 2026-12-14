@@ -36,7 +36,7 @@ import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World}
 import server.saving.{Save, Saving}
 import server.status.{ServerStatus}
-import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir, write}
+import std.fs.{exists, is_dir, make_dir_all, remove_dir_all, temp_dir, write}
 import std.net.{Conn, Event, Net}
 import std.path.{join}
 import std.time.{Timestamp}
@@ -48,7 +48,7 @@ import storage.rescue.{JournalSetup}
 import world.chunk.{BlockStates}
 import world.pos.{BlockPos}
 
-fn test_chunk_context() -> ChunkContext {
+fn builtin_registries() -> List<Registry> {
     var builtin = List<Registry>()
     let names = builtin_names()
     for i in 0..names.len() {
@@ -58,10 +58,38 @@ fn test_chunk_context() -> ChunkContext {
         }
         builtin.push(r)
     }
+    return builtin
+}
+
+fn test_chunk_context() -> ChunkContext {
+    let builtin = builtin_registries()
     var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
     biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
     let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
     return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn stats_json(leave_game: i64) -> List<Member> {
+    let custom = Json.Object([Member { key: String("minecraft:leave_game"), value: Json.Number("{leave_game}") }])
+    return [Member { key: String("minecraft:custom"), value: custom }]
+}
+
+fn json_member(json: Json, key: str) -> Json? {
+    let Json.Object(members) = json else return none
+    for m in members {
+        if m.key == key {
+            return some(m.value.copy())
+        }
+    }
+    return none
+}
+
+fn json_leave_game(json: Json) -> String? {
+    let stats = json_member(json, "stats") else return none
+    let custom = json_member(stats, "minecraft:custom") else return none
+    let val = json_member(custom, "minecraft:leave_game") else return none
+    let Json.Number(n) = val else return none
+    return some(n)
 }
 
 fn fresh_dir(name: str) -> String {
@@ -117,7 +145,7 @@ fn encode_packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
     return codec.encode(w.into_bytes())!
 }
 
-fn make_test_server(net: Net, folder: String?) -> Network {
+fn make_test_server(net: Net, folder: String?, with_items: bool = false) -> Network {
     let packs: List<KnownPack?> = [some(core_pack())]
     let configuration = Configuration.new("calcite", [], [Identifier { namespace: "minecraft", path: "vanilla" }], Registries { synced: [], builtin: [] }, packs)
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
@@ -125,7 +153,10 @@ fn make_test_server(net: Net, folder: String?) -> Network {
     var lang = Language.empty()
     lang.add("multiplayer.player.joined", "%s joined the game")
     lang.add("multiplayer.player.left", "%s left the game")
-    let world = World.defaults()
+    var world = World.defaults()
+    if with_items {
+        world.registries = some(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    }
     var server = Network.new(Link.live(net), status, settings, lang, Services.offline(), configuration, world)
     let pfiles: PlayerFiles? = match folder {
         some(f) => some(PlayerFiles { folder: join(join(f.copy(), "players"), "data") }),
@@ -275,19 +306,44 @@ fn test_saving_gate_context_fifo_wait_player() {
     saving.wait()
     _ = saving.take_done()
 
-    // Ask.Gate and Ask.Context in a held group after Save.Player(bob) must NOT advance
-    // `completed` before Bob's player save is actually written to disk.
+    // Deterministic FIFO ordering check: point a saver's PlayerFiles folder at a regular file so
+    // Save.Player produces a guaranteed non-empty error list, then queue Ask.Gate and Ask.Context
+    // in the same held group. The returned completion lists must contain ErrBob's error first,
+    // followed by the two empty acknowledgements (proving Gate/Context never reply ahead of Save.Player).
+    let blocked_pdir = join(dir.copy(), "players_not_a_dir")
+    write(blocked_pdir.copy(), [1u8])!
+    let rdir_err = join(dir.copy(), "rescue_err")
+    make_dir_all(rdir_err.copy())!
+    var err_saving = Saving.start(PlayerFiles { folder: blocked_pdir }, dir.copy(), net.waker()!)
+    err_saving.open_journal(JournalSetup { folder: rdir_err, level: String("world"), max_bytes: 1 << 30, id: String("s2"), started_ms: 1, prefix: String("journal") })
+    err_saving.wait()
+    _ = err_saving.take_done()
+    let err_bob = offline_uuid("ErrBob")
     let ctx = test_chunk_context()
     var cjobs = ChunkJobs.new(rdir2.copy(), ctx.copy(), none, net.waker()!, 1, false)
+    err_saving.hold()
+    err_saving.save(Save.Player(err_bob, String("ErrBob"), player_nbt(77)))
+    err_saving.gate(cjobs.gate())
+    err_saving.context(String("region"), ctx.copy())
+    err_saving.wait()
+    var fifo = err_saving.take_done()
+    assert(fifo.len() == 3, "expected 3 completion entries for Player+Gate+Context, got {fifo.len()}")
+    let first = fifo.pop_first() ?? List<Entry>()
+    let second = fifo.pop_first() ?? List<Entry>()
+    let third = fifo.pop_first() ?? List<Entry>()
+    assert(not first.is_empty(), "Save.Player error must arrive first before Gate/Context acknowledgements")
+    assert(second.is_empty(), "Ask.Gate acknowledgement must arrive second as an empty list")
+    assert(third.is_empty(), "Ask.Context acknowledgement must arrive third as an empty list")
+    err_saving.clean()
+    err_saving.wait()
+    _ = err_saving.take_done()
+
+    // Also verify wait_player(bob) behind held Ask.Gate and Ask.Context writes Bob's healthy save.
     saving.hold()
     saving.save(Save.Player(bob, String("Bob"), player_nbt(88)))
     saving.gate(cjobs.gate())
     saving.context(String("region"), ctx)
     var events = List<Event>()
-    for _ in 0..10 {
-        net.poll(5, mut events)
-        _ = saving.take_done()
-    }
     assert(saving.has_pending_player_save(bob), "Ask.Gate/Ask.Context behind held Save.Player(bob) must not prematurely complete Bob's sequence")
     let still_old = PlayerFiles { folder: pdir.copy() }.load(bob, String("Bob"), dt, mut lines)! ?? panic("Bob's file missing before release")
     let Tag.Int(before_release) = still_old["Score"] else panic("missing Score before release")
@@ -326,7 +382,7 @@ fn test_player_data_network_read_after_write() {
     write(join(folder.copy(), "level.dat"), [1u8, 2u8, 3u8])!
 
     let net = Net.new()!
-    var server = make_test_server(net, some(folder.copy()))
+    var server = make_test_server(net, some(folder.copy()), true)
     server.set_progress(some(ProgressFiles { kind: Kind.Advancements, folder: padv }))
     server.set_stats(some(ProgressFiles { kind: Kind.Stats, folder: pstats.copy() }))
     server.open_saving(PlayerFiles { folder: pdata.copy() }, folder.copy())
@@ -390,8 +446,24 @@ fn test_player_data_network_read_after_write() {
     let Tag.Int(gm) = saved_bob["playerGameType"] else panic("missing playerGameType in Bob's saved data")
     assert(gm == 1, "expected Bob's saved playerGameType=1 (creative), got {gm}")
 
-    net.close(carol_conn)
+    // Disconnect Bob a second time and verify leave_game increments from 1 to 2, proving the
+    // reconnected live session loaded the awaited stats counter rather than starting from 0.
     net.close(bob_conn2)
+    for _ in 0..10 {
+        pump_net(net, mut server, now, 2)
+    }
+    tick_server(net, mut server, mut now)
+    for _ in 0..200 {
+        if server.saves_away() == 0 {
+            break
+        }
+        pump_net(net, mut server, now, 10)
+    }
+    assert(server.saves_away() == 0, "second disconnect save did not settle")
+    let bob_stats2 = stats_reader.load(stats_reader.file(bob_id.to_string()), mut lines) ?? panic("Bob's stats missing after second disconnect")
+    assert(json_leave_game(bob_stats2.copy()) == some(String("2")), "reconnected Bob did not load leave_game=1 into live stats (expected leave_game=2 after second disconnect): {bob_stats2}")
+
+    net.close(carol_conn)
     server.halt()
     for _ in 0..500 {
         if server.saves_away() == 0 and server.closing() == 0 {
@@ -430,10 +502,95 @@ fn test_prepare_world_immediate_wake() {
     }
 }
 
+fn test_legacy_stats_migration_waits_for_other_uuid_save() {
+    let base = fresh_dir("legacy_stats_race")
+    let folder = join(base.copy(), "world")
+    let rescue = join(base.copy(), "rescue")
+    let pdata = join(join(folder.copy(), "players"), "data")
+    let pstats = join(join(folder.copy(), "players"), "stats")
+    let padv = join(join(folder.copy(), "players"), "advancements")
+    make_dir_all(rescue.copy())!
+    make_dir_all(pdata.copy())!
+    make_dir_all(pstats.copy())!
+    make_dir_all(padv.copy())!
+    write(join(folder.copy(), "level.dat"), [1u8, 2u8, 3u8])!
+
+    // Pre-seed stale legacy stats under lowercase "alex.json" (leave_game = 1), as when UUID A
+    // previously failed to migrate alex.json and retained the legacy path.
+    let stats_files = ProgressFiles { kind: Kind.Stats, folder: pstats.copy() }
+    let legacy_path = stats_files.file(String("alex"))
+    var lines = List<Entry>()
+    stats_files.save(legacy_path.copy(), stats_json(1), mut lines)
+    assert(lines.is_empty(), "seed legacy alex.json failed: {lines}")
+
+    let net = Net.new()!
+    var server = make_test_server(net, some(folder.copy()), true)
+    server.set_progress(some(ProgressFiles { kind: Kind.Advancements, folder: padv }))
+    server.set_stats(some(stats_files.copy()))
+    server.open_saving(PlayerFiles { folder: pdata }, folder.copy())
+    server.open_journal(JournalSetup { folder: rescue, level: String("world"), max_bytes: 1 << 30, id: String("lg1"), started_ms: 1, prefix: String("journal") }, 10000)
+    let port = server.listen("127.0.0.1", 0)!
+
+    var now: u64 = 0
+    tick_server(net, mut server, mut now)
+    assert(server.ready(), "test server should be ready")
+
+    // Hold UUID A's updated Save.Progress targeting the shared legacy path stats/alex.json
+    // (leave_game = 9). UUID B ("alex" via offline_uuid) is a distinct UUID sharing the name.
+    let uuid_a = Uuid.random()
+    let uuid_b = offline_uuid("alex")
+    assert(uuid_a != uuid_b, "two UUIDs must differ")
+    server.hold_saves()
+    server.queue_save_for_test(Save.Progress(uuid_a, stats_files.copy(), legacy_path.copy(), stats_json(9)))
+    assert(server.has_pending_player_save(uuid_b, some(legacy_path.copy())), "UUID B sharing legacy alex.json must see pending legacy save")
+    let carol_id = offline_uuid("carol")
+    assert(not server.has_pending_player_save(carol_id, some(stats_files.file(String("carol")))), "unrelated Carol must not see pending legacy save")
+
+    // Carol joins while UUID A's legacy save is held: must NOT flush UUID A's save.
+    let carol_conn = join_client(net, mut server, port, String("carol"), mut now)
+    assert(server.has_pending_player_save(uuid_a), "Carol joining must not flush UUID A's held legacy save")
+
+    // Now "alex" joins under UUID B: Network must wait for UUID A's in-flight alex.json write
+    // BEFORE ProgressFiles.locate() renames alex.json -> <uuid_b>.json, so UUID B loads
+    // leave_game = 9 (not stale 1) and alex.json is not recreated afterwards.
+    let alex_b_conn = join_client(net, mut server, port, String("alex"), mut now)
+    assert(not server.has_pending_player_save(uuid_a), "UUID A's legacy save must finish before UUID B migrates alex.json")
+    assert(not exists(legacy_path.copy()), "legacy alex.json must remain migrated, not recreated by late UUID A write")
+
+    // Disconnect UUID B and drain saves: live leave_game must increment 9 -> 10 in <uuid_b>.json.
+    net.close(alex_b_conn)
+    for _ in 0..10 {
+        pump_net(net, mut server, now, 2)
+    }
+    tick_server(net, mut server, mut now)
+    for _ in 0..200 {
+        if server.saves_away() == 0 {
+            break
+        }
+        pump_net(net, mut server, now, 10)
+    }
+    assert(server.saves_away() == 0, "UUID B disconnect save did not settle")
+    assert(not exists(legacy_path), "legacy alex.json must not exist after UUID B disconnect")
+    let migrated = stats_files.load(stats_files.file(uuid_b.to_string()), mut lines) ?? panic("UUID B migrated stats missing")
+    assert(json_leave_game(migrated.copy()) == some(String("10")), "UUID B migrated stale alex.json instead of awaiting UUID A's leave_game=9: {migrated}")
+
+    net.close(carol_conn)
+    server.halt()
+    for _ in 0..500 {
+        if server.saves_away() == 0 and server.closing() == 0 {
+            break
+        }
+        pump_net(net, mut server, now, 10)
+        server.settle_journal()
+    }
+    cleanup_dir(base)
+}
+
 pub fn main() {
     test_saving_selective_player_wait()
     test_saving_gate_context_fifo_wait_player()
     test_player_data_network_read_after_write()
+    test_legacy_stats_migration_waits_for_other_uuid_save()
     test_prepare_world_immediate_wake()
     println("ok")
 }
