@@ -1639,6 +1639,85 @@ fn check_keys(decl: StructDecl, what: str, keys: List<(str, str, str)>) -> List<
     return snbt
 }
 
+// The callbacks the host takes in an entity type's `callbacks`. One per line:
+// test.plugin_sdk_content checks them against `plugin.registries.ENTITY_CALLBACKS`.
+fn entity_callbacks() -> List<str> {
+    return [
+        "tick",
+        "physics",
+        "collide",
+        "interact",
+        "hurt",
+    ]
+}
+
+// The default of `f` as written, from inside `some(...)` for an optional one, or none when it
+// has none.
+fn default_of(f: Field) -> String? {
+    let d = f.default.trim().copy()
+    if d.is_empty() or d == "none" {
+        return none
+    }
+    if f.ty.kind == TypeKind.Optional and d.starts_with("some(") and d.ends_with(")") {
+        return some(d[5..d.len() - 1].trim().copy())
+    }
+    return some(d)
+}
+
+// The float literal `arg`, such as `0.6`, `1_000.0` or `0.25f32`.
+fn float_literal(arg: String) -> f64? {
+    var text = arg.replace("_", "")
+    if text.ends_with("f32") or text.ends_with("f64") {
+        text = text[..text.len() - 3].copy()
+    }
+    return f64.parse(text)
+}
+
+// Each default of an item's or entity type's key is a value the host takes, where the host has a
+// fixed rule for it, so a value it would refuse fails the build instead of the load.
+fn check_values(decl: StructDecl, what: str) ! String {
+    let whole = IntType { name: String("i32"), signed: true, min: -2147483648, max: 2147483647 }
+    for f in decl.fields {
+        let d = default_of(f) else continue
+        if f.name == "max_stack" or f.name == "tracking_range" or f.name == "update_interval" {
+            let v = i64.wrap(try int_bits(d.copy(), whole, "`{f.name}`'s default"))
+            if f.name == "max_stack" and (v < 1 or v > 99) {
+                fail "`max_stack` in `{what}` is from 1 to 99, not {d}"
+            } else if f.name == "tracking_range" and v < 0 {
+                fail "`tracking_range` in `{what}` is at least 0, not {d}"
+            } else if f.name == "update_interval" and v < 1 {
+                fail "`update_interval` in `{what}` is at least 1, not {d}"
+            }
+        } else if f.name == "width" or f.name == "height" {
+            let v = float_literal(d.copy()) else fail "`{f.name}`'s default is a number literal, such as `0.6`, not `{d}`"
+            if not (v > 0.0) {
+                fail "`{f.name}` in `{what}` is more than 0, not {d}"
+            }
+        } else if f.name == "callbacks" {
+            if not d.starts_with("[") or not d.ends_with("]") {
+                fail "`callbacks`'s default is a list of string literals, such as `[\"tick\"]`, not `{d}`"
+            }
+            let names = entity_callbacks()
+            for part in d[1..d.len() - 1].split(",") {
+                let p = part.trim()
+                if p.is_empty() {
+                    continue
+                }
+                let name = try string_text(p.copy(), "a callback in `{what}`")
+                var known = false
+                for n in names {
+                    if name == n {
+                        known = true
+                    }
+                }
+                if not known {
+                    fail "`callbacks` in `{what}` names `{name}`, and the host's callbacks are {names.join(", ")}"
+                }
+            }
+        }
+    }
+}
+
 // An item or entity type whose definition is the struct's fields at their defaults.
 fn content(decl: StructDecl, what: str, registry: str, id: String, base: String, keys: List<(str, str, str)>) -> Generated ! String {
     if not base.is_empty() {
@@ -1646,6 +1725,7 @@ fn content(decl: StructDecl, what: str, registry: str, id: String, base: String,
     }
     try check_content(decl, what, id)
     let snbt = try check_keys(decl, what, keys)
+    try check_values(decl, what)
     var g = Gen.new(decl.name)
     let body = try nbt_impl(mut g, decl)
     for k in ["Nbt", "Part", "to_bytes"] {
@@ -1714,26 +1794,81 @@ fn int_type(t: TypeRef) -> IntType? {
     return none
 }
 
+// The integer literal `arg` as Calx writes them: decimal, or hex, octal or binary after `0x`, `0o`
+// or `0b`, with `_` between digits and an optional type suffix. Gives whether it's negative, its
+// size, its suffix or "", and whether the size fits in a `u64`; none for anything else.
+fn int_literal(arg: String) -> (bool, u64, String, bool)? {
+    var text = arg.trim().copy()
+    var negative = false
+    if text.starts_with("-") {
+        negative = true
+        text = text[1..].copy()
+    }
+    var suffix = String()
+    for s in ["usize", "i16", "i32", "i64", "u16", "u32", "u64", "i8", "u8"] {
+        if suffix.is_empty() and text.ends_with(s) {
+            suffix = String(s)
+        }
+    }
+    let body = text[..text.len() - suffix.len()].copy()
+    var radix = 10u64
+    var digits = body.copy()
+    if body.starts_with("0x") {
+        radix = 16
+        digits = body[2..].copy()
+    } else if body.starts_with("0o") {
+        radix = 8
+        digits = body[2..].copy()
+    } else if body.starts_with("0b") {
+        radix = 2
+        digits = body[2..].copy()
+    }
+    let bytes = digits.to_bytes()
+    if bytes.is_empty() or bytes[0] == b'_' or bytes[bytes.len() - 1] == b'_' {
+        return none
+    }
+    var size = 0u64
+    var fits = true
+    for b in bytes {
+        if b == b'_' {
+            continue
+        }
+        var d = 16u64
+        if b >= b'0' and b <= b'9' {
+            d = u64(b - b'0')
+        } else if b >= b'a' and b <= b'f' {
+            d = u64(b - b'a') + 10
+        } else if b >= b'A' and b <= b'F' {
+            d = u64(b - b'A') + 10
+        }
+        if d >= radix {
+            return none
+        }
+        if size > (18446744073709551615u64 - d) / radix {
+            fits = false
+        } else if fits {
+            size = size * radix + d
+        }
+    }
+    return some((negative, size, suffix, fits))
+}
+
 // The integer literal `arg`, which must be a value of `t`, as its bits: two's complement for a
 // signed type, so that subtracting two of them wrapping gives their distance.
 fn int_bits(arg: String, t: IntType, what: String) -> u64 ! String {
-    if t.signed {
-        let v = i64.parse(arg) else fail "{what} is an integer literal, such as `0` or `-3`, not `{arg}`"
-        if v < t.min or (v > 0 and u64.wrap(v) > t.max) {
-            fail "{what}, {arg}, is outside `{t.name}`, which goes from {t.min} to {t.max}"
-        }
-        return u64.wrap(v)
+    let example = if t.signed { "`0`, `-3` or `0xFF`" } else { "`0` or `0xFF`" }
+    let parsed = int_literal(arg) else fail "{what} is an integer literal, such as {example}, not `{arg}`"
+    let (negative, size, suffix, fits) = parsed
+    if not suffix.is_empty() and suffix != t.name {
+        fail "{what}, {arg}, is written as a `{suffix}`, not a `{t.name}`"
     }
-    let v = u64.parse(arg) else {
-        if let _ = i64.parse(arg) {
-            fail "{what}, {arg}, is outside `{t.name}`, which goes from 0 to {t.max}"
-        }
-        fail "{what} is an integer literal, such as `0`, not `{arg}`"
+    // The size of the type's smallest value.
+    let lowest = if t.signed { t.max + 1 } else { 0u64 }
+    if not fits or (negative and size > lowest) or (not negative and size > t.max) {
+        let span = if t.signed { "from {t.min} to {t.max}" } else { "from 0 to {t.max}" }
+        fail "{what}, {arg}, is outside `{t.name}`, which goes {span}"
     }
-    if v > t.max {
-        fail "{what}, {arg}, is outside `{t.name}`, which goes from 0 to {t.max}"
-    }
-    return v
+    return if negative { 0u64.wrapping_sub(size) } else { size }
 }
 
 // The value whose bits are `bits`, as text and as a literal of `t`.
@@ -1883,24 +2018,29 @@ fn block_property(g: mut Gen, f: Field) -> (String, u64) ! String {
 }
 
 /// A custom item, `id`, registered with the struct's fields at their defaults as its definition's
-/// keys: `max_stack`, an `i32`; `components`, a `String` of SNBT for a compound of data
-/// components, such as `#"{'minecraft:rarity': 'rare'}"#`; and `block`, a `String`, the block it
-/// places. Each may be optional. A field with another name or type, or SNBT that doesn't parse to
-/// a compound, is refused. Vanilla clients don't know custom items, so only clients with a mod that
-/// adds `id` can show it; `base` is refused for that reason.
+/// keys: `max_stack`, an `i32` literal from 1 to 99; `components`, a `String` of SNBT for a
+/// compound of data components, such as `#"{'minecraft:rarity': 'rare'}"#`; and `block`, a
+/// `String`, the block it places. Each may be optional. A field with another name or type, a
+/// `max_stack` outside 1 to 99, or SNBT that doesn't parse to a compound, is refused. The struct's
+/// own `to_nbt` keeps `components` as its text; only the registered definition holds the parsed
+/// tag, and no call reads a definition back. Vanilla clients don't know custom items, so only
+/// clients with a mod that adds `id` can show it; `base` is refused for that reason.
 @attribute("was")
 pub fn item(decl: StructDecl, id: String, base: String = "") -> Generated ! String {
     return try content(decl, "@item", "REGISTRY_ITEM", id, base, item_keys())
 }
 
 /// A custom entity type, `id`, registered with the struct's fields at their defaults as its
-/// definition's keys: `width`, `height` and `eye_height`, `f32`s; `category`, a `String`;
-/// `tracking_range` and `update_interval`, `i32`s; `fire_immune` and `summonable`, `bool`s;
-/// `data`, a `String` of SNBT for a list of synced data slots, each a compound with `name`,
-/// `index`, `serializer`, `codec` and `default`; and `callbacks`, a `List<String>`. Each may be
-/// optional. A field with another name or type, or SNBT that doesn't parse to a list of compounds,
-/// is refused. Vanilla clients don't know custom entity types, so only clients with a mod that adds
-/// `id` can show it; `base` is refused for that reason.
+/// definition's keys: `width`, `height` and `eye_height`, `f32`s, the first two literals more
+/// than 0; `category`, a `String`; `tracking_range`, an `i32` literal of at least 0, and
+/// `update_interval`, one of at least 1; `fire_immune` and `summonable`, `bool`s; `data`, a
+/// `String` of SNBT for a list of synced data slots, each a compound with `name`, `index`,
+/// `serializer`, `codec` and `default`; and `callbacks`, a `List<String>` literal of `tick`,
+/// `physics`, `collide`, `interact` and `hurt`. Each may be optional. A field with another name or
+/// type, a value outside those limits, or SNBT that doesn't parse to a list of compounds, is
+/// refused. The struct's own `to_nbt` keeps `data` as its text, as `@item` keeps `components`.
+/// Vanilla clients don't know custom entity types, so only clients with a mod that adds `id` can
+/// show it; `base` is refused for that reason.
 @attribute("was")
 pub fn entity(decl: StructDecl, id: String, base: String = "") -> Generated ! String {
     return try content(decl, "@entity", "REGISTRY_ENTITY_TYPE", id, base, entity_keys())

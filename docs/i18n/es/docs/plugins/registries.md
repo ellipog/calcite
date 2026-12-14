@@ -34,7 +34,7 @@ pub struct LampItem {
 | Atributo | Registra |
 | --- | --- |
 | `@block(id, template:)` | Un bloque que se comporta como `template` (por defecto `minecraft:stone`). Cada campo es una de sus propiedades: un `bool` tiene los valores `false` y `true`, un entero los de `@range(min, max)`, que caben en su tipo, y un `String` los de `@values("a", "b")`, escritos con minúsculas, dígitos y `_`. El valor por defecto de cada campo es un literal, y esos valores forman su estado por defecto. Un bloque tiene como máximo 65.536 estados. |
-| `@item(id)` | Un objeto cuyas claves de definición son sus campos con sus valores por defecto: `max_stack` (`i32`), `components` (un `String` con el SNBT de un compuesto, como `#"{'minecraft:rarity': 'rare'}"#`) y `block` (`String`). Un campo con otro nombre u otro tipo hace fallar la compilación. |
+| `@item(id)` | Un objeto cuyas claves de definición son sus campos con sus valores por defecto: `max_stack` (`i32`), `components` (un `String` con el SNBT de un compuesto, como `#"{'minecraft:rarity': 'rare'}"#`) y `block` (`String`). Un campo con otro nombre u otro tipo, o un valor que el servidor rechaza, como un `max_stack` fuera de 1 a 99, hace fallar la compilación. |
 | `@entity(id)` | Un tipo de entidad, de la misma forma, con `width`, `height` y `eye_height` (`f32`), `category` (`String`), `tracking_range` y `update_interval` (`i32`), `fire_immune` y `summonable` (`bool`), `data` (un `String` con el SNBT de una lista de compuestos de ranuras) y `callbacks` (`List<String>`). |
 
 Las claves que un campo no puede dar, como la `hardness` de un bloque o su luz en algunos estados, se registran con `registry_register` y `block_states_register` en una parte propia. La misma lámpara, que brilla con nivel 12 cuando está encendida:
