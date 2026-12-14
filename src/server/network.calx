@@ -156,6 +156,8 @@ import std.bytes.{hex as bytes_hex, put_u32_le, u64_le}
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.process.{memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
+import std.pool.{workers}
+import std.env.{variable}
 import std.thread
 import std.thread.{Task as ThreadTask}
 import std.panic.{Panic, isolate, isolate_owned}
@@ -243,6 +245,7 @@ import world.variants.{MobFacts, SpawnAt}
 import world.loot.{Attacked, context_float_exact, context_int_exact, provider_storages, provider_attributes, contents_can_grow, Burst, Located, LocatedEntry, Loot, LootEntity, LootParams, PostAttack, condition_holds, disk_blocks, disk_holds, distance_holds, doubles_match, doubles_match_sqr, enchanted_amount, equipment_drop_chance, item_entity_value, mob_experience as enchanted_experience, float_sample, ints_hold, inventory_may_hold, item_holds, item_may_hold, item_test_holds, place_holds, location_entries, located_entries_of, location_holds, piercing_entries, post_attack_until, hit_block_until, EffectCursor, random_sequence, state_holds, tick_entries, tick_holds, trade_sequence, weapon_effects, looted_entity, texts_to_resolve, spawned_until}
 import world.item_tracker.{PathStep, Tracker, Sent, cart_steps_bytes, delta_bytes, delta_rot_bytes, lp_vec3_bytes, path_sync_bytes, section_of, steps_properties}
 import world.movement.{AXIS_Y, MovementStates, Mover, collide_along, lit_campfire, meets}
+import world.path_ahead.{PathAhead, PathAsk, find_ahead, parse_paths_ahead}
 import math.mth.{RAD_TO_DEG, floor as mth_floor, round_double, round_float, table_atan2, table_cos, table_sin}
 import std.java.math.{acos as strict_acos, cos as strict_cos, sin as strict_sin}
 import random.xoroshiro.{mix_stafford13}
@@ -1865,6 +1868,14 @@ impl MobTurn {
 struct MobViews {
     owners: List<MobTurn?> = List<MobTurn?>()
     terrain: Shared<MobTerrain>? = none
+}
+
+// A search found ahead of the turn of the mob `id`, what it asks for, then what it found
+// (CAL-2038).
+struct AheadSearch {
+    id: i32
+    ask: PathAsk?
+    found: PathAhead? = none
 }
 
 const SEE_BAND: f64 = 12.0
@@ -4938,6 +4949,12 @@ pub struct Network {
     // read, just before its step, `portal_ways_read`, for its travel in that step,
     // `entity_travel` (D578, CAL-527).
     portal_known_of: List<PortalKnown> = List<PortalKnown>()
+    // The passes that found paths ahead of the mobs' turns, counted, which numbers each; whether
+    // `CALCITE_PATHS_AHEAD` turns them on, as they're off by default (D2339); and whether they
+    // run, where none leaves it to that: on, they run on more than one worker (CAL-2038).
+    ahead_passes: u64 = 0
+    paths_ahead_env: bool = false
+    pub paths_ahead: bool? = none
     movement: MovementStates? = none
     cached_watery: List<i32>? = none
     map_loans_active: usize = 0
@@ -7006,6 +7023,8 @@ impl Network {
         }
         // Encoding panics on its marker with `--contain-test codec` (CAL-1046).
         network.profiler = Profiler.new()
+        // Paths are found ahead of the mobs' turns only where this turns them on (D2339).
+        network.paths_ahead_env = parse_paths_ahead(variable("CALCITE_PATHS_AHEAD"))
         network.sending.contain_test = network.world.settings.contain_test.codec
         // The random sequences the world came with, held by the one region (CAL-153, D52).
         let sequences = network.world.sequences.take()
@@ -11831,13 +11850,14 @@ impl WholeTick for Network {
 
 impl Network {
     // Which stack each player's main hand holds, as the mobs that keep one read it (CAL-1308).
-    // This and `send_region_chunks` are functions of their own, so the connections they take out
-    // aren't in a debug build's frame of a phase while the levels tick (CAL-1366).
+    // Kept as a function of its own alongside `send_region_chunks` so per-connection locals stay
+    // out of a debug build's phase frame while the levels tick (CAL-1366).
     fn observe_hands(mut self) {
         for slot in 0..self.connections.len() {
-            var con = self.connections[slot].take() else continue
-            observe_hand(mut con)
-            self.connections[slot] = some(con)
+            // In place: taking the connection out would copy all of it.
+            if let con = mut self.connections[slot] {
+                observe_hand(mut con)
+            }
         }
     }
 
@@ -17656,6 +17676,19 @@ impl Network {
         return out
     }
 
+    /// For tests: each mob of the level `d`, `path_fingerprint`, and how many searches they took as
+    /// found ahead (CAL-2038).
+    pub fn paths_ahead_for_test(mut self, d: usize) -> (List<String>, u64) {
+        let es = self.take_entities(d)
+        var out = List<String>()
+        for s in es.list.mob_sights() {
+            out.push(es.list.mob(s.id).path_fingerprint())
+        }
+        let taken = es.list.paths_taken_ahead()
+        self.put_entities(d, es)
+        return (out, taken)
+    }
+
     pub fn bolt_count_for_test(mut self, d: usize) -> usize {
         let es = self.take_entities(d)
         var n: usize = 0
@@ -21458,6 +21491,74 @@ impl Network {
             var es = self.take_entities(d)
             es.list.claim_mobs(claimed.copy(), self.plugin_hosts)
             self.put_entities(d, es)
+        }
+    }
+
+    // Finds ahead the searches the mobs of the level `d` will likely ask for in their turns this
+    // tick, before any of them moves (CAL-2038): each mob's, `Entities.path_asks`, in the order
+    // they came, all found at once in parallel, each reading the level with its chunk cache set
+    // aside and a cache of path types of its own, `find_ahead`, so the level's left as it was;
+    // then given to their mobs, whose navigations take one where it's the very search asked for,
+    // reading the same, and else find their own, as they always did. A pass runs where
+    // `CALCITE_PATHS_AHEAD` turns them on and there's more than one thread to run its searches on,
+    // or where `paths_ahead` says so. They're off by default: in a crowd they cost CPU for no tick
+    // gain yet (D2339).
+    fn find_paths_ahead(mut self, d: usize) {
+        if d >= self.entities.len() or self.entities[d] == none {
+            return
+        }
+        self.ahead_passes += 1
+        let on = self.paths_ahead ?? (self.paths_ahead_env and unsafe { workers() } > 1)
+        let ready = on and self.tick_rate.runs and self.movement != none and self.living_facts != none
+        let stamp = self.levels[d].begin_paths_ahead(if ready { self.ahead_passes } else { 0 })
+        let shared = self.levels[d].shared_env()
+        if stamp == none or shared == none {
+            if let es = mut self.entities[d] {
+                es.list.give_paths_ahead(List<(i32, List<PathAhead>)>())
+            }
+            return
+        }
+        let at = stamp!
+        let Env { facts: f, .. } = shared!.value
+        let lf = self.living_facts.take()!
+        let players = self.followers(d, lf, f)
+        let min_y = self.world.dims[d].min_y
+        self.levels[d].set_reads_aside(true)
+        var asked = self.entities[d]!.list.path_asks(lf, f, self.levels[d], players, min_y)
+        asked.reverse()
+        var searches = List<AheadSearch>()
+        while let row = asked.pop() {
+            let (id, cx, cz, asks) = row
+            if self.levels[d].ticks_entities(cx, cz) {
+                var mine = asks
+                mine.reverse()
+                while let ask = mine.pop() {
+                    searches.push(AheadSearch { id: id, ask: some(ask) })
+                }
+            }
+        }
+        if not searches.is_empty() {
+            parallel for s in mut searches {
+                let ask = s.ask.take()!
+                s.found = find_ahead(lf.paths, self.movement!, f, self.levels[d], ask, at)
+            }
+        }
+        self.levels[d].set_reads_aside(false)
+        self.living_facts = some(lf)
+        var found = List<(i32, List<PathAhead>)>()
+        searches.reverse()
+        while let done = searches.pop() {
+            var s = done
+            let a = s.found.take() else continue
+            let n = found.len()
+            if n > 0 and found[n - 1].0 == s.id {
+                found[n - 1].1.push(a)
+            } else {
+                found.push((s.id, [a]))
+            }
+        }
+        if let es = mut self.entities[d] {
+            es.list.give_paths_ahead(found)
         }
     }
 
@@ -31470,6 +31571,8 @@ impl Network {
         self.begin_items(d)
         // The mobs a plugin's `mob_ai` claims sense the level before anything in it moves (CAL-1568).
         self.sense_mobs(d)
+        // Then the searches the mobs will likely ask for are found ahead (CAL-2038).
+        self.find_paths_ahead(d)
         for (entered, slot) in order {
             self.tick_items(d, entered)
             // Re-check after `tick_items`: an earlier entity (e.g. a command block minecart) may
@@ -89045,6 +89148,14 @@ impl Network {
     // logged, well before the 15 seconds a client's keep-alive has.
     fn release_carried(mut self, now: u64) {
         for slot in 0..self.connections.len() {
+            // Most connections carry nothing: look before taking one out, which copies it.
+            var waiting = false
+            if let peek = self.connections[slot] {
+                waiting = peek.carried.loading and not peek.closing and not peek.gone
+            }
+            if not waiting {
+                continue
+            }
             var con = self.connections[slot].take() else continue
             if con.carried.loading and not con.closing and not con.gone {
                 con.carried.loading_ticks += 1

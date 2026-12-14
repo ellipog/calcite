@@ -1,0 +1,113 @@
+module test.cal_2038
+
+// CAL-2038: the paths the mobs will likely ask for are found ahead of their turns, in parallel,
+// and a mob's navigation takes one only where it's the very search it asks for, reading the same.
+// Zombies by night around a player on a pillar they can't reach, and again around two players a
+// region apart, whose mobs tick in waves, each run with no paths found ahead, with them found
+// ahead on 1 worker, and on 4. Each must go the same way, to the bit, randoms and paths and all,
+// and those that find paths ahead must take some. With the level's check on, each search taken
+// is found again and checked the same. Finding them ahead is off by default (D2339): on 4 workers
+// with nothing turning it on, none is taken.
+
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, one_player, stopped}
+import world.path_ahead.{parse_paths_ahead}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// A pillar three blocks high at `x`, 0 with the player `at` on top, and 16 zombies around it.
+fn pillar(rig: mut Rig, at: usize, name: String, x: i32) {
+    rig.console("fill {x} -60 0 {x} -58 0 stone")
+    rig.console("tp {name} {x}.5 -57 0.5")
+    rig.accept_pending(at)
+    for i in 0..16 {
+        let dx = (i % 4) * 3 - 5
+        let dz = (i / 4) * 3 - 5
+        rig.console("summon zombie {x + dx}.5 -60 {dz}.5 \{PersistenceRequired:1b\}")
+    }
+}
+
+// Ticks `n` times, noting the mobs of the overworld every 10 ticks: their fingerprints, and in
+// the end how many searches they took as found ahead and the most waves their turns ran in.
+fn run(rig: mut Rig, n: i32) -> (String, u64, usize) {
+    var out = String()
+    var taken: u64 = 0
+    var width: usize = 0
+    for t in 0..n {
+        rig.tick_step()
+        width = width.max(rig.server.mob_turn_width(0))
+        if t % 10 == 9 {
+            let (lines, took) = rig.server.paths_ahead_for_test(0)
+            for line in lines {
+                out.push_str(line)
+                out.push_str("\n")
+            }
+            taken = took
+        }
+    }
+    return (out, taken, width)
+}
+
+// The zombies around one player, or two a region apart, with paths found ahead as `ahead` says,
+// or as the server would have it where it's none, on `threads` workers.
+fn zombies(v: Vanilla, rsa: RsaKey, label: String, two: bool, ahead: bool?, threads: usize) -> (String, u64) {
+    set_workers(threads)
+    let (made, west) = one_player(v, rsa, "cal2038-{label}", "West", true, some(100))
+    var rig = made
+    rig.server.paths_ahead = ahead
+    rig.server.check_mob_terrain(true)
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamerule advance_time false"))
+    rig.console(String("time set midnight"))
+    // Both players are in before any zombie, so the zombies of both tick after both players, in
+    // waves together.
+    let east = if two { some(rig.join("East", some(200))) } else { none }
+    pillar(mut rig, west, String("West"), 0)
+    if let e = east {
+        pillar(mut rig, e, String("East"), 1024)
+    }
+    let (out, taken, width) = run(mut rig, 200)
+    if two {
+        check(width >= 2, "{label}: the mobs never ran as two waves")
+    }
+    stopped(mut rig)
+    return (out, taken)
+}
+
+pub fn main() {
+    check(not parse_paths_ahead(none), String("unset CALCITE_PATHS_AHEAD must be off"))
+    check(not parse_paths_ahead(some(String(""))), String("empty CALCITE_PATHS_AHEAD must be off"))
+    check(not parse_paths_ahead(some(String("0"))), String("CALCITE_PATHS_AHEAD=0 must be off"))
+    check(parse_paths_ahead(some(String("1"))), String("CALCITE_PATHS_AHEAD=1 must be on"))
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    for two in [false, true] {
+        let shape = if two { "two" } else { "one" }
+        let (off, none_taken) = zombies(v, rsa, "{shape}-off", two, some(false), 1)
+        check(none_taken == 0, "{shape}: with no paths found ahead, {none_taken} were taken")
+        check(not off.is_empty(), "{shape}: no mobs noted")
+        if not two and not parse_paths_ahead(variable("CALCITE_PATHS_AHEAD")) {
+            let (unset, unset_taken) = zombies(v, rsa, "{shape}-default-4", two, none, 4)
+            check(unset_taken == 0, "{shape}: off by default, yet {unset_taken} found ahead were taken on 4 workers")
+            check(unset == off, "{shape}: off by default on 4 workers went another way")
+            println("{shape} by default on 4 workers: none taken")
+        }
+        for threads in [1usize, 4usize] {
+            let (on, taken) = zombies(v, rsa, "{shape}-on-{threads}", two, some(true), threads)
+            check(taken > 0, "{shape}: on {threads} workers no path found ahead was taken")
+            if on != off {
+                panic("{shape}: paths found ahead on {threads} workers went another way:\n{on}\n----\n{off}")
+            }
+            println("{shape} on {threads} workers: {taken} taken")
+        }
+    }
+    set_workers(original)
+    println("ok")
+}
