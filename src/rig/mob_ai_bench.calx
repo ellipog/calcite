@@ -20,9 +20,10 @@ module rig.mob_ai_bench
 // goal edits. The time the plugins' calls took is given beside the tick's, so the reads' cost a
 // call is the getter's or reader's less the herd's, over the reads made.
 //
-// `--areas` puts the mobs in that many forceloaded areas far enough apart to be regions of their
-// own, whose entities tick on worker threads side by side, `--workers` of them, where their types
-// allow it: a type with a plugin goal ticks on the server's thread alone.
+// `--areas` above 1 puts the mobs in that many areas, each around a spectator player and far
+// enough apart to be an entity region of its own, whose entities tick on worker threads side by
+// side, `--workers` of them, where their types allow it: a type with a plugin goal ticks on the
+// server's thread alone.
 
 import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Settings}
@@ -256,21 +257,23 @@ fn build(kind: String, into: String) {
 }
 
 // What one run's plugins did: their calls, and the time those took in milliseconds; and the
-// entity regions the overworld ticked in.
+// most mob turns the overworld ran side by side on workers in the last warmup tick.
 struct Calls {
     made: i64 = 0
     busy_ms: f64 = 0.0
-    regions: usize = 0
+    width: usize = 0
 }
 
 // Blocks between one area's centre and the next's.
-const AREA_SPACING: i64 = 512
+const AREA_SPACING: i64 = 768
 
 // One run: each timed tick's time in milliseconds, and the plugins' calls.
 fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, Calls) {
     let net = Net.new()!
     let server = new_server(v, net, rsa, join(dir.copy(), "world"))
-    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    // Players join only where there are several areas.
+    let port = if args.areas > 1 { server.listen("127.0.0.1", 0)! } else { 0u16 }
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     if not args.plugins.is_empty() {
         // A library binds to one host in a process, so each run loads a copy of its own.
         let folder = join(dir.copy(), "plugins")
@@ -286,29 +289,44 @@ fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, Call
     for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000"] {
         rig.console(String(c))
     }
-    // Areas 512 blocks apart are far past the distance at which two regions merge.
+    let areas = args.areas > 1
+    if not areas {
+        rig.console(String("forceload add -48 -48 47 47"))
+    }
+    // Entity regions form around players: one in each area, a spectator no mob takes as a target,
+    // its area the chunks it ticks, and the areas far past the distance at which two merge.
     for a in 0..args.areas {
-        let cx = a * AREA_SPACING
-        rig.console("forceload add {cx - 48} -48 {cx + 47} 47")
+        if areas {
+            rig.console("forceload add {a * AREA_SPACING - 32} -32 {a * AREA_SPACING + 47} 47")
+        }
     }
     for _ in 0..20 {
         rig.tick()
     }
+    for a in 0..args.areas {
+        if areas {
+            let c = rig.join("bench{a}")
+            rig.console("gamemode spectator bench{a}")
+            rig.console("tp bench{a} {a * AREA_SPACING + 8} -58 8")
+            rig.accept_pending(c)
+        }
+    }
     let each = (args.mobs * 3 + args.areas - 1) / args.areas
     let side = i64.saturate(f64.nearest(each).sqrt().ceil())
+    let (step, middle) = if areas { (2i64, 8i64) } else { (3i64, 0i64) }
     for i in 0..args.mobs * 3 {
         let kind = ["zombie", "pig", "skeleton"][usize.wrap(i % 3)]
         let j = i / args.areas
-        let x = (i % args.areas) * AREA_SPACING + (j % side) * 3 - side * 3 / 2
-        let z = (j / side) * 3 - side * 3 / 2
+        let x = (i % args.areas) * AREA_SPACING + middle + (j % side) * step - side * step / 2
+        let z = middle + (j / side) * step - side * step / 2
         rig.console("summon {kind} {x}.5 -60 {z}.5")
     }
     for _ in 0..args.warmup {
         rig.tick()
     }
-    let regions = rig.server.entity_region_count_for_test(0)
-    if regions < usize.wrap(args.areas) {
-        die("mob-ai: {args.areas} areas made {regions} entity regions")
+    let width = rig.server.mob_turn_width(0)
+    if areas and width < 2 and args.plugins.is_empty() {
+        die("mob-ai: {args.areas} areas ran {width} mob turns side by side")
     }
     var times = List<f64>()
     for _ in 0..args.ticks {
@@ -320,7 +338,7 @@ fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, Call
         rig.drain()
     }
     // Every call is timed, warmup ones too, so the busy time is the run's, timed ticks or not.
-    var calls = Calls { regions: regions }
+    var calls = Calls { width: width }
     if let d = rig.server.driver {
         for p in d.host.plugins {
             if p.guard.faults > 0 {
@@ -352,7 +370,7 @@ pub fn main() {
     var p99s = List<f64>()
     var per_call = List<f64>()
     var calls = 0i64
-    println("run  MSPT mean  MSPT p99  plugin calls  us a call  regions")
+    println("run  MSPT mean  MSPT p99  plugin calls  us a call  side by side")
     for r in 0..args.runs {
         let dir = temp_dir()!
         let (times, run_calls) = one_run(args, v, rsa, dir.copy())
@@ -369,7 +387,7 @@ pub fn main() {
         p99s.push(p)
         per_call.push(us)
         calls = made
-        println("{r:>3}  {m:>9.3}  {p:>8.3}  {made:>12}  {us:>9.3}  {run_calls.regions:>7}")
+        println("{r:>3}  {m:>9.3}  {p:>8.3}  {made:>12}  {us:>9.3}  {run_calls.width:>12}")
     }
     let tick_ms = median(means)
     let p99 = median(p99s)
