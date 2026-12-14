@@ -780,6 +780,62 @@ fn run_gen_diag(setup: own GenSetup, ctx: ChunkContext) {
     remove_dir_all(root)!
 }
 
+// Exercises an out-of-order `GenIn.AskDone` arriving ahead of an earlier in-flight ask: `(0, 0)` is
+// held behind an active save encode while `(1, 0)` hits `IoState.recent` straight on `IoThread`,
+// emitting `AskDone(seq+1)` before `(0, 0)` reaches `GenThread`. A fresh ask `(2, 0)` at `seq+2`
+// must still drain once `(0, 0)` finishes. Fails at the liveness bound if `done_asks` drops early
+// `AskDone` arrivals.
+fn run_early_ask_done(setup: own GenSetup, ctx: ChunkContext) {
+    let root = temp_dir()!
+    let dir = join(root.copy(), "world")
+    make_dir_all(dir.copy())!
+    let net = Net.new()!
+    var events = List<Event>()
+    var jobs = ChunkJobs.new(join(dir.copy(), "region"), ctx.copy(), some(setup), net.waker()!, 4, false)
+    jobs.hand_back_looks()
+    jobs.set_gen_time(fixed_time())
+
+    let p0 = ChunkPos { x: 0, z: 0 }
+    let p1 = ChunkPos { x: 1, z: 0 }
+    let p2 = ChunkPos { x: 2, z: 0 }
+    let empty_dec = Map<i64, bool>()
+    var pre_fin = Map<i64, bool>()
+    pre_fin.insert(key(0, 0), true)
+    pre_fin.insert(key(1, 0), true)
+    jobs.ask_chunk(p0)
+    jobs.ask_chunk(p1)
+    var pre_last = Map<i64, List<u8>>()
+    var pre_saved = Map<i64, SavedChunk>()
+    collect_within(mut jobs, net, mut events, ctx, pre_fin, empty_dec, mut pre_last, mut pre_saved, SMALL_MOST)
+
+    // Save `(1, 0)` and flush so it sits in `IoState.recent` and is not encoding.
+    let s1 = pre_saved[key(1, 0)].copy()
+    let r1 = s1.rest ?? panic("(1, 0) missing rest")
+    jobs.save_chunk(p1, Whole { chunk: s1.chunk, rest: r1, spawn_due: false, upgrade: none }, none)
+    jobs.flush()
+
+    // Start encoding `(0, 0)` so `ask_chunk(p0)` is queued in `IoState.held`, then immediately ask
+    // `(1, 0)` (recent hit -> immediate `AskDone(seq+1)`) and fresh `(2, 0)` (`seq+2`).
+    let s0 = pre_saved[key(0, 0)].copy()
+    let r0 = s0.rest ?? panic("(0, 0) missing rest")
+    jobs.save_chunk(p0, Whole { chunk: s0.chunk, rest: r0, spawn_due: false, upgrade: none }, none)
+    jobs.ask_chunk(p0)
+    jobs.ask_chunk(p1)
+    jobs.ask_chunk(p2)
+
+    var fin = Map<i64, bool>()
+    fin.insert(key(0, 0), true)
+    fin.insert(key(1, 0), true)
+    fin.insert(key(2, 0), true)
+    var last = Map<i64, List<u8>>()
+    var saved = Map<i64, SavedChunk>()
+    collect_within(mut jobs, net, mut events, ctx, fin, empty_dec, mut last, mut saved, SMALL_MOST)
+    assert(last.len() == 3, "expected 3 chunks after early AskDone, got {last.len()}")
+
+    close_jobs(mut jobs, net, mut events)
+    remove_dir_all(root)!
+}
+
 fn main() {
     let vanilla = load_vanilla()!
     let regs = vanilla.registries
@@ -816,6 +872,7 @@ fn main() {
     run_drop_seq(setup.copy(), ctx.copy(), 4)
     run_refs_saved_seq(setup.copy(), ctx.copy(), 1)
     run_refs_saved_seq(setup.copy(), ctx.copy(), 4)
+    run_early_ask_done(setup.copy(), ctx.copy())
     run_gen_diag(setup.copy(), ctx.copy())
     println("ok")
 }
