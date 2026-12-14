@@ -14,7 +14,7 @@ description: Poner la nueva versión de un plugin en un servidor en marcha con /
 3. Si sale bien, la nueva versión ocupa el lugar de la antigua en el orden de carga. Su función `@on_reload` se ejecuta con la versión a la que sustituyó, y los jugadores reciben el nuevo árbol de comandos.
 4. Se avisa a los operadores de que se recargó, de qué versión a cuál y cuánto tardó el cambio, o de por qué no se recargó.
 
-Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo, la versión antigua sigue como estaba: se le devuelven sus comandos, nodos de permiso, tareas, eventos, reclamos de mobs y configuración, y se descarta lo que la nueva versión guardó o envió, y los números aleatorios que sacó. Solo se devuelve lo del propio plugin: lo que otros plugins hicieron mientras tanto, a través de servicios que llamó la nueva versión, se queda. Para entonces su `on_unload` ya se ejecutó, y no se vuelve a cargar, igual que cuando falla un reinicio en caliente.
+Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo, la versión antigua sigue como estaba: se le devuelven sus comandos, nodos de permiso, tareas, eventos, reclamos de mobs y configuración, y se descarta lo que la nueva versión guardó o envió, y los números aleatorios que sacó. Para entonces su `on_unload` ya se ejecutó, y no se vuelve a cargar, igual que cuando falla un reinicio en caliente.
 
 ## Qué conserva la nueva versión
 

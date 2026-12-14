@@ -14,7 +14,7 @@ description: Putting a plugin's new version in place on a running server with /c
 3. If that succeeds, the new version takes the old one's place in the load order. Its `@on_reload` function runs with the version it replaced, and players get the new command tree.
 4. Operators are told it reloaded, from which version to which, and how long the swap took, or why it didn't.
 
-If the new version fails to get ready, or its `on_load` fails or faults, the old version runs on as it was: its commands, permission nodes, tasks, events, mob claims and config are put back, and what the new version stored, sent or drew is dropped. Only the plugin's own are put back: what other plugins did meanwhile, through services the new version called, stays. Its `on_unload` has run by then, and it isn't loaded again, as when a hot restart fails.
+If the new version fails to get ready, or its `on_load` fails or faults, the old version runs on as it was: its commands, permission nodes, tasks, events, mob claims and config are put back, and what the new version stored, sent or drew is dropped. Its `on_unload` has run by then, and it isn't loaded again, as when a hot restart fails.
 
 ## What the new version keeps
 

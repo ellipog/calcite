@@ -14,7 +14,7 @@ description: Colocar a nova versão de um plugin em um servidor rodando com /cal
 3. Se der certo, a nova versão assume o lugar da antiga na ordem de carregamento. A função `@on_reload` dela roda com a versão que ela substituiu, e os jogadores recebem a nova árvore de comandos.
 4. Os operadores são avisados de que ele foi recarregado, de qual versão para qual e quanto tempo a troca levou, ou de por que não foi.
 
-Se a nova versão não ficar pronta, ou se o `on_load` dela falhar ou der falha grave, a versão antiga continua como estava: os comandos, nós de permissão, tarefas, eventos, reivindicações de mobs e a configuração dela são devolvidos, e o que a nova versão guardou ou enviou, e os números aleatórios que ela sorteou, são descartados. Só o que é do próprio plugin é devolvido: o que outros plugins fizeram nesse meio-tempo, por serviços que a nova versão chamou, continua. A essa altura o `on_unload` dela já rodou, e ela não é carregada de novo, como quando um reinício a quente falha.
+Se a nova versão não ficar pronta, ou se o `on_load` dela falhar ou der falha grave, a versão antiga continua como estava: os comandos, nós de permissão, tarefas, eventos, reivindicações de mobs e a configuração dela são devolvidos, e o que a nova versão guardou ou enviou, e os números aleatórios que ela sorteou, são descartados. A essa altura o `on_unload` dela já rodou, e ela não é carregada de novo, como quando um reinício a quente falha.
 
 ## O que a nova versão mantém
 
