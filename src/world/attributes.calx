@@ -606,8 +606,91 @@ pub struct Snapshot {
 /// (CAL-602), as `/data` lists them, though the protocol suite and the save comparison still
 /// compare them without one. Its type's attributes and their
 /// bases, its `AttributeSupplier`, are a player's where it's given none.
+// Same-TU copy-on-write list backing for `Attributes` (`CAL-1866`). Keeping it in this module
+// lets clang inline `view`/`take_own`/`put_own` into hot getters (`value`, `find`, `base`)
+// while still preventing direct indexing on `Attributes.instances`.
+struct CowInstances {
+    owned: List<Instance>? = some(List<Instance>())
+    shared: Shared<List<Instance>>? = none
+}
+
+impl CowInstances {
+    fn share(mut self) {
+        if let _ = self.shared {
+            return
+        }
+        if let xs = self.owned.take() {
+            if xs.is_empty() {
+                self.owned = some(xs)
+            } else {
+                self.shared = some(Shared(xs))
+            }
+        }
+    }
+
+    fn is_shared(self) -> bool {
+        if let _ = self.shared {
+            return true
+        }
+        return false
+    }
+
+    fn len(self) -> usize {
+        if let xs = self.owned {
+            return xs.len()
+        }
+        if let s = self.shared {
+            return s.value.len()
+        }
+        return 0
+    }
+
+    fn copy_list(self) -> List<Instance> {
+        if let xs = self.owned {
+            return xs.copy()
+        }
+        if let s = self.shared {
+            return s.value.copy()
+        }
+        return List<Instance>()
+    }
+
+    fn view<R, F: Fn(List<Instance>) -> R>(self, f: F) -> R {
+        if let xs = self.owned {
+            return f(xs)
+        }
+        if let s = self.shared {
+            return f(s.value)
+        }
+        return f(List<Instance>())
+    }
+
+    fn take_own(mut self) -> List<Instance> {
+        if let xs = self.owned.take() {
+            return xs
+        }
+        if let s = self.shared.take() {
+            return s.value.copy()
+        }
+        return List<Instance>()
+    }
+
+    fn put_own(mut self, xs: own List<Instance>) {
+        self.shared = none
+        self.owned = some(xs)
+    }
+
+    fn shrink(mut self) {
+        if let _ = self.shared {
+            return
+        }
+        let xs = self.take_own()
+        self.put_own(xs.copy())
+    }
+}
+
 pub struct Attributes {
-    pub instances: List<Instance> = List<Instance>()
+    instances: CowInstances = CowInstances()
     to_sync: List<u32> = List<u32>()
     to_update: List<u32> = List<u32>()
     supplied_type: i32 = -1
@@ -617,7 +700,36 @@ pub struct Attributes {
 impl Attributes {
     /// Trims unused doubling slack in the instance list.
     pub fn shrink(mut self) {
-        self.instances = self.instances.copy()
+        self.instances.shrink()
+    }
+
+    /// Shares the attribute instance list so subsequent copies take an O(1) reference count
+    /// instead of cloning every instance and modifier. Mutations clone back on demand.
+    pub fn share(mut self) {
+        self.instances.share()
+    }
+
+    pub fn is_shared(self) -> bool {
+        return self.instances.is_shared()
+    }
+
+    pub fn instance_count(self) -> usize {
+        return self.instances.len()
+    }
+
+    pub fn all_instances(self) -> List<Instance> {
+        return self.instances.copy_list()
+    }
+
+    /// Exact equality for `CALCITE_CHECK_ENTITIES`.
+    pub fn equals_for_check(self, other: Attributes) -> bool {
+        if self.supplied_type != other.supplied_type or self.mod_count != other.mod_count or self.to_sync != other.to_sync or self.to_update != other.to_update {
+            return false
+        }
+        if self.instance_count() != other.instance_count() {
+            return false
+        }
+        return self.pack() == other.pack() and self.syncable().len() == other.syncable().len()
     }
 
     /// Monotonic revision bumped whenever any instance is created or mutated.
@@ -634,18 +746,22 @@ impl Attributes {
     pub fn of_type(kind: u32) -> Attributes {
         let idx = living_type_index(kind)
         if idx >= 0 {
-            return Attributes { instances: [], to_sync: [], supplied_type: idx }
+            return Attributes { supplied_type: idx }
         }
         return Attributes()
     }
 
     fn find(self, a: u32) -> usize? {
-        for i in 0..self.instances.len() {
-            if self.instances[i].attribute == a {
-                return some(i)
+        return self.instances.view(|xs: List<Instance>| {
+            var found: usize? = none
+            for i in 0..xs.len() {
+                if xs[i].attribute == a {
+                    found = some(i)
+                    break
+                }
             }
-        }
-        return none
+            found
+        })
     }
 
     // Its type's base for `a`, from `DefaultAttributes`, or none where its type hasn't it.
@@ -663,9 +779,12 @@ impl Attributes {
             return some(at)
         }
         let base = self.supplied(a) else return none
-        self.instances.push(Instance.made(a, base))
+        var xs = self.instances.take_own()
+        xs.push(Instance.made(a, base))
+        let idx = xs.len() - 1
+        self.instances.put_own(xs)
         self.changed(a)
-        return some(self.instances.len() - 1)
+        return some(idx)
     }
 
     // `onAttributeModified`: `a` is to be looked at again, and sent again where it's sent to
@@ -689,7 +808,7 @@ impl Attributes {
     /// its default for one its type hasn't, which vanilla throws for.
     pub fn value(self, a: u32) -> f64 {
         if let at = self.find(a) {
-            return self.instances[at].value()
+            return self.instances.view(|xs: List<Instance>| xs[at].value())
         }
         let base = self.supplied(a) ?? attribute_default(a)
         return sanitize(a, base)
@@ -699,7 +818,7 @@ impl Attributes {
     /// default for one its type hasn't, which vanilla throws for.
     pub fn base(self, a: u32) -> f64 {
         if let at = self.find(a) {
-            return self.instances[at].base
+            return self.instances.view(|xs: List<Instance>| xs[at].base)
         }
         return self.supplied(a) ?? attribute_default(a)
     }
@@ -713,9 +832,12 @@ impl Attributes {
     /// `setBaseValue` on `a`'s instance, made where it isn't.
     pub fn set_base(mut self, a: u32, base: f64) {
         let at = self.instance(a) else return
-        if self.instances[at].base != base {
-            self.instances[at].base = base
-            self.instances[at].recompute()
+        let cur = self.instances.view(|xs: List<Instance>| xs[at].base)
+        if cur != base {
+            var xs = self.instances.take_own()
+            xs[at].base = base
+            xs[at].recompute()
+            self.instances.put_own(xs)
             self.changed(a)
         }
     }
@@ -724,8 +846,11 @@ impl Attributes {
     /// `collectEquipmentChanges` puts an item's modifiers on.
     pub fn replace(mut self, a: u32, m: Modifier) {
         let at = self.instance(a) else return
-        _ = self.instances[at].remove(m.id)
-        if self.instances[at].add(m) {
+        var xs = self.instances.take_own()
+        _ = xs[at].remove(m.id)
+        let added = xs[at].add(m)
+        self.instances.put_own(xs)
+        if added {
             self.changed(a)
         }
     }
@@ -733,7 +858,10 @@ impl Attributes {
     /// `addOrUpdateTransientModifier` on `a`'s instance, made where it isn't.
     pub fn update(mut self, a: u32, m: Modifier) {
         let at = self.instance(a) else return
-        if self.instances[at].add_or_update(m) {
+        var xs = self.instances.take_own()
+        let updated = xs[at].add_or_update(m)
+        self.instances.put_own(xs)
+        if updated {
             self.changed(a)
         }
     }
@@ -742,8 +870,13 @@ impl Attributes {
     /// ID, which vanilla throws for: on it and saved with it (CAL-156).
     pub fn add_permanent(mut self, a: u32, m: Modifier) {
         let at = self.instance(a) else return
-        if self.instances[at].add(m) {
-            put_in(mut self.instances[at].permanent, m)
+        var xs = self.instances.take_own()
+        let added = xs[at].add(m)
+        if added {
+            put_in(mut xs[at].permanent, m)
+        }
+        self.instances.put_own(xs)
+        if added {
             self.changed(a)
         }
     }
@@ -752,27 +885,60 @@ impl Attributes {
     /// has none (CAL-159).
     pub fn modifier_amount(self, a: u32, id: Identifier) -> f64? {
         let at = self.find(a) else return none
-        let i = place_of(self.instances[at].modifiers, id) else return none
-        return some(self.instances[at].modifiers[i].amount)
+        return self.instances.view(|xs: List<Instance>| {
+            var out: f64? = none
+            if let i = place_of(xs[at].modifiers, id) {
+                out = some(xs[at].modifiers[i].amount)
+            }
+            out
+        })
     }
 
     /// Whether `a`'s instance is made and has a modifier with the ID `id`, `hasModifier`.
     pub fn has_modifier(self, a: u32, id: Identifier) -> bool {
         let at = self.find(a) else return false
-        return place_of(self.instances[at].modifiers, id) != none
+        return self.instances.view(|xs: List<Instance>| place_of(xs[at].modifiers, id) != none)
+    }
+
+    /// `removeModifier` on `a`'s instance, made where it isn't; returns whether one was removed.
+    pub fn remove_modifier(mut self, a: u32, id: Identifier) -> bool {
+        let at = self.instance(a) else return false
+        if not self.has_modifier(a, id) {
+            return false
+        }
+        var xs = self.instances.take_own()
+        let removed = xs[at].remove(id)
+        self.instances.put_own(xs)
+        if removed {
+            self.changed(a)
+        }
+        return removed
     }
 
     /// `removeModifier` on `a`'s instance, made where it isn't.
     pub fn take_off(mut self, a: u32, id: Identifier) {
-        let at = self.instance(a) else return
-        if self.instances[at].remove(id) {
-            self.changed(a)
-        }
+        _ = self.remove_modifier(a, id)
     }
 
     pub fn take_off_minecraft(mut self, a: u32, path: str) {
         let at = self.instance(a) else return
-        if self.instances[at].remove_minecraft(path) {
+        let present = self.instances.view(|xs: List<Instance>| {
+            var found = false
+            for m in xs[at].modifiers {
+                if m.id.namespace == "minecraft" and m.id.path == path {
+                    found = true
+                    break
+                }
+            }
+            found
+        })
+        if not present {
+            return
+        }
+        var xs = self.instances.take_own()
+        let removed = xs[at].remove_minecraft(path)
+        self.instances.put_own(xs)
+        if removed {
             self.changed(a)
         }
     }
@@ -813,8 +979,8 @@ impl Attributes {
         var out = List<Snapshot>()
         for a in self.to_sync {
             if let at = self.find(a) {
-                let i = self.instances[at].copy()
-                out.push(Snapshot { attribute: a, base: i.base, modifiers: i.modifiers.copy() })
+                let snap = self.instances.view(|xs: List<Instance>| Snapshot { attribute: a, base: xs[at].base, modifiers: xs[at].modifiers.copy() })
+                out.push(snap)
             }
         }
         self.to_sync.clear()
@@ -825,23 +991,27 @@ impl Attributes {
     /// `getSyncableAttributes` gives them, which a player coming to see a living entity is sent
     /// (CAL-155).
     pub fn syncable(self) -> List<Snapshot> {
-        var out = List<Snapshot>()
-        for i in self.instances {
-            if is_synced_attribute(i.attribute) {
-                out.push(Snapshot { attribute: i.attribute, base: i.base, modifiers: i.modifiers.copy() })
+        return self.instances.view(|xs: List<Instance>| {
+            var out = List<Snapshot>()
+            for i in xs {
+                if is_synced_attribute(i.attribute) {
+                    out.push(Snapshot { attribute: i.attribute, base: i.base, modifiers: i.modifiers.copy() })
+                }
             }
-        }
-        return out
+            out
+        })
     }
 
     /// `pack`, as `LivingEntity.addAdditionalSaveData` writes it under `attributes`: each
     /// instance made.
     pub fn pack(self) -> Tag {
-        var out = List<Tag>()
-        for i in self.instances {
-            out.push(i.pack())
-        }
-        return Tag.List(out)
+        return self.instances.view(|xs: List<Instance>| {
+            var out = List<Tag>()
+            for i in xs {
+                out.push(i.pack())
+            }
+            Tag.List(out)
+        })
     }
 
     /// `apply`, of `attributes` as `readAdditionalSaveData` reads it with
@@ -874,7 +1044,9 @@ impl Attributes {
                 }
             }
             let at = self.instance(attribute) else continue
-            self.instances[at].apply(base, modifiers)
+            var xs = self.instances.take_own()
+            xs[at].apply(base, modifiers)
+            self.instances.put_own(xs)
             self.changed(attribute)
         }
     }
@@ -1327,11 +1499,12 @@ pub fn attribute_command(attributes: mut Attributes, a: u32, action: AttributeAc
             return AttributeOutcome.Done(0.0, 1)
         },
         AttributeAction.Remove(id) => {
-            let at = attributes.instance(a) else return AttributeOutcome.NoAttribute
-            if not attributes.instances[at].remove(id) {
+            if attributes.instance(a) == none {
+                return AttributeOutcome.NoAttribute
+            }
+            if not attributes.remove_modifier(a, id) {
                 return AttributeOutcome.NoModifier
             }
-            attributes.changed(a)
             return AttributeOutcome.Done(0.0, 1)
         },
     }
