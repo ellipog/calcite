@@ -75,9 +75,10 @@ import server.log.{Entry}
 import server.pregen.{Holds}
 import server.sending.{PendingChunk, encode_chunk_packet}
 import server.entity_io.{EntityDone, EntityFlush, EntityJobs}
-import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, StructureIndex, Upgrade, held_start}
+import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_at}
 import storage.level.{VANILLA_FEATURES}
 import storage.world.{read_gzipped}
+import std.env.{variable}
 import std.fs.{is_file, read as read_file}
 import std.panic.{pop_context, push_context_values}
 import std.time.{Instant}
@@ -158,6 +159,7 @@ import world.goals.{Grazed}
 import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.natural.{SpawnLevel, StartAt, raw_brightness}
 import world.orientation.{Orientation, initial_orientation as initial_orientation_of, with_front_of}
+import server.listeners.{Listeners}
 import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{respawn_pos_in_cave_live, respawn_pos_live, standing_y_live}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
@@ -299,13 +301,14 @@ struct Columns {
     // in, `getBlockEntitiesPos`' as it found them before it promoted any, till that save
     // (CAL-1305).
     save_orders: OpenHashMap<i64, List<BlockPos>> = OpenHashMap<i64, List<BlockPos>>()
-    // The places of each chunk's block entities that listen for game events, a sculk sensor's,
-    // calibrated sensor's, shrieker's or catalyst's, `GameEventListener.Provider` (CAL-275), in
-    // the order vanilla registers them: as the chunk loaded, in its map's order, then each as it
-    // was added. A chunk whose block entities may have changed is `stale`, its list found again
-    // as it's next read, those still there kept in their order and new ones after.
-    listening: OpenHashMap<i64, List<BlockPos>> = OpenHashMap<i64, List<BlockPos>>()
-    stale: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The places of each chunk's block entities that listen for game events (CAL-275).
+    listeners: Listeners = Listeners {}
+    // The copies of the chunks set since they came, and of the saved block entities of each
+    // chunk's rest that has some, the last mob wave's columns shared, which the next wave's share
+    // again where the level's are as they were (CAL-1748). A chunk's go as it unloads, and all
+    // of them after a tick no wave ran in.
+    shared_live: OpenHashMap<i64, Shared<Chunk>> = OpenHashMap<i64, Shared<Chunk>>()
+    shared_rests: OpenHashMap<i64, SharedRestBlockEntities> = OpenHashMap<i64, SharedRestBlockEntities>()
     // The chunks read back since they came, whose listeners send their vibrations' particles
     // again, and the listeners, packed, that have (CAL-275).
     reload_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -319,12 +322,190 @@ struct Columns {
 // One immutable read set per mob wave sequence, never the level's IO,
 // distance manager, random stream or pointer-backed chunk read cache.
 pub struct MobTerrain {
-    columns: Columns
+    columns: TerrainColumns
     full: OpenHashSet<i64>
     biomes: OpenHashSet<i64>
-    light: OpenHashMap<i64, CompactLight>
+    light: OpenHashMap<i64, Shared<CompactLight>>
     flat: LightData?
     revision: u64
+}
+
+// A chunk's body as a mob wave reads it: a saved one's blocks, without its light or rest.
+enum SlotView {
+    Loading
+    Flat
+    Saved(Shared<Chunk>)
+}
+
+// The columns a mob wave reads (CAL-1748): what of the level's `Columns` its reads read, each
+// chunk's blocks and saved block entities shared, so making them again for the next wave copies
+// only the chunks set since, not all the level holds. A chunk set since it came is the copy
+// `share_live` last made of it, and a chunk's saved block entities the bytes its rest has them
+// in.
+struct TerrainColumns {
+    hopper_batch: HopperBatch? = none
+    slots: OpenHashMap<i64, SlotView> = OpenHashMap<i64, SlotView>()
+    flat: Chunk? = none
+    live: OpenHashMap<i64, Shared<Chunk>> = OpenHashMap<i64, Shared<Chunk>>()
+    rest_block_entities: OpenHashMap<i64, Shared<List<u8>>> = OpenHashMap<i64, Shared<List<u8>>>()
+    block_entities: Map<i64, OpenHashMap<BlockPos, Tag>> = Map<i64, OpenHashMap<BlockPos, Tag>>()
+    pending: OpenHashMap<i64, JavaHashMap<BlockPos, Tag>> = OpenHashMap<i64, JavaHashMap<BlockPos, Tag>>()
+    orders: OpenHashMap<i64, List<(i32, i32, i32)>> = OpenHashMap<i64, List<(i32, i32, i32)>>()
+    listeners: Listeners = Listeners {}
+}
+
+// The bytes of a rest's block entities a level last shared, and which rest they're of.
+struct SharedRestBlockEntities {
+    serial: u64
+    bytes: Shared<List<u8>>
+}
+
+impl TerrainColumns {
+    fn current_tag(self, pos: BlockPos, saved: Tag) -> Tag {
+        var out = saved.copy()
+        if let batch = self.hopper_batch {
+            batch.apply(pos, mut out)
+        }
+        return out
+    }
+
+    // As `Columns.held`.
+    fn held(self, k: i64, pos: BlockPos) -> Tag? {
+        if let entries = self.block_entities.find(k) {
+            let tag = entries.find(pos) else return none
+            return some(self.current_tag(pos, tag))
+        }
+        let bytes = self.rest_block_entities.find(k) else return none
+        return packed_block_entity_at(bytes.value, pos.x, pos.y, pos.z)
+    }
+
+    // As `Columns.block_entities_of`.
+    fn block_entities_of(self, k: i64) -> OpenHashMap<BlockPos, Tag> {
+        if self.block_entities.contains(k) {
+            var saved = self.block_entities[k].copy()
+            if let batch = self.hopper_batch {
+                if batch.cooldown > 0 {
+                    for (pos, _) in self.block_entities[k] {
+                        batch.apply(pos, mut saved[pos])
+                    }
+                }
+            }
+            return saved
+        }
+        return self.rest_map(k)
+    }
+
+    // As `Columns.rest_map`.
+    fn rest_map(self, k: i64) -> OpenHashMap<BlockPos, Tag> {
+        let saved = if let bytes = self.rest_block_entities.find(k) { packed_block_entities(bytes.value) } else { List<Tag>() }
+        if let order = self.orders.find(k) {
+            return ordered_block_entity_map(saved, order.copy())
+        }
+        return block_entity_map(saved)
+    }
+
+    // As `Columns.listener_set`.
+    fn listener_set(self, k: i64) -> OpenHashSet<BlockPos> {
+        var out = OpenHashSet<BlockPos>()
+        if let list = self.listeners.fresh(k) {
+            for pos in list {
+                out.insert(pos)
+            }
+            return out
+        }
+        let map = if self.block_entities.contains(k) { self.block_entities[k].copy() } else { self.rest_map(k) }
+        for (pos, saved) in map {
+            if listens(saved) {
+                out.insert(pos)
+            }
+        }
+        return out
+    }
+
+    // Each reads the chunk at `k`'s blocks, where they're here: its own copy if it was set since
+    // it came, else its body's, the flat world's for a flat one.
+
+    // As `Columns.height_at`.
+    fn height_at(self, k: i64, kind: i32, x: i32, z: i32) -> i32? {
+        if let c = self.live.find(k) {
+            return some(c.value.height(kind, x & 15, z & 15))
+        }
+        let slot = self.slots.find(k) else return none
+        match slot {
+            SlotView.Saved(c) => return some(c.value.height(kind, x & 15, z & 15)),
+            SlotView.Flat => {
+                if let f = self.flat {
+                    return some(f.height(kind, x & 15, z & 15))
+                }
+            },
+            SlotView.Loading => {},
+        }
+        return none
+    }
+
+    // As `Columns.fluids`.
+    fn fluids(self, k: i64, y0: i32, y1: i32) -> bool {
+        if let c = self.live.find(k) {
+            return chunk_fluid_sections(c.value, y0, y1)
+        }
+        let slot = self.slots.find(k) else return false
+        match slot {
+            SlotView.Saved(c) => return chunk_fluid_sections(c.value, y0, y1),
+            SlotView.Flat => {
+                if let f = self.flat {
+                    return chunk_fluid_sections(f, y0, y1)
+                }
+            },
+            SlotView.Loading => {},
+        }
+        return false
+    }
+
+    // As `Columns.state`.
+    fn state(self, k: i64, x: i32, y: i32, z: i32) -> u32? {
+        if let c = self.live.find(k) {
+            return some(c.value.block(x & 15, y, z & 15))
+        }
+        let slot = self.slots.find(k) else return none
+        match slot {
+            SlotView.Saved(c) => return some(c.value.block(x & 15, y, z & 15)),
+            SlotView.Flat => {
+                if let f = self.flat {
+                    return some(f.block(x & 15, y, z & 15))
+                }
+            },
+            SlotView.Loading => {},
+        }
+        return none
+    }
+
+    // The biome at `x`, `y`, `z` of the chunk at `k`, as `column_biome` reads a loaded one's.
+    fn biome_at(self, k: i64, x: i32, y: i32, z: i32) -> i32 {
+        if let c = self.live.find(k) {
+            return i32.wrap(c.value.biome_at(x & 15, y, z & 15))
+        }
+        let slot = self.slots.find(k) else return -1
+        match slot {
+            SlotView.Saved(c) => return i32.wrap(c.value.biome_at(x & 15, y, z & 15)),
+            SlotView.Flat => {
+                if let f = self.flat {
+                    return i32.wrap(f.biome_at(x & 15, y, z & 15))
+                }
+            },
+            SlotView.Loading => {},
+        }
+        return -1
+    }
+
+    // Whether the chunk at `k` is the flat world's, held and never set, as `flat_columns` asks.
+    fn flat_body(self, k: i64) -> bool {
+        if self.live.contains(k) {
+            return false
+        }
+        let slot = self.slots.find(k) else return false
+        let SlotView.Flat = slot else return false
+        return true
+    }
 }
 
 impl Columns {
@@ -334,17 +515,21 @@ impl Columns {
 
     fn put_live(mut self, k: i64, c: own Chunk) {
         self.invalidate_rtick()
+        // A chunk put in place of another is copied for the next mob wave, however it was made.
+        var put = c
+        put.mark_changed()
         if let idx = self.live_idx.get(k) {
-            self.live_chunks[idx] = c
+            self.live_chunks[idx] = put
             return
         }
         let idx = self.live_chunks.len()
-        self.live_chunks.push(c)
+        self.live_chunks.push(put)
         self.live_keys.push(k)
         self.live_idx.insert(k, idx)
     }
 
     fn remove_live(mut self, k: i64) -> Chunk? {
+        _ = self.shared_live.remove(k)
         let idx = self.live_idx.remove(k) else return none
         self.invalidate_rtick()
         let gone = self.live_chunks.swap_remove(idx)
@@ -369,8 +554,8 @@ impl Columns {
         }
     }
 
-    fn refresh_rtick_live(mut self, k: i64, idx: usize) {
-        self.flush_hoppers()
+    fn refresh_rtick_live(mut self, k: i64, idx: usize) -> bool {
+        let flushed = self.flush_hoppers()
         if self.rtick_kind == RTICK_LIVE and self.rtick_key == k {
             let n = self.live_chunks[idx].section_count()
             self.rtick_live_idx = idx
@@ -378,6 +563,7 @@ impl Columns {
         } else {
             self.invalidate_rtick_at(k)
         }
+        return flushed
     }
 
     fn rtick_block(self, x: i32, y: i32, z: i32) -> u32 {
@@ -551,15 +737,16 @@ impl Columns {
 
     // Puts in the body of the column at `k`, its rest in with the others.
     fn put(mut self, k: i64, given: own Body) {
-        self.flush_hoppers()
+        _ = self.flush_hoppers()
         self.invalidate_rtick()
         _ = self.remove_live(k)
+        _ = self.shared_rests.remove(k)
         _ = self.block_entities.remove(k)
         _ = self.pending.remove(k)
         self.clear_chunk_hoppers_held(k)
         self.clear_chunk_hoppers_pending(k)
         _ = self.orders.remove(k)
-        self.stale.insert(k)
+        self.listeners.mark_stale(k)
         self.reload_chunks.insert(k)
         if not self.reloaded.is_empty() {
             var again = List<i64>()
@@ -609,9 +796,10 @@ impl Columns {
     // were saved (CAL-913).
     fn take(mut self, k: i64) -> Body? {
         let gone = self.slots.remove(k) else return none
-        self.flush_hoppers()
+        _ = self.flush_hoppers()
         self.invalidate_rtick()
         let rest = self.rests.take(k)
+        _ = self.shared_rests.remove(k)
         let changed = self.remove_live(k)
         let entities = self.block_entities.remove(k)
         _ = self.orders.remove(k)
@@ -619,8 +807,7 @@ impl Columns {
         let waiting = self.pending.remove(k)
         self.clear_chunk_hoppers_held(k)
         self.clear_chunk_hoppers_pending(k)
-        _ = self.listening.remove(k)
-        self.stale.remove(k)
+        self.listeners.forget(k)
         self.reload_chunks.remove(k)
         match gone {
             Body.Saved(s) => {
@@ -690,11 +877,12 @@ impl Columns {
 
     // Fold the live clock and transfer count back into the tag map before
     // any outside writer, or before resuming the individual tickers.
-    fn flush_hoppers(mut self) {
-        let batch = self.hopper_batch.take() else return
+    fn flush_hoppers(mut self) -> bool {
+        let batch = self.hopper_batch.take() else return false
         for (pos, direction) in batch.roles {
             batch.write(direction, mut self.block_entities[pos.chunk().pack()][pos])
         }
+        return true
     }
 
     // The chunk at `k`'s map made from those its rest saved: in the order its `ProtoChunk`'s map
@@ -709,67 +897,72 @@ impl Columns {
 
     // Hydrates the chunk at `k`'s decoded block-entity map from its packed rest once on read
     // without marking listener caches stale or dirtying the chunk (Issue #32).
-    fn ensure_block_entities(mut self, k: i64) {
+    fn ensure_block_entities(mut self, k: i64) -> bool {
         if not self.block_entities.contains(k) and self.rests.has_block_entities(k) {
             self.block_entities.insert(k, self.rest_map(k))
+            return true
         }
+        return false
     }
 
     // Makes the chunk at `k`'s map of its block entities its own, from those its rest saved, if it
     // isn't yet, for a block set to change; its listeners found again as they're next read.
-    fn own_block_entities(mut self, k: i64) {
-        self.flush_hoppers()
-        self.prepare_block_entities(k)
+    fn own_block_entities(mut self, k: i64) -> bool {
+        let flushed = self.flush_hoppers()
+        let owned = self.prepare_block_entities(k)
+        return flushed or owned
     }
 
-    fn prepare_block_entities(mut self, k: i64) {
-        self.stale.insert(k)
+    fn prepare_block_entities(mut self, k: i64) -> bool {
+        self.listeners.mark_stale(k)
         if not self.block_entities.contains(k) {
             self.block_entities.insert(k, self.rest_map(k))
+            return true
         }
+        return false
     }
 
     // The places of the chunk at `k`'s block entities that listen for game events, in the order
     // vanilla registers them (CAL-275).
     fn listeners_of(mut self, k: i64) -> List<BlockPos> {
-        if self.listening.contains(k) and not self.stale.contains(k) {
-            return self.listening[k].copy()
+        if let list = self.listeners.fresh(k) {
+            return list
         }
-        var now = OpenHashSet<BlockPos>()
         var order = List<BlockPos>()
         if self.block_entities.contains(k) {
             for (pos, saved) in self.block_entities[k] {
                 if listens(saved) {
-                    now.insert(pos)
                     order.push(pos)
                 }
             }
         } else {
             for (pos, saved) in self.rest_map(k) {
                 if listens(saved) {
-                    now.insert(pos)
                     order.push(pos)
                 }
             }
         }
-        var kept = List<BlockPos>()
-        var had = OpenHashSet<BlockPos>()
-        if self.listening.contains(k) {
-            for pos in self.listening[k] {
-                if now.contains(pos) {
-                    kept.push(pos)
-                    had.insert(pos)
-                }
+        return self.listeners.found(k, order)
+    }
+
+    // The places `listeners_of` would give for the chunk at `k`, as a set, without finding them
+    // again: what the mob waves read of a chunk's listeners, which only ask whether one is near
+    // (CAL-1748).
+    fn listener_set(self, k: i64) -> OpenHashSet<BlockPos> {
+        var out = OpenHashSet<BlockPos>()
+        if let list = self.listeners.fresh(k) {
+            for pos in list {
+                out.insert(pos)
+            }
+            return out
+        }
+        let map = if self.block_entities.contains(k) { self.block_entities[k].copy() } else { self.rest_map(k) }
+        for (pos, saved) in map {
+            if listens(saved) {
+                out.insert(pos)
             }
         }
-        for pos in order {
-            if not had.contains(pos) {
-                kept.push(pos)
-            }
-        }
-        self.stale.remove(k)
-        self.listening.insert(k, kept.copy())
-        return kept
+        return out
     }
 }
 
@@ -1390,6 +1583,9 @@ pub struct Level {
     terrain: Shared<MobTerrain>? = none
     terrain_revision: u64 = 0
     pub terrain_builds: usize = 0
+    /// Whether each mob wave's columns are checked against the level's as each wave reads them,
+    /// made or kept, panicking where they differ; initialized from `CALCITE_CHECK_TERRAIN`.
+    pub check_terrain: bool = false
     /// Whether the game event being posted had the chunks within its reach asked for where it was
     /// raised, in its entity's move, as `GameEventDispatcher.post` asks for them there, so posting
     /// it here asks nothing more of the chunk cache (CAL-542).
@@ -1448,6 +1644,7 @@ pub struct Level {
     // (CAL-1099).
     makes_terrain: bool = false
     generator: Generator? = none
+    pending_gen_time: GenTime? = none
     // Replaying, the terrain its log handed it that its generator hasn't made yet, and the IDs of
     // the providers the replay selected for the dimension (CAL-1689).
     terrain_tape: TerrainTape? = none
@@ -1622,7 +1819,7 @@ pub struct Level {
     // The chunks whose light is wanted, for their packets, each with the ask that wanted it, from
     // which light gives it; and the light given, stored compactly (uniform 0xFF sky layers = 0 B).
     watching: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
-    light_data: OpenHashMap<i64, CompactLight> = OpenHashMap<i64, CompactLight>()
+    light_data: OpenHashMap<i64, Shared<CompactLight>> = OpenHashMap<i64, Shared<CompactLight>>()
     // The chunks that went to be saved once light gives the light they had, in the order they
     // went, how many each has waiting, and the reads of them that wait for those saves.
     saving: Deque<(i64, Whole)> = Deque<(i64, Whole)>()
@@ -2261,6 +2458,17 @@ pub const PORTAL_RADIUS: i32 = 3
 /// (CAL-69).
 pub const VERSION_SHIFT: u64 = 56
 
+/// Whether `CALCITE_CHECK_TERRAIN`'s value turns the mob waves' terrain check on: unset, empty
+/// and `0` are off, anything else on (CAL-1748).
+pub fn parse_check_terrain(raw: String?) -> bool {
+    let value = raw else return false
+    return not value.is_empty() and value != "0"
+}
+
+fn terrain_check_env() -> bool {
+    return parse_check_terrain(variable("CALCITE_CHECK_TERRAIN"))
+}
+
 impl Level {
     /// A world whose player tickets reach `view` chunks and whose simulation distance is
     /// `simulation`, as the chunk map sets them, which reads nothing until it's opened. Its
@@ -2272,16 +2480,38 @@ impl Level {
         dm.update_simulation_distance(simulation)
         let fetched_starts_rx = Receiver<(ChunkPos, Tag?)>()
         let fetched_starts_tx = fetched_starts_rx.sender()
-        return Level { dm: dm, asked_chunks: ChunkReads.new(), random_slot: [TapedRandom.new(0)], fetched_starts_rx: fetched_starts_rx, fetched_starts_tx: fetched_starts_tx }
+        return Level { dm: dm, asked_chunks: ChunkReads.new(), check_terrain: terrain_check_env(), random_slot: [TapedRandom.new(0)], fetched_starts_rx: fetched_starts_rx, fetched_starts_tx: fetched_starts_tx }
+    }
+
+    fn flush_hoppers(mut self) {
+        if self.columns.flush_hoppers() {
+            self.terrain_revision += 1
+        }
     }
 
     pub fn mob_terrain(mut self, previous: own Shared<MobTerrain>?) -> Shared<MobTerrain> {
         if let old = previous {
             if old.value.revision == self.terrain_revision {
+                // Kept as the revision hasn't moved: checked all the same, so a change that
+                // didn't move it shows.
+                if self.check_terrain {
+                    self.check_mob_terrain(old.value, "kept")
+                }
                 return old
             }
         }
         self.terrain_builds += 1
+        let columns = self.terrain_columns()
+        let (full, biomes) = self.terrain_sets()
+        let made = Shared(MobTerrain { columns: columns, full: full, biomes: biomes, light: self.light_data.copy(), flat: self.flat_light.copy(), revision: self.terrain_revision })
+        if self.check_terrain {
+            self.check_mob_terrain(made.value, "made")
+        }
+        return made
+    }
+
+    // The chunks a mob wave takes as full, and those whose biomes it reads from their bodies.
+    fn terrain_sets(self) -> (OpenHashSet<i64>, OpenHashSet<i64>) {
         var full = self.full_chunks.copy()
         var biomes = self.init_bodies.copy()
         for (k, _) in self.columns.slots {
@@ -2292,7 +2522,243 @@ impl Level {
                 biomes.insert(k)
             }
         }
-        return Shared(MobTerrain { columns: self.columns.copy(), full: full, biomes: biomes, light: self.light_data.copy(), flat: self.flat_light.copy(), revision: self.terrain_revision })
+        return (full, biomes)
+    }
+
+    /// Lets go of the mob waves' shared chunks and block entities if none were made since this
+    /// was last asked, as the waves have stopped, the players come together (CAL-1748).
+    pub fn let_go_of_idle_terrain(mut self) {
+        if self.terrain_builds == 0 {
+            self.columns.shared_live.clear()
+            self.columns.shared_rests.clear()
+        }
+        self.terrain_builds = 0
+    }
+
+    /// For tests: the revision the mob waves' terrain is kept by while it doesn't move (CAL-1748).
+    pub fn mob_terrain_revision(self) -> u64 {
+        return self.terrain_revision
+    }
+
+    /// For tests: makes the mob waves' terrain, then reads the listeners of the chunk at
+    /// `x`, `z` as a game event posted there does, which finds a stale chunk's again without
+    /// moving the revision, then keeps the terrain as the next wave does. Gives whether the
+    /// terrain made held the chunk as stale, whether the next wave kept it, and whether a wave
+    /// finds a catalyst near `x`, `y`, `z` in the kept terrain and in one made after the read
+    /// (CAL-1748).
+    pub fn catalyst_after_listener_read(mut self, x: f64, y: f64, z: f64) -> (bool, bool, bool, bool) {
+        let k = ChunkPos { x: i32.saturate(x.floor()) >> 4, z: i32.saturate(z.floor()) >> 4 }.pack()
+        let made = self.mob_terrain(none)
+        let was_stale = made.value.columns.listeners.fresh(k) == none
+        let builds = self.terrain_builds
+        _ = self.columns.listeners_of(k)
+        let kept = self.mob_terrain(some(made))
+        let was_kept = self.terrain_builds == builds
+        let fresh = self.mob_terrain(none)
+        var in_kept = Box(Level.new(0, 0))
+        self.mob_view(mut in_kept, kept)
+        var in_fresh = Box(Level.new(0, 0))
+        self.mob_view(mut in_fresh, fresh)
+        return (was_stale, was_kept, in_kept.value.has_catalyst_near(x, y, z), in_fresh.value.has_catalyst_near(x, y, z))
+    }
+
+    /// For tests: makes a mob terrain before reading the block entity at `(bx, by, bz)` (which
+    /// promotes a pending block entity, as `/data get block` does), then asks `mob_terrain` for
+    /// the next wave's snapshot. Gives whether the previous snapshot was kept, and whether a
+    /// catalyst near `(x, y, z)` is found in the next wave's terrain and in a fresh one (CAL-1748).
+    pub fn catalyst_after_block_entity_read(mut self, x: f64, y: f64, z: f64, bx: i32, by: i32, bz: i32) -> (bool, bool, bool) {
+        let made = self.mob_terrain(none)
+        let builds = self.terrain_builds
+        _ = self.read_block_entity_at(bx, by, bz)
+        let next = self.mob_terrain(some(made))
+        let was_kept = self.terrain_builds == builds
+        let fresh = self.mob_terrain(none)
+        var in_next = Box(Level.new(0, 0))
+        self.mob_view(mut in_next, next)
+        var in_fresh = Box(Level.new(0, 0))
+        self.mob_view(mut in_fresh, fresh)
+        return (was_kept, in_next.value.has_catalyst_near(x, y, z), in_fresh.value.has_catalyst_near(x, y, z))
+    }
+
+    /// The set chunks and rests' block entities the mob waves' columns hold shared between
+    /// waves, and about how many bytes they hold that the level doesn't share with them: each
+    /// chunk's heightmaps and the sections it holds that the chunk has set since, and the rests'
+    /// block entities (CAL-1748).
+    pub fn terrain_shares(self) -> (usize, usize, u64) {
+        var bytes = 0u64
+        for (k, c) in self.columns.shared_live {
+            let i = self.columns.live_idx.get(k) else continue
+            bytes += c.value.bytes_apart_from(self.columns.live_chunks[i])
+        }
+        for (_, r) in self.columns.shared_rests {
+            bytes += u64(r.bytes.value.len())
+        }
+        return (self.columns.shared_live.len(), self.columns.shared_rests.len(), bytes)
+    }
+
+    // The columns a mob wave reads, the level's as they are now (CAL-1748). A chunk set since it
+    // came is copied again only if it's changed since the last wave's were made, its own sections
+    // shared first, so the copy counts them rather than copying their blocks, and a section set
+    // after is copied once, as a snapshot's are (D331); a rest's block entities are copied once
+    // for each rest kept.
+    fn terrain_columns(mut self) -> TerrainColumns {
+        var live = OpenHashMap<i64, Shared<Chunk>>()
+        for i in 0..self.columns.live_chunks.len() {
+            let k = self.columns.live_keys[i]
+            let changed = self.columns.live_chunks[i].take_changed()
+            if changed or not self.columns.shared_live.contains(k) {
+                self.columns.live_chunks[i].share_own()
+                live.insert(k, Shared(self.columns.live_chunks[i].copy()))
+            } else {
+                live.insert(k, self.columns.shared_live[k].copy())
+            }
+        }
+        self.columns.shared_live = live.copy()
+        var rests = OpenHashMap<i64, Shared<List<u8>>>()
+        var kept = OpenHashMap<i64, SharedRestBlockEntities>()
+        for k in self.columns.rests.with_block_entities() {
+            let serial = self.columns.rests.serial(k) else continue
+            var bytes: Shared<List<u8>>? = none
+            if let was = self.columns.shared_rests.find(k) {
+                if was.serial == serial {
+                    bytes = some(was.bytes.copy())
+                }
+            }
+            if bytes == none {
+                let made = self.columns.rests.block_entity_bytes(k) else continue
+                bytes = some(Shared(made))
+            }
+            let b = bytes!
+            rests.insert(k, b.copy())
+            kept.insert(k, SharedRestBlockEntities { serial: serial, bytes: b })
+        }
+        self.columns.shared_rests = kept
+        var slots = OpenHashMap<i64, SlotView>()
+        for (k, held) in self.columns.slots {
+            match held {
+                Body.Loading => slots.insert(k, SlotView.Loading),
+                Body.Flat => slots.insert(k, SlotView.Flat),
+                Body.Saved(s) => slots.insert(k, SlotView.Saved(s.chunk.copy())),
+            }
+        }
+        var flat: Chunk? = none
+        if let f = self.columns.flat {
+            flat = some(f.chunk.copy())
+        }
+        return TerrainColumns { hopper_batch: self.columns.hopper_batch.copy(), slots: slots, flat: flat, live: live, rest_block_entities: rests, block_entities: self.columns.block_entities.copy(), pending: self.columns.pending.copy(), orders: self.columns.orders.copy(), listeners: self.columns.listeners.copy() }
+    }
+
+    // Panics where what a mob wave reads, `t`, as it was `how` (made or kept), differs from the
+    // level as it is (CAL-1748): its columns, as `check_terrain_columns` checks them, the chunks
+    // it takes as full and reads biomes from, and the light.
+    fn check_mob_terrain(self, t: MobTerrain, how: str) {
+        if t.revision != self.terrain_revision {
+            panic("mob terrain {how} at revision {t.revision}, the level's {self.terrain_revision}")
+        }
+        self.check_terrain_columns(t.columns, how)
+        let (full, biomes) = self.terrain_sets()
+        if t.full != full {
+            panic("mob terrain {how} has {t.full.len()} chunks full, the level {full.len()}")
+        }
+        if t.biomes != biomes {
+            panic("mob terrain {how} reads the biomes of {t.biomes.len()} bodies, the level {biomes.len()}")
+        }
+        if t.light.len() != self.light_data.len() {
+            panic("mob terrain {how} has the light of {t.light.len()} chunks, the level {self.light_data.len()}")
+        }
+        for (k, l) in self.light_data {
+            let got = t.light.find(k) else panic("mob terrain {how} is missing the light of {unpacked(k)}")
+            if got.value != l.value {
+                panic("mob terrain {how} has the light of {unpacked(k)} as it isn't")
+            }
+        }
+        if t.flat != self.flat_light {
+            panic("mob terrain {how} has the flat chunk's light as it isn't")
+        }
+    }
+
+    // Panics where `columns`, as `terrain_columns` made them, differ from the level's own: a
+    // set chunk's copy, a saved or flat body, the block entities each chunk has (its own, its
+    // rest's or waiting, a hopper's cooldown applied), or which listen (CAL-1748).
+    fn check_terrain_columns(self, columns: TerrainColumns, how: str) {
+        if columns.slots.len() != self.columns.slots.len() {
+            panic("mob terrain {how} has {columns.slots.len()} columns, the level {self.columns.slots.len()}")
+        }
+        for (k, held) in self.columns.slots {
+            let got = columns.slots.find(k) else panic("mob terrain {how} is missing the column {unpacked(k)}")
+            let same = match held {
+                Body.Loading => match got {
+                    SlotView.Loading => true,
+                    _ => false,
+                },
+                Body.Flat => match got {
+                    SlotView.Flat => true,
+                    _ => false,
+                },
+                Body.Saved(s) => match got {
+                    SlotView.Saved(c) => c.value.same_as(s.chunk.value),
+                    _ => false,
+                },
+            }
+            if not same {
+                panic("mob terrain {how} has the body of {unpacked(k)} as it isn't")
+            }
+            if columns.block_entities_of(k) != self.columns.block_entities_of(k) {
+                panic("mob terrain {how} has the block entities of {unpacked(k)} as they aren't")
+            }
+        }
+        let flat_same = if let f = self.columns.flat {
+            if let c = columns.flat { c.same_as(f.chunk) } else { false }
+        } else {
+            columns.flat == none
+        }
+        if not flat_same {
+            panic("mob terrain {how} has the flat chunk as it isn't")
+        }
+        if columns.hopper_batch != self.columns.hopper_batch {
+            panic("mob terrain {how} has the hoppers' batch as it isn't")
+        }
+        if columns.block_entities != self.columns.block_entities {
+            panic("mob terrain {how} has the chunks' own block entities as they aren't")
+        }
+        if columns.pending != self.columns.pending {
+            panic("mob terrain {how} has the waiting block entities as they aren't")
+        }
+        if columns.orders != self.columns.orders {
+            panic("mob terrain {how} has the block entities' orders as they aren't")
+        }
+        // A read of a stale chunk's listeners finds them again and keeps them, which changes no
+        // block and moves no revision, so a kept terrain can still hold the chunk as stale. The
+        // waves only ask whether a listener is near, so each column's are compared as the set a
+        // read finds, where the two hold them differently; elsewhere both find them from the same
+        // block entities, which are compared above and below.
+        for k in columns.listeners.differ(self.columns.listeners) {
+            if columns.listener_set(k) != self.columns.listener_set(k) {
+                panic("mob terrain {how} has the listeners of {unpacked(k)} as they aren't")
+            }
+        }
+        if columns.live.len() != self.columns.live_chunks.len() {
+            panic("mob terrain {how} has {columns.live.len()} chunks set, the level {self.columns.live_chunks.len()}")
+        }
+        for i in 0..self.columns.live_chunks.len() {
+            let k = self.columns.live_keys[i]
+            let c = columns.live.find(k) else panic("mob terrain {how} is missing the set chunk {unpacked(k)}")
+            if not c.value.same_as(self.columns.live_chunks[i]) {
+                panic("mob terrain {how} has the set chunk {unpacked(k)} as it isn't")
+            }
+        }
+        var with: usize = 0
+        for k in self.columns.rests.with_block_entities() {
+            let want = self.columns.rests.block_entity_bytes(k) else continue
+            with += 1
+            let got = columns.rest_block_entities.find(k) else panic("mob terrain {how} is missing the saved block entities of {unpacked(k)}")
+            if got.value != want {
+                panic("mob terrain {how} has the saved block entities of {unpacked(k)} as they aren't")
+            }
+        }
+        if columns.rest_block_entities.len() != with {
+            panic("mob terrain {how} has the saved block entities of {columns.rest_block_entities.len()} chunks, the level {with}")
+        }
     }
 
     // Worker views live only within a player cut. Eligibility and inhabited
@@ -2427,6 +2893,7 @@ impl Level {
     /// spawning, which reads it (D317).
     pub fn set_flat_light(mut self, light: own LightData) {
         self.flat_light = some(light)
+        self.terrain_revision += 1
     }
 
     /// How many chunks the natural spawn counter counts, `getNaturalSpawnChunkCount`, which the
@@ -2573,17 +3040,17 @@ impl Level {
         let k = pos.pack()
         if let t = self.terrain {
             if let ld = t.value.light.find(k) {
-                return compact_light_value(ld, sky, self.min_section, self.sections, x, y, z)
+                return compact_light_value(ld.value, sky, self.min_section, self.sections, x, y, z)
             }
             if let flat = t.value.flat {
-                if flat_columns(t.value.columns, pos) {
+                if flat_terrain(t.value.columns, pos) {
                     return light_value(flat, sky, self.min_section, self.sections, x, y, z)
                 }
             }
             return if sky { 15 } else { 0 }
         }
         if let ld = self.light_data.find(k) {
-            return compact_light_value(ld, sky, self.min_section, self.sections, x, y, z)
+            return compact_light_value(ld.value, sky, self.min_section, self.sections, x, y, z)
         }
         if self.flat_around(pos) {
             if let f = self.flat_light {
@@ -2598,6 +3065,7 @@ impl Level {
     pub fn ground(mut self, flat: own FlatChunk) {
         self.columns.invalidate_rtick()
         self.columns.flat = some(flat)
+        self.terrain_revision += 1
     }
 
     /// Reads chunks from now on, made with `context`: through `jobs`, the IO thread and chunk
@@ -2608,6 +3076,7 @@ impl Level {
     pub fn open(mut self, jobs: own ChunkJobs?, context: own ChunkContext, gen: own GenSetup?) {
         self.columns.invalidate_rtick()
         self.opened = true
+        self.terrain_revision += 1
         self.kept_ticking_on = false
         self.kept_ticking_gen = 0
         self.block_ticking_dirty = true
@@ -4856,7 +5325,7 @@ impl Level {
                 self.mark_again(k, bits)
                 continue
             }
-            out.push(LightChanges { chunk: pos, light: compact_light_part(self.light_data[k], bits) })
+            out.push(LightChanges { chunk: pos, light: compact_light_part(self.light_data[k].value, bits) })
         }
         return out
     }
@@ -5405,7 +5874,7 @@ impl Level {
     /// block set tells nothing around it (D326), and a chunk that comes to tick waits to be
     /// post-processed until it's given them (D329).
     pub fn set_env(mut self, env: own Env) {
-        self.columns.flush_hoppers()
+        self.flush_hoppers()
         self.cooking_examples.clear()
         self.env = some(Shared(env))
         // The points of interest of the chunks that came before, in the order they came.
@@ -5441,7 +5910,7 @@ impl Level {
     /// where it hasn't been given them.
     pub fn retagged(mut self, facts: Facts) {
         let held = self.env.take() else return
-        self.columns.flush_hoppers()
+        self.flush_hoppers()
         self.cooking_examples.clear()
         var env = held.value.copy()
         env.facts = facts.copy()
@@ -5802,7 +6271,7 @@ impl Level {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
         self.idle_tickers.remove(pos.pack())
-        self.columns.own_block_entities(k)
+        _ = self.columns.own_block_entities(k)
         // Read from its tag, its vibration's particle's sent again (CAL-275).
         self.columns.reloaded.remove(pos.pack())
         // A new test block's not triggered (CAL-376), nor has a new trial spawner rolled what it
@@ -5982,7 +6451,7 @@ impl Level {
                     if let ok(moded) = f.with_name(now, String("mode"), String(mode)) {
                         if moded != now {
                             _ = self.set_block(x, y, z, moded, 2)
-                            self.columns.own_block_entities(k)
+                            _ = self.columns.own_block_entities(k)
                             self.columns.block_entities[k].insert(pos, Tag.Compound(after.copy()))
                         }
                     }
@@ -6577,7 +7046,16 @@ impl Level {
     fn block_biome_loaded(self, x: i32, y: i32, z: i32) -> i32 {
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
         if let t = self.terrain {
-            return self.column_biome(t.value.columns, pos, x, y, z, t.value.full.contains(pos.pack()) or t.value.biomes.contains(pos.pack()))
+            let k = pos.pack()
+            if t.value.full.contains(k) or t.value.biomes.contains(k) {
+                return t.value.columns.biome_at(k, x, y, z)
+            }
+            if not self.makes_terrain {
+                if let f = t.value.columns.flat {
+                    return i32.wrap(f.biome_at(x & 15, y, z & 15))
+                }
+            }
+            return -1
         }
         return self.column_biome(self.columns, pos, x, y, z, self.full(pos) or self.in_region(pos) or self.init_bodies.contains(pos.pack()) or self.border_body(pos.pack()))
     }
@@ -8262,7 +8740,7 @@ impl Level {
 
     /// A registry reload can change item limits between two transfers.
     pub fn replace_loot(mut self, fresh: own Shared<Loot>?) {
-        self.columns.flush_hoppers()
+        self.flush_hoppers()
         self.cooking_examples.clear()
         self.simple_drop_cache.clear()
         self.simple_drop_ok.clear()
@@ -8307,6 +8785,7 @@ impl Level {
         let Tag.Compound(tags) = mut self.columns.block_entities[k][pos] else return false
         tags["lit_time_remaining"] = Tag.Int(lit - 1)
         tags["cooking_time_spent"] = Tag.Int(timer + 1)
+        self.terrain_revision += 1
         return true
     }
 
@@ -8461,6 +8940,7 @@ impl Level {
         }
         if pass.cooldown > 1 {
             pass.cooldown -= 1
+            self.terrain_revision += 1
             return true
         }
         if pass.cooldown == 1 {
@@ -8476,7 +8956,7 @@ impl Level {
             pass.moved += 1
             pass.left -= 1
             for k in pass.chunks {
-                self.columns.stale.insert(k)
+                self.columns.listeners.mark_stale(k)
                 self.touched(k)
             }
         }
@@ -8528,7 +9008,7 @@ impl Level {
                     continue
                 }
                 self.columns.hopper_batch = some(pass)
-                self.columns.flush_hoppers()
+                self.flush_hoppers()
             }
             let t = self.tickers[i]
             i += 1
@@ -8571,7 +9051,9 @@ impl Level {
             self.ticker_framed = true
             // Hydrate decoded block entities for this chunk once so ticking block entities do
             // O(1) map lookups instead of re-decoding packed NBT every tick (Issue #32).
-            self.columns.ensure_block_entities(chunk_k)
+            if self.columns.ensure_block_entities(chunk_k) {
+                self.terrain_revision += 1
+            }
             let be_t0 = self.be_now()
             if ticker == HOPPER_TICKER {
                 let had = self.dropped.len()
@@ -8765,7 +9247,7 @@ impl Level {
             }
         }
         if not self.removed_tickers.is_empty() {
-            self.columns.flush_hoppers()
+            self.flush_hoppers()
             var kept = List<Ticker>()
             kept.reserve(self.tickers.len() - self.removed_tickers.len())
             var next = 0usize
@@ -8780,7 +9262,10 @@ impl Level {
             self.removed_tickers.clear()
         }
         if runs and self.columns.hopper_batch == none and self.batch_ticked == none and self.can_batch_hoppers() {
-            self.columns.hopper_batch = self.hopper_pass(f)
+            if let pass = self.hopper_pass(f) {
+                self.columns.hopper_batch = some(pass)
+                self.terrain_revision += 1
+            }
         }
         self.ticker_at = 0
         self.ticking_entities = false
@@ -9001,7 +9486,7 @@ impl Level {
     }
 
     fn bind_ticker(mut self, p: i64, id: u64, ticker: i32) {
-        self.columns.flush_hoppers()
+        self.flush_hoppers()
         if let old = self.bindings.get(p) {
             if old.ticker == HOPPER_TICKER {
                 self.hopper_pos_set.remove(p)
@@ -9014,7 +9499,7 @@ impl Level {
     }
 
     fn remove_binding(mut self, p: i64) {
-        self.columns.flush_hoppers()
+        self.flush_hoppers()
         let old = self.bindings.remove(p) else return
         if old.ticker == HOPPER_TICKER {
             self.hopper_pos_set.remove(p)
@@ -10719,9 +11204,11 @@ impl Level {
             self.hopper_pos_set.contains(pos.pack()) or batch.roles.contains(pos)
         } else { false }
         if involved {
-            self.columns.flush_hoppers()
+            self.flush_hoppers()
         }
-        self.columns.prepare_block_entities(k)
+        if self.columns.prepare_block_entities(k) {
+            self.terrain_revision += 1
+        }
     }
 
     // Whether the block entity saved as `t` at `pos` is a listener whose data doesn't read, kept
@@ -10830,6 +11317,7 @@ impl Level {
         let shared = some_env else return
         let Env { facts: f, sky_light: sky, .. } = shared.value
         let t = self.columns.pending[k].remove(pos) ?? Tag.End
+        self.terrain_revision += 1
         self.columns.unmark_pending_hopper(k, pos)
         let dummy = is_dummy(t)
         if self.columns.pending[k].is_empty() {
@@ -10852,7 +11340,7 @@ impl Level {
             self.report(m)
         }
         let made = promoted else return
-        self.columns.own_block_entities(k)
+        _ = self.columns.own_block_entities(k)
         self.columns.set_held_hopper(k, pos, is_hopper_tag(made))
         self.columns.block_entities[k].insert(pos, made.copy())
         // One made afresh of a `DUMMY` has new vibration data, its particle not sent again; one
@@ -10882,7 +11370,9 @@ impl Level {
         for pos in self.waiting_places(k) {
             self.promote_waiting(k, pos, true)
         }
-        _ = self.columns.pending.remove(k)
+        if self.columns.pending.remove(k) != none {
+            self.terrain_revision += 1
+        }
         self.columns.clear_chunk_hoppers_pending(k)
     }
 
@@ -10945,7 +11435,11 @@ impl Level {
         _ = self.trial_dispensing.remove(pos.pack())
         _ = self.vault_fails.remove(pos.pack())
         self.remove_binding(pos.pack())
-        if effects { self.own_block_entity(k, pos) } else { self.columns.own_block_entities(k) }
+        if effects {
+            self.own_block_entity(k, pos)
+        } else if self.columns.own_block_entities(k) {
+            self.terrain_revision += 1
+        }
         if not self.columns.block_entities[k].contains(pos) {
             return
         }
@@ -10955,7 +11449,9 @@ impl Level {
                 self.emptied_openers.push(opened)
             }
             self.pre_remove_side_effects(saved, pos, old)
-            self.columns.own_block_entities(k)
+            if self.columns.own_block_entities(k) {
+                self.terrain_revision += 1
+            }
             if not self.columns.block_entities[k].contains(pos) {
                 return
             }
@@ -10966,6 +11462,7 @@ impl Level {
         self.set_removed(removed, pos, old)
         _ = self.columns.block_entities[k].remove(pos)
         self.columns.unmark_held_hopper(k, pos)
+        self.terrain_revision += 1
     }
 
     // `BlockEntity.setRemoved` of the block entity of the kind `kind` at `pos`, of the block
@@ -11259,6 +11756,7 @@ impl Level {
             self.lines.push(Entry.warn("Found mismatched block entity @ BlockPos\{x={pos.x}, y={pos.y}, z={pos.z}\}: type = {old_kind}, state = {f.codec.java_text(state)}"))
             _ = self.columns.block_entities[k].remove(pos)
             self.columns.unmark_held_hopper(k, pos)
+            self.terrain_revision += 1
             _ = self.container_openers.remove(pos.pack())
         }
         self.forget_unsaved(pos.pack())
@@ -11274,6 +11772,7 @@ impl Level {
         self.columns.reloaded.insert(pos.pack())
         self.columns.set_held_hopper(k, pos, kind == "minecraft:hopper")
         self.columns.block_entities[k].insert(pos, made_block_entity(kind, made, pos))
+        self.terrain_revision += 1
         // A new trial spawner hasn't made its display entity (CAL-747) or rolled what it dispenses
         // (CAL-1332), nor a new vault told
         // anyone their key was wrong (CAL-1073).
@@ -11507,7 +12006,7 @@ impl Level {
         if not self.light_data.contains(k) {
             return none
         }
-        return some(self.light_data[k].to_wire())
+        return some(self.light_data[k].value.to_wire())
     }
 
     /// Hands what's to be read to the IO thread, and what light's to be told to its thread.
@@ -12098,6 +12597,7 @@ impl Level {
         // nothing's registered (CAL-913).
         self.promote_for_save(k, false)
         if let gone = self.columns.take(k) {
+            self.terrain_revision += 1
             _ = self.came_at.remove(k)
             // `ChunkMap.save` flushes its points of interest first (CAL-960).
             self.flush_pois(k)
@@ -12601,7 +13101,7 @@ impl Level {
                     }
                 }
                 if self.light_data.contains(k) {
-                    made.light = some(self.light_data[k].to_wire())
+                    made.light = some(self.light_data[k].value.to_wire())
                 } else if self.flat_around(ChunkPos { x: cx + dx, z: cz + dz }) {
                     if let fl = self.flat_light {
                         made.light = some(fl.copy())
@@ -12718,9 +13218,11 @@ impl Level {
             let li = self.columns.live_idx.get(k) else continue
             if surface_read and not self.columns.live_chunks[li].holds_heightmap(WORLD_SURFACE_WG) {
                 self.columns.live_chunks[li].hold_heights(WORLD_SURFACE_WG, surface)
+                self.terrain_revision += 1
             }
             if floor_read and not self.columns.live_chunks[li].holds_heightmap(OCEAN_FLOOR_WG) {
                 self.columns.live_chunks[li].hold_heights(OCEAN_FLOOR_WG, floor)
+                self.terrain_revision += 1
             }
         }
         // What vanilla logs as it makes and places it, on the server's thread, as it's placed there.
@@ -13420,10 +13922,13 @@ impl Level {
         }
         let t = self.table.take() else return
         let li = self.columns.live_idx[k]
-        _ = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
+        let changed = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state) != none
         self.table = some(t)
         self.block_edits += 1
-        self.columns.refresh_rtick_live(k, li)
+        let flushed = self.columns.refresh_rtick_live(k, li)
+        if changed or flushed {
+            self.terrain_revision += 1
+        }
         _ = self.packets.remove(k)
     }
 
@@ -13617,13 +14122,22 @@ impl Level {
                         if let link = self.templates_link {
                             g.use_templates(link.share(), self.template_reloads)
                         }
+                        if let t = self.pending_gen_time.take() {
+                            g.set_time(t)
+                        }
                         self.generator = some(g)
                         self.gen = some(setup)
                     },
-                    err(e) => lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread())),
+                    err(e) => {
+                        _ = self.pending_gen_time.take()
+                        lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread()))
+                    },
                 }
             },
-            err(e) => lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread())),
+            err(e) => {
+                _ = self.pending_gen_time.take()
+                lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread()))
+            },
         }
     }
 
@@ -13767,7 +14281,9 @@ impl Level {
                     self.pump()
                 }
             } else {
-                _ = self.columns.take(k)
+                if self.columns.take(k) != none {
+                    self.terrain_revision += 1
+                }
                 self.stale(k)
                 self.let_go(k, loaded)
             }
@@ -14159,7 +14675,9 @@ impl Level {
                 return true
             } else {
                 self.reading.chunks.remove(k)
-                _ = self.columns.take(k)
+                if self.columns.take(k) != none {
+                    self.terrain_revision += 1
+                }
                 self.stale(k)
             }
             if not failed { return true }
@@ -14867,11 +15385,12 @@ impl Level {
             }
         }
         self.columns.put_live(k, c)
+        self.terrain_revision += 1
         for n in flat_neighbors {
             if (self.told_full.contains(n) or self.lit.contains(n)) and not self.watching.contains(n) {
                 if not self.light_data.contains(n) {
                     if let f = self.flat_light.copy() {
-                        self.light_data.insert(n, CompactLight.of(f))
+                        self.light_data.insert(n, Shared(CompactLight.of(f)))
                     }
                 }
                 self.watch(n)
@@ -14964,6 +15483,7 @@ impl Level {
             self.columns.unmark_held_hopper(k, pos)
         }
         self.columns.block_entities[k].insert(pos, Tag.Compound(tags))
+        self.terrain_revision += 1
     }
 
     /// Takes `key` out of the block entity at x, y, z, sending the block again where it had it
@@ -15092,6 +15612,7 @@ impl Level {
         let compound = Tag.Compound(out)
         self.columns.set_held_hopper(k, pos, is_hopper_tag(compound))
         self.columns.block_entities[k].insert(pos, compound)
+        self.terrain_revision += 1
     }
 
     pub fn block_entity_changed(mut self, x: i32, _y: i32, z: i32) {
@@ -15938,7 +16459,9 @@ impl Level {
         if self.watching.remove(k) == none {
             return
         }
-        _ = self.light_data.remove(k)
+        if self.light_data.remove(k) != none {
+            self.terrain_revision += 1
+        }
         self.send_light(LightAsk.Release(k))
     }
 
@@ -16139,10 +16662,11 @@ impl Level {
         }
         if self.light_data.contains(k) {
             if keep or self.is_kept_light(k) or self.told_full.contains(k) or self.lit.contains(k) or self.dm.in_entity_ticking_range(k) or self.ticking.contains(k) {
-                return self.light_data[k].to_wire()
+                return self.light_data[k].value.to_wire()
             }
             if let l = self.light_data.remove(k) {
-                return l.to_wire()
+                self.terrain_revision += 1
+                return l.value.to_wire()
             }
         }
         return LightData { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
@@ -16244,7 +16768,7 @@ impl Level {
             let (k, light) = entry
             let from = self.watching.get(k) ?? (covered + 1)
             if self.current(k, covered) and from <= covered and not self.relighting.contains(k) {
-                self.light_data.insert(k, light)
+                self.light_data.insert(k, Shared(light))
             }
         }
         // The chunks that came to tick before their light was here, post-processed now it is,
@@ -17439,7 +17963,7 @@ impl Level {
 
     /// Whether the level has a world generator whose decorations receive `GenTime`.
     pub fn has_generator(self) -> bool {
-        return self.jobs != none or self.generator != none
+        return self.jobs != none or self.generator != none or self.gen != none
     }
 
     /// The running level's time, for its generator's decorations to finalize their structures'
@@ -17453,6 +17977,8 @@ impl Level {
             var g = held
             g.set_time(time)
             self.generator = some(g)
+        } else if self.gen != none {
+            self.pending_gen_time = some(time.copy())
         }
     }
 
@@ -18684,6 +19210,7 @@ impl Level {
         let Tag.List(items) = mut tags["Items"] else panic("missing inventory")
         let Tag.Compound(stack) = mut items[0] else panic("missing stack")
         stack["count"] = Tag.Int(count)
+        self.terrain_revision += 1
     }
 }
 
@@ -18802,7 +19329,9 @@ impl BlockLevel for Level {
                 }
             }
         }
-        self.columns.refresh_rtick_live(k, li)
+        if self.columns.refresh_rtick_live(k, li) {
+            self.terrain_revision += 1
+        }
         if exp_ci < 9 {
             let tbit = 1u32 << u32.wrap(exp_ci)
             if (self.exp_cache.touched_mask & tbit) == 0u32 {
@@ -19962,7 +20491,9 @@ impl BlockLevel for Level {
         let state = self.block_state(x, y, z) else return
         let pos = BlockPos { x: x, y: y, z: z }
         let k = pos.chunk().pack()
-        self.columns.ensure_block_entities(k)
+        if self.columns.ensure_block_entities(k) {
+            self.terrain_revision += 1
+        }
         self.ensure_block_entity(f, k, pos, state)
     }
 
@@ -20286,7 +20817,7 @@ impl BlockLevel for Level {
         }
         let pos = BlockPos { x: x, y: y, z: z }
         let k = pos.chunk().pack()
-        self.columns.own_block_entities(k)
+        _ = self.columns.own_block_entities(k)
         self.columns.unmark_held_hopper(k, pos)
         self.columns.block_entities[k].insert(pos, moving_tag(f, pos, m))
         self.touched(k)
@@ -20438,7 +20969,7 @@ impl BlockLevel for Level {
         if from == into or not self.is_loaded(into.x, into.y, into.z) {
             return false
         }
-        self.columns.flush_hoppers()
+        self.flush_hoppers()
         let state = try self.state(f, into.x, into.y, into.z)
         let counts = self.merge_counts(f, from, into, state) else return false
         // No callbacks between validation and these writes. In particular, the
@@ -20451,28 +20982,43 @@ impl BlockLevel for Level {
     fn tick_hopper_cooldown(mut self, pos: BlockPos) -> bool? {
         // A live hopper already owns its inventory. Its timer changes neither the
         // listener set nor the chunk's dirty state.
+        var moved = false
+        var out: bool? = none
+        var handled = false
         if let chunk = mut self.columns.block_entities.find(pos.chunk().pack()) {
             if let Tag.Compound(fields) = mut chunk.find(pos) {
                 var ready = false
                 if let Tag.Int(ticks) = mut fields.find("TransferCooldown") {
                     if ticks > 1 {
                         ticks -= 1
-                        return none
+                        moved = true
+                        handled = true
+                    } else {
+                        if ticks != 0 {
+                            ticks = 0
+                            moved = true
+                        }
+                        ready = true
                     }
-                    if ticks != 0 {
-                        ticks = 0
-                    }
-                    ready = true
                 }
                 if ready {
+                    handled = true
                     if let Tag.List(items) = fields.find("Items") {
                         if not items.is_empty() {
-                            return some(true)
+                            out = some(true)
                         }
                     }
-                    return some(fields.contains("LootTable"))
+                    if out == none {
+                        out = some(fields.contains("LootTable"))
+                    }
                 }
             }
+        }
+        if moved {
+            self.terrain_revision += 1
+        }
+        if handled {
+            return out
         }
         return self.slow_hopper_cooldown(pos)
     }
@@ -20724,9 +21270,50 @@ impl Level {
     /// (CAL-1479).
     pub fn has_catalyst_near(self, x: f64, y: f64, z: f64) -> bool {
         if let t = self.terrain {
-            return self.catalyst_in(t.value.columns, x, y, z)
+            return self.catalyst_in_terrain(t.value.columns, x, y, z)
         }
         return self.catalyst_in(self.columns, x, y, z)
+    }
+
+    // As `catalyst_in`, for a mob wave's columns (CAL-1748).
+    fn catalyst_in_terrain(self, columns: TerrainColumns, x: f64, y: f64, z: f64) -> bool {
+        let (cx, cy, cz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+        for chunk_x in ((cx - 8) >> 4)..(((cx + 8) >> 4) + 1) {
+            for chunk_z in ((cz - 8) >> 4)..(((cz + 8) >> 4) + 1) {
+                let pos = ChunkPos { x: chunk_x, z: chunk_z }
+                if not self.chunk_now(pos) {
+                    continue
+                }
+                let k = pos.pack()
+                if let list = columns.listeners.fresh(k) {
+                    for p in list {
+                        let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
+                        if dx * dx + dy * dy + dz * dz <= 64 {
+                            if let saved = self.block_entity_at(k, p) {
+                                if is_catalyst(saved) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                } else if columns.block_entities.contains(k) {
+                    for (p, saved) in columns.block_entities[k] {
+                        let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
+                        if dx * dx + dy * dy + dz * dz <= 64 and is_catalyst(saved) {
+                            return true
+                        }
+                    }
+                } else {
+                    for (p, saved) in columns.rest_map(k) {
+                        let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
+                        if dx * dx + dy * dy + dz * dz <= 64 and is_catalyst(saved) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
     }
 
     fn catalyst_in(self, columns: Columns, x: f64, y: f64, z: f64) -> bool {
@@ -20738,8 +21325,8 @@ impl Level {
                     continue
                 }
                 let k = pos.pack()
-                if columns.listening.contains(k) and not columns.stale.contains(k) {
-                    for p in columns.listening[k] {
+                if let list = columns.listeners.fresh(k) {
+                    for p in list {
                         let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
                         if dx * dx + dy * dy + dz * dz <= 64 {
                             if let saved = self.block_entity_at(k, p) {
@@ -21504,6 +22091,18 @@ fn flat_columns(columns: Columns, pos: ChunkPos) -> bool {
                 return false
             }
             let Body.Flat = columns.slots[k] else return false
+        }
+    }
+    return true
+}
+
+// As `flat_columns`, for a mob wave's columns (CAL-1748).
+fn flat_terrain(columns: TerrainColumns, pos: ChunkPos) -> bool {
+    for x in pos.x - 1..pos.x + 2 {
+        for z in pos.z - 1..pos.z + 2 {
+            if not columns.flat_body(ChunkPos { x: x, z: z }.pack()) {
+                return false
+            }
         }
     }
     return true
