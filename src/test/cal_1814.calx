@@ -1,0 +1,189 @@
+/// CAL-1814: `execute` with chained conditions and no `run`, each condition after the first a step
+/// that forks, the last the test that reports, `ExecuteCommand.addConditional`: "Test passed"
+/// where every condition holds, nothing where an earlier one drops the source or the forked last
+/// one fails. And what `if loaded` asks, `isChunkLoaded`: the chunk full at `ENTITY_TICKING` with
+/// its entities in, at any height.
+module test.cal_1814
+
+import std.crypto.{RsaKey}
+import std.net.{Net}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, new_server, one_player, stopped}
+
+fn expect(rig: mut Rig, command: str, want: str) {
+    let reply = answer(mut rig, String(command))
+    assert(reply == want, "{command}: got \"{reply}\", want \"{want}\"")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let (made, player) = one_player(v, rsa, String("cal1814"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Tester 0.5 -60 0.5"))
+    rig.accept_pending(player)
+    rig.tick_n(5)
+    rig.console(String("scoreboard objectives add o dummy"))
+    rig.console(String("scoreboard players set #a o 5"))
+
+    // One condition.
+    expect(mut rig, "execute if loaded 0 -60 0", "Test passed")
+    expect(mut rig, "execute if loaded 100000 -60 0", "Test failed")
+    expect(mut rig, "execute unless loaded 100000 -60 0", "Test passed")
+    // `getBlockPos`, not `getLoadedBlockPos`: above and below the world it's the column's chunk.
+    expect(mut rig, "execute if loaded 0 1000 0", "Test passed")
+    expect(mut rig, "execute if loaded 0 -1000 0", "Test passed")
+    expect(mut rig, "execute if loaded 100000 1000 0", "Test failed")
+
+    // Two loaded positions, in one chunk and in two.
+    expect(mut rig, "execute if loaded 0 -60 0 if loaded 1 -60 1", "Test passed")
+    expect(mut rig, "execute if loaded 0 -60 0 if loaded 16 -60 0", "Test passed")
+    expect(mut rig, "execute if loaded ~ ~ ~ if loaded ~1 ~ ~1", "Test passed")
+
+    // One loaded and one not: the forked end's failure is told no one, and a condition that
+    // drops the source leaves nothing to run.
+    expect(mut rig, "execute if loaded 0 -60 0 if loaded 100000 -60 0", "")
+    expect(mut rig, "execute if loaded 100000 -60 0 if loaded 0 -60 0", "")
+    expect(mut rig, "execute if loaded 0 -60 0 unless loaded 100000 -60 0", "Test passed")
+    expect(mut rig, "execute if loaded 0 -60 0 unless loaded 0 -60 0", "")
+    expect(mut rig, "execute unless loaded 100000 -60 0 if loaded 0 -60 0", "Test passed")
+
+    // `if loaded` before the other condition kinds.
+    expect(mut rig, "execute if loaded 0 -60 0 if block 0 -61 0 minecraft:grass_block", "Test passed")
+    expect(mut rig, "execute if loaded 0 -60 0 if block 0 -61 0 minecraft:stone", "")
+    expect(mut rig, "execute if loaded 0 -60 0 if entity @a", "Test passed. Count: 1")
+    expect(mut rig, "execute if loaded 0 -60 0 if entity @e[type=minecraft:pig]", "")
+    expect(mut rig, "execute if loaded 0 -60 0 unless entity @a", "")
+    expect(mut rig, "execute if loaded 0 -60 0 if score #a o matches 5", "Test passed")
+    expect(mut rig, "execute if loaded 0 -60 0 if score #a o matches 6", "")
+
+    // What the chain stores: the end's result where it ran, nothing stored where it didn't.
+    rig.console(String("execute store result score #r o store success score #s o if loaded 0 -60 0 if loaded 16 -60 0"))
+    expect(mut rig, "scoreboard players get #r o", "#r has 1 [o]")
+    expect(mut rig, "scoreboard players get #s o", "#s has 1 [o]")
+    rig.console(String("execute store result score #c o if loaded 0 -60 0 if entity @a"))
+    expect(mut rig, "scoreboard players get #c o", "#c has 1 [o]")
+
+    entities_late(mut rig)
+
+    // The load test's probe: the tick frozen, a square away from every player forced, its
+    // corners polled till they're loaded.
+    rig.console(String("tick freeze"))
+    rig.console(String("forceload add 160 160 287 287"))
+    var single_a = String("")
+    var single_b = String("")
+    var chained = String("")
+    for _ in 0..400 {
+        rig.tick()
+        single_a = answer(mut rig, String("execute if loaded 160 0 160"))
+        single_b = answer(mut rig, String("execute if loaded 287 0 287"))
+        chained = answer(mut rig, String("execute if loaded 160 0 160 if loaded 287 0 287"))
+        if single_a == "Test passed" and single_b == "Test passed" {
+            break
+        }
+    }
+    println("frozen: A={single_a} B={single_b} chained={chained}")
+    assert(single_a == "Test passed" and single_b == "Test passed", "forced corners never loaded: {single_a} {single_b}")
+    assert(chained == "Test passed", "chained forced corners: got \"{chained}\"")
+    stopped(mut rig)
+    empty_server(v, rsa)
+    println("ok")
+}
+
+// The pre-generation probe on a server no one has joined.
+fn empty_server(v: Vanilla, rsa: RsaKey) {
+    let net = Net.new()!
+    let server = new_server(v, net, rsa, "{WORLDS}/cal1814-empty")
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console(String("tick freeze"))
+    rig.console(String("forceload add -64 -64 63 63"))
+    var single_a = String("")
+    var single_b = String("")
+    var chained = String("")
+    for _ in 0..400 {
+        rig.tick()
+        single_a = answer(mut rig, String("execute if loaded -64 0 -64"))
+        single_b = answer(mut rig, String("execute if loaded 63 0 63"))
+        chained = answer(mut rig, String("execute if loaded -64 0 -64 if loaded 63 0 63"))
+        if single_a == "Test passed" and single_b == "Test passed" {
+            break
+        }
+    }
+    println("empty: A={single_a} B={single_b} chained={chained}")
+    assert(single_a == "Test passed" and single_b == "Test passed", "empty: forced corners never loaded: {single_a} {single_b}")
+    assert(chained == "Test passed", "empty: chained forced corners: got \"{chained}\"")
+    stopped(mut rig)
+}
+
+// `isChunkLoaded` asks for the chunk full at `ENTITY_TICKING` with its entities in,
+// `areEntitiesLoaded`. A forced chunk is loaded once both hold. Let go and forced again before a
+// tick ends, its entities are still in, and it's loaded at once. Let go till its entities go, as a
+// tick ends, `processUnloads`, then forced again, it's full at `ENTITY_TICKING` at once, but isn't
+// loaded till its entities come back as the next tick ends: `if loaded` fails and `unless loaded`
+// passes, alone and chained, as vanilla 26.4's do over RCON. Its neighbour, one level out, is full
+// with its entities in but only `BLOCK_TICKING`, and isn't loaded.
+fn entities_late(rig: mut Rig) {
+    rig.console(String("forceload add 2000 2000"))
+    var waited = 0
+    loop {
+        rig.tick()
+        let (_, ticking, entities) = rig.server.chunk_load_parts(0, 125, 125)
+        if ticking and entities {
+            break
+        }
+        expect(mut rig, "execute if loaded 2000 0 2000", "Test failed")
+        waited += 1
+        assert(waited < 400, "forced chunk never loaded")
+    }
+    expect(mut rig, "execute if loaded 2000 0 2000", "Test passed")
+    expect(mut rig, "execute unless loaded 2000 0 2000", "Test failed")
+
+    rig.console(String("forceload remove 2000 2000"))
+    expect(mut rig, "execute if loaded 2000 0 2000", "Test failed")
+    rig.console(String("forceload add 2000 2000"))
+    expect(mut rig, "execute if loaded 2000 0 2000", "Test passed")
+
+    rig.console(String("forceload remove 2000 2000"))
+    var gone = 0
+    loop {
+        rig.tick()
+        gone += 1
+        let (_, _, still_in) = rig.server.chunk_load_parts(0, 125, 125)
+        if not still_in {
+            break
+        }
+        assert(gone < 40, "the let go chunk's entities never went")
+    }
+    println("let go: entities out after {gone} ticks")
+    expect(mut rig, "execute if loaded 2000 0 2000", "Test failed")
+    rig.console(String("forceload add 2000 2000"))
+    rig.settle()
+    let (_, again_ticking, again_entities) = rig.server.chunk_load_parts(0, 125, 125)
+    println("forced again: ticking {again_ticking}, entities in {again_entities}")
+    assert(again_ticking and not again_entities, "forced again: ticking {again_ticking}, entities in {again_entities}")
+    expect(mut rig, "execute if loaded 2000 0 2000", "Test failed")
+    expect(mut rig, "execute unless loaded 2000 0 2000", "Test passed")
+    expect(mut rig, "execute if loaded 0 -60 0 if loaded 2000 0 2000", "")
+    expect(mut rig, "execute if loaded 0 -60 0 unless loaded 2000 0 2000", "Test passed")
+    rig.tick()
+    expect(mut rig, "execute if loaded 2000 0 2000", "Test passed")
+    expect(mut rig, "execute if loaded 0 -60 0 if loaded 2000 0 2000", "Test passed")
+
+    var edge_waited = 0
+    loop {
+        let (full, ticking, entities) = rig.server.chunk_load_parts(0, 126, 125)
+        assert(not ticking, "the forced chunk's neighbour ticks its entities")
+        if full and entities {
+            break
+        }
+        rig.tick()
+        edge_waited += 1
+        assert(edge_waited < 400, "the forced chunk's neighbour never came in")
+    }
+    expect(mut rig, "execute if loaded 2016 0 2000", "Test failed")
+    expect(mut rig, "execute unless loaded 2016 0 2000", "Test passed")
+    expect(mut rig, "execute if loaded 2000 0 2000 if loaded 2016 0 2000", "")
+    expect(mut rig, "execute if loaded 2000 0 2000 unless loaded 2016 0 2000", "Test passed")
+    rig.console(String("forceload remove 2000 2000"))
+}
