@@ -135,7 +135,12 @@ fn settings(world: String, workers: i64, view: i64, port: i64) {
     // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42), which Calcite reads
     // as vanilla does (CAL-507).
     put(path.join(world, "eula.txt"), String("eula=true\n"))
-    put(path.join(world, "server.properties"), "online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port={port}\nmax-players=100\nview-distance={view}\nsimulation-distance={view}\nlevel-seed={SEED}\nmotd=Calcite lockstep check\n")
+    // `allow-flight`, as the bots walk at one height whatever the ground: out over a valley, or a
+    // chunk not loaded yet, which counts as air (D420), the server would kick one for floating once
+    // it had floated longer than it would fall, and which bot, if any, crossed that changed with
+    // the server's timing from build to build (CAL-1958). The rig's `checks` sessions check the
+    // kick itself against vanilla.
+    put(path.join(world, "server.properties"), "online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port={port}\nmax-players=100\nview-distance={view}\nsimulation-distance={view}\nlevel-seed={SEED}\nallow-flight=true\nmotd=Calcite lockstep check\n")
     put(path.join(world, "calcite.properties"), "console-dashboard=off\nrecord-inputs=true\ncrash-guard=false\nheartbeat=false\nchunk-workers={workers}\n")
 }
 
@@ -162,11 +167,44 @@ fn joined_of(report: String) -> (i64, i64) {
     return (i64.parse(found.get(1) ?? "0") ?? 0, i64.parse(found.get(2) ?? "0") ?? 0)
 }
 
-/// Keeps a line of the server's, so a failure can show the last of them.
+/// How many of the bots the swarm's report says their connection closed before the end, and
+/// whether it says the server sent any of them a disconnect (CAL-1958).
+fn left_of(report: String) -> (i64, bool) {
+    var pattern = match Regex.new(#""closed":(\d+)"#) {
+        ok(r) => r,
+        err(e) => die("lockstep: {e}"),
+    }
+    let closed = if let found = pattern.captures(report) { i64.parse(found.get(1) ?? "0") ?? 0 } else { 0 }
+    return (closed, not report.contains("\"kicked\":[]"))
+}
+
+/// Whether a line of the server's says a player left, and why: a kick, or a lost connection.
+fn says_left(line: String) -> bool {
+    return line.contains(" lost connection: ") or line.contains(" was kicked ")
+}
+
+/// The lines of the server's in `lines` that say a player left, one to a line.
+fn left_lines(lines: List<String>) -> String {
+    var left = List<String>()
+    for line in lines {
+        if says_left(line) {
+            left.push(line.copy())
+        }
+    }
+    return left.join("\n")
+}
+
+/// Keeps a line of the server's, so a failure can show the last of them, and every one that says
+/// a player left, so a bot that left early shows why (CAL-1958): all but the newest of those
+/// once the 200 kept are all such lines, which four bots never come near.
 fn keep(lines: mut List<String>, line: own String) {
     lines.push(line)
     if lines.len() > 200 {
-        _ = lines.remove(0)
+        var oldest: usize = 0
+        while oldest + 1 < lines.len() and says_left(lines[oldest]) {
+            oldest += 1
+        }
+        _ = lines.remove(oldest)
     }
 }
 
@@ -384,7 +422,8 @@ pub fn main() {
 /// finishes the chunks that one left part-way at the edge of what it saw, as the bots seldom
 /// walk far before they're moved back for moving too quickly. A session some of whose bots didn't
 /// join, having every chunk of their view, checks too little, so it fails before it's replayed,
-/// with the bots' report and the last of the server's lines (CAL-1347).
+/// with the bots' report and the last of the server's lines (CAL-1347), as does one a bot of which
+/// left before the end, with the server's lines saying why (CAL-1958).
 fn check(server: String, swarm: String, world: String, args: Args, session: i64, ci_role: bool) {
     let view = VIEW + 2 * (session - 1)
     // A port of its own each session, which its replay listens on too (CAL-1235).
@@ -399,7 +438,15 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
             ok(m) => f64.nearest(m.size) / 1048576.0,
             err(_) => 0.0,
         }
-        die("lockstep: session {session}: {joined} of {started} bots joined in {recorded:.0} s, recording {size:.1} MiB, so it checks too little:\nbots: {bots}\nthe server's last lines:\n{last(server_lines, 40)}")
+        die("lockstep: session {session}: {joined} of {started} bots joined in {recorded:.0} s, recording {size:.1} MiB, so it checks too little:\nbots: {bots}\nthe server's lines saying who left and why:\n{left_lines(server_lines)}\nthe server's last lines:\n{last(server_lines, 40)}")
+    }
+    // Nor one a bot of which the server kicked, or whose connection closed, before the end
+    // (CAL-1958). A kick can come before its connection's seen to close, so the two are given
+    // apart.
+    let (closed, kicked) = left_of(bots)
+    if closed > 0 or kicked {
+        let sent = if kicked { "a disconnect sent to a bot" } else { "no disconnect sent" }
+        die("lockstep: session {session}: bots left before the end, {closed} of {started} connections closed and {sent}:\nbots: {bots}\nthe server's lines saying who left and why:\n{left_lines(server_lines)}")
     }
     began = unsafe { Instant.now() }
     let (same, tail) = replay(server, world, log.copy(), ci_role)
