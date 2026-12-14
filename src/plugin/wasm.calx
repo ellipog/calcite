@@ -9,7 +9,10 @@
 /// - `WasmPlugin` is one compiled plugin, from a standalone `.wasm` file or a `.calcite` bundle's
 ///   `plugin.wasm` bytes, with one dedicated `Store` for its global instance and per-worker pools of
 ///   `Store` + `Instance` for region and worldgen dispatches, one per worker so no two threads share
-///   a store.
+///   a store. Its compiled module and linker are shared with its `WasmStores`.
+/// - `WasmStores` is the pool a plugin's terrain stages on the chunk workers take a store from and
+///   give it back to (CAL-1736). It holds the module and linker as long as the plugin does, so the
+///   last of the two dropped, on whichever thread, deletes them.
 /// - `WasmInstance` is one `Store` + `Instance`. Each call gets fuel and an epoch deadline for its
 ///   budget (10 ms for a tick handler and 500 ms for a worldgen stage by default), the store's linear
 ///   memory is capped (64 MiB by default), and the plugin's granted capabilities are checked again
@@ -713,8 +716,7 @@ impl WasmRuntime {
             generation: Uuid.random(),
             api: api,
             engine: self.engine,
-            compiled: compiled,
-            linker: unsafe { api.new_linker(self.engine) },
+            code: Shared(LinkedModule { api: api, compiled: compiled, linker: unsafe { api.new_linker(self.engine) } }),
             id: id.copy(),
             granted: granted,
             limits: limits,
@@ -792,6 +794,107 @@ pub struct ReloadResult {
 
 // --- plugins --------------------------------------------------------------------------------
 
+// A plugin's compiled module and the linker its stores are made with. The plugin and every pool
+// of its worker stores hold it shared, and the last of them dropped deletes both, so a disable or
+// shutdown on the main thread never deletes the linker under a chunk worker making a store with
+// it. A store made from them keeps what it uses of them alive itself (CAL-1736).
+@handle
+struct LinkedModule {
+    api: Api
+    compiled: Raw
+    linker: Raw
+}
+
+impl LinkedModule {
+    fn drop(mut self) {
+        unsafe {
+            self.api.delete_linker(self.linker)
+            self.api.delete_module(self.compiled)
+        }
+    }
+}
+
+// What a store of a plugin is made from: its module, the registrations its last load froze, and
+// the generation that load published.
+struct StoreSource {
+    code: Shared<LinkedModule>
+    engine: Raw
+    id: String
+    granted: u64
+    limits: WasmLimits
+    uses_slots: bool
+    slots: Shared<Slots>?
+    generation: Uuid
+}
+
+// The stores a pool keeps for the next call, and whether it's closed, after which a store given
+// back is dropped. Held by one thread at a time, as `StageAccount`'s state is.
+struct StorePool {
+    free: List<WasmInstance> = []
+    closed: bool = false
+}
+
+/// The stores a WASM plugin's terrain stage runs in on the chunk workers, made from the plugin as
+/// its last load left it. A call takes one, or makes one where none is free, and gives it back,
+/// so no two threads share a store and there are never more than calls run at once, which the
+/// terrain pool's permits keep to 16 a plugin. A store a fault poisoned isn't kept, and the next
+/// call makes another (CAL-1736).
+pub struct WasmStores {
+    source: StoreSource
+    pool: Shared<Receiver<StorePool>>
+}
+
+impl WasmStores {
+    fn lock(self) -> StorePool {
+        var rx = self.pool.value.share()
+        let hold = rx.sender()
+        let pool = rx.wait()!
+        _ = hold
+        return pool
+    }
+
+    fn unlock(self, pool: own StorePool) {
+        var back = self.pool.value.sender()
+        back.send(pool)
+    }
+
+    /// A store for one call: one given back by an earlier call, or a new one, or none when a new
+    /// one's registrations need a native heap slot and none is free.
+    pub fn take(self) -> WasmInstance? ! WasmError {
+        var pool = self.lock()
+        let kept = pool.free.pop()
+        self.unlock(pool)
+        if let inst = kept { return some(inst) }
+        return try WasmInstance.build(self.source)
+    }
+
+    /// Gives back a store a call took, for the next call, unless a fault poisoned it or the pool
+    /// is closed, which drops it.
+    pub fn give(self, inst: own WasmInstance) {
+        var pool = self.lock()
+        if not pool.closed and not inst.poisoned and inst.generation == self.source.generation {
+            pool.free.push(inst)
+        }
+        self.unlock(pool)
+    }
+
+    /// Drops every store kept, and every store given back from now on.
+    pub fn close(self) {
+        var pool = self.lock()
+        pool.closed = true
+        pool.free.clear()
+        self.unlock(pool)
+    }
+
+    /// How many stores are kept now.
+    pub fn kept(self) -> usize {
+        let pool = self.lock()
+        let n = pool.free.len()
+        self.unlock(pool)
+        return n
+    }
+}
+
 /// One compiled WASM plugin: its module and linker, its global instance, and its worker pools.
 @handle
 pub struct WasmPlugin {
@@ -800,8 +903,7 @@ pub struct WasmPlugin {
     generation: Uuid
     api: Api
     engine: Raw
-    compiled: Raw
-    linker: Raw
+    code: Shared<LinkedModule>
     /// The plugin's ID, from its `plugin.toml`.
     pub id: String
     /// The capabilities it was granted, one bit per `CAP_` constant.
@@ -853,7 +955,7 @@ fn wide_mask(kinds: List<u8>) -> u64 {
 impl WasmPlugin {
     // Defines `from`.`name` in the plugin's linker, its callback getting `env`.
     fn define(self, from: String, name: String, params: List<u8>, results: List<u8>, env: ImportEnv) ! WasmError {
-        match unsafe { self.api.define(self.linker, from, name, params, results, import_callback, Raw { p: Box(env).into_ptr().cast<u8>() }, env_free) } {
+        match unsafe { self.api.define(self.code.value.linker, from, name, params, results, import_callback, Raw { p: Box(env).into_ptr().cast<u8>() }, env_free) } {
             ok => {},
             err(why) => fail WasmError.Invalid(self.id.copy(), why),
         }
@@ -869,7 +971,7 @@ impl WasmPlugin {
             let env = ImportEnv { api: api, hook: HOOK_ABI, id: id, params: u32.wrap(u64(params.len())), wide: wide_mask(params) }
             try self.define(String(IMPORT_MODULE), String(f.name), params, valkinds(f.results), env)
         }
-        for it in unsafe { api.imports_of(self.compiled) } {
+        for it in unsafe { api.imports_of(self.code.value.compiled) } {
             if not it.is_func or has_non_numeric(it.params) or has_non_numeric(it.results) {
                 fail WasmError.ImportShape(self.id.copy(), it.from.copy(), it.name.copy())
             }
@@ -914,7 +1016,29 @@ impl WasmPlugin {
 
     /// A new `Store` + `Instance` of the plugin, its memory capped and its exports found.
     pub fn new_instance(self) -> WasmInstance ! WasmError {
-        return try WasmInstance.make(self)
+        return try WasmInstance.make(self.source())
+    }
+
+    fn source(self) -> StoreSource {
+        return StoreSource {
+            code: self.code.copy(),
+            engine: self.engine,
+            id: self.id.copy(),
+            granted: self.granted,
+            limits: self.limits,
+            uses_slots: self.uses_slots,
+            slots: self.slots.copy(),
+            generation: self.generation,
+        }
+    }
+
+    /// A pool of stores for its terrain stage on the chunk workers, made as its last load left it.
+    /// The pool shares the plugin's module and linker, so they stay until the plugin and every
+    /// pool are dropped, whichever thread drops the last.
+    pub fn worker_stores(self) -> WasmStores {
+        let stores = WasmStores { source: self.source(), pool: Shared(Receiver<StorePool>()) }
+        stores.unlock(StorePool {})
+        return stores
     }
 
     /// Sizes the pool of worker instances for calls in `scope`, one of the `SCOPE_` constants, to
@@ -1097,12 +1221,9 @@ impl WasmPlugin {
     }
 
     fn drop(mut self) {
+        // Its stores go before its module, which the last pool of worker stores may still hold.
         self.global = none
         self.pools = List<List<WasmInstance?>>()
-        unsafe {
-            self.api.delete_linker(self.linker)
-            self.api.delete_module(self.compiled)
-        }
     }
 }
 
@@ -1143,22 +1264,31 @@ pub struct WasmInstance {
 }
 
 impl WasmInstance {
-    fn make(plugin: WasmPlugin) -> WasmInstance ! WasmError {
-        let api = plugin.api
+    fn make(source: StoreSource) -> WasmInstance ! WasmError {
+        let id = source.id.copy()
+        let made = try WasmInstance.build(source)
+        let inst = made else fail WasmError.Fault(PluginFault { plugin: id, kind: FaultKind.Memory(1048576) })
+        return inst
+    }
+
+    // A new store for `source`, or none when its registrations need a native heap slot and none
+    // is free.
+    fn build(source: StoreSource) -> WasmInstance? ! WasmError {
+        let api = source.code.value.api
         var seed: u64 = 0xcbf29ce484222325
-        for b in plugin.id.to_bytes() {
+        for b in source.id.to_bytes() {
             seed = (seed ^ u64(b)) * 0x100000001b3
         }
         var registrations = Registrations {}
-        if plugin.uses_slots {
-            let heap = native_heap(1048576) else fail WasmError.Fault(PluginFault { plugin: plugin.id.copy(), kind: FaultKind.Memory(1048576) })
+        if source.uses_slots {
+            let heap = native_heap(1048576) else return none
             registrations.heap = some(heap)
-            registrations.frozen = plugin.slots.copy()
+            registrations.frozen = source.slots.copy()
         }
         let state = Box(StoreState {
             registrations: registrations,
             host: none,
-            granted: plugin.granted,
+            granted: source.granted,
             capture_output: false,
             handoff_in: none,
             handoff_out: none,
@@ -1173,20 +1303,20 @@ impl WasmInstance {
             cap_before: 0,
             timed_out: false,
             fuel_cell: 0,
-            fuel_per_ms: plugin.limits.fuel_per_ms,
+            fuel_per_ms: source.limits.fuel_per_ms,
             output: String(),
             rng: seed,
             host_calls: 0,
         })
-        let store = unsafe { api.new_store(plugin.engine, Raw { p: state.into_ptr().cast<u8>() }, no_finalizer, plugin.limits.memory_bytes) }
+        let store = unsafe { api.new_store(source.engine, Raw { p: state.into_ptr().cast<u8>() }, no_finalizer, source.limits.memory_bytes) }
         unsafe { api.set_epoch_deadline_callback(store, epoch_callback, Raw { p: Box(api).into_ptr().cast<u8>() }, api_free) }
         var inst = WasmInstance {
-            generation: plugin.generation,
+            generation: source.generation,
             api: api,
             store: store,
             ctx: unsafe { api.context_of(store) },
-            plugin: plugin.id.copy(),
-            limits: plugin.limits,
+            plugin: source.id.copy(),
+            limits: source.limits,
             exports: List<List<u64>>(),
             params: List<List<u8>>(),
             poisoned: false,
@@ -1195,16 +1325,16 @@ impl WasmInstance {
         }
         // A clock belongs to the call that set it, not to an instance made during that call.
         inst.limits.clock = 0
-        inst.arm(plugin.limits.load_ms)
+        inst.arm(source.limits.load_ms)
         var instance = words(INSTANCE_WORDS)
-        match unsafe { api.instantiate(plugin.linker, inst.ctx, plugin.compiled, mut instance) } {
+        match unsafe { api.instantiate(source.code.value.linker, inst.ctx, source.code.value.compiled, mut instance) } {
             ok => {},
             err(t) => {
                 let (plugin_side, host_side, timed_out) = inst.take_state_faults()
                 if t.code == none and plugin_side == none and host_side == none and not timed_out {
-                    fail WasmError.Invalid(plugin.id.copy(), t.message)
+                    fail WasmError.Invalid(source.id.copy(), t.message)
                 }
-                fail WasmError.Fault(inst.fault_from(t, plugin.limits.load_ms, plugin_side, host_side, timed_out))
+                fail WasmError.Fault(inst.fault_from(t, source.limits.load_ms, plugin_side, host_side, timed_out))
             },
         }
         for f in wasm_exports() {
@@ -1215,17 +1345,17 @@ impl WasmInstance {
             if unsafe { api.export_func(inst.ctx, mut instance, name.copy(), mut ext) } {
                 let (got_params, got_results) = unsafe { api.export_func_type(inst.ctx, mut ext) }
                 if got_params != want_params or got_results != want_results {
-                    fail WasmError.ExportShape(plugin.id.copy(), name)
+                    fail WasmError.ExportShape(source.id.copy(), name)
                 }
                 inst.exports.push(ext)
             } else if f.required {
-                fail WasmError.MissingExport(plugin.id.copy(), name)
+                fail WasmError.MissingExport(source.id.copy(), name)
             } else {
                 inst.exports.push(List<u64>())
             }
             inst.params.push(want_params)
         }
-        return inst
+        return some(inst)
     }
 
     // Gives the store fuel and an epoch deadline for a call of `budget_ms`, or a service's cap

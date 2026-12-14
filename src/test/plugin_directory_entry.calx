@@ -5,7 +5,7 @@ module test.plugin_directory_entry
 // each case is a disagreement only this check finds.
 
 import plugin.directory_entry.{entry_problems}
-import plugin.directory_inspect.{Draft as EntryDraft, Inspection, Route, entry_for, finish_entry, inspect_upload}
+import plugin.directory_inspect.{Draft as EntryDraft, Inspection, Route, entry_for, finish_entry, inspect_upload, target_entry}
 import plugin.directory_review.{Decision, Review}
 import server.i18n.{DIRECTORY_CATEGORIES, Locale, directory_category}
 import std.bytes.{hex}
@@ -17,6 +17,7 @@ import std.json.{Json}
 import std.json.schema.{Draft, Validator}
 import std.path
 import std.zip.{Writer}
+import test.support.native_build.{head, library_start, native}
 
 struct Fixture {
     name: String
@@ -105,12 +106,42 @@ fn routed(f: Fixture, route: str) -> String {
 }
 
 fn bundle(toml: String, files: List<String>, payload: str) -> List<u8> {
+    return headed(toml, files, payload, none)
+}
+
+// As `bundle`, but `bare`, a native library, has no descriptor head, so inspection gives it
+// Trusted Native.
+fn headed(toml: String, files: List<String>, payload: str, bare: String?) -> List<u8> {
     var zip = Writer.new()
     zip.add(String("plugin.toml"), toml.to_bytes())
     for f in files {
-        zip.add(f.copy(), String(payload).to_bytes())
+        zip.add(f.copy(), contents(f.copy(), payload, bare == some(f.copy())))
     }
     return zip.finish()
+}
+
+// The bytes at `file`: `payload`, after the start of a shared library and, unless `bare`, a
+// descriptor head claiming Safe Native Calx when `file` is a native library for a target the
+// directory lists, as the examples' targets say.
+fn contents(file: String, payload: str, bare: bool) -> List<u8> {
+    let data = String(payload).to_bytes()
+    if not file.starts_with("native/") {
+        return data
+    }
+    let name = file[7..].copy()
+    let dot = name.find_last(".") else return data
+    let key = name[..dot].copy()
+    if target_entry(key.copy()) != some(file.copy()) {
+        return data
+    }
+    let start = library_start(key) else return data
+    var parts: List<List<u8>> = []
+    if not bare {
+        parts.push(head(1, 0, 1))
+    }
+    var out = native(start, parts)
+    out.extend(data)
+    return out
 }
 
 // The fixture's bundle with `toml` and then the fixture's [directory] table as its plugin.toml.
@@ -362,6 +393,22 @@ fn claims(v: mut Validator, f: Fixture) {
     clean(mut v, trusting, bytes, approved.copy(), "{what}: trust claims")
     let boasting = packed(f, "{f.toml}approved = true\nverified_ci = true\nofficial = true\nbadge = 'Trusted Native'\n", f.files, "original")
     flags(mut v, changed(entry, sha, digest(boasting)), boasting, approved, ["approval"], "{what}: upload claims approval")
+}
+
+// Each build's badge against the one inspection gives it: the same or a weaker one passes, and a
+// stronger one doesn't (CAL-1837).
+fn trust(v: mut Validator) {
+    let f = port()
+    let bytes = headed("{f.toml}{f.listing}", f.files, "original", some(String("native/linux-x64.so")))
+    let entry = f.entry.replace(f.placeholder.copy(), digest(bytes))
+    let approved: List<Review> = [review(f.id, f.version, bytes, Decision.ManuallyApproved)]
+    let safe = #""linux-x64": "Safe Native Calx""#
+    flags(mut v, entry.copy(), bytes, approved.copy(), ["targets"], "port: Safe Native Calx for a Trusted Native build")
+    let sandboxed = changed(entry, safe, #""linux-x64": "WASM Sandboxed""#)
+    off_schema(mut v, sandboxed, bytes, approved.copy(), ["targets"], "port: WASM Sandboxed for a Trusted Native build")
+    clean(mut v, changed(entry, safe, #""linux-x64": "Trusted Native""#), bytes, approved.copy(), "port: Trusted Native for a Trusted Native build")
+    let found = problems(mut v, entry, bytes, approved)
+    assert(found.len() == 1 and found[0] == "targets: linux-x64 says `Safe Native Calx`, and inspection gives its build Trusted Native", "port: the problem names the target: {found}")
 }
 
 // The members plugin.toml's name and [directory] table give, against the entry's.
@@ -841,6 +888,7 @@ pub fn main() {
         listed(mut v, f.copy())
         routes(f.copy())
     }
+    trust(mut v)
     refusals(mut v)
     categories(mut v)
     generated(mut v)
