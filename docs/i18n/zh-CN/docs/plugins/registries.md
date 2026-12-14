@@ -9,7 +9,35 @@ description: 在插件加载时添加方块、物品、实体类型和其他注�
 
 ## 示例 {#example}
 
-一个行为与红石灯相同、点亮时发出 12 级光的灯方块，以及放置它的物品。
+一个行为与红石灯相同、带有 `lit` 属性的灯方块，以及放置它的物品。
+
+```calx
+import calcite.attrs.{block, item, plugin}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    lamp: Lamp
+    lamp_item: LampItem
+}
+
+@block("lamps:lamp", template: "minecraft:redstone_lamp")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+@item("lamps:lamp")
+pub struct LampItem {
+    pub block: String = "lamps:lamp"
+}
+```
+
+| 属性 | 注册的内容 |
+| --- | --- |
+| `@block(id, template:)` | 一个行为与 `template`（默认 `minecraft:stone`）相同的方块。每个字段是它的一个属性：`bool` 的取值是 `false` 和 `true`，整数的取值来自 `@range(min, max)`，且须在其类型范围内，`String` 的取值来自 `@values("a", "b")`，只用小写字母、数字和 `_`。每个字段的默认值都是字面量，这些默认值构成它的默认状态。一个方块最多有 65,536 个状态。 |
+| `@item(id)` | 一个物品，其定义的键就是各字段及其默认值：`max_stack`（`i32`）、`components`（复合标签的 SNBT 文本，`String`，例如 `#"{'minecraft:rarity': 'rare'}"#`）和 `block`（`String`）。其他名称或类型的字段，或服务器不接受的值（例如不在 1 到 99 之间的 `max_stack`，或不是 ID 的 `block`），会使构建失败。 |
+| `@entity(id)` | 一个实体类型，方式相同，键为 `width`、`height` 和 `eye_height`（`f32`），`category`（`String`），`tracking_range` 和 `update_interval`（`i32`），`fire_immune` 和 `summonable`（`bool`），`data`（数据槽复合标签列表的 SNBT 文本，`String`）以及 `callbacks`（`List<String>`）。`data` 数据槽的 `codec`，以及其 `default` 是否符合它，由服务器在加载插件时检查。 |
+
+字段无法给出的键，例如方块的 `hardness` 或它在某些状态下的光照，要在单独的部件中通过 `registry_register` 和 `block_states_register` 注册。下面是同一盏灯，点亮时发出 12 级光：
 
 ```calx
 import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT}

@@ -29,7 +29,7 @@
 - **メモリ使用量：** アイドル時は 176 MiB、描画距離 32 で静止しているプレイヤー 1 人では 791 MiB、そのプレイヤーが 25× 速度で飛行中でも最大 1,365 MiB に収まります。
 - **ライティング**は検証基盤の地形ワークロードにおいてバニラの 1.4〜1.6 倍高速で、光量はニブル単位まで完全に一致します。
 
-Acta ボード：aaen-studios/calcite（[開く](https://acta.aaenz.no/aaen-studios/calcite)）。Calx には専用のボード aaen-studios/clx（[開く](https://acta.aaenz.no/aaen-studios/clx)）があります。フェーズゲートはこちらで管理されています。
+ドキュメントやコミットにある CAL-163（Calcite）や CLX-580（Calx）のようなタスク番号は内部用です。バグや要望は [GitHub Issues](https://github.com/ellipog/calcite/issues) に送ってください。フェーズゲートは[開発計画](../PLAN.md)にあります。
 
 ## ダウンロード
 

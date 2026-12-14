@@ -11,7 +11,7 @@ Entities by handle, and entity snapshots in bulk.
 
 ## entity_snapshot
 
-An entity's position, motion, health and flags.
+An entity's position, motion, health and flags. Players are served everywhere. Mobs are served in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's `sense` calls began. A mob's handle outside them returns `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ Returns 0 on success.
 
 ## entity_set_velocity
 
-Sets an entity's velocity.
+Sets an entity's velocity. Served in `mob_ai`'s `act` for the acting mob, applied with its other orders before it moves. Elsewhere it returns `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,7 +100,7 @@ int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `velocity` | [`layout:Vec3`](types.md#vec3) | Blocks per tick. |
+| `velocity` | [`layout:Vec3`](types.md#vec3) | Blocks per tick, each component finite and at most 10 either way. |
 
 Returns 0 on success.
 
@@ -205,7 +205,7 @@ Returns 0 on success.
 
 ## entities_in_box
 
-Snapshots of every entity whose position is in a box, in one call.
+Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls: players first, then mobs in tick order, as they were when the tick's `sense` calls began. Elsewhere it returns `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -221,3 +221,60 @@ int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* 
 | `box` | [`layout:BlockBox`](types.md#blockbox) | The box, in this region. |
 
 Result: [`layouts:EntitySnapshot`](types.md#entitysnapshot). One snapshot per entity, in a fixed order.
+
+## mob_navigate
+
+Orders the acting mob in `mob_ai`'s `act` to walk to a point, as a goal's `moveTo` does: its navigation finds the path and moves it. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 147 | 1.0 | region | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len, double speed);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Where to: finite, within 30,000,000 blocks across, and with y between -4,096 and 4,096. |
+| `speed` | `f64` | Its speed modifier, finite and between 0 and 10 inclusive. 1 is its normal walking speed. |
+
+Returns 0 on success.
+
+## mob_stop
+
+Orders the acting mob in `mob_ai`'s `act` to drop its path. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 148 | 1.0 | region | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+
+Returns 0 on success.
+
+## mob_look_at
+
+Orders the acting mob in `mob_ai`'s `act` to turn its head toward a point at its usual speed. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 149 | 1.0 | region | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+| `at` | [`layout:Vec3`](types.md#vec3) | The point: finite, within 30,000,000 blocks across and 20,000,000 up or down. |
+
+Returns 0 on success.

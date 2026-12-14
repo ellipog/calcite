@@ -1,34 +1,20 @@
-# Smart, fast CI for Calcite:
-# - `plan` pins one Calx commit for the entire run (newest complete `v*` release by default, or
-#   `.github/calx-min-commit` while the latest complete release does not contain that floor SHA),
-#   and runs `tools/ci_plan.calx` (module import graph) to skip docs/site/docker-only commits and
-#   scope PR checks to affected targets.
-# - `calx-compiler` only runs when the resolved Calx commit has no prebuilt release yet, compiling
-#   it once per platform instead of once per job.
-# - Fast gating path (`Rig gate`, on both PRs and `main`):
-#   - `Build release (ubuntu-latest)` and `Build release (windows-latest)` build independently so
-#     neither OS waits on the other's build. Each compiles the unified `ci-all-release` binary and
-#     release helper tools once per OS, caches/skips plugin fixtures when unneeded, and uploads
-#     `ci-bin-<platform>` for downstream release jobs. Linux also runs affected Rig/oracle tests
-#     and doc examples when planned.
-#   - `Release tests` (1 shard on small scoped subsets, 2 shards on full/large runs) and
-#     `Score & lockstep` run in parallel per OS against that artifact.
-# - Full main/26.* coverage and PR deep checks:
-#   - Every code push to `main` and `26.*` runs the full suite: Release + Score & lockstep (gating
-#     `Rig gate`), plus `Debug` (4 jobs: Linux 1/2, 2/2 with `CALX_LEAKS=1`; Windows 1/2, 2/2) and
-#     `Stack depth` (3 shards: 1/3, 2/3, 3/3) running in parallel without blocking `Rig gate`.
-#   - On PRs, `Debug` and `Stack depth` are deferred to `main` by default and run on the PR when
-#     the `full-ci` label is present, the pinned Calx compiler changed, or stack/test-runner
-#     infrastructure changed.
-#   - On `push` to `main`, `tools/ci_red_main.calx` keeps at most one open `ci-red-main` issue per
-#     job family (`release`, `debug`, `stack-depth`), naming the first bad commit and PR and
-#     auto-closing only when that same family passes on a strictly later `main` commit.
+# Smart, low-hop gating CI for Calcite (`Rig gate`, CAL-1721):
+# - Planning and Calx resolution are folded into `Build release (ubuntu-latest)` and
+#   `Build release (windows-latest)` using `--as-of <run.created_at>` so both OSes start
+#   immediately (zero separate `Plan` queue hop) and deterministically pin the exact same Calx
+#   commit/release and `calx_changed` baseline.
+# - `Resolve Calx compiler` keys its baseline on the `Rig gate` job result (never whole-run
+#   conclusion), so a non-gating failure can never push PRs back to `mode=full`.
+# - Scoped 1-shard PR runs (`inline_release=true`) execute unit tests, packet checks, Score,
+#   Lockstep, and Signals directly inside `Build release` with zero artifact upload/download and
+#   zero downstream test queue hop. Full and 2-shard runs keep parallel static shards
+#   (`Release tests (ubuntu-latest 1/2, 2/2)`, `Release tests (windows-latest 1/2, 2/2)`,
+#   `Score & lockstep (ubuntu-latest)`, `Score & lockstep (windows-latest)`).
+# - Non-gating `Debug` and `Stack depth` coverage runs in `.github/workflows/rig-deep.yml` after
+#   `rig.yml` completes on `main` and `26.*`, never competing with `Rig gate` for runners and
+#   never marking `rig.yml` failed. `nightly.yml` requires both `rig.yml` and `rig-deep.yml` green.
 # - Release CI jobs use `tools/ci_cc.calx` (`-O3` -> `-O1`) with `CALX_LTO=0` to cut cold and
 #   incremental compile times ~2x while preserving Calx's wrapping/strict-FP release semantics.
-#   `nightly.yml` builds release artifacts at full `-O3` + ThinLTO and only picks green `main` runs
-#   where all jobs (Release, Debug, Stack depth) succeeded.
-# - Downstream jobs and the required `Rig gate` use `!cancelled()` (never `always()`) so skipped
-#   `calx-compiler` runs and upstream failures still evaluate while superseded PR runs cancel promptly.
 name: rig
 
 on:
@@ -59,63 +45,68 @@ env:
   CALX_LEAKS: "1"
 
 jobs:
-  plan:
-    name: Plan
+  release-build-linux:
+    name: Build release (ubuntu-latest)
     if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: write
     outputs:
       calx_sha: ${{ steps.calx.outputs.sha }}
       calx_release: ${{ steps.calx.outputs.release }}
       calx_version: ${{ steps.calx.outputs.version }}
       run_ci: ${{ steps.plan.outputs.run_ci }}
       mode: ${{ steps.plan.outputs.mode }}
-      reason: ${{ steps.plan.outputs.reason }}
+      inline_release: ${{ steps.plan.outputs.inline_release }}
       run_tests: ${{ steps.plan.outputs.run_tests }}
       test_scope: ${{ steps.plan.outputs.test_scope }}
       tests: ${{ steps.plan.outputs.tests }}
-      run_docs: ${{ steps.plan.outputs.run_docs }}
       run_packets: ${{ steps.plan.outputs.run_packets }}
-      run_oracle_tests: ${{ steps.plan.outputs.run_oracle_tests }}
-      run_rig_tests: ${{ steps.plan.outputs.run_rig_tests }}
       run_score: ${{ steps.plan.outputs.run_score }}
       score_scope: ${{ steps.plan.outputs.score_scope }}
       score_probes: ${{ steps.plan.outputs.score_probes }}
       run_lockstep: ${{ steps.plan.outputs.run_lockstep }}
       run_signals: ${{ steps.plan.outputs.run_signals }}
-      run_build_checks: ${{ steps.plan.outputs.run_build_checks }}
-      run_bot_build: ${{ steps.plan.outputs.run_bot_build }}
-      run_debug: ${{ steps.plan.outputs.run_debug }}
-      run_stack: ${{ steps.plan.outputs.run_stack }}
-      stack_scope: ${{ steps.plan.outputs.stack_scope }}
       need_java: ${{ steps.plan.outputs.need_java }}
       need_jar: ${{ steps.plan.outputs.need_jar }}
       need_wasmtime: ${{ steps.plan.outputs.need_wasmtime }}
-      need_plugin_fixtures: ${{ steps.plan.outputs.need_plugin_fixtures }}
       need_compiler_tests: ${{ steps.plan.outputs.need_compiler_tests }}
-      need_release_bin: ${{ steps.plan.outputs.need_release_bin }}
-      release_shards: ${{ steps.plan.outputs.release_shards }}
     steps:
       - uses: actions/checkout@v4
         with:
           path: calcite
           fetch-depth: 2
 
-      - name: Put LLVM and bootstrap Calx on PATH
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Put LLVM on PATH
         run: |
-          set -euo pipefail
           llvm=""
           for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
-            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
+            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ] && [ -x "$d/wasm-ld" ]; then
               llvm="$d"
             fi
           done
           if [ -n "$llvm" ]; then
             echo "$llvm" >> "$GITHUB_PATH"
+            "$llvm/clang" --version
+            exit 0
           fi
-          gh api "repos/ellipog/calx/releases?per_page=30" > "$RUNNER_TEMP/calx-releases.json"
+          for try in 1 2 3; do
+            if sudo timeout 300 apt-get update && sudo timeout 300 apt-get install -y clang lld; then
+              exit 0
+            fi
+            sleep 15
+          done
+          exit 1
+
+      - name: Install bootstrap Calx
+        id: bootstrap-calx
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/ellipog/calx/releases?per_page=100" > "$RUNNER_TEMP/calx-releases.json"
           plan_release=$(jq -r '
             [ .[]
               | select((.tag_name | startswith("v")) and (.draft | not))
@@ -133,7 +124,7 @@ jobs:
             exit 1
           fi
           plan_version=${plan_release#v}
-          dir="$RUNNER_TEMP/calx-plan"
+          dir="$RUNNER_TEMP/calx-bootstrap"
           mkdir -p "$dir"
           cd "$dir"
           archive="calx-$plan_version-linux-x64.tar.gz"
@@ -141,21 +132,24 @@ jobs:
           sha256sum -c "$archive.sha256"
           tar -xzf "$archive"
           echo "$dir/calx/bin" >> "$GITHUB_PATH"
+          echo "release=$plan_release" >> "$GITHUB_OUTPUT"
 
-      - name: Resolve Calx commit and release
+      - name: Resolve Calx commit and baseline
         id: calx
         working-directory: calcite
         env:
           GH_TOKEN: ${{ github.token }}
+          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
           REF_BRANCH: ${{ github.base_ref || github.ref_name }}
           CALX_REF: ${{ inputs.calx_ref || '' }}
           EVENT: ${{ github.event_name }}
           PUSH_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
+          run_created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
           choice_file="$RUNNER_TEMP/calx-choice.env"
           rm -f "$choice_file"
-          args=(tools/ci_plan.calx --resolve-calx --releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file .github/calx-min-commit --github-output "$choice_file")
+          args=(tools/ci_plan.calx --resolve-calx --releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file .github/calx-min-commit --as-of "$run_created_at" --github-output "$choice_file")
           if [ -n "$CALX_REF" ]; then
             args+=(--calx-ref "$CALX_REF")
           fi
@@ -167,64 +161,24 @@ jobs:
             echo "::error::Could not resolve 40-hex Calx commit SHA: $sha"
             exit 1
           fi
-          plan_log_of() {
-            local run_id="$1"
-            for job in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=30" --jq '.jobs[] | select(.name == "Plan") | .id'); do
-              curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs" | tr -d '\r\0' || true
-            done
-          }
-          calx_changed="false"
-          find_last_full_push() {
-            local br="$1"
-            local runs_json cand_run cand_created cand_log
-            runs_json=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch "$br" --event push --status success --limit 20 --json databaseId,createdAt) || return 1
-            while IFS=$'\t' read -r cand_run cand_created; do
-              [ -n "$cand_run" ] || continue
-              cand_log=$(plan_log_of "$cand_run")
-              [ -n "$cand_log" ] || continue
-              if grep -a -q -E '(^|[[:space:]])mode=full([[:space:]]|$)' <<< "$cand_log"; then
-                last_run="$cand_run"
-                last_push_created="$cand_created"
-                last_log="$cand_log"
-                return 0
-              fi
-            done < <(jq -r '.[] | "\(.databaseId)\t\(.createdAt)"' <<< "$runs_json")
-            return 1
-          }
-          last_run=""
-          last_push_created=""
-          last_log=""
-          if ! find_last_full_push "$REF_BRANCH" && [ "$REF_BRANCH" != "main" ]; then
-            find_last_full_push "main" || true
+          base_sha=""
+          if [ "$EVENT" = "pull_request" ] && git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
+            base_sha=$(git rev-parse HEAD^1)
+          elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            base_sha="$PUSH_BEFORE"
           fi
-          if [ -n "$last_run" ]; then
-            last_sha=$(grep -a -o -E 'calx-commit=[0-9a-f]{40}' <<< "$last_log" | head -1 | cut -d= -f2 || true)
-            if [ -n "$last_sha" ] && [ "$last_sha" != "$sha" ]; then
-              calx_changed="true"
-              wd_json=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch "$REF_BRANCH" --event workflow_dispatch --status success --limit 1 --json databaseId,headSha,createdAt --jq '.[0] // empty') || wd_json=""
-              if [ -n "$wd_json" ]; then
-                wd_run=$(jq -r '.databaseId // ""' <<< "$wd_json")
-                wd_head=$(jq -r '.headSha // ""' <<< "$wd_json")
-                wd_created=$(jq -r '.createdAt // ""' <<< "$wd_json")
-                base_sha=""
-                if [ "$EVENT" = "pull_request" ] && git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
-                  base_sha=$(git rev-parse HEAD^1)
-                elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
-                  base_sha="$PUSH_BEFORE"
-                fi
-                if [ -n "$wd_run" ] && [ -n "$base_sha" ] && [ "$wd_head" = "$base_sha" ] && [[ ! "$wd_created" < "$last_push_created" ]]; then
-                  wd_log=$(plan_log_of "$wd_run")
-                  wd_calx=$(grep -a -o -E 'calx-commit=[0-9a-f]{40}' <<< "$wd_log" | head -1 | cut -d= -f2 || true)
-                  if [ "$wd_calx" = "$sha" ] && grep -a -q -E '(^|[[:space:]])mode=full([[:space:]]|$)' <<< "$wd_log"; then
-                    calx_changed="false"
-                  fi
-                fi
-              fi
-            fi
+          baseline_file="$RUNNER_TEMP/calx-baseline.env"
+          rm -f "$baseline_file"
+          bargs=(tools/ci_plan.calx --resolve-calx-baseline --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$sha" --as-of "$run_created_at" --github-output "$baseline_file")
+          if [ -n "$base_sha" ]; then
+            bargs+=(--base-sha "$base_sha")
           fi
+          calx "${bargs[@]}"
+          calx_changed=$(grep -E '^changed=' "$baseline_file" | head -1 | cut -d= -f2-)
+          baseline_run=$(grep -E '^baseline_run=' "$baseline_file" | head -1 | cut -d= -f2-)
           echo "calx-commit=$sha"
           echo "calx-build-linux-$sha"
-          echo "Calx HEAD: $sha (release: ${release:-none, will build from source}; changed since last green $REF_BRANCH: $calx_changed)"
+          echo "Calx HEAD: $sha (release: ${release:-none, will build from source}; baseline run: ${baseline_run:-none}; changed since last Rig-gate-green $REF_BRANCH: $calx_changed)"
           {
             echo "sha=$sha"
             echo "release=$release"
@@ -236,6 +190,7 @@ jobs:
         id: plan
         working-directory: calcite
         env:
+          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
           EVENT: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_FULL_LABEL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci') }}
@@ -267,648 +222,98 @@ jobs:
             else
               args+=(--full)
             fi
-          elif [ "$CALX_CHANGED" = "true" ]; then
-            args+=(--full)
           else
             args+=(--full)
           fi
           calx "${args[@]}"
 
-  calx-compiler:
-    name: Build Calx (${{ matrix.platform }})
-    needs: [plan]
-    if: needs.plan.outputs.run_ci == 'true' && needs.plan.outputs.calx_release == ''
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            platform: linux
-          - os: windows-latest
-            platform: windows
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/cache@v4
-        id: calx-build
-        with:
-          path: calx/build/compiler/${{ matrix.platform }}
-          key: calx-build-${{ matrix.platform }}-${{ needs.plan.outputs.calx_sha }}
+      - name: Install resolved prebuilt calx
+        if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.calx.outputs.release != '' && steps.calx.outputs.release != steps.bootstrap-calx.outputs.release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.calx.outputs.release }}
+          ARCHIVE: calx-${{ steps.calx.outputs.version }}-linux-x64.tar.gz
+        run: |
+          set -euo pipefail
+          rm -rf -- "$RUNNER_TEMP/calx-bootstrap"
+          dir="$RUNNER_TEMP/calx-release"
+          mkdir -p "$dir"
+          cd "$dir"
+          gh release download "$RELEASE" -R ellipog/calx -p "$ARCHIVE" -p "$ARCHIVE.sha256"
+          sha256sum -c "$ARCHIVE.sha256"
+          tar -xzf "$ARCHIVE"
+          echo "$dir/calx/bin" >> "$GITHUB_PATH"
 
       - uses: actions/checkout@v4
-        if: steps.calx-build.outputs.cache-hit != 'true'
+        if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.calx.outputs.release == ''
         with:
           repository: ellipog/calx
-          ref: ${{ needs.plan.outputs.calx_sha }}
+          ref: ${{ steps.calx.outputs.sha }}
           path: calx
 
+      - uses: actions/cache/restore@v4
+        id: calx-build
+        if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.calx.outputs.release == ''
+        with:
+          path: calx/build/compiler/linux
+          key: calx-build-linux-${{ steps.calx.outputs.sha }}
+
       - uses: actions/setup-python@v5
-        if: steps.calx-build.outputs.cache-hit != 'true'
+        if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.calx.outputs.release == '' && steps.calx-build.outputs.cache-hit != 'true'
         with:
           python-version: "3.x"
 
-      - name: Install clang, lld and Ninja
-        if: steps.calx-build.outputs.cache-hit != 'true' && runner.os == 'Linux'
+      - name: Build calx from source
+        if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.calx.outputs.release == '' && steps.calx-build.outputs.cache-hit != 'true'
         run: |
+          set -euo pipefail
           python -m pip install ninja
-          llvm=""
-          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
-            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
-              llvm="$d"
-            fi
-          done
-          if [ -n "$llvm" ]; then
-            echo "$llvm" >> "$GITHUB_PATH"
-            exit 0
-          fi
-          for try in 1 2 3; do
-            if sudo timeout 300 apt-get update && sudo timeout 300 apt-get install -y clang lld; then
-              exit 0
-            fi
-            sleep 15
-          done
-          exit 1
-
-      - name: Install Ninja
-        if: steps.calx-build.outputs.cache-hit != 'true' && runner.os == 'Windows'
-        run: python -m pip install ninja
-
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: steps.calx-build.outputs.cache-hit != 'true' && runner.os == 'Windows'
-
-      - name: Build calx
-        if: steps.calx-build.outputs.cache-hit != 'true'
-        env:
-          CXXFLAGS: ${{ runner.os == 'Windows' && '-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH' || '' }}
-        run: |
-          cmake -S calx/compiler -B calx/build/compiler/${{ matrix.platform }} -G Ninja -DCMAKE_CXX_COMPILER=clang++
-          ninja -C calx/build/compiler/${{ matrix.platform }}
-
-  debug:
-    name: Debug (${{ matrix.label }})
-    needs: [plan, calx-compiler]
-    if: >-
-      !cancelled() &&
-      needs.plan.result == 'success' &&
-      (needs.calx-compiler.result == 'success' || needs.calx-compiler.result == 'skipped') &&
-      needs.plan.outputs.run_ci == 'true' &&
-      needs.plan.outputs.run_debug == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: ubuntu-latest 1/2
-            os: ubuntu-latest
-            platform: linux
-            archive_ext: tar.gz
-            shard: "1/2"
-            primary: true
-          - label: ubuntu-latest 2/2
-            os: ubuntu-latest
-            platform: linux
-            archive_ext: tar.gz
-            shard: "2/2"
-            primary: false
-          - label: windows-latest 1/2
-            os: windows-latest
-            platform: windows
-            archive_ext: zip
-            shard: "1/2"
-            primary: true
-          - label: windows-latest 2/2
-            os: windows-latest
-            platform: windows
-            archive_ext: zip
-            shard: "2/2"
-            primary: false
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    permissions:
-      contents: read
-      actions: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: calcite
-
-      # Only shard 1 saves these objects. Its generic specializations can fail to
-      # link in the other Windows suite (CLX-585).
-      # A manual rerun (run_attempt > 1) of Debug, Stack depth or Build release
-      # neither restores nor saves compiler objects, so it builds them fresh
-      # (CAL-1704).
-      - uses: actions/cache/restore@v4
-        if: (matrix.platform != 'windows' || matrix.primary) && github.run_attempt == '1'
-        id: obj-cache
-        with:
-          path: calx-cache/obj
-          key: calx-objects-${{ matrix.platform }}-debug-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
-          restore-keys: |
-            calx-objects-${{ matrix.platform }}-debug-${{ needs.plan.outputs.calx_sha }}-
-            calx-objects-${{ matrix.platform }}-debug-
-
-      - name: Put LLVM on PATH
-        if: runner.os == 'Linux'
-        run: |
-          llvm=""
-          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
-            if [ -x "$d/clang" ] && [ -x "$d/llvm-symbolizer" ] && [ -x "$d/ld.lld" ]; then
-              llvm="$d"
-            fi
-          done
-          if [ -n "$llvm" ]; then
-            echo "$llvm" >> "$GITHUB_PATH"
-            "$llvm/clang" --version
-            exit 0
-          fi
-          for try in 1 2 3; do
-            if sudo timeout 300 apt-get update && sudo timeout 300 apt-get install -y clang lld llvm; then
-              exit 0
-            fi
-            sleep 15
-          done
-          exit 1
-
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
-
-      - name: Install prebuilt calx
-        if: needs.plan.outputs.calx_release != ''
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE: ${{ needs.plan.outputs.calx_release }}
-          ARCHIVE: calx-${{ needs.plan.outputs.calx_version }}-${{ matrix.platform }}-x64.${{ matrix.archive_ext }}
-        run: |
-          set -euo pipefail
-          dir="$RUNNER_TEMP/calx-release"
-          mkdir -p "$dir"
-          cd "$dir"
-          gh release download "$RELEASE" -R ellipog/calx -p "$ARCHIVE" -p "$ARCHIVE.sha256"
-          sha256sum -c "$ARCHIVE.sha256"
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            7z x "$ARCHIVE" > /dev/null
-          else
-            tar -xzf "$ARCHIVE"
-          fi
-          echo "$dir/calx/bin" >> "$GITHUB_PATH"
-
-      - uses: actions/checkout@v4
-        if: needs.plan.outputs.calx_release == ''
-        with:
-          repository: ellipog/calx
-          ref: ${{ needs.plan.outputs.calx_sha }}
-          path: calx
-
-      - uses: actions/cache/restore@v4
-        if: needs.plan.outputs.calx_release == ''
-        with:
-          path: calx/build/compiler/${{ matrix.platform }}
-          key: calx-build-${{ matrix.platform }}-${{ needs.plan.outputs.calx_sha }}
-
-      - name: Put built calx on PATH
-        if: needs.plan.outputs.calx_release == ''
-        shell: bash
-        run: echo "${{ github.workspace }}/calx/build/compiler/${{ matrix.platform }}" >> "$GITHUB_PATH"
-
-      - uses: actions/cache@v4
-        id: jar-cache
-        if: needs.plan.outputs.need_jar == 'true'
-        with:
-          path: calcite/oracle/jars
-          key: server-jar-v3-${{ hashFiles('calcite/oracle/versions.json') }}
-
-      - name: Fetch the server jar
-        if: needs.plan.outputs.need_jar == 'true' && steps.jar-cache.outputs.cache-hit != 'true'
-        working-directory: calcite
-        env:
-          CALX_CACHE: ${{ runner.temp }}/clx585-runner-cache
-        run: calx oracle/fetch.calx
-
-      # The pinned Wasmtime sidecar test.plugin_wasm downloads into cache/ the first time
-      # (CAL-1571), kept between runs.
-      - uses: actions/cache@v4
-        if: needs.plan.outputs.need_wasmtime == 'true'
-        with:
-          path: calcite/cache/wasmtime-*
-          key: wasmtime-sidecar-${{ runner.os }}-${{ hashFiles('calcite/src/plugin/wasm_sidecar.calx') }}
-
-      - name: Mark build start
-        shell: bash
-        run: |
-          touch "$RUNNER_TEMP/build-start"
-          sleep 1
-
-      - name: Run Calcite tests (debug)
-        if: needs.plan.outputs.run_tests == 'true' || (matrix.primary && needs.plan.outputs.run_docs == 'true')
-        working-directory: calcite
-        shell: bash
-        env:
-          # Windows CALX_LEAKS=1 unwinds PE .pdata tables on every malloc (~10x slower; CLX-590).
-          # Linux Debug (1/2, 2/2) and Stack depth (1/3, 2/3, 3/3) run the full suite with CALX_LEAKS=1.
-          CALX_LEAKS: ${{ matrix.platform == 'windows' && '0' || '1' }}
-          RUN_TESTS: ${{ needs.plan.outputs.run_tests }}
-          TEST_SCOPE: ${{ needs.plan.outputs.test_scope }}
-          TESTS: ${{ needs.plan.outputs.tests }}
-          RUN_DOCS: ${{ needs.plan.outputs.run_docs }}
-          SHARD: ${{ matrix.shard }}
-          PRIMARY: ${{ matrix.primary }}
-          # Temporary CLX-585 workaround (remove once CLX-585 is fixed upstream).
-          CALCITE_CLX585_RETRY: "1"
-          CALCITE_CLX585_JOB: "Debug (${{ matrix.os }} ${{ matrix.shard }})"
-          CALCITE_CLX585_CACHE_RESTORED: ${{ steps.obj-cache.outputs.cache-matched-key != '' && 'true' || 'false' }}
-          CALCITE_CLX585_CACHE_KEY: ${{ steps.obj-cache.outputs.cache-matched-key }}
-          CALCITE_CLX585_MARKER: ${{ runner.temp }}/clx585-retried
-        run: |
-          set -euo pipefail
-          ext=""
-          if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
-          CALX_CACHE="$RUNNER_TEMP/clx585-runner-cache" calx build src/test/run.calx -o "$RUNNER_TEMP/ci-run${ext}"
-          args=(--suite --jobs 4 --shard "$SHARD" --mode debug --no-packets --no-builds)
-          if [ "$RUN_TESTS" != "true" ]; then
-            args+=(--no-tests)
-          elif [ "$TEST_SCOPE" = "subset" ]; then
-            printf '%s\n' $TESTS > "$RUNNER_TEMP/tests.txt"
-            args+=(--only-file "$RUNNER_TEMP/tests.txt")
-          fi
-          if [ "$RUN_DOCS" != "true" ] || [ "$PRIMARY" != "true" ]; then
-            args+=(--no-docs)
-          fi
-          "$RUNNER_TEMP/ci-run${ext}" "${args[@]}"
-
-      - name: Rig and oracle tests
-        if: matrix.primary && (needs.plan.outputs.run_rig_tests == 'true' || needs.plan.outputs.run_oracle_tests == 'true')
-        working-directory: calcite
-        shell: bash
-        env:
-          CALX_LEAKS: "0"
-          CALX_CACHE: ${{ runner.temp }}/clx585-runner-cache
-          RUN_RIG: ${{ needs.plan.outputs.run_rig_tests }}
-          RUN_ORACLE: ${{ needs.plan.outputs.run_oracle_tests }}
-        run: |
-          set -euo pipefail
-          args=(tools/run_rig_tests.calx --jobs 4)
-          if [ "$RUN_RIG" = "true" ]; then args+=(--rig); fi
-          if [ "$RUN_ORACLE" = "true" ]; then args+=(--oracle); fi
-          calx "${args[@]}"
-          if [ "$RUN_RIG" = "true" ]; then
-            calx rig/runner/rig.calx list
-          fi
-
-      - name: Build protocol bot (debug)
-        if: matrix.primary && needs.plan.outputs.run_bot_build == 'true'
-        working-directory: calcite
-        shell: bash
-        env:
-          # Temporary CLX-585 workaround (remove once CLX-585 is fixed upstream).
-          CALCITE_CLX585_RETRY: "1"
-          CALCITE_CLX585_JOB: "Debug (${{ matrix.os }} ${{ matrix.shard }})"
-          CALCITE_CLX585_CACHE_RESTORED: ${{ steps.obj-cache.outputs.cache-matched-key != '' && 'true' || 'false' }}
-          CALCITE_CLX585_CACHE_KEY: ${{ steps.obj-cache.outputs.cache-matched-key }}
-          CALCITE_CLX585_MARKER: ${{ runner.temp }}/clx585-retried
-        run: |
-          set -euo pipefail
-          ext=""
-          if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
-          CALX_CACHE="$RUNNER_TEMP/clx585-retry-cache" calx build tools/clx585_retry.calx -o "$RUNNER_TEMP/clx585_retry${ext}"
-          "$RUNNER_TEMP/clx585_retry${ext}" calx build src/rig/session.calx -o "$RUNNER_TEMP/session-debug${ext}"
-
-      - name: Prune unused objects before caching
-        if: matrix.primary
-        shell: bash
-        run: |
-          obj="$GITHUB_WORKSPACE/calx-cache/obj"
-          if [ -d "$obj" ]; then
-            find "$obj" -type f ! -newer "$RUNNER_TEMP/build-start" -delete
-            du -sh "$obj" || true
-          fi
+          cmake -S calx/compiler -B calx/build/compiler/linux -G Ninja -DCMAKE_CXX_COMPILER=clang++
+          ninja -C calx/build/compiler/linux
 
       - uses: actions/cache/save@v4
-        if: matrix.primary && github.run_attempt == '1' && steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache.outputs.cache-matched-key == '')
-        with:
-          path: calx-cache/obj
-          key: calx-objects-${{ matrix.platform }}-debug-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
-
-      - name: Prune superseded object caches
-        if: matrix.primary && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
-        continue-on-error: true
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CACHE_PREFIX: calx-objects-${{ matrix.platform }}-debug-
-          MSYS_NO_PATHCONV: "1"
-        run: |
-          set -euo pipefail
-          candidates=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/caches" \
-            -f ref="refs/heads/main" -f key="$CACHE_PREFIX" -f sort="created_at" -f direction="desc" -F per_page=100 \
-            | jq -rs --arg prefix "$CACHE_PREFIX" \
-              '[.[].actions_caches[]? | select(.ref == "refs/heads/main" and (.key | startswith($prefix)))] | unique_by(.id) | sort_by(.created_at) | reverse | .[2:][] | "\(.id)\t\(.created_at)\t\(.size_in_bytes)\t\(.key)"' \
-            | tr -d '\r')
-          if [ -z "$candidates" ]; then
-            echo "No superseded $CACHE_PREFIX caches to delete on refs/heads/main."
-            exit 0
-          fi
-          echo "Superseded caches to delete on refs/heads/main (keeping newest 2 for $CACHE_PREFIX):"
-          printf '%s\n' "$candidates"
-          while IFS=$'\t' read -r id created size key; do
-            [ -n "$id" ] || continue
-            echo "Deleting superseded cache $id ($key)"
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
-          done <<< "$candidates"
-
-  stack:
-    name: Stack depth (${{ matrix.shard }})
-    needs: [plan, calx-compiler]
-    if: >-
-      !cancelled() &&
-      needs.plan.result == 'success' &&
-      (needs.calx-compiler.result == 'success' || needs.calx-compiler.result == 'skipped') &&
-      needs.plan.outputs.run_ci == 'true' &&
-      needs.plan.outputs.run_stack == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["1/3", "2/3", "3/3"]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: calcite
-
-      - uses: actions/cache/restore@v4
-        if: github.run_attempt == '1'
-        id: obj-cache
-        with:
-          path: |
-            calx-cache/obj
-            calcite/build/stack-depth/linux/windows-su
-            calcite/build/stack-depth/linux/stack-cc-*
-            calcite/build/stack-depth/linux/stack_hook-*.o
-          key: calx-objects-linux-stack-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
-          restore-keys: |
-            calx-objects-linux-stack-${{ needs.plan.outputs.calx_sha }}-
-            calx-objects-linux-stack-
-
-      - name: Put LLVM on PATH
-        run: |
-          llvm=""
-          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
-            if [ -x "$d/clang" ] && [ -x "$d/llvm-symbolizer" ] && [ -x "$d/ld.lld" ]; then
-              llvm="$d"
-            fi
-          done
-          if [ -n "$llvm" ]; then
-            echo "$llvm" >> "$GITHUB_PATH"
-            "$llvm/clang" --version
-            exit 0
-          fi
-          for try in 1 2 3; do
-            if sudo timeout 300 apt-get update && sudo timeout 300 apt-get install -y clang lld llvm; then
-              exit 0
-            fi
-            sleep 15
-          done
-          exit 1
-
-      - name: Install prebuilt calx
-        if: needs.plan.outputs.calx_release != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE: ${{ needs.plan.outputs.calx_release }}
-          ARCHIVE: calx-${{ needs.plan.outputs.calx_version }}-linux-x64.tar.gz
-        run: |
-          set -euo pipefail
-          dir="$RUNNER_TEMP/calx-release"
-          mkdir -p "$dir"
-          cd "$dir"
-          gh release download "$RELEASE" -R ellipog/calx -p "$ARCHIVE" -p "$ARCHIVE.sha256"
-          sha256sum -c "$ARCHIVE.sha256"
-          tar -xzf "$ARCHIVE"
-          echo "$dir/calx/bin" >> "$GITHUB_PATH"
-
-      - uses: actions/checkout@v4
-        if: needs.plan.outputs.calx_release == ''
-        with:
-          repository: ellipog/calx
-          ref: ${{ needs.plan.outputs.calx_sha }}
-          path: calx
-
-      - uses: actions/cache/restore@v4
-        if: needs.plan.outputs.calx_release == ''
+        if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.calx.outputs.release == '' && steps.calx-build.outputs.cache-hit != 'true'
         with:
           path: calx/build/compiler/linux
-          key: calx-build-linux-${{ needs.plan.outputs.calx_sha }}
+          key: calx-build-linux-${{ steps.calx.outputs.sha }}
 
       - name: Put built calx on PATH
-        if: needs.plan.outputs.calx_release == ''
-        run: echo "${{ github.workspace }}/calx/build/compiler/linux" >> "$GITHUB_PATH"
-
-      - uses: actions/cache@v4
-        id: jar-cache
-        if: needs.plan.outputs.need_jar == 'true'
-        with:
-          path: calcite/oracle/jars
-          key: server-jar-v3-${{ hashFiles('calcite/oracle/versions.json') }}
-
-      - name: Fetch the server jar
-        if: needs.plan.outputs.need_jar == 'true' && steps.jar-cache.outputs.cache-hit != 'true'
-        working-directory: calcite
-        env:
-          CALX_CACHE: ${{ runner.temp }}/clx585-runner-cache
-        run: calx oracle/fetch.calx
-
-      # The pinned Wasmtime sidecar test.plugin_wasm downloads into cache/ the first time
-      # (CAL-1571), kept between runs.
-      - uses: actions/cache@v4
-        if: needs.plan.outputs.need_wasmtime == 'true'
-        with:
-          path: calcite/cache/wasmtime-*
-          key: wasmtime-sidecar-${{ runner.os }}-${{ hashFiles('calcite/src/plugin/wasm_sidecar.calx') }}
-
-      - name: Mark build start
-        run: |
-          touch "$RUNNER_TEMP/build-start"
-          sleep 1
-
-      - name: Test stack_depth tool
-        if: matrix.shard == '1/3'
-        working-directory: calcite
-        env:
-          # Temporary CLX-585 CI workaround (remove once CLX-585 is fixed upstream).
-          CALX_CACHE: ${{ runner.temp }}/clx585-runner-cache
-        run: calx test tools/stack_depth.calx
-
-      # Each unit test's deepest stack in a Windows debug build, estimated on Linux, against
-      # 6 MiB of the 8 MiB every Calx thread has (CAL-1379).
-      - name: Check the tests' Windows debug stack depth
-        working-directory: calcite
-        env:
-          STACK_SCOPE: ${{ needs.plan.outputs.stack_scope }}
-          TESTS: ${{ needs.plan.outputs.tests }}
-          SHARD: ${{ matrix.shard }}
-          # Temporary CLX-585 workaround (remove once CLX-585 is fixed upstream).
-          CALCITE_CLX585_RETRY: "1"
-          CALCITE_CLX585_JOB: "Stack depth (${{ matrix.shard }})"
-          CALCITE_CLX585_CACHE_RESTORED: ${{ steps.obj-cache.outputs.cache-matched-key != '' && 'true' || 'false' }}
-          CALCITE_CLX585_CACHE_KEY: ${{ steps.obj-cache.outputs.cache-matched-key }}
-          CALCITE_CLX585_MARKER: ${{ runner.temp }}/clx585-retried
+        if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.calx.outputs.release == ''
         run: |
           set -euo pipefail
-          CALX_CACHE="$RUNNER_TEMP/clx585-runner-cache" calx build tools/stack_depth.calx -o "$RUNNER_TEMP/ci-stack-depth"
-          args=(--jobs 4 --shard "$SHARD")
-          if [ "$STACK_SCOPE" = "subset" ]; then
-            printf '%s\n' $TESTS > "$RUNNER_TEMP/tests.txt"
-            args+=(--only-file "$RUNNER_TEMP/tests.txt")
+          rm -rf -- "$RUNNER_TEMP/calx-bootstrap"
+          if [ ! -x "${{ github.workspace }}/calx/build/compiler/linux/calx" ]; then
+            echo "::error::Source-built calx compiler missing for Linux."
+            exit 1
           fi
-          "$RUNNER_TEMP/ci-stack-depth" "${args[@]}"
-
-      - name: Prune unused objects before caching
-        if: ${{ !cancelled() && matrix.shard == '1/3' }}
-        run: |
-          obj="$GITHUB_WORKSPACE/calx-cache/obj"
-          if [ -d "$obj" ] && [ -f "$RUNNER_TEMP/build-start" ]; then
-            find "$obj" -type f ! -newer "$RUNNER_TEMP/build-start" -delete
-            du -sh "$obj" || true
-          fi
-
-      - uses: actions/cache/save@v4
-        if: ${{ !cancelled() && matrix.shard == '1/3' && github.run_attempt == '1' && steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache.outputs.cache-matched-key == '') }}
-        with:
-          path: |
-            calx-cache/obj
-            calcite/build/stack-depth/linux/windows-su
-            calcite/build/stack-depth/linux/stack-cc-*
-            calcite/build/stack-depth/linux/stack_hook-*.o
-          key: calx-objects-linux-stack-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
-
-      - name: Prune superseded object caches
-        if: matrix.shard == '1/3' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
-        continue-on-error: true
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CACHE_PREFIX: calx-objects-linux-stack-
-        run: |
-          set -euo pipefail
-          candidates=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/caches" \
-            -f ref="refs/heads/main" -f key="$CACHE_PREFIX" -f sort="created_at" -f direction="desc" -F per_page=100 \
-            | jq -rs --arg prefix "$CACHE_PREFIX" \
-              '[.[].actions_caches[]? | select(.ref == "refs/heads/main" and (.key | startswith($prefix)))] | unique_by(.id) | sort_by(.created_at) | reverse | .[2:][] | "\(.id)\t\(.created_at)\t\(.size_in_bytes)\t\(.key)"' \
-            | tr -d '\r')
-          if [ -z "$candidates" ]; then
-            echo "No superseded $CACHE_PREFIX caches to delete on refs/heads/main."
-            exit 0
-          fi
-          echo "Superseded caches to delete on refs/heads/main (keeping newest 2 for $CACHE_PREFIX):"
-          printf '%s\n' "$candidates"
-          while IFS=$'\t' read -r id created size key; do
-            [ -n "$id" ] || continue
-            echo "Deleting superseded cache $id ($key)"
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
-          done <<< "$candidates"
-
-  release-build-linux:
-    name: Build release (ubuntu-latest)
-    needs: [plan, calx-compiler]
-    if: >-
-      !cancelled() &&
-      needs.plan.result == 'success' &&
-      (needs.calx-compiler.result == 'success' || needs.calx-compiler.result == 'skipped') &&
-      needs.plan.outputs.run_ci == 'true' &&
-      (needs.plan.outputs.need_release_bin == 'true' || needs.plan.outputs.run_docs == 'true' || needs.plan.outputs.run_rig_tests == 'true' || needs.plan.outputs.run_oracle_tests == 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      actions: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: calcite
+          echo "${{ github.workspace }}/calx/build/compiler/linux" >> "$GITHUB_PATH"
 
       - uses: actions/cache/restore@v4
-        if: github.run_attempt == '1' && needs.plan.outputs.need_release_bin == 'true'
+        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         id: obj-cache
         with:
           path: calx-cache/obj
-          key: calx-objects-linux-release-ci2-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
+          key: calx-objects-linux-release-ci2-${{ steps.calx.outputs.sha }}-${{ github.sha }}
           restore-keys: |
-            calx-objects-linux-release-ci2-${{ needs.plan.outputs.calx_sha }}-
+            calx-objects-linux-release-ci2-${{ steps.calx.outputs.sha }}-
             calx-objects-linux-release-ci2-
-
-      - name: Put LLVM on PATH
-        run: |
-          llvm=""
-          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
-            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
-              llvm="$d"
-            fi
-          done
-          if [ -n "$llvm" ]; then
-            echo "$llvm" >> "$GITHUB_PATH"
-            "$llvm/clang" --version
-            exit 0
-          fi
-          for try in 1 2 3; do
-            if sudo timeout 300 apt-get update && sudo timeout 300 apt-get install -y clang lld; then
-              exit 0
-            fi
-            sleep 15
-          done
-          exit 1
-
-      - name: Install prebuilt calx
-        if: needs.plan.outputs.calx_release != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE: ${{ needs.plan.outputs.calx_release }}
-          ARCHIVE: calx-${{ needs.plan.outputs.calx_version }}-linux-x64.tar.gz
-        run: |
-          set -euo pipefail
-          dir="$RUNNER_TEMP/calx-release"
-          mkdir -p "$dir"
-          cd "$dir"
-          gh release download "$RELEASE" -R ellipog/calx -p "$ARCHIVE" -p "$ARCHIVE.sha256"
-          sha256sum -c "$ARCHIVE.sha256"
-          tar -xzf "$ARCHIVE"
-          echo "$dir/calx/bin" >> "$GITHUB_PATH"
-
-      - uses: actions/checkout@v4
-        if: needs.plan.outputs.calx_release == ''
-        with:
-          repository: ellipog/calx
-          ref: ${{ needs.plan.outputs.calx_sha }}
-          path: calx
-
-      - uses: actions/cache/restore@v4
-        if: needs.plan.outputs.calx_release == ''
-        with:
-          path: calx/build/compiler/linux
-          key: calx-build-linux-${{ needs.plan.outputs.calx_sha }}
-
-      - name: Put built calx on PATH
-        if: needs.plan.outputs.calx_release == ''
-        run: echo "${{ github.workspace }}/calx/build/compiler/linux" >> "$GITHUB_PATH"
 
       - uses: actions/cache@v4
         id: ci-cc-cache
-        if: needs.plan.outputs.need_release_bin == 'true'
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         with:
           path: calcite/build/ci-cc
-          key: ci-cc-v2-linux-${{ needs.plan.outputs.calx_sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}
+          key: ci-cc-v2-linux-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}
 
       - uses: actions/cache@v4
         id: plugin-fixtures-cache
-        if: needs.plan.outputs.need_plugin_fixtures == 'true'
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_plugin_fixtures == 'true'
         with:
           path: calcite/build/plugin-fixtures
-          key: plugin-fixtures-v1-linux-${{ needs.plan.outputs.calx_sha }}-${{ hashFiles('calcite/plugins/**', 'calcite/src/plugin/**', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/plugin_*.calx') }}
+          key: plugin-fixtures-v1-linux-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/plugins/**', 'calcite/src/plugin/**', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/plugin_*.calx') }}
 
       - name: Build -O1 compiler wrapper for CI release builds
-        if: needs.plan.outputs.need_release_bin == 'true'
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         working-directory: calcite
         run: |
           set -euo pipefail
@@ -937,26 +342,26 @@ jobs:
           echo "CI_WRAP_CLANG=$wrap" >> "$GITHUB_ENV"
 
       - name: Mark build start
-        if: needs.plan.outputs.need_release_bin == 'true'
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         run: |
           touch "$RUNNER_TEMP/build-start"
           sleep 1
 
       - name: Build unified CI binary and release runners
-        if: needs.plan.outputs.need_release_bin == 'true'
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         working-directory: calcite
         env:
           CALX_CC: ${{ env.CI_WRAP_CLANG }}
           CI_PLATFORM: linux
-          RUN_TESTS: ${{ needs.plan.outputs.run_tests }}
-          NEED_PLUGIN_FIXTURES: ${{ needs.plan.outputs.need_plugin_fixtures }}
+          RUN_TESTS: ${{ steps.plan.outputs.run_tests }}
+          NEED_PLUGIN_FIXTURES: ${{ steps.plan.outputs.need_plugin_fixtures }}
           PLUGIN_FIXTURES_HIT: ${{ steps.plugin-fixtures-cache.outputs.cache-hit }}
-          RUN_PACKETS: ${{ needs.plan.outputs.run_packets }}
-          RUN_LOCKSTEP: ${{ needs.plan.outputs.run_lockstep }}
-          RUN_SIGNALS: ${{ needs.plan.outputs.run_signals }}
-          RUN_SCORE: ${{ needs.plan.outputs.run_score }}
-          RUN_BOT_BUILD: ${{ needs.plan.outputs.run_bot_build }}
-          NEED_JAVA: ${{ needs.plan.outputs.need_java }}
+          RUN_PACKETS: ${{ steps.plan.outputs.run_packets }}
+          RUN_LOCKSTEP: ${{ steps.plan.outputs.run_lockstep }}
+          RUN_SIGNALS: ${{ steps.plan.outputs.run_signals }}
+          RUN_SCORE: ${{ steps.plan.outputs.run_score }}
+          RUN_BOT_BUILD: ${{ steps.plan.outputs.run_bot_build }}
+          NEED_JAVA: ${{ steps.plan.outputs.need_java }}
           # Temporary CLX-585 workaround (remove once CLX-585 is fixed upstream).
           CALCITE_CLX585_RETRY: "1"
           CALCITE_CLX585_JOB: "Build release (ubuntu-latest)"
@@ -987,6 +392,7 @@ jobs:
               CALCITE_BUILD_HOMES_FIXTURES="$fx/plugin-homes" "$out/ci-all-release" plugin_homes
               CALCITE_BUILD_TERRAIN_FIXTURES="$fx/plugin-terrain" "$out/ci-all-release" plugin_terrain_jobs
               CALCITE_BUILD_TERRAIN_FIXTURES="$fx/plugin-terrain" "$out/ci-all-release" plugin_terrain_replay
+              CALCITE_BUILD_MOB_AI_FIXTURES="$fx/plugin-mob-ai" "$out/ci-all-release" plugin_mob_ai
               export CALX_CACHE="$saved_cache"
             fi
             cp -r "$fx"/* "$out/"
@@ -1017,70 +423,22 @@ jobs:
           ls -lh "$out"
 
       - uses: actions/upload-artifact@v4
-        if: needs.plan.outputs.need_release_bin == 'true'
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.inline_release != 'true'
         with:
           name: ci-bin-linux
           path: calcite/build/ci-bin
           retention-days: 1
 
-      - uses: actions/cache@v4
-        id: jar-cache
-        if: needs.plan.outputs.need_jar == 'true' && (needs.plan.outputs.run_docs == 'true' || needs.plan.outputs.run_rig_tests == 'true' || needs.plan.outputs.run_oracle_tests == 'true')
-        with:
-          path: calcite/oracle/jars
-          key: server-jar-v3-${{ hashFiles('calcite/oracle/versions.json') }}
-
-      - name: Fetch the server jar
-        if: needs.plan.outputs.need_jar == 'true' && (needs.plan.outputs.run_docs == 'true' || needs.plan.outputs.run_rig_tests == 'true' || needs.plan.outputs.run_oracle_tests == 'true') && steps.jar-cache.outputs.cache-hit != 'true'
-        working-directory: calcite
-        env:
-          CALX_CACHE: ${{ runner.temp }}/clx585-runner-cache
-        run: calx oracle/fetch.calx
-
-      - uses: actions/cache@v4
-        if: needs.plan.outputs.need_wasmtime == 'true' && needs.plan.outputs.run_docs == 'true'
-        with:
-          path: calcite/cache/wasmtime-*
-          key: wasmtime-sidecar-${{ runner.os }}-${{ hashFiles('calcite/src/plugin/wasm_sidecar.calx') }}
-
-      - name: Rig and oracle tests
-        if: needs.plan.outputs.run_rig_tests == 'true' || needs.plan.outputs.run_oracle_tests == 'true'
-        working-directory: calcite
-        env:
-          CALX_LEAKS: "0"
-          CALX_CACHE: ${{ runner.temp }}/clx585-runner-cache
-          RUN_RIG: ${{ needs.plan.outputs.run_rig_tests }}
-          RUN_ORACLE: ${{ needs.plan.outputs.run_oracle_tests }}
-        run: |
-          set -euo pipefail
-          args=(tools/run_rig_tests.calx --jobs 4)
-          if [ "$RUN_RIG" = "true" ]; then args+=(--rig); fi
-          if [ "$RUN_ORACLE" = "true" ]; then args+=(--oracle); fi
-          calx "${args[@]}"
-          if [ "$RUN_RIG" = "true" ]; then
-            calx rig/runner/rig.calx list
-          fi
-
-      - name: Doc examples
-        if: needs.plan.outputs.run_docs == 'true'
-        working-directory: calcite
-        env:
-          CALX_LEAKS: "0"
-          CALX_CACHE: ${{ runner.temp }}/clx585-runner-cache
-        run: |
-          set -euo pipefail
-          calx src/test/run.calx --no-tests --no-builds --no-packets --mode debug
-
       - name: Prune unused objects before caching
-        if: needs.plan.outputs.need_release_bin == 'true'
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         env:
-          PLAN_MODE: ${{ needs.plan.outputs.mode }}
-          RUN_TESTS: ${{ needs.plan.outputs.run_tests }}
-          RUN_PACKETS: ${{ needs.plan.outputs.run_packets }}
-          RUN_LOCKSTEP: ${{ needs.plan.outputs.run_lockstep }}
-          RUN_SIGNALS: ${{ needs.plan.outputs.run_signals }}
-          RUN_SCORE: ${{ needs.plan.outputs.run_score }}
-          RUN_BOT_BUILD: ${{ needs.plan.outputs.run_bot_build }}
+          PLAN_MODE: ${{ steps.plan.outputs.mode }}
+          RUN_TESTS: ${{ steps.plan.outputs.run_tests }}
+          RUN_PACKETS: ${{ steps.plan.outputs.run_packets }}
+          RUN_LOCKSTEP: ${{ steps.plan.outputs.run_lockstep }}
+          RUN_SIGNALS: ${{ steps.plan.outputs.run_signals }}
+          RUN_SCORE: ${{ steps.plan.outputs.run_score }}
+          RUN_BOT_BUILD: ${{ steps.plan.outputs.run_bot_build }}
         run: |
           set -euo pipefail
           obj="$GITHUB_WORKSPACE/calx-cache/obj"
@@ -1096,13 +454,13 @@ jobs:
           fi
 
       - uses: actions/cache/save@v4
-        if: needs.plan.outputs.need_release_bin == 'true' && github.run_attempt == '1' && steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache.outputs.cache-matched-key == '')
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && github.run_attempt == '1' && steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache.outputs.cache-matched-key == '')
         with:
           path: calx-cache/obj
-          key: calx-objects-linux-release-ci2-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
+          key: calx-objects-linux-release-ci2-${{ steps.calx.outputs.sha }}-${{ github.sha }}
 
       - name: Prune superseded object caches
-        if: needs.plan.outputs.need_release_bin == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1126,46 +484,348 @@ jobs:
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
           done <<< "$candidates"
 
+      - uses: actions/cache@v4
+        id: jar-cache
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_jar == 'true' && (steps.plan.outputs.inline_release == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true')
+        with:
+          path: calcite/oracle/jars
+          key: server-jar-v3-${{ hashFiles('calcite/oracle/versions.json') }}
+
+      - name: Fetch the server jar
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_jar == 'true' && (steps.plan.outputs.inline_release == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.jar-cache.outputs.cache-hit != 'true'
+        working-directory: calcite
+        env:
+          CALX_CACHE: ${{ runner.temp }}/clx585-runner-cache
+        run: |
+          if [ -x ./build/ci-bin/fetch ]; then
+            ./build/ci-bin/fetch
+          else
+            calx oracle/fetch.calx
+          fi
+
+      - uses: actions/cache@v4
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_wasmtime == 'true' && (steps.plan.outputs.inline_release == 'true' || steps.plan.outputs.run_docs == 'true')
+        with:
+          path: calcite/cache/wasmtime-*
+          key: wasmtime-sidecar-${{ runner.os }}-${{ hashFiles('calcite/src/plugin/wasm_sidecar.calx') }}
+
+      - name: Verify compiler toolchain for plugin tests (inline)
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.need_compiler_tests == 'true'
+        run: |
+          set -euo pipefail
+          command -v calx >/dev/null || { echo "::error::calx missing from PATH for compiler-dependent plugin tests"; exit 1; }
+          command -v clang >/dev/null || { echo "::error::clang missing from PATH for compiler-dependent plugin tests"; exit 1; }
+          command -v ld.lld >/dev/null || { echo "::error::ld.lld missing from PATH for compiler-dependent plugin tests"; exit 1; }
+          command -v wasm-ld >/dev/null || { echo "::error::wasm-ld missing from PATH for compiler-dependent plugin tests"; exit 1; }
+
+      - uses: actions/setup-java@v4
+        id: java
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.need_java == 'true'
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - uses: actions/cache@v4
+        id: vanilla-adapter-cache
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.need_java == 'true'
+        with:
+          # oracle/adapter.calx also unpacks the jar's libraries into oracle/work, the adapter's
+          # class path, so they're cached with it.
+          path: |
+            calcite/oracle/vanilla-adapter/build/linux
+            calcite/oracle/work
+          key: vanilla-adapter-v2-linux-${{ steps.java.outputs.version }}-${{ hashFiles('calcite/oracle/vanilla-adapter/**', 'calcite/oracle/versions.json') }}
+
+      - name: Build the vanilla adapter (inline)
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.need_java == 'true' && steps.vanilla-adapter-cache.outputs.cache-hit != 'true'
+        working-directory: calcite
+        run: ./build/ci-bin/adapter_build
+
+      - name: Run Calcite tests (release, inline)
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.inline_release == 'true' && (steps.plan.outputs.run_tests == 'true' || steps.plan.outputs.run_packets == 'true')
+        working-directory: calcite
+        env:
+          CALX_LEAKS: "1"
+          CALX_CACHE: ${{ runner.temp }}/calx-test-cache
+          RUN_TESTS: ${{ steps.plan.outputs.run_tests }}
+          TEST_SCOPE: ${{ steps.plan.outputs.test_scope }}
+          TESTS: ${{ steps.plan.outputs.tests }}
+          RUN_PACKETS: ${{ steps.plan.outputs.run_packets }}
+          CALCITE_BOOT_FIXTURES: build/ci-bin/plugin-boot
+          CALCITE_EVENT_FIXTURES: build/ci-bin/plugin-events
+          CALCITE_JOIN_QUIT_FIXTURES: build/ci-bin/plugin-join-quit
+          CALCITE_WALK_FIXTURES: build/ci-bin/plugin-walk
+          CALCITE_PERMISSION_FIXTURES: build/ci-bin/plugin-permissions
+          CALCITE_LIVE_FIXTURES: build/ci-bin/plugin-live
+          CALCITE_DIRECTORY_FIXTURES: build/ci-bin/plugin-directory
+          CALCITE_HOMES_FIXTURES: build/ci-bin/plugin-homes
+          CALCITE_TERRAIN_FIXTURES: build/ci-bin/plugin-terrain
+          CALCITE_MOB_AI_FIXTURES: build/ci-bin/plugin-mob-ai
+        run: |
+          set -euo pipefail
+          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release"
+          args=(--prebuilt-suite "$ci_bin" --jobs 4 --shard 1/1 --mode release --no-docs --no-builds --no-packets)
+          if [ "$RUN_TESTS" != "true" ]; then
+            args+=(--no-tests)
+          elif [ "$TEST_SCOPE" = "subset" ]; then
+            printf '%s\n' $TESTS > "$RUNNER_TEMP/tests.txt"
+            args+=(--only-file "$RUNNER_TEMP/tests.txt")
+          fi
+          ./build/ci-bin/run "${args[@]}"
+          if [ "$RUN_PACKETS" = "true" ]; then
+            ./build/ci-bin/check_packets
+          fi
+
+      - name: Score Calcite (inline)
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.run_score == 'true'
+        working-directory: calcite
+        env:
+          CALCITE_CI_ROLE: adapter
+          SCORE_SCOPE: ${{ steps.plan.outputs.score_scope }}
+          SCORE_PROBES: ${{ steps.plan.outputs.score_probes }}
+        run: |
+          set -euo pipefail
+          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release"
+          args=(score --strict --jobs 4 --shard 1/1)
+          if [ "$SCORE_SCOPE" != "all" ]; then
+            for p in $SCORE_PROBES; do
+              args+=(--probe "$p")
+            done
+          fi
+          CALCITE_CI_BIN="$ci_bin" ./build/ci-bin/rig "${args[@]}"
+
+      - name: Lockstep check (inline)
+        id: inline-lockstep
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.run_lockstep == 'true'
+        working-directory: calcite
+        run: |
+          set -euo pipefail
+          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release"
+          fp_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/free_port"
+          CALCITE_CI_BIN="$ci_bin" CALCITE_FREE_PORT_BIN="$fp_bin" ./build/ci-bin/lockstep
+
+      - name: Stop signals check (inline)
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.run_signals == 'true'
+        working-directory: calcite
+        env:
+          CALCITE_CI_ROLE: server
+        run: |
+          set -euo pipefail
+          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release"
+          ./build/ci-bin/signals --server "$ci_bin"
+
+      - name: Keep the lockstep world (inline)
+        if: failure() && steps.inline-lockstep.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lockstep-ubuntu-latest
+          path: calcite/build/lockstep/*/world
+          retention-days: 7
+
+      - name: Rig and oracle tests
+        if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true')
+        working-directory: calcite
+        env:
+          CALX_LEAKS: "0"
+          CALX_CACHE: ${{ runner.temp }}/clx585-runner-cache
+          RUN_RIG: ${{ steps.plan.outputs.run_rig_tests }}
+          RUN_ORACLE: ${{ steps.plan.outputs.run_oracle_tests }}
+        run: |
+          set -euo pipefail
+          args=(tools/run_rig_tests.calx --jobs 4)
+          if [ "$RUN_RIG" = "true" ]; then args+=(--rig); fi
+          if [ "$RUN_ORACLE" = "true" ]; then args+=(--oracle); fi
+          calx "${args[@]}"
+          if [ "$RUN_RIG" = "true" ]; then
+            calx rig/runner/rig.calx list
+          fi
+
+      - name: Doc examples
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.run_docs == 'true'
+        working-directory: calcite
+        env:
+          CALX_LEAKS: "0"
+          CALX_CACHE: ${{ runner.temp }}/clx585-runner-cache
+        run: |
+          set -euo pipefail
+          calx src/test/run.calx --no-tests --no-builds --no-packets --mode debug
+
   release-build-windows:
     name: Build release (windows-latest)
-    needs: [plan, calx-compiler]
-    if: >-
-      !cancelled() &&
-      needs.plan.result == 'success' &&
-      (needs.calx-compiler.result == 'success' || needs.calx-compiler.result == 'skipped') &&
-      needs.plan.outputs.run_ci == 'true' &&
-      needs.plan.outputs.need_release_bin == 'true'
+    if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: read
       actions: write
+    outputs:
+      calx_sha: ${{ steps.calx.outputs.sha }}
+      calx_release: ${{ steps.calx.outputs.release }}
+      calx_version: ${{ steps.calx.outputs.version }}
+      run_ci: ${{ steps.plan.outputs.run_ci }}
+      mode: ${{ steps.plan.outputs.mode }}
+      inline_release: ${{ steps.plan.outputs.inline_release }}
+      run_tests: ${{ steps.plan.outputs.run_tests }}
+      test_scope: ${{ steps.plan.outputs.test_scope }}
+      tests: ${{ steps.plan.outputs.tests }}
+      run_packets: ${{ steps.plan.outputs.run_packets }}
+      run_score: ${{ steps.plan.outputs.run_score }}
+      score_scope: ${{ steps.plan.outputs.score_scope }}
+      score_probes: ${{ steps.plan.outputs.score_probes }}
+      run_lockstep: ${{ steps.plan.outputs.run_lockstep }}
+      run_signals: ${{ steps.plan.outputs.run_signals }}
+      need_java: ${{ steps.plan.outputs.need_java }}
+      need_jar: ${{ steps.plan.outputs.need_jar }}
+      need_wasmtime: ${{ steps.plan.outputs.need_wasmtime }}
+      need_compiler_tests: ${{ steps.plan.outputs.need_compiler_tests }}
     steps:
       - uses: actions/checkout@v4
         with:
           path: calcite
-
-      - uses: actions/cache/restore@v4
-        if: github.run_attempt == '1'
-        id: obj-cache
-        with:
-          path: calx-cache/obj
-          key: calx-objects-windows-release-ci2-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
-          restore-keys: |
-            calx-objects-windows-release-ci2-${{ needs.plan.outputs.calx_sha }}-
-            calx-objects-windows-release-ci2-
+          fetch-depth: 2
 
       - uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Install prebuilt calx
-        if: needs.plan.outputs.calx_release != ''
+      - name: Install bootstrap Calx
+        id: bootstrap-calx
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE: ${{ needs.plan.outputs.calx_release }}
-          ARCHIVE: calx-${{ needs.plan.outputs.calx_version }}-windows-x64.zip
         run: |
           set -euo pipefail
+          gh api "repos/ellipog/calx/releases?per_page=100" > "$RUNNER_TEMP/calx-releases.json"
+          plan_release=$(jq -r '
+            [ .[]
+              | select((.tag_name | startswith("v")) and (.draft | not))
+              | (.tag_name | ltrimstr("v")) as $v
+              | (.assets | map(.name)) as $names
+              | select(
+                  ($names | index("calx-" + $v + "-windows-x64.zip")) != null
+                  and ($names | index("calx-" + $v + "-windows-x64.zip.sha256")) != null
+                )
+              | .tag_name
+            ][0] // ""
+          ' "$RUNNER_TEMP/calx-releases.json")
+          if [ -z "$plan_release" ]; then
+            echo "::error::Could not find a published Calx Windows release."
+            exit 1
+          fi
+          plan_version=${plan_release#v}
+          dir="$RUNNER_TEMP/calx-bootstrap"
+          mkdir -p "$dir"
+          cd "$dir"
+          archive="calx-$plan_version-windows-x64.zip"
+          gh release download "$plan_release" -R ellipog/calx -p "$archive" -p "$archive.sha256"
+          sha256sum -c "$archive.sha256"
+          7z x "$archive" > /dev/null
+          echo "$dir/calx/bin" >> "$GITHUB_PATH"
+          echo "release=$plan_release" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve Calx commit and baseline
+        id: calx
+        working-directory: calcite
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
+          REF_BRANCH: ${{ github.base_ref || github.ref_name }}
+          CALX_REF: ${{ inputs.calx_ref || '' }}
+          EVENT: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          run_created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at | tr -d '\r')
+          choice_file="$RUNNER_TEMP/calx-choice.env"
+          rm -f "$choice_file"
+          args=(tools/ci_plan.calx --resolve-calx --releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file .github/calx-min-commit --as-of "$run_created_at" --github-output "$choice_file")
+          if [ -n "$CALX_REF" ]; then
+            args+=(--calx-ref "$CALX_REF")
+          fi
+          calx "${args[@]}"
+          sha=$(grep -E '^sha=' "$choice_file" | head -1 | cut -d= -f2- | tr -d '\r')
+          release=$(grep -E '^release=' "$choice_file" | head -1 | cut -d= -f2- | tr -d '\r')
+          version=$(grep -E '^version=' "$choice_file" | head -1 | cut -d= -f2- | tr -d '\r')
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve 40-hex Calx commit SHA: $sha"
+            exit 1
+          fi
+          base_sha=""
+          if [ "$EVENT" = "pull_request" ] && git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
+            base_sha=$(git rev-parse HEAD^1 | tr -d '\r')
+          elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            base_sha="$PUSH_BEFORE"
+          fi
+          baseline_file="$RUNNER_TEMP/calx-baseline.env"
+          rm -f "$baseline_file"
+          bargs=(tools/ci_plan.calx --resolve-calx-baseline --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$sha" --as-of "$run_created_at" --github-output "$baseline_file")
+          if [ -n "$base_sha" ]; then
+            bargs+=(--base-sha "$base_sha")
+          fi
+          calx "${bargs[@]}"
+          calx_changed=$(grep -E '^changed=' "$baseline_file" | head -1 | cut -d= -f2- | tr -d '\r')
+          baseline_run=$(grep -E '^baseline_run=' "$baseline_file" | head -1 | cut -d= -f2- | tr -d '\r')
+          echo "calx-commit=$sha"
+          echo "calx-build-windows-$sha"
+          echo "Calx HEAD: $sha (release: ${release:-none, will build from source}; baseline run: ${baseline_run:-none}; changed since last Rig-gate-green $REF_BRANCH: $calx_changed)"
+          {
+            echo "sha=$sha"
+            echo "release=$release"
+            echo "version=$version"
+            echo "changed=$calx_changed"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Compute smart CI plan
+        id: plan
+        working-directory: calcite
+        shell: bash
+        env:
+          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_FULL_LABEL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          FORCE_FULL: ${{ inputs.full || false }}
+          CALX_CHANGED: ${{ steps.calx.outputs.changed }}
+        run: |
+          set -euo pipefail
+          args=(tools/ci_plan.calx --github-output "$GITHUB_OUTPUT")
+          if [ "$FORCE_FULL" = "true" ] || [ "$PR_FULL_LABEL" = "true" ]; then
+            args+=(--full)
+          elif [ "$EVENT" = "pull_request" ]; then
+            if git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
+              args+=(--pr --base HEAD^1 --head HEAD)
+              if [ "$CALX_CHANGED" = "true" ]; then
+                args+=(--calx-changed)
+              fi
+            elif [ -n "$PR_BASE" ] && git fetch --no-tags --depth=1 origin "$PR_BASE"; then
+              args+=(--pr --base "$PR_BASE" --head HEAD)
+              if [ "$CALX_CHANGED" = "true" ]; then
+                args+=(--calx-changed)
+              fi
+            else
+              args+=(--full)
+            fi
+          elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            if git fetch --no-tags --depth=1 origin "$PUSH_BEFORE"; then
+              args+=(--main-push --base "$PUSH_BEFORE" --head "$GITHUB_SHA")
+            else
+              args+=(--full)
+            fi
+          else
+            args+=(--full)
+          fi
+          calx "${args[@]}"
+
+      - name: Install resolved prebuilt calx
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.calx.outputs.release != '' && steps.calx.outputs.release != steps.bootstrap-calx.outputs.release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.calx.outputs.release }}
+          ARCHIVE: calx-${{ steps.calx.outputs.version }}-windows-x64.zip
+        run: |
+          set -euo pipefail
+          rm -rf -- "$RUNNER_TEMP/calx-bootstrap"
           dir="$RUNNER_TEMP/calx-release"
           mkdir -p "$dir"
           cd "$dir"
@@ -1175,37 +835,77 @@ jobs:
           echo "$dir/calx/bin" >> "$GITHUB_PATH"
 
       - uses: actions/checkout@v4
-        if: needs.plan.outputs.calx_release == ''
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.calx.outputs.release == ''
         with:
           repository: ellipog/calx
-          ref: ${{ needs.plan.outputs.calx_sha }}
+          ref: ${{ steps.calx.outputs.sha }}
           path: calx
 
       - uses: actions/cache/restore@v4
-        if: needs.plan.outputs.calx_release == ''
+        id: calx-build
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.calx.outputs.release == ''
         with:
           path: calx/build/compiler/windows
-          key: calx-build-windows-${{ needs.plan.outputs.calx_sha }}
+          key: calx-build-windows-${{ steps.calx.outputs.sha }}
+
+      - uses: actions/setup-python@v5
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.calx.outputs.release == '' && steps.calx-build.outputs.cache-hit != 'true'
+        with:
+          python-version: "3.x"
+
+      - name: Build calx from source
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.calx.outputs.release == '' && steps.calx-build.outputs.cache-hit != 'true'
+        env:
+          CXXFLAGS: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+        run: |
+          python -m pip install ninja
+          cmake -S calx/compiler -B calx/build/compiler/windows -G Ninja -DCMAKE_CXX_COMPILER=clang++
+          ninja -C calx/build/compiler/windows
+
+      - uses: actions/cache/save@v4
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.calx.outputs.release == '' && steps.calx-build.outputs.cache-hit != 'true'
+        with:
+          path: calx/build/compiler/windows
+          key: calx-build-windows-${{ steps.calx.outputs.sha }}
 
       - name: Put built calx on PATH
-        if: needs.plan.outputs.calx_release == ''
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.calx.outputs.release == ''
         shell: bash
-        run: echo "${{ github.workspace }}/calx/build/compiler/windows" >> "$GITHUB_PATH"
+        run: |
+          set -euo pipefail
+          rm -rf -- "$RUNNER_TEMP/calx-bootstrap"
+          if [ ! -f "${{ github.workspace }}/calx/build/compiler/windows/calx.exe" ]; then
+            echo "::error::Source-built calx compiler missing for Windows."
+            exit 1
+          fi
+          echo "${{ github.workspace }}/calx/build/compiler/windows" >> "$GITHUB_PATH"
+
+      - uses: actions/cache/restore@v4
+        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
+        id: obj-cache
+        with:
+          path: calx-cache/obj
+          key: calx-objects-windows-release-ci2-${{ steps.calx.outputs.sha }}-${{ github.sha }}
+          restore-keys: |
+            calx-objects-windows-release-ci2-${{ steps.calx.outputs.sha }}-
+            calx-objects-windows-release-ci2-
 
       - uses: actions/cache@v4
         id: ci-cc-cache
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         with:
           path: calcite/build/ci-cc
-          key: ci-cc-v2-windows-${{ needs.plan.outputs.calx_sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}
+          key: ci-cc-v2-windows-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}
 
       - uses: actions/cache@v4
         id: plugin-fixtures-cache
-        if: needs.plan.outputs.need_plugin_fixtures == 'true'
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_plugin_fixtures == 'true'
         with:
           path: calcite/build/plugin-fixtures
-          key: plugin-fixtures-v1-windows-${{ needs.plan.outputs.calx_sha }}-${{ hashFiles('calcite/plugins/**', 'calcite/src/plugin/**', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/plugin_*.calx') }}
+          key: plugin-fixtures-v1-windows-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/plugins/**', 'calcite/src/plugin/**', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/plugin_*.calx') }}
 
       - name: Build -O1 compiler wrapper for CI release builds
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         working-directory: calcite
         shell: bash
         run: |
@@ -1232,28 +932,31 @@ jobs:
           real_clang="$(cygpath -w "$real_clang")"
           wrap="$(cygpath -w "$wrap")"
           echo "CI_REAL_CLANG=$real_clang" >> "$GITHUB_ENV"
-          echo "CALX_CC=$wrap" >> "$GITHUB_ENV"
+          echo "CI_WRAP_CLANG=$wrap" >> "$GITHUB_ENV"
 
       - name: Mark build start
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         shell: bash
         run: |
           touch "$RUNNER_TEMP/build-start"
           sleep 1
 
       - name: Build unified CI binary and release runners
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         working-directory: calcite
         shell: bash
         env:
+          CALX_CC: ${{ env.CI_WRAP_CLANG }}
           CI_PLATFORM: windows
-          RUN_TESTS: ${{ needs.plan.outputs.run_tests }}
-          NEED_PLUGIN_FIXTURES: ${{ needs.plan.outputs.need_plugin_fixtures }}
+          RUN_TESTS: ${{ steps.plan.outputs.run_tests }}
+          NEED_PLUGIN_FIXTURES: ${{ steps.plan.outputs.need_plugin_fixtures }}
           PLUGIN_FIXTURES_HIT: ${{ steps.plugin-fixtures-cache.outputs.cache-hit }}
-          RUN_PACKETS: ${{ needs.plan.outputs.run_packets }}
-          RUN_LOCKSTEP: ${{ needs.plan.outputs.run_lockstep }}
-          RUN_SIGNALS: ${{ needs.plan.outputs.run_signals }}
-          RUN_SCORE: ${{ needs.plan.outputs.run_score }}
-          RUN_BOT_BUILD: ${{ needs.plan.outputs.run_bot_build }}
-          NEED_JAVA: ${{ needs.plan.outputs.need_java }}
+          RUN_PACKETS: ${{ steps.plan.outputs.run_packets }}
+          RUN_LOCKSTEP: ${{ steps.plan.outputs.run_lockstep }}
+          RUN_SIGNALS: ${{ steps.plan.outputs.run_signals }}
+          RUN_SCORE: ${{ steps.plan.outputs.run_score }}
+          RUN_BOT_BUILD: ${{ steps.plan.outputs.run_bot_build }}
+          NEED_JAVA: ${{ steps.plan.outputs.need_java }}
           # Temporary CLX-585 workaround (remove once CLX-585 is fixed upstream).
           CALCITE_CLX585_RETRY: "1"
           CALCITE_CLX585_JOB: "Build release (windows-latest)"
@@ -1284,6 +987,7 @@ jobs:
               CALCITE_BUILD_HOMES_FIXTURES="$fx/plugin-homes" "$out/ci-all-release.exe" plugin_homes
               CALCITE_BUILD_TERRAIN_FIXTURES="$fx/plugin-terrain" "$out/ci-all-release.exe" plugin_terrain_jobs
               CALCITE_BUILD_TERRAIN_FIXTURES="$fx/plugin-terrain" "$out/ci-all-release.exe" plugin_terrain_replay
+              CALCITE_BUILD_MOB_AI_FIXTURES="$fx/plugin-mob-ai" "$out/ci-all-release.exe" plugin_mob_ai
               export CALX_CACHE="$saved_cache"
             fi
             cp -r "$fx"/* "$out/"
@@ -1314,21 +1018,23 @@ jobs:
           ls -lh "$out"
 
       - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.inline_release != 'true'
         with:
           name: ci-bin-windows
           path: calcite/build/ci-bin
           retention-days: 1
 
       - name: Prune unused objects before caching
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         shell: bash
         env:
-          PLAN_MODE: ${{ needs.plan.outputs.mode }}
-          RUN_TESTS: ${{ needs.plan.outputs.run_tests }}
-          RUN_PACKETS: ${{ needs.plan.outputs.run_packets }}
-          RUN_LOCKSTEP: ${{ needs.plan.outputs.run_lockstep }}
-          RUN_SIGNALS: ${{ needs.plan.outputs.run_signals }}
-          RUN_SCORE: ${{ needs.plan.outputs.run_score }}
-          RUN_BOT_BUILD: ${{ needs.plan.outputs.run_bot_build }}
+          PLAN_MODE: ${{ steps.plan.outputs.mode }}
+          RUN_TESTS: ${{ steps.plan.outputs.run_tests }}
+          RUN_PACKETS: ${{ steps.plan.outputs.run_packets }}
+          RUN_LOCKSTEP: ${{ steps.plan.outputs.run_lockstep }}
+          RUN_SIGNALS: ${{ steps.plan.outputs.run_signals }}
+          RUN_SCORE: ${{ steps.plan.outputs.run_score }}
+          RUN_BOT_BUILD: ${{ steps.plan.outputs.run_bot_build }}
         run: |
           set -euo pipefail
           obj="$GITHUB_WORKSPACE/calx-cache/obj"
@@ -1344,13 +1050,13 @@ jobs:
           fi
 
       - uses: actions/cache/save@v4
-        if: github.run_attempt == '1' && steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache.outputs.cache-matched-key == '')
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && github.run_attempt == '1' && steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache.outputs.cache-matched-key == '')
         with:
           path: calx-cache/obj
-          key: calx-objects-windows-release-ci2-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
+          key: calx-objects-windows-release-ci2-${{ steps.calx.outputs.sha }}-${{ github.sha }}
 
       - name: Prune superseded object caches
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
         continue-on-error: true
         shell: bash
         env:
@@ -1376,18 +1082,172 @@ jobs:
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
           done <<< "$candidates"
 
+      - uses: actions/cache@v4
+        id: jar-cache
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.need_jar == 'true'
+        with:
+          path: calcite/oracle/jars
+          key: server-jar-v3-${{ hashFiles('calcite/oracle/versions.json') }}
+
+      - name: Fetch the server jar (inline)
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.need_jar == 'true' && steps.jar-cache.outputs.cache-hit != 'true'
+        working-directory: calcite
+        shell: bash
+        run: ./build/ci-bin/fetch.exe
+
+      - uses: actions/cache@v4
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.need_wasmtime == 'true'
+        with:
+          path: calcite/cache/wasmtime-*
+          key: wasmtime-sidecar-${{ runner.os }}-${{ hashFiles('calcite/src/plugin/wasm_sidecar.calx') }}
+
+      - name: Verify compiler toolchain for plugin tests (inline)
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.need_compiler_tests == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v calx >/dev/null || { echo "::error::calx missing from PATH for compiler-dependent plugin tests"; exit 1; }
+          msvc_link=""
+          if cl_path=$(command -v cl.exe 2>/dev/null); then
+            cand_link="$(dirname "$cl_path")/link.exe"
+            if [ -x "$cand_link" ]; then
+              msvc_link="$cand_link"
+            fi
+          fi
+          if [ -z "$msvc_link" ] && [ -n "${VCToolsInstallDir:-}" ]; then
+            vc_unix=$(cygpath -u "$VCToolsInstallDir")
+            if [ -x "$vc_unix/bin/Hostx64/x64/link.exe" ]; then
+              msvc_link="$vc_unix/bin/Hostx64/x64/link.exe"
+            fi
+          fi
+          if [ -z "$msvc_link" ] && ! command -v lld-link >/dev/null && ! command -v lld-link.exe >/dev/null; then
+            echo "::error::MSVC link.exe or lld-link missing from PATH for compiler-dependent plugin tests"
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v4
+        id: java
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.need_java == 'true'
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - uses: actions/cache@v4
+        id: vanilla-adapter-cache
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.need_java == 'true'
+        with:
+          # oracle/adapter.calx also unpacks the jar's libraries into oracle/work, the adapter's
+          # class path, so they're cached with it.
+          path: |
+            calcite/oracle/vanilla-adapter/build/windows
+            calcite/oracle/work
+          key: vanilla-adapter-v2-windows-${{ steps.java.outputs.version }}-${{ hashFiles('calcite/oracle/vanilla-adapter/**', 'calcite/oracle/versions.json') }}
+
+      - name: Build the vanilla adapter (inline)
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.need_java == 'true' && steps.vanilla-adapter-cache.outputs.cache-hit != 'true'
+        working-directory: calcite
+        shell: bash
+        run: ./build/ci-bin/adapter_build.exe
+
+      - name: Run Calcite tests (release, inline)
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.inline_release == 'true' && (steps.plan.outputs.run_tests == 'true' || steps.plan.outputs.run_packets == 'true')
+        working-directory: calcite
+        shell: bash
+        env:
+          # Windows CALX_LEAKS=1 unwinds PE .pdata tables on every malloc (~10x slower; CLX-590).
+          CALX_LEAKS: "0"
+          CALX_CACHE: ${{ runner.temp }}/calx-test-cache
+          RUN_TESTS: ${{ steps.plan.outputs.run_tests }}
+          TEST_SCOPE: ${{ steps.plan.outputs.test_scope }}
+          TESTS: ${{ steps.plan.outputs.tests }}
+          RUN_PACKETS: ${{ steps.plan.outputs.run_packets }}
+          CALCITE_BOOT_FIXTURES: build/ci-bin/plugin-boot
+          CALCITE_EVENT_FIXTURES: build/ci-bin/plugin-events
+          CALCITE_JOIN_QUIT_FIXTURES: build/ci-bin/plugin-join-quit
+          CALCITE_WALK_FIXTURES: build/ci-bin/plugin-walk
+          CALCITE_PERMISSION_FIXTURES: build/ci-bin/plugin-permissions
+          CALCITE_LIVE_FIXTURES: build/ci-bin/plugin-live
+          CALCITE_DIRECTORY_FIXTURES: build/ci-bin/plugin-directory
+          CALCITE_HOMES_FIXTURES: build/ci-bin/plugin-homes
+          CALCITE_TERRAIN_FIXTURES: build/ci-bin/plugin-terrain
+          CALCITE_MOB_AI_FIXTURES: build/ci-bin/plugin-mob-ai
+        run: |
+          set -euo pipefail
+          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release.exe")"
+          args=(--prebuilt-suite "$ci_bin" --jobs 4 --shard 1/1 --mode release --no-docs --no-builds --no-packets)
+          if [ "$RUN_TESTS" != "true" ]; then
+            args+=(--no-tests)
+          elif [ "$TEST_SCOPE" = "subset" ]; then
+            printf '%s\n' $TESTS > "$RUNNER_TEMP/tests.txt"
+            args+=(--only-file "$RUNNER_TEMP/tests.txt")
+          fi
+          ./build/ci-bin/run.exe "${args[@]}"
+          if [ "$RUN_PACKETS" = "true" ]; then
+            ./build/ci-bin/check_packets.exe
+          fi
+
+      - name: Score Calcite (inline)
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.run_score == 'true'
+        working-directory: calcite
+        shell: bash
+        env:
+          CALCITE_CI_ROLE: adapter
+          SCORE_SCOPE: ${{ steps.plan.outputs.score_scope }}
+          SCORE_PROBES: ${{ steps.plan.outputs.score_probes }}
+        run: |
+          set -euo pipefail
+          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release.exe")"
+          args=(score --strict --jobs 4 --shard 1/1)
+          if [ "$SCORE_SCOPE" != "all" ]; then
+            for p in $SCORE_PROBES; do
+              args+=(--probe "$p")
+            done
+          fi
+          CALCITE_CI_BIN="$ci_bin" ./build/ci-bin/rig.exe "${args[@]}"
+
+      - name: Lockstep check (inline)
+        id: inline-lockstep
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.run_lockstep == 'true'
+        working-directory: calcite
+        shell: bash
+        run: |
+          set -euo pipefail
+          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release.exe")"
+          fp_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/free_port.exe")"
+          CALCITE_CI_BIN="$ci_bin" CALCITE_FREE_PORT_BIN="$fp_bin" ./build/ci-bin/lockstep.exe
+
+      - name: Stop signals check (inline)
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.inline_release == 'true' && steps.plan.outputs.run_signals == 'true'
+        working-directory: calcite
+        shell: bash
+        env:
+          CALCITE_CI_ROLE: server
+        run: |
+          set -euo pipefail
+          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release.exe")"
+          ./build/ci-bin/signals.exe --server "$ci_bin"
+
+      - name: Keep the lockstep world (inline)
+        if: failure() && steps.inline-lockstep.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lockstep-windows-latest
+          path: calcite/build/lockstep/*/world
+          retention-days: 7
+
   release-tests-linux:
     name: Release tests (ubuntu-latest ${{ matrix.shard }})
-    needs: [plan, release-build-linux]
+    needs: [release-build-linux]
     if: >-
       !cancelled() &&
-      needs.plan.result == 'success' &&
       needs.release-build-linux.result == 'success' &&
-      (needs.plan.outputs.run_tests == 'true' || needs.plan.outputs.run_packets == 'true')
+      needs.release-build-linux.outputs.run_ci == 'true' &&
+      needs.release-build-linux.outputs.inline_release != 'true' &&
+      (needs.release-build-linux.outputs.run_tests == 'true' || needs.release-build-linux.outputs.run_packets == 'true')
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.plan.outputs.release_shards) }}
+        shard: ["1/2", "2/2"]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1404,7 +1264,7 @@ jobs:
         run: chmod +x calcite/build/ci-bin/*
 
       - name: Put LLVM on PATH
-        if: needs.plan.outputs.need_compiler_tests == 'true'
+        if: needs.release-build-linux.outputs.need_compiler_tests == 'true'
         run: |
           llvm=""
           for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
@@ -1425,11 +1285,11 @@ jobs:
           exit 1
 
       - name: Install prebuilt calx
-        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release != ''
+        if: needs.release-build-linux.outputs.need_compiler_tests == 'true' && needs.release-build-linux.outputs.calx_release != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE: ${{ needs.plan.outputs.calx_release }}
-          ARCHIVE: calx-${{ needs.plan.outputs.calx_version }}-linux-x64.tar.gz
+          RELEASE: ${{ needs.release-build-linux.outputs.calx_release }}
+          ARCHIVE: calx-${{ needs.release-build-linux.outputs.calx_version }}-linux-x64.tar.gz
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/calx-release"
@@ -1441,21 +1301,21 @@ jobs:
           echo "$dir/calx/bin" >> "$GITHUB_PATH"
 
       - uses: actions/checkout@v4
-        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
+        if: needs.release-build-linux.outputs.need_compiler_tests == 'true' && needs.release-build-linux.outputs.calx_release == ''
         with:
           repository: ellipog/calx
-          ref: ${{ needs.plan.outputs.calx_sha }}
+          ref: ${{ needs.release-build-linux.outputs.calx_sha }}
           path: calx
 
       - uses: actions/cache/restore@v4
         id: calx-build
-        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
+        if: needs.release-build-linux.outputs.need_compiler_tests == 'true' && needs.release-build-linux.outputs.calx_release == ''
         with:
           path: calx/build/compiler/linux
-          key: calx-build-linux-${{ needs.plan.outputs.calx_sha }}
+          key: calx-build-linux-${{ needs.release-build-linux.outputs.calx_sha }}
 
       - name: Put built calx on PATH
-        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
+        if: needs.release-build-linux.outputs.need_compiler_tests == 'true' && needs.release-build-linux.outputs.calx_release == ''
         run: |
           set -euo pipefail
           if [ "${{ steps.calx-build.outputs.cache-hit }}" != "true" ] || [ ! -x "${{ github.workspace }}/calx/build/compiler/linux/calx" ]; then
@@ -1465,7 +1325,7 @@ jobs:
           echo "${{ github.workspace }}/calx/build/compiler/linux" >> "$GITHUB_PATH"
 
       - name: Verify compiler toolchain for plugin tests
-        if: needs.plan.outputs.need_compiler_tests == 'true'
+        if: needs.release-build-linux.outputs.need_compiler_tests == 'true'
         run: |
           set -euo pipefail
           command -v calx >/dev/null || { echo "::error::calx missing from PATH for compiler-dependent plugin tests"; exit 1; }
@@ -1475,32 +1335,32 @@ jobs:
 
       - uses: actions/cache@v4
         id: jar-cache
-        if: needs.plan.outputs.need_jar == 'true'
+        if: needs.release-build-linux.outputs.need_jar == 'true'
         with:
           path: calcite/oracle/jars
           key: server-jar-v3-${{ hashFiles('calcite/oracle/versions.json') }}
 
       - name: Fetch the server jar
-        if: needs.plan.outputs.need_jar == 'true' && steps.jar-cache.outputs.cache-hit != 'true'
+        if: needs.release-build-linux.outputs.need_jar == 'true' && steps.jar-cache.outputs.cache-hit != 'true'
         working-directory: calcite
         run: ./build/ci-bin/fetch
 
       - uses: actions/cache@v4
-        if: needs.plan.outputs.need_wasmtime == 'true'
+        if: needs.release-build-linux.outputs.need_wasmtime == 'true'
         with:
           path: calcite/cache/wasmtime-*
           key: wasmtime-sidecar-${{ runner.os }}-${{ hashFiles('calcite/src/plugin/wasm_sidecar.calx') }}
 
       - uses: actions/setup-java@v4
         id: java
-        if: needs.plan.outputs.need_java == 'true' && startsWith(matrix.shard, '1/')
+        if: needs.release-build-linux.outputs.need_java == 'true' && startsWith(matrix.shard, '1/')
         with:
           distribution: temurin
           java-version: "25"
 
       - uses: actions/cache@v4
         id: vanilla-adapter-cache
-        if: needs.plan.outputs.need_java == 'true' && startsWith(matrix.shard, '1/')
+        if: needs.release-build-linux.outputs.need_java == 'true' && startsWith(matrix.shard, '1/')
         with:
           # oracle/adapter.calx also unpacks the jar's libraries into oracle/work, the adapter's
           # class path, so they're cached with it.
@@ -1510,7 +1370,7 @@ jobs:
           key: vanilla-adapter-v2-linux-${{ steps.java.outputs.version }}-${{ hashFiles('calcite/oracle/vanilla-adapter/**', 'calcite/oracle/versions.json') }}
 
       - name: Build the vanilla adapter
-        if: needs.plan.outputs.need_java == 'true' && startsWith(matrix.shard, '1/') && steps.vanilla-adapter-cache.outputs.cache-hit != 'true'
+        if: needs.release-build-linux.outputs.need_java == 'true' && startsWith(matrix.shard, '1/') && steps.vanilla-adapter-cache.outputs.cache-hit != 'true'
         working-directory: calcite
         run: ./build/ci-bin/adapter_build
 
@@ -1519,10 +1379,10 @@ jobs:
         env:
           CALX_LEAKS: "1"
           CALX_CACHE: ${{ runner.temp }}/calx-test-cache
-          RUN_TESTS: ${{ needs.plan.outputs.run_tests }}
-          TEST_SCOPE: ${{ needs.plan.outputs.test_scope }}
-          TESTS: ${{ needs.plan.outputs.tests }}
-          RUN_PACKETS: ${{ needs.plan.outputs.run_packets }}
+          RUN_TESTS: ${{ needs.release-build-linux.outputs.run_tests }}
+          TEST_SCOPE: ${{ needs.release-build-linux.outputs.test_scope }}
+          TESTS: ${{ needs.release-build-linux.outputs.tests }}
+          RUN_PACKETS: ${{ needs.release-build-linux.outputs.run_packets }}
           SHARD: ${{ matrix.shard }}
           CALCITE_BOOT_FIXTURES: build/ci-bin/plugin-boot
           CALCITE_EVENT_FIXTURES: build/ci-bin/plugin-events
@@ -1533,6 +1393,7 @@ jobs:
           CALCITE_DIRECTORY_FIXTURES: build/ci-bin/plugin-directory
           CALCITE_HOMES_FIXTURES: build/ci-bin/plugin-homes
           CALCITE_TERRAIN_FIXTURES: build/ci-bin/plugin-terrain
+          CALCITE_MOB_AI_FIXTURES: build/ci-bin/plugin-mob-ai
         run: |
           set -euo pipefail
           ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release"
@@ -1545,34 +1406,33 @@ jobs:
           fi
           ./build/ci-bin/run "${args[@]}"
           if [ "$RUN_PACKETS" = "true" ] && [[ "$SHARD" == 1/* ]]; then
-            if [ "$SHARD" != "1/1" ]; then
-              packet_tests=()
-              for spec in "play:build/packets/play.bin" "play_updates:build/packets/play_updates.bin" "configuration:build/packets/configuration.bin" "mc264_entities:build/packets/mc264_entities.bin"; do
-                t="${spec%%:*}"
-                f="${spec#*:}"
-                if [ ! -f "$f" ] && { [ "$TEST_SCOPE" = "all" ] || [[ " $TESTS " == *" $t "* ]]; }; then
-                  packet_tests+=("$t")
-                fi
-              done
-              if [ "${#packet_tests[@]}" -gt 0 ]; then
-                ./build/ci-bin/run --prebuilt-suite "$ci_bin" --jobs 4 --mode release --no-docs --no-builds --no-packets "${packet_tests[@]}"
+            packet_tests=()
+            for spec in "play:build/packets/play.bin" "play_updates:build/packets/play_updates.bin" "configuration:build/packets/configuration.bin" "mc264_entities:build/packets/mc264_entities.bin"; do
+              t="${spec%%:*}"
+              f="${spec#*:}"
+              if [ ! -f "$f" ] && { [ "$TEST_SCOPE" = "all" ] || [[ " $TESTS " == *" $t "* ]]; }; then
+                packet_tests+=("$t")
               fi
+            done
+            if [ "${#packet_tests[@]}" -gt 0 ]; then
+              ./build/ci-bin/run --prebuilt-suite "$ci_bin" --jobs 4 --mode release --no-docs --no-builds --no-packets "${packet_tests[@]}"
             fi
             ./build/ci-bin/check_packets
           fi
 
   release-tests-windows:
     name: Release tests (windows-latest ${{ matrix.shard }})
-    needs: [plan, release-build-windows]
+    needs: [release-build-windows]
     if: >-
       !cancelled() &&
-      needs.plan.result == 'success' &&
       needs.release-build-windows.result == 'success' &&
-      (needs.plan.outputs.run_tests == 'true' || needs.plan.outputs.run_packets == 'true')
+      needs.release-build-windows.outputs.run_ci == 'true' &&
+      needs.release-build-windows.outputs.inline_release != 'true' &&
+      (needs.release-build-windows.outputs.run_tests == 'true' || needs.release-build-windows.outputs.run_packets == 'true')
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.plan.outputs.release_shards) }}
+        shard: ["1/2", "2/2"]
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -1586,15 +1446,15 @@ jobs:
           path: calcite/build/ci-bin
 
       - uses: ilammy/msvc-dev-cmd@v1
-        if: needs.plan.outputs.need_compiler_tests == 'true'
+        if: needs.release-build-windows.outputs.need_compiler_tests == 'true'
 
       - name: Install prebuilt calx
-        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release != ''
+        if: needs.release-build-windows.outputs.need_compiler_tests == 'true' && needs.release-build-windows.outputs.calx_release != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE: ${{ needs.plan.outputs.calx_release }}
-          ARCHIVE: calx-${{ needs.plan.outputs.calx_version }}-windows-x64.zip
+          RELEASE: ${{ needs.release-build-windows.outputs.calx_release }}
+          ARCHIVE: calx-${{ needs.release-build-windows.outputs.calx_version }}-windows-x64.zip
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/calx-release"
@@ -1606,21 +1466,21 @@ jobs:
           echo "$dir/calx/bin" >> "$GITHUB_PATH"
 
       - uses: actions/checkout@v4
-        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
+        if: needs.release-build-windows.outputs.need_compiler_tests == 'true' && needs.release-build-windows.outputs.calx_release == ''
         with:
           repository: ellipog/calx
-          ref: ${{ needs.plan.outputs.calx_sha }}
+          ref: ${{ needs.release-build-windows.outputs.calx_sha }}
           path: calx
 
       - uses: actions/cache/restore@v4
         id: calx-build
-        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
+        if: needs.release-build-windows.outputs.need_compiler_tests == 'true' && needs.release-build-windows.outputs.calx_release == ''
         with:
           path: calx/build/compiler/windows
-          key: calx-build-windows-${{ needs.plan.outputs.calx_sha }}
+          key: calx-build-windows-${{ needs.release-build-windows.outputs.calx_sha }}
 
       - name: Put built calx on PATH
-        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
+        if: needs.release-build-windows.outputs.need_compiler_tests == 'true' && needs.release-build-windows.outputs.calx_release == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -1631,7 +1491,7 @@ jobs:
           echo "${{ github.workspace }}/calx/build/compiler/windows" >> "$GITHUB_PATH"
 
       - name: Verify compiler toolchain for plugin tests
-        if: needs.plan.outputs.need_compiler_tests == 'true'
+        if: needs.release-build-windows.outputs.need_compiler_tests == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -1656,33 +1516,33 @@ jobs:
 
       - uses: actions/cache@v4
         id: jar-cache
-        if: needs.plan.outputs.need_jar == 'true'
+        if: needs.release-build-windows.outputs.need_jar == 'true'
         with:
           path: calcite/oracle/jars
           key: server-jar-v3-${{ hashFiles('calcite/oracle/versions.json') }}
 
       - name: Fetch the server jar
-        if: needs.plan.outputs.need_jar == 'true' && steps.jar-cache.outputs.cache-hit != 'true'
+        if: needs.release-build-windows.outputs.need_jar == 'true' && steps.jar-cache.outputs.cache-hit != 'true'
         working-directory: calcite
         shell: bash
         run: ./build/ci-bin/fetch.exe
 
       - uses: actions/cache@v4
-        if: needs.plan.outputs.need_wasmtime == 'true'
+        if: needs.release-build-windows.outputs.need_wasmtime == 'true'
         with:
           path: calcite/cache/wasmtime-*
           key: wasmtime-sidecar-${{ runner.os }}-${{ hashFiles('calcite/src/plugin/wasm_sidecar.calx') }}
 
       - uses: actions/setup-java@v4
         id: java
-        if: needs.plan.outputs.need_java == 'true' && startsWith(matrix.shard, '1/')
+        if: needs.release-build-windows.outputs.need_java == 'true' && startsWith(matrix.shard, '1/')
         with:
           distribution: temurin
           java-version: "25"
 
       - uses: actions/cache@v4
         id: vanilla-adapter-cache
-        if: needs.plan.outputs.need_java == 'true' && startsWith(matrix.shard, '1/')
+        if: needs.release-build-windows.outputs.need_java == 'true' && startsWith(matrix.shard, '1/')
         with:
           # oracle/adapter.calx also unpacks the jar's libraries into oracle/work, the adapter's
           # class path, so they're cached with it.
@@ -1692,7 +1552,7 @@ jobs:
           key: vanilla-adapter-v2-windows-${{ steps.java.outputs.version }}-${{ hashFiles('calcite/oracle/vanilla-adapter/**', 'calcite/oracle/versions.json') }}
 
       - name: Build the vanilla adapter
-        if: needs.plan.outputs.need_java == 'true' && startsWith(matrix.shard, '1/') && steps.vanilla-adapter-cache.outputs.cache-hit != 'true'
+        if: needs.release-build-windows.outputs.need_java == 'true' && startsWith(matrix.shard, '1/') && steps.vanilla-adapter-cache.outputs.cache-hit != 'true'
         working-directory: calcite
         shell: bash
         run: ./build/ci-bin/adapter_build.exe
@@ -1704,10 +1564,10 @@ jobs:
           # Windows CALX_LEAKS=1 unwinds PE .pdata tables on every malloc (~10x slower; CLX-590).
           CALX_LEAKS: "0"
           CALX_CACHE: ${{ runner.temp }}/calx-test-cache
-          RUN_TESTS: ${{ needs.plan.outputs.run_tests }}
-          TEST_SCOPE: ${{ needs.plan.outputs.test_scope }}
-          TESTS: ${{ needs.plan.outputs.tests }}
-          RUN_PACKETS: ${{ needs.plan.outputs.run_packets }}
+          RUN_TESTS: ${{ needs.release-build-windows.outputs.run_tests }}
+          TEST_SCOPE: ${{ needs.release-build-windows.outputs.test_scope }}
+          TESTS: ${{ needs.release-build-windows.outputs.tests }}
+          RUN_PACKETS: ${{ needs.release-build-windows.outputs.run_packets }}
           SHARD: ${{ matrix.shard }}
           CALCITE_BOOT_FIXTURES: build/ci-bin/plugin-boot
           CALCITE_EVENT_FIXTURES: build/ci-bin/plugin-events
@@ -1718,6 +1578,7 @@ jobs:
           CALCITE_DIRECTORY_FIXTURES: build/ci-bin/plugin-directory
           CALCITE_HOMES_FIXTURES: build/ci-bin/plugin-homes
           CALCITE_TERRAIN_FIXTURES: build/ci-bin/plugin-terrain
+          CALCITE_MOB_AI_FIXTURES: build/ci-bin/plugin-mob-ai
         run: |
           set -euo pipefail
           ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release.exe")"
@@ -1730,30 +1591,29 @@ jobs:
           fi
           ./build/ci-bin/run.exe "${args[@]}"
           if [ "$RUN_PACKETS" = "true" ] && [[ "$SHARD" == 1/* ]]; then
-            if [ "$SHARD" != "1/1" ]; then
-              packet_tests=()
-              for spec in "play:build/packets/play.bin" "play_updates:build/packets/play_updates.bin" "configuration:build/packets/configuration.bin" "mc264_entities:build/packets/mc264_entities.bin"; do
-                t="${spec%%:*}"
-                f="${spec#*:}"
-                if [ ! -f "$f" ] && { [ "$TEST_SCOPE" = "all" ] || [[ " $TESTS " == *" $t "* ]]; }; then
-                  packet_tests+=("$t")
-                fi
-              done
-              if [ "${#packet_tests[@]}" -gt 0 ]; then
-                ./build/ci-bin/run.exe --prebuilt-suite "$ci_bin" --jobs 4 --mode release --no-docs --no-builds --no-packets "${packet_tests[@]}"
+            packet_tests=()
+            for spec in "play:build/packets/play.bin" "play_updates:build/packets/play_updates.bin" "configuration:build/packets/configuration.bin" "mc264_entities:build/packets/mc264_entities.bin"; do
+              t="${spec%%:*}"
+              f="${spec#*:}"
+              if [ ! -f "$f" ] && { [ "$TEST_SCOPE" = "all" ] || [[ " $TESTS " == *" $t "* ]]; }; then
+                packet_tests+=("$t")
               fi
+            done
+            if [ "${#packet_tests[@]}" -gt 0 ]; then
+              ./build/ci-bin/run.exe --prebuilt-suite "$ci_bin" --jobs 4 --mode release --no-docs --no-builds --no-packets "${packet_tests[@]}"
             fi
             ./build/ci-bin/check_packets.exe
           fi
 
   release-checks-linux:
     name: Score & lockstep (ubuntu-latest)
-    needs: [plan, release-build-linux]
+    needs: [release-build-linux]
     if: >-
       !cancelled() &&
-      needs.plan.result == 'success' &&
       needs.release-build-linux.result == 'success' &&
-      (needs.plan.outputs.run_score == 'true' || needs.plan.outputs.run_lockstep == 'true' || needs.plan.outputs.run_signals == 'true')
+      needs.release-build-linux.outputs.run_ci == 'true' &&
+      needs.release-build-linux.outputs.inline_release != 'true' &&
+      (needs.release-build-linux.outputs.run_score == 'true' || needs.release-build-linux.outputs.run_lockstep == 'true' || needs.release-build-linux.outputs.run_signals == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1771,23 +1631,23 @@ jobs:
 
       - uses: actions/cache@v4
         id: jar-cache
-        if: needs.plan.outputs.need_jar == 'true'
+        if: needs.release-build-linux.outputs.need_jar == 'true'
         with:
           path: calcite/oracle/jars
           key: server-jar-v3-${{ hashFiles('calcite/oracle/versions.json') }}
 
       - name: Fetch the server jar
-        if: needs.plan.outputs.need_jar == 'true' && steps.jar-cache.outputs.cache-hit != 'true'
+        if: needs.release-build-linux.outputs.need_jar == 'true' && steps.jar-cache.outputs.cache-hit != 'true'
         working-directory: calcite
         run: ./build/ci-bin/fetch
 
       - name: Score Calcite
-        if: needs.plan.outputs.run_score == 'true'
+        if: needs.release-build-linux.outputs.run_score == 'true'
         working-directory: calcite
         env:
           CALCITE_CI_ROLE: adapter
-          SCORE_SCOPE: ${{ needs.plan.outputs.score_scope }}
-          SCORE_PROBES: ${{ needs.plan.outputs.score_probes }}
+          SCORE_SCOPE: ${{ needs.release-build-linux.outputs.score_scope }}
+          SCORE_PROBES: ${{ needs.release-build-linux.outputs.score_probes }}
         run: |
           set -euo pipefail
           ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release"
@@ -1801,7 +1661,7 @@ jobs:
 
       - name: Lockstep check
         id: lockstep
-        if: needs.plan.outputs.run_lockstep == 'true'
+        if: needs.release-build-linux.outputs.run_lockstep == 'true'
         working-directory: calcite
         run: |
           set -euo pipefail
@@ -1810,7 +1670,7 @@ jobs:
           CALCITE_CI_BIN="$ci_bin" CALCITE_FREE_PORT_BIN="$fp_bin" ./build/ci-bin/lockstep
 
       - name: Stop signals check
-        if: needs.plan.outputs.run_signals == 'true'
+        if: needs.release-build-linux.outputs.run_signals == 'true'
         working-directory: calcite
         env:
           CALCITE_CI_ROLE: server
@@ -1829,12 +1689,13 @@ jobs:
 
   release-checks-windows:
     name: Score & lockstep (windows-latest)
-    needs: [plan, release-build-windows]
+    needs: [release-build-windows]
     if: >-
       !cancelled() &&
-      needs.plan.result == 'success' &&
       needs.release-build-windows.result == 'success' &&
-      (needs.plan.outputs.run_score == 'true' || needs.plan.outputs.run_lockstep == 'true' || needs.plan.outputs.run_signals == 'true')
+      needs.release-build-windows.outputs.run_ci == 'true' &&
+      needs.release-build-windows.outputs.inline_release != 'true' &&
+      (needs.release-build-windows.outputs.run_score == 'true' || needs.release-build-windows.outputs.run_lockstep == 'true' || needs.release-build-windows.outputs.run_signals == 'true')
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -1849,25 +1710,25 @@ jobs:
 
       - uses: actions/cache@v4
         id: jar-cache
-        if: needs.plan.outputs.need_jar == 'true'
+        if: needs.release-build-windows.outputs.need_jar == 'true'
         with:
           path: calcite/oracle/jars
           key: server-jar-v3-${{ hashFiles('calcite/oracle/versions.json') }}
 
       - name: Fetch the server jar
-        if: needs.plan.outputs.need_jar == 'true' && steps.jar-cache.outputs.cache-hit != 'true'
+        if: needs.release-build-windows.outputs.need_jar == 'true' && steps.jar-cache.outputs.cache-hit != 'true'
         working-directory: calcite
         shell: bash
         run: ./build/ci-bin/fetch.exe
 
       - name: Score Calcite
-        if: needs.plan.outputs.run_score == 'true'
+        if: needs.release-build-windows.outputs.run_score == 'true'
         working-directory: calcite
         shell: bash
         env:
           CALCITE_CI_ROLE: adapter
-          SCORE_SCOPE: ${{ needs.plan.outputs.score_scope }}
-          SCORE_PROBES: ${{ needs.plan.outputs.score_probes }}
+          SCORE_SCOPE: ${{ needs.release-build-windows.outputs.score_scope }}
+          SCORE_PROBES: ${{ needs.release-build-windows.outputs.score_probes }}
         run: |
           set -euo pipefail
           ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release.exe")"
@@ -1881,7 +1742,7 @@ jobs:
 
       - name: Lockstep check
         id: lockstep
-        if: needs.plan.outputs.run_lockstep == 'true'
+        if: needs.release-build-windows.outputs.run_lockstep == 'true'
         working-directory: calcite
         shell: bash
         run: |
@@ -1891,7 +1752,7 @@ jobs:
           CALCITE_CI_BIN="$ci_bin" CALCITE_FREE_PORT_BIN="$fp_bin" ./build/ci-bin/lockstep.exe
 
       - name: Stop signals check
-        if: needs.plan.outputs.run_signals == 'true'
+        if: needs.release-build-windows.outputs.run_signals == 'true'
         working-directory: calcite
         shell: bash
         env:
@@ -1911,7 +1772,7 @@ jobs:
 
   gate:
     name: ${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') && 'Rig gate (ignored label)' || 'Rig gate' }}
-    needs: [plan, calx-compiler, release-build-linux, release-build-windows, release-tests-linux, release-tests-windows, release-checks-linux, release-checks-windows]
+    needs: [release-build-linux, release-build-windows, release-tests-linux, release-tests-windows, release-checks-linux, release-checks-windows]
     if: ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1924,27 +1785,40 @@ jobs:
       - name: Verify rig workflow result
         id: verify
         env:
-          PLAN_RESULT: ${{ needs.plan.result }}
+          LINUX_RESULT: ${{ needs.release-build-linux.result }}
+          WINDOWS_RESULT: ${{ needs.release-build-windows.result }}
+          LINUX_CALX_SHA: ${{ needs.release-build-linux.outputs.calx_sha }}
+          WINDOWS_CALX_SHA: ${{ needs.release-build-windows.outputs.calx_sha }}
+          LINUX_MODE: ${{ needs.release-build-linux.outputs.mode }}
+          WINDOWS_MODE: ${{ needs.release-build-windows.outputs.mode }}
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           set -euo pipefail
           echo "Job results: $RESULTS"
-          if [ "$PLAN_RESULT" != "success" ]; then
-            echo "::error::Plan job did not succeed ($PLAN_RESULT)."
+          if [ "$LINUX_RESULT" != "success" ] || [ "$WINDOWS_RESULT" != "success" ]; then
+            echo "::error::Build release jobs did not both succeed (linux=$LINUX_RESULT, windows=$WINDOWS_RESULT)."
             exit 1
           fi
           if echo "$RESULTS" | grep -qE '"(failure|cancelled)"'; then
             echo "::error::One or more rig jobs failed or were cancelled."
             exit 1
           fi
+          if [ -z "$LINUX_CALX_SHA" ] || [ "$LINUX_CALX_SHA" != "$WINDOWS_CALX_SHA" ]; then
+            echo "::error::Linux and Windows resolved different Calx commits (linux=$LINUX_CALX_SHA, windows=$WINDOWS_CALX_SHA)."
+            exit 1
+          fi
+          if [ "$LINUX_MODE" != "$WINDOWS_MODE" ]; then
+            echo "::error::Linux and Windows computed different CI plan modes (linux=$LINUX_MODE, windows=$WINDOWS_MODE)."
+            exit 1
+          fi
 
       - uses: actions/checkout@v4
-        if: always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.plan.outputs.run_ci == 'true' || needs.plan.result != 'success')
+        if: always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
         with:
           path: calcite
 
       - name: Report main release status
-        if: always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.plan.outputs.run_ci == 'true' || needs.plan.result != 'success')
+        if: always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
         continue-on-error: true
         working-directory: calcite
         env:
@@ -1969,93 +1843,5 @@ jobs:
           export PATH="$dir/calx/bin:$PATH"
           CALX_CACHE="$RUNNER_TEMP/ci-red-main-cache" calx tools/ci_red_main.calx \
             --family release --outcome "$OUTCOME" \
-            --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" \
-            --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL"
-
-  report-debug:
-    name: Report main Debug status
-    needs: [plan, debug]
-    if: always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.run_debug == 'true' && needs.debug.result != 'skipped'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      issues: write
-      actions: read
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: calcite
-
-      - name: Report main Debug status
-        continue-on-error: true
-        working-directory: calcite
-        env:
-          GH_TOKEN: ${{ github.token }}
-          OUTCOME: ${{ needs.debug.result == 'success' && 'success' || 'failure' }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          llvm=""
-          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
-            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then llvm="$d"; fi
-          done
-          if [ -n "$llvm" ]; then export PATH="$llvm:$PATH"; fi
-          gh api "repos/ellipog/calx/releases?per_page=30" > "$RUNNER_TEMP/calx-releases.json"
-          rel=$(jq -r '[ .[] | select((.tag_name | startswith("v")) and (.draft | not)) | (.tag_name | ltrimstr("v")) as $v | (.assets | map(.name)) as $n | select(($n | index("calx-" + $v + "-linux-x64.tar.gz")) != null and ($n | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null) | .tag_name ][0] // ""' "$RUNNER_TEMP/calx-releases.json")
-          ver=${rel#v}
-          dir="$RUNNER_TEMP/calx-report"
-          mkdir -p "$dir"
-          archive="calx-$ver-linux-x64.tar.gz"
-          gh release download "$rel" -R ellipog/calx -D "$dir" -p "$archive" -p "$archive.sha256"
-          (cd "$dir" && sha256sum -c "$archive.sha256" && tar -xzf "$archive")
-          export PATH="$dir/calx/bin:$PATH"
-          CALX_CACHE="$RUNNER_TEMP/ci-red-main-cache" calx tools/ci_red_main.calx \
-            --family debug --outcome "$OUTCOME" \
-            --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" \
-            --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL"
-
-  report-stack:
-    name: Report main Stack depth status
-    needs: [plan, stack]
-    if: always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.run_stack == 'true' && needs.stack.result != 'skipped'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      issues: write
-      actions: read
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: calcite
-
-      - name: Report main Stack depth status
-        continue-on-error: true
-        working-directory: calcite
-        env:
-          GH_TOKEN: ${{ github.token }}
-          OUTCOME: ${{ needs.stack.result == 'success' && 'success' || 'failure' }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          llvm=""
-          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
-            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then llvm="$d"; fi
-          done
-          if [ -n "$llvm" ]; then export PATH="$llvm:$PATH"; fi
-          gh api "repos/ellipog/calx/releases?per_page=30" > "$RUNNER_TEMP/calx-releases.json"
-          rel=$(jq -r '[ .[] | select((.tag_name | startswith("v")) and (.draft | not)) | (.tag_name | ltrimstr("v")) as $v | (.assets | map(.name)) as $n | select(($n | index("calx-" + $v + "-linux-x64.tar.gz")) != null and ($n | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null) | .tag_name ][0] // ""' "$RUNNER_TEMP/calx-releases.json")
-          ver=${rel#v}
-          dir="$RUNNER_TEMP/calx-report"
-          mkdir -p "$dir"
-          archive="calx-$ver-linux-x64.tar.gz"
-          gh release download "$rel" -R ellipog/calx -D "$dir" -p "$archive" -p "$archive.sha256"
-          (cd "$dir" && sha256sum -c "$archive.sha256" && tar -xzf "$archive")
-          export PATH="$dir/calx/bin:$PATH"
-          CALX_CACHE="$RUNNER_TEMP/ci-red-main-cache" calx tools/ci_red_main.calx \
-            --family stack-depth --outcome "$OUTCOME" \
             --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" \
             --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL"

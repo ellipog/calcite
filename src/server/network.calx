@@ -64,6 +64,11 @@ import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, MOVE_CAUSE_WALK}
 import plugin.loader.{EventOutcome}
 import plugin.host.{InventoryChange, PLAYER_SLOTS, PlayerItems, player_slot_id}
+import plugin.host.{MobCall, MobView, mob_handle}
+import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE}
+import plugin.isolation.{Clocked}
+import plugin.services.{mix as seed_mix}
+import world.entities.{MobSight}
 import plugin.abi_v1.{Abilities as PluginAbilities}
 import plugin.abi_v1.{CAPS_GRANTED, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
 import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
@@ -97,7 +102,7 @@ import resources.identifier.{Identifier}
 import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugChunkValue, ClientboundDebugEntityValue, DEBUG_BEES, DEBUG_BEE_HIVES, DEBUG_BRAINS, DEBUG_BREEZES, DEBUG_ENTITY_BLOCK_INTERSECTIONS, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_GOAL_SELECTORS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_RAIDS, DEBUG_STRUCTURES, DEBUG_SUBSCRIPTION_COUNT, DEBUG_VILLAGE_SECTIONS, DebugBee, DebugBox, DebugGoal, DebugHive, DebugNode, DebugPath, DebugPiece, DebugStructure, DebugUpdate, DebugValue}
 import server.debug_views.{ChunkKey, DebugSent, EntitySource, POI_SYNC, SYNC_COUNT, ValueSource, VILLAGE_SYNC, poi_value}
 import server.access.{Access, Ban, Change as ListChange, NameLookup, Named, Refusal, ban_ip, is_inet_address}
-import server.users.{UserCache}
+import server.users.{Profiles, UserCache}
 import server.build_info.{BUILD_TAG, short_commit}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
@@ -117,7 +122,7 @@ import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FillRow, FullChange, Hea
 import server.link.{AdoptionStep, FileRead, InPass, Input, Link, Report, StreamOutcome}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
-import server.log.{Entry, Look}
+import server.log.{Entry, Log, Look}
 import server.pregen.{Choice, MOST_HELD, MOST_STARTED_A_TICK, Run, Selection, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
 import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, ProfileOptions, ProfileUpload, Profiler, ServerSnapshot, start_upload}
 import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_monitor_line_in, format_mspt_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_upload_done_in, parse_start_options_in, parse_stop_options_in}
@@ -133,16 +138,16 @@ import server.play.{environment_with, World, WorldState, component_of as text_of
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
 import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
-import server.i18n.{plugin_pack_source}
+import server.i18n.{StoreEvent, plugin_pack_source}
 import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.saving.{Save, Saving}
 import storage.rescue.{JournalSetup, remove_journals}
-import server.waypoints.{Beacon, Told, Waypoints, receives, transmits}
+import server.waypoints.{Beacon, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
 import std.io.{is_terminal}
 import std.crypto.{RsaPublicKey, X25519Key, compare_digest}
-import std.bytes.{hex as bytes_hex, u64_le}
+import std.bytes.{hex as bytes_hex, put_u32_le, u64_le}
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.process.{memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
@@ -162,6 +167,7 @@ import storage.players.{PlayerFiles, SavedPosition, saved_position}
 import storage.progress.{ProgressFiles}
 import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
+import storage.store.{DimensionStores, RecordKind, RecordStore, StoreId, store_error, store_line}
 import std.fs.{current_dir, disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, remove_dir_all, set_current_dir, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
@@ -226,7 +232,7 @@ import world.bucket.{Poured, empty_contents, pickup_block}
 import world.clip.{BlockHit, border_collides, box_within_border, shape_clip, clip_collider, clip_including_border, clip_outline, clip_outline_fluids, clip_outline_sources, clip_visual, within_border}
 import world.difficulty.{LocalDifficulty, Moon, moon_brightness}
 import world.vibrations.{EntityListener, Hearing}
-import world.mob.{OMINOUS_LAYERS, raiders_tagged, ominous_patterns, board as mount_rider, FROSTBITE, MANNEQUIN, enemy_kind, squid_kind, ALLAY, WARDEN, CREAKING, COPPER_GOLEM, GOAT, FROG, TADPOLE, AXOLOTL, stack_of, charging_sounds, SNIFFER, SNIFF_IDLING, camel_kind, GIANT, ILLUSIONER, CAMEL, CAMEL_HUSK, BREEZE, STRIDER, HAPPY_GHAST, NAUTILUS, ZOMBIE_NAUTILUS, nautilus_kind, WANDERING_TRADER, TRADER_LLAMA, IRON_GOLEM, SULFUR_CUBE, WITHER_BOSS, SNOW_GOLEM, ARMADILLO, TROPICAL_FISH, PUFFERFISH, SQUID, GLOW_SQUID, DOLPHIN, WOLF, CAT, OCELOT, RABBIT, POLAR_BEAR, FOX, LLAMA, PANDA, PARROT, TURTLE, BAT, SALMON, parrot_mimics, whole_stack, own_component, bow_power, uncounted, charged_of, crossbow_charged, charge_duration, without_component, illager_kind, EVOKER, MAGMA_CUBE, BLAZE, GHAST, ZOMBIFIED_PIGLIN, SHULKER, HOGLIN, ZOGLIN, PIGLIN_BRUTE, PIGLIN, RED_WOOL, BEE, CHICKEN, COD, COW, Hatch, Interaction, dye_id, passenger_average, CREEPER, DONKEY, DROWNED, ENDERMAN, ENDERMITE, ENDER_DRAGON, HORSE, INTERACT_PASS, INTERACT_SUCCESS, INTERACT_SERVER, INTERACT_CONSUME, MOOSHROOM, Making, Mob, Occasion, PIG, SHEEP, SILVERFISH, SKELETON, SLIME, STRAY, HUSK, BOGGED, PARCHED, WITHER_SKELETON, CAVE_SPIDER, PHANTOM, GUARDIAN, ELDER_GUARDIAN, VINDICATOR, PILLAGER, RAVAGER, VEX, zombie_kind, SPIDER, SpawnGroup, VILLAGER, WITCH, ZOMBIE, ZOMBIE_HORSE, SKELETON_HORSE, MULE, ZOMBIE_VILLAGER, bed_sleep_height, bed_yaw, held_name, species_named, type_name}
+import world.mob.{MobOrder, OMINOUS_LAYERS, raiders_tagged, ominous_patterns, board as mount_rider, FROSTBITE, MANNEQUIN, enemy_kind, squid_kind, ALLAY, WARDEN, CREAKING, COPPER_GOLEM, GOAT, FROG, TADPOLE, AXOLOTL, stack_of, charging_sounds, SNIFFER, SNIFF_IDLING, camel_kind, GIANT, ILLUSIONER, CAMEL, CAMEL_HUSK, BREEZE, STRIDER, HAPPY_GHAST, NAUTILUS, ZOMBIE_NAUTILUS, nautilus_kind, WANDERING_TRADER, TRADER_LLAMA, IRON_GOLEM, SULFUR_CUBE, WITHER_BOSS, SNOW_GOLEM, ARMADILLO, TROPICAL_FISH, PUFFERFISH, SQUID, GLOW_SQUID, DOLPHIN, WOLF, CAT, OCELOT, RABBIT, POLAR_BEAR, FOX, LLAMA, PANDA, PARROT, TURTLE, BAT, SALMON, parrot_mimics, whole_stack, own_component, bow_power, uncounted, charged_of, crossbow_charged, charge_duration, without_component, illager_kind, EVOKER, MAGMA_CUBE, BLAZE, GHAST, ZOMBIFIED_PIGLIN, SHULKER, HOGLIN, ZOGLIN, PIGLIN_BRUTE, PIGLIN, RED_WOOL, BEE, CHICKEN, COD, COW, Hatch, Interaction, dye_id, passenger_average, CREEPER, DONKEY, DROWNED, ENDERMAN, ENDERMITE, ENDER_DRAGON, HORSE, INTERACT_PASS, INTERACT_SUCCESS, INTERACT_SERVER, INTERACT_CONSUME, MOOSHROOM, Making, Mob, Occasion, PIG, SHEEP, SILVERFISH, SKELETON, SLIME, STRAY, HUSK, BOGGED, PARCHED, WITHER_SKELETON, CAVE_SPIDER, PHANTOM, GUARDIAN, ELDER_GUARDIAN, VINDICATOR, PILLAGER, RAVAGER, VEX, zombie_kind, finalize_reads_chickens, SPIDER, SpawnGroup, VILLAGER, WITCH, ZOMBIE, ZOMBIE_HORSE, SKELETON_HORSE, MULE, ZOMBIE_VILLAGER, bed_sleep_height, bed_yaw, held_name, species_named, type_name}
 import world.sulfur.{Archetype, matching as sulfur_matching}
 import world.variants.{MobFacts, SpawnAt}
 import world.loot.{Attacked, context_float_exact, context_int_exact, provider_storages, provider_attributes, contents_can_grow, Burst, Located, LocatedEntry, Loot, LootEntity, LootParams, PostAttack, condition_holds, disk_blocks, disk_holds, distance_holds, doubles_match, doubles_match_sqr, enchanted_amount, equipment_drop_chance, item_entity_value, mob_experience as enchanted_experience, float_sample, ints_hold, inventory_may_hold, item_holds, item_may_hold, item_test_holds, place_holds, location_entries, located_entries_of, location_holds, piercing_entries, post_attack_until, hit_block_until, EffectCursor, random_sequence, state_holds, tick_entries, tick_holds, trade_sequence, weapon_effects, looted_entity, texts_to_resolve, spawned_until}
@@ -432,6 +438,11 @@ enum Task {
     PrepareSpawn
     /// Configuration ends, and the client says it's ready to play.
     JoinWorld
+}
+
+// What `Network.stores_taken` holds of dimension `d`'s store of `kind` (CAL-1716).
+fn store_taken(d: usize, kind: RecordKind) -> String {
+    return "{d} {kind.folder()}"
 }
 
 // The task as vanilla's `ConfigurationTask.Type` writes it, or `null` for none.
@@ -845,6 +856,65 @@ fn plugin_snapshot(player: mut Player, info: DirectoryInfo, sequence: mut u64, k
         x: info.x, y: info.y, z: info.z, vx: player.vx, vy: player.vy, vz: player.vz,
         yaw: player.y_rot, pitch: player.x_rot, health: player.entity_data.float(HEALTH), flags: flags,
     }
+}
+
+/// A level's `mob_ai` tick (CAL-1568): which plugin runs each claimed type's AI, by species, with
+/// its claim's handle; what each claimed mob's `sense` gave its `act`; the mobs who've had their
+/// `act`; and what the calls read, as it was when the `sense` calls began.
+struct MobAiFrame {
+    claims: Map<i32, (usize, u64)>
+    states: Map<i32, List<u8>>
+    acted: Set<i32> = Set<i32>()
+    mobs: Shared<List<MobView>>
+    directory: Shared<List<OnlinePlayer>>
+    owners: Shared<Owners>?
+    worlds: Shared<List<(u64, String)>>
+    profiles: Shared<Profiles>
+}
+
+/// The most state a `sense` call hands its `act`.
+const MAX_MOB_STATE: usize = 4096
+
+// A mob as a plugin's `mob_ai` sees it, its type the entity type registry's entry `kind`.
+fn mob_snapshot(s: MobSight, kind: u64) -> EntitySnapshot {
+    var flags = 64u32
+    if s.on_ground { flags |= 1 }
+    if s.shared & CROUCHING_FLAG != 0 { flags |= 2 }
+    if s.shared & SPRINTING_FLAG != 0 { flags |= 4 }
+    if s.on_fire { flags |= 8 }
+    if s.shared & INVISIBLE_FLAG != 0 { flags |= 16 }
+    if s.shared & GLOWING_FLAG != 0 { flags |= 32 }
+    return EntitySnapshot {
+        entity: mob_handle(s.id), kind: kind, uuid_most: u64.wrap(s.uuid.0), uuid_least: u64.wrap(s.uuid.1),
+        x: s.x, y: s.y, z: s.z, vx: s.vx, vy: s.vy, vz: s.vz, yaw: s.yaw, pitch: s.pitch, health: s.health, flags: flags,
+    }
+}
+
+// Gives a plugin's `mob_ai` calls in the world `world` what they read of `frame`.
+fn bind_mob_ai(host: mut PluginHost, frame: MobAiFrame, world: u64) {
+    host.bindings.worlds = some(frame.worlds.copy())
+    host.bindings.owners = frame.owners.copy()
+    host.bindings.profiles = some(frame.profiles.copy())
+    host.bindings.online = some(frame.directory.copy())
+    host.bindings.region_world = world
+}
+
+fn unbind_mob_ai(host: mut PluginHost) {
+    host.bindings.mob = none
+    host.bindings.region = 0
+    host.bindings.region_world = 0
+    host.bindings.online = none
+    host.bindings.profiles = none
+    host.bindings.owners = none
+    host.bindings.worlds = none
+}
+
+// A `mob_ai` op's input: its ID, then `rest`.
+fn mob_ai_input(op: u32, rest: List<u8>) -> List<u8> {
+    var input = List<u8>()
+    put_u32_le(mut input, op)
+    input.extend(rest)
+    return input
 }
 
 fn player_event(key: own String, value: i64) -> List<u8> {
@@ -2258,7 +2328,7 @@ struct HitUnliving {
 // with its kind; the boxes of what blocks building in the level as its spawning began, and of
 // each mob made since; the mobs made in the chunk, for the server to add after it; and the riders
 // made as a mob's finalized, added after it.
-struct MobMaking {
+pub struct MobMaking {
     lf: LivingFacts? = none
     facts: MobFacts? = none
     kinds: List<(i32, i32)>
@@ -2266,7 +2336,10 @@ struct MobMaking {
     ids: IdBlock = IdBlock()
     seeds: Seeds = Seeds()
     now: u64 = 0
-    blocking: List<Aabb>
+    // Lent level entities for on-demand spatial `unobstructed`, `no_entity_collision`, and
+    // `ride_chicken_near` queries without eager full-level scans (CAL-1763).
+    entities: LevelEntities? = none
+    blocking: List<Aabb> = List<Aabb>()
     // The boxes of what may be collided with, boats and living shulkers (CAL-489).
     hard: List<Aabb> = List<Aabb>()
     // Whether it makes mobs in a chunk as it generates, `WorldGenRegion`, whose `getEntities` is
@@ -2294,6 +2367,48 @@ struct MobMaking {
 }
 
 impl MobMaking {
+    pub fn new_for_test(lf: LivingFacts, facts: MobFacts, es: own Entities) -> MobMaking {
+        var le = LevelEntities()
+        le.list = es
+        return MobMaking { lf: some(lf.copy()), facts: some(facts.copy()), kinds: List<(i32, i32)>(), entities: some(le) }
+    }
+
+    pub fn set_region_for_test(mut self, region: bool) {
+        self.region = region
+    }
+
+    pub fn pending_mob(self, id: i32) -> Mob? {
+        for m in self.made {
+            if m.living.body.id == id {
+                return some(m.copy())
+            }
+        }
+        return none
+    }
+
+    pub fn commit_chunk_for_test(mut self) {
+        var es = self.entities.take() else return
+        let made = self.made.copy()
+        self.made.clear()
+        for (rider, vehicle) in self.boarded {
+            es.list.seat_made(rider, vehicle)
+        }
+        self.boarded.clear()
+        self.boarded_pos.clear()
+        for m in made {
+            es.list.add_mob(m.copy())
+        }
+        self.entities = some(es)
+    }
+
+    pub fn finish_for_test(mut self) -> Entities {
+        self.commit_chunk_for_test()
+        if let es = self.entities.take() {
+            return es.list
+        }
+        return Entities.new()
+    }
+
     // Where `mob`'s made in the biome `biome`, `Mob.spawning_at`, with the level's moon and no
     // structures.
     fn spawning_in(self, mob: mut Mob, biome: i32) {
@@ -2365,6 +2480,9 @@ impl MobMaker for MobMaking {
                 return false
             }
         }
+        if let es = self.entities {
+            return es.list.unobstructed_in(b)
+        }
         return true
     }
 
@@ -2377,6 +2495,9 @@ impl MobMaker for MobMaking {
             if o.intersects(b.min_x - e, b.min_y - e, b.min_z - e, b.max_x + e, b.max_y + e, b.max_z + e) {
                 return false
             }
+        }
+        if let es = self.entities {
+            return es.list.no_hard_box_in(b)
         }
         return true
     }
@@ -2446,29 +2567,98 @@ impl Making for MobMaking {
     }
 
     fn ride_chicken_near(mut self, rider: mut Mob, near: Aabb) -> bool {
-        var first: usize? = none
-        for (i, c) in self.chickens.enumerate() {
+        if self.region {
+            return false
+        }
+        var chosen: FreeChicken? = none
+        var made_at: usize? = none
+        if let es = self.entities {
+            for c in es.list.free_chickens_in(near) {
+                var taken = false
+                for (br, bv) in self.boarded {
+                    if bv == c.id and br >= 0 {
+                        taken = true
+                        break
+                    }
+                }
+                if taken {
+                    continue
+                }
+                if let best = chosen {
+                    if c.before(best) {
+                        chosen = some(c)
+                    }
+                } else {
+                    chosen = some(c)
+                }
+            }
+        } else {
+            for c in self.chickens {
+                if not c.found_by(near) {
+                    continue
+                }
+                var taken = false
+                for (br, bv) in self.boarded {
+                    if bv == c.id and br >= 0 {
+                        taken = true
+                        break
+                    }
+                }
+                if taken {
+                    continue
+                }
+                if let best = chosen {
+                    if c.before(best) {
+                        chosen = some(c)
+                    }
+                } else {
+                    chosen = some(c)
+                }
+            }
+        }
+        for (i, m) in self.made.enumerate() {
+            var c = FreeChicken.from_mob(m, i) else continue
             if not c.found_by(near) {
                 continue
             }
-            if let f = first {
-                if c.before(self.chickens[f]) {
-                    first = some(i)
+            if let es = self.entities {
+                if not es.list.chunk_accessible(ChunkPos { x: c.sx, z: c.sz }.pack()) {
+                    continue
+                }
+                c.at = es.list.section_len(c.key) + i
+            } else {
+                var base: usize = 0
+                for existing in self.chickens {
+                    if existing.key == c.key and existing.at + 1 > base {
+                        base = existing.at + 1
+                    }
+                }
+                c.at = base + i
+            }
+            if let best = chosen {
+                if c.before(best) {
+                    chosen = some(c)
+                    made_at = some(i)
                 }
             } else {
-                first = some(i)
+                chosen = some(c)
+                made_at = some(i)
             }
         }
-        let f = first else return false
-        let vehicle = self.chickens[f].id
-        let pos = self.chickens[f].pos
-        _ = self.chickens.remove(f)
+        let picked = chosen else return false
+        let vehicle = picked.id
+        let pos = picked.pos
         let id = rider.living.body.id
         rider.living.data.set(POSE_ID, Value.Number(STANDING))
         rider.living.body.vehicle = some(vehicle)
         rider.living.body.riding_with = [id]
-        self.boarded.push((id, vehicle))
-        self.boarded_pos.push((vehicle, pos))
+        if let mi = made_at {
+            self.made[mi].jockey = true
+            self.made[mi].living.body.passengers.push(id)
+        } else {
+            self.boarded.push((id, vehicle))
+            self.boarded_pos.push((vehicle, pos))
+        }
         return true
     }
 
@@ -3823,9 +4013,17 @@ pub struct Network {
     joins: u64 = 0
     plugin_entities: u64 = 0
     plugin_player_kind: u64 = 0
+    // Each level's `mob_ai` tick, from its `sense` calls to the end of its entities' ticks
+    // (CAL-1568).
+    mob_ai_frames: Map<usize, MobAiFrame> = Map<usize, MobAiFrame>()
     // How many times a player has come into a level, which orders each level's players.
     entries: u64 = 0
     level_name: String = "world"
+    // Each dimension's stores, in the world's order, as `use_stores` gave them, until its threads
+    // take them (CAL-1716).
+    stores: List<DimensionStores> = List<DimensionStores>()
+    // Which dimensions' kinds' stores a thread has taken, by `store_taken`, so none is taken twice.
+    stores_taken: Set<String> = Set<String>()
     saving: Saving? = none
     autosave_in: i32 = AUTOSAVE_TICKS
     // The rescue journal's batches (CAL-1039): the ticks between them, 0 where it's off, the
@@ -4730,6 +4928,27 @@ impl Network {
         return self.locale_changed.take()
     }
 
+    /// Gives `out`, and the dashboard it draws, the language a `calcite language` change set
+    /// since it was last asked, and gives that language back for the updater, or none where it
+    /// didn't change (CAL-1828).
+    pub fn give_locale(mut self, out: mut Log) -> Locale? {
+        let loc = self.take_locale_changed() else return none
+        out.set_locale(loc)
+        return some(loc)
+    }
+
+    /// Hands `out` what was logged since, once `give_locale` gave it the language a
+    /// `calcite language` change set: one the console ran in the tick that logged them, with a
+    /// stop after it, shows the stop's lines in it, a store's too (CAL-1828). The language given,
+    /// for the updater, or none.
+    pub fn log_to(mut self, out: mut Log) -> Locale? {
+        let changed = self.give_locale(mut out)
+        for e in self.take_logs() {
+            out.entry(String("Server thread"), e)
+        }
+        return changed
+    }
+
     // Effective locale for a connected player: personal `/calcite language` override, else client
     // language when `language=auto`, else the server's configured locale.
     fn player_locale(self, con: Connection) -> Locale {
@@ -5249,14 +5468,23 @@ impl Network {
             self.journal_every = 0
         }
         for d in self.all_levels() {
-            self.levels[d].seal_saves()
+            for why in self.levels[d].seal_saves() {
+                self.logs.push(Entry.error(why.copy()))
+            }
             var es = self.take_entities(d)
+            var failed: String? = none
             if let held = es.jobs.take() {
                 var jobs = held
-                jobs.seal()
+                failed = jobs.seal()
                 es.jobs = some(jobs)
             }
             self.put_entities(d, es)
+            if let why = failed {
+                self.logs.push(Entry.error(why))
+            }
+            // Those no thread took as well, so an instance the dimension's kinds share is flushed
+            // and closed before the new process has the world (CAL-1716).
+            self.drain_untaken(d)
         }
     }
 
@@ -6786,6 +7014,9 @@ impl Network {
     /// chooses it when `level.dat` isn't `initialized`: a world that generates has its generator
     /// find it, as `setInitialSpawn` does, and players new to it wait for that, and a flat one's
     /// is its 0, 0.
+    ///
+    /// The chunks are kept in the dimension's chunk store that `use_stores` gave, if it gave one,
+    /// and otherwise in Anvil's region files in its folder (CAL-1716).
     pub fn open_world(mut self, regions: List<String>) {
         var all_jobs = List<ChunkJobs?>()
         var reads = false
@@ -6825,33 +7056,36 @@ impl Network {
                 if let made = context {
                     match self.link.waker() {
                         ok(waker) => {
-                            var terrain: Shared<TerrainHook>? = none
-                            if let driver = mut self.driver {
-                                if let setup = self.world.dims[d].gen.copy() ?? self.world.dims[d].place_gen.copy() {
-                                    terrain = driver.host.terrain_hook(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
-                                    // A uniform flat level normally needs only its placer.
-                                    // A selected replacement makes those chunks vary too.
-                                    if terrain != none and self.world.dims[d].gen == none {
-                                        var flat = setup
-                                        flat.structures = self.structures_on
-                                        self.world.dims[d].gen = some(flat)
-                                        self.world.dims[d].flat_spawn = none
+                            let taken = self.store_for(d, RecordKind.Chunk, regions[d])
+                            if let store = taken {
+                                var terrain: Shared<TerrainHook>? = none
+                                if let driver = mut self.driver {
+                                    if let setup = self.world.dims[d].gen.copy() ?? self.world.dims[d].place_gen.copy() {
+                                        terrain = driver.host.terrain_hook(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
+                                        // A uniform flat level normally needs only its placer.
+                                        // A selected replacement makes those chunks vary too.
+                                        if terrain != none and self.world.dims[d].gen == none {
+                                            var flat = setup
+                                            flat.structures = self.structures_on
+                                            self.world.dims[d].gen = some(flat)
+                                            self.world.dims[d].flat_spawn = none
+                                        }
                                     }
                                 }
+                                var j = ChunkJobs.with_store(store, made.copy(), self.world.dims[d].gen.copy(), waker, self.world.settings.chunk_workers)
+                                if let hook = terrain { j.bind_terrain(hook, self.link.recording()) }
+                                if let path = self.world.settings.stage_times {
+                                    j.set_stage_times(if d == 0 { path.copy() } else { "{path}.{d}" })
+                                }
+                                if self.link.recording() {
+                                    j.hand_back_looks()
+                                }
+                                if let link = templates {
+                                    j.share_templates(link.share())
+                                }
+                                jobs = some(j)
+                                reads = true
                             }
-                            var j = ChunkJobs.new(regions[d].copy(), made.copy(), self.world.dims[d].gen.copy(), waker, self.world.settings.chunk_workers, self.world.settings.sync_chunk_writes)
-                            if let hook = terrain { j.bind_terrain(hook, self.link.recording()) }
-                            if let path = self.world.settings.stage_times {
-                                j.set_stage_times(if d == 0 { path.copy() } else { "{path}.{d}" })
-                            }
-                            if self.link.recording() {
-                                j.hand_back_looks()
-                            }
-                            if let link = templates {
-                                j.share_templates(link.share())
-                            }
-                            jobs = some(j)
-                            reads = true
                         },
                         err(_) => self.logs.push(Entry.error("Can't read the world's chunks, so they're generated: there's nothing to wake the server's poll with")),
                     }
@@ -7862,6 +8096,8 @@ impl Network {
             es.stopping = true
             self.put_entities(d, es)
             self.stop_entities(d)
+            // And the stores no thread took, which the threads' closes don't reach (CAL-1716).
+            self.drain_untaken(d)
         }
         self.save_level()
         self.journal_clean_due = self.journal_every > 0
@@ -10541,6 +10777,32 @@ impl Network {
     }
 }
 
+impl PeerLookup for Network {
+    fn peer(self, dim: usize, id: i32) -> PeerView? {
+        let slot = self.slot_of_entity(id) else return none
+        let c = self.connections[slot] else return none
+        if c.player.dim != dim {
+            return none
+        }
+        return some(PeerView { x: c.player.x, y: c.player.y, z: c.player.z, center_x: c.player.center_x, center_z: c.player.center_z, view: c.player.view })
+    }
+
+    fn peer_icon(self, dim: usize, id: i32) -> ((i64, i64), String, i32?)? {
+        let slot = self.slot_of_entity(id) else return none
+        let c = self.connections[slot] else return none
+        if c.player.dim != dim {
+            return none
+        }
+        let (style, given) = icon_of(c)
+        let color = if given != none { given } else { self.waypoint_color(c) }
+        let uuid = match c.profile {
+            some(p) => (p.id.most, p.id.least),
+            none => (0, 0),
+        }
+        return some((uuid, style, color))
+    }
+}
+
 impl WholeTick for Network {
     // `processPacketsAndTick` runs the packets held for the tick first (CAL-150).
     fn packet_phase(mut self, now: u64) -> bool {
@@ -11163,6 +11425,9 @@ impl Network {
                 }
             }
             self.profiler.add_dim_phase_since(d, PHASE_BLOCK_ENTITIES, p_be_0)
+        } else {
+            // No wave runs in an empty level, so it keeps no shares for one (CAL-1748).
+            self.levels[d].let_go_of_idle_terrain()
         }
         self.make_drops(d)
         self.send_level_events(d)
@@ -13342,17 +13607,85 @@ impl Network {
     // Sends what the locator bar told each of its receivers, the player `con` among them
     // (CAL-174).
     fn tell_waypoints(mut self, told: List<Told>, con: mut Connection) {
-        for t in told {
-            let packet = encode_play(ClientboundWaypoint { operation: t.operation, body: t.body.copy() })
-            self.send_to_seen_with([t.receiver], packet, mut con)
+        var i: usize = 0
+        while i < told.len() {
+            let op = told[i].operation
+            let body = told[i].body.copy()
+            var rcvs: List<i32> = [told[i].receiver]
+            i += 1
+            while i < told.len() {
+                if told[i].operation == op and told[i].body == body {
+                    rcvs.push(told[i].receiver)
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let packet = encode_play(ClientboundWaypoint { operation: op, body: body })
+            self.send_to_seen_with(rcvs, packet, mut con)
+        }
+    }
+
+    // Sends pre-grouped waypoint batches while `con` is taken out of `self.connections`, encoding
+    // and pre-framing each distinct `(operation, body)` payload once while strictly preserving
+    // receiver dispatch order across non-adjacent runs (CAL-1768, CAL-1774).
+    fn tell_waypoint_batches(mut self, batches: List<ToldBatch>, con: mut Connection) {
+        if batches.len() <= 1 {
+            for b in batches {
+                if b.receivers.is_empty() {
+                    continue
+                }
+                let packet = encode_play(ClientboundWaypoint { operation: b.operation, body: b.body.copy() })
+                self.send_to_seen_with(b.receivers, packet, mut con)
+            }
+            return
+        }
+        var cache = List<(i32, List<u8>, List<u8>, Fanout)>()
+        for b in batches {
+            if b.receivers.is_empty() {
+                continue
+            }
+            var found: usize? = none
+            for i in 0..cache.len() {
+                if cache[i].0 == b.operation and cache[i].1 == b.body {
+                    found = some(i)
+                    break
+                }
+            }
+            if let idx = found {
+                let pkt = cache[idx].2.copy()
+                var fan = cache[idx].3.copy()
+                self.send_to_seen_with_fanout(b.receivers, mut fan, pkt, mut con)
+                cache[idx].3 = fan
+            } else {
+                let pkt = encode_play(ClientboundWaypoint { operation: b.operation, body: b.body.copy() })
+                var fan = self.fanout_of(pkt)
+                self.send_to_seen_with_fanout(b.receivers, mut fan, pkt, mut con)
+                if cache.len() < 8 {
+                    cache.push((b.operation, b.body.copy(), pkt, fan))
+                }
+            }
         }
     }
 
     // Sends what the locator bar told each of its receivers, none taken out (CAL-490).
     fn tell_waypoints_out(mut self, told: List<Told>) {
-        for t in told {
-            let packet = encode_play(ClientboundWaypoint { operation: t.operation, body: t.body.copy() })
-            self.send_to_seen([t.receiver], packet)
+        var i: usize = 0
+        while i < told.len() {
+            let op = told[i].operation
+            let body = told[i].body.copy()
+            var rcvs: List<i32> = [told[i].receiver]
+            i += 1
+            while i < told.len() {
+                if told[i].operation == op and told[i].body == body {
+                    rcvs.push(told[i].receiver)
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let packet = encode_play(ClientboundWaypoint { operation: op, body: body })
+            self.send_to_seen(rcvs, packet)
         }
     }
 
@@ -13551,6 +13884,33 @@ impl Network {
                 }
             }
         }
+        if d < self.entities.len() and self.pairs_held != some(d) {
+            var can_fast = false
+            let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
+            let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
+            if let es_ref = self.entities[d] {
+                if not es_ref.list.has_any_riders() and not es_ref.list.has_passengers(con.player.entity_id) and con.player.vehicle == none {
+                    can_fast = true
+                }
+            }
+            if can_fast and self.all_default_waypoints(d, con) {
+                let (style, own_color) = icon_of(con)
+                let color = if own_color != none { own_color } else { self.waypoint_color(con) }
+                let uuid = match con.profile {
+                    some(p) => (p.id.most, p.id.least),
+                    none => (0i64, 0i64),
+                }
+                let me_view = PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
+                var es = self.take_entities(d)
+                var batches = List<ToldBatch>()
+                let done = es.waypoints.update_moved_fast(con.player.entity_id, me_view, uuid, style, color, tx, rx, con.player.mode == GameType.Spectator, false, d, self, mut batches)
+                self.put_entities(d, es)
+                if done {
+                    self.tell_waypoint_batches(batches, mut con)
+                    return true
+                }
+            }
+        }
         let others = self.level_slots(d)
         if others.is_empty() {
             if let es_ref = self.entities[d] {
@@ -13581,19 +13941,35 @@ impl Network {
         let d = con.player.dim
         if d < self.entities.len() {
             var seek_ok = false
+            var can_fast = false
+            let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
+            let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
             if let es_ref = self.entities[d] {
                 let bx = i32.saturate(con.player.x.floor())
                 let by = i32.saturate(con.player.y.floor())
                 let bz = i32.saturate(con.player.z.floor())
-                let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
-                let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
                 let has_pass = es_ref.list.has_passengers(con.player.entity_id)
-                if not es_ref.list.has_any_riders() and con.player.vehicle == none and es_ref.waypoints.seek_noop(con.player.entity_id, bx, by, bz, tx, rx, con.player.mode == GameType.Spectator, has_pass) {
-                    seek_ok = true
+                if not es_ref.list.has_any_riders() and con.player.vehicle == none {
+                    if es_ref.waypoints.seek_noop(con.player.entity_id, bx, by, bz, tx, rx, con.player.mode == GameType.Spectator, has_pass) {
+                        seek_ok = true
+                    } else if not has_pass and self.pairs_held != some(d) {
+                        can_fast = true
+                    }
                 }
             }
             if seek_ok and self.all_default_waypoints(d, con) {
                 return
+            }
+            if can_fast and self.all_default_waypoints(d, con) {
+                let me_view = PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
+                var es = self.take_entities(d)
+                var batches = List<ToldBatch>()
+                let done = es.waypoints.update_player_fast(con.player.entity_id, me_view, tx, rx, con.player.mode == GameType.Spectator, false, d, self, mut batches)
+                self.put_entities(d, es)
+                if done {
+                    self.tell_waypoint_batches(batches, mut con)
+                    return
+                }
             }
         }
         let others = self.level_slots(d)
@@ -15476,7 +15852,7 @@ impl Network {
         let local = self.difficulty_at(d, x, y, z)
         let today = self.clock.date_time(unsafe { self.clock.local_offset() })
         let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, event: true, game_time: self.levels[d].game_time }
-        var maker = self.level_making(d)
+        var maker = self.mob_making(d)
         maker.kinds.push((kind, species))
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
@@ -15497,6 +15873,7 @@ impl Network {
             let moon = self.moon_at_block(d, mx, my, mz)
             let context = self.finalize_context(d, maker, mob, biome, moon)
             maker.spawning_at(mut mob, context)
+            self.populate_chickens_for(d, mut maker, mob, o.natural)
             var drawing = self.levels[d].lend_random()
             _ = mob.finalize_spawn(none, o, mut maker, mut drawing)
             self.levels[d].give_back_random(drawing)
@@ -15569,7 +15946,7 @@ impl Network {
         let local = self.difficulty_at(d, x, y, z)
         let today = self.clock.date_time(unsafe { self.clock.local_offset() })
         let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, game_time: self.levels[d].game_time }
-        var maker = self.level_making(d)
+        var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
@@ -15676,7 +16053,7 @@ impl Network {
         let local = self.difficulty_at(d, 0, 0, 0)
         let today = self.clock.date_time(unsafe { self.clock.local_offset() })
         let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, event: true, game_time: self.levels[d].game_time }
-        var maker = self.level_making(d)
+        var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
@@ -15695,6 +16072,7 @@ impl Network {
             // variant by the biome there, `SpawnContext.create`, which reads it only where it
             // makes one (CAL-1404).
             maker.spawning_at(mut mob, SpawnAt { biome: self.levels[d].biome_unasked(0, 0, 0) })
+            self.populate_chickens_for(d, mut maker, mob, o.natural)
             let before = maker.made.len()
             _ = mob.finalize_spawn(none, o, mut maker, mut random)
             if maker.made.len() > before {
@@ -15745,7 +16123,7 @@ impl Network {
         let group = i32.saturate(f64(self.difficulty_at(d, x, by, z).effective).ceil()) + 1
         let n = self.world.natural.take() else return
         let place = self.spawn_place(d, players, List<i32>())
-        var maker = self.level_making(d)
+        var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
@@ -15770,7 +16148,7 @@ impl Network {
     fn spawn_phantoms(mut self, d: usize, players: own List<SpawnerPlayer>, random: mut TapedRandom) {
         let n = self.world.natural.take() else return
         let place = self.spawn_place(d, players, List<i32>())
-        var maker = self.level_making(d)
+        var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
@@ -15830,6 +16208,7 @@ impl Network {
         maker.lf = self.living_facts.take()
         _ = self.mob_facts_ready()
         maker.facts = self.mob_facts.take()
+        maker.entities = some(self.take_entities(d))
         var thrown: String? = none
         var random = self.levels[d].lend_random()
         match spawn_for_chunk(n, self.world.mobs[d], p, mut self.levels[d], mut maker, mut state, pos.x, pos.z, spawning, mut random) {
@@ -15838,6 +16217,9 @@ impl Network {
         }
         self.levels[d].give_back_random(random)
         self.world.natural = some(n)
+        if let es = maker.entities.take() {
+            self.put_entities(d, es)
+        }
         self.give_back_ids(maker.ids)
         self.give_back_seeds(maker.seeds)
         self.living_facts = maker.lf.take()
@@ -15851,21 +16233,7 @@ impl Network {
             self.logs.push(Entry.error("Natural spawning in {pos.x}, {pos.z} threw {e}"))
         }
         for m in made {
-            let (id, chicken) = (m.living.body.id, m.species == CHICKEN)
             self.add_mob(d, m.copy())
-            // A chicken spawned here a baby zombie spawned in a chunk after may ride (D709).
-            if chicken {
-                let es = self.take_entities(d)
-                let free = es.list.free_chicken(id)
-                self.put_entities(d, es)
-                if let c = free {
-                    if let held = self.making.take() {
-                        var k = held
-                        k.chickens.push(c)
-                        self.making = some(k)
-                    }
-                }
-            }
         }
     }
 
@@ -15930,32 +16298,33 @@ impl Network {
         return self.mob_kinds.copy()
     }
 
-    // Natural spawning's maker for the level `d` (CAL-156): what blocks building there as its
-    // spawning begins, its mobs and armor stands but markers, and its players but spectators.
+    // Lightweight mob maker for the level `d`: creates and finalizes mobs without scanning the
+    // level's entity list up front (CAL-1763). Callers that run obstruction/collision checks use
+    // `level_making` with lent `maker.entities`, and single-mob callers that may finalize a
+    // chicken-jockey species populate `maker.chickens` via `populate_chickens_for`.
     fn mob_making(mut self, d: usize) -> MobMaking {
-        let es = self.take_entities(d)
-        var blocking = es.list.blocking()
-        let hard = es.list.hard_boxes()
-        self.put_entities(d, es)
-        for slot in self.level_slots(d) {
-            let c = self.connections[slot] else continue
-            if not c.player.removed and c.player.mode != GameType.Spectator {
-                blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
-            }
-        }
         let kinds = self.cached_mob_kinds()
         let loot = self.loot_of()
         let moon = self.moon_at(d)
-        return MobMaking { kinds: kinds, now: self.now, blocking: blocking, hard: hard, loot: loot, dimension: self.world.dims[d].id.to_string(), moon: some(moon), peaceful: self.world.settings.difficulty == Difficulty.Peaceful }
+        return MobMaking { kinds: kinds, now: self.now, loot: loot, dimension: self.world.dims[d].id.to_string(), moon: some(moon), peaceful: self.world.settings.difficulty == Difficulty.Peaceful }
     }
 
     // `mob_making` for chunk-generation spawning (`WorldGenRegion`), where no live entities block
     // placement (`blocking` and `hard` are empty).
     fn mob_making_region(mut self, d: usize) -> MobMaking {
-        let kinds = self.cached_mob_kinds()
-        let loot = self.loot_of()
-        let moon = self.moon_at(d)
-        return MobMaking { kinds: kinds, now: self.now, blocking: List<Aabb>(), hard: List<Aabb>(), loot: loot, dimension: self.world.dims[d].id.to_string(), moon: some(moon), peaceful: self.world.settings.difficulty == Difficulty.Peaceful }
+        return self.mob_making(d)
+    }
+
+    // Populate `maker.chickens` only when `mob.finalize_spawn` can call `ride_chicken_near`,
+    // restricted spatially to the 5x3x5 inflated box vanilla `Zombie.finalizeSpawn` searches
+    // (CAL-1763).
+    fn populate_chickens_for(mut self, d: usize, maker: mut MobMaking, mob: Mob, natural: bool) {
+        if finalize_reads_chickens(mob.species, natural) {
+            let near = mob.living.body.bounding_box().inflate(5.0, 3.0, 5.0)
+            let es = self.take_entities(d)
+            maker.chickens = es.list.free_chickens_in(near)
+            self.put_entities(d, es)
+        }
     }
 
     // `SpawnContext.create(level, blockPosition())` of `mob`, made by `maker` in the level `d`, as
@@ -15971,14 +16340,18 @@ impl Network {
         return at
     }
 
-    // `mob_making` for the level `d` where what it makes is in the level as it's made, natural
-    // spawning's, reinforcements' and `summon`'s, not a new chunk's (D709): with the chickens
-    // there a baby zombie may ride.
+    // `mob_making` for the level `d` with non-spectator player blocking boxes populated (CAL-156,
+    // CAL-1763). Callers lend `self.take_entities(d)` into `maker.entities` across spawning checks
+    // so `unobstructed`, `no_entity_collision`, and `ride_chicken_near` query the level spatially
+    // on demand without eager full-level entity scans.
     fn level_making(mut self, d: usize) -> MobMaking {
         var maker = self.mob_making(d)
-        let es = self.take_entities(d)
-        maker.chickens = es.list.free_chickens()
-        self.put_entities(d, es)
+        for slot in self.level_slots(d) {
+            let c = self.connections[slot] else continue
+            if not c.player.removed and c.player.mode != GameType.Spectator {
+                maker.blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
+            }
+        }
         return maker
     }
 
@@ -16908,47 +17281,85 @@ impl Network {
     // session ID goes once there are no connections not handled. What was typed into the console
     // runs right after, `console_inputs` (D432).
     fn tick_connections(mut self, now: u64) {
+        self.waypoint_defaults_valid = false
+        self.waypoint_defaults_dim.clear()
         var journal_fresh = false
         for i in self.by_accepting() {
             var con = self.connections[i].take() else continue
             if con.gone {
+                self.waypoint_defaults_valid = false
+                self.waypoint_defaults_dim.clear()
                 journal_fresh = self.lost_with(mut con, journal_fresh)
                 continue
             }
             if con.closing and not con.handled {
+                self.waypoint_defaults_valid = false
+                self.waypoint_defaults_dim.clear()
                 journal_fresh = self.lost_with(mut con, journal_fresh)
                 con.handled = true
             }
             let open = not con.closing
             var play_rest: bool? = none
+            var keep_wp_cache = false
             if open {
                 journal_fresh = false
                 match con.phase {
-                    Phase.Login => self.tick_login(mut con),
-                    Phase.Configuration => self.tick_configuration(mut con, now),
+                    Phase.Login => {
+                        self.waypoint_defaults_valid = false
+                        self.waypoint_defaults_dim.clear()
+                        self.tick_login(mut con)
+                    },
+                    Phase.Configuration => {
+                        self.waypoint_defaults_valid = false
+                        self.waypoint_defaults_dim.clear()
+                        self.tick_configuration(mut con, now)
+                    },
                     Phase.Play => {
                         // One a hot restart asked back to configuration waits for its client's
                         // word, out of the world, with nothing sent it meanwhile (CAL-909).
                         if not con.carried.reconfiguring {
+                            let wp_dim = con.player.dim
+                            let wp_attr_ver = con.player.attributes.version()
+                            if con.rejoin.remount != none {
+                                self.waypoint_defaults_valid = false
+                                self.waypoint_defaults_dim.clear()
+                            } else {
+                                self.waypoint_defaults_valid = true
+                            }
                             // `do_tick` may step on a turtle egg or brush a suspicious block,
                             // rolling block or brush loot in the player's dimension (CAL-1470).
                             self.sequences_to(con.player.dim)
                             self.playing_slot = some(i)
                             play_rest = self.tick_play(mut con, now)
                             self.playing_slot = none
+                            keep_wp_cache = play_rest != none and not con.closing and not con.gone and not con.player.removed and con.player.dim == wp_dim and con.player.attributes.version() == wp_attr_ver and Network.is_default_waypoint_player(con) and not self.has_pending_cleanup() and self.held_grants.is_empty() and con.player.suggest_request == none
+                        } else {
+                            self.waypoint_defaults_valid = false
+                            self.waypoint_defaults_dim.clear()
                         }
                     },
-                    _ => {},
+                    _ => {
+                        self.waypoint_defaults_valid = false
+                        self.waypoint_defaults_dim.clear()
+                    },
                 }
+            }
+            if not keep_wp_cache {
+                self.waypoint_defaults_valid = false
+                self.waypoint_defaults_dim.clear()
             }
             if let alive = play_rest {
                 if self.held_grants.is_empty() and con.player.suggest_request == none {
                     let timeout = self.idle_timeout
                     if alive and not con.closing and con.player.last_action > 0 and timeout > 0 and millis(now) - con.player.last_action > i64(timeout) * 60000 and not con.player.won_game {
+                        self.waypoint_defaults_valid = false
+                        self.waypoint_defaults_dim.clear()
                         self.disconnect(mut con, Component.translatable("multiplayer.disconnect.idling", []))
                         self.close(mut con)
                     }
                 } else {
+                    self.waypoint_defaults_valid = false
+                    self.waypoint_defaults_dim.clear()
                     self.connections[i] = some(con)
                     self.grants_due_slots()
                     self.tick_play_end(i, alive, now)
@@ -16967,9 +17378,13 @@ impl Network {
             self.connections[i] = some(con)
             if not self.held_grants.is_empty() {
                 journal_fresh = false
+                self.waypoint_defaults_valid = false
+                self.waypoint_defaults_dim.clear()
             }
             self.grants_due_slots()
         }
+        self.waypoint_defaults_valid = false
+        self.waypoint_defaults_dim.clear()
         if not self.world.settings.rig_gate {
             self.link.flush()
         }
@@ -17174,6 +17589,33 @@ impl Network {
         let es = self.entities[d] else return 0
         let regions = es.regions else return 0
         return regions.value.mob_views
+    }
+
+    /// Has each level check its mob waves' columns against its own as they're made (CAL-1748).
+    pub fn check_mob_terrain(mut self, on: bool) {
+        for d in 0..self.levels.len() {
+            self.levels[d].check_terrain = on
+        }
+    }
+
+    /// The level `d`'s mob waves' shares kept between waves, as `Level.terrain_shares` gives them.
+    pub fn mob_terrain_shares(self, d: usize) -> (usize, usize, u64) {
+        return self.levels[d].terrain_shares()
+    }
+
+    /// The level `d`'s `Level.mob_terrain_revision`.
+    pub fn mob_terrain_revision(self, d: usize) -> u64 {
+        return self.levels[d].mob_terrain_revision()
+    }
+
+    /// The level `d`'s `Level.catalyst_after_listener_read`.
+    pub fn catalyst_after_listener_read(mut self, d: usize, x: f64, y: f64, z: f64) -> (bool, bool, bool, bool) {
+        return self.levels[d].catalyst_after_listener_read(x, y, z)
+    }
+
+    /// The level `d`'s `Level.catalyst_after_block_entity_read`.
+    pub fn catalyst_after_block_entity_read(mut self, d: usize, x: f64, y: f64, z: f64, bx: i32, by: i32, bz: i32) -> (bool, bool, bool) {
+        return self.levels[d].catalyst_after_block_entity_read(x, y, z, bx, by, bz)
     }
 
     pub fn mob_turn_cost(self, d: usize) -> (usize, usize) {
@@ -19072,6 +19514,152 @@ impl Network {
         }
         self.apply_player_changes(pending, slots)
         return result
+    }
+
+    // Runs `sense` for each mob of the level `d` a plugin's `mob_ai` claims, in tick order, before
+    // anything there moves, and tells its entities which types are claimed this tick (CAL-1568).
+    // With no claim, it only clears what an earlier tick claimed.
+    fn sense_mobs(mut self, d: usize) {
+        if d >= self.entities.len() or self.entities[d] == none { return }
+        var claims = List<(String, usize, AbiHandle)>()
+        if let driver = self.driver {
+            if driver.host.has_mob_ai() { claims = driver.host.mob_ai_claims() }
+        }
+        if claims.is_empty() {
+            if not self.entities[d]!.list.mob_claims.is_empty() {
+                var cleared = self.take_entities(d)
+                cleared.list.mob_claims.clear()
+                self.put_entities(d, cleared)
+            }
+            return
+        }
+        var species = Map<i32, (usize, u64)>()
+        var claimed = List<i32>()
+        for (target, i, handle) in claims {
+            let s = species_named(target) else continue
+            species.insert(s, (i, handle.raw))
+            claimed.push(s)
+        }
+        var es = self.take_entities(d)
+        es.list.mob_claims = claimed
+        let sights = es.list.mob_sights()
+        let frozen = es.list.frozen
+        self.put_entities(d, es)
+        // The mobs a claim covers that think this tick. With none, there's no call to bind, so no
+        // services to publish, directory to build or profiles to copy.
+        var sensing = List<usize>()
+        var n: usize = 0
+        for s in sights {
+            let (cx, cz) = (i32.saturate(s.x.floor()) >> 4, i32.saturate(s.z.floor()) >> 4)
+            if species.contains(s.species) and not s.no_ai and s.health > 0.0f32 and not frozen and self.levels[d].ticks_entities(cx, cz) {
+                sensing.push(n)
+            }
+            n += 1
+        }
+        if sensing.is_empty() { return }
+        let view = self.plugin_snapshot()
+        self.publish_plugin_services(view)
+        var joined = List<usize>()
+        let slots = self.by_joining()
+        let (directory, owners) = self.player_directory(slots, false, mut joined, true)
+        var mobs = List<MobView>()
+        for s in sights {
+            let (cx, cz) = (i32.saturate(s.x.floor()) >> 4, i32.saturate(s.z.floor()) >> 4)
+            let region = if let o = owners { o.value.of(d, cx, cz) } else { GLOBAL }
+            mobs.push(MobView { snapshot: mob_snapshot(s, entry_handle(REGISTRY_ENTITY_TYPE, s.kind).raw), region: region })
+        }
+        let shared = Shared(mobs)
+        var frame = MobAiFrame {
+            claims: species, states: Map<i32, List<u8>>(), mobs: shared.copy(), directory: directory, owners: owners,
+            worlds: Shared(view.worlds.copy()), profiles: self.users.profiles_snapshot(self.clock.unix_ms),
+        }
+        // A replay decides each call as the recording's clock did (CAL-1568).
+        let forced = self.link.mob_ai_clocks()
+        var clocks = List<(i64, u8)>()
+        let seed = u64.wrap(self.world.seed)
+        let time = self.world.game_time
+        if let dr = mut self.driver {
+            bind_mob_ai(mut dr.host, frame, AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw)
+            for k in 0..sensing.len() {
+                let at = sensing[k]
+                let (i, claim) = frame.claims[sights[at].species]
+                let id = sights[at].id
+                let snapshot = shared.value[at].snapshot
+                dr.host.bindings.region = shared.value[at].region
+                dr.host.bindings.mob = some(MobCall { entity: snapshot.entity, acting: false, seed: seed_mix(seed, "{dr.host.plugins[i].manifest.id}\0mob {id} {time} {PROVIDER_MOB_AI_OP_SENSE}"), mobs: shared.copy() })
+                _ = dr.host.take_clock(i)
+                if let f = forced {
+                    if k < f.len() { dr.host.force_clock(i, some(Clocked { ms: f[k].0, fault: f[k].1 })) }
+                }
+                let out = dr.host.call(i, String("mob_ai.sense"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, mob_ai_input(PROVIDER_MOB_AI_OP_SENSE, snapshot.encode()))
+                let c = dr.host.take_clock(i)
+                clocks.push((c.ms, c.fault))
+                if out.fault == none and out.status != none and out.code() >= 0 {
+                    let state = dr.host.output(i)
+                    if state.len() <= MAX_MOB_STATE { frame.states.insert(id, state) }
+                }
+            }
+            unbind_mob_ai(mut dr.host)
+        }
+        self.link.keep_mob_ai_clocks(clocks)
+        self.mob_ai_frames.insert(d, frame)
+    }
+
+    // Gives the mob `id` of the level `d` its orders as its own turn begins, from its plugin's
+    // `mob_ai` `act` with what its `sense` gave this tick; one whose `sense` failed or was skipped,
+    // or that has died since, gets none and idles. A mob no plugin claims is left be (CAL-1568).
+    fn act_mob(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+        var all = es
+        if not all.list.ai_claimed(id) { return all }
+        let unfrozen = not all.list.frozen or all.list.carries_a_player(id)
+        let (x, _, z) = all.list.place(id) ?? (0.0, 0.0, 0.0)
+        let (cx, cz) = (i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
+        if not unfrozen or not self.levels[d].ticks_entities(cx, cz) { return all }
+        var frame = self.mob_ai_frames.remove(d) else {
+            all.list.give_orders(id, List<MobOrder>())
+            return all
+        }
+        if frame.acted.contains(id) {
+            self.mob_ai_frames.insert(d, frame)
+            return all
+        }
+        frame.acted.insert(id)
+        var orders = List<MobOrder>()
+        let sight = all.list.mob_sight(id)
+        // One that died after its `sense`, as a blast earlier in the tick kills it, no longer
+        // thinks, so it gets no `act`.
+        let alive = if let s = sight { s.health > 0.0f32 } else { false }
+        let state = if alive { frame.states.remove(id) } else { none }
+        if let s = sight {
+            if let kept = state {
+                if let (i, claim) = frame.claims.get(s.species) {
+                    let live = mob_snapshot(s, entry_handle(REGISTRY_ENTITY_TYPE, s.kind).raw)
+                    var input = mob_ai_input(PROVIDER_MOB_AI_OP_ACT, live.encode())
+                    input.extend(kept)
+                    let forced = self.link.mob_ai_clocks()
+                    let seed = u64.wrap(self.world.seed)
+                    let time = self.world.game_time
+                    var clock = Clocked()
+                    if let dr = mut self.driver {
+                        bind_mob_ai(mut dr.host, frame, AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw)
+                        dr.host.bindings.region = if let o = frame.owners { o.value.of(d, cx, cz) } else { GLOBAL }
+                        dr.host.bindings.mob = some(MobCall { entity: live.entity, acting: true, live: live, seed: seed_mix(seed, "{dr.host.plugins[i].manifest.id}\0mob {id} {time} {PROVIDER_MOB_AI_OP_ACT}"), mobs: frame.mobs.copy() })
+                        _ = dr.host.take_clock(i)
+                        if let f = forced {
+                            if not f.is_empty() { dr.host.force_clock(i, some(Clocked { ms: f[0].0, fault: f[0].1 })) }
+                        }
+                        let out = dr.host.call(i, String("mob_ai.act"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input)
+                        clock = dr.host.take_clock(i)
+                        if out.fault == none and out.status != none and out.code() >= 0 { orders = out.effects.orders.copy() }
+                        unbind_mob_ai(mut dr.host)
+                    }
+                    self.link.keep_mob_ai_clocks([(clock.ms, clock.fault)])
+                }
+            }
+        }
+        all.list.give_orders(id, orders)
+        self.mob_ai_frames.insert(d, frame)
+        return all
     }
 
     // Read only the final command, keeping argument offsets in the original input.
@@ -23847,7 +24435,10 @@ impl Network {
     // links, `hasIndirectPassenger` (CAL-1094).
     fn mob_beacons(self, d: usize, es: LevelEntities) -> List<Beacon> {
         var out = List<Beacon>()
-        for id in es.waypoints.transmitters() {
+        if not es.waypoints.has_others() {
+            return out
+        }
+        for id in es.waypoints.other_transmitters() {
             var found = es.list.waypoint_of(id)
             var found_dim = d
             var found_owner: (i64, i64)? = none
@@ -28714,6 +29305,8 @@ impl Network {
         order.sort()
         // The items tick among them, in the order each came into the level (CAL-148).
         self.begin_items(d)
+        // The mobs a plugin's `mob_ai` claims sense the level before anything in it moves (CAL-1568).
+        self.sense_mobs(d)
         for (entered, slot) in order {
             self.tick_items(d, entered)
             // Re-check after `tick_items`: an earlier entity (e.g. a command block minecart) may
@@ -30690,7 +31283,7 @@ impl Network {
         }
         var es = self.take_entities(d)
         es.list.combat_level = d
-        self.levels[d].terrain_builds = 0
+        self.levels[d].let_go_of_idle_terrain()
         es.list.dependency_rows = 0
         if let regions = mut es.regions {
             regions.value.reconcile(d, self.regions.entity_owners, mut es.list)
@@ -30992,6 +31585,7 @@ impl Network {
     fn end_items(mut self, d: usize) {
         self.clear_tick_followers()
         self.lightning_teams.clear()
+        if not self.mob_ai_frames.is_empty() { _ = self.mob_ai_frames.remove(d) }
         var es = self.take_entities(d)
         es.list.end_tick()
         let range = es.list.sensor_range
@@ -31677,7 +32271,8 @@ impl Network {
             fast_es.list.skip_idle(before, self.levels[d], players)
             let ticking = fast_es.list.next_up(before)
             if let id = ticking {
-                if fast_es.list.may_enter_portal(id) or fast_es.list.is_species(id, CREAKING) {
+                // A mob a plugin's `mob_ai` claimed takes its orders in `tick_one` first (CAL-1568).
+                if fast_es.list.may_enter_portal(id) or fast_es.list.is_species(id, CREAKING) or fast_es.list.ai_claimed(id) {
                     yielded_for_slow = true
                     break
                 }
@@ -31804,6 +32399,14 @@ impl Network {
         // stopped ticking, as its last player left, or that is frozen or riding, has none here.
         let ticking = coming.list.next_up(before)
         let active_id = ticking ?? riding_next ?? resuming
+        // A mob a plugin's `mob_ai` claims takes its orders as its own turn begins (CAL-1568).
+        if not coming.list.mob_claims.is_empty() and resuming == none {
+            if let rid = riding_next {
+                coming = self.act_mob(coming, d, rid)
+            } else if coming.list.yielded_id() == none {
+                if let id = ticking { coming = self.act_mob(coming, d, id) }
+            }
+        }
         var need_pre_read = false
         if let rid = riding_next {
             if coming.list.has_equipment(rid) and (coming.list.is_mob(rid) or coming.list.is_stand(rid)) {
@@ -40563,6 +41166,7 @@ impl Network {
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
         maker.facts = self.mob_facts.take()
+        maker.entities = some(self.take_entities(d))
         var made = List<Mob>()
         var main_at = 0usize
         var came = false
@@ -40607,6 +41211,9 @@ impl Network {
         }
         self.levels[d].give_back_random(random)
         self.world.natural = some(n)
+        if let es = maker.entities.take() {
+            self.put_entities(d, es)
+        }
         self.give_back_ids(maker.ids)
         self.give_back_seeds(maker.seeds)
         self.living_facts = maker.lf.take()
@@ -41222,6 +41829,7 @@ impl Network {
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
         maker.facts = self.mob_facts.take()
+        maker.entities = some(self.take_entities(d))
         let kind = self.entity_type("minecraft:warden")
         maker.kinds.push((kind, WARDEN))
         let (x, y, z) = at
@@ -41229,6 +41837,9 @@ impl Network {
         let (heard, came) = summon_warden(n, place, self.levels[d], mut maker, kind, x, y, z, mut random)
         self.levels[d].give_back_random(random)
         self.world.natural = some(n)
+        if let es = maker.entities.take() {
+            self.put_entities(d, es)
+        }
         self.give_back_ids(maker.ids)
         self.give_back_seeds(maker.seeds)
         self.living_facts = maker.lf.take()
@@ -41555,12 +42166,16 @@ impl Network {
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
         maker.facts = self.mob_facts.take()
+        maker.entities = some(self.take_entities(d))
         let kind = self.entity_type("minecraft:creaking")
         maker.kinds.push((kind, CREAKING))
         var random = self.levels[d].lend_random()
         let made = spawn_creaking(n, place, self.levels[d], mut maker, kind, x, y, z, mut random)
         self.levels[d].give_back_random(random)
         self.world.natural = some(n)
+        if let es = maker.entities.take() {
+            self.put_entities(d, es)
+        }
         self.give_back_ids(maker.ids)
         self.give_back_seeds(maker.seeds)
         self.living_facts = maker.lf.take()
@@ -42524,6 +43139,7 @@ impl Network {
                 let yaw = random.next_float() * 360.0f32
                 let (px, py, pz) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
                 mob.living.snap_to(px, py, pz, yaw, 0.0f32)
+                maker.entities = some(self.take_entities(d))
                 if not spawner_mob_ok(n, place, self.levels[d], maker, mob, custom == none) {
                     outcome = SPAWN_SKIPPED
                 } else {
@@ -42548,6 +43164,9 @@ impl Network {
                         made.push(m.copy())
                     }
                     outcome = SPAWN_MADE
+                }
+                if let lent_es = maker.entities.take() {
+                    self.put_entities(d, lent_es)
                 }
             }
         }
@@ -43244,7 +43863,7 @@ impl Network {
         var leader_set = false
         // Each rider made with what it rides, which it gets on once both are added.
         var mounts = List<(i32, i32)>()
-        var maker = self.level_making(d)
+        var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
@@ -45406,7 +46025,7 @@ impl Network {
         let local = self.difficulty_at(d, bx, by, bz)
         let today = self.clock.date_time(unsafe { self.clock.local_offset() })
         let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, game_time: self.levels[d].game_time }
-        var maker = self.level_making(d)
+        var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
@@ -45435,6 +46054,7 @@ impl Network {
         let moon = self.moon_at_block(d, bx, by, bz)
         let context = self.finalize_context(d, maker, mob, biome, moon)
         maker.spawning_at(mut mob, context)
+        self.populate_chickens_for(d, mut maker, mob, o.natural)
         var drawing = self.levels[d].lend_random()
         _ = mob.finalize_spawn(none, o, mut maker, mut drawing)
         self.levels[d].give_back_random(drawing)
@@ -54973,8 +55593,10 @@ impl Network {
                 link_pkt = packet.copy()
             }
             con.last_sent = (con.outbound, pid)
-            con.out.packet(packet)
-            Network.gate_records(mut con)
+            if self.sending.contain_test or not con.out.push_plain(packet) {
+                con.out.packet(packet)
+                Network.gate_records(mut con)
+            }
             if not con.listed {
                 con.listed = true
                 list_conn = some(con.conn)
@@ -55023,18 +55645,48 @@ impl Network {
         }
     }
 
+    fn send_fanout_con(mut self, con: mut Connection, fan: mut Fanout, packet: List<u8>) {
+        if con.gone or con.closing {
+            return
+        }
+        if not fan.global_slow and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and not (con.outbound == State.Play and fan.is_boss) {
+            if not fan.link_live {
+                self.link.sent(con.conn, packet)
+            }
+            con.last_sent = (con.outbound, fan.pid)
+            var pushed = false
+            if let f = fan.framed {
+                pushed = con.out.push_preframed(f, packet.len(), fan.threshold)
+            }
+            if not pushed {
+                if fan.shared == none {
+                    fan.shared = some(Shared(packet.copy()))
+                }
+                if let s = fan.shared {
+                    con.out.shared_packet(s.copy())
+                }
+                Network.gate_records(mut con)
+            }
+            self.list(mut con)
+            return
+        }
+        self.send_bytes(mut con, packet.copy())
+    }
+
     // `send_to_seen`, while the player `con` is taken out of the connections.
     fn send_to_seen_with(mut self, seen: List<i32>, packet: List<u8>, con: mut Connection) {
         if seen.is_empty() {
             return
         }
         var fan = self.fanout_of(packet)
+        self.send_to_seen_with_fanout(seen, mut fan, packet, mut con)
+    }
+
+    fn send_to_seen_with_fanout(mut self, seen: List<i32>, fan: mut Fanout, packet: List<u8>, con: mut Connection) {
         let me = con.player.entity_id
         for p in seen {
             if p == me {
-                if not con.closing {
-                    self.send_bytes(mut con, packet.copy())
-                }
+                self.send_fanout_con(mut con, mut fan, packet)
                 continue
             }
             let slot = self.slot_of_entity(p) else continue
@@ -55469,6 +56121,44 @@ impl Network {
         }
     }
 
+    /// Has each dimension's chunks, entities and points of interest kept in its stores in
+    /// `stores`, in the world's order, by `open_world`, `open_entities` and `open_pois`, rather than
+    /// in Anvil's region files in the folders they're given (CAL-1716).
+    pub fn use_stores(mut self, stores: own List<DimensionStores>) {
+        self.stores = stores
+    }
+
+    // Dimension `d`'s store of `kind`, for the thread that's to own it: the one `use_stores` gave,
+    // or, where it gave none for `d`, as a test's world has it, Anvil's in `folder`, owned by no
+    // `StoreOwners`. Asked for again, it's none, with an error logged, so a second thread never
+    // writes the same records (CAL-1716).
+    fn store_for(mut self, d: usize, kind: RecordKind, folder: String) -> RecordStore? {
+        let id = StoreId { world: self.level_name.copy(), dimension: self.world.dims[d].id.to_string() }
+        let taken = store_taken(d, kind)
+        if self.stores_taken.contains(taken) {
+            self.logs.push(store_error(store_line(StoreEvent.Taken, kind, id)))
+            return none
+        }
+        self.stores_taken.insert(taken)
+        if d < self.stores.len() {
+            return self.stores[d].take(kind)
+        }
+        return some(RecordStore.anvil(id, kind, folder.copy(), self.world.settings.sync_chunk_writes))
+    }
+
+    // Drains dimension `d`'s stores that `use_stores` gave and no thread took, as a seal or a stop
+    // has the threads drain theirs, so an instance the dimension's kinds share is flushed and
+    // closed with them (CAL-1716).
+    fn drain_untaken(mut self, d: usize) {
+        if d >= self.stores.len() {
+            return
+        }
+        let id = StoreId { world: self.level_name.copy(), dimension: self.world.dims[d].id.to_string() }
+        for (kind, why) in self.stores[d].drain_rest() {
+            self.logs.push(store_error(store_line(StoreEvent.CloseFailed(why.copy()), kind, id)))
+        }
+    }
+
     /// Reads and writes each dimension's entity chunks in its folder in `folders`, in the world's
     /// order, each on a thread of its own that starts with its first chunk (CAL-148). Replaying,
     /// there's no folder, and `folders` is empty: the chunks the recording read come from its log,
@@ -55486,10 +56176,14 @@ impl Network {
             }
             match self.link.waker() {
                 ok(waker) => {
-                    var es = self.take_entities(d)
-                    es.jobs = some(EntityJobs.new_entities(folders[d].copy(), compression, waker, self.world.settings.sync_chunk_writes, self.link.recording()))
-                    self.put_entities(d, es)
-                    opened = true
+                    // One taken already keeps its thread.
+                    let taken = self.store_for(d, RecordKind.Entities, folders[d])
+                    if let store = taken {
+                        var es = self.take_entities(d)
+                        es.jobs = some(EntityJobs.entities_with_store(store, compression, waker, self.link.recording()))
+                        self.put_entities(d, es)
+                        opened = true
+                    }
                 },
                 err(_) => {
                     self.logs.push(Entry.error("Can't read the world's entities: there's nothing to wake the server's poll with"))
@@ -55523,15 +56217,27 @@ impl Network {
         }
         for d in 0..self.levels.len() {
             var jobs: EntityJobs? = none
+            var refused = false
             if d < folders.len() and readable and d < self.world.dims.len() {
                 var compression = Compression.Deflate
                 if let c = self.world.dims[d].context {
                     compression = c.compression
                 }
                 match self.link.waker() {
-                    ok(waker) => jobs = some(EntityJobs.new(folders[d].copy(), compression, waker, self.world.settings.sync_chunk_writes)),
+                    ok(waker) => {
+                        let taken = self.store_for(d, RecordKind.Poi, folders[d])
+                        if let store = taken {
+                            jobs = some(EntityJobs.with_store(store, compression, waker))
+                        } else {
+                            refused = true
+                        }
+                    },
                     err(_) => {},
                 }
+            }
+            // One taken already keeps its thread.
+            if refused {
+                continue
             }
             let evict = jobs != none and not self.link.recording() and not self.link.replaying()
             self.levels[d].open_pois(jobs, self.entities_logged, format.copy())
@@ -60269,7 +60975,7 @@ impl Network {
             let local = self.difficulty_at(d, bx, by, bz)
             let today = self.clock.date_time(unsafe { self.clock.local_offset() })
             let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, game_time: self.levels[d].game_time }
-            var maker = self.level_making(d)
+            var maker = self.mob_making(d)
             maker.ids = self.lend_ids()
             maker.seeds = self.lend_seeds()
             maker.lf = self.living_facts.take()
@@ -60339,11 +61045,15 @@ impl Network {
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
         maker.facts = self.mob_facts.take()
+        maker.entities = some(self.take_entities(d))
         let kind = self.entity_type("minecraft:iron_golem")
         var random = self.levels[d].lend_random()
         let came = summon_golem(n, place, self.levels[d], mut maker, kind, bx, by, bz, mut random)
         self.levels[d].give_back_random(random)
         self.world.natural = some(n)
+        if let lent_es = maker.entities.take() {
+            self.put_entities(d, lent_es)
+        }
         self.give_back_ids(maker.ids)
         self.give_back_seeds(maker.seeds)
         self.living_facts = maker.lf.take()
@@ -60443,7 +61153,7 @@ impl Network {
         let biome = self.levels[d].biome(bx, by, bz)
         let today = self.clock.date_time(unsafe { self.clock.local_offset() })
         let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, game_time: self.levels[d].game_time }
-        var maker = self.level_making(d)
+        var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
@@ -62092,15 +62802,9 @@ impl Network {
     // `noCollision(box)` finds it (CAL-489).
     fn no_hard_box(mut self, d: usize, b: Aabb) -> bool {
         let es = self.take_entities(d)
-        let hard = es.list.hard_boxes()
+        let clear = es.list.no_hard_box_in(b)
         self.put_entities(d, es)
-        let e = 1.0e-7
-        for o in hard {
-            if o.intersects(b.min_x - e, b.min_y - e, b.min_z - e, b.max_x + e, b.max_y + e, b.max_z + e) {
-                return false
-            }
-        }
-        return true
+        return clear
     }
 
     // `ShulkerBoxBlock.canOpen`'s `noCollision` of the room `room` a shut shulker box's lid needs
@@ -64006,8 +64710,9 @@ impl Network {
             self.world.natural = some(n)
             return made
         }
-        self.put_entities(d, es)
         var zombie = lent
+        maker.blocking.push(zombie.living.body.bounding_box())
+        maker.entities = some(es)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
@@ -64025,7 +64730,7 @@ impl Network {
         self.give_back_seeds(maker.seeds)
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
-        var back = self.take_entities(d)
+        var back = maker.entities.take() ?? self.take_entities(d)
         back.list.give_back_mob(zombie)
         self.put_entities(d, back)
         self.seat_boarded(d, mut maker)
@@ -98087,9 +98792,7 @@ impl Network {
                     var out = List<Told>()
                     es.waypoints.break_all(mut out)
                     self.put_entities(d, es)
-                    for t in out {
-                        self.send_to_seen([t.receiver], encode_play(ClientboundWaypoint { operation: t.operation, body: t.body.copy() }))
-                    }
+                    self.tell_waypoints_out(out)
                 }
             }
         } else if name == "advance_time" {
@@ -100867,7 +101570,7 @@ impl Network {
             let local = self.difficulty_at(d, bx, by, bz)
             let today = self.clock.date_time(unsafe { self.clock.local_offset() })
             let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, game_time: self.levels[d].game_time }
-            var maker = self.level_making(d)
+            var maker = self.mob_making(d)
             maker.ids = self.lend_ids()
             maker.seeds = self.lend_seeds()
             maker.lf = self.living_facts.take()
@@ -100877,6 +101580,7 @@ impl Network {
             let moon = self.moon_at_block(d, bx, by, bz)
             let context = self.finalize_context(d, maker, mob, biome, moon)
             maker.spawning_at(mut mob, context)
+            self.populate_chickens_for(d, mut maker, mob, o.natural)
             var random = self.levels[d].lend_random()
             _ = mob.finalize_spawn(none, o, mut maker, mut random)
             self.levels[d].give_back_random(random)
@@ -101039,7 +101743,7 @@ impl Network {
                 let local = self.difficulty_at(d, bx, by, bz)
                 let today = self.clock.date_time(unsafe { self.clock.local_offset() })
                 let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, structure: true, game_time: self.levels[d].game_time }
-                var maker = self.level_making(d)
+                var maker = self.mob_making(d)
                 maker.ids = self.lend_ids()
                 maker.seeds = self.lend_seeds()
                 maker.lf = self.living_facts.take()
@@ -101047,6 +101751,7 @@ impl Network {
                 let moon = self.moon_at_block(d, bx, by, bz)
                 let context = self.finalize_context(d, maker, mob, biome, moon)
                 maker.spawning_at(mut mob, context)
+                self.populate_chickens_for(d, mut maker, mob, o.natural)
                 var random = self.levels[d].lend_random()
                 _ = mob.finalize_spawn(none, o, mut maker, mut random)
                 self.levels[d].give_back_random(random)
@@ -111368,7 +112073,7 @@ impl Network {
         let local = self.difficulty_at(d, x, y, z)
         let today = self.clock.date_time(unsafe { self.clock.local_offset() })
         var o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, bucket: bucket, game_time: self.levels[d].game_time }
-        var maker = self.level_making(d)
+        var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
@@ -111402,6 +112107,7 @@ impl Network {
             let moon = self.moon_at_block(d, mx, my, mz)
             let context = self.finalize_context(d, maker, mob, biome, moon)
             maker.spawning_at(mut mob, context)
+            self.populate_chickens_for(d, mut maker, mob, o.natural)
             var drawing = self.levels[d].lend_random()
             _ = mob.finalize_spawn(none, o, mut maker, mut drawing)
             self.levels[d].give_back_random(drawing)
@@ -119727,8 +120433,10 @@ impl Network {
         }
         self.link.sent(con.conn, outgoing)
         con.last_sent = sent_now
-        con.out.packet(outgoing)
-        Network.gate_records(mut con)
+        if self.sending.contain_test or not con.out.push_plain(outgoing) {
+            con.out.packet(outgoing)
+            Network.gate_records(mut con)
+        }
         self.list(mut con)
     }
 
@@ -126621,6 +127329,8 @@ impl Network {
             es.stopping = true
             self.put_entities(d, es)
             self.stop_entities(d)
+            // And the stores no thread took, which the threads' closes don't reach (CAL-1716).
+            self.drain_untaken(d)
         }
         self.save_level()
         self.journal_clean_due = self.journal_every > 0

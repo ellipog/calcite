@@ -1,8 +1,8 @@
 # Rig coverage of vanilla 26.3
 
-Which vanilla behaviour some rig session runs, area by area ([CAL-521](https://acta.aaenz.no/aaen-studios/calcite#CAL-521), G6.5 in [D1161](../decisions.md)). Sessions are the configurations `rig/runner/sessions.calx --config` takes, judged by their steps, not their names.
+Which vanilla behaviour some rig session runs, area by area (CAL-521, G6.5 in [D1161](../decisions.md)). Sessions are the configurations `rig/runner/sessions.calx --config` takes, judged by their steps, not their names.
 
-This map has what the audits thought of. [checklist.md](checklist.md) has every entry of vanilla's own registries, data and mob AI against the sessions, and what this map leaves out ([CAL-529](https://acta.aaenz.no/aaen-studios/calcite#CAL-529)).
+This map has what the audits thought of. [checklist.md](checklist.md) has every entry of vanilla's own registries, data and mob AI against the sessions, and what this map leaves out (CAL-529).
 
 ## Summary
 
