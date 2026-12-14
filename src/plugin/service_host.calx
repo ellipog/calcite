@@ -164,11 +164,63 @@ pub const MAX_RANDOM_BYTES: u32 = 65536
 // Pending exports reserve names and count against the same per-provider limit.
 const MAX_SERVICES: usize = 256
 
+// The most requirements a caller's lookups of one service are kept by. Past them its new versions
+// must be the same as the one it found.
+const MOST_ASKED: usize = 16
+
 struct Service {
     name: String
     version: Version
     handle: AbiHandle
     pending: u64?
+    // The plugins that found it with `service_lookup`. A live reload keeps its handle only for a
+    // new version that meets what each of them asked.
+    callers: List<Caller> = []
+}
+
+// A plugin that looked a service up, with the requirements it asked, or `exact` where it asked
+// more than `MOST_ASKED` of them.
+struct Caller {
+    id: String
+    asked: List<VersionReq> = []
+    exact: bool = false
+}
+
+impl Caller {
+    // Whether a version `to` of the service, found at `from`, meets what this caller asked.
+    fn takes(self, from: Version, to: Version) -> bool {
+        if self.exact { return from == to }
+        for req in self.asked {
+            if not req.matches(to.copy()) { return false }
+        }
+        return true
+    }
+}
+
+// Keeps that plugin `id` found a service among its `callers` with requirement `req`.
+fn found_by(callers: mut List<Caller>, id: String, req: VersionReq) {
+    for c in mut callers {
+        if c.id != id { continue }
+        if c.exact { return }
+        for r in c.asked {
+            if r.text == req.text { return }
+        }
+        if c.asked.len() >= MOST_ASKED {
+            c.exact = true
+            c.asked.clear()
+        } else {
+            c.asked.push(req.copy())
+        }
+        return
+    }
+    callers.push(Caller { id: id.copy(), asked: [req.copy()] })
+}
+
+/// A plugin whose calls to a service a live reload's new version breaks: its ID and the service's
+/// name.
+pub struct Broken {
+    pub caller: String
+    pub service: String
 }
 
 struct Plugin {
@@ -216,6 +268,8 @@ pub struct Aside {
     io: Set<u64>
     config: PluginConfig? = none
     targets: List<u8> = []
+    // Its lookups of other plugins' services: each service's owner and name, and the lookup.
+    looked: List<(String, String, Caller)> = []
 }
 
 /// The services, behind `HostV1`.
@@ -247,6 +301,9 @@ pub struct ServiceHost {
     next_service: u64
     // Whether some plugin exports a service now, kept as exports land and leave.
     exporting: bool = false
+    // The services the version a live reload replaces exported, by plugin, while the new one
+    // loads: a new export of one keeps its handle where every caller takes the new version.
+    swapping: Map<String, List<Service>> = Map<String, List<Service>>()
     pending: RegionalWrites = RegionalWrites {}
     queues: SortedMap<u32, IoQueue>
     caches: Map<u32, RegionCache>
@@ -360,6 +417,8 @@ impl ServiceHost {
     pub fn remove_plugin(mut self, id: String) {
         self.invalidate_calls(id)
         _ = self.plugins.remove(id.copy())
+        _ = self.swapping.remove(id.copy())
+        _ = self.take_lookups(id)
         self.recount_exports()
         self.commands.unregister(id)
         self.permissions.unregister(id)
@@ -372,10 +431,61 @@ impl ServiceHost {
         self.randoms.forget(id)
     }
 
-    /// Whether plugin `id` exports services other plugins may call.
-    pub fn exports(self, id: String) -> bool {
-        let p = self.plugins.find(id) else return false
-        return not p.services.is_empty()
+    // Takes plugin `id`'s lookups off the services of every other plugin: each service's owner and
+    // name, and the lookup.
+    fn take_lookups(mut self, id: String) -> List<(String, String, Caller)> {
+        var out = List<(String, String, Caller)>()
+        var owners = List<String>()
+        for (owner, _) in self.plugins {
+            owners.push(owner.copy())
+        }
+        for owner in owners {
+            let p = mut self.plugins.find(owner.copy()) else continue
+            for s in mut p.services {
+                var k = 0usize
+                while k < s.callers.len() {
+                    if s.callers[k].id == id {
+                        out.push((owner.copy(), s.name.copy(), s.callers.remove(k)))
+                    } else {
+                        k += 1
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// The plugins that looked up one of plugin `id`'s services, which a live reload with
+    /// `--cascade` reloads after it (CAL-2045).
+    pub fn callers_of(self, id: String) -> List<String> {
+        var out = List<String>()
+        let p = self.plugins.find(id) else return out
+        for s in p.services {
+            for c in s.callers {
+                if not out.contains(c.id.copy()) { out.push(c.id.copy()) }
+            }
+        }
+        return out
+    }
+
+    /// After a live reload's new version of plugin `id` loaded: each plugin that had looked up a
+    /// service of the version it replaces that the new one doesn't export at a version it asked
+    /// for, with the service. Their handles to it are stale once the new version takes over.
+    pub fn broken(self, id: String) -> List<Broken> {
+        var out = List<Broken>()
+        let old = self.swapping.find(id.copy()) else return out
+        let p = self.plugins.find(id) else return out
+        for s in old {
+            var kept = false
+            for n in p.services {
+                if n.pending == none and n.handle.raw == s.handle.raw { kept = true }
+            }
+            if kept { continue }
+            for c in s.callers {
+                out.push(Broken { caller: c.id.copy(), service: s.name.copy() })
+            }
+        }
+        return out
     }
 
     /// Whether async I/O is held, as on a hot restart's probation, when no reload may run.
@@ -394,9 +504,11 @@ impl ServiceHost {
     /// Sets plugin `id`'s registrations aside as a live reload swaps its versions, the old one's
     /// `on_unload` done (CAL-1734): its commands, permission nodes and tasks go, its configuration
     /// is read again, and what the new version starts of async I/O is held. Its data, sessions,
-    /// mail and random streams stay. None where I/O is held already, as on a hot restart's
-    /// probation. `put_back` sets it all back where the new version fails to load; `let_go`
-    /// keeps the new version's where it took over.
+    /// mail and random streams stay. Its services wait aside while the new version exports its
+    /// own, and its lookups of other plugins' services are forgotten, as the new version makes
+    /// its own (CAL-2045). None where I/O is held already, as on a hot restart's probation.
+    /// `put_back` sets it all back where the new version fails to load; `let_go` keeps the new
+    /// version's where it took over.
     pub fn set_aside(mut self, id: String) -> Aside? {
         if not self.io.hold_reload() { return none }
         self.invalidate_calls(id)
@@ -409,12 +521,18 @@ impl ServiceHost {
             store: self.store.set_aside(id),
             io: self.io.handles_of(id),
         }
+        aside.looked = self.take_lookups(id)
+        var old = List<Service>()
         if let p = mut self.plugins.find(id) {
             aside.config = some(p.config.copy())
             aside.targets = p.targets.copy()
             _ = p.config.reread()
             p.targets = []
+            old = p.services.copy()
+            p.services.clear()
         }
+        self.swapping.insert(id.copy(), old)
+        self.recount_exports()
         self.commands.unregister(id)
         self.permissions.unregister(id)
         self.scheduler.drop_plugin(id)
@@ -422,7 +540,7 @@ impl ServiceHost {
     }
 
     /// Sets plugin `id` back as `set_aside` found it, the new version's registrations, tasks,
-    /// mail, data, random draws and held I/O dropped.
+    /// mail, data, random draws, exports, lookups and held I/O dropped.
     pub fn put_back(mut self, id: String, aside: own Aside) {
         self.invalidate_calls(id)
         self.io.end_reload(id, aside.io, false)
@@ -432,20 +550,32 @@ impl ServiceHost {
         self.post = aside.post
         self.randoms = aside.randoms
         self.store.put_back(id, aside.store)
+        let old = self.swapping.remove(id.copy()) ?? List<Service>()
         if let p = mut self.plugins.find(id) {
             if let c = aside.config { p.config = c.copy() }
             p.targets = aside.targets
-            p.services.clear()
+            p.services = old
         }
+        _ = self.take_lookups(id)
+        for (owner, name, caller) in aside.looked {
+            if let p = mut self.plugins.find(owner) {
+                for s in mut p.services {
+                    if s.name == name { s.callers.push(caller.copy()) }
+                }
+            }
+        }
+        self.recount_exports()
     }
 
     /// Keeps the new version of plugin `id` that took over: what it started of async I/O goes
-    /// out, and the old version's operations are cancelled.
+    /// out, and the old version's operations are cancelled. The old version's services it didn't
+    /// export again go, and with them the handles that found them.
     pub fn let_go(mut self, id: String, aside: own Aside) {
         self.io.end_reload(id, aside.io, true)
         for queue in mut self.queues.values() {
             queue.drop_plugin(id)
         }
+        _ = self.swapping.remove(id)
     }
 
     /// Loads what every plugin keeps for `owner`, as a player joins or a chunk loads: why a file
@@ -1326,6 +1456,19 @@ impl HostV1 for ServiceHost {
             err(_) => return STATUS_BAD_ARGUMENT,
         }
         let id = self.plugin_of(ctx)
+        // A live reload's new version gets the handle the version it replaces exported the
+        // service under, and its callers, where each of them takes the new version (CAL-2045).
+        var kept: (AbiHandle, List<Caller>)? = none
+        if let old = self.swapping.find(id.copy()) {
+            for s in old {
+                if s.name != name { continue }
+                var takes = true
+                for c in s.callers {
+                    if not c.takes(s.version, parsed) { takes = false }
+                }
+                if takes { kept = some((s.handle, s.callers.copy())) }
+            }
+        }
         let p = mut self.plugins.find(id) else return STATUS_NOT_FOUND
         for service in p.services {
             if service.name == name {
@@ -1333,12 +1476,18 @@ impl HostV1 for ServiceHost {
             }
         }
         // handle_of adds one to the upper 24 bits for the generation. Never wrap it.
-        if p.services.len() >= MAX_SERVICES or self.next_service >= 0xffffff00000000 {
+        if p.services.len() >= MAX_SERVICES or (kept == none and self.next_service >= 0xffffff00000000) {
             return STATUS_BUDGET_EXCEEDED
         }
-        out = handle_of(HANDLE_SERVICE, self.next_service)
-        self.next_service += 1
-        p.services.push(Service { name: name.copy(), version: parsed, handle: out, pending: some(ctx.raw) })
+        var callers = List<Caller>()
+        if let (handle, found) = kept {
+            out = handle
+            callers = found.copy()
+        } else {
+            out = handle_of(HANDLE_SERVICE, self.next_service)
+            self.next_service += 1
+        }
+        p.services.push(Service { name: name.copy(), version: parsed, handle: out, pending: some(ctx.raw), callers: callers })
         return STATUS_OK
     }
 
@@ -1350,10 +1499,15 @@ impl HostV1 for ServiceHost {
             ok(r) => r,
             err(_) => return STATUS_BAD_ARGUMENT,
         }
-        let p = self.plugins.find(plugin) else return STATUS_NOT_FOUND
-        for service in p.services {
+        let caller = self.plugin_of(ctx)
+        let p = mut self.plugins.find(plugin) else return STATUS_NOT_FOUND
+        for service in mut p.services {
             if service.pending == none and service.name == name and req.matches(service.version) {
                 out = service.handle
+                // Kept so a live reload of `plugin` can tell whether the caller takes its new
+                // version (CAL-2045). A plugin's own lookups and requirements it asked already
+                // aren't kept again.
+                if caller != plugin { found_by(mut service.callers, caller, req) }
                 return STATUS_OK
             }
         }

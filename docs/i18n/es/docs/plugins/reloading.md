@@ -5,7 +5,7 @@ description: Poner la nueva versión de un plugin en un servidor en marcha con /
 
 # Recargar en vivo
 
-`/calcite plugin reload <id>` pone la nueva versión de un plugin en marcha, tal como está ahora su archivo en `plugins/`, en lugar de la versión que se ejecuta, con los jugadores conectados. `/calcite plugin reload all` lo hace con cada plugin en marcha, en orden de carga. Pueden ejecutarlo los dueños del servidor (nivel de permiso 4) y la consola.
+`/calcite plugin reload <id>` pone la nueva versión de un plugin en marcha, tal como está ahora su archivo en `plugins/`, en lugar de la versión que se ejecuta, con los jugadores conectados. `/calcite plugin reload <id> --cascade` recarga después de él los plugins que dependen de él, como explica [servicios](#services). `/calcite plugin reload all` lo hace con cada plugin en marcha, en orden de carga. Pueden ejecutarlo los dueños del servidor (nivel de permiso 4) y la consola.
 
 ## Qué pasa
 
@@ -24,6 +24,7 @@ Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo,
 | Los mensajes que esperan por él. | Las tareas programadas. La nueva versión programa las suyas. |
 | Sus flujos aleatorios. | La E/S asíncrona que inició la versión antigua, que se cancela como la cancela una descarga. |
 | Su lugar en el orden de carga, y los tipos de mob que vuelve a reclamar en `on_load`. | Los eventos a los que se suscribió. La nueva versión se suscribe en `on_load`. |
+| Los handles que otros plugins tienen de los servicios que vuelve a exportar, en una versión que pidieron. | Sus propias búsquedas de servicios de otros plugins. La nueva versión los vuelve a buscar. |
 
 La configuración se vuelve a leer antes del `on_load` de la nueva versión, así que `Config.get` devuelve lo que tiene ahora el archivo.
 
@@ -40,6 +41,14 @@ pub fn reloaded(ctx: GlobalCtx, previous: String) ! AbiError {
 
 El struct de la función, con su nombre en `CamelCase` (`Reloaded` aquí), va en el struct `@plugin` con las demás partes del plugin.
 
+## Servicios {#services}
+
+Un plugin que exporta [servicios](services.md) se recarga con los plugins que lo llaman en marcha. El host guarda el requisito de versión con el que cada plugin buscó un servicio. Un servicio que la nueva versión vuelve a exportar con el mismo nombre, en una versión que cumple el requisito de cada plugin que lo llama, mantiene su handle: quienes lo llaman siguen llamándolo con el handle que tienen, y sus llamadas llegan a la versión antigua hasta el cambio y a la nueva desde el tick siguiente.
+
+Una nueva versión que no vuelve a exportar un servicio, o lo exporta en una versión que el requisito de quien lo llama no acepta, rompe a ese plugin: su handle quedaría obsoleto y sus llamadas recibirían `stale_handle`. La recarga se niega, y la negativa nombra a quien llama y el servicio, salvo que quien llama se recargue después en la misma recarga, para que su nueva versión vuelva a buscar el servicio en `on_load`.
+
+`--cascade` recarga, después del plugin, cada plugin en marcha que depende de él en `[dependencies]` o buscó uno de sus servicios, y luego los plugins que dependen de esos, en el orden en que se encuentran. Cada uno se pone en su lugar por turno, como una recarga propia. Un dependiente recargado así se comprueba con las `[dependencies]` de su nueva versión, así que un plugin y los plugins que lo necesitan pueden pasar juntos a una nueva versión mayor. Un dependiente cuya nueva versión no carga sigue funcionando como estaba, y sus llamadas a un servicio que la nueva versión rompió reciben `stale_handle`. `/calcite plugin reload all` recarga todos los plugins de todos modos, así que un plugin que llama y va después en el orden de carga no la detiene.
+
 ## Cuándo se niega
 
 El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando:
@@ -49,14 +58,15 @@ El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando
 - ya se está preparando otra recarga;
 - el plugin no está en marcha, su archivo ya no está, o dos archivos tienen su ID;
 - la nueva versión no pasa las comprobaciones de un arranque: su versión de API o de protocolo, su confianza o su compilación;
-- el plugin genera terreno, exporta servicios, o registra contenido o hooks de red que los clientes reciben al entrar;
+- el plugin genera terreno, o registra contenido o hooks de red que los clientes reciben al entrar;
 - a la nueva versión se le conceden otras capacidades o no tiene la misma confianza, o trae otros paquetes de datos o de recursos;
-- un plugin que depende de él necesita una versión que la nueva no es, o la nueva necesita un plugin que no está en marcha en la versión que pide;
+- un plugin que depende de él necesita una versión que la nueva no es, y no se recarga después con una nueva versión que la acepte, o la nueva necesita un plugin que no está en marcha en la versión que pide;
+- la nueva versión rompe a un plugin que llama a uno de sus servicios, y ese plugin no se recarga después;
 - no se puede leer su archivo de configuración.
 
-Cada negativa que necesita un reinicio dice que se use `/restart`.
+Cada negativa que necesita un reinicio dice que se use `/restart`, y cada una que `--cascade` dejaría pasar lo dice.
 
-La mayoría de las negativas llegan antes de tocar nada de la versión antigua. El contenido o los hooks de red que registra la nueva versión, y los servicios que exporta, solo se ven cuando su `on_load` ya se ejecutó, así que para entonces el `on_unload` de la versión antigua ya se ejecutó, como cuando falla su `on_load`.
+La mayoría de las negativas llegan antes de tocar nada de la versión antigua. El contenido o los hooks de red que registra la nueva versión, y los servicios que exporta, solo se ven cuando su `on_load` ya se ejecutó, así que para entonces el `on_unload` de la versión antigua ya se ejecutó, como cuando falla su `on_load`. Una versión que rompe a un plugin que la llama se niega en ese punto, y la versión antigua sigue funcionando con sus servicios y sus handles.
 
 ## Bibliotecas nativas
 

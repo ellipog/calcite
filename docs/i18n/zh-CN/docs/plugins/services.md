@@ -84,6 +84,8 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 
 插件不能调用自己的服务，也不能调用已在调用链中运行的插件，包括调用方的调用方。调用链最多 4 层。
 
+服务所在的插件[热重载](reloading.md#services)时，如果新版本以满足调用方查找要求的版本重新导出该服务，句柄保持不变，调用方继续调用新版本。否则句柄失效。
+
 `"mob_ai"` 提供者的调用不能调用服务：从中发出的 `service_call` 返回 `denied`。在服务的调用中，生物指令 `mob_navigate`、`mob_stop`、`mob_look_at` 和 `entity_set_velocity` 返回 `wrong_phase`。
 
 ## 时间 {#time}
@@ -112,7 +114,7 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 
 | 状态码 | 何时 |
 | --- | --- |
-| `stale_handle` | 查找之后，服务所在的插件被禁用或卸载。 |
+| `stale_handle` | 查找之后，服务所在的插件被禁用或卸载，或者热重载换上的版本不再以查找所要求的版本导出该服务。 |
 | `denied` | 服务是调用方自己的，或其插件已在这条调用链中运行或运行在原生和 WebAssembly 以外的运行时上，或调用链已有 4 层，或调用方是 `"mob_ai"` 提供者。 |
 | `service_failed` | 服务发生 panic、陷入 trap、返回超过 1 MiB 的结果，或用完了它自己的预算：调用方剩得更多，而服务在自己的预算处被停止，或超过它 2 ms 以上（Windows 上的 WebAssembly 服务为 18 ms）才结束。它所做的一切都不保留。除了超过 1 MiB 的结果不记出错外，其余每种情况都给服务记一次出错。 |
 | `budget_exceeded` | 调用开始时调用方的时间或燃料在 1 ms 预留之外没有剩余，同一个最外层调用中较早的调用返回了 `budget_exceeded`，服务在调用方的时间或燃料设定的上限处被停止或超过上限才结束，按自己预算运行的服务超过预算不到 2 ms 才结束，或服务所做的更改会使调用方排队的更改超出上限。服务所做的一切都不保留。只有在超过上限 2 ms 以上（Windows 上的 WebAssembly 服务为 18 ms）才结束时，才算服务出错。 |

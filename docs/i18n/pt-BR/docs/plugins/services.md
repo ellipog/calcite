@@ -84,6 +84,8 @@ Uma mudança que um serviço faz em um jogador, como um prefixo, é do plugin do
 
 Um plugin não pode chamar os próprios serviços, nem um plugin que já está rodando na cadeia de chamadas, incluindo quem chamou quem o chama. Uma cadeia de chamadas tem no máximo 4 de profundidade.
 
+Uma [recarga ao vivo](reloading.md#services) do plugin do serviço mantém o handle quando a nova versão dele exporta o serviço de novo numa versão que atende ao requisito com que quem chama o buscou, então quem chama continua chamando a nova versão. Se não, o handle fica obsoleto.
+
 As chamadas de um provedor `"mob_ai"` não podem chamar serviços: `service_call` a partir de uma retorna `denied`. Na chamada de um serviço, as ordens de mob `mob_navigate`, `mob_stop`, `mob_look_at` e `entity_set_velocity` retornam `wrong_phase`.
 
 ## Tempo {#time}
@@ -112,7 +114,7 @@ Com o que `service_call` falha:
 
 | Status | Quando |
 | --- | --- |
-| `stale_handle` | O plugin do serviço foi desativado ou descarregado depois da busca. |
+| `stale_handle` | O plugin do serviço foi desativado ou descarregado depois da busca, ou uma recarga ao vivo colocou uma versão dele que não exporta o serviço numa versão que a busca pediu. |
 | `denied` | O serviço é do próprio chamador, o plugin dele já está rodando nesta cadeia de chamadas ou roda em um runtime diferente de nativo ou WebAssembly, a cadeia tem 4 chamadas de profundidade, ou quem chama é um provedor `"mob_ai"`. |
 | `service_failed` | O serviço entrou em pânico, gerou um trap ou respondeu com mais de 1 MiB, ou o próprio orçamento acabou: sobrava mais para quem chama, e o serviço parou no orçamento dele ou terminou mais de 2 ms depois dele (18 ms para um serviço WebAssembly no Windows). Nada do que ele fez permanece. Cada um desses casos conta uma falha grave para o serviço, exceto uma resposta acima de 1 MiB, que não conta nenhuma. |
 | `budget_exceeded` | Quem chama não tinha nada além da reserva de 1 ms de tempo ou de combustível quando a chamada começou, uma chamada anterior dentro da mesma chamada mais externa devolveu `budget_exceeded`, o serviço parou no teto que o tempo ou o combustível de quem chama definiu ou terminou depois dele, um serviço no próprio orçamento terminou até 2 ms depois dele, ou o que o serviço mudou levaria as mudanças na fila de quem chama além do limite. Nada do que o serviço fez permanece. O serviço só tem culpa quando terminou mais de 2 ms depois do teto (18 ms para um serviço WebAssembly no Windows). |
