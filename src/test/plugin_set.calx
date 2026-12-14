@@ -153,7 +153,7 @@ fn set_name(e: SetProblem) -> String {
 }
 
 // Runs the boot's rollback step: "restored", "none", or what kept it out, "not done <why>",
-// "stuck <why>" or "waiting".
+// "stuck <why>", "aside <why>", "waiting" or "waiting held".
 fn boot(p: PluginPaths, backups: String, fault: String = String()) -> String {
     return boot_as(p, backups, false, fault)
 }
@@ -164,7 +164,8 @@ fn boot_as(p: PluginPaths, backups: String, handed_over: bool, fault: String = S
         ok(none) => String("none"),
         err(RestoreProblem.NotDone(e)) => "not done {set_name(e)}",
         err(RestoreProblem.Stuck(e, _)) => "stuck {set_name(e)}",
-        err(RestoreProblem.Waiting) => String("waiting"),
+        err(RestoreProblem.Aside(e, _, _)) => "aside {set_name(e)}",
+        err(RestoreProblem.Waiting(started)) => if started { String("waiting held") } else { String("waiting") },
     }
 }
 
@@ -174,7 +175,8 @@ fn booted(p: PluginPaths, backups: String) -> Restored {
         ok(none) => panic("no rollback was pending"),
         err(RestoreProblem.NotDone(e)) => panic("the rollback didn't go in: {set_name(e)}"),
         err(RestoreProblem.Stuck(e, _)) => panic("the rollback is stuck: {set_name(e)}"),
-        err(RestoreProblem.Waiting) => panic("the rollback waited on a cold start"),
+        err(RestoreProblem.Aside(e, _, aside)) => panic("the rollback stopped with {aside} aside: {set_name(e)}"),
+        err(RestoreProblem.Waiting(_)) => panic("the rollback waited on a cold start"),
     }
 }
 
@@ -399,6 +401,58 @@ fn probe_left_aside() {
         check(not exists(probe_of(moved)), "{which} aside: still aside")
         remove_dir_all(f.root)!
     }
+    // The live folder is there again beside the one moved aside: it stops at once, changes
+    // nothing, stays pending, and a hot restart's process holds the plugins.
+    for which in ["plugins", "data"] {
+        let f = fixture()
+        let before = state(f.paths.copy())
+        _ = install(f.paths.copy(), f.backups.copy(), updates())!
+        newer(f.copy())
+        _ = mark_restore(f.backups.copy())!
+        let moved = if which == "plugins" { f.paths.plugins.copy() } else { f.paths.data.copy() }
+        rename(moved.copy(), probe_of(moved.copy()))!
+        make_dir_all(moved.copy())!
+        write_text(join(moved.copy(), "again.txt"), "written while it was aside")!
+        let both = state(f.paths.copy())
+        let started = unsafe { Timestamp.now() }.unix_ms
+        same(boot(f.paths.copy(), f.backups.copy()), "aside exists", "{which} aside and there again")
+        check(unsafe { Timestamp.now() }.unix_ms - started < 5000, "{which} aside and there again: it waited")
+        same(state(f.paths.copy()), both, "{which} aside and there again: changed the set")
+        check(exists(probe_of(moved.copy())), "{which} aside and there again: the folder aside went")
+        check(restore_pending(f.backups.copy()), "{which} aside and there again: not pending")
+        same(boot_as(f.paths.copy(), f.backups.copy(), true), "waiting held", "{which} aside, handed over")
+        // Put right by hand, the next start goes on.
+        remove_dir_all(moved.copy())!
+        rename(probe_of(moved.copy()), moved)!
+        same(boot(f.paths.copy(), f.backups.copy()), "restored", "{which} aside, put right")
+        same(state(f.paths.copy()), before, "{which} aside, put right")
+        remove_dir_all(f.root)!
+    }
+}
+
+// A cold start stuck part way through the swap: a hot restart's new process holds the plugins
+// too, since what they wrote would be taken away when the next cold start undoes the swap. A
+// rollback that wasn't started leaves them free to load.
+fn holds_after_stuck() {
+    let f = fixture()
+    let done = install(f.paths.copy(), f.backups.copy(), updates())!
+    newer(f.copy())
+    _ = mark_restore(f.backups.copy())!
+    same(boot_as(f.paths.copy(), f.backups.copy(), true), "waiting", "not started, handed over")
+    let replaced = join(f.backups.copy(), "plugins-replaced-by-hand")
+    _ = snapshot(f.paths.copy(), replaced.copy())!
+    write_text(join(f.backups.copy(), RESTORE_PENDING), pending_text(done.snapshot.copy(), replaced.copy(), false))!
+    same(boot_as(f.paths.copy(), f.backups.copy(), true), "waiting held", "the copy made, handed over")
+    rename(f.paths.data.copy(), "{f.paths.data}.rollback-old")!
+    copy_dir_all(join(done.snapshot.copy(), "plugins-data"), f.paths.data.copy())!
+    let mixed = state(f.paths.copy())
+    same(boot_as(f.paths.copy(), f.backups.copy(), true), "waiting held", "half swapped, handed over")
+    same(state(f.paths.copy()), mixed, "a held hot restart changed the set")
+    // Both swaps recorded: only the clean-up is left, and the set in place is the restored one.
+    write_text(join(f.backups.copy(), RESTORE_PENDING), pending_text(done.snapshot.copy(), replaced.copy(), true))!
+    remove_dir_all("{f.paths.data}.rollback-old")!
+    same(boot_as(f.paths.copy(), f.backups.copy(), true), "waiting", "swapped, handed over")
+    remove_dir_all(f.root)!
 }
 
 // The new process of a hot restart leaves a rollback waiting: the old process could still take
@@ -554,6 +608,7 @@ pub fn main() {
     boot_faults()
     waits_on_hot_restart()
     probe_left_aside()
+    holds_after_stuck()
     resumes()
     marks()
     println("ok")

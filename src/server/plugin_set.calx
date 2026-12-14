@@ -577,10 +577,14 @@ pub enum RestoreProblem {
     /// It stopped part way and couldn't put everything back: why. The pending record stays, so
     /// the next boot finishes or undoes it. `replaced` holds what was there.
     Stuck(SetProblem, String)
+    /// A boot stopped before it changed anything, with a live folder moved aside: why, the live
+    /// folder, and where it is. The pending record stays, so the next boot tries again.
+    Aside(SetProblem, String, String)
     /// This is a hot restart's new process, and the old one can still take the server back and
     /// run on with `plugins/` and `plugins-data/`, so nothing was done. The pending record stays
-    /// for the next start with no old process.
-    Waiting
+    /// for the next start with no old process. True where an earlier boot stopped part way
+    /// (`restore_started`), so no plugin may load until a cold start finishes or undoes it.
+    Waiting(bool)
 }
 
 /// The rollback at boot: `apply_pending`, except where `handed_over` says this process took the
@@ -588,7 +592,7 @@ pub enum RestoreProblem {
 pub fn restore_at_boot(paths: PluginPaths, backups: String, handed_over: bool, fault: String = String()) -> Restored? ! RestoreProblem {
     if handed_over {
         if restore_pending(backups.copy()) {
-            fail RestoreProblem.Waiting
+            fail RestoreProblem.Waiting(restore_started(paths, backups))
         }
         return none
     }
@@ -596,6 +600,26 @@ pub fn restore_at_boot(paths: PluginPaths, backups: String, handed_over: bool, f
         try wait_for_release(paths.copy(), RELEASE_WAIT_NS)
     }
     return try apply_pending(paths, backups, fault)
+}
+
+/// Whether an earlier boot stopped part way through the pending rollback: its record names the
+/// copy of what was there but not both swaps, or a live folder is moved aside. Plugin data
+/// written now could be taken away when a later boot undoes that, so no plugin may load.
+pub fn restore_started(paths: PluginPaths, backups: String) -> bool {
+    match read_pending(path.join(backups, String(RESTORE_PENDING))) {
+        some(p) => {
+            if not p.replaced.is_empty() and not p.swapped {
+                return true
+            }
+        },
+        none => {},
+    }
+    for live in [paths.plugins.copy(), paths.data.copy()] {
+        if exists_at("{live}{ASIDE}") or exists_at(probe_of(live)) {
+            return true
+        }
+    }
+    return false
 }
 
 /// How long a boot with a rollback pending waits for an exiting process to let go of the plugin
@@ -612,13 +636,17 @@ pub fn probe_of(live: String) -> String {
 // holding a library the old one still has open can't be renamed. This moves each live folder
 // aside and back until that works, up to `wait_ns`, so the rollback's own moves don't fail on
 // it. A folder a stop left aside between the two moves comes back first. Where one can't come
-// back, the rollback is stuck with that folder aside, and the next start tries again.
+// back, or the live folder is there again beside it, the rollback stops with that folder aside,
+// and the next start tries again.
 fn wait_for_release(paths: PluginPaths, wait_ns: u64) ! RestoreProblem {
     for live in [paths.plugins.copy(), paths.data.copy()] {
         let probe = probe_of(live.copy())
-        if is_dir(probe.copy()) and not exists_at(live.copy()) {
+        if exists_at(probe.copy()) {
+            if exists_at(live.copy()) {
+                fail RestoreProblem.Aside(SetProblem.Exists(live.copy()), live.copy(), probe)
+            }
             if let err(e) = move_waiting(probe.copy(), live.copy(), wait_ns) {
-                fail RestoreProblem.Stuck(e, probe)
+                fail RestoreProblem.Aside(e, live.copy(), probe)
             }
         }
         if not is_dir(live.copy()) {
@@ -627,8 +655,8 @@ fn wait_for_release(paths: PluginPaths, wait_ns: u64) ! RestoreProblem {
         if let err(_) = move_waiting(live.copy(), probe.copy(), wait_ns) {
             continue
         }
-        if let err(e) = move_waiting(probe.copy(), live, wait_ns) {
-            fail RestoreProblem.Stuck(e, probe)
+        if let err(e) = move_waiting(probe.copy(), live.copy(), wait_ns) {
+            fail RestoreProblem.Aside(e, live.copy(), probe)
         }
     }
 }
