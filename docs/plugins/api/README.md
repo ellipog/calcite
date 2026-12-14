@@ -163,6 +163,32 @@ A plugin requests capabilities in `plugin.toml`. Those granted on request need n
 | `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, and remap registry IDs per connection. |
 | `session_op` | 18 | no | Override online players' operator levels until disconnect. Requires an explicit grant, even for trusted plugins. |
 
+### Imports by capability
+
+A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for its capability in `plugin.toml`. The plugin directory checks an upload's imports against this table before review. Functions not listed need no capability.
+
+| Capability | Imports |
+| --- | --- |
+| `events` | `event_subscribe` |
+| `commands` | `command_register` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team` |
+| `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
+| `persistence` | `data_read`, `data_write`, `data_remove` |
+| `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix` |
+| `files` | `async_file` |
+| `sqlite` | `async_sql` |
+| `registries` | `registry_register`, `block_states_register` |
+| `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at` |
+| `dynamic_worlds` | `world_create`, `world_unload` |
+| `console` | `command_run_console` |
+| `net_http` | `async_http` |
+| `sockets` | `async_socket` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` |
+| `auth` | `auth_complete` |
+| `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` |
+| `session_op` | `player_set_op_level`, `player_clear_op_level` |
+
 ## Exports
 
 | Symbol | C signature | Returns | Does |
