@@ -63,6 +63,9 @@ pub enum IndexProblem {
     /// The document has the sequence of one seen before, with other contents: the document and
     /// the sequence.
     Changed(String, i64)
+    /// The index's sequence is below the index floor of the key list it was checked against:
+    /// its sequence and the floor.
+    BelowFloor(i64, i64)
 }
 
 impl IndexProblem {
@@ -75,6 +78,7 @@ impl IndexProblem {
             IndexProblem.Expired(doc, at) => "{doc} expired at {at}",
             IndexProblem.Rollback(doc, got, seen) => "{doc} has sequence {got}, below {seen} seen before",
             IndexProblem.Changed(doc, got) => "{doc} has sequence {got}, as one seen before with other contents",
+            IndexProblem.BelowFloor(got, floor) => "index.json has sequence {got}, below keys.json's index floor {floor}",
         }
     }
 }
@@ -253,14 +257,14 @@ pub fn verified_blob(release: own Release, bytes: own List<u8>) -> VerifiedBlob 
 /// 4. It lists 1 to `KEYS_MAX` keys, each under its own key ID, none with a root's key ID or
 ///    public key, and `public_key` takes each.
 /// 5. `index` is at most `INDEX_BYTES_MAX` bytes of such JSON. A listed key, unexpired, signed it
-///    as `index` for `directory`. It's a v1 index, it hasn't expired, and its sequence is above
-///    `seen.index`, or the same with the same form.
+///    as `index` for `directory`. It's a v1 index, it hasn't expired, its sequence is at least
+///    the key list's `index_floor`, and it's above `seen.index`, or the same with the same form.
 ///    When the key list's sequence is above `seen.keys` and it no longer lists `seen.index_key`,
-///    `seen.index` counts as 0: no index that key signed verifies any more, so a stolen online
-///    key that signed an index far ahead holds clients back only until the root drops it. A key
-///    is its public key, whatever its ID. After the reset any unexpired index a key in the new
-///    list signed is taken, older ones too, so a list that drops a key names no key that signed
-///    an index still unexpired, and a dropped key is never listed again (D2296).
+///    `seen.index` doesn't count, only the floor: no index that key signed verifies any more, so
+///    a stolen online key that signed an index far ahead holds clients back only until the root
+///    drops it. A key is its public key, whatever its ID. The root sets the floor of a list that
+///    drops a key above every index signed before it, so no older index a key still listed signed
+///    is taken after the reset, and a dropped key is never listed again.
 /// 6. It lists at most `RELEASES_MAX` releases and as many withdrawals. Each release entry is a
 ///    free, manually approved v1 entry a listed key, unexpired, signed as an `entry` for
 ///    `directory`. Every ID, version, SHA-256 and size is one entry-v1 allows, and no order or
@@ -276,7 +280,10 @@ pub fn verified_blob(release: own Release, bytes: own List<u8>) -> VerifiedBlob 
 ///
 /// Anything else fails, and nothing from either document should be used.
 pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, seen: Seen) -> Index ! IndexProblem {
-    let (keys_sequence, keys_sha, online, named) = try checked_keys(directory.copy(), keys, now, true, seen.copy())
+    let list = try checked_keys(directory.copy(), keys, now, true, seen.copy())
+    let keys_sequence = list.sequence
+    let named = list.keys.copy()
+    let online = list.online.copy()
 
     let i = try document(index, INDEX_BYTES_MAX, "index.json")
     try signed_by(i, online, expect(directory, DocType.Index), now, String("index.json"))
@@ -285,10 +292,11 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
         fail IndexProblem.Expired(String("index.json"), expires)
     }
     let index_sha = try digest(i, "index.json")
+    if sequence < list.index_floor {
+        fail IndexProblem.BelowFloor(sequence, list.index_floor)
+    }
     let dropped = keys_sequence > seen.keys and not seen.index_key.is_empty() and not lists(named.copy(), seen.index_key.copy())
-    if dropped {
-        try forward("index.json", sequence, index_sha.copy(), 0, String())
-    } else {
+    if not dropped {
         try forward("index.json", sequence, index_sha.copy(), seen.index, seen.index_sha256.copy())
     }
     let index_key = try signing_key(i, named)
@@ -331,21 +339,38 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
         digests.insert(sha.copy())
         withdrawn.push(Withdrawn { order: order, id: id, version: version, sha256: sha })
     }
-    let now_seen = Seen { keys: keys_sequence, keys_sha256: keys_sha, index: sequence, index_sha256: index_sha, index_key: index_key }
+    let now_seen = Seen { keys: keys_sequence, keys_sha256: list.sha256.copy(), index: sequence, index_sha256: index_sha, index_key: index_key }
     return Index { sequence: sequence, keys_sequence: keys_sequence, issued: issued, expires: expires, releases: releases, withdrawn: withdrawn, seen: now_seen }
 }
 
-/// The sequence of `keys`, a key list as `directory` published it, once steps 1 to 4 of
-/// `verify_text` hold for it with nothing seen before, but for its expiry: a key tool reads the
-/// last list it published, which may have expired, to number the next one.
-pub fn published_keys_sequence(directory: Directory, keys: String, now: i64) -> i64 ! IndexProblem {
-    let (sequence, _, _, _) = try checked_keys(directory, keys, now, false, Seen {})
-    return sequence
+/// A key list as its root published it: what a key tool numbers and checks the next one from.
+pub struct PublishedKeys {
+    pub sequence: i64
+    pub index_floor: i64
+    /// Its online keys, as listed.
+    pub keys: List<TrustedKey>
 }
 
-// Steps 1 to 4 of `verify_text`, the list's expiry only when `expiry`: its sequence, the
-// SHA-256 of its RFC 8785 form and its online keys, as a set and as listed.
-fn checked_keys(directory: Directory, keys: String, now: i64, expiry: bool, seen: Seen) -> (i64, String, KeySet, List<TrustedKey>) ! IndexProblem {
+/// `keys`, a key list as `directory` published it, once steps 1 to 4 of `verify_text` hold for
+/// it with nothing seen before, but for its expiry: a key tool reads the last list it published,
+/// which may have expired, to number the next one.
+pub fn published_keys(directory: Directory, keys: String, now: i64) -> PublishedKeys ! IndexProblem {
+    let list = try checked_keys(directory, keys, now, false, Seen {})
+    return PublishedKeys { sequence: list.sequence, index_floor: list.index_floor, keys: list.keys }
+}
+
+// A key list that steps 1 to 4 of `verify_text` hold for.
+struct CheckedKeys {
+    sequence: i64
+    // The SHA-256 of its RFC 8785 form, as lowercase hex.
+    sha256: String
+    index_floor: i64
+    online: KeySet
+    keys: List<TrustedKey>
+}
+
+// Steps 1 to 4 of `verify_text`, the list's expiry only when `expiry`.
+fn checked_keys(directory: Directory, keys: String, now: i64, expiry: bool, seen: Seen) -> CheckedKeys ! IndexProblem {
     if directory.roots.is_empty() {
         fail IndexProblem.NoRoots
     }
@@ -355,11 +380,12 @@ fn checked_keys(directory: Directory, keys: String, now: i64, expiry: bool, seen
     }
     let k = try document(keys, KEYS_BYTES_MAX, "keys.json")
     try signed_by(k, roots, expect(directory.copy(), DocType.Keys), now, String("keys.json"))
-    try members(k, ["schema_version", "sequence", "issued", "expires", "keys", "signature"].to_list(), String("keys.json"))
+    try members(k, ["schema_version", "sequence", "issued", "expires", "index_floor", "keys", "signature"].to_list(), String("keys.json"))
     let (sequence, _, expires) = try header(k, "keys.json")
     if expiry and now > expires {
         fail IndexProblem.Expired(String("keys.json"), expires)
     }
+    let index_floor = positive(k, "index_floor") else fail malformed("keys.json has no index floor")
     let sha = try digest(k, "keys.json")
     try forward("keys.json", sequence, sha.copy(), seen.keys, seen.keys_sha256.copy())
     let listed = try listed_keys(k, directory.roots)
@@ -367,7 +393,7 @@ fn checked_keys(directory: Directory, keys: String, now: i64, expiry: bool, seen
         ok(s) => s,
         err(e) => fail malformed("keys.json: {e}"),
     }
-    return (sequence, sha, online, listed)
+    return CheckedKeys { sequence: sequence, sha256: sha, index_floor: index_floor, online: online, keys: listed }
 }
 
 // Whether `listed` has the public key `public`, in lowercase hex.
@@ -607,8 +633,9 @@ fn dotted(text: String) -> bool {
     return true
 }
 
-/// A v1 key list naming `keys`, unsigned. Every key needs `not_after`.
-pub fn key_list(sequence: i64, issued: i64, expires: i64, keys: List<TrustedKey>) -> Json {
+/// A v1 key list naming `keys`, with no index below `index_floor`, unsigned. Every key needs
+/// `not_after`.
+pub fn key_list(sequence: i64, issued: i64, expires: i64, index_floor: i64, keys: List<TrustedKey>) -> Json {
     var items: List<Json> = []
     for k in keys {
         var m = LinkedMap<String, Json>()
@@ -622,6 +649,7 @@ pub fn key_list(sequence: i64, issued: i64, expires: i64, keys: List<TrustedKey>
     doc.insert(String("sequence"), Json.Int(sequence))
     doc.insert(String("issued"), Json.Int(issued))
     doc.insert(String("expires"), Json.Int(expires))
+    doc.insert(String("index_floor"), Json.Int(index_floor))
     doc.insert(String("keys"), Json.Array(items))
     return Json.Object(doc)
 }
