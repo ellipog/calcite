@@ -106,7 +106,7 @@ Returns 0 on success.
 
 ## entity_damage
 
-Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/damage` deals it. Returns `wrong_phase` in `sense` and `unsupported` elsewhere.
+Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/damage` deals it. No player is credited with the damage, so an attacker that is a player, or a tame animal or horse with an owner, returns `bad_argument`. Returns `wrong_phase` in `sense` and `unsupported` elsewhere.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -121,7 +121,7 @@ int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, ui
 | `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
 | `amount` | `f32` | The damage, before armor: finite and at least 0. |
 | `source` | [`handle:registry_entry`](README.md#handles) | The damage type. |
-| `attacker` | [`handle:entity`](README.md#handles) | The attacking entity, in this region, or null. May be the null handle. |
+| `attacker` | [`handle:entity`](README.md#handles) | The attacking mob, in this region, or null: not a player, nor a tame animal or horse with an owner. May be the null handle. |
 
 Returns 0 on success.
 
@@ -281,7 +281,7 @@ Returns 0 on success.
 
 ## mob_set_target
 
-Orders the acting mob in `mob_ai`'s `act` to take up a target, as a target goal does, or to drop the one it has. A target it can't attack, such as a dead mob or a player in creative or spectator mode, leaves it with none. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+Orders the acting mob in `mob_ai`'s `act` to take up a target, as a target goal does, or to drop the one it has. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -300,7 +300,7 @@ Returns 0 on success.
 
 ## mob_attack
 
-Orders the acting mob in `mob_ai`'s `act` to hit an entity, as a melee goal does: when it thinks, if the entity is alive, within its reach and in its sight, it swings and deals its attack. A dead entity or a player in creative or spectator mode isn't hit. Nothing paces the hits, so the plugin sets the cooldown. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+Orders the acting mob in `mob_ai`'s `act` to hit an entity, as a melee goal does: when it thinks, if the entity is within its reach and in its sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such as a dead one or a player in creative mode, isn't hit. Nothing paces the hits, so the plugin sets the cooldown. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

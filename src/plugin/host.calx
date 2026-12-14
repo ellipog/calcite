@@ -165,6 +165,9 @@ pub const MAX_MOB_SPEED: f64 = 10.0
 pub struct MobView {
     pub snapshot: EntitySnapshot
     pub region: u32
+    /// Whether it's a tame animal or a horse with an owner, which no `entity_damage` names as the
+    /// attacker (CAL-1799).
+    pub owned: bool = false
 }
 
 /// A `mob_ai` call: the mob it's for and what it may read (CAL-1568).
@@ -173,12 +176,24 @@ pub struct MobCall {
     pub entity: u64
     /// Whether this is `act`, which gives orders, not `sense`, which only reads.
     pub acting: bool
-    /// The acting mob as it is now, in `act`.
+    /// The acting mob as it is now, in `act`, and whether it has an owner then.
     pub live: EntitySnapshot = EntitySnapshot {}
+    pub owned: bool = false
     /// The seed of the call's `random_u64`.
     pub seed: u64
-    /// The world's mobs as they were when the tick's `sense` calls began, in tick order.
+    /// The world's mobs as they were when the tick's `sense` calls began, in tick order, and where
+    /// each is among them by its handle (CAL-1799).
     pub mobs: Shared<List<MobView>>
+    pub index: Shared<Map<u64, usize>>
+}
+
+impl MobCall {
+    /// The mob with the handle `entity` as the tick's `sense` calls began, none for one that
+    /// wasn't there (CAL-1799).
+    pub fn view(self, entity: u64) -> MobView? {
+        let at = self.index.value.get(entity) else return none
+        return some(self.mobs.value[at])
+    }
 }
 
 pub struct EventCall {
@@ -951,25 +966,24 @@ impl CoreHost {
     }
 
     // The entity ID of `other`, a mob or player in the region of the `mob_ai` `act` for the mob
-    // `entity`, as the tick's `sense` calls began; the acting mob itself only where `itself`. A
-    // call that isn't that `act` fails as `order` says, with `outside` outside `mob_ai`
-    // (CAL-1799).
-    fn order_entity(self, entity: AbiHandle, other: AbiHandle, outside: i32, itself: bool) -> i32 ! i32 {
+    // `entity`, as the tick's `sense` calls began; the acting mob itself only where `itself`. An
+    // `attacker` is a mob with no owner, as no plugin hurts anything in a player's name. A call
+    // that isn't that `act` fails as `order` says, with `outside` outside `mob_ai` (CAL-1799).
+    fn order_entity(self, entity: AbiHandle, other: AbiHandle, outside: i32, itself: bool, attacker: bool = false) -> i32 ! i32 {
         let (call, region, region_world) = self.mob_call() else fail outside
         if not call.acting { fail STATUS_WRONG_PHASE }
         if entity.raw != call.entity { fail STATUS_DENIED }
         if other.raw == call.entity {
-            if not itself { fail STATUS_BAD_ARGUMENT }
+            if not itself or (attacker and call.owned) { fail STATUS_BAD_ARGUMENT }
             return i32.wrap(other.index())
         }
         if other.generation() == MOB_HANDLE_GENERATION {
-            for v in call.mobs.value {
-                if v.snapshot.entity != other.raw { continue }
-                if region == 0 or v.region != region { fail STATUS_OUT_OF_REGION }
-                return i32.wrap(other.index())
-            }
-            fail STATUS_STALE_HANDLE
+            let v = call.view(other.raw) else fail STATUS_STALE_HANDLE
+            if region == 0 or v.region != region { fail STATUS_OUT_OF_REGION }
+            if attacker and v.owned { fail STATUS_BAD_ARGUMENT }
+            return i32.wrap(other.index())
         }
+        if attacker { fail STATUS_BAD_ARGUMENT }
         let online = self.directory() else fail STATUS_STALE_HANDLE
         for p in online.value {
             if p.snapshot.entity == 0 or p.snapshot.entity != other.raw { continue }
@@ -1433,13 +1447,10 @@ impl HostV1 for CoreHost {
                 out = call.live
                 return STATUS_OK
             }
-            for v in call.mobs.value {
-                if v.snapshot.entity != entity.raw { continue }
-                if region == 0 or v.region != region { return STATUS_OUT_OF_REGION }
-                out = v.snapshot
-                return STATUS_OK
-            }
-            return STATUS_STALE_HANDLE
+            let v = call.view(entity.raw) else return STATUS_STALE_HANDLE
+            if region == 0 or v.region != region { return STATUS_OUT_OF_REGION }
+            out = v.snapshot
+            return STATUS_OK
         }
         let online = self.directory() else return STATUS_UNSUPPORTED
         for p in online.value {
@@ -1522,7 +1533,7 @@ impl HostV1 for CoreHost {
     fn entity_damage(mut self, ctx: CtxToken, entity: AbiHandle, amount: f32, source: AbiHandle, attacker: AbiHandle) -> i32 {
         var by: i32? = none
         if not attacker.is_null() {
-            by = some(match self.order_entity(entity, attacker, STATUS_UNSUPPORTED, true) { ok(v) => v, err(e) => return e })
+            by = some(match self.order_entity(entity, attacker, STATUS_UNSUPPORTED, true, true) { ok(v) => v, err(e) => return e })
         }
         let name = self.entry_name(source, REGISTRY_DAMAGE_TYPE)
         let valid = name != none and amount.is_finite() and amount >= 0.0f32

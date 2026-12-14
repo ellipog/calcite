@@ -840,8 +840,10 @@ CALCITE_V1_IMPORT("entity_teleport") int32_t calcite_v1_entity_teleport(uint64_t
  */
 CALCITE_V1_IMPORT("entity_set_velocity") int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
 /* Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s
- * `act` for the acting mob, applied as the call returns, as `/damage` deals it. Returns
- * `wrong_phase` in `sense` and `unsupported` elsewhere. (ID 45)
+ * `act` for the acting mob, applied as the call returns, as `/damage` deals it. No player is
+ * credited with the damage, so an attacker that is a player, or a tame animal or horse with an
+ * owner, returns `bad_argument`. Returns `wrong_phase` in `sense` and `unsupported` elsewhere. (ID
+ * 45)
  */
 CALCITE_V1_IMPORT("entity_damage") int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
 /* Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the acting
@@ -1141,16 +1143,16 @@ CALCITE_V1_IMPORT("mob_stop") int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t
  */
 CALCITE_V1_IMPORT("mob_look_at") int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
 /* Orders the acting mob in `mob_ai`'s `act` to take up a target, as a target goal does, or to drop
- * the one it has. A target it can't attack, such as a dead mob or a player in creative or
- * spectator mode, leaves it with none. Returns `wrong_phase` in `sense` and `denied` elsewhere or
- * for another mob. (ID 150)
+ * the one it has. A target it can't attack leaves it with none: a dead entity, a player in
+ * creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner.
+ * Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob. (ID 150)
  */
 CALCITE_V1_IMPORT("mob_set_target") int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target);
 /* Orders the acting mob in `mob_ai`'s `act` to hit an entity, as a melee goal does: when it
- * thinks, if the entity is alive, within its reach and in its sight, it swings and deals its
- * attack. A dead entity or a player in creative or spectator mode isn't hit. Nothing paces the
- * hits, so the plugin sets the cooldown. Returns `wrong_phase` in `sense` and `denied` elsewhere
- * or for another mob. (ID 151)
+ * thinks, if the entity is within its reach and in its sight, it swings and deals its attack. An
+ * entity `mob_set_target` would leave it without, such as a dead one or a player in creative mode,
+ * isn't hit. Nothing paces the hits, so the plugin sets the cooldown. Returns `wrong_phase` in
+ * `sense` and `denied` elsewhere or for another mob. (ID 151)
  */
 CALCITE_V1_IMPORT("mob_attack") int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 /* Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied

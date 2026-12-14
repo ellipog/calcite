@@ -114,13 +114,15 @@ Las órdenes, todas sobre el propio mob:
 | `mob_navigate` o `mob_stop` | Camina hasta un punto, o abandona su ruta. | Donde se habrían ejecutado sus metas. |
 | `mob_look_at` | Gira la cabeza hacia un punto. | Donde se habrían ejecutado sus metas. |
 | `entity_set_velocity` | Fija su movimiento. | Donde se habrían ejecutado sus metas. |
-| `mob_set_target` | Toma un objetivo, o lo suelta. Un objetivo al que no puede atacar, como un jugador en modo creativo, lo deja sin ninguno. | Donde se habrían ejecutado sus metas. |
-| `mob_attack` | Golpea a una entidad viva, a su alcance y a la vista, como hace una meta cuerpo a cuerpo. El host no añade espera entre golpes. | Donde se habrían ejecutado sus metas. |
-| `entity_damage` | Lo daña como hace `/damage`, por el atacante si se indica uno. | Al volver la llamada. |
+| `mob_set_target` | Toma un objetivo, o lo suelta. Un objetivo al que no puede atacar lo deja sin ninguno: una entidad muerta, un jugador en modo creativo o espectador, un ghast, uno al que un gólem de hierro no ataca, o el dueño de un mob domesticado. | Donde se habrían ejecutado sus metas. |
+| `mob_attack` | Golpea a una entidad que podría tomar como objetivo, a su alcance y a la vista, como hace una meta cuerpo a cuerpo. El host no añade espera entre golpes. | Donde se habrían ejecutado sus metas. |
+| `entity_damage` | Lo daña como hace `/damage`, por el mob atacante si se indica uno. | Al volver la llamada. |
 | `entity_heal` | Lo cura. | Al volver la llamada. |
 | `entity_add_effect` o `entity_remove_effect` | Le da un efecto como hace `/effect give`, o se lo quita. Cada efecto es un tipo propio. | Al volver la llamada. |
 
-Las órdenes que se aplican al volver la llamada van en el orden de sus últimas llamadas. Un objetivo o atacante es un mob o jugador de la región: uno de otra región da `out_of_region`, uno que ya no está da `stale_handle`, y el propio mob como objetivo da `bad_argument`.
+Las órdenes que se aplican al volver la llamada van en el orden de sus últimas llamadas, y cuando una mata al mob las demás no hacen nada. Un objetivo o atacante es un mob o jugador de la región: uno de otra región da `out_of_region`, uno que ya no está da `stale_handle`, y el propio mob como objetivo da `bad_argument`. A ningún jugador se le atribuye el daño de un plugin, así que un atacante que sea un jugador, o un animal domesticado o caballo con dueño, da `bad_argument`.
+
+Cuando ningún plugin reclama ya un tipo, u otro plugin se queda con él, sus mobs sueltan el objetivo que el plugin les dio. Los efectos que dio un plugin persisten, como los deja `/effect give`.
 
 ## Proveedores {#providers}
 

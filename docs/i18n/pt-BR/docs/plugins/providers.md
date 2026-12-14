@@ -114,13 +114,15 @@ As ordens, todas no próprio mob:
 | `mob_navigate` ou `mob_stop` | Anda até um ponto, ou abandona o caminho. | Onde as metas dele rodariam. |
 | `mob_look_at` | Vira a cabeça para um ponto. | Onde as metas dele rodariam. |
 | `entity_set_velocity` | Define o movimento dele. | Onde as metas dele rodariam. |
-| `mob_set_target` | Assume um alvo, ou o larga. Um alvo que ele não pode atacar, como um jogador no modo criativo, o deixa sem nenhum. | Onde as metas dele rodariam. |
-| `mob_attack` | Golpeia uma entidade viva, ao alcance e à vista, como uma meta corpo a corpo faz. O host não acrescenta espera entre golpes. | Onde as metas dele rodariam. |
-| `entity_damage` | Causa dano a ele como `/damage` faz, pelo atacante se houver um. | Quando a chamada retorna. |
+| `mob_set_target` | Assume um alvo, ou o larga. Um alvo que ele não pode atacar o deixa sem nenhum: uma entidade morta, um jogador no modo criativo ou espectador, um ghast, um que um golem de ferro não ataca, ou o dono de um mob domesticado. | Onde as metas dele rodariam. |
+| `mob_attack` | Golpeia uma entidade que ele poderia tomar como alvo, ao alcance e à vista, como uma meta corpo a corpo faz. O host não acrescenta espera entre golpes. | Onde as metas dele rodariam. |
+| `entity_damage` | Causa dano a ele como `/damage` faz, pelo mob atacante se houver um. | Quando a chamada retorna. |
 | `entity_heal` | Cura o mob. | Quando a chamada retorna. |
 | `entity_add_effect` ou `entity_remove_effect` | Dá a ele um efeito como `/effect give` faz, ou tira um. Cada efeito é um tipo próprio. | Quando a chamada retorna. |
 
-As ordens aplicadas quando a chamada retorna seguem a ordem das últimas chamadas delas. Um alvo ou atacante é um mob ou jogador da região: um de outra região dá `out_of_region`, um que sumiu dá `stale_handle`, e o próprio mob como alvo dá `bad_argument`.
+As ordens aplicadas quando a chamada retorna seguem a ordem das últimas chamadas delas, e depois que uma mata o mob as demais não fazem nada. Um alvo ou atacante é um mob ou jogador da região: um de outra região dá `out_of_region`, um que sumiu dá `stale_handle`, e o próprio mob como alvo dá `bad_argument`. Nenhum jogador recebe crédito pelo dano de um plugin, então um atacante que seja um jogador, ou um animal domesticado ou cavalo com dono, dá `bad_argument`.
+
+Quando nenhum plugin reivindica mais um tipo, ou outro plugin o assume, os mobs dele largam o alvo que o plugin deu a eles. Os efeitos que um plugin deu persistem, como `/effect give` os deixa.
 
 ## Provedores {#providers}
 

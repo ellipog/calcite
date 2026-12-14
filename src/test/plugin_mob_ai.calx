@@ -366,9 +366,11 @@ fn act(ctx: u64, me: EntitySnapshot, input: List<u8>, generic: u64, glowing: u64
         if abi.entity_add_effect(ctx, me.entity, glowing, 1, 3, 0) != STATUS_OK { return -91 }
     }
     if me.flags & 8 != 0 {
-        // The zombie the test sets on fire kills itself, and the heal after comes too late.
+        // The zombie the test sets on fire kills itself, and the heal and glow after come too
+        // late.
         if abi.entity_damage(ctx, me.entity, 1000.0f32, generic, 0) != STATUS_OK { return -100 }
         if abi.entity_heal(ctx, me.entity, 5.0f32) != STATUS_OK { return -101 }
+        if abi.entity_add_effect(ctx, me.entity, glowing, -1, 0, 6) != STATUS_OK { return -102 }
         return abi.log(ctx, LOG_LEVEL_INFO, "doomed")
     }
     var health = -1
@@ -405,6 +407,83 @@ fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
     if op == PROVIDER_MOB_AI_OP_SENSE { return sense(ctx, me, generic, glowing) }
     if op == PROVIDER_MOB_AI_OP_ACT { return act(ctx, me, input, generic, glowing) }
     return -67
+}
+"#
+
+// Claims the zombie's AI (CAL-1799) for zombies the test stands in bands 8 blocks wide along z,
+// each with the mob summoned next, its entity handle one more, as its other, and logs its band and
+// what its calls returned each `act`. Bands 0 to 2 attack their pigs every tick: one 6 blocks off,
+// one in reach behind a wall, and one in reach, dead or alive. Band 3 targets the player it finds,
+// or the one it found last, kept as session data, and names them as its attacker. Band 4 targets,
+// attacks and names as attacker a pig in another region, bands 5 and 6 name a tame wolf, and a pig
+// in the nether, as attacker, and band 7 targets a ghast.
+const REACHER: str = #"
+import calcite.abi
+import calcite.{BlockBox, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, REGISTRY_DAMAGE_TYPE, STATUS_OK}
+import calcite.kit.{recall, remember}
+import std.bytes.{u32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut h)
+}
+
+// The first player within 16 blocks of `me`, 0 for none.
+fn player_near(ctx: u64, me: EntitySnapshot) -> u64 {
+    var world = 0u64
+    if abi.world_by_name(ctx, String("minecraft:overworld"), mut world) != STATUS_OK { return 0 }
+    let (x, y, z) = (i32.saturate(me.x.floor()), i32.saturate(me.y.floor()), i32.saturate(me.z.floor()))
+    let box = BlockBox { min_x: x - 16, min_y: y - 4, min_z: z - 16, max_x: x + 16, max_y: y + 4, max_z: z + 16 }
+    var found = List<u8>()
+    if abi.entities_in_box(ctx, world, box.encode(), mut found) < 0 { return 0 }
+    let seen = EntitySnapshot.decode_all(found) else return 0
+    for s in seen {
+        if s.flags & 128 != 0 { return s.entity }
+    }
+    return 0
+}
+
+fn act(ctx: u64, me: EntitySnapshot, generic: u64) -> i32 {
+    let band = i32.saturate(me.z.floor()) / 8
+    let other = me.entity + 1
+    if band <= 2 {
+        return abi.log(ctx, LOG_LEVEL_INFO, "{band} {abi.mob_attack(ctx, me.entity, other)}")
+    }
+    if band == 3 {
+        var player = player_near(ctx, me)
+        if player != 0 {
+            if let err(_) = remember(ctx, String("player"), player) { return -2 }
+        } else {
+            player = recall(ctx, String("player")) ?? 0
+        }
+        let target = abi.mob_set_target(ctx, me.entity, player)
+        let hurt = abi.entity_damage(ctx, me.entity, 0.0f32, generic, player)
+        return abi.log(ctx, LOG_LEVEL_INFO, "3 {target} {hurt}")
+    }
+    if band == 4 {
+        let hit = abi.mob_attack(ctx, me.entity, other)
+        let target = abi.mob_set_target(ctx, me.entity, other)
+        let hurt = abi.entity_damage(ctx, me.entity, 0.0f32, generic, other)
+        return abi.log(ctx, LOG_LEVEL_INFO, "4 {hit} {target} {hurt}")
+    }
+    if band == 7 {
+        return abi.log(ctx, LOG_LEVEL_INFO, "7 {abi.mob_set_target(ctx, me.entity, other)}")
+    }
+    return abi.log(ctx, LOG_LEVEL_INFO, "{band} {abi.entity_damage(ctx, me.entity, 0.0f32, generic, other)}")
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -1 }
+    let me = EntitySnapshot.read(input, 4)
+    let op = u32_le(input, 0)
+    if op == PROVIDER_MOB_AI_OP_SENSE { return 0 }
+    if op != PROVIDER_MOB_AI_OP_ACT { return -3 }
+    var generic = 0u64
+    if abi.id_resolve(ctx, REGISTRY_DAMAGE_TYPE, String("minecraft:generic"), mut generic) != STATUS_OK { return -4 }
+    return act(ctx, me, generic)
 }
 "#
 
@@ -453,7 +532,8 @@ fn build_all(dir: String, calx: String, plugins: String) {
     build(dir.copy(), calx.copy(), "faulty", "faulty", source(RIVAL, [("@PRIORITY@", "5"), ("@RESULT@", "-1")]), faulty)
     build(dir.copy(), calx.copy(), "limits", "limits", String(LIMITS), join(plugins.copy(), "limits"))
     build(dir.copy(), calx.copy(), "mortal", "mortal", String(MORTAL), join(plugins.copy(), "mortal"))
-    build(dir, calx, "brawler", "brawler", String(BRAWLER), join(plugins, "brawler"))
+    build(dir.copy(), calx.copy(), "brawler", "brawler", String(BRAWLER), join(plugins.copy(), "brawler"))
+    build(dir, calx, "reacher", "reacher", String(REACHER), join(plugins, "reacher"))
 }
 
 // Every species with a brain is one no plugin may claim, and the only others are the dragon,
@@ -519,7 +599,7 @@ fn mob_host(dir: String, plugins: String, name: str, tick_ms: i32, fault_limit: 
     copy_dir_all(plugins, folder.copy())!
     var settings = Settings {
         dir: folder, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir.copy(), "universe-{name}"),
-        trusted: ["herd", "idle", "rival", "faulty", "limits", "mortal", "brawler"], fault_limit: fault_limit, terrain_inputs: inputs, replays: replays,
+        trusted: ["herd", "idle", "rival", "faulty", "limits", "mortal", "brawler", "reacher"], fault_limit: fault_limit, terrain_inputs: inputs, replays: replays,
     }
     settings.budgets.tick_ms = tick_ms
     return PluginHost.start(settings, [])
@@ -906,6 +986,7 @@ fn brawl(v: Vanilla, dir: String, plugins: String) {
     }
     assert(zombie >= 0 and pig >= 0 and doomed >= 0, "the brawl's mobs weren't summoned")
     var targeted = 0
+    var dying = 0
     for _ in 0..80 {
         rig.tick()
         let target = rig.server.mob_target(0, zombie)
@@ -914,7 +995,15 @@ fn brawl(v: Vanilla, dir: String, plugins: String) {
         } else {
             assert(target == none, "the zombie targeted {target}, not the pig {pig}")
         }
+        // The zombie that killed itself, as it dies, with no glow given after its death blow.
+        if let (_, health, _, _) = rig.server.living_turn(0, doomed) {
+            if health <= 0.0f32 {
+                dying += 1
+                assert(not rig.server.mob_has_effect(0, doomed, String("glowing")), "the zombie that killed itself glows")
+            }
+        }
     }
+    assert(dying >= 10, "the zombie that killed itself was seen dying {dying} times")
     // Dead and gone, its death animation over.
     for (p, _, _, _, _) in rig.server.entity_turns(0) {
         assert(p.id != doomed, "the zombie that killed itself is still there")
@@ -956,6 +1045,253 @@ fn brawl(v: Vanilla, dir: String, plugins: String) {
     assert(pig_hit and pig_dead, "the pig was hit {pig_hit} and died {pig_dead}")
     assert(targeted >= 20, "the zombie targeted the pig for {targeted} ticks")
     assert(dooms == 1, "the zombie that killed itself acted {dooms} times")
+}
+
+// What the plugin host said in the tick `tick`, kept in `notices`, and the reacher's log lines
+// among it, by that tick, in `lines`.
+fn heard(rig: mut Rig, tick: i32, lines: mut List<(i32, String)>, notices: mut List<Notice>) {
+    let d = mut rig.server.driver else return
+    let taken = d.host.take_notices()
+    for n in taken {
+        if let Notice.Log(from, _, text) = n {
+            if from == "reacher" { lines.push((tick, text.copy())) }
+        }
+    }
+    notices.extend(taken)
+}
+
+// The reacher's log lines for `band`, each "{tick} {rest of the line}".
+fn band_lines(lines: List<(i32, String)>, band: str) -> List<String> {
+    var out = List<String>()
+    for (tick, line) in lines {
+        let words = line.split_whitespace()
+        if words.len() >= 2 and words[0] == band {
+            out.push("{tick} {line.trim_prefix(band).trim()}")
+        }
+    }
+    return out
+}
+
+// What the reacher's calls may do and its zombies may hit (CAL-1799), a zombie a band 8 blocks
+// wide along z: band 0 attacks a pig 6 blocks off every tick, never navigating, and band 1 one in
+// reach behind a wall, neither ever hurt; band 2 kills one in reach and goes on attacking its
+// body, with no swing at it after its death; band 3 targets a player in creative mode, who it
+// never takes as its target, then in survival, who it does, then in another region and in the
+// nether, then back, and drops them as the reacher's claim ends; band 4 a pig in another region,
+// bands 5 and 6 name a tame wolf, and a pig in the nether, as their attacker, and band 7 targets a
+// ghast, which it never takes. No player, nor tame mob with an owner, may be an attacker.
+fn reach(v: Vanilla, dir: String, plugins: String) {
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-reacher"))
+    let port = server.listen("127.0.0.1", 0)!
+    var host = mob_host(dir, join(plugins, "reacher"), "reacher", 5000, 1000, false, false)
+    var notices = host.take_notices()
+    for n in notices {
+        if let Notice.Refused(id, problem) = n { panic("reacher: {id}: {why(problem, Locale.En)}") }
+    }
+    host.bind_registries(v.registries.copy())
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let commands = [
+        "gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "difficulty normal",
+        "forceload add -16 -16 63 63", "forceload add 1024 1024 1039 1039", "execute in minecraft:the_nether run forceload add 0 0",
+    ]
+    for c in commands {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    let c = rig.join(String("Fighter"))
+    let fighter = rig.clients[c].id
+    rig.console(String("gamemode creative Fighter"))
+    rig.console(String("tp Fighter -6.5 -60 26.5"))
+    // A wall's post, 1.5 blocks high, between band 1's zombie and pig.
+    rig.console(String("setblock 3 -60 10 minecraft:cobblestone_wall"))
+    let summons = [
+        #"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["z0"]}"#, #"summon pig 8.5 -60 2.5 {NoAI:1b,Tags:["p0"]}"#,
+        #"summon zombie 2.8 -60 10.5 {PersistenceRequired:1b,Tags:["z1"]}"#, #"summon pig 4.25 -60 10.5 {NoAI:1b,Tags:["p1"]}"#,
+        #"summon zombie 2.8 -60 18.5 {PersistenceRequired:1b,Tags:["z2"]}"#, #"summon pig 4.25 -60 18.5 {NoAI:1b,Health:1.0f,Tags:["p2"]}"#,
+        #"summon zombie 2.5 -60 26.5 {PersistenceRequired:1b,Tags:["z3"]}"#,
+        #"summon zombie 2.5 -60 34.5 {PersistenceRequired:1b,Tags:["z4"]}"#, #"summon pig 1032.5 -60 1032.5 {NoAI:1b,Tags:["p4"]}"#,
+        #"summon zombie 2.5 -60 42.5 {PersistenceRequired:1b,Tags:["z5"]}"#, #"summon wolf 6.5 -60 42.5 {NoAI:1b,Owner:[I;1,2,3,4],Tags:["w5"]}"#,
+        #"summon zombie 2.5 -60 50.5 {PersistenceRequired:1b,Tags:["z6"]}"#, #"execute in minecraft:the_nether run summon pig 0.5 128 0.5 {NoAI:1b,Tags:["p6"]}"#,
+        #"summon zombie 2.5 -60 58.5 {PersistenceRequired:1b,Tags:["z7"]}"#, #"summon ghast 8.5 -60 58.5 {NoAI:1b,PersistenceRequired:1b,Tags:["g7"]}"#,
+    ]
+    for s in summons {
+        rig.console(String(s))
+    }
+    var ids = Map<String, i32>()
+    for d in 0usize..2 {
+        for (p, _, _, _, _) in rig.server.entity_turns(d) {
+            if p.tags.is_empty() { continue }
+            ids.insert(p.tags[0].copy(), p.id)
+        }
+    }
+    let pairs = [("z0", "p0"), ("z1", "p1"), ("z2", "p2"), ("z4", "p4"), ("z5", "w5"), ("z6", "p6"), ("z7", "g7")]
+    for (z, o) in pairs {
+        let zid = ids.get(String(z)) ?? -1
+        let oid = ids.get(String(o)) ?? -1
+        assert(zid >= 0 and oid == zid + 1, "{z} is {zid} and {o} {oid}, not the next")
+    }
+    let z2 = ids.get(String("z2")) ?? -1
+    let z3 = ids.get(String("z3")) ?? -1
+    let z7 = ids.get(String("z7")) ?? -1
+    let p2 = ids.get(String("p2")) ?? -1
+    rig.clients[c].listening = true
+    var lines = List<(i32, String)>()
+    var swings = List<i32>()
+    var died: i32? = none
+    var gone: i32? = none
+    var tick = 0
+    // Band 3 targets the player in creative mode, never taken.
+    while tick < 60 {
+        rig.tick()
+        tick += 1
+        heard(mut rig, tick, mut lines, mut notices)
+        for tag in ["p0", "p1"] {
+            let id = ids.get(String(tag)) ?? -1
+            let (_, health, _, _) = rig.server.living_turn(0, id) ?? panic("{tag} is gone at tick {tick}")
+            assert(health == 10.0f32, "{tag} was hurt to {health} at tick {tick}")
+        }
+        if let (_, health, _, _) = rig.server.living_turn(0, p2) {
+            if health <= 0.0f32 and died == none { died = some(tick) }
+        } else if gone == none {
+            gone = some(tick)
+        }
+        for s in rig.clients[c].swings {
+            if s == z2 { swings.push(tick) }
+        }
+        rig.clients[c].swings.clear()
+        assert(rig.server.mob_target(0, z3) == none, "the zombie took the player in creative mode as its target at tick {tick}")
+        assert(rig.server.mob_target(0, z7) == none, "the zombie took the ghast as its target at tick {tick}")
+    }
+    let death = died ?? panic("band 2's pig never died")
+    assert(gone != none, "band 2's pig was never removed")
+    var before = 0
+    var after = List<i32>()
+    for t in swings {
+        if t <= death + 2 { before += 1 }
+        if t >= death + 3 and t <= death + 19 { after.push(t) }
+    }
+    assert(before > 0, "band 2's zombie never swung at its pig, dead at tick {death}: {swings}")
+    assert(after.is_empty(), "band 2's zombie swung at its pig's body at ticks {after}, dead at tick {death}")
+    // The player in survival mode, the control: band 3's zombie takes them as its target.
+    rig.console(String("gamemode survival Fighter"))
+    var taken = 0
+    for _ in 0..5 {
+        rig.tick()
+        tick += 1
+        heard(mut rig, tick, mut lines, mut notices)
+        if rig.server.mob_target(0, z3) == some(fighter) { taken += 1 }
+    }
+    assert(taken > 0, "band 3's zombie never took the player in survival mode as its target")
+    // In the overworld's other region, the zombie's handle for them still good, then in the
+    // nether, where they have a new one.
+    rig.console(String("gamemode creative Fighter"))
+    rig.console(String("tp Fighter 1028.5 -60 1028.5"))
+    let away_at = tick
+    for _ in 0..10 {
+        rig.tick()
+        tick += 1
+        heard(mut rig, tick, mut lines, mut notices)
+    }
+    rig.console(String("execute in minecraft:the_nether run tp Fighter 2.5 128 2.5"))
+    let nether_at = tick
+    for _ in 0..10 {
+        rig.tick()
+        tick += 1
+        heard(mut rig, tick, mut lines, mut notices)
+    }
+    // Back in survival mode, found again, then 43 blocks off, further than a zombie looks for a
+    // target, and still its target while the reacher claims it.
+    rig.console(String("execute in minecraft:overworld run tp Fighter -6.5 -60 26.5"))
+    rig.console(String("gamemode survival Fighter"))
+    let back_at = tick
+    for _ in 0..5 {
+        rig.tick()
+        tick += 1
+        heard(mut rig, tick, mut lines, mut notices)
+    }
+    rig.console(String("tp Fighter -40.5 -60 26.5"))
+    for _ in 0..5 {
+        rig.tick()
+        tick += 1
+        heard(mut rig, tick, mut lines, mut notices)
+    }
+    let back = rig.clients[c].id
+    assert(rig.server.mob_target(0, z3) == some(back), "band 3's zombie dropped the player 43 blocks off as its target")
+    // Its claim ended, the zombie drops the target the reacher gave it.
+    let ended_at = tick
+    if let d = mut rig.server.driver { d.host.shutdown() }
+    for _ in 0..3 {
+        rig.tick()
+        tick += 1
+        let target = rig.server.mob_target(0, z3)
+        assert(target == none, "band 3's zombie kept {target} as its target at tick {tick}, its claim ended at {ended_at}")
+    }
+    stopped(mut rig)
+    let faults = faults_of(notices, "reacher")
+    assert(faults.is_empty(), "the reacher faulted: {faults}")
+    for band in ["0", "1"] {
+        let got = band_lines(lines, band)
+        assert(got.len() >= 50, "band {band} acted {got.len()} times")
+        for line in got {
+            assert(line.ends_with(" 0"), "band {band}'s attack: {line}")
+        }
+    }
+    // Its body is there till 20 ticks after its death, its handle stale once it's gone, from the
+    // tick after the one its zombie acted in before its removal.
+    let removed = gone ?? -1
+    for line in band_lines(lines, "2") {
+        let words = line.split_whitespace()
+        let at = i32.parse(words[0].copy()) ?? -1
+        let want = if at <= removed { "0" } else { "-3" }
+        assert(words[1] == want, "band 2's attack at tick {at}, its pig dead at {death} and gone at {removed}: {line}")
+    }
+    var creative = 0
+    var away = 0
+    var nether = 0
+    var returned = 0
+    for line in band_lines(lines, "3") {
+        let words = line.split_whitespace()
+        let at = i32.parse(words[0].copy()) ?? -1
+        assert(words[2] == "-1", "band 3 named the player as its attacker: {line}")
+        if at <= 60 {
+            assert(words[1] == "0", "band 3's target in creative mode: {line}")
+            creative += 1
+        } else if at > away_at + 2 and at <= nether_at {
+            assert(words[1] == "-11", "band 3's target in another region: {line}")
+            away += 1
+        } else if at > nether_at + 2 and at <= back_at {
+            assert(words[1] == "-3", "band 3's target by their handle from before the nether: {line}")
+            nether += 1
+        } else if at > back_at + 2 {
+            assert(words[1] == "0", "band 3's target back in the overworld: {line}")
+            returned += 1
+        }
+    }
+    assert(creative >= 50 and away >= 5 and nether >= 5 and returned >= 5, "band 3 acted {creative} times with the player in creative mode, {away} in another region, {nether} in the nether and {returned} back")
+    let far = band_lines(lines, "4")
+    assert(not far.is_empty(), "band 4 never acted")
+    for line in far {
+        assert(line.ends_with(" -11 -11 -11"), "band 4's calls on a pig in another region: {line}")
+    }
+    let wolf = band_lines(lines, "5")
+    assert(not wolf.is_empty(), "band 5 never acted")
+    for line in wolf {
+        assert(line.ends_with(" -1"), "band 5 named a tame wolf as its attacker: {line}")
+    }
+    let ghast = band_lines(lines, "7")
+    assert(ghast.len() >= 50, "band 7 acted {ghast.len()} times")
+    for line in ghast {
+        assert(line.ends_with(" 0"), "band 7's target order: {line}")
+    }
+    let nether_pig = band_lines(lines, "6")
+    assert(not nether_pig.is_empty(), "band 6 never acted")
+    for line in nether_pig {
+        assert(line.ends_with(" -3"), "band 6 named a pig in the nether as its attacker: {line}")
+    }
 }
 
 // Which claim wins a type, and what an override in `overrides.toml` changes.
@@ -1038,6 +1374,7 @@ fn exercise(root: String) {
     limits(v, dir.copy(), plugins.copy())
     deaths(v, dir.copy(), plugins.copy())
     brawl(v, dir.copy(), plugins.copy())
+    reach(v, dir.copy(), plugins.copy())
     // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so
     // the parent removes `dir` with the rest.
     clocks(v, dir, plugins)
