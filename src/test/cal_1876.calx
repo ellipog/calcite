@@ -1,0 +1,629 @@
+/// Checks rescue journal recovery through a record store (CAL-1876, D2306). A batch the entity
+/// thread splits, with a key in it twice, is cut off by the process ending at each point of its
+/// writes, and recovery through the store gives the bytes an uninterrupted save leaves, for an
+/// instance that batches and one that doesn't. Recovery itself is cut off at each point, and the
+/// next start's recovery reaches the bytes an uninterrupted one does. A store that fails a write
+/// keeps the journal for the next start, nothing put back, and the server doesn't start; one that
+/// can't open leaves the world and the journal as they were.
+module test.cal_1876
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.entity_io.{EntityJobs}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import std.env.{variable}
+import std.fs.{append_text, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, temp_dir, walk, write}
+import std.net.{Event, Net}
+import std.process.{Command, current_exe, exit}
+import storage.region.{Compression}
+import storage.regions.{encode_tag}
+import storage.rescue.{Journal, JournalSetup, RECOVERING, Recovery, RecoveryStores, dimension_of, journal_files, recover_through, spatial_key}
+import storage.store.{DimensionStores, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
+import storage.world.{gzipped}
+import world.pos.{ChunkPos}
+
+const UUID: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
+
+// The status a child ends with where it's cut off.
+const KILLED: u8 = 77
+
+// The entity thread's log's prefix, the Overworld's.
+const LOG_PREFIX: str = "entities-minecraft_overworld"
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("cal_1876: {what}")
+    }
+}
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries {
+        m.insert(String(k), v.copy())
+    }
+    return Tag.Compound(m)
+}
+
+fn level(time: i64) -> List<u8> {
+    return gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(time))]))]))
+}
+
+fn player(health: f32) -> List<u8> {
+    let id = Uuid.parse(String(UUID)) ?? Uuid.new(0, 0)
+    return gzipped(compound([("UUID", Tag.IntArray(id.ints())), ("DataVersion", Tag.Int(DATA_VERSION)), ("Health", Tag.Float(health))]))
+}
+
+// An entity chunk at `pos` with one entity named `name`.
+fn entities_tag(pos: ChunkPos, name: str) -> Tag {
+    let at: List<i32> = [pos.x, pos.z]
+    return compound([("Position", Tag.IntArray(at)), ("DataVersion", Tag.Int(DATA_VERSION)), ("Entities", Tag.List([compound([("CustomName", Tag.Str(String(name)))])]))])
+}
+
+fn entities(pos: ChunkPos, name: str) -> List<u8> {
+    return encode_tag(entities_tag(pos, name), Compression.Deflate)
+}
+
+// A chunk at `pos` last updated at `last`, its revision `n`.
+fn chunk(pos: ChunkPos, last: i64, n: i32) -> List<u8> {
+    return encode_tag(compound([("xPos", Tag.Int(pos.x)), ("zPos", Tag.Int(pos.z)), ("LastUpdate", Tag.Long(last)), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(n))]), Compression.Deflate)
+}
+
+fn pos_at(x: i32) -> ChunkPos {
+    return ChunkPos { x: x, z: 0 }
+}
+
+// An instance that keeps each record as a file of its NBT, `<kind>/<x>.<z>.nbt` in `dir`, written
+// beside it and renamed into place, so it holds a record's old bytes or its new ones. Each call
+// that changes something, a record at a time, is added to the file `log`; the `die_at`th ends
+// the process before it's done, as a crash there would, and the `fail_at`th save or delete fails.
+// With `refuses`, it can't open.
+struct FileInstance {
+    dir: String
+    log: String
+    batch: bool
+    die_at: u32 = 0
+    fail_at: u32 = 0
+    refuses: bool = false
+    calls: u32 = 0
+    writes: u32 = 0
+}
+
+impl FileInstance {
+    fn call(mut self, what: String) {
+        self.calls += 1
+        if let err(e) = append_text(self.log.copy(), "{what}\n") {
+            panic("cal_1876: {what} in {self.dir}: {self.log} can't be added to: {e}")
+        }
+        if self.calls == self.die_at {
+            exit(KILLED)
+        }
+    }
+
+    fn file_of(self, kind: RecordKind, pos: ChunkPos) -> String {
+        return "{self.dir}/{kind.folder()}/{pos.x}.{pos.z}.nbt"
+    }
+
+    // Whether the save or delete now is the one that fails.
+    fn fails(mut self) -> bool {
+        self.writes += 1
+        return self.writes == self.fail_at
+    }
+}
+
+impl StorageInstance for FileInstance {
+    fn open(mut self, id: StoreId) -> String? {
+        self.call("open {id.world} {id.dimension}")
+        if self.refuses {
+            return some(String("the provider's disk is gone"))
+        }
+        return none
+    }
+
+    fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
+        let file = self.file_of(kind, pos)
+        if not is_file(file.copy()) {
+            return InstanceRead.Absent
+        }
+        return match read(file) {
+            ok(b) => InstanceRead.Present(b),
+            err(e) => InstanceRead.Corrupt("{e}"),
+        }
+    }
+
+    fn batches(self) -> bool {
+        return self.batch
+    }
+
+    fn save(mut self, kind: RecordKind, records: List<(ChunkPos, List<u8>)>) -> List<String?> {
+        var out = List<String?>()
+        for (pos, nbt) in records {
+            self.call("save {kind.folder()} {pos.x},{pos.z}")
+            if self.fails() {
+                out.push(some(String("no room left")))
+                continue
+            }
+            let file = self.file_of(kind, pos)
+            make_dir_all("{self.dir}/{kind.folder()}")!
+            write("{file}.tmp", nbt.copy())!
+            rename("{file}.tmp", file)!
+            out.push(none)
+        }
+        return out
+    }
+
+    fn delete(mut self, kind: RecordKind, pos: ChunkPos) -> String? {
+        self.call("delete {kind.folder()} {pos.x},{pos.z}")
+        if self.fails() {
+            return some(String("no room left"))
+        }
+        let file = self.file_of(kind, pos)
+        if is_file(file.copy()) {
+            remove_file(file)!
+        }
+        return none
+    }
+
+    // Not asked here: every chunk may be there, as a store that can't say answers.
+    fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> {
+        return [0xFFFFFFFFFFFFFFFFu64; 16]
+    }
+
+    // Not asked here.
+    fn regions(mut self, kind: RecordKind) -> List<ChunkPos> {
+        return List<ChunkPos>()
+    }
+
+    fn flush(mut self) -> String? {
+        self.call(String("flush"))
+        return none
+    }
+
+    fn close(mut self) {
+        self.call(String("close"))
+    }
+}
+
+// The stores a provider's world gives recovery: a `FileInstance` for each dimension, in `root`,
+// the first the Overworld's, `root/0`. The `die_at`th change recovery makes ends the process
+// before it's made.
+struct InstanceStores {
+    root: String
+    log: String
+    batch: bool
+    fail_at: u32 = 0
+    refuses: bool = false
+    die_at: u32 = 0
+    steps: u32 = 0
+    owners: StoreOwners
+    ids: List<String>
+    opened: List<DimensionStores>
+}
+
+fn stores_for(case: String, batch: bool) -> InstanceStores {
+    return InstanceStores { root: "{case}/store", log: "{case}/recovery-calls", batch: batch, owners: StoreOwners.new(), ids: List<String>(), opened: List<DimensionStores>() }
+}
+
+impl InstanceStores {
+    // Lets go of the kinds recovery didn't take, so each instance is flushed and closed now, not
+    // once the case's folder is gone.
+    fn let_go(mut self) {
+        self.opened = List<DimensionStores>()
+    }
+}
+
+impl RecoveryStores for InstanceStores {
+    fn store(mut self, folder: String, kind: RecordKind) -> RecordStore? ! String {
+        let dimension = dimension_of(folder.copy())
+        var found = self.ids.len()
+        for i in 0..self.ids.len() {
+            if self.ids[i] == dimension {
+                found = i
+            }
+        }
+        if found == self.ids.len() {
+            let instance = FileInstance { dir: "{self.root}/{found}", log: self.log.copy(), batch: self.batch, fail_at: self.fail_at, refuses: self.refuses }
+            let stores = try self.owners.open_instance(StoreId { world: String("world"), dimension: dimension.copy() }, instance)
+            self.ids.push(dimension)
+            self.opened.push(stores)
+        }
+        let store = self.opened[found].take(kind) else fail "the {kind.folder()} store of {folder} was taken already"
+        return some(store)
+    }
+
+    fn before_change(mut self) {
+        self.steps += 1
+        if self.steps == self.die_at {
+            exit(KILLED)
+        }
+    }
+}
+
+fn saver(case: String) -> JournalSetup {
+    return JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("0011"), started_ms: 5, prefix: String("journal") }
+}
+
+fn entity_log(case: String) -> JournalSetup {
+    return JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("0022"), started_ms: 5, prefix: String(LOG_PREFIX) }
+}
+
+// The world in `case`, its level.dat and a player as last saved, and the saver's journal begun,
+// whose header knows that level.dat.
+fn new_world(case: String) -> Journal {
+    make_dir_all("{case}/world/players/data")!
+    write("{case}/world/level.dat", level(0))!
+    write("{case}/world/players/data/{UUID}.dat", player(20.0))!
+    var lines = List<Entry>()
+    let j = Journal.open(saver(case.copy()), "{case}/world", mut lines)
+    check(lines.is_empty(), "{case}: the saver's journal opens")
+    return j
+}
+
+// Every file under `dir`, by its path in it, with its bytes, in order.
+fn tree(dir: String) -> List<(String, List<u8>)> {
+    var out = List<(String, List<u8>)>()
+    if not is_dir(dir.copy()) {
+        return out
+    }
+    for e in walk(dir.copy())! {
+        if is_file(e.path.copy()) {
+            out.push((e.path[dir.len() + 1..].copy(), read(e.path.copy())!))
+        }
+    }
+    return out
+}
+
+fn names(t: List<(String, List<u8>)>) -> String {
+    var out = String()
+    for (name, _) in t {
+        out = "{out} {name}"
+    }
+    return out
+}
+
+fn same_tree(got: List<(String, List<u8>)>, want: List<(String, List<u8>)>, what: String) {
+    check(got.len() == want.len(), "{what}: holds{names(got)}, not{names(want)}")
+    for i in 0..got.len() {
+        check(got[i].0 == want[i].0, "{what}: holds{names(got)}, not{names(want)}")
+        check(got[i].1 == want[i].1, "{what}: {got[i].0} differs")
+    }
+}
+
+// The one `applied-*` folder in the rescue folder of `case`, once recovery's done: nothing else
+// but it, no journal left and no `recovering`.
+fn applied_tree(case: String, what: String) -> List<(String, List<u8>)> {
+    let rescue = "{case}/rescue"
+    let names_in = list(rescue.copy())!
+    check(names_in.len() == 1 and names_in[0].starts_with("applied-"), "{what}: the rescue folder holds {names_in}")
+    return tree("{rescue}/{names_in[0]}")
+}
+
+fn calls_in(file: String) -> List<String> {
+    var out = List<String>()
+    if not is_file(file.copy()) {
+        return out
+    }
+    let text = read_text(file)! ?? String()
+    for line in text.split("\n") {
+        if not line.is_empty() {
+            out.push(line.copy())
+        }
+    }
+    return out
+}
+
+fn child_of(mode: str, case: String, die_at: u32, batch: bool, clear: bool) -> Command {
+    return Command.new(current_exe()).arg("cal_1876").env("CAL_1876_CHILD", String(mode)).env("CAL_1876_CASE", case).env("CAL_1876_DIE", "{die_at}").env("CAL_1876_BATCH", if batch { String("1") } else { String("0") }).env("CAL_1876_CLEAR", if clear { String("1") } else { String("0") })
+}
+
+// Runs the child, which is to end at the `die_at`th point, or not at all for 0.
+fn run_child(mode: str, case: String, die_at: u32, batch: bool, clear: bool, what: String) {
+    let out = child_of(mode, case, die_at, batch, clear).output()!
+    if die_at == 0 {
+        check(out.status.success(), "{what}: {out.status}: {out.text()}{out.error_text()}")
+    } else {
+        check(out.status.code == some(i32(KILLED)), "{what}: {out.status}, not cut off: {out.text()}{out.error_text()}")
+    }
+}
+
+fn recover_case(case: String, stores: mut InstanceStores, stamp: str, lines: mut List<Entry>) -> Recovery {
+    return recover_through("{case}/rescue", "{case}/world", String("world"), String(stamp), none, Locale.En, mut stores, mut lines)
+}
+
+// Recovers `case` through a healthy instance, which it lets go of once done.
+fn recover_healthy(case: String, batch: bool, stamp: str, what: String) -> Recovery {
+    var stores = stores_for(case.copy(), batch)
+    var lines = List<Entry>()
+    let r = recover_case(case, mut stores, stamp, mut lines)
+    stores.let_go()
+    match r {
+        Recovery.Done(_) | Recovery.Matched | Recovery.Nothing => {},
+        _ => panic("cal_1876: {what}: not recovered: {lines}"),
+    }
+    return r
+}
+
+// The child that writes the split batch, through the entity thread, as a dimension's entities
+// save it: A1, B1, then A2, or A cleared, all handed on before the thread writes any, so they're
+// one batch, which the store splits where A is named again.
+fn split_child(case: String, die_at: u32, batch: bool, clear: bool) {
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    var stores = owners.open_instance(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, FileInstance { dir: "{case}/store/0", log: "{case}/calls", batch: batch, die_at: die_at })!
+    let store = stores.take(RecordKind.Entities) else panic("cal_1876: no entity store")
+    check(stores.drain_rest().is_empty(), String("the other kinds drain"))
+    var jobs = EntityJobs.entities_with_store(store, Compression.Deflate, net.waker()!, false)
+    jobs.journal(entity_log(case.copy()), String("entities"))
+    check(jobs.seal() == none, String("the thread seals"))
+    jobs.write_at(pos_at(0), some(entities_tag(pos_at(0), "a1")), 10)
+    jobs.write_at(pos_at(1), some(entities_tag(pos_at(1), "b1")), 10)
+    if clear {
+        jobs.write_at(pos_at(0), none, 10)
+    } else {
+        jobs.write_at(pos_at(0), some(entities_tag(pos_at(0), "a2")), 11)
+    }
+    jobs.unseal()
+    jobs.flush()
+    jobs.close()
+    var events = List<Event>()
+    for _ in 0..500 {
+        _ = jobs.take_done()
+        if jobs.closing() == 0 {
+            return
+        }
+        net.poll(20, mut events)
+    }
+    panic("cal_1876: the entity thread never closed")
+}
+
+// The split batch cut off at each point of its writes, for an instance that batches and one that
+// doesn't, A written again and A cleared: recovery through the store gives the bytes the whole
+// save left, and at least one cut left the store with A's first revision before it did.
+fn split_batches(dir: String) {
+    for batch in [true, false] {
+        for clear in [false, true] {
+            let tag = "split-{if batch { "batched" } else { "single" }}-{if clear { "cleared" } else { "again" }}"
+            let whole = "{dir}/{tag}-whole"
+            _ = new_world(whole.copy())
+            run_child("split", whole.copy(), 0, batch, clear, "{tag}: the whole save")
+            let want = tree("{whole}/store")
+            let calls = calls_in("{whole}/calls")
+            check(calls.len() == 6, "{tag}: the whole save's calls: {calls}")
+            let a_file = String("0/entities/0.0.nbt")
+            var a_want: List<u8>? = none
+            for (name, bytes) in want {
+                if name == a_file {
+                    a_want = some(bytes.copy())
+                }
+            }
+            check((a_want == none) == clear and names(want).contains("0/entities/1.0.nbt"), "{tag}: the whole save holds{names(want)}")
+            // The journal the whole save left changes nothing.
+            let r = recover_healthy(whole.copy(), batch, "2026-12-14_09-00-00", "{tag}: the whole save")
+            check(r == Recovery.Matched, "{tag}: the whole save's journal matched")
+            same_tree(tree("{whole}/store"), want, "{tag}: the whole save, recovered")
+            remove_dir_all(whole)!
+            var first_revisions = 0
+            for k in 1..calls.len() + 1 {
+                let case = "{dir}/{tag}-{k}"
+                _ = new_world(case.copy())
+                run_child("split", case.copy(), u32.wrap(k), batch, clear, "{tag}: cut off at call {k}, {calls[k - 1]}")
+                let a_now = "{case}/store/{a_file}"
+                if is_file(a_now.copy()) and some(read(a_now.copy())!) != a_want {
+                    first_revisions += 1
+                }
+                _ = recover_healthy(case.copy(), batch, "2026-12-14_09-00-01", "{tag}: cut off at call {k}")
+                same_tree(tree("{case}/store"), want, "{tag}: cut off at call {k}, {calls[k - 1]}, then recovered")
+                remove_dir_all(case)!
+            }
+            check(first_revisions > 0, "{tag}: no cut left A's first revision")
+        }
+    }
+}
+
+// A provider's world cut off in the split batch after A1 and B1 were saved, not A2: the saver's
+// journal holds level.dat, the player and the chunk E as of tick 10, and the entity thread's log
+// the batch, with D cleared. The store holds E as of tick 5, and C, which the journal doesn't
+// name.
+fn cut_world(case: String) {
+    var j = new_world(case.copy())
+    var lines = List<Entry>()
+    j.add(10, [(String("level.dat"), 10u64, level(10)), ("players/data/{UUID}.dat", 10u64, player(12.0)), (spatial_key(String("region"), pos_at(5)), 10u64, chunk(pos_at(5), 10, 2))], mut lines)
+    var log = Journal.open(entity_log(case.copy()), String(), mut lines)
+    let ents = String("entities")
+    log.add(11, [(spatial_key(ents, pos_at(0)), 10u64, entities(pos_at(0), "a1")), (spatial_key(ents, pos_at(1)), 10u64, entities(pos_at(1), "b1")), (spatial_key(ents, pos_at(0)), 11u64, entities(pos_at(0), "a2")), (spatial_key(ents, pos_at(3)), 11u64, List<u8>())], mut lines)
+    check(lines.is_empty(), "{case}: the journals written")
+    var owners = StoreOwners.new()
+    var stores = owners.open_instance(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, FileInstance { dir: "{case}/store/0", log: "{case}/setup-calls", batch: true })!
+    var store = stores.take(RecordKind.Entities) else panic("cal_1876: no entity store")
+    let w = store.write([(pos_at(0), some(entities(pos_at(0), "a1"))), (pos_at(1), some(entities(pos_at(1), "b1"))), (pos_at(2), some(entities(pos_at(2), "c0"))), (pos_at(3), some(entities(pos_at(3), "d0")))], 1, mut lines)
+    check(w.all_written(), "{case}: the store as the cut left it")
+    check(store.close() == none, "{case}: the store let go")
+    var chunks = stores.take(RecordKind.Chunk) else panic("cal_1876: no chunk store")
+    check(chunks.write([(pos_at(5), some(chunk(pos_at(5), 5, 1)))], 1, mut lines).all_written(), "{case}: the chunk store as the cut left it")
+    check(chunks.close() == none, "{case}: the chunk store let go")
+}
+
+// What an uninterrupted recovery of `cut_world` leaves: the world, the store, the applied folder.
+struct Recovered {
+    world: List<(String, List<u8>)>
+    store: List<(String, List<u8>)>
+    applied: List<(String, List<u8>)>
+    steps: u32
+}
+
+fn recovered_whole(dir: String) -> Recovered {
+    let case = "{dir}/recover-whole"
+    cut_world(case.copy())
+    let before = tree("{case}/world")
+    var stores = stores_for(case.copy(), true)
+    var lines = List<Entry>()
+    let r = recover_case(case.copy(), mut stores, "2026-12-14_10-00-00", mut lines)
+    stores.let_go()
+    let Recovery.Done(d) = r else panic("cal_1876: the whole recovery: {lines}")
+    check(d.levels == 1 and d.players == 1 and d.entities == 3 and d.chunks == 1, "the whole recovery: {d.levels} level.dat, {d.players} players, {d.entities} entity chunks, {d.chunks} chunks")
+    let steps = stores.steps
+    let out = Recovered { world: tree("{case}/world"), store: tree("{case}/store"), applied: applied_tree(case.copy(), String("the whole recovery")), steps: steps }
+    check(names(out.world) == names(before) and out.world != before, String("the whole recovery wrote the world's files"))
+    check(names(out.store) == " 0/entities/0.0.nbt 0/entities/1.0.nbt 0/entities/2.0.nbt 0/region/5.0.nbt", "the whole recovery's store holds{names(out.store)}")
+    check(names(out.applied).contains("replaced/level.dat") and names(out.applied).contains("replaced/entities/c.0.0.nbt") and names(out.applied).contains("replaced/entities/c.3.0.nbt") and names(out.applied).contains("replaced/region/c.5.0.nbt") and not names(out.applied).contains("c.1.0"), "the whole recovery kept{names(out.applied)}")
+    remove_dir_all(case)!
+    return out
+}
+
+fn same_as(case: String, want: Recovered, what: String) {
+    same_tree(tree("{case}/world"), want.world, "{what}: the world")
+    same_tree(tree("{case}/store"), want.store, "{what}: the store")
+    same_tree(applied_tree(case.copy(), what.copy()), want.applied, "{what}: the applied folder")
+}
+
+// The child that recovers `cut_world`, cut off before its `die_at`th change.
+fn recover_child(case: String, die_at: u32) {
+    var stores = stores_for(case.copy(), true)
+    stores.die_at = die_at
+    var lines = List<Entry>()
+    _ = recover_case(case, mut stores, "2026-12-14_10-00-01", mut lines)
+}
+
+// Writes the entity chunk `name` at `pos` to an instance in `case`, and lets go of it.
+fn write_one(case: String, pos: ChunkPos, name: str) {
+    var owners = StoreOwners.new()
+    var stores = owners.open_instance(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, FileInstance { dir: "{case}/store", log: "{case}/calls", batch: true })!
+    var store = stores.take(RecordKind.Entities) else panic("cal_1876: no entity store")
+    var lines = List<Entry>()
+    check(store.write([(pos, some(entities(pos, name)))], 1, mut lines).all_written(), "{case}: {name} written")
+    check(store.close() == none, "{case}: {name}'s store let go")
+}
+
+// The bytes an instance keeps for the entity chunk `name` at `pos`.
+fn instance_bytes(dir: String, pos: ChunkPos, name: str) -> List<u8> {
+    let case = "{dir}/instance-{name}"
+    make_dir_all(case.copy())!
+    write_one(case.copy(), pos, name)
+    let out = read("{case}/store/entities/{pos.x}.{pos.z}.nbt")!
+    remove_dir_all(case)!
+    return out
+}
+
+// Recovery cut off before each change it makes, then the next start's: the same bytes as one
+// uninterrupted, in the world, the store, and what's kept of the journal and what it replaced.
+// Where it's cut off after A2 was saved but before the instance was flushed, the instance loses
+// that save and A1, which it held in memory too, and comes back with A0: the next start keeps the
+// copy of A1 the first made, not A0.
+fn recovery_cut_off(dir: String, want: Recovered) {
+    check(want.steps >= 10, "the whole recovery's changes: {want.steps}")
+    let a_file = String("0/entities/0.0.nbt")
+    check(want.store[0].0 == a_file, "the whole recovery's store holds{names(want.store)}")
+    let a2 = want.store[0].1.copy()
+    let a0 = instance_bytes(dir.copy(), pos_at(0), "a0")
+    var lost = 0
+    for k in 1..want.steps + 1 {
+        let case = "{dir}/recover-{k}"
+        cut_world(case.copy())
+        run_child("recover", case.copy(), k, true, false, "recovery cut off before change {k}")
+        var unflushed = false
+        for c in calls_in("{case}/recovery-calls") {
+            if c == "save entities 0,0" {
+                unflushed = true
+            } else if c == "flush" {
+                unflushed = false
+            }
+        }
+        let a_now = "{case}/store/{a_file}"
+        if unflushed and read(a_now.copy())! == a2 {
+            write(a_now, a0.copy())!
+            lost += 1
+        }
+        _ = recover_healthy(case.copy(), true, "2026-12-14_10-00-02", "recovery cut off before change {k}, then again")
+        same_as(case.copy(), want, "recovery cut off before change {k}, then again")
+        remove_dir_all(case)!
+    }
+    check(lost > 0, String("no cut came between A2's save and the flush"))
+}
+
+// A store that fails a write: nothing put back, the journal and the copies kept, a line saying
+// the server doesn't start; then the next start, with the store well, reaches the same bytes.
+fn failing_store(dir: String, want: Recovered) {
+    for fail_at in [1u32, 2u32] {
+        let case = "{dir}/failing-{fail_at}"
+        cut_world(case.copy())
+        var stores = stores_for(case.copy(), true)
+        stores.fail_at = fail_at
+        var lines = List<Entry>()
+        let r = recover_case(case.copy(), mut stores, "2026-12-14_11-00-00", mut lines)
+        stores.let_go()
+        let Recovery.Retry(why) = r else panic("cal_1876: a failing write {fail_at}: {lines}")
+        check(why.contains("no room left"), "a failing write {fail_at}: why: {why}")
+        check(lines.len() > 0 and lines[lines.len() - 1].message.contains("couldn't be applied in full"), "a failing write {fail_at}: the line: {lines}")
+        let rescue = "{case}/rescue"
+        check(journal_files(rescue.copy(), String("journal")).len() == 1 and journal_files(rescue.copy(), String(LOG_PREFIX)).len() == 1, "a failing write {fail_at}: the journals kept")
+        check(is_file("{rescue}/{RECOVERING}/replaced/level.dat") and is_file("{rescue}/{RECOVERING}/replaced/players/data/{UUID}.dat"), "a failing write {fail_at}: the copies kept")
+        // Nothing put back: the files written before the store failed stay as the journal has them.
+        check(read("{case}/world/level.dat")! == level(10), "a failing write {fail_at}: level.dat put back")
+        if fail_at == 2 {
+            check(want.store[0].0 == "0/entities/0.0.nbt" and read("{case}/store/0/entities/0.0.nbt")! == want.store[0].1, "a failing write {fail_at}: A put back")
+        }
+        let again = recover_healthy(case.copy(), true, "2026-12-14_11-00-01", "a failing write {fail_at}, then again")
+        check(again != Recovery.Matched, "a failing write {fail_at}: the next start applied it")
+        same_as(case.copy(), want, "a failing write {fail_at}, then again")
+        remove_dir_all(case)!
+    }
+}
+
+// A store that can't open: the world, the store and the rescue folder as they were, a line saying
+// the server doesn't start; then the next start, with it well, reaches the same bytes.
+fn store_wont_open(dir: String, want: Recovered) {
+    let case = "{dir}/unopened"
+    cut_world(case.copy())
+    let world = tree("{case}/world")
+    let store = tree("{case}/store")
+    let rescue = tree("{case}/rescue")
+    var stores = stores_for(case.copy(), true)
+    stores.refuses = true
+    var lines = List<Entry>()
+    let r = recover_case(case.copy(), mut stores, "2026-12-14_12-00-00", mut lines)
+    stores.let_go()
+    let Recovery.Retry(why) = r else panic("cal_1876: a store that can't open: {lines}")
+    check(why.contains("can't be opened") and why.contains("the provider's disk is gone"), "a store that can't open: why: {why}")
+    check(lines.len() > 0 and lines[lines.len() - 1].message.contains("couldn't be applied in full"), "a store that can't open: the line: {lines}")
+    same_tree(tree("{case}/world"), world, String("a store that can't open: the world"))
+    same_tree(tree("{case}/store"), store, String("a store that can't open: the store"))
+    same_tree(tree("{case}/rescue"), rescue, String("a store that can't open: the rescue folder"))
+    _ = recover_healthy(case.copy(), true, "2026-12-14_12-00-01", String("a store that can't open, then well"))
+    same_as(case.copy(), want, String("a store that can't open, then well"))
+    remove_dir_all(case)!
+}
+
+fn folders() {
+    check(dimension_of(String("region")) == "minecraft:overworld", String("the top's region folder"))
+    check(dimension_of(String("entities")) == "minecraft:overworld", String("the top's entity folder"))
+    check(dimension_of(String("dimensions/minecraft/the_nether/entities")) == "minecraft:the_nether", String("the Nether's"))
+    check(dimension_of(String("dimensions/mod/deep/sub/region")) == "mod:deep/sub", String("a dimension with a path"))
+}
+
+fn child(mode: String) {
+    let case = variable("CAL_1876_CASE") else panic("cal_1876: a child with no case")
+    let die_at = u32.parse(variable("CAL_1876_DIE") ?? String("0")) ?? 0
+    let batch = variable("CAL_1876_BATCH") == some(String("1"))
+    if mode == "split" {
+        split_child(case, die_at, batch, variable("CAL_1876_CLEAR") == some(String("1")))
+    } else {
+        recover_child(case, die_at)
+    }
+}
+
+pub fn main() {
+    if let mode = variable("CAL_1876_CHILD") {
+        child(mode)
+        return
+    }
+    let dir = temp_dir()!
+    folders()
+    split_batches(dir.copy())
+    let want = recovered_whole(dir.copy())
+    recovery_cut_off(dir.copy(), want)
+    failing_store(dir.copy(), want)
+    store_wont_open(dir.copy(), want)
+    remove_dir_all(dir)!
+    println("ok")
+}
