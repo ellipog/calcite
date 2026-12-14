@@ -90,15 +90,15 @@ A `"mob_ai"` provider's calls can't call services: `service_call` from one retur
 
 Each call to a service gets the service's own tick budget, the full `tick_ms`, separate from the time the service's plugin spends on its own calls in the tick. A service that runs past it faults, as any call that runs past its budget does.
 
-A call also runs on its caller's time. Its cap is the smaller of the service's own budget and what the caller has left less 1 ms, in time and in fuel: the 1 ms is the caller's reserve, to go on with once the call returns. When nothing is left past the reserve, the call doesn't start.
+A call also runs on its caller's time. Its cap is the smaller of the service's own budget and what the caller has left less 1 ms, in time and in fuel: the 1 ms is the caller's reserve, to go on with once the call returns. A WebAssembly caller's fuel is what its own call has left. When nothing is left past the reserve, the call doesn't start.
 
-The service is stopped at its cap: a native one when the fuel runs out, a WebAssembly one when the fuel or the time does, which gives it a fresh instance for its next call. A call that's stopped at its cap or ends past it is undone, and the caller gets `budget_exceeded` as a status. A WebAssembly caller doesn't trap, and once a call returns `budget_exceeded`, every later service call in the same outermost call returns it too without starting, at any depth.
+The service is stopped at its cap: a native one when the fuel runs out, a WebAssembly one when the fuel or the time does, which gives it a fresh instance for its next call. A call that's stopped at its cap or ends past it is undone, and the caller gets `budget_exceeded` as a status. When the cap was the service's own budget, because the caller had more left, a service stopped on it or ending more than 2 ms past it gets `service_failed` instead, as a service that runs out of its own budget does: the caller can tell the service's budget running out from its own. A WebAssembly caller doesn't trap, and once a call returns `budget_exceeded`, every later service call in the same outermost call returns it too without starting, at any depth.
 
 The caller pays for the call's time up to the cap and never more, so after a call that's stopped or late it still has its reserve. A caller that then carries on past its own budget faults as usual. Nobody is at fault for a call that's stopped at its cap or ends within 2 ms past it (18 ms for a WebAssembly service on Windows). A service that ends later than that is at fault, not its caller, even inside its own budget: a native service that sleeps, for example, isn't stopped on fuel. A call in which the service faults is the service's time, report included, and isn't charged to its caller.
 
 A service pays for the services it calls in the same way: their time is its own, so each level of a chain gets less, keeping its own 1 ms. The tick waits for a service until it stops, though, which can be past its cap. Fuel counts loop turns and calls, not time, so a native service stops later the slower its code runs for its fuel, and one that waits, as in a sleep, isn't stopped until it returns. A WebAssembly service is also stopped on time, within about 1 ms past its cap, or about 16 ms on Windows, where the system's timer runs in 15.6 ms steps.
 
-A recording keeps what the clock decided of each call, and a replay decides each call the same way, whatever its own timing.
+A recording keeps what the clock decided of each call, and a replay decides each call the same way, whatever its own timing. A replayed service runs on the recorded fuel, not on its own clock, and its caller is charged no more of its time than the recording charged.
 
 ## Calls
 
@@ -114,8 +114,8 @@ What `service_call` fails with:
 | --- | --- |
 | `stale_handle` | The service's plugin was disabled or unloaded since the lookup. |
 | `denied` | The service is the caller's own, its plugin is already running in this chain of calls or runs on another runtime than native or WebAssembly, the chain is 4 calls deep, or the caller is a `"mob_ai"` provider. |
-| `service_failed` | The service panicked, trapped, ran past its own fuel or time, or answered with more than 1 MiB. Nothing it did stands. Each of these counts a fault against the service, except an answer over 1 MiB, which counts none. |
-| `budget_exceeded` | The caller had nothing left past its 1 ms reserve of time or fuel when the call started, an earlier call in the same outermost call returned `budget_exceeded`, the service was stopped at its cap or ended past it, or what the service changed would take the caller's queued changes past their limit. Nothing the service did stands. The service is at fault only when it ended more than 2 ms past its cap (18 ms for a WebAssembly service on Windows). |
+| `service_failed` | The service panicked, trapped or answered with more than 1 MiB, or its own budget ran out: the caller had more left, and the service was stopped on its budget or ended more than 2 ms past it (18 ms for a WebAssembly service on Windows). Nothing it did stands. Each of these counts a fault against the service, except an answer over 1 MiB, which counts none. |
+| `budget_exceeded` | The caller had nothing left past its 1 ms reserve of time or fuel when the call started, an earlier call in the same outermost call returned `budget_exceeded`, the service was stopped at the cap the caller's time or fuel set or ended past it, a service on its own budget ended up to 2 ms past it, or what the service changed would take the caller's queued changes past their limit. Nothing the service did stands. The service is at fault only when it ended more than 2 ms past its cap (18 ms for a WebAssembly service on Windows). |
 | `bad_argument` | `input` is over 1 MiB. |
 | The service's own status | The service failed with a negative status, which the caller gets unchanged. Nothing it did stands. |
 

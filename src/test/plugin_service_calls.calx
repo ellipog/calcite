@@ -15,10 +15,11 @@ import plugin.isolation.{Budget, FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
-import plugin.wasm.{WasmConfig}
+import plugin.wasm.{WasmConfig, WasmLimits}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.state.{State}
 import server.access.{Access}
+import server.crash.{file_time}
 import server.i18n.{Locale}
 import server.link.{Link}
 import std.crypto.{RsaKey}
@@ -27,7 +28,7 @@ import std.fs.{copy_dir_all, is_dir, make_dir_all, read, read_text, remove_dir_a
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
-import std.time.{Instant}
+import std.time.{Instant, Timestamp}
 import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
 
 // Counters are session records {n: count}, whose int's four bytes, big-endian, are 5 to 8.
@@ -411,6 +412,18 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
         var given: List<u8> = [80]
         given.extend("bank".to_bytes())
         "tight {ask(ctx, "sleeper", "sleeper", given, 4)} {bank(ctx, 0, [])}"
+    } else if target == 31 {
+        // The sleeper writes and sleeps, then the desk spins as many turns as the input says.
+        let got = ask(ctx, "sleeper", "sleeper", [200], 0)
+        var turns: u64 = 0
+        for b in ctx.invocation_input()! { turns = turns * 10 + u64(b - 48) }
+        var x: u64 = 1
+        var i: u64 = 0
+        while i < turns {
+            x = x ^ (x >> 3) ^ i
+            i += 1
+        }
+        "rested {got} {if x == 13 { 14 } else { 13 }}"
     } else {
         "after {vault(ctx, 1)}"
     }
@@ -468,7 +481,7 @@ pub fn crash(ctx: GlobalCtx) {
 
 // The chat plugin, which asks the ranks plugin for its sender's prefix.
 const CHAT: str = #"
-import calcite.{GlobalCtx, Player}
+import calcite.{DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION, Player, Service}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text}
 
@@ -476,6 +489,7 @@ import calcite.kit.{Source, Text}
 pub struct Chat {
     rankme: Rankme
     flood: Flood
+    floodshow: Floodshow
     crash: Crash
 }
 
@@ -506,8 +520,16 @@ pub fn rankme(ctx: GlobalCtx, src: Source) ! Text {
     try rank(ctx, p, String("[R] "))
 }
 
-// Floods the player three times through the ranks plugin, then shows how each went as the
-// player's prefix: the third goes past this call's effect bytes.
+// The status of a call of `s`'s function 0 with `input`, as a positive number, 0 for success.
+fn status(ctx: GlobalCtx, s: Service, input: List<u8>) -> u32 {
+    return match ctx.service_call(s, 0, input) {
+        ok(_) => 0,
+        err(e) => u32.wrap(0 - e.code),
+    }
+}
+
+// Floods the player three times through the ranks plugin, the third past this call's effect
+// bytes, then asks it for something that changes nothing. Keeps how each went for `floodshow`.
 @command("flood")
 pub fn flood(ctx: GlobalCtx, src: Source) ! Text {
     let p = src.player() else fail Text.plain(String("players only"))
@@ -515,12 +537,23 @@ pub fn flood(ctx: GlobalCtx, src: Source) ! Text {
         ok(s) => s,
         err(e) => fail Text.plain("lookup {e.code}"),
     }
+    let quiet = match ctx.service_lookup(String("ranks"), String("prefix"), String("1")) {
+        ok(q) => q,
+        err(e) => fail Text.plain("lookup {e.code}"),
+    }
+    put(ctx, "f0", status(ctx, s, handle(p)))
+    put(ctx, "f1", status(ctx, s, handle(p)))
+    put(ctx, "f2", status(ctx, s, handle(p)))
+    put(ctx, "f3", status(ctx, quiet, []))
+}
+
+// Shows how each of the last flood's calls went as the player's prefix.
+@command("floodshow")
+pub fn floodshow(ctx: GlobalCtx, src: Source) ! Text {
+    let p = src.player() else fail Text.plain(String("players only"))
     var got = List<String>()
-    for _ in 0..3 {
-        got.push(match ctx.service_call(s, 0, handle(p)) {
-            ok(_) => String("ok"),
-            err(e) => "{0 - e.code}",
-        })
+    for n in [count(ctx, "f0"), count(ctx, "f1"), count(ctx, "f2"), count(ctx, "f3")] {
+        got.push(if n == 0 { String("ok") } else { "{n}" })
     }
     try rank(ctx, p, "[F {got.join(" ")}] ")
 }
@@ -540,8 +573,9 @@ fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: 
     // The sleeper waits, which only unsafe code can.
     let modules = if id == "sleeper" { "\"calcite.abi\", \"sleeper\"" } else { "\"calcite.abi\"" }
     write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [{modules}]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
-    // The helpers go after the plugin's own imports. Only bank, vault and sleeper keep counters.
-    let counter = if id == "bank" or id == "vault" or id == "sleeper" { COUNTER } else { "" }
+    // The helpers go after the plugin's own imports. Only bank, vault, sleeper and chat keep
+    // counters.
+    let counter = if id == "bank" or id == "vault" or id == "sleeper" or id == "chat" { COUNTER } else { "" }
     let helpers = if id == "ranks" or id == "chat" { "" } else { ASK }
     write_text(join(src.copy(), "{id}.calx"), "{code}\n{counter}\n{helpers}")!
     let ext = if wasm { "wasm" } else { native_ext() }
@@ -688,8 +722,8 @@ fn counts(host: PluginHost, ids: List<str>) -> String {
 }
 
 // A host on the plugins in `dir` with these tick budgets, in milliseconds, and room for the
-// desk's faults.
-fn budgeted(dir: String, name: str, budgets: List<(str, i32)>) -> PluginHost {
+// desk's faults; a WebAssembly plugin gets `fuel_per_ms` fuel a millisecond, if it isn't 0.
+fn budgeted(dir: String, name: str, budgets: List<(str, i32)>, fuel_per_ms: u64 = 0) -> PluginHost {
     let plugins = join(dir.copy(), name)
     copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
     var caps = String()
@@ -697,6 +731,7 @@ fn budgeted(dir: String, name: str, budgets: List<(str, i32)>) -> PluginHost {
     write_text(join(plugins.copy(), "capabilities.toml"), caps)!
     var settings = settings_for(dir.copy(), plugins)
     settings.fault_limit = 100
+    if fuel_per_ms > 0 { settings.wasm = some(WasmConfig { allow_download: variable("CI") != none, limits: WasmLimits { fuel_per_ms: fuel_per_ms } }) }
     return started(settings)
 }
 
@@ -819,30 +854,52 @@ fn stops(dir: String) {
 }
 
 // The parts that record what the clock decided of service calls and replay it, in pairs: the
-// sleeper slow recorded and replayed fast, then the reverse.
-const ROUTE_PARTS: [str; 4] = ["routes-record-slow", "routes-replay-fast", "routes-record-fast", "routes-replay-slow"]
+// sleeper slow recorded and replayed fast, then the reverse, then fast under a desk on ten
+// milliseconds and replayed slow.
+const ROUTE_PARTS: [str; 6] = ["routes-record-slow", "routes-replay-fast", "routes-record-fast", "routes-replay-slow", "routes-tight-record-fast", "routes-tight-replay-slow"]
 
-// The desk asks a relay on five milliseconds for the sleeper's write, which the sleeper's sleep
-// takes past the relay's cap, or doesn't with `CALCITE_SLEEPER_FAST`; then reads it back. The
-// part `name` records that, or replays the last recording, which must end as it did whatever the
-// sleeper does now: the same answers, faults and counts, every verdict used (CAL-1760).
+// WebAssembly's pair: the bank's work short recorded and long replayed.
+const WASM_ROUTE_PARTS: [str; 2] = ["routes-wasm-record", "routes-wasm-replay"]
+
+// The part `name` records what the clock decided of service calls, or replays the last recording,
+// which must end as it did whatever the services take now: the same answers, faults and counts,
+// every verdict used (CAL-1760). The plain pair has the desk ask a relay on five milliseconds for
+// the sleeper's write, which the sleeper's sleep takes past the relay's cap, or doesn't with
+// `CALCITE_SLEEPER_FAST`; then read it back. The tight pair has a desk on ten milliseconds ask
+// the sleeper, then spend about a fifth of its time: replayed slow, the desk is charged what the
+// recording charged it, not the sleep. The WASM pair has the bank on five milliseconds of time,
+// with fuel to spare, spin far longer replayed than recorded: the replay's own clock doesn't stop
+// it, the recording's verdict decides.
 fn routes(dir: String, name: str) {
-    let replay = name.starts_with("routes-replay")
-    let log = join(dir.copy(), "routes.log")
-    let seen = join(dir.copy(), "routes.txt")
-    var host = budgeted(dir.copy(), name, [("desk", 1000), ("hop1", 5), ("sleeper", 1000)])
+    let replay = name.contains("-replay")
+    let kind = if name.starts_with("routes-tight-") { "-tight" } else if name.starts_with("routes-wasm-") { "-wasm" } else { "" }
+    let log = join(dir.copy(), "routes{kind}.log")
+    let seen = join(dir.copy(), "routes{kind}.txt")
+    let budgets: List<(str, i32)> = if kind == "-tight" { [("desk", 10), ("sleeper", 1000)] } else if kind == "-wasm" { [("desk", 1000), ("bank", 5)] } else { [("desk", 1000), ("hop1", 5), ("sleeper", 1000)] }
+    var host = budgeted(dir.copy(), name, budgets, if kind == "-wasm" { 1000000000000u64 } else { 0u64 })
     var link = if replay { Link.replay(read(log.copy())!)! } else { Link.record(Net.new()!) }
     if replay {
         assert(host.replay_routes(link.take_routes()), "{name}: the verdicts don't read")
     } else {
         host.record_routes()
     }
-    var chain = "hop1,sleeper,".to_bytes()
-    chain.push(200)
     var lines = List<String>()
-    var faulted = task(mut host, 22, chain, mut lines)
-    faulted.extend(task(mut host, 25, [], mut lines))
-    let ran = "{lines} {faulted} {counts(host, ["desk", "hop1", "sleeper"])}"
+    var faulted = List<String>()
+    var ids: List<str> = ["desk", "hop1", "sleeper"]
+    if kind == "-tight" {
+        faulted = task(mut host, 31, "1500000".to_bytes(), mut lines)
+        ids = ["desk", "sleeper"]
+    } else if kind == "-wasm" {
+        let turns = if replay { "50000000" } else { "1000" }
+        faulted = task(mut host, 22, "spin,{turns}".to_bytes(), mut lines)
+        ids = ["desk", "bank"]
+    } else {
+        var chain = "hop1,sleeper,".to_bytes()
+        chain.push(200)
+        faulted = task(mut host, 22, chain, mut lines)
+        faulted.extend(task(mut host, 25, [], mut lines))
+    }
+    let ran = "{lines} {faulted} {counts(host, ids)}"
     if replay {
         let (missing, left) = host.routes_unmatched()
         link.routes_unmatched(missing, left)
@@ -853,7 +910,11 @@ fn routes(dir: String, name: str) {
     } else {
         // Slow, the sleeper is past the relay's cap and its grace: it faults and its write is
         // dropped. Fast, it ends in time.
-        let want = if name.ends_with("-slow") {
+        let want = if kind == "-tight" {
+            "[rested [1] 13] [] desk 0, sleeper 0"
+        } else if kind == "-wasm" {
+            "[spun [1, 13]] [] desk 0, bank 0"
+        } else if name.ends_with("-slow") {
             "[spun [1, 1, 15], slept [0] bank [0]] [sleeper OverBudget] desk 0, hop1 0, sleeper 1"
         } else {
             "[spun [1, 1, 1], slept [1] bank [0]] [] desk 0, hop1 0, sleeper 0"
@@ -863,6 +924,66 @@ fn routes(dir: String, name: str) {
         write(log, link.take_log())!
         write_text(seen, ran)!
     }
+    host.shutdown()
+}
+
+// A WebAssembly desk that spends its store's fuel down to about half the reserve it keeps to go on
+// with has its service call refused, `budget_exceeded`, though the runtime's own fuel has far more
+// left, and nobody is at fault (CAL-1760). Two shorter runs measure what the task spends.
+fn fuel_reserve(dir: String) {
+    var host = budgeted(dir.copy(), "reserve", [("desk", 1000), ("bank", 1000)], 100000)
+    let desk = host.find("desk")!
+    var lines = List<String>()
+    var faulted = task(mut host, 28, "100000,0".to_bytes(), mut lines)
+    let one = host.wasm_fuel(desk)
+    faulted.extend(task(mut host, 28, "200000,0".to_bytes(), mut lines))
+    let two = host.wasm_fuel(desk)
+    assert(two > one and 2 * one > two, "reserve: spent {one} then {two}")
+    // The store has 1000 ms at 100000 a millisecond; the reserve is one millisecond of it.
+    let turns = (100000000u64 - 50000 - (2 * one - two)) * 100000 / (two - one)
+    faulted.extend(task(mut host, 28, "{turns},0".to_bytes(), mut lines))
+    var wrong = List<String>()
+    if lines != [String("equal 13 [13]"), "equal 13 [13]", "equal 13 [15]"] { wrong.push("answered: {lines}") }
+    if not faulted.is_empty() { wrong.push("faulted: {faulted}") }
+    let left = counts(host, ["desk", "bank"])
+    if left != "desk 0, bank 0" { wrong.push(left) }
+    assert(wrong.is_empty(), "reserve: {wrong}")
+    host.shutdown()
+}
+
+// A service past its cap is at fault, and the report on its fault is its own time, not its
+// caller's: the desk on three milliseconds, whose sleeper sleeps far past the cap its two leave it,
+// is not at fault however long the report takes (CAL-1760). Every name the report could take in
+// the next six seconds is taken but past thousands of tries, which writing it makes one by one,
+// so it takes longer than the desk's whole budget.
+fn report_time(dir: String) {
+    let plugins = join(dir.copy(), "report")
+    copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.desk]\ntick-budget-ms = 3\n\n[plugins.sleeper]\ntick-budget-ms = 1000\n")!
+    var settings = settings_for(dir.copy(), plugins)
+    settings.fault_limit = 100
+    let reports = join(dir.copy(), "report-faults")
+    make_dir_all(reports.copy())!
+    let now = unsafe { Timestamp.now() }
+    for s in 0i64..6 {
+        let at = Timestamp { unix_ms: now.unix_ms + s * 1000 }
+        let base = "plugin-{file_time(at.date_time(unsafe { at.local_offset() }))}-sleeper"
+        write_text(join(reports.copy(), "{base}.txt"), String())!
+        for n in 2..8000 { write_text(join(reports.copy(), "{base}-{n}.txt"), String())! }
+    }
+    settings.reports = reports
+    var host = started(settings)
+    var lines = List<String>()
+    let begun = unsafe { Instant.now() }
+    let faulted = task(mut host, 24, [], mut lines)
+    let ms = f64.nearest(unsafe { Instant.now() }.nanos_since(begun)) / 1000000.0
+    println("report: the call took {ms:.1} ms")
+    var wrong = List<String>()
+    if lines != [String("past [15]")] { wrong.push("answered: {lines}") }
+    if faulted != [String("sleeper OverBudget")] { wrong.push("faulted: {faulted}") }
+    let left = counts(host, ["desk", "sleeper"])
+    if left != "desk 0, sleeper 1" { wrong.push(left) }
+    assert(wrong.is_empty(), "report: {wrong}, {ms:.1} ms")
     host.shutdown()
 }
 
@@ -973,9 +1094,11 @@ fn ranks(dir: String, chat_first: bool) {
     if rig.server.plugin_rank("Steve") != ranked { wrong.push("set again: {rig.server.plugin_rank("Steve")}") }
     if chat_first {
         // What a service queues for players counts against its caller's effect bytes too: the
-        // third flood is past the chat plugin's, so it gets `budget_exceeded`.
+        // third flood is past the chat plugin's, so it gets `budget_exceeded`, and so does the
+        // call after it, which changes nothing.
         command(mut rig, steve, "chat:flood")
-        if rig.server.plugin_rank("Steve") != some((r, String("[F ok ok 15] "))) { wrong.push("flood: {rig.server.plugin_rank("Steve")}") }
+        command(mut rig, steve, "chat:floodshow")
+        if rig.server.plugin_rank("Steve") != some((r, String("[F ok ok 15 15] "))) { wrong.push("flood: {rig.server.plugin_rank("Steve")}") }
         command(mut rig, steve, "chat:rankme")
         command(mut rig, steve, "chat:crash")
         if rig.server.driver!.host.plugins[c].enabled { wrong.push("chat still enabled") }
@@ -1003,7 +1126,17 @@ fn run_part(dir: String, name: String, wasm: bool) {
             return
         }
     }
-    if name == "calls" {
+    for p in WASM_ROUTE_PARTS {
+        if name == p {
+            routes(dir, p)
+            return
+        }
+    }
+    if name == "reserve" {
+        fuel_reserve(dir)
+    } else if name == "report" {
+        report_time(dir)
+    } else if name == "calls" {
         exercise(dir)
     } else if name == "budget50" {
         budget(dir, 50)
@@ -1079,12 +1212,14 @@ pub fn main() {
             continue
         }
         var parts: List<str> = ["calls", "calls", "budget50", "budget10", "equal", "relay", "capped", "ranks-chat", "ranks-ranks"]
-        // Waiting takes unsafe code, which a WASM plugin can't run, so the sleeper is native's; so
-        // is a replay, which needs a process per run.
+        // Waiting takes unsafe code, which a WASM plugin can't run, so the sleeper is native's.
+        // So is the store's fuel, which only a WASM caller has.
         if wasm {
             println("WASM sleeper checks skipped: waiting needs a native plugin")
+            parts.push("reserve")
+            parts.extend(WASM_ROUTE_PARTS)
         } else {
-            parts.extend(["deadlines", "stops"])
+            parts.extend(["deadlines", "stops", "report"])
             parts.extend(ROUTE_PARTS)
         }
         if let names = only { parts.retain(|p| names.split(",").contains(String(p))) }

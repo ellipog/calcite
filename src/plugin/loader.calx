@@ -47,7 +47,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, log_lines, ordered_players}
-import plugin.isolation.{Budget, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, StageAccount, StageReport, StageSettled, WorkerScope, clock_ns, own_ns, routed_clock, set_clock, set_table}
+import plugin.isolation.{Budget, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, StageAccount, StageReport, StageSettled, WorkerScope, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.abi_v1.{FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
@@ -993,6 +993,10 @@ pub struct RouteVerdict {
     pub fuel: i64 = -1
     pub end: u8 = ROUTE_RAN
     pub clock: Clocked = Clocked()
+    /// Whether its cap was the service's own budget, which its caller's time didn't lower.
+    pub own_cap: bool = false
+    /// What its callers were charged for it, in nanoseconds.
+    pub charged_ns: u64 = 0
 }
 
 const TAPE_LIVE: u8 = 0
@@ -1024,10 +1028,11 @@ impl RouteTape {
     }
 
     // Recording, what became of the call `begin` kept at `at`.
-    fn end(mut self, at: usize, end: u8, clock: Clocked) {
+    fn end(mut self, at: usize, end: u8, clock: Clocked, billed: u64) {
         if self.mode != TAPE_RECORDING or at >= self.kept.len() { return }
         self.kept[at].end = end
         self.kept[at].clock = clock
+        self.kept[at].charged_ns = billed
     }
 }
 
@@ -1040,11 +1045,11 @@ fn tape_begin(at: u64, live: RouteVerdict) -> (RouteVerdict, bool, usize) {
     return got
 }
 
-fn tape_end(at: u64, slot: usize, end: u8, clock: Clocked) {
+fn tape_end(at: u64, slot: usize, end: u8, clock: Clocked, billed: u64) {
     if at == 0 { return }
     let cell: [u64; 1] = [at]
     var tape = unsafe { cell.as_ptr().cast<*RouteTape>().read().to_box() }
-    tape.value.end(slot, end, clock)
+    tape.value.end(slot, end, clock, billed)
     unsafe { _ = tape.into_ptr() }
 }
 
@@ -1056,6 +1061,8 @@ fn encode_verdicts(verdicts: List<RouteVerdict>) -> List<u8> {
         w.u8(v.end)
         w.i64(v.clock.ms)
         w.u8(v.clock.fault)
+        w.bool(v.own_cap)
+        w.i64(i64.wrap(v.charged_ns))
     }
     return w.into_bytes()
 }
@@ -1069,7 +1076,9 @@ fn decode_verdicts(bytes: own List<u8>) -> List<RouteVerdict> ! DecodeError {
         let end = try r.u8()
         let ms = try r.i64()
         let fault = try r.u8()
-        out.push(RouteVerdict { refused: refused, fuel: fuel, end: end, clock: Clocked { ms: ms, fault: fault } })
+        let own_cap = try r.bool()
+        let charged = try r.i64()
+        out.push(RouteVerdict { refused: refused, fuel: fuel, end: end, clock: Clocked { ms: ms, fault: fault }, own_cap: own_cap, charged_ns: u64.wrap(charged) })
     }
     return out
 }
@@ -1118,14 +1127,28 @@ impl ServiceRouter for Router {
         let reserve_ns = u64.wrap(SERVICE_RESERVE_MS) * 1000000
         let deadline = frame.value.deadline_ns
         let begun_at = charged_ns(frame.value)
-        let fuel_left = unsafe { cx_fuel_left() }
+        // A WebAssembly caller's import wrote what its store has left; the runtime's fuel is a
+        // native caller's.
+        var fuel_left = unsafe { cx_fuel_left() }
+        let fuel_cell = caller_fuel_cell(frame.value.bindings.service_clock)
+        let stored = clock_ns(fuel_cell)
+        // Taken, so a service this call starts reads its own caller's.
+        set_clock(fuel_cell, 0)
+        if stored > 0 {
+            let left_ns = if stored - 1 > u64.wrap(i64.MAX) / 2 { u64.wrap(i64.MAX) / 2 } else { stored - 1 }
+            let store_fuel = i64.wrap(left_ns / 1000) * (FUEL_PER_MS / 1000)
+            if fuel_left < 0 or store_fuel < fuel_left { fuel_left = store_fuel }
+        }
         let reserve_fuel = SERVICE_RESERVE_MS * FUEL_PER_MS
         let budget_ns = frame.value.plugins[k].plugin.guard.left_ns(Budget.Service)
         let room_ns = if begun_at >= deadline or deadline - begun_at <= reserve_ns { 0u64 } else { deadline - begun_at - reserve_ns }
         let cap_ns = if budget_ns < room_ns { budget_ns } else { room_ns }
-        var live_fuel = i64.wrap(cap_ns / 1000) * (FUEL_PER_MS / 1000)
+        let own_fuel = i64.wrap(cap_ns / 1000) * (FUEL_PER_MS / 1000)
+        var live_fuel = own_fuel
         if fuel_left >= 0 and fuel_left - reserve_fuel < live_fuel { live_fuel = fuel_left - reserve_fuel }
-        let live = RouteVerdict { refused: cap_ns == 0 or live_fuel <= 0, fuel: live_fuel }
+        // The cap is the service's own budget when its caller has more left, in time and fuel.
+        let own_cap = budget_ns <= room_ns and live_fuel == own_fuel
+        let live = RouteVerdict { refused: cap_ns == 0 or live_fuel <= 0, fuel: live_fuel, own_cap: own_cap }
         let tape = frame.value.tape
         let (verdict, forced, slot) = tape_begin(tape, live)
         if verdict.refused {
@@ -1162,37 +1185,47 @@ impl ServiceRouter for Router {
             b.service_ctx = token.raw
             b.router = some(Router { at: self.at })
             var runtimes = List<dyn Runtime>()
-            // A replay's service decides on its own budget as the recording's did. One stopped at
-            // its cap never settled, so there's nothing to force.
+            // A replay's service decides on its own budget as the recording's did, and runs
+            // untimed, its fuel alone stopping it. One stopped at its cap never settled, so it
+            // decides as a call that ran on its whole budget.
             _ = lent.plugin.guard.take_clock()
-            if forced and verdict.clock.ms > 0 { lent.plugin.guard.force_clock(some(verdict.clock)) }
+            if forced {
+                let recorded = if verdict.clock.ms > 0 { verdict.clock } else { Clocked { ms: i64.wrap(budget_ns / 1000000) } }
+                lent.plugin.guard.force_clock(some(recorded))
+            }
             let held = clock_ns(clock)
             let routed_held = clock_ns(routed_clock(clock))
             let called = unsafe { Instant.now() }
             let out = invoke(mut lent.plugin, mut runtimes, b, String("service"), Entry.Call, scope, false, Budget.Service, CALL_KIND_SERVICE, service.raw, given, false)
-            let took = unsafe { Instant.now() }.nanos_since(called)
+            let ran_ns = unsafe { Instant.now() }.nanos_since(called)
             let clocked = lent.plugin.guard.take_clock()
             // Its time as its caller is charged it: less what its own service calls kept out.
             let inside = clock_ns(clock) - held
-            let charged = if inside >= took { 0u64 } else { took - inside }
-            let end = if forced { verdict.end } else if out.outer { ROUTE_CAPPED } else if out.fault != none or charged <= cap_ns { ROUTE_RAN } else if charged > cap_ns + service_grace_ns(lent.plugin) { ROUTE_OVERRAN } else { ROUTE_LATE }
-            tape_end(tape, slot, end, clocked)
+            let run_ns = if inside >= ran_ns { 0u64 } else { ran_ns - inside }
+            let end = if forced { verdict.end } else if out.outer { ROUTE_CAPPED } else if out.fault != none or run_ns <= cap_ns { ROUTE_RAN } else if run_ns > cap_ns + service_grace_ns(lent.plugin) { ROUTE_OVERRAN } else { ROUTE_LATE }
             var failed = out.fault.copy()
             if end == ROUTE_OVERRAN and failed == none {
-                failed = some(lent.plugin.guard.overran(String("service"), charged, cap_ns))
+                failed = some(lent.plugin.guard.overran(String("service"), run_ns, cap_ns))
             }
             // Stopping a WASM service poisons its instance: it gets a fresh one, as a pooled
             // worker does. A replay's gets one too, whether or not its own run was stopped.
             if end == ROUTE_CAPPED {
                 if let Backend.Wasm(w, _) = mut lent.plugin.backend { w.reset_global() }
             }
+            // The fault report and the fresh instance are the service's time too.
+            let took = unsafe { Instant.now() }.nanos_since(called)
+            let charged = if inside >= took { 0u64 } else { took - inside }
             // A call that faulted, its capture and report included, is the service's time, not its
             // callers': with what its own services added, the clock gains all of it. Any other
-            // call is charged to its callers up to its cap, never past it.
+            // call is charged to its callers up to its cap, never past it, and on a replay up to
+            // what the recording charged, so a service slower now doesn't make its caller late.
+            let limit = if forced { verdict.charged_ns } else { cap_ns }
+            let billed = if failed != none { 0u64 } else if charged > limit { limit } else { charged }
+            tape_end(tape, slot, end, clocked, billed)
             if failed != none {
                 set_clock(clock, held + took)
-            } else if charged > cap_ns {
-                set_clock(clock, held + inside + (charged - cap_ns))
+            } else if charged > limit {
+                set_clock(clock, held + inside + (charged - limit))
             }
             // Every call's time, its own services' included once, which a calling service's own
             // time leaves out.
@@ -1201,10 +1234,12 @@ impl ServiceRouter for Router {
                 some(f) => f.kind == FaultKind.OverBudget or f.kind == FaultKind.OutOfFuel,
                 none => false,
             }
-            // One that ended at or past its cap comes back `budget_exceeded`, what it did dropped.
+            // One that ended at or past its cap comes back `budget_exceeded`, what it did dropped,
+            // unless it ran past its own budget, which its caller's time didn't lower: that's
+            // `service_failed`, so the caller can tell it from its own time running out.
             let dropped = end != ROUTE_RAN or out.outer
             var kept = not dropped and failed == none and out.status != none and out.code() >= 0
-            routed.status = if dropped or over { STATUS_BUDGET_EXCEEDED } else if failed != none or out.status == none { STATUS_SERVICE_FAILED } else { out.code() }
+            routed.status = if over and verdict.own_cap { STATUS_SERVICE_FAILED } else if dropped or over { STATUS_BUDGET_EXCEEDED } else if failed != none or out.status == none { STATUS_SERVICE_FAILED } else { out.code() }
             if kept {
                 let result = plugin_output(lent.plugin)
                 if result.len() > MAX_SERVICE_BYTES {
@@ -1236,6 +1271,13 @@ impl ServiceRouter for Router {
         back.value.plugins.insert(k, lent)
         unsafe { _ = back.into_ptr() }
         return routed
+    }
+
+    fn refuse_rest(mut self) {
+        let cell: [u64; 1] = [self.at]
+        var frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        frame.value.exhausted = true
+        unsafe { _ = frame.into_ptr() }
     }
 }
 
@@ -1988,7 +2030,9 @@ impl PluginHost {
         }
         let engine = self.wasm else fail id.copy()
         let bytes = try wasm_bytes(a)
-        let limits = WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576 }
+        // The fuel a millisecond is the configured limits', which tests lower to run a store down.
+        let rate = if let c = self.settings.wasm { c.limits.fuel_per_ms } else { WasmLimits {}.fuel_per_ms }
+        let limits = WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate }
         return match engine.load(id.copy(), bytes, granted, limits) {
             ok(instance) => instance,
             err(e) => fail e.message(self.settings.locale),
@@ -2072,6 +2116,13 @@ impl PluginHost {
             if i < self.plugins.len() and self.plugins[i].enabled and self.plugins[i].mob_ai { out.push((target.copy(), i, handle)) }
         }
         return out
+    }
+
+    /// The fuel plugin `i`'s WebAssembly global instance burned on its last call, 0 for any other
+    /// plugin.
+    pub fn wasm_fuel(self, i: usize) -> u64 {
+        if let Backend.Wasm(w, _) = self.plugins[i].backend { return w.global_fuel() }
+        return 0
     }
 
     /// Makes plugin `i`'s next call decide as `clocked` says whatever its clock reads, as a
@@ -2955,8 +3006,9 @@ impl PluginHost {
             others[k].slot = if k >= i { k + 1 } else { k }
         }
         // The time of service calls that faulted, kept out of each caller's own, then that of every
-        // service call, kept out of a calling service's own (CAL-1760).
-        var clock: [u64; 2] = [0, 0]
+        // service call, kept out of a calling service's own, then a WebAssembly caller's fuel left
+        // (CAL-1760).
+        var clock: [u64; 3] = [0, 0, 0]
         self.bindings.service_clock = unsafe { u64(clock.as_mut_ptr().addr()) }
         let left = caller.guard.left_ns(budget)
         let lent = ServiceFrame { plugins: others, bindings: self.bindings.copy(), epoch: unsafe { Instant.now() }, deadline_ns: left, tape: self.routes_at }
@@ -3621,6 +3673,9 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
             wasm.limits.cap_fuel = cap_fuel
             wasm.limits.cap_ns = cap_ns
             wasm.limits.cap_clock = if cap_ns > 0 { bindings.service_clock } else { 0 }
+            // A call whose verdict a replay forces isn't stopped by this clock, only by its fuel.
+            wasm.limits.untimed = p.guard.forced_clock() != none
+            wasm.limits.fuel_cell = caller_fuel_cell(bindings.service_clock)
             let call = EndpointCall { ctx: ctx, kind: kind, target: subject, input_len: u32.wrap(input.len()) }
             var returned: i32? = none
             var stop: Stop? = none
@@ -3639,6 +3694,8 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
             wasm.limits.cap_fuel = 0
             wasm.limits.cap_ns = 0
             wasm.limits.cap_clock = 0
+            wasm.limits.untimed = false
+            wasm.limits.fuel_cell = 0
             let ns = own_ns(unsafe { Instant.now() }.nanos_since(start), clock, nested)
             pop_context()
             // Stopped on its cap, below its own budget: no fault, as a native service.
