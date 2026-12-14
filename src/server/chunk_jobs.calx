@@ -1648,6 +1648,9 @@ pub enum Ask {
     /// Every chunk being saved written once it's encoded, then `true` sent back, for a hot
     /// restart, whose new process reads the region files next (CAL-909).
     Flush(Sender<bool>)
+    /// Every chunk already permitted by `ChunkGate` written once encoding finishes, leaving
+    /// uncommitted gated chunks untouched, for crash-keeper flushes (CAL-1044, CAL-1761).
+    FlushReady(Sender<bool>)
     /// As `Flush`, then each region file open forced to the disk before `true` is sent back, as
     /// `IOWorker.synchronize(true)` does for `save-all flush` (CAL-1130).
     Sync(Sender<bool>)
@@ -1793,9 +1796,15 @@ pub struct IoState {
     // The flushes waiting for the chunks being encoded (CAL-909), each with whether it syncs the
     // files after (CAL-1130).
     flushes: List<(Sender<bool>, bool)> = List<(Sender<bool>, bool)>()
-    // Chunk keys whose latest encode or region write failed (cleared per-key only when a
-    // subsequent write succeeds), plus whether the last region sync failed (CAL-1761).
-    failed_writes: Set<i64> = Set<i64>()
+    ready_flushes: List<Sender<bool>> = List<Sender<bool>>()
+    // Monotonic write generation across `Ask.Write` and encoded saves, the generation of each
+    // currently held write, the generation assigned to each in-flight encode `n`, and the highest
+    // unresolved failed generation per chunk key (cleared only when a write at >= failed_gen
+    // succeeds), plus whether the last region sync failed (CAL-1761).
+    write_seq: u64 = 0
+    save_seq: Map<u64, u64> = Map<u64, u64>()
+    write_gens: Map<i64, u64> = Map<i64, u64>()
+    failed_writes: Map<i64, u64> = Map<i64, u64>()
     sync_failed: bool = false
     // The chunks never written while the server runs, `Ask.Hold` (CAL-1046).
     kept: Set<i64> = Set<i64>()
@@ -1939,8 +1948,8 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                         }
                         // Written once the journal has a batch after its game time (CAL-1040).
                         s.writes.need_at_least(key, u64.wrap(whole.last_update) + 1)
-                        s.asked_saves += 1
-                        s.saves.send(Work.Save(pos, s.asked_saves, whole, shared_light))
+                        let save_n = s.next_save()
+                        s.saves.send(Work.Save(pos, save_n, whole, shared_light))
                         return true
                     } else {
                         _ = s.recent.remove(key)
@@ -1948,12 +1957,12 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 }
                 // Written once the journal has a batch after its game time (CAL-1040).
                 s.writes.need_at_least(key, u64.wrap(whole.last_update) + 1)
-                s.asked_saves += 1
+                let save_n = s.next_save()
                 let shared_light_out: Shared<LightData>? = match light {
                     some(l) => some(Shared(l)),
                     none => none,
                 }
-                s.saves.send(Work.Save(pos, s.asked_saves, whole, shared_light_out))
+                s.saves.send(Work.Save(pos, save_n, whole, shared_light_out))
             }
         },
         Ask.Park(pos, parked) => {
@@ -1963,8 +1972,8 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 _ = s.recent_proto.remove(key)
                 s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                 s.parking.insert(key)
-                s.asked_saves += 1
-                s.saves.send(Work.Park(pos, s.asked_saves, parked))
+                let save_n = s.next_save()
+                s.saves.send(Work.Park(pos, save_n, parked))
             }
         },
         Ask.ParkStarts(pos, structures) => {
@@ -1974,8 +1983,8 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 _ = s.recent_proto.remove(key)
                 s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                 s.parking.insert(key)
-                s.asked_saves += 1
-                s.saves.send(Work.ParkStarts(pos, s.asked_saves, structures))
+                let save_n = s.next_save()
+                s.saves.send(Work.ParkStarts(pos, save_n, structures))
             }
         },
         Ask.ParkBiomes(pos, biomes, structures) => {
@@ -1985,21 +1994,21 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 _ = s.recent_proto.remove(key)
                 s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                 s.parking.insert(key)
-                s.asked_saves += 1
-                s.saves.send(Work.ParkBiomes(pos, s.asked_saves, biomes, structures))
+                let save_n = s.next_save()
+                s.saves.send(Work.ParkBiomes(pos, save_n, biomes, structures))
             }
         },
         Ask.Saved(pos, n, bytes) => {
             let key = chunk_key(pos.x, pos.z)
+            let gen = s.save_seq.remove(n) ?? s.next_gen()
             // One older than a save of the chunk written already isn't written over it.
             let encode_failed = bytes == none
-            if encode_failed {
-                s.failed_writes.insert(key)
-            }
             if (s.written.get(key) ?? 0) < n {
                 if let b = bytes {
-                    s.write(pos, some(b))
+                    s.write_at(pos, some(b), gen)
                     s.written.insert(key, n)
+                } else {
+                    s.record_failed(key, gen)
                 }
             }
             let left = (s.encoding.get(key) ?? 1) - 1
@@ -2012,6 +2021,9 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 s.read_held(key)
             } else {
                 s.encoding.insert(key, left)
+            }
+            if s.encoding.is_empty() and not s.ready_flushes.is_empty() {
+                s.flush_ready()
             }
             if s.encoding.is_empty() and not s.flushes.is_empty() {
                 s.flushed()
@@ -2042,6 +2054,12 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             s.flushes.push((to, false))
             if s.encoding.is_empty() {
                 s.flushed()
+            }
+        },
+        Ask.FlushReady(to) => {
+            s.ready_flushes.push(to)
+            if s.encoding.is_empty() {
+                s.flush_ready()
             }
         },
         Ask.Sync(to) => {
@@ -2241,10 +2259,34 @@ impl IoState {
         return some(got)
     }
 
+    fn next_gen(mut self) -> u64 {
+        self.write_seq += 1
+        return self.write_seq
+    }
+
+    fn next_save(mut self) -> u64 {
+        self.asked_saves += 1
+        let gen = self.next_gen()
+        self.save_seq.insert(self.asked_saves, gen)
+        return self.asked_saves
+    }
+
+    fn record_failed(mut self, key: i64, gen: u64) {
+        let g = if gen == 0 { 1u64 } else { gen }
+        if (self.failed_writes.get(key) ?? 0) < g {
+            self.failed_writes.insert(key, g)
+        }
+    }
+
     // Holds `bytes` to write at `pos`, unless the files are closed; the loop top decides when
     // ready writes go out under one rule (`writes_first_due`, CAL-1750, CAL-1796). A chunk already
     // held keeps its place, with the newest bytes, so it's written once.
     pub fn write(mut self, pos: ChunkPos, bytes: own List<u8>?) {
+        let gen = self.next_gen()
+        self.write_at(pos, bytes, gen)
+    }
+
+    fn write_at(mut self, pos: ChunkPos, bytes: own List<u8>?, gen: u64) {
         if self.closed {
             return
         }
@@ -2257,6 +2299,7 @@ impl IoState {
             return
         }
         _ = self.writes.put(pos, bytes, self.now_ns())
+        self.write_gens.insert(key, gen)
     }
 
     // Whether a read waits for a chunk being encoded: the generator's looks, protos, whole reads
@@ -2315,8 +2358,22 @@ impl IoState {
     fn hold(mut self, pos: ChunkPos) {
         let key = chunk_key(pos.x, pos.z)
         self.kept.insert(key)
-        self.failed_writes.remove(key)
+        _ = self.failed_writes.remove(key)
+        _ = self.write_gens.remove(key)
         self.writes.remove(key, self.now_ns())
+    }
+
+    // Writes every held chunk already permitted by `ChunkGate`, leaving uncommitted gated chunks
+    // untouched, for crash-keeper flushes (CAL-1044, CAL-1761).
+    fn flush_ready(mut self) {
+        while self.writes.ready_len() > 0 {
+            self.write_ready()
+        }
+        let good = self.failed_writes.is_empty() and not self.sync_failed
+        while let to = self.ready_flushes.pop() {
+            var reply = to
+            reply.send(good)
+        }
     }
 
     // Writes what's held, then, where a flush waiting syncs, forces each region file open to the
@@ -2379,14 +2436,16 @@ impl IoState {
     }
 
     fn flush_batch(mut self, batch: mut List<(ChunkPos, List<u8>?)>) -> bool {
+        var batch_gens = List<u64>()
         // What's parked and not being saved again is on the disk after this (CAL-114).
         for (pos, _) in batch {
             let key = chunk_key(pos.x, pos.z)
+            batch_gens.push(self.write_gens.remove(key) ?? 0)
             if not self.encoding.contains(key) {
                 self.parking.remove(key)
             }
         }
-        return write_out(mut self.storage, mut batch, mut self.gen, self.report, mut self.failed_writes)
+        return write_out(mut self.storage, mut batch, batch_gens, mut self.gen, self.report, mut self.failed_writes)
     }
 
     fn read_starts_tag(mut self, pos: ChunkPos, logged: mut List<Entry>) -> Tag? ! ReadError {
@@ -2661,6 +2720,10 @@ impl IoState {
                 var reply = to
                 reply.send(true)
             },
+            Ask.FlushReady(to) => {
+                var reply = to
+                reply.send(true)
+            },
             Ask.Sync(to) => {
                 var reply = to
                 reply.send(true)
@@ -2768,27 +2831,42 @@ fn byte_count(bytes: List<u8>?) -> usize {
 // failed: not those whose write failed, when each logs vanilla's `IOWorker` line, and they're
 // kept to hand back. Anvil's write fails every chunk of it at once, as a region file's write does.
 // Returns `true` when every write succeeded.
-fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Set<i64>) -> bool {
+fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>) -> bool {
     var logged = List<Entry>()
     var keys = List<i64>()
     let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
     let result = storage.write(writes, now, mut logged)
+    var key_gen = Map<i64, u64>()
+    for i in 0..writes.len() {
+        let key = chunk_key(writes[i].0.x, writes[i].0.z)
+        let g = if i < gens.len() { gens[i] } else { 0u64 }
+        key_gen.insert(key, g)
+    }
     var failed_set = Set<i64>()
     var failed = List<i64>()
     for (pos, e) in result.failed {
         let key = chunk_key(pos.x, pos.z)
         failed_set.insert(key)
-        failed_writes.insert(key)
+        let fg = key_gen.get(key) ?? 0
+        let g = if fg == 0 { 1u64 } else { fg }
+        if (failed_writes.get(key) ?? 0) < g {
+            failed_writes.insert(key, g)
+        }
         failed.push(key)
         logged.push(Entry.error("Failed to store chunk {at(pos)}: {e}"))
         // `reportChunkSaveFailure` (CAL-507).
         logged.push(Entry.error("Failed to save chunk {pos.x},{pos.z}").with_thrown("java.io.IOException: {e}"))
         report_chunk_io(report, "Chunk save failure", "java.io.IOException: {e}", [], pos, mut logged)
     }
-    for w in writes {
-        let key = chunk_key(w.0.x, w.0.z)
+    for i in 0..writes.len() {
+        let key = chunk_key(writes[i].0.x, writes[i].0.z)
         if not failed_set.contains(key) {
-            failed_writes.remove(key)
+            let wg = if i < gens.len() { gens[i] } else { 0u64 }
+            if let fg = failed_writes.get(key) {
+                if wg >= fg {
+                    _ = failed_writes.remove(key)
+                }
+            }
             keys.push(key)
         }
     }
@@ -5922,10 +6000,12 @@ pub struct ChunkFlush {
 }
 
 impl ChunkFlush {
-    /// Asks the IO thread to say once every chunk it was handed is written: where it says so.
+    /// Asks the IO thread to write every chunk already permitted by `ChunkGate` and say once it
+    /// has, without flushing uncommitted gated chunks ahead of the rescue journal (CAL-1044,
+    /// CAL-1761).
     pub fn ask(mut self) -> Receiver<bool> {
         let reply = Receiver<bool>()
-        self.to.send(Ask.Flush(reply.sender()))
+        self.to.send(Ask.FlushReady(reply.sender()))
         return reply
     }
 }
@@ -6762,8 +6842,8 @@ pub fn check_partial_batch_park_read(region_dir: String, context: ChunkContext, 
     s.parking.insert(key_a, true)
     s.parking.insert(key_b, true)
     var writes: List<(ChunkPos, List<u8>?)> = [(pos_a, some(bytes_a)), (pos_b, some(bytes_b))]
-    var failed_writes = Set<i64>()
-    let wrote_ok = write_out(mut storage, mut writes, mut to_gen, none, mut failed_writes)
+    var failed_writes = Map<i64, u64>()
+    let wrote_ok = write_out(mut storage, mut writes, [1u64, 2u64], mut to_gen, none, mut failed_writes)
     assert(not wrote_ok and failed_writes.contains(key_a) and failed_writes.contains(key_b), "write_out should report failure and record failed keys when storage write fails")
     let msg = gen_rx.next() else panic("write_out did not send GenIn.Written")
     out.take_in(mut s, msg)

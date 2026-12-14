@@ -1041,10 +1041,11 @@ fn io_failed_encode_swallowed_with_older_held_write() {
     let s_mem = r_mem.next() ?? panic("no in-memory starts reply for p_held")
     check(s_mem.stored and not s_mem.failed and s_mem.fields != none, String("in-memory starts read failed"))
 
-    // Flushing writes those older bytes to disk and acknowledges key_held as succeeded.
+    // Flushing writes those older bytes to disk and acknowledges key_held as succeeded, while
+    // reporting `false` because the newer parking encode failed (CAL-1761).
     var rf = h.send_flush()
     check(h.step(), String("expected flush for p_held"))
-    check(rf.next() == some(true) and h.writes_len() == 0, String("flush did not drain p_held"))
+    check(rf.next() == some(false) and h.writes_len() == 0, String("flush did not report newer failed encode for p_held"))
     let (keys_held, failed_held) = h.next_written() ?? panic("expected GenIn.Written after flush")
     check(keys_held.len() == 1 and keys_held[0] == key_held and failed_held.is_empty(), String("older held write ack mismatch"))
 
@@ -1066,6 +1067,65 @@ fn io_failed_encode_swallowed_with_older_held_write() {
     remove_dir_all(dir)!
 }
 
+// Round 5 B4: When an older write is held and a newer encode for the same chunk key fails,
+// flushing the older held bytes must NOT erase the newer encode failure from `failed_writes`.
+// Subsequent flushes must keep reporting `false` until a write at `>= failed_gen` succeeds
+// (CAL-1761).
+fn io_older_held_write_does_not_clear_newer_encode_failure() {
+    let dir = temp_dir()!
+    var h = IoLoopHarness.new(dir.copy())
+    let p = ChunkPos { x: 7, z: 7 }
+    let empty_structures = parse_compound("\{starts: \{\}, References: \{\}\}")!
+
+    // Case 1: Older `Ask.Write` held, newer `Ask.ParkStarts` encode fails.
+    h.send_write(p, chunk_with_start(p))
+    check(h.step(), String("expected older Ask.Write"))
+    h.send_park_starts(p, empty_structures.copy())
+    check(h.step(), String("expected newer Ask.ParkStarts"))
+    h.send_saved(p, 1, none)
+    check(h.step(), String("expected failed Ask.Saved(1, none)"))
+    // First flush writes older bytes (gen 1 < failed gen 2) and MUST still report `false`.
+    var f1 = h.send_flush()
+    check(h.step(), String("expected first flush"))
+    check(f1.next() == some(false) and h.writes_len() == 0, String("older held write erased newer encode failure"))
+    _ = h.next_written()
+    // Second flush with no newer successful write MUST continue reporting `false`.
+    var f2 = h.send_flush()
+    check(h.step(), String("expected second flush"))
+    check(f2.next() == some(false), String("unresolved newer encode failure disappeared on second flush"))
+    // A newer successful write (gen 3 >= failed gen 2) clears the failure once flushed.
+    h.send_write(p, chunk_with_start(p))
+    check(h.step(), String("expected recovery Ask.Write"))
+    var f3 = h.send_flush()
+    check(h.step(), String("expected recovery flush"))
+    check(f3.next() == some(true), String("newer successful write did not clear older encode failure"))
+    _ = h.next_written()
+
+    // Case 2: Two overlapping encoded saves (save #2 succeeds & held, save #3 fails encode).
+    h.send_park_starts(p, empty_structures.copy())
+    check(h.step(), String("expected park #2"))
+    h.send_park_starts(p, empty_structures)
+    check(h.step(), String("expected park #3"))
+    h.send_saved(p, 2, some(chunk_with_start(p)))
+    check(h.step(), String("expected successful Ask.Saved(2)"))
+    h.send_saved(p, 3, none)
+    check(h.step(), String("expected failed Ask.Saved(3, none)"))
+    var f4 = h.send_flush()
+    check(h.step(), String("expected flush after save #3 failure"))
+    check(f4.next() == some(false), String("held save #2 erased newer save #3 encode failure"))
+    _ = h.next_written()
+    h.send_write(p, chunk_with_start(p))
+    check(h.step(), String("expected final recovery write"))
+    var f5 = h.send_flush()
+    check(h.step(), String("expected final recovery flush"))
+    check(f5.next() == some(true), String("final recovery write did not restore clean flush"))
+    _ = h.next_written()
+
+    h.send_close()
+    check(h.step(), String("expected close"))
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
     decisions()
     pending_model()
@@ -1075,5 +1135,6 @@ pub fn main() {
     io_loop_and_seal_ordering()
     io_region_flush_reports_failed_keys()
     io_failed_encode_swallowed_with_older_held_write()
+    io_older_held_write_does_not_clear_newer_encode_failure()
     println("ok")
 }

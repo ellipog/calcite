@@ -150,7 +150,7 @@ impl Task for EntityIoThread {
         var needs = List<u64>()
         var gated = false
         var durable: u64 = 0
-        var failed_seq: u64 = 0
+        var gate_failed_from: u64 = 0
         var failed_writes = Set<i64>()
         var sync_failed = false
         var wal_failed = false
@@ -233,7 +233,8 @@ impl Task for EntityIoThread {
                     let good = failed_writes.is_empty() and not sync_failed and not wal_failed
                     while let (need, wto) = waiting_flushes.pop() {
                         var wreply = wto
-                        wreply.send(good and (not gated or need <= durable))
+                        let allowed = not gated or (need <= durable and (gate_failed_from == 0 or need < gate_failed_from))
+                        wreply.send(good and allowed)
                     }
                     var logged = List<Entry>()
                     if let e = storage.drain() {
@@ -291,7 +292,7 @@ impl Task for EntityIoThread {
                     reply.send(good)
                 },
                 Ask.FlushAt(seq, to) => {
-                    if gated and seq > durable and seq <= failed_seq {
+                    if gated and gate_failed_from > 0 and seq >= gate_failed_from {
                         var reply = to
                         reply.send(false)
                     } else if not gated or durable >= seq {
@@ -366,11 +367,12 @@ impl Task for EntityIoThread {
                 Ask.Gate => {
                     gated = true
                     durable = 0
-                    failed_seq = 0
+                    gate_failed_from = 0
                 },
                 Ask.Durable(seq) => {
-                    if seq > durable {
-                        durable = seq
+                    let allowed = if gate_failed_from > 0 and seq >= gate_failed_from { gate_failed_from - 1 } else { seq }
+                    if allowed > durable {
+                        durable = allowed
                     }
                     if not waiting_flushes.is_empty() {
                         var any_ready = false
@@ -402,13 +404,13 @@ impl Task for EntityIoThread {
                     }
                 },
                 Ask.Failed(seq) => {
-                    if seq > failed_seq {
-                        failed_seq = seq
+                    if seq > 0 and (gate_failed_from == 0 or seq < gate_failed_from) {
+                        gate_failed_from = seq
                     }
-                    if not waiting_flushes.is_empty() {
+                    if not waiting_flushes.is_empty() and gate_failed_from > 0 {
                         var still = List<(u64, Sender<bool>)>()
                         while let (need, to) = waiting_flushes.pop() {
-                            if need <= failed_seq and need > durable {
+                            if need >= gate_failed_from and need > durable {
                                 var reply = to
                                 reply.send(false)
                             } else {
@@ -438,7 +440,8 @@ impl Task for EntityIoThread {
                     let good = failed_writes.is_empty() and not sync_failed and not wal_failed
                     while let (need, wto) = waiting_flushes.pop() {
                         var wreply = wto
-                        wreply.send(good and (not gated or need <= durable))
+                        let allowed = not gated or (need <= durable and (gate_failed_from == 0 or need < gate_failed_from))
+                        wreply.send(good and allowed)
                     }
                     var logged = List<Entry>()
                     if let e = storage.drain() {
