@@ -258,37 +258,11 @@ fn is_space_byte(b: u8) -> bool {
     return b == 32 or b == 9 or b == 10 or b == 13
 }
 
-// The byte length of the UTF-8 character that starts at byte `at`.
-fn char_len(s: String, at: usize) -> usize {
-    let b = s.byte_at(at)
-    let len: usize = if b >= 240 { 4 } else if b >= 224 { 3 } else if b >= 192 { 2 } else { 1 }
-    return if at + len > s.len() { s.len() - at } else { len }
-}
-
-// Where the character that ends just before byte `at` starts.
-fn char_start_before(s: String, at: usize) -> usize {
-    var k = at - 1
-    while k > 0 and s.byte_at(k) >= 128 and s.byte_at(k) < 192 {
-        k -= 1
-    }
-    return k
-}
-
-// Whether the character at `at` is a word character, as Unicode's `\w` has it: a letter, mark,
-// digit, connector punctuation such as `_`, or a joiner. Spaces, punctuation and symbols in any
-// script (`’`, `…`, `،`, `。`) aren't.
+// Whether the byte at `at` continues a name where the code host looks for mentions: an ASCII
+// letter, digit or `_`. Any other character, a letter in another script too (`修复@item和`,
+// `café@item`), leaves `@item` a mention there.
 fn is_word_char(s: String, at: usize) -> bool {
-    let b = s.byte_at(at)
-    if b < 128 {
-        return is_ascii_name_byte(b)
-    }
-    var word = regex(#"^\w$"#)
-    return word.is_match(s[at..at + char_len(s, at)].copy())
-}
-
-// Whether the character at `at` continues a name.
-fn continues_name_at(s: String, at: usize) -> bool {
-    return is_word_char(s, at)
+    return is_ascii_name_byte(s.byte_at(at))
 }
 
 fn lower_ascii(b: u8) -> u8 {
@@ -470,6 +444,79 @@ fn find_ci_end(s: String, from: usize, lit: str) -> usize? {
 // Where the HTML or autolink opening at `at` ends, for text that isn't scanned: a comment, a
 // `<code>` element with its content, an autolink `<scheme:...>` or `<user@host>`, or a tag with
 // its attributes (the text between tags is scanned).
+fn is_ascii_letter(b: u8) -> bool {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    return is_ascii_letter(b) or (b >= 48 and b <= 57)
+}
+
+// Whether a byte may be in the local part of an autolinked address.
+fn is_address_byte(b: u8) -> bool {
+    let others = #".!#$%&'*+/=?^_`{|}~-"#
+    var k: usize = 0
+    while k < others.len() {
+        if others.byte_at(k) == b {
+            return true
+        }
+        k += 1
+    }
+    return is_ascii_alnum(b)
+}
+
+// The byte past a CommonMark autolink at the `<` at `at`, or none: `<scheme:...>`, a scheme of 2
+// to 32 letters, digits, `+`, `.` and `-` starting with a letter and nothing in it a space, `<`
+// or `>`; or `<local@domain>`, as an address. `<@item>` is neither.
+fn autolink_end(s: String, at: usize) -> usize? {
+    var k = at + 1
+    if k < s.len() and is_ascii_letter(s.byte_at(k)) {
+        while k < s.len() and (is_ascii_alnum(s.byte_at(k)) or s.byte_at(k) == 43 or s.byte_at(k) == 46 or s.byte_at(k) == 45) {
+            k += 1
+        }
+        let scheme = k - at - 1
+        if k < s.len() and s.byte_at(k) == 58 and scheme >= 2 and scheme <= 32 {
+            k += 1
+            while k < s.len() and not is_space_byte(s.byte_at(k)) and s.byte_at(k) != 60 and s.byte_at(k) != 62 and s.byte_at(k) >= 32 {
+                k += 1
+            }
+            if k < s.len() and s.byte_at(k) == 62 {
+                return some(k + 1)
+            }
+            return none
+        }
+    }
+    k = at + 1
+    while k < s.len() and is_address_byte(s.byte_at(k)) {
+        k += 1
+    }
+    if k == at + 1 or k >= s.len() or s.byte_at(k) != 64 {
+        return none
+    }
+    k += 1
+    // Labels of letters, digits and inner `-`, joined by `.`.
+    var label: usize = 0
+    while k < s.len() {
+        let b = s.byte_at(k)
+        if is_ascii_alnum(b) {
+            label += 1
+        } else if b == 45 and label > 0 {
+            label += 1
+        } else if b == 46 and label > 0 and s.byte_at(k - 1) != 45 {
+            label = 0
+        } else if b == 62 and label > 0 and s.byte_at(k - 1) != 45 {
+            return some(k + 1)
+        } else {
+            return none
+        }
+        if label > 63 {
+            return none
+        }
+        k += 1
+    }
+    return none
+}
+
 fn angle_end(s: String, at: usize) -> usize? {
     if has_at_ci(s, at, "<!--") {
         return find_ci_end(s, at + 4, "-->")
@@ -477,35 +524,19 @@ fn angle_end(s: String, at: usize) -> usize? {
     if has_at_ci(s, at, "<code>") or has_at_ci(s, at, "<code ") {
         return find_ci_end(s, at + 5, "</code>")
     }
-    // An autolink: no space or `<` before its `>`, and a `:` or `@` in it.
-    var k = at + 1
-    var mark = false
-    while k < s.len() {
-        let b = s.byte_at(k)
-        if b == 62 {
-            if mark and k > at + 1 {
-                return some(k + 1)
-            }
-            break
-        }
-        if is_space_byte(b) or b == 60 {
-            break
-        }
-        if b == 58 or b == 64 {
-            mark = true
-        }
-        k += 1
+    if let end = autolink_end(s, at) {
+        return some(end)
     }
     // A tag: `<` then a letter, `/`, `!` or `?`, through its `>` outside quoted attribute values.
     if at + 1 >= s.len() {
         return none
     }
     let first = s.byte_at(at + 1)
-    if not ((first >= 65 and first <= 90) or (first >= 97 and first <= 122) or first == 47 or first == 33 or first == 63) {
+    if not (is_ascii_letter(first) or first == 47 or first == 33 or first == 63) {
         return none
     }
     var quote: u8 = 0
-    k = at + 1
+    var k = at + 1
     while k < s.len() {
         let b = s.byte_at(k)
         if quote != 0 {
@@ -524,50 +555,18 @@ fn angle_end(s: String, at: usize) -> usize? {
     return none
 }
 
-// The byte past the `]` that closes a reference label whose text starts at `from`, skipping
-// backslash escapes, or none.
-fn label_end(s: String, from: usize) -> usize? {
-    var k = from
-    while k < s.len() {
-        let b = s.byte_at(k)
-        if b == 92 and k + 1 < s.len() {
-            k += 2
-            continue
-        }
-        if b == 93 {
-            return some(k + 1)
-        }
-        if b == 91 or b == 10 {
-            return none
-        }
-        k += 1
-    }
-    return none
-}
-
-// Where a bare URL starting at `at` ends, as the code host links them: `http://`, `https://`,
-// `ftp://`, `mailto:` or `www.` after something that isn't a name, through the next space, `<`, backtick or
-// bracket, which Markdown reads before the URL. An IPv6 host's brackets, `http://[::1]/`, are the URL's.
+// Where a bare URL starting at `at` ends, as the code host links them: `http://`, `https://` or
+// `www.` after anything but an ASCII letter or digit, through the next space, `<`, backtick or
+// bracket, which Markdown reads before the URL. The host doesn't link `ftp://`, `mailto:` or a
+// bracketed IPv6 host, so `@item` after one is still a mention and gets wrapped.
 fn bare_url_end(s: String, at: usize) -> usize? {
-    if at > 0 and is_word_char(s, char_start_before(s, at)) {
+    if at > 0 and is_ascii_alnum(s.byte_at(at - 1)) {
         return none
     }
-    if not (has_at_ci(s, at, "http://") or has_at_ci(s, at, "https://") or has_at_ci(s, at, "ftp://") or has_at_ci(s, at, "mailto:") or has_at_ci(s, at, "www.")) {
+    if not (has_at_ci(s, at, "http://") or has_at_ci(s, at, "https://") or has_at_ci(s, at, "www.")) {
         return none
     }
     var k = at
-    if let slashes = s[at..].find("://") {
-        let host = at + slashes + 3
-        if slashes <= 5 and host < s.len() and s.byte_at(host) == 91 {
-            var c = host + 1
-            while c < s.len() and (s.byte_at(c) == 58 or s.byte_at(c) == 46 or is_ascii_name_byte(s.byte_at(c))) {
-                c += 1
-            }
-            if c < s.len() and s.byte_at(c) == 93 {
-                k = c + 1
-            }
-        }
-    }
     while k < s.len() and not is_space_byte(s.byte_at(k)) and s.byte_at(k) != 60 and s.byte_at(k) != 96 and s.byte_at(k) != 91 and s.byte_at(k) != 93 {
         k += 1
     }
@@ -575,51 +574,93 @@ fn bare_url_end(s: String, at: usize) -> usize? {
 }
 
 // Whether a byte may start something the scan treats on its own: a backtick, `\`, `]`, `<`, `@`,
-// or the first letter of a bare URL's scheme.
+// `&`, or the first letter of a bare URL.
 fn is_markup_byte(b: u8) -> bool {
     let l = lower_ascii(b)
-    return b == 96 or b == 92 or b == 93 or b == 60 or b == 64 or l == 104 or l == 102 or l == 109 or l == 119
+    return b == 96 or b == 92 or b == 93 or b == 60 or b == 64 or b == 38 or l == 104 or l == 119
 }
 
-// If an SDK attribute token starts at the `@` at `at`, the byte past it, with its argument list
-// when one follows without a space; else none. The token stands alone, as the code host finds
-// mentions: no word character, `@` or `\` just before it, and no word character or `@` just after
-// it, nor a `.`, `/` or run of `-` that goes on into a name, so `@items`, `@item-like`, `@itemé`,
-// `user@item.example` and `@item/x` aren't it, while `@item/@block`, `@item+@block` and
-// `@item->@block` are two. A run of `_` beside it counts as punctuation when it's Markdown
-// emphasis, with no word character past it: `_@item_`. Punctuation in any script, such as `’`,
-// `…` or `،`, ends it. URLs never get here: the scan copies them whole.
+// The length of an `@` as Markdown can write it at `at`: `@`, an escaped `\@`, or a character
+// reference, `&#64;`, `&#x40;` or `&commat;`; else 0. Each renders as `@`, a mention's start.
+fn at_sign_len(s: String, at: usize) -> usize {
+    let b = s.byte_at(at)
+    if b == 64 {
+        return 1
+    }
+    if b == 92 {
+        return if at + 1 < s.len() and s.byte_at(at + 1) == 64 { 2 } else { 0 }
+    }
+    if b != 38 {
+        return 0
+    }
+    if has_at_ci(s, at, "&commat;") {
+        return 8
+    }
+    if not has_at_ci(s, at, "&#") {
+        return 0
+    }
+    var k = at + 2
+    let hex = k < s.len() and lower_ascii(s.byte_at(k)) == 120
+    if hex {
+        k += 1
+    }
+    let start = k
+    var value: i64 = 0
+    while k < s.len() and k - start < 8 {
+        let d = lower_ascii(s.byte_at(k))
+        if d >= 48 and d <= 57 {
+            value = value * (if hex { 16 } else { 10 }) + i64(d - 48)
+        } else if hex and d >= 97 and d <= 102 {
+            value = value * 16 + i64(d - 87)
+        } else {
+            break
+        }
+        k += 1
+    }
+    if k > start and k < s.len() and s.byte_at(k) == 59 and value == 64 {
+        return k + 1 - at
+    }
+    return 0
+}
+
+// Whether `name` is an SDK attribute's, in any case: the code host's logins ignore case, so
+// `@Item` mentions the same account `@item` does.
 fn is_attribute(name: String, attrs: List<str>) -> bool {
+    let low = name.to_lower_root()
     for a in attrs {
-        if name == a {
+        if low == a {
             return true
         }
     }
     return false
 }
 
-fn attribute_end(s: String, at: usize, attrs: List<str>) -> usize? {
-    if at > 0 {
-        var p = at
-        while p > 0 and s.byte_at(p - 1) == 95 {
-            p -= 1
-        }
-        if p > 0 {
-            let pb = s.byte_at(p - 1)
-            if (p == at and (pb == 64 or pb == 92)) or is_word_char(s, char_start_before(s, p)) {
-                return none
-            }
-        }
+// If an SDK attribute token starts at the `@` of `mark` bytes at `at` (see `at_sign_len`), the
+// byte past it, with its argument list when one follows without a space; else none. Its edges
+// are the code host's for mentions, which only ASCII letters, digits and `_` continue: no such
+// byte just before it, and none just after it, nor a `.`, `/` or run of `-` that goes on into a
+// name. So `@items`, `@item-like`, `user@item.example` and `@item/x` aren't it, while `@item/@block`,
+// `@item+@block`, `@item->@block`, `@itemé`, `修复@item和` and the second of `@@item` are. A run of
+// `_` beside it counts as punctuation when it's Markdown emphasis, with no such byte past it:
+// `_@item_`. URLs never get here: the scan copies them whole.
+fn attribute_end(s: String, at: usize, mark: usize, after_span: bool, attrs: List<str>) -> usize? {
+    var p = at
+    while p > 0 and s.byte_at(p - 1) == 95 {
+        p -= 1
     }
-    var j = at + 1
+    if not after_span and p > 0 and is_word_char(s, p - 1) {
+        return none
+    }
+    let from = at + mark
+    var j = from
     while j < s.len() and is_ascii_name_byte(s.byte_at(j)) {
         j += 1
     }
     // A run of `_` closing emphasis isn't part of the name: `_@item_`.
-    while j > at + 1 and s.byte_at(j - 1) == 95 and not is_attribute(s[at + 1..j].copy(), attrs.copy()) {
+    while j > from and s.byte_at(j - 1) == 95 and not is_attribute(s[from..j].copy(), attrs.copy()) {
         j -= 1
     }
-    if j == at + 1 or not is_attribute(s[at + 1..j].copy(), attrs.copy()) {
+    if j == from or not is_attribute(s[from..j].copy(), attrs.copy()) {
         return none
     }
     if j < s.len() {
@@ -629,15 +670,12 @@ fn attribute_end(s: String, at: usize, attrs: List<str>) -> usize? {
             while q < s.len() and s.byte_at(q) == nb {
                 q += 1
             }
-            if q < s.len() and (continues_name_at(s, q) or s.byte_at(q) == 64) {
+            if q < s.len() and (is_word_char(s, q) or s.byte_at(q) == 64) {
                 return none
             }
             return some(j)
         }
-        if continues_name_at(s, j) or nb == 64 {
-            return none
-        }
-        if (nb == 46 or nb == 47) and j + 1 < s.len() and continues_name_at(s, j + 1) {
+        if (nb == 46 or nb == 47) and j + 1 < s.len() and is_word_char(s, j + 1) {
             return none
         }
         if nb == 40 {
@@ -650,14 +688,17 @@ fn attribute_end(s: String, at: usize, attrs: List<str>) -> usize? {
 }
 
 /// `text` with each SDK attribute token in backticks, as Markdown: `@block` becomes `` `@block` ``
-/// and `@range(0, 15)` becomes `` `@range(0, 15)` ``. Code spans, backslash escapes, link
-/// destinations and reference labels, HTML tags, comments and `<code>` elements, autolinks and
-/// bare URLs are copied as they are.
+/// and `@range(0, 15)` becomes `` `@range(0, 15)` ``, as does `\@block` or `&#64;block`, which the
+/// code host renders as mentions too. Code spans, other backslash escapes, link destinations,
+/// HTML tags, comments and `<code>` elements, autolinks and the bare URLs the host links are
+/// copied as they are.
 pub fn wrap_sdk_attributes(text: String) -> String {
     let attrs = sdk_attributes()
     let n = text.len()
     var out = String("")
     var unmatched = false
+    var wrapped = false
+    var wrapped_end: usize = 0
     var i: usize = 0
     while i < n {
         let b = text.byte_at(i)
@@ -673,6 +714,36 @@ pub fn wrap_sdk_attributes(text: String) -> String {
             i = end
             continue
         }
+        let mark = at_sign_len(text, i)
+        if mark > 0 {
+            // Right after a token it wrapped, what comes before is that span, not a name.
+            if let end = attribute_end(text, i, mark, wrapped and wrapped_end == i, attrs.copy()) {
+                // A backtick beside it would join the span's own into a longer run, and an
+                // unmatched run before it could close on the span's opening one, so there it's a
+                // `<code>` element. An escaped or referenced `@` is written plain inside it.
+                // A `$` right beside the span would make the code host read `$...$` around it as
+                // math, where `@item` is a mention again, so such `$`s go inside it.
+                var pre: usize = 0
+                while pre < out.len() and out.byte_at(out.len() - 1 - pre) == 36 and not (pre + 1 < out.len() and out.byte_at(out.len() - 2 - pre) == 92) {
+                    pre += 1
+                }
+                var post = end
+                while post < n and text.byte_at(post) == 36 {
+                    post += 1
+                }
+                out = out[..out.len() - pre].copy()
+                let beside = unmatched or (not out.is_empty() and out.byte_at(out.len() - 1) == 96) or (post < n and text.byte_at(post) == 96)
+                out.push_str(if beside { "<code>" } else { "`" })
+                out.push_str("$".repeat(pre))
+                out.push_str("@")
+                out.push_str(text[i + mark..post])
+                out.push_str(if beside { "</code>" } else { "`" })
+                wrapped = true
+                wrapped_end = post
+                i = post
+                continue
+            }
+        }
         if b == 92 and i + 1 < n and is_ascii_punct(text.byte_at(i + 1)) {
             out.push_str(text[i..i + 2])
             i += 2
@@ -685,13 +756,6 @@ pub fn wrap_sdk_attributes(text: String) -> String {
                 continue
             }
         }
-        if b == 93 and i + 1 < n and text.byte_at(i + 1) == 91 {
-            if let end = label_end(text, i + 2) {
-                out.push_str(text[i..end])
-                i = end
-                continue
-            }
-        }
         if b == 60 {
             if let end = angle_end(text, i) {
                 out.push_str(text[i..end])
@@ -699,25 +763,10 @@ pub fn wrap_sdk_attributes(text: String) -> String {
                 continue
             }
         }
-        if b != 64 and b != 93 and b != 92 {
-            if let end = bare_url_end(text, i) {
-                out.push_str(text[i..end])
-                i = end
-                continue
-            }
-        }
-        if b == 64 {
-            if let end = attribute_end(text, i, attrs.copy()) {
-                // A backtick beside it would join the span's own into a longer run, and an
-                // unmatched run before it could close on the span's opening one, so there it's a
-                // `<code>` element.
-                let beside = unmatched or (not out.is_empty() and out.byte_at(out.len() - 1) == 96) or (end < n and text.byte_at(end) == 96)
-                out.push_str(if beside { "<code>" } else { "`" })
-                out.push_str(text[i..end])
-                out.push_str(if beside { "</code>" } else { "`" })
-                i = end
-                continue
-            }
+        if let end = bare_url_end(text, i) {
+            out.push_str(text[i..end])
+            i = end
+            continue
         }
         var k = i + 1
         while k < n and not is_markup_byte(text.byte_at(k)) {
@@ -846,6 +895,8 @@ fn automation_names() -> List<str> {
 }
 
 // Name prefixes of AI assistants' commit identities, lowercased: `Claude Opus 5.5`, `GPT-6.3 Astra`.
+// A `#` at the end stands for a digit, so only a model-shaped name matches: `Qwen3` and
+// `Gemini 2.5 Pro`, but not `Qwen Lee`.
 fn automation_prefixes() -> List<str> {
     return [
         "claude opus",
@@ -853,22 +904,68 @@ fn automation_prefixes() -> List<str> {
         "claude haiku",
         "claude fable",
         "claude code",
-        "claude 3",
-        "claude 4",
-        "claude 5",
-        "gpt-",
-        "gpt ",
+        "claude #",
+        "claude-#",
+        "gpt-#",
+        "gpt #",
+        "gpt#",
         "chatgpt",
         "openai ",
         "codex ",
         "copilot ",
-        "grok ",
-        "grok-",
-        "deepseek",
-        "qwen",
-        "kimi k",
-        "glm-",
+        "gemini #",
+        "gemini-#",
+        "gemini code",
+        "gemini cli",
+        "grok #",
+        "grok-#",
+        "deepseek-",
+        "deepseek v#",
+        "deepseek r#",
+        "deepseek coder",
+        "qwen#",
+        "qwen-#",
+        "qwen #",
+        "kimi k#",
+        "glm-#",
+        "glm #",
     ]
+}
+
+// Logins of automation accounts the code host may not mark as bots, matched whole and lowercased.
+// Assistant names alone aren't here: `jules` and `claude` are people's accounts.
+fn automation_logins() -> List<str> {
+    return [
+        "github-actions",
+        "web-flow",
+        "dependabot",
+        "dependabot-preview",
+        "renovate",
+        "renovate-bot",
+        "copilot",
+        "copilot-swe-agent",
+        "coderabbitai",
+        "devin-ai-integration",
+        "google-labs-jules",
+        "cursoragent",
+        "openhands-agent",
+        "claude-code",
+        "codex-bot",
+    ]
+}
+
+// Whether a login is an automation account's: a `[bot]` login or one of `automation_logins`.
+fn is_automation_login(raw: String) -> bool {
+    let low = raw.trim().to_lower_root()
+    if low.ends_with("[bot]") {
+        return true
+    }
+    for a in automation_logins() {
+        if low == a {
+            return true
+        }
+    }
+    return false
 }
 
 // AI vendors' mail domains, each with the mailboxes its assistants commit from, space-separated.
@@ -876,6 +973,8 @@ fn automation_prefixes() -> List<str> {
 fn ai_vendors() -> List<(str, str)> {
     return [
         ("anthropic.com", "claude"),
+        ("claude.ai", "claude"),
+        ("claude.com", "claude"),
         ("openai.com", "codex chatgpt openai"),
         ("cursor.com", "cursor cursoragent"),
         ("cursor.sh", "cursor cursoragent"),
@@ -958,7 +1057,12 @@ fn is_automation_name(raw: String) -> bool {
         }
     }
     for p in automation_prefixes() {
-        if low.starts_with(p) {
+        if p.ends_with("#") {
+            let head = p[..p.len() - 1]
+            if low.starts_with(head) and low.len() > head.len() and low.byte_at(head.len()) >= 48 and low.byte_at(head.len()) <= 57 {
+                return true
+            }
+        } else if low.starts_with(p) {
             return true
         }
     }
@@ -977,7 +1081,7 @@ fn is_automation(id: Identity) -> bool {
         if is_automation_name(id.name.copy()) {
             return true
         }
-    } else if is_automation_name(id.login.copy()) {
+    } else if is_automation_login(id.login.copy()) {
         return true
     }
     return is_automation_address(id.email.copy())
@@ -986,7 +1090,7 @@ fn is_automation(id: Identity) -> bool {
 // Whether an address is automation's whatever name it commits under: a no-reply address of an
 // automation login, the code host's own no-reply, or an assistant's mailbox at an AI vendor.
 fn is_automation_address(raw: String) -> bool {
-    if is_automation_name(noreply_login(raw.copy())) {
+    if is_automation_login(noreply_login(raw.copy())) {
         return true
     }
     let email = raw.trim().to_lower_root()
@@ -1038,7 +1142,7 @@ fn bot_logins(changes: List<List<Identity>>) -> Set<String> {
     var bots = Set<String>()
     for ids in changes {
         for id in ids {
-            if not id.login.is_empty() and (id.bot or is_automation_name(id.login.copy())) {
+            if not id.login.is_empty() and (id.bot or is_automation_login(id.login.copy())) {
                 bots.insert(id.login.to_lower_root())
             }
         }
@@ -1680,6 +1784,31 @@ fn wraps_the_three_attributes() {
     wraps("Fix @item- and @block--", "Fix `@item`- and `@block`--")
 }
 
+// Each of these renders as a mention on the code host, checked with its Markdown API.
+@test
+fn wraps_what_the_host_mentions() {
+    wraps("Fix \\@item parsing", "Fix `@item` parsing")
+    wraps("Fix \\\\@item", "Fix \\\\`@item`")
+    wraps("Fix \\@item\\` x", "Fix `@item`\\` x")
+    wraps("Fix &#64;item, &#x40;block, &#X0040;entity and &commat;on", "Fix `@item`, `@block`, `@entity` and `@on`")
+    wraps("Fix <@item> parsing", "Fix <`@item`> parsing")
+    wraps("Fix [SDK][@item] parsing", "Fix [SDK][`@item`] parsing")
+    wraps("Fix [@item]", "Fix [`@item`]")
+    wraps("修复@item和@block的", "修复`@item`和`@block`的")
+    wraps("@itemの登録を修正", "`@item`の登録を修正")
+    wraps("@itemé and café@block", "`@item`é and café`@block`")
+    wraps("@@item", "@`@item`")
+    wraps("@item@block", "`@item`<code>@block</code>")
+    wraps("@Item and @BLOCK", "`@Item` and `@BLOCK`")
+    wraps("Fix $@item$ and $$@block$$", "Fix `$@item$` and `$$@block$$`")
+    wraps("Pay 5$@item$6 and \\$@entity", "Pay 5`$@item$`6 and \\$`@entity`")
+    wraps("$a @item b$", "$a `@item` b$")
+    wraps("See https://[::1]/@item", "See https://[::1]/`@item`")
+    wraps("See ftp://e.example/@item", "See ftp://e.example/`@item`")
+    wraps("See xhttps://e.example/@item", "See xhttps://e.example/`@item`")
+    wraps("See awww.e.example/@item", "See awww.e.example/`@item`")
+}
+
 @test
 fn wraps_other_sdk_attributes_with_arguments() {
     wraps("@on and @every run on the tick", "`@on` and `@every` run on the tick")
@@ -1699,7 +1828,7 @@ fn leaves_code_and_links_alone() {
     wraps("<code>@item</code> and <CODE class=\"x\">@block</CODE>", "<code>@item</code> and <CODE class=\"x\">@block</CODE>")
     wraps("See <https://example.com/@item>", "See <https://example.com/@item>")
     wraps("[x](https://example.com/a(@item)b) @item", "[x](https://example.com/a(@item)b) `@item`")
-    wraps("Escaped \\@item and \\`@block\\`", "Escaped \\@item and \\`<code>@block</code>\\`")
+    wraps("Escaped \\`@block\\`", "Escaped \\`<code>@block</code>\\`")
     wraps("Unmatched ``@item and @block` here", "Unmatched ``<code>@item</code> and <code>@block</code>` here")
     wraps("Unclosed [a](b @item", "Unclosed [a](b `@item`")
     wraps("Unclosed ` then @item", "Unclosed ` then <code>@item</code>")
@@ -1713,7 +1842,7 @@ fn leaves_code_and_links_alone() {
     wraps("[x](path \") @item\") @item", "[x](path \") @item\") `@item`")
     wraps("[x](path '(@item') @item", "[x](path '(@item') `@item`")
     wraps("[x](path (t @item)) @item", "[x](path (t @item)) `@item`")
-    wraps("[x][a\\] @item] @item", "[x][a\\] @item] `@item`")
+    wraps("[x][a\\] @item] @item", "[x][a\\] `@item`] `@item`")
     wraps("[x](not a link @item", "[x](not a link `@item`")
 }
 
@@ -1722,11 +1851,9 @@ fn leaves_near_misses_alone() {
     for s in [
         "@items",
         "@blocks",
-        "@Item",
         "@item_x",
         "@item-like",
         "@item2",
-        "@itemé",
         "user@item.example",
         "mail@item",
         "@item.example",
@@ -1735,8 +1862,6 @@ fn leaves_near_misses_alone() {
         "@item__init",
         "@item--like",
         "@item-@x",
-        "@@item",
-        "@item@x",
         "@ellipog and @TrygveDev",
         "@",
         "@ item",
@@ -1749,10 +1874,12 @@ fn leaves_near_misses_alone() {
         "<a href=\"?q=@item\">x</a>",
         "<img alt='@block'>",
         "<!-- @item -->",
-        "[x][@item]",
         "<ann@item.example>",
-        "Fix https://[::1]/@item",
-        "See http://[fe80::1]:8080/@block",
+        "a&#64;item",
+        "a\\@item",
+        "&#65;item &#64;items &#64item",
+        "<x@item>",
+        "See 修复https://e.example/@item and :http://e.example/@block",
     ] {
         wraps(s, s)
     }
@@ -1879,6 +2006,10 @@ fn filters_bots_and_ai() {
         person("", "Build", "noreply@kiro.dev"),
         person("", "Cline", "x@example.com"),
         person("", "DeepSeek V4", "x@example.com"),
+        person("", "Gemini 2.5 Pro", "gemini@localhost"),
+        person("", "Build", "noreply@claude.ai"),
+        person("", "Qwen3 Coder", "x@example.com"),
+        person("copilot-swe-agent", "", ""),
     ]
     for b in bots {
         assert(is_automation(b.copy()), "{b.login} {b.name} {b.email} should be left out")
@@ -1918,6 +2049,12 @@ fn filters_bots_and_ai() {
         person("kiro-t", "Kiro", "kiro@example.com"),
         person("", "Kiro Tanaka", "kiro@kiro.example"),
         person("", "Ann", "ann@opencode.ai"),
+        person("jules", "Jules Smith", "js@example.com"),
+        person("qwenlee", "Qwen Lee", "ql@example.com"),
+        person("", "Qwen Lee", "ql@example.com"),
+        person("claude", "", ""),
+        person("", "Gemini Park", "gp@example.com"),
+        person("", "x", "1+jules@users.noreply.github.com"),
     ]
     for p in people {
         assert(not is_automation(p.copy()), "{p.login} {p.name} {p.email} is a person")
