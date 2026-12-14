@@ -1,0 +1,211 @@
+/// What a CI upload must pass before its bytes are read (CAL-1990, D2324): a token signed with a
+/// key from GitHub's current key set, and a run started by a tag push or a release.
+///
+/// The key set is fetched by the service and read here into `CiKeys`. `KeyRing` keeps it on
+/// D2324's schedule: a set is trusted for 6 hours from its fetch, and after that the next CI
+/// upload waits for a new one. A failed fetch drops the set, so CI uploads are refused until a
+/// fetch works, never checked against an older set. A token signed with a key the set doesn't
+/// hold fetches the set again, at most once every 5 minutes for the whole service, and is checked
+/// once more against the new set.
+module directory.ci_gate
+
+import directory.ci_token.{CiKey, CiKeys, CiToken}
+import std.bytes.{from_base64_url}
+import std.crypto.{RsaPublicKey}
+import std.json
+import std.json.{Json}
+
+/// How long a fetched key set is trusted, in seconds.
+pub const KEYS_TRUSTED_FOR: i64 = 21600
+/// The least time between two fetches of the key set, in seconds, once one has been tried.
+pub const FETCH_GAP: i64 = 300
+/// The longest key set read, in bytes, and the most keys in it.
+pub const KEY_SET_BYTES_MAX: usize = 65536
+const KEYS_MAX: usize = 32
+
+/// Whether the run `t` comes from may upload: a push of a tag, or a release, never a pull request
+/// or a branch.
+pub fn trigger_ok(t: CiToken) -> bool {
+    let event = t.event_name == "push" or t.event_name == "release"
+    return event and t.ref_type == "tag" and t.git_ref.starts_with("refs/tags/")
+}
+
+/// The keys in a JWK Set, as GitHub publishes them, or why it can't be used. Only RSA keys for
+/// signatures with RS256 are read, each with 65537 as its exponent; a key for anything else is
+/// passed over. A set with no such key, or a key ID given twice, is refused whole.
+pub fn key_set(text: String) -> CiKeys ! String {
+    if text.len() > KEY_SET_BYTES_MAX {
+        fail "the key set is over {KEY_SET_BYTES_MAX} bytes"
+    }
+    let doc = match json.parse(text) {
+        ok(d) => d,
+        err(e) => fail "the key set isn't JSON: {e}",
+    }
+    let list = doc.get(String("keys")) else fail "the key set has no keys"
+    if list.kind() != "an array" {
+        fail "the key set's keys aren't an array"
+    }
+    if list.len() > KEYS_MAX {
+        fail "the key set has over {KEYS_MAX} keys"
+    }
+    var keys = List<CiKey>()
+    var i: usize = 0
+    while i < list.len() {
+        let jwk = list.at(i) ?? Json.Null
+        i += 1
+        let kid = member(jwk.copy(), "kid") else continue
+        if member(jwk.copy(), "kty") != some(String("RSA")) {
+            continue
+        }
+        if let alg = member(jwk.copy(), "alg") {
+            if alg != "RS256" {
+                continue
+            }
+        }
+        if let usage = member(jwk.copy(), "use") {
+            if usage != "sig" {
+                continue
+            }
+        }
+        if member(jwk.copy(), "e") != some(String("AQAB")) {
+            fail "key `{kid}` doesn't have 65537 as its exponent"
+        }
+        let n = member(jwk.copy(), "n") else fail "key `{kid}` has no modulus"
+        let modulus = from_base64_url(n.trim_suffix("=").copy()) else fail "key `{kid}`'s modulus isn't base64url"
+        let key = RsaPublicKey.from_der(public_der(modulus)) else fail "key `{kid}` isn't an RSA public key"
+        keys.push(CiKey { kid: kid, key: key })
+    }
+    return try CiKeys.of(keys)
+}
+
+fn member(j: Json, name: str) -> String? {
+    let v = j.get(String(name)) else return none
+    return v.as_str()
+}
+
+// The X.509 SubjectPublicKeyInfo of the RSA key with `modulus`, big-endian, and 65537 as its
+// exponent, in DER: `RsaPublicKey.from_der` then checks it as it checks any key. Calx reads an
+// RSA key only from DER until `RsaPublicKey.from_components` (CLX-686) replaces this.
+fn public_der(modulus: List<u8>) -> List<u8> {
+    var n = List<u8>()
+    var start: usize = 0
+    while start + 1 < modulus.len() and modulus[start] == 0u8 {
+        start += 1
+    }
+    if modulus.is_empty() or modulus[start] >= 0x80u8 {
+        n.push(0u8)
+    }
+    for b in modulus[start..] {
+        n.push(b)
+    }
+    var rsa = der(0x02u8, n)
+    for b in [0x02u8, 0x03u8, 0x01u8, 0x00u8, 0x01u8] {
+        rsa.push(b)
+    }
+    var bits = List<u8>()
+    bits.push(0u8)
+    for b in der(0x30u8, rsa) {
+        bits.push(b)
+    }
+    var body: List<u8> = [0x30u8, 0x0Du8, 0x06u8, 0x09u8, 0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x01u8, 0x05u8, 0x00u8]
+    for b in der(0x03u8, bits) {
+        body.push(b)
+    }
+    return der(0x30u8, body)
+}
+
+// A DER element: its tag, its length in the shortest form, and `content`.
+fn der(tag: u8, content: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    out.push(tag)
+    let len = content.len()
+    if len < 0x80 {
+        out.push(u8.wrap(len))
+    } else if len < 0x100 {
+        out.push(0x81u8)
+        out.push(u8.wrap(len))
+    } else {
+        out.push(0x82u8)
+        out.push(u8.wrap(len >> 8))
+        out.push(u8.wrap(len & 0xFF))
+    }
+    for b in content {
+        out.push(b)
+    }
+    return out
+}
+
+/// What to do with a CI upload's token, given the key set.
+pub enum KeyStep {
+    /// Check it against these keys.
+    Use(CiKeys)
+    /// Fetch the key set, then ask again.
+    Fetch
+    /// A fetch is under way: ask again when it ends.
+    Pending
+    /// Refuse it: the set can't be fetched now. Ask again in this many seconds.
+    Wait(i64)
+}
+
+/// The key set the service checks CI tokens against, and when it was fetched.
+pub struct KeyRing {
+    keys: CiKeys? = none
+    fetched_at: i64 = 0
+    // When a fetch was last started, or none before the first.
+    tried: i64? = none
+    // A fetch has started and not ended.
+    in_flight: bool = false
+}
+
+impl KeyRing {
+    pub fn new() -> KeyRing {
+        return KeyRing {}
+    }
+
+    /// What to do with a token at `now`.
+    pub fn step(self, now: i64) -> KeyStep {
+        if let keys = self.keys {
+            if now >= self.fetched_at and now < self.fetched_at + KEYS_TRUSTED_FOR {
+                return KeyStep.Use(keys.copy())
+            }
+        }
+        return self.fetch_or_wait(now)
+    }
+
+    /// What to do with a token whose key the set doesn't hold, at `now`: fetch the set again, or
+    /// refuse it without a fetch inside `FETCH_GAP` of the last one.
+    pub fn unknown_key(self, now: i64) -> KeyStep {
+        return self.fetch_or_wait(now)
+    }
+
+    fn fetch_or_wait(self, now: i64) -> KeyStep {
+        if self.in_flight {
+            return KeyStep.Pending
+        }
+        if let at = self.tried {
+            if now < at + FETCH_GAP and now >= at {
+                return KeyStep.Wait(at + FETCH_GAP - now)
+            }
+        }
+        return KeyStep.Fetch
+    }
+
+    /// Starts a fetch at `now`.
+    pub fn fetch_started(mut self, now: i64) {
+        self.tried = some(now)
+        self.in_flight = true
+    }
+
+    /// The fetch started at `now` gave `keys`, which replace the set whole.
+    pub fn fetched(mut self, keys: own CiKeys, now: i64) {
+        self.keys = some(keys)
+        self.fetched_at = now
+        self.in_flight = false
+    }
+
+    /// The fetch failed: the set is dropped, so no token is checked against an older one.
+    pub fn fetch_failed(mut self) {
+        self.keys = none
+        self.in_flight = false
+    }
+}

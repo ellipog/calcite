@@ -34,9 +34,18 @@
 ///
 /// [limits]
 /// uploads_per_hour = 10
+///
+/// [ci]
+/// audience = "plugins.example.org"
+/// workflow = "example-org/directory-ci/.github/workflows/publish.yml"
+/// workflow_refs = ["refs/tags/v1"]
+/// workflow_shas = ["0123456789abcdef0123456789abcdef01234567"]
 /// ```
+///
+/// Without `[ci]`, CI uploads aren't taken.
 module directory.settings
 
+import directory.ci_token.{OfficialWorkflow}
 import directory.limits.{Limits}
 import directory.remote_blobs.{Credentials, base_problem}
 import std.env.{os}
@@ -100,6 +109,17 @@ pub struct SignInSettings {
 const GITHUB_AUTHORIZE: str = "https://github.com/login/oauth/authorize"
 const GITHUB_TOKEN: str = "https://github.com/login/oauth/access_token"
 const GITHUB_USER: str = "https://api.github.com/user"
+// Where GitHub Actions publishes the keys its OIDC tokens are signed with.
+const GITHUB_CI_KEYS: str = "https://token.actions.githubusercontent.com/.well-known/jwks"
+
+/// How CI uploads are checked: the audience their tokens must name, where the token signing keys
+/// are fetched from (GitHub's unless set, so a test can point it at a fake), and the official
+/// workflow that earns the `Verified CI Build` badge.
+pub struct CiSettings {
+    pub audience: String
+    pub keys_url: String
+    pub workflow: OfficialWorkflow
+}
 
 /// The service's settings.
 pub struct Settings {
@@ -124,6 +144,8 @@ pub struct Settings {
     /// The accounts that review uploads.
     pub admins: List<Account>
     pub limits: Limits
+    /// None: CI uploads aren't taken.
+    pub ci: CiSettings?
 }
 
 impl Settings {
@@ -164,7 +186,7 @@ pub fn parse_settings(text: String, base: String) -> Settings ! String {
         ok(d) => d,
         err(e) => fail "{e}",
     }
-    try only(doc.copy(), "", ["directory", "listen", "public_url", "store", "admins", "keys", "blobs", "sign_in", "limits"])
+    try only(doc.copy(), "", ["directory", "listen", "public_url", "store", "admins", "keys", "blobs", "sign_in", "limits", "ci"])
     let directory = try text_of(doc.copy(), "", "directory")
     if not printable(directory.copy()) or directory.len() > 64 {
         fail "directory must be printable ASCII, at most 64 characters"
@@ -229,6 +251,11 @@ pub fn parse_settings(text: String, base: String) -> Settings ! String {
         fail "limits: {why}"
     }
 
+    var ci: CiSettings? = none
+    if doc.get(String("ci")) != none {
+        ci = some(try ci_of(try table_of(doc.copy(), "ci")))
+    }
+
     return Settings {
         directory: directory,
         listen_host: host,
@@ -243,7 +270,66 @@ pub fn parse_settings(text: String, base: String) -> Settings ! String {
         sign_in: sign_in,
         admins: try admins_of(doc),
         limits: limits,
+        ci: ci,
     }
+}
+
+fn ci_of(t: Toml) -> CiSettings ! String {
+    try only(t.copy(), "ci", ["audience", "keys_url", "workflow", "workflow_refs", "workflow_shas"])
+    let audience = try text_of(t.copy(), "ci", "audience")
+    if not printable(audience.copy()) or audience.len() > 128 {
+        fail "ci.audience must be printable ASCII, at most 128 characters"
+    }
+    let keys_url = if t.get(String("keys_url")) == none { String(GITHUB_CI_KEYS) } else { try endpoint_of(t.copy(), "ci", "keys_url") }
+    let path = try text_of(t.copy(), "ci", "workflow")
+    let parts = path.split("/")
+    if not printable(path.copy()) or path.contains(" ") or path.contains("@") or parts.len() != 5 or parts[2] != ".github" or parts[3] != "workflows" or parts[0].is_empty() or parts[1].is_empty() or not (parts[4].ends_with(".yml") or parts[4].ends_with(".yaml")) {
+        fail "ci.workflow must be OWNER/REPO/.github/workflows/FILE.yml"
+    }
+    let refs = try texts_of(t.copy(), "workflow_refs")
+    for r in refs {
+        if not r.starts_with("refs/") or r.contains(" ") or not printable(r.copy()) {
+            fail "ci.workflow_refs: \"{r}\" isn't a ref such as refs/tags/v1"
+        }
+    }
+    let shas = try texts_of(t.copy(), "workflow_shas")
+    for s in shas {
+        if not commit(s.copy()) {
+            fail "ci.workflow_shas: \"{s}\" isn't a commit, 40 lowercase hex digits"
+        }
+    }
+    return CiSettings { audience: audience, keys_url: keys_url, workflow: OfficialWorkflow { path: path, refs: refs, shas: shas } }
+}
+
+// A non-empty array of non-empty strings.
+fn texts_of(t: Toml, key: str) -> List<String> ! String {
+    let list = t.get(String(key)) else fail "ci.{key} is missing"
+    if list.kind() != "an array" or list.len() == 0 {
+        fail "ci.{key} must be an array of strings with at least one in it"
+    }
+    var out = List<String>()
+    var i: usize = 0
+    while i < list.len() {
+        let item = (list.at(i) ?? Toml.Bool(false)).as_str() else fail "ci.{key} must be an array of strings with at least one in it"
+        if item.is_empty() {
+            fail "ci.{key} has an empty string"
+        }
+        out.push(item)
+        i += 1
+    }
+    return out
+}
+
+fn commit(s: String) -> bool {
+    if s.len() != 40 {
+        return false
+    }
+    for b in s.to_bytes() {
+        if not (b >= 48u8 and b <= 57u8) and not (b >= 97u8 and b <= 102u8) {
+            return false
+        }
+    }
+    return true
 }
 
 // Printable ASCII only, so no value can start a header or a log line of its own.

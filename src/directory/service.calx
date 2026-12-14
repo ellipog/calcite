@@ -1,0 +1,906 @@
+/// The plugin directory's web service (CAL-1990): keys.json, the signed index and published
+/// blobs for clients, the API the store's pages and the upload tool use, signing in through the
+/// provider, and uploads from CI with GitHub Actions' tokens.
+///
+/// One thread runs the loop. It answers what it can at once and parks the rest until what it
+/// waits for comes back: the provider's answers to a sign-in, the CI key set, the store, or an
+/// upload's inspection. The store has a thread of its own, since its calls read files and the
+/// remote blob store. Each inspection runs on a thread of its own, as many at once as the limits
+/// allow. Nothing waits in a queue: what's over a limit is refused, with when to try again.
+///
+/// Routes whose store calls aren't there yet answer `not_open` (503) once the session and the
+/// form token are checked.
+///
+/// Run it with the settings file: `calx src/directory/service.calx directory.toml`.
+module directory.service
+
+import directory.blob_cache.{CachedBlobs}
+import directory.blobs.{DiskBlobs}
+import directory.ci_gate.{KEY_SET_BYTES_MAX, KeyRing, KeyStep, key_set, trigger_ok}
+import directory.ci_token.{CiKeys, CiToken, CiTokenProblem, official, verify_ci_token}
+import directory.limits.{Inspections}
+import directory.public_blobs.{PublicBlobs}
+import directory.remote_blobs.{Credentials, RemoteBlobs}
+import directory.routes.{FORM_TOKEN_HEADER, Route, SESSION_COOKIE, SIGN_IN_COOKIE, answer, bearer, blob, document, locale_of, over_limit, path_of, refusal, route, same_site}
+import directory.sessions.{SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, cookie, set_cookie}
+import directory.settings.{Account, Backend, CiSettings, Settings, read_credentials, read_settings}
+import directory.sign_in.{SignIn, account_of_user, token_of, unanswered}
+import plugin.directory_inspect.{Inspection, inspect_upload}
+import plugin.directory_store.{DirectoryStore, StoreError}
+import plugin.escape.{escaped}
+import server.i18n.{Locale, directory_admins_only, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_sign_in, directory_not_found, directory_not_open, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_wrong_method}
+import std.crypto.{compare_digest}
+import std.env.{args}
+import std.fs.{read}
+import std.http
+import std.http.{Header}
+import std.http.server.{Request, Response, Server, ServerEvent}
+import std.json.{Json}
+import std.net.{Waker}
+import std.process.{exit}
+import std.signal.{handle, pending}
+import std.thread.{Task}
+import std.time.{Timestamp}
+import std.url.{form_decode}
+
+// The longest the loop waits for a request before it looks at its timers, in milliseconds.
+const TICK_MS: i64 = 1000
+// How often expired sessions, sign-ins and token IDs are swept out, in seconds.
+const SWEEP_SECONDS: i64 = 60
+// A fetch of the CI key set may take this long in all, and wait this long to connect.
+const KEYS_CALL_MS: u32 = 15000
+const KEYS_CONNECT_MS: u32 = 5000
+// Far more than keys.json needs.
+const KEYS_JSON_MAX: usize = 1048576
+// How long stopping waits for answers to go out, in milliseconds.
+const SHUTDOWN_MS: i64 = 5000
+
+fn unix_now() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms / 1000
+}
+
+// What the loop asks the store thread.
+enum StoreAsk {
+    // The published blob under this digest, for this ticket.
+    Download(u64, String)
+    Stop
+}
+
+// What the store thread answers.
+enum StoreAnswer {
+    // The blob's bytes, or none when nothing is published under its digest.
+    Blob(u64, List<u8>?)
+    // The store failed: why, in English, for the operator's log.
+    Failed(u64, String)
+}
+
+struct StoreTask {
+    root: String
+    blobs: Backend
+    asks: Receiver<StoreAsk>
+    answers: Sender<StoreAnswer>
+    // None once the store is open, or why it can't be.
+    opened: Sender<String?>
+    waker: Waker
+}
+
+impl Task for StoreTask {
+    fn run(own self) {
+        var opened = self.opened
+        var answers = self.answers
+        var asks = self.asks
+        let store = match open_store(self.root.copy(), self.blobs.copy()) {
+            ok(s) => s,
+            err(why) => {
+                opened.send(some(why))
+                return
+            },
+        }
+        opened.send(none)
+        while let ask = asks.wait() {
+            match ask {
+                StoreAsk.Stop => break,
+                StoreAsk.Download(ticket, digest) => {
+                    let found = match store.download(digest) {
+                        ok(some(d)) => StoreAnswer.Blob(ticket, some(d.bytes)),
+                        ok(none) => StoreAnswer.Blob(ticket, none),
+                        err(e) => StoreAnswer.Failed(ticket, store_problem(e)),
+                    }
+                    answers.send(found)
+                    self.waker.wake()
+                },
+            }
+        }
+        if let err(e) = store.close() {
+            answers.send(StoreAnswer.Failed(0, store_problem(e)))
+        }
+    }
+}
+
+// The store under `root`, with its public blobs where the settings put them.
+fn open_store(root: String, blobs: Backend) -> DirectoryStore ! String {
+    let public = match blobs {
+        Backend.Disk(dir) => match DiskBlobs.open(dir.copy()) {
+            ok(d) => PublicBlobs.Disk(d),
+            err(e) => fail "{dir}: {e.describe()}",
+        },
+        Backend.Remote(r) => {
+            let credentials = match r.credentials {
+                some(file) => try read_credentials(file.copy()),
+                none => Credentials.Anonymous,
+            }
+            let origin = match RemoteBlobs.new(r.url.copy(), credentials) {
+                ok(o) => o,
+                err(e) => fail e.describe(),
+            }
+            match CachedBlobs.open(r.cache.copy(), r.cache_bytes, origin) {
+                ok(c) => PublicBlobs.Remote(c),
+                err(e) => fail "{r.cache}: {e.describe()}",
+            }
+        },
+    }
+    return match DirectoryStore.open_with(root.copy(), public) {
+        ok(s) => s,
+        err(e) => fail "{root}: {store_problem(e)}",
+    }
+}
+
+fn store_problem(e: StoreError) -> String {
+    return match e {
+        StoreError.Files(f) => "{f}",
+        StoreError.Catalog(s) => "{s}",
+        StoreError.InvalidRecord => String("a record in the catalog isn't valid"),
+        StoreError.Blobs(b) => b.describe(),
+    }
+}
+
+// An upload's inspection, from its thread.
+enum Inspected {
+    Good(u64, Inspection, List<u8>)
+    Bad(u64, String)
+}
+
+struct InspectTask {
+    ticket: u64
+    bytes: List<u8>
+    out: Sender<Inspected>
+    waker: Waker
+}
+
+impl Task for InspectTask {
+    fn run(own self) {
+        var out = self.out
+        let result = match inspect_upload(self.bytes) {
+            ok((inspection, bytes)) => Inspected.Good(self.ticket, inspection, bytes),
+            err(why) => Inspected.Bad(self.ticket, why),
+        }
+        out.send(result)
+        self.waker.wake()
+    }
+}
+
+// Where a CI upload's token came from: what the store's CI source will hold.
+struct CiFacts {
+    token: CiToken
+    official: bool
+}
+
+// A request parked until something it waits for comes back.
+struct Parked {
+    req: Request
+    loc: Locale
+}
+
+// A sign-in callback, waiting for the provider: for the token while `user` is false, then for
+// the account.
+struct Call {
+    at: Parked
+    call: http.Request
+    user: bool
+}
+
+// A CI upload waiting for the key set, and whether its token has been retried after a fetch.
+struct CiWait {
+    at: Parked
+    token: String
+    retried: bool
+}
+
+// An upload being inspected.
+struct Upload {
+    ticket: u64
+    at: Parked
+    account: Account
+    ci: CiFacts?
+    thread: Thread
+}
+
+struct Loop {
+    settings: Settings
+    server: Server
+    waker: Waker
+    db: ServiceDb
+    sign_in: SignIn
+    keys_json: List<u8>
+    // The sign-in redirect's path, and whether cookies need HTTPS.
+    callback: String
+    secure: bool
+    ring: KeyRing
+    // The key set fetch under way, and when it started.
+    key_fetch: http.Request?
+    key_fetch_at: i64 = 0
+    inspections: Inspections
+    inspected: Receiver<Inspected>
+    inspected_to: Sender<Inspected>
+    store_asks: Sender<StoreAsk>
+    store_answers: Receiver<StoreAnswer>
+    store_thread: Thread
+    calls: List<Call> = List<Call>()
+    ci_waits: List<CiWait> = List<CiWait>()
+    uploads: List<Upload> = List<Upload>()
+    blobs: List<(u64, Parked)> = List<(u64, Parked)>()
+    tickets: u64 = 0
+    swept_at: i64 = 0
+    // The operator's language, for the log.
+    log: Locale
+}
+
+impl Loop {
+    // Everything the service needs, or why it can't start.
+    fn open(settings: own Settings) -> Loop ! String {
+        let keys_json = match read(settings.keys_json.copy()) {
+            ok(b) => b,
+            err(e) => fail "{settings.keys_json}: {e}",
+        }
+        if keys_json.len() > KEYS_JSON_MAX {
+            fail "{settings.keys_json}: over {KEYS_JSON_MAX} bytes"
+        }
+        let sign_in = try SignIn.load(settings.sign_in.copy())
+        var server = match Server.listen(settings.listen_port, settings.listen_host.copy()) {
+            ok(s) => s,
+            err(e) => fail "{settings.listen_host}:{settings.listen_port}: {e}",
+        }
+        server.log = false
+        // The limits keep an upload under 4 GiB, so this loses nothing.
+        server.max_body = usize.wrap(settings.limits.upload_bytes)
+        let waker = match server.waker() {
+            ok(w) => w,
+            err(e) => fail "{e}",
+        }
+        let db = match ServiceDb.open("{settings.store}/service.sqlite") {
+            ok(d) => d,
+            err(e) => fail "{settings.store}/service.sqlite: {e}",
+        }
+        let asks = Receiver<StoreAsk>()
+        let store_asks = asks.sender()
+        let store_answers = Receiver<StoreAnswer>()
+        var opened = Receiver<String?>()
+        let store_thread = unsafe { Thread.spawn(StoreTask { root: settings.store.copy(), blobs: settings.blobs.copy(), asks: asks, answers: store_answers.sender(), opened: opened.sender(), waker: waker }) }
+        if let why = opened.wait() ?? some(String("the store's thread ended")) {
+            store_thread.join()
+            if let err(e) = db.close() {
+                fail "{why}; {e}"
+            }
+            fail why
+        }
+        let inspected = Receiver<Inspected>()
+        let inspected_to = inspected.sender()
+        return Loop {
+            callback: path_of(settings.sign_in.redirect_url.copy()),
+            secure: settings.public_url.starts_with("https://"),
+            inspections: Inspections.new(settings.limits),
+            settings: settings,
+            server: server,
+            waker: waker,
+            db: db,
+            sign_in: sign_in,
+            keys_json: keys_json,
+            ring: KeyRing.new(),
+            key_fetch: none,
+            inspected: inspected,
+            inspected_to: inspected_to,
+            store_asks: store_asks,
+            store_answers: store_answers,
+            store_thread: store_thread,
+            log: Locale.detect_system(),
+        }
+    }
+
+    // Takes requests until `stop` says so or a signal comes.
+    fn run(mut self, stop: own Receiver<bool>) {
+        var told = stop
+        loop {
+            if let ServerEvent.Request(req) = self.server.next_event(TICK_MS) {
+                self.take(req, unix_now())
+            }
+            if pending() or told.next() != none {
+                break
+            }
+            let now = unix_now()
+            self.store_done()
+            self.inspections_done()
+            self.calls_done(now)
+            self.keys_done(now)
+            if now >= self.swept_at + SWEEP_SECONDS or now < self.swept_at {
+                self.swept_at = now
+                if let err(e) = self.db.sweep(now) {
+                    self.note("{e}")
+                }
+            }
+        }
+    }
+
+    // Lets go of everything, answering what's parked with `unavailable`.
+    fn close(own self) {
+        var l = self
+        l.store_asks.send(StoreAsk.Stop)
+        while not l.uploads.is_empty() {
+            let u = l.uploads.remove(0)
+            u.thread.join()
+            l.unavailable(u.at)
+        }
+        while not l.calls.is_empty() {
+            let c = l.calls.remove(0)
+            l.unavailable(c.at)
+        }
+        while not l.ci_waits.is_empty() {
+            let w = l.ci_waits.remove(0)
+            l.unavailable(w.at)
+        }
+        while not l.blobs.is_empty() {
+            let (_, at) = l.blobs.remove(0)
+            l.unavailable(at)
+        }
+        l.server.shutdown(SHUTDOWN_MS)
+        l.store_thread.join()
+        while let a = l.store_answers.next() {
+            if let StoreAnswer.Failed(_, why) = a {
+                eprintln(directory_log_error(l.log, why))
+            }
+        }
+        if let err(e) = l.db.close() {
+            eprintln(directory_log_error(l.log, "{e}"))
+        }
+    }
+
+    fn note(self, detail: String) {
+        eprintln(directory_log_error(self.log, detail))
+    }
+
+    fn ticket(mut self) -> u64 {
+        self.tickets += 1
+        return self.tickets
+    }
+
+    fn send(mut self, at: own Parked, res: own Response) {
+        self.server.respond(at.req, res)
+    }
+
+    fn unavailable(mut self, at: own Parked) {
+        let loc = at.loc
+        self.send(at, refusal(503, "unavailable", directory_unavailable(loc)))
+    }
+
+    fn take(mut self, req: own Request, now: i64) {
+        let loc = locale_of(req.header(String("Accept-Language")))
+        let r = route(req.method.copy(), req.path.copy(), self.callback.copy())
+        let at = Parked { req: req, loc: loc }
+        match r {
+            Route.Unknown => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
+            Route.WrongMethod(allowed) => self.send(at, refusal(405, "wrong_method", directory_wrong_method(loc, String(allowed))).with_header(String("Allow"), String(allowed))),
+            Route.Keys => {
+                let keys = document(self.keys_json.copy())
+                self.send(at, keys)
+            },
+            Route.Blob(digest) => {
+                let ticket = self.ticket()
+                self.store_asks.send(StoreAsk.Download(ticket, digest))
+                self.blobs.push((ticket, at))
+            },
+            Route.SignIn => self.start_sign_in(at, now),
+            Route.Callback => self.finish_sign_in(at, now),
+            Route.CiUpload => self.ci_upload(at, now),
+            Route.IndexDoc => self.not_open(at),
+            Route.Listings => self.not_open(at),
+            Route.Listing(_) => self.not_open(at),
+            _ => self.signed_in_route(at, r, now),
+        }
+    }
+
+    fn not_open(mut self, at: own Parked) {
+        let loc = at.loc
+        self.send(at, refusal(503, "not_open", directory_not_open(loc)))
+    }
+
+    // A route for a signed-in account: checks the session, and for a write that it came from the
+    // directory's own pages with the session's form token, and for an admin route the account.
+    fn signed_in_route(mut self, at: own Parked, r: Route, now: i64) {
+        let loc = at.loc
+        let token = cookie(at.req.header(String("Cookie")), SESSION_COOKIE) ?? String()
+        let session = match self.db.session(token.copy(), now) {
+            ok(some(s)) => s,
+            ok(none) => {
+                self.send(at, refusal(401, "signed_out", directory_signed_out(loc)))
+                return
+            },
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+                return
+            },
+        }
+        if r.writes() {
+            let from_here = same_site(at.req.header(String("Origin")), at.req.header(String("Sec-Fetch-Site")), self.settings.public_url.copy())
+            let form = at.req.header(String(FORM_TOKEN_HEADER)) ?? String()
+            if not from_here or not session.form_ok(form) {
+                self.send(at, refusal(403, "cross_site", directory_cross_site(loc)))
+                return
+            }
+        }
+        let admin = self.settings.is_admin(session.account.copy())
+        if r.admins_only() and not admin {
+            self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
+            return
+        }
+        match r {
+            Route.Session => self.send(at, answer(200, session_json(session, admin))),
+            Route.SignOut => {
+                if let err(e) = self.db.end_session(token) {
+                    self.note("{e}")
+                    self.unavailable(at)
+                    return
+                }
+                var body = LinkedMap<String, Json>()
+                body.insert(String("signed_out"), Json.Bool(true))
+                let res = answer(200, Json.Object(body)).with_header(String("Set-Cookie"), set_cookie(SESSION_COOKIE, String(), self.secure, 0))
+                self.send(at, res)
+            },
+            Route.Upload => self.upload(at, session.account.copy(), none, now),
+            _ => self.not_open(at),
+        }
+    }
+
+    fn start_sign_in(mut self, at: own Parked, now: i64) {
+        let started = self.sign_in.start()
+        if let err(e) = self.db.begin_sign_in(started.state.copy(), started.verifier.copy(), now) {
+            self.note("{e}")
+            self.unavailable(at)
+            return
+        }
+        let go = Response.redirect(started.location.copy()).with_header(String("Cache-Control"), String("no-store"))
+        let res = go.with_header(String("Set-Cookie"), set_cookie(SIGN_IN_COOKIE, started.state.copy(), self.secure, SIGN_IN_SECONDS))
+        self.send(at, res)
+    }
+
+    // The provider sent the browser back. The state must be the one this browser was given, and
+    // the sign-in must still be open; then the code is traded for a token, and the token for the
+    // account, with the loop free meanwhile.
+    fn finish_sign_in(mut self, at: own Parked, now: i64) {
+        let loc = at.loc
+        let q = form_decode(at.req.query.copy())
+        let code = param(q.copy(), "code")
+        let state = param(q.copy(), "state")
+        let kept = cookie(at.req.header(String("Cookie")), SIGN_IN_COOKIE) ?? String()
+        if code.is_empty() or state.is_empty() or not compare_digest(kept.to_bytes(), state.to_bytes()) {
+            self.sign_in_failed(at, if param(q.copy(), "error").is_empty() { String("the state or code is missing or isn't this browser's") } else { "the provider answered {escaped(param(q.copy(), "error"))}" })
+            return
+        }
+        let verifier = match self.db.take_sign_in(state, now) {
+            ok(some(v)) => v,
+            ok(none) => {
+                let res = refusal(400, "sign_in_expired", directory_sign_in_expired(loc)).with_header(String("Set-Cookie"), set_cookie(SIGN_IN_COOKIE, String(), self.secure, 0))
+                self.send(at, res)
+                return
+            },
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+                return
+            },
+        }
+        let call = self.sign_in.exchange(code, verifier)
+        call.wake_on(self.waker)
+        self.calls.push(Call { at: at, call: call, user: false })
+    }
+
+    fn sign_in_failed(mut self, at: own Parked, detail: String) {
+        eprintln(directory_log_sign_in(self.log, detail))
+        let loc = at.loc
+        let res = refusal(400, "sign_in_failed", directory_sign_in_failed(loc)).with_header(String("Set-Cookie"), set_cookie(SIGN_IN_COOKIE, String(), self.secure, 0))
+        self.send(at, res)
+    }
+
+    fn calls_done(mut self, now: i64) {
+        var i: usize = 0
+        while i < self.calls.len() {
+            if not self.calls[i].call.done() {
+                i += 1
+                continue
+            }
+            var c = self.calls.remove(i)
+            let what = if c.user { "user endpoint" } else { "token endpoint" }
+            let resp = match c.call.wait() {
+                ok(r) => r,
+                err(e) => {
+                    self.sign_in_failed(c.at, unanswered(what, e))
+                    continue
+                },
+            }
+            if not c.user {
+                match token_of(resp) {
+                    ok(token) => {
+                        let next = self.sign_in.user(token)
+                        next.wake_on(self.waker)
+                        self.calls.push(Call { at: c.at, call: next, user: true })
+                    },
+                    err(why) => self.sign_in_failed(c.at, why),
+                }
+                continue
+            }
+            match account_of_user(resp) {
+                ok(account) => self.signed_in(c.at, account, now),
+                err(why) => self.sign_in_failed(c.at, why),
+            }
+        }
+    }
+
+    fn signed_in(mut self, at: own Parked, account: Account, now: i64) {
+        let (token, _) = match self.db.new_session(account, now) {
+            ok(s) => s,
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+                return
+            },
+        }
+        let home = Response.redirect(self.settings.public_url.copy()).with_header(String("Cache-Control"), String("no-store"))
+        let session = home.with_header(String("Set-Cookie"), set_cookie(SESSION_COOKIE, token, self.secure, SESSION_SECONDS))
+        let res = session.with_header(String("Set-Cookie"), set_cookie(SIGN_IN_COOKIE, String(), self.secure, 0))
+        self.send(at, res)
+    }
+
+    // A CI upload: its bearer token is checked against GitHub Actions' key set, which is fetched
+    // when the service has none it trusts, and only a tag push or a release is taken.
+    fn ci_upload(mut self, at: own Parked, now: i64) {
+        let loc = at.loc
+        let ci = self.settings.ci.copy() else {
+            self.send(at, refusal(403, "ci_off", directory_ci_off(loc)))
+            return
+        }
+        let token = bearer(at.req.header(String("Authorization"))) else {
+            self.send(at, refusal(401, "ci_token", directory_ci_token(loc, String("no bearer token"))))
+            return
+        }
+        self.ci_check(CiWait { at: at, token: token, retried: false }, ci, now)
+    }
+
+    fn ci_check(mut self, w: own CiWait, ci: own CiSettings, now: i64) {
+        match self.ring.step(now) {
+            KeyStep.Use(keys) => self.ci_verify(w, keys, ci, now),
+            KeyStep.Fetch => {
+                self.fetch_keys(ci.keys_url, now)
+                self.ci_waits.push(w)
+            },
+            KeyStep.Pending => self.ci_waits.push(w),
+            KeyStep.Wait(secs) => self.ci_keys_down(w.at, secs),
+        }
+    }
+
+    fn ci_keys_down(mut self, at: own Parked, secs: i64) {
+        let loc = at.loc
+        self.send(at, refusal(503, "ci_keys", directory_ci_keys(loc)).with_header(String("Retry-After"), "{secs}"))
+    }
+
+    fn ci_verify(mut self, w: own CiWait, keys: CiKeys, ci: own CiSettings, now: i64) {
+        let loc = w.at.loc
+        let t = match verify_ci_token(w.token.copy(), keys, ci.audience.copy(), now) {
+            ok(t) => t,
+            err(CiTokenProblem.UnknownKey(kid)) => {
+                // GitHub may have added a key: fetch the set again, at most once every few
+                // minutes for the whole service, and retry the token once.
+                let why = directory_ci_token(loc, escaped(CiTokenProblem.UnknownKey(kid).describe()))
+                if w.retried {
+                    self.send(w.at, refusal(401, "ci_token", why))
+                    return
+                }
+                let again = CiWait { at: w.at, token: w.token, retried: true }
+                match self.ring.unknown_key(now) {
+                    KeyStep.Fetch => {
+                        self.fetch_keys(ci.keys_url, now)
+                        self.ci_waits.push(again)
+                    },
+                    KeyStep.Pending => self.ci_waits.push(again),
+                    _ => self.send(again.at, refusal(401, "ci_token", why)),
+                }
+                return
+            },
+            err(p) => {
+                self.send(w.at, refusal(401, "ci_token", directory_ci_token(loc, escaped(p.describe()))))
+                return
+            },
+        }
+        if not trigger_ok(t.copy()) {
+            self.send(w.at, refusal(403, "ci_trigger", directory_ci_trigger(loc)))
+            return
+        }
+        let badge = official(t.copy(), ci.workflow)
+        // Uploads from CI count against the repository owner's account, as the owner's own do.
+        let account = Account { provider: String("github"), account: "{t.repository_owner_id}" }
+        self.upload(w.at, account, some(CiFacts { token: t, official: badge }), now)
+    }
+
+    fn fetch_keys(mut self, url: own String, now: i64) {
+        let headers: List<Header> = [Header { name: String("User-Agent"), value: String("calcite-directory") }]
+        let call = http.get(url, headers, KEYS_CALL_MS, KEY_SET_BYTES_MAX, http.Version.Http1, 0, KEYS_CONNECT_MS)
+        call.wake_on(self.waker)
+        self.key_fetch = some(call)
+        self.key_fetch_at = now
+        self.ring.fetch_started(now)
+    }
+
+    fn keys_done(mut self, now: i64) {
+        if let call = self.key_fetch {
+            if not call.done() {
+                return
+            }
+        } else {
+            return
+        }
+        let call = self.key_fetch.take() else return
+        match fetched_keys(call) {
+            ok(keys) => self.ring.fetched(keys, self.key_fetch_at),
+            err(why) => {
+                eprintln(directory_log_ci_keys(self.log, why))
+                self.ring.fetch_failed()
+            },
+        }
+        // Each token waiting is checked again, or refused while the set can't be had.
+        let ci = self.settings.ci.copy()
+        var n = self.ci_waits.len()
+        while n > 0 {
+            n -= 1
+            let w = self.ci_waits.remove(0)
+            match ci {
+                some(c) => self.ci_check(w, c.copy(), now),
+                none => self.unavailable(w.at),
+            }
+        }
+    }
+
+    // An upload from `account`, from CI when `ci` says so: refused over a limit, else inspected
+    // on a thread of its own.
+    fn upload(mut self, at: own Parked, account: Account, ci: own CiFacts?, now: i64) {
+        let loc = at.loc
+        let usage = match self.db.usage(account.copy(), now) {
+            ok(u) => u,
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+                return
+            },
+        }
+        if let over = self.settings.limits.upload_over(u64(at.req.body.len()), usage) {
+            self.send(at, over_limit(over, loc))
+            return
+        }
+        if let over = self.inspections.take(account.label()) {
+            self.send(at, over_limit(over, loc))
+            return
+        }
+        if let facts = ci {
+            // The token is taken before its upload is read, so a token sent twice at once is
+            // refused once, and a failed upload's token isn't taken again.
+            match self.db.claim_token(facts.token.token_id.copy(), facts.token.replay_until) {
+                ok(true) => {},
+                ok(false) => {
+                    self.inspections.give_back(account.label())
+                    self.send(at, refusal(409, "ci_replay", directory_ci_replay(loc)))
+                    return
+                },
+                err(e) => {
+                    self.inspections.give_back(account.label())
+                    self.note("{e}")
+                    self.unavailable(at)
+                    return
+                },
+            }
+        }
+        var parked = at
+        let bytes = parked.req.body
+        parked.req.body = List<u8>()
+        let ticket = self.ticket()
+        let thread = unsafe { Thread.spawn(InspectTask { ticket: ticket, bytes: bytes, out: self.inspected_to.copy(), waker: self.waker }) }
+        self.uploads.push(Upload { ticket: ticket, at: parked, account: account.copy(), ci: ci, thread: thread })
+    }
+
+    fn inspections_done(mut self) {
+        while let result = self.inspected.next() {
+            let ticket = match result {
+                Inspected.Good(t, _, _) => t,
+                Inspected.Bad(t, _) => t,
+            }
+            var i: usize = 0
+            while i < self.uploads.len() and self.uploads[i].ticket != ticket {
+                i += 1
+            }
+            if i == self.uploads.len() {
+                continue
+            }
+            let u = self.uploads.remove(i)
+            u.thread.join()
+            self.inspections.give_back(u.account.label())
+            let loc = u.at.loc
+            match result {
+                Inspected.Bad(_, why) => self.send(u.at, refusal(400, "bad_upload", directory_bad_upload(loc, escaped(why)))),
+                // The store stages it next, with `u.account` as the uploader and `u.ci` as its
+                // CI source, once the store takes inspected uploads.
+                Inspected.Good(_, _, _) => self.not_open(u.at),
+            }
+        }
+    }
+
+    fn store_done(mut self) {
+        while let a = self.store_answers.next() {
+            let (ticket, bytes, why) = match a {
+                StoreAnswer.Blob(t, b) => (t, b, String()),
+                StoreAnswer.Failed(t, w) => (t, none, w),
+            }
+            var i: usize = 0
+            while i < self.blobs.len() and self.blobs[i].0 != ticket {
+                i += 1
+            }
+            if not why.is_empty() {
+                self.note(why)
+            }
+            if i == self.blobs.len() {
+                continue
+            }
+            let (_, at) = self.blobs.remove(i)
+            let loc = at.loc
+            if not why.is_empty() {
+                self.unavailable(at)
+            } else if let b = bytes {
+                self.send(at, blob(b))
+            } else {
+                self.send(at, refusal(404, "not_found", directory_not_found(loc)))
+            }
+        }
+    }
+}
+
+// The key set a fetch gave.
+fn fetched_keys(call: own http.Request) -> CiKeys ! String {
+    var c = call
+    let resp = match c.wait() {
+        ok(r) => r,
+        err(e) => fail "the key set didn't come: {e}",
+    }
+    if resp.status != 200 {
+        fail "the key set's address answered with HTTP {resp.status}"
+    }
+    let text = String.from_utf8(resp.body.copy()) else fail "the key set isn't UTF-8"
+    return try key_set(text)
+}
+
+fn param(pairs: List<(String, String)>, name: str) -> String {
+    for (k, v) in pairs {
+        if k == name {
+            return v.copy()
+        }
+    }
+    return String()
+}
+
+// `GET /api/v1/session`: who is signed in, the form token their writes send, whether they're an
+// admin, and when the session ends.
+fn session_json(s: Session, admin: bool) -> Json {
+    var account = LinkedMap<String, Json>()
+    account.insert(String("provider"), Json.Str(s.account.provider.copy()))
+    account.insert(String("account_id"), Json.Str(s.account.account.copy()))
+    var body = LinkedMap<String, Json>()
+    body.insert(String("account"), Json.Object(account))
+    body.insert(String("form_token"), Json.Str(s.form_token.copy()))
+    body.insert(String("admin"), Json.Bool(admin))
+    body.insert(String("expires"), Json.Int(s.expires))
+    return Json.Object(body)
+}
+
+// The loop on a thread of its own, for tests.
+struct LoopTask {
+    settings: Settings
+    ready: Sender<Ready>
+    stop: Receiver<bool>
+}
+
+enum Ready {
+    Up(u16, Waker)
+    Failed(String)
+}
+
+impl Task for LoopTask {
+    fn run(own self) {
+        var ready = self.ready
+        var l = match Loop.open(self.settings) {
+            ok(l) => l,
+            err(why) => {
+                ready.send(Ready.Failed(why))
+                return
+            },
+        }
+        ready.send(Ready.Up(l.server.port, l.waker))
+        l.run(self.stop)
+        l.close()
+    }
+}
+
+/// The service, running on a thread of its own: for tests.
+pub struct Service {
+    /// The port it listens on, which the system picks when the settings give 0.
+    pub port: u16
+    stopping: Sender<bool>
+    waker: Waker
+    thread: Thread
+}
+
+impl Service {
+    /// The service the settings describe, listening, or why it can't start.
+    pub fn start(settings: own Settings) -> Service ! String {
+        var ready = Receiver<Ready>()
+        let stop = Receiver<bool>()
+        let stop_to = stop.sender()
+        let thread = unsafe { Thread.spawn(LoopTask { settings: settings, ready: ready.sender(), stop: stop }) }
+        return match ready.wait() {
+            some(Ready.Up(port, waker)) => Service { port: port, stopping: stop_to, waker: waker, thread: thread },
+            some(Ready.Failed(why)) => {
+                thread.join()
+                fail why
+            },
+            none => {
+                thread.join()
+                fail String("the service's thread ended")
+            },
+        }
+    }
+
+    /// Stops it, once what it's sending has gone.
+    pub fn stop(own self) {
+        var s = self.stopping
+        s.send(true)
+        self.waker.wake()
+        self.thread.join()
+    }
+}
+
+pub fn main() {
+    let loc = Locale.detect_system()
+    let given = args()
+    if given.len() != 1 {
+        eprintln(directory_cannot_start(loc, String("usage: service <settings.toml>")))
+        exit(2)
+    }
+    let settings = match read_settings(given[0].copy()) {
+        ok(s) => s,
+        err(why) => {
+            eprintln(directory_cannot_start(loc, why))
+            exit(1)
+        },
+    }
+    handle()
+    let directory = settings.directory.copy()
+    let url = settings.public_url.copy()
+    var l = match Loop.open(settings) {
+        ok(l) => l,
+        err(why) => {
+            eprintln(directory_cannot_start(loc, why))
+            exit(1)
+        },
+    }
+    if let err(e) = l.server.wake_on_signal() {
+        eprintln(directory_cannot_start(loc, "{e}"))
+        exit(1)
+    }
+    eprintln(directory_listening(loc, directory, url))
+    l.run(Receiver<bool>())
+    eprintln(directory_stopping(loc))
+    l.close()
+}
