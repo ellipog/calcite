@@ -1,0 +1,438 @@
+module test.directory_remote_blobs
+
+// The plugin directory's remote blob backend (CAL-1928) against a fake WebDAV store on this
+// machine: uploads land whole under a blob's name or not at all, a stored blob is never replaced,
+// the staged copy stays until the blob reads back whole, wrong bytes are never served or cached,
+// redirects aren't followed, and the directory store over the remote backend and its cache keeps
+// unapproved uploads private and publishes only through its publish step.
+
+import directory.blob_cache.{CachedBlobs}
+import directory.blobs.{BlobBackend, BlobError}
+import directory.public_blobs.{PublicBlobs}
+import directory.remote_blobs.{Credentials, RemoteBlobs}
+import plugin.directory_review.{Decision, Review}
+import plugin.directory_handover.{Owner}
+import plugin.directory_store.{DirectoryStore, ReleasePin, Staged}
+import std.bytes.{base64, hex}
+import std.fs.{exists, list, make_dir, read, remove_dir_all, remove_file, rename, temp_dir, write}
+import std.hash.{sha256}
+import std.http.server.{Request, Response, Server}
+import std.thread.{Task}
+import std.zip.{Writer}
+
+const USER: str = "directory"
+const PASSWORD: str = "not-a-real-password"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn digest(bytes: List<u8>) -> String {
+    return hex(sha256(bytes))
+}
+
+fn blob(n: usize, seed: u8) -> List<u8> {
+    var out = List<u8>()
+    for i in 0..n {
+        out.push(u8.wrap(usize(seed) * 31 + i * 7))
+    }
+    return out
+}
+
+fn got<B: BlobBackend>(b: B, d: String, limit: u64) -> String {
+    return match b.get(d, limit) {
+        ok(some(bytes)) => "bytes {digest(bytes)}",
+        ok(none) => String("none"),
+        err(e) => "error {e.describe()}",
+    }
+}
+
+fn took<B: BlobBackend>(b: B, d: String, from: String) -> String {
+    return match b.take(d, from) {
+        ok => String("ok"),
+        err(e) => "error {e.describe()}",
+    }
+}
+
+fn status(code: u32) -> String {
+    return "error {BlobError.Status(code).describe()}"
+}
+
+fn mismatch() -> String {
+    return "error {BlobError.Mismatch.describe()}"
+}
+
+// A WebDAV store with just what the backend uses, under /dav/ on its own thread. `mode` makes it
+// misbehave: "cut" stores half of each upload and fails it, "short" stores half and says it took
+// it all, "lie" answers MOVE without moving, "wrong" serves other bytes for blobs, "fail"
+// answers GET with 500, "redirect" answers GET with a redirect. `auth`, when set, is the
+// Authorization it needs.
+struct FakeDav {
+    root: String
+    mode: String
+    auth: String
+    ready: Sender<u16>
+    stop: Receiver<bool>
+    log: Sender<String>
+}
+
+fn answer(server: mut Server, req: Request, root: String, mode: String, auth: String, port: u16, log: mut Sender<String>) {
+    let given = req.header(String("Authorization")) ?? String()
+    log.send("{req.method} {req.path} {if given.is_empty() { "anonymous" } else { "signed" }}")
+    if not auth.is_empty() and given != auth {
+        server.respond(req, Response.text(String("no"), 401))
+        return
+    }
+    if not req.path.starts_with("/dav/") or req.path.contains("..") {
+        server.respond(req, Response.text(String("no"), 404))
+        return
+    }
+    let path = "{root}/{req.path[5..]}"
+    let method = req.method.copy()
+    if method == "MKCOL" {
+        let code: u16 = if exists(path.copy()) { 405 } else {
+            match make_dir(path.trim_suffix("/")) {
+                ok => 201,
+                err(_) => 409,
+            }
+        }
+        server.respond(req, Response.text(String(), code))
+    } else if method == "PUT" {
+        if mode == "cut" {
+            write(path, req.body[..req.body.len() / 2].copy())!
+            server.respond(req, Response.text(String(), 500))
+            return
+        }
+        if mode == "short" {
+            write(path, req.body[..req.body.len() / 2].copy())!
+            server.respond(req, Response.text(String(), 201))
+            return
+        }
+        let code: u16 = match write(path, req.body.copy()) {
+            ok => 201,
+            err(_) => 409,
+        }
+        server.respond(req, Response.text(String(), code))
+    } else if method == "MOVE" {
+        let prefix = "http://127.0.0.1:{port}/dav/"
+        let to = req.header(String("Destination")) ?? String()
+        if not to.starts_with(prefix.copy()) or to.contains("..") {
+            server.respond(req, Response.text(String(), 400))
+            return
+        }
+        let dest = "{root}/{to[prefix.len()..]}"
+        if exists(dest.copy()) and req.header(String("Overwrite")) == some(String("F")) {
+            server.respond(req, Response.text(String(), 412))
+            return
+        }
+        if mode == "lie" {
+            server.respond(req, Response.text(String(), 201))
+            return
+        }
+        let code: u16 = match rename(path, dest) {
+            ok => 201,
+            err(_) => 409,
+        }
+        server.respond(req, Response.text(String(), code))
+    } else if method == "GET" {
+        if mode == "fail" {
+            server.respond(req, Response.text(String(), 500))
+            return
+        }
+        if mode == "redirect" {
+            server.respond(req, Response.redirect("http://127.0.0.1:{port}/dav/elsewhere"))
+            return
+        }
+        let bytes = match read(path) {
+            ok(b) => b,
+            err(_) => {
+                server.respond(req, Response.text(String(), 404))
+                return
+            },
+        }
+        var body = bytes.copy()
+        if mode == "wrong" {
+            body.push(1)
+        }
+        server.respond(req, Response.new(200, String("application/octet-stream"), body))
+    } else if method == "DELETE" {
+        let code: u16 = match remove_file(path) {
+            ok => 204,
+            err(_) => 404,
+        }
+        server.respond(req, Response.text(String(), code))
+    } else {
+        server.respond(req, Response.text(String(), 405))
+    }
+}
+
+impl Task for FakeDav {
+    fn run(own self) {
+        var task = self
+        var server = Server.listen(0)!
+        server.log = false
+        let port = server.port
+        task.ready.send(port)
+        loop {
+            if task.stop.next() != none {
+                break
+            }
+            if let req = server.next(20) {
+                answer(mut server, req, task.root.copy(), task.mode.copy(), task.auth.copy(), port, mut task.log)
+            }
+        }
+        server.shutdown(1000)
+    }
+}
+
+struct Fake {
+    thread: Thread
+    stop: Sender<bool>
+    log: Receiver<String>
+    base: String
+    root: String
+}
+
+fn signed_auth() -> String {
+    return "Basic {base64("{USER}:{PASSWORD}".to_bytes())}"
+}
+
+fn start(mode: str, auth: String) -> Fake {
+    let root = temp_dir()!
+    var ready = Receiver<u16>()
+    let stop = Receiver<bool>()
+    let stop_end = stop.sender()
+    let log = Receiver<String>()
+    let task = FakeDav { root: root.copy(), mode: String(mode), auth: auth.copy(), ready: ready.sender(), stop: stop, log: log.sender() }
+    let thread = unsafe { Thread.spawn(task) }
+    let port = ready.wait() ?? panic("the fake store didn't start")
+    return Fake { thread: thread, stop: stop_end, log: log, base: "http://127.0.0.1:{port}/dav/", root: root }
+}
+
+// The requests the fake has had since the last call.
+fn requests(fake: mut Fake) -> List<String> {
+    var lines = List<String>()
+    while let line = fake.log.next() {
+        lines.push(line)
+    }
+    return lines
+}
+
+fn finish(fake: own Fake) -> List<String> {
+    var done = fake
+    let lines = requests(mut done)
+    done.stop.send(true)
+    done.thread.join()
+    remove_dir_all(done.root)!
+    return lines
+}
+
+fn source(dir: String, name: String, bytes: List<u8>) -> String {
+    let path = "{dir}/{name}"
+    write(path.copy(), bytes.copy())!
+    return path
+}
+
+fn remote(fake: Fake) -> RemoteBlobs {
+    return RemoteBlobs.new(fake.base.copy(), Credentials.Basic(String(USER), String(PASSWORD)))!
+}
+
+fn refused(base: str, credentials: Credentials) -> bool {
+    return match RemoteBlobs.new(String(base), credentials) {
+        ok(_) => false,
+        err(BlobError.Settings(_)) => true,
+        err(_) => false,
+    }
+}
+
+fn settings() {
+    check(refused("http://203.0.113.9/blobs/", Credentials.Anonymous), "plain http off this machine")
+    check(refused("http://localhost.example/", Credentials.Anonymous), "a host that only starts like localhost")
+    check(refused("https://store.invalid", Credentials.Anonymous), "a base without a closing slash")
+    check(refused("https://store.invalid/?a=1/", Credentials.Anonymous), "a query")
+    check(refused("https://user@store.invalid/", Credentials.Anonymous), "a user name in the URL")
+    check(refused("https://store.invalid/a b/", Credentials.Anonymous), "a space")
+    check(refused("https://", Credentials.Anonymous), "no host")
+    check(refused("https:///blobs/", Credentials.Anonymous), "an empty host")
+    check(refused("https://:443/", Credentials.Anonymous), "a port without a host")
+    check(refused("https://store.invalid/", Credentials.Basic(String("a:b"), String("c"))), "a colon in the user name")
+    check(refused("https://store.invalid/", Credentials.Basic(String("a"), String("c\r\nX: y"))), "a line break in the password")
+    check(refused("https://store.invalid/", Credentials.Bearer(String("t\n"))), "a line break in the token")
+    check(refused("https://store.invalid/", Credentials.Bearer(String())), "an empty token")
+    for base in ["https://store.invalid/blobs/", "http://127.0.0.1:8080/", "http://localhost/", "http://[::1]:9/"] {
+        check(not refused(base, Credentials.Anonymous), "taken: {base}")
+    }
+}
+
+fn round_trip() {
+    var fake = start("", signed_auth())
+    let store = remote(fake)
+    let dir = temp_dir()!
+    let a = blob(500, 1)
+    let d = digest(a)
+    let at = "{fake.root}/blobs/{d}.calcite"
+    check(got(store, d, 1000) == "none", "nothing there yet")
+    _ = requests(mut fake)
+    let staged = source(dir, String("a.part"), a)
+    check(took(store, d, staged.copy()) == "ok" and not exists(staged) and read(at.copy())! == a, "upload")
+    let made = requests(mut fake)
+    let part = "/dav/incoming/{d}.calcite.part"
+    check(made == ["MKCOL /dav/incoming/ signed", "MKCOL /dav/blobs/ signed", "PUT {part} signed", "GET {part} signed", "MOVE {part} signed", "GET /dav/blobs/{d}.calcite signed"], "requests: {made}")
+    check(list("{fake.root}/incoming")!.is_empty(), "the part was moved into place")
+    check(got(store, d, 500) == "bytes {d}" and got(store, d, 499) == "error {BlobError.TooLarge.describe()}", "read back and limit")
+    check(got(store, digest(blob(10, 9)), 1000) == "none", "absent")
+    check(got(store, String("../x"), 1000) == "error {BlobError.BadDigest.describe()}", "only blob names")
+
+    // The same blob again counts as stored; other bytes under its name are never replaced.
+    let again = source(dir, String("again.part"), a)
+    check(took(store, d, again.copy()) == "ok" and not exists(again), "already stored")
+    let b = blob(500, 2)
+    let db = digest(b)
+    let other_at = "{fake.root}/blobs/{db}.calcite"
+    write(other_at.copy(), a.copy())!
+    let kept = source(dir, String("b.part"), b)
+    check(took(store, db, kept.copy()) == mismatch() and exists(kept.copy()) and read(other_at.copy())! == a, "never replace")
+    remove_file(other_at)!
+    let wrong_name = source(dir, String("c.part"), b)
+    check(took(store, d, wrong_name.copy()) == mismatch() and exists(wrong_name), "take only the named bytes")
+
+    // Credentials go with every request, and the wrong ones get nothing.
+    let lines = requests(mut fake)
+    for line in lines {
+        check(line.ends_with(" signed"), "unsigned request: {line}")
+    }
+    let stranger = RemoteBlobs.new(fake.base.copy(), Credentials.Basic(String(USER), String("wrong")))!
+    check(got(stranger, d, 1000) == status(401) and took(stranger, db, kept.copy()) == status(401) and exists(kept), "wrong credentials")
+    _ = finish(fake)
+    remove_dir_all(dir)!
+}
+
+fn misbehaving() {
+    let dir = temp_dir()!
+    let a = blob(400, 3)
+    let d = digest(a)
+
+    // An upload cut off partway leaves nothing under the blob's name, and the staged copy stays.
+    let cut = start("cut", String())
+    let staged = source(dir, String("a.part"), a)
+    check(took(remote(cut), d, staged.copy()) == status(500) and exists(staged.copy()), "cut-off upload")
+    check(not exists("{cut.root}/blobs/{d}.calcite") and list("{cut.root}/incoming")!.is_empty(), "nothing stored, the part removed")
+    _ = finish(cut)
+
+    // A store that keeps other bytes than it was sent: the part fails its check before it gets
+    // the blob's name, so nothing holds that name for good.
+    let short = start("short", String())
+    check(took(remote(short), d, staged.copy()) == mismatch() and exists(staged.copy()), "a damaged upload")
+    check(not exists("{short.root}/blobs/{d}.calcite") and list("{short.root}/incoming")!.is_empty(), "never moved into place")
+    let short_asked = finish(short)
+    check(not short_asked.contains("MOVE /dav/incoming/{d}.calcite.part signed"), "no move: {short_asked}")
+
+    // A store that says it moved the blob and didn't: the read back finds nothing.
+    let lie = start("lie", String())
+    check(took(remote(lie), d, staged.copy()) == status(404) and exists(staged.copy()), "a move that didn't happen")
+    _ = finish(lie)
+
+    // Wrong bytes are never served, and never cached.
+    let wrong = start("wrong", String())
+    make_dir("{wrong.root}/blobs")!
+    write("{wrong.root}/blobs/{d}.calcite", a.copy())!
+    check(got(remote(wrong), d, 1000) == mismatch(), "wrong bytes")
+    let cache_dir = "{dir}/cache"
+    let cached = CachedBlobs.open(cache_dir.copy(), 1 << 20, remote(wrong))!
+    check(got(cached, d, 1000) == mismatch() and not cached.holds(d)! and not exists("{cache_dir}/blobs/{d}.calcite"), "wrong bytes not cached")
+    cached.close()!
+    _ = finish(wrong)
+
+    let failing = start("fail", String())
+    check(got(remote(failing), d, 1000) == status(500), "server error")
+    _ = finish(failing)
+
+    let redirect = start("redirect", String())
+    check(got(remote(redirect), d, 1000) == status(302), "redirect not followed")
+    let asked = finish(redirect)
+    check(asked == ["GET /dav/blobs/{d}.calcite signed"], "nothing else asked: {asked}")
+
+    var nowhere = RemoteBlobs.new(String("http://127.0.0.1:1/"), Credentials.Anonymous)!
+    nowhere.connect_ms = 2000
+    check(got(nowhere, d, 1000).starts_with("error the remote store: "), "unreachable")
+    remove_dir_all(dir)!
+}
+
+fn bundle(version: str, payload: str) -> List<u8> {
+    var zip = Writer.new()
+    zip.add(String("plugin.toml"), "id = 'sample'\nversion = '{version}'\napi_version = '1.0'\n".to_bytes())
+    zip.add(String("plugin.wasm"), String(payload).to_bytes())
+    return zip.finish()
+}
+
+// `bytes` staged by the one publisher these tests upload as.
+fn uploaded(store: DirectoryStore, bytes: List<u8>) -> Review {
+    return match store.stage(bytes.copy(), Owner { provider: String("github"), account: String("583231") })! {
+        Staged.Accepted(r) => r,
+        Staged.Refused(why) => panic("refused: {why}"),
+    }
+}
+
+fn store_over_remote() {
+    var fake = start("", signed_auth())
+    let dir = temp_dir()!
+    let cache_dir = "{dir}/cache"
+    let cache = CachedBlobs.open(cache_dir.copy(), 1 << 20, remote(fake))!
+    let store = DirectoryStore.open_with("{dir}/store", PublicBlobs.Remote(cache))!
+    let bytes = bundle("1.0.0", "one")
+    let key = uploaded(store, bytes)
+    let sha = key.sha256.copy()
+    let staged = "{dir}/store/staging/{sha}.calcite"
+    let public = "{fake.root}/blobs/{sha}.calcite"
+    let cached = "{cache_dir}/blobs/{sha}.calcite"
+    check(key.decision == Decision.Pending and exists(staged.copy()), "staged privately")
+    check(not store.publish(sha.copy())! and store.download(sha.copy())! == none, "pending isn't public")
+    check(store.install_candidate(String("sample"), ReleasePin.Latest)! == none, "pending isn't installable")
+    check(not exists(public.copy()) and not exists(cached.copy()), "pending never reaches the remote or the cache")
+    for line in requests(mut fake) {
+        check(line.starts_with("GET "), "only reads before approval: {line}")
+    }
+
+    check(store.decide(key.copy(), Decision.ManuallyApproved)!, "approve")
+    check(store.publish(sha.copy())! and read(public.copy())! == bytes and not exists(staged), "publish uploads, then lets the staged copy go")
+    let served = store.download(sha.copy())!!
+    check(served.bytes == bytes and served.release.matches(key) and exists(cached.copy()), "download through the cache")
+    check(store.install_candidate(String("sample"), ReleasePin.Latest)!!.matches(key), "installable")
+
+    let next = uploaded(store, bundle("2.0.0", "two"))
+    check(not exists("{fake.root}/blobs/{next.sha256}.calcite") and not exists("{cache_dir}/blobs/{next.sha256}.calcite"), "a pending update stays private")
+
+    // The cache serves its checked copy; with both copies damaged nothing is served.
+    write(public.copy(), bundle("1.0.0", "tampered"))!
+    check(store.download(sha.copy())!!.bytes == bytes, "checked cache copy")
+    write(cached.copy(), bundle("1.0.0", "tampered"))!
+    check(store.download(sha.copy())! == none and store.install_candidate(String("sample"), ReleasePin.Latest)! == none, "fail closed")
+    write(public.copy(), bytes.copy())!
+    check(store.download(sha.copy())!!.bytes == bytes and read(cached)! == bytes, "healed from the remote")
+
+    // A publish that stopped once the blob was on the remote leaves the staged copy; publishing
+    // again finds the blob stored and lets the staged copy go.
+    check(store.decide(next.copy(), Decision.ManuallyApproved)!, "approve the update")
+    write("{fake.root}/blobs/{next.sha256}.calcite", bundle("2.0.0", "two"))!
+    check(exists("{dir}/store/staging/{next.sha256}.calcite"), "staged before")
+    check(store.publish(next.sha256.copy())! and not exists("{dir}/store/staging/{next.sha256}.calcite"), "a half-done publish finishes")
+    store.close()!
+
+    let again = DirectoryStore.open_with("{dir}/store", PublicBlobs.Remote(CachedBlobs.open(cache_dir.copy(), 1 << 20, remote(fake))!))!
+    check(again.download(sha.copy())!!.bytes == bytes, "after restart")
+    again.close()!
+    for line in finish(fake) {
+        check(line.ends_with(" signed"), "unsigned request: {line}")
+    }
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    settings()
+    round_trip()
+    misbehaving()
+    store_over_remote()
+    println("ok")
+}

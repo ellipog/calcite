@@ -33,6 +33,9 @@
 /// journal of its own, synced, before it writes it, so a chunk's newest record, by tick, is never
 /// older than the region file's. A full save starts a new journal, the old one removed, keeping the
 /// chunks' records until the chunk threads say it's on the disk; a clean stop removes them all.
+/// The entity threads' journals let go of a full save's records only once the saver's holds no file
+/// but the one it writes now, so none holds a chunk's newer write the saver's older snapshot would
+/// be recovered without (CAL-1945, D2322).
 ///
 /// **Recovery**, `recover`, on every start before the world's read: each journal read to its last
 /// whole batch, then refused whole, and moved aside to `refused-<time>/`, unless every batch
@@ -45,6 +48,36 @@
 /// read back as `calcite --check-world` reads it (CAL-1036), and the journal moved to
 /// `applied-<time>/`. The last 3 are kept.
 ///
+/// **Through a store** (CAL-1876, D2306): `recover_through` takes each region folder's store from
+/// a `RecoveryStores`. Where every one is the world's own region files, recovery is as above, byte
+/// for byte. Where any is a store's of its own, an instance's, recovery is restartable instead.
+/// Each store is opened before anything changes, and one that can't be leaves the world and the
+/// journal as they are. Each file and record is read, and only those that differ from the
+/// journal's are written. Before the first is, the attempt's folder, `recovering-<id>/`, is made,
+/// then its marker, `attempt.bin`: the level, the attempt's random ID, each journal it applies with
+/// its length and SHA-256, and the SHA-256 of what it writes; then its `replaced/` and the flag
+/// `changing`, each made beside its place and moved into it with its folder synced, so they're on
+/// the disk before the world changes. What each write replaces is copied first to `replaced/`,
+/// where a copy is never written over. Then each store is flushed and everything read back through
+/// it. A failure anywhere puts nothing back: the journal and the copies stay, the server doesn't
+/// start, and the next start applies the journal again, which reaches the same bytes however far
+/// this one got. Only once everything reads back are the journals moved into the attempt's folder,
+/// which then becomes `applied-<time>/`, its marker with it.
+///
+/// A start that finds this level's marker in a `recovering-<id>/` of the rescue folder resumes that
+/// attempt, through the stores whatever they are. Where the attempt hadn't written `changing`, the
+/// world is as it was: its folder is removed and the start is a first one. Otherwise the world is
+/// part way to the journal's, and the start proves the attempt's journals are there before it
+/// changes anything: each the marker names, in the rescue folder or the attempt's, with its length
+/// and SHA-256, no other, and what they write hashing as the marker says. A journal that can't be
+/// applied then, for any reason, is never set aside: everything stays as it is and the server
+/// doesn't start. Only a file named `attempt.bin` that reads as a marker, in a folder named for its
+/// ID, is one; a level is a folder, so a level named like one never makes one. One of another
+/// level's, which a level whose name makes the same rescue folder left, stops the start too, as
+/// does a rescue folder that can't be listed. A provider that's missing gives no store, which
+/// recovery never takes for the world's own region files, and a store given for a folder must be of
+/// its dimension and record kind.
+///
 /// **Plugins' data** (D36, CAL-1564) is journaled too: a record keyed `plugins-data/<plugin>/...`,
 /// its payload the file as `plugin.storage` writes it, or nothing for one whose records are all
 /// gone, is replayed into `plugins-data/` beside the world's folder, not inside it.
@@ -56,16 +89,18 @@ import json.tree.{Json, parse_object}
 import nbt.tag.{Accounter, Tag}
 import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_problem}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_empty, log_rescue_matched, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_recovered, log_rescue_refused, log_rescue_start_failed, log_rescue_write_failed}
+import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed}
 import server.log.{Entry}
-import std.bytes.{hex, put_u16_le, put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
-import std.fs.{File, is_dir, is_file, kind as file_kind, list, make_dir_all, open, read, remove_dir_all, remove_file, rename, rename_synced, write_parts}
+import std.bytes.{from_hex, hex, put_u16_le, put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
+import std.crypto.{random_bytes}
+import std.fs.{File, Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, open, read, remove_dir, remove_dir_all, remove_file, rename, rename_synced, walk, write_parts}
 import std.hash.{sha256}
 import std.path
 import std.time.{Timestamp}
 import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
-import storage.region.{file_name as region_file, index_of, region_of, stored_in}
-import storage.regions.{RegionStorage, unpack_root}
+import storage.region.{External, Stored, file_name as region_file, index_of, region_of, stored_in, unpack}
+import storage.regions.{ChunkRead, unpack_root}
+import storage.store.{RecordKind, RecordStore, StoreId}
 import storage.world.{join, read_gzipped, replace_file}
 import world.pos.{ChunkPos}
 
@@ -691,24 +726,65 @@ pub fn journal_files(folder: String, prefix: String) -> List<(u64, String)> {
 // threads' logs first, then the saver's, each by its number.
 fn all_journals(folder: String) -> List<(String, u64, String)> {
     var out = List<(String, u64, String)>()
-    let names = match list(folder.copy()) {
-        ok(n) => n,
-        err(_) => return out,
+    add_journals(folder, mut out)
+    sort_journals(mut out)
+    return out
+}
+
+// The journals in `folder`, as `all_journals` has them, for recovery: none where nothing's there,
+// and why not where something is that can't be listed, so a journal is never taken for gone.
+fn listed_journals(folder: String) -> List<(String, u64, String)> ! String {
+    var out = List<(String, u64, String)>()
+    match file_kind(folder.copy()) {
+        ok(none) => return out,
+        ok(_) => {},
+        err(e) => {
+            fail "{folder} can't be read: {e}"
+        },
     }
+    match list(folder.copy()) {
+        ok(names) => add_named(folder, names, mut out),
+        err(e) => {
+            fail "{folder} can't be listed: {e}"
+        },
+    }
+    sort_journals(mut out)
+    return out
+}
+
+fn add_journals(folder: String, out: mut List<(String, u64, String)>) {
+    match list(folder.copy()) {
+        ok(names) => add_named(folder, names, mut out),
+        err(_) => {},
+    }
+}
+
+// Each of `names` in `folder` that's a journal's, `<prefix>-<n>.bin`, added to `out`.
+fn add_named(folder: String, names: List<String>, out: mut List<(String, u64, String)>) {
     for name in names {
-        if not name.ends_with(".bin") {
-            continue
+        if let (prefix, n) = journal_name(name.copy()) {
+            out.push((prefix, n, join(folder.copy(), name.copy())))
         }
-        let dash = name.find_last("-") else continue
-        let n = u64.parse(name[dash + 1..name.len() - 4].copy()) else continue
-        let prefix = name[..dash].copy()
-        if prefix != SAVER and not prefix.starts_with("entities-") {
-            continue
-        }
-        out.push((prefix, n, join(folder.copy(), name)))
     }
-    // The logs before the saver's, so a chunk's record of the same tick is the saver's; by number
-    // in each.
+}
+
+// A journal's name, `<prefix>-<n>.bin`, as its prefix and number; none where it isn't one.
+fn journal_name(name: String) -> (String, u64)? {
+    if not name.ends_with(".bin") {
+        return none
+    }
+    let dash = name.find_last("-") else return none
+    let n = u64.parse(name[dash + 1..name.len() - 4].copy()) else return none
+    let prefix = name[..dash].copy()
+    if prefix != SAVER and not prefix.starts_with("entities-") {
+        return none
+    }
+    return some((prefix, n))
+}
+
+// The logs before the saver's, so a chunk's record of the same tick is the saver's; by number in
+// each.
+fn sort_journals(out: mut List<(String, u64, String)>) {
     var i: usize = 1
     while i < out.len() {
         var j = i
@@ -719,7 +795,6 @@ fn all_journals(folder: String) -> List<(String, u64, String)> {
         }
         i += 1
     }
-    return out
 }
 
 // Whether the journal `a` goes after `b`.
@@ -761,12 +836,325 @@ pub enum Recovery {
     Done(Applied)
     /// It was set aside, with why.
     Refused(String)
+    /// It couldn't be applied in full through a store, or a start before this one began applying
+    /// it and it can't be applied now, with why: nothing was put back, the journal and the copies
+    /// of what it replaced are kept, and the server doesn't start; the next start applies it
+    /// again (D2306).
+    Retry(String)
 }
 
 // What a record of a key that's applied is: its tick and payload.
 struct Latest {
     tick: u64
     payload: List<u8>
+}
+
+/// How the folder a restartable recovery keeps its marker in starts, `recovering-<id>` in the
+/// level's rescue folder: with what it replaced and the journals once they're let go, until it's
+/// finished and the folder becomes `applied-<time>`.
+pub const RECOVERING: str = "recovering-"
+
+/// The marker's name in an attempt's folder, and what it starts with.
+pub const ATTEMPT: str = "attempt.bin"
+pub const ATTEMPT_MAGIC: str = "calcite-rescue-attempt\n"
+
+/// The flag in an attempt's folder written before its first change to the world or a store.
+pub const CHANGING: str = "changing"
+
+/// What's added to the name of a file or folder an attempt makes in its own folder while it's made
+/// there, beside its place, then moved into it.
+pub const PART: str = ".part"
+
+/// The same in `replaced/`, where the names are the journal's keys: `#` is in none, so it's never a
+/// key's own name or one of its folders'.
+pub const KEPT_PART: str = "#part"
+
+/// A restartable recovery begun, as its marker has it (D2306).
+pub struct Attempt {
+    /// The level it's for.
+    pub level: String
+    /// Its random ID, in hex, its folder's named for.
+    pub id: String
+    /// Each journal it applies: its name, its length and its SHA-256 in hex.
+    pub journals: List<(String, u64, String)>
+    /// The SHA-256 of what it writes, in hex, as `plan_digest` has it.
+    pub plan: String
+}
+
+impl Attempt {
+    /// Its folder's name in the rescue folder.
+    pub fn folder(self) -> String {
+        return "{RECOVERING}{self.id}"
+    }
+
+    /// Its marker: the magic, then `name=value` lines, the level's name in hex.
+    pub fn bytes(self) -> List<u8> {
+        var text = "{ATTEMPT_MAGIC}format=1\nlevel={hex(self.level.to_bytes())}\nid={self.id}\nplan-sha256={self.plan}\n"
+        for (name, size, sum) in self.journals {
+            text = "{text}journal={size} {sum} {name}\n"
+        }
+        return text.to_bytes()
+    }
+}
+
+/// A marker's `bytes` read, none where they aren't one: the magic, the format, the level, an ID
+/// in hex, the plan's hash and at least one journal.
+pub fn parse_attempt(bytes: List<u8>) -> Attempt? {
+    let text = String.from_utf8(bytes.copy()) else return none
+    if not text.starts_with(ATTEMPT_MAGIC) {
+        return none
+    }
+    var a = Attempt { level: String(), id: String(), journals: List<(String, u64, String)>(), plan: String() }
+    var format = String()
+    var level: String? = none
+    for line in text[ATTEMPT_MAGIC.len()..].split("\n") {
+        if line.is_empty() {
+            continue
+        }
+        let eq = line.find("=") else return none
+        let name = line[..eq].copy()
+        let value = line[eq + 1..].copy()
+        if name == "format" {
+            format = value
+        } else if name == "level" {
+            let b = from_hex(value) else return none
+            level = String.from_utf8(b)
+        } else if name == "id" {
+            a.id = value
+        } else if name == "plan-sha256" {
+            a.plan = value
+        } else if name == "journal" {
+            let first = value.find(" ") else return none
+            let size = u64.parse(value[..first].copy()) else return none
+            let rest = value[first + 1..].copy()
+            let second = rest.find(" ") else return none
+            a.journals.push((rest[second + 1..].copy(), size, rest[..second].copy()))
+        } else {
+            return none
+        }
+    }
+    let l = level else return none
+    a.level = l
+    if format != "1" or a.id.is_empty() or from_hex(a.id.copy()) == none or a.plan.is_empty() or a.journals.is_empty() {
+        return none
+    }
+    return some(a)
+}
+
+/// Why a start can't go on from what was begun in a rescue folder (D2306).
+pub enum AttemptProblem {
+    /// A start before this one may have changed the world part way, and which journals it was
+    /// applying can't be told, with why: a marker can't be read, two were begun, or a folder holds
+    /// what one writes once it may change the world, the flag or copies, and no marker of its own.
+    HalfDone(String)
+    /// The one begun, in the folder named first, is the level named second's, not this one's: the
+    /// two levels' names make one rescue folder, or it was moved or copied there. Then why, in
+    /// English.
+    OtherLevel(String, String, String)
+}
+
+impl AttemptProblem {
+    /// Why, in English.
+    pub fn why(self) -> String {
+        return match self {
+            AttemptProblem.HalfDone(w) => w.copy(),
+            AttemptProblem.OtherLevel(_, _, w) => w.copy(),
+        }
+    }
+}
+
+/// The restartable recovery a start before this one began in `rescue` and didn't finish, by its
+/// marker: none where there's none. Only a folder named `recovering-<id>`, the ID 32 hex digits, is
+/// looked in, and it isn't an attempt's unless it holds a file `ATTEMPT` that reads as a marker of
+/// its ID. Why not, where the folder or a marker can't be read, two attempts were begun, one began
+/// changing the world with no marker of its own, or the one begun is another level's than `level`.
+pub fn find_attempt(rescue: String, level: String) -> Attempt? ! String {
+    let names = try listed(rescue.copy())
+    let found = match find_attempt_in(rescue, level, names) {
+        ok(a) => a,
+        err(p) => {
+            fail p.why()
+        },
+    }
+    return found
+}
+
+// `find_attempt`, among `names`, those in `rescue`.
+fn find_attempt_in(rescue: String, level: String, names: List<String>) -> Attempt? ! AttemptProblem {
+    var found: Attempt? = none
+    for name in names {
+        if not attempt_named(name.copy()) or name.ends_with(PART) {
+            continue
+        }
+        let folder = join(rescue.copy(), name.copy())
+        let marker = join(folder.copy(), String(ATTEMPT))
+        var bytes = List<u8>()
+        match file_kind(marker.copy()) {
+            ok(some(Kind.File)) => {
+                bytes = match read(marker.copy()) {
+                    ok(b) => b,
+                    err(e) => {
+                        fail AttemptProblem.HalfDone("{marker} can't be read: {e}")
+                    },
+                }
+            },
+            ok(_) => {},
+            err(e) => {
+                fail AttemptProblem.HalfDone("{marker} can't be read: {e}")
+            },
+        }
+        let parsed = parse_attempt(bytes)
+        var marked = false
+        if let p = parsed {
+            marked = p.folder() == name
+        }
+        if not marked {
+            try unmarked_begun(folder, name)
+            continue
+        }
+        let a = parsed else continue
+        if a.level != level {
+            fail AttemptProblem.OtherLevel(name.copy(), a.level.copy(), "the recovery begun in {name} is the level {a.level}'s, not {level}'s")
+        }
+        if let f = found {
+            fail AttemptProblem.HalfDone("two recoveries were begun, in {f.folder()} and {name}")
+        }
+        found = some(a)
+    }
+    return found
+}
+
+// Why not to go on, where `folder`, `name` in the rescue folder, named as an attempt's is, holds no
+// marker of its own but the file `CHANGING`, or anything in `replaced/`, which a start writes only
+// once it may change the world: which journals it was applying is lost. A level's rescue folder
+// named like it holds no file `CHANGING`, and a `replaced` only where another level's name goes on
+// with `replaced`, which no start makes by itself.
+fn unmarked_begun(folder: String, name: String) ! AttemptProblem {
+    match file_kind(join(folder.copy(), String(CHANGING))) {
+        ok(some(Kind.File)) => {
+            fail AttemptProblem.HalfDone("{name} holds {CHANGING}, so a start began changing the world, but no marker of its own to say which journals it was applying")
+        },
+        ok(_) => {},
+        err(e) => {
+            fail AttemptProblem.HalfDone("{folder} can't be read: {e}")
+        },
+    }
+    let replaced = join(folder.copy(), String("replaced"))
+    match file_kind(replaced.copy()) {
+        ok(some(Kind.Dir)) => {
+            match list(replaced.copy()) {
+                ok(inside) => {
+                    if not inside.is_empty() {
+                        fail AttemptProblem.HalfDone("{name} holds copies in replaced, so a start began changing the world, but no marker of its own to say which journals it was applying")
+                    }
+                },
+                err(e) => {
+                    fail AttemptProblem.HalfDone("{replaced} can't be listed: {e}")
+                },
+            }
+        },
+        ok(_) => {},
+        err(e) => {
+            fail AttemptProblem.HalfDone("{folder} can't be read: {e}")
+        },
+    }
+}
+
+// None where `dir` holds only what an attempt writes before its first change, as its folder or as it's
+// made or removed (`attempt.bin`, `attempt.bin.part`, `changing.part`, an empty `replaced` or
+// `replaced.part`); otherwise the first thing it holds that isn't, or why it can't be read.
+fn beyond_its_start(dir: String) -> String? {
+    let inside = match walk(dir.copy()) {
+        ok(w) => w,
+        err(e) => return some("{dir} can't be read: {e}"),
+    }
+    // By each one's path in it: `walk` joins as `std.path` does, with `/` on Windows where the
+    // path has both separators, which `join` here never uses there.
+    let files = [String(ATTEMPT), "{ATTEMPT}{PART}", "{CHANGING}{PART}"]
+    let folders = [String("replaced"), "replaced{PART}"]
+    for e in inside {
+        let name_in = if e.path.len() > dir.len() + 1 and e.path.starts_with(dir) { e.path[dir.len() + 1..].copy() } else { e.path.copy() }
+        let known = if e.kind == Kind.File { files.contains(name_in) } else if e.kind == Kind.Dir { folders.contains(name_in) } else { false }
+        if not known {
+            return some(name_in)
+        }
+    }
+    return none
+}
+
+// Whether `name` is named as an attempt's folder is, `recovering-<id>`, or as one is while it's made
+// or removed, `recovering-<id>.part`, the ID 16 bytes in hex.
+fn attempt_named(name: String) -> bool {
+    if not name.starts_with(RECOVERING) {
+        return false
+    }
+    let end = if name.ends_with(PART) { name.len() - PART.len() } else { name.len() }
+    if end < RECOVERING.len() {
+        return false
+    }
+    let id = name[RECOVERING.len()..end].copy()
+    return id.len() == 32 and from_hex(id) != none
+}
+
+// The SHA-256, in hex, of what a recovery writes: each key in `order` and its payload's SHA-256,
+// as `latest` has them, each length first.
+fn plan_digest(latest: Map<String, Latest>, order: List<String>) -> String {
+    var all = List<u8>()
+    for key in order {
+        let k = key.to_bytes()
+        put_u32_le(mut all, u32.wrap(k.len()))
+        all.extend(k)
+        put_u32_le(mut all, u32.wrap(latest[key].payload.len()))
+        all.extend(sha256(latest[key].payload.copy()))
+    }
+    return hex(sha256(all))
+}
+
+/// What keeps a region folder's records, for recovery.
+pub enum StoreFor {
+    /// The world's own region files, as a world with no storage provider keeps them.
+    Anvil
+    /// The store of the provider the world's pinned to, of the folder's dimension and kind.
+    Pinned(RecordStore)
+    /// None can be had, as the provider the world's pinned to is missing or disabled, with why:
+    /// recovery changes nothing and the server doesn't start (D2306).
+    Missing(String)
+}
+
+/// Where recovery finds each region folder's store.
+pub interface RecoveryStores {
+    /// What keeps the records of `kind` of `folder`, a region folder in the world's, such as
+    /// `region` or `dimensions/minecraft/the_nether/entities`; or why a store can't be opened.
+    /// Recovery closes each store it's given before it returns.
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String
+    /// Called before each change a restartable recovery makes to the world's files, a store or
+    /// the rescue folder, the points a crash can come between.
+    fn before_change(mut self)
+}
+
+/// The stores of a world with no storage provider: its own region files.
+pub struct AnvilRecovery {}
+
+impl RecoveryStores for AnvilRecovery {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String {
+        return StoreFor.Anvil
+    }
+
+    fn before_change(mut self) {}
+}
+
+/// The dimension a region folder `folder` of the world's is in: `minecraft:overworld` for the
+/// top's, and `<namespace>:<path>` for `dimensions/<namespace>/<path>/<kind>`.
+pub fn dimension_of(folder: String) -> String {
+    let parts = folder.split("/")
+    if parts.len() < 4 or parts[0] != "dimensions" {
+        return String("minecraft:overworld")
+    }
+    var named = parts[2].copy()
+    for i in 3..parts.len() - 1 {
+        named = "{named}/{parts[i]}"
+    }
+    return "{parts[1]}:{named}"
 }
 
 /// The journals in `rescue` replayed into the world in `world`, the level `level`, as the
@@ -780,16 +1168,89 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
 
 /// Like `recover`, localizing rescue-journal log lines in `loc`.
 pub fn recover_in(rescue: String, world: String, level: String, stamp: String, after_crash: String?, loc: Locale, lines: mut List<Entry>) -> Recovery {
+    var anvil = AnvilRecovery {}
+    return recover_through(rescue, world, level, stamp, after_crash, loc, mut anvil, mut lines)
+}
+
+/// Like `recover_in`, with each region folder's records in the store `stores` gives for it, as
+/// the module's top says (CAL-1876, D2306).
+pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: String, stamp: String, after_crash: String?, loc: Locale, stores: mut S, lines: mut List<Entry>) -> Recovery {
+    // A start before this one began applying the journal through the stores and didn't finish:
+    // the world is part way to it, so whatever's wrong with it now, nothing's set aside or
+    // removed, and the server doesn't start till it's applied (D2306). One cut off before its
+    // first change left the world as it was, so this start is a first one.
+    let names = match listed(rescue.copy()) {
+        ok(n) => n,
+        err(e) => return cant_read(rescue, e, loc, mut lines),
+    }
+    clear_cut_attempts(rescue.copy(), names)
+    var begun: Attempt? = none
+    match find_attempt_in(rescue.copy(), level.copy(), names) {
+        ok(some(a)) => {
+            let folder = join(rescue.copy(), a.folder())
+            match file_kind(join(folder.copy(), String(CHANGING))) {
+                ok(some(_)) => begun = some(a),
+                ok(none) => {
+                    // Only where it holds what an attempt writes before its first change: copies in
+                    // `replaced/`, or journals moved in, say a start went further and the flag is
+                    // gone.
+                    if let beyond = beyond_its_start(folder.copy()) {
+                        return half_done(rescue, "{a.folder()} holds {beyond}, which a start writes only once it may have changed the world, but not {CHANGING}", loc, mut lines)
+                    }
+                    // Moved aside first, its folder synced, so a crash as it's removed leaves only
+                    // what the next start clears.
+                    let aside = "{folder}{PART}"
+                    if let err(e) = rename_synced(folder.copy(), aside.copy()) {
+                        return unfinished(rescue, "{folder} can't be moved to {aside}: {e}", loc, mut lines)
+                    }
+                    if let err(e) = remove_dir_all(aside.copy()) {
+                        return unfinished(rescue, "{aside} can't be removed: {e}", loc, mut lines)
+                    }
+                },
+                err(e) => return half_done(rescue, "{folder} can't be read: {e}", loc, mut lines),
+            }
+        },
+        ok(none) => {},
+        err(AttemptProblem.HalfDone(why)) => return half_done(rescue, why, loc, mut lines),
+        err(AttemptProblem.OtherLevel(name, other, why)) => {
+            lines.push(Entry.error(log_rescue_other_level(loc, rescue.copy(), join(rescue.copy(), name), other, level.copy())))
+            return Recovery.Retry(why)
+        },
+    }
+    let half_applied = begun != none
+    // The journals: those the attempt begun applies, each proved to be as it was, where one was
+    // begun; otherwise those in the rescue folder.
+    var journals = List<(String, u64, String)>()
+    var missing = List<String>()
+    if let a = begun {
+        match attempt_journals(rescue.copy(), a, mut missing) {
+            ok(j) => journals = j,
+            err(p) => return half_done(rescue, p, loc, mut lines),
+        }
+    } else {
+        match listed_journals(rescue.copy()) {
+            ok(j) => journals = j,
+            err(e) => return cant_read(rescue, e, loc, mut lines),
+        }
+    }
     var files = List<(u64, String)>()
-    let journals = all_journals(rescue.copy())
     for (_, n, file) in journals {
         files.push((n, file.copy()))
     }
     if files.is_empty() {
+        if half_applied {
+            return half_done(rescue, String("its journal is gone"), loc, mut lines)
+        }
         if let report = after_crash {
             lines.push(Entry.warn(log_rescue_none(loc, report.copy())))
         }
         return Recovery.Nothing
+    }
+    // Some of the attempt's journals but not all: applying the rest would leave what the others
+    // hold as the attempt began over it.
+    if not missing.is_empty() {
+        let gone = if missing.len() == 1 { "{missing[0]} is gone" } else { "{missing.join(", ")} are gone" }
+        return half_done(rescue, "{gone}, of the journals it was applying", loc, mut lines)
     }
     // Each journal read, its whole batches in order: each file's last record kept, and each
     // chunk's newest by tick, the saver's where two are of a tick.
@@ -865,6 +1326,9 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
             break
         }
     }
+    if problem == none and batches == 0 and half_applied {
+        problem = some(String("its journal holds no batch"))
+    }
     if problem == none and batches == 0 {
         // Nothing but headers, and what a crash cut off: nothing to replay.
         for (_, file) in files {
@@ -884,10 +1348,100 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
             problem = some(String("the world's level.dat isn't one the journal saw, so the world was replaced or restored from a backup"))
         }
     }
+    // And what an attempt resumed writes, what it began writing.
+    if problem == none {
+        if let a = begun {
+            if plan_digest(latest, order) != a.plan {
+                problem = some(String("what its journals write isn't what the start before began writing"))
+            }
+        }
+    }
     if let p = problem {
+        if half_applied {
+            return half_done(rescue, p, loc, mut lines)
+        }
         let aside = set_aside(rescue, "refused-{stamp}", files)
         lines.push(Entry.error(log_rescue_refused(loc, aside, p.copy())))
         return Recovery.Refused(p)
+    }
+    // Each region folder's store, asked for before anything changes. Where any is a store's of
+    // its own, or a recovery before this one didn't finish, the journal is applied through the
+    // stores, restartably (D2306); where every one is the world's own region files, as below.
+    var held = List<FolderStore>()
+    var anvil_folders = List<(String, RecordKind)>()
+    var asked = Set<String>()
+    var unopened: String? = none
+    for key in order {
+        let target = target_of(key) else continue
+        var folder = String()
+        var kind = RecordKind.Chunk
+        match target {
+            Target.Chunk(f, _) => {
+                if latest[key].payload.is_empty() {
+                    continue
+                }
+                folder = f
+            },
+            Target.Entities(f, _) => {
+                folder = f
+                kind = RecordKind.Entities
+            },
+            _ => continue,
+        }
+        if asked.contains(folder) {
+            continue
+        }
+        asked.insert(folder.copy())
+        match stores.store(folder.copy(), kind) {
+            ok(StoreFor.Pinned(s)) => {
+                // Only a store of the folder's own records is written through.
+                let id = s.store_id()
+                let dimension = dimension_of(folder.copy())
+                let has = s.record_kind()
+                if has != kind or id.dimension != dimension {
+                    unopened = some("the store given for {folder} keeps {id.dimension}'s {has.folder()}, not {dimension}'s {kind.folder()}")
+                    var wrong = s
+                    _ = wrong.close()
+                    break
+                }
+                held.push(FolderStore { folder: folder, kind: kind, store: s })
+            },
+            ok(StoreFor.Anvil) => anvil_folders.push((folder, kind)),
+            ok(StoreFor.Missing(why)) => {
+                unopened = some("the store of {folder} is missing: {why}")
+                break
+            },
+            err(e) => {
+                unopened = some("the store of {folder} can't be opened: {e}")
+                break
+            },
+        }
+    }
+    if let why = unopened {
+        close_all(mut held)
+        lines.push(Entry.error(log_rescue_unfinished(loc, rescue.copy(), why.copy())))
+        return Recovery.Retry(why)
+    }
+    if not held.is_empty() or half_applied {
+        for (folder, kind) in anvil_folders {
+            held.push(FolderStore { folder: folder.copy(), kind: kind, store: RecordStore.anvil(StoreId { world: level.copy(), dimension: dimension_of(folder.copy()) }, kind, join(world.copy(), folder.copy()), true) })
+        }
+        var attempt = Attempt { level: level.copy(), id: hex(random_bytes(16)), journals: List<(String, u64, String)>(), plan: plan_digest(latest, order) }
+        if let a = begun {
+            attempt = a
+        } else {
+            for (_, _, file) in journals {
+                let name = path.file_name(file.copy()) ?? file.copy()
+                match read(file.copy()) {
+                    ok(b) => attempt.journals.push((name, u64(b.len()), hex(sha256(b)))),
+                    err(e) => {
+                        close_all(mut held)
+                        return unfinished(rescue, "{name} can't be read: {e}", loc, mut lines)
+                    },
+                }
+            }
+        }
+        return recover_restartable(rescue, world, stamp, after_crash, loc, files, latest, order, tick, torn, mut stores, held, attempt, half_applied, mut lines)
     }
     let applied = join(rescue.copy(), "applied-{stamp}")
     let replaced = join(applied.copy(), String("replaced"))
@@ -916,17 +1470,14 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
                     ok(r) => last_update(r) ?? 0,
                     err(_) => 0,
                 }
-                var storage = RegionStorage.new(join(world.copy(), folder.copy()), false)
+                var storage = RecordStore.anvil(StoreId { world: level.copy(), dimension: dimension_of(folder.copy()) }, RecordKind.Chunk, join(world.copy(), folder.copy()), false)
                 var ignored = List<Entry>()
                 var saved: i64? = none
                 match storage.read(pos, mut ignored) {
                     ok(some(Tag.Compound(m))) => saved = last_update(m),
                     _ => {},
                 }
-                match storage.close() {
-                    ok => {},
-                    err(_) => {},
-                }
+                _ = storage.close()
                 if let s = saved {
                     if s > journaled {
                         done.newer += 1
@@ -1040,20 +1591,18 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
             if failed != none {
                 break
             }
-            var storage = RegionStorage.new(join(world.copy(), folder.copy()), true)
+            let entity_folder = folder.ends_with("/entities") or folder == "entities"
+            var storage = RecordStore.anvil(StoreId { world: level.copy(), dimension: dimension_of(folder.copy()) }, if entity_folder { RecordKind.Entities } else { RecordKind.Chunk }, join(world.copy(), folder.copy()), true)
             var logged = List<Entry>()
             let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
-            match storage.write(list_of, now, mut logged) {
-                ok => {},
-                err(e) => failed = some("{folder} can't be written: {e}"),
+            let result = storage.write(list_of, now, mut logged)
+            if not result.all_written() {
+                failed = some("{folder} can't be written: {result.failed[0].1}")
             }
-            match storage.close() {
-                ok => {},
-                err(e) => {
-                    if failed == none {
-                        failed = some("{folder} can't be closed: {e}")
-                    }
-                },
+            if let e = storage.close() {
+                if failed == none {
+                    failed = some("{folder} can't be closed: {e}")
+                }
             }
             if failed != none {
                 break
@@ -1113,6 +1662,622 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
     prune_applied(rescue)
     lines.push(Entry.warn(log_rescue_recovered(loc, after_crash, done.players, done.levels, done.saved, done.progress, done.chunks, done.entities, done.plugins, tick, torn > 0, kept)))
     return Recovery.Done(done)
+}
+
+// A region folder a restartable recovery writes, its kind, and its store.
+struct FolderStore {
+    folder: String
+    kind: RecordKind
+    store: RecordStore
+}
+
+// A file a restartable recovery puts in place: the journal's bytes, empty where a plugin's file
+// is removed; what it holds now; and whether they differ.
+struct PlannedFile {
+    key: String
+    target: Target
+    payload: List<u8>
+    old: List<u8>?
+    differs: bool
+}
+
+// A record a restartable recovery puts in place, in the folder `at` of its stores: the journal's
+// bytes as a region file stores them and their NBT, none for an entity chunk cleared; the NBT the
+// store holds now, none where it's absent or doesn't read; and whether they differ.
+struct PlannedRecord {
+    at: usize
+    key: String
+    pos: ChunkPos
+    bytes: List<u8>?
+    nbt: List<u8>?
+    old: List<u8>?
+    differs: bool
+}
+
+// The journal applied through `held`, each region folder's store, restartably, as the module's
+// top says: nothing put back where it fails, and every step one a second start can take again.
+fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: String, after_crash: String?, loc: Locale, files: List<(u64, String)>, latest: Map<String, Latest>, order: List<String>, tick: u64, torn: usize, stores: mut S, held: own List<FolderStore>, attempt: Attempt, resumed: bool, lines: mut List<Entry>) -> Recovery {
+    var folders = held
+    let recovering = join(rescue.copy(), attempt.folder())
+    let replaced = join(recovering.copy(), String("replaced"))
+    var done = Applied()
+    done.tick = tick
+    var failed: String? = none
+    // Each store opened before anything changes: one that can't be leaves the world and the
+    // journal as they are.
+    for f in mut folders {
+        stores.before_change()
+        if let why = f.store.sync() {
+            failed = some("the store of {f.folder} can't be opened: {why}")
+            break
+        }
+    }
+    // Then what's to change, each file and record read first.
+    var planned_files = List<PlannedFile>()
+    var planned = List<PlannedRecord>()
+    if failed == none {
+        failed = plan_files(world, latest, order, mut planned_files)
+    }
+    if failed == none {
+        failed = plan_records(latest, order, mut folders, mut planned, mut done, loc, mut lines)
+    }
+    var changes = false
+    for p in planned_files {
+        changes = changes or p.differs
+    }
+    for p in planned {
+        changes = changes or p.differs
+    }
+    if failed == none and not changes and not resumed {
+        // Each closed, its last flush checked, as after changes: the journal is let go only once
+        // what it holds is on the disk through each store.
+        var closed: String? = none
+        for f in mut folders {
+            if let why = f.store.close() {
+                if closed == none {
+                    closed = some("the store of {f.folder} can't be closed: {why}")
+                }
+            }
+        }
+        if let why = closed {
+            return unfinished(rescue, why, loc, mut lines)
+        }
+        for (_, file) in files {
+            forget(file.copy())
+        }
+        if let report = after_crash {
+            lines.push(Entry.info(log_rescue_matched(loc, report.copy())))
+        }
+        return Recovery.Matched
+    }
+    // Before the first change, the attempt's folder and its marker, then `replaced/` and the flag
+    // that says the world may be changing, each on the disk, so a start after a crash anywhere
+    // from here on knows the world is part way to the journal's.
+    if failed == none and not resumed {
+        // Made beside its place with its marker in it, then moved into it, so the attempt's folder
+        // is never there without one.
+        let part = "{recovering}{PART}"
+        stores.before_change()
+        if let err(e) = make_dir(part.copy()) {
+            failed = some("{part} can't be made: {e}")
+        }
+        if failed == none {
+            stores.before_change()
+            failed = write_synced(join(part.copy(), String(ATTEMPT)), attempt.bytes(), PART)
+        }
+        if failed == none {
+            stores.before_change()
+            if let err(e) = rename_synced(part, recovering.copy()) {
+                failed = some("{recovering} can't be made: {e}")
+            }
+        }
+    }
+    if failed == none {
+        stores.before_change()
+        failed = make_dirs_synced(recovering.copy(), String("replaced"), PART)
+    }
+    // On a resumed attempt too, over the one there: the rename that put it there may have failed
+    // after the move, before its folder was synced, so it's synced again before anything changes,
+    // and `replaced/` with it.
+    if failed == none {
+        stores.before_change()
+        failed = write_synced(join(recovering.copy(), String(CHANGING)), List<u8>(), PART)
+    }
+    // The files, each that differs from its record written, what it held copied first.
+    if failed == none {
+        for p in planned_files {
+            if not p.differs {
+                continue
+            }
+            let file = file_in(world, p.key)
+            if let o = p.old {
+                stores.before_change()
+                if let e = keep_once(replaced, p.key, o) {
+                    failed = some(e)
+                    break
+                }
+            }
+            stores.before_change()
+            if p.payload.is_empty() {
+                if let err(e) = remove_file(file) {
+                    failed = some("{p.key} can't be removed: {e}")
+                    break
+                }
+                done.plugins += 1
+                continue
+            }
+            if let err(e) = make_dir_all(path.parent_dir(file.copy()) ?? world.copy()) {
+                failed = some("{p.key}'s folder can't be made: {e}")
+                break
+            }
+            if let err(e) = replace_file(file.copy(), p.payload.copy()) {
+                failed = some("{p.key} can't be written: {e}")
+                break
+            }
+            match p.target {
+                Target.Level => done.levels += 1,
+                Target.Player(_) => done.players += 1,
+                Target.Saved => done.saved += 1,
+                Target.Plugin(_) => done.plugins += 1,
+                _ => done.progress += 1,
+            }
+        }
+    }
+    // The records, each that differs from the journal's written through its store, one a call,
+    // what the store held copied first.
+    if failed == none {
+        let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
+        for p in planned {
+            if not p.differs {
+                continue
+            }
+            if let o = p.old {
+                stores.before_change()
+                if let e = keep_once(replaced, "{p.key[..p.key.len() - 6]}.nbt", o) {
+                    failed = some(e)
+                    break
+                }
+            }
+            stores.before_change()
+            var logged = List<Entry>()
+            let result = folders[p.at].store.write([(p.pos, p.bytes.copy())], now, mut logged)
+            if not result.all_written() {
+                failed = some("{p.key} can't be written to its store: {result.failed[0].1}")
+                break
+            }
+        }
+    }
+    // Each store's saves made durable, then everything read back through it.
+    if failed == none {
+        for f in mut folders {
+            stores.before_change()
+            if let why = f.store.sync() {
+                failed = some("the store of {f.folder} can't flush: {why}")
+                break
+            }
+        }
+    }
+    if failed == none {
+        failed = read_back_files(world, planned_files)
+    }
+    if failed == none {
+        failed = read_back_records(mut folders, planned)
+    }
+    for f in mut folders {
+        if failed == none {
+            stores.before_change()
+            if let why = f.store.close() {
+                failed = some("the store of {f.folder} can't be closed: {why}")
+            }
+        } else {
+            _ = f.store.close()
+        }
+    }
+    // Only then is the journal let go: each moved into the attempt's folder, read again from there if
+    // this is cut off, which then becomes `applied-<stamp>`.
+    let kept = join(rescue.copy(), "applied-{stamp}")
+    if failed == none {
+        for (_, file) in files {
+            let to = join(recovering.copy(), path.file_name(file.copy()) ?? String("journal.bin"))
+            if to == file {
+                continue
+            }
+            stores.before_change()
+            if let err(e) = rename_synced(file.copy(), to) {
+                failed = some("{file} can't be moved to {recovering}: {e}")
+                break
+            }
+        }
+    }
+    if failed == none {
+        stores.before_change()
+        if let err(e) = rename_synced(recovering.copy(), kept.copy()) {
+            failed = some("{recovering} can't be moved to {kept}: {e}")
+        }
+    }
+    if let f = failed {
+        lines.push(Entry.error(log_rescue_unfinished(loc, rescue.copy(), f.copy())))
+        return Recovery.Retry(f)
+    }
+    stores.before_change()
+    prune_applied(rescue)
+    lines.push(Entry.warn(log_rescue_recovered(loc, after_crash, done.players, done.levels, done.saved, done.progress, done.chunks, done.entities, done.plugins, tick, torn > 0, kept)))
+    return Recovery.Done(done)
+}
+
+// Each file the journal writes, in `order`, as `latest` has it and as the world holds it now:
+// none, or why one can't be read.
+fn plan_files(world: String, latest: Map<String, Latest>, order: List<String>, out: mut List<PlannedFile>) -> String? {
+    for key in order {
+        if spatial(key) {
+            continue
+        }
+        let target = target_of(key) else continue
+        let payload = latest[key].payload.copy()
+        let file = file_in(world, key)
+        var old: List<u8>? = none
+        if is_file(file.copy()) {
+            match read(file.copy()) {
+                ok(b) => old = some(b),
+                err(e) => return some("{key} can't be read: {e}"),
+            }
+        } else if payload.is_empty() {
+            match file_kind(file) {
+                ok(none) => {},
+                _ => return some("{key} can't be removed: expected a readable file"),
+            }
+        }
+        let differs = match old {
+            some(o) => payload.is_empty() or o != payload,
+            none => not payload.is_empty(),
+        }
+        out.push(PlannedFile { key: key.copy(), target: target, payload: payload, old: old, differs: differs })
+    }
+    return none
+}
+
+// Each chunk and entity chunk the journal writes, in `order`, as `latest` has it and as its store
+// in `folders` holds it now, the chunks and entity chunks counted in `done`, and those saved
+// after the journal's record of them, each the store can't read told of in `lines`: none, or why
+// one can't be planned.
+fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut List<FolderStore>, out: mut List<PlannedRecord>, done: mut Applied, loc: Locale, lines: mut List<Entry>) -> String? {
+    for key in order {
+        let target = target_of(key) else continue
+        var folder = String()
+        var pos = ChunkPos { x: 0, z: 0 }
+        var chunk = false
+        match target {
+            Target.Chunk(f, p) => {
+                folder = f
+                pos = p
+                chunk = true
+            },
+            Target.Entities(f, p) => {
+                folder = f
+                pos = p
+            },
+            _ => continue,
+        }
+        let payload = latest[key].payload.copy()
+        // One the journal left to its saves stays as saved.
+        if chunk and payload.is_empty() {
+            continue
+        }
+        var at = folders.len()
+        for i in 0..folders.len() {
+            if folders[i].folder == folder {
+                at = i
+            }
+        }
+        if at == folders.len() {
+            return some("{key}: no store was opened for {folder}")
+        }
+        var ignored = List<Entry>()
+        var bytes: List<u8>? = none
+        var nbt: List<u8>? = none
+        if not payload.is_empty() {
+            match unpack(pos, Stored { sectors: payload.copy(), length: i64.wrap(payload.len()), external: External.None }, mut ignored) {
+                ok(some(n)) => nbt = some(n),
+                _ => return some("{key}: the journal's record doesn't unpack"),
+            }
+            bytes = some(payload.copy())
+        }
+        // What the store holds now. One that doesn't read is written over, as one that reads is,
+        // nothing of it kept, and the log says so: the journal's record is what the world had at
+        // its last batch, as a newer chunk is put back to it, and a start that waited for it to
+        // read would never start a world whose store a crash left a record torn in.
+        var old: List<u8>? = none
+        var unreadable: String? = none
+        match folders[at].store.read_chunk(pos, mut ignored) {
+            ChunkRead.Absent => {},
+            ChunkRead.Stored(s) => {
+                match unpack(pos, s.copy(), mut ignored) {
+                    ok(some(n)) => old = some(n),
+                    _ => unreadable = some(String("what it holds doesn't unpack")),
+                }
+                if chunk {
+                    let journaled = match chunk_root(pos, payload) {
+                        ok(r) => last_update(r) ?? 0,
+                        err(_) => 0,
+                    }
+                    match unpack_root(pos, s, mut ignored) {
+                        ok(some(Tag.Compound(m))) => {
+                            if let saved = last_update(m) {
+                                if saved > journaled {
+                                    done.newer += 1
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            ChunkRead.Failed(e) => unreadable = some(e.message.copy()),
+        }
+        if let why = unreadable {
+            lines.push(Entry.warn(log_rescue_unread(loc, key.copy(), why.copy())))
+        }
+        let differs = match nbt {
+            some(n) => match old {
+                some(o) => o != n,
+                none => true,
+            },
+            none => old != none or unreadable != none,
+        }
+        if chunk {
+            done.chunks += 1
+        } else {
+            done.entities += 1
+        }
+        out.push(PlannedRecord { at: at, key: key.copy(), pos: pos, bytes: bytes, nbt: nbt, old: old, differs: differs })
+    }
+    return none
+}
+
+// Each file in `planned` read back, as `calcite --check-world` reads it, and as the journal's
+// bytes, a removed one gone: none, or why one doesn't.
+fn read_back_files(world: String, planned: List<PlannedFile>) -> String? {
+    var checked = Checked.new()
+    for p in planned {
+        let file = file_in(world, p.key)
+        if p.payload.is_empty() {
+            match file_kind(file) {
+                ok(none) => {},
+                _ => return some("{p.key} is still there"),
+            }
+            continue
+        }
+        if p.key.ends_with(".json") {
+            check_json(file.copy(), p.key.copy(), mut checked)
+        } else {
+            check_nbt(file.copy(), p.key.copy(), mut checked)
+        }
+        match read(file.copy()) {
+            ok(b) => {
+                if b != p.payload {
+                    return some("{p.key} doesn't read back as it was written")
+                }
+            },
+            err(e) => return some("{p.key} doesn't read back: {e}"),
+        }
+    }
+    if not checked.clean() {
+        return some(checked.lines()[0].copy())
+    }
+    return none
+}
+
+// Each record in `planned` read back through its store in `folders` as the journal's NBT, a
+// cleared one absent: none, or why one doesn't.
+fn read_back_records(folders: mut List<FolderStore>, planned: List<PlannedRecord>) -> String? {
+    for p in planned {
+        var ignored = List<Entry>()
+        let read_back = folders[p.at].store.read_chunk(p.pos, mut ignored)
+        let holds = match read_back {
+            ChunkRead.Absent => p.nbt == none,
+            ChunkRead.Stored(s) => {
+                match unpack(p.pos, s, mut ignored) {
+                    ok(some(n)) => p.nbt == some(n),
+                    _ => false,
+                }
+            },
+            ChunkRead.Failed(_) => false,
+        }
+        if not holds {
+            return some("{p.key} doesn't read back from its store as it was written")
+        }
+    }
+    return none
+}
+
+// The journal in `rescue` can't be applied now, `why`, where a start before this one began
+// applying it and didn't finish: everything's kept as it is, and the server doesn't start.
+fn half_done(rescue: String, why: own String, loc: Locale, lines: mut List<Entry>) -> Recovery {
+    lines.push(Entry.error(log_rescue_half_applied(loc, rescue, why.copy())))
+    return Recovery.Retry(why)
+}
+
+// Each store in `folders` closed, what fails then aside: a recovery that stops before it changes
+// anything.
+fn close_all(folders: mut List<FolderStore>) {
+    for f in mut folders {
+        _ = f.store.close()
+    }
+}
+
+// `bytes`, what `key` held before a restartable recovery changed it, kept as `key` in `replaced`,
+// unless a recovery before this one kept it already: that one is what it held before any, and
+// what's there now may be what that one wrote. Written beside it, then moved into place, so a
+// crash never leaves half a copy: why not, if it can't be. Beside it as `<name>#part`, as a key
+// such as `data/x.dat.part/y.dat` beside `data/x.dat` may name `<name>.part` itself.
+fn keep_once(replaced: String, key: String, bytes: List<u8>) -> String? {
+    let to = join(replaced.copy(), key.copy())
+    if exists(to.copy()) {
+        return none
+    }
+    if let slash = key.find_last("/") {
+        if let e = make_dirs_synced(replaced.copy(), key[..slash].copy(), KEPT_PART) {
+            return some(e)
+        }
+    }
+    return write_synced(to, bytes, KEPT_PART)
+}
+
+// `bytes` written to `file`: beside it as `<file><temp>`, synced, then moved into place with its
+// folder synced, so a crash leaves the old file or the new one, and the new one's on the disk once
+// this returns. Why not, if it can't be.
+fn write_synced(file: String, bytes: List<u8>, temp: str) -> String? {
+    let part = "{file}{temp}"
+    // One a cut-off attempt left may be longer than these bytes, which `write_parts` writes over
+    // without cutting it short.
+    if exists(part.copy()) {
+        if let err(e) = remove_file(part.copy()) {
+            return some("{part} can't be removed: {e}")
+        }
+    }
+    if let err(e) = write_parts(part.copy(), [(0u64, bytes.copy())], true) {
+        return some("{part} can't be written: {e}")
+    }
+    if let err(e) = rename_synced(part, file.copy()) {
+        return some("{file} can't be written: {e}")
+    }
+    return none
+}
+
+// The folders `rel` names, `/` between them, made in `base` where they're missing: each beside its
+// place as `<name><temp>`, then moved into it, which syncs the folder it's in, so it's on the disk
+// before anything's written in it. Calx syncs no folder by itself yet (CLX-678). Why not, if it
+// can't be.
+fn make_dirs_synced(base: String, rel: String, temp: str) -> String? {
+    var at = base.copy()
+    for name in rel.split("/") {
+        if name.is_empty() {
+            continue
+        }
+        let dir = join(at.copy(), name.copy())
+        if not is_dir(dir.copy()) {
+            let part = "{dir}{temp}"
+            // One a cut-off attempt left is this recovery's own, and empty, as nothing's put in one
+            // till it's moved into place; one that isn't is left as it is, and this fails.
+            match file_kind(part.copy()) {
+                ok(none) => {},
+                ok(some(Kind.Dir)) => {
+                    if let err(e) = remove_dir(part.copy()) {
+                        return some("{part} can't be removed: {e}")
+                    }
+                },
+                ok(_) => {
+                    if let err(e) = remove_file(part.copy()) {
+                        return some("{part} can't be removed: {e}")
+                    }
+                },
+                err(e) => return some("{part} can't be read: {e}"),
+            }
+            if let err(e) = make_dir(part.copy()) {
+                return some("{part} can't be made: {e}")
+            }
+            if let err(e) = rename_synced(part, dir.copy()) {
+                return some("{dir} can't be made: {e}")
+            }
+        }
+        at = dir
+    }
+    return none
+}
+
+// Each `recovering-<id>.part` among `names` in `rescue` removed where it holds only what an attempt
+// holds before it changes anything: the start of an attempt's folder a crash cut off, or one cut
+// off as it was removed. Anything else in one, as a level named like it might keep there, leaves
+// it as it is.
+fn clear_cut_attempts(rescue: String, names: List<String>) {
+    for name in names {
+        if not name.ends_with(PART) or not attempt_named(name.copy()) {
+            continue
+        }
+        let dir = join(rescue.copy(), name.copy())
+        if beyond_its_start(dir.copy()) == none {
+            forget_dir(dir)
+        }
+    }
+}
+
+// The names in `rescue`: none where nothing's there, why not where it can't be listed.
+fn listed(rescue: String) -> List<String> ! String {
+    match file_kind(rescue.copy()) {
+        ok(none) => return List<String>(),
+        ok(_) => {},
+        err(e) => {
+            fail "{rescue} can't be read: {e}"
+        },
+    }
+    return match list(rescue.copy()) {
+        ok(n) => n,
+        err(e) => {
+            fail "{rescue} can't be listed: {e}"
+        },
+    }
+}
+
+// The journals the attempt `a`, begun in `rescue`, applies, each where it is now, in the rescue
+// folder or the attempt's, proved to be as the marker has it, its length and SHA-256; those it
+// names that are nowhere added to `missing`. Why not, where one can't be read, isn't as it was, is
+// in both folders, or one's there the attempt doesn't name.
+fn attempt_journals(rescue: String, a: Attempt, missing: mut List<String>) -> List<(String, u64, String)> ! String {
+    let folder = join(rescue.copy(), a.folder())
+    var here = try listed_journals(rescue.copy())
+    here.extend(try listed_journals(folder.copy()))
+    var seen = Set<String>()
+    for (_, _, file) in here {
+        let name = path.file_name(file.copy()) ?? file.copy()
+        if seen.contains(name) {
+            fail "{name} is in both {rescue} and {folder}"
+        }
+        seen.insert(name.copy())
+        var named = false
+        for (n, _, _) in a.journals {
+            if n == name {
+                named = true
+            }
+        }
+        if not named {
+            fail "{name} isn't one of the journals it was applying"
+        }
+    }
+    for (name, size, sum) in a.journals {
+        if not seen.contains(name) {
+            missing.push(name.copy())
+            continue
+        }
+        for (_, _, file) in here {
+            if path.file_name(file.copy()) != some(name.copy()) {
+                continue
+            }
+            let bytes = match read(file.copy()) {
+                ok(b) => b,
+                err(e) => {
+                    fail "{name} can't be read: {e}"
+                },
+            }
+            if u64(bytes.len()) != size or hex(sha256(bytes)) != sum {
+                fail "{name} isn't the journal it was applying: it was {size} bytes with the SHA-256 {sum}"
+            }
+        }
+    }
+    sort_journals(mut here)
+    return here
+}
+
+// A recovery that couldn't be applied in full, for `why`: the line saying so, and a retry.
+fn unfinished(rescue: String, why: own String, loc: Locale, lines: mut List<Entry>) -> Recovery {
+    lines.push(Entry.error(log_rescue_unfinished(loc, rescue, why.copy())))
+    return Recovery.Retry(why)
+}
+
+// The rescue folder can't be listed or read, `why`: the server doesn't start, so a journal in it is
+// never taken for gone, whatever keeps the world.
+fn cant_read(rescue: String, why: own String, loc: Locale, lines: mut List<Entry>) -> Recovery {
+    lines.push(Entry.error(log_rescue_unreadable(loc, rescue, why.copy())))
+    return Recovery.Retry(why)
 }
 
 fn add_chunk(folders: mut List<String>, chunks: mut Map<String, List<(ChunkPos, List<u8>?)>>, folder: String, pos: ChunkPos, bytes: own List<u8>?) {
@@ -1226,6 +2391,9 @@ pub struct Journal {
     compact_at: u64 = 0
     last_ok: bool = false
     next_sync_fails: bool = false
+    // The tick whose records and those before `add` writes again where the bytes repeat, as they
+    // would be with those records let go of (CAL-1945).
+    repeat_upto: u64? = none
 }
 
 impl Journal {
@@ -1389,7 +2557,8 @@ impl Journal {
 
     /// Adds `entries`, files and chunks of the world by their keys, ticks and bytes, as one batch
     /// of the tick `tick`, with one write and one sync. A key whose bytes are what the journal last
-    /// has for it is left out. If writing or rotating fails, the last valid journal file and its
+    /// has for it is left out, unless that record is of the tick `repeat_through` was last given
+    /// or before (or forced). If writing or rotating fails, the last valid journal file and its
     /// recorded metadata are kept intact so a subsequent retry preserves prior committed records.
     pub fn add(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool> = []) {
         if self.file == none {
@@ -1416,7 +2585,7 @@ impl Journal {
                 none
             }
             if let p = prev {
-                if not forced and p.sum == sum and p.len == len {
+                if not forced and p.sum == sum and p.len == len and not self.repeats(p.tick) {
                     continue
                 }
             } else if not batch_new.contains(key) {
@@ -1496,9 +2665,54 @@ impl Journal {
         return self.file != none and self.last_ok
     }
 
+    /// From now on a record of `tick` or before is written again where its key's bytes repeat, not
+    /// left out: as it is once `prune(tick)` lets those records go, though they stay till it does
+    /// (CAL-1945). Another journal may hold a newer record of the key, which a recovery would put
+    /// over the repeat left out.
+    pub fn repeat_through(mut self, tick: u64) {
+        if let r = self.repeat_upto {
+            if r >= tick {
+                return
+            }
+        }
+        self.repeat_upto = some(tick)
+    }
+
+    fn repeats(self, tick: u64) -> bool {
+        if let r = self.repeat_upto {
+            return tick <= r
+        }
+        return false
+    }
+
+    /// The files of its prefix in its folder other than the one it writes now, as a new file that
+    /// couldn't be started, or one before that couldn't be removed, leaves them: a record a new
+    /// file let go of is in no file a recovery reads only where there's none. Why not where the
+    /// folder can't be listed (CAL-1945).
+    pub fn left_behind(self) -> List<String> ! String {
+        let all = try listed_journals(self.setup.folder.copy())
+        var out = List<String>()
+        for (prefix, _, file) in all {
+            if prefix == self.setup.prefix and (not self.active() or self.current_path != some(file.copy())) {
+                out.push(file.copy())
+            }
+        }
+        return out
+    }
+
     /// A clean stop: every journal of its prefix removed.
     pub fn clean(mut self) {
         self.drop_all()
+    }
+
+    /// Lets go of the file it writes, which stays as it is, as the process ending would: for one
+    /// done with it that recovers it next, such as a test, as Windows won't move the folder an
+    /// open file is in.
+    pub fn close(mut self) {
+        if let f = self.file.take() {
+            close_quietly(f)
+        }
+        self.current_path = none
     }
 
     // Every journal file of its prefix removed and what it held forgotten.
@@ -1520,10 +2734,26 @@ impl Journal {
 }
 
 /// Every journal in `folder` removed, the entity threads' logs too: a clean stop's, once they've
-/// written all they were handed.
-pub fn remove_journals(folder: String) {
-    for (_, _, file) in all_journals(folder) {
+/// written all they were handed. The logs go only once no file of the saver's is left, as a
+/// recovery reading one without them would put a chunk's entities back to a snapshot older than
+/// their last write (CAL-1945); a warning says why they're kept.
+pub fn remove_journals(folder: String, loc: Locale, lines: mut List<Entry>) {
+    for (_, file) in journal_files(folder.copy(), String(SAVER)) {
         forget(file.copy())
+    }
+    match listed_journals(folder.copy()) {
+        ok(left) => {
+            for (prefix, _, file) in left {
+                if prefix == SAVER {
+                    lines.push(Entry.warn(log_rescue_prune_left(loc, file.copy())))
+                    return
+                }
+            }
+            for (_, _, file) in left {
+                forget(file.copy())
+            }
+        },
+        err(why) => lines.push(Entry.warn(log_rescue_prune_unlisted(loc, folder.copy(), why))),
     }
 }
 

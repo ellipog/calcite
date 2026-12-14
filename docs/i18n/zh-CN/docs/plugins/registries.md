@@ -95,7 +95,7 @@ grant = ["registries"]
 | `REGISTRY_ITEM` | `max_stack`，1 到 99（默认 64）；`components`，每个物品堆叠默认带有的数据组件；`block`，它放置的方块。 |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`、`persistent`、`synced`。 |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`，它可以所在的方块；`ticks`；`sync`，是否将更改发送给该区块的玩家。 |
-| `REGISTRY_ENTITY_TYPE` | `width`、`height`、`eye_height`；`category`；以区块为单位的 `tracking_range` 和以游戏刻为单位的 `update_interval`；`fire_immune`、`summonable`；`data`，其自己的同步数据槽。 |
+| `REGISTRY_ENTITY_TYPE` | `width` 和 `height`，均为有限且不小于 0 的值（可以像原版的 `marker` 一样为 0×0），以及 `eye_height`；`category`；以区块为单位的 `tracking_range` 和以游戏刻为单位的 `update_interval`；`fire_immune`、`summonable`；`data`，其自己的同步数据槽。 |
 | `REGISTRY_FLUID` | `block`、`bucket`、`tick_rate`、`spread`（1 到 8）、`source_conversion`。 |
 | `REGISTRY_MENU` | `slots`、`screen`。 |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`、`codec`。 |

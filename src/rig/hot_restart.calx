@@ -188,7 +188,8 @@ fn prepare(world: String, props: Props) {
 
 /// What a check's server.properties says, which a restart's new process reads again: the port,
 /// the view and simulation distances, the difficulty, compression from `compression` bytes, the
-/// most players, whether it takes transfers, and the management server on with `secret` where
+/// most players, whether it takes transfers, the management server on with `secret` where there is
+/// one, and the level type, flat unless a check needs terrain.
 /// there is one.
 struct Props {
     ip: str = "127.0.0.1"
@@ -203,11 +204,12 @@ struct Props {
     mgmt_port: u16 = 0
     rcon_port: u16 = 0
     rcon_password: str? = none
+    level_type: str = "minecraft:flat"
 }
 
 // server.properties as `p` says.
 fn properties(world: String, p: Props) {
-    var text = "online-mode=true\nwhite-list=false\nenforce-secure-profile=true\nnetwork-compression-threshold={p.compression}\nserver-ip={p.ip}\nserver-port={p.port}\nview-distance={p.view}\nsimulation-distance={p.simulation}\ndifficulty={p.difficulty}\nmax-players={p.max_players}\naccepts-transfers={p.transfers}\ngamemode=creative\nlevel-type=minecraft:flat\nspawn-protection=0\nmotd=Calcite hot restart check\n"
+    var text = "online-mode=true\nwhite-list=false\nenforce-secure-profile=true\nnetwork-compression-threshold={p.compression}\nserver-ip={p.ip}\nserver-port={p.port}\nview-distance={p.view}\nsimulation-distance={p.simulation}\ndifficulty={p.difficulty}\nmax-players={p.max_players}\naccepts-transfers={p.transfers}\ngamemode=creative\nlevel-type={p.level_type}\nspawn-protection=0\nmotd=Calcite hot restart check\n"
     if let s = p.secret {
         let mp = if p.mgmt_port != 0 { p.mgmt_port } else { management_port() }
         text.push_str("management-server-enabled=true\nmanagement-server-host=127.0.0.1\nmanagement-server-port={mp}\nmanagement-server-secret={s}\nmanagement-server-tls-enabled=false\n")
@@ -1816,8 +1818,11 @@ fn script(file: String, body: str) {
 struct Args {
     /// A server already built, instead of building one.
     server: String?
-    /// Only one phase: `crash`, `hops`, `rcon`, or `server-ip`.
+    /// Only one phase: `crash`, `hops`, `rcon`, `server-ip` or `stop-hang`.
     only: String?
+    /// A build from before the console channel (CAL-1756), which the stop-hang phase restarts
+    /// into and back from before its hang.
+    older: String?
 }
 
 // Writes the check's directives for the next restart alone, `hot-test-once.txt`, which a server
@@ -1915,6 +1920,17 @@ pub fn main() {
         server_ip_server(program, discovery, dir)
         return
     }
+    var older: String? = none
+    if let o = args.older {
+        older = match absolute(o.copy()) {
+            ok(a) => some(a),
+            err(e) => die("hot_restart: {o}: {e}"),
+        }
+    }
+    if args.only == some(String("stop-hang")) {
+        stop_hang_server(program, discovery, dir, older)
+        return
+    }
     if args.only != some(String("crash")) {
         main_server(program.copy(), discovery.copy(), dir.copy(), mojang)
         multi_hop_server(program.copy(), discovery.copy(), dir.copy())
@@ -1923,6 +1939,7 @@ pub fn main() {
         rollback_server(program.copy(), discovery.copy(), dir.copy())
         pid_one(program.copy(), discovery.copy(), dir.copy())
     }
+    stop_hang_server(program.copy(), discovery.copy(), dir.copy(), older)
     crash_server(program, discovery, dir)
     println("same: players stay connected across a hot restart, and a crash comes back by itself")
 }
@@ -3768,6 +3785,308 @@ fn status_of(port: u16) -> String? {
     }
     net.free()
     return none
+}
+
+// A `stop` typed while the server thread hangs (CAL-1756), as a hosting panel types it: the
+// supervisor doesn't start the server again once the hang guard kills it, but ends with status 1,
+// and the next start recovers the world. A hang with no stop typed is started again as before,
+// and two hot restarts in between leave the next server the console channel the stop goes on.
+// With `older`, a build from before the channel, the server restarts into it and back before
+// that hang. Then a supervisor started anew, with no restart before the hang, the same; again
+// with no one in play, which the hang guard watches only once a stop is typed; and stuck as it
+// starts, before its first tick, while a start that's slow but going on finishes and runs the stop
+// (CAL-1937). A stop typed as a restart's new process warms stops the server,
+// with no restart; and on a last start, a stop typed during a hot restart whose new process fails
+// after `go` is run by the server that takes back.
+fn stop_hang_server(program: String, discovery: String, dir: String, older: String?) {
+    let world = path.join(dir, "world-stop-hang")
+    prepare(world.copy(), Props { port: crash_port() })
+    crash_settings(world.copy(), "crash-loop-limit=10\ncrash-hang-seconds=4\n")
+    var k = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    k.expect("Done (")
+    let gina = k.connect("Gina", false)
+    k.expect("Gina joined the game")
+    k.pump(1500)
+    k.all_in("as she joined")
+
+    // A hang with no stop typed: started again, and Gina back in play.
+    let logins = k.players[gina].logins.len()
+    let from = k.lines.len()
+    put(path.join(world.copy(), "crash-test-now.txt"), String("hang\n"))
+    k.expect_since(from, "The check hangs the server thread now")
+    let hung_at = k.now()
+    k.expect_since(from, "Starting the server again")
+    let again_at = k.now()
+    k.expect_since(from, "Done (")
+    let began = k.now()
+    while k.players[gina].logins.len() <= logins or not k.players[gina].placed {
+        if k.now() - began >= WAIT_MS {
+            k.abort(String("Gina wasn't back in play after the hang"))
+        }
+        k.pump(20)
+    }
+    let back_at = k.now()
+    k.pump(1500)
+    k.all_in("after the hang")
+    println("stop during a hang: a hang with no stop typed was started again {again_at - hung_at} ms after the server thread hung, and Gina was back in play {back_at - hung_at} ms after")
+
+    // Two hot restarts, then a hang and `stop` typed during it.
+    for hop in 1..3 {
+        let at = k.lines.len()
+        k.enter(String("restart"))
+        k.expect_since(at, "Took over 1 players")
+        k.expect_since(at, "is running, so this one lets go")
+        k.pump(1000)
+        k.all_in("after a hot restart")
+        println("stop during a hang: hot restart {hop} took Gina over")
+    }
+    // With a build from before the console channel, a restart into it and back: it starts with the
+    // channel's `-D` setting, which it ignores, and hands the setting and the channel on.
+    if let o = older {
+        for target in [o.copy(), program.copy()] {
+            let at = k.lines.len()
+            k.enter("restart into {target}")
+            k.expect_since(at, "Took over 1 players")
+            k.expect_since(at, "is running, so this one lets go")
+            k.pump(1000)
+            k.all_in("after a restart into another build")
+            println("stop during a hang: a restart into {target} took Gina over")
+        }
+        stop_in_hang(mut k, world.copy(), "after a restart into an older build and back")
+    } else {
+        stop_in_hang(mut k, world.copy(), "after two hot restarts")
+    }
+
+    // Started anew: the world's recovered, and a hang with `stop` typed ends it the same.
+    var n = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    n.expect("Done (")
+    _ = n.connect("Hana", false)
+    n.expect("Hana joined the game")
+    n.pump(1500)
+    n.all_in("as she joined")
+    stop_in_hang(mut n, world.copy(), "with no restart before it")
+
+    // With no one in play, which the hang guard doesn't watch, but a stop typed, the same.
+    var e = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    e.expect("Done (")
+    stop_in_hang(mut e, world.copy(), "with no players in play")
+
+    // Stuck as it starts, on an ops.json that's a pipe no one writes, with a stop typed: a server
+    // that hasn't ticked isn't watched, but one a stop was typed to is, from the stop.
+    let ops = path.join(world.copy(), "ops.json")
+    let kept_ops = match read_text(ops.copy()) {
+        ok(some(t)) => some(t),
+        _ => none,
+    }
+    if exists(ops.copy()) {
+        if let err(why) = remove_file(ops.copy()) {
+            die("hot_restart: removing ops.json: {why}")
+        }
+    }
+    let fifo = match Command.new(String("mkfifo")).args([ops.copy()]).spawn() {
+        ok(p) => {
+            var made = p
+            made.wait()
+        },
+        err(why) => die("hot_restart: making ops.json a pipe: {why}"),
+    }
+    if not fifo.status.success() {
+        die("hot_restart: making ops.json a pipe: {fifo.status}")
+    }
+    var s = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    s.pump(2000)
+    for line in s.lines {
+        if line.contains("Done (") {
+            s.abort(String("the server started with its ops.json a pipe no one writes"))
+        }
+    }
+    typed_stop_ends(mut s, world.copy(), 0, reports(world.copy()), "while it was stuck starting")
+    if let err(why) = remove_file(ops.copy()) {
+        die("hot_restart: removing the ops.json pipe: {why}")
+    }
+    if let t = kept_ops {
+        put(ops, t)
+    }
+
+    // Slow as it starts but going on, with a stop typed: it finishes starting and runs the stop.
+    slow_start_stops(program.copy(), discovery.copy(), dir.copy())
+
+    // A `stop` typed as a restart's new process warms, at one tick a second so it waits for the
+    // next tick as the new process says it's warm: the stop runs, and the restart doesn't.
+    var w = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_hot_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    w.expect("Done (")
+    let slow = w.lines.len()
+    w.enter(String("tick rate 1"))
+    w.expect_since(slow, "tick rate")
+    let asked = w.lines.len()
+    w.enter(String("restart"))
+    w.expect_since(asked, "Restarting the server")
+    w.enter(String("/stop"))
+    let stopped = w.server.wait_timeout(WAIT_MS) ?? w.abort("the server didn't end after `/stop` was typed as a restart's new process warmed")
+    if not stopped.success() {
+        w.abort("the supervisor ended with {stopped} after `/stop` was typed as a restart's new process warmed")
+    }
+    w.pump(200)
+    for line in w.lines[asked..] {
+        if line.contains("is running, so this one lets go") {
+            w.abort(String("the restart went on after `/stop` was typed as its new process warmed"))
+        }
+    }
+    println("stop during a hang: a `/stop` typed as a restart's new process warmed stopped the server, with status 0, and the restart didn't run")
+
+    // And a last start: a `stop` typed during a hot restart's save goes to the new process, which
+    // panics after `go`, so the server that takes back runs it and ends with status 0.
+    var c = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_hot_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    c.expect("Done (")
+    once(world.copy(), String("slow-save=3000\ndie=go:panic"))
+    let at = c.lines.len()
+    c.enter(String("restart"))
+    c.expect_since(at, "Restarting into")
+    c.enter(String("stop"))
+    c.expect_since(at, "RESTART FAILED after the new process took over")
+    let ended = c.server.wait_timeout(WAIT_MS) ?? c.abort("the server that took back after a failed restart didn't run the `stop` typed during its save")
+    if not ended.success() {
+        c.abort("the supervisor ended with {ended} after `stop` was typed during a restart that failed after go")
+    }
+    println("stop during a hang: the next start loaded the world, and a `stop` typed during a restart that failed after go was run by the server that took back, ending with status 0")
+}
+
+// A start slowed past the hang guard's 4 seconds by work it gets on with, with a stop typed as it
+// starts (CAL-1937): 1600 force-loaded chunks of normal terrain whose region files are gone,
+// generated again on one CPU. The start says how it goes on, so it finishes, runs the stop and the
+// supervisor ends with status 0, with no hang reported. Linux only, for `taskset`.
+fn slow_start_stops(program: String, discovery: String, dir: String) {
+    if os() != "linux" {
+        println("stop during a hang: a slow start with a stop typed is checked on Linux only")
+        return
+    }
+    let world = path.join(dir, "world-slow-start")
+    prepare(world.copy(), Props { port: crash_port(), level_type: "minecraft:normal" })
+    crash_settings(world.copy(), "crash-loop-limit=10\ncrash-hang-seconds=4\n")
+    var t = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    t.expect("Done (")
+    for x in [-320, -160, 0, 160] {
+        for z in [-320, -160, 0, 160] {
+            t.enter("forceload add {x} {z} {x + 159} {z + 159}")
+        }
+    }
+    let began = t.now()
+    while t.count("to be force loaded") < 16 {
+        if t.now() - began >= WAIT_MS {
+            t.abort(String("the 16 forceload commands weren't all run"))
+        }
+        t.pump(20)
+    }
+    t.enter(String("stop"))
+    let first = t.server.wait_timeout(WAIT_MS) ?? t.abort("the server with its chunks force-loaded didn't stop")
+    if not first.success() {
+        t.abort("the server with its chunks force-loaded ended with {first}")
+    }
+    let level = path.join(world.copy(), "world/dimensions/minecraft/overworld")
+    for gone in ["region", "entities", "poi"] {
+        let folder = path.join(level.copy(), gone)
+        if exists(folder.copy()) {
+            if let err(why) = remove_dir_all(folder.copy()) {
+                die("hot_restart: removing {folder}: {why}")
+            }
+        }
+    }
+    let one_cpu = match Command.new(String("taskset")).args(["-c", "0", program.copy(), "-Dminecraft.api.discovery.host={discovery}", "--crash-test", "files"]).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+        ok(c) => c,
+        err(why) => die("hot_restart: starting the crash guard's server on one CPU: {why}"),
+    }
+    var s = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: one_cpu, start: unsafe { Instant.now() } }
+    s.expect("persistent chunks...")
+    s.enter(String("stop"))
+    let typed = s.now()
+    var done_after: u64? = none
+    while not s.server.ended() {
+        if done_after == none {
+            for line in s.lines {
+                if line.contains("Done (") {
+                    done_after = some(s.now() - typed)
+                }
+            }
+        }
+        if s.now() - typed >= WAIT_MS {
+            s.abort(String("the slow start didn't end after `stop` was typed as it started"))
+        }
+        s.pump(20)
+    }
+    s.pump(200)
+    let status = s.server.wait_timeout(5000) ?? s.abort("the supervisor's status after `stop` was typed during a slow start")
+    for line in s.lines {
+        if line.contains("and `stop` was typed, so it's killed") {
+            s.abort("the hang guard killed a slow start that was going on: {line}")
+        }
+    }
+    if not status.success() {
+        s.abort("the supervisor ended with {status} after `stop` was typed during a slow start, not status 0")
+    }
+    let after = done_after ?? s.abort("the slow start never said it was done before it stopped")
+    if after < 4000 {
+        s.abort("the start was done {after} ms after `stop` was typed, not slow enough to pass the hang guard's 4 seconds")
+    }
+    println("stop during a hang: a start still going on {after} ms after `stop` was typed finished, ran the stop and the supervisor ended with status 0")
+}
+
+// `start_crash_server`'s server with the hot restart check's directives on too.
+fn start_crash_hot_server(program: String, world: String, discovery: String) -> Child {
+    return match Command.new(program.copy()).args(["-Dminecraft.api.discovery.host={discovery}", "--crash-test", "files", "--hot-test", "files"]).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+        ok(c) => c,
+        err(e) => die("hot_restart: starting the crash guard's server: {e}"),
+    }
+}
+
+// Hangs the server `k` watches, with a player in play, types `stop` once it hangs, and checks the
+// supervisor ends with status 1 after the hang guard's kill, with a crash report and without
+// starting the server again (CAL-1756).
+fn stop_in_hang(k: mut Check, world: String, when: str) {
+    let from = k.lines.len()
+    let before = reports(world.copy())
+    put(path.join(world.copy(), "crash-test-now.txt"), String("hang\n"))
+    k.expect_since(from, "The check hangs the server thread now")
+    typed_stop_ends(mut k, world, from, before, when)
+}
+
+// Types `stop` into the console of the server `k` watches, which hangs or is stuck starting, and
+// checks the supervisor ends with status 1 after the hang guard's kill, with a crash report and
+// without starting the server again (CAL-1756). `from` is the first line of what's checked, and
+// `before` the crash reports there were.
+fn typed_stop_ends(k: mut Check, world: String, from: usize, before: List<String>, when: str) {
+    k.enter(String("stop"))
+    let began = k.now()
+    while not k.server.ended() {
+        for line in k.lines[from..] {
+            if line.contains("Starting the server again") {
+                k.abort("the supervisor started the server again after `stop` was typed during a hang, {when}")
+            }
+        }
+        if k.now() - began >= WAIT_MS {
+            k.abort("the supervisor didn't end after `stop` was typed during a hang, {when}")
+        }
+        k.pump(50)
+    }
+    k.pump(200)
+    let status = k.server.wait_timeout(5000) ?? k.abort("the supervisor's status after `stop` during a hang, {when}")
+    if status.code != some(1) {
+        k.abort("the supervisor ended with {status} after `stop` was typed during a hang, {when}, not status 1")
+    }
+    for line in k.lines[from..] {
+        if line.contains("Starting the server again") {
+            k.abort("the supervisor started the server again after `stop` was typed during a hang, {when}")
+        }
+    }
+    k.expect_since(from, "and `stop` was typed, so it's killed and not started again")
+    k.expect_since(from, "after `stop` was typed, before it ran it")
+    let report = match new_report(world.copy(), before) {
+        ok(t) => t,
+        err(e) => k.abort("after `stop` during a hang, {when}: {e}"),
+    }
+    if not report.contains("calx.Hang: no tick for 4 seconds") {
+        k.abort("the crash report after `stop` during a hang, {when}, isn't the hang guard's:\n{report}")
+    }
+    println("stop during a hang, {when}: the hang guard killed the server, and the supervisor ended with status 1 instead of starting it again")
 }
 
 // The crash guard (CAL-1038): the process started is a supervisor that runs the server as a

@@ -5,7 +5,7 @@ description: Cómo gestionar los eventos del servidor con @on, modificarlos y ca
 
 # Eventos
 
-Un manejador es una función con `@on` y el nombre del evento. Se ejecuta en el ámbito del evento, en la región donde ocurrió o en la instancia global, y recibe el evento como un `Event`: `e.get` y `e.player` leen sus campos, `ctx.event_set_field` cambia uno modificable, y `Event.cancel` cancela uno que sea cancelable. El host solo despacha los eventos que gestiona algún plugin, así que un evento sin usar no cuesta nada.
+Un manejador es una función con `@on` y el nombre del evento. Se ejecuta en el ámbito del evento, en la región donde ocurrió, en la instancia global o, para los eventos de una conexión, en el hilo de red, y recibe el evento como un `Event`: `e.get` y `e.player` leen sus campos, `ctx.event_set_field` cambia uno modificable, y `Event.cancel` cancela uno que sea cancelable. El host solo despacha los eventos que gestiona algún plugin activado: un evento sin usar cuesta la comprobación de un bit.
 
 ## Ejemplo {#example}
 
@@ -103,6 +103,8 @@ Se ejecutan en el ámbito net, con un `NetCtx`.
 | `"pre_auth"` | sí | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | no | `connection`, `player` |
 
+Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así que un cliente que abre una conexión tras otra no puede hacer que se llame a los manejadores por cada una. Los ticks que el servidor ejecuta antes de tiempo, como cuando se pone al día, solo empiezan una cuenta nueva si ha pasado al menos medio tick desde la anterior, así que en el tiempo de un tick se disparan como mucho el doble. Un ping que pasa de ahí recibe el estado propio del servidor, como sin plugins. Un inicio de sesión que pasa de ahí espera a un tick posterior, en el orden en que llegaron las conexiones, y se consulta entonces. Uno cuyo manejador no se ejecutó porque su plugin agotó el presupuesto del tick también espera, y se vuelve a consultar a todos los manejadores, así que un manejador de `"pre_auth"` puede ver el mismo inicio de sesión más de una vez. Solo espera un inicio de sesión por dirección a la vez: una dirección IPv4, o los primeros 48 bits de una dirección IPv6, y detrás de Velocity la dirección que reenvía el proxy. Otro inicio de sesión desde esa dirección mientras uno espera se rechaza por intentarlo demasiado pronto, sin consultar a los manejadores. Un cliente con muchas direcciones aún puede retrasar los inicios de sesión así: cada uno espera un tick por cada 16 que tiene delante, y un inicio de sesión caduca a los 30 segundos. Ningún inicio de sesión sigue antes de que se haya ejecutado el manejador de cada plugin habilitado. El manejador de un plugin deshabilitado ya no se ejecuta, así que cuando los fallos deshabilitan un plugin, por ejemplo un manejador de `"status_ping"` lento que se pasa de su presupuesto, su manejador de `"pre_auth"` deja de comprobar los inicios de sesión.
+
 ### Jugadores {#players}
 
 | Evento | Cancelable | Campos |
@@ -180,4 +182,4 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 
 `"tick_start"` y `"tick_end"` están definidos para cada región y para la instancia global. Los demás se ejecutan en la instancia global.
 
-Se disparan hoy: `"block_break"`, `"player_join"`, `"player_move_block"`, `"player_quit"`, `"tick_start"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
+Se disparan hoy: `"block_break"`, `"configuration_start"`, `"player_join"`, `"player_move_block"`, `"player_quit"`, `"pre_auth"`, `"status_ping"`, `"tick_start"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.

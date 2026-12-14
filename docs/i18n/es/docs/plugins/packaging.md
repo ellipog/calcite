@@ -19,21 +19,49 @@ Para publicar en el directorio, usa `version = "1.2.3"` en `plugin.toml`, no `ve
 
 La aprobación requiere que coincidan exactamente el ID del plugin, la cadena de versión del manifiesto (incluido el sufijo `+build`, si lo hay) y el SHA-256 del archivo `.calcite`. Si el manifiesto indica `v1.2.3`, corrígelo antes de empaquetar. Si el archivo ya estaba aprobado, vuelve a empaquetarlo y solicita una nueva aprobación. No quites la `v` solo de la entrada del directorio.
 
+## Ficha en el directorio {#directory-listing}
+
+Una versión para el directorio también necesita una tabla `[directory]` en `plugin.toml`. El cargador no la lee. El directorio crea la entrada pública de la versión a partir de esta tabla y del resto del archivo, nunca a partir de lo que se envíe junto a la subida.
+
+```toml
+[directory]
+summary = "Set homes and go back to them"
+category = "utility"
+tags = ["homes", "teleport"]
+homepage = "https://example.org/homes"
+source = "https://example.org/homes/src"
+issues = "https://example.org/homes/issues"
+
+[[directory.compatibility]]
+mc_version = "26.4"
+protocol = 778
+calcite_version = "0.1.0"
+players = "no_client_install"
+```
+
+- `summary` (obligatorio): texto de 256 caracteres como máximo.
+- `category` (obligatorio): uno de `admin`, `chat`, `economy`, `gameplay`, `library`, `minigames`, `protection`, `utility`, `world` y `other`.
+- `tags`: 5 como máximo, cada una de 1 a 24 caracteres entre `a` y `z`, `0` y `9` y `-`, sin repetir.
+- `homepage`, `source`, `issues`: enlaces `https://` de 256 bytes como máximo, a un nombre de dominio como `example.org` con una ruta opcional, sin puerto, usuario, consulta ni fragmento.
+- `[[directory.compatibility]]` (al menos una fila): una versión de Minecraft y un protocolo que admite la versión, y la versión de Calcite en la que funciona. Si `plugin.toml` fija `mc_version` o `protocol`, todas las filas deben coincidir. `players` es `no_client_install` o una tabla `[directory.compatibility.players]` que nombra el mod que instalan los jugadores: `mod`, `mod_version`, `loader`, `loader_version` y una tabla `dependencies` opcional con nombres de mods y versiones. La entrada da a cada fila las dependencias obligatorias de `[dependencies]`.
+
+Un port de un mod añade una tabla `[directory.port]` con `upstream`, `project_page` (una página `https://` con ruta, no una descarga `.jar` o `.zip`), `authors`, `maintainers` y `license_or_permission`, y cada fila de un port indica `players`.
+
+El texto de la tabla y el `name` del manifiesto no pueden contener caracteres de control, invisibles o que cambien la dirección del texto. La tabla no indica editor, estado del port, vía de envío, insignia ni contenido multimedia: el directorio toma el editor de la cuenta que sube la versión y fija el resto por su cuenta.
+
 ## Crear e inspeccionar el archivo {#create-and-inspect-the-archive}
 
-Ejecuta estos comandos con `zip` y `unzip` de Info-ZIP. Usa una carpeta `package/` nueva cada vez, ya que al actualizar un ZIP pueden quedar binarios antiguos. Si falla `mkdir`, detente y elige otra carpeta nueva.
+Coloca los archivos en una carpeta `package/` nueva, con la misma estructura que tendrán en el archivo, y empaquétala con la opción `--pack-plugin` del binario de Calcite, que escribe `package.calcite` junto a la carpeta y termina. Si falla `mkdir`, detente y elige otra carpeta nueva.
 
 ```sh
 mkdir package && mkdir package/native &&
 cp plugin.toml package/ &&
 cp libhello.so package/native/linux-x64.so &&
-(cd package && zip hello.calcite plugin.toml native/linux-x64.so) &&
-unzip -t package/hello.calcite &&
-unzip -Z1 package/hello.calcite &&
-unzip -p package/hello.calcite plugin.toml
+path/to/calcite --pack-plugin package &&
+unzip -Z1 package.calcite
 ```
 
-Comprueba que la prueba de integridad no dé errores y que el manifiesto que aparece en pantalla coincida con el original. La lista debe contener solo estas dos rutas, sin el prefijo `package/`:
+La lista debe contener solo estas dos rutas, sin el prefijo `package/`:
 
 ```text
 plugin.toml
@@ -42,7 +70,7 @@ native/linux-x64.so
 
 ## Elegir la plataforma {#choose-the-target}
 
-Calcite busca la ruta exacta para el sistema operativo y la CPU del servidor. Para incluir varias plataformas, copia la biblioteca compilada para cada una en su ruta y enumera todos los archivos en el comando `zip`. Cambiar el nombre de una biblioteca no cambia la plataforma para la que se compiló.
+Calcite busca la ruta exacta para el sistema operativo y la CPU del servidor. Para incluir varias plataformas, copia la biblioteca compilada para cada una en su ruta dentro de `package/native/` antes de empaquetar. Cambiar el nombre de una biblioteca no cambia la plataforma para la que se compiló.
 
 | OS | x86-64 | ARM64 |
 | --- | --- | --- |
@@ -50,9 +78,22 @@ Calcite busca la ruta exacta para el sistema operativo y la CPU del servidor. Pa
 | Windows | `native/windows-x64.dll` | `native/windows-arm64.dll` |
 | macOS | `native/macos-x64.dylib` | `native/macos-arm64.dylib` |
 
+## Forma y nombres aceptados {#accepted-form-and-names}
+
+`--pack-plugin` empaqueta `plugin.toml`, `plugin.wasm` y las carpetas `native/`, `src/`, `data/` y `assets/`, y deja fuera todo lo demás. Se detiene ante un enlace u otro archivo especial, ante un archivo o una carpeta dentro de ellas cuyo nombre empieza por `.`, como `.gitkeep` o `.DS_Store`, ante un archivo de `native/` que no sea un `.so`, `.dll` o `.dylib` directamente en ella y ante un `plugin.toml` que no esté en UTF-8. No cambies la carpeta hasta que termine el empaquetado: un archivo sustituido por un enlace mientras tanto puede empaquetarse como el archivo al que lleva el enlace.
+
+Calcite solo carga un paquete si todas sus rutas cumplen estas reglas:
+
+- Cada parte entre `/` contiene solo letras ASCII, dígitos, `.`, `_` y `-`, y no empieza ni termina con `.`.
+- Ninguna parte es un nombre de dispositivo de Windows (`CON`, `PRN`, `AUX`, `NUL`, de `COM0` a `COM9`, de `LPT0` a `LPT9`), con o sin extensión.
+- Cada parte tiene como máximo 100 bytes y cada ruta 200.
+- No hay dos rutas ni dos carpetas que solo se diferencien en mayúsculas y minúsculas, y ningún archivo tiene el nombre de una carpeta, sin distinguir mayúsculas y minúsculas.
+
+El directorio de plugins solo acepta archivos con la forma que escribe `--pack-plugin`. Rechaza un archivo creado con otra herramienta zip, aunque contenga los mismos archivos. Allí, la `version` de `plugin.toml` puede tener como máximo 128 bytes. Acepta como máximo 4096 archivos, 128 MiB (134217728 bytes) tanto empaquetado como sin comprimir, y un `plugin.toml` de como máximo 16 KiB (16384 bytes). `--pack-plugin` empaqueta hasta 65534 archivos, 128 MiB (134217728 bytes) por archivo, un `plugin.toml` de como máximo 1 MiB (1048576 bytes) y 512 MiB tanto empaquetado como sin comprimir, y muestra un aviso por cada uno de estos límites del directorio que el paquete supere.
+
 ## Instalar y comprobar la confianza {#install-and-check-trust}
 
-Con el servidor detenido, copia solo `package/hello.calcite` a `plugins/hello.calcite` en la carpeta del servidor. No lo descomprimas. Deja fuera de `plugins/` las bibliotecas sueltas, las carpetas de código fuente y los paquetes anteriores con el mismo ID para evitar duplicados.
+Con el servidor detenido, copia solo `package.calcite` a `plugins/hello.calcite` en la carpeta del servidor. No lo descomprimas. Deja fuera de `plugins/` las bibliotecas sueltas, las carpetas de código fuente y los paquetes anteriores con el mismo ID para evitar duplicados.
 
 Si Calcite rechaza la biblioteca precompilada, busca el ID del manifiesto en [calcite.properties](../guide/configuration.md). `trusted-source-plugins` permite compilar localmente con `--safe-only` si la compilación desde el código fuente está activada. No autoriza bibliotecas precompiladas, ni siquiera con `--dev`.
 

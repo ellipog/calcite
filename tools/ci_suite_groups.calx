@@ -1,0 +1,723 @@
+module tools.ci_suite_groups
+
+// Splits the `pub fn main()` tests in src/test/ into the two CI release suite binaries (CAL-1883):
+//
+// - "server": tests whose imports reach server.network or server.level, plus the plugin fixture
+//   producers invoked on ci-server-release during CI builds. They build into ci-server with the
+//   server, the rig adapter and the swarm.
+// - "unit": every other test. They build into ci-unit, which never compiles the server.
+//
+// tools/ci_plan.calx decides which binaries a run builds from this, and src/test/run.calx builds
+// them and sends each test to its own, so the two can't disagree.
+
+import std.fs.{glob, read_text}
+import std.path
+import std.regex.{Regex}
+import tools.repo.{die, root, under}
+
+/// The modules a test must reach to go in the server suite.
+pub fn server_roots() -> List<String> {
+    return [String("server.network"), String("server.level")]
+}
+
+/// The tests whose packets oracle/check_packets.calx reads back.
+pub fn packet_check_tests() -> List<String> {
+    return [String("play"), String("play_updates"), String("configuration"), String("mc264_entities")]
+}
+
+/// The tests CI runs once at build time to write plugin fixtures for the release test jobs.
+pub fn plugin_fixture_tests() -> List<String> {
+    return [
+        String("plugin_boot"),
+        String("plugin_events"),
+        String("plugin_service_calls"),
+        String("plugin_join_quit_events"),
+        String("plugin_block_break"),
+        String("plugin_walk"),
+        String("plugin_command_permissions"),
+        String("plugin_live_services"),
+        String("plugin_directory"),
+        String("plugin_homes"),
+        String("plugin_terrain_jobs"),
+        String("plugin_terrain_replay"),
+        String("plugin_mob_ai"),
+        String("plugin_upgrade"),
+    ]
+}
+
+fn regex(pattern: String) -> Regex {
+    return match Regex.python(pattern) {
+        ok(re) => re,
+        err(e) => die("ci_suite_groups: {pattern}: {e}"),
+    }
+}
+
+fn skip_block_comment(b: List<u8>, start: usize, out: mut List<u8>) -> usize {
+    let n = b.len()
+    var depth: usize = 1
+    var i = start + 2
+    out.push(32u8)
+    while i < n and depth > 0 {
+        if b[i] == 47u8 and i + 1 < n and b[i + 1] == 42u8 {
+            depth += 1
+            i += 2
+        } else if b[i] == 42u8 and i + 1 < n and b[i + 1] == 47u8 {
+            depth -= 1
+            i += 2
+        } else {
+            if b[i] == 10u8 {
+                out.push(10u8)
+            }
+            i += 1
+        }
+    }
+    return i
+}
+
+fn try_skip_raw_string(b: List<u8>, start: usize, out: mut List<u8>) -> usize? {
+    let n = b.len()
+    var j = start
+    while j < n and b[j] == 35u8 {
+        j += 1
+    }
+    if j >= n or b[j] != 34u8 {
+        return none
+    }
+    let hashes = j - start
+    var i = j + 1
+    out.push(32u8)
+    while i < n {
+        if b[i] == 34u8 {
+            var k = i + 1
+            var matched: usize = 0
+            while k < n and b[k] == 35u8 and matched < hashes {
+                k += 1
+                matched += 1
+            }
+            // `"#{...}` (with `hashes` `#` followed by `{`) is a literal `"` plus interpolation,
+            // not a raw-string terminator.
+            if matched == hashes and (k >= n or b[k] != 123u8) {
+                return some(k)
+            }
+        }
+        if b[i] == 35u8 {
+            var k = i
+            var matched: usize = 0
+            while k < n and b[k] == 35u8 and matched < hashes {
+                k += 1
+                matched += 1
+            }
+            if matched == hashes and k < n and b[k] == 123u8 {
+                i = skip_interpolation(b, k, mut out)
+                continue
+            }
+        }
+        if b[i] == 10u8 {
+            out.push(10u8)
+        }
+        i += 1
+    }
+    return some(n)
+}
+
+fn try_skip_char(b: List<u8>, start: usize, out: mut List<u8>) -> usize? {
+    let n = b.len()
+    if start + 2 >= n or b[start] != 39u8 {
+        return none
+    }
+    var i = start + 1
+    if b[i] == 92u8 {
+        i += 1
+        if i >= n or b[i] == 10u8 {
+            return none
+        }
+        if b[i] == 117u8 and i + 1 < n and b[i + 1] == 123u8 {
+            i += 2
+            while i < n and b[i] != 125u8 and b[i] != 10u8 and i - start <= 12 {
+                i += 1
+            }
+            if i >= n or b[i] != 125u8 {
+                return none
+            }
+            i += 1
+        } else if b[i] == 120u8 {
+            if i + 2 >= n {
+                return none
+            }
+            i += 3
+        } else {
+            i += 1
+        }
+        if i < n and b[i] == 39u8 {
+            out.push(32u8)
+            return some(i + 1)
+        }
+        return none
+    }
+    if b[i] == 39u8 or b[i] == 10u8 {
+        return none
+    }
+    let lead = b[i]
+    let width: usize = if lead < 128u8 {
+        1
+    } else if lead < 224u8 {
+        2
+    } else if lead < 240u8 {
+        3
+    } else {
+        4
+    }
+    if i + width < n and b[i + width] == 39u8 {
+        out.push(32u8)
+        return some(i + width + 1)
+    }
+    return none
+}
+
+fn skip_interpolation(b: List<u8>, start: usize, out: mut List<u8>) -> usize {
+    let n = b.len()
+    var depth: usize = 1
+    var i = start + 1
+    while i < n and depth > 0 {
+        let c = b[i]
+        if c == 47u8 and i + 1 < n and b[i + 1] == 47u8 {
+            i += 2
+            while i < n and b[i] != 10u8 {
+                i += 1
+            }
+        } else if c == 47u8 and i + 1 < n and b[i + 1] == 42u8 {
+            i = skip_block_comment(b, i, mut out)
+        } else if c == 35u8 {
+            if let next = try_skip_raw_string(b, i, mut out) {
+                i = next
+            } else {
+                i += 1
+            }
+        } else if c == 39u8 {
+            if let next = try_skip_char(b, i, mut out) {
+                i = next
+            } else {
+                i += 1
+            }
+        } else if c == 34u8 {
+            i = skip_quoted_string(b, i, mut out)
+        } else if c == 123u8 {
+            depth += 1
+            i += 1
+        } else if c == 125u8 {
+            depth -= 1
+            i += 1
+        } else {
+            if c == 10u8 {
+                out.push(10u8)
+            }
+            i += 1
+        }
+    }
+    return i
+}
+
+fn skip_quoted_string(b: List<u8>, start: usize, out: mut List<u8>) -> usize {
+    let n = b.len()
+    var i = start + 1
+    out.push(32u8)
+    while i < n {
+        if b[i] == 92u8 and i + 1 < n {
+            if b[i + 1] == 10u8 {
+                out.push(10u8)
+            }
+            i += 2
+            continue
+        }
+        if b[i] == 34u8 {
+            return i + 1
+        }
+        if b[i] == 123u8 {
+            i = skip_interpolation(b, i, mut out)
+            continue
+        }
+        if b[i] == 10u8 {
+            out.push(10u8)
+        }
+        i += 1
+    }
+    return n
+}
+
+/// Returns `text` with any leading UTF-8 BOM, comments and string/char literals stripped while
+/// preserving newlines, so top-level `module`, `import` and `pub fn main()` declarations keep
+/// their line positions without matching embedded source inside strings or comments.
+pub fn strip_strings_and_comments(text: String) -> String {
+    let b = text.to_bytes()
+    let n = b.len()
+    var out: List<u8> = []
+    var i: usize = if n >= 3 and b[0] == 239u8 and b[1] == 187u8 and b[2] == 191u8 { 3 } else { 0 }
+    if i + 1 < n and b[i] == 35u8 and b[i + 1] == 33u8 {
+        while i < n and b[i] != 10u8 {
+            i += 1
+        }
+    }
+    while i < n {
+        let c = b[i]
+        if c == 47u8 and i + 1 < n and b[i + 1] == 47u8 {
+            i += 2
+            while i < n and b[i] != 10u8 {
+                i += 1
+            }
+            continue
+        }
+        if c == 47u8 and i + 1 < n and b[i + 1] == 42u8 {
+            i = skip_block_comment(b, i, mut out)
+            continue
+        }
+        if c == 35u8 {
+            if let next = try_skip_raw_string(b, i, mut out) {
+                i = next
+                continue
+            }
+        }
+        if c == 39u8 {
+            if let next = try_skip_char(b, i, mut out) {
+                i = next
+                continue
+            }
+        }
+        if c == 34u8 {
+            i = skip_quoted_string(b, i, mut out)
+            continue
+        }
+        out.push(c)
+        i += 1
+    }
+    return String.from_utf8(out) ?? String()
+}
+
+/// Top-level statements from comment/string-stripped source, split on newlines and `;` at
+/// brace depth 0. Each entry pairs the statement text with whether it began after `;` on the same
+/// line.
+fn top_level_statements(clean: String) -> List<(String, bool)> {
+    let b = clean.to_bytes()
+    let n = b.len()
+    var out: List<(String, bool)> = []
+    var start: usize = 0
+    var depth: usize = 0
+    var after_semi = false
+    var i: usize = 0
+    while i < n {
+        let c = b[i]
+        if c == 123u8 {
+            depth += 1
+        } else if c == 125u8 and depth > 0 {
+            depth -= 1
+        } else if depth == 0 and (c == 10u8 or c == 59u8) {
+            if i > start {
+                out.push((clean[start..i].copy(), after_semi))
+            }
+            start = i + 1
+            after_semi = c == 59u8
+        }
+        i += 1
+    }
+    if n > start {
+        out.push((clean[start..n].copy(), after_semi))
+    }
+    return out
+}
+
+fn normalize_module_path(raw: String) -> String {
+    var out: List<u8> = []
+    for c in raw.to_bytes() {
+        if c != 32u8 and c != 9u8 {
+            out.push(c)
+        }
+    }
+    return String.from_utf8(out) ?? String()
+}
+
+fn has_clean_public_main(clean: String) -> bool {
+    var pub_main_re = regex(#"^pub[ \t]+fn[ \t]+main[ \t]*\([ \t]*\)(?:[ \t]*->[ \t]*\([ \t]*\))?[ \t]*\{"#)
+    for (raw, after_semi) in top_level_statements(clean) {
+        let stmt = if after_semi { raw.trim_start().copy() } else { raw.copy() }
+        if pub_main_re.is_match(stmt) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether `text` defines a top-level `pub fn main() {` outside comments and string literals.
+pub fn has_public_main(text: String) -> bool {
+    return has_clean_public_main(strip_strings_and_comments(text))
+}
+
+fn parse_clean_module_source(clean: String) -> (String, List<String>) {
+    var mod_re = regex(#"^module[ \t]+([A-Za-z_]\w*(?:[ \t]*\.[ \t]*[A-Za-z_]\w*)*)[ \t\r]*$"#)
+    var imp_re = regex(#"(?s)^(?:pub[ \t]+)?import[ \t]+([A-Za-z_]\w*(?:[ \t]*\.[ \t]*[A-Za-z_]\w*)*)(?:[ \t]*\.[ \t]*\{.*\}|[ \t]+as[ \t]+[A-Za-z_]\w*)?[ \t\r]*$"#)
+    var mod_name = String()
+    var imps: List<String> = []
+    for (raw, after_semi) in top_level_statements(clean) {
+        let stmt = if after_semi { raw.trim_start().copy() } else { raw.copy() }
+        if mod_name.is_empty() {
+            if let m = mod_re.captures(stmt.copy()) {
+                mod_name = normalize_module_path(m.get(1) ?? String())
+                continue
+            }
+        }
+        if let c = imp_re.captures(stmt) {
+            let target = normalize_module_path(c.get(1) ?? String())
+            if target.is_empty() or target == "std" or target.starts_with("std.") or imps.contains(target) {
+                continue
+            }
+            imps.push(target.copy())
+        }
+    }
+    return (mod_name, imps)
+}
+
+/// A source file's module name and the non-std modules it imports. `import a.b.{x}`,
+/// `import a.b` and `import a.b as c` all import module `a.b`, ignoring strings and comments.
+pub fn parse_module_source(text: String) -> (String, List<String>) {
+    return parse_clean_module_source(strip_strings_and_comments(text))
+}
+
+/// Every module in `imports` whose imports reach one of `targets`, the targets included.
+pub fn modules_reaching(imports: Map<String, List<String>>, targets: List<String>) -> Set<String> {
+    var dependents = Map<String, List<String>>()
+    for (m, imps) in imports {
+        for imp in imps {
+            if not dependents.contains(imp) {
+                dependents.insert(imp.copy(), [])
+            }
+            dependents[imp].push(m.copy())
+        }
+    }
+    var seen = Set<String>()
+    var stack: List<String> = []
+    for t in targets {
+        stack.push(t.copy())
+    }
+    while let cur = stack.pop() {
+        if seen.contains(cur) {
+            continue
+        }
+        seen.insert(cur.copy())
+        if dependents.contains(cur) {
+            for dep in dependents[cur] {
+                if not seen.contains(dep) {
+                    stack.push(dep.copy())
+                }
+            }
+        }
+    }
+    return seen
+}
+
+/// Each test stem's group, from an import graph: "server" when module `test.<stem>` reaches
+/// server.network or server.level, or is a CI plugin fixture producer built on ci-server-release,
+/// else "unit".
+pub fn classify_tests(imports: Map<String, List<String>>, stems: List<String>) -> Map<String, String> {
+    let reaching = modules_reaching(imports, server_roots())
+    let fixtures = plugin_fixture_tests()
+    var out = Map<String, String>()
+    for stem in stems {
+        let group = if reaching.contains("test.{stem}") or fixtures.contains(stem) { String("server") } else { String("unit") }
+        out.insert(stem.copy(), group)
+    }
+    return out
+}
+
+/// Whether a src/test/ file name is generated or the runner, not a test.
+pub fn is_generated_test_file(file: String) -> bool {
+    return file == "run.calx" or file.starts_with("doc_") or file.starts_with("_suite") or file.starts_with("_ci_")
+}
+
+fn rel_of(abs: String, repo_root: String) -> String {
+    let norm = abs.replace("\\", "/")
+    let base = repo_root.replace("\\", "/")
+    let prefix = if base.ends_with("/") { base } else { "{base}/" }
+    if norm.starts_with(prefix) {
+        return norm[prefix.len()..].copy()
+    }
+    return norm
+}
+
+/// The group of every `pub fn main()` test in src/test/, by stem, from the imports under src/.
+pub fn classify_all_test_groups() -> Map<String, String> {
+    let repo_root = root()
+    let files = match glob(under("src/**/*.calx")) {
+        ok(f) => f,
+        err(e) => die("ci_suite_groups: listing src/: {e}"),
+    }
+    var imports = Map<String, List<String>>()
+    var stems: List<String> = []
+    for f in files {
+        let rel = rel_of(f.copy(), repo_root.copy())
+        let file = path.file_name(rel.copy()) ?? String()
+        let top_test = rel.starts_with("src/test/") and not rel[9..].contains("/")
+        if top_test and is_generated_test_file(file.copy()) {
+            continue
+        }
+        let text = match read_text(f.copy()) {
+            ok(t) => t ?? String(),
+            err(e) => die("ci_suite_groups: reading {rel}: {e}"),
+        }
+        let clean = strip_strings_and_comments(text)
+        let (mod_name, imps) = parse_clean_module_source(clean.copy())
+        if not mod_name.is_empty() {
+            imports.insert(mod_name, imps)
+        }
+        if top_test and has_clean_public_main(clean) {
+            stems.push(path.file_stem(rel) ?? String())
+        }
+    }
+    return classify_tests(imports, stems)
+}
+
+/// A test's group, or none when it isn't a `pub fn main()` test in `groups`.
+pub fn test_group(stem: String, groups: Map<String, String>) -> String? {
+    if let g = groups.find(stem) {
+        return some(g.copy())
+    }
+    return none
+}
+
+fn graph(edges: List<(String, List<String>)>) -> Map<String, List<String>> {
+    var m = Map<String, List<String>>()
+    for (k, v) in edges {
+        m.insert(k.copy(), v.copy())
+    }
+    return m
+}
+
+@test
+fn parses_every_import_form() {
+    let lines: List<String> = [
+        String("module test.sample"),
+        String(""),
+        String(#"import std.fs.{glob}"#),
+        String("import std.path"),
+        String("// import server.network"),
+        String(#"import server.level.{Level}"#),
+        String("import world.mob // trailing comment"),
+        String("import nbt.snbt as snbt // alias comment"),
+        String("import world.chunk /* inline block comment */"),
+        String(#"import world.mob.{Mob}"#),
+        String("    import indented.ignored"),
+        String("const EMBEDDED: str = #\""),
+        String(#"import calcite.{AbiError}"#),
+        String("import server.network"),
+        String("\"#"),
+        String("const QUOTED: str = \"\nimport server.level\n\""),
+        String("/*\nimport server.network\n*/"),
+    ]
+    let want: List<String> = [String("server.level"), String("world.mob"), String("nbt.snbt"), String("world.chunk")]
+    let (name, imps) = parse_module_source("{lines.join("\n")}\n")
+    assert(name == "test.sample", name)
+    assert(imps == want, "{imps}")
+    let (crlf_name, crlf_imps) = parse_module_source("{lines.join("\r\n")}\r\n")
+    assert(crlf_name == "test.sample", crlf_name)
+    assert(crlf_imps == want, "{crlf_imps}")
+}
+
+@test
+fn synthetic_graph_reaches_server_transitively() {
+    let g = graph([
+        (String("test.a"), [String("world.x")]),
+        (String("world.x"), [String("world.y")]),
+        (String("world.y"), [String("server.level")]),
+        (String("test.b"), [String("world.z")]),
+        (String("world.z"), []),
+        (String("test.c"), [String("server.network")]),
+        (String("test.d"), [String("missing.module")]),
+        (String("server.level"), [String("world.z")]),
+    ])
+    let groups = classify_tests(g, [String("a"), String("b"), String("c"), String("d"), String("e")])
+    assert(test_group(String("a"), groups) == some(String("server")))
+    assert(test_group(String("b"), groups) == some(String("unit")))
+    assert(test_group(String("c"), groups) == some(String("server")))
+    assert(test_group(String("d"), groups) == some(String("unit")))
+    assert(test_group(String("e"), groups) == some(String("unit")))
+    assert(test_group(String("f"), groups) == none)
+    let reach = modules_reaching(g, server_roots())
+    assert(reach.contains("world.y") and reach.contains("world.x") and not reach.contains("world.z"))
+}
+
+@test
+fn raw_string_interpolation_and_bom_parse_accurately() {
+    // `"#{x}"#` is a literal `"` plus raw-string interpolation, so it must not hide a following
+    // `pub fn main()` or expose an embedded import later in the same raw string.
+    let hidden_main: List<String> = [
+        String("module test.raw_interp"),
+        String("fn helper(x: i32) -> String \{"),
+        String(##"    return #"value: "#{x}"#"##),
+        String(#"}"#),
+        String("pub fn main() \{"),
+        String(#"}"#),
+    ]
+    let hidden_src = "{hidden_main.join("\n")}\n"
+    let (hmod, himps) = parse_module_source(hidden_src.copy())
+    assert(hmod == "test.raw_interp", hmod)
+    assert(himps.is_empty(), "{himps}")
+    assert(has_public_main(hidden_src), "pub fn main() after raw interpolation should stay visible")
+
+    let exposed_imp: List<String> = [
+        String("module test.raw_multi"),
+        String("fn helper(x: i32) -> String \{"),
+        String(###"    let a = #""###),
+        String(###"prefix "#{x}"###),
+        String("import server.network"),
+        String(###""#"###),
+        String(###"    let b = ##""###),
+        String(###"nested "##{#"inner "#{x}"#}"###),
+        String("import server.level"),
+        String(###"""###),
+        String(###""##"###),
+        String("    return a + b"),
+        String(#"}"#),
+        String("pub fn main() \{"),
+        String(#"}"#),
+    ]
+    let exposed_src = "{exposed_imp.join("\n")}\n"
+    let (emod, eimps) = parse_module_source(exposed_src.copy())
+    assert(emod == "test.raw_multi", emod)
+    assert(eimps.is_empty(), "embedded imports after raw interpolation must stay stripped: {eimps}")
+    assert(has_public_main(exposed_src))
+
+    // Semicolon-terminated and same-line declarations must preserve module, imports, and group.
+    let semi_lines: List<String> = [
+        String("module test.semi_top; import server.network; import server.level as lvl;"),
+        String(#"import world.mob.{"#),
+        String("    Mob,"),
+        String(#"}; import nbt.snbt; // trailing comment"#),
+        String("pub fn main() \{ \}"),
+    ]
+    let semi_src = "{semi_lines.join("\n")}\n"
+    let (smod, simps) = parse_module_source(semi_src.copy())
+    assert(smod == "test.semi_top", smod)
+    assert(simps == [String("server.network"), String("server.level"), String("world.mob"), String("nbt.snbt")], "{simps}")
+    assert(has_public_main(semi_src))
+
+    let oneline_src = String("module test.oneline; import world.bridge; pub fn main() \{ \}\n")
+    let (omod, oimps) = parse_module_source(oneline_src.copy())
+    assert(omod == "test.oneline", omod)
+    assert(oimps == [String("world.bridge")], "{oimps}")
+    assert(has_public_main(oneline_src))
+    let semi_graph = graph([
+        (omod.copy(), oimps.copy()),
+        (String("world.bridge"), [String("server.network")]),
+    ])
+    assert(test_group(String("oneline"), classify_tests(semi_graph, [String("oneline")])) == some(String("server")))
+
+    // Horizontal whitespace around module/import path dots and before `main ()` must parse.
+    let spaced_lines: List<String> = [
+        String("module test . spaced_mod"),
+        String(#"import server.level .{SPAWN_RADIUS}"#),
+        String("import server . network"),
+        String("import world . chunk as ch"),
+        String(#"import world . mob . {"#),
+        String("    Mob,"),
+        String(#"}"#),
+        String("pub  fn  main ( )  \{ \}"),
+    ]
+    let spaced_src = "{spaced_lines.join("\n")}\n"
+    let (spmod, spimps) = parse_module_source(spaced_src.copy())
+    assert(spmod == "test.spaced_mod", spmod)
+    assert(spimps == [String("server.level"), String("server.network"), String("world.chunk"), String("world.mob")], "{spimps}")
+    assert(has_public_main(spaced_src))
+    let sp_sel = String("module test.sel\nimport server.level .\{SPAWN_RADIUS\}\npub fn main () \{ \}\n")
+    let (sel_mod, sel_imps) = parse_module_source(sp_sel.copy())
+    assert(sel_mod == "test.sel", sel_mod)
+    assert(sel_imps == [String("server.level")], "{sel_imps}")
+    assert(has_public_main(sp_sel))
+    assert(test_group(String("sel"), classify_tests(graph([(sel_mod, sel_imps)]), [String("sel")])) == some(String("server")))
+
+    // Public re-export imports (`pub import ...`), shebang line 1, and unicode/byte char literals.
+    let pub_imp_lines: List<String> = [
+        String("#!/usr/bin/env calx"),
+        String("module test.pub_imp; pub import server.level.\{SPAWN_RADIUS\}"),
+        String("pub import server . network"),
+        String("pub import world.chunk as ch;"),
+        String("pub fn main() \{"),
+        String(#"    let _ = ('\u{1F600}', '€', b'\x22')"#),
+        String(#"}"#),
+    ]
+    let pub_imp_src = "{pub_imp_lines.join("\n")}\n"
+    let (pmod, pimps) = parse_module_source(pub_imp_src.copy())
+    assert(pmod == "test.pub_imp", pmod)
+    assert(pimps == [String("server.level"), String("server.network"), String("world.chunk")], "{pimps}")
+    assert(has_public_main(pub_imp_src))
+    let pub_reexport = String("module world.reexport\npub import server.level.\{SPAWN_RADIUS\}\n")
+    let (rmod, rimps) = parse_module_source(pub_reexport)
+    let pub_graph = graph([
+        (String("test.via_pub"), [rmod.copy()]),
+        (rmod, rimps),
+    ])
+    assert(test_group(String("via_pub"), classify_tests(pub_graph, [String("via_pub")])) == some(String("server")))
+
+    // Private main with an embedded `pub fn main() {` inside a raw fixture is not a public test.
+    let priv_lines: List<String> = [
+        String("module test.priv_fixture"),
+        String(##"const SRC: str = #""##),
+        String("pub fn main() \{"),
+        String(#"}"#),
+        String(##""#"##),
+        String("fn main() \{"),
+        String(#"}"#),
+    ]
+    assert(not has_public_main("{priv_lines.join("\n")}\n"))
+
+    // Leading UTF-8 BOM + CRLF must preserve module, imports and public main detection.
+    let bom = String.from_utf8([239u8, 187u8, 191u8])!
+    let bom_src = "{bom}module test.play\r\nimport server.network // trailing\r\npub fn main() \{\r\n\}\r\n"
+    let (bmod, bimps) = parse_module_source(bom_src.copy())
+    assert(bmod == "test.play", "BOM broke module name: '{bmod}'")
+    assert(bimps == [String("server.network")], "{bimps}")
+    assert(has_public_main(bom_src), "BOM broke pub fn main() detection")
+}
+
+@test
+fn every_pub_test_has_exactly_one_group() {
+    let groups = classify_all_test_groups()
+    let files = glob(under("src/test/*.calx"))!
+    var want = 0usize
+    for f in files {
+        let file = path.file_name(f.copy()) ?? String()
+        if is_generated_test_file(file.copy()) {
+            continue
+        }
+        let text = read_text(f.copy())! ?? String()
+        let stem = path.file_stem(f) ?? String()
+        if has_public_main(text) {
+            want += 1
+            let g = test_group(stem.copy(), groups) ?? String()
+            assert(g == "server" or g == "unit", "{stem} has no group")
+        } else {
+            assert(test_group(stem.copy(), groups) == none, "{stem} has no pub main but has a group")
+        }
+    }
+    assert(groups.len() == want, "{groups.len()} grouped, {want} pub tests")
+    var server = 0usize
+    for (_, g) in groups {
+        if g == "server" {
+            server += 1
+        }
+    }
+    assert(server > 0 and server < want, "{server} server of {want}")
+}
+
+@test
+fn known_tests_land_in_their_groups() {
+    let groups = classify_all_test_groups()
+    for stem in ["play", "level", "configuration", "mc264_entities"] {
+        assert(test_group(String(stem), groups) == some(String("server")), "{stem} should be server")
+    }
+    for stem in plugin_fixture_tests() {
+        assert(test_group(stem.copy(), groups) == some(String("server")), "{stem} should be server")
+    }
+    for stem in ["anvil", "play_updates", "mob", "nbt", "plugin_abi", "plugin_sdk", "plugin_loader", "plugin_manifest_digest", "plugin_directory_entry"] {
+        assert(test_group(String(stem), groups) == some(String("unit")), "{stem} should be unit")
+    }
+    // plugin_events does not reach server.network/server.level, but stays server explicitly as a fixture producer.
+    let empty = Map<String, List<String>>()
+    assert(test_group(String("plugin_events"), classify_tests(empty, [String("plugin_events")])) == some(String("server")))
+}

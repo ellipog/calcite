@@ -54,6 +54,9 @@ pub enum Ask {
     Journal(JournalSetup, String)
     /// The rescue journal's writes of the tick given and before let go of: they're on the disk.
     Prune(u64)
+    /// A repeat of one of the rescue journal's writes of the tick given and before written again
+    /// from here, as it is once they're let go of (CAL-1945).
+    Repeat(u64)
     /// What it holds to write written, then `true` sent back, for a hot restart, whose new process
     /// reads the files next (CAL-909).
     Flush(Sender<bool>)
@@ -1023,9 +1026,21 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             reply.send(s.read_now_chunks(chunks))
         },
         Ask.Flush(to) => {
-            _ = s.write_all()
+            var flushed = s.write_all()
+            // An instance may keep the saves it accepted in memory till it's flushed:
+            // the rescue journal's log that covers them may go only once it has
+            // (CAL-1877). Anvil's are in its files once written.
+            if flushed and not s.storage.is_anvil() {
+                if let e = s.storage.sync() {
+                    var lines = List<Entry>()
+                    on_io([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], mut lines)
+                    s.done.send(EntityDone.Wrote(lines))
+                    s.waker.wake()
+                    flushed = false
+                }
+            }
             var reply = to
-            reply.send(true)
+            reply.send(flushed)
         },
         Ask.Sync(to) => {
             _ = s.write_all()
@@ -1130,7 +1145,16 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             if let j = s.wal.take() {
                 var journal = j
                 var logged = List<Entry>()
-                if journal.active() and s.writes.is_empty() and s.pending_regions.is_empty() {
+                var pending_at_or_before = not s.pending_regions.is_empty()
+                if not pending_at_or_before {
+                    for w in s.writes.list {
+                        if w.tick <= tick {
+                            pending_at_or_before = true
+                            break
+                        }
+                    }
+                }
+                if journal.active() and not pending_at_or_before {
                     journal.prune(tick, mut logged)
                 }
                 if not journal.active() {
@@ -1141,6 +1165,13 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                     s.done.send(EntityDone.Wrote(logged))
                     s.waker.wake()
                 }
+            }
+        },
+        Ask.Repeat(tick) => {
+            if let j = s.wal.take() {
+                var journal = j
+                journal.repeat_through(tick)
+                s.wal = some(journal)
             }
         },
         Ask.Close => {
@@ -1460,6 +1491,16 @@ impl EntityJobs {
             return
         }
         self.to_asks.send(Ask.Prune(tick))
+    }
+
+    /// Has the rescue journal's log write a repeat of one of its writes of `tick` and before
+    /// again, not leave it out, till `prune(tick)` lets them go (CAL-1945).
+    pub fn repeat_through(mut self, tick: u64) {
+        self.flush_write_group()
+        if self.storage != none {
+            return
+        }
+        self.to_asks.send(Ask.Repeat(tick))
     }
 
     /// Asks the thread, if it's started, to say once it's written all it holds, without waiting

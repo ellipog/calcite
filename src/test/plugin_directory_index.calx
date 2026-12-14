@@ -5,11 +5,11 @@ module test.plugin_directory_index
 // type and directory, the trust chain from pinned root keys to each release, and updates that
 // only move forward. Every refusal is checked by its reason.
 
-import directory.key_lists.{Previous, sign_keys}
+import directory.key_lists.{DroppedKeys, Previous, SignedKeys, sign_keys}
 import plugin.bundle.{BUNDLE_MAX}
 import plugin.directory_canonical.{DEPTH_MAX, canonical, parse_strict}
-import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, KEYS_MAX, RELEASES_MAX, Release, Seen, Withdrawn, download_limit, index_document, key_list, official_directory, published_keys_sequence, verified_blob, verify_text}
-import plugin.directory_review.{Decision, Review}
+import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, KEYS_MAX, PublishedKeys, RELEASES_MAX, Release, Seen, Withdrawn, download_limit, index_document, key_list, official_directory, published_keys, verified_blob, verify_text}
+import plugin.directory_review.{Decision, ReleaseVersion, Review}
 import plugin.directory_sign.{Context, DocType, KeySet, TrustedKey, check_signature, sign, signed_bytes}
 import plugin.directory_store.{ReleasePin}
 import std.bytes.{from_hex, hex}
@@ -294,7 +294,7 @@ fn bundle(id: str, version: str, payload: str) -> List<u8> {
 }
 
 fn entry_doc(id: str, version: str, sha: String, size: i64, decision: str) -> Json {
-    let text = #"{"schema_version": 1, "free": true, "approval": {"decision": "DECISION", "id": "ID", "version": "VERSION", "sha256": "SHA", "size": 1}, "name": "Sample", "submission": "manual", "api_version": "1.0", "targets": {"plugin.wasm": "WASM Sandboxed"}, "capabilities": [], "compatibility": [{"mc_version": "26.4", "protocol": 778, "server": {"calcite_version": "0.1.0", "dependencies": {}}, "players": "no_client_install"}]}"#
+    let text = #"{"schema_version": 1, "free": true, "approval": {"decision": "DECISION", "id": "ID", "version": "VERSION", "sha256": "SHA", "size": 1}, "name": "Sample", "summary": "Sample things", "category": "utility", "submission": "manual", "api_version": "1.0", "targets": {"plugin.wasm": "WASM Sandboxed"}, "capabilities": [], "compatibility": [{"mc_version": "26.4", "protocol": 778, "server": {"calcite_version": "0.1.0", "dependencies": {}}, "players": "no_client_install"}]}"#
     let doc = parse(String(text).replace("DECISION", decision).replace("\"ID\"", "\"{id}\"").replace("VERSION", version).replace("SHA", sha))
     return set_in(doc, "approval", "size", Json.Int(size))
 }
@@ -360,12 +360,12 @@ fn restamped(c: Chain, entry: Json) -> Json {
 }
 
 fn keys_doc(c: Chain, sequence: i64, issued: i64, expires: i64) -> Json {
-    return root_signed(c, key_list(sequence, issued, expires, c.online_keys.copy()))
+    return root_signed(c, key_list(sequence, issued, expires, 1, c.online_keys.copy()))
 }
 
 // A key list naming `keys`, signed by the chain's root.
 fn listing(c: Chain, keys: List<TrustedKey>) -> Json {
-    return root_signed(c, key_list(3, NOW - DAY, NOW + DAY, keys))
+    return root_signed(c, key_list(3, NOW - DAY, NOW + DAY, 1, keys))
 }
 
 fn index_at(c: Chain, sequence: i64, issued: i64, expires: i64, releases: List<Release>, withdrawn: List<Withdrawn>) -> Json {
@@ -461,7 +461,7 @@ fn key_lists(c: Chain, keys: Json, good: Json, seen: Seen) {
     refuses_text(c, String("not json"), "{good}", Seen {}, "keys.json: it isn't JSON", "keys.json that isn't JSON")
 
     // Who signed it, and for what.
-    let listed = key_list(3, NOW - DAY, NOW + DAY, c.online_keys.copy())
+    let listed = key_list(3, NOW - DAY, NOW + DAY, 1, c.online_keys.copy())
     let as_keys = ctx(DocType.Keys, DIR)
     refuses(c, signed(listed.copy(), key(9), "root-1", as_keys.copy()), good.copy(), Seen {}, "keys.json: its signature by `root-1` doesn't match its contents", "a key list another key signed under the root's ID")
     refuses(c, signed(listed.copy(), c.online, "online-1", as_keys.copy()), good.copy(), Seen {}, "keys.json: it's signed by `online-1`, which isn't a trusted key", "a key list the online key signed under its own ID")
@@ -568,7 +568,10 @@ fn indexes(c: Chain, keys: Json, good: Json, seen: Seen) {
     check(stale == IndexProblem.Rollback(String("index.json"), 10, 11), "older index without the withdrawal")
 
     refuses(c, keys.copy(), online_signed(c, set_top(doc, "schema_version", Json.Int(2))), Seen {}, "index.json isn't schema version 1", "index schema version 2")
-    refuses(c, keys.copy(), online_signed(c, set_top(doc, "spare", Json.Null)), Seen {}, "index.json has `spare`, which its schema doesn't name", "an unknown index member")
+    // A member a later v1 adds is passed over.
+    check(trusted_index(c, keys.copy(), online_signed(c, set_top(doc, "spare", Json.Null)), Seen {}).releases.len() == 3, "an unknown index member")
+    // It's passed over only once signed: one added after signing breaks the signature.
+    refuses(c, keys.copy(), set_top(online_signed(c, doc.copy()), "spare", Json.Null), Seen {}, bad_signature, "an index member added after signing")
     refuses(c, keys.copy(), index_at(c, 10, NOW + DAY, NOW + DAY, c.releases.copy(), List<Withdrawn>()), Seen {}, "index.json doesn't expire after it was issued", "an index issued as it expires")
     refuses(c, keys.copy(), index_at(c, 10, NOW + 2 * DAY, NOW + DAY, c.releases.copy(), List<Withdrawn>()), Seen {}, "index.json doesn't expire after it was issued", "an index issued after it expires")
 
@@ -608,15 +611,15 @@ fn stolen_key(c: Chain, keys: Json) {
 
     let real = index_by(c, key(3), "online-2", 11, NOW + DAY)
     let below = "index.json has sequence 11, below {top} seen before"
-    let both = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, [stolen.copy(), fresh.copy()]))
+    let both = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, 1, [stolen.copy(), fresh.copy()]))
     let held = refusal(c, both.copy(), real.copy(), locked.seen.copy(), below.copy(), "a newer key list that still lists the stolen key")
     check(held == IndexProblem.Rollback(String("index.json"), 11, top), "no recovery while the key is listed")
 
-    let wide = root_signed(c, key_list(3, NOW - DAY, NOW + DAY, [stolen.copy(), trusted("online-3", key(5), some(NOW + 30 * DAY))]))
+    let wide = root_signed(c, key_list(3, NOW - DAY, NOW + DAY, 1, [stolen.copy(), trusted("online-3", key(5), some(NOW + 30 * DAY))]))
     let locked_wide = trusted_index(c, wide, forged.copy(), Seen {})
     refuses(c, both.copy(), real.copy(), locked_wide.seen.copy(), below.copy(), "a newer key list that drops another key")
 
-    let rotated = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, [fresh.copy()]))
+    let rotated = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, 1, [fresh.copy()]))
     var same_list = locked.seen.copy()
     same_list.keys = 4
     same_list.keys_sha256 = digest_of(rotated.copy())
@@ -632,12 +635,54 @@ fn stolen_key(c: Chain, keys: Json) {
     check(forked == IndexProblem.Changed(String("index.json"), 11), "fork after recovery")
 
     // A key is its public key: a list that gives the stolen key's ID to another key drops it.
-    let renamed = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, [trusted("online-1", key(3), some(NOW + 30 * DAY))]))
+    let renamed = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, 1, [trusted("online-1", key(3), some(NOW + 30 * DAY))]))
     check(trusted_index(c, renamed, index_by(c, key(3), "online-1", 11, NOW + DAY), locked.seen.copy()).seen.index == 11, "recovered when the stolen key's ID names a new key")
     // And a list that names the stolen key under a new ID still lists it.
-    let relabelled = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, [trusted("online-9", key(2), some(NOW + 30 * DAY)), fresh.copy()]))
+    let relabelled = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, 1, [trusted("online-9", key(2), some(NOW + 30 * DAY)), fresh.copy()]))
     let kept = refusal(c, relabelled, real.copy(), locked.seen.copy(), below.copy(), "a newer key list that lists the stolen key under another ID")
     check(kept == IndexProblem.Rollback(String("index.json"), 11, top), "no recovery while the key is listed under another ID")
+
+    index_floor(c, stolen, fresh, locked.seen)
+}
+
+// The root signs an index floor into each key list. A standby key is stolen and signs an index
+// far ahead, then a list drops it while the active key stays. The active key's index from before
+// a withdrawal is unexpired, and without the floor servers would take it again after the reset.
+fn index_floor(c: Chain, stolen: TrustedKey, active: TrustedKey, locked: Seen) {
+    let before_withdrawal = index_by(c, key(3), "online-2", 5, NOW + 7 * DAY)
+    let next = index_by(c, key(3), "online-2", 11, NOW + DAY)
+    let unfloored = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, 1, [active.copy()]))
+    check(trusted_index(c, unfloored, before_withdrawal.copy(), locked.copy()).sequence == 5, "with floor 1, the reset takes an older index of a key still listed")
+
+    let floored = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, 11, [active.copy()]))
+    let old = refusal(c, floored.copy(), before_withdrawal.copy(), locked.copy(), "index.json has sequence 5, below keys.json's index floor 11", "an older index of a key still listed, after the reset")
+    check(old == IndexProblem.BelowFloor(5, 11), "below the floor after the reset")
+    refuses(c, floored.copy(), index_by(c, key(3), "online-2", 10, NOW + DAY), locked.copy(), "below keys.json's index floor 11", "one below the floor after the reset")
+    let at_floor = trusted_index(c, floored.copy(), next.copy(), locked.copy())
+    check(at_floor.sequence == 11 and at_floor.seen.index == 11 and at_floor.seen.keys == 4, "the directory's next index, at the floor, after the reset")
+    check(trusted_index(c, floored.copy(), index_by(c, key(3), "online-2", 12, NOW + DAY), locked.copy()).sequence == 12, "an index above the floor after the reset")
+
+    // A server that saw nothing yet takes nothing below the floor either.
+    let fresh_server = refusal(c, floored.copy(), before_withdrawal.copy(), Seen {}, "below keys.json's index floor 11", "an older index on a fresh server")
+    check(fresh_server == IndexProblem.BelowFloor(5, 11), "below the floor on a fresh server")
+    check(trusted_index(c, floored.copy(), next.copy(), Seen {}).sequence == 11, "the floor's index on a fresh server")
+
+    // Without a reset the bound is the higher of the floor and the index seen.
+    let both = root_signed(c, key_list(5, NOW - DAY, NOW + DAY, 11, [stolen.copy(), active.copy()]))
+    var seen_low = Seen {}
+    seen_low.index = 6
+    seen_low.index_key = hex(key(3).public_key().bytes())
+    refuses(c, both.copy(), index_by(c, key(3), "online-2", 8, NOW + DAY), seen_low.copy(), "below keys.json's index floor 11", "above the index seen, below the floor")
+    var seen_high = seen_low.copy()
+    seen_high.index = 20
+    let held = refusal(c, both, index_by(c, key(3), "online-2", 15, NOW + DAY), seen_high, "index.json has sequence 15, below 20 seen before", "above the floor, below the index seen")
+    check(held == IndexProblem.Rollback(String("index.json"), 15, 20), "the index seen above the floor")
+
+    // keys-v1 needs the floor, from 1 up.
+    for (before, after) in [("\"index_floor\":11,", ""), ("\"index_floor\":11", "\"index_floor\":0"), ("\"index_floor\":11", "\"index_floor\":\"11\"")] {
+        let text = jcs(key_list(4, NOW - DAY, NOW + DAY, 11, [active.copy()])).replace(before, after)
+        refuses_text(c, "{root_signed(c, parse(text))}", "{next}", Seen {}, "keys.json has no index floor", "a key list with `{before}` as `{after}`")
+    }
 }
 
 // `count` online key specs for the key tool, each unexpired at NOW.
@@ -649,11 +694,125 @@ fn specs(count: usize) -> List<String> {
     return out
 }
 
-// What the key tool writes for these, or why it won't.
+// What the key tool writes for these, or why it won't. With `previous`, whose floor is 1 and whose
+// keys `keys` drop, it has an empty dropped-keys file and floor 2; without, floor 1.
 fn tool(sequence: i64, previous: Previous?, keys: List<String>) -> String {
-    return match sign_keys(key(1), String("root-1"), String(DIR), sequence, previous, 30, keys, NOW) {
-        ok(text) => text,
-        err(e) => "refused: {e}",
+    var floor: i64 = 1
+    if previous != none {
+        floor = 2
+    }
+    return signing(sequence, previous, no_drops(), some(floor), keys).text
+}
+
+fn no_drops() -> DroppedKeys {
+    return DroppedKeys { file: String("dropped.txt"), text: String() }
+}
+
+// What the key tool makes for these, or in `text` why it won't.
+fn signing(sequence: i64, previous: Previous?, dropped: DroppedKeys, floor: i64?, keys: List<String>) -> SignedKeys {
+    return match sign_keys(key(1), String("root-1"), String(DIR), sequence, previous, dropped, floor, 30, keys, NOW) {
+        ok(s) => s,
+        err(e) => SignedKeys { text: "refused: {e}", record: String() },
+    }
+}
+
+fn record(text: own String) -> DroppedKeys {
+    return DroppedKeys { file: String("dropped.txt"), text: text }
+}
+
+fn spec(id: str, k: Ed25519Key) -> String {
+    return "{id}={hex(k.public_key().bytes())}@{NOW + DAY}"
+}
+
+fn public_of(k: Ed25519Key) -> String {
+    return hex(k.public_key().bytes())
+}
+
+// The key tool refuses to list a key again once a list dropped it, by public key whatever its
+// ID, and keeps the index floor from going down or staying put when a list drops a key.
+fn dropped_keys(c: Chain, keys: Json) {
+    // `keys` is list 3, naming `online-1`, key 2, with floor 1.
+    let last = Previous { file: String("keys.json"), text: "{keys}" }
+    let k2 = public_of(key(2))
+    says(signing(4, some(last.copy()), no_drops(), none, [spec("online-2", key(3))]).text, String("refused: --index-floor is needed: this list drops online-1"), "a drop without a floor")
+    // Giving its ID to another key drops it too.
+    says(signing(4, some(last.copy()), no_drops(), none, [spec("online-1", key(3))]).text, String("refused: --index-floor is needed: this list drops online-1"), "a drop by reusing the ID, without a floor")
+
+    // A drop needs the floor raised, not the last list's given again.
+    says(signing(4, some(last.copy()), no_drops(), some(1), [spec("online-2", key(3))]).text, String("refused: --index-floor 1 keeps the floor at 1, and a list that drops a key raises it"), "a drop at the last list's floor")
+    check(published_of(trusting(c), signing(4, some(last.copy()), no_drops(), some(2), [spec("online-2", key(3))]).text).index_floor == 2, "a drop at one above the last list's floor")
+    let rotated = signing(4, some(last.copy()), no_drops(), some(11), [spec("online-2", key(3))])
+    check(rotated.record == "{k2} online-1 4\nlist 4 11\n", "what list 4 records: {rotated.record}")
+    let published = published_of(trusting(c), rotated.text.copy())
+    check(published.sequence == 4 and published.index_floor == 11 and published.keys.len() == 1, "list 4 with floor 11: {rotated.text}")
+
+    // Listing the same key under a new ID drops nothing, and the floor stays the last list's.
+    let renamed = signing(4, some(last.copy()), no_drops(), none, [spec("online-9", key(2)), spec("online-2", key(3))])
+    check(renamed.record == "list 4 1\n" and published_of(trusting(c), renamed.text).index_floor == 1, "a key under a new ID")
+
+    // The floor never goes down, and without --index-floor it's the last list's.
+    let after = Previous { file: String("keys.json"), text: rotated.text.copy() }
+    let file = DroppedKeys { file: String("dropped.txt"), text: rotated.record.copy() }
+    says(signing(5, some(after.copy()), file.copy(), some(10), [spec("online-2", key(3))]).text, String("refused: --index-floor 10 is below 11: a floor is at least 1, --previous's and the highest dropped.txt records"), "a lower floor")
+    let kept = signing(5, some(after.copy()), file.copy(), none, [spec("online-2", key(3))])
+    check(kept.record == "list 5 11\n" and published_of(trusting(c), kept.text).index_floor == 11, "the last list's floor")
+    check(published_of(trusting(c), signing(5, some(after.copy()), file.copy(), some(11), [spec("online-2", key(3))]).text).index_floor == 11, "the same floor given")
+    says(signing(5, some(after.copy()), file.copy(), some(9007199254740992), [spec("online-2", key(3))]).text, String("refused: --index-floor 9007199254740992 isn't from 1 to 9007199254740991"), "a floor past the JSON integers")
+
+    // A key a list dropped is never listed again, whatever its ID, from the file alone too.
+    let again = "refused: --key online-1={k2}@{NOW + DAY}: a key list dropped this key, so it's never listed again"
+    says(signing(5, some(after.copy()), file.copy(), some(12), [spec("online-1", key(2)), spec("online-2", key(3))]).text, again, "the dropped key under its ID")
+    says(signing(5, some(after.copy()), file.copy(), some(12), [spec("spare", key(2))]).text, "refused: --key spare={k2}@{NOW + DAY}: a key list dropped this key", "the dropped key under another ID")
+    let noted = DroppedKeys { file: String("dropped.txt"), text: "\n{public_of(key(7))} old 2\r\n{k2}\r\n\n" }
+    says(signing(5, some(after.copy()), noted.copy(), some(12), [spec("spare", key(7))]).text, String("refused: --key spare="), "a key the file names with CRLF lines")
+    says(signing(1, none, noted.copy(), none, [spec("spare", key(7))]).text, String("refused: --key spare="), "a key the file names, in a first list")
+    check(published_of(trusting(c), signing(5, some(after.copy()), noted, none, [spec("online-2", key(3))]).text).sequence == 5, "a list the file doesn't name a key of")
+    for bad in ["{k2}x", " {k2}", k2[..63].copy(), k2.to_upper_root()] {
+        says(signing(5, some(after.copy()), record("{public_of(key(7))}\n{bad}\n"), none, [spec("online-2", key(3))]).text, String("refused: --dropped dropped.txt: line 2 doesn't start with a public key"), "a dropped-keys line `{bad}`")
+    }
+    recorded_lists(c, last.copy(), after.copy(), file.copy())
+
+    // A list at the last sequence a JSON integer holds has no next one.
+    let top: i64 = 9007199254740991
+    let last_one = Previous { file: String("keys.json"), text: "{keys_doc(c, top, NOW - DAY, NOW + DAY)}" }
+    for sequence in [top, top + 1] {
+        says(tool(sequence, some(last_one.copy()), specs(1)), "refused: --previous keys.json has sequence {top}, the last a key list can have", "sequence {sequence} after {top}")
+    }
+}
+
+// The dropped-keys file records each list the root signed, so the key tool refuses a list on one
+// older than the last recorded and a floor below the highest recorded: a second list 4 signed on
+// list 3 can't lower list 4's floor for the lists after it.
+fn recorded_lists(c: Chain, last: Previous, after: Previous, four: DroppedKeys) {
+    // `last` is list 3 with floor 1, `after` list 4 with floor 11, and `four` records list 4.
+    let stale = "refused: --previous keys.json has sequence 3, and dropped.txt records key list 4: pass the last list the root signed"
+    says(signing(4, some(last.copy()), four.copy(), some(1), [spec("online-2", key(3))]).text, String(stale), "a second list 4 on list 3")
+    says(signing(4, some(last.copy()), four.copy(), none, [spec("online-1", key(2))]).text, String(stale), "a second list 4 on list 3, dropping nothing")
+    says(signing(5, some(last.copy()), four.copy(), none, [spec("online-2", key(3))]).text, String(stale), "list 5 on list 3")
+
+    // Each list signed is added, so a second list on any older one is refused.
+    let five = signing(5, some(after.copy()), four.copy(), none, [spec("online-2", key(3))])
+    let both = record("{four.text}{five.record}")
+    says(signing(5, some(after.copy()), both.copy(), none, [spec("online-2", key(3))]).text, String("refused: --previous keys.json has sequence 4, and dropped.txt records key list 5"), "a second list 5 on list 4")
+    let on_five = Previous { file: String("keys.json"), text: five.text.copy() }
+    check(published_of(trusting(c), signing(6, some(on_five), both, none, [spec("online-2", key(3))]).text).index_floor == 11, "list 6 on list 5")
+
+    // The floor is never below the highest recorded, even where --previous has a lower one.
+    says(signing(5, some(after.copy()), record("list 4 20\n"), some(11), [spec("online-2", key(3))]).text, String("refused: --index-floor 11 is below 20: a floor is at least 1, --previous's and the highest dropped.txt records"), "a floor below the recorded one")
+    check(published_of(trusting(c), signing(5, some(after.copy()), record("list 4 20\n"), none, [spec("online-2", key(3))]).text).index_floor == 20, "the recorded floor")
+    check(published_of(trusting(c), signing(4, some(last.copy()), record("list 2 5\r\n"), none, [spec("online-1", key(2))]).text).index_floor == 5, "an older recorded list's higher floor")
+
+    // The highest sequence and floor count wherever their lines stand, not the last line.
+    says(signing(5, some(after.copy()), record("list 4 20\nlist 3 1\n"), some(11), [spec("online-2", key(3))]).text, String("refused: --index-floor 11 is below 20"), "a higher floor before a lower one")
+    says(signing(4, some(last.copy()), record("list 4 11\nlist 2 1\n"), none, [spec("online-1", key(2))]).text, String(stale), "a later list before an older one")
+    says(signing(4, some(last.copy()), four.copy(), none, [spec("online-1", key(2))]).text, String("pass the last list the root signed, or if list 4 was never published, remove its `list` line from dropped.txt"), "how to undo a list never published")
+
+    // The first list is recorded too, and once a list is, a first list is refused.
+    check(signing(1, none, no_drops(), none, [spec("online-1", key(2))]).record == "list 1 1\n", "the first list recorded")
+    says(signing(1, none, record("list 1 1\n"), none, [spec("online-1", key(2))]).text, String("refused: dropped.txt records key list 1, so this isn't the first"), "a second first list")
+
+    for bad in ["list 4", "list 4 11 x", "list  4 11", "list 4 11 ", "list 04 11", "list 4 0", "list -4 11", "list 4 +11", "list 9007199254740992 11"] {
+        says(signing(5, some(after.copy()), record("{public_of(key(7))}\n{bad}\n"), none, [spec("online-2", key(3))]).text, String("refused: --dropped dropped.txt: line 2 isn't `list SEQUENCE INDEX_FLOOR`"), "a record line `{bad}`")
     }
 }
 
@@ -677,8 +836,9 @@ fn key_tool(c: Chain, keys: Json) {
     says(tool(31, some(renumbered), specs(1)), String("refused: --previous keys.json: keys.json: its signature by `root-1` doesn't match its contents"), "a last list changed after signing")
     let foreign = Previous { file: String("keys.json"), text: "{keys_doc(chain("staging"), 3, NOW - DAY, NOW + DAY)}" }
     says(tool(4, some(foreign), specs(1)), String("refused: --previous keys.json: keys.json: it isn't signed for the directory `test`"), "a last list for another directory")
-    let other_root = Previous { file: String("keys.json"), text: "{signed(key_list(3, NOW - DAY, NOW + DAY, c.online_keys.copy()), key(9), "root-1", ctx(DocType.Keys, DIR))}" }
+    let other_root = Previous { file: String("keys.json"), text: "{signed(key_list(3, NOW - DAY, NOW + DAY, 1, c.online_keys.copy()), key(9), "root-1", ctx(DocType.Keys, DIR))}" }
     says(tool(4, some(other_root), specs(1)), String("refused: --previous keys.json: keys.json: its signature by `root-1` doesn't match its contents"), "a last list another root signed")
+    dropped_keys(c, keys)
 }
 
 fn entries(c: Chain, keys: Json) {
@@ -704,15 +864,27 @@ fn entries(c: Chain, keys: Json) {
     for (name, value, want) in [
         ("schema_version", Json.Int(2), "release 1 isn't schema version 1"),
         ("free", Json.Bool(false), "release 1 isn't free"),
-        ("name", Json.Str(String("   ")), "release 1 has no name of 1 to 256 characters"),
-        ("name", Json.Str(String("n").repeat(257)), "release 1 has no name of 1 to 256 characters"),
-        ("name", Json.Int(1), "release 1 has no name of 1 to 256 characters"),
-        ("spare", Json.Null, "release 1 has `spare`, which its schema doesn't name"),
+        ("name", Json.Str(String("   ")), "release 1 has no name entry-v1 allows"),
+        ("name", Json.Str(String("n").repeat(257)), "release 1 has no name entry-v1 allows"),
+        ("name", Json.Int(1), "release 1 has no name entry-v1 allows"),
     ] {
         refuses(c, keys.copy(), with_entry(c, restamped(c, set_top(first.entry, name, value))), Seen {}, String(want), "entry {name}")
     }
+    // A name shows as it is in a terminal: no control, invisible or direction-changing character.
+    for (bytes, what) in [([0x1Bu8].to_list(), "ESC"), ([0xE2u8, 0x80u8, 0xAEu8].to_list(), "a direction change"), ([0xE2u8, 0x80u8, 0x8Bu8].to_list(), "a zero-width space"), ([0xF3u8, 0xA0u8, 0x81u8, 0x81u8].to_list(), "a tag character")] {
+        let c_text = String.from_utf8(bytes.copy()) ?? panic("{what} isn't UTF-8")
+        let hidden_name = with_entry(c, restamped(c, set_top(first.entry, "name", Json.Str("Sample{c_text}"))))
+        refuses(c, keys.copy(), hidden_name, Seen {}, String("release 1 has no name entry-v1 allows"), "a name with {what}")
+    }
+    let blank_name = with_entry(c, restamped(c, set_top(first.entry, "name", Json.Str(String.from_utf8([0xE3u8, 0x80u8, 0x80u8].to_list()) ?? panic("U+3000")))))
+    refuses(c, keys.copy(), blank_name, Seen {}, String("release 1 has no name entry-v1 allows"), "a name of an ideographic space")
     let long_name = with_entry(c, restamped(c, set_top(first.entry, "name", Json.Str(String("é").repeat(256)))))
     check(trusted_index(c, keys.copy(), long_name, Seen {}).releases.len() == 3, "a name of 256 two-byte characters")
+    // Members a later v1 adds to an entry are passed over.
+    let spare = with_entry(c, restamped(c, set_top(set_top(first.entry, "spare", Json.Null), "media", Json.Array(List<Json>()))))
+    check(trusted_index(c, keys.copy(), spare, Seen {}).releases.len() == 3, "unknown entry members")
+    refuses(c, keys.copy(), with_entry(c, set_top(first.entry, "spare", Json.Null)), Seen {}, bad_signature, "an entry member added after signing")
+    refuses(c, keys.copy(), with_entry(c, set_in(first.entry, "approval", "spare", Json.Null)), Seen {}, bad_signature, "an approval member added after signing")
 
     // Its approval.
     for (name, value, want) in [
@@ -720,17 +892,18 @@ fn entries(c: Chain, keys: Json) {
         ("sha256", Json.Str(String("A").repeat(64)), "release 1 has no 64-digit lowercase hex SHA-256"),
         ("size", Json.Int(0), "release 1 has no size"),
         ("size", Json.Str(String("1")), "release 1 has no size"),
-        ("spare", Json.Null, "release 1's approval has `spare`, which its schema doesn't name"),
     ] {
         refuses(c, keys.copy(), with_entry(c, restamped(c, set_in(first.entry, "approval", name, value))), Seen {}, String(want), "approval {name}")
     }
+    let spare_approval = with_entry(c, restamped(c, set_in(first.entry, "approval", "spare", Json.Null)))
+    check(trusted_index(c, keys.copy(), spare_approval, Seen {}).releases.len() == 3, "an unknown approval member")
     refuses(c, keys.copy(), with_entry(c, restamped(c, drop_in(first.entry, "approval", "size"))), Seen {}, "release 1 has no size", "no size")
     for version in bad_versions() {
         refuses(c, keys.copy(), with_entry(c, restamped(c, set_in(first.entry, "approval", "version", Json.Str(version.copy())))), Seen {}, "release 1 has no version entry-v1 allows", "version `{version}`")
         let odd = Withdrawn { order: 2, id: String("sample"), version: version.copy(), sha256: String("e").repeat(64) }
         refuses(c, keys.copy(), index_doc(c, 10, NOW + DAY, c.releases.copy(), [odd]), Seen {}, "withdrawn release 2 has no version entry-v1 allows", "withdrawn version `{version}`")
     }
-    for version in ["1", "1.2", "1.2.3-rc.1+build.5", "1.0.0-x-y", "0.0.0+20261214"] {
+    for version in ["1.0.0", "1.2.3-rc.1", "1.0.0-x-y", "0.0.0", "18446744073709551615.0.0"] {
         let accepted = with_entry(c, restamped(c, set_in(first.entry, "approval", "version", Json.Str(String(version)))))
         check(trusted_index(c, keys.copy(), accepted, Seen {}).releases[0].version == version, "version {version}")
     }
@@ -740,8 +913,10 @@ fn entries(c: Chain, keys: Json) {
     bad_id.id = String("Bad.ID")
     refuses(c, keys.copy(), index_doc(c, 10, NOW + DAY, c.releases.copy(), [bad_id]), Seen {}, "withdrawn release 2 has no plugin ID", "a withdrawn release's ID")
     let base = "{index_document(10, NOW - DAY, NOW + DAY, c.releases.copy(), [withdrawn_one()])}"
-    refuses(c, keys.copy(), online_signed(c, parse(base.replace(#"{"order":2,"#, #"{"order":2,"reason":"private","#))), Seen {}, "withdrawn release 2 has `reason`, which its schema doesn't name", "an unknown withdrawn member")
-    refuses(c, keys.copy(), online_signed(c, parse(base.replace(#"{"order":1,"entry""#, #"{"order":1,"spare":1,"entry""#))), Seen {}, "release 1 has `spare`, which its schema doesn't name", "an unknown release member")
+    let reason = trusted_index(c, keys.copy(), online_signed(c, parse(base.replace(#"{"order":2,"#, #"{"order":2,"reason":"private","#))), Seen {})
+    check(reason.withdrawn.len() == 1, "an unknown withdrawn member")
+    let spare_release = trusted_index(c, keys.copy(), online_signed(c, parse(base.replace(#"{"order":1,"entry""#, #"{"order":1,"spare":1,"entry""#))), Seen {})
+    check(spare_release.releases.len() == 3, "an unknown release member")
 
     // Orders and SHA-256s are unique across both lists.
     var twice = c.releases.copy()
@@ -753,15 +928,24 @@ fn entries(c: Chain, keys: Json) {
     refuses(c, keys.copy(), index_doc(c, 10, NOW + DAY, c.releases.copy(), [reorder]), Seen {}, "withdrawn release 3 repeats an order or a SHA-256", "an order used twice")
     var pulled = withdrawn_one()
     pulled.sha256 = c.releases[0].sha256.copy()
-    refuses(c, keys, index_doc(c, 10, NOW + DAY, c.releases.copy(), [pulled]), Seen {}, "withdrawn release 2 repeats an order or a SHA-256", "a release both listed and withdrawn")
+    refuses(c, keys.copy(), index_doc(c, 10, NOW + DAY, c.releases.copy(), [pulled]), Seen {}, "withdrawn release 2 repeats an order or a SHA-256", "a release both listed and withdrawn")
+
+    // One ID and release version is one set of bytes, listed or withdrawn (CAL-1870).
+    let (again, _) = release(c, 9, "sample", "1.0.0", "again")
+    var doubled = c.releases.copy()
+    doubled.push(again)
+    refuses(c, keys.copy(), index_doc(c, 10, NOW + DAY, doubled, List<Withdrawn>()), Seen {}, "release 9 repeats sample 1.0.0", "a release version listed twice")
+    let back = Withdrawn { order: 9, id: String("sample"), version: String("1.2.0"), sha256: String("e").repeat(64) }
+    refuses(c, keys, index_doc(c, 10, NOW + DAY, c.releases.copy(), [back]), Seen {}, "withdrawn release 9 repeats sample 1.2.0", "a release version listed and withdrawn")
 }
 
-// Versions entry-v1 refuses, though some read as a manifest version.
+// Versions entry-v1 refuses, though some read as a manifest version. A release version has no
+// build metadata (CAL-1870).
 fn bad_versions() -> List<String> {
     var control = String("1.0.0-a")
     control.push(rune.try_from(1u32) ?? panic("rune"))
     var out: List<String> = [control]
-    for v in ["", "../../x", "1.0.0/../x", "v1.0.0", " 1.0.0", "1.0.0 ", "1.0.0+", "1.0.0-", "1..0", ".1", "1.0.0.0", "1.0.0-a..b", "1.0.0-ü", "1.0.0+a_b", "99999999999999999999.0.0", "x"] {
+    for v in ["", "../../x", "1.0.0/../x", "v1.0.0", " 1.0.0", "1.0.0 ", "1.0.0+", "1.0.0-", "1..0", ".1", "1.0.0.0", "1.0.0-a..b", "1.0.0-ü", "1.0.0+a_b", "99999999999999999999.0.0", "18446744073709551616.0.0", "x", "1", "1.2", "1+ci", "1.0.0+a", "1.2.3-rc.1+build.5", "0.0.0+20261214", "01.0.0", "1.0.0-01"] {
         out.push(String(v))
     }
     let long_pre = String("a").repeat(128)
@@ -834,6 +1018,10 @@ fn review(r: Release) -> Review {
     return Review { id: r.id.copy(), version: r.version.copy(), sha256: r.sha256.copy(), decision: Decision.ManuallyApproved }
 }
 
+fn rv(text: str) -> ReleaseVersion {
+    return ReleaseVersion.parse(String(text)) ?? panic("release version {text}")
+}
+
 // Installs pick the newest the pin allows; updates only move past the installed release, and a
 // withdrawal never brings back an older one.
 fn selection() {
@@ -846,17 +1034,17 @@ fn selection() {
     let id = String("sample")
 
     check(idx.install_candidate(id.copy(), ReleasePin.Latest)?.order == some(3), "latest install is 1.2.0")
-    check(idx.install_candidate(id.copy(), ReleasePin.Version(String("1.0.0")))?.order == some(1), "pinned version")
-    check(idx.install_candidate(id.copy(), ReleasePin.Version(String("1.1.0"))) == none, "withdrawn version installs")
-    check(idx.install_candidate(id.copy(), ReleasePin.Exact(String("1.1.0"), gone.sha256.copy())) == none, "withdrawn exact pin installs")
-    check(idx.install_candidate(id.copy(), ReleasePin.Exact(String("1.2.0"), one.sha256.copy())) == none, "exact pin with other bytes")
+    check(idx.install_candidate(id.copy(), ReleasePin.Version(rv("1.0.0")))?.order == some(1), "pinned version")
+    check(idx.install_candidate(id.copy(), ReleasePin.Version(rv("1.1.0"))) == none, "withdrawn version installs")
+    check(idx.install_candidate(id.copy(), ReleasePin.Exact(rv("1.1.0"), gone.sha256.copy())) == none, "withdrawn exact pin installs")
+    check(idx.install_candidate(id.copy(), ReleasePin.Exact(rv("1.2.0"), one.sha256.copy())) == none, "exact pin with other bytes")
     check(idx.install_candidate(String("missing"), ReleasePin.Latest) == none, "unknown plugin")
 
     let from_one = idx.update_check(review(one), ReleasePin.Latest)
     check(from_one.order == some(1) and not from_one.withdrawn and from_one.next?.order == some(3), "update from 1.0.0")
     let from_three = idx.update_check(review(three), ReleasePin.Latest)
     check(from_three.order == some(3) and from_three.next == none, "up to date")
-    let held = idx.update_check(review(one), ReleasePin.Version(String("1.0.0")))
+    let held = idx.update_check(review(one), ReleasePin.Version(rv("1.0.0")))
     check(held.next == none, "a version pin holds")
 
     let installed_gone = Review { id: gone.id.copy(), version: gone.version.copy(), sha256: gone.sha256.copy(), decision: Decision.ManuallyApproved }
@@ -871,7 +1059,7 @@ fn selection() {
     let stranded = later.update_check(review(three), ReleasePin.Latest)
     check(stranded.withdrawn and stranded.next == none, "an update moved back after a withdrawal")
     check(later.install_candidate(id.copy(), ReleasePin.Latest)?.order == some(1), "new installs get the last approved release still listed")
-    check(later.install_candidate(id.copy(), ReleasePin.Version(String("1.2.0"))) == none, "a withdrawn release installs")
+    check(later.install_candidate(id.copy(), ReleasePin.Version(rv("1.2.0"))) == none, "a withdrawn release installs")
 
     var stranger = review(three)
     stranger.sha256 = String("d").repeat(64)
@@ -901,6 +1089,14 @@ fn selection() {
     var misnamed = one.copy()
     misnamed.version = String("1.0.1")
     check(blob_refusal(misnamed, c.bundles[0].copy()).contains("plugin.toml says sample 1.0.0, and the release is sample 1.0.1"), "a release whose version isn't the bundle's")
+    // plugin.toml's build metadata isn't part of the release version: the SHA-256 names the bytes.
+    let built = bundle("sample", "1.0.0+build.7", "built")
+    var tagged = one.copy()
+    tagged.sha256 = hex(sha256(built.copy()))
+    tagged.size = i64.wrap(built.len())
+    check(blob_refusal(tagged.copy(), built.copy()) == "", "a bundle with build metadata is its release version's")
+    tagged.version = String("1.0.0+build.7")
+    check(blob_refusal(tagged, built).contains("and the release is sample 1.0.0+build.7"), "a release named with build metadata")
     let junk = String("not a zip").to_bytes()
     var signed_junk = one.copy()
     signed_junk.size = i64.wrap(junk.len())
@@ -918,9 +1114,16 @@ fn selection() {
 }
 
 fn published_text(d: own Directory, keys: own String) -> String {
-    return match published_keys_sequence(d, keys, NOW) {
-        ok(n) => "sequence {n}",
+    return match published_keys(d, keys, NOW) {
+        ok(p) => "sequence {p.sequence}",
         err(p) => p.describe(),
+    }
+}
+
+fn published_of(d: own Directory, keys: own String) -> PublishedKeys {
+    return match published_keys(d, keys.copy(), NOW) {
+        ok(p) => p,
+        err(e) => panic("published: {e.describe()}: {keys}"),
     }
 }
 

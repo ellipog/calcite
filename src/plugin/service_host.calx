@@ -14,7 +14,7 @@ module plugin.service_host
 import java.uuid.{Uuid}
 import plugin.abi_v1.{
     ABI_VERSION, AbiHandle, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
-    DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_SERVICE, HANDLE_TASK,
+    DATA_OWNER_WORLD, FEATURES_ALL, FEATURE_PLUGIN_EVENTS, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
     MESSAGE_TARGET_PLAYER, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
     STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, TASK_OWNER_CHUNK,
@@ -196,8 +196,13 @@ pub struct Call {
     writes: Pending? = none
     tasks: TaskBatch = TaskBatch {}
     messages: List<Message> = []
+    // Each message's place in its outermost call's sends, which the services it called share
+    // (CAL-1760): they go out in that order.
+    sent: List<u64> = []
     config: PluginConfig? = none
     commands: List<String> = []
+    // For a service's call (CAL-1760), the slot of the outermost call it ran in.
+    root: u32? = none
 }
 
 /// The services, behind `HostV1`.
@@ -227,10 +232,19 @@ pub struct ServiceHost {
     next_slot: u32
     next_command: u32
     next_service: u64
+    // Whether some plugin exports a service now, kept as exports land and leave.
+    exporting: bool = false
     pending: RegionalWrites = RegionalWrites {}
     queues: SortedMap<u32, IoQueue>
     caches: Map<u32, RegionCache>
     features: u64
+    // The services' calls that returned within each outermost call, by its slot, in the order
+    // they returned (CAL-1760). They end as it does, kept if it succeeds.
+    nested: Map<u32, List<CtxToken>> = Map<u32, List<CtxToken>>()
+    // The next message's place among its outermost call's sends, and the kept services' messages
+    // that wait for that call to end, with their places and regions.
+    next_sent: u64 = 0
+    held: List<(u64, u32?, Message)> = []
 }
 
 // The region key the global phase's permission answers are cached under.
@@ -284,7 +298,8 @@ impl ServiceHost {
             next_service: 1,
             queues: SortedMap<u32, IoQueue>(),
             caches: Map<u32, RegionCache>(),
-            features: FEATURES_ALL,
+            // Every feature but `plugin_events`, which no host offers yet.
+            features: FEATURES_ALL & ~(1u64 << u64(FEATURE_PLUGIN_EVENTS)),
         }
     }
 
@@ -323,6 +338,7 @@ impl ServiceHost {
             if let call = self.calls.remove(slot) {
                 if let staged = call.staged { self.io.discard(staged) }
             }
+            self.rewind_root(slot, 0)
         }
     }
 
@@ -331,6 +347,7 @@ impl ServiceHost {
     pub fn remove_plugin(mut self, id: String) {
         self.invalidate_calls(id)
         _ = self.plugins.remove(id.copy())
+        self.recount_exports()
         self.commands.unregister(id)
         self.permissions.unregister(id)
         self.scheduler.drop_plugin(id)
@@ -476,11 +493,124 @@ impl ServiceHost {
         _ = self.finish(token, false)
     }
 
+    /// The plugin that exports `service` now, if one does (CAL-1760).
+    pub fn service_owner(self, service: AbiHandle) -> String? {
+        for (id, p) in self.plugins {
+            for s in p.services {
+                if s.pending == none and s.handle.raw == service.raw { return some(id.copy()) }
+            }
+        }
+        return none
+    }
+
+    /// Whether any plugin exports a service now.
+    pub fn exports_services(self) -> bool {
+        return self.exporting
+    }
+
+    fn recount_exports(mut self) {
+        self.exporting = false
+        for (_, p) in self.plugins {
+            for s in p.services {
+                if s.pending == none { self.exporting = true }
+            }
+        }
+    }
+
+    /// Starts a call of plugin `plugin`'s service from the live call `parent`, in its scope,
+    /// region and player session, handed `input` (CAL-1760): the call's token, or none for a
+    /// parent that has ended.
+    pub fn begin_service(mut self, parent: CtxToken, plugin: String, input: List<u8>) -> CtxToken? {
+        var root = parent.slot()
+        var region: u32? = none
+        var player: u64? = none
+        if let caller = self.calls.find(parent.slot()) {
+            if caller.token.raw != parent.raw { return none }
+            root = caller.root ?? root
+            region = caller.region
+            player = caller.guarded_player
+        } else {
+            return none
+        }
+        let token = self.begin(plugin, parent.scope(), region, false, input, player)
+        if let c = mut self.calls.find(token.slot()) { c.root = some(root) }
+        return some(token)
+    }
+
+    // Numbers the message the call `ctx` just staged, so it goes out in the order it was sent
+    // among its outermost call's and the services' that call called (CAL-1760).
+    fn mark_sent(mut self, ctx: CtxToken) {
+        self.next_sent += 1
+        self.calls[ctx.slot()].sent.push(self.next_sent)
+    }
+
+    /// How many services' calls the outermost call of the live call `token` has kept so far, for
+    /// `rewind`.
+    pub fn service_mark(self, token: CtxToken) -> usize {
+        let root = self.root_of(token)
+        let kept = self.nested.find(root) else return 0
+        return kept.len()
+    }
+
+    /// Ends a service's call begun with `begin_service` that was handed `mark` from its parent: kept
+    /// until its outermost call ends if it succeeded, else dropped with the calls it made.
+    pub fn end_service(mut self, token: CtxToken, mark: usize, success: bool) {
+        let root = self.root_of(token)
+        if success {
+            if not self.nested.contains(root) { self.nested.insert(root, []) }
+            self.nested[root].push(token)
+            return
+        }
+        self.abort(token)
+        self.rewind_root(root, mark)
+    }
+
+    /// Drops the services' calls kept within the outermost call of the live call `token` since
+    /// `mark`, as a caller that can't take their effects does.
+    pub fn rewind(mut self, token: CtxToken, mark: usize) {
+        let root = self.root_of(token)
+        self.rewind_root(root, mark)
+    }
+
+    fn root_of(self, token: CtxToken) -> u32 {
+        let call = self.calls.find(token.slot()) else return token.slot()
+        return call.root ?? token.slot()
+    }
+
+    fn rewind_root(mut self, root: u32, mark: usize) {
+        var dropped = List<CtxToken>()
+        if let kept = mut self.nested.find(root) {
+            while kept.len() > mark { dropped.push(kept.pop()!) }
+        }
+        if mark == 0 { _ = self.nested.remove(root) }
+        for t in dropped { self.abort(t) }
+    }
+
+    // The newest write plugin `plugin`'s services' calls kept within the outermost call `root`
+    // made to the record, which its later calls read (CAL-1760).
+    fn kept_write(self, root: u32, plugin: String, owner: Owner, lifetime: u32, name: String) -> List<u8>? {
+        let kept = self.nested.find(root) else return none
+        var i = kept.len()
+        while i > 0 {
+            i -= 1
+            let call = self.calls.find(kept[i].slot()) else continue
+            if call.plugin != plugin { continue }
+            if let writes = call.writes {
+                if let bytes = writes.lookup(plugin, owner, lifetime, name) { return some(bytes) }
+            }
+        }
+        return none
+    }
+
     fn finish(mut self, token: CtxToken, success: bool) -> Call? {
         var call = self.calls.remove(token.slot()) else return none
         if call.token.raw != token.raw {
             self.calls.insert(token.slot(), call)
             return none
+        }
+        // The services' calls made within it end with it, in the order they returned.
+        if let kept = self.nested.remove(token.slot()) {
+            for t in kept { _ = self.finish(t, success) }
         }
         if success {
             if let staged = call.staged.take() {
@@ -501,7 +631,17 @@ impl ServiceHost {
                 }
             }
             self.scheduler.accept(call.tasks, call.plugin, call.region, call.guarded_player)
-            for m in call.messages { self.post.send(call.region, m.copy()) }
+            if call.root != none {
+                // A kept service's messages wait for its outermost call, to go out in the order
+                // they were sent (CAL-1760).
+                for (k, m) in call.messages.enumerate() { self.held.push((call.sent[k], call.region, m.copy())) }
+            } else {
+                var out = List<(u64, u32?, Message)>()
+                while let h = self.held.pop() { out.push(h) }
+                for (k, m) in call.messages.enumerate() { out.push((call.sent[k], call.region, m.copy())) }
+                out.sort_by(|a, b| a.0.cmp(b.0))
+                for (_, region, m) in out { self.post.send(region, m.copy()) }
+            }
             self.console.extend(call.commands.copy())
             if let config = call.config.take() {
                 if not self.files.replay and config.generation() != self.plugins[call.plugin].config.generation() {
@@ -526,6 +666,7 @@ impl ServiceHost {
                     p.services.retain(|s| s.pending != some(token.raw))
                 }
             }
+            self.recount_exports()
         }
         return some(call)
     }
@@ -960,6 +1101,12 @@ impl HostV1 for ServiceHost {
                 return i32.wrap(u64(out.len()))
             }
         }
+        if let root = self.calls[ctx.slot()].root {
+            if let bytes = self.kept_write(root, plugin, o, lifetime, name) {
+                out = bytes
+                return i32.wrap(u64(out.len()))
+            }
+        }
         if let r = self.region_of(ctx) {
             let bound = self.calls[ctx.slot()].guarded_player
             let player = if owner == DATA_OWNER_PLAYER and bound == some(key) { bound } else { none }
@@ -1063,6 +1210,7 @@ impl HostV1 for ServiceHost {
         }
         let plugin = self.plugin_of(ctx)
         self.calls[ctx.slot()].messages.push(Message { plugin: plugin.copy(), from_plugin: plugin, target: to, channel: channel, payload: payload.copy(), flags: flags })
+        self.mark_sent(ctx)
         return STATUS_OK
     }
 
@@ -1075,6 +1223,7 @@ impl HostV1 for ServiceHost {
         }
         let from = self.plugin_of(ctx)
         self.calls[ctx.slot()].messages.push(Message { plugin: plugin.copy(), from_plugin: from, target: Target.Global, channel: channel, payload: payload.copy(), flags: 0 })
+        self.mark_sent(ctx)
         return STATUS_OK
     }
 

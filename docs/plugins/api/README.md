@@ -83,6 +83,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | `io_error` | -17 | An async operation failed outside the plugin: the network, the disk or the database. |
 | `pending` | -18 | An async operation hasn't completed yet. |
 | `internal` | -19 | The host failed in a way the plugin can't fix. The host logs the details. |
+| `service_failed` | -20 | The service a `service_call` reached panicked, trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands. |
 
 ## Scopes
 
@@ -133,7 +134,8 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `async_io` | 6 | 1.0 | Off-tick HTTP, files in the plugin's folder, a per-plugin SQLite database and sockets, whose results enter the tick as recorded inputs (D21). |
 | `raw_packets` | 7 | 1.0 | Protocol-pinned access to raw packets and the handshake. A plugin using it declares its `protocol` range in `plugin.toml`. |
 | `modded_clients` | 8 | 1.0 | Configuration tasks, custom payload channels and per-connection registry remapping, for server-side ports of client mods. |
-| `services` | 9 | 1.0 | Typed services and events exported by one plugin for others, across native and WASM plugins. |
+| `services` | 9 | 1.0 | Services one plugin exports and others call, across native and WASM plugins. |
+| `plugin_events` | 10 | 1.0 | Events one plugin defines and fires, which other plugins subscribe to. No host offers it yet: `has_feature` reports it absent and `event_define` and `event_fire` return `unsupported`. |
 
 ## Capabilities
 
@@ -160,6 +162,32 @@ A plugin requests capabilities in `plugin.toml`. Those granted on request need n
 | `auth` | 16 | no | Decide logins as the authentication provider. |
 | `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, and remap registry IDs per connection. |
 | `session_op` | 18 | no | Override online players' operator levels until disconnect. Requires an explicit grant, even for trusted plugins. |
+
+### Imports by capability
+
+A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for its capability in `plugin.toml`. The plugin directory checks an upload's imports against this table before review. Functions not listed need no capability.
+
+| Capability | Imports |
+| --- | --- |
+| `events` | `event_subscribe` |
+| `commands` | `command_register` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect` |
+| `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
+| `persistence` | `data_read`, `data_write`, `data_remove` |
+| `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix` |
+| `files` | `async_file` |
+| `sqlite` | `async_sql` |
+| `registries` | `registry_register`, `block_states_register` |
+| `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack` |
+| `dynamic_worlds` | `world_create`, `world_unload` |
+| `console` | `command_run_console` |
+| `net_http` | `async_http` |
+| `sockets` | `async_socket` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` |
+| `auth` | `auth_complete` |
+| `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` |
+| `session_op` | `player_set_op_level`, `player_clear_op_level` |
 
 ## Exports
 
