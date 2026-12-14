@@ -1,0 +1,146 @@
+module test.directory_online_key
+
+// The directory service's online key (CAL-1989): `OnlineKey.load` takes only the key file the key
+// tool writes, readable by its owner alone, and only a key the served key list names under that
+// ID until its `not_after`; `of` has no key list and no end; `ending` only brings the end closer.
+
+import directory.key_lists.{signed_list}
+import directory.online_key.{OnlineKey, pem_text}
+import plugin.directory_index.{Release, Withdrawn, index_document}
+import plugin.directory_sign.{Context, DocType, KEYS_TEXT_MAX, sign}
+import std.env.{os}
+import std.fs.{create_new, make_dir, make_link, remove_dir_all, set_mode, temp_dir}
+import test.support.directory_uploads.{DIRECTORY, NOW, ROOT_ID, key, key_list, loaded, online, unlisted}
+
+const DAY: i64 = 86400
+const END: i64 = NOW + 30 * DAY
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// The list the service serves: online-1 is key(7) until END.
+fn served() -> String {
+    return key_list(1, 1, NOW - DAY, 90, [online(7, "online-1", END)])
+}
+
+// Writes `bytes` to `{dir}/{name}` with `mode`, and gives the path.
+fn key_file(dir: String, name: str, bytes: List<u8>, mode: u32) -> String {
+    let path = "{dir}/{name}"
+    var file = create_new(path.copy(), mode)!
+    file.write(bytes)!
+    file.close()!
+    return path
+}
+
+// Why `OnlineKey.load` refuses, or "loaded".
+fn refused(path: String, list: String, key_id: str, directory: str, now: i64) -> String {
+    return match OnlineKey.load(path, list, String(key_id), String(directory), now) {
+        ok(_) => String("loaded"),
+        err(e) => e,
+    }
+}
+
+fn loading() {
+    let dir = temp_dir()!
+    let k = loaded(dir.copy(), 7, "online-1", served(), NOW)
+    check(k.key_id() == "online-1" and k.directory() == DIRECTORY, "its ID and directory")
+    check(k.public() == key(7).public_key().bytes(), "its public key")
+    check(k.not_after() == some(END) and k.key_list() == some(served()), "its end and key list")
+    check(k.signs_at(NOW) and k.signs_at(END - 1) and not k.signs_at(END), "it signs until its end")
+    let doc = index_document(1, NOW, NOW + DAY, List<Release>(), List<Withdrawn>())
+    check(match k.sign(doc, DocType.Index) {
+        ok(_) => true,
+        err(_) => false,
+    }, "it signs")
+
+    // Brought closer, never pushed back.
+    let sooner = k.ending(NOW + 5)
+    check(sooner.not_after() == some(NOW + 5) and not sooner.signs_at(NOW + 5), "ending sooner")
+    let later = loaded(dir.copy(), 7, "online-2", key_list(1, 1, NOW - DAY, 90, [online(7, "online-2", END)]), NOW).ending(END + DAY)
+    check(later.not_after() == some(END), "ending later keeps the list's end")
+
+    // `of` has no list and no end until it's given one.
+    let bare = unlisted(7, "online-1")
+    check(bare.key_list() == none and bare.not_after() == none and bare.signs_at(NOW + 100 * 365 * DAY), "of: no list, no end")
+    check(not bare.ending(NOW).signs_at(NOW), "of, ending")
+    remove_dir_all(dir)!
+}
+
+fn refusals() {
+    let dir = temp_dir()!
+    let pem = pem_text(key(7)).to_bytes()
+    let good = key_file(dir.copy(), "good.pem", pem.copy(), 0o600)
+    check(refused(good.copy(), served(), "online-1", DIRECTORY, NOW) == "loaded", "the good file")
+
+    // Names that can't be key or directory IDs.
+    check(refused(good.copy(), served(), "online 1", DIRECTORY, NOW) == "`online 1` can't name a key", "a bad key ID")
+    check(refused(good.copy(), served(), "", DIRECTORY, NOW) == "`` can't name a key", "no key ID")
+    check(refused(good.copy(), served(), "online-1", "a/b", NOW) == "`a/b` can't name a directory", "a bad directory")
+
+    // Only a regular file, its owner's alone, holding exactly the key tool's PEM.
+    let missing = "{dir}/missing.pem"
+    check(refused(missing.copy(), served(), "online-1", DIRECTORY, NOW) == "{missing} isn't a regular file", "no file")
+    let folder = "{dir}/folder.pem"
+    make_dir(folder.copy())!
+    check(refused(folder.copy(), served(), "online-1", DIRECTORY, NOW) == "{folder} isn't a regular file", "a folder")
+    if os() != "windows" {
+        let link = "{dir}/link.pem"
+        make_link(good.copy(), link.copy())!
+        check(refused(link.copy(), served(), "online-1", DIRECTORY, NOW) == "{link} isn't a regular file", "a link")
+        let open = key_file(dir.copy(), "open.pem", pem.copy(), 0o600)
+        set_mode(open.copy(), 0o640)!
+        check(refused(open.copy(), served(), "online-1", DIRECTORY, NOW).contains("chmod 600"), "group can read it")
+        set_mode(open.copy(), 0o604)!
+        check(refused(open.copy(), served(), "online-1", DIRECTORY, NOW).contains("chmod 600"), "others can read it")
+    }
+    var padded = pem.copy()
+    for _ in 0..4000 {
+        padded.push(0x0A)
+    }
+    let big = key_file(dir.copy(), "big.pem", padded, 0o600)
+    check(refused(big.copy(), served(), "online-1", DIRECTORY, NOW) == "{big}: it's over 4096 bytes", "too long")
+    let binary = key_file(dir.copy(), "binary.pem", [0xFFu8, 0xFE, 0x00], 0o600)
+    check(refused(binary.copy(), served(), "online-1", DIRECTORY, NOW) == "{binary} isn't UTF-8", "not UTF-8")
+    let junk = key_file(dir.copy(), "junk.pem", String("not a key\n").to_bytes(), 0o600)
+    check(refused(junk.copy(), served(), "online-1", DIRECTORY, NOW) == "{junk} isn't an unencrypted PKCS#8 Ed25519 key", "not a key")
+    let noted = key_file(dir.copy(), "noted.pem", "# online-1\n{pem_text(key(7))}".to_bytes(), 0o600)
+    check(refused(noted.copy(), served(), "online-1", DIRECTORY, NOW).contains("holds more than the key"), "text beside the key")
+    let crlf = key_file(dir.copy(), "crlf.pem", pem_text(key(7)).replace("\n", "\r\n").to_bytes(), 0o600)
+    check(refused(crlf.copy(), served(), "online-1", DIRECTORY, NOW) != "loaded", "another line ending")
+
+    // Only a key the list names, with the same public key, before its end.
+    check(refused(good.copy(), served(), "online-2", DIRECTORY, NOW) == "the key list doesn't name `online-2`", "not listed")
+    let other_key = key_list(1, 1, NOW - DAY, 90, [online(8, "online-1", END)])
+    check(refused(good.copy(), other_key, "online-1", DIRECTORY, NOW) == "the key list names another public key `online-1`", "another public key")
+    check(refused(good.copy(), served(), ROOT_ID, DIRECTORY, NOW) == "`{ROOT_ID}` is the root key that signs the key list, never an online key", "the root's ID")
+    check(refused(good.copy(), served(), "online-1", DIRECTORY, END) == "the key list says `online-1` stopped signing at {END}", "at its end")
+    check(refused(good.copy(), served(), "online-1", DIRECTORY, END - 1) == "loaded", "a second before its end")
+    let elsewhere = match signed_list(key(1), String(ROOT_ID), String("other"), 1, NOW - DAY, 90, 1, [online(7, "online-1", END)]) {
+        ok(t) => t,
+        err(e) => panic("key list: {e}"),
+    }
+    let for_test = "the key list isn't signed as a key list for the directory `{DIRECTORY}`"
+    check(refused(good.copy(), elsewhere, "online-1", DIRECTORY, NOW) == for_test, "another directory's list")
+    let index = match sign(index_document(1, NOW, NOW + DAY, List<Release>(), List<Withdrawn>()), key(1), String(ROOT_ID), Context { doc: DocType.Index, directory: String(DIRECTORY) }) {
+        ok(d) => "{d}",
+        err(e) => panic("sign: {e}"),
+    }
+    check(refused(good.copy(), index, "online-1", DIRECTORY, NOW) == for_test, "an index for a key list")
+    check(refused(good.copy(), String("[]"), "online-1", DIRECTORY, NOW) == for_test, "not a key list")
+    check(refused(good.copy(), String("\{"), "online-1", DIRECTORY, NOW).starts_with("the key list: "), "not JSON")
+    let huge = String(" ").repeat(KEYS_TEXT_MAX + 1)
+    check(refused(good.copy(), huge, "online-1", DIRECTORY, NOW) == "the key list is over {KEYS_TEXT_MAX} bytes", "too long a list")
+
+    // The root signature isn't checked here: the clients check it.
+    check(refused(good, key_list(9, 1, NOW - DAY, 90, [online(7, "online-1", END)]), "online-1", DIRECTORY, NOW) == "loaded", "another root's list")
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    loading()
+    refusals()
+    println("ok")
+}
