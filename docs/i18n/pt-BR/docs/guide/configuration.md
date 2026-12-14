@@ -130,6 +130,8 @@ tick-budget-ms = 20
 heap-mb = 512
 ```
 
+Um plugin que exporta serviços roda nas chamadas de outros plugins, e qualquer plugin pode chamá-lo. Uma chamada em que o serviço tem uma falha grave leva até o orçamento por tick do serviço e não é cobrada de quem chama, então um plugin pode segurar um tick por esse tempo através de qualquer serviço que alcance, até que as falhas graves do serviço o desativem: com os padrões, cerca de 5 vezes o orçamento do serviço por serviço e por minuto.
+
 Abrir uma biblioteca nativa pré-compilada pode executar código antes que o Calcite a inspecione. Só adicione o ID do plugin a `trusted-plugins` se confiar no binário, seja ele avulso ou parte de um pacote `.calcite`. Use o ID do manifesto ou, para uma biblioteca avulsa sem manifesto, o ID da mensagem de recusa. Plugins de confiança recebem todas as capacidades que solicitam, exceto `session_op`, que você precisa conceder explicitamente em `plugins/capabilities.toml`.
 
 Durante o desenvolvimento, adicione a `trusted-source-plugins` apenas os IDs dos plugins em cujo código-fonte você confia, separados por vírgulas. Isso permite compilar com `--safe-only` sem conceder permissões extras nem autorizar bibliotecas pré-compiladas. Não há isolamento do sistema: até um módulo auxiliar pode gravar arquivos ou parar o servidor. Se o código usar `unsafe`, `extern`, C (`[c]`) ou dependências extras, use `trusted-plugins` em vez disso.

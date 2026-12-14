@@ -283,6 +283,9 @@ pub struct Effects {
     pub load: Registration? = none
     pub actions: NetActions = NetActions()
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
+    /// The effect bytes the call reserved, the services it called included: what a service's
+    /// caller reserves again to take its effects on (CAL-1760).
+    pub reserved: usize = 0
     /// The command replies the call gave, each with whether it's a failure.
     pub replies: List<(List<u8>, bool)> = List<(List<u8>, bool)>()
     /// The orders a `mob_ai` `act` gave its mob, in call order (CAL-1568).
@@ -444,6 +447,11 @@ pub struct Bindings {
     /// The address of the service clock of the call running, 0 outside a call that routes services:
     /// the time of its service calls that faulted, which isn't the call's own.
     pub service_clock: u64 = 0
+    /// The fuel a native service's call may use at most, -1 for its own budget: what its caller
+    /// has left past the caller's reserve (CAL-1760).
+    pub service_fuel: i64 = -1
+    /// Whether this is a service's call, in which `mob_ai` orders get `wrong_phase`.
+    pub serving: bool = false
     pub subject: PermissionSubject? = none
     pub permission_version: u64 = 0
     pub before_packs: bool = false
@@ -806,6 +814,7 @@ pub fn collect_effects(addr: u64, keep: bool) -> Effects {
         s.value.effects = 0
         if keep { result = e.value.copy() }
     }
+    if keep { result.reserved = EFFECT_BYTES - s.value.effect_left }
     unsafe { _ = s.into_ptr() }
     return result
 }
@@ -823,14 +832,16 @@ fn leave(s: own Box<CoreState>, e: own Box<Effects>, status: i32) -> i32 {
     return status
 }
 
-// What a service's effects cost the call that takes them on, in effect bytes: none for none.
+// What a service's effects cost the call that takes them on, in effect bytes: what the service
+// reserved for them, its own services' included, so a chain of calls stays within the caller's
+// one allowance; none for none.
 fn weigh(r: Routed) -> usize {
     var bytes = (r.players.len() + r.effects.inventory.len()) * EFFECT_OVERHEAD
     for (_, channel, payload) in r.effects.posts {
         bytes += EFFECT_OVERHEAD + channel.len() + payload.len()
     }
     if r.effects.invalidate { bytes += EFFECT_OVERHEAD }
-    return bytes
+    return bytes.max(r.effects.reserved)
 }
 
 // A service's effects, after the caller's own so far. Its player changes stay its plugin's. A
@@ -1020,7 +1031,10 @@ impl CoreHost {
         var s = unsafe { state_at(self.state) }
         var status = outside
         if let b = s.value.bindings {
-            if let m = b.mob {
+            // A service's call gives no mob orders, whoever called it (CAL-1760).
+            if b.serving {
+                status = STATUS_WRONG_PHASE
+            } else if let m = b.mob {
                 status = if not m.acting {
                     STATUS_WRONG_PHASE
                 } else if entity.raw != m.entity {
@@ -2033,6 +2047,10 @@ impl HostV1 for CoreHost {
     // router (CAL-1760). Its effects join this call's and stand only if this call does.
     fn service_call(mut self, ctx: CtxToken, service: AbiHandle, function: u32, input: List<u8>, out: mut List<u8>) -> i32 {
         if input.len() > MAX_SERVICE_BYTES { return STATUS_BAD_ARGUMENT }
+        // A `mob_ai` call calls no service: the route decides by the clock, which a replay of the
+        // mob's tick doesn't record (CAL-1760).
+        let (mob, _) = self.mob_phase()
+        if mob { return STATUS_DENIED }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         let h = unsafe { services_at(at) }
         let owner = h.value.service_owner(service)

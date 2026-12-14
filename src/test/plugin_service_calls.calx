@@ -3,6 +3,9 @@
 /// call reads what an earlier one wrote, and a service that faults counts the fault as its own.
 /// A service is told its caller's ID, chains of calls stop at the depth limit, a caller that runs
 /// out of time is the one at fault, and the player changes a service makes stay its plugin's.
+/// A service stopped on its caller's fuel isn't at fault at any depth or budget, a relay pays for
+/// the service it calls, a call near or past the caller's deadline is refused or dropped, effect
+/// bytes and messages count and go out across the chain, and `plugin_events` isn't offered.
 module test.plugin_service_calls
 
 import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL}
@@ -11,6 +14,7 @@ import plugin.host.{OnlinePlayer, PlayerChange}
 import plugin.isolation.{Budget, FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
+import plugin.service_host.{Snapshot}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.state.{State}
@@ -65,7 +69,10 @@ fn hop(ctx: GlobalCtx, path: List<u8>) -> List<u8> {
     }
     let next = String.from_utf8(path[0..at]) ?? String()
     let rest = if at < path.len() { path[at + 1..] } else { List<u8>() }
-    if next == "bank" {
+    if next == "spin" {
+        // The bank's work, as many turns as the rest says.
+        out.extend(ask(ctx, String("bank"), String("bank"), rest, 13))
+    } else if next == "bank" {
         out.extend(ask(ctx, next.copy(), next.copy(), rest, 10))
     } else if next == "vault" {
         var given: List<u8> = [5]
@@ -143,8 +150,57 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
         var x: u64 = 1
         for i in 0..20000 { x = x ^ (x >> 3) ^ u64.wrap(i) }
         ctx.invocation_output([u8.wrap(x)])!
+    } else if f == 13 {
+        // As many turns of work as the arguments say, in decimal.
+        var turns: u64 = 0
+        for b in args { turns = turns * 10 + u64(b - 48) }
+        var x: u64 = 1
+        var i: u64 = 0
+        while i < turns {
+            x = x ^ (x >> 3) ^ i
+            i += 1
+        }
+        ctx.invocation_output([if x == 13 { 14u8 } else { 13u8 }])!
+    } else if f == 16 {
+        ctx.message_send_plugin(String("desk"), 0, [66])!
     } else {
         return -1
+    }
+    return 0
+}
+"#
+
+// The service `sleeper`, native only: it waits, which takes time but no fuel. Its input's first
+// argument is how long, in tenths of a millisecond.
+const SLEEPER: str = #"
+import calcite.{CALL_KIND_SERVICE, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION}
+import std.thread.{sleep}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    _ = GlobalCtx { token: token }.service_export(String("sleeper"), String("1.0.0"))!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = target
+    _ = len
+    let ctx = GlobalCtx { token: token }
+    let data = ctx.invocation_input()!
+    if kind != CALL_KIND_SERVICE or data.len() < 5 or data.len() < 5 + usize(data[4]) { return -1 }
+    let args = data[5 + usize(data[4])..]
+    let tenths = if args.is_empty() { 0u64 } else { u64(args[0]) }
+    if data[0] == 0 {
+        // Writes, then waits.
+        put(ctx, "s", count(ctx, "s") + 1)
+        unsafe { sleep(tenths * 100000) }
+        ctx.invocation_output([1])!
+    } else if data[0] == 1 {
+        ctx.invocation_output([u8.wrap(count(ctx, "s"))])!
+    } else {
+        unsafe { sleep(tenths * 100000) }
+        ctx.invocation_output([2])!
     }
     return 0
 }
@@ -210,7 +266,7 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
 
 // The caller. Each task is one scenario, and logs what each call answered.
 const DESK: str = #"
-import calcite.{CALL_KIND_SERVICE, CALL_KIND_TASK, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.{CALL_KIND_MESSAGE, CALL_KIND_SERVICE, CALL_KIND_TASK, GlobalCtx, LOG_LEVEL_INFO}
 
 @export_c("calcite_v1_on_load")
 fn load(token: u64) -> i32 {
@@ -232,6 +288,11 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     let ctx = GlobalCtx { token: token }
     if kind == CALL_KIND_SERVICE {
         ctx.invocation_output([99])!
+        return 0
+    }
+    if kind == CALL_KIND_MESSAGE {
+        let got = ctx.invocation_input()!
+        ctx.log(LOG_LEVEL_INFO, "got {got[got.len() - 1]}")!
         return 0
     }
     if kind != CALL_KIND_TASK { return -1 }
@@ -275,17 +336,35 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
         let got = bank(ctx, 11, [])
         ctx.team_create(String("desk2"))!
         "teams {got}"
+    } else if target == 19 {
+        "features services {ctx.has_feature(9)!} plugin_events {ctx.has_feature(10)!}"
     } else if target == 20 {
         "report {vault(ctx, 2)}"
     } else if target == 21 {
-        // Spends the desk's time in the bank till the host stops it: the desk is at fault.
+        // Spends the desk's time in the bank, and goes on calling once the host refuses, till
+        // the host stops it: the desk is at fault.
         var calls = 0
-        while calls < 100000 {
-            let got = bank(ctx, 12, [])
-            if got.len() == 1 and got[0] == 15 { break }
+        while calls < 200000 {
+            _ = bank(ctx, 12, [])
             calls += 1
         }
         "spent"
+    } else if target == 22 {
+        // The chain the task's input names.
+        "spun {hop(ctx, ctx.invocation_input()!)}"
+    } else if target == 23 {
+        // Waits in the sleeper till under a millisecond of the desk's ten is left, then asks
+        // the bank.
+        "late {ask(ctx, "sleeper", "sleeper", [95], 2)} {bank(ctx, 0, [])}"
+    } else if target == 24 {
+        "past {ask(ctx, "sleeper", "sleeper", [200], 0)}"
+    } else if target == 25 {
+        "slept {ask(ctx, "sleeper", "sleeper", [], 1)} bank {bank(ctx, 1, [])}"
+    } else if target == 26 {
+        ctx.message_send_plugin(String("desk"), 0, [65])!
+        _ = bank(ctx, 16, [])
+        ctx.message_send_plugin(String("desk"), 0, [67])!
+        "mail sent"
     } else {
         "after {vault(ctx, 1)}"
     }
@@ -303,8 +382,20 @@ import calcite.kit.{Source, Text, u64_le}
 @plugin(id: "ranks")
 pub struct Ranks {
     prefix: Prefix
+    flood: Flood
     unrank: Unrank
     crash: Crash
+}
+
+// 6,000 prefixes of 256 characters for the player whose handle is the input, about 3 MB of
+// effect bytes.
+@export_service("flood", version: "1.0.0")
+pub fn flood(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! AbiError {
+    if caller != "chat" or input.len() != 8 { fail AbiError { code: -30 } }
+    var text = String()
+    for _ in 0..256 { text.push_str("a") }
+    for _ in 0..6000 { try ctx.player_set_prefix(Player { raw: u64_le(input[0..8]) }, text.copy()) }
+    return []
 }
 
 // The player's handle in 8 bytes, then the prefix.
@@ -331,31 +422,61 @@ pub fn crash(ctx: GlobalCtx) {
 
 // The chat plugin, which asks the ranks plugin for its sender's prefix.
 const CHAT: str = #"
-import calcite.{GlobalCtx}
+import calcite.{GlobalCtx, Player}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text}
 
 @plugin(id: "chat")
 pub struct Chat {
     rankme: Rankme
+    flood: Flood
     crash: Crash
 }
 
-@command("rankme")
-pub fn rankme(ctx: GlobalCtx, src: Source) ! Text {
-    let p = src.player() else fail Text.plain(String("players only"))
-    let s = match ctx.service_lookup(String("ranks"), String("prefix"), String("1")) {
-        ok(s) => s,
-        err(e) => fail Text.plain("lookup {e.code}"),
-    }
+fn handle(p: Player) -> List<u8> {
     var input = List<u8>()
     var shift: u64 = 0
     while shift < 64 {
         input.push(u8.wrap(p.raw >> shift))
         shift += 8
     }
-    input.extend("[R] ".to_bytes())
+    return input
+}
+
+// Asks the ranks plugin to make `text` the player's prefix.
+fn rank(ctx: GlobalCtx, p: Player, text: String) ! Text {
+    let s = match ctx.service_lookup(String("ranks"), String("prefix"), String("1")) {
+        ok(s) => s,
+        err(e) => fail Text.plain("lookup {e.code}"),
+    }
+    var input = handle(p)
+    input.extend(text.to_bytes())
     if let err(e) = ctx.service_call(s, 0, input) { fail Text.plain("call {e.code}") }
+}
+
+@command("rankme")
+pub fn rankme(ctx: GlobalCtx, src: Source) ! Text {
+    let p = src.player() else fail Text.plain(String("players only"))
+    try rank(ctx, p, String("[R] "))
+}
+
+// Floods the player three times through the ranks plugin, then shows how each went as the
+// player's prefix: the third goes past this call's effect bytes.
+@command("flood")
+pub fn flood(ctx: GlobalCtx, src: Source) ! Text {
+    let p = src.player() else fail Text.plain(String("players only"))
+    let s = match ctx.service_lookup(String("ranks"), String("flood"), String("1")) {
+        ok(s) => s,
+        err(e) => fail Text.plain("lookup {e.code}"),
+    }
+    var got = List<String>()
+    for _ in 0..3 {
+        got.push(match ctx.service_call(s, 0, handle(p)) {
+            ok(_) => String("ok"),
+            err(e) => "{0 - e.code}",
+        })
+    }
+    try rank(ctx, p, "[F {got.join(" ")}] ")
 }
 
 @command("crash")
@@ -370,10 +491,12 @@ const HOPS: [str; 3] = ["hop1", "hop2", "hop3"]
 fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: bool, into: str = "plugins") {
     let src = join(dir.copy(), String(id))
     make_dir_all(src.copy())!
-    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
-    // The helpers go after the plugin's own imports. Only bank and vault keep counters.
-    let counter = if id == "bank" or id == "vault" { COUNTER } else { "" }
-    let helpers = if id == "ranks" or id == "chat" { "" } else { ASK }
+    // The sleeper waits, which only unsafe code can.
+    let modules = if id == "sleeper" { "\"calcite.abi\", \"sleeper\"" } else { "\"calcite.abi\"" }
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [{modules}]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    // The helpers go after the plugin's own imports. Only bank, vault and sleeper keep counters.
+    let counter = if id == "bank" or id == "vault" or id == "sleeper" { COUNTER } else { "" }
+    let helpers = if id == "ranks" or id == "chat" or id == "sleeper" { "" } else { ASK }
     write_text(join(src.copy(), "{id}.calx"), "{code}\n{counter}\n{helpers}")!
     let ext = if wasm { "wasm" } else { native_ext() }
     var args: List<String> = ["build"]
@@ -395,6 +518,7 @@ fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: 
 // `denied`, 9 `not_found` and 3 `stale_handle`.
 const EXPECTED: str = #"
 add [1]
+features services true plugin_events false
 twice [2] [3]
 desk failed: add then fail [4]
 bank [3] vault [0]
@@ -409,6 +533,10 @@ big 1000
 who [100, 101, 115, 107] withdraw [42] by bank [30]
 deep [1, 1, 1, 1, 1, 10] full [1, 1, 1, 1, 1]
 teams []
+mail sent
+got 65
+got 66
+got 67
 vault faulted: Panicked
 relay [101]
 bank [4]
@@ -427,7 +555,7 @@ after [0, 9]
 // service faults come last: a WASM plugin's trap poisons its instance, which refuses every later
 // call, so after one the checks leave that plugin alone, and native and WASM answer alike.
 fn scenarios() -> List<u64> {
-    return [1, 2, 3, 4, 6, 4, 9, 4, 10, 4, 11, 12, 16, 17, 18, 8, 15, 7, 15, 5, 13, 14]
+    return [1, 19, 2, 3, 4, 6, 4, 9, 4, 10, 4, 11, 12, 16, 17, 18, 26, 8, 15, 7, 15, 5, 13, 14]
 }
 
 fn kind_of(f: FaultKind) -> str {
@@ -473,13 +601,112 @@ fn run(host: mut PluginHost) -> List<String> {
             let made = changes(host)
             assert(made == [String("desk desk1"), "bank bank1", "desk desk2"], "team changes: {made}")
         }
+        if target == 26 {
+            // The desk's messages and the bank's arrive in the order they were sent.
+            host.global_services(0, 0, 0, Snapshot {})
+            for n in host.take_notices() {
+                if let Notice.Log(_, _, text) = n { out.push(text.copy()) }
+            }
+        }
         host.player_changes.clear()
     }
     return out
 }
 
+// Calls the desk's task `target` with `input` in a tick of its own: the plugins other than the
+// desk that faulted.
+fn task(host: mut PluginHost, target: u64, input: List<u8>, lines: mut List<String>) -> List<String> {
+    host.new_tick()
+    let desk = host.find("desk")!
+    _ = host.call(desk, String("task"), SCOPE_GLOBAL, Budget.Tick, CALL_KIND_TASK, target, input)
+    var faulted = List<String>()
+    for n in host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => lines.push(text.copy()),
+            Notice.Faulted(f) => {
+                if f.plugin != "desk" { faulted.push("{f.plugin} {kind_of(f.kind)}") }
+            },
+            _ => {},
+        }
+    }
+    return faulted
+}
+
+// A host on the plugins in `dir` with these tick budgets, in milliseconds, and room for the
+// desk's faults.
+fn budgeted(dir: String, name: str, budgets: List<(str, i32)>) -> PluginHost {
+    let plugins = join(dir.copy(), name)
+    copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    var caps = String()
+    for (id, ms) in budgets { caps = "{caps}[plugins.{id}]\ntick-budget-ms = {ms}\n\n" }
+    write_text(join(plugins.copy(), "capabilities.toml"), caps)!
+    var settings = settings_for(dir.copy(), plugins)
+    settings.fault_limit = 100
+    return started(settings)
+}
+
+// Each service in a chain on the same tick budget as the desk, the last doing more work than
+// that budget holds: none of them is at fault, at any depth (CAL-1760). A native service stops
+// when the fuel its caller has left runs out; a WASM one isn't stopped for its caller, so its
+// work fits its budget.
+fn equal_budgets(dir: String, wasm: bool) {
+    var host = budgeted(dir.copy(), "equal", [("desk", 10), ("bank", 10), ("hop1", 10), ("hop2", 10), ("hop3", 10)])
+    let turns = if wasm { "100000" } else { "50000000" }
+    var wrong = List<String>()
+    var lines = List<String>()
+    for path in ["spin", "hop1,spin", "hop1,hop2,spin", "hop1,hop2,hop3,spin"] {
+        let faulted = task(mut host, 22, "{path},{turns}".to_bytes(), mut lines)
+        if not faulted.is_empty() { wrong.push("{path}: {faulted}") }
+    }
+    for id in ["bank", "hop1", "hop2", "hop3"] {
+        let p = host.find(id)!
+        if host.plugins[p].guard.faults != 0 or not host.plugins[p].enabled { wrong.push("{id}: {host.plugins[p].guard.faults} faults") }
+    }
+    assert(wrong.is_empty(), "equal budgets: {wrong}")
+    host.shutdown()
+}
+
+// A caller with a second to spend steers a relay on two milliseconds at a service with a second
+// of work: the service stops on what the relay has left past its reserve, and neither the relay
+// nor the service is at fault (CAL-1760).
+fn relay(dir: String, wasm: bool) {
+    var host = budgeted(dir.copy(), "relay", [("desk", 1000), ("hop1", 2), ("bank", 1000)])
+    let turns = if wasm { "100000" } else { "500000000" }
+    var lines = List<String>()
+    let faulted = task(mut host, 22, "hop1,spin,{turns}".to_bytes(), mut lines)
+    var wrong = List<String>()
+    if not faulted.is_empty() { wrong.push("faulted: {faulted}") }
+    // The relay answers the bank's `budget_exceeded`, or, when the bank's last fuel ran past the
+    // relay's time, the desk drops the relay's late answer: `budget_exceeded` either way.
+    if not wasm and lines != [String("spun [1, 1, 15]")] and lines != [String("spun [1, 15]")] { wrong.push("answered: {lines}") }
+    for id in ["bank", "hop1"] {
+        let p = host.find(id)!
+        if host.plugins[p].guard.faults != 0 or not host.plugins[p].enabled { wrong.push("{id}: {host.plugins[p].guard.faults} faults") }
+    }
+    assert(wrong.is_empty(), "relay: {wrong}")
+    host.shutdown()
+}
+
+// The desk's time, native only, which waiting in the sleeper spends without fuel: a call with
+// under a millisecond of it left is refused and the service doesn't run, and a service that
+// writes then ends past it has its write dropped and isn't at fault (CAL-1760).
+fn deadlines(dir: String) {
+    var host = budgeted(dir.copy(), "deadlines", [("desk", 10), ("sleeper", 1000)])
+    var lines = List<String>()
+    var wrong = List<String>()
+    for target in [23u64, 24, 25] {
+        let faulted = task(mut host, target, [], mut lines)
+        if not faulted.is_empty() { wrong.push("{target}: {faulted}") }
+    }
+    if not lines.contains(String("slept [0] bank [0]")) { wrong.push("answered: {lines}") }
+    let sleeper = host.find("sleeper")!
+    if host.plugins[sleeper].guard.faults != 0 { wrong.push("sleeper: {host.plugins[sleeper].guard.faults} faults") }
+    assert(wrong.is_empty(), "deadlines: {wrong}")
+    host.shutdown()
+}
+
 fn settings_for(dir: String, plugins: own String) -> Settings {
-    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["bank", "desk", "vault", "hop1", "hop2", "hop3", "ranks", "chat"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["bank", "desk", "vault", "hop1", "hop2", "hop3", "ranks", "chat", "sleeper"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
     // Budgets and the fault window far past what any call takes, so a slow machine's panic
     // reports never use up a plugin's tick and no fault ages out: the answers stay the same.
     settings.budgets.tick_ms = 60000
@@ -515,13 +742,13 @@ fn exercise(dir: String) {
     host.shutdown()
 }
 
-// The desk on a 50 ms tick and the bank on 10 ms. A service's fault report isn't the desk's time,
-// and when the desk spends its time in the bank's calls, the desk is the one at fault: the bank
-// keeps its own budget and stays clean and enabled.
-fn budget(dir: String) {
-    let plugins = join(dir.copy(), "budget")
+// The desk on a `desk_ms` tick and the bank on 10 ms, the same budget as the desk's or less. A
+// service's fault report isn't the desk's time, and when the desk spends its time in the bank's
+// calls, the desk is the one at fault: the bank keeps its own budget and stays clean and enabled.
+fn budget(dir: String, desk_ms: i32) {
+    let plugins = join(dir.copy(), "budget{desk_ms}")
     copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
-    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.desk]\ntick-budget-ms = 50\n\n[plugins.bank]\ntick-budget-ms = 10\n")!
+    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.desk]\ntick-budget-ms = {desk_ms}\n\n[plugins.bank]\ntick-budget-ms = 10\n")!
     var host = started(settings_for(dir.copy(), plugins))
     let desk = host.find("desk")!
     let bank = host.find("bank")!
@@ -584,6 +811,11 @@ fn ranks(dir: String, chat_first: bool) {
     command(mut rig, steve, "chat:rankme")
     if rig.server.plugin_rank("Steve") != ranked { wrong.push("set again: {rig.server.plugin_rank("Steve")}") }
     if chat_first {
+        // What a service queues for players counts against its caller's effect bytes too: the
+        // third flood is past the chat plugin's, so it gets `budget_exceeded`.
+        command(mut rig, steve, "chat:flood")
+        if rig.server.plugin_rank("Steve") != some((r, String("[F ok ok 15] "))) { wrong.push("flood: {rig.server.plugin_rank("Steve")}") }
+        command(mut rig, steve, "chat:rankme")
         command(mut rig, steve, "chat:crash")
         if rig.server.driver!.host.plugins[c].enabled { wrong.push("chat still enabled") }
         if rig.server.plugin_rank("Steve") != ranked { wrong.push("chat disabled: {rig.server.plugin_rank("Steve")}") }
@@ -603,11 +835,19 @@ fn ranks(dir: String, chat_first: bool) {
 }
 
 // Runs the part `name` of the checks on the plugins in `dir`.
-fn run_part(dir: String, name: String) {
+fn run_part(dir: String, name: String, wasm: bool) {
     if name == "calls" {
         exercise(dir)
-    } else if name == "budget" {
-        budget(dir)
+    } else if name == "budget50" {
+        budget(dir, 50)
+    } else if name == "budget10" {
+        budget(dir, 10)
+    } else if name == "equal" {
+        equal_budgets(dir, wasm)
+    } else if name == "relay" {
+        relay(dir, wasm)
+    } else if name == "deadlines" {
+        deadlines(dir)
     } else {
         ranks(dir, name == "ranks-chat")
     }
@@ -615,7 +855,7 @@ fn run_part(dir: String, name: String) {
 
 pub fn main() {
     if let dir = variable("CALCITE_SERVICE_NATIVE_DIR") {
-        run_part(dir, variable("CALCITE_SERVICE_PART") ?? String("calls"))
+        run_part(dir, variable("CALCITE_SERVICE_PART") ?? String("calls"), false)
         return
     }
     // Release workers receive the suite and its fixtures, not the compiler.
@@ -646,6 +886,7 @@ pub fn main() {
             for id in HOPS {
                 build(dir.copy(), calx.copy(), id, HOP, false, wasm)
             }
+            if not wasm { build(dir.copy(), calx.copy(), "sleeper", SLEEPER, false, wasm) }
             build(dir.copy(), calx.copy(), "ranks", RANKS, true, wasm, "plugins/ranks")
             build(dir.copy(), calx, "chat", CHAT, true, wasm, "plugins/ranks")
         }
@@ -654,9 +895,16 @@ pub fn main() {
             remove_dir_all(dir)!
             continue
         }
-        for p in ["calls", "calls", "budget", "ranks-chat", "ranks-ranks"] {
+        // Waiting takes unsafe code, which a WASM plugin can't run, so the deadlines are native's.
+        var parts: List<str> = ["calls", "calls", "budget50", "budget10", "equal", "relay", "ranks-chat", "ranks-ranks"]
+        if wasm {
+            println("WASM service deadline checks skipped: they need a native plugin to wait")
+        } else {
+            parts.push("deadlines")
+        }
+        for p in parts {
             if wasm {
-                run_part(dir.copy(), String(p))
+                run_part(dir.copy(), String(p), true)
             } else {
                 // A library binds to one process once. The child also releases it before the
                 // parent removes the fixtures.

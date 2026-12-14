@@ -114,16 +114,9 @@ pub struct Outcome {
     pub micros: u64
     /// Elapsed time before rounding, zero for a skipped call.
     pub nanos: u64 = 0
-    /// A service call that stopped when its caller's fuel ran out, before its own did.
+    /// A service call that stopped on what its caller had left, which the host capped it at,
+    /// before its own budget ran out.
     pub outer: bool = false
-}
-
-// Whether a call given `fuel` ticks that ran out of fuel with `message` ran out of its caller's
-// instead. A native call inside another gets no more than the outer call has left, and when that
-// runs out first, the stop names the outer call's budget, not this one's.
-fn outer_fuel(message: String, fuel: i64) -> bool {
-    let named = "the code ran past its budget of "
-    return message.starts_with(named) and message != "{named}{fuel} ticks"
 }
 
 impl Outcome {
@@ -463,6 +456,14 @@ pub fn set_clock(at: u64, ns: u64) {
     }
 }
 
+/// The second cell of the service clock at `at`, 0 without one: the time of every routed service
+/// call, faulted or not, each counted once, which a service's own call leaves out of its time.
+/// Those calls ran on its fuel, capped at what it had left; its own budget is for its own work
+/// (CAL-1760). The outermost caller's time keeps them.
+pub fn routed_clock(at: u64) -> u64 {
+    return if at == 0 { 0 } else { at + 8 }
+}
+
 /// `ns` of a call less the time of its service calls that faulted: what the clock at `at`
 /// gained since it read `before`.
 pub fn own_ns(ns: u64, at: u64, before: u64) -> u64 {
@@ -735,19 +736,23 @@ impl Guard {
     /// Runs `f`, a call into the plugin named `handler`, in its heap on `budget`. With
     /// `status_faults`, a negative status it returns is a fault too, as `on_call`'s is. The time of the
     /// service calls it makes that fault, which they add to the service clock at `clock`, isn't its
-    /// own.
-    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false, clock: u64 = 0) -> Outcome {
+    /// own. A service call gets no more than `cap` ticks of fuel where that's less than its own
+    /// budget (CAL-1760): what its caller has left, less what the caller keeps to go on with.
+    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false, clock: u64 = 0, cap: i64 = -1) -> Outcome {
         let ms = self.call_ms(budget)
         if ms <= 0 {
             return Outcome { status: none, fault: none, micros: 0 }
         }
+        // A capped call has the least fuel of every call it runs inside, so the runtime stops it
+        // on its own fuel, never an outer call's, and running out is the cap's doing.
+        let capped = budget == Budget.Service and cap >= 0 and cap < ms * FUEL_PER_MS
         push_plugin_context(self.id, handler)
         let start = unsafe { Instant.now() }
         let nested = clock_ns(clock)
         var returned: i32? = none
         var stop: Stop? = none
         var fresh: Slots? = none
-        let fuel = ms * FUEL_PER_MS
+        let fuel = if capped { cap } else { ms * FUEL_PER_MS }
         match self.heap {
             some(h) => {
                 if loading {
@@ -788,15 +793,11 @@ impl Guard {
         if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
         let ns = own_ns(unsafe { Instant.now() }.nanos_since(start), clock, nested)
         pop_context()
-        // A service that ran out of its caller's fuel, not its own, isn't at fault (CAL-1760).
-        if budget == Budget.Service {
-            if let Stop.OutOfFuel(p) = stop.copy() {
-                if outer_fuel(p.message, fuel) {
-                    self.calls += 1
-                    self.busy_ns += ns
-                    self.busy_micros += ns / 1000
-                    return Outcome { status: none, fault: none, micros: ns / 1000, nanos: ns, outer: true }
-                }
+        // A service that ran out of what its caller had left, not its own fuel, isn't at fault
+        // (CAL-1760).
+        if capped {
+            if let Stop.OutOfFuel(_) = stop.copy() {
+                return self.stopped_outer(ns)
             }
         }
         var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns)
@@ -805,6 +806,15 @@ impl Guard {
             if loading { self.slots = fresh }
         }
         return out
+    }
+
+    /// Counts a service call that ran `ns` nanoseconds and stopped on the cap its caller's
+    /// time set, below its own budget: no fault, no status (CAL-1760).
+    pub fn stopped_outer(mut self, ns: u64) -> Outcome {
+        self.calls += 1
+        self.busy_ns += ns
+        self.busy_micros += ns / 1000
+        return Outcome { status: none, fault: none, micros: ns / 1000, nanos: ns, outer: true }
     }
 
     /// Counts a call that ran `ns` nanoseconds on `budget`, of which it had `ms` milliseconds, and

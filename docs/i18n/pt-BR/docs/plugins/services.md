@@ -74,7 +74,9 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 }
 ```
 
-Um serviço roda dentro da chamada de quem o chama, no escopo de quem chama, e o que ele faz passa a fazer parte dessa chamada. Quando a chamada mais externa tem sucesso, o que cada serviço alcançado por ela fez permanece junto. Quando essa chamada falha ou tem uma falha grave, tudo é desfeito, incluindo as gravações de dados, mensagens, tarefas e mudanças em jogadores dos serviços. Dentro de uma mesma chamada externa, um serviço lê o que uma chamada anterior a ele gravou.
+Um serviço roda dentro da chamada de quem o chama, no escopo de quem chama, e o que ele faz passa a fazer parte dessa chamada. Quando a chamada mais externa tem sucesso, o que cada serviço alcançado por ela fez permanece junto. Quando essa chamada falha ou tem uma falha grave, tudo é desfeito, incluindo as gravações de dados, mensagens, tarefas e mudanças em jogadores dos serviços. Dentro de uma mesma chamada externa, um serviço lê o que uma chamada anterior a ele gravou. As mensagens que a chamada e os serviços dela enviam saem na ordem em que foram enviadas: quem envia uma mensagem e depois chama um serviço que envia outra entrega a sua primeiro.
+
+Desfazer uma chamada alcança o que ela pediu ao host, não o plugin do serviço em si: a memória dele, as linhas que registrou, o que tirou do próprio fluxo aleatório e as métricas ficam. Um serviço que guarda estado em memória o deriva dos dados salvos em vez de contar chamadas, assim uma chamada desfeita o deixa certo.
 
 Um serviço que falha ou tem uma falha grave desfaz o próprio trabalho e o que ele chamou, e quem o chamou recebe o status e continua. Uma falha grave conta para o serviço que a teve, nunca para quem o chamou, e falhas suficientes desativam o plugin do serviço como desativariam qualquer plugin. Um serviço WebAssembly que gera um trap continua quebrado: cada chamada seguinte a ele recebe `service_failed` e conta mais uma falha grave, até que falhas suficientes desativem o plugin dele e as chamadas recebam `stale_handle`.
 
@@ -82,11 +84,15 @@ Uma mudança que um serviço faz em um jogador, como um prefixo, é do plugin do
 
 Um plugin não pode chamar os próprios serviços, nem um plugin que já está rodando na cadeia de chamadas, incluindo quem chamou quem o chama. Uma cadeia de chamadas tem no máximo 4 de profundidade.
 
+As chamadas de um provedor `"mob_ai"` não podem chamar serviços: `service_call` a partir de uma retorna `denied`. Na chamada de um serviço, as ordens de mob `mob_navigate`, `mob_stop`, `mob_look_at` e `entity_set_velocity` retornam `wrong_phase`.
+
 ## Tempo {#time}
 
-Cada chamada a um serviço recebe o orçamento por tick do próprio serviço, separado do tempo que o plugin do serviço gasta nas próprias chamadas no tick. Um serviço que passa dele tem uma falha grave, como qualquer chamada que passa do orçamento.
+Cada chamada a um serviço recebe o orçamento por tick do próprio serviço, o `tick_ms` inteiro, separado do tempo que o plugin do serviço gasta nas próprias chamadas no tick. Um serviço que passa dele tem uma falha grave, como qualquer chamada que passa do orçamento.
 
-O tempo que um serviço leva é de quem o chama: conta para o orçamento de quem chama, exceto uma chamada em que o serviço tem uma falha grave, que é tempo do serviço, relatório incluído. Quando o tempo de quem chama acaba, uma chamada não começa, e uma chamada que termina depois disso é desfeita; nos dois casos quem chama recebe `budget_exceeded` e o serviço não tem culpa. Quem chama e continua além do próprio orçamento tem uma falha grave como sempre.
+O tempo que um serviço leva é de quem o chama: conta para o orçamento de quem chama, exceto uma chamada em que o serviço tem uma falha grave, que é tempo do serviço, relatório incluído. Quando quem chama tem menos de 1 ms sobrando, uma chamada não começa, e uma chamada que termina depois que o tempo de quem chama acaba é desfeita; nos dois casos quem chama recebe `budget_exceeded` e o serviço não tem culpa. Quem chama e continua além do próprio orçamento tem uma falha grave como sempre.
+
+Um serviço paga pelos serviços que chama. Um serviço nativo não recebe mais combustível do que sobra para quem o chama, menos 1 ms dele, então um serviço que esgota o que quem o chamou tinha para com `budget_exceeded` para quem chama e não tem culpa, onde quer que esteja na cadeia. Um serviço WebAssembly roda com o próprio orçamento, já que pará-lo antes geraria um trap; um que termina depois do tempo de quem o chama é desfeito como acima.
 
 ## Chamadas {#calls}
 
@@ -101,9 +107,9 @@ Com o que `service_call` falha:
 | Status | Quando |
 | --- | --- |
 | `stale_handle` | O plugin do serviço foi desativado ou descarregado depois da busca. |
-| `denied` | O serviço é do próprio chamador, ou o plugin dele já está rodando nesta cadeia de chamadas, ou a cadeia tem 4 chamadas de profundidade. |
+| `denied` | O serviço é do próprio chamador, o plugin dele já está rodando nesta cadeia de chamadas ou roda em um runtime diferente de nativo ou WebAssembly, a cadeia tem 4 chamadas de profundidade, ou quem chama é um provedor `"mob_ai"`. |
 | `service_failed` | O serviço entrou em pânico, gerou um trap, passou do próprio combustível ou tempo, ou respondeu com mais de 1 MiB. Nada do que ele fez permanece. Cada um desses casos conta uma falha grave para o serviço, exceto uma resposta acima de 1 MiB, que não conta nenhuma. |
-| `budget_exceeded` | O tempo de quem chama acabou antes de a chamada começar ou antes de ela terminar, ou o que o serviço mudou levaria as mudanças na fila de quem chama além do limite. Nada do que o serviço fez permanece, e o serviço não tem culpa. |
+| `budget_exceeded` | Quem chama tinha menos de 1 ms de tempo ou de combustível sobrando quando a chamada começou, o tempo dele acabou antes de a chamada terminar, o serviço parou no combustível que sobrava para quem o chamou, ou o que o serviço mudou levaria as mudanças na fila de quem chama além do limite. Nada do que o serviço fez permanece, e o serviço não tem culpa. |
 | `bad_argument` | `input` passa de 1 MiB. |
 | O status do próprio serviço | O serviço falhou com um status negativo, que quem chama recebe sem mudança. Nada do que ele fez permanece. |
 

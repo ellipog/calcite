@@ -130,6 +130,8 @@ tick-budget-ms = 20
 heap-mb = 512
 ```
 
+A plugin that exports services runs in other plugins' calls, and any plugin can call it. A call in which the service faults takes up to the service's tick budget and isn't charged to its caller, so a plugin can hold a tick up by that much through any service it reaches, until the service's faults disable it: with the defaults, about 5 times the service's budget per service per minute.
+
 Opening a prebuilt native library can run code before Calcite can inspect it. Only add a plugin ID to `trusted-plugins` if you trust its binary, whether loose or in a `.calcite` bundle. Use the manifest ID or, for a loose library without a manifest, the ID in the refusal message. Trusted plugins get every requested capability except `session_op`, which requires an explicit grant in `plugins/capabilities.toml`.
 
 For development, add only IDs whose source you trust to `trusted-source-plugins` (comma-separated). This permits `--safe-only` builds without granting extra host capabilities or allowing prebuilt libraries. It is not a sandbox: even a helper module can write files or stop the server. Source using `unsafe`, `extern`, C (`[c]`) or extra dependencies requires `trusted-plugins` instead.

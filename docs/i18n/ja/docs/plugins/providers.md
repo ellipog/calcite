@@ -107,6 +107,8 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 `sense` が失敗した、スキップされた、4 KiB を超えるデータを返した、またはその後に死んだモブは、そのティックに `act` を受けません。どちらの呼び出しでも `entity_snapshot` と `entities_in_box` はモブを読み取り、`random_u64` はバニラの乱数とは別の、プラグイン専用のストリームから値を引くので、記録は同じように再生されます。`plugins/overrides.toml` の `[mob_ai]` は、`"minecraft:zombie" = "homing"` のように種類をプラグインに指定します。使用中のプラグインが無効になると、次の取得がその種類を引き継ぐか、モブは元のゴールに戻ります。
 
+どちらの呼び出しからもサービスは呼び出せません：`service_call` は `denied` を返します。
+
 ## プロバイダー {#providers}
 
 各プロバイダーには、必要な機能が示されています。プラグインは機能に依存する前に `has_feature` で確認できます。

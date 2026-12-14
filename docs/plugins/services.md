@@ -74,7 +74,9 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 }
 ```
 
-A service runs inside its caller's call, in the caller's scope, and what it does becomes part of that call. When the outermost call succeeds, what every service it reached did stands with it. When that call fails or faults, all of it is undone: the services' data writes, messages, tasks and changes to players included. Within one outer call, a service reads what an earlier call to it wrote.
+A service runs inside its caller's call, in the caller's scope, and what it does becomes part of that call. When the outermost call succeeds, what every service it reached did stands with it. When that call fails or faults, all of it is undone: the services' data writes, messages, tasks and changes to players included. Within one outer call, a service reads what an earlier call to it wrote. The messages the call and its services send go out in the order they were sent: a caller that sends one message, then calls a service that sends another, delivers its own first.
+
+Undoing a call reaches what it asked the host to do, not the service plugin itself: its memory, the lines it logged, the draws from its random stream and its metrics stay. A service that keeps state in memory derives it from its stored data rather than counting calls, so an undone call leaves it right.
 
 A service that fails or faults undoes its own work and whatever it called, and its caller gets the status and carries on. A fault counts against the service that had it, never its caller, and enough of them disable the service's plugin as they would any plugin's. A WebAssembly service that traps stays broken: each later call to it gets `service_failed` and counts another fault, until enough of them disable its plugin and calls get `stale_handle`.
 
@@ -82,11 +84,15 @@ A change a service makes to a player, such as a prefix, is the service's plugin'
 
 A plugin can't call its own services, or a plugin already running in the chain of calls, its caller's caller included. A chain of calls goes at most 4 deep.
 
+A `"mob_ai"` provider's calls can't call services: `service_call` from one returns `denied`. In a service's call, the mob orders `mob_navigate`, `mob_stop`, `mob_look_at` and `entity_set_velocity` return `wrong_phase`.
+
 ## Time
 
-Each call to a service gets the service's own tick budget, apart from the time the service's plugin spends on its own calls in the tick. A service that runs past it faults, as any call that runs past its budget does.
+Each call to a service gets the service's own tick budget, the full `tick_ms`, separate from the time the service's plugin spends on its own calls in the tick. A service that runs past it faults, as any call that runs past its budget does.
 
-The time a service takes is its caller's: it counts against the caller's budget, except a call in which the service faults, which is the service's time, report included. When the caller's time is up, a call doesn't start, and a call that ends after it is undone; either way the caller gets `budget_exceeded` and the service isn't at fault. A caller that carries on past its budget faults as usual.
+The time a service takes is its caller's: it counts against the caller's budget, except a call in which the service faults, which is the service's time, report included. When the caller has under 1 ms left, a call doesn't start, and a call that ends after the caller's time is up is undone; either way the caller gets `budget_exceeded` and the service isn't at fault. A caller that carries on past its budget faults as usual.
+
+A service pays for the services it calls. A native service gets no more fuel than its caller has left, less 1 ms of it, so a service that runs out of what its caller had stops with `budget_exceeded` for the caller and isn't at fault, wherever it is in the chain. A WebAssembly service runs on its own budget, since stopping it short would trap it; one that ends after its caller's time is undone as above.
 
 ## Calls
 
@@ -101,9 +107,9 @@ What `service_call` fails with:
 | Status | When |
 | --- | --- |
 | `stale_handle` | The service's plugin was disabled or unloaded since the lookup. |
-| `denied` | The service is the caller's own, or its plugin is already running in this chain of calls, or the chain is 4 calls deep. |
+| `denied` | The service is the caller's own, its plugin is already running in this chain of calls or runs on another runtime than native or WebAssembly, the chain is 4 calls deep, or the caller is a `"mob_ai"` provider. |
 | `service_failed` | The service panicked, trapped, ran past its own fuel or time, or answered with more than 1 MiB. Nothing it did stands. Each of these counts a fault against the service, except an answer over 1 MiB, which counts none. |
-| `budget_exceeded` | The caller's time ran out before the call started or before it ended, or what the service changed would take the caller's queued changes past their limit. Nothing the service did stands, and the service isn't at fault. |
+| `budget_exceeded` | The caller had under 1 ms of time or fuel left when the call started, its time ran out before the call ended, the service stopped on the fuel its caller had left, or what the service changed would take the caller's queued changes past their limit. Nothing the service did stands, and the service isn't at fault. |
 | `bad_argument` | `input` is over 1 MiB. |
 | The service's own status | The service failed with a negative status, which the caller gets unchanged. Nothing it did stands. |
 

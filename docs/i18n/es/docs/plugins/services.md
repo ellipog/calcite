@@ -74,7 +74,9 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 }
 ```
 
-Un servicio se ejecuta dentro de la llamada de quien lo llama, en su ámbito, y lo que hace pasa a formar parte de esa llamada. Cuando la llamada más externa tiene éxito, lo que hizo cada servicio al que llegó se mantiene con ella. Cuando esa llamada falla o da un fallo grave, todo se deshace, incluidas las escrituras de datos, los mensajes, las tareas y los cambios a jugadores de los servicios. Dentro de una misma llamada externa, un servicio lee lo que escribió una llamada anterior a él.
+Un servicio se ejecuta dentro de la llamada de quien lo llama, en su ámbito, y lo que hace pasa a formar parte de esa llamada. Cuando la llamada más externa tiene éxito, lo que hizo cada servicio al que llegó se mantiene con ella. Cuando esa llamada falla o da un fallo grave, todo se deshace, incluidas las escrituras de datos, los mensajes, las tareas y los cambios a jugadores de los servicios. Dentro de una misma llamada externa, un servicio lee lo que escribió una llamada anterior a él. Los mensajes que envían la llamada y sus servicios salen en el orden en que se enviaron: quien envía un mensaje y luego llama a un servicio que envía otro entrega el suyo primero.
+
+Deshacer una llamada alcanza lo que pidió al host, no al plugin del servicio en sí: su memoria, las líneas que registró, lo que sacó de su flujo aleatorio y sus métricas se quedan. Un servicio que guarda estado en memoria lo deriva de sus datos guardados en lugar de contar llamadas, así una llamada deshecha lo deja correcto.
 
 Un servicio que falla o da un fallo grave deshace su propio trabajo y lo que llamó, y quien lo llamó recibe el estado y sigue. Un fallo grave cuenta para el servicio que lo tuvo, nunca para quien lo llamó, y suficientes de ellos desactivan el plugin del servicio como desactivarían cualquier plugin. Un servicio WebAssembly que provoca un trap queda roto: cada llamada posterior recibe `service_failed` y cuenta otro fallo grave, hasta que suficientes de ellos desactivan su plugin y las llamadas reciben `stale_handle`.
 
@@ -82,11 +84,15 @@ Un cambio que un servicio hace a un jugador, como un prefijo, es del plugin del 
 
 Un plugin no puede llamar a sus propios servicios, ni a un plugin que ya se está ejecutando en la cadena de llamadas, incluido quien llamó a quien lo llama. Una cadena de llamadas llega como mucho a 4 de profundidad.
 
+Las llamadas de un proveedor `"mob_ai"` no pueden llamar a servicios: `service_call` desde una devuelve `denied`. En la llamada de un servicio, las órdenes de mob `mob_navigate`, `mob_stop`, `mob_look_at` y `entity_set_velocity` devuelven `wrong_phase`.
+
 ## Tiempo {#time}
 
-Cada llamada a un servicio recibe el presupuesto de tick propio del servicio, aparte del tiempo que el plugin del servicio dedica a sus propias llamadas en el tick. Un servicio que lo supera da un fallo grave, como cualquier llamada que supera su presupuesto.
+Cada llamada a un servicio recibe el presupuesto de tick propio del servicio, el `tick_ms` completo, separado del tiempo que el plugin del servicio dedica a sus propias llamadas en el tick. Un servicio que lo supera da un fallo grave, como cualquier llamada que supera su presupuesto.
 
-El tiempo que tarda un servicio es de quien lo llama: cuenta para el presupuesto de quien llama, salvo una llamada en la que el servicio da un fallo grave, que es tiempo del servicio, informe incluido. Cuando se acaba el tiempo de quien llama, una llamada no empieza, y una llamada que termina después se deshace; en ambos casos quien llama recibe `budget_exceeded` y el servicio no tiene la culpa. Quien llama y sigue más allá de su presupuesto da un fallo grave como siempre.
+El tiempo que tarda un servicio es de quien lo llama: cuenta para el presupuesto de quien llama, salvo una llamada en la que el servicio da un fallo grave, que es tiempo del servicio, informe incluido. Cuando a quien llama le queda menos de 1 ms, una llamada no empieza, y una llamada que termina después de que se acabe el tiempo de quien llama se deshace; en ambos casos quien llama recibe `budget_exceeded` y el servicio no tiene la culpa. Quien llama y sigue más allá de su presupuesto da un fallo grave como siempre.
+
+Un servicio paga por los servicios a los que llama. Un servicio nativo no recibe más combustible del que le queda a quien lo llama, menos 1 ms de él, así que un servicio que agota lo que tenía quien lo llamó se detiene con `budget_exceeded` para quien llama y no tiene la culpa, esté donde esté en la cadena. Un servicio WebAssembly funciona con su propio presupuesto, ya que detenerlo antes provocaría un trap; uno que termina después del tiempo de quien lo llama se deshace como arriba.
 
 ## Llamadas {#calls}
 
@@ -101,9 +107,9 @@ Con qué falla `service_call`:
 | Estado | Cuándo |
 | --- | --- |
 | `stale_handle` | El plugin del servicio se desactivó o se descargó después de la búsqueda. |
-| `denied` | El servicio es de quien llama, o su plugin ya se está ejecutando en esta cadena de llamadas, o la cadena tiene 4 llamadas de profundidad. |
+| `denied` | El servicio es de quien llama, su plugin ya se está ejecutando en esta cadena de llamadas o funciona en un runtime distinto de nativo o WebAssembly, la cadena tiene 4 llamadas de profundidad, o quien llama es un proveedor `"mob_ai"`. |
 | `service_failed` | El servicio entró en pánico, provocó un trap, superó su propio combustible o tiempo, o respondió con más de 1 MiB. No se mantiene nada de lo que hizo. Cada uno de estos casos cuenta un fallo grave para el servicio, salvo una respuesta de más de 1 MiB, que no cuenta ninguno. |
-| `budget_exceeded` | El tiempo de quien llama se acabó antes de que la llamada empezara o antes de que terminara, o lo que cambió el servicio llevaría los cambios en cola de quien llama más allá de su límite. No se mantiene nada de lo que hizo el servicio, y el servicio no tiene la culpa. |
+| `budget_exceeded` | A quien llama le quedaba menos de 1 ms de tiempo o de combustible cuando empezó la llamada, su tiempo se acabó antes de que la llamada terminara, el servicio se detuvo con el combustible que le quedaba a quien lo llamó, o lo que cambió el servicio llevaría los cambios en cola de quien llama más allá de su límite. No se mantiene nada de lo que hizo el servicio, y el servicio no tiene la culpa. |
 | `bad_argument` | `input` supera 1 MiB. |
 | El estado propio del servicio | El servicio falló con un estado negativo, que quien llama recibe sin cambios. No se mantiene nada de lo que hizo. |
 

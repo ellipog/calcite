@@ -107,6 +107,8 @@ Each tick the provider gets two calls for every mob it claims:
 
 A mob whose `sense` fails, is skipped or returns more than 4 KiB, or that dies after it, gets no `act` that tick. In both calls `entity_snapshot` and `entities_in_box` read mobs, and `random_u64` draws from a stream of the plugin's own, apart from vanilla's randoms, so a recording replays the same. `[mob_ai]` in `plugins/overrides.toml` pins a type to a plugin, as `"minecraft:zombie" = "homing"`. When the plugin in use is disabled, the next claim takes the type over, or its mobs go back to their goals.
 
+Neither call can call a service: `service_call` returns `denied`.
+
 ## Providers
 
 Each provider names the feature it needs. A plugin can check a feature with `has_feature` before relying on it.

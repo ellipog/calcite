@@ -107,6 +107,8 @@ En cada tick el proveedor recibe dos llamadas por cada mob que reclama:
 
 Un mob cuyo `sense` falla, se omite o devuelve más de 4 KiB, o que muere después, no recibe `act` en ese tick. En ambas llamadas `entity_snapshot` y `entities_in_box` leen mobs, y `random_u64` saca valores de un flujo propio del plugin, aparte de los aleatorios de vanilla, así que una grabación se reproduce igual. `[mob_ai]` en `plugins/overrides.toml` fija un tipo a un plugin, como `"minecraft:zombie" = "homing"`. Cuando se desactiva el plugin en uso, la siguiente reclamación se queda con el tipo, o sus mobs vuelven a sus metas.
 
+Ninguna de las dos llamadas puede llamar a un servicio: `service_call` devuelve `denied`.
+
 ## Proveedores {#providers}
 
 Cada proveedor indica la característica que necesita. Un plugin puede comprobar una característica con `has_feature` antes de depender de ella.

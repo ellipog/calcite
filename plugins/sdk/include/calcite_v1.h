@@ -96,8 +96,8 @@ extern "C" {
 #define CALCITE_V1_STATUS_PENDING (-18)
 /* The host failed in a way the plugin can't fix. The host logs the details. */
 #define CALCITE_V1_STATUS_INTERNAL (-19)
-/* The service a `service_call` reached faulted: it panicked, trapped or ran past its own budget.
- * Nothing it did stands.
+/* The service a `service_call` reached panicked, trapped, ran past its own budget or answered over
+ * 1 MiB. Nothing it did stands.
  */
 #define CALCITE_V1_STATUS_SERVICE_FAILED (-20)
 

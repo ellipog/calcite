@@ -196,6 +196,9 @@ pub struct Call {
     writes: Pending? = none
     tasks: TaskBatch = TaskBatch {}
     messages: List<Message> = []
+    // Each message's place in its outermost call's sends, which the services it called share
+    // (CAL-1760): they go out in that order.
+    sent: List<u64> = []
     config: PluginConfig? = none
     commands: List<String> = []
     // For a service's call (CAL-1760), the slot of the outermost call it ran in.
@@ -238,6 +241,10 @@ pub struct ServiceHost {
     // The services' calls that returned within each outermost call, by its slot, in the order
     // they returned (CAL-1760). They end as it does, kept if it succeeds.
     nested: Map<u32, List<CtxToken>> = Map<u32, List<CtxToken>>()
+    // The next message's place among its outermost call's sends, and the kept services' messages
+    // that wait for that call to end, with their places and regions.
+    next_sent: u64 = 0
+    held: List<(u64, u32?, Message)> = []
 }
 
 // The region key the global phase's permission answers are cached under.
@@ -529,6 +536,13 @@ impl ServiceHost {
         return some(token)
     }
 
+    // Numbers the message the call `ctx` just staged, so it goes out in the order it was sent
+    // among its outermost call's and the services' that call called (CAL-1760).
+    fn mark_sent(mut self, ctx: CtxToken) {
+        self.next_sent += 1
+        self.calls[ctx.slot()].sent.push(self.next_sent)
+    }
+
     /// How many services' calls the outermost call of the live call `token` has kept so far, for
     /// `rewind`.
     pub fn service_mark(self, token: CtxToken) -> usize {
@@ -616,7 +630,17 @@ impl ServiceHost {
                 }
             }
             self.scheduler.accept(call.tasks, call.plugin, call.region, call.guarded_player)
-            for m in call.messages { self.post.send(call.region, m.copy()) }
+            if call.root != none {
+                // A kept service's messages wait for its outermost call, to go out in the order
+                // they were sent (CAL-1760).
+                for (k, m) in call.messages.enumerate() { self.held.push((call.sent[k], call.region, m.copy())) }
+            } else {
+                var out = List<(u64, u32?, Message)>()
+                while let h = self.held.pop() { out.push(h) }
+                for (k, m) in call.messages.enumerate() { out.push((call.sent[k], call.region, m.copy())) }
+                out.sort_by(|a, b| a.0.cmp(b.0))
+                for (_, region, m) in out { self.post.send(region, m.copy()) }
+            }
             self.console.extend(call.commands.copy())
             if let config = call.config.take() {
                 if not self.files.replay and config.generation() != self.plugins[call.plugin].config.generation() {
@@ -1185,6 +1209,7 @@ impl HostV1 for ServiceHost {
         }
         let plugin = self.plugin_of(ctx)
         self.calls[ctx.slot()].messages.push(Message { plugin: plugin.copy(), from_plugin: plugin, target: to, channel: channel, payload: payload.copy(), flags: flags })
+        self.mark_sent(ctx)
         return STATUS_OK
     }
 
@@ -1197,6 +1222,7 @@ impl HostV1 for ServiceHost {
         }
         let from = self.plugin_of(ctx)
         self.calls[ctx.slot()].messages.push(Message { plugin: plugin.copy(), from_plugin: from, target: Target.Global, channel: channel, payload: payload.copy(), flags: 0 })
+        self.mark_sent(ctx)
         return STATUS_OK
     }
 

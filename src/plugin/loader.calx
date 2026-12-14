@@ -39,7 +39,7 @@ import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.host.{PermissionSubject, services_at}
 import plugin.host.{MAX_SERVICE_BYTES, Routed, ServiceRouter}
-import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_PLUGIN_EVENTS, FEATURE_SERVICES, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
+import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u64_le}
@@ -47,7 +47,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, log_lines, ordered_players}
-import plugin.isolation.{Budget, Clocked, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, StageAccount, StageReport, StageSettled, WorkerScope, clock_ns, own_ns, set_clock, set_table}
+import plugin.isolation.{Budget, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, StageAccount, StageReport, StageSettled, WorkerScope, clock_ns, own_ns, routed_clock, set_clock, set_table}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.abi_v1.{FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
@@ -918,6 +918,14 @@ fn plugin_output(p: Plugin) -> List<u8> {
 // its own store with its own 512 KiB stack on the tick thread's 8 MiB.
 const MAX_SERVICE_DEPTH: u32 = 4
 
+// What a caller keeps of its time and fuel when it calls a service, to go on with once the call
+// returns (CAL-1760): a caller with less left is refused, and the service runs on the rest.
+const SERVICE_RESERVE_MS: i64 = 1
+
+// The fuel the thread's call has left, -1 where it has no budget: in a host function, the calling
+// plugin's (calx_rt.h).
+extern "C" fn cx_fuel_left() -> i64
+
 // A plugin lent to a service frame, with its place in the load order.
 struct Lent {
     slot: usize
@@ -973,19 +981,32 @@ impl ServiceRouter for Router {
             unsafe { _ = frame.into_ptr() }
             return Routed { status: STATUS_STALE_HANDLE }
         }
-        // The caller's time: spent, nothing runs for it. The service gets its own per-call
-        // budget, and the services it calls get no more than the caller has left.
+        // A mob AI provider's call gets no services: their outcomes go by the clock, which a
+        // replay of the mob's tick doesn't record.
+        if frame.value.bindings.mob != none {
+            unsafe { _ = frame.into_ptr() }
+            return Routed { status: STATUS_DENIED }
+        }
+        // The caller keeps a reserve of its time and fuel to go on with: with less left, nothing
+        // runs for it. The service gets its own per-call budget, but no more than the caller has
+        // left past that reserve, in time and in fuel.
+        let reserve_ns = u64.wrap(SERVICE_RESERVE_MS) * 1000000
         let deadline = frame.value.deadline_ns
         let begun_at = charged_ns(frame.value)
-        if begun_at >= deadline {
+        let fuel_left = unsafe { cx_fuel_left() }
+        let reserve_fuel = SERVICE_RESERVE_MS * FUEL_PER_MS
+        if begun_at >= deadline or deadline - begun_at <= reserve_ns or (fuel_left >= 0 and fuel_left <= reserve_fuel) {
             unsafe { _ = frame.into_ptr() }
             return Routed { status: STATUS_BUDGET_EXCEEDED }
         }
         var lent = frame.value.plugins.remove(k)
-        let cap = lent.plugin.guard.left_ns(Budget.Service)
-        frame.value.deadline_ns = if cap < deadline - begun_at { begun_at + cap } else { deadline }
+        let budget_ns = lent.plugin.guard.left_ns(Budget.Service)
+        let until = deadline - reserve_ns
+        frame.value.deadline_ns = if budget_ns < until - begun_at { begun_at + budget_ns } else { until }
         frame.value.depth += 1
         var b = frame.value.bindings.copy()
+        b.service_fuel = if fuel_left >= 0 { fuel_left - reserve_fuel } else { -1 }
+        b.serving = true
         // Release the frame before the service runs: its own calls take it again.
         unsafe { _ = frame.into_ptr() }
         let clock = b.service_clock
@@ -1009,11 +1030,16 @@ impl ServiceRouter for Router {
             b.router = some(Router { at: self.at })
             var runtimes = List<dyn Runtime>()
             let held = clock_ns(clock)
+            let routed_held = clock_ns(routed_clock(clock))
             let called = unsafe { Instant.now() }
             let out = invoke(mut lent.plugin, mut runtimes, b, String("service"), Entry.Call, scope, false, Budget.Service, CALL_KIND_SERVICE, service.raw, given, false)
+            let took = unsafe { Instant.now() }.nanos_since(called)
             // A call that faulted, its capture and report included, is the service's time, not its
             // callers': with what its own services added, the clock gains all of it.
-            if out.fault != none { set_clock(clock, held + unsafe { Instant.now() }.nanos_since(called)) }
+            if out.fault != none { set_clock(clock, held + took) }
+            // Every call's time, its own services' included once, which a calling service's own
+            // time leaves out.
+            set_clock(routed_clock(clock), routed_held + took)
             var kept = out.fault == none and out.status != none and out.code() >= 0
             routed.status = if out.outer { STATUS_BUDGET_EXCEEDED } else if out.fault != none or out.status == none { STATUS_SERVICE_FAILED } else { out.code() }
             if kept {
@@ -1441,7 +1467,7 @@ impl PluginHost {
     fn load<T: IoTape>(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, tape: mut T, before_packs: bool = false) -> PluginHost {
         let began = unsafe { Instant.now() }
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
-        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS)
+        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
@@ -2749,8 +2775,9 @@ impl PluginHost {
         for k in 0..others.len() {
             others[k].slot = if k >= i { k + 1 } else { k }
         }
-        // The time of service calls that faulted, kept out of each caller's own (CAL-1760).
-        var clock: [u64; 1] = [0]
+        // The time of service calls that faulted, kept out of each caller's own, then that of every
+        // service call, kept out of a calling service's own (CAL-1760).
+        var clock: [u64; 2] = [0, 0]
         self.bindings.service_clock = unsafe { u64(clock.as_mut_ptr().addr()) }
         let left = caller.guard.left_ns(budget)
         let lent = ServiceFrame { plugins: others, bindings: self.bindings.copy(), epoch: unsafe { Instant.now() }, deadline_ns: left }
@@ -3307,6 +3334,9 @@ fn invoke_wasm(wasm: mut WasmPlugin, api: mut (dyn HostV1)?, entry: Entry, call:
 
 fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool = true) -> Outcome {
     let status_faults = entry == Entry.Call and statuses_fault
+    // A service's own time leaves out every service it calls; any other call's, only those that
+    // faulted (CAL-1760).
+    let clock = if budget == Budget.Service { routed_clock(bindings.service_clock) } else { bindings.service_clock }
     return match mut p.backend {
         Backend.Native(lib) => {
             let state = lib.attach(bindings)
@@ -3327,7 +3357,7 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
                 },
                 Entry.Call => {
                     let at = lib.call_entry()
-                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, clock: bindings.service_clock)
+                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, clock: clock, cap: if budget == Budget.Service { bindings.service_fuel } else { -1 })
                 },
             }
             lib.end(load and out.fault == none and out.code() >= 0)
@@ -3338,14 +3368,17 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
             if ms <= 0 {
                 return Outcome { status: none, fault: none, micros: 0 }
             }
+            // A WASM service runs on its own budget only: a trap poisons its instance, so the host
+            // never stops one for its caller's sake, and drops a call that ends past its caller's
+            // time instead (CAL-1760).
             let state = host.attach(bindings)
             let ctx = host.begin(scope, load, input)
             var api: (dyn HostV1)? = some(host.wasm_host())
             push_plugin_context(p.manifest.id, handler)
             let start = unsafe { Instant.now() }
-            let nested = clock_ns(bindings.service_clock)
+            let nested = clock_ns(clock)
             wasm.limits.tick_ms = u32.wrap(ms)
-            wasm.limits.clock = bindings.service_clock
+            wasm.limits.clock = clock
             let call = EndpointCall { ctx: ctx, kind: kind, target: subject, input_len: u32.wrap(input.len()) }
             var returned: i32? = none
             var stop: Stop? = none
@@ -3361,7 +3394,7 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
             }
             let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
             wasm.limits.clock = 0
-            let ns = own_ns(unsafe { Instant.now() }.nanos_since(start), bindings.service_clock, nested)
+            let ns = own_ns(unsafe { Instant.now() }.nanos_since(start), clock, nested)
             pop_context()
             var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns)
             host.end(load and out.fault == none and out.code() >= 0)
