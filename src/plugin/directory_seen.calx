@@ -1,0 +1,192 @@
+/// What a server last trusted of each plugin directory, kept on disk so a restart never takes an
+/// older key list or index than it had seen (CAL-1928).
+///
+/// Each directory has its own file in the folder the caller names, written whole or not at all
+/// (a temporary file, synced, then a synced rename). `accept_index` saves the new state before it
+/// gives back the index, so nothing acts on an index whose state isn't saved. A file that can't
+/// be read as one this wrote fails, and never reads as nothing seen, which would let an older
+/// index back in.
+module plugin.directory_seen
+
+import directory.blobs.{write_whole}
+import plugin.directory_canonical.{parse_strict}
+import plugin.directory_index.{Directory, Index, IndexProblem, Seen, verify_text}
+import std.bytes.{from_hex, hex}
+import std.fs.{FsError, Kind, kind, metadata, read_text, try_lock}
+import std.hash.{sha256}
+import std.json.{Json}
+
+// Far more than a saved state takes, so a larger file isn't one this wrote.
+const SEEN_BYTES_MAX: u64 = 4096
+// JSON integers above 2^53 - 1 aren't exact everywhere.
+const SEQUENCE_MAX: i64 = 9007199254740991
+
+/// Why the saved state couldn't be read or written.
+pub enum SeenError {
+    Files(FsError)
+    /// The file isn't a state this wrote for the directory: what's wrong with it.
+    Damaged(String)
+    /// Another caller is checking an index for the directory now.
+    Busy
+}
+
+impl From<FsError> for SeenError {
+    fn from(value: own FsError) -> SeenError {
+        return SeenError.Files(value)
+    }
+}
+
+impl SeenError {
+    /// In English, for tests. Operators get the translated line the updater picks.
+    pub fn describe(self) -> String {
+        return match self {
+            SeenError.Files(e) => "files: {e}",
+            SeenError.Damaged(why) => why.copy(),
+            SeenError.Busy => String("another caller is checking an index for the directory"),
+        }
+    }
+}
+
+/// Why `accept_index` took no index.
+pub enum Refusal {
+    /// The key list and index weren't trusted.
+    Untrusted(IndexProblem)
+    /// The saved state couldn't be read or written.
+    State(SeenError)
+}
+
+/// The file in `dir` that holds what was seen of the directory `id`. Its name is the SHA-256 of
+/// the ID, so any ID names one file and no ID reaches outside `dir`.
+pub fn seen_file(dir: String, id: String) -> String {
+    return "{dir}/{hex(sha256(id.to_bytes()))}.seen.json"
+}
+
+fn damaged(why: str) -> SeenError {
+    return SeenError.Damaged(String(why))
+}
+
+fn count(doc: Json, name: str) -> i64 ! SeenError {
+    let value = doc.get(String(name)) else fail damaged("a member is missing")
+    let Json.Int(n) = value else fail damaged("a sequence isn't an integer")
+    if n < 0 or n > SEQUENCE_MAX {
+        fail damaged("a sequence is out of range")
+    }
+    return n
+}
+
+// A SHA-256 or public key as 64 lowercase hex digits, or "" when `empty` allows it.
+fn hex64(doc: Json, name: str, empty: bool) -> String ! SeenError {
+    let value = doc.get(String(name)) else fail damaged("a member is missing")
+    let text = value.as_str() else fail damaged("a hash isn't text")
+    if text.is_empty() and empty {
+        return text.copy()
+    }
+    let bytes = from_hex(text.copy()) else fail damaged("a hash isn't hex")
+    if bytes.len() != 32 or hex(bytes) != text {
+        fail damaged("a hash isn't 64 lowercase hex digits")
+    }
+    return text.copy()
+}
+
+/// What was seen of the directory `id`, or nothing seen when it has no file yet.
+pub fn load_seen(dir: String, id: String) -> Seen ! SeenError {
+    let path = seen_file(dir, id)
+    let found = try kind(path.copy()) else return Seen {}
+    if found != Kind.File {
+        fail damaged("the state isn't a file")
+    }
+    if (try metadata(path.copy())).size > SEEN_BYTES_MAX {
+        fail damaged("the state is too long")
+    }
+    let text = try read_text(path) else fail damaged("the state isn't UTF-8")
+    let doc = match parse_strict(text) {
+        ok(d) => d,
+        err(e) => fail SeenError.Damaged("the state isn't JSON: {e}"),
+    }
+    let Json.Object(members) = doc.copy() else fail damaged("the state isn't an object")
+    let names = ["schema_version", "directory", "keys", "keys_sha256", "index", "index_sha256", "index_key"]
+    if members.len() != names.len() {
+        fail damaged("the state has other members")
+    }
+    for name in names {
+        if not members.contains(String(name)) {
+            fail damaged("the state has other members")
+        }
+    }
+    if doc.get(String("schema_version")) != some(Json.Int(1)) {
+        fail damaged("the state isn't version 1")
+    }
+    if doc.get(String("directory")) != some(Json.Str(id.copy())) {
+        fail damaged("the state is another directory's")
+    }
+    let keys = try count(doc, "keys")
+    let index = try count(doc, "index")
+    let seen = Seen {
+        keys: keys,
+        keys_sha256: try hex64(doc, "keys_sha256", keys == 0),
+        index: index,
+        index_sha256: try hex64(doc, "index_sha256", index == 0),
+        index_key: try hex64(doc, "index_key", index == 0),
+    }
+    if (keys == 0) != seen.keys_sha256.is_empty() or (index == 0) != seen.index_sha256.is_empty() or (index == 0) != seen.index_key.is_empty() {
+        fail damaged("the state's sequences and hashes disagree")
+    }
+    return seen
+}
+
+/// Saves `seen` as what was seen of the directory `id`, in one atomic write. It takes no lock:
+/// `accept_index` is the one caller that may run beside another.
+pub fn save_seen(dir: String, id: String, seen: Seen) ! SeenError {
+    var doc = LinkedMap<String, Json>()
+    doc.insert(String("schema_version"), Json.Int(1))
+    doc.insert(String("directory"), Json.Str(id.copy()))
+    doc.insert(String("keys"), Json.Int(seen.keys))
+    doc.insert(String("keys_sha256"), Json.Str(seen.keys_sha256.copy()))
+    doc.insert(String("index"), Json.Int(seen.index))
+    doc.insert(String("index_sha256"), Json.Str(seen.index_sha256.copy()))
+    doc.insert(String("index_key"), Json.Str(seen.index_key.copy()))
+    let path = seen_file(dir, id)
+    try write_whole("{path}.part", path, "{Json.Object(doc)}\n".to_bytes())
+}
+
+/// The lock `accept_index` holds on the directory `id`'s state in `dir`.
+pub fn seen_lock(dir: String, id: String) -> String {
+    return "{seen_file(dir, id)}.lock"
+}
+
+/// The index in `index`, checked by `verify_text` against what was saved for `directory` in
+/// `dir`, once the new state is saved there. Act on an index only through this. It holds the
+/// directory's lock throughout, so two callers can't both pass the check on one saved state.
+pub fn accept_index(dir: String, directory: Directory, keys: String, index: String, now: i64) -> Index ! Refusal {
+    let lock = match try_lock(seen_lock(dir.copy(), directory.id.copy()), []) {
+        ok(some(held)) => held,
+        ok(none) => fail Refusal.State(SeenError.Busy),
+        err(e) => fail Refusal.State(SeenError.Files(e)),
+    }
+    let trusted = match accept_locked(dir, directory, keys, index, now) {
+        ok(i) => i,
+        err(r) => {
+            if let err(_) = lock.release() {}
+            fail r
+        },
+    }
+    if let err(e) = lock.release() {
+        fail Refusal.State(SeenError.Files(e))
+    }
+    return trusted
+}
+
+fn accept_locked(dir: String, directory: Directory, keys: String, index: String, now: i64) -> Index ! Refusal {
+    let seen = match load_seen(dir.copy(), directory.id.copy()) {
+        ok(s) => s,
+        err(e) => fail Refusal.State(e),
+    }
+    let trusted = match verify_text(directory.copy(), keys, index, now, seen) {
+        ok(i) => i,
+        err(p) => fail Refusal.Untrusted(p),
+    }
+    if let err(e) = save_seen(dir, directory.id.copy(), trusted.seen.copy()) {
+        fail Refusal.State(e)
+    }
+    return trusted
+}
