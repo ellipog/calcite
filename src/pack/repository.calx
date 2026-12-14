@@ -27,6 +27,7 @@ import protocol.wire.{DecodeError, Reader, Writer}
 import std.zip.{Zip}
 import server.log.{Entry}
 import std.fs.{FsError, Kind, is_file, kind, make_dir_all, metadata, read, read_link, real_path, separator}
+import std.path.{parent_dir}
 import std.hash.{Algorithm, Digest}
 import storage.level.{DataPacks, VANILLA_FEATURES, feature_ids, feature_names}
 import storage.symlinks.{AllowList, Forbidden, WalkError, forbidden_links, listed, refusal, resolve}
@@ -775,32 +776,97 @@ pub fn missing_flags(allowed: u32, requested: u32) -> String {
     return out
 }
 
+/// Ensures `setup.datapacks` exists when `setup.make` is set, as `world_packs` does.
+/// Returns `false` if creating or accessing it fails so the caller falls through to `discover`.
+pub fn ensure_datapacks(setup: Setup) -> bool {
+    if not setup.make {
+        return true
+    }
+    match kind(setup.datapacks) {
+        ok(some(Kind.Dir)) => return true,
+        ok(none) => {
+            let made = match real_path(setup.datapacks) {
+                ok(real) => real,
+                err(_) => setup.datapacks.copy(),
+            }
+            return match make_dir_all(made) {
+                ok => true,
+                err(_) => false,
+            }
+        },
+        _ => return false,
+    }
+}
+
+// Whether `setup` with an empty world `datapacks` folder and no plugins selects only vanilla's
+// built-in pack with default vanilla features and no selection warnings, whether starting a new
+// world (`setup.init`) or reopening a saved world whose inactive feature packs are listed in
+// `setup.config.disabled`.
+fn is_vanilla_default(setup: Setup) -> bool {
+    if setup.safe or not setup.plugins.is_empty() {
+        return false
+    }
+    if setup.config.enabled.len() != 1 or setup.config.enabled[0] != "vanilla" {
+        return false
+    }
+    if setup.config.disabled.contains(String("vanilla")) {
+        return false
+    }
+    return setup.init or setup.features == VANILLA_FEATURES
+}
+
 /// What the packs `setup` picks are made from, as a SHA-256 in hex: the setup, and the name, kind,
 /// size and time of each thing in the world's `datapacks` folder, walked, which the boot cache
-/// is keyed by (D190). `none` if the folder has a link in it, or something in it can't be read,
-/// or if it's missing and about to be made, so the packs aren't cached.
+/// is keyed by (D190). A missing `datapacks` folder fingerprints identically to an empty one so a
+/// new world without `world/datapacks` yet reuses the boot cache (CAL-1764). `none` if the folder
+/// has a link in it, isn't a directory, or something in it can't be read, so the packs aren't
+/// cached.
 pub fn fingerprint(setup: Setup) -> String? {
     var d = Digest.new(Algorithm.Sha256)
-    d.add_text("{setup.datapacks.len()}:{setup.datapacks}{setup.make}/{setup.safe}/{setup.init}/{setup.features}/")
+    var world_empty = false
+    var world_stamp = Digest.new(Algorithm.Sha256)
+    match kind(setup.datapacks) {
+        ok(none) => {
+            if let p = parent_dir(setup.datapacks) {
+                match kind(p) {
+                    ok(none) | ok(some(Kind.Dir)) => {},
+                    _ => return none,
+                }
+            }
+            world_empty = true
+        },
+        ok(some(Kind.Dir)) => {
+            let names = match listed(setup.datapacks) {
+                ok(n) => n,
+                err(_) => return none,
+            }
+            if names.is_empty() {
+                world_empty = true
+            } else if not stamp_names(mut world_stamp, setup.datapacks, names, 0) {
+                return none
+            }
+        },
+        _ => return none,
+    }
+    if world_empty and is_vanilla_default(setup) {
+        d.add_text("vanilla-default-v1")
+        return some(hex(d.finish()))
+    }
+    d.add_text("full-v2:")
+    if not world_empty {
+        d.add_text("{setup.datapacks.len()}:{setup.datapacks}")
+    }
+    d.add_text("{setup.safe}/{setup.init}/{setup.features}/")
     for list in [setup.config.enabled.copy(), setup.config.disabled.copy()] {
         d.add_text("{list.len()}[")
         for id in list {
             d.add_text("{id.len()}:{id}")
         }
     }
-    match kind(setup.datapacks) {
-        ok(none) => {
-            if setup.make {
-                return none
-            }
-            d.add_text("missing")
-        },
-        ok(some(Kind.Dir)) => {
-            if not stamp(mut d, setup.datapacks, 0) {
-                return none
-            }
-        },
-        _ => return none,
+    if world_empty {
+        d.add_text("empty")
+    } else {
+        d.add_text(hex(world_stamp.finish()))
     }
     for p in setup.plugins {
         d.add_text("plugin-v2 {p.plugin.len()}:{p.plugin}{p.root.len()}:{p.root}")
@@ -861,6 +927,10 @@ fn stamp(d: mut Digest, dir: String, depth: usize) -> bool {
         ok(n) => n,
         err(_) => return false,
     }
+    return stamp_names(mut d, dir, names, depth)
+}
+
+fn stamp_names(d: mut Digest, dir: String, names: List<String>, depth: usize) -> bool {
     d.add_text("{names.len()}[")
     for name in names {
         let path = resolve(dir, name)

@@ -5,13 +5,17 @@ module test.boot
 import chat.chat_type.{Decoration, Parameter}
 import chat.component.{Component}
 import chat.language.{Language}
+import pack.pin.{data_sha256}
+import pack.repository.{PluginPack, Setup, ensure_datapacks, fingerprint}
 import pack.resources.{KnownPack}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag}
 import resources.identifier.{Identifier}
-import server.boot.{Boot, decode, encode}
+import server.boot.{Boot, cache_key, cache_key_with, decode, encode, load_boot, save_boot}
 import server.log.{Entry, Level, Look}
-import storage.level.{DataPacks}
+import std.build.{build_id}
+import std.fs.{is_dir, make_dir_all, make_link, remove_dir_all, remove_file, separator, temp_dir, write}
+import storage.level.{DataPacks, VANILLA_FEATURES}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -105,6 +109,153 @@ fn show(b: Boot) -> String {
     return out
 }
 
+fn new_world_cache_and_invalidation() {
+    let root = temp_dir()!
+    let sep = separator()
+    let cache_file = "{root}{sep}cache{sep}boot.bin"
+    let saved_dp = "{root}{sep}saved_world{sep}datapacks"
+    make_dir_all(saved_dp)!
+    let boot = sample()
+    let want_shown = show(boot)
+
+    // Save boot cache from an existing world whose datapacks folder exists and is empty.
+    let saved_setup = Setup {
+        datapacks: saved_dp.copy(),
+        make: true,
+        safe: false,
+        init: false,
+        config: DataPacks { enabled: ["vanilla"], disabled: ["minecart_improvements", "redstone_experiments", "trade_rebalance"] },
+        features: VANILLA_FEATURES,
+    }
+    let saved_fp = fingerprint(saved_setup)!
+    let saved_key = cache_key(saved_fp.copy())
+    save_boot(cache_file.copy(), saved_key.copy(), boot)!
+
+    // A brand-new world with no world/datapacks directory yet hits the saved boot cache.
+    let new_dp = "{root}{sep}new_world{sep}datapacks"
+    check("{is_dir(new_dp)}", "false")
+    let new_setup = Setup {
+        datapacks: new_dp.copy(),
+        make: true,
+        safe: false,
+        init: true,
+        config: DataPacks { enabled: ["vanilla"], disabled: [""] },
+        features: VANILLA_FEATURES,
+    }
+    let new_fp = fingerprint(new_setup)!
+    check(new_fp.copy(), saved_fp.copy())
+    match load_boot(cache_file.copy(), cache_key(new_fp.copy())) {
+        some(hit) => check(show(hit), want_shown.copy()),
+        none => panic("new world without datapacks folder missed the boot cache"),
+    }
+    // Ensuring the datapacks directory creates it on disk without changing the cache key.
+    check("{ensure_datapacks(new_setup)}", "true")
+    check("{is_dir(new_dp)}", "true")
+    check(fingerprint(new_setup)!, saved_fp.copy())
+
+    // Different Calcite build refuses the cache.
+    let other_build = cache_key_with(String("different-build-id"), data_sha256(), saved_fp.copy())
+    check("{load_boot(cache_file.copy(), other_build) == none}", "true")
+
+    // Different vanilla jar / pinned data refuses the cache.
+    let other_jar = cache_key_with(build_id(), String("0000000000000000000000000000000000000000000000000000000000000000"), saved_fp.copy())
+    check("{load_boot(cache_file.copy(), other_jar) == none}", "true")
+
+    // Changed settings that affect cached boot data refuse the cache.
+    var safe_setup = new_setup.copy()
+    safe_setup.safe = true
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(safe_setup)!)) == none}", "true")
+
+    var extra_enabled = new_setup.copy()
+    extra_enabled.config.enabled = ["vanilla", "trade_rebalance"]
+    let feat_init_fp = fingerprint(extra_enabled)!
+    check("{load_boot(cache_file.copy(), cache_key(feat_init_fp.copy())) == none}", "true")
+
+    // `init=true` vs `init=false` with non-vanilla enabled pack must not share a cache entry.
+    var extra_enabled_saved = extra_enabled.copy()
+    extra_enabled_saved.init = false
+    let feat_saved_fp = fingerprint(extra_enabled_saved)!
+    save_boot(cache_file.copy(), cache_key(feat_init_fp), sample())!
+    check("{load_boot(cache_file.copy(), cache_key(feat_saved_fp)) == none}", "true")
+    save_boot(cache_file.copy(), saved_key.copy(), sample())!
+
+    var empty_enabled = new_setup.copy()
+    empty_enabled.config.enabled = [""]
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(empty_enabled)!)) == none}", "true")
+
+    var disabled_vanilla = new_setup.copy()
+    disabled_vanilla.config.disabled = ["vanilla"]
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(disabled_vanilla)!)) == none}", "true")
+
+    var extra_features = saved_setup.copy()
+    extra_features.features = 3
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(extra_features)!)) == none}", "true")
+
+    var no_features = saved_setup.copy()
+    no_features.features = 0
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(no_features)!)) == none}", "true")
+
+    // Adding a datapack refuses the vanilla cache.
+    let pack_dir = "{new_dp}{sep}custom{sep}data{sep}custom{sep}recipe"
+    make_dir_all(pack_dir)!
+    write("{new_dp}{sep}custom{sep}pack.mcmeta", #"{"pack":{"description":"custom","min_format":129,"max_format":129}}"#.to_bytes())!
+    let recipe_file = "{pack_dir}{sep}stick.json"
+    write(recipe_file.copy(), #"{"type":"minecraft:crafting_shapeless"}"#.to_bytes())!
+    let with_pack_fp = fingerprint(new_setup)!
+    check("{load_boot(cache_file.copy(), cache_key(with_pack_fp.copy())) == none}", "true")
+
+    // Save cache with the datapack, then editing it refuses the cache.
+    save_boot(cache_file.copy(), cache_key(with_pack_fp.copy()), sample())!
+    check("{load_boot(cache_file.copy(), cache_key(with_pack_fp.copy())) != none}", "true")
+    write(recipe_file.copy(), #"{"type":"minecraft:crafting_shapeless","category":"misc"}"#.to_bytes())!
+    let edited_fp = fingerprint(new_setup)!
+    check("{load_boot(cache_file.copy(), cache_key(edited_fp.copy())) == none}", "true")
+
+    // Save cache with the edited datapack, then removing the datapack refuses that cache.
+    save_boot(cache_file.copy(), cache_key(edited_fp.copy()), sample())!
+    remove_dir_all("{new_dp}{sep}custom")!
+    let after_remove_fp = fingerprint(new_setup)!
+    check("{load_boot(cache_file.copy(), cache_key(after_remove_fp.copy())) == none}", "true")
+    // Removing the datapack returns to the canonical vanilla default fingerprint.
+    check(after_remove_fp, saved_fp.copy())
+
+    // Adding a zip pack and removing it invalidates.
+    save_boot(cache_file.copy(), saved_key.copy(), sample())!
+    let zip_path = "{new_dp}{sep}extra.zip"
+    write(zip_path.copy(), "PK".to_bytes())!
+    let with_zip_fp = fingerprint(new_setup)!
+    check("{load_boot(cache_file.copy(), cache_key(with_zip_fp.copy())) == none}", "true")
+    save_boot(cache_file.copy(), cache_key(with_zip_fp), sample())!
+    remove_file(zip_path)!
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(new_setup)!)) == none}", "true")
+
+    // Adding, editing, and removing a plugin pack refuses the cache.
+    save_boot(cache_file.copy(), saved_key.copy(), sample())!
+    let plugin_root = "{root}{sep}plugins{sep}sample"
+    make_dir_all("{plugin_root}{sep}data{sep}sample{sep}tags")!
+    write("{plugin_root}{sep}data{sep}sample{sep}tags{sep}a.json", #"{}"#.to_bytes())!
+    var with_plugin = new_setup.copy()
+    with_plugin.plugins = [PluginPack { plugin: String("sample"), root: plugin_root.copy() }]
+    let plugin_fp = fingerprint(with_plugin)!
+    check("{load_boot(cache_file.copy(), cache_key(plugin_fp.copy())) == none}", "true")
+    save_boot(cache_file.copy(), cache_key(plugin_fp), sample())!
+    write("{plugin_root}{sep}data{sep}sample{sep}tags{sep}a.json", #"{"values":[]}"#.to_bytes())!
+    let plugin_edited_fp = fingerprint(with_plugin)!
+    check("{load_boot(cache_file.copy(), cache_key(plugin_edited_fp.copy())) == none}", "true")
+    save_boot(cache_file.copy(), cache_key(plugin_edited_fp), sample())!
+    remove_dir_all(plugin_root)!
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(with_plugin)!)) == none}", "true")
+
+    // Symlink inside datapacks refuses caching altogether (`fingerprint == none`).
+    let outside = "{root}{sep}outside"
+    make_dir_all(outside)!
+    if let ok = make_link(outside, "{new_dp}{sep}linked") {
+        check("{fingerprint(new_setup) == none}", "true")
+    }
+
+    remove_dir_all(root)!
+}
+
 pub fn main() {
     let boot = sample()
     let bytes = encode(boot, String("build data"))
@@ -150,5 +301,6 @@ pub fn main() {
         },
         none => panic("the rich boot cache didn't match"),
     }
+    new_world_cache_and_invalidation()
     println("ok")
 }
