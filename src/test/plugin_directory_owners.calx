@@ -287,16 +287,50 @@ fn rotated() {
     remove_dir_all(dir)!
 }
 
-// Records signed by a key from `OnlineKey.of` have no key list, so they're never trusted.
+// A key with no key list, as `OnlineKey.of` makes one, signs no hand-over, and a record kept with
+// no key list is never trusted (CAL-2027).
 fn unlisted_records() {
     let dir = temp_dir()!
-    let store = DirectoryStore.open(dir)!
-    let first = staged(store, bundle("sample", "1.0.0", "alice"), alice())
-    check(decided(store, first, Decision.ManuallyApproved), "first approval")
+    let (store, signer) = owned(dir.copy())
     check(store.offer_handover("sample", alice(), bob(), NOW)!, "an offer")
-    check(store.accept_handover("sample", bob(), unlisted(7, "online-1"), NOW + 10)!, "taken with a key from OnlineKey.of")
-    check(store.owner("sample")! == some(bob()), "the ID moved")
-    check(chain(store, [root(1)]) == none, "a record with no key list")
+    match store.accept_handover("sample", bob(), unlisted(7, "online-1"), NOW + 10) {
+        err(StoreError.Signing(why)) => says(why, "no key list", "taken with a key from OnlineKey.of"),
+        _ => panic("a hand-over taken with a key from OnlineKey.of"),
+    }
+    match store.force_handover("sample", carol(), ForcedReason.BadFaith, admin(), unlisted(7, "online-1"), NOW + 10) {
+        err(StoreError.Signing(why)) => says(why, "no key list", "forced with a key from OnlineKey.of"),
+        _ => panic("a hand-over forced with a key from OnlineKey.of"),
+    }
+    check(store.owner("sample")! == some(alice()), "nothing moved")
+    check(store.accept_handover("sample", bob(), signer, NOW + 10)!, "the offer taken with a listed key")
+    store.close()!
+
+    let catalog = Database.open("{dir}/store/catalog.sqlite")!
+    _ = catalog.execute("UPDATE handovers SET key_list=NULL WHERE id='sample'", [])!
+    catalog.close()!
+    let reopened = DirectoryStore.open("{dir}/store")!
+    check(chain(reopened, [root(1)]) == none, "a record with no key list")
+    reopened.close()!
+    remove_dir_all(dir)!
+}
+
+// A release approved for an owner the ID moved from isn't published until the new owner uploads
+// its bytes again and takes the review over; one published before the hand-over stays published
+// (CAL-2024).
+fn approved_before_handover() {
+    let dir = temp_dir()!
+    let (store, signer) = owned(dir.copy())
+    let kept = staged(store, bundle("sample", "1.1.0", "kept"), alice())
+    let held = staged(store, bundle("sample", "1.2.0", "held"), alice())
+    check(decided(store, kept, Decision.ManuallyApproved) and decided(store, held, Decision.ManuallyApproved), "approved for alice")
+    check(store.publish(kept.sha256, signer, NOW)!, "published before the hand-over")
+    check(store.offer_handover("sample", alice(), bob(), NOW)!, "an offer")
+    check(store.accept_handover("sample", bob(), signer, NOW + 10)!, "the offer taken")
+    check(not store.publish(held.sha256, signer, NOW + 20)!, "not published for the owner the ID moved from")
+    check(store.publish(kept.sha256, signer, NOW + 20)!, "a release published before the hand-over, again")
+    let again = staged(store, bundle("sample", "1.2.0", "held"), bob())
+    check(again.sha256 == held.sha256 and again.decision == Decision.ManuallyApproved, "the new owner's upload of the same bytes")
+    check(store.publish(held.sha256, signer, NOW + 30)!, "published once the new owner took it over")
     store.close()!
     remove_dir_all(dir)!
 }
@@ -423,6 +457,7 @@ pub fn main() {
     rewritten()
     rotated()
     unlisted_records()
+    approved_before_handover()
     expired_keys()
     anchored()
     catalogs()
