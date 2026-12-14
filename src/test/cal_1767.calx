@@ -1,0 +1,420 @@
+/// Skipping empty `minecraft:structure_starts` proto chunks when parking (CAL-1767):
+/// - Chunks with no structure starts and no modified references are not parked to `.mca` files.
+/// - Non-empty `minecraft:structure_starts` chunks (with starts or claimed references) and
+///   higher-stage proto chunks (`minecraft:biomes`, `minecraft:terrain`, `minecraft:features`)
+///   are still parked and round-trip cleanly across restarts.
+/// - Reloading and promoting a skipped empty-starts chunk to `minecraft:full` produces identical
+///   chunk bytes to uninterrupted generation.
+module test.cal_1767
+
+import nbt.tag.{Tag}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
+import server.log.{Entry}
+import server.play.{block_states}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
+import storage.regions.{ChunkRead, RegionStorage, read_root, unpack_root}
+import world.chunk.{Chunk}
+import world.pos.{ChunkPos}
+import worldgen.generator.{GenSetup, Worker, biomes_data, parked_data, started_data}
+import worldgen.references.{chunk_key}
+import worldgen.scheduler.{Saved, Scheduler}
+
+const TIMEOUT_NS: u64 = 120000000000
+
+fn starts_of(structures: Tag) -> Tag? {
+    let Tag.Compound(m) = structures else return none
+    let t = m.find("starts") else return none
+    return some(t.copy())
+}
+
+fn first_start_id(structures: Tag) -> String? {
+    let Tag.Compound(m) = structures else return none
+    let starts_tag = m.find("starts") else return none
+    let Tag.Compound(starts) = starts_tag else return none
+    for (k, _) in starts {
+        return some(k.copy())
+    }
+    return none
+}
+
+fn has_starts_entry(starts_tag: Tag) -> bool {
+    let Tag.Compound(starts) = starts_tag else return false
+    return not starts.is_empty()
+}
+
+fn start_references(structures: Tag, id: String) -> i32? {
+    let Tag.Compound(m) = structures else return none
+    let starts_tag = m.find("starts") else return none
+    let Tag.Compound(starts) = starts_tag else return none
+    let start_tag = starts.find(id) else return none
+    let Tag.Compound(s) = start_tag else return none
+    let r = s.find("references") else return none
+    return r.int_value()
+}
+
+fn written_and_read(format: ChunkFormat, data: own ChunkData) -> ChunkData {
+    var bytes = List<u8>()
+    data.write_bytes(format, mut bytes)!
+    let Tag.Compound(fields) = read_root(bytes)! else panic("parked chunk root is not a compound")
+    var lines = List<Entry>()
+    return ChunkData.parse(format, -4, 24, fields, mut lines)! ?? panic("parked chunk had no status")
+}
+
+fn drive(w: mut Worker, s: mut Scheduler, disk: Map<i64, ChunkData>, format: ChunkFormat) {
+    loop {
+        var moved = false
+        while let (px, pz) = s.next_peek() {
+            moved = true
+            let key = chunk_key(px, pz)
+            var saved = Saved.Nothing
+            var starts: Tag? = none
+            if let data = disk.find(key) {
+                starts = if format.has_starts(data.status) { starts_of(data.structures) } else { none }
+                if format.has_terrain(data.status) {
+                    saved = if format.has_features(data.status) { Saved.Decorated(data.copy()) } else { Saved.Terrain(data.copy()) }
+                }
+            }
+            s.peeked_with(px, pz, saved, starts)
+        }
+        while let job = s.next() {
+            moved = true
+            s.take(w.run(job))
+        }
+        if not moved {
+            break
+        }
+    }
+}
+
+fn chunk_bytes(format: ChunkFormat, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest) -> List<u8> {
+    let data = ChunkData.generated(format, pos, chunk, rest)
+    var out = List<u8>()
+    data.write_bytes(format, mut out)!
+    return out
+}
+
+fn close_jobs(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, start: Instant) {
+    jobs.close()
+    var closed = false
+    while not closed {
+        assert(unsafe { Instant.now() }.nanos_since(start) < TIMEOUT_NS, "ChunkJobs did not close")
+        net.poll(100, mut events)
+        var pending = jobs.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Drained => jobs.close_io(),
+                Done.Closed(lines) => {
+                    assert(lines.is_empty(), "ChunkJobs closed with errors: {lines.len()}")
+                    closed = true
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+fn test_scheduler_parking(setup: GenSetup, ctx: ChunkContext) {
+    let zip = setup.data.copy()!.value.copy()
+    var w = Worker.new(zip.copy(), setup.copy())!
+    var s = Scheduler.new(w.structures(), w.ring_searches())
+    s.by_asking = true
+    let empty_disk = Map<i64, ChunkData>()
+
+    // Request starts across a 16x16 grid and generate (0, 0) to full so the scheduler holds
+    // outer structure_starts chunks alongside biomes/terrain/features proto neighbors.
+    for z in -8..8 {
+        for x in -8..8 {
+            s.want_starts(x, z)
+        }
+    }
+    s.want(0, 0)
+    drive(mut w, mut s, empty_disk, ctx.format)
+    while let _ = s.take_finished() {}
+
+    var outer_empty = List<(i32, i32)>()
+    var outer_nonempty = List<(i32, i32, String)>()
+    for z in -8..8 {
+        for x in -8..8 {
+            let tag = s.starts_tag(x, z, true)!
+            let outer = x <= -4 or x >= 4 or z <= -4 or z >= 4
+            if not outer {
+                continue
+            }
+            if let id = first_start_id(tag) {
+                outer_nonempty.push((x, z, id))
+            } else {
+                outer_empty.push((x, z))
+            }
+        }
+    }
+    assert(outer_empty.len() > 20, "expected empty outer chunks, got {outer_empty.len()}")
+    assert(not outer_nonempty.is_empty(), "expected at least one non-empty outer structure start")
+
+    // Claim a reference on a non-empty outer start (as exploration maps do).
+    let (cx, cz, cid) = outer_nonempty[0]
+    s.claim(cx, cz, cid.copy())
+    drive(mut w, mut s, empty_disk, ctx.format)
+
+    // Park in the same order as GenThread (`parked_biomes`, `parked_starts`, `parked`).
+    var disk = Map<i64, ChunkData>()
+    let biomes = s.parked_biomes()
+    assert(not biomes.is_empty(), "expected higher-stage minecraft:biomes protos to be parked")
+    for (bx, bz, bdata, structures) in biomes {
+        let round = written_and_read(ctx.format, biomes_data(ctx.format, ctx.table, bx, bz, ctx.min_section, ctx.sections, bdata, structures.copy()))
+        assert(round.status == ctx.format.noise_biomes_status() and ctx.format.has_references(round.status), "parked biomes chunk lost noise_biomes status")
+        disk.insert(chunk_key(bx, bz), round)
+    }
+
+    let starts_parked = s.parked_starts()
+    var parked_start_keys = Set<i64>()
+    var claimed_roundtrip_refs: i32? = none
+    for (sx, sz, structures) in starts_parked {
+        let id = first_start_id(structures.copy()) else panic("empty minecraft:structure_starts chunk ({sx}, {sz}) was parked")
+        _ = id
+        let round = written_and_read(ctx.format, started_data(ctx.format, ctx.table, sx, sz, ctx.min_section, ctx.sections, structures.copy()))
+        assert(round.status == ctx.format.started_status(), "parked starts chunk lost structure_starts status")
+        if sx == cx and sz == cz {
+            claimed_roundtrip_refs = start_references(round.structures.copy(), cid.copy())
+        }
+        parked_start_keys.insert(chunk_key(sx, sz))
+        disk.insert(chunk_key(sx, sz), round)
+    }
+
+    for (ex, ez) in outer_empty {
+        assert(not parked_start_keys.contains(chunk_key(ex, ez)), "empty structure_starts chunk ({ex}, {ez}) should not be parked")
+    }
+    for (nx, nz, _) in outer_nonempty {
+        assert(parked_start_keys.contains(chunk_key(nx, nz)), "non-empty structure_starts chunk ({nx}, {nz}) was not parked")
+    }
+    assert(claimed_roundtrip_refs == some(1), "claimed structure reference did not round-trip: {claimed_roundtrip_refs}")
+
+    var parked = s.parked()
+    while let p = parked.pop() {
+        let key = chunk_key(p.x, p.z)
+        disk.insert(key, written_and_read(ctx.format, parked_data(ctx.format, ctx.table, p)))
+    }
+
+    // Restart from the simulated disk (where empty structure_starts were skipped) and promote
+    // both a skipped empty chunk and the claimed chunk to full.
+    let (ex, ez) = outer_empty[0]
+    var w_reloaded = Worker.new(zip.copy(), setup.copy())!
+    var s_reloaded = Scheduler.new(w_reloaded.structures(), w_reloaded.ring_searches())
+    s_reloaded.by_asking = true
+    s_reloaded.want(ex, ez)
+    s_reloaded.want(cx, cz)
+    drive(mut w_reloaded, mut s_reloaded, disk, ctx.format)
+
+    var reloaded_empty_bytes: List<u8>? = none
+    var reloaded_claimed_refs: i32? = none
+    while let (fx, fz, chunk, rest) = s_reloaded.take_finished() {
+        if fx == ex and fz == ez {
+            reloaded_empty_bytes = some(chunk_bytes(ctx.format, ChunkPos { x: fx, z: fz }, chunk, rest))
+        } else if fx == cx and fz == cz {
+            reloaded_claimed_refs = start_references(rest.structures.copy(), cid.copy())
+        }
+    }
+    let got_bytes = reloaded_empty_bytes else panic("skipped empty chunk ({ex}, {ez}) did not finish after reload")
+    assert(reloaded_claimed_refs == some(1), "claimed structure reference lost on promotion to full: {reloaded_claimed_refs}")
+
+    // Baseline uninterrupted generation for the skipped empty chunk must match byte-for-byte.
+    var w_base = Worker.new(zip, setup)!
+    var s_base = Scheduler.new(w_base.structures(), w_base.ring_searches())
+    s_base.by_asking = true
+    s_base.want(ex, ez)
+    drive(mut w_base, mut s_base, empty_disk, ctx.format)
+    var base_bytes: List<u8>? = none
+    while let (fx, fz, chunk, rest) = s_base.take_finished() {
+        if fx == ex and fz == ez {
+            base_bytes = some(chunk_bytes(ctx.format, ChunkPos { x: fx, z: fz }, chunk, rest))
+        }
+    }
+    assert(got_bytes == base_bytes!, "reloaded full chunk ({ex}, {ez}) differed from uninterrupted baseline")
+    println("ok scheduler_parking (skipped {outer_empty.len()} empty, kept {outer_nonempty.len()} non-empty, kept {biomes.len()} biomes)")
+}
+
+fn test_disk_mca_and_reload(setup: GenSetup, ctx: ChunkContext) {
+    let root = temp_dir()!
+    let region_dir = join(root.copy(), "region")
+    make_dir_all(region_dir.copy())!
+    let net = Net.new()!
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+
+    var jobs = ChunkJobs.new(region_dir.copy(), ctx.copy(), some(setup.copy()), net.waker()!, 2, false)
+    var asked = 0usize
+    for z in -6..6 {
+        for x in -6..6 {
+            jobs.ask_proto(ChunkPos { x: x, z: z }, true)
+            asked += 1
+        }
+    }
+    jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
+
+    var proto_got = 0usize
+    var chunk_got = false
+    var outer_empty = List<ChunkPos>()
+    var outer_nonempty = List<ChunkPos>()
+    while proto_got < asked or not chunk_got {
+        assert(unsafe { Instant.now() }.nanos_since(start) < TIMEOUT_NS, "timed out waiting for proto/chunk generation")
+        net.poll(50, mut events)
+        var pending = jobs.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Proto(pos, _, _, _, proto) => {
+                    proto_got += 1
+                    assert(proto.started, "proto ({pos.x}, {pos.z}) was not started")
+                    let outer = pos.x <= -4 or pos.x >= 4 or pos.z <= -4 or pos.z >= 4
+                    if outer {
+                        var has_start = false
+                        if let st = proto.starts {
+                            has_start = has_starts_entry(st)
+                        }
+                        if has_start {
+                            outer_nonempty.push(pos)
+                        } else {
+                            outer_empty.push(pos)
+                        }
+                    }
+                },
+                Done.Chunk(pos, _, _, _, loaded) => {
+                    if pos.x == 0 and pos.z == 0 {
+                        let Loaded.Saved(_) = loaded else panic("(0, 0) did not load")
+                        chunk_got = true
+                    }
+                },
+                Done.Logged(e) => panic("unexpected log error: {e}"),
+                _ => {},
+            }
+        }
+    }
+    assert(outer_empty.len() > 20, "expected empty outer protos, got {outer_empty.len()}")
+    assert(not outer_nonempty.is_empty(), "expected non-empty outer protos")
+    close_jobs(mut jobs, net, mut events, start)
+
+    // Inspect the actual .mca region files written on stop/park.
+    var storage = RegionStorage.new(region_dir.copy(), false)
+    var lines = List<Entry>()
+    for pos in outer_empty {
+        let read = storage.read_chunk(pos, mut lines)
+        match read {
+            ChunkRead.Absent => {},
+            _ => panic("empty minecraft:structure_starts chunk ({pos.x}, {pos.z}) was written to .mca"),
+        }
+    }
+    for pos in outer_nonempty {
+        let read = storage.read_chunk(pos, mut lines)
+        let ChunkRead.Stored(stored) = read else panic("non-empty minecraft:structure_starts chunk ({pos.x}, {pos.z}) missing from .mca")
+        let Tag.Compound(fields) = unpack_root(pos, stored, mut lines)! ?? panic("unpacked empty tag") else panic("unpacked non-compound")
+        let data = ChunkData.parse(ctx.format, ctx.min_section, ctx.sections, fields, mut lines)! ?? panic("stored starts chunk had no status")
+        assert(data.status == ctx.format.started_status(), "non-empty starts chunk ({pos.x}, {pos.z}) had unexpected status")
+        assert(first_start_id(data.structures.copy()) != none, "non-empty starts chunk ({pos.x}, {pos.z}) lost its starts on disk")
+    }
+    // Verify higher-stage proto chunks around (0, 0) are still written (biomes / terrain / features).
+    var saw_higher_proto = false
+    for bx in -3..=3 {
+        for bz in -3..=3 {
+            if bx == 0 and bz == 0 {
+                continue
+            }
+            let pos = ChunkPos { x: bx, z: bz }
+            let read = storage.read_chunk(pos, mut lines)
+            if let ChunkRead.Stored(stored) = read {
+                let Tag.Compound(fields) = unpack_root(pos, stored, mut lines)! ?? panic("unpacked empty tag") else panic("unpacked non-compound")
+                let data = ChunkData.parse(ctx.format, ctx.min_section, ctx.sections, fields, mut lines)! ?? panic("stored proto had no status")
+                if data.status == ctx.format.noise_biomes_status() or data.status == ctx.format.biomes_only_status() or data.status == ctx.format.part_way_status(false) or data.status == ctx.format.part_way_status(true) {
+                    saw_higher_proto = true
+                }
+            }
+        }
+    }
+    assert(saw_higher_proto, "higher-stage proto chunks around (0, 0) were not written to .mca")
+    storage.close()!
+
+    // Reopen ChunkJobs on the same region directory and verify read_starts_now + promotion to full.
+    let target = outer_empty[0]
+    let nonempty = outer_nonempty[0]
+    var reopened = ChunkJobs.new(region_dir, ctx.copy(), some(setup.copy()), net.waker()!, 2, false)
+    let p_empty = reopened.read_starts_now(target)
+    assert(p_empty.started, "read_starts_now failed on skipped empty chunk")
+    let p_nonempty = reopened.read_starts_now(nonempty)
+    assert(p_nonempty.started, "read_starts_now failed on parked non-empty chunk")
+    var nonempty_has = false
+    if let st = p_nonempty.starts {
+        nonempty_has = has_starts_entry(st)
+    }
+    assert(nonempty_has, "read_starts_now lost starts on parked non-empty chunk")
+
+    reopened.ask_chunk(target)
+    var promoted_bytes: List<u8>? = none
+    while promoted_bytes == none {
+        assert(unsafe { Instant.now() }.nanos_since(start) < TIMEOUT_NS, "timed out promoting skipped chunk")
+        net.poll(50, mut events)
+        var pending = reopened.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Chunk(pos, _, _, _, loaded) => {
+                    if pos.x == target.x and pos.z == target.z {
+                        let Loaded.Saved(saved) = loaded else panic("promoted chunk did not load")
+                        promoted_bytes = some(chunk_bytes(ctx.format, pos, saved.chunk.value, saved.rest!.unpack()))
+                    }
+                },
+                Done.Logged(e) => panic("unexpected log error on reopen: {e}"),
+                _ => {},
+            }
+        }
+    }
+    close_jobs(mut reopened, net, mut events, start)
+
+    // Compare against a fresh ChunkJobs generating target directly on a clean directory.
+    let clean_dir = join(root.copy(), "clean")
+    make_dir_all(clean_dir.copy())!
+    var fresh = ChunkJobs.new(clean_dir, ctx.copy(), some(setup.copy()), net.waker()!, 2, false)
+    fresh.ask_chunk(target)
+    var fresh_bytes: List<u8>? = none
+    while fresh_bytes == none {
+        assert(unsafe { Instant.now() }.nanos_since(start) < TIMEOUT_NS, "timed out generating fresh chunk")
+        net.poll(50, mut events)
+        var pending = fresh.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Chunk(pos, _, _, _, loaded) => {
+                    if pos.x == target.x and pos.z == target.z {
+                        let Loaded.Saved(saved) = loaded else panic("fresh chunk did not load")
+                        fresh_bytes = some(chunk_bytes(ctx.format, pos, saved.chunk.value, saved.rest!.unpack()))
+                    }
+                },
+                Done.Logged(e) => panic("unexpected log error on fresh: {e}"),
+                _ => {},
+            }
+        }
+    }
+    close_jobs(mut fresh, net, mut events, start)
+    assert(promoted_bytes! == fresh_bytes!, "promoted full chunk ({target.x}, {target.z}) differed from fresh generation")
+    remove_dir_all(root)!
+    println("ok disk_mca_and_reload (absent {outer_empty.len()} empty, present {outer_nonempty.len()} non-empty)")
+}
+
+pub fn main() {
+    let vanilla = load_vanilla()!
+    let regs = vanilla.registries
+    let table = block_states(regs)!
+    let blocks = regs.builtin[regs.find_builtin("block")!].copy()
+    let setup = GenSetup {
+        settings: "minecraft:overworld", seed: 20261103, structures: true,
+        data: some(Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.jar")!))),
+        uncarvable: blocks.tag_values("uncarvable"), blocks: blocks, table: table.copy(),
+        fluids: regs.builtin[regs.find_builtin("fluid")!].copy(),
+        biomes: regs.synced[regs.find("worldgen/biome")!].copy(),
+    }
+    let ctx = ChunkContext { format: ChunkFormat.new(regs)!, table: table, min_section: -4, sections: 24, sky_light: true }
+    test_scheduler_parking(setup.copy(), ctx.copy())
+    test_disk_mca_and_reload(setup, ctx)
+    println("ok")
+}
