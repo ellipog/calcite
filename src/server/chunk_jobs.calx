@@ -1618,7 +1618,6 @@ impl Task for IoThread {
                         _ = s.encoding.remove(key)
                         _ = s.written.remove(key)
                         if encode_failed and s.parking.contains(key) and not s.pending.contains(key) {
-                            s.parking.remove(key)
                             s.gen.send(GenIn.Written(List<i64>(), [key], List<Entry>()))
                         }
                         s.read_held(key)
@@ -3756,6 +3755,10 @@ struct GenState {
     // jobs and looks didn't bring: started again, it makes again what the chunks the server holds
     // decorated need, so settling again would only start it again to make the same (CAL-1751).
     idle_renewed: bool = false
+    // Extra idle renewal budget after a failed parking write, in case the already-renewed
+    // scheduler peeked the chunk from the IO thread's in-memory write buffer before `write_out`
+    // failed and therefore skipped re-parking it on the first retry settle (CAL-1751).
+    park_retry: u8 = 0
     // `--stage-times`: the file, the nanoseconds the workers have spent on each kind of job, by
     // `write_stages`'s order, when they were last written, and whether they've changed since (D287).
     stage_file: String? = none
@@ -3940,6 +3943,7 @@ impl GenOut {
         }
         if asked {
             s.idle_renewed = false
+            s.park_retry = 0
         }
         match m {
             GenIn.Make(given) => {
@@ -4190,12 +4194,14 @@ impl GenOut {
                 }
                 var park_failed = false
                 for k in failed {
-                    if s.parking.remove(k) != none {
+                    if s.parking.contains(k) {
                         park_failed = true
+                        break
                     }
                 }
                 if park_failed {
                     s.idle_renewed = false
+                    s.park_retry = 1
                     s.busy()
                 }
                 for k in keys {
@@ -4214,6 +4220,9 @@ impl GenOut {
                     } else {
                         _ = s.finished.remove(k)
                     }
+                }
+                if s.parking.is_empty() {
+                    s.park_retry = 0
                 }
             },
             GenIn.Origin(x, z, problem) => {
@@ -5235,10 +5244,14 @@ fn settle(s: mut GenState, out: mut GenOut) {
         return
     }
     if let g = s.sched.take() {
-        if g.holds_any() and g.chunk_jobs_out() == 0 and not s.idle_renewed {
+        if g.holds_any() and g.chunk_jobs_out() == 0 and (not s.idle_renewed or s.park_retry > 0) {
             s.sched = some(renewed(mut s, g, mut out))
             forget(mut s)
-            s.idle_renewed = true
+            if not s.idle_renewed {
+                s.idle_renewed = true
+            } else {
+                s.park_retry -= 1
+            }
         } else {
             s.sched = some(g)
         }
@@ -6129,4 +6142,53 @@ impl ChunkJobs {
         let to_gen = self.to_gen else return
         _ = unsafe { Thread.spawn(GenThread { setup: setup, context: self.context.copy(), inbox: self.gen_inbox.share(), to_inbox: to_gen.share(), to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, stage_file: self.stage_file.copy(), record_looks: self.record_looks, templates: self.templates.take() }) }
     }
+}
+
+/// Verifies a partial-batch parking write failure (region A commits before region B fails)
+/// rearms idle settlement while keeping `GenState.parking` intact so a subsequent `look()` still
+/// reads region A's committed terrain from disk instead of returning `Saved.Nothing` (CAL-1751).
+pub fn check_partial_batch_park_read(region_dir: String, context: ChunkContext, sched: mut Scheduler, data_a: own ChunkData, data_b: own ChunkData, waker: Waker) -> Saved {
+    let pos_a = data_a.pos
+    let pos_b = data_b.pos
+    var cache = SaveCache.new()
+    let bytes_a = encoded_cached(context, data_a, mut cache) else panic("could not encode data_a")
+    let bytes_b = encoded_cached(context, data_b, mut cache) else panic("could not encode data_b")
+    var storage = RegionStorage.new(region_dir, false)
+    var gen_rx = Receiver<GenIn>()
+    var to_gen = gen_rx.sender()
+    var io_rx = Receiver<Ask>()
+    let to_io = io_rx.sender()
+    let done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    let key_a = chunk_key(pos_a.x, pos_a.z)
+    let key_b = chunk_key(pos_b.x, pos_b.z)
+    let region_a = chunk_key(pos_a.x >> 5, pos_a.z >> 5)
+    var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: 1, began: unsafe { Instant.now() }, idle_renewed: true, settled: true }
+    s.presence.insert(region_a, [0u64; 16])
+    s.parking.insert(key_a, true)
+    s.parking.insert(key_b, true)
+    var writes: List<(ChunkPos, List<u8>?)> = [(pos_a, some(bytes_a)), (pos_b, some(bytes_b))]
+    write_out(mut storage, mut writes, mut to_gen, none)
+    let msg = gen_rx.next() else panic("write_out did not send GenIn.Written")
+    out.take_in(mut s, msg)
+    assert(not s.idle_renewed and not s.settled, "failed parking write did not rearm idle settlement")
+    var saw_error = false
+    for e in s.lines {
+        if e.message.starts_with("Failed to store chunk") {
+            saw_error = true
+        }
+    }
+    assert(saw_error, "write_out did not log a storage failure")
+    look(mut s, mut sched, pos_a.x, pos_a.z)
+    let ask = io_rx.next() else panic("look() skipped disk peek for committed region A chunk")
+    match ask {
+        Ask.Peek(p) => assert(p.x == pos_a.x and p.z == pos_a.z, "unexpected peek target"),
+        _ => panic("expected Ask.Peek from look()"),
+    }
+    var read_lines = List<Entry>()
+    let read = storage.read_chunk(pos_a, mut read_lines)
+    storage.close()!
+    let ChunkRead.Stored(stored) = read else panic("region A chunk was not committed to disk")
+    let (saved, _, _, _) = saved_of(context, pos_a, stored)
+    return saved
 }
