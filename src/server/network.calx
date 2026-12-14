@@ -119,9 +119,9 @@ import server.i18n.{Locale, cmd_cant_change_data, cmd_cant_change_data_no_reg, c
 import server.layout.{Layout, Placed}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
-import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
+import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FillRow, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.link.{AdoptionStep, FileRead, InPass, Input, Link, Report, StreamOutcome}
-import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, read_function, stamped}
+import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
 import server.log.{Entry, Log, Look}
 import server.pregen.{Choice, MOST_HELD, MOST_STARTED_A_TICK, Run, Selection, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
@@ -3967,6 +3967,11 @@ pub struct Network {
     ticks: i32
     // The wall clock's time, which players' messages are stamped with.
     clock: Timestamp
+    // Cached Halloween check for `clock`'s local date, keyed on the floored UTC second (`time_t`)
+    // passed to `localtime_r`.
+    halloween_valid: bool = false
+    halloween_sec: i64 = 0
+    halloween_cached: bool = false
     logs: List<Entry>
     // The codec threads, and the connections with something to send since the last flush.
     sending: Sending
@@ -4241,6 +4246,9 @@ pub struct Network {
     pause_when_empty: i32 = 0
     empty_ticks: i32 = 0
     player_info_in: i32 = 0
+    fill_unoptimized_for_test: bool = false
+    fill_nav_calls_for_test: u32 = 0
+    fill_sent_scans_for_test: u64 = 0
     // Per-dimension cached bitmasks of which biomes set each of the 12 tick_place environment
     // attributes (1 u32 per biome), built lazily and cleared on reload so tick_place does 0
     // `Environment.sets()` JavaHashMap string hashes per tick.
@@ -6481,6 +6489,15 @@ fn resent_after_adopting(packet: List<u8>, names: List<String>) -> bool {
     return false
 }
 
+/// Floor-divides `unix_ms` by 1,000 to obtain the UTC second (`time_t`) passed to `localtime_r`,
+/// handling pre-1970 negative timestamps symmetrically (`-1 ms -> -1 s`, `-1000 ms -> -1 s`,
+/// `-1001 ms -> -2 s`).
+pub fn unix_second(unix_ms: i64) -> i64 {
+    let q = unix_ms / 1000i64
+    let r = unix_ms % 1000i64
+    return if r < 0i64 { q - 1i64 } else { q }
+}
+
 impl Network {
     /// The network on `link`, which authenticates players with `services` in online mode,
     /// configures them with `configuration`, and lets them into `world`.
@@ -7372,7 +7389,19 @@ impl Network {
     pub fn set_clock(mut self, now: Timestamp) {
         self.link.clock(now)
         self.clock = now
+        let sec = unix_second(now.unix_ms)
+        if not self.halloween_valid or sec != self.halloween_sec {
+            let dt = now.date_time(unsafe { now.local_offset() })
+            self.halloween_cached = dt.month == 10 and dt.day == 31
+            self.halloween_sec = sec
+            self.halloween_valid = true
+        }
         if let d = mut self.driver { d.host.service_clock(self.world.game_time, now.unix_ms) }
+    }
+
+    /// Whether `self.clock`'s local date is October 31 (`SpecialDates.isHalloween`).
+    pub fn is_halloween(self) -> bool {
+        return self.halloween_cached
     }
 
     // The caller's clock as it hands something over, `now`, kept for the stopwatches, which start
@@ -16271,8 +16300,7 @@ impl Network {
             return none
         }
         let local = self.difficulty_at(d, x, y, z)
-        let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, event: true, game_time: self.levels[d].game_time }
+        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, event: true, game_time: self.levels[d].game_time }
         var maker = self.mob_making(d)
         maker.kinds.push((kind, species))
         maker.ids = self.lend_ids()
@@ -16365,8 +16393,7 @@ impl Network {
             return
         }
         let local = self.difficulty_at(d, x, y, z)
-        let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, game_time: self.levels[d].game_time }
+        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), game_time: self.levels[d].game_time }
         var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
@@ -16472,8 +16499,7 @@ impl Network {
         let (x, y, z) = self.world.spawners.siege_place()
         let (fx, fy, fz) = self.siege_spot(d, players.copy(), x, y, z, mut random) else return
         let local = self.difficulty_at(d, 0, 0, 0)
-        let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, event: true, game_time: self.levels[d].game_time }
+        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, event: true, game_time: self.levels[d].game_time }
         var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
@@ -17637,7 +17663,6 @@ impl Network {
         }
         // Local difficulty's (CAL-156): the overworld clock's ticks, the moon's brightness as the
         // dimension's phase has it, and the date where the server is.
-        let today = self.clock.date_time(unsafe { self.clock.local_offset() })
         let border = self.world.dims[d].border
         let player_index: SpawnPlayerIndex? = if spawning.is_empty() { none } else { some(SpawnPlayerIndex.build(players)) }
         return SpawnPlace {
@@ -17665,7 +17690,7 @@ impl Network {
             difficulty: self.world.settings.difficulty,
             clock: self.overworld_clock(),
             moon: self.moon_table(d),
-            halloween: today.month == 10 and today.day == 31,
+            halloween: self.is_halloween(),
             monsters: self.world.spawn_rules.enemies(),
             game_time: self.levels[d].game_time,
         }
@@ -17753,8 +17778,7 @@ impl Network {
         self.gen_time_told = some((total, game_time, base))
         // Whether it's Halloween, which a structure's zombie or skeleton is finalized on as a new
         // chunk's decorated, `SpecialDates.isHalloween` (CAL-1067).
-        let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-        let halloween = today.month == 10 and today.day == 31
+        let halloween = self.is_halloween()
         for d in 0..self.levels.len() {
             if not self.levels[d].has_generator() {
                 continue
@@ -41800,8 +41824,7 @@ impl Network {
                 let (mx, my, mz) = (mth_floor(mob.living.body.x), mth_floor(mob.living.body.y), mth_floor(mob.living.body.z))
                 let biome = self.levels[d].biome(mx, my, mz)
                 let local = self.difficulty_at(d, mx, my, mz)
-                let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-                let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, game_time: self.levels[d].game_time }
+                let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, game_time: self.levels[d].game_time }
                 let moon = self.moon_at_block(d, mx, my, mz)
                 if entity.len() == 1 {
                     let context = self.finalize_context(d, maker, mob, biome, moon)
@@ -43766,8 +43789,7 @@ impl Network {
                     let (mx, my, mz) = (mth_floor(mob.living.body.x), mth_floor(mob.living.body.y), mth_floor(mob.living.body.z))
                     let biome = self.levels[d].biome(mx, my, mz)
                     let local = self.difficulty_at(d, mx, my, mz)
-                    let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-                    let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, game_time: self.levels[d].game_time }
+                    let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, game_time: self.levels[d].game_time }
                     let moon = self.moon_at_block(d, mx, my, mz)
                     // Finalized only where its data is just its type.
                     if entity.len() == 1 {
@@ -46643,8 +46665,7 @@ impl Network {
         let (sx, sy, sz) = (f64(bx) + 0.5, f64(by), f64(bz) + 0.5)
         let kind = self.entity_type_of(name.copy())
         let local = self.difficulty_at(d, bx, by, bz)
-        let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, game_time: self.levels[d].game_time }
+        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, game_time: self.levels[d].game_time }
         var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
@@ -52254,8 +52275,7 @@ impl Network {
         let (bx, by_y, bz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
         let local = self.difficulty_at(d, bx, by_y, bz)
         let biome = self.levels[d].biome(bx, by_y, bz)
-        let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, conversion: true, game_time: self.levels[d].game_time }
+        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, conversion: true, game_time: self.levels[d].game_time }
         let kind = self.entity_type("minecraft:zombie_villager")
         var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
@@ -52490,8 +52510,7 @@ impl Network {
         }
         let local = self.difficulty_at(d, bx, by, bz)
         let biome = self.levels[d].biome(bx, by, bz)
-        let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, conversion: true, game_time: self.levels[d].game_time }
+        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, conversion: true, game_time: self.levels[d].game_time }
         let kind = self.entity_type("minecraft:villager")
         var maker = self.mob_making(d)
         // A villager, which natural spawning never makes, made here.
@@ -52835,8 +52854,7 @@ impl Network {
             if let m = made.take() {
                 var w = m
                 let (bx, by, bz) = (i32.saturate(w.living.body.x.floor()), i32.saturate(w.living.body.y.floor()), i32.saturate(w.living.body.z.floor()))
-                let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-                let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: self.difficulty_at(d, bx, by, bz), halloween: today.month == 10 and today.day == 31, natural: false, conversion: true, game_time: self.levels[d].game_time }
+                let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: self.difficulty_at(d, bx, by, bz), halloween: self.is_halloween(), natural: false, conversion: true, game_time: self.levels[d].game_time }
                 var random = self.levels[d].lend_random()
                 _ = w.finalize_spawn(none, o, mut maker, mut random)
                 self.levels[d].give_back_random(random)
@@ -53000,8 +53018,7 @@ impl Network {
         }
         if let m = made.take() {
             var c = m
-            let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-            let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: self.difficulty_at(d, bx, by, bz), halloween: today.month == 10 and today.day == 31, natural: false, conversion: true, game_time: self.levels[d].game_time }
+            let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: self.difficulty_at(d, bx, by, bz), halloween: self.is_halloween(), natural: false, conversion: true, game_time: self.levels[d].game_time }
             var random = self.levels[d].lend_random()
             _ = c.finalize_spawn(none, o, mut maker, mut random)
             self.levels[d].give_back_random(random)
@@ -54885,34 +54902,40 @@ impl Network {
     // already, or are out being ticked, which tells them of the rest as the next one's tick
     // begins (CAL-735).
     fn renavigate(mut self, d: usize) {
+        _ = self.renavigate_changed(d)
+    }
+
+    fn renavigate_changed(mut self, d: usize) -> bool {
         // Not in a dry run: its blocks are a private level's, which the live mobs don't walk;
         // the live run renavigates them as it changes the blocks (CAL-1685).
         if self.dry != none {
-            return
+            return false
         }
         if d < self.entities.len() {
             if let es = mut self.entities[d] {
                 if not es.list.renavigate_needs_mobs(self.levels[d]) {
-                    return
+                    return false
                 }
             } else {
-                return
+                return false
             }
         }
-        let lf = self.living_facts.take() else return
+        var changed = false
+        let lf = self.living_facts.take() else return false
         if let m = self.movement.take() {
             if let shared = self.levels[d].shared_env() {
                 var all = self.take_entities(d)
-                all.list.renavigate(lf, shared.value.facts, m, self.levels[d], self.world.dims[d].min_y)
+                changed = all.list.renavigate_changed(lf, shared.value.facts, m, self.levels[d], self.world.dims[d].min_y)
                 self.put_entities(d, all)
             } else if let f = self.block_facts(d) {
                 var all = self.take_entities(d)
-                all.list.renavigate(lf, f, m, self.levels[d], self.world.dims[d].min_y)
+                changed = all.list.renavigate_changed(lf, f, m, self.levels[d], self.world.dims[d].min_y)
                 self.put_entities(d, all)
             }
             self.movement = some(m)
         }
         self.living_facts = some(lf)
+        return changed
     }
 
     // A wither's bar, `bar`, taken from those who saw it as it goes, `stopSeenByPlayer` (CAL-401).
@@ -57923,13 +57946,18 @@ impl Network {
         return Mob.loaded_turned(lf, facts, kind, id, seed, tag, mut lines)
     }
 
-    // What loading a mob of the kind `species` from `given` takes before it's read: the tag, its
-    // item stacks as vanilla's codecs read them (CAL-330); the next ID and a seed from it, and
-    // for an ender dragon its eight parts', each an entity its constructor makes,
-    // `EnderDragonPart`, with the next IDs and their randoms' seeds (D608); and its type's ID.
-    fn mob_load_start(mut self, species: i32, given: JavaHashMap<String, Tag>) -> (JavaHashMap<String, Tag>, i32, i64, u32) {
-        let stacks = if self.items_ready() { self.stacks_read(given.copy()) } else { given.copy() }
-        let tag = self.owner_converted(String(type_name(species)), stacks)
+    // `ArmorStand.summoned_plain` for a plain `/summon minecraft:armor_stand` with no NBT.
+    fn plain_stand(mut self) -> ArmorStand? {
+        let stand_id = self.take_entity_id()
+        let seed = self.entity_seed(stand_id)
+        let stand_kind = u32.wrap(self.entity_type("minecraft:armor_stand"))
+        let lf = self.living_facts else return none
+        return some(ArmorStand.summoned_plain(lf, stand_kind, stand_id, seed))
+    }
+
+    // Allocates a mob's entity ID, seed, any ender-dragon part IDs and seeds (`EnderDragonPart`,
+    // D608), and type ID.
+    fn alloc_mob_identity(mut self, species: i32) -> (i32, i64, u32) {
         let id = self.take_entity_id()
         let seed = self.entity_seed(id)
         if species == ENDER_DRAGON {
@@ -57939,6 +57967,36 @@ impl Network {
             }
         }
         let kind = u32.wrap(self.entity_type(type_name(species)))
+        return (id, seed, kind)
+    }
+
+    /// Last allocated entity ID and seed counter on the drawing actor, for identity parity tests.
+    pub fn identity_counters(self) -> (i32, i64) {
+        let k = self.regions.drawer()
+        return (self.regions.actors[k].lent.ids.last() ?? -1, self.regions.actors[k].lent.seeds.next)
+    }
+
+    // `alloc_mob_identity` + `Mob.summoned_plain` + `mob_after_load` for a plain `/summon` with no
+    // NBT: avoids building `{"id": name}` and probing it through `stacks_read`, `owner_converted`
+    // and `load_onto`, while running the exact same post-load hook (including neutral mob anger
+    // cleanup / Enderman movement-speed sync, weapon goal, and wither team boss bar).
+    fn plain_mob(mut self, d: usize, species: i32) -> Mob? {
+        let (id, seed, kind) = self.alloc_mob_identity(species)
+        let lf = self.living_facts else return none
+        let facts = self.mob_facts else return none
+        var mb = Mob.summoned_plain(lf, facts, species, kind, id, seed)
+        self.mob_after_load(d, mut mb)
+        return some(mb)
+    }
+
+    // What loading a mob of the kind `species` from `given` takes before it's read: the tag, its
+    // item stacks as vanilla's codecs read them (CAL-330); the next ID and a seed from it, and
+    // for an ender dragon its eight parts', each an entity its constructor makes,
+    // `EnderDragonPart`, with the next IDs and their randoms' seeds (D608); and its type's ID.
+    fn mob_load_start(mut self, species: i32, given: JavaHashMap<String, Tag>) -> (JavaHashMap<String, Tag>, i32, i64, u32) {
+        let stacks = if self.items_ready() { self.stacks_read(given.copy()) } else { given.copy() }
+        let tag = self.owner_converted(String(type_name(species)), stacks)
+        let (id, seed, kind) = self.alloc_mob_identity(species)
         return (tag, id, seed, kind)
     }
 
@@ -61609,8 +61667,7 @@ impl Network {
             vex.living.snap_to(x, y, z, 0.0f32, 0.0f32)
             let biome = self.levels[d].biome(bx, by, bz)
             let local = self.difficulty_at(d, bx, by, bz)
-            let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-            let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, game_time: self.levels[d].game_time }
+            let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, game_time: self.levels[d].game_time }
             var maker = self.mob_making(d)
             maker.ids = self.lend_ids()
             maker.seeds = self.lend_seeds()
@@ -61787,8 +61844,7 @@ impl Network {
         bolt.visual_only = true
         self.add_bolt(d, bolt)
         let biome = self.levels[d].biome(bx, by, bz)
-        let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, game_time: self.levels[d].game_time }
+        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, game_time: self.levels[d].game_time }
         var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
@@ -87625,25 +87681,69 @@ impl Network {
         return some(set)
     }
 
+    fn needs_command_projection(self, source: Source) -> bool {
+        if self.plugin_commands != none {
+            return true
+        }
+        if let Output.Player(slot) = self.command_sender(source) {
+            let con = self.connections[slot] else return true
+            if source.permission_player != none and con.command_access != none {
+                return true
+            }
+            if let d = self.driver {
+                if source.permission_player == none and d.host.command_versions().0 != 0 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     fn run_command_in(mut self, source: Source, input: String, signed: List<(String, ChatMessage)>) {
-        let set = self.commands_for(source, input) else return
         let level = source.level
         let test = self.world.settings.contain_test.parse
-        // A panic as it's parsed is contained: parsing changes nothing (CAL-1046).
-        let (got, failed) = match isolate(|| parse_contained(set.tree, input, level, set.types, test)) {
-            ok(r) => r,
-            err(p) => {
-                self.commands = some(set.restore())
+        var got: Parsed? = none
+        var failed: Failure? = none
+        self.sync_command_registry()
+        if not self.needs_command_projection(source) {
+            self.ready_commands()
+            var panicked: Panic? = none
+            if let set = self.commands {
+                // A panic as it's parsed is contained: parsing changes nothing (CAL-1046).
+                match isolate(|| parse_contained(set.tree, input, level, set.types, test)) {
+                    ok(r) => {
+                        got = r.0
+                        failed = r.1
+                    },
+                    err(p) => { panicked = some(p) },
+                }
+            } else {
+                return
+            }
+            if let p = panicked {
                 self.parse_panicked(source, input, p)
                 return
-            },
+            }
+        } else {
+            let set = self.commands_for(source, input) else return
+            // A panic as it's parsed is contained: parsing changes nothing (CAL-1046).
+            let res = match isolate(|| parse_contained(set.tree, input, level, set.types, test)) {
+                ok(r) => r,
+                err(p) => {
+                    self.commands = some(set.restore())
+                    self.parse_panicked(source, input, p)
+                    return
+                },
+            }
+            self.commands = some(set.restore())
+            got = res.0
+            failed = res.1
         }
-        self.commands = some(set.restore())
         match parsed_or(got, failed) {
             ok(typed) => {
                 // The loot tables and item modifiers it gives whole decoded for this run alone,
                 // what each makes in it sharing their predicates (CAL-665).
-                let p = stamped(typed, 0, self.adventure_kept.fresh())
+                let p = if needs_stamp(typed) { stamped(typed, 0, self.adventure_kept.fresh()) } else { typed }
                 self.run_parsed(source, p, signed, input)
             },
             err(f) => self.command_failed(source, f),
@@ -87673,8 +87773,8 @@ impl Network {
     // end, or a command alone, which has no steps.
     fn plan_of(mut self, p: own Parsed, signed: List<(String, ChatMessage)>, input: String) -> usize {
         let plan = match p {
-            Parsed.Execute(steps, end) => Plan { steps: steps.copy(), end: end.copy(), signed: signed.copy(), input: input.copy() },
-            _ => Plan { steps: List<ExecuteStep>(), end: ExecuteEnd.Run(Box(p)), signed: signed.copy(), input: input.copy() },
+            Parsed.Execute(steps, end) => Plan { steps: steps, end: end, signed: signed.copy(), input: input.copy() },
+            other => Plan { steps: List<ExecuteStep>(), end: ExecuteEnd.Run(Box(other)), signed: signed.copy(), input: input.copy() },
         }
         self.plans.push(plan)
         return self.plans.len() - 1
@@ -102805,35 +102905,66 @@ impl Network {
             fail Failure.alone(Component.translatable("commands.summon.failed.peaceful", []))
         }
         let finalize = nbt == none
-        var tag = JavaHashMap<String, Tag>()
-        if let Tag.Compound(given) = nbt ?? Tag.End {
-            tag = given.copy()
-        }
-        tag.insert(String("id"), Tag.Str(name.copy()))
-        // Its passengers read after it, with theirs (D708).
-        var riders = List<Tag>()
-        if tag.contains("Passengers") {
-            if let Tag.List(list) = tag["Passengers"] {
-                riders = list.copy()
+        let species_opt = species_named(name.copy())
+        if finalize and species_opt == none and name == "minecraft:armor_stand" and self.items_ready() and self.living_ready(d) {
+            var stand = self.plain_stand() else fail Failure.alone(Component.translatable("commands.summon.failed", []))
+            let stand_id = stand.living.body.id
+            let uuid = stand.living.body.uuid
+            let shown = self.shown_in_own_team(entity_display_name(name.copy(), Uuid.new(uuid.0, uuid.1), none), uuid)
+            if self.uuid_loaded(d, uuid) {
+                fail Failure.alone(Component.translatable("commands.summon.failed.uuid", []))
             }
-            _ = tag.remove("Passengers")
+            let (turn, pitch) = (stand.living.body.y_rot, stand.living.body.x_rot)
+            stand.living.snap_to(px, py, pz, turn, pitch)
+            self.add_stand(d, stand)
+            if not quiet {
+                self.success(source, Component.translatable("commands.summon.success", [shown]), true)
+            }
+            return stand_id
         }
-        let species = species_named(name.copy()) else return try self.summon_other(source, d, name, tag, riders, px, py, pz, quiet)
-        if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
-            fail Failure.alone(Component.literal(cmd_cant_summon_mobs(self.active_cmd_locale)))
+        var mob_opt: Mob? = none
+        var riders = List<Tag>()
+        if finalize {
+            let species = species_opt else {
+                var tag = JavaHashMap<String, Tag>()
+                tag.insert(String("id"), Tag.Str(name.copy()))
+                return try self.summon_other(source, d, name, tag, riders, px, py, pz, quiet)
+            }
+            if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
+                fail Failure.alone(Component.literal(cmd_cant_summon_mobs(self.active_cmd_locale)))
+            }
+            mob_opt = self.plain_mob(d, species)
+        } else {
+            var tag = JavaHashMap<String, Tag>()
+            if let Tag.Compound(given) = nbt ?? Tag.End {
+                tag = given.copy()
+            }
+            tag.insert(String("id"), Tag.Str(name.copy()))
+            // Its passengers read after it, with theirs (D708).
+            if tag.contains("Passengers") {
+                if let Tag.List(list) = tag["Passengers"] {
+                    riders = list.copy()
+                }
+                _ = tag.remove("Passengers")
+            }
+            let species = species_opt else return try self.summon_other(source, d, name, tag, riders, px, py, pz, quiet)
+            if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
+                fail Failure.alone(Component.literal(cmd_cant_summon_mobs(self.active_cmd_locale)))
+            }
+            var lines = List<Entry>()
+            let loaded = self.loaded_mob(d, species, tag, mut lines)
+            for e in lines {
+                self.logs.push(e.copy())
+            }
+            mob_opt = loaded
         }
-        var lines = List<Entry>()
-        let loaded = self.loaded_mob(d, species, tag, mut lines)
-        for e in lines {
-            self.logs.push(e.copy())
-        }
-        var mob = loaded else fail Failure.alone(Component.translatable("commands.summon.failed", []))
+        var mob = mob_opt else fail Failure.alone(Component.translatable("commands.summon.failed", []))
         // A tadpole loaded old enough grows up as it's loaded, `setAge`'s `ageUp`, where its tag
         // put it, before it's put at x, y, z, its frog added then; it's gone, so it isn't added
         // after, as `addEntity` logs, what rides it seated on it all the same, but it's said to be
         // summoned (CAL-1254).
         var grown = false
-        if mob.grows_as_loaded() {
+        if not finalize and mob.grows_as_loaded() {
             if let frog = self.loaded_frog(d, mob) {
                 self.send_level_events(d)
                 self.add_mob(d, frog)
@@ -102845,12 +102976,11 @@ impl Network {
         let pitch = mob.living.body.x_rot
         mob.living.snap_to(px, py, pz, turn, pitch)
         var made = List<Mob>()
-        var mounts: usize = 0
+        var extra_riders = List<Mob>()
         if finalize {
             let biome = self.levels[d].biome(bx, by, bz)
             let local = self.difficulty_at(d, bx, by, bz)
-            let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-            let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, game_time: self.levels[d].game_time }
+            let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, game_time: self.levels[d].game_time }
             var maker = self.mob_making(d)
             maker.ids = self.lend_ids()
             maker.seeds = self.lend_seeds()
@@ -102870,41 +103000,39 @@ impl Network {
             self.living_facts = maker.lf.take()
             self.mob_facts = maker.facts.take()
             self.seat_boarded(d, mut maker)
-            for m in maker.made {
-                made.push(m.copy())
-            }
-            mounts = made.len()
-            made.push(mob.copy())
-            for m in maker.riders {
-                made.push(m.copy())
-            }
-        } else {
-            made.push(mob.copy())
+            made = maker.made
+            extra_riders = maker.riders
         }
+        let mob_id = mob.living.body.id
+        let mob_uuid = mob.living.body.uuid
         let shown = self.mob_shown(d, mob_display_name(mob), mob)
         if not riders.is_empty() {
             return try self.summon_riding(source, d, ReadEntity.Mob(mob), shown, riders, px, py, pz, quiet)
         }
         // Those it made as it was finalized were added as they were, `addFreshEntity`.
-        for i in 0..mounts {
-            self.add_mob(d, made[i].copy())
+        for m in made {
+            self.add_mob(d, m.copy())
         }
-        for i in mounts..made.len() {
-            if self.uuid_loaded(d, made[i].living.body.uuid) {
+        if self.uuid_loaded(d, mob_uuid) {
+            fail Failure.alone(Component.translatable("commands.summon.failed.uuid", []))
+        }
+        for r in extra_riders {
+            if self.uuid_loaded(d, r.living.body.uuid) {
                 fail Failure.alone(Component.translatable("commands.summon.failed.uuid", []))
             }
         }
         if grown {
             self.removed_tadpole_logged()
         } else {
-            for i in mounts..made.len() {
-                self.add_mob(d, made[i].copy())
+            self.add_mob(d, mob)
+            for r in extra_riders {
+                self.add_mob(d, r.copy())
             }
         }
         if not quiet {
             self.success(source, Component.translatable("commands.summon.success", [shown]), true)
         }
-        return mob.living.body.id
+        return mob_id
     }
 
     // What a placement into the level `d` finalizes its structures' mobs at as it places them
@@ -102914,9 +103042,8 @@ impl Network {
     // the ID and seed it's read with once the placement's done, as vanilla's are made with the
     // server's (CAL-1303).
     fn ready_placing(mut self, d: usize) {
-        let today = self.clock.date_time(unsafe { self.clock.local_offset() })
         let moon = self.moon_table(d)
-        self.levels[d].placing = some(LiveMobs { base: self.world.settings.difficulty, total: self.overworld_clock(), moon: moon, halloween: today.month == 10 and today.day == 31, game_time: self.levels[d].game_time, ids: self.lend_ids(), seeds: self.lend_seeds(), now: self.now })
+        self.levels[d].placing = some(LiveMobs { base: self.world.settings.difficulty, total: self.overworld_clock(), moon: moon, halloween: self.is_halloween(), game_time: self.levels[d].game_time, ids: self.lend_ids(), seeds: self.lend_seeds(), now: self.now })
     }
 
     // What the placements into the level `d` added, in their order, `addFreshEntityWithPassengers`
@@ -103022,8 +103149,7 @@ impl Network {
                 }
                 let biome = self.levels[d].biome(bx, by, bz)
                 let local = self.difficulty_at(d, bx, by, bz)
-                let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-                let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, structure: true, game_time: self.levels[d].game_time }
+                let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, structure: true, game_time: self.levels[d].game_time }
                 var maker = self.mob_making(d)
                 maker.ids = self.lend_ids()
                 maker.seeds = self.lend_seeds()
@@ -103513,6 +103639,165 @@ impl Network {
         return false
     }
 
+    pub fn set_fill_unoptimized_for_test(mut self, v: bool) {
+        self.fill_unoptimized_for_test = v
+    }
+
+    pub fn reset_fill_nav_calls_for_test(mut self) {
+        self.fill_nav_calls_for_test = 0
+        self.fill_sent_scans_for_test = 0
+    }
+
+    pub fn get_fill_nav_calls_for_test(self) -> u32 {
+        return self.fill_nav_calls_for_test
+    }
+
+    pub fn get_fill_sent_scans_for_test(self) -> u64 {
+        return self.fill_sent_scans_for_test
+    }
+
+    pub fn chunk_full_for_test(self, d: usize, cx: i32, cz: i32) -> bool {
+        return self.levels[d].full(ChunkPos { x: cx, z: cz })
+    }
+
+    pub fn mob_ids_for_test(self, d: usize) -> List<i32> {
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                return es.list.mob_ids_for_test()
+            }
+        }
+        return List<i32>()
+    }
+
+    pub fn setup_mob_nav_for_test(mut self, d: usize, id: i32, tx: f64, ty: f64, tz: f64, last_recompute: i64, delayed: bool) -> bool {
+        let lf = self.living_facts.take() else return false
+        var ok_move = false
+        if let m = self.movement.take() {
+            if let shared = self.levels[d].shared_env() {
+                var all = self.take_entities(d)
+                ok_move = all.list.setup_mob_nav_for_test(id, lf, shared.value.facts, m, self.levels[d], self.world.dims[d].min_y, tx, ty, tz, last_recompute, delayed)
+                self.put_entities(d, all)
+            }
+            self.movement = some(m)
+        }
+        self.living_facts = some(lf)
+        return ok_move
+    }
+
+    pub fn nav_audit_for_test(self, d: usize) -> String {
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                return es.list.nav_audit_for_test()
+            }
+        }
+        return String()
+    }
+
+    pub fn level_fill_audit_for_test(mut self, d: usize, poi_chunks: List<ChunkPos>) -> String {
+        return self.levels[d].fill_audit_for_test(poi_chunks)
+    }
+
+    pub fn set_block_pending_for_test(mut self, d: usize, x: i32, y: i32, z: i32, state: u32) -> bool {
+        return self.levels[d].set_block_limited(x, y, z, state, 2 | 256, UPDATE_LIMIT)
+    }
+
+    pub fn set_level_game_time_for_test(mut self, d: usize, t: i64) {
+        self.levels[d].game_time = t
+    }
+
+    pub fn park_level_light_for_test(mut self, d: usize, parked: bool) {
+        self.levels[d].park_light(parked)
+    }
+
+    pub fn block_state_for_test(self, d: usize, x: i32, y: i32, z: i32) -> u32 {
+        return self.levels[d].state_here(x, y, z) ?? 0u32
+    }
+
+    fn nav_sent_seen(self, d: usize) -> u64 {
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                return es.list.nav_sent_seen()
+            }
+        }
+        return self.levels[d].sent_total()
+    }
+
+    fn nav_spheres(self, d: usize) -> List<(f64, f64, f64, f64)> {
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                return es.list.nav_spheres(self.non_controlling_rider_kinds())
+            }
+        }
+        return List<(f64, f64, f64, f64)>()
+    }
+
+    fn sent_hits_nav_spheres(self, d: usize, f: Facts, from: u64, spheres: List<(f64, f64, f64, f64)>) -> bool {
+        let total = self.levels[d].sent_total()
+        if from >= total {
+            return false
+        }
+        var i = self.levels[d].sent_first()
+        if from > i {
+            i = from
+        }
+        while i < total {
+            let b = self.levels[d].sent_at(i)
+            i += 1
+            if let mv = self.movement {
+                if mv.same_shape(f, b.old, b.now, b.x, b.z) {
+                    continue
+                }
+            }
+            let bx = f64(b.x) + 0.5
+            let by = f64(b.y) + 0.5
+            let bz = f64(b.z) + 0.5
+            for (mx, my, mz, r_sq) in spheres {
+                let dx = bx - mx
+                let dy = by - my
+                let dz = bz - mz
+                if dx * dx + dy * dy + dz * dz < r_sq {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    fn ensure_neighbour_chunks(mut self, d: usize, x: i32, z: i32, known_full: mut OpenHashSet<i64>, row: mut FillRow) -> bool {
+        let lx = x & 15
+        let lz = z & 15
+        if lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and x >= -30000000 and x < 30000000 and z >= -30000000 and z < 30000000 {
+            let ck = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+            if known_full.contains(ck) {
+                return true
+            }
+        }
+        var all_full = true
+        for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let (nx, nz) = (x + dx, z + dz)
+            if nx < -30000000 or nx >= 30000000 or nz < -30000000 or nz >= 30000000 {
+                continue
+            }
+            let pos = ChunkPos { x: nx >> 4, z: nz >> 4 }
+            let nk = pos.pack()
+            if known_full.contains(nk) {
+                continue
+            }
+            if self.levels[d].full(pos) {
+                known_full.insert(nk)
+                continue
+            }
+            _ = self.read_now(d, pos)
+            row.valid = false
+            if self.levels[d].full(pos) {
+                known_full.insert(nk)
+            } else {
+                all_full = false
+            }
+        }
+        return all_full
+    }
+
     // `fill`, `FillCommand.fillBlocks` (CAL-165): the box between the corners, each's chunk
     // there, no more blocks than the game rule `max_block_modifications`, else
     // `commands.fill.toobig`; each block in it, x fastest, then y, then z, where `keep` finds air:
@@ -103540,24 +103825,131 @@ impl Network {
         let Env { facts: f, .. } = shared.value
         let strict = mode == "strict"
         let flags = if strict { 2 | 816 } else { 2 | 256 }
-        let core = BlockInput { state: f.ids.air_state, given: [], nbt: none }
+        if self.fill_unoptimized_for_test or self.levels[d].exp_cache_active() {
+            let core = BlockInput { state: f.ids.air_state, given: [], nbt: none }
+            var count = 0
+            var updates = List<(i32, i32, i32, u32)>()
+            let lent_maps = self.maps_acquire(d)
+            if mode == "destroy" {
+                self.sequences_to(d)
+            }
+            for z in min_z..max_z + 1 {
+                for y in min_y..max_y + 1 {
+                    for x in min_x..max_x + 1 {
+                        let old = self.block_loading(d, f, x, y, z) ?? f.ids.air_state
+                        if let test = filter {
+                            let matched = match self.block_matches(d, test, x, y, z) {
+                                ok(m) => m,
+                                err(e) => {
+                                    self.maps_release(d, lent_maps)
+                                    fail e
+                                },
+                            }
+                            if not matched {
+                                continue
+                            }
+                        }
+                        if mode == "keep" and not f.is_air(old) {
+                            continue
+                        }
+                        var affected = false
+                        if mode == "destroy" {
+                            if not f.is_air(old) {
+                                self.neighbour_chunks_now(d, x, z)
+                            }
+                            affected = match level_destroy_block(shared.value, mut self.levels[d], x, y, z, true, none, UPDATE_LIMIT) {
+                                ok(broke) => broke,
+                                err(thrown) => {
+                                    self.levels[d].unimplemented(thrown.message)
+                                    false
+                                },
+                            }
+                            self.heard_now(d)
+                        }
+                        let inside = x != min_x and x != max_x and y != min_y and y != max_y and z != min_z and z != max_z
+                        if mode == "outline" and inside {
+                            if affected {
+                                count += 1
+                            }
+                            continue
+                        }
+                        let block = if mode == "hollow" and inside { core.copy() } else { input.copy() }
+                        if not self.place_input(d, block, x, y, z, flags) {
+                            if affected {
+                                count += 1
+                            }
+                            continue
+                        }
+                        if not strict {
+                            updates.push((x, y, z, old))
+                        }
+                        count += 1
+                    }
+                }
+            }
+            for (x, y, z, old) in updates {
+                self.block_set(d, x, y, z, old)
+            }
+            self.maps_release(d, lent_maps)
+            if count == 0 {
+                fail Failure.alone(Component.translatable("commands.fill.failed", []))
+            }
+            self.success(source, Component.translatable_args("commands.fill.success", [Argument.Number(Tag.Int(count))]), true)
+            return count
+        }
+        let is_destroy = mode == "destroy"
+        let is_keep = mode == "keep"
+        let is_outline = mode == "outline"
+        let is_hollow = mode == "hollow"
+        let input_plain_shape = f.is_plain_shape(f.block(input.state))
+        let core_plain_shape = f.is_plain_shape(f.block(f.ids.air_state))
+        let has_input_nbt = input.nbt != none
+        let bottom = self.world.dims[d].min_y
+        let top = bottom + self.world.dims[d].height
         var count = 0
         var updates = List<(i32, i32, i32, u32)>()
         let lent_maps = self.maps_acquire(d)
-        if mode == "destroy" {
+        if is_destroy {
             self.sequences_to(d)
         }
+        var known_full = OpenHashSet<i64>()
+        var row = FillRow {}
+        var nav_spheres = self.nav_spheres(d)
+        var scanned_to = self.nav_sent_seen(d)
+        var need_renav = false
         for z in min_z..max_z + 1 {
+            let z_valid = z >= -30000000 and z < 30000000
+            let cz = z >> 4
             for y in min_y..max_y + 1 {
+                let y_valid = y >= bottom and y < top
                 for x in min_x..max_x + 1 {
                     // Each block read on the server's thread, its chunk loaded where it isn't, as
                     // the filter's `BlockInWorld(level, pos, true)` and `getBlockState` read it,
                     // though only the corners' were asked to be loaded (CAL-1129).
-                    let old = self.block_loading(d, f, x, y, z) ?? f.ids.air_state
+                    if y_valid and z_valid and x >= -30000000 and x < 30000000 {
+                        let cx = x >> 4
+                        let ck = ChunkPos { x: cx, z: cz }.pack()
+                        if not known_full.contains(ck) {
+                            let pos = ChunkPos { x: cx, z: cz }
+                            if self.levels[d].full(pos) {
+                                known_full.insert(ck)
+                            } else {
+                                _ = self.read_now(d, pos)
+                                row.valid = false
+                                if self.levels[d].full(pos) {
+                                    known_full.insert(ck)
+                                }
+                            }
+                        }
+                    }
+                    let old = self.levels[d].fill_read_block(f, x, y, z, row) ?? f.ids.air_state
                     if let test = filter {
                         let matched = match self.block_matches(d, test, x, y, z) {
                             ok(m) => m,
                             err(e) => {
+                                if need_renav {
+                                    self.renavigate(d)
+                                }
                                 self.maps_release(d, lent_maps)
                                 fail e
                             },
@@ -103566,15 +103958,15 @@ impl Network {
                             continue
                         }
                     }
-                    if mode == "keep" and not f.is_air(old) {
+                    if is_keep and not f.is_air(old) {
                         continue
                     }
                     var affected = false
-                    if mode == "destroy" {
+                    if is_destroy {
                         // A block there broken, its neighbours' chunks loaded as `setblock`'s
                         // are (CAL-750).
                         if not f.is_air(old) {
-                            self.neighbour_chunks_now(d, x, z)
+                            _ = self.ensure_neighbour_chunks(d, x, z, mut known_full, mut row)
                         }
                         affected = match level_destroy_block(shared.value, mut self.levels[d], x, y, z, true, none, UPDATE_LIMIT) {
                             ok(broke) => broke,
@@ -103583,17 +103975,102 @@ impl Network {
                                 false
                             },
                         }
+                        row.valid = false
                         self.heard_now(d)
+                        need_renav = false
+                        nav_spheres = self.nav_spheres(d)
+                        scanned_to = self.nav_sent_seen(d)
                     }
                     let inside = x != min_x and x != max_x and y != min_y and y != max_y and z != min_z and z != max_z
-                    if mode == "outline" and inside {
+                    if is_outline and inside {
                         if affected {
                             count += 1
                         }
                         continue
                     }
-                    let block = if mode == "hollow" and inside { core.copy() } else { input.copy() }
-                    if not self.place_input(d, block, x, y, z, flags) {
+                    let use_core = is_hollow and inside
+                    let orig_state = if use_core { f.ids.air_state } else { input.state }
+                    var state = orig_state
+                    let plain_shape = if use_core { core_plain_shape } else { input_plain_shape }
+                    if flags & 16 == 0 {
+                        let neighbours_full = self.ensure_neighbour_chunks(d, x, z, mut known_full, mut row)
+                        if plain_shape and neighbours_full {
+                            self.levels[d].fill_touch_neighbours_6(x, y, z, mut row)
+                        } else {
+                            state = match update_from_neighbours(shared.value, mut self.levels[d], orig_state, x, y, z) {
+                                ok(s) => s,
+                                err(thrown) => {
+                                    self.levels[d].unimplemented(thrown.message)
+                                    orig_state
+                                },
+                            }
+                        }
+                    }
+                    if f.is_air(state) {
+                        state = orig_state
+                    }
+                    if state != orig_state and not use_core {
+                        if let names = self.block_names() {
+                            let block = names.value.states.block_of(state)
+                            for p in input.given {
+                                let name = names.value.states.prop_name(p)
+                                if let q = names.value.states.prop(block, name) {
+                                    if q.id == p.id {
+                                        state = q.set(state, p.get(orig_state))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    var placed = self.levels[d].fill_set_block(shared.value, x, y, z, state, flags, UPDATE_LIMIT, mut row)
+                    if not use_core and has_input_nbt {
+                        if let Tag.Compound(tag) = input.nbt.copy() ?? Tag.End {
+                            var items: Shared<ItemCodecs>? = none
+                            if let set = self.commands {
+                                items = set.tree.items.copy()
+                            }
+                            var problems = List<String>()
+                            match self.levels[d].load_block_entity_input(x, y, z, tag, items, false, mut problems) {
+                                ok(changed) => {
+                                    placed = placed or changed
+                                    self.resolve_loaded(d, x, y, z)
+                                },
+                                err(what) => self.levels[d].unimplemented("A block entity loaded from the NBT given to setblock or fill: {what}"),
+                            }
+                            self.levels[d].log_load_problems(x, y, z, problems, "net.minecraft.commands.arguments.blocks.BlockInput", false)
+                            row.valid = false
+                        }
+                    }
+                    if self.levels[d].has_drops() or self.levels[d].has_events() or not self.levels[d].carts_unpacked.is_empty() {
+                        self.heard_now(d)
+                        row.valid = false
+                        need_renav = false
+                        nav_spheres = self.nav_spheres(d)
+                        scanned_to = self.levels[d].sent_total()
+                    } else {
+                        need_renav = true
+                        let total = self.levels[d].sent_total()
+                        if scanned_to < total {
+                            if not nav_spheres.is_empty() {
+                                self.fill_sent_scans_for_test += total - scanned_to
+                                if self.sent_hits_nav_spheres(d, f, scanned_to, nav_spheres) {
+                                    self.fill_nav_calls_for_test += 1
+                                    if self.renavigate_changed(d) {
+                                        nav_spheres = self.nav_spheres(d)
+                                        scanned_to = self.nav_sent_seen(d)
+                                    } else {
+                                        scanned_to = total
+                                    }
+                                    row.valid = false
+                                } else {
+                                    scanned_to = total
+                                }
+                            } else {
+                                scanned_to = total
+                            }
+                        }
+                    }
+                    if not placed {
                         if affected {
                             count += 1
                         }
@@ -103606,8 +104083,42 @@ impl Network {
                 }
             }
         }
+        var post_row = FillRow {}
         for (x, y, z, old) in updates {
-            self.block_set(d, x, y, z, old)
+            _ = self.ensure_neighbour_chunks(d, x, z, mut known_full, mut post_row)
+            self.levels[d].fill_block_set(shared.value, x, y, z, old, mut post_row)
+            if self.levels[d].has_drops() or self.levels[d].has_events() or not self.levels[d].carts_unpacked.is_empty() {
+                self.heard_now(d)
+                post_row.valid = false
+                need_renav = false
+                nav_spheres = self.nav_spheres(d)
+                scanned_to = self.levels[d].sent_total()
+            } else {
+                need_renav = true
+                let total = self.levels[d].sent_total()
+                if scanned_to < total {
+                    if not nav_spheres.is_empty() {
+                        self.fill_sent_scans_for_test += total - scanned_to
+                        if self.sent_hits_nav_spheres(d, f, scanned_to, nav_spheres) {
+                            self.fill_nav_calls_for_test += 1
+                            if self.renavigate_changed(d) {
+                                nav_spheres = self.nav_spheres(d)
+                                scanned_to = self.nav_sent_seen(d)
+                            } else {
+                                scanned_to = total
+                            }
+                            post_row.valid = false
+                        } else {
+                            scanned_to = total
+                        }
+                    } else {
+                        scanned_to = total
+                    }
+                }
+            }
+        }
+        if need_renav {
+            self.renavigate(d)
         }
         self.maps_release(d, lent_maps)
         if count == 0 {
@@ -113186,8 +113697,7 @@ impl Network {
         }
         let entity = self.entity_type_of(name.copy())
         let local = self.difficulty_at(d, x, y, z)
-        let today = self.clock.date_time(unsafe { self.clock.local_offset() })
-        var o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, bucket: bucket, game_time: self.levels[d].game_time }
+        var o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, halloween: self.is_halloween(), natural: false, bucket: bucket, game_time: self.levels[d].game_time }
         var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
