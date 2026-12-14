@@ -33,7 +33,8 @@
 module storage.store
 
 import nbt.tag.{Tag}
-import server.log.{Entry}
+import server.i18n.{Locale, StoreEvent, StoreLine}
+import server.log.{Entry, Look}
 import std.thread.{Task, set_name as thread_name}
 import storage.region.{Compression, External, ReadError, Stored, encode, unpack}
 import storage.regions.{ChunkRead, RegionStorage, unpack_root}
@@ -99,14 +100,6 @@ impl StoreId {
     /// A key no other world and dimension has.
     pub fn key(self) -> String {
         return "{self.world.len()}:{self.world}{self.dimension}"
-    }
-
-    // What a log line calls it.
-    fn name(self) -> String {
-        if self.dimension.is_empty() {
-            return self.world.copy()
-        }
-        return "{self.dimension} in {self.world}"
     }
 }
 
@@ -360,7 +353,7 @@ impl RecordStore {
     /// stores it uncompressed, and what doesn't read as a failed read.
     pub fn read_chunk(mut self, pos: ChunkPos, lines: mut List<Entry>) -> ChunkRead {
         if let why = self.after_close() {
-            lines.push(Entry.error(why.copy()))
+            lines.push(store_error(self.line_of(StoreEvent.Closed)))
             return ChunkRead.Failed(ReadError { exception: String("IOException"), message: why })
         }
         let kind = self.kind
@@ -393,8 +386,8 @@ impl RecordStore {
 
     /// Which chunks of `region` it has, as `RegionStorage.presence` gives them.
     pub fn presence(mut self, region: ChunkPos, lines: mut List<Entry>) -> List<u64> {
-        if let why = self.after_close() {
-            lines.push(Entry.error(why))
+        if self.is_closed() {
+            lines.push(store_error(self.line_of(StoreEvent.Closed)))
             return [0xFFFFFFFFFFFFFFFFu64; 16]
         }
         let kind = self.kind
@@ -434,7 +427,7 @@ impl RecordStore {
     pub fn write(mut self, records: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>) -> WriteFailures {
         var out = WriteFailures()
         if let why = self.after_close() {
-            lines.push(Entry.error(why.copy()))
+            lines.push(store_error(self.line_of(StoreEvent.Closed)))
             for (pos, _) in records {
                 out.failed.push((pos, why.copy()))
             }
@@ -453,8 +446,9 @@ impl RecordStore {
         var kept = List<(ChunkPos, List<u8>?)>()
         for (pos, bytes) in records {
             if let why = self.refusal(pos, bytes) {
-                lines.push(Entry.error(why.copy()))
-                out.failed.push((pos, why))
+                let line = self.line_of(why)
+                out.failed.push((pos, line.words(Locale.En)))
+                lines.push(store_error(line))
             } else {
                 kept.push((pos, bytes.copy()))
             }
@@ -536,22 +530,27 @@ impl RecordStore {
         self.release()
     }
 
-    // Why a call now is refused: none while it's open.
+    // Why a call now is refused, in English: none while it's open.
     fn after_close(self) -> String? {
         return match self.life {
             Life.Open => none,
-            Life.Closed => some("The {self.kind.folder()} store of {self.id.name()} was used after it was closed"),
+            Life.Closed => some(store_line(StoreEvent.Closed, self.kind, self.id).words(Locale.En)),
         }
     }
 
+    // Its line of `event`.
+    fn line_of(self, event: own StoreEvent) -> StoreLine {
+        return store_line(event, self.kind, self.id)
+    }
+
     // Why the record at `pos`, `bytes`, isn't to be written: none where it is.
-    fn refusal(self, pos: ChunkPos, bytes: List<u8>?) -> String? {
+    fn refusal(self, pos: ChunkPos, bytes: List<u8>?) -> StoreEvent? {
         if let b = bytes {
             if holds_nothing(b) {
-                return some(empty_save(self.kind, self.id.name(), pos))
+                return some(StoreEvent.EmptySave(pos.x, pos.z))
             }
         } else if self.kind != RecordKind.Entities {
-            return some("Refused to delete the {self.kind.folder()} record [{pos.x}, {pos.z}] of {self.id.name()}: only an entity chunk is deleted")
+            return some(StoreEvent.DeleteRefused(pos.x, pos.z))
         }
         return none
     }
@@ -561,7 +560,7 @@ impl RecordStore {
             return
         }
         let kind = self.kind
-        let name = self.id.name()
+        let id = self.id.copy()
         match mut self.backend {
             Backend.Anvil(storage) => {
                 match storage.write(records, now, mut lines) {
@@ -573,7 +572,7 @@ impl RecordStore {
                     },
                 }
             },
-            Backend.Instance(link) => write_instance(mut link, kind, records, name, mut lines, mut out),
+            Backend.Instance(link) => write_instance(mut link, kind, records, id, mut lines, mut out),
         }
     }
 
@@ -588,9 +587,16 @@ impl RecordStore {
     }
 }
 
-// Why a save of the `kind` record at `pos` of the store `name` is refused, as it holds nothing.
-fn empty_save(kind: RecordKind, name: String, pos: ChunkPos) -> String {
-    return "Refused an empty save of the {kind.folder()} record [{pos.x}, {pos.z}] of {name}"
+/// The line of `event` in the `kind` store `id` (CAL-1828).
+pub fn store_line(event: own StoreEvent, kind: RecordKind, id: StoreId) -> StoreLine {
+    return StoreLine { event: event, kind: String(kind.folder()), dimension: id.dimension.copy(), world: id.world.copy() }
+}
+
+/// The error entry for `line`: in English in logs/latest.log and the console's vanilla style, and
+/// in Calcite's console style in the language the console has as it's shown, which a
+/// `calcite language` change reaches (CAL-1828).
+pub fn store_error(line: own StoreLine) -> Entry {
+    return Entry.error(line.words(Locale.En)).calcite(Look.Store(line))
 }
 
 // Whether a record's bytes, as `encode` lays them out, hold nothing to read: short of a length,
@@ -608,9 +614,9 @@ fn holds_nothing(b: List<u8>) -> bool {
 }
 
 // Sends `records` to the instance in calls that hold no key twice, each delete a call of its own,
-// in their order; `name` is the store's, for a refusal's line. A record whose NBT unpacks to
+// in their order; `id` is the store's, for a refusal's line. A record whose NBT unpacks to
 // nothing, a compressed stream of nothing, is refused as an empty save is.
-fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(ChunkPos, List<u8>?)>, name: String, lines: mut List<Entry>, out: mut WriteFailures) {
+fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(ChunkPos, List<u8>?)>, id: StoreId, lines: mut List<Entry>, out: mut WriteFailures) {
     var batch = List<(ChunkPos, List<u8>)>()
     var keys = Set<i64>()
     for (pos, bytes) in records {
@@ -634,9 +640,9 @@ fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(Chunk
                     },
                 }
                 if nbt.is_empty() {
-                    let why = empty_save(kind, name.copy(), pos)
-                    lines.push(Entry.error(why.copy()))
-                    out.failed.push((pos, why))
+                    let line = store_line(StoreEvent.EmptySave(pos.x, pos.z), kind, id)
+                    out.failed.push((pos, line.words(Locale.En)))
+                    lines.push(store_error(line))
                     continue
                 }
                 if keys.contains(pos.pack()) {

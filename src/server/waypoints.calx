@@ -56,6 +56,30 @@ pub struct Told {
     pub body: List<u8>
 }
 
+/// A shared waypoint packet to broadcast to one or more receivers.
+pub struct ToldBatch {
+    pub receivers: List<i32>
+    pub operation: i32
+    pub body: List<u8>
+}
+
+/// Position and chunk-view snapshot of a default-range player for incremental waypoint updates.
+pub struct PeerView {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub center_x: i32
+    pub center_z: i32
+    pub view: i32
+}
+
+/// On-demand lookup of a default-range peer's position, chunk view, and current icon metadata by
+/// dimension and entity ID.
+pub interface PeerLookup {
+    fn peer(self, dim: usize, id: i32) -> PeerView?
+    fn peer_icon(self, dim: usize, id: i32) -> ((i64, i64), String, i32?)?
+}
+
 // A receiver's link to a source: its kind; where the source was last told at, a block, or a
 // chunk across `x` and `z`, or the way to it; and the icon it was made with.
 struct Link {
@@ -85,6 +109,8 @@ pub struct Waypoints {
     by_receiver: Map<i32, List<i32>> = Map<i32, List<i32>>()
     by_source: Map<i32, List<i32>> = Map<i32, List<i32>>()
     by_source_at: Map<i32, List<usize>> = Map<i32, List<usize>>()
+    src_non_block_at: Map<i32, List<usize>> = Map<i32, List<usize>>()
+    rcv_non_block_at: Map<i32, List<usize>> = Map<i32, List<usize>>()
     source_block: Map<i32, (i32, i32, i32)> = Map<i32, (i32, i32, i32)>()
     any_limited: bool = false
     non_block_links: usize = 0
@@ -117,6 +143,65 @@ impl Waypoints {
     /// The players whose waypoints are tracked, `transmitters`, in the order they were.
     pub fn transmitters(self) -> List<i32> {
         return self.sources.copy()
+    }
+
+    /// The non-player living entities whose waypoints are tracked, in the order they were added.
+    pub fn other_transmitters(self) -> List<i32> {
+        return self.others.copy()
+    }
+
+    /// Number of non-block (`CHUNK` or `AZIMUTH`) links across this level.
+    pub fn non_block_count(self) -> usize {
+        return self.non_block_links
+    }
+
+    /// Number of outgoing non-block (`CHUNK` or `AZIMUTH`) links for source `id`.
+    pub fn src_non_block_count(self, id: i32) -> usize {
+        if let v = self.src_non_block_at.find(id) {
+            return v.len()
+        }
+        return 0usize
+    }
+
+    /// Number of incoming non-block (`CHUNK` or `AZIMUTH`) links for receiver `id`.
+    pub fn rcv_non_block_count(self, id: i32) -> usize {
+        if let v = self.rcv_non_block_at.find(id) {
+            return v.len()
+        }
+        return 0usize
+    }
+
+    fn src_block_count(self, id: i32) -> usize {
+        let total = if let v = self.by_source_at.find(id) { v.len() } else { 0usize }
+        let nb = self.src_non_block_count(id)
+        return if total >= nb { total - nb } else { 0usize }
+    }
+
+    fn add_non_block(mut self, receiver: i32, source: i32, at: usize) {
+        self.non_block_links += 1
+        insert_sorted_usize_map(mut self.src_non_block_at, source, at)
+        insert_sorted_usize_map(mut self.rcv_non_block_at, receiver, at)
+    }
+
+    fn remove_non_block(mut self, receiver: i32, source: i32, at: usize) {
+        if self.non_block_links > 0 {
+            self.non_block_links -= 1
+        }
+        remove_usize_map(mut self.src_non_block_at, source, at)
+        remove_usize_map(mut self.rcv_non_block_at, receiver, at)
+    }
+
+    fn sync_source_block_after_put(mut self, source: i32, is_block: bool, pos: (i32, i32, i32)) {
+        let bcount = self.src_block_count(source)
+        if bcount == 0 {
+            _ = self.source_block.remove(source)
+        } else if is_block {
+            if bcount == 1 {
+                self.source_block.insert(source, pos)
+            } else if self.source_block.get(source) != some(pos) {
+                _ = self.source_block.remove(source)
+            }
+        }
     }
 
     /// `addPlayer`: the player `p` receives waypoints, linked to each source as it is, then their
@@ -191,14 +276,18 @@ impl Waypoints {
     /// no longer tracked.
     pub fn untrack(mut self, source: i32, out: mut List<Told>) {
         _ = self.by_source_at.remove(source)
+        _ = self.src_non_block_at.remove(source)
         _ = self.source_block.remove(source)
         if let linked = self.by_source.remove(source) {
             for r in linked {
                 let k = link_key(r, source)
                 if let at = self.link_idx.remove(k) {
                     if let l = self.links[at].take() {
-                        if l.kind != BLOCK and self.non_block_links > 0 {
-                            self.non_block_links -= 1
+                        if l.kind != BLOCK {
+                            if self.non_block_links > 0 {
+                                self.non_block_links -= 1
+                            }
+                            remove_usize_map(mut self.rcv_non_block_at, r, at)
                         }
                         out.push(untracked(l))
                     }
@@ -227,7 +316,7 @@ impl Waypoints {
     /// any existing link and already has links with every source/receiver (so `beacons` and
     /// `update_moved` are guaranteed no-ops).
     pub fn same_block_noop(self, id: i32, bx: i32, by: i32, bz: i32, transmit: f64, receive: f64, spectator: bool, has_passengers: bool) -> bool {
-        if self.any_limited or self.non_block_links > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
+        if self.any_limited or self.src_non_block_count(id) > 0 or self.rcv_non_block_count(id) > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
             return false
         }
         if not self.sources_set.contains(id) or not self.receivers_set.contains(id) {
@@ -263,13 +352,13 @@ impl Waypoints {
         return true
     }
 
-    /// Fast path for a player stepping by Manhattan distance 1 when every link is an active
+    /// Fast path for a player stepping by Manhattan distance 1 when every link of `id` is an active
     /// unlimited `BLOCK` link: updates all source links in place using direct slot indices without
     /// constructing `Beacon`s or performing per-receiver HashMap lookups.
-    /// Returns `none` if any link is missing, broken (Manhattan distance != 1), non-block, or uses
-    /// a distinct style/color.
+    /// Returns `none` if any link of `id` is missing, broken (Manhattan distance != 1), non-block,
+    /// or uses a distinct style/color.
     pub fn step_block_fast(mut self, id: i32, bx: i32, by: i32, bz: i32, transmit: f64, receive: f64, spectator: bool, has_passengers: bool) -> (List<i32>, List<u8>)? {
-        if self.any_limited or self.non_block_links > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
+        if self.any_limited or self.src_non_block_count(id) > 0 or self.rcv_non_block_count(id) > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
             return none
         }
         if not self.sources_set.contains(id) or not self.receivers_set.contains(id) {
@@ -328,19 +417,13 @@ impl Waypoints {
             }
         }
         self.source_block.insert(id, (bx, by, bz))
-        var w = Writer.new()
-        head(mut w, u, style, color)
-        w.varint(1)
-        w.varint(bx)
-        w.varint(by)
-        w.varint(bz)
-        return some((receivers, w.into_bytes()))
+        return some((receivers, block_body(u, style, color, bx, by, bz)))
     }
 
     /// Whether `update_player` (receiver-side seek on move/chunk crossing) is a guaranteed no-op
-    /// because all sources are already linked with unlimited `BLOCK` links within range.
+    /// because all incoming links of `id` are already unlimited `BLOCK` links within range.
     pub fn seek_noop(self, id: i32, bx: i32, by: i32, bz: i32, transmit: f64, receive: f64, spectator: bool, has_passengers: bool) -> bool {
-        if self.any_limited or self.non_block_links > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
+        if self.any_limited or self.rcv_non_block_count(id) > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
             return false
         }
         if not self.receivers_set.contains(id) {
@@ -355,6 +438,329 @@ impl Waypoints {
         }
         let rcvs_links = self.by_receiver.find(id) else return false
         return rcvs_links.len() >= exp_srcs
+    }
+
+    /// Incremental `update_moved` for a default-range player `id` when every pair is already
+    /// linked: handles mixed `BLOCK`, `CHUNK`, and `AZIMUTH` links (including transitions and
+    /// multi-block steps) without constructing a full `Beacon` list, batching identical `BLOCK`
+    /// and `CHUNK` payloads into shared `ToldBatch` entries. Returns `false` if prerequisites
+    /// aren't met and the caller should fall back to `beacons` + `update_moved`.
+    pub fn update_moved_fast<P: PeerLookup>(mut self, id: i32, me: PeerView, uuid: (i64, i64), style: String, color: i32?, transmit: f64, receive: f64, spectator: bool, has_passengers: bool, dim: usize, peers: P, out: mut List<ToldBatch>) -> bool {
+        if self.any_limited or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
+            return false
+        }
+        if not self.sources_set.contains(id) or not self.receivers_set.contains(id) {
+            return false
+        }
+        if not (me.x.abs() <= 100000.0) or not (me.y.abs() <= 100000.0) or not (me.z.abs() <= 100000.0) {
+            return false
+        }
+        let exp_rcvs = self.receivers.len() - 1
+        let exp_srcs = self.sources.len() - 1
+        if exp_rcvs == 0 and exp_srcs == 0 {
+            return true
+        }
+        if exp_rcvs > 0 {
+            let srcs_links = self.by_source.find(id) else return false
+            if srcs_links.len() < exp_rcvs {
+                return false
+            }
+            let src_slots = self.by_source_at.find(id) else return false
+            if src_slots.len() != srcs_links.len() {
+                return false
+            }
+        }
+        if exp_srcs > 0 {
+            let rcvs_links = self.by_receiver.find(id) else return false
+            if rcvs_links.len() < exp_srcs {
+                return false
+            }
+        }
+        let (bx, by, bz) = block_of_view(me)
+        let (cx, cz) = (bx >> 4, bz >> 4)
+
+        // Source-side updates (`id` is the moving source), strictly in source-link insertion order
+        // so receiver-side side effects (such as `stat_scores` broadcasts) cannot reorder. Only
+        // contiguous runs with the same shared payload are merged into one `ToldBatch`.
+        if exp_rcvs > 0 {
+            let skip_blocks = self.src_block_count(id) == 0 or self.source_block.get(id) == some((bx, by, bz))
+            var cached_block_body: List<u8>? = none
+            var cached_chunk_body: List<u8>? = none
+            var last_tag = 0 // 0 = unique, 1 = block UPDATE, 2 = block TRACK, 3 = chunk UPDATE, 4 = chunk TRACK
+            var all_seen = true
+
+            if skip_blocks {
+                if self.src_non_block_count(id) > 0 {
+                    let nb_slots = if let v = self.src_non_block_at.find(id) { v.copy() } else { List<usize>() }
+                    for at in nb_slots {
+                        var rcv_id = 0
+                        var exists = false
+                        if let cur = self.links[at] {
+                            rcv_id = cur.receiver
+                            exists = true
+                        }
+                        if not exists {
+                            continue
+                        }
+                        let rcv = match peers.peer(dim, rcv_id) {
+                            some(v) => v,
+                            none => {
+                                all_seen = false
+                                continue
+                            },
+                        }
+                        self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv, mut cached_block_body, mut cached_chunk_body, mut last_tag, mut out)
+                    }
+                }
+            } else {
+                let slots = if let v = self.by_source_at.find(id) { v.copy() } else { List<usize>() }
+                for at in slots {
+                    var exists = false
+                    var rcv_id = 0
+                    var block_action = 0 // 0 = slow step, 1 = same block noop, 2 = step by 1
+                    var same_icon = false
+                    var cur_uuid = (0i64, 0i64)
+                    var cur_style = String("")
+                    var cur_color: i32? = none
+                    if let cur = self.links[at] {
+                        exists = true
+                        rcv_id = cur.receiver
+                        if cur.kind == BLOCK {
+                            let mdist = (bx - cur.x).abs() + (by - cur.y).abs() + (bz - cur.z).abs()
+                            if mdist == 0 {
+                                block_action = 1
+                            } else if mdist == 1 {
+                                block_action = 2
+                                same_icon = cur.style == style and cur.color == color
+                                if not same_icon {
+                                    cur_uuid = cur.uuid
+                                    cur_style = cur.style.copy()
+                                    cur_color = cur.color
+                                }
+                            }
+                        }
+                    }
+                    if not exists or block_action == 1 {
+                        continue
+                    }
+                    if block_action == 2 {
+                        if let l = mut self.links[at] {
+                            l.x = bx
+                            l.y = by
+                            l.z = bz
+                        }
+                        if same_icon {
+                            push_shared_block_batch(mut out, rcv_id, UPDATE, 1, mut last_tag, mut cached_block_body, uuid, style, color, bx, by, bz)
+                        } else {
+                            out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: block_body(cur_uuid, cur_style, cur_color, bx, by, bz) })
+                            last_tag = 0
+                        }
+                        continue
+                    }
+                    let rcv = match peers.peer(dim, rcv_id) {
+                        some(v) => v,
+                        none => {
+                            all_seen = false
+                            continue
+                        },
+                    }
+                    self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv, mut cached_block_body, mut cached_chunk_body, mut last_tag, mut out)
+                }
+                if all_seen {
+                    if self.src_block_count(id) > 0 {
+                        self.source_block.insert(id, (bx, by, bz))
+                    } else {
+                        _ = self.source_block.remove(id)
+                    }
+                } else {
+                    _ = self.source_block.remove(id)
+                }
+            }
+        }
+
+        // Receiver-side updates (`id` is the moving receiver; incoming `BLOCK` links cannot break
+        // or move while all players are unlimited default-range).
+        if exp_srcs > 0 {
+            self.update_receiver_non_block_fast(id, me, dim, peers, mut out)
+        }
+        return true
+    }
+
+    /// Incremental `update_player` (receiver-side seek on chunk crossing or view change) for a
+    /// default-range player `id` when all incoming links exist: inspects only `id`'s non-block
+    /// incoming links in exact insertion order without constructing a `Beacon` list.
+    pub fn update_player_fast<P: PeerLookup>(mut self, id: i32, me: PeerView, transmit: f64, receive: f64, spectator: bool, has_passengers: bool, dim: usize, peers: P, out: mut List<ToldBatch>) -> bool {
+        if self.any_limited or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
+            return false
+        }
+        if not self.receivers_set.contains(id) {
+            return false
+        }
+        if not (me.x.abs() <= 100000.0) or not (me.y.abs() <= 100000.0) or not (me.z.abs() <= 100000.0) {
+            return false
+        }
+        let exp_srcs = self.sources.len() - (if self.sources_set.contains(id) { 1usize } else { 0usize })
+        if exp_srcs == 0 {
+            return true
+        }
+        let rcv_len = if let v = self.by_receiver.find(id) { v.len() } else { return false }
+        if rcv_len < exp_srcs {
+            return false
+        }
+        self.update_receiver_non_block_fast(id, me, dim, peers, mut out)
+        return true
+    }
+
+    fn step_source_link_fast(
+        mut self,
+        at: usize,
+        source: i32,
+        src: PeerView,
+        bx: i32,
+        by: i32,
+        bz: i32,
+        cx: i32,
+        cz: i32,
+        uuid: (i64, i64),
+        style: String,
+        color: i32?,
+        rcv_id: i32,
+        rcv: PeerView,
+        cached_block_body: mut List<u8>?,
+        cached_chunk_body: mut List<u8>?,
+        last_tag: mut i32,
+        out: mut List<ToldBatch>,
+    ) {
+        let cur = self.links[at].take() else return
+        let cur_kind = cur.kind
+        if cur_kind == BLOCK {
+            let mdist = (bx - cur.x).abs() + (by - cur.y).abs() + (bz - cur.z).abs()
+            if mdist <= 1 {
+                var l = cur
+                if mdist > 0 {
+                    l.x = bx
+                    l.y = by
+                    l.z = bz
+                    if l.style == style and l.color == color {
+                        push_shared_block_batch(mut out, rcv_id, UPDATE, 1, mut last_tag, mut cached_block_body, uuid, style, color, bx, by, bz)
+                    } else {
+                        out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: block_body(l.uuid, l.style, l.color, bx, by, bz) })
+                        last_tag = 0
+                    }
+                }
+                self.links[at] = some(l)
+                return
+            }
+        } else if cur_kind == CHUNK {
+            let cdist = max((cx - cur.x).abs(), (cz - cur.z).abs())
+            if cdist <= 1 and not chunk_visible_view(cur.x, cur.z, rcv) {
+                var l = cur
+                if cdist > 0 {
+                    l.x = cx
+                    l.z = cz
+                    if l.style == style and l.color == color {
+                        push_shared_chunk_batch(mut out, rcv_id, UPDATE, 3, mut last_tag, mut cached_chunk_body, uuid, style, color, cx, cz)
+                    } else {
+                        out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: chunk_body(l.uuid, l.style, l.color, cx, cz) })
+                        last_tag = 0
+                    }
+                }
+                self.links[at] = some(l)
+                return
+            }
+        } else {
+            if not chunk_visible_view(cx, cz, rcv) and really_far_view(src, rcv) {
+                var l = cur
+                let angle = azimuth_view(src, rcv)
+                if (angle - l.angle).abs() > 0.008726646f32 {
+                    l.angle = angle
+                    out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
+                    last_tag = 0
+                }
+                self.links[at] = some(l)
+                return
+            }
+        }
+        // Broken link: recreate with `make_link_fast` (`ignores` is false in default-range mode).
+        let l = make_link_fast(source, src, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv)
+        let cur_non_block = cur_kind != BLOCK
+        let new_non_block = l.kind != BLOCK
+        if cur_non_block and not new_non_block {
+            self.remove_non_block(rcv_id, source, at)
+        } else if not cur_non_block and new_non_block {
+            self.add_non_block(rcv_id, source, at)
+        }
+        self.sync_source_block_after_put(source, not new_non_block, (l.x, l.y, l.z))
+        if l.kind == BLOCK {
+            push_shared_block_batch(mut out, rcv_id, TRACK, 2, mut last_tag, mut cached_block_body, uuid, style, color, bx, by, bz)
+        } else if l.kind == CHUNK {
+            push_shared_chunk_batch(mut out, rcv_id, TRACK, 4, mut last_tag, mut cached_chunk_body, uuid, style, color, cx, cz)
+        } else {
+            out.push(ToldBatch { receivers: [rcv_id], operation: TRACK, body: azimuth_body(l.uuid, l.style, l.color, l.angle) })
+            last_tag = 0
+        }
+        self.links[at] = some(l)
+    }
+
+    fn update_receiver_non_block_fast<P: PeerLookup>(mut self, receiver: i32, rcv: PeerView, dim: usize, peers: P, out: mut List<ToldBatch>) {
+        if self.rcv_non_block_count(receiver) == 0 {
+            return
+        }
+        let nb_slots = if let v = self.rcv_non_block_at.find(receiver) { v.copy() } else { List<usize>() }
+        for at in nb_slots {
+            var src_id = 0
+            var exists = false
+            if let cur_peek = self.links[at] {
+                src_id = cur_peek.source
+                exists = true
+            }
+            if not exists {
+                continue
+            }
+            let src = peers.peer(dim, src_id) else continue
+            let cur = self.links[at].take() else continue
+            let (sbx, sby, sbz) = block_of_view(src)
+            let (scx, scz) = (sbx >> 4, sbz >> 4)
+            if cur.kind == CHUNK {
+                let cdist = max((scx - cur.x).abs(), (scz - cur.z).abs())
+                if cdist <= 1 and not chunk_visible_view(cur.x, cur.z, rcv) {
+                    var l = cur
+                    if cdist > 0 {
+                        l.x = scx
+                        l.z = scz
+                        out.push(ToldBatch { receivers: [receiver], operation: UPDATE, body: chunk_body(l.uuid, l.style, l.color, scx, scz) })
+                    }
+                    self.links[at] = some(l)
+                    continue
+                }
+            } else if cur.kind == AZIMUTH {
+                if not chunk_visible_view(scx, scz, rcv) and really_far_view(src, rcv) {
+                    var l = cur
+                    let angle = azimuth_view(src, rcv)
+                    if (angle - l.angle).abs() > 0.008726646f32 {
+                        l.angle = angle
+                        out.push(ToldBatch { receivers: [receiver], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
+                    }
+                    self.links[at] = some(l)
+                    continue
+                }
+            } else {
+                // Shouldn't be in `rcv_non_block_at`, keep untouched.
+                self.links[at] = some(cur)
+                continue
+            }
+            let (suuid, sstyle, scolor) = match peers.peer_icon(dim, src_id) {
+                some(v) => v,
+                none => (cur.uuid, cur.style.copy(), cur.color),
+            }
+            let l = make_link_fast(src_id, src, sbx, sby, sbz, scx, scz, suuid, sstyle, scolor, receiver, rcv)
+            if l.kind == BLOCK {
+                self.remove_non_block(receiver, src_id, at)
+                self.sync_source_block_after_put(src_id, true, (l.x, l.y, l.z))
+            }
+            out.push(ToldBatch { receivers: [receiver], operation: TRACK, body: link_body(l) })
+            self.links[at] = some(l)
+        }
     }
 
     fn note_beacons(mut self, bs: List<Beacon>) {
@@ -417,24 +823,25 @@ impl Waypoints {
         }
         if all_seen {
             let (px, py, pz) = block_of(bs[si])
-            var uniform = false
+            var has_block = false
+            var uniform = true
             if let ats = self.by_source_at.find(source) {
-                if not ats.is_empty() {
-                    uniform = true
-                    for at in ats {
-                        if let cur = self.links[at] {
-                            if cur.kind != BLOCK or cur.x != px or cur.y != py or cur.z != pz {
+                for at in ats {
+                    if let cur = self.links[at] {
+                        if cur.kind == BLOCK {
+                            has_block = true
+                            if cur.x != px or cur.y != py or cur.z != pz {
                                 uniform = false
                                 break
                             }
-                        } else {
-                            uniform = false
-                            break
                         }
+                    } else {
+                        uniform = false
+                        break
                     }
                 }
             }
-            if uniform {
+            if has_block and uniform {
                 self.source_block.insert(source, (px, py, pz))
             } else {
                 _ = self.source_block.remove(source)
@@ -495,6 +902,8 @@ impl Waypoints {
         self.by_receiver.clear()
         self.by_source.clear()
         self.by_source_at.clear()
+        self.src_non_block_at.clear()
+        self.rcv_non_block_at.clear()
         self.source_block.clear()
         self.non_block_links = 0
     }
@@ -502,13 +911,17 @@ impl Waypoints {
     /// `removePlayer`: the player `p` is told each waypoint they had is gone, their own's no
     /// longer tracked, and they receive none.
     pub fn remove_player(mut self, p: i32, out: mut List<Told>) {
+        _ = self.rcv_non_block_at.remove(p)
         if let linked = self.by_receiver.remove(p) {
             for s in linked {
                 let k = link_key(p, s)
                 if let at = self.link_idx.remove(k) {
                     if let l = self.links[at].take() {
-                        if l.kind != BLOCK and self.non_block_links > 0 {
-                            self.non_block_links -= 1
+                        if l.kind != BLOCK {
+                            if self.non_block_links > 0 {
+                                self.non_block_links -= 1
+                            }
+                            remove_usize_map(mut self.src_non_block_at, s, at)
                         }
                         out.push(untracked(l))
                     }
@@ -520,6 +933,9 @@ impl Waypoints {
                     if not rcvs.is_empty() {
                         self.by_source.insert(s, rcvs)
                         self.by_source_at.insert(s, ats)
+                        if self.src_block_count(s) == 0 {
+                            _ = self.source_block.remove(s)
+                        }
                     } else {
                         _ = self.source_block.remove(s)
                     }
@@ -537,15 +953,24 @@ impl Waypoints {
         if self.links.len() > 64 and self.link_idx.len() * 2 < self.links.len() {
             var fresh = List<Link?>()
             var idx = Map<i64, usize>()
+            var fresh_src_nb = Map<i32, List<usize>>()
+            var fresh_rcv_nb = Map<i32, List<usize>>()
             for i in 0..self.links.len() {
                 if let l = self.links[i].take() {
+                    let new_at = fresh.len()
                     let k = link_key(l.receiver, l.source)
-                    idx.insert(k, fresh.len())
+                    idx.insert(k, new_at)
+                    if l.kind != BLOCK {
+                        append_usize_map(mut fresh_src_nb, l.source, new_at)
+                        append_usize_map(mut fresh_rcv_nb, l.receiver, new_at)
+                    }
                     fresh.push(some(l))
                 }
             }
             self.links = fresh
             self.link_idx = idx
+            self.src_non_block_at = fresh_src_nb
+            self.rcv_non_block_at = fresh_rcv_nb
             var fresh_at = Map<i32, List<usize>>()
             for (src, rcvs) in self.by_source {
                 var ats = List<usize>()
@@ -565,8 +990,8 @@ impl Waypoints {
         let k = link_key(receiver, source)
         _ = self.link_idx.remove(k)
         if let old = self.links[at].take() {
-            if old.kind != BLOCK and self.non_block_links > 0 {
-                self.non_block_links -= 1
+            if old.kind != BLOCK {
+                self.remove_non_block(receiver, source, at)
             }
         }
         if let held = self.by_receiver.remove(receiver) {
@@ -583,6 +1008,9 @@ impl Waypoints {
             if not rcvs.is_empty() {
                 self.by_source.insert(source, rcvs)
                 self.by_source_at.insert(source, ats)
+                if self.src_block_count(source) == 0 {
+                    _ = self.source_block.remove(source)
+                }
             } else {
                 _ = self.source_block.remove(source)
             }
@@ -649,7 +1077,7 @@ impl Waypoints {
         if not broken(cur, src, rcv) {
             var l = cur
             if moved(mut l, src, rcv) {
-                if l.kind != BLOCK or self.source_block.get(source) != some((l.x, l.y, l.z)) {
+                if l.kind == BLOCK and self.source_block.get(source) != some((l.x, l.y, l.z)) {
                     _ = self.source_block.remove(source)
                 }
                 out.push(told(l, UPDATE))
@@ -660,20 +1088,19 @@ impl Waypoints {
         let cur_non_block = cur.kind != BLOCK
         match make_link(src, rcv) {
             some(l) => {
-                if cur_non_block and l.kind == BLOCK and self.non_block_links > 0 {
-                    self.non_block_links -= 1
-                } else if not cur_non_block and l.kind != BLOCK {
-                    self.non_block_links += 1
+                let new_non_block = l.kind != BLOCK
+                if cur_non_block and not new_non_block {
+                    self.remove_non_block(receiver, source, at)
+                } else if not cur_non_block and new_non_block {
+                    self.add_non_block(receiver, source, at)
                 }
-                if l.kind != BLOCK or self.source_block.get(source) != some((l.x, l.y, l.z)) {
-                    _ = self.source_block.remove(source)
-                }
+                self.sync_source_block_after_put(source, not new_non_block, (l.x, l.y, l.z))
                 out.push(told(l, TRACK))
                 self.links[at] = some(l)
             },
             none => {
-                if cur_non_block and self.non_block_links > 0 {
-                    self.non_block_links -= 1
+                if cur_non_block {
+                    self.remove_non_block(receiver, source, at)
                 }
                 out.push(untracked(cur))
                 self.drop_link(receiver, source, at)
@@ -693,31 +1120,14 @@ impl Waypoints {
             if let old = self.links[at] {
                 was_non_block = old.kind != BLOCK
             }
-            if was_non_block and self.non_block_links > 0 {
-                self.non_block_links -= 1
+            if was_non_block and not is_non_block {
+                self.remove_non_block(receiver, source, at)
+            } else if not was_non_block and is_non_block {
+                self.add_non_block(receiver, source, at)
             }
-            if is_non_block {
-                self.non_block_links += 1
-                _ = self.source_block.remove(source)
-            } else {
-                let single = if let rcvs = self.by_source.find(source) { rcvs.len() == 1 } else { false }
-                if single {
-                    self.source_block.insert(source, pos)
-                } else if self.source_block.get(source) != some(pos) {
-                    _ = self.source_block.remove(source)
-                }
-            }
+            self.sync_source_block_after_put(source, not is_non_block, pos)
             self.links[at] = some(l)
             return
-        }
-        let first_for_source = not self.by_source.contains(source)
-        if is_non_block {
-            self.non_block_links += 1
-            _ = self.source_block.remove(source)
-        } else if first_for_source {
-            self.source_block.insert(source, pos)
-        } else if self.source_block.get(source) != some(pos) {
-            _ = self.source_block.remove(source)
         }
         let at = self.links.len()
         self.links.push(some(l))
@@ -731,6 +1141,10 @@ impl Waypoints {
         ats.push(at)
         self.by_source.insert(source, rcvs)
         self.by_source_at.insert(source, ats)
+        if is_non_block {
+            self.add_non_block(receiver, source, at)
+        }
+        self.sync_source_block_after_put(source, not is_non_block, pos)
     }
 }
 
@@ -768,6 +1182,157 @@ fn remove_pair_in_place(ids: mut List<i32>, ats: mut List<usize>, id: i32) {
             i += 1
         }
     }
+}
+
+fn insert_sorted_usize_map(m: mut Map<i32, List<usize>>, key: i32, val: usize) {
+    var xs = m.remove(key) ?? List<usize>()
+    var i: usize = xs.len()
+    while i > 0 and xs[i - 1] > val {
+        i -= 1
+    }
+    if i == 0 or xs[i - 1] != val {
+        xs.insert(i, val)
+    }
+    m.insert(key, xs)
+}
+
+fn append_usize_map(m: mut Map<i32, List<usize>>, key: i32, val: usize) {
+    var xs = m.remove(key) ?? List<usize>()
+    xs.push(val)
+    m.insert(key, xs)
+}
+
+fn remove_usize_map(m: mut Map<i32, List<usize>>, key: i32, val: usize) {
+    if let held = m.remove(key) {
+        var xs = held
+        var i: usize = 0
+        while i < xs.len() {
+            if xs[i] == val {
+                _ = xs.remove(i)
+            } else {
+                i += 1
+            }
+        }
+        if not xs.is_empty() {
+            m.insert(key, xs)
+        }
+    }
+}
+
+fn push_shared_block_batch(out: mut List<ToldBatch>, rcv_id: i32, op: i32, tag: i32, last_tag: mut i32, cached: mut List<u8>?, uuid: (i64, i64), style: String, color: i32?, bx: i32, by: i32, bz: i32) {
+    if last_tag == tag and not out.is_empty() {
+        let last = out.len() - 1
+        out[last].receivers.push(rcv_id)
+        return
+    }
+    if cached == none {
+        cached = some(block_body(uuid, style, color, bx, by, bz))
+    }
+    if let body = cached {
+        out.push(ToldBatch { receivers: [rcv_id], operation: op, body: body.copy() })
+    }
+    last_tag = tag
+}
+
+fn push_shared_chunk_batch(out: mut List<ToldBatch>, rcv_id: i32, op: i32, tag: i32, last_tag: mut i32, cached: mut List<u8>?, uuid: (i64, i64), style: String, color: i32?, cx: i32, cz: i32) {
+    if last_tag == tag and not out.is_empty() {
+        let last = out.len() - 1
+        out[last].receivers.push(rcv_id)
+        return
+    }
+    if cached == none {
+        cached = some(chunk_body(uuid, style, color, cx, cz))
+    }
+    if let body = cached {
+        out.push(ToldBatch { receivers: [rcv_id], operation: op, body: body.copy() })
+    }
+    last_tag = tag
+}
+
+fn block_of_view(v: PeerView) -> (i32, i32, i32) {
+    return (i32.saturate(v.x.floor()), i32.saturate(v.y.floor()), i32.saturate(v.z.floor()))
+}
+
+fn distance_view(a: PeerView, b: PeerView) -> f32 {
+    let xd = f32.nearest(a.x - b.x)
+    let yd = f32.nearest(a.y - b.y)
+    let zd = f32.nearest(a.z - b.z)
+    return f32.nearest(f64(xd * xd + yd * yd + zd * zd).sqrt())
+}
+
+fn really_far_view(src: PeerView, rcv: PeerView) -> bool {
+    return distance_view(src, rcv) > REALLY_FAR
+}
+
+fn azimuth_view(src: PeerView, rcv: PeerView) -> f32 {
+    let dx = rcv.x - src.x
+    let dz = rcv.z - src.z
+    return f32.nearest(table_atan2(dx, -dz) ?? 0.0)
+}
+
+fn chunk_visible_view(x: i32, z: i32, rcv: PeerView) -> bool {
+    if rcv.view < 0 {
+        return false
+    }
+    let dx = i64(max(0, (x - rcv.center_x).abs() - 1))
+    let dz = i64(max(0, (z - rcv.center_z).abs() - 1))
+    return dx * dx + dz * dz < i64(rcv.view) * i64(rcv.view)
+}
+
+fn make_link_fast(source: i32, src: PeerView, bx: i32, by: i32, bz: i32, cx: i32, cz: i32, uuid: (i64, i64), style: String, color: i32?, receiver: i32, rcv: PeerView) -> Link {
+    var l = Link { receiver: receiver, source: source, uuid: uuid, kind: BLOCK, style: style.copy(), color: color }
+    if really_far_view(src, rcv) {
+        l.kind = AZIMUTH
+        l.angle = azimuth_view(src, rcv)
+        return l
+    }
+    if not chunk_visible_view(cx, cz, rcv) {
+        l.kind = CHUNK
+        l.x = cx
+        l.z = cz
+        return l
+    }
+    l.x = bx
+    l.y = by
+    l.z = bz
+    return l
+}
+
+fn block_body(uuid: (i64, i64), style: String, color: i32?, x: i32, y: i32, z: i32) -> List<u8> {
+    var w = Writer.new()
+    head(mut w, uuid, style, color)
+    w.varint(1)
+    w.varint(x)
+    w.varint(y)
+    w.varint(z)
+    return w.into_bytes()
+}
+
+fn chunk_body(uuid: (i64, i64), style: String, color: i32?, x: i32, z: i32) -> List<u8> {
+    var w = Writer.new()
+    head(mut w, uuid, style, color)
+    w.varint(2)
+    w.varint(x)
+    w.varint(z)
+    return w.into_bytes()
+}
+
+fn azimuth_body(uuid: (i64, i64), style: String, color: i32?, angle: f32) -> List<u8> {
+    var w = Writer.new()
+    head(mut w, uuid, style, color)
+    w.varint(3)
+    w.f32(angle)
+    return w.into_bytes()
+}
+
+fn link_body(l: Link) -> List<u8> {
+    if l.kind == BLOCK {
+        return block_body(l.uuid, l.style, l.color, l.x, l.y, l.z)
+    }
+    if l.kind == CHUNK {
+        return chunk_body(l.uuid, l.style, l.color, l.x, l.z)
+    }
+    return azimuth_body(l.uuid, l.style, l.color, l.angle)
 }
 
 // `LivingEntity.makeWaypointConnectionWith`: none on the source's first tick, or where it ignores
