@@ -5,7 +5,7 @@ description: Como tratar os eventos do servidor com @on, alterá-los e cancelá-
 
 # Eventos
 
-Um handler é uma função com `@on` e o nome do evento. Ele roda no escopo do evento, na região onde o evento aconteceu ou na instância global, e recebe o evento como um `Event`: `e.get` e `e.player` leem seus campos, `ctx.event_set_field` altera um mutável e `Event.cancel` cancela um evento cancelável. O host só despacha eventos que algum plugin trata, então um evento sem uso não custa nada.
+Um handler é uma função com `@on` e o nome do evento. Ele roda no escopo do evento, na região onde o evento aconteceu, na instância global ou, para os eventos de uma conexão, na thread de rede, e recebe o evento como um `Event`: `e.get` e `e.player` leem seus campos, `ctx.event_set_field` altera um mutável e `Event.cancel` cancela um evento cancelável. O host só despacha eventos que algum plugin ativado trata: um evento sem uso custa um teste de bit.
 
 ## Exemplo {#example}
 
@@ -103,6 +103,8 @@ Estes rodam no escopo net, com um `NetCtx`.
 | `"pre_auth"` | sim | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | não | `connection`, `player` |
 
+Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então um cliente que abre uma conexão após a outra não consegue fazer os handlers serem chamados para cada uma. Os ticks que o servidor roda adiantados, como quando recupera o atraso, só começam uma nova contagem se tiver passado pelo menos meio tick desde a anterior, então no tempo de um tick disparam no máximo o dobro. Um ping além disso recebe o status do próprio servidor, como sem plugins. Um login além disso espera um tick posterior, na ordem em que as conexões chegaram, e é consultado então. Um login cujo handler não rodou porque o plugin esgotou o orçamento do tick também espera, e todos os handlers são consultados de novo, então um handler de `"pre_auth"` pode ver o mesmo login mais de uma vez. Só um login por endereço espera de cada vez: um endereço IPv4, ou os primeiros 48 bits de um endereço IPv6, e atrás do Velocity o endereço que o proxy encaminha. Outro login desse endereço enquanto um espera é recusado por tentar cedo demais, sem consultar os handlers. Um cliente com muitos endereços ainda consegue atrasar logins assim: cada um espera um tick para cada 16 à sua frente, e um login expira depois de 30 segundos. Nenhum login segue antes de o handler de cada plugin habilitado ter rodado. O handler de um plugin desabilitado não roda mais, então quando falhas desabilitam um plugin, por exemplo um handler de `"status_ping"` lento que passa do orçamento, o handler de `"pre_auth"` dele deixa de verificar os logins.
+
 ### Jogadores {#players}
 
 | Evento | Cancelável | Campos |
@@ -180,4 +182,4 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 `"tick_start"` e `"tick_end"` são definidos para cada região e para a instância global. Os demais rodam na instância global.
 
-Disparados hoje: `"block_break"`, `"player_join"`, `"player_move_block"`, `"player_quit"`, `"tick_start"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+Disparados hoje: `"block_break"`, `"configuration_start"`, `"player_join"`, `"player_move_block"`, `"player_quit"`, `"pre_auth"`, `"status_ping"`, `"tick_start"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.

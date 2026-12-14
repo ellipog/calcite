@@ -63,6 +63,7 @@ import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
 import plugin.worldgen_selection.{Claimant, Selection}
+import plugin.hooks.{ActiveHooks}
 import std.toml.{Toml}
 import protocol.ids.{PROTOCOL_VERSION}
 import registry.registries.{Registries, builtin_registries}
@@ -1526,6 +1527,12 @@ pub struct EventOutcome {
     pub fields: JavaHashMap<String, Tag>? = none
     // The fields a handler set or left out, in the order first changed.
     pub touched: List<String> = List<String>()
+    /// What each handler of a net-scope event asked of the connection, by plugin, in call order.
+    pub actions: List<(usize, NetActions)> = List<(usize, NetActions)>()
+    /// Whether a handler's fault disabled its plugin.
+    pub disabled: bool = false
+    /// Whether an enabled plugin's handler didn't run, its tick budget spent.
+    pub skipped: bool = false
 }
 
 impl EventOutcome {
@@ -1567,8 +1574,10 @@ pub struct PluginHost {
     // Open replay dimensions have no ChunkJobs to hold their provider plans.
     replay_choices: List<TerrainChoice> = []
     terrain_scratch: TerrainScratch? = none
-    // Plugin index and priority mask in successful load order, per built-in event.
-    events: Map<u32, List<(usize, u32)>> = Map<u32, List<(usize, u32)>>()
+    // Plugin index and priority mask in successful load order, per built-in event, at its ID.
+    events: List<List<(usize, u32)>> = []
+    /// The built-in events an enabled plugin subscribes to (D2315).
+    pub hooks: ActiveHooks = ActiveHooks()
     pub bindings: Bindings
     wasm: WasmRuntime? = none
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
@@ -2004,8 +2013,9 @@ impl PluginHost {
                     self.mob_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.mob_ai.copy() })
                 }
                 for (event, mask) in registration.events {
-                    if not self.events.contains(event) { self.events.insert(event, []) }
-                    self.events[event].push((self.plugins.len(), mask))
+                    while self.events.len() <= usize(event) { self.events.push([]) }
+                    self.events[usize(event)].push((self.plugins.len(), mask))
+                    _ = self.hooks.add(event)
                 }
                 self.bindings.commit(registration)
             }
@@ -2357,11 +2367,8 @@ impl PluginHost {
     /// `handler` in its context frame and reports: the outcome. A disabled plugin isn't called.
     /// A fault, and any line it logs, is a notice; too many faults disable it.
     pub fn call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
-        if i >= self.plugins.len() or not self.plugins[i].enabled {
+        if i >= self.plugins.len() or not self.calls_run(i) {
             return Outcome { status: none, fault: none, micros: 0 }
-        }
-        if let pool = self.plugins[i].pool {
-            if pool.account.disabled() { return Outcome { status: none, fault: none, micros: 0 } }
         }
         self.bindings.plugin = u32.wrap(i)
         let id = self.plugins[i].manifest.id.copy()
@@ -2389,6 +2396,14 @@ impl PluginHost {
         return out
     }
 
+    // Whether plugin `i`'s calls run: it's enabled, and so is the account of its terrain pool
+    // where it has one.
+    fn calls_run(self, i: usize) -> bool {
+        if not self.plugins[i].enabled { return false }
+        if let pool = self.plugins[i].pool { return not pool.account.disabled() }
+        return true
+    }
+
     // Restore any borrowed plugin first: claims use permanent load-order slots.
     fn disable_plugin(mut self, i: usize) {
         if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
@@ -2402,6 +2417,24 @@ impl PluginHost {
         // Its mob types fall to the next claim, or back to their goals (CAL-1568).
         if self.plugins[i].mob_ai { self.mob_policy.remove(i) }
         if let Backend.Wasm(_, _) = self.plugins[i].backend { self.plugins[i].backend = Backend.None }
+        self.rebuild_hooks()
+    }
+
+    // The events an enabled plugin subscribes to, again, after a plugin is disabled or the
+    // plugins change: an event whose only subscribers are disabled goes as if no plugin were
+    // loaded (D2315). One pass over the subscriber lists, stopping at each event's first enabled
+    // subscriber, with no allocation.
+    pub fn rebuild_hooks(mut self) {
+        var hooks = ActiveHooks()
+        for e in 0..self.events.len() {
+            for (plugin, _) in self.events[e] {
+                if self.plugins[plugin].enabled {
+                    _ = hooks.add(u32.wrap(e))
+                    break
+                }
+            }
+        }
+        self.hooks = hooks
     }
 
     // A permission callback and its caller, or several unloads, can trip together.
@@ -2457,8 +2490,9 @@ impl PluginHost {
         return out
     }
 
+    /// Whether an enabled plugin subscribes to the built-in event `event`.
     pub fn listens(self, event: u32) -> bool {
-        return self.events.contains(event)
+        return self.hooks.has(event)
     }
 
     /// Dispatch a built-in event and return its final cancellation state. Only a plugin
@@ -2486,21 +2520,25 @@ impl PluginHost {
 
     fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, fixed: List<String> = []) -> EventOutcome {
         var outcome = EventOutcome()
-        if not self.events.contains(event) { return outcome }
+        if not self.hooks.has(event) { return outcome }
         let info = event_info(event) else return outcome
         if info.scopes & scope_bit(scope) == 0 { return outcome }
+        let at = usize(event)
         var current = input.copy()
         var frame = original
         for priority in 0..=PRIORITY_OBSERVE {
             let bit = 1u32 << priority
-            for i in 0..self.events[event].len() {
-                let (plugin, mask) = self.events[event][i]
+            for i in 0..self.events[at].len() {
+                let (plugin, mask) = self.events[at][i]
                 if mask & bit == 0 { continue }
                 let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
                 let observe = priority == PRIORITY_OBSERVE
                 self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe, break_frame: frame.copy(), fixed: fixed.copy() })
                 let out = self.call(plugin, String(info.name), scope, Budget.Tick, CALL_KIND_EVENT, target, current)
                 self.bindings.event = none
+                if out.status == none and out.fault == none and self.calls_run(plugin) { outcome.skipped = true }
+                if let f = out.fault { if f.disabled { outcome.disabled = true } }
+                if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
                 outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
                 if out.effects.event_input.is_empty() { continue }
                 current = out.effects.event_input.copy()
@@ -2762,6 +2800,7 @@ impl PluginHost {
         self.mob_ai_conflicts.clear()
         self.mob_resolved = 0
         self.events.clear()
+        self.hooks = ActiveHooks()
         if let s = mut self.services { s.value.stop() }
     }
 
