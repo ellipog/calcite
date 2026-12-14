@@ -1670,7 +1670,8 @@ pub struct EventOutcome {
     pub actions: List<(usize, NetActions)> = List<(usize, NetActions)>()
     /// Whether a handler's fault disabled its plugin.
     pub disabled: bool = false
-    /// Whether an enabled plugin's handler didn't run, its tick budget spent.
+    /// Whether an enabled plugin's handler didn't run, the budget it was to run on spent. Where it
+    /// was for what a client did and could have cancelled it, the event ends cancelled.
     pub skipped: bool = false
 }
 
@@ -1718,6 +1719,13 @@ pub struct PluginHost {
     /// The built-in events an enabled plugin subscribes to (D2315).
     pub hooks: ActiveHooks = ActiveHooks()
     pub bindings: Bindings
+    /// The client whose packet the events and net calls under way are for, which run on
+    /// `Budget.Client` and `Budget.Packet` (CAL-2019): a player's handle in configuration and
+    /// play, else the key of the address a connection comes from; 0 for the server's own. The
+    /// network sets it around each.
+    pub client: u64 = 0
+    /// The clients whose packets wait for the next tick, as `defers` tells.
+    pub waiting_clients: List<u64> = List<u64>()
     wasm: WasmRuntime? = none
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
     pub settings: Settings
@@ -2613,10 +2621,18 @@ impl PluginHost {
         let claims = self.generation_policy.claims.len()
         // What the clock decides of a call on the tick budget is recorded, and a replay forces it,
         // a `mob_ai` call's too: its own record keeps no fuel, which a replay needs to stop one the
-        // clock stopped where the recording's did (CAL-1737).
-        let taped = if budget == Budget.Tick { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
+        // clock stopped where the recording's did (CAL-1737). A call for a client is taped the same,
+        // and spends that client's part of the budget for clients, a raw hook's too (CAL-2019).
+        let for_client = budget == Budget.Client or budget == Budget.Packet
+        if for_client { self.plugins[i].guard.client = self.client }
+        let taped = if budget == Budget.Tick or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
         call_end(self.bindings.clocks, taped, self.plugins[i].guard)
+        // A raw hook's call that leaves its client past its part defers what else that client
+        // sent until the next tick. Whether it did is taped, so a replay defers the same packets.
+        if budget == Budget.Packet and not self.waiting_clients.contains(self.client) {
+            if gate(self.bindings.clocks, self.plugins[i].guard.client_over(self.client)) { self.waiting_clients.push(self.client) }
+        }
         self.end_service_call(token, mut out)
         self.settle_service_faults()
         if out.effects.invalidate { self.permissions_changed() }
@@ -2773,6 +2789,11 @@ impl PluginHost {
         let at = usize(event)
         var current = input.copy()
         var frame = original
+        // An event fired for what a client sent runs on the budget for clients, and what the
+        // client did is refused where a handler that could cancel it didn't run, so a flood
+        // can't get past a check (CAL-2019).
+        let budget = if self.client != 0 { Budget.Client } else { Budget.Tick }
+        var unjudged = false
         for priority in 0..=PRIORITY_OBSERVE {
             let bit = 1u32 << priority
             for i in 0..self.events[at].len() {
@@ -2781,9 +2802,12 @@ impl PluginHost {
                 let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
                 let observe = priority == PRIORITY_OBSERVE
                 self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe, break_frame: frame.copy(), fixed: fixed.copy() })
-                let out = self.call(plugin, String(info.name), scope, Budget.Tick, CALL_KIND_EVENT, target, current)
+                let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, current)
                 self.bindings.event = none
-                if out.status == none and out.fault == none and self.calls_run(plugin) { outcome.skipped = true }
+                if out.status == none and out.fault == none and self.calls_run(plugin) {
+                    outcome.skipped = true
+                    if budget == Budget.Client and info.cancellable and cancellable and not observe { unjudged = true }
+                }
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
                 if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
                 outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
@@ -2795,6 +2819,7 @@ impl PluginHost {
                 }
             }
         }
+        if unjudged { outcome.cancelled = true }
         if not outcome.touched.is_empty() {
             if let kept = frame {
                 if let Tag.Compound(fields) = kept.value { outcome.fields = some(fields.copy()) }
@@ -2903,9 +2928,16 @@ impl PluginHost {
     pub fn new_tick(mut self) {
         self.collect_terrain()
         self.permission_tick += 1
+        self.waiting_clients.clear()
         for p in mut self.plugins {
             p.guard.new_tick()
         }
+    }
+
+    /// Whether what `client` sent waits for the next tick: a raw hook's call for it in this tick
+    /// left it past its part of a plugin's budget for clients (CAL-2019).
+    pub fn defers(self, client: u64) -> bool {
+        return self.waiting_clients.contains(client)
     }
 
     /// Ends the tick for every plugin's stats, as a tick's time is counted: what they took since
@@ -3742,6 +3774,7 @@ impl PluginHost {
     }
 
     pub fn clear_region(mut self) {
+        self.client = 0
         self.bindings.region_player = 0
         self.bindings.region = 0
         self.bindings.region_world = 0
@@ -5041,7 +5074,10 @@ impl NetPlugins for Driver {
 
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
         self.host.bindings.net = NetCall { connection: connection, state: self.state, kind: kind, target: target }
-        let out = self.host.call(usize(plugin), String("net"), SCOPE_NET, Budget.Tick, kind, target, input)
+        // A net call is for the connection the network set as the host's client, and always
+        // starts: a skipped one would refuse the client or lose what it sent (CAL-2019).
+        let budget = if self.host.client != 0 { Budget.Packet } else { Budget.Tick }
+        let out = self.host.call(usize(plugin), String("net"), SCOPE_NET, budget, kind, target, input)
         self.host.bindings.net = NetCall()
         if let fault = out.fault {
             if fault.disabled { self.disabled_during_dispatch = true }

@@ -27,6 +27,7 @@ import java.long_set.{LongOpenHashSet}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest, RestStore, SavedTick}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.facts.{Facts}
+import worldgen.generator.{GenSetup}
 import worldgen.pieces.{read_structures}
 import worldgen.scheduler.{Saved}
 import storage.region.{Compression, External, Stored}
@@ -1703,6 +1704,85 @@ fn terrain(pos: ChunkPos, states: LightStates, draws: mut Draws) -> Loaded {
     return Loaded.Saved(SavedChunk { chunk: Shared(chunk), sources: some(sources), sky: sky, block: block, lighted: false })
 }
 
+// A fresh far chunk must get its own sky and light from across the chunk boundary, without
+// extending simulation. Feed the generator replies by hand, as in a replay.
+fn far_light() {
+    let registry = Registry.new(Identifier { namespace: "minecraft", path: "empty" }, false)
+    let table = BlockStates.new([1], [1], 1)
+    let gen = GenSetup { settings: "minecraft:overworld", blocks: registry.copy(), fluids: registry.copy(), biomes: registry, table: table.copy(), uncarvable: [], seed: 42 }
+    var level = Level.new(48, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), some(gen))
+    level.serve(7)
+    let pos = at(40, 0)
+    check(level.next(pos, false) == Next.Skip, "a fresh far chunk didn't wait for light")
+    level.pump()
+    var near = Level.new(4, 4)
+    near.ground(flat_chunk())
+    near.open(none, context(), none)
+    near.add_player(pos, 1)
+    near.pump()
+    let states = LightStates.new()
+    for x in 38..43 {
+        for z in -2..3 {
+            var chunk = flat_chunk().chunk.copy()
+            if x == 41 and z == 0 {
+                _ = chunk.set_block(table, 0, -55, 8, glowstone())
+            }
+            var sources = SkySources.new(-64)
+            sources.fill_from(chunk, states)
+            let saved = SavedChunk { chunk: Shared(chunk), sources: some(sources), sky: [], block: [], lighted: false, fresh: true, spawn_due: at(x, z) == pos }
+            check(near.read_chunk(at(x, z), [], Loaded.Saved(saved.copy()), []), "missing near control read")
+            check(level.read_chunk(at(x, z), [], Loaded.Saved(saved), []), "missing far light neighbourhood read")
+        }
+    }
+    level.pump()
+    // Moving before the spawn step drops the request. On reacquiring the still-lit chunk
+    // there is no second light reply to wake generation.
+    level.reset_far_lighting(7)
+    level.pump()
+    check(level.take_spawn_ready().is_empty(), "demoted far chunk spawned mobs")
+    level.serve(7)
+    check(level.next(pos, false) == Next.Skip, "unfinished far chunk sent on reacquisition")
+    level.pump()
+    let ready = level.take_spawn_ready()
+    check(ready.len() == 1 and ready[0].0 == pos, "returning to a lit far chunk stalled generation")
+    level.spawned(pos)
+    level.pump()
+    level.light_answered()
+    check(not level.dm.in_block_ticking_range(pos.pack()), "far light expanded simulation")
+    check(level.next(pos, false) == Next.Send, "lit far chunk still waiting")
+    let world = FlatWorld.new(flat_blocks(), table)
+    let ChunkPacket.Pending(p) = level.packet_deferred(pos, world, false) else panic("missing far packet")
+    check_int(i64(light_value(p.light, true, -4, 24, 8, -55, 8)), 15, "far sky")
+    check_int(i64(light_value(p.light, false, -4, 24, 15, -55, 8)), 14, "far light across the border")
+    near.spawned(pos)
+    near.pump()
+    near.light_answered()
+    check(near.next(pos, true) == Next.Send, "near control not ready")
+    let ChunkPacket.Pending(control) = near.packet_deferred(pos, world, false) else panic("missing near control packet")
+    same_light(p.light, control.light, String("far and near light on the same terrain"))
+    check(level.dm.tickets.tickets_at(pos.pack()).is_empty(), "sent far chunk still held")
+    level.serve(7)
+    for i in 0..MOST_FAR_LOADS {
+        check(level.next(at(100, i), false) == Next.Skip, "far light window too small")
+    }
+    check(level.next(at(100, 64), false) == Next.Stop, "far light window unbounded")
+    level.serve(8)
+    check(level.next(at(100, 0), false) == Next.Skip, "shared far chunk sent before lighting")
+    level.forget_far(at(100, 0), 8)
+    check(not level.dm.tickets.tickets_at(at(100, 0).pack()).is_empty(), "non-owner dropped a shared ticket")
+    check(level.next(at(200, 0), false) == Next.Skip, "another player couldn't request far light")
+    level.serve(7)
+    check(level.next(at(99, 0), false) == Next.Skip, "a gap stalled the scan before the outstanding tickets")
+    level.reset_far_lighting(7)
+    check(level.dm.tickets.tickets_at(at(100, 0).pack()).is_empty(), "old view retained far ticket")
+    check(not level.dm.tickets.tickets_at(at(200, 0).pack()).is_empty(), "another player's ticket released")
+    level.forget_player(8)
+    check(level.dm.tickets.tickets_at(at(200, 0).pack()).is_empty(), "disconnect retained far ticket")
+    println("ok far light")
+}
+
 fn bytes_are(got: List<u8>, want: List<u8>, what: String) {
     if got.len() != want.len() {
         panic("{what}: {got.len()} bytes, want {want.len()}")
@@ -3292,6 +3372,7 @@ pub fn main() {
     light_lost_level()
     far()
     far_held()
+    far_light()
     prepared()
     relocated_part_way()
     saved_lit()

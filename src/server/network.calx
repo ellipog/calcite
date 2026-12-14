@@ -84,7 +84,7 @@ import world.entity_data.{GLOWING_FLAG}
 import plugin.text.{markup as rank_text}
 import plugin.commands.{Call as PluginCall, Merged, PlayerFinder, Resync, Source as CommandSender, read_suggestions}
 import plugin.abi_v1.{CALL_KIND_COMMAND}
-import plugin.isolation.{Budget as PluginBudget}
+import plugin.isolation.{Budget as PluginBudget, CLIENT_ADDRESS}
 import plugin.value_codec.{Codec, ComponentDef}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
@@ -113,7 +113,7 @@ import server.console.{is_stop}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GenDiag, Loaded, Whole as ChunkWhole}
 import server.contain.{Budget, CODEC_MARKER, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
-import server.chunks.{ChunkSender, Spiral, chunks_held, column}
+import server.chunks.{ChunkSender, Spiral, VANILLA_VIEW, chunks_held, column}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
 import server.command_safety.{FunctionSafety, analyze_functions, analyze_rollback}
 import server.config.{CRASH_MESSAGE_BACK, RESTART_BACK, RESTART_FAILED, RESTART_MISSING, RESTART_REJOIN, RESTART_START}
@@ -570,7 +570,8 @@ enum LoginState {
     /// Waiting for the player data a Velocity proxy forwards.
     Forwarding
     /// Waiting for a tick's turn at the plugins' `pre_auth`, past the tick's
-    /// `NET_EVENTS_PER_TICK`, or where a handler didn't run, its plugin's tick budget spent (D2315).
+    /// `NET_EVENTS_PER_TICK`, or where a handler didn't run, its plugin's budget for clients or the
+    /// address's part of it spent (D2315, CAL-2019).
     PreAuth
     /// Waiting for Mojang's session server.
     Authenticating
@@ -879,6 +880,17 @@ enum PluginPhase {
 fn plugin_player(con: Connection) -> u64 {
     let h = connection_handle(con.conn.slot(), con.accepted)
     return AbiHandle.make(HANDLE_PLAYER, h.index(), h.generation()).raw
+}
+
+// The client the plugins' calls for what `con` sent in `state` are for, whose part of their
+// budget for clients those spend (CAL-2019): in configuration and play, the player's own handle,
+// so players behind one address don't share it; before, the address it comes from,
+// `origin_key`'s, under `CLIENT_ADDRESS`, so a peer that opens connection after connection is one
+// client.
+fn plugin_client(con: Connection, state: u32) -> u64 {
+    if state == PROTOCOL_STATE_PLAY or state == PROTOCOL_STATE_CONFIGURATION { return plugin_player(con) }
+    let origin = if con.origin != 0 { con.origin } else if let peer = con.peer { origin_key(peer.ip) } else { 0 }
+    return CLIENT_ADDRESS | u64.wrap(origin)
 }
 
 struct BreakTarget {
@@ -20159,13 +20171,14 @@ impl Network {
 
     // Reads the packets that have come on the connection, each handled as it's read or held for
     // the next tick, up to one that ends configuration, after which nothing's read until it's
-    // run (CAL-150). False when it's to close. A frame or packet that can't be read closes the
-    // connection. In the handshake and status vanilla can't send the reason, since neither state
-    // has a disconnect packet, and logs it only at debug level, so it's dropped there. Later the
-    // client is told.
+    // run (CAL-150), or until its client's raw hook calls pass its part of a plugin's budget for
+    // clients, after which the rest wait, in order, for a later tick (CAL-2019). False when it's
+    // to close. A frame or packet that can't be read closes the connection. In the handshake and
+    // status vanilla can't send the reason, since neither state has a disconnect packet, and logs
+    // it only at debug level, so it's dropped there. Later the client is told.
     fn decode(mut self, con: mut Connection, now: u64) -> bool {
         loop {
-            if con.held {
+            if con.held or self.deferred(con) {
                 return true
             }
             let body = match con.codec.next() {
@@ -20207,7 +20220,9 @@ impl Network {
                         }
                     }
                     con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+                    self.plugins_client(plugin_client(con, 0))
                     let changed = self.net_hooks.handshake_with(mut self.driver, mut con.hooks, intention)
+                    self.plugins_client(0)
                     return self.intention(mut con, changed, now)
                 }
                 return self.intention(mut con, intention, now)
@@ -20454,7 +20469,9 @@ impl Network {
                 d.host.bindings.net_profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             }
             d.host.bindings.net = NetCall { connection: handle, state: state, kind: CALL_KIND_EVENT, target: u64(event) }
+            d.host.client = plugin_client(con, state)
             outcome = d.host.dispatch_from(event, SCOPE_NET, input, cancelled)
+            d.host.client = 0
             d.host.bindings.net = NetCall()
             // The receive loop expires what a plugin disabled here had changed.
             if outcome.disabled { d.disabled_during_dispatch = true }
@@ -20493,9 +20510,9 @@ impl Network {
 
     // `pre_auth` (D2315): whether the plugins let `con`'s login go on, before it's
     // authenticated. One they refuse is told why, as a refused login is, and logged. Past the
-    // tick's `NET_EVENTS_PER_TICK`, or where a handler didn't run, its plugin's tick budget spent,
-    // the login waits for a later tick's turn, where every handler runs again: it never goes on
-    // unasked.
+    // tick's `NET_EVENTS_PER_TICK`, or where a handler didn't run, its plugin's budget for clients
+    // or the address's part of it spent (CAL-2019), the login waits for a later tick's turn,
+    // where every handler runs again: it never goes on unasked.
     fn pre_auth(mut self, con: mut Connection) -> PreAuthTurn {
         if self.net_logins >= NET_EVENTS_PER_TICK { return self.pre_auth_later(mut con) }
         self.net_logins += 1
@@ -20559,8 +20576,9 @@ impl Network {
     // `player_login` (D2336): whether the plugins let `con` in once the server checked its ban,
     // the whitelist and room for it, `told` the server's reason where it refuses it. The event
     // starts cancelled with that reason. Past the tick's `NET_EVENTS_PER_TICK`, or where a
-    // handler didn't run, its plugin's tick budget spent, the login waits for a later tick's
-    // turn as `pre_auth`'s does, where every handler runs again: it never goes on unasked.
+    // handler didn't run, its plugin's budget for clients or the address's part of it spent
+    // (CAL-2019), the login waits for a later tick's turn as `pre_auth`'s does, where every handler
+    // runs again: it never goes on unasked.
     fn player_login(mut self, con: mut Connection, told: Component?) -> LoginTurn {
         if self.net_admits >= NET_EVENTS_PER_TICK { return self.player_login_later(mut con) }
         self.net_admits += 1
@@ -21116,7 +21134,9 @@ impl Network {
             },
             Task.Plugins => {
                 let now_ms = millis(self.handed_at)
+                self.plugins_client(plugin_client(con, PROTOCOL_STATE_CONFIGURATION))
                 let step = self.net_hooks.next_task_with(mut self.driver, mut con.hooks, now_ms)
+                self.plugins_client(0)
                 self.expire_network_changes()
                 self.plugin_step(mut con, step)
             },
@@ -21975,7 +21995,13 @@ impl Network {
             d.host.bindings.region_world = world
             d.host.bindings.region_player = session
             let scope = if call.global { SCOPE_GLOBAL } else { SCOPE_REGION }
-            let out = d.host.call(owner, if suggesting { "command.suggest" } else { "command" }, scope, PluginBudget.Tick, CALL_KIND_COMMAND, call.handle, call.input, slot: if suggesting { SLOT_SUGGEST } else { SLOT_COMMAND })
+            // A player's command runs on the plugins' budget for clients (CAL-2019). Its sender is
+            // whom its output goes to, `command_sender`'s, so one the console runs `as` a player
+            // is the console's, on the tick budget.
+            d.host.client = call.sender_player ?? 0
+            let budget = if d.host.client != 0 { PluginBudget.Client } else { PluginBudget.Tick }
+            let out = d.host.call(owner, if suggesting { "command.suggest" } else { "command" }, scope, budget, CALL_KIND_COMMAND, call.handle, call.input, slot: if suggesting { SLOT_SUGGEST } else { SLOT_COMMAND })
+            d.host.client = 0
             if out.fault == none and out.status != none and out.code() >= 0 {
                 result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] } })
             }
@@ -22505,6 +22531,21 @@ impl Network {
         return d.host.listens(event)
     }
 
+    // Says whose packet the plugins' net calls that follow are for, `plugin_client`'s, which they
+    // run on the budget for clients for; 0 for the server's own (CAL-2019).
+    fn plugins_client(mut self, client: u64) {
+        if let d = mut self.driver { d.host.client = client }
+    }
+
+    // Whether what's left of what `con` sent waits for the next tick, as the host defers its
+    // client's packets: with no plugin, one test.
+    fn deferred(self, con: Connection) -> bool {
+        let d = self.driver else return false
+        if d.host.waiting_clients.is_empty() { return false }
+        let state = if con.phase == Phase.Play { PROTOCOL_STATE_PLAY } else if con.phase == Phase.Configuration { PROTOCOL_STATE_CONFIGURATION } else { PROTOCOL_STATE_LOGIN }
+        return d.host.defers(plugin_client(con, state))
+    }
+
     // Whether net calls run: a plugin hooks the network or handles a net event. They read the
     // tick's directory then.
     fn net_callbacks(self) -> bool {
@@ -22591,8 +22632,9 @@ impl Network {
 
     // Fires the region event `event` for the player in `slot`, in their slot, which their region
     // owns, with the directory as it is now; then what its handlers changed of the players is
-    // done (D2336).
-    fn slot_event(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>) -> EventOutcome {
+    // done (D2336). Where the player's client `sent` what it's for, it runs on the plugins'
+    // budget for clients (CAL-2019).
+    fn slot_event(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool = false) -> EventOutcome {
         let raw = match self.connections[slot] {
             some(c) => plugin_player(c),
             none => return EventOutcome(),
@@ -22618,6 +22660,7 @@ impl Network {
                 d.host.bindings.region_player = p.info.player
                 d.host.bindings.region = p.region
                 d.host.bindings.region_world = p.info.world
+                if sent { d.host.client = p.info.player }
                 outcome = d.host.dispatch_fields(event, SCOPE_REGION, input)
                 d.host.clear_region()
                 d.host.bindings.online = none
@@ -22691,6 +22734,7 @@ impl Network {
                 d.host.bindings.region_player = p.info.player
                 d.host.bindings.region = p.region
                 d.host.bindings.region_world = p.info.world
+                d.host.client = p.info.player
                 outcome = d.host.dispatch_break(fields, cancellable, fixed.copy())
                 d.host.clear_region()
                 d.host.bindings.online = none
@@ -23331,7 +23375,9 @@ impl Network {
 
     // A custom payload `con`'s client sent in `state`, for the plugins (CAL-1565).
     fn plugin_payload(mut self, con: mut Connection, state: u32, c: ServerboundCustomPayload, now_ms: i64) {
+        self.plugins_client(plugin_client(con, state))
         let result = self.net_hooks.payload_with(mut self.driver, mut con.hooks, state, c.channel, c.payload, now_ms)
+        self.plugins_client(0)
         // Decoding continues on this player before the receive loop restores its slot.
         if state == PROTOCOL_STATE_PLAY { self.expire_player_change(mut con) }
         if let step = result {
@@ -23345,7 +23391,10 @@ impl Network {
     // asked. Its payload is there when its first byte says so (CAL-1565).
     fn plugin_query_answer(mut self, con: mut Connection, a: ServerboundCustomQueryAnswer) -> bool {
         let payload: List<u8>? = if not a.payload.is_empty() and a.payload[0] != 0 { some(a.payload[1..]) } else { none }
-        if not self.net_hooks.login_answer_with(mut self.driver, mut con.hooks, a.transaction_id, payload) {
+        self.plugins_client(plugin_client(con, PROTOCOL_STATE_LOGIN))
+        let answered = self.net_hooks.login_answer_with(mut self.driver, mut con.hooks, a.transaction_id, payload)
+        self.plugins_client(0)
+        if not answered {
             return false
         }
         self.flush_hooks(mut con)
@@ -31944,6 +31993,9 @@ impl Network {
         }
         self.spiral.fit(view)
         let d = con.player.dim
+        if old_view > VANILLA_VIEW {
+            self.levels[d].reset_far_lighting(con.player.entity_id)
+        }
         if first {
             con.player.sender.move_to(center, view)
             con.player.sender.mark_all()
@@ -90160,7 +90212,7 @@ impl Network {
         fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
         fields.insert(String("command"), Tag.Str(command.trim_prefix("/")))
         fields.insert(String("suggestions"), Tag.List(texts))
-        let outcome = self.slot_event(slot, EVENT_TAB_COMPLETE, fields)
+        let outcome = self.slot_event(slot, EVENT_TAB_COMPLETE, fields, true)
         if not outcome.changed("suggestions") { return found }
         let Tag.List(items) = outcome.field("suggestions") ?? Tag.End else return found
         var at = Map<String, usize>()
@@ -91250,10 +91302,14 @@ impl Network {
                 }
             },
             Parsed.Clone(from_dim, begin, end, to_dim, destination, strict, taking, how) => {
+                // Each command that sets blocks lends the random sequences to the level it sets
+                // them in, and they go back where they were after it (CAL-2099).
+                let previous = self.sequences_at
                 match self.clone_command(source, from_dim, begin, end, to_dim, destination, strict, taking, how) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.FillBiome(from, to, biome, filter) => {
                 match self.fillbiome_command(source, from, to, biome, filter) {
@@ -91369,28 +91425,36 @@ impl Network {
                 }
             },
             Parsed.PlaceTemplate(id, at, rotation, mirror, integrity, seed, strict) => {
+                let previous = self.sequences_at
                 match self.place_template_command(source, id, at, rotation, mirror, integrity, seed, strict) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.PlaceJigsaw(pool, target, depth, at) => {
+                let previous = self.sequences_at
                 match self.place_jigsaw_command(source, pool, target, depth, at) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.PlaceStructure(structure, at) => {
+                let previous = self.sequences_at
                 match self.place_structure_command(source, structure, at) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.PlaceFeature(feature, at) => {
+                let previous = self.sequences_at
                 match self.place_feature_command(source, feature, at) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.SetBlock(at, block, mode) => {
                 let previous = self.sequences_at
@@ -91398,9 +91462,7 @@ impl Network {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
-                if mode == "destroy" {
-                    self.restore_sequences(previous)
-                }
+                self.restore_sequences(previous)
             },
             Parsed.Fill(from, to, block, mode, filter) => {
                 let previous = self.sequences_at
@@ -91408,9 +91470,7 @@ impl Network {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
-                if mode == "destroy" {
-                    self.restore_sequences(previous)
-                }
+                self.restore_sequences(previous)
             },
             Parsed.Give(targets, item, count) => {
                 match self.give_command(source, targets, item, count) {
@@ -98106,6 +98166,9 @@ impl Network {
         }
         let flags = if strict { 2 | 816 } else { 2 }
         if how == CLONE_MOVE {
+            // The random sequences in each level as its blocks are set, for what a cleared or
+            // replaced block leaves without support to drop (CAL-2099).
+            self.sequences_to(fd)
             let lent_src = self.maps_acquire(fd)
             for (x, y, z) in clear {
                 _ = self.levels[fd].set_block_limited(x, y, z, barrier, flags | 816, UPDATE_LIMIT)
@@ -98121,6 +98184,11 @@ impl Network {
                 self.renavigate(fd)
             }
             self.maps_release(fd, lent_src)
+            // Into another level: what the cleared blocks dropped there is in the world now, as
+            // vanilla adds it, not once the destination's block updates send their own (CAL-2099).
+            if fd != td {
+                self.heard_now(fd)
+            }
         }
         var all = solid
         for b in with_entities {
@@ -98129,6 +98197,7 @@ impl Network {
         for b in others {
             all.push(b.copy())
         }
+        self.sequences_to(td)
         let lent_dst = self.maps_acquire(td)
         var i = all.len()
         while i > 0 {
@@ -105828,6 +105897,8 @@ impl Network {
         var lines = List<Entry>()
         var placed = false
         var unread: String? = none
+        // The random sequences, for what the placed blocks leave without support to drop (CAL-2099).
+        self.sequences_to(d)
         match self.levels[d].place_feature(json, x, y, z, mut lines) {
             ok(p) => placed = p,
             err(why) => unread = some(typed_maps(why, feature)),
@@ -105904,6 +105975,8 @@ impl Network {
         if not self.read_area_now(d, bounds.min_x, bounds.min_z, bounds.max_x, bounds.max_z) {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
         }
+        // The random sequences, for what the placed blocks leave without support to drop (CAL-2099).
+        self.sequences_to(d)
         let placed = self.levels[d].place_template(tp, x, y, z, bounds, mut lines)
         for e in lines {
             self.logs.push(e.copy())
@@ -105948,6 +106021,8 @@ impl Network {
         var jp = JigsawPlacement { pool: pool.to_string(), target: target.to_string(), max_depth: depth }
         var lines = List<Entry>()
         self.ready_placing(d)
+        // The random sequences, for what the placed blocks leave without support to drop (CAL-2099).
+        self.sequences_to(d)
         let made = self.levels[d].placed(GenPlacement.Jigsaw(jp.copy()), x, y, z, x >> 4, z >> 4, 1, mut lines)
         // A pool that isn't there, then the place given, are the arguments', so they fail before
         // anything generating logged (CAL-874).
@@ -106065,6 +106140,8 @@ impl Network {
         var sp = StructurePlacement { id: id.to_string() }
         var lines = List<Entry>()
         self.ready_placing(d)
+        // The random sequences, for what the placed blocks leave without support to drop (CAL-2099).
+        self.sequences_to(d)
         let made = self.levels[d].placed(GenPlacement.Structure(sp.copy()), x, y, z, x >> 4, z >> 4, 1, mut lines)
         // A structure that isn't there, then the place given, are the arguments', so they fail
         // before anything generating logged (CAL-874).
@@ -106134,8 +106211,11 @@ impl Network {
         var needed = true
         self.refresh_entity_place(d)
         let lent_maps = self.maps_acquire(d)
+        // The random sequences, which what breaks draws its drops from: the block there broken
+        // with `destroy`, and in every mode a neighbour that the new block's shape or neighbour
+        // updates leave without support, as a wall lever whose block is replaced (CAL-2099).
+        self.sequences_to(d)
         if mode == "destroy" {
-            self.sequences_to(d)
             // A block there broken, `destroyBlock`, whose `setBlock` updates its neighbours,
             // their chunks loaded (CAL-750).
             if not f.is_air(here) {
@@ -107142,14 +107222,14 @@ impl Network {
         let Env { facts: f, .. } = shared.value
         let strict = mode == "strict"
         let flags = if strict { 2 | 816 } else { 2 | 256 }
+        // The random sequences, which what breaks draws its drops from: each block broken with
+        // `destroy`, and in every mode a neighbour the new blocks leave without support (CAL-2099).
+        self.sequences_to(d)
         if self.fill_unoptimized_for_test or self.levels[d].exp_cache_active() {
             let core = BlockInput { state: f.ids.air_state, given: [], nbt: none }
             var count = 0
             var updates = List<(i32, i32, i32, u32)>()
             let lent_maps = self.maps_acquire(d)
-            if mode == "destroy" {
-                self.sequences_to(d)
-            }
             for z in min_z..max_z + 1 {
                 for y in min_y..max_y + 1 {
                     for x in min_x..max_x + 1 {
@@ -107226,9 +107306,6 @@ impl Network {
         var count = 0
         var updates = List<(i32, i32, i32, u32)>()
         let lent_maps = self.maps_acquire(d)
-        if is_destroy {
-            self.sequences_to(d)
-        }
         var known_full = OpenHashSet<i64>()
         var row = FillRow {}
         var nav_spheres = self.nav_spheres(d)
@@ -109952,7 +110029,8 @@ impl Network {
     // Ask the listeners about a move the server took to `to`, `before` the player as it began:
     // they see them there, and its region owns the events. First `player_move`, where `turn`
     // gives the yaw and pitch it ends at (D2336), then, unless that's cancelled, a walk's
-    // `player_move_block`, where `crossed`. The event that cancelled it, if one did.
+    // `player_move_block`, where `crossed`. The event that cancelled it, if one did, as one does
+    // whose handler that could cancel it didn't run, its budget for clients spent (CAL-2019).
     fn cancel_walk(mut self, con: mut Connection, before: own Connection, to: (f64, f64, f64), turn: (f32, f32)?, crossed: bool) -> u32? {
         let slot = before.conn.slot()
         if self.connections[slot] != none { return none }
@@ -109996,6 +110074,7 @@ impl Network {
                 d.host.bindings.region = player.region
                 d.host.bindings.region_world = player.info.world
                 d.host.bindings.region_player = raw
+                d.host.client = raw
                 if let input = moved {
                     if d.host.dispatch_event(EVENT_PLAYER_MOVE, SCOPE_REGION, input) { by = some(EVENT_PLAYER_MOVE) }
                 }
