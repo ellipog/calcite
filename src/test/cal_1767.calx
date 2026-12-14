@@ -8,7 +8,7 @@
 module test.cal_1767
 
 import nbt.tag.{Tag}
-import pack.data.{Data}
+import pack.data.{Data, Place}
 import pack.vanilla.{vanilla_jar}
 import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
@@ -555,6 +555,166 @@ fn test_retag_after_park_and_renew_matches_saved_empty_and_replay(regs: Registri
     println("ok retag_after_park_and_renew_matches_saved_empty_and_replay (candidate ({hx}, {hz}))")
 }
 
+fn problem_messages(entries: List<Entry>) -> List<String> {
+    var out = List<String>()
+    for e in entries {
+        out.push(e.message.copy())
+    }
+    return out
+}
+
+fn data_with_missing_village_jigsaw() -> Data {
+    let zip = vanilla_jar("oracle/jars/server-26.4.jar")!
+    let target = "data/minecraft/worldgen/structure/village_plains.json"
+    var files = List<(String, Place)>()
+    var patched = false
+    for i in 0..zip.len() {
+        let name = zip.name(i)
+        if name.ends_with("/") {
+            continue
+        }
+        if name == target {
+            let raw = String.from_utf8(zip.read(i)!)!
+            let idx = raw.find("\"start_pool\"")!
+            let modified = "{raw[0..idx]}\"start_jigsaw_name\": \"minecraft:cal_1767_missing\", {raw[idx..raw.len()]}"
+            files.push((name, Place.Bytes(modified.to_bytes())))
+            patched = true
+        } else {
+            files.push((name, Place.Archive(0, i)))
+        }
+    }
+    assert(patched, "missing {target} in vanilla jar")
+    return Data.new([zip], files)
+}
+
+fn test_repeated_starts_read_after_renew_matches_replay_diagnostics(setup_base: GenSetup, ctx: ChunkContext) {
+    let broken_data = data_with_missing_village_jigsaw()
+    var setup = setup_base.copy()
+    setup.data = some(Shared(broken_data.copy()))
+    let empty_disk = Map<i64, ChunkData>()
+
+    // Find a chunk that logs "No starting jigsaw minecraft:cal_1767_missing" and produces empty starts.
+    var w_probe = Worker.new(broken_data.copy(), setup.copy())!
+    var chosen: (i32, i32)? = none
+    var s_probe = Scheduler.new(w_probe.structures(), w_probe.ring_searches())
+    s_probe.set_level(w_probe.level())
+    s_probe.set_blend_tables(w_probe.blend_tables())
+    s_probe.set_retained(w_probe.retained_biomes())
+    for bz in -8..8 {
+        for bx in -8..8 {
+            let x = bx * 4
+            let z = bz * 4
+            let before_len = s_probe.problems.len()
+            s_probe.want_starts(x, z)
+            drive(mut w_probe, mut s_probe, empty_disk, ctx.format)
+            if s_probe.problems.len() > before_len {
+                for cz in z..z + 4 {
+                    for cx in x..x + 4 {
+                        let (_, one_problems) = w_probe.starts_one(cx, cz, s_probe.found_rings(), false)
+                        let tag = s_probe.starts_tag(cx, cz, false)!
+                        if not one_problems.is_empty() and first_start_id(tag) == none {
+                            chosen = some((cx, cz))
+                            break
+                        }
+                    }
+                    if chosen != none {
+                        break
+                    }
+                }
+            }
+            if chosen != none {
+                break
+            }
+        }
+        if chosen != none {
+            break
+        }
+    }
+    let (jx, jz) = chosen else panic("failed to find an empty-starts chunk emitting the missing start_jigsaw_name diagnostic")
+    let nx = if (jx & 3) == 0 { jx + 1 } else { jx - 1 }
+    let nz = jz
+
+    // 1. Live scheduler: first starts read logs once, park (skip empty), renew, then repeat
+    //    starts-only read and also promote a neighbor in the same 4x4 block.
+    var w_live = Worker.new(broken_data.copy(), setup.copy())!
+    var s_live = Scheduler.new(w_live.structures(), w_live.ring_searches())
+    s_live.set_level(w_live.level())
+    s_live.set_blend_tables(w_live.blend_tables())
+    s_live.set_retained(w_live.retained_biomes())
+    s_live.want_starts(jx, jz)
+    drive(mut w_live, mut s_live, empty_disk, ctx.format)
+    let first_tag = s_live.starts_tag(jx, jz, true)!
+    assert(first_start_id(first_tag) == none, "diagnostic candidate ({jx}, {jz}) had non-empty starts")
+    let live_initial_msgs = problem_messages(s_live.problems)
+    assert(not live_initial_msgs.is_empty(), "expected diagnostic on initial starts read at ({jx}, {jz})")
+    assert(s_live.parked_starts().is_empty(), "empty diagnostic candidate ({jx}, {jz}) should not be parked")
+
+    var s_renewed = s_live.renewed()
+    s_renewed.want_starts(jx, jz)
+    assert(s_renewed.next() == none and s_renewed.next_peek() == none, "repeated starts-only read after renewal scheduled work for skipped empty chunk ({jx}, {jz})")
+    let repeat_tag = s_renewed.starts_tag(jx, jz, true)!
+    assert(first_start_id(repeat_tag) == none, "repeated starts-only read returned non-empty starts")
+    assert(s_renewed.problems.is_empty(), "repeated starts-only read after renewal emitted duplicate diagnostics")
+
+    // Promote a neighbor in the same 4x4 block after renewal and verify the skipped empty chunk
+    // does not emit a duplicate missing-jigsaw diagnostic.
+    s_renewed.want(nx, nz)
+    drive(mut w_live, mut s_renewed, empty_disk, ctx.format)
+    for e in s_renewed.problems {
+        assert(not e.message.contains("cal_1767_missing"), "neighbor promotion after renewal re-emitted missing-jigsaw diagnostic for skipped empty chunk ({jx}, {jz}): {e.message}")
+    }
+
+    // 2. Replay generator (`Generator`): initial starts read + repeated starts read must match
+    //    live's diagnostic sequence exactly.
+    var g_replay = Generator.new(broken_data.copy(), setup.copy())!
+    let r1 = g_replay.starts_at(jx, jz)!
+    assert(first_start_id(r1) == none, "replay candidate ({jx}, {jz}) had non-empty starts")
+    let replay_initial_msgs = problem_messages(g_replay.problems)
+    g_replay.problems.clear()
+    let r2 = g_replay.starts_at(jx, jz)!
+    assert(first_start_id(r2) == none, "replay repeated starts read had non-empty starts")
+    assert(g_replay.problems.is_empty(), "replay repeated starts read unexpectedly logged diagnostics")
+    assert(live_initial_msgs == replay_initial_msgs, "live and replay initial diagnostics differed")
+
+    // 3. Saved-data precedence: if disk supplies non-empty saved starts via `peeked_with` for a
+    //    chunk whose key is in `empty_starts`, saved starts override the empty decision.
+    var w_prec = Worker.new(broken_data.copy(), setup.copy())!
+    var s_prec = Scheduler.new(w_prec.structures(), w_prec.ring_searches())
+    s_prec.set_level(w_prec.level())
+    s_prec.set_blend_tables(w_prec.blend_tables())
+    s_prec.set_retained(w_prec.retained_biomes())
+    s_prec.want_starts(jx, jz)
+    drive(mut w_prec, mut s_prec, empty_disk, ctx.format)
+    _ = s_prec.starts_tag(jx, jz, true)!
+    var s_prec_renewed = s_prec.renewed()
+    var saved_start_fields = JavaHashMap<String, Tag>()
+    saved_start_fields.insert(String("id"), Tag.Str(String("minecraft:swamp_hut")))
+    saved_start_fields.insert(String("ChunkX"), Tag.Int(jx))
+    saved_start_fields.insert(String("ChunkZ"), Tag.Int(jz))
+    saved_start_fields.insert(String("references"), Tag.Int(0))
+    var child = JavaHashMap<String, Tag>()
+    child.insert(String("id"), Tag.Str(String("minecraft:tesh")))
+    child.insert(String("GD"), Tag.Int(0))
+    child.insert(String("O"), Tag.Int(0))
+    child.insert(String("BB"), Tag.IntArray([jx * 16, 64, jz * 16, jx * 16 + 6, 70, jz * 16 + 8]))
+    child.insert(String("W"), Tag.Int(7))
+    child.insert(String("H"), Tag.Int(7))
+    child.insert(String("D"), Tag.Int(9))
+    child.insert(String("HPos"), Tag.Int(-1))
+    child.insert(String("Witch"), Tag.Byte(0))
+    child.insert(String("Cat"), Tag.Byte(0))
+    saved_start_fields.insert(String("Children"), Tag.List([Tag.Compound(child)]))
+    var starts_map = JavaHashMap<String, Tag>()
+    starts_map.insert(String("minecraft:swamp_hut"), Tag.Compound(saved_start_fields))
+    s_prec_renewed.peeked_with(jx, jz, Saved.Nothing, some(Tag.Compound(starts_map)))
+    s_prec_renewed.want_starts(jx, jz)
+    drive(mut w_prec, mut s_prec_renewed, empty_disk, ctx.format)
+    let overridden = s_prec_renewed.starts_tag(jx, jz, false)!
+    assert(first_start_id(overridden) == some(String("minecraft:swamp_hut")), "saved disk starts did not take precedence over empty_starts at ({jx}, {jz})")
+
+    println("ok repeated_starts_read_after_renew_matches_replay_diagnostics (candidate ({jx}, {jz}), {live_initial_msgs.len()} diag)")
+}
+
 pub fn main() {
     let vanilla = load_vanilla()!
     let regs = vanilla.registries
@@ -570,6 +730,7 @@ pub fn main() {
     let ctx = ChunkContext { format: ChunkFormat.new(regs)!, table: table, min_section: -4, sections: 24, sky_light: true }
     test_scheduler_parking(setup.copy(), ctx.copy())
     test_retag_after_park_and_renew_matches_saved_empty_and_replay(regs, setup.copy(), ctx.copy())
+    test_repeated_starts_read_after_renew_matches_replay_diagnostics(setup.copy(), ctx.copy())
     test_disk_mca_and_reload(setup, ctx)
     println("ok")
 }
