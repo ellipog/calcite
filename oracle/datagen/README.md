@@ -148,7 +148,7 @@ calx oracle/datagen/legacy_fixes.calx
 
 ### `command_tree.json`
 
-The dedicated server's command tree (D552, [CAL-165](https://acta.aaenz.no/aaen-studios/calcite#CAL-165)). The reports' `commands.json` sorts each node's children by name, but the commands packet numbers the nodes breadth first in the order vanilla registered them, and says which need a permission, so [`command_tree.calx`](command_tree.calx) asks the vanilla adapter's `CommandTree`, which walks vanilla's own `Commands` as a dedicated server builds it:
+The dedicated server's command tree (D552, CAL-165). The reports' `commands.json` sorts each node's children by name, but the commands packet numbers the nodes breadth first in the order vanilla registered them, and says which need a permission, so [`command_tree.calx`](command_tree.calx) asks the vanilla adapter's `CommandTree`, which walks vanilla's own `Commands` as a dedicated server builds it:
 
 ```sh
 calx oracle/datagen/command_tree.calx
