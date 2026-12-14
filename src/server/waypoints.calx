@@ -80,6 +80,77 @@ pub interface PeerLookup {
     fn peer_icon(self, dim: usize, id: i32) -> ((i64, i64), String, i32?)?
 }
 
+/// Conservative axis-aligned bounding box of all active default-range players' positions and chunk
+/// views in a dimension, used to prove in O(1) that a multi-block step stays within every
+/// receiver's `BLOCK` range (`distance <= 332` and `chunk_visible`).
+pub struct DimBounds {
+    pub min_x: f64
+    pub max_x: f64
+    pub min_y: f64
+    pub max_y: f64
+    pub min_z: f64
+    pub max_z: f64
+    pub min_cx: i32
+    pub max_cx: i32
+    pub min_cz: i32
+    pub max_cz: i32
+    pub min_view: i32
+    pub count: usize
+}
+
+impl DimBounds {
+    pub fn single(x: f64, y: f64, z: f64, cx: i32, cz: i32, view: i32) -> DimBounds {
+        return DimBounds { min_x: x, max_x: x, min_y: y, max_y: y, min_z: z, max_z: z, min_cx: cx, max_cx: cx, min_cz: cz, max_cz: cz, min_view: view, count: 1 }
+    }
+
+    pub fn include(mut self, x: f64, y: f64, z: f64, cx: i32, cz: i32, view: i32, add_count: bool) {
+        if x < self.min_x { self.min_x = x }
+        if x > self.max_x { self.max_x = x }
+        if y < self.min_y { self.min_y = y }
+        if y > self.max_y { self.max_y = y }
+        if z < self.min_z { self.min_z = z }
+        if z > self.max_z { self.max_z = z }
+        if cx < self.min_cx { self.min_cx = cx }
+        if cx > self.max_cx { self.max_cx = cx }
+        if cz < self.min_cz { self.min_cz = cz }
+        if cz > self.max_cz { self.max_cz = cz }
+        if view < self.min_view { self.min_view = view }
+        if add_count {
+            self.count += 1
+        }
+    }
+
+    /// Whether a source at `(x, y, z)` in chunk `(cx, cz)` is guaranteed to satisfy
+    /// `not really_far(src, rcv)` and `chunk_visible(cx, cz, rcv)` for every player inside these
+    /// bounds.
+    pub fn all_in_block_range(self, x: f64, y: f64, z: f64, cx: i32, cz: i32) -> bool {
+        if self.min_view < 1 {
+            return false
+        }
+        let dx1 = (x - self.min_x).abs()
+        let dx2 = (x - self.max_x).abs()
+        let dx = if dx1 > dx2 { dx1 } else { dx2 }
+        let dy1 = (y - self.min_y).abs()
+        let dy2 = (y - self.max_y).abs()
+        let dy = if dy1 > dy2 { dy1 } else { dy2 }
+        let dz1 = (z - self.min_z).abs()
+        let dz2 = (z - self.max_z).abs()
+        let dz = if dz1 > dz2 { dz1 } else { dz2 }
+        // Conservative margin below `REALLY_FAR^2 = 332^2 = 110224` so f32 rounding cannot exceed 332.0f32.
+        if not (dx * dx + dy * dy + dz * dz <= 110000.0) {
+            return false
+        }
+        let cx1 = (cx - self.min_cx).abs()
+        let cx2 = (cx - self.max_cx).abs()
+        let cdx = max(0, (if cx1 > cx2 { cx1 } else { cx2 }) - 1)
+        let cz1 = (cz - self.min_cz).abs()
+        let cz2 = (cz - self.max_cz).abs()
+        let cdz = max(0, (if cz1 > cz2 { cz1 } else { cz2 }) - 1)
+        let v = i64(self.min_view)
+        return i64(cdx) * i64(cdx) + i64(cdz) * i64(cdz) < v * v
+    }
+}
+
 // A receiver's link to a source: its kind; where the source was last told at, a block, or a
 // chunk across `x` and `z`, or the way to it; and the icon it was made with.
 struct Link {
@@ -148,6 +219,11 @@ impl Waypoints {
     /// The non-player living entities whose waypoints are tracked, in the order they were added.
     pub fn other_transmitters(self) -> List<i32> {
         return self.others.copy()
+    }
+
+    /// Number of receivers tracked in this level.
+    pub fn receiver_count(self) -> usize {
+        return self.receivers.len()
     }
 
     /// Number of non-block (`CHUNK` or `AZIMUTH`) links across this level.
@@ -352,12 +428,24 @@ impl Waypoints {
         return true
     }
 
-    /// Fast path for a player stepping by Manhattan distance 1 when every link of `id` is an active
-    /// unlimited `BLOCK` link: updates all source links in place using direct slot indices without
-    /// constructing `Beacon`s or performing per-receiver HashMap lookups.
-    /// Returns `none` if any link of `id` is missing, broken (Manhattan distance != 1), non-block,
-    /// or uses a distinct style/color.
-    pub fn step_block_fast(mut self, id: i32, bx: i32, by: i32, bz: i32, transmit: f64, receive: f64, spectator: bool, has_passengers: bool) -> (List<i32>, List<u8>)? {
+    /// Fast path for a player stepping by 1 block (`UPDATE`) or by a diagonal / multi-block step
+    /// (`TRACK`, when `multi_icon` is provided after proving every receiver stays in `BLOCK` range)
+    /// when every link of `id` is an active unlimited `BLOCK` link: updates all source links in
+    /// place using direct slot indices without constructing `Beacon`s or performing per-receiver
+    /// lookups. Returns `none` if any link is missing, non-block, mixed between `UPDATE` and
+    /// `TRACK`, or (for `UPDATE`) uses a distinct style/color.
+    pub fn step_block_fast(
+        mut self,
+        id: i32,
+        bx: i32,
+        by: i32,
+        bz: i32,
+        transmit: f64,
+        receive: f64,
+        spectator: bool,
+        has_passengers: bool,
+        multi_icon: ((i64, i64), String, i32?)?,
+    ) -> (List<i32>, i32, List<u8>)? {
         if self.any_limited or self.src_non_block_count(id) > 0 or self.rcv_non_block_count(id) > 0 or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) or not self.others.is_empty() {
             return none
         }
@@ -372,9 +460,8 @@ impl Waypoints {
         if exp_rcvs == 0 {
             return none
         }
-        var uuid: (i64, i64)? = none
-        var style = String("")
-        var color: i32? = none
+        var op = UPDATE
+        var body = List<u8>()
         var slots = List<usize>()
         var receivers = List<i32>()
         {
@@ -390,34 +477,89 @@ impl Waypoints {
             if rcvs_links.len() < exp_srcs {
                 return none
             }
-            let first = self.links[src_slots[0]] else return none
-            let first_dist = (bx - first.x).abs() + (by - first.y).abs() + (bz - first.z).abs()
-            if first.kind != BLOCK or first_dist != 1 {
-                return none
-            }
-            uuid = some(first.uuid)
-            style = first.style.copy()
-            color = first.color
-            for at in src_slots {
-                let cur = self.links[at] else return none
-                let dist = (bx - cur.x).abs() + (by - cur.y).abs() + (bz - cur.z).abs()
-                if cur.kind != BLOCK or dist != 1 or cur.style != style or cur.color != color {
+            if let (sbx, sby, sbz) = self.source_block.get(id) {
+                let sb_dist = (bx - sbx).abs() + (by - sby).abs() + (bz - sbz).abs()
+                if sb_dist == 0 {
                     return none
+                }
+                if sb_dist == 1 {
+                    let first = self.links[src_slots[0]] else return none
+                    if first.kind != BLOCK {
+                        return none
+                    }
+                    for at in src_slots {
+                        let cur = self.links[at] else return none
+                        if cur.kind != BLOCK or cur.uuid != first.uuid or cur.style != first.style or cur.color != first.color {
+                            return none
+                        }
+                    }
+                    op = UPDATE
+                    body = block_body(first.uuid, first.style, first.color, bx, by, bz)
+                } else {
+                    let (u, st, col) = multi_icon else return none
+                    op = TRACK
+                    body = block_body(u, st, col, bx, by, bz)
+                }
+            } else {
+                let first = self.links[src_slots[0]] else return none
+                let first_dist = (bx - first.x).abs() + (by - first.y).abs() + (bz - first.z).abs()
+                if first.kind != BLOCK or first_dist == 0 {
+                    return none
+                }
+                if first_dist == 1 {
+                    for at in src_slots {
+                        let cur = self.links[at] else return none
+                        let dist = (bx - cur.x).abs() + (by - cur.y).abs() + (bz - cur.z).abs()
+                        if cur.kind != BLOCK or dist != 1 or cur.uuid != first.uuid or cur.style != first.style or cur.color != first.color {
+                            return none
+                        }
+                    }
+                    op = UPDATE
+                    body = block_body(first.uuid, first.style, first.color, bx, by, bz)
+                } else {
+                    let (u, st, col) = multi_icon else return none
+                    for at in src_slots {
+                        let cur = self.links[at] else return none
+                        let dist = (bx - cur.x).abs() + (by - cur.y).abs() + (bz - cur.z).abs()
+                        if cur.kind != BLOCK or dist <= 1 {
+                            return none
+                        }
+                    }
+                    op = TRACK
+                    body = block_body(u, st, col, bx, by, bz)
                 }
             }
             slots = src_slots.copy()
             receivers = srcs_links.copy()
         }
-        let u = uuid else return none
-        for at in slots {
-            if let cur = mut self.links[at] {
-                cur.x = bx
-                cur.y = by
-                cur.z = bz
+        if op == UPDATE {
+            for at in slots {
+                if let cur = mut self.links[at] {
+                    cur.x = bx
+                    cur.y = by
+                    cur.z = bz
+                }
+            }
+        } else if let (u, st, col) = multi_icon {
+            for at in slots {
+                if let cur = mut self.links[at] {
+                    cur.x = bx
+                    cur.y = by
+                    cur.z = bz
+                    if cur.uuid != u {
+                        cur.uuid = u
+                    }
+                    if cur.style != st {
+                        cur.style = st.copy()
+                    }
+                    if cur.color != col {
+                        cur.color = col
+                    }
+                }
             }
         }
         self.source_block.insert(id, (bx, by, bz))
-        return some((receivers, block_body(u, style, color, bx, by, bz)))
+        return some((receivers, op, body))
     }
 
     /// Whether `update_player` (receiver-side seek on move/chunk crossing) is a guaranteed no-op
@@ -510,6 +652,15 @@ impl Waypoints {
                             },
                         }
                         self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv, mut cached_block_body, mut cached_chunk_body, mut last_tag, mut out)
+                    }
+                    if all_seen {
+                        if self.src_block_count(id) > 0 {
+                            self.source_block.insert(id, (bx, by, bz))
+                        } else {
+                            _ = self.source_block.remove(id)
+                        }
+                    } else {
+                        _ = self.source_block.remove(id)
                     }
                 }
             } else {
@@ -681,8 +832,9 @@ impl Waypoints {
                 return
             }
         }
-        // Broken link: recreate with `make_link_fast` (`ignores` is false in default-range mode).
-        let l = make_link_fast(source, src, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv)
+        // Broken link: recreate in place (`ignores` is false in default-range mode).
+        var l = cur
+        reset_link_fast(mut l, src, bx, by, bz, cx, cz, uuid, style, color, rcv)
         let cur_non_block = cur_kind != BLOCK
         let new_non_block = l.kind != BLOCK
         if cur_non_block and not new_non_block {
@@ -690,7 +842,6 @@ impl Waypoints {
         } else if not cur_non_block and new_non_block {
             self.add_non_block(rcv_id, source, at)
         }
-        self.sync_source_block_after_put(source, not new_non_block, (l.x, l.y, l.z))
         if l.kind == BLOCK {
             push_shared_block_batch(mut out, rcv_id, TRACK, 2, mut last_tag, mut cached_block_body, uuid, style, color, bx, by, bz)
         } else if l.kind == CHUNK {
@@ -753,7 +904,8 @@ impl Waypoints {
                 some(v) => v,
                 none => (cur.uuid, cur.style.copy(), cur.color),
             }
-            let l = make_link_fast(src_id, src, sbx, sby, sbz, scx, scz, suuid, sstyle, scolor, receiver, rcv)
+            var l = cur
+            reset_link_fast(mut l, src, sbx, sby, sbz, scx, scz, suuid, sstyle, scolor, rcv)
             if l.kind == BLOCK {
                 self.remove_non_block(receiver, src_id, at)
                 self.sync_source_block_after_put(src_id, true, (l.x, l.y, l.z))
@@ -1253,15 +1405,18 @@ fn block_of_view(v: PeerView) -> (i32, i32, i32) {
     return (i32.saturate(v.x.floor()), i32.saturate(v.y.floor()), i32.saturate(v.z.floor()))
 }
 
-fn distance_view(a: PeerView, b: PeerView) -> f32 {
-    let xd = f32.nearest(a.x - b.x)
-    let yd = f32.nearest(a.y - b.y)
-    let zd = f32.nearest(a.z - b.z)
-    return f32.nearest(f64(xd * xd + yd * yd + zd * zd).sqrt())
-}
-
 fn really_far_view(src: PeerView, rcv: PeerView) -> bool {
-    return distance_view(src, rcv) > REALLY_FAR
+    let xd = f32.nearest(src.x - rcv.x)
+    let yd = f32.nearest(src.y - rcv.y)
+    let zd = f32.nearest(src.z - rcv.z)
+    let sq = xd * xd + yd * yd + zd * zd
+    if sq <= 110224.0f32 {
+        return false
+    }
+    if sq > 110225.0f32 {
+        return true
+    }
+    return f32.nearest(f64(sq).sqrt()) > REALLY_FAR
 }
 
 fn azimuth_view(src: PeerView, rcv: PeerView) -> f32 {
@@ -1279,23 +1434,33 @@ fn chunk_visible_view(x: i32, z: i32, rcv: PeerView) -> bool {
     return dx * dx + dz * dz < i64(rcv.view) * i64(rcv.view)
 }
 
-fn make_link_fast(source: i32, src: PeerView, bx: i32, by: i32, bz: i32, cx: i32, cz: i32, uuid: (i64, i64), style: String, color: i32?, receiver: i32, rcv: PeerView) -> Link {
-    var l = Link { receiver: receiver, source: source, uuid: uuid, kind: BLOCK, style: style.copy(), color: color }
+fn reset_link_fast(l: mut Link, src: PeerView, bx: i32, by: i32, bz: i32, cx: i32, cz: i32, uuid: (i64, i64), style: String, color: i32?, rcv: PeerView) {
+    l.uuid = uuid
+    if l.style != style {
+        l.style = style.copy()
+    }
+    l.color = color
     if really_far_view(src, rcv) {
         l.kind = AZIMUTH
+        l.x = 0
+        l.y = 0
+        l.z = 0
         l.angle = azimuth_view(src, rcv)
-        return l
+        return
     }
     if not chunk_visible_view(cx, cz, rcv) {
         l.kind = CHUNK
         l.x = cx
+        l.y = 0
         l.z = cz
-        return l
+        l.angle = 0.0f32
+        return
     }
+    l.kind = BLOCK
     l.x = bx
     l.y = by
     l.z = bz
-    return l
+    l.angle = 0.0f32
 }
 
 fn block_body(uuid: (i64, i64), style: String, color: i32?, x: i32, y: i32, z: i32) -> List<u8> {

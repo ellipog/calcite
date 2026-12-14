@@ -144,7 +144,7 @@ import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.saving.{Save, Saving}
 import storage.rescue.{JournalSetup, remove_journals}
-import server.waypoints.{Beacon, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
+import server.waypoints.{Beacon, DimBounds, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
 import std.io.{is_terminal}
 import std.crypto.{RsaPublicKey, X25519Key, compare_digest}
 import std.bytes.{hex as bytes_hex, put_u32_le, u64_le}
@@ -246,6 +246,9 @@ import world.weather.{RAIN_DELAY_MAX, RAIN_DELAY_MIN, RAIN_DURATION_MAX, RAIN_DU
 import world.flat.{SURFACE_Y}
 import world.brewing.{brewing_data, potions_match}
 import world.furnace.{furnace_data, furnace_slots, input_set}
+import world.precipitation.{Precipitation}
+import world.random_ticks.{BlockRandom, RandomTicks}
+import worldgen.temperature.{Temperatures}
 import worldgen.providers.{GenContext, IntProvider}
 import worldgen.facts.{BlockSet, DOWN, Facts, NORTH, SOUTH, UP, WATER_FLUID, direction_name, direction_named, opposite, step_x, step_y, step_z}
 import worldgen.end.{Spike, fight_gateway_at, level_spikes, spike_blocks, spike_tops}
@@ -4240,6 +4243,7 @@ pub struct Network {
     // `Environment.sets()` JavaHashMap string hashes per tick.
     tick_attr_masks: List<List<(usize, u32)>> = List<List<(usize, u32)>>()
     waypoint_defaults_dim: List<bool> = List<bool>()
+    waypoint_bounds_dim: List<DimBounds?> = List<DimBounds?>()
     waypoint_defaults_valid: bool = false
     // Entity slices interleave with player ticks. Reuse only within begin_items..end_items;
     // changes to follower_of_with inputs must refresh that slot or clear the snapshot.
@@ -4514,6 +4518,7 @@ pub struct Network {
     portal_known_of: List<PortalKnown> = List<PortalKnown>()
     movement: MovementStates? = none
     cached_watery: List<i32>? = none
+    map_loans_active: usize = 0
     cached_tnt_block: (u32, Tag)? = none
     item_facts: BodyFacts? = none
     living_facts: LivingFacts? = none
@@ -11194,12 +11199,16 @@ impl Network {
         self.levels[d].portals_closed = self.dim_is(d, "the_nether") and not self.world.nether_portals
         // What the level's block ticks read of it this tick, random and scheduled (D338, D339).
         self.levels[d].place = self.tick_place(d)
+        if d < self.entities.len() and self.levels[d].shared_env() != none and self.levels[d].carts_unpacked.is_empty() {
+            if let es = mut self.entities[d] {
+                es.list.place_dirty = false
+            }
+        }
         // The block ticks due, then the fluid ticks, as `ServerLevel.tick` runs them once the
         // time's moved on (D322): each block's tick as its class has it (D335), and water and
         // lava flow (D328).
         // The item codecs lent for what a crafter crafts (CAL-338).
         // What an exploration map rolled in the level's tick draws as water (CAL-899).
-        let watery = self.watery_biomes()
         let p_bt_0 = self.profiler.clock_ns()
         if runs {
             self.levels[d].items = self.items.take()
@@ -11233,7 +11242,8 @@ impl Network {
             self.lend_crafter_maps(d, crafting)
             // The world's maps, for loot a block's tick rolls, a comparator's or a broken container's
             // (CAL-899).
-            self.maps_to(d, watery)
+            let bt_watery = self.cached_watery_biomes()
+            self.maps_to(d, bt_watery)
             loop {
                 let (ran, stop) = self.levels[d].step_block_tick()
                 if not ran {
@@ -11277,7 +11287,8 @@ impl Network {
                     }
                     self.levels[d].items = self.items.take()
                     self.lend_crafter_maps(d, crafting)
-                    self.maps_to(d, watery)
+                    let bt_watery_after = self.cached_watery_biomes()
+                    self.maps_to(d, bt_watery_after)
                 } else if self.levels[d].has_drops() {
                     self.maps_back(d)
                     self.crafter_maps_back(d)
@@ -11296,7 +11307,8 @@ impl Network {
                     }
                     self.levels[d].items = self.items.take()
                     self.lend_crafter_maps(d, crafting)
-                    self.maps_to(d, watery)
+                    let bt_watery_drops = self.cached_watery_biomes()
+                    self.maps_to(d, bt_watery_drops)
                 } else if self.levels[d].has_events() {
                     self.send_level_events(d)
                 }
@@ -11310,7 +11322,8 @@ impl Network {
             self.flush_level_work(d)
             self.levels[d].start_fluid_ticks()
             loop {
-                self.maps_to(d, watery)
+                let fl_watery = self.cached_watery_biomes()
+                self.maps_to(d, fl_watery)
                 let stepped = self.levels[d].step_fluid_tick()
                 self.maps_back(d)
                 if not stepped {
@@ -11339,7 +11352,8 @@ impl Network {
         self.entity_drops(d)
         if runs {
             self.lend_loot(d)
-            self.maps_to(d, watery)
+            let ch_watery = self.cached_watery_biomes()
+            self.maps_to(d, ch_watery)
             self.tick_chunks(d)
             self.maps_back(d)
         }
@@ -11376,7 +11390,8 @@ impl Network {
         let p_bev_0 = self.profiler.clock_ns()
         if runs {
             self.lend_loot(d)
-            self.maps_to(d, watery)
+            let bev_watery = self.cached_watery_biomes()
+            self.maps_to(d, bev_watery)
             self.levels[d].start_block_events()
             while self.levels[d].step_block_event() {
                 // Those near each bell rung hear it as its block entity takes the event (CAL-160):
@@ -11440,8 +11455,10 @@ impl Network {
             let p_be_0 = self.profiler.clock_ns()
             self.levels[d].profile_be = self.profiler.active
             let hopping = self.levels[d].ticks_hoppers()
+            var hw_gen: u64 = 0
             if hopping {
                 let es = self.take_entities(d)
+                hw_gen = es.list.hopper_gen
                 self.levels[d].lend_hopper_world(es.list)
                 self.put_entities(d, es)
             }
@@ -11449,17 +11466,25 @@ impl Network {
             // given them again after (CAL-413).
             self.lend_loot(d)
             // The world's maps, for a container's loot a hopper unpacks (CAL-899).
-            self.maps_to(d, watery)
+            let be_watery = self.cached_watery_biomes()
+            self.maps_to(d, be_watery)
             // The bells rung so far shaken, and those shaking or resonating known to the level, to
             // tick in their places (CAL-1157).
             self.ring_bells(d)
             self.refresh_entity_place(d)
             self.levels[d].begin_block_entities(runs)
             while let (sx, sy, sz) = self.levels[d].resume_block_entities() {
-                self.maps_back(d)
-                if hopping {
+                if self.levels[d].has_structure_reads() {
+                    self.levels[d].yield_structure_read_flushes += 1
+                    self.structure_reads_in(d)
+                }
+                if hopping and self.levels[d].hopper_world_dirty() {
                     self.hopper_world_back(d)
                 }
+                if not self.levels[d].carts_unpacked.is_empty() {
+                    self.give_carts_loot(d)
+                }
+                var stashed_hw = self.levels[d].hopper_world.take()
                 // A trial spawner's and a vault's in their places too (CAL-458), and a creaking
                 // heart's (CAL-752).
                 let ticker = self.levels[d].ticker_kind_at(sx, sy, sz)
@@ -11515,7 +11540,10 @@ impl Network {
                     self.send_level_events(d)
                     self.shriek_heard(d)
                     self.hear_entities(d)
+                    self.maps_back(d)
                     self.push_lids(d)
+                    let push_watery = self.cached_watery_biomes()
+                    self.maps_to(d, push_watery)
                     self.levels[d].pushes_moved()
                     self.make_drops(d)
                 } else if self.levels[d].stopped_for_drops {
@@ -11532,17 +11560,44 @@ impl Network {
                 // What the network ran there may have changed the scores and storage the next
                 // block entity reads (CAL-802).
                 self.relend_world()
+                let pr_before = self.levels[d].place_refreshes
                 self.refresh_entity_place(d)
-                if hopping {
-                    let es = self.take_entities(d)
-                    self.levels[d].lend_hopper_world(es.list)
-                    self.put_entities(d, es)
+                if self.levels[d].place_refreshes > pr_before {
+                    self.levels[d].yield_place_refreshes += 1
                 }
-                self.maps_to(d, watery)
+                if hopping and self.levels[d].has_remaining_hoppers() {
+                    var reused = false
+                    if let hw = stashed_hw.take() {
+                        var same_gen = false
+                        if d < self.entities.len() {
+                            if let es = self.entities[d] {
+                                if es.list.hopper_gen == hw_gen {
+                                    same_gen = true
+                                }
+                            }
+                        }
+                        if same_gen and self.levels[d].hopper_world == none {
+                            self.levels[d].hopper_world = some(hw)
+                            reused = true
+                        }
+                    }
+                    if not reused {
+                        if self.levels[d].hopper_world_dirty() {
+                            self.hopper_world_back(d)
+                        }
+                        let es = self.take_entities(d)
+                        hw_gen = es.list.hopper_gen
+                        self.levels[d].lend_hopper_world(es.list)
+                        self.put_entities(d, es)
+                    }
+                }
             }
             self.maps_back(d)
             if hopping {
                 self.hopper_world_back(d)
+            }
+            if not self.levels[d].carts_unpacked.is_empty() {
+                self.give_carts_loot(d)
             }
             self.hear_entities(d)
             self.shriek_heard(d)
@@ -12105,11 +12160,17 @@ impl Network {
     // and each container's slots, and the item entities all taken in gone, `discard`, their
     // removal sent.
     fn hopper_world_back(mut self, d: usize) {
-        let w = self.levels[d].hopper_world.take() else return
-        if w.items.is_empty() and w.boxes.is_empty() {
+        let w = self.levels[d].hopper_world.take() else {
+            if not self.levels[d].carts_unpacked.is_empty() {
+                self.give_carts_loot(d)
+            }
+            return
+        }
+        if not w.has_changes() and self.levels[d].carts_unpacked.is_empty() {
             return
         }
         var es = self.take_entities(d)
+        let was_place_dirty = es.list.place_dirty
         var dirty_carts = List<i32>()
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             es.list.cart_unpacked(cart, slots)
@@ -12121,11 +12182,15 @@ impl Network {
                 dirty_carts.push(cid)
             }
         }
+        let had_gone = not gone.is_empty()
         for id in gone {
             es = self.gone_now(es, d, id)
         }
         if not dirty_carts.is_empty() {
             self.update_cart_outputs_from(d, es.list, dirty_carts)
+            if not was_place_dirty and not had_gone and self.levels[d].shared_env() != none {
+                es.list.place_dirty = false
+            }
         }
         self.put_entities(d, es)
     }
@@ -13935,30 +14000,69 @@ impl Network {
         return c.player.mode != GameType.Spectator and c.player.vehicle == none and c.player.x.abs() <= 100000.0 and c.player.y.abs() <= 100000.0 and c.player.z.abs() <= 100000.0 and c.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID) >= 1000000.0 and c.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID) >= 1000000.0
     }
 
-    fn all_default_waypoints(mut self, d: usize, con: Connection) -> bool {
-        if not Network.is_default_waypoint_player(con) {
-            return false
+    fn clear_waypoint_defaults(mut self) {
+        self.waypoint_defaults_valid = false
+        self.waypoint_defaults_dim.clear()
+        self.waypoint_bounds_dim.clear()
+    }
+
+    fn expand_waypoint_bounds(mut self, d: usize, con: Connection) {
+        if not self.waypoint_defaults_valid or d >= self.waypoint_bounds_dim.len() {
+            return
         }
-        if self.waypoint_defaults_valid and d < self.waypoint_defaults_dim.len() {
-            return self.waypoint_defaults_dim[d]
+        if let b = mut self.waypoint_bounds_dim[d] {
+            b.include(con.player.x, con.player.y, con.player.z, con.player.center_x, con.player.center_z, con.player.view, false)
+        }
+    }
+
+    fn waypoint_dim_state(mut self, d: usize, con: Connection) -> (bool, DimBounds?) {
+        if con.player.removed or not Network.is_default_waypoint_player(con) {
+            return (false, none)
+        }
+        if let ps = self.playing_slot {
+            if ps < self.connections.len() and self.connections[ps] == none and con.conn.slot() != ps {
+                return (false, none)
+            }
+        }
+        if self.waypoint_defaults_valid and d < self.waypoint_defaults_dim.len() and d < self.waypoint_bounds_dim.len() {
+            if not self.waypoint_defaults_dim[d] {
+                return (false, none)
+            }
+            return (true, self.waypoint_bounds_dim[d])
         }
         var all_ok = true
+        var bounds = DimBounds.single(con.player.x, con.player.y, con.player.z, con.player.center_x, con.player.center_z, con.player.view)
+        let my_id = con.player.entity_id
         for slot in 0..self.connections.len() {
             let c = self.connections[slot] else continue
             if c.phase != Phase.Play or c.gone or c.player.removed or c.player.dim != d {
+                continue
+            }
+            if c.player.entity_id == my_id {
                 continue
             }
             if not Network.is_default_waypoint_player(c) {
                 all_ok = false
                 break
             }
+            bounds.include(c.player.x, c.player.y, c.player.z, c.player.center_x, c.player.center_z, c.player.view, true)
         }
+        let b_out: DimBounds? = if all_ok { some(bounds) } else { none }
         if self.waypoint_defaults_valid {
             while self.waypoint_defaults_dim.len() <= d {
                 self.waypoint_defaults_dim.push(false)
             }
+            while self.waypoint_bounds_dim.len() <= d {
+                self.waypoint_bounds_dim.push(none)
+            }
             self.waypoint_defaults_dim[d] = all_ok
+            self.waypoint_bounds_dim[d] = b_out
         }
+        return (all_ok, b_out)
+    }
+
+    fn all_default_waypoints(mut self, d: usize, con: Connection) -> bool {
+        let (all_ok, _) = self.waypoint_dim_state(d, con)
         return all_ok
     }
 
@@ -13980,10 +14084,11 @@ impl Network {
             moving.list.move_player(con.player.entity_id, con.player.x, con.player.y, con.player.z)
             self.put_entities(con.player.dim, moving)
         }
+        let d = con.player.dim
+        self.expand_waypoint_bounds(d, con)
         if not con.player.based or con.player.removed or not self.world.locator_bar {
             return false
         }
-        let d = con.player.dim
         let block_dist = (now_bx - was_bx).abs() + (now_by - was_by).abs() + (now_bz - was_bz).abs()
         if block_dist == 0 {
             var same_noop = false
@@ -14000,50 +14105,88 @@ impl Network {
             if same_noop and self.all_default_waypoints(d, con) {
                 return true
             }
-        } else if block_dist == 1 and d < self.entities.len() {
-            var can_step = false
-            let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
-            let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
-            if let es_ref = self.entities[d] {
-                if not es_ref.list.has_any_riders() and not es_ref.list.has_passengers(con.player.entity_id) and con.player.vehicle == none {
-                    can_step = true
-                }
-            }
-            if can_step and self.all_default_waypoints(d, con) {
-                var es = self.take_entities(d)
-                let fast = es.waypoints.step_block_fast(con.player.entity_id, now_bx, now_by, now_bz, tx, rx, con.player.mode == GameType.Spectator, false)
-                self.put_entities(d, es)
-                if let (receivers, body) = fast {
-                    let packet = encode_play(ClientboundWaypoint { operation: 2, body: body })
-                    self.send_to_seen(receivers, packet)
-                    return true
-                }
-            }
         }
-        if d < self.entities.len() and self.pairs_held != some(d) {
+        if d < self.entities.len() {
             var can_fast = false
-            let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
-            let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
+            var rcv_count: usize = 0
             if let es_ref = self.entities[d] {
                 if not es_ref.list.has_any_riders() and not es_ref.list.has_passengers(con.player.entity_id) and con.player.vehicle == none {
                     can_fast = true
+                    rcv_count = es_ref.waypoints.receiver_count()
                 }
             }
-            if can_fast and self.all_default_waypoints(d, con) {
-                let (style, own_color) = icon_of(con)
-                let color = if own_color != none { own_color } else { self.waypoint_color(con) }
-                let uuid = match con.profile {
-                    some(p) => (p.id.most, p.id.least),
-                    none => (0i64, 0i64),
-                }
-                let me_view = PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
-                var es = self.take_entities(d)
-                var batches = List<ToldBatch>()
-                let done = es.waypoints.update_moved_fast(con.player.entity_id, me_view, uuid, style, color, tx, rx, con.player.mode == GameType.Spectator, false, d, self, mut batches)
-                self.put_entities(d, es)
-                if done {
-                    self.tell_waypoint_batches(batches, mut con)
-                    return true
+            if can_fast {
+                let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
+                let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
+                let (all_def, bounds) = self.waypoint_dim_state(d, con)
+                if all_def {
+                    let spec = con.player.mode == GameType.Spectator
+                    var try_step = block_dist == 1
+                    var multi_icon: ((i64, i64), String, i32?)? = none
+                    if block_dist >= 2 {
+                        if let b = bounds {
+                            if b.count >= rcv_count and b.all_in_block_range(con.player.x, con.player.y, con.player.z, now_bx >> 4, now_bz >> 4) {
+                                let (style, own_color) = icon_of(con)
+                                let color = if own_color != none { own_color } else { self.waypoint_color(con) }
+                                let uuid = match con.profile {
+                                    some(p) => (p.id.most, p.id.least),
+                                    none => (0i64, 0i64),
+                                }
+                                multi_icon = some((uuid, style, color))
+                                try_step = true
+                            }
+                        }
+                    }
+                    if try_step {
+                        var es = self.take_entities(d)
+                        let fast = es.waypoints.step_block_fast(con.player.entity_id, now_bx, now_by, now_bz, tx, rx, spec, false, multi_icon)
+                        if let (receivers, op, body) = fast {
+                            self.put_entities(d, es)
+                            let packet = encode_play(ClientboundWaypoint { operation: op, body: body })
+                            self.send_to_seen(receivers, packet)
+                            return true
+                        }
+                        if self.pairs_held != some(d) {
+                            let (uuid, style, color) = match multi_icon {
+                                some(ic) => (ic.0, ic.1.copy(), ic.2),
+                                none => {
+                                    let (st, own_c) = icon_of(con)
+                                    let col = if own_c != none { own_c } else { self.waypoint_color(con) }
+                                    let u = match con.profile {
+                                        some(p) => (p.id.most, p.id.least),
+                                        none => (0i64, 0i64),
+                                    }
+                                    (u, st, col)
+                                },
+                            }
+                            let me_view = PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
+                            var batches = List<ToldBatch>()
+                            let done = es.waypoints.update_moved_fast(con.player.entity_id, me_view, uuid, style, color, tx, rx, spec, false, d, self, mut batches)
+                            self.put_entities(d, es)
+                            if done {
+                                self.tell_waypoint_batches(batches, mut con)
+                                return true
+                            }
+                        } else {
+                            self.put_entities(d, es)
+                        }
+                    } else if self.pairs_held != some(d) {
+                        let (style, own_color) = icon_of(con)
+                        let color = if own_color != none { own_color } else { self.waypoint_color(con) }
+                        let uuid = match con.profile {
+                            some(p) => (p.id.most, p.id.least),
+                            none => (0i64, 0i64),
+                        }
+                        let me_view = PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
+                        var es = self.take_entities(d)
+                        var batches = List<ToldBatch>()
+                        let done = es.waypoints.update_moved_fast(con.player.entity_id, me_view, uuid, style, color, tx, rx, spec, false, d, self, mut batches)
+                        self.put_entities(d, es)
+                        if done {
+                            self.tell_waypoint_batches(batches, mut con)
+                            return true
+                        }
+                    }
                 }
             }
         }
@@ -15776,16 +15919,26 @@ impl Network {
         self.spawn_state = none
         self.making = none
         let p_rt_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
-        let taping = self.levels[d].taping()
-        for pos in ticking.value {
-            if taping {
-                self.levels[d].set_random_site("tickChunk:{pos.x},{pos.z}")
+        if speed > 0 {
+            let taping = self.levels[d].taping()
+            let precipitation = self.world.precipitation.take()
+            let ticks = self.world.random_ticks.take()
+            var block_random = self.world.dims[d].block_random
+            let shared_env = self.levels[d].shared_env()
+            let shared_climate = self.levels[d].shared_climate()
+            for pos in ticking.value {
+                if taping {
+                    self.levels[d].set_random_site("tickChunk:{pos.x},{pos.z}")
+                }
+                let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
+                self.tick_chunk_fast(d, pos, speed, precipitation, ticks, shared_env, shared_climate, mut block_random)
+                if self.profiler.active {
+                    self.profiler.record_chunk_work_since(d, pos.x, pos.z, c0)
+                }
             }
-            let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
-            self.tick_chunk(d, pos, speed)
-            if self.profiler.active {
-                self.profiler.record_chunk_work_since(d, pos.x, pos.z, c0)
-            }
+            self.world.dims[d].block_random = block_random
+            self.world.random_ticks = ticks
+            self.world.precipitation = precipitation
         }
         if self.profiler.active {
             self.profiler.add_chunk_sub_since(d, CHUNK_SUB_RANDOM, p_rt_0)
@@ -16550,83 +16703,57 @@ impl Network {
     // vanilla picks them whether or not the world has what random ticks read, and the block at
     // each given its random tick, then its fluid, with what the level's `place` says of it
     // (D338).
-    fn tick_chunk(mut self, d: usize, pos: ChunkPos, speed: i32) {
+    fn tick_chunk_fast(mut self, d: usize, pos: ChunkPos, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, shared_env: Shared<Env>?, shared_climate: Shared<Temperatures>?, block_random: mut BlockRandom) {
         let min_x = pos.x * 16
         let min_z = pos.z * 16
-        // Taken out while it runs, as random ticks are.
-        let precipitation = self.world.precipitation.take()
+        let k = pos.pack()
         for _ in 0..speed {
-            if self.levels[d].next_int_below(48) == 0 {
-                let (x, _, z) = self.world.dims[d].block_random.next_pos(min_x, 0, min_z, 15)
+            if self.levels[d].roll_precip_48() {
+                let (x, _, z) = block_random.next_pos(min_x, 0, min_z, 15)
+                var needs_flush = false
                 if let p = precipitation {
-                    self.levels[d].precipitate(p, x, z)
+                    needs_flush = self.levels[d].precipitate_resolved(p, shared_env, shared_climate, pos, k, x, z)
                 }
-                self.flush_level_work(d)
+                if needs_flush {
+                    self.flush_level_work(d)
+                }
             }
         }
-        self.world.precipitation = precipitation
-        if speed <= 0 {
-            return
-        }
-        // Taken out while they run, as they read the world while the level and the random change.
-        let ticks = self.world.random_ticks.take()
-        // Each section asked as the loop reaches it, as vanilla's asks `isRandomlyTicking`, so
-        // one that a random tick below has just grown into, sugar cane from 63 into 64, ticks in
-        // this pass too (CAL-1394).
-        var index: usize = 0
-        if let (min_y, sec_count, initial_mask) = self.levels[d].ticking_chunk_mask(pos) {
-            var mask = initial_mask
-            while index < sec_count and (mask >> u64(index)) != 0u64 {
-                if (mask & (1u64 << u64(index))) == 0u64 {
+        var cur_sec: usize = 0
+        var cur_roll = 0
+        loop {
+            let (next_sec, next_roll, needs_flush, tall_fallback) = self.levels[d].tick_chunk_random_step(ticks, shared_env, pos, k, speed, mut block_random, cur_sec, cur_roll)
+            if tall_fallback {
+                var index: usize = 0
+                loop {
+                    let (bottom, ticking) = self.levels[d].ticking_section(pos, index) else break
                     index += 1
-                    continue
-                }
-                let bottom = min_y + 16 * i32.wrap(index)
-                index += 1
-                var any_ticked = false
-                for _ in 0..speed {
-                    let (x, y, z) = self.world.dims[d].block_random.next_pos(min_x, bottom, min_z, 15)
-                    var ticked_here = false
-                    if let t = ticks {
-                        ticked_here = self.levels[d].random_tick_active(t, x, y, z)
+                    if not ticking {
+                        continue
                     }
-                    if ticked_here {
-                        any_ticked = true
+                    for _ in 0..speed {
+                        let (x, y, z) = block_random.next_pos(min_x, bottom, min_z, 15)
+                        if let t = ticks {
+                            self.levels[d].random_tick(t, x, y, z)
+                        }
                         self.flush_level_work(d)
                         if let (px, py, pz) = self.levels[d].portal_spawned.take() {
                             self.portal_piglin(d, px, py, pz)
                         }
                     }
                 }
-                // Refresh mask in case a random tick grew into a higher section (CAL-1394).
-                if any_ticked and index < sec_count {
-                    if let (_, _, refreshed) = self.levels[d].ticking_chunk_mask(pos) {
-                        mask = refreshed
-                    } else {
-                        break
-                    }
-                }
+                return
             }
-        } else {
-            loop {
-                let (bottom, ticking) = self.levels[d].ticking_section(pos, index) else break
-                index += 1
-                if not ticking {
-                    continue
-                }
-                for _ in 0..speed {
-                    let (x, y, z) = self.world.dims[d].block_random.next_pos(min_x, bottom, min_z, 15)
-                    if let t = ticks {
-                        self.levels[d].random_tick(t, x, y, z)
-                    }
-                    self.flush_level_work(d)
-                    if let (px, py, pz) = self.levels[d].portal_spawned.take() {
-                        self.portal_piglin(d, px, py, pz)
-                    }
-                }
+            if not needs_flush {
+                return
             }
+            self.flush_level_work(d)
+            if let (px, py, pz) = self.levels[d].portal_spawned.take() {
+                self.portal_piglin(d, px, py, pz)
+            }
+            cur_sec = next_sec
+            cur_roll = next_roll
         }
-        self.world.random_ticks = ticks
     }
 
     // `NetherPortalBlock.randomTick`'s spawn of the nether portal at x, y, z of the level `d` past
@@ -16741,15 +16868,23 @@ impl Network {
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             list.cart_unpacked(cart, slots)
         }
+        if not list.place_dirty {
+            return
+        }
+        self.levels[d].place_refreshes += 1
         if let s = self.levels[d].shared_env() {
             let (cats, carts, outputs) = list.place_snapshot(s.value.facts)
             self.levels[d].place.sitting_cats = cats
             self.levels[d].place.carts = carts
             self.levels[d].place.cart_outputs = outputs
+            list.place_dirty = false
         } else {
             let (cats, carts) = list.place_snapshot_plain()
             self.levels[d].place.sitting_cats = cats
             self.levels[d].place.carts = carts
+            if not list.has_place_entities() {
+                list.place_dirty = false
+            }
         }
     }
 
@@ -16763,11 +16898,13 @@ impl Network {
         }
         var dirty = false
         if let es = self.entities[d] {
-            dirty = es.list.place_dirty or es.list.has_place_entities()
+            dirty = es.list.place_dirty
         }
         if not dirty {
             return
         }
+        self.levels[d].place_refreshes += 1
+        var clear = false
         if let s = self.levels[d].shared_env() {
             var snap: (List<Aabb>, List<Aabb>, List<CartOutput>)? = none
             if let es = self.entities[d] {
@@ -16777,20 +16914,24 @@ impl Network {
                 self.levels[d].place.sitting_cats = cats
                 self.levels[d].place.carts = carts
                 self.levels[d].place.cart_outputs = outputs
+                clear = true
             }
         } else {
             var snap: (List<Aabb>, List<Aabb>)? = none
             if let es = self.entities[d] {
                 snap = some(es.list.place_snapshot_plain())
+                clear = not es.list.has_place_entities()
             }
             if let (cats, carts) = snap {
                 self.levels[d].place.sitting_cats = cats
                 self.levels[d].place.carts = carts
             }
         }
-        var es_done = self.take_entities(d)
-        es_done.list.place_dirty = false
-        self.put_entities(d, es_done)
+        if clear {
+            if let es = mut self.entities[d] {
+                es.list.place_dirty = false
+            }
+        }
     }
 
     // What a dispenser's tick finds of the level `d`'s entities (CAL-378): the boxes of what
@@ -17425,20 +17566,17 @@ impl Network {
     // session ID goes once there are no connections not handled. What was typed into the console
     // runs right after, `console_inputs` (D432).
     fn tick_connections(mut self, now: u64) {
-        self.waypoint_defaults_valid = false
-        self.waypoint_defaults_dim.clear()
+        self.clear_waypoint_defaults()
         var journal_fresh = false
         for i in self.by_accepting() {
             var con = self.connections[i].take() else continue
             if con.gone {
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
                 journal_fresh = self.lost_with(mut con, journal_fresh)
                 continue
             }
             if con.closing and not con.handled {
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
                 journal_fresh = self.lost_with(mut con, journal_fresh)
                 con.handled = true
             }
@@ -17449,13 +17587,11 @@ impl Network {
                 journal_fresh = false
                 match con.phase {
                     Phase.Login => {
-                        self.waypoint_defaults_valid = false
-                        self.waypoint_defaults_dim.clear()
+                        self.clear_waypoint_defaults()
                         self.tick_login(mut con)
                     },
                     Phase.Configuration => {
-                        self.waypoint_defaults_valid = false
-                        self.waypoint_defaults_dim.clear()
+                        self.clear_waypoint_defaults()
                         self.tick_configuration(mut con, now)
                     },
                     Phase.Play => {
@@ -17465,8 +17601,7 @@ impl Network {
                             let wp_dim = con.player.dim
                             let wp_attr_ver = con.player.attributes.version()
                             if con.rejoin.remount != none {
-                                self.waypoint_defaults_valid = false
-                                self.waypoint_defaults_dim.clear()
+                                self.clear_waypoint_defaults()
                             } else {
                                 self.waypoint_defaults_valid = true
                             }
@@ -17478,32 +17613,27 @@ impl Network {
                             self.playing_slot = none
                             keep_wp_cache = play_rest != none and not con.closing and not con.gone and not con.player.removed and con.player.dim == wp_dim and con.player.attributes.version() == wp_attr_ver and Network.is_default_waypoint_player(con) and not self.has_pending_cleanup() and self.held_grants.is_empty() and con.player.suggest_request == none
                         } else {
-                            self.waypoint_defaults_valid = false
-                            self.waypoint_defaults_dim.clear()
+                            self.clear_waypoint_defaults()
                         }
                     },
                     _ => {
-                        self.waypoint_defaults_valid = false
-                        self.waypoint_defaults_dim.clear()
+                        self.clear_waypoint_defaults()
                     },
                 }
             }
             if not keep_wp_cache {
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
             }
             if let alive = play_rest {
                 if self.held_grants.is_empty() and con.player.suggest_request == none {
                     let timeout = self.idle_timeout
                     if alive and not con.closing and con.player.last_action > 0 and timeout > 0 and millis(now) - con.player.last_action > i64(timeout) * 60000 and not con.player.won_game {
-                        self.waypoint_defaults_valid = false
-                        self.waypoint_defaults_dim.clear()
+                        self.clear_waypoint_defaults()
                         self.disconnect(mut con, Component.translatable("multiplayer.disconnect.idling", []))
                         self.close(mut con)
                     }
                 } else {
-                    self.waypoint_defaults_valid = false
-                    self.waypoint_defaults_dim.clear()
+                    self.clear_waypoint_defaults()
                     self.connections[i] = some(con)
                     self.grants_due_slots()
                     self.tick_play_end(i, alive, now)
@@ -17522,13 +17652,11 @@ impl Network {
             self.connections[i] = some(con)
             if not self.held_grants.is_empty() {
                 journal_fresh = false
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
             }
             self.grants_due_slots()
         }
-        self.waypoint_defaults_valid = false
-        self.waypoint_defaults_dim.clear()
+        self.clear_waypoint_defaults()
         if not self.world.settings.rig_gate {
             self.link.flush()
         }
@@ -17779,6 +17907,83 @@ impl Network {
 
     pub fn mob_turn_cost(self, d: usize) -> (usize, usize) {
         return (self.levels[d].terrain_builds, self.entities[d]!.list.dependency_rows)
+    }
+
+    /// Cumulative `(place_refreshes, hopper_world_rebuilds)` counters for level `d`.
+    pub fn block_entity_rebuild_counts(self, d: usize) -> (u64, u64) {
+        return (self.levels[d].place_refreshes, self.levels[d].hopper_world_rebuilds)
+    }
+
+    /// Cumulative `place_refreshes` triggered inside `resume_block_entities` yields for level `d`.
+    pub fn yield_place_refreshes(self, d: usize) -> u64 {
+        return self.levels[d].yield_place_refreshes
+    }
+
+    /// Number of sitting-cat boxes currently in level `d`'s `place` snapshot.
+    pub fn sitting_cats_count(self, d: usize) -> usize {
+        return self.levels[d].place.sitting_cats.len()
+    }
+
+    /// Cumulative `(nested_map_structure_read_flushes, yield_structure_read_flushes)` for level `d`.
+    pub fn structure_read_flush_counts(self, d: usize) -> (u64, u64) {
+        return (self.levels[d].nested_map_structure_read_flushes, self.levels[d].yield_structure_read_flushes)
+    }
+
+    /// Passenger depths of loot-bearing minecarts in level `d`'s `place.cart_outputs` snapshot.
+    pub fn cart_loot_passenger_depths(self, d: usize) -> List<i32> {
+        var out = List<i32>()
+        for co in self.levels[d].place.cart_outputs {
+            if let loot = co.loot {
+                out.push(loot.passenger_depth)
+            }
+        }
+        return out
+    }
+
+    /// Invokes `refresh_entity_place(d)` directly without running `tick_place`.
+    pub fn refresh_place_only(mut self, d: usize) {
+        self.refresh_entity_place(d)
+    }
+
+    /// Live `(scores_at, storage_at, total_ticks, paused, rate)` of level `d`'s `loot_loan`.
+    pub fn loot_loan_snapshot(self, d: usize) -> (u64, u64, i64, bool, f32)? {
+        let loan = self.levels[d].loot_loan else return none
+        let w = loan.world else return none
+        let env = loan.environment else return none
+        if env.value.clocks.clocks.is_empty() {
+            return none
+        }
+        return some((w.value.scores_at, w.value.storage_at, env.value.clocks.clocks[0].total_ticks, env.value.clocks.clocks[0].paused, env.value.clocks.clocks[0].rate))
+    }
+
+    /// Number of item-frame markers currently tracked on map `id`.
+    pub fn map_frame_marker_count(mut self, id: i32) -> usize {
+        self.ready_map(id)
+        let data = self.world.maps.lend(id) else return 0
+        let count = data.frame_count()
+        self.world.maps.give_back(id, data)
+        return count
+    }
+
+    /// Snapshot of map `id`'s 128x128 preview/drawn color bytes.
+    pub fn map_colors_snapshot(mut self, id: i32) -> List<u8> {
+        self.ready_map(id)
+        let data = self.world.maps.lend(id) else return List<u8>()
+        let colors = data.colors.copy()
+        self.world.maps.give_back(id, data)
+        return colors
+    }
+
+    /// Acquires an outer map loan on level `d`, invokes `shown_destroyed` at `(x, y, z)`, returns
+    /// whether the outer map loan remains active afterward, then releases the outer loan.
+    pub fn run_shown_destroyed_under_map_loan(mut self, d: usize, x: i32, y: i32, z: i32) -> bool {
+        let lent = self.maps_acquire(d)
+        var es = self.take_entities(d)
+        es = self.shown_destroyed(es, d, 0, ((x, y, z), true, false))
+        self.put_entities(d, es)
+        let still_lent = self.levels[d].map_loan != none
+        self.maps_release(d, lent)
+        return still_lent
     }
 
     /// Replay a selected goal callback on the mob's next real owner turn.
@@ -23921,6 +24126,11 @@ impl Network {
     fn reward(mut self, con: mut Connection, a: Advancements, at: usize) {
         let adv = a.all[at].copy()
         self.give_experience(mut con, adv.rewards.experience)
+        let suspended_maps = if adv.rewards.loot != none or adv.rewards.function != none {
+            self.suspend_map_loans()
+        } else {
+            List<usize>()
+        }
         if let loot = adv.rewards.loot {
             let tables = self.reward_tables(loot)
             if let batch = self.roll_rewards(con, tables) {
@@ -23949,6 +24159,7 @@ impl Network {
                 }
             }
         }
+        self.resume_map_loans(suspended_maps)
     }
 
     // The loot of an advancement's tables, as `AdvancementRewards.grant` gives it
@@ -24785,10 +24996,14 @@ impl Network {
     // maps (CAL-167): their index read, `getFreeMapId`'s first time, with the level's dimension
     // and the biomes of `#water_on_map_outlines` a preview draws.
     fn lend_maps(mut self, d: usize) {
+        let was_none = self.levels[d].map_loan == none
         self.ready_map_index()
         let maps = self.world.maps.copy()
-        let watery = self.biome_ids(Identifier { namespace: "minecraft", path: "water_on_map_outlines" }, true)
+        let watery = self.cached_watery_biomes()
         self.levels[d].map_loan = some(MapLoan { maps: maps, dimension: self.world.dims[d].id.to_string(), watery: watery.copy(), ids: self.lend_map_ids() })
+        if was_none {
+            self.map_loans_active += 1
+        }
     }
 
     // The world's maps moved to the level `d` for a part of its tick that may roll a container's
@@ -24803,12 +25018,14 @@ impl Network {
         }
         self.ready_map_index()
         self.levels[d].map_loan = some(MapLoan { maps: self.world.maps.moved(), dimension: self.world.dims[d].id.to_string(), watery: watery.copy(), ids: self.lend_map_ids() })
+        self.map_loans_active += 1
     }
 
     // The maps `maps_to` moved to the level `d`, back with those it made, and the chunks its
     // searches read, as `take_back_maps` takes them.
     fn maps_back(mut self, d: usize) {
         if let loan = self.levels[d].map_loan.take() {
+            self.map_loans_active -= 1
             self.world.maps.restore(loan.maps)
             self.give_back_map_ids(loan.ids)
         }
@@ -24829,7 +25046,7 @@ impl Network {
         if self.levels[d].map_loan != none {
             return false
         }
-        let watery = self.watery_biomes()
+        let watery = self.cached_watery_biomes()
         self.maps_to(d, watery)
         return true
     }
@@ -24842,7 +25059,48 @@ impl Network {
                 return
             }
             self.maps_back(d)
+        } else if not self.levels[d].mining_view and self.levels[d].has_structure_reads() {
+            self.levels[d].nested_map_structure_read_flushes += 1
+            self.structure_reads_in(d)
         }
+    }
+
+    // Returns any active level map loans to `self.world.maps` (O(1) no-op when `map_loans_active`
+    // is zero) so synchronous rewards, commands, functions, or frame-marker removals see whole
+    // `self.world.maps` and map-ID state (CAL-1846).
+    fn suspend_map_loans(mut self) -> List<usize> {
+        if self.map_loans_active == 0 {
+            return List<usize>()
+        }
+        var held = List<usize>()
+        for d in 0..self.levels.len() {
+            if self.levels[d].map_loan != none {
+                self.maps_back(d)
+                held.push(d)
+            }
+        }
+        return held
+    }
+
+    // Re-lends maps to any dimensions suspended by `suspend_map_loans`.
+    fn resume_map_loans(mut self, held: List<usize>) {
+        if held.is_empty() {
+            return
+        }
+        let watery = self.cached_watery_biomes()
+        for d in held {
+            self.maps_to(d, watery)
+        }
+    }
+
+    // Cached `#water_on_map_outlines` biome IDs, invalidated whenever registries reload (CAL-1846).
+    fn cached_watery_biomes(mut self) -> List<i32> {
+        if let w = self.cached_watery {
+            return w.copy()
+        }
+        let w = self.watery_biomes()
+        self.cached_watery = some(w.copy())
+        return w
     }
 
     // The biomes of `#water_on_map_outlines`, which an exploration map's preview draws.
@@ -24855,6 +25113,7 @@ impl Network {
     // (CAL-526).
     fn take_back_maps(mut self, d: usize) {
         if let loan = self.levels[d].map_loan.take() {
+            self.map_loans_active -= 1
             self.world.maps = loan.maps
             self.give_back_map_ids(loan.ids)
         }
@@ -29112,6 +29371,7 @@ impl Network {
         // Their view's then empty, `ChunkTrackingView.EMPTY`, till they're in the new level, so
         // the waypoints their move there links them to go by chunk (D577).
         con.player.view = -1
+        self.clear_waypoint_defaults()
         if not con.player.ticketless {
             self.levels[from].remove_player(ChunkPos { x: con.player.section_x, z: con.player.section_z }, con.player.entity_id)
         }
@@ -29347,6 +29607,7 @@ impl Network {
         con.player.center_x = center.x
         con.player.center_z = center.z
         con.player.view = view
+        self.expand_waypoint_bounds(con.player.dim, con)
         if first or old.x != center.x or old.z != center.z {
             self.send(mut con, ClientboundSetChunkCacheCenter { x: center.x, z: center.z }, State.Play)
         }
@@ -35239,8 +35500,7 @@ impl Network {
         let w = all.list.hopper_world()
         // The world's maps lent for the container's loot to come, made as it's read,
         // `unpackLootTable(null)`, and taken back with the level's entities in (CAL-911).
-        let watery = self.watery_biomes()
-        self.maps_to(d, watery)
+        let lent_maps = self.maps_acquire(d)
         let (pulled, found, took) = self.levels[d].cart_pulls(x, y, z, id, w)
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             all.list.cart_unpacked(cart, slots)
@@ -35253,7 +35513,7 @@ impl Network {
             self.refresh_entity_place_from(d, mut all.list)
         }
         self.put_entities(d, all)
-        self.maps_back(d)
+        self.maps_release(d, lent_maps)
         all = self.take_entities(d)
         if took {
             all.list.cart_consumed(id)
@@ -35426,10 +35686,9 @@ impl Network {
             let (x1, y1, z1) = (i32.saturate(b.max_x.floor()), i32.saturate(b.max_y.floor()), i32.saturate(b.max_z.floor()))
             // The world's maps lent for a container's loot rolled as it's removed,
             // `removeBlock`'s `preRemoveSideEffects` (CAL-911).
-            let watery = self.watery_biomes()
-            self.maps_to(d, watery)
+            let lent_maps = self.maps_acquire(d)
             let (wall, destroyed) = self.levels[d].dragon_wall(x0, y0, z0, x1, y1, z1, griefing, transparent.copy(), immune.copy())
-            self.maps_back(d)
+            self.maps_release(d, lent_maps)
             if wall {
                 hit = true
             }
@@ -35634,7 +35893,7 @@ impl Network {
         if let shared = self.levels[d].shared_env() {
             let Env { facts: f, .. } = shared.value
             let (x, y, z) = pos
-            self.lend_maps(d)
+            let lent_maps = self.maps_acquire(d)
             match self.levels[d].golem_rolls(f, x, y, z, held.copy(), all) {
                 ok => {},
                 err(thrown) => {
@@ -35646,7 +35905,7 @@ impl Network {
                     }
                 },
             }
-            self.take_back_maps(d)
+            self.maps_release(d, lent_maps)
         }
         self.send_level_events(d)
         return es
@@ -36245,10 +36504,9 @@ impl Network {
             self.lend_loot(d)
         }
         // The world's maps lent for a container's loot rolled as it breaks (CAL-911).
-        let watery = self.watery_biomes()
-        self.maps_to(d, watery)
+        let lent_maps = self.maps_acquire(d)
         _ = self.levels[d].destroy_with(x, y, z, drop, by)
-        self.maps_back(d)
+        self.maps_release(d, lent_maps)
         if by_it {
             self.take_back_entity(d)
         }
@@ -36273,7 +36531,6 @@ impl Network {
         let silent = es.list.is_mob(id) and es.list.mob(id).living.silent()
         self.put_entities(d, es)
         var destroyed = false
-        let watery = self.watery_biomes()
         for bz in z - width..=z + width {
             for by in y..=y + height {
                 for bx in x - width..=x + width {
@@ -36282,11 +36539,11 @@ impl Network {
                         // and the world's maps lent for a container's loot rolled as it
                         // breaks (CAL-911).
                         self.lend_breaker(d, id, bx, by, bz)
-                        self.maps_to(d, watery)
+                        let lent_maps = self.maps_acquire(d)
                         if self.levels[d].destroy_by(bx, by, bz, wither) {
                             destroyed = true
                         }
-                        self.maps_back(d)
+                        self.maps_release(d, lent_maps)
                         self.take_back_entity(d)
                         // Told the navigations as it's set, `sendBlockUpdated`, before the
                         // next is broken.
@@ -49813,14 +50070,7 @@ impl Network {
                     self.lend_loot(d)
                 }
                 var b = none_blown()
-                let watery = match self.cached_watery {
-                    some(w) => w.copy(),
-                    none => {
-                        let w = self.watery_biomes()
-                        self.cached_watery = some(w.copy())
-                        w
-                    },
-                }
+                let watery = self.cached_watery_biomes()
                 var last_ci: usize = 99
                 if pending.compact {
                     var cursor: usize = 0
@@ -62967,10 +63217,14 @@ impl Network {
     // where its data is there, `removedFromFrame`.
     fn unframe_map(mut self, stack: Tag?, at: (i32, i32, i32), entity: i32) {
         let id = map_of(stack) else return
+        let suspended = self.suspend_map_loans()
         self.ready_map(id)
-        var data = self.world.maps.lend(id) else return
-        data.removed_from_frame(at, entity)
-        self.world.maps.give_back(id, data)
+        if let lent = self.world.maps.lend(id) {
+            var data = lent
+            data.removed_from_frame(at, entity)
+            self.world.maps.give_back(id, data)
+        }
+        self.resume_map_loans(suspended)
     }
 
     // `survives` of the hanging entity `h` in the level `d`, among `list` (CAL-354): a fixed
@@ -81351,9 +81605,18 @@ impl Network {
         // A dry run's view has no maps lent, but asks the live level (CAL-1685).
         let dry = self.dry != none
         let outer_maps = self.levels[d].mining_maps
-        if dry { self.levels[d].mining_maps = true } else { self.lend_maps(d) }
+        let lent_maps = if dry {
+            self.levels[d].mining_maps = true
+            false
+        } else {
+            self.maps_acquire(d)
+        }
         let made = vehicle_loot(f, mut self.levels[d], table, seed, at, size, params, depth)
-        if dry { self.levels[d].mining_maps = outer_maps } else { self.take_back_maps(d) }
+        if dry {
+            self.levels[d].mining_maps = outer_maps
+        } else {
+            self.maps_release(d, lent_maps)
+        }
         return made
     }
 
@@ -84239,9 +84502,9 @@ impl Network {
                         match self.levels[d].lend_sequence(sequence.copy()) {
                             some(lent) => {
                                 var random = lent
-                                self.lend_maps(d)
+                                let lent_maps = self.maps_acquire(d)
                                 offers = trade_exploring(shared.value, f, mut self.levels[d], mut random, params, name, mut missing)
-                                self.take_back_maps(d)
+                                self.maps_release(d, lent_maps)
                                 self.levels[d].give_back_sequence(sequence, random)
                             },
                             none => missing.push(String("Random sequences where a level hasn't them")),
@@ -84249,9 +84512,9 @@ impl Network {
                     },
                     none => {
                         var random = self.levels[d].lend_random()
-                        self.lend_maps(d)
+                        let lent_maps = self.maps_acquire(d)
                         offers = trade_exploring(shared.value, f, mut self.levels[d], mut random, params, name, mut missing)
-                        self.take_back_maps(d)
+                        self.maps_release(d, lent_maps)
                         self.levels[d].give_back_random(random)
                     },
                 }
@@ -86265,8 +86528,7 @@ impl Network {
     }
 
     fn run_scheduled(mut self, now: u64) {
-        self.waypoint_defaults_valid = false
-        self.waypoint_defaults_dim.clear()
+        self.clear_waypoint_defaults()
         while let s = self.scheduled.pop_first() {
             let id = s.conn.id()
             let slot = s.conn.slot()
@@ -86317,8 +86579,7 @@ impl Network {
             if is_move_packet {
                 self.waypoint_defaults_valid = true
             } else {
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
             }
             self.sequences_to(con.player.dim)
             self.playing_slot = some(slot)
@@ -86354,13 +86615,11 @@ impl Network {
             self.connections[slot] = some(con)
             if not is_play { self.expire_network_changes() }
             if not keep_wp_cache {
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
             }
             if not self.held_grants.is_empty() {
                 self.grants_due_slots()
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
             }
             // What its entities heard as it ran, told them now, as `GameEventDispatcher.post` has
             // each listener handle it there and then, not as the next tick starts: an allay a
@@ -86382,15 +86641,13 @@ impl Network {
             }
             if ran_deferred {
                 self.hear_all_entities()
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
             }
             if not is_play or not open or self.world.settings.rig_gate {
                 self.flush()
             }
         }
-        self.waypoint_defaults_valid = false
-        self.waypoint_defaults_dim.clear()
+        self.clear_waypoint_defaults()
         self.flush()
     }
 
@@ -89698,6 +89955,7 @@ impl Network {
             return
         }
         self.queue_running = true
+        let suspended_maps = self.suspend_map_loans()
         // Command selectors and their effects see the committed directory,
         // even when an entity callback started this queue.
         for held in mut self.entities {
@@ -89737,6 +89995,7 @@ impl Network {
         }
         self.queue_depth = 0
         self.queue_running = false
+        self.resume_map_loans(suspended_maps)
         for held in mut self.entities {
             if let es = mut held {
                 es.list.commanding = false
@@ -96455,19 +96714,41 @@ impl Network {
     // reads, `lent_world`, where either may have changed since (CAL-802): after a command, and
     // after what the network runs among a level's block ticks and block entities.
     fn relend_world(mut self) {
+        let scores_at = self.world.scoreboard.stamp()
+        let storage_at = self.world.storage.stamp()
         for d in 0..self.levels.len() {
-            let lent = match self.levels[d].loot_loan {
-                some(_) => true,
-                none => false,
+            let need_world = match self.levels[d].loot_loan {
+                some(loan) => match loan.world {
+                    some(cur) => cur.value.scores_at != scores_at or cur.value.storage_at != storage_at,
+                    none => true,
+                },
+                none => continue,
             }
-            if not lent {
+            var need_env = false
+            if d < self.world.dims.len() {
+                need_env = true
+                if d < self.envs_lent.len() and self.envs_lent[d] != none {
+                    if let loan = self.levels[d].loot_loan {
+                        if let cur = loan.environment {
+                            let rain = self.world.dims[d].weather.rain_level()
+                            let thunder = self.world.dims[d].weather.thunder_level()
+                            if cur.value.rain == rain and cur.value.thunder == thunder and cur.value.clocks.matches(self.world.clocks) {
+                                need_env = false
+                            }
+                        }
+                    }
+                }
+            }
+            if not need_world and not need_env {
                 continue
             }
-            let w = self.lent_world()
-            let env = if d < self.world.dims.len() { some(self.lent_environment(d)) } else { none }
+            let w = if need_world { some(self.lent_world()) } else { none }
+            let env = if need_env { some(self.lent_environment(d)) } else { none }
             if let held = self.levels[d].loot_loan.take() {
                 var loan = held
-                loan.world = some(w)
+                if let next_w = w {
+                    loan.world = some(next_w)
+                }
                 if let e = env {
                     loan.environment = some(e)
                 }
@@ -96522,6 +96803,8 @@ impl Network {
             }
         }
         made.looked = self.world.storage.looked_at()
+        made.scores_at = scores_at
+        made.storage_at = storage_at
         let out = Shared(made)
         self.world_lent = some(out.copy())
         self.lent_scores_at = scores_at
@@ -96897,7 +97180,7 @@ impl Network {
         // The scores, storages, attributes and clocks it reads (CAL-494).
         var params = given_params.copy()
         self.give_context(d, shared.value, given, mut params)
-        self.lend_maps(d)
+        let lent_maps = self.maps_acquire(d)
         var thrown: String? = none
         match sequence {
             some(s) => {
@@ -96922,7 +97205,7 @@ impl Network {
                 self.levels[d].give_back_level_random(random)
             },
         }
-        self.take_back_maps(d)
+        self.maps_release(d, lent_maps)
         for m in missing {
             self.levels[d].unimplemented(m)
         }
