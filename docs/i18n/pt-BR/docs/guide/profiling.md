@@ -51,6 +51,8 @@ Toda chamada a um plugin é cronometrada, sempre, com ou sem um perfil em andame
 
 Cada plugin mantém uma linha por handler (`on_load`, `command`, `task`, cada evento e o resto) com chamadas, tempo, chamada mais longa, estouros de orçamento e falhas. O tempo por tick é uma média móvel de mais ou menos o último minuto.
 
+O heap de um plugin, que `/health`, `/profile plugins`, o relatório de um perfil e `calcite:plugins` mostram, é a maior quantidade de memória que ele ocupou de uma vez. O heap de um plugin nativo é esvaziado quando cada chamada retorna, então é o máximo que uma única chamada ocupou desde que o plugin carregou, incluindo os heaps temporários das etapas de geração de mundo. A memória de um plugin WASM só cresce, então o tamanho dela é a mesma medida.
+
 - `/tps`, `/mspt` e `/health` mostram o tempo por tick dos plugins quando há algum carregado, e `/profile plugins` lista as linhas de cada plugin e os handlers que mais tomaram tempo; enquanto um perfil roda, o que cada um fez desde que ele começou.
 - Um pico de lag ou uma linha de `/profile monitor` aponta o plugin que mais tomou tempo naquele tick e seu handler mais lento, quando os plugins tomaram parte dele.
 - O relatório de um perfil traz uma lista `plugins` com as linhas de cada plugin durante a gravação, entre elas o tempo, os estouros de orçamento e as falhas das etapas em threads de trabalho, e o tempo de plugins de cada tick e de cada pico. No resumo, `plugin_ns` é o tempo de plugins dentro dos ticks e `plugin_between_ns` o tempo entre eles, como os eventos dos pacotes dos jogadores; os dois somam o tempo das linhas.
