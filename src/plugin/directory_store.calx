@@ -19,8 +19,10 @@ import directory.public_blobs.{PublicBlobs}
 import plugin.bundle.{BUNDLE_MAX, read_bundle_bytes}
 import plugin.directory_canonical.{SAFE_INTEGER, canonical, parse_strict}
 import plugin.directory_entry.{entry_problems}
+import plugin.directory_featured.{Shelf, ShelfProblem, Tab, shelves_text}
 import plugin.directory_handover.{ForcedReason, Handover, Owner, handover_document, read_handover}
 import plugin.directory_inspect.{Draft, Inspection, Route, finish_entry}
+import plugin.directory_listing.{long_text}
 import plugin.directory_members.{entry_head, entry_members}
 import plugin.directory_review.{Decision, ReleaseVersion, Review, submission}
 import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, INDEX_RELEASES_MAX, INDEX_TEXT_MAX, KEYS_TEXT_MAX, KeySet, TrustedKey, check_signature, lower_hex}
@@ -32,8 +34,16 @@ import std.hash.{sha256}
 import std.json.{Json}
 import std.sqlite.{Database, SqliteError, Value}
 
-/// The catalog format this store reads and writes, as its `PRAGMA user_version`.
-pub const CATALOG_FORMAT: i64 = 2
+/// The catalog format this store reads and writes, as its `PRAGMA user_version`. Format 3 adds
+/// each review's inspection notes and decision feedback, and the featured shelves (CAL-1955,
+/// CAL-2044). A format 2 catalog is brought to it when the store opens it.
+pub const CATALOG_FORMAT: i64 = 3
+
+/// The longest feedback an admin gives with a decision, in characters.
+pub const FEEDBACK_MAX: usize = 4096
+
+/// The most decided reviews one call to `decided` gives.
+pub const DECIDED_MAX: usize = 100
 
 /// The most reviews one call to `pending` gives.
 pub const PAGE_MAX: usize = 500
@@ -53,6 +63,9 @@ pub const INDEX_ISSUED_AHEAD_MAX: i64 = 3600
 
 // SQLITE_CONSTRAINT_UNIQUE: an insert or update another row's unique key already has.
 const UNIQUE_FAILED: i32 = 2067
+
+// The reviews columns `details_at` reads, in its order.
+const DETAIL_COLUMNS: str = "id,release,decision,sha256,size,route,ci,draft,notes,provider,account,staged_at,decided_provider,decided_account,decided_at,feedback,official,published,published_at,revoked_at"
 
 /// The plugin ID is supplied separately. A pin names a release version, which only its parser
 /// makes, so a pin never holds `1.2`, `1+ci` or `1.2.0+ci.7`; an exact pin names the SHA-256
@@ -148,6 +161,32 @@ pub struct Listed {
     pub order: i64
 }
 
+/// Everything the catalog keeps about one review that an admin reviews it by (CAL-1955).
+pub struct ReviewDetails {
+    pub review: Review
+    pub size: i64
+    pub route: Route
+    /// Where a CI upload came from, as `CiSource` gives it, without the token's ID.
+    pub ci: Json?
+    /// The inspection's unsigned entry.
+    pub draft: Json
+    /// The inspection's notes for the reviewer (CAL-2044). A review staged before catalog format
+    /// 3 has none.
+    pub notes: List<String>
+    /// The publisher the upload is staged for.
+    pub publisher: Owner
+    pub staged_at: i64
+    /// The admin who decided it, and when, once it's decided.
+    pub decided_by: Owner?
+    pub decided_at: i64?
+    /// The text the admin gave with the decision, or none.
+    pub feedback: String?
+    pub official: bool
+    /// When its entry was signed, once it's published.
+    pub published_at: i64?
+    pub revoked_at: i64?
+}
+
 // Whom an upload is staged for, or why it isn't, in the uploader's language.
 enum Admit {
     As(Owner)
@@ -204,6 +243,25 @@ fn prepare(db: Database) ! StoreError {
     if format == CATALOG_FORMAT {
         return
     }
+    if format == 2 {
+        // In one transaction, so a catalog is format 2 or 3, never between. Reviews staged before
+        // have no notes kept, and none is the store's record of that.
+        try db.execute_script(#"
+            BEGIN;
+            ALTER TABLE reviews ADD COLUMN notes TEXT NOT NULL DEFAULT '[]';
+            ALTER TABLE reviews ADD COLUMN feedback TEXT;
+            CREATE TABLE featured (
+                one INTEGER PRIMARY KEY NOT NULL CHECK(one = 1),
+                shelves TEXT NOT NULL,
+                set_provider TEXT NOT NULL,
+                set_account TEXT NOT NULL,
+                set_at INTEGER NOT NULL
+            );
+            PRAGMA user_version = 3;
+            COMMIT;
+            "#)
+        return
+    }
     if format != 0 {
         fail StoreError.Refused(CatalogRefusal.Format(format))
     }
@@ -215,7 +273,12 @@ fn prepare(db: Database) ! StoreError {
     // upload is staged for, `draft` the inspection's unsigned entry, and `ci` the CI source as
     // JSON. An approved review stays approved when it's revoked, so one_approved_release keeps
     // one digest per ID and release version for good. `entry` is the signed entry, made once,
-    // at the first publish, and `entry_key` the key ID that signed it.
+    // at the first publish, and `entry_key` the key ID that signed it. `notes` are the
+    // inspection's notes for the reviewer, as a JSON array of strings, and `feedback` the text the
+    // admin gave with the decision, or none.
+    //
+    // featured: the featured shelves an admin set last, as `directory_featured` checked them,
+    // and who set them when.
     //
     // owners: `first_provider` and `first_account` are the owner the ID's first approval made,
     // where its hand-over records start. They're the catalog's own record, not a signed one.
@@ -250,7 +313,9 @@ fn prepare(db: Database) ! StoreError {
             published_at INTEGER,
             revoked_at INTEGER CHECK(revoked_at IS NULL OR decision = 'approved'),
             revoked_provider TEXT,
-            revoked_account TEXT
+            revoked_account TEXT,
+            notes TEXT NOT NULL DEFAULT '[]',
+            feedback TEXT
         );
         CREATE UNIQUE INDEX one_approved_release ON reviews(id, release) WHERE decision = 'approved';
         CREATE INDEX published_releases ON reviews(id, publication_order) WHERE published = 1;
@@ -298,7 +363,14 @@ fn prepare(db: Database) ! StoreError {
             sequence INTEGER NOT NULL,
             issued INTEGER NOT NULL
         );
-        PRAGMA user_version = 2;
+        CREATE TABLE featured (
+            one INTEGER PRIMARY KEY NOT NULL CHECK(one = 1),
+            shelves TEXT NOT NULL,
+            set_provider TEXT NOT NULL,
+            set_account TEXT NOT NULL,
+            set_at INTEGER NOT NULL
+        );
+        PRAGMA user_version = 3;
         COMMIT;
         "#)
 }
@@ -509,9 +581,10 @@ impl DirectoryStore {
             err(_) => fail StoreError.InvalidRecord,
         }
         let ci_json = if let c = ci { Value.Text(try ci_text(c.copy())) } else { Value.Null }
+        let notes = try notes_text(inspected.notes.copy())
         try self.write_incoming(bytes)
         try self.db.begin()
-        let staged = match self.stage_incoming(draft.key, draft.size, text, route, ci, ci_json, uploader, now, loc) {
+        let staged = match self.stage_incoming(draft.key, draft.size, text, notes, route, ci, ci_json, uploader, now, loc) {
             ok(s) => s,
             err(e) => {
                 try self.end()
@@ -528,7 +601,7 @@ impl DirectoryStore {
 
     // In a transaction, with the upload in staging/incoming: uses up a CI upload's token, then
     // keeps the upload and its review, or removes it and says why not.
-    fn stage_incoming(self, key: Review, size: u64, draft: String, route: Route, ci: CiSource?, ci_json: own Value, uploader: Owner, now: i64, loc: Locale) -> Staged ! StoreError {
+    fn stage_incoming(self, key: Review, size: u64, draft: String, notes: String, route: Route, ci: CiSource?, ci_json: own Value, uploader: Owner, now: i64, loc: Locale) -> Staged ! StoreError {
         if let c = ci {
             _ = try self.db.execute("DELETE FROM ci_tokens WHERE replay_until < ?", [Value.Int(now)])
             let fresh = try self.db.execute("INSERT INTO ci_tokens(token_id,replay_until) VALUES(?,?) ON CONFLICT(token_id) DO NOTHING",
@@ -547,15 +620,15 @@ impl DirectoryStore {
         }
         try self.keep(key.sha256.copy())
         _ = try self.db.execute(#"
-            INSERT INTO reviews(sha256,id,release,provider,account,size,route,ci,draft,staged_at) VALUES(?,?,?,?,?,?,?,?,?,?)
+            INSERT INTO reviews(sha256,id,release,provider,account,size,route,ci,draft,staged_at,notes) VALUES(?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(sha256) DO UPDATE SET provider=excluded.provider,account=excluded.account,route=excluded.route,
-                ci=excluded.ci,staged_at=excluded.staged_at
+                ci=excluded.ci,staged_at=excluded.staged_at,notes=excluded.notes
             WHERE decision='pending' OR (decision='approved' AND entry IS NULL AND revoked_at IS NULL
                 AND (provider<>excluded.provider OR account<>excluded.account))
             "#,
             [Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy()),
                 Value.Text(publisher.provider.copy()), Value.Text(publisher.account.copy()), Value.Int(i64.wrap(size)),
-                Value.Text(String(route_name(route))), ci_json, Value.Text(draft.copy()), Value.Int(now)])
+                Value.Text(String(route_name(route))), ci_json, Value.Text(draft.copy()), Value.Int(now), Value.Text(notes.copy())])
         let saved = try self.review(key.sha256.copy()) else fail StoreError.InvalidRecord
         if not saved.matches(key) { fail StoreError.InvalidRecord }
         return Staged.Accepted(saved)
@@ -663,6 +736,84 @@ impl DirectoryStore {
         return out
     }
 
+    /// Everything the catalog keeps about the review of `digest`, as an admin reviews it, or none
+    /// when there's no such review (CAL-1955).
+    pub fn details(self, digest: String) -> ReviewDetails? ! StoreError {
+        if not digest_ok(digest.copy()) { return none }
+        let row = try self.db.query_one("SELECT {DETAIL_COLUMNS} FROM reviews WHERE sha256=?", [Value.Text(digest.copy())]) else return none
+        return some(try details_at(row))
+    }
+
+    /// As `pending`, with each review's details: the admins' queue.
+    pub fn queue(self, after: String?, limit: usize) -> List<ReviewDetails> ! StoreError {
+        let from = if let a = after { Value.Text(a.copy()) } else { Value.Null }
+        let rows = try self.db.query("SELECT {DETAIL_COLUMNS} FROM reviews WHERE decision='pending' AND (?1 IS NULL OR sha256 > ?1) ORDER BY sha256 LIMIT ?2",
+            [from, Value.Int(i64.wrap(u64(limit.min(PAGE_MAX))))])
+        var out: List<ReviewDetails> = []
+        for row in rows {
+            out.push(try details_at(row))
+        }
+        return out
+    }
+
+    /// The last `limit`, at most `DECIDED_MAX`, reviews decided, newest decision first.
+    pub fn decided(self, limit: usize) -> List<ReviewDetails> ! StoreError {
+        let rows = try self.db.query("SELECT {DETAIL_COLUMNS} FROM reviews WHERE decision<>'pending' ORDER BY decided_at DESC, sha256 LIMIT ?",
+            [Value.Int(i64.wrap(u64(limit.min(DECIDED_MAX))))])
+        var out: List<ReviewDetails> = []
+        for row in rows {
+            out.push(try details_at(row))
+        }
+        return out
+    }
+
+    /// How many releases of the plugin ID are published, revoked since or not.
+    pub fn published_count(self, id: String) -> i64 ! StoreError {
+        let row = try self.db.query_one("SELECT count(*) FROM reviews WHERE id=? AND published=1", [Value.Text(id.copy())]) else fail StoreError.InvalidRecord
+        return row[0].as_int() ?? 0
+    }
+
+    /// The featured shelves an admin set last, as `shelves_text` gives them, or none before any.
+    pub fn featured(self) -> String? ! StoreError {
+        let row = try self.db.query_one("SELECT shelves FROM featured WHERE one=1") else return none
+        let text = row[0].as_text() else fail StoreError.InvalidRecord
+        return some(text)
+    }
+
+    /// Sets the featured shelves to `shelves`, which `shelves_of` read, on `admin`'s say at `now`.
+    /// Trusted input only: the caller checked `admin` is an admin. Refused, with nothing changed,
+    /// when a shelf names a plugin ID that isn't listed now, or is listed on the other tab: a Mod
+    /// Port goes on the ports tab, any other plugin on the plugins tab. Fails with `InvalidRecord`
+    /// when `admin` isn't an account.
+    pub fn set_featured(self, shelves: List<Shelf>, admin: Owner, now: i64) -> ShelfProblem? ! StoreError {
+        if admin.problem() != none {
+            fail StoreError.InvalidRecord
+        }
+        var n: usize = 0
+        for s in shelves {
+            n += 1
+            for id in s.items {
+                let listed = try self.listing(id.copy())
+                if listed.is_empty() {
+                    return some(ShelfProblem.Unlisted(n, id.copy()))
+                }
+                let port = listed[0].entry.get(String("port")) != none
+                if port != (s.tab == Tab.Ports) {
+                    return some(ShelfProblem.Unlisted(n, id.copy()))
+                }
+            }
+        }
+        var values = [Value.Text(shelves_text(shelves))].to_list()
+        values.extend(owner_values(admin.copy()))
+        values.push(Value.Int(now))
+        _ = try self.db.execute(#"
+            INSERT INTO featured(one,shelves,set_provider,set_account,set_at) VALUES(1,?,?,?,?)
+            ON CONFLICT(one) DO UPDATE SET shelves=excluded.shelves,set_provider=excluded.set_provider,
+                set_account=excluded.set_account,set_at=excluded.set_at
+            "#, values)
+        return none
+    }
+
     /// The plugin ID's owner, or none before its first approval.
     pub fn owner(self, id: String) -> Owner? ! StoreError {
         let row = try self.db.query_one("SELECT provider,account FROM owners WHERE id=?", [Value.Text(id.copy())]) else return none
@@ -677,24 +828,35 @@ impl DirectoryStore {
     /// approval makes that publisher its owner, in the same transaction. `official` confirms a
     /// port official, and changes nothing but on the approval of a port.
     pub fn decide(self, key: Review, decision: Decision, official: bool, admin: Owner, now: i64) -> bool ! StoreError {
-        if admin.problem() != none {
+        return try self.decide_with_feedback(key, decision, official, String(), admin, now)
+    }
+
+    /// As `decide`, keeping `feedback` with the decision for the uploader and the admins, with
+    /// each CR LF as LF, or none when it's empty (CAL-1955). Also changes nothing when
+    /// `feedback_problem` finds one.
+    pub fn decide_with_feedback(self, key: Review, decision: Decision, official: bool, feedback: String, admin: Owner, now: i64) -> bool ! StoreError {
+        if admin.problem() != none or decision == Decision.Pending {
             return false
         }
-        if decision == Decision.Pending {
-            return false
+        var said = Value.Null
+        if not feedback.is_empty() {
+            said = match long_text(feedback.copy(), FEEDBACK_MAX) {
+                ok(t) => Value.Text(t),
+                err(_) => return false,
+            }
         }
         if decision == Decision.Rejected {
             if official { return false }
             let changed = try self.db.execute(#"
-                UPDATE reviews SET decision='rejected',decided_provider=?,decided_account=?,decided_at=?
+                UPDATE reviews SET decision='rejected',decided_provider=?,decided_account=?,decided_at=?,feedback=?
                 WHERE sha256=? AND id=? AND release=? AND decision='pending'
                 "#,
-                [Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Int(now),
+                [Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Int(now), said,
                     Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy())])
             return changed == 1
         }
         try self.db.begin()
-        let approved = match self.approve(key, official, admin, now) {
+        let approved = match self.approve(key, official, said, admin, now) {
             ok(done) => done,
             err(e) => {
                 try self.end()
@@ -721,7 +883,7 @@ impl DirectoryStore {
 
     // In a transaction: approves `key` if it's pending and its publisher owns the ID, or nobody
     // does yet and it becomes the owner.
-    fn approve(self, key: Review, official: bool, admin: Owner, now: i64) -> bool ! StoreError {
+    fn approve(self, key: Review, official: bool, feedback: own Value, admin: Owner, now: i64) -> bool ! StoreError {
         let row = try self.db.query_one("SELECT provider,account,draft FROM reviews WHERE sha256=? AND id=? AND release=? AND decision='pending'",
             [Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy())]) else return false
         let publisher = owner_at(row, 0) else fail StoreError.InvalidRecord
@@ -744,11 +906,11 @@ impl DirectoryStore {
         // one_approved_release is the only check on a second digest of an ID and release
         // version, so two approvals can't both pass it.
         return match self.db.execute(#"
-            UPDATE reviews SET decision='approved',official=?,decided_provider=?,decided_account=?,decided_at=?
+            UPDATE reviews SET decision='approved',official=?,decided_provider=?,decided_account=?,decided_at=?,feedback=?
             WHERE sha256=? AND decision='pending'
             "#,
             [Value.Int(if official { 1 } else { 0 }), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()),
-                Value.Int(now), Value.Text(key.sha256.copy())]) {
+                Value.Int(now), feedback, Value.Text(key.sha256.copy())]) {
             ok(changed) => changed == 1,
             err(e) => {
                 if e.code == UNIQUE_FAILED { return false }
@@ -1344,6 +1506,91 @@ fn review_at(row: List<Value>, digest: String) -> Review ! StoreError {
         _ => fail StoreError.InvalidRecord,
     }
     return Review { id: id, version: version, sha256: digest.copy(), decision: decision }
+}
+
+// The review in `row`, read with DETAIL_COLUMNS.
+fn details_at(row: List<Value>) -> ReviewDetails ! StoreError {
+    let digest = row[3].as_text() else fail StoreError.InvalidRecord
+    let review = try review_at(row, digest)
+    let size = row[4].as_int() else fail StoreError.InvalidRecord
+    let route_text = row[5].as_text() else fail StoreError.InvalidRecord
+    let route = route_named(route_text) else fail StoreError.InvalidRecord
+    var ci: Json? = none
+    if let text = row[6].as_text() {
+        let Json.Object(m) = try json_record(text) else fail StoreError.InvalidRecord
+        var shown = LinkedMap<String, Json>()
+        for (k, v) in m {
+            if k != "token_id" {
+                shown.insert(k.copy(), v.copy())
+            }
+        }
+        ci = some(Json.Object(shown))
+    }
+    let draft_text = row[7].as_text() else fail StoreError.InvalidRecord
+    let draft = try json_record(draft_text)
+    let kept_notes = row[8].as_text() else fail StoreError.InvalidRecord
+    let publisher = owner_at(row, 9) else fail StoreError.InvalidRecord
+    let staged_at = row[11].as_int() else fail StoreError.InvalidRecord
+    let published_at = if row[17].as_int() == some(1) { row[18].as_int() } else { none }
+    return ReviewDetails {
+        review: review,
+        size: size,
+        route: route,
+        ci: ci,
+        draft: draft,
+        notes: try notes_of(kept_notes),
+        publisher: publisher,
+        staged_at: staged_at,
+        decided_by: owner_at(row, 12),
+        decided_at: row[14].as_int(),
+        feedback: row[15].as_text(),
+        official: row[16].as_int() == some(1),
+        published_at: published_at,
+        revoked_at: row[19].as_int(),
+    }
+}
+
+// The JSON the catalog keeps in `text`.
+fn json_record(text: String) -> Json ! StoreError {
+    return match parse_strict(text) {
+        ok(d) => d,
+        err(_) => fail StoreError.InvalidRecord,
+    }
+}
+
+// An inspection's notes as the catalog keeps them: a canonical JSON array of strings.
+fn notes_text(notes: List<String>) -> String ! StoreError {
+    var items: List<Json> = []
+    for n in notes {
+        items.push(Json.Str(n.copy()))
+    }
+    return match canonical(Json.Array(items)) {
+        ok(t) => t,
+        err(_) => fail StoreError.InvalidRecord,
+    }
+}
+
+// The notes `notes_text` kept as `text`.
+fn notes_of(text: String) -> List<String> ! StoreError {
+    let Json.Array(items) = try json_record(text) else fail StoreError.InvalidRecord
+    var out: List<String> = []
+    for item in items {
+        let s = item.as_str() else fail StoreError.InvalidRecord
+        out.push(s)
+    }
+    return out
+}
+
+/// Why `text` can't be the feedback an admin gives with a decision, in English, or none: as
+/// `long_text` checks text, at most `FEEDBACK_MAX` characters. Empty is no feedback.
+pub fn feedback_problem(text: String) -> String? {
+    if text.is_empty() {
+        return none
+    }
+    return match long_text(text, FEEDBACK_MAX) {
+        ok(_) => none,
+        err(why) => some(why),
+    }
 }
 
 fn listed_rows(rows: List<List<Value>>) -> List<Listed> ! StoreError {

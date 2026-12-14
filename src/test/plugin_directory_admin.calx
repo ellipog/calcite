@@ -1,0 +1,262 @@
+module test.plugin_directory_admin
+
+// What the directory store keeps for the admins' pages (CAL-1955, CAL-2044): each review's
+// inspection notes and decision feedback, the queue and the decisions made, the upgrade from
+// catalog format 2, and the featured shelves.
+
+import plugin.directory_canonical.{parse_strict}
+import plugin.directory_featured.{SHELVES_MAX, Shelf, ShelfProblem, Tab, shelves_of, shelves_text}
+import plugin.directory_handover.{Owner}
+import plugin.directory_inspect.{Route}
+import plugin.directory_review.{Decision, Review}
+import plugin.directory_store.{CATALOG_FORMAT, DirectoryStore, FEEDBACK_MAX, ReviewDetails, StoreError, feedback_problem}
+import server.i18n.{Locale}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.json.{Json}
+import std.sqlite.{Database}
+import test.support.directory_uploads.{NOW, account, admin, key_list, loaded, native_head_twice_upload, online, port_upload, staged, upload}
+
+// How long the online key in these tests signs for.
+const MONTH: i64 = 2592000
+
+// A shelf title in the five languages.
+const TITLES: str = #"{"en":"Staff picks","zh":"编辑精选","ja":"編集部のおすすめ","es":"Selección del equipo","pt":"Escolhas da equipe"}"#
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn says(got: String, want: str, what: String) {
+    check(not got.is_empty() and got.contains(want), "{what}: got `{got}`, wanted `{want}`")
+}
+
+fn alice() -> Owner {
+    return account("583231")
+}
+
+fn details(store: DirectoryStore, r: Review) -> ReviewDetails {
+    let found = store.details(r.sha256.copy())!
+    return found ?? panic("no details for {r.id} {r.version}")
+}
+
+// The notes inspection gives are kept with the staged upload, and an admin reads them with it.
+fn notes() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open("{dir}/store")!
+    let bytes = native_head_twice_upload("sample", "1.0.0", "twice")
+    let twice = staged(store, bytes.copy(), alice())
+    let d = details(store, twice)
+    check(d.notes.len() == 1, "one note: {d.notes}")
+    check(d.notes[0].starts_with("native/linux-x64.so: ") and d.notes[0].contains("is there twice"), "the repeated head's note: {d.notes}")
+    check(d.review == twice and d.publisher == alice() and d.staged_at == NOW and d.size == i64.wrap(u64(bytes.len())), "the review it's kept with")
+    check(d.route == Route.Manual and d.ci == none and not d.official, "an upload by hand")
+    check(d.decided_by == none and d.decided_at == none and d.feedback == none and d.published_at == none and d.revoked_at == none, "nothing decided yet")
+    check((d.draft.get(String("name")) ?? Json.Null).as_str() == some(String("Sample sample")), "the draft entry")
+
+    let plain = staged(store, upload("another", "1.0.0", "plain"), alice())
+    check(details(store, plain).notes.is_empty(), "no notes for an upload inspection notes nothing in")
+    let queue = store.queue(none, 10)!
+    check(queue.len() == 2, "both are pending: {queue.len()}")
+    var seen = false
+    for q in queue {
+        if q.review.sha256 == twice.sha256 {
+            seen = true
+            check(q.notes == d.notes, "the queue gives the notes")
+        }
+    }
+    check(seen, "the queue lists the upload")
+    check(store.queue(some(queue[0].review.sha256.copy()), 10)!.len() == 1, "the queue after a digest")
+
+    let again = staged(store, bytes.copy(), alice())
+    check(details(store, again).notes == d.notes, "restaged bytes keep their notes")
+    check(store.details(String("00"))! == none, "no details for what isn't a digest")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// An admin's feedback is kept with the decision, checked as text over lines, and a decision
+// that doesn't happen keeps none.
+fn feedback() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open("{dir}/store")!
+    let good = staged(store, upload("sample", "1.0.0", "good"), alice())
+    let bad = staged(store, upload("another", "1.0.0", "bad"), alice())
+    let held = staged(store, upload("third", "1.0.0", "held"), alice())
+
+    let longest = "é".repeat(FEEDBACK_MAX)
+    check(feedback_problem(String()) == none, "no feedback")
+    check(feedback_problem(longest.copy()) == none, "{FEEDBACK_MAX} characters of two bytes each")
+    let over = "{longest}x"
+    says(feedback_problem(over.copy()) ?? String(), "over 4096 characters", "too long")
+    says(feedback_problem(String("a\rb")) ?? String(), "CR", "a CR that isn't before an LF")
+    says(feedback_problem(String(" \n ")) ?? String(), "blank", "blank feedback")
+    check(not store.decide_with_feedback(held.copy(), Decision.Rejected, false, over.copy(), admin(), NOW + 1)!, "feedback that's too long refuses the decision")
+    check(details(store, held).review.decision == Decision.Pending, "and the review stays pending")
+
+    check(store.decide_with_feedback(good.copy(), Decision.ManuallyApproved, false, String("Looks right.\r\nThanks"), admin(), NOW + 2)!, "approve with feedback")
+    let g = details(store, good)
+    check(g.feedback == some(String("Looks right.\nThanks")), "the approval's feedback, with LF line ends: {g.feedback}")
+    check(g.decided_by == some(admin()) and g.decided_at == some(NOW + 2) and g.review.decision == Decision.ManuallyApproved, "who approved it and when")
+    let why = String("The summary doesn't say what it does.")
+    check(store.decide_with_feedback(bad.copy(), Decision.Rejected, false, why.copy(), admin(), NOW + 3)!, "reject with feedback")
+    check(details(store, bad).feedback == some(why.copy()), "the rejection's feedback")
+    check(store.decide(held.copy(), Decision.Rejected, false, admin(), NOW + 4)!, "reject without feedback")
+    check(details(store, held).feedback == none, "a decision without feedback keeps none")
+    check(not store.decide_with_feedback(good.copy(), Decision.Rejected, false, String("again"), admin(), NOW + 5)!, "a second decision")
+    check(details(store, good).feedback == some(String("Looks right.\nThanks")), "keeps the first decision's feedback")
+
+    let decided = store.decided(10)!
+    check(decided.len() == 3, "three decided: {decided.len()}")
+    check(decided[0].review.sha256 == held.sha256 and decided[1].review.sha256 == bad.sha256 and decided[2].review.sha256 == good.sha256, "newest decision first")
+    check(store.decided(1)!.len() == 1, "at most the limit")
+    check(store.queue(none, 10)!.is_empty(), "nothing is pending")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// A format 2 catalog is brought to format 3 when the store opens it, keeping its reviews.
+fn upgrade() {
+    let dir = temp_dir()!
+    let root = "{dir}/store"
+    let store = DirectoryStore.open(root.copy())!
+    let r = staged(store, native_head_twice_upload("sample", "1.0.0", "twice"), alice())
+    store.close()!
+    // Back to format 2, as a catalog from before CAL-1955 was.
+    let db = Database.open("{root}/catalog.sqlite")!
+    db.execute_script(#"
+        ALTER TABLE reviews DROP COLUMN notes;
+        ALTER TABLE reviews DROP COLUMN feedback;
+        DROP TABLE featured;
+        PRAGMA user_version = 2;
+        "#)!
+    db.close()!
+
+    let again = DirectoryStore.open(root.copy())!
+    let d = details(again, r)
+    check(d.review == r and d.publisher == alice(), "the review is kept")
+    check(d.notes.is_empty() and d.feedback == none, "a review staged before has no notes")
+    check(again.featured()! == none, "no featured shelves yet")
+    check(again.decide_with_feedback(r.copy(), Decision.Rejected, false, String("Later"), admin(), NOW + 1)!, "a decision after the upgrade")
+    check(details(again, r).feedback == some(String("Later")), "keeps its feedback")
+    again.close()!
+    let f = Database.open("{root}/catalog.sqlite")!
+    check(f.query_one("PRAGMA user_version")!![0].as_int() == some(CATALOG_FORMAT), "the catalog is format 3")
+    f.close()!
+    let reopened = DirectoryStore.open(root.copy())!
+    check(details(reopened, r).feedback == some(String("Later")), "and opens again as it is")
+    reopened.close()!
+    remove_dir_all(dir)!
+}
+
+// The items of a shelf that lists `sample`, `lanterns`, or both.
+const SAMPLE: str = #""sample""#
+const LANTERNS: str = #""lanterns""#
+const BOTH: str = #""sample","lanterns""#
+
+// One ranked shelf as JSON text, titled with TITLES.
+fn shelf(id: String, tab: str, items: str) -> String {
+    return "\{\"id\":\"{id}\",\"tab\":\"{tab}\",\"title\":{TITLES},\"items\":[{items}],\"ranked\":true\}"
+}
+
+// The document an admin sends to set `shelves`.
+fn shelves_doc(shelves: List<String>) -> String {
+    let joined = shelves.join(",")
+    return "\{\"shelves\":[{joined}]\}"
+}
+
+fn read_shelves(shelves: List<String>) -> List<Shelf> {
+    let parsed = parse_strict(shelves_doc(shelves))!
+    return shelves_of(parsed)!
+}
+
+fn problem(text: String) -> ShelfProblem {
+    let parsed = parse_strict(text.copy())!
+    return match shelves_of(parsed) {
+        ok(_) => panic("took {text}"),
+        err(p) => p,
+    }
+}
+
+// The problem with a document of the single shelf `one`.
+fn alone(one: String) -> ShelfProblem {
+    return problem(shelves_doc([one.copy()].to_list()))
+}
+
+// Featured shelves are checked member by member, and the store takes only plugin IDs listed on
+// each shelf's tab.
+fn featured() {
+    let both = read_shelves([shelf("picks", "plugins", SAMPLE), shelf("port-picks", "ports", LANTERNS)].to_list())
+    check(both.len() == 2 and both[0].id == "picks" and both[0].tab == Tab.Plugins and both[1].tab == Tab.Ports, "two shelves")
+    check(both[0].titles.len() == 5 and both[0].titles[1] == "编辑精选" and both[0].items == [String("sample")].to_list() and both[0].ranked, "a shelf's members")
+    let kept = parse_strict(shelves_text(both.copy()))!
+    check(shelves_of(kept)! == both, "canonical text reads back the same")
+    check(read_shelves(List<String>()).is_empty(), "no shelves")
+
+    check(problem(String("[]")) == ShelfProblem.Shape, "not an object")
+    check(problem(String(#"{"shelves":[],"more":1}"#)) == ShelfProblem.Shape, "a member besides shelves")
+    check(problem(String(#"{"shelves":{}}"#)) == ShelfProblem.Shape, "shelves isn't a list")
+    let title_less = String(#"{"id":"picks","tab":"plugins","title":{"en":"Picks"},"items":["sample"],"ranked":false}"#)
+    check(alone(title_less) == ShelfProblem.Field(1, String("title.zh")), "a title missing a language")
+    check(alone(shelf("Picks", "plugins", SAMPLE)) == ShelfProblem.Field(1, String("id")), "an ID with a capital")
+    check(alone(shelf("1picks", "plugins", SAMPLE)) == ShelfProblem.Field(1, String("id")), "an ID from a digit")
+    check(alone(shelf("picks", "mods", SAMPLE)) == ShelfProblem.Field(1, String("tab")), "a tab the store doesn't have")
+    check(alone(shelf("picks", "plugins", "")) == ShelfProblem.Field(1, String("items")), "no items")
+    check(alone(shelf("picks", "plugins", #""sample","sample""#)) == ShelfProblem.Field(1, String("items")), "an item twice")
+    check(alone(shelf("picks", "plugins", #""Not an ID""#)) == ShelfProblem.Field(1, String("items")), "an item that isn't a plugin ID")
+    let same = shelves_doc([shelf("picks", "plugins", SAMPLE), shelf("picks", "ports", LANTERNS)].to_list())
+    check(problem(same) == ShelfProblem.SameId(2), "two shelves with one ID")
+    let base = shelf("picks", "plugins", SAMPLE)
+    check(alone(base.replace("\"ranked\":true", "\"ranked\":true,\"colour\":\"red\"")) == ShelfProblem.Field(1, String("colour")), "a member no shelf has")
+    check(alone(base.replace("\"ranked\":true", "\"ranked\":\"yes\"")) == ShelfProblem.Field(1, String("ranked")), "ranked isn't a bool")
+    check(alone(base.replace("\"pt\":", "\"de\":\"Auswahl\",\"pt\":")) == ShelfProblem.Field(1, String("title.de")), "a language the site doesn't have")
+    check(alone(base.replace("\"Staff picks\"", "\"  \"")) == ShelfProblem.Field(1, String("title.en")), "a blank title")
+    let xs = "x".repeat(81)
+    check(alone(base.replace("\"Staff picks\"", "\"{xs}\"")) == ShelfProblem.Field(1, String("title.en")), "a title over 80 characters")
+    var many = List<String>()
+    for i in 0..(SHELVES_MAX + 1) {
+        many.push(shelf("s{i}", "plugins", SAMPLE))
+    }
+    check(problem(shelves_doc(many)) == ShelfProblem.Shape, "too many shelves")
+    says(ShelfProblem.Field(2, String("title.ja")).describe(Locale.Ja), "title.ja", "a field problem in Japanese")
+    says(ShelfProblem.Shape.describe(Locale.Es), "12 estantes", "the shape problem in Spanish")
+
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)].to_list())
+    let signer = loaded(keys.copy(), 7, "online-1", list, NOW)
+    let store = DirectoryStore.open("{dir}/store")!
+    let plugin = staged(store, upload("sample", "1.0.0", "one"), alice())
+    let port = staged(store, port_upload("lanterns", "1.0.0", "one"), alice())
+    for r in [plugin.copy(), port.copy()] {
+        check(store.decide(r.copy(), Decision.ManuallyApproved, false, admin(), NOW)! and store.publish(r.sha256.copy(), signer, NOW)!, "publish {r.id}")
+    }
+    check(store.published_count(String("sample"))! == 1 and store.published_count(String("missing"))! == 0, "published releases per ID")
+    check(store.featured()! == none, "no shelves before an admin sets them")
+    check(store.set_featured(both.copy(), admin(), NOW + 1)! == none, "set the shelves")
+    check(store.featured()! == some(shelves_text(both.copy())), "the shelves as set")
+
+    let swapped = read_shelves([shelf("picks", "plugins", BOTH)].to_list())
+    check(store.set_featured(swapped, admin(), NOW + 2)! == some(ShelfProblem.Unlisted(1, String("lanterns"))), "a port on the plugins tab")
+    let missing = read_shelves([shelf("picks", "plugins", SAMPLE), shelf("more", "plugins", #""missing""#)].to_list())
+    let refused = store.set_featured(missing, admin(), NOW + 2)! ?? panic("took an ID that isn't listed")
+    check(refused == ShelfProblem.Unlisted(2, String("missing")), "an ID that isn't listed")
+    says(refused.describe(Locale.Pt), "`missing`", "the unlisted problem in Portuguese")
+    check(store.featured()! == some(shelves_text(both.copy())), "a refusal changes nothing")
+    match store.set_featured(both.copy(), account("01"), NOW + 3) {
+        err(StoreError.InvalidRecord) => {},
+        _ => panic("set by an account that isn't one"),
+    }
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    notes()
+    feedback()
+    upgrade()
+    featured()
+    println("ok")
+}
