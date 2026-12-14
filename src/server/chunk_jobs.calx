@@ -1823,6 +1823,10 @@ pub struct IoState {
     // `IOWorker` keeps the last it was asked of each (CAL-1049).
     asked_saves: u64 = 0
     written: Map<i64, u64> = Map<i64, u64>()
+    written_gen: Map<i64, u64> = Map<i64, u64>()
+    // Latest handed-off partial save `(ask_n, gen)` per key so a newer level write (`gen == 0`)
+    // that replaces or supersedes it notifies `GenState` via `GenIn.Superseded` (CAL-1879).
+    latest_park: Map<i64, (u64, u64)> = Map<i64, (u64, u64)>()
     held: List<ChunkPos> = List<ChunkPos>()
     held_protos: List<(ChunkPos, bool)> = List<(ChunkPos, bool)>()
     held_protos_now: List<(ChunkPos, Sender<Proto>)> = List<(ChunkPos, Sender<Proto>)>()
@@ -1920,6 +1924,9 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             _ = s.recent.remove(key)
             _ = s.recent_proto.remove(key)
             s.write_gen(pos, some(bytes), 0)
+            if let (_, pgen) = s.latest_park.remove(key) {
+                s.gen.send(GenIn.Superseded(key, pgen, false))
+            }
         },
         Ask.Save(pos, whole, light) => {
             if not s.closed {
@@ -2001,36 +2008,45 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             }
         },
         Ask.Park(pos, gen, parked) => {
+            let key = chunk_key(pos.x, pos.z)
             if not s.closed {
-                let key = chunk_key(pos.x, pos.z)
                 _ = s.recent.remove(key)
                 _ = s.recent_proto.remove(key)
                 s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                 s.parking.insert(key)
                 s.asked_saves += 1
+                s.latest_park.insert(key, (s.asked_saves, gen))
                 s.saves.send(Work.Park(pos, s.asked_saves, gen, parked))
+            } else {
+                s.gen.send(GenIn.Written(List<(i64, u64)>(), [(key, gen)], List<Entry>()))
             }
         },
         Ask.ParkStarts(pos, gen, structures) => {
+            let key = chunk_key(pos.x, pos.z)
             if not s.closed {
-                let key = chunk_key(pos.x, pos.z)
                 _ = s.recent.remove(key)
                 _ = s.recent_proto.remove(key)
                 s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                 s.parking.insert(key)
                 s.asked_saves += 1
+                s.latest_park.insert(key, (s.asked_saves, gen))
                 s.saves.send(Work.ParkStarts(pos, s.asked_saves, gen, structures))
+            } else {
+                s.gen.send(GenIn.Written(List<(i64, u64)>(), [(key, gen)], List<Entry>()))
             }
         },
         Ask.ParkBiomes(pos, gen, biomes, structures) => {
+            let key = chunk_key(pos.x, pos.z)
             if not s.closed {
-                let key = chunk_key(pos.x, pos.z)
                 _ = s.recent.remove(key)
                 _ = s.recent_proto.remove(key)
                 s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                 s.parking.insert(key)
                 s.asked_saves += 1
+                s.latest_park.insert(key, (s.asked_saves, gen))
                 s.saves.send(Work.ParkBiomes(pos, s.asked_saves, gen, biomes, structures))
+            } else {
+                s.gen.send(GenIn.Written(List<(i64, u64)>(), [(key, gen)], List<Entry>()))
             }
         },
         Ask.Saved(pos, n, gen, bytes) => {
@@ -2041,17 +2057,41 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 if n > hi {
                     s.write_gen(pos, some(b), gen)
                     s.written.insert(key, n)
+                    s.written_gen.insert(key, gen)
+                    if gen == 0 {
+                        if let (pn, pgen) = s.latest_park.get(key) {
+                            if n > pn {
+                                _ = s.latest_park.remove(key)
+                                s.gen.send(GenIn.Superseded(key, pgen, false))
+                            }
+                        }
+                    }
+                } else if gen > 0 and (s.written_gen.get(key) ?? 0) == 0 {
+                    if let (pn, _) = s.latest_park.get(key) {
+                        if pn == n {
+                            _ = s.latest_park.remove(key)
+                        }
+                    }
+                    s.gen.send(GenIn.Superseded(key, gen, not s.writes.has(key)))
                 }
             } else if n > hi {
                 // Report failed encodes with their generation so GenState retries matching partial
                 // saves (and drops stale full_unwritten/init_saved for gen == 0) while older held
                 // writes carry their own generation and never falsely ack newer saves (CAL-1879).
                 s.gen.send(GenIn.Written(List<(i64, u64)>(), [(key, gen)], List<Entry>()))
+            } else if gen > 0 and (s.written_gen.get(key) ?? 0) == 0 {
+                if let (pn, _) = s.latest_park.get(key) {
+                    if pn == n {
+                        _ = s.latest_park.remove(key)
+                    }
+                }
+                s.gen.send(GenIn.Superseded(key, gen, not s.writes.has(key)))
             }
             let left = (s.encoding.get(key) ?? 1) - 1
             if left == 0 {
                 _ = s.encoding.remove(key)
                 _ = s.written.remove(key)
+                _ = s.written_gen.remove(key)
                 s.read_held(key)
             } else {
                 s.encoding.insert(key, left)
@@ -2301,10 +2341,20 @@ impl IoState {
         // written, and makes it again, or reads what's on the disk, if it's asked for again
         // (CAL-1046).
         if self.kept.contains(key) {
+            _ = self.latest_park.remove(key)
             self.gen.send(GenIn.Written([(key, HELD_GEN)], List<(i64, u64)>(), List<Entry>()))
             return
         }
+        let prev_gen = self.writes.gen_of(key)
         _ = self.writes.put_gen(pos, bytes, gen, self.now_ns())
+        if gen == 0 and prev_gen > 0 {
+            if let (_, pgen) = self.latest_park.get(key) {
+                if pgen == prev_gen {
+                    _ = self.latest_park.remove(key)
+                }
+            }
+            self.gen.send(GenIn.Superseded(key, prev_gen, false))
+        }
     }
 
     // Whether a read waits for a chunk being encoded: the generator's looks, protos, whole reads
@@ -2365,6 +2415,7 @@ impl IoState {
         let key = chunk_key(pos.x, pos.z)
         self.kept.insert(key)
         self.parking.remove(key)
+        _ = self.latest_park.remove(key)
         self.writes.remove(key, self.now_ns())
         self.gen.send(GenIn.Written([(key, HELD_GEN)], List<(i64, u64)>(), List<Entry>()))
     }
@@ -2432,7 +2483,16 @@ impl IoState {
                 self.parking.remove(key)
             }
         }
-        write_out(mut self.storage, mut batch, gens, mut self.gen, self.report)
+        let ok_keys = write_out_result(mut self.storage, mut batch, gens, mut self.gen, self.report)
+        for (key, g) in ok_keys {
+            if g > 0 {
+                if let (_, pgen) = self.latest_park.get(key) {
+                    if pgen == g {
+                        _ = self.latest_park.remove(key)
+                    }
+                }
+            }
+        }
     }
 
     fn read_starts_tag(mut self, pos: ChunkPos, logged: mut List<Entry>) -> Tag? ! ReadError {
@@ -2744,6 +2804,7 @@ impl IoState {
         }
         var lines = List<Entry>()
         on(logged, io_thread(), mut lines)
+        self.latest_park.clear()
         self.closed = true
         self.close_asked = false
         self.done.send(Done.Closed(lines))
@@ -2835,6 +2896,10 @@ fn byte_count(bytes: List<u8>?) -> usize {
 // file's write does. Each entry carries its save generation so the generator never lets an older
 // flush acknowledge a newer parked save (CAL-1879).
 fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?) {
+    _ = write_out_result(mut storage, mut writes, gens, mut gen, report)
+}
+
+fn write_out_result(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?) -> List<(i64, u64)> {
     var logged = List<Entry>()
     var keys = List<(i64, u64)>()
     let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
@@ -2861,7 +2926,8 @@ fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, 
     writes.clear()
     var lines = List<Entry>()
     on(logged, io_thread(), mut lines)
-    gen.send(GenIn.Written(keys, failed, lines))
+    gen.send(GenIn.Written(keys.copy(), failed, lines))
+    return keys
 }
 
 // A chunk worker: it makes each chunk the IO thread read, sends it back, and wakes the poll; one
@@ -3719,6 +3785,9 @@ enum GenIn {
     Finished(u32, i32, i32, SavedChunk, u64, List<Entry>)
     // `(key, gen)` pairs confirmed written and failed, plus IO log lines (CAL-1879).
     Written(List<(i64, u64)>, List<(i64, u64)>, List<Entry>)
+    // A pending partial save `(key, gen)` was replaced or superseded by a newer level write
+    // (`gen == 0`); `flushed` is true if the newer write already left `PendingWrites` (CAL-1879).
+    Superseded(i64, u64, bool)
     Origin(i32, i32, String?)
     Spawn
     // A worker's done the jobs of a task, having handed back what each made.
@@ -4211,6 +4280,7 @@ fn give_up_park(s: mut GenState, out: mut GenOut, key: i64, on_close: bool) {
     _ = s.parking.remove(key)
     s.parked_failed.remove(key)
     s.retried_on_close.remove(key)
+    _ = s.waiting_peeks.remove(key)
     let x = i32.wrap(key)
     let z = i32.wrap(key >> 32)
     let line = ParkLine {
@@ -4230,6 +4300,7 @@ fn retry_one_park(s: mut GenState, out: mut GenOut, key: i64, on_close: bool) ->
     var pending = s.parked_pending[key].copy()
     if on_close {
         if s.retried_on_close.contains(key) {
+            give_up_park(mut s, mut out, key, true)
             return false
         }
         s.retried_on_close.insert(key)
@@ -4248,6 +4319,48 @@ fn retry_one_park(s: mut GenState, out: mut GenOut, key: i64, on_close: bool) ->
     s.parking.insert(key, true)
     send_parked(mut s.to_io, new_gen, pending.save)
     return true
+}
+
+fn retry_due_waiting_peeks(s: mut GenState, out: mut GenOut, now: u64) -> bool {
+    if s.waiting_peeks.is_empty() {
+        return false
+    }
+    var keys = List<i64>()
+    for (k, _) in s.waiting_peeks {
+        keys.push(k)
+    }
+    keys.sort()
+    var progressed = false
+    for k in keys {
+        let pos = s.waiting_peeks.get(k) else continue
+        if not s.parked_failed.contains(k) {
+            _ = s.waiting_peeks.remove(k)
+            if not s.closing {
+                s.to_io.send(Ask.Peek(ChunkPos { x: pos.0, z: pos.1 }))
+            }
+            progressed = true
+            continue
+        }
+        if not s.parked_pending.contains(k) {
+            _ = s.waiting_peeks.remove(k)
+            s.parked_failed.remove(k)
+            if not s.closing {
+                s.to_io.send(Ask.Peek(ChunkPos { x: pos.0, z: pos.1 }))
+            }
+            progressed = true
+            continue
+        }
+        if now >= s.parked_pending[k].retry_at {
+            _ = s.waiting_peeks.remove(k)
+            _ = retry_one_park(mut s, mut out, k, false)
+            out.maybe_finish_drain(mut s)
+            if not s.closing {
+                s.to_io.send(Ask.Peek(ChunkPos { x: pos.0, z: pos.1 }))
+            }
+            progressed = true
+        }
+    }
+    return progressed
 }
 
 fn retry_failed_parks(s: mut GenState, out: mut GenOut, on_close: bool, now: u64) -> bool {
@@ -4283,11 +4396,18 @@ fn can_settle(s: GenState) -> bool {
 }
 
 fn next_park_retry_wait(s: GenState, now: u64) -> u64? {
-    if s.parked_failed.is_empty() or not can_settle(s) {
+    if s.parked_failed.is_empty() {
+        return none
+    }
+    let settle_ok = can_settle(s)
+    if not settle_ok and s.waiting_peeks.is_empty() {
         return none
     }
     var earliest: u64? = none
     for k in s.parked_failed {
+        if not settle_ok and not s.waiting_peeks.contains(k) {
+            continue
+        }
         if not s.parked_pending.contains(k) {
             continue
         }
@@ -4403,10 +4523,6 @@ struct GenState {
     // jobs and looks didn't bring: started again, it makes again what the chunks the server holds
     // decorated need, so settling again would only start it again to make the same (CAL-1751).
     idle_renewed: bool = false
-    // Extra idle renewal budget after a failed parking write, in case the already-renewed
-    // scheduler peeked the chunk from the IO thread's in-memory write buffer before `write_out`
-    // failed and therefore skipped re-parking it on the first retry settle (CAL-1751).
-    park_retry: u8 = 0
     // `--stage-times`: the file, the nanoseconds the workers have spent on each kind of job, by
     // `write_stages`'s order, when they were last written, and whether they've changed since (D287).
     stage_file: String? = none
@@ -4423,12 +4539,13 @@ struct GenState {
     closing: bool = false
     close_parked: bool = false
     close_sent: bool = false
-    close_flush: Receiver<bool>? = none
     next_park_gen: u64 = 0
     parking: Map<i64, bool> = Map<i64, bool>()
     parked_pending: Map<i64, PendingPark> = Map<i64, PendingPark>()
     parked_failed: Set<i64> = Set<i64>()
     retried_on_close: Set<i64> = Set<i64>()
+    // Looks or rejected stale peeks waiting for a failed partial save's backoff deadline (CAL-1879).
+    waiting_peeks: Map<i64, (i32, i32)> = Map<i64, (i32, i32)>()
     full_unwritten: Map<i64, bool> = Map<i64, bool>()
     // The chunks the server wants decorated and no further, as its level-34 holders hold them
     // (CAL-901), as their reads come; those it holds so, each handed back again as a decoration
@@ -4512,7 +4629,7 @@ impl GenState {
 
 fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
-        GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_) | GenIn.RefsSaved(_) | GenIn.InitOnly(_, _) | GenIn.PeekLines(_) => false,
+        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_) | GenIn.RefsSaved(_) | GenIn.InitOnly(_, _) | GenIn.PeekLines(_) => false,
         _ => true,
     }
 }
@@ -4587,6 +4704,7 @@ impl Task for GenThread {
                         }
                         if next == none {
                             let now2 = unsafe { Instant.now() }.nanos_since(s.began)
+                            _ = retry_due_waiting_peeks(mut s, mut out, now2)
                             let settle_due = not s.settled and now2 - s.busy_at >= SETTLE_NANOS
                             if settle_due or not s.parked_failed.is_empty() {
                                 settle(mut s, mut out, now2)
@@ -4630,7 +4748,7 @@ impl GenOut {
     // Takes in what came to the generator's thread: all but a note of what was written is work.
     fn take_in(mut self, s: mut GenState, m: own GenIn) {
         let work = match m {
-            GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) => false,
             _ => true,
         }
         if work {
@@ -4638,12 +4756,11 @@ impl GenOut {
         }
         // What its jobs and looks bring back isn't asked of it (CAL-1751).
         let asked = match m {
-            GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
             _ => true,
         }
         if asked {
             s.idle_renewed = false
-            s.park_retry = 0
         }
         match m {
             GenIn.Make(given) => {
@@ -4717,7 +4834,7 @@ impl GenOut {
                     wanted(mut s, x, z)
                 }
             },
-            GenIn.InitOnly(pos, what) => GenOut.init_only(mut s, pos, what),
+            GenIn.InitOnly(pos, what) => self.init_only(mut s, pos, what),
             GenIn.RefsSaved(pos) => self.refs_saved(mut s, pos),
             GenIn.Drop(pos) => self.drop_chunk(mut s, pos),
             GenIn.Locate(ask) => {
@@ -4874,7 +4991,9 @@ impl GenOut {
                 _ = s.parked_pending.remove(fkey)
                 s.parked_failed.remove(fkey)
                 s.retried_on_close.remove(fkey)
+                _ = s.waiting_peeks.remove(fkey)
                 self.finished(mut s, epoch, x, z, saved)
+                self.maybe_finish_drain(mut s)
             },
             GenIn.Close => {
                 s.closing = true
@@ -4929,7 +5048,8 @@ impl GenOut {
                     } else {
                         // A level save (gen == 0) failed: clear stale unwritten/init_saved state so
                         // unloaded chunks don't leak `parking` or `full_unwritten` (CAL-1879).
-                        if s.init_saved.remove(k) != none and not s.parked_pending.contains(k) {
+                        _ = s.init_saved.remove(k)
+                        if not s.parked_pending.contains(k) {
                             _ = s.parking.remove(k)
                         }
                         if s.full_unwritten.remove(k) != none {
@@ -4946,6 +5066,11 @@ impl GenOut {
                         _ = s.parked_pending.remove(k)
                         s.parked_failed.remove(k)
                         s.retried_on_close.remove(k)
+                        if let pos = s.waiting_peeks.remove(k) {
+                            if not s.closing {
+                                s.to_io.send(Ask.Peek(ChunkPos { x: pos.0, z: pos.1 }))
+                            }
+                        }
                         _ = s.full_unwritten.remove(k)
                         _ = s.init_saved.remove(k)
                         if s.spawn_wanted or s.spawn != none {
@@ -4971,6 +5096,11 @@ impl GenOut {
                             _ = s.parked_pending.remove(k)
                             s.parked_failed.remove(k)
                             s.retried_on_close.remove(k)
+                            if let pos = s.waiting_peeks.remove(k) {
+                                if not s.closing {
+                                    s.to_io.send(Ask.Peek(ChunkPos { x: pos.0, z: pos.1 }))
+                                }
+                            }
                         }
                     } else {
                         _ = s.full_unwritten.remove(k)
@@ -4985,20 +5115,22 @@ impl GenOut {
                         }
                     }
                 }
-                if s.closing and s.close_parked and not s.close_sent {
-                    if not s.parked_failed.is_empty() {
-                        if retry_failed_parks(mut s, mut self, true, now) {
-                            let rx = Receiver<bool>()
-                            s.to_io.send(Ask.Flush(rx.sender()))
-                            s.close_flush = some(rx)
+                self.maybe_finish_drain(mut s)
+            },
+            GenIn.Superseded(k, gen, flushed) => {
+                if s.parked_pending.contains(k) and s.parked_pending[k].gen == gen {
+                    _ = s.parked_pending.remove(k)
+                    s.parked_failed.remove(k)
+                    s.retried_on_close.remove(k)
+                    if flushed and not s.init_saved.contains(k) {
+                        _ = s.parking.remove(k)
+                    }
+                    if let pos = s.waiting_peeks.remove(k) {
+                        if not s.closing {
+                            s.to_io.send(Ask.Peek(ChunkPos { x: pos.0, z: pos.1 }))
                         }
                     }
-                    if s.parked_pending.is_empty() {
-                        self.finish_drain(mut s)
-                    }
-                }
-                if s.parking.is_empty() {
-                    s.park_retry = 0
+                    self.maybe_finish_drain(mut s)
                 }
             },
             GenIn.Origin(x, z, problem) => {
@@ -5037,10 +5169,16 @@ impl GenOut {
                 let pkey = chunk_key(x, z)
                 if s.parked_pending.contains(pkey) and read_gen != s.parked_pending[pkey].gen {
                     if s.parked_failed.contains(pkey) {
+                        let now = unsafe { Instant.now() }.nanos_since(s.began)
+                        if now < s.parked_pending[pkey].retry_at {
+                            s.waiting_peeks.insert(pkey, (x, z))
+                            return
+                        }
                         if retry_one_park(mut s, mut self, pkey, false) {
                             s.to_io.send(Ask.Peek(ChunkPos { x: x, z: z }))
                             return
                         }
+                        self.maybe_finish_drain(mut s)
                     } else {
                         s.to_io.send(Ask.Peek(ChunkPos { x: x, z: z }))
                         return
@@ -5249,6 +5387,12 @@ impl GenOut {
             return any
         }
         var progressed = false
+        if not s.waiting_peeks.is_empty() {
+            let now = unsafe { Instant.now() }.nanos_since(s.began)
+            if retry_due_waiting_peeks(mut s, mut self, now) {
+                progressed = true
+            }
+        }
         let bulk = s.bulk
         let check_every = if bulk { CHECK_EVERY_BULK } else { CHECK_EVERY }
         let most_far = if bulk { MOST_FAR_BULK } else { MOST_FAR }
@@ -5680,7 +5824,7 @@ impl GenOut {
     // (CAL-901). Wanted finished after all, it's wanted so, if its read's still to be handed back,
     // and isn't handed back decorated again; let go, the server's save of it is what's saved, so
     // it isn't parked, and a look at it waits for that save to be written.
-    fn init_only(s: mut GenState, pos: ChunkPos, what: u8) {
+    fn init_only(mut self, s: mut GenState, pos: ChunkPos, what: u8) {
         let key = chunk_key(pos.x, pos.z)
         if what == INIT_WANT {
             s.init_asks.insert(key, true)
@@ -5732,11 +5876,13 @@ impl GenOut {
         _ = s.parked_pending.remove(key)
         s.parked_failed.remove(key)
         s.retried_on_close.remove(key)
+        _ = s.waiting_peeks.remove(key)
         if let g = s.sched.take() {
             var sched = g
             sched.unwant_decorated(pos.x, pos.z)
             s.sched = some(sched)
         }
+        self.maybe_finish_drain(mut s)
     }
 
     fn deliver_snapshot(mut self, s: mut GenState, pos: ChunkPos, key: i64, saved: own SavedChunk) {
@@ -5762,6 +5908,8 @@ impl GenOut {
                 _ = s.parked_pending.remove(key)
                 s.parked_failed.remove(key)
                 s.retried_on_close.remove(key)
+                _ = s.waiting_peeks.remove(key)
+                self.maybe_finish_drain(mut s)
                 return
             }
         }
@@ -5811,6 +5959,7 @@ impl GenOut {
     // disk while IO is still open (CAL-1066, CAL-1879).
     fn begin_drain(mut self, s: mut GenState) {
         s.close_parked = true
+        s.waiting_peeks.clear()
         let now = unsafe { Instant.now() }.nanos_since(s.began)
         _ = retry_failed_parks(mut s, mut self, true, now)
         if s.parked_pending.is_empty() {
@@ -5819,13 +5968,27 @@ impl GenOut {
         }
         let rx = Receiver<bool>()
         s.to_io.send(Ask.Flush(rx.sender()))
-        s.close_flush = some(rx)
+    }
+
+    fn maybe_finish_drain(mut self, s: mut GenState) {
+        if not s.closing or not s.close_parked or s.close_sent {
+            return
+        }
+        if not s.parked_failed.is_empty() {
+            let now = unsafe { Instant.now() }.nanos_since(s.began)
+            if retry_failed_parks(mut s, mut self, true, now) {
+                let rx = Receiver<bool>()
+                s.to_io.send(Ask.Flush(rx.sender()))
+            }
+        }
+        if s.parked_pending.is_empty() {
+            self.finish_drain(mut s)
+        }
     }
 
     fn finish_drain(mut self, s: mut GenState) {
         s.close_sent = true
         s.spawn_retry = none
-        s.close_flush = none
         self.done.send(Done.Drained)
         self.waker.wake()
     }
@@ -5909,6 +6072,7 @@ impl GenOut {
 // written as full, and decorates the terrain this run saved by rank, as the old one would have,
 // so what it makes is what the old one would have.
 fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
+    s.waiting_peeks.clear()
     var parting = old
     let held = park(mut s, mut out, mut parting)
     out.refs_dropped(s.record_terrain, mut parting)
@@ -6082,14 +6246,10 @@ fn settle(s: mut GenState, out: mut GenOut, now: u64) {
         return
     }
     if let g = s.sched.take() {
-        if g.holds_any() and g.chunk_jobs_out() == 0 and (not s.idle_renewed or s.park_retry > 0) {
+        if g.holds_any() and g.chunk_jobs_out() == 0 and not s.idle_renewed {
             s.sched = some(renewed(mut s, g, mut out))
             forget(mut s)
-            if not s.idle_renewed {
-                s.idle_renewed = true
-            } else {
-                s.park_retry -= 1
-            }
+            s.idle_renewed = true
         } else {
             s.sched = some(g)
         }
@@ -6113,6 +6273,9 @@ fn park(s: mut GenState, out: mut GenOut, sched: mut Scheduler) -> List<Parked> 
     parked_b.reverse()
     while let (x, z, biomes, structures) = parked_b.pop() {
         let key = chunk_key(x, z)
+        if s.init_held.contains(key) or s.init_saved.contains(key) {
+            continue
+        }
         let pos = ChunkPos { x: x, z: z }
         s.next_park_gen += 1
         let gen = s.next_park_gen
@@ -6130,6 +6293,9 @@ fn park(s: mut GenState, out: mut GenOut, sched: mut Scheduler) -> List<Parked> 
     parked_s.reverse()
     while let (x, z, structures) = parked_s.pop() {
         let key = chunk_key(x, z)
+        if s.init_held.contains(key) or s.init_saved.contains(key) {
+            continue
+        }
         let pos = ChunkPos { x: x, z: z }
         s.next_park_gen += 1
         let gen = s.next_park_gen
@@ -6170,9 +6336,10 @@ fn park(s: mut GenState, out: mut GenOut, sched: mut Scheduler) -> List<Parked> 
         s.parked_failed.remove(key)
         s.to_io.send(Ask.Park(pos, gen, sp))
     }
-    let closing = s.closing
-    let now = unsafe { Instant.now() }.nanos_since(s.began)
-    _ = retry_failed_parks(mut s, mut out, closing, now)
+    if not s.closing {
+        let now = unsafe { Instant.now() }.nanos_since(s.began)
+        _ = retry_failed_parks(mut s, mut out, false, now)
+    }
     return held
 }
 
@@ -6197,7 +6364,13 @@ fn look(s: mut GenState, out: mut GenOut, sched: mut Scheduler, x: i32, z: i32) 
     let key = chunk_key(x, z)
     if s.parking.contains(key) {
         if s.parked_failed.contains(key) {
+            let now = unsafe { Instant.now() }.nanos_since(s.began)
+            if s.parked_pending.contains(key) and now < s.parked_pending[key].retry_at {
+                s.waiting_peeks.insert(key, (x, z))
+                return
+            }
             _ = retry_one_park(mut s, mut out, key, false)
+            out.maybe_finish_drain(mut s)
         }
         s.to_io.send(Ask.Peek(ChunkPos { x: x, z: z }))
         return
@@ -7127,15 +7300,18 @@ pub fn check_partial_batch_park_read(region_dir: String, context: ChunkContext, 
     }
     assert(saw_error, "write_out did not log a storage failure")
     look(mut s, mut out, mut sched, pos_a.x, pos_a.z)
-    let first = io_rx.next() else panic("look() sent nothing for failed-batch region A chunk")
+    assert(s.waiting_peeks.contains(key_a) and io_rx.next() == none, "look() bypassed backoff before retry_at")
+    let due_a = s.parked_pending[key_a].retry_at
+    assert(retry_due_waiting_peeks(mut s, mut out, due_a), "retry_due_waiting_peeks did not fire for failed-batch region A chunk")
+    let first = io_rx.next() else panic("retry_due_waiting_peeks sent nothing for failed-batch region A chunk")
     match first {
         Ask.ParkStarts(p, _, _) => assert(p.x == pos_a.x and p.z == pos_a.z, "unexpected retry target"),
-        _ => panic("expected Ask.ParkStarts retry before Ask.Peek from look()"),
+        _ => panic("expected Ask.ParkStarts retry before Ask.Peek from waiting peek"),
     }
-    let ask = io_rx.next() else panic("look() skipped disk peek for committed region A chunk")
+    let ask = io_rx.next() else panic("waiting peek skipped disk peek for committed region A chunk")
     match ask {
         Ask.Peek(p) => assert(p.x == pos_a.x and p.z == pos_a.z, "unexpected peek target"),
-        _ => panic("expected Ask.Peek from look()"),
+        _ => panic("expected Ask.Peek from waiting peek"),
     }
     var read_lines = List<Entry>()
     let read = storage.read_chunk(pos_a, mut read_lines)
@@ -7743,12 +7919,21 @@ pub fn check_held_peek_during_failed_park_retries_newer_save(region_dir: String,
     let Work.Peek(pp, pstored, pgen) = stale_peek_work else panic("expected Work.Peek")
     assert(pgen == 1, "expected stale read_gen=1 from older held write, got {pgen}")
     let (psaved, pstarts, pold, prefs) = peeked(context, pp, pstored)
-    // Deliver stale GenIn.Peeked (read_gen=1 != parked_pending[key].gen=2): GenOut MUST reject it,
-    // NOT mark looked, and re-send Ask.ParkStarts(gen=3) + Ask.Peek!
+    // Deliver stale GenIn.Peeked (read_gen=1 != parked_pending[key].gen=2) BEFORE retry_at:
+    // GenOut MUST reject it, NOT mark looked, honor backoff (no immediate retry), and hold it in
+    // `waiting_peeks` so `next_park_retry_wait` wakes the generator thread even while active.
     gs.record_looks = true
     out.take_in(mut gs, GenIn.Peeked(pp.x, pp.z, psaved, pstarts, some(pstored), pold, prefs, pgen))
     assert(not gs.looked.contains(key), "stale peek with older refs=1 was accepted by GenOut")
-    assert(gs.parked_pending[key].gen == 3, "stale peek did not retry parked save with gen=3")
+    assert(gs.parked_pending[key].gen == 2 and gs.parked_pending[key].retries == 0, "stale peek bypassed retry backoff")
+    assert(gs.waiting_peeks.contains(key), "stale peek before retry_at was not held in waiting_peeks")
+    let due = gs.parked_pending[key].retry_at
+    assert(next_park_retry_wait(gs, due - 1) == some(1u64), "next_park_retry_wait missed waiting peek")
+
+    // Once backoff expires, `retry_due_waiting_peeks` retries gen=3 and re-sends Ask.Peek.
+    assert(retry_due_waiting_peeks(mut gs, mut out, due), "retry_due_waiting_peeks did not fire at retry_at")
+    assert(not gs.waiting_peeks.contains(key), "waiting_peeks entry not cleared after retry")
+    assert(gs.parked_pending[key].gen == 3, "waiting peek did not retry parked save with gen=3")
 
     // 4. Step IO: receives retry Ask.ParkStarts(gen=3) + Ask.Peek(pos) (held behind gen=3!).
     while step_io(mut io, mut io_asks, false) {}
@@ -7820,6 +8005,251 @@ pub fn check_full_save_failure_and_hold_clear_state(region_dir: String, context:
 
     to_io.send(Ask.Close)
     while step_io(mut io, mut io_asks, false) {}
+}
+
+/// Deterministic test for S1: a newer level write (`gen == 0`) replacing a held partial save in
+/// `PendingWrites` (or superseding an in-flight partial save via `n <= hi`) emits
+/// `GenIn.Superseded` so `GenState` clears `parked_pending`, accepts subsequent `read_gen == 0`
+/// peeks without looping, and emits `Done.Drained` on close; meanwhile an OLDER level write
+/// (`gen == 0`) flushing behind a newer failed park still leaves `parked_pending` intact.
+pub fn check_level_write_replacing_park_clears_pending_and_drains(region_dir: String, context: ChunkContext, waker: Waker) {
+    let pos_rep = ChunkPos { x: 17, z: 4 }
+    let key_rep = chunk_key(pos_rep.x, pos_rep.z)
+    let pos_ooo = ChunkPos { x: 18, z: 4 }
+    let key_ooo = chunk_key(pos_ooo.x, pos_ooo.z)
+    let pos_old = ChunkPos { x: 19, z: 4 }
+    let key_old = chunk_key(pos_old.x, pos_old.z)
+    var cache = SaveCache.new()
+    let park_bytes = encoded_cached(context, started_data(context.format, context.table, pos_rep.x, pos_rep.z, context.min_section, context.sections, start_structures_tag(pos_rep, 1)), mut cache) else panic("encode park failed")
+    let level_bytes = encoded_cached(context, started_data(context.format, context.table, pos_rep.x, pos_rep.z, context.min_section, context.sections, start_structures_tag(pos_rep, 9)), mut cache) else panic("encode level failed")
+    let ooo_level_bytes = encoded_cached(context, started_data(context.format, context.table, pos_ooo.x, pos_ooo.z, context.min_section, context.sections, start_structures_tag(pos_ooo, 5)), mut cache) else panic("encode ooo level failed")
+    let ooo_park_bytes = encoded_cached(context, started_data(context.format, context.table, pos_ooo.x, pos_ooo.z, context.min_section, context.sections, start_structures_tag(pos_ooo, 2)), mut cache) else panic("encode ooo park failed")
+    let old_level_bytes = encoded_cached(context, started_data(context.format, context.table, pos_old.x, pos_old.z, context.min_section, context.sections, start_structures_tag(pos_old, 3)), mut cache) else panic("encode old level failed")
+
+    let storage = RecordStore.anvil(StoreId.of_folder(region_dir.copy()), RecordKind.Chunk, region_dir.copy(), false)
+    var io_asks = Receiver<Ask>()
+    var to_io = io_asks.sender()
+    let work_rx = Receiver<Work>()
+    var saves_rx = Receiver<Work>()
+    var done_rx = Receiver<Done>()
+    var gen_rx = Receiver<GenIn>()
+    var io = IoState { storage: storage, report: none, work: work_rx.sender(), saves: saves_rx.sender(), done: done_rx.sender(), gen: gen_rx.sender(), waker: waker, began: unsafe { Instant.now() } }
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var gs = GenState { sched: none, to_tasks: none, to_io: to_io.share(), workers: 1, began: unsafe { Instant.now() }, idle_renewed: true, settled: true }
+    gs.record_looks = true
+
+    // Case 1a: held ParkStarts(gen=1) replaced by level write (gen=0) via write_gen -> Superseded
+    // clears parked_pending, read_gen=0 peek is accepted (no repeek loop), and Close drains.
+    io.writes.gate(0)
+    io.write_gen(pos_rep, some(park_bytes), 1)
+    io.writes.need_at_least(key_rep, 10)
+    gs.next_park_gen = 1
+    gs.parking.insert(key_rep, true)
+    gs.parked_pending.insert(key_rep, PendingPark { gen: 1, save: ParkedSave.Starts(pos_rep, Shared(start_structures_tag(pos_rep, 1))) })
+    io.write_gen(pos_rep, some(level_bytes), 0)
+    var flush_rx = Receiver<bool>()
+    to_io.send(Ask.Flush(flush_rx.sender()))
+    while step_io(mut io, mut io_asks, false) {}
+    assert(flush_rx.next() == some(true), "flush for replaced park did not finish")
+    while let msg = gen_rx.next() {
+        out.take_in(mut gs, msg)
+    }
+    assert(not gs.parked_pending.contains(key_rep) and not gs.parking.contains(key_rep), "level write replacing held park leaked parked_pending/parking")
+    out.take_in(mut gs, GenIn.Peeked(pos_rep.x, pos_rep.z, Saved.Full, none, none, none, none, 0))
+    assert(gs.looked.contains(key_rep), "read_gen=0 peek after level write replacement was rejected")
+    assert(io_asks.next() == none, "read_gen=0 peek after level write replacement triggered repeek loop")
+
+    // Case 1b: in-flight ParkStarts(n=1, gen=2) superseded by newer level save (n=2, gen=0)
+    // finishing first -> Superseded clears parked_pending; older n=1 drop doesn't re-add it.
+    gs.next_park_gen = 2
+    gs.parking.insert(key_ooo, true)
+    gs.parked_pending.insert(key_ooo, PendingPark { gen: 2, save: ParkedSave.Starts(pos_ooo, Shared(start_structures_tag(pos_ooo, 2))) })
+    to_io.send(Ask.ParkStarts(pos_ooo, 2, Shared(start_structures_tag(pos_ooo, 2))))
+    while step_io(mut io, mut io_asks, false) {}
+    let w_ooo = saves_rx.next() else panic("missing Work.ParkStarts for pos_ooo")
+    let Work.ParkStarts(_, n_park, _, _) = w_ooo else panic("expected Work.ParkStarts")
+    io.encoding.insert(key_ooo, (io.encoding.get(key_ooo) ?? 0) + 1)
+    io.asked_saves += 1
+    let n_level = io.asked_saves
+    to_io.send(Ask.Saved(pos_ooo, n_level, 0, some(ooo_level_bytes)))
+    to_io.send(Ask.Saved(pos_ooo, n_park, 2, some(ooo_park_bytes)))
+    var flush_ooo = Receiver<bool>()
+    to_io.send(Ask.Flush(flush_ooo.sender()))
+    while step_io(mut io, mut io_asks, false) {}
+    assert(flush_ooo.next() == some(true), "flush for pos_ooo failed")
+    while let msg = gen_rx.next() {
+        out.take_in(mut gs, msg)
+    }
+    assert(not gs.parked_pending.contains(key_ooo) and not gs.parking.contains(key_ooo), "n<=hi superseded park leaked parked_pending/parking")
+
+    // Clean close now emits Done.Drained immediately (no hang).
+    out.take_in(mut gs, GenIn.Close)
+    var saw_drained = false
+    while let d = done_rx.next() {
+        match d {
+            Done.Drained => saw_drained = true,
+            _ => {},
+        }
+    }
+    assert(saw_drained, "Done.Drained did not arrive after level write replaced park")
+
+    // Case 1c (converse): older level write (gen=0) held BEFORE newer ParkStarts(gen=3) must NOT
+    // supersede gen=3 when the older gen=0 flushes.
+    var gs2 = GenState { sched: none, to_tasks: none, to_io: to_io.share(), workers: 1, began: unsafe { Instant.now() }, idle_renewed: true, settled: true }
+    io.write_gen(pos_old, some(old_level_bytes), 0)
+    io.writes.need_at_least(key_old, 10)
+    gs2.next_park_gen = 3
+    gs2.parking.insert(key_old, true)
+    gs2.parked_pending.insert(key_old, PendingPark { gen: 3, save: ParkedSave.Starts(pos_old, Shared(start_structures_tag(pos_old, 7))) })
+    to_io.send(Ask.ParkStarts(pos_old, 3, Shared(start_structures_tag(pos_old, 7))))
+    while step_io(mut io, mut io_asks, false) {}
+    let w_old = saves_rx.next() else panic("missing Work.ParkStarts for pos_old")
+    let Work.ParkStarts(_, n_old_park, _, _) = w_old else panic("expected Work.ParkStarts")
+    to_io.send(Ask.Saved(pos_old, n_old_park, 3, none))
+    let flush_old = Receiver<bool>()
+    to_io.send(Ask.Flush(flush_old.sender()))
+    while step_io(mut io, mut io_asks, false) {}
+    while let msg = gen_rx.next() {
+        out.take_in(mut gs2, msg)
+    }
+    assert(gs2.parked_pending.contains(key_old) and gs2.parked_pending[key_old].gen == 3 and gs2.parked_failed.contains(key_old), "older gen=0 flush wrongly cleared newer failed gen=3 park")
+
+    to_io.send(Ask.Close)
+    while step_io(mut io, mut io_asks, false) {}
+}
+
+/// Deterministic test for S2: `look()` and `GenIn.Peeked` honor the 2/4/8/16 s retry backoff
+/// instead of burning all retry attempts in milliseconds before `retry_at` elapses.
+pub fn check_look_and_peeked_honor_retry_backoff(sched: mut Scheduler, waker: Waker) {
+    let pos = ChunkPos { x: 20, z: 4 }
+    let key = chunk_key(pos.x, pos.z)
+    var io_rx = Receiver<Ask>()
+    var done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var gs = GenState { sched: none, to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() }, idle_renewed: true, settled: true }
+    gs.next_park_gen = 1
+    gs.parking.insert(key, true)
+    gs.parked_pending.insert(key, PendingPark { gen: 1, save: ParkedSave.Starts(pos, Shared(start_structures_tag(pos, 7))) })
+
+    // Initial failure schedules retry #1 after 2 s.
+    out.take_in(mut gs, GenIn.Written(List<(i64, u64)>(), [(key, 1u64)], List<Entry>()))
+    let due = gs.parked_pending[key].retry_at
+    assert(due >= PARK_RETRY_BASE_NS, "initial retry_at missing 2 s backoff")
+
+    // Repeated `look()` and stale `GenIn.Peeked` before `due` must NOT retry or send Ask.Peek.
+    for _ in 0..5 {
+        look(mut gs, mut out, mut sched, pos.x, pos.z)
+        out.take_in(mut gs, GenIn.Peeked(pos.x, pos.z, Saved.Nothing, none, none, none, none, 0))
+    }
+    assert(gs.parked_pending[key].gen == 1 and gs.parked_pending[key].retries == 0, "look/Peeked burned retries before backoff expired")
+    assert(gs.waiting_peeks.contains(key), "key missing from waiting_peeks")
+    assert(io_rx.next() == none, "look/Peeked sent asks before backoff expired")
+    assert(done_rx.next() == none, "gave up before backoff expired")
+
+    // `retry_due_waiting_peeks` BEFORE `due` does nothing; AT `due` retries once (gen=2) + Ask.Peek.
+    assert(not retry_due_waiting_peeks(mut gs, mut out, due - 1), "retry_due_waiting_peeks fired early")
+    assert(io_rx.next() == none, "asks sent before due")
+    assert(retry_due_waiting_peeks(mut gs, mut out, due), "retry_due_waiting_peeks did not fire at due")
+    assert(gs.parked_pending[key].gen == 2 and gs.parked_pending[key].retries == 1, "expected exactly 1 retry at due")
+    let ask1 = io_rx.next() else panic("expected Ask.ParkStarts retry")
+    match ask1 {
+        Ask.ParkStarts(p, g, _) => assert(p.x == pos.x and p.z == pos.z and g == 2, "wrong retry ask"),
+        _ => panic("expected Ask.ParkStarts"),
+    }
+    let ask2 = io_rx.next() else panic("expected Ask.Peek after retry")
+    match ask2 {
+        Ask.Peek(p) => assert(p.x == pos.x and p.z == pos.z, "wrong Ask.Peek"),
+        _ => panic("expected Ask.Peek"),
+    }
+}
+
+/// Deterministic test for S3: `maybe_finish_drain` emits `Done.Drained` when `parked_pending`
+/// empties outside `GenIn.Written` (via `GenIn.Finished`, `InitOnly(INIT_GONE)`, or a second
+/// close failure when `retried_on_close` is already set).
+pub fn check_drain_finishes_when_parked_pending_empties_outside_written(context: ChunkContext, waker: Waker) {
+    // Subcase A: `GenIn.Finished` empties `parked_pending` during drain.
+    let pos_a = ChunkPos { x: 21, z: 4 }
+    let key_a = chunk_key(pos_a.x, pos_a.z)
+    let io_a = Receiver<Ask>()
+    var done_a = Receiver<Done>()
+    var out_a = GenOut { done: done_a.sender(), waker: waker }
+    var gs_a = GenState { sched: none, to_tasks: none, to_io: io_a.sender(), workers: 1, began: unsafe { Instant.now() }, stage_nanos: [0, 0, 0, 0, 0, 0], idle_renewed: true, settled: true }
+    gs_a.parking.insert(key_a, true)
+    gs_a.parked_pending.insert(key_a, PendingPark { gen: 1, save: ParkedSave.Starts(pos_a, Shared(start_structures_tag(pos_a, 1))) })
+    out_a.take_in(mut gs_a, GenIn.Close)
+    assert(done_a.next() == none, "Done.Drained fired before parked_pending emptied (A)")
+    var secs = List<Section>()
+    for _ in 0..usize.wrap(context.sections) {
+        secs.push(Section.new(context.table, context.format.plains))
+    }
+    let empty_saved = SavedChunk { chunk: Shared(Chunk.of(context.min_section * 16, secs)), sources: none, sky: [], block: [], lighted: false, whole: true, fresh: true, rest: some(PackedRest.of(ChunkRest.empty(usize.wrap(context.sections)))) }
+    out_a.take_in(mut gs_a, GenIn.Finished(0, pos_a.x, pos_a.z, empty_saved, 0, List<Entry>()))
+    let drained_a = done_a.next() else panic("GenIn.Finished emptying parked_pending did not emit Done.Drained")
+    match drained_a {
+        Done.Drained => {},
+        _ => panic("expected Done.Drained after GenIn.Finished"),
+    }
+
+    // Subcase B: `GenIn.InitOnly(pos, INIT_GONE)` empties `parked_pending` during drain.
+    let pos_b = ChunkPos { x: 22, z: 4 }
+    let key_b = chunk_key(pos_b.x, pos_b.z)
+    let io_b = Receiver<Ask>()
+    var done_b = Receiver<Done>()
+    var out_b = GenOut { done: done_b.sender(), waker: waker }
+    var gs_b = GenState { sched: none, to_tasks: none, to_io: io_b.sender(), workers: 1, began: unsafe { Instant.now() }, idle_renewed: true, settled: true }
+    gs_b.parking.insert(key_b, true)
+    gs_b.parked_pending.insert(key_b, PendingPark { gen: 1, save: ParkedSave.Starts(pos_b, Shared(start_structures_tag(pos_b, 1))) })
+    out_b.take_in(mut gs_b, GenIn.Close)
+    assert(done_b.next() == none, "Done.Drained fired before parked_pending emptied (B)")
+    out_b.take_in(mut gs_b, GenIn.InitOnly(pos_b, INIT_GONE))
+    let drained_b = done_b.next() else panic("InitOnly(INIT_GONE) emptying parked_pending did not emit Done.Drained")
+    match drained_b {
+        Done.Drained => {},
+        _ => panic("expected Done.Drained after InitOnly(INIT_GONE)"),
+    }
+
+    // Subcase C: key stuck in `parked_failed` with `retried_on_close` already set gives up and drains.
+    let pos_c = ChunkPos { x: 23, z: 4 }
+    let key_c = chunk_key(pos_c.x, pos_c.z)
+    let io_c = Receiver<Ask>()
+    var done_c = Receiver<Done>()
+    var out_c = GenOut { done: done_c.sender(), waker: waker }
+    var gs_c = GenState { sched: none, to_tasks: none, to_io: io_c.sender(), workers: 1, began: unsafe { Instant.now() }, idle_renewed: true, settled: true, closing: true, close_parked: true }
+    gs_c.parking.insert(key_c, true)
+    gs_c.parked_pending.insert(key_c, PendingPark { gen: 1, save: ParkedSave.Starts(pos_c, Shared(start_structures_tag(pos_c, 1))) })
+    gs_c.parked_failed.insert(key_c)
+    gs_c.retried_on_close.insert(key_c)
+    out_c.maybe_finish_drain(mut gs_c)
+    assert(gs_c.parked_pending.is_empty() and gs_c.parked_failed.is_empty(), "retried_on_close key stayed stuck in parked_pending/parked_failed")
+    var saw_log = false
+    var saw_drained_c = false
+    while let d = done_c.next() {
+        match d {
+            Done.Logged(_) => saw_log = true,
+            Done.Drained => saw_drained_c = true,
+            _ => {},
+        }
+    }
+    assert(saw_log and saw_drained_c, "retried_on_close give-up did not log and emit Done.Drained")
+}
+
+/// Deterministic test for ML: a stale failure carrying an older generation (`gen < parked_pending.gen`)
+/// must be ignored rather than marking the newer in-flight save failed.
+pub fn check_stale_older_gen_failure_ignored(waker: Waker) {
+    let pos = ChunkPos { x: 24, z: 4 }
+    let key = chunk_key(pos.x, pos.z)
+    let io_rx = Receiver<Ask>()
+    let done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var gs = GenState { sched: none, to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() }, idle_renewed: true, settled: true }
+    gs.next_park_gen = 2
+    gs.parking.insert(key, true)
+    gs.parked_pending.insert(key, PendingPark { gen: 2, save: ParkedSave.Starts(pos, Shared(start_structures_tag(pos, 7))) })
+
+    // Deliver stale failure for older gen=1 while gen=2 is in flight.
+    out.take_in(mut gs, GenIn.Written(List<(i64, u64)>(), [(key, 1u64)], List<Entry>()))
+    assert(not gs.parked_failed.contains(key), "stale gen=1 failure marked newer gen=2 save as failed")
+    assert(gs.parked_pending[key].gen == 2 and gs.parked_pending[key].retries == 0, "stale gen=1 failure mutated gen=2 state")
 }
 
 fn start_structures_tag(pos: ChunkPos, refs: i32) -> Tag {
