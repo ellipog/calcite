@@ -17434,6 +17434,15 @@ impl Network {
         return out
     }
 
+    /// For tests: the target of the mob `id` of the level `d`, none where it has none or isn't a
+    /// mob there (CAL-1799).
+    pub fn mob_target(self, d: usize, id: i32) -> i32? {
+        if d >= self.entities.len() { return none }
+        let es = self.entities[d] else return none
+        if not es.list.is_mob(id) { return none }
+        return es.list.mob(id).target_unchecked()
+    }
+
     /// For lockstep comparisons: the live owner, tick count, vehicle and leash
     /// holder beside each entity, in stable arrival order.
     pub fn entity_turns(self, d: usize) -> List<(Picking, u32?, i32, i32?, i32?)> {
@@ -19155,6 +19164,7 @@ impl Network {
                     online[i].gliding = gliding(c)
                     online[i].invisibility_effect = c.player.effects.has(INVISIBILITY)
                     online[i].snapshot = plugin_snapshot(mut c.player, online[i].info, mut self.plugin_entities, self.plugin_player_kind)
+                    online[i].entity_id = c.player.entity_id
                 }
             }
             snapshot = some(Shared(Owners.of_layout(layout, placed)))
@@ -19427,9 +19437,91 @@ impl Network {
                 }
             }
         }
-        all.list.give_orders(id, orders)
         self.mob_ai_frames.insert(d, frame)
+        // Its hurt, heal and effects now, the rest as it thinks (CAL-1799).
+        var now = List<MobOrder>()
+        var later = List<MobOrder>()
+        for o in orders {
+            if o.at_once() { now.push(o.copy()) } else { later.push(o.copy()) }
+        }
+        if not now.is_empty() {
+            self.put_entities(d, all)
+            self.mob_orders_now(d, id, now)
+            all = self.take_entities(d)
+        }
+        all.list.give_orders(id, later)
         return all
+    }
+
+    // The orders of a `mob_ai` `act` that change the mob `id` of the level `d` as it returns, in
+    // the order the `act` last gave each (CAL-1799): its hurt, as `damage` deals it, by the entity
+    // it named where it named one; its heal; and its effects given, as `effect give` gives them,
+    // or taken off. A damage type or effect the server doesn't know does nothing.
+    fn mob_orders_now(mut self, d: usize, id: i32, orders: List<MobOrder>) {
+        for o in orders {
+            match o {
+                MobOrder.Hurt(name, amount, by) => {
+                    let lf = self.living_facts.take() else continue
+                    let kind = lf.damage.id_named(name.copy())
+                    self.living_facts = some(lf)
+                    if kind < 0 { continue }
+                    var dmg = Damage { kind: kind }
+                    var attacker: LootEntity? = none
+                    if let a = by {
+                        // A player playing there, else a mob, gone since or not.
+                        let who = match self.player_slot_in(d, a) {
+                            some(slot) => Picked.Player(slot),
+                            none => Picked.Entity(d, a),
+                        }
+                        let s = self.damage_party(d, who)
+                        dmg.direct = s.id
+                        if let pose = self.picked_pose(who) {
+                            dmg.at = some((pose.x, pose.y, pose.z))
+                        }
+                        dmg.cause = s.id
+                        dmg.player = s.player
+                        dmg.creative = s.creative
+                        dmg.living_cause = s.mob or s.living != none
+                        dmg.mob = s.living
+                        dmg.tamed_by = s.tamed_by
+                        attacker = s.loot.copy()
+                    }
+                    let es = self.take_entities(d)
+                    let (back, _, _) = self.shoot_mob(es, d, id, dmg, amount, attacker, none, false, false, none)
+                    self.put_entities(d, back)
+                    // What it dropped, made and seen now, as `damage` makes it (CAL-692).
+                    self.make_drops(d)
+                },
+                MobOrder.Heal(amount) => {
+                    let lf = self.living_facts.take() else continue
+                    var es = self.take_entities(d)
+                    if let lent = es.list.lend_mob(id) {
+                        var m = lent
+                        m.living.heal(lf, amount)
+                        es.list.give_back_mob(m)
+                    }
+                    self.put_entities(d, es)
+                    self.living_facts = some(lf)
+                },
+                MobOrder.Effect(name, duration, amplifier, flags) => {
+                    let kind = effect_id(name.copy()) else continue
+                    let lf = self.living_facts.take() else continue
+                    var e = ActiveEffect.new(kind, duration, amplifier)
+                    e.now.ambient = flags & 1 != 0
+                    e.now.visible = flags & 2 != 0
+                    e.now.show_icon = flags & 4 != 0
+                    _ = self.effect_entity(d, id, lf, e)
+                    self.living_facts = some(lf)
+                },
+                MobOrder.RemoveEffect(name) => {
+                    let kind = effect_id(name.copy()) else continue
+                    let lf = self.living_facts.take() else continue
+                    _ = self.clear_entity_effects(d, id, lf, some(kind))
+                    self.living_facts = some(lf)
+                },
+                _ => {},
+            }
+        }
     }
 
     // Read only the final command, keeping argument offsets in the original input.

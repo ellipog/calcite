@@ -103,9 +103,24 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 每个游戏刻，提供者会为它声明的每个生物收到两次调用：
 
 - `sense`，op 0，在任何实体移动之前调用，传入该生物的 `EntitySnapshot`。它只读取：它看到的生物是本游戏刻的 `sense` 调用开始时的状态，任何会改变内容的函数都返回 `wrong_phase`。它返回的数据（最多 4 KiB）会交给 `act`。
-- `act`，op 1，在该生物自己的回合开始时调用，传入它此刻的快照，后接 `sense` 返回的数据。它的命令，即 `mob_navigate`、`mob_stop`、`mob_look_at` 以及对该生物自身的 `entity_set_velocity`，在它的 goal 原本运行的时机生效，并且只在调用成功时生效。每种命令只有最后一次生效：最后一次 `mob_navigate` 或 `mob_stop`、最后一次 `mob_look_at` 和最后一次 `entity_set_velocity`。
+- `act`，op 1，在该生物自己的回合开始时调用，传入它此刻的快照，后接 `sense` 返回的数据。下面的命令只在调用成功时生效，并且每种命令只有最后一次生效，所以在一次 `act` 中先调用 `mob_stop` 再调用 `mob_navigate`，算作 `mob_navigate`。
 
 `sense` 失败、被跳过、返回超过 4 KiB，或在那之后死亡的生物，在该游戏刻不会收到 `act`。在两种调用中，`entity_snapshot` 和 `entities_in_box` 都能读取生物，`random_u64` 从插件自己的随机流取值，与原版的随机数分开，因此录制会以相同方式重放。`plugins/overrides.toml` 中的 `[mob_ai]` 可把一种类型指定给某个插件，如 `"minecraft:zombie" = "homing"`。当前使用的插件被禁用时，由下一个声明接管该类型，否则这些生物回到它们原本的 goal。
+
+这些命令都作用于该生物自身：
+
+| 命令 | 作用 | 生效时机 |
+| --- | --- | --- |
+| `mob_navigate` 或 `mob_stop` | 走到某个点，或放弃路径。 | 它的 goal 原本运行的时机。 |
+| `mob_look_at` | 把头转向某个点。 | 它的 goal 原本运行的时机。 |
+| `entity_set_velocity` | 设置它的运动。 | 它的 goal 原本运行的时机。 |
+| `mob_set_target` | 选定一个目标，或放弃目标。它无法攻击的目标，例如创造模式的玩家，会让它没有目标。 | 它的 goal 原本运行的时机。 |
+| `mob_attack` | 像近战 goal 那样攻击一个活着、在攻击范围内且看得见的实体。主机不会在两次攻击之间加冷却。 | 它的 goal 原本运行的时机。 |
+| `entity_damage` | 像 `/damage` 那样伤害它，给出攻击者时算作该攻击者造成。 | 调用返回时。 |
+| `entity_heal` | 治疗它。 | 调用返回时。 |
+| `entity_add_effect` 或 `entity_remove_effect` | 像 `/effect give` 那样给它一个效果，或移除一个效果。每种效果各算一种命令。 | 调用返回时。 |
+
+在调用返回时生效的命令，按它们各自最后一次调用的顺序生效。目标或攻击者是本区域中的生物或玩家：在其他区域的返回 `out_of_region`，已经不在的返回 `stale_handle`，把生物自身作为目标返回 `bad_argument`。
 
 ## 提供者 {#providers}
 

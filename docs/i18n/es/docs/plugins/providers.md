@@ -103,9 +103,24 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 En cada tick el proveedor recibe dos llamadas por cada mob que reclama:
 
 - `sense`, op 0, antes de que se mueva ninguna entidad, con el `EntitySnapshot` del mob. Solo lee: los mobs que ve están como estaban cuando empezaron las llamadas `sense` del tick, y las funciones que cambian algo devuelven `wrong_phase`. Lo que devuelve, hasta 4 KiB, se pasa a `act`.
-- `act`, op 1, al comienzo del turno del propio mob, con su snapshot tal como está entonces, seguido de lo que devolvió `sense`. Sus órdenes, `mob_navigate`, `mob_stop`, `mob_look_at` y `entity_set_velocity` sobre el propio mob, se aplican donde se habrían ejecutado sus metas, y solo si la llamada tiene éxito. Solo cuenta la última de cada tipo: el último `mob_navigate` o `mob_stop`, el último `mob_look_at` y el último `entity_set_velocity`.
+- `act`, op 1, al comienzo del turno del propio mob, con su snapshot tal como está entonces, seguido de lo que devolvió `sense`. Sus órdenes, abajo, solo se aplican si la llamada tiene éxito, y solo cuenta la última de cada tipo, así que un `mob_stop` seguido de un `mob_navigate` en un mismo `act` cuenta como el `mob_navigate`.
 
 Un mob cuyo `sense` falla, se omite o devuelve más de 4 KiB, o que muere después, no recibe `act` en ese tick. En ambas llamadas `entity_snapshot` y `entities_in_box` leen mobs, y `random_u64` saca valores de un flujo propio del plugin, aparte de los aleatorios de vanilla, así que una grabación se reproduce igual. `[mob_ai]` en `plugins/overrides.toml` fija un tipo a un plugin, como `"minecraft:zombie" = "homing"`. Cuando se desactiva el plugin en uso, la siguiente reclamación se queda con el tipo, o sus mobs vuelven a sus metas.
+
+Las órdenes, todas sobre el propio mob:
+
+| Orden | Hace | Se aplica |
+| --- | --- | --- |
+| `mob_navigate` o `mob_stop` | Camina hasta un punto, o abandona su ruta. | Donde se habrían ejecutado sus metas. |
+| `mob_look_at` | Gira la cabeza hacia un punto. | Donde se habrían ejecutado sus metas. |
+| `entity_set_velocity` | Fija su movimiento. | Donde se habrían ejecutado sus metas. |
+| `mob_set_target` | Toma un objetivo, o lo suelta. Un objetivo al que no puede atacar, como un jugador en modo creativo, lo deja sin ninguno. | Donde se habrían ejecutado sus metas. |
+| `mob_attack` | Golpea a una entidad viva, a su alcance y a la vista, como hace una meta cuerpo a cuerpo. El host no añade espera entre golpes. | Donde se habrían ejecutado sus metas. |
+| `entity_damage` | Lo daña como hace `/damage`, por el atacante si se indica uno. | Al volver la llamada. |
+| `entity_heal` | Lo cura. | Al volver la llamada. |
+| `entity_add_effect` o `entity_remove_effect` | Le da un efecto como hace `/effect give`, o se lo quita. Cada efecto es un tipo propio. | Al volver la llamada. |
+
+Las órdenes que se aplican al volver la llamada van en el orden de sus últimas llamadas. Un objetivo o atacante es un mob o jugador de la región: uno de otra región da `out_of_region`, uno que ya no está da `stale_handle`, y el propio mob como objetivo da `bad_argument`.
 
 ## Proveedores {#providers}
 

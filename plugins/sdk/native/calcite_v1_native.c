@@ -1231,4 +1231,28 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
     return t->mob_look_at(t->host, ctx, entity, at_ptr, at_len);
 }
 
+int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 150u || (size_t)t->struct_size < offsetof(CalciteHostV1, mob_set_target) + sizeof(t->mob_set_target) || t->mob_set_target == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->mob_set_target(t->host, ctx, entity, target);
+}
+
+int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 151u || (size_t)t->struct_size < offsetof(CalciteHostV1, mob_attack) + sizeof(t->mob_attack) || t->mob_attack == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->mob_attack(t->host, ctx, entity, target);
+}
+
+int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 152u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_remove_effect) + sizeof(t->entity_remove_effect) || t->entity_remove_effect == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_remove_effect(t->host, ctx, entity, effect);
+}
+
 #endif

@@ -103,9 +103,24 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 Each tick the provider gets two calls for every mob it claims:
 
 - `sense`, op 0, before any entity moves, with the mob's `EntitySnapshot`. It only reads: the mobs it sees are as they were when the tick's `sense` calls began, and functions that change something return `wrong_phase`. What it returns, up to 4 KiB, is handed to `act`.
-- `act`, op 1, at the start of the mob's own turn, with its snapshot as it is then, followed by what `sense` returned. Its orders, `mob_navigate`, `mob_stop`, `mob_look_at` and `entity_set_velocity` on the mob itself, apply where its goals would have run, and only if the call succeeds. Only the last of each kind counts: the last `mob_navigate` or `mob_stop`, the last `mob_look_at` and the last `entity_set_velocity`.
+- `act`, op 1, at the start of the mob's own turn, with its snapshot as it is then, followed by what `sense` returned. Its orders, below, apply only if the call succeeds, and only the last of each kind counts, so a `mob_stop` followed by a `mob_navigate` in one `act` counts as the `mob_navigate`.
 
 A mob whose `sense` fails, is skipped or returns more than 4 KiB, or that dies after it, gets no `act` that tick. In both calls `entity_snapshot` and `entities_in_box` read mobs, and `random_u64` draws from a stream of the plugin's own, apart from vanilla's randoms, so a recording replays the same. `[mob_ai]` in `plugins/overrides.toml` pins a type to a plugin, as `"minecraft:zombie" = "homing"`. When the plugin in use is disabled, the next claim takes the type over, or its mobs go back to their goals.
+
+The orders, all on the mob itself:
+
+| Order | Does | Applies |
+| --- | --- | --- |
+| `mob_navigate` or `mob_stop` | Walks to a point, or drops its path. | Where its goals would run. |
+| `mob_look_at` | Turns its head toward a point. | Where its goals would run. |
+| `entity_set_velocity` | Sets its motion. | Where its goals would run. |
+| `mob_set_target` | Takes up a target, or drops it. A target it can't attack, such as a player in creative mode, leaves it with none. | Where its goals would run. |
+| `mob_attack` | Hits an entity that is alive, within its reach and in sight, as a melee goal does. The host adds no cooldown between hits. | Where its goals would run. |
+| `entity_damage` | Hurts it as `/damage` does, by the attacker if one is given. | As the call returns. |
+| `entity_heal` | Heals it. | As the call returns. |
+| `entity_add_effect` or `entity_remove_effect` | Gives it an effect as `/effect give` does, or takes one off. Each effect is its own kind. | As the call returns. |
+
+Orders that apply as the call returns go in the order of their last calls. A target or attacker is a mob or player in the region: one in another region is `out_of_region`, one that's gone is `stale_handle`, and the mob itself as a target is `bad_argument`.
 
 ## Providers
 

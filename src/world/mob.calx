@@ -655,27 +655,72 @@ pub enum MobOrder {
     LookAt(f64, f64, f64)
     /// Its motion, `setDeltaMovement`.
     Velocity(f64, f64, f64)
+    /// Take up the mob or player with this entity ID as its target, or drop its target,
+    /// `setTarget`, as a target goal does (CAL-1799).
+    Target(i32?)
+    /// Hit the mob or player with this entity ID where it reaches and sees them, as a melee goal's
+    /// `checkAndPerformAttack` does (CAL-1799).
+    Attack(i32)
+    /// Be hurt by an amount of the damage type named, by the entity with this ID where there's
+    /// one, `hurtServer`, as `damage` deals it (CAL-1799).
+    Hurt(String, f32, i32?)
+    /// Heal by an amount, `heal` (CAL-1799).
+    Heal(f32)
+    /// Take the effect named for a duration at an amplifier, with flags 1 ambient, 2 particles
+    /// and 4 icon, `addEffect`, as `effect give` gives it (CAL-1799).
+    Effect(String, i32, i32, u32)
+    /// Lose its effect of the kind named, `removeEffect` (CAL-1799).
+    RemoveEffect(String)
 }
 
 impl MobOrder {
-    // What it sets: 0 the mob's path, 1 where it looks, 2 its motion.
+    // What it sets: 0 the mob's path, 1 where it looks, 2 its motion, 3 its target, 4 its hit,
+    // 5 its hurt, 6 its heal, 7 one of its effects, which `effect` names.
     fn control(self) -> i32 {
         return match self {
             MobOrder.Navigate(_, _, _, _) => 0,
             MobOrder.Stop => 0,
             MobOrder.LookAt(_, _, _) => 1,
             MobOrder.Velocity(_, _, _) => 2,
+            MobOrder.Target(_) => 3,
+            MobOrder.Attack(_) => 4,
+            MobOrder.Hurt(_, _, _) => 5,
+            MobOrder.Heal(_) => 6,
+            MobOrder.Effect(_, _, _, _) => 7,
+            MobOrder.RemoveEffect(_) => 7,
         }
+    }
+
+    // The effect it gives or takes off, none for another order.
+    fn effect(self) -> String? {
+        return match self {
+            MobOrder.Effect(name, _, _, _) => some(name.copy()),
+            MobOrder.RemoveEffect(name) => some(name.copy()),
+            _ => none,
+        }
+    }
+
+    /// Whether it changes the mob as its `act` returns, its hurt, heal and effects, not where its
+    /// goals would run (CAL-1799).
+    pub fn at_once(self) -> bool {
+        return self.control() >= 5
     }
 }
 
 /// Adds `order` to an `act`'s `orders` in place of the one there for the same thing, so each
-/// mob follows at most three a tick, one path search at most, however many calls its `act` made.
-/// The three set apart things, so their order doesn't matter (CAL-1568).
+/// mob follows one of each kind a tick, one path search at most, however many calls its `act`
+/// made, and one change to each of its effects (CAL-1568, CAL-1799).
 pub fn queue_order(orders: mut List<MobOrder>, order: own MobOrder) {
     let control = order.control()
-    orders.retain(|o| o.control() != control)
-    orders.push(order)
+    let effect = order.effect()
+    var kept = List<MobOrder>()
+    for o in orders {
+        if o.control() != control or o.effect() != effect {
+            kept.push(o.copy())
+        }
+    }
+    kept.push(order)
+    orders = kept
 }
 
 /// Whether a plugin's `mob_ai` can claim the species: one whose AI is its goals, not a brain's
@@ -4377,7 +4422,8 @@ impl Mob {
         if (self.zombie_class() and self.species != ZOMBIFIED_PIGLIN) or self.species == ENDERMAN or self.guardian_kind() or illager_kind(self.species) or self.species == RAVAGER or self.species == WITCH or self.species == VEX or self.species == IRON_GOLEM or self.species == SNOW_GOLEM or self.species == WITHER_BOSS or self.species == WOLF or self.species == OCELOT or self.species == CAT or self.species == RABBIT or self.species == CREEPER or self.species == SPIDER or self.species == CAVE_SPIDER or self.species == FOX or self.species == POLAR_BEAR or llama_kind(self.species) or self.species == PANDA or self.species == PUFFERFISH or squid_kind(self.species) or self.species == DOLPHIN or self.species == WANDERING_TRADER or self.species == STRIDER or (self.species == PHANTOM and self.phantom.swoop) or self.skeletal() or self.seeks_golems or (self.species == SHULKER and self.team != none) {
             return true
         }
-        return self.target != none or self.living.hurt_by_mob != none or self.goals.ranged_target() != none
+        // One a plugin's `mob_ai` told to target or attack another (CAL-1799).
+        return self.target != none or self.living.hurt_by_mob != none or self.goals.ranged_target() != none or not self.ordered_prey().is_empty()
     }
 
     /// Whether `Entities.prey_near` can skip building a `Follower` for a mob of `species` for
@@ -4469,6 +4515,7 @@ impl Mob {
         }
         self.goals.push_pinned_prey(mut out)
         self.targets.push_pinned_prey(mut out)
+        out.extend(self.ordered_prey())
         return out
     }
 
@@ -23318,7 +23365,7 @@ impl Mob {
         // where its `act` failed or didn't run (CAL-1568).
         if self.ai_claimed {
             let orders = self.ai_orders.take() ?? List<MobOrder>()
-            self.follow_orders(orders, lf, f, m, blocks, mut cache, min_y)
+            self.follow_orders(orders, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
             self.thought = true
             return
         }
@@ -23329,9 +23376,10 @@ impl Mob {
         self.thought = true
     }
 
-    // The orders a plugin's `act` gave it, the last of each kind, with the navigation and controls
-    // its goals would use (CAL-1568).
-    fn follow_orders<B: CollisionBlocks + MobLight + NavLevel>(mut self, orders: List<MobOrder>, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32) {
+    // The orders a plugin's `act` gave it, the last of each kind, with the navigation, controls,
+    // targeting and attack its goals would use (CAL-1568, CAL-1799). Its hurt, heal and effects
+    // its level gave it as the `act` returned.
+    fn follow_orders<B: CollisionBlocks + MobLight + NavLevel>(mut self, orders: List<MobOrder>, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) {
         for order in orders {
             match order {
                 MobOrder.Navigate(x, y, z, speed) => {
@@ -23346,8 +23394,44 @@ impl Mob {
                     self.living.body.vy = y
                     self.living.body.vz = z
                 },
+                MobOrder.Target(id) => self.set_target(id, players),
+                MobOrder.Attack(id) => {
+                    // As `MeleeAttackGoal.canContinueToUse` keeps its target: alive and, a
+                    // player, in neither creative nor spectator mode.
+                    if let p = self.followed(players, id) {
+                        if not (p.dead or p.creative or p.spectator) {
+                            let me = self.looker()
+                            if self.within_melee(p) and sees_player(m, f, blocks, mut self.sensing, me, p) {
+                                let heard = sounds.len()
+                                self.melee_strike(p, heard, mut sounds)
+                            }
+                        }
+                    }
+                },
+                MobOrder.Hurt(_, _, _) => {},
+                MobOrder.Heal(_) => {},
+                MobOrder.Effect(_, _, _, _) => {},
+                MobOrder.RemoveEffect(_) => {},
             }
         }
+    }
+
+    /// The entities a plugin's `mob_ai` `act` told it to target or attack this tick, which its
+    /// level keeps among its prey wherever they are (CAL-1799).
+    pub fn ordered_prey(self) -> List<i32> {
+        var out = List<i32>()
+        if let orders = self.ai_orders {
+            for o in orders {
+                match o {
+                    MobOrder.Target(t) => {
+                        if let id = t { out.push(id) }
+                    },
+                    MobOrder.Attack(id) => out.push(id),
+                    _ => {},
+                }
+            }
+        }
+        return out
     }
 
     // The rest of `serverAiStep`, after its goals and the hit its level dealt there, as vanilla's
@@ -28131,29 +28215,7 @@ impl Mob {
                     }
                 } else if g.until_attack <= 0 and self.within_melee(p) and sees_player(m, f, blocks, mut self.sensing, me, p) {
                     g.until_attack = g.attack_interval
-                    // A fox's no swing, `FoxMeleeAttackGoal.checkAndPerformAttack` (CAL-201).
-                    if self.species != FOX {
-                        self.swing_for_attack(heard)
-                    }
-                    if self.species != CREEPER {
-                        // A creeper's `doHurtTarget` does nothing.
-                        if self.species == RAVAGER {
-                            // `Ravager.doHurtTarget`: still for 10 ticks; its level shows the
-                            // attack and sounds it (CAL-200).
-                            self.attack_tick = 10
-                        }
-                        if self.species == PANDA and self.panda_variant() != GENE_AGGRESSIVE {
-                            // `Panda.doHurtTarget`: one that isn't aggressive has bitten
-                            // (CAL-201).
-                            self.panda.did_bite = true
-                        }
-                        let (ax, ay, az) = (self.living.body.x, self.living.body.y, self.living.body.z)
-                        self.living.show(Shown.Attack((p.id, ax, ay, az)), heard)
-                    }
-                    if self.species == FOX {
-                        // Its bite heard after (CAL-201).
-                        self.living.play(mut sounds, String("entity.fox.bite"), 1.0f32, 1.0f32)
-                    }
+                    self.melee_strike(p, heard, mut sounds)
                 }
             }
             if g.zombie {
@@ -29369,6 +29431,34 @@ impl Mob {
             _ = self.move_to(lf, f, m, blocks, mut cache, min_y, g.x, g.y, g.z, g.speed)
         }
         return false
+    }
+
+    // A melee goal's hit on `p`, `checkAndPerformAttack` past its checks and cooldown (CAL-159):
+    // its swing, but a fox's (CAL-201), then `doHurtTarget`, which its level deals, its sounds
+    // after those from `heard` on.
+    fn melee_strike(mut self, p: Follower, heard: usize, sounds: mut List<EntitySound>) {
+        // A fox's no swing, `FoxMeleeAttackGoal.checkAndPerformAttack` (CAL-201).
+        if self.species != FOX {
+            self.swing_for_attack(heard)
+        }
+        if self.species != CREEPER {
+            // A creeper's `doHurtTarget` does nothing.
+            if self.species == RAVAGER {
+                // `Ravager.doHurtTarget`: still for 10 ticks; its level shows the attack and sounds
+                // it (CAL-200).
+                self.attack_tick = 10
+            }
+            if self.species == PANDA and self.panda_variant() != GENE_AGGRESSIVE {
+                // `Panda.doHurtTarget`: one that isn't aggressive has bitten (CAL-201).
+                self.panda.did_bite = true
+            }
+            let (ax, ay, az) = (self.living.body.x, self.living.body.y, self.living.body.z)
+            self.living.show(Shown.Attack((p.id, ax, ay, az)), heard)
+        }
+        if self.species == FOX {
+            // Its bite heard after (CAL-201).
+            self.living.play(mut sounds, String("entity.fox.bite"), 1.0f32, 1.0f32)
+        }
     }
 
     // `isWithinMeleeAttackRange` of the player `p` (CAL-159), `melee_reaches`, against their

@@ -28,7 +28,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-The host finds players' entities through `player_entity`, and mobs only in a [mob AI provider's](providers.md#mob-ai) calls. Besides `entity_snapshot`, those calls also have `entities_in_box`, and `act` has `entity_set_velocity` for its own mob. The rest return `unsupported`.
+The host finds players' entities through `player_entity`, and mobs only in a [mob AI provider's](providers.md#mob-ai) calls. Besides `entity_snapshot`, those calls also have `entities_in_box`, and `act` has `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect` and `entity_remove_effect` for its own mob. The rest return `unsupported`.
 
 ## Snapshots
 
@@ -57,12 +57,13 @@ It fails with `stale_handle` for an entity it can't find, and `out_of_region` fo
 | `entity_remove(entity)` | Removes the entity without killing it, so it drops nothing. Needs `world_write`. | `unsupported`. |
 | `entity_teleport(entity, to)` | Moves the entity to a `Location`, handing it over to another region if the destination is there. Needs `world_write`. | `unsupported`. |
 | `entity_set_velocity(entity, velocity)` | Sets the motion, in blocks per tick. Needs `world_write`. Only for the acting mob in a mob AI provider's `act`, applied with its other orders. | `unsupported` elsewhere. |
-| `entity_damage(entity, amount, source, attacker)` | Damages the entity by vanilla's rules and any combat provider. `source` is a damage type, `attacker` an entity or none. Needs `world_write`. | `unsupported`. |
-| `entity_heal(entity, amount)` | Heals a living entity, up to its maximum health. Needs `world_write`. | `unsupported`. |
-| `entity_add_effect(entity, effect, duration, amplifier, flags)` | Gives a living entity a mob effect for `duration` ticks (-1 for ever). `flags`: 1 ambient, 2 show particles, 4 show icon. Needs `world_write`. | `unsupported`. |
+| `entity_damage(entity, amount, source, attacker)` | Damages the entity by vanilla's rules and any combat provider, as `/damage` does. `source` is a damage type, `attacker` an entity or none. Needs `world_write`. Only for the acting mob in a mob AI provider's `act`, applied as the call returns, with `attacker` a mob or player in its region or the mob itself. | `bad_argument` for an amount below 0 or not finite, or a `source` that isn't a damage type; `stale_handle` or `out_of_region` for the attacker; `unsupported` elsewhere. |
+| `entity_heal(entity, amount)` | Heals a living entity, up to its maximum health. Needs `world_write`. Only for the acting mob in a mob AI provider's `act`, applied as the call returns. | `bad_argument` for an amount below 0 or not finite; `unsupported` elsewhere. |
+| `entity_add_effect(entity, effect, duration, amplifier, flags)` | Gives a living entity a mob effect for `duration` ticks (-1 for ever), as `/effect give` does. `flags`: 1 ambient, 2 show particles, 4 show icon. Needs `world_write`. Only for the acting mob in a mob AI provider's `act`, applied as the call returns. | `bad_argument` for an `effect` that isn't a mob effect, a `duration` of 0 or below -1, an `amplifier` outside 0 to 255 or other `flags` bits; `unsupported` elsewhere. |
+| `entity_remove_effect(entity, effect)` | Takes a mob effect off a living entity. Needs `world_write`. Only for the acting mob in a mob AI provider's `act`, applied as the call returns. | `bad_argument` for an `effect` that isn't a mob effect; `unsupported` elsewhere. |
 | `entity_nbt_read(entity)` | The entity's NBT, as `/data get entity` shows it. | `unsupported`. |
 | `entity_nbt_merge(entity, nbt)` | Merges NBT into the entity, as `/data merge entity` does. Needs `world_write`. | `unsupported`. |
 
-Not in the host yet: `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_read`, `entity_nbt_merge`. They return `unsupported`.
+Not in the host yet: `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_nbt_read`, `entity_nbt_merge`. They return `unsupported`.
 
 Reference: [entity](api/entity.md).

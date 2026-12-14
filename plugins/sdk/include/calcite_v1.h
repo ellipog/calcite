@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 150u
+#define CALCITE_V1_FN_COUNT 153u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -719,6 +719,9 @@ typedef struct CalciteHostV1 {
     int32_t (*mob_navigate)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len, double speed);
     int32_t (*mob_stop)(void* host, uint64_t ctx, uint64_t entity);
     int32_t (*mob_look_at)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
+    int32_t (*mob_set_target)(void* host, uint64_t ctx, uint64_t entity, uint64_t target);
+    int32_t (*mob_attack)(void* host, uint64_t ctx, uint64_t entity, uint64_t target);
+    int32_t (*entity_remove_effect)(void* host, uint64_t ctx, uint64_t entity, uint64_t effect);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -836,11 +839,20 @@ CALCITE_V1_IMPORT("entity_teleport") int32_t calcite_v1_entity_teleport(uint64_t
  * orders before it moves. Elsewhere it returns `unsupported`. (ID 44)
  */
 CALCITE_V1_IMPORT("entity_set_velocity") int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
-/* Damages an entity, running vanilla's damage rules and any combat provider. (ID 45) */
+/* Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s
+ * `act` for the acting mob, applied as the call returns, as `/damage` deals it. Returns
+ * `wrong_phase` in `sense` and `unsupported` elsewhere. (ID 45)
+ */
 CALCITE_V1_IMPORT("entity_damage") int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
-/* Heals a living entity, capped at its maximum health. (ID 46) */
+/* Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the acting
+ * mob, applied as the call returns. Returns `wrong_phase` in `sense` and `unsupported` elsewhere.
+ * (ID 46)
+ */
 CALCITE_V1_IMPORT("entity_heal") int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
-/* Gives a living entity a mob effect. (ID 47) */
+/* Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied as
+ * the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense` and `unsupported`
+ * elsewhere. (ID 47)
+ */
 CALCITE_V1_IMPORT("entity_add_effect") int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
 /* An entity's full NBT, as `/data get entity` shows it. (ID 48) */
 CALCITE_V1_IMPORT("entity_nbt_read") int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -1128,6 +1140,23 @@ CALCITE_V1_IMPORT("mob_stop") int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t
  * Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob. (ID 149)
  */
 CALCITE_V1_IMPORT("mob_look_at") int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
+/* Orders the acting mob in `mob_ai`'s `act` to take up a target, as a target goal does, or to drop
+ * the one it has. A target it can't attack, such as a dead mob or a player in creative or
+ * spectator mode, leaves it with none. Returns `wrong_phase` in `sense` and `denied` elsewhere or
+ * for another mob. (ID 150)
+ */
+CALCITE_V1_IMPORT("mob_set_target") int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target);
+/* Orders the acting mob in `mob_ai`'s `act` to hit an entity, as a melee goal does: when it
+ * thinks, if the entity is alive, within its reach and in its sight, it swings and deals its
+ * attack. A dead entity or a player in creative or spectator mode isn't hit. Nothing paces the
+ * hits, so the plugin sets the cooldown. Returns `wrong_phase` in `sense` and `denied` elsewhere
+ * or for another mob. (ID 151)
+ */
+CALCITE_V1_IMPORT("mob_attack") int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
+/* Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied
+ * as the call returns. Returns `wrong_phase` in `sense` and `unsupported` elsewhere. (ID 152)
+ */
+CALCITE_V1_IMPORT("entity_remove_effect") int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

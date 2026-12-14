@@ -106,7 +106,7 @@ Returns 0 on success.
 
 ## entity_damage
 
-Damages an entity, running vanilla's damage rules and any combat provider.
+Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/damage` deals it. Returns `wrong_phase` in `sense` and `unsupported` elsewhere.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -119,15 +119,15 @@ int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, ui
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `amount` | `f32` | The damage, before armor. |
+| `amount` | `f32` | The damage, before armor: finite and at least 0. |
 | `source` | [`handle:registry_entry`](README.md#handles) | The damage type. |
-| `attacker` | [`handle:entity`](README.md#handles) | The attacking entity, or null. May be the null handle. |
+| `attacker` | [`handle:entity`](README.md#handles) | The attacking entity, in this region, or null. May be the null handle. |
 
 Returns 0 on success.
 
 ## entity_heal
 
-Heals a living entity, capped at its maximum health.
+Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and `unsupported` elsewhere.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -140,13 +140,13 @@ int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `amount` | `f32` | Health points. |
+| `amount` | `f32` | Health points, finite and at least 0. |
 
 Returns 0 on success.
 
 ## entity_add_effect
 
-Gives a living entity a mob effect.
+Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense` and `unsupported` elsewhere.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -160,9 +160,9 @@ int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t eff
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
 | `effect` | [`handle:registry_entry`](README.md#handles) | The mob effect. |
-| `duration` | `i32` | Ticks, or -1 for infinite. |
-| `amplifier` | `i32` | The level minus one. |
-| `flags` | `u32` | Bits: 1 ambient, 2 show particles, 4 show icon. |
+| `duration` | `i32` | Ticks, at least 1, or -1 for infinite. |
+| `amplifier` | `i32` | The level minus one, from 0 to 255. |
+| `flags` | `u32` | Bits: 1 ambient, 2 show particles, 4 show icon. No other bits. |
 
 Returns 0 on success.
 
@@ -276,5 +276,62 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
 | `at` | [`layout:Vec3`](types.md#vec3) | The point: finite, within 30,000,000 blocks across and 20,000,000 up or down. |
+
+Returns 0 on success.
+
+## mob_set_target
+
+Orders the acting mob in `mob_ai`'s `act` to take up a target, as a target goal does, or to drop the one it has. A target it can't attack, such as a dead mob or a player in creative or spectator mode, leaves it with none. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 150 | 1.0 | region | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the acting mob, or null for none. May be the null handle. |
+
+Returns 0 on success.
+
+## mob_attack
+
+Orders the acting mob in `mob_ai`'s `act` to hit an entity, as a melee goal does: when it thinks, if the entity is alive, within its reach and in its sight, it swings and deals its attack. A dead entity or a player in creative or spectator mode isn't hit. Nothing paces the hits, so the plugin sets the cooldown. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 151 | 1.0 | region | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the acting mob. |
+
+Returns 0 on success.
+
+## entity_remove_effect
+
+Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and `unsupported` elsewhere.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 152 | 1.0 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | The mob effect. |
 
 Returns 0 on success.

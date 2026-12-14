@@ -295,6 +295,119 @@ fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
 }
 "#
 
+// Claims the zombie's AI (CAL-1799). Its `sense` checks that targeting, attacks, damage, healing
+// and effects return `wrong_phase` and hands `act` the first other mob around. Its `act` checks
+// what those calls refuse, then has the zombie target, chase and hit that mob while it lives,
+// hurts itself by 2 at full health with that mob as the attacker and heals 2 otherwise, and
+// glows every other tick. It logs its health, whether it glowed and the other mob's health.
+const BRAWLER: str = #"
+import calcite.abi
+import calcite.{BlockBox, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, REGISTRY_DAMAGE_TYPE, REGISTRY_MOB_EFFECT, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, Vec3}
+import std.bytes.{put_u64_le, u32_le, u64_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut h)
+}
+
+fn entry(ctx: u64, registry: u32, name: str) -> u64 {
+    var h = 0u64
+    if abi.id_resolve(ctx, registry, String(name), mut h) != STATUS_OK { return 0 }
+    return h
+}
+
+// The first mob around `me` that isn't it, 0 for none.
+fn other_near(ctx: u64, me: EntitySnapshot) -> u64 {
+    var world = 0u64
+    if abi.world_by_name(ctx, String("minecraft:overworld"), mut world) != STATUS_OK { return 0 }
+    let (x, y, z) = (i32.saturate(me.x.floor()), i32.saturate(me.y.floor()), i32.saturate(me.z.floor()))
+    let box = BlockBox { min_x: x - 12, min_y: y - 4, min_z: z - 12, max_x: x + 12, max_y: y + 4, max_z: z + 12 }
+    var found = List<u8>()
+    if abi.entities_in_box(ctx, world, box.encode(), mut found) < 0 { return 0 }
+    let seen = EntitySnapshot.decode_all(found) else return 0
+    for s in seen {
+        if s.entity != me.entity and s.flags & 128 == 0 { return s.entity }
+    }
+    return 0
+}
+
+fn sense(ctx: u64, me: EntitySnapshot, generic: u64, glowing: u64) -> i32 {
+    let other = other_near(ctx, me)
+    if abi.mob_set_target(ctx, me.entity, 0) != STATUS_WRONG_PHASE { return -70 }
+    if other != 0 and abi.mob_attack(ctx, me.entity, other) != STATUS_WRONG_PHASE { return -71 }
+    if abi.entity_damage(ctx, me.entity, 1.0f32, generic, 0) != STATUS_WRONG_PHASE { return -72 }
+    if abi.entity_heal(ctx, me.entity, 1.0f32) != STATUS_WRONG_PHASE { return -73 }
+    if abi.entity_add_effect(ctx, me.entity, glowing, 20, 0, 0) != STATUS_WRONG_PHASE { return -74 }
+    if abi.entity_remove_effect(ctx, me.entity, glowing) != STATUS_WRONG_PHASE { return -75 }
+    var state = List<u8>()
+    put_u64_le(mut state, other)
+    if abi.invocation_output(ctx, state) != STATUS_OK { return -76 }
+    return 0
+}
+
+fn act(ctx: u64, me: EntitySnapshot, input: List<u8>, generic: u64, glowing: u64) -> i32 {
+    let at = 4 + ENTITY_SNAPSHOT_SIZE
+    if input.len() != at + 8 { return -80 }
+    let other = u64_le(input, at)
+    if abi.mob_set_target(ctx, me.entity, me.entity) != STATUS_BAD_ARGUMENT { return -81 }
+    if abi.mob_attack(ctx, me.entity, me.entity) != STATUS_BAD_ARGUMENT { return -82 }
+    // The same kind of handle as the mob's own, for an entity no mob in the world has.
+    if abi.mob_attack(ctx, me.entity, me.entity + 1000000) != STATUS_STALE_HANDLE { return -83 }
+    if abi.entity_damage(ctx, me.entity, 0.0f32 / 0.0f32, generic, 0) != STATUS_BAD_ARGUMENT { return -84 }
+    if abi.entity_damage(ctx, me.entity, 1.0f32, glowing, 0) != STATUS_BAD_ARGUMENT { return -85 }
+    if abi.entity_heal(ctx, me.entity, -1.0f32) != STATUS_BAD_ARGUMENT { return -86 }
+    if abi.entity_add_effect(ctx, me.entity, glowing, 0, 0, 0) != STATUS_BAD_ARGUMENT { return -87 }
+    if abi.entity_add_effect(ctx, me.entity, glowing, 20, 0, 8) != STATUS_BAD_ARGUMENT { return -88 }
+    if abi.entity_remove_effect(ctx, me.entity, generic) != STATUS_BAD_ARGUMENT { return -89 }
+    // A flood, each replaced by the last of its kind below.
+    for _ in 0..100 {
+        if abi.mob_set_target(ctx, me.entity, 0) != STATUS_OK { return -90 }
+        if abi.entity_add_effect(ctx, me.entity, glowing, 1, 3, 0) != STATUS_OK { return -91 }
+    }
+    if me.flags & 8 != 0 {
+        // The zombie the test sets on fire kills itself, and the heal after comes too late.
+        if abi.entity_damage(ctx, me.entity, 1000.0f32, generic, 0) != STATUS_OK { return -100 }
+        if abi.entity_heal(ctx, me.entity, 5.0f32) != STATUS_OK { return -101 }
+        return abi.log(ctx, LOG_LEVEL_INFO, "doomed")
+    }
+    var health = -1
+    if other != 0 {
+        if abi.entity_heal(ctx, other, 1.0f32) != STATUS_DENIED { return -92 }
+        if abi.entity_damage(ctx, other, 1.0f32, generic, 0) != STATUS_DENIED { return -93 }
+        var snap = List<u8>()
+        if abi.entity_snapshot(ctx, other, mut snap) < 0 or snap.len() != ENTITY_SNAPSHOT_SIZE { return -94 }
+        let them = EntitySnapshot.read(snap, 0)
+        health = i32.saturate(f64(them.health))
+        if them.health > 0.0f32 {
+            if abi.mob_set_target(ctx, me.entity, other) != STATUS_OK { return -95 }
+            if abi.mob_navigate(ctx, me.entity, Vec3 { x: them.x, y: them.y, z: them.z }.encode(), 1.0) != STATUS_OK { return -96 }
+            if abi.mob_attack(ctx, me.entity, other) != STATUS_OK { return -97 }
+        }
+    }
+    let glowed = me.flags & 32 != 0
+    let glow = if glowed { abi.entity_remove_effect(ctx, me.entity, glowing) } else { abi.entity_add_effect(ctx, me.entity, glowing, -1, 0, 6) }
+    if glow != STATUS_OK { return -98 }
+    let change = if me.health >= 20.0f32 { abi.entity_damage(ctx, me.entity, 2.0f32, generic, other) } else { abi.entity_heal(ctx, me.entity, 2.0f32) }
+    if change != STATUS_OK { return -99 }
+    return abi.log(ctx, LOG_LEVEL_INFO, "{i32.saturate(f64(me.health))} {glowed} {health}")
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -65 }
+    let me = EntitySnapshot.read(input, 4)
+    let generic = entry(ctx, REGISTRY_DAMAGE_TYPE, "minecraft:generic")
+    let glowing = entry(ctx, REGISTRY_MOB_EFFECT, "minecraft:glowing")
+    if generic == 0 or glowing == 0 { return -66 }
+    let op = u32_le(input, 0)
+    if op == PROVIDER_MOB_AI_OP_SENSE { return sense(ctx, me, generic, glowing) }
+    if op == PROVIDER_MOB_AI_OP_ACT { return act(ctx, me, input, generic, glowing) }
+    return -67
+}
+"#
+
 // Where the herd walks its zombies.
 const GOAL_X: f64 = 9.5
 const GOAL_Z: f64 = 2.5
@@ -339,7 +452,8 @@ fn build_all(dir: String, calx: String, plugins: String) {
     copy_dir_all(join(plugins.copy(), "calm"), faulty.copy())!
     build(dir.copy(), calx.copy(), "faulty", "faulty", source(RIVAL, [("@PRIORITY@", "5"), ("@RESULT@", "-1")]), faulty)
     build(dir.copy(), calx.copy(), "limits", "limits", String(LIMITS), join(plugins.copy(), "limits"))
-    build(dir, calx, "mortal", "mortal", String(MORTAL), join(plugins, "mortal"))
+    build(dir.copy(), calx.copy(), "mortal", "mortal", String(MORTAL), join(plugins.copy(), "mortal"))
+    build(dir, calx, "brawler", "brawler", String(BRAWLER), join(plugins, "brawler"))
 }
 
 // Every species with a brain is one no plugin may claim, and the only others are the dragon,
@@ -373,6 +487,28 @@ fn queued() {
     queue_order(mut orders, MobOrder.Navigate(9.5, -60.0, 2.5, 1.0))
     queue_order(mut orders, MobOrder.Velocity(0.1, 0.0, 0.0))
     assert(orders == [MobOrder.LookAt(999.0, -58.5, 0.5), MobOrder.Navigate(9.5, -60.0, 2.5, 1.0), MobOrder.Velocity(0.1, 0.0, 0.0)], "queued again: {orders}")
+    // A target, a hit, a hurt and a heal are kinds of their own, and so is each effect, given or
+    // taken off; only the hurt, heal and effects change the mob as the `act` returns (CAL-1799).
+    let glowing = String("minecraft:glowing")
+    let speed = String("minecraft:speed")
+    let generic = String("minecraft:generic")
+    var fight = List<MobOrder>()
+    queue_order(mut fight, MobOrder.Effect(glowing.copy(), 20, 0, 6))
+    queue_order(mut fight, MobOrder.Target(some(7)))
+    queue_order(mut fight, MobOrder.Effect(speed.copy(), 20, 1, 6))
+    queue_order(mut fight, MobOrder.Hurt(generic.copy(), 2.0f32, none))
+    queue_order(mut fight, MobOrder.Attack(7))
+    queue_order(mut fight, MobOrder.Heal(1.0f32))
+    queue_order(mut fight, MobOrder.RemoveEffect(glowing.copy()))
+    queue_order(mut fight, MobOrder.Target(none))
+    queue_order(mut fight, MobOrder.Hurt(generic.copy(), 3.0f32, some(7)))
+    let expected: List<MobOrder> = [MobOrder.Effect(speed, 20, 1, 6), MobOrder.Attack(7), MobOrder.Heal(1.0f32), MobOrder.RemoveEffect(glowing), MobOrder.Target(none), MobOrder.Hurt(generic, 3.0f32, some(7))]
+    assert(fight == expected, "queued fight: {fight}")
+    var at_once = List<bool>()
+    for o in fight {
+        at_once.push(o.at_once())
+    }
+    assert(at_once == [true, false, true, true, false, true], "at once: {at_once}")
 }
 
 // A host named `name` for the plugins in `plugins`. A library binds to one host in a process, so
@@ -383,7 +519,7 @@ fn mob_host(dir: String, plugins: String, name: str, tick_ms: i32, fault_limit: 
     copy_dir_all(plugins, folder.copy())!
     var settings = Settings {
         dir: folder, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir.copy(), "universe-{name}"),
-        trusted: ["herd", "idle", "rival", "faulty", "limits", "mortal"], fault_limit: fault_limit, terrain_inputs: inputs, replays: replays,
+        trusted: ["herd", "idle", "rival", "faulty", "limits", "mortal", "brawler"], fault_limit: fault_limit, terrain_inputs: inputs, replays: replays,
     }
     settings.budgets.tick_ms = tick_ms
     return PluginHost.start(settings, [])
@@ -733,6 +869,95 @@ fn deaths(v: Vanilla, dir: String, plugins: String) {
     assert(east_senses == east_acts and east_acts >= 40, "the east zombie had {east_senses} senses and {east_acts} acts")
 }
 
+// A claimed zombie and a pig with no AI two blocks off on each axis (CAL-1799): the zombie takes
+// the pig as its target, walks up to it and hits it till it dies, hurts and heals itself, staying
+// at 18 or 20 health, and glows every other tick, and the brawler's calls refuse what they should.
+fn brawl(v: Vanilla, dir: String, plugins: String) {
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-brawler"))
+    var host = mob_host(dir, join(plugins, "brawler"), "brawler", 5000, 1000, false, false)
+    var notices = host.take_notices()
+    for n in notices {
+        if let Notice.Refused(id, problem) = n { panic("brawler: {id}: {why(problem, Locale.En)}") }
+    }
+    // The world's registries, as the server binds them once its packs are read, for the damage
+    // type and effect the brawler looks up.
+    host.bind_registries(v.registries.copy())
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    rig.console(String(#"summon pig 4.5 -60 4.5 {NoAI:1b,Tags:["pig"]}"#))
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {Tags:["zombie"]}"#))
+    // Far enough off for the zombie not to see it.
+    rig.console(String(#"summon zombie 24.5 -60 24.5 {Fire:2000s,Tags:["doomed"]}"#))
+    var zombie = -1
+    var pig = -1
+    var doomed = -1
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.is_empty() { continue }
+        if p.tags[0] == "zombie" { zombie = p.id }
+        if p.tags[0] == "pig" { pig = p.id }
+        if p.tags[0] == "doomed" { doomed = p.id }
+    }
+    assert(zombie >= 0 and pig >= 0 and doomed >= 0, "the brawl's mobs weren't summoned")
+    var targeted = 0
+    for _ in 0..80 {
+        rig.tick()
+        let target = rig.server.mob_target(0, zombie)
+        if target == some(pig) {
+            targeted += 1
+        } else {
+            assert(target == none, "the zombie targeted {target}, not the pig {pig}")
+        }
+    }
+    // Dead and gone, its death animation over.
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        assert(p.id != doomed, "the zombie that killed itself is still there")
+    }
+    if let d = mut rig.server.driver { notices.extend(d.host.take_notices()) }
+    stopped(mut rig)
+    let faults = faults_of(notices, "brawler")
+    assert(faults.is_empty(), "the brawler faulted: {faults}")
+    var dooms = 0
+    var acts = 0
+    var hurt = 0
+    var whole = 0
+    var glowing = 0
+    var plain = 0
+    var pig_hit = false
+    var pig_dead = false
+    for line in logs_of(notices, "brawler") {
+        if line == "doomed" {
+            dooms += 1
+            continue
+        }
+        let words = line.split_whitespace()
+        assert(words.len() == 3, "the brawler logged {line}")
+        acts += 1
+        let health = i32.parse(words[0].copy()) ?? -1
+        if health == 20 {
+            whole += 1
+        } else {
+            assert(health == 18, "the zombie had {health} health: {line}")
+            hurt += 1
+        }
+        if words[1] == "true" { glowing += 1 } else { plain += 1 }
+        let theirs = i32.parse(words[2].copy()) ?? -1
+        if theirs >= 0 and theirs < 10 { pig_hit = true }
+        if theirs == 0 { pig_dead = true }
+    }
+    assert(acts >= 70 and hurt > 0 and whole > 0, "{acts} acts, {hurt} hurt and {whole} at full health")
+    assert(glowing >= 20 and plain >= 20, "the zombie glowed in {glowing} acts and not in {plain}")
+    assert(pig_hit and pig_dead, "the pig was hit {pig_hit} and died {pig_dead}")
+    assert(targeted >= 20, "the zombie targeted the pig for {targeted} ticks")
+    assert(dooms == 1, "the zombie that killed itself acted {dooms} times")
+}
+
 // Which claim wins a type, and what an override in `overrides.toml` changes.
 fn conflicts(dir: String, plugins: String) {
     let folder = join(plugins, "rivals")
@@ -812,6 +1037,7 @@ fn exercise(root: String) {
     handover(v, dir.copy(), plugins.copy())
     limits(v, dir.copy(), plugins.copy())
     deaths(v, dir.copy(), plugins.copy())
+    brawl(v, dir.copy(), plugins.copy())
     // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so
     // the parent removes `dir` with the rest.
     clocks(v, dir, plugins)
