@@ -3,7 +3,8 @@
 /// on itself; and the supervisor, watching a server played here, probes it shortly before its hang
 /// guard's SIGQUIT is due without losing anything else that comes meanwhile, sends the SIGQUIT when
 /// it would without the probe, keeps only the answer to the probe out, and never takes a server
-/// that ticks late, answering slowly or not at all, for hung.
+/// that ticks late, answering slowly or not at all, for hung. Where the guard only begins watching
+/// once the SIGQUIT's due, the SIGQUIT waits for the probe's answer.
 module test.hang_probe
 
 import server.chunk_jobs.{check_diag_read_only}
@@ -31,13 +32,18 @@ fn ms_since(t: Instant) -> u64 {
 const LIMIT_S: i32 = 3
 
 // How the played server behaves once it's beaten once: it hangs, and while the probe's out, says
-// and does what a server and its players would; it ends while the probe's out; or it ticks late
-// three times, each after a probe, answering late, in part, or not at all.
+// and does what a server and its players would; it ends while the probe's out; it ticks late
+// three times, each after a probe, answering late, in part, or not at all; or, with no one
+// playing, it hangs past the limit and a stop's typed, which it answers the probe of slowly.
 enum Play {
     Hang,
     EndInProbe,
     Late,
+    IdleStop,
 }
+
+// How long the idle server takes to answer the probe the stop brings, in milliseconds.
+const IDLE_ANSWER_MS: u64 = 300
 
 // The played server's ends of its channels, what came on its control and diagnostics channels
 // short of a line, and the lines of each.
@@ -124,7 +130,11 @@ impl Task for Played {
         let net = Net.new()!
         var e = Ends { net: net, control: net.adopt(self.control)!, errors: net.adopt(self.errors)!, console: net.adopt(self.console)!, diag: net.adopt(self.diag)! }
         var seen = self.seen
-        let beat = "beat {self.pid} 1\n"
+        let players = match self.play {
+            Play.IdleStop => 0,
+            _ => 1,
+        }
+        let beat = "beat {self.pid} {players}\n"
         e.say(e.control, beat.copy())
         match self.play {
             Play.Hang => {
@@ -154,10 +164,11 @@ impl Task for Played {
                 seen.send("probe {id}")
             },
             Play.Late => {
+                // Each tick comes as soon as the probe does, so it's as far ahead of the SIGQUIT
+                // as the probe is, a second less what the supervisor's poll and this one's take.
                 for round in 0..3 {
                     let id = e.probe(5000)
                     seen.send("probe {id}")
-                    e.pump(50)
                     if round == 0 {
                         // Ticks, then answers.
                         e.say(e.control, beat.copy())
@@ -173,6 +184,19 @@ impl Task for Played {
                     }
                 }
                 e.pump(500)
+            },
+            Play.IdleStop => {
+                // No one plays, so the guard doesn't watch it: past the limit, no probe's come.
+                e.pump(u64.wrap(LIMIT_S) * 1000 + 500)
+                seen.send("early probes {e.diag_lines.len()}")
+                // A stop's typed, which it doesn't run: the guard watches it from its last tick,
+                // longer ago than the limit, so the probe and the SIGQUIT are both due at once.
+                e.say(e.console, String("stop\n"))
+                let id = e.probe(5000)
+                seen.send("probe {id}")
+                e.pump(IDLE_ANSWER_MS)
+                e.say(e.diag, "gen {id}\u{1F}minecraft:overworld\u{1F}idle\nend {id}\n")
+                e.pump(5000)
             },
         }
         e.pump(0)
@@ -295,5 +319,16 @@ pub fn main() {
     check(not late.hung, "the late server was sent SIGQUIT")
     check(late.generator.is_empty(), "the late server's report has generator lines")
     println("late: probed after each slow tick, never taken for hung")
+
+    // A hung server no one plays on, a stop typed to it past the limit: the guard watches it only
+    // then, so it probes it then, and the SIGQUIT waits for the answer, a second at most.
+    let (idle, idle_told, _) = watch(Play.IdleStop)
+    check(idle_told.contains(String("early probes 0")), "the idle server was probed before the stop was typed")
+    let idle_ids = probes_told(idle_told)
+    check(idle_ids.len() == 1 and idle.probes == 1, "the idle server was probed {idle_ids.len()} times, the supervisor says {idle.probes}")
+    check(idle.hung and idle.stop_typed, "the idle server with a stop typed wasn't sent SIGQUIT")
+    check(idle.generator.len() == 1 and idle.generator[0].0 == "minecraft:overworld" and idle.generator[0].1 == "idle", "the idle server's report has {idle.generator.len()} generator lines")
+    check(idle.quit_after_probe_ms >= IDLE_ANSWER_MS and idle.quit_after_probe_ms < 1300, "the SIGQUIT went {idle.quit_after_probe_ms} ms after the probe the stop brought")
+    println("idle stop: probed as the stop was typed, SIGQUIT {idle.quit_after_probe_ms} ms after, with the answer in the report")
     println("ok")
 }

@@ -37,12 +37,13 @@
 ///   watchdog's is.
 /// - **The hang diagnostics channel** is a fourth pair, `-Dcalcite.hangDiag=FD`, which a hot
 ///   restart hands on as it does the console channel (CAL-1958). A second before the hang guard's
-///   SIGQUIT is due, or half `crash-hang-seconds` where that's less, it asks once, `probe N`, and a
-///   thread off the server's answers with a line for each dimension, `gen N`, saying what its
-///   chunk generator is working on, then `end N`. The answer is read as the rest are, and the
-///   hang guard's report has it as "Chunk generator". A beat before the SIGQUIT forgets it: the
-///   server wasn't hung, and nothing's said. The SIGQUIT is sent when it was before, answered or
-///   not.
+///   SIGQUIT is due it asks once, `probe N`, and a thread off the server's answers with a line for
+///   each dimension, `gen N`, saying what its chunk generator is working on, then `end N`. The
+///   answer is read as the rest are, and the hang guard's report has it as "Chunk generator". A
+///   beat or `busy` before the SIGQUIT forgets it: the server wasn't hung, and nothing's said. The
+///   SIGQUIT is sent when it was before, answered or not, except where the guard only begins
+///   watching once it's due, as a stop's typed to a hung server no one plays on: it asks then, and
+///   the SIGQUIT waits for the answer, a second at most.
 ///
 /// With `crash-keep-players`, this process is the gate too (`server.proxy`, CAL-1041, CAL-1042): it
 /// holds the server's port and every client's connection, passes each on to the server, and keeps
@@ -93,7 +94,8 @@ const PANIC_STATUS: i32 = 101
 const QUIT_MS: u64 = 2000
 
 /// How long before the hang guard's SIGQUIT is due it asks the server what its chunk generators
-/// are working on, at most (CAL-1958): four times what the answer may take, `GEN_DIAG_MS`.
+/// are working on (CAL-1958): four times what the answer may take, `GEN_DIAG_MS`, and under
+/// `crash-hang-seconds`, 3 at least. Asked only as it's due, the SIGQUIT waits as long at most.
 const PROBE_LEAD_MS: u64 = 1000
 
 /// How long after SIGQUIT a hung server writing its core dump is let write it before SIGKILL.
@@ -425,13 +427,16 @@ struct Supervisor {
     start_note_at: Instant? = none
     // The hang diagnostics channel (CAL-1958) and what came on it short of a line; the number the
     // last probe had, and the probe whose answer is kept, 0 for none, with each dimension's line
-    // of it, and whether all of it came.
+    // of it, and whether all of it came; when it was sent, and whether only as the SIGQUIT was
+    // due, which then waits for the answer.
     diag: Conn? = none
     diag_buf: List<u8> = List<u8>()
     probes_sent: u64 = 0
     probing: u64 = 0
     gen_diag: List<(String, String)> = List<(String, String)>()
     probe_ended: bool = false
+    probe_at: Instant? = none
+    probe_late: bool = false
     // How processes ended, as the system told it.
     statuses: List<(u32, Status)> = List<(u32, Status)>()
     // The crashes counted toward the guard: when, and their reports.
@@ -879,6 +884,11 @@ impl Supervisor {
         } else if what == "busy" and words.len() >= 2 {
             self.busy_from = some(unsafe { Instant.now() })
             self.busy_s = i64.parse(words[1]) ?? 0
+            // It said so, so it wasn't hung: a probe since is forgotten, and the guard asks again
+            // if it's still without a tick once the busy time's up.
+            if self.quit_at == none {
+                self.forget_probe()
+            }
         } else if what == "starting" {
             // Its start went on a step, before its first tick (CAL-1937).
             self.start_note_at = some(unsafe { Instant.now() })
@@ -1079,14 +1089,24 @@ impl Supervisor {
         }
         let since = ms_since(at)
         let limit_ms = u64.wrap(limit) * 1000
-        // Shortly before the SIGQUIT's due, the server's asked once what its chunk generators are
-        // working on (CAL-1958). The answer's read as anything else that comes, and nothing waits
-        // for it: the SIGQUIT goes when it would without it.
-        if self.probing == 0 and since + PROBE_LEAD_MS.min(limit_ms / 2) >= limit_ms {
-            self.probe()
+        // A second before the SIGQUIT's due, the server's asked once what its chunk generators are
+        // working on (CAL-1958). The answer's read as anything else that comes, and the SIGQUIT
+        // goes when it would without it.
+        if self.probing == 0 and since + PROBE_LEAD_MS >= limit_ms {
+            self.probe(since >= limit_ms)
         }
         if since < limit_ms {
             return
+        }
+        // Asked only as it fell due, as the guard began watching a server already that long
+        // without a tick, a stop typed to one no one plays on or its busy time up: the SIGQUIT
+        // waits for the answer, `PROBE_LEAD_MS` at most.
+        if self.probe_late and not self.probe_ended {
+            if let p = self.probe_at {
+                if ms_since(p) < PROBE_LEAD_MS {
+                    return
+                }
+            }
         }
         let players = self.players
         let loc = self.out.locale()
@@ -1098,22 +1118,27 @@ impl Supervisor {
 
     // Asks the server, on the hang diagnostics channel, what its chunk generators are working on
     // (CAL-1958): `probe N`, the probe's own number, so an answer to one forgotten isn't taken for
-    // this one's.
-    fn probe(mut self) {
+    // this one's. `late` where the SIGQUIT's due already.
+    fn probe(mut self, late: bool) {
         let d = self.diag else return
         self.probes_sent += 1
         self.probing = self.probes_sent
         self.gen_diag.clear()
         self.probe_ended = false
+        self.probe_at = some(unsafe { Instant.now() })
+        self.probe_late = late
         self.net.write(d, "probe {self.probing}\n".to_bytes())
         self.net.flush()
     }
 
-    // Forgets the probe out, if any: the server ticked, so it wasn't hung, or another started.
+    // Forgets the probe out, if any: the server ticked or said it's busy, so it wasn't hung, or
+    // another started.
     fn forget_probe(mut self) {
         self.probing = 0
         self.gen_diag.clear()
         self.probe_ended = false
+        self.probe_at = none
+        self.probe_late = false
     }
 
     // What came on the hang diagnostics channel, a line at a time: `gen N` lines, each a
@@ -1173,7 +1198,7 @@ impl Supervisor {
             lines.push((k.copy(), v.copy()))
         }
         if lines.is_empty() and not self.probe_ended {
-            lines.push((String("Answer"), String("none came before the server was killed")))
+            lines.push((String("Answer"), String("no answer came before the server was killed")))
         } else if not self.probe_ended {
             lines.push((String("Answer"), String("not all of it came before the server was killed")))
         } else if lines.is_empty() {
@@ -1619,12 +1644,13 @@ impl Supervisor {
 }
 
 /// What the supervisor saw, watching a server a test plays (CAL-1958): whether the hang guard sent
-/// it SIGQUIT and how long after its last tick, how many probes it sent, whether a stop was typed,
-/// the details it said, the crash report's "Chunk generator" lines, what it wrote to standard
-/// error, and how it ended.
+/// it SIGQUIT and how long after its last tick and its last probe, how many probes it sent, whether
+/// a stop was typed, the details it said, the crash report's "Chunk generator" lines, what it wrote
+/// to standard error, and how it ended.
 pub struct Watched {
     pub hung: bool
     pub quit_after_ms: u64
+    pub quit_after_probe_ms: u64
     pub probes: u64
     pub stop_typed: bool
     pub details: List<(String, String)>
@@ -1654,6 +1680,10 @@ pub fn watch_played(net: Net, control: Conn, errors: Conn, console: Conn, diag: 
         (some(b), some(q)) => q.nanos_since(b) / 1000000,
         _ => 0,
     }
+    let quit_after_probe_ms = match (s.probe_at, s.quit_at) {
+        (some(p), some(q)) => q.nanos_since(p) / 1000000,
+        _ => 0,
+    }
     if not s.killed {
         s.kill(9)
     }
@@ -1661,6 +1691,7 @@ pub fn watch_played(net: Net, control: Conn, errors: Conn, console: Conn, diag: 
     return Watched {
         hung: s.quit_at != none,
         quit_after_ms: quit_after_ms,
+        quit_after_probe_ms: quit_after_probe_ms,
         probes: s.probes_sent,
         stop_typed: s.stop_typed,
         details: s.details.copy(),

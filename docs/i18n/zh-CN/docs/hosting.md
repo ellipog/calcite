@@ -450,7 +450,7 @@ calcite --check-world <folder>
 
 ### 卡死检测 {#hangs}
 
-有玩家在线时，若服务端连续 `crash-hang-seconds` 秒（默认 25 秒）未推进游戏刻，守护进程会先发送 SIGQUIT 让系统有机会保留核心转储，2 秒后再发送 SIGKILL 强制终止。崩溃报告记为 `"Watching Server"`（与原版看门狗一致），随后按常规崩溃流程重启。在发送 SIGQUIT 前一秒，守护进程会询问服务端各维度的区块生成器正在处理什么，并把回答列在报告的 "Chunk generator" 部分。客户端在无响应 30 秒后会断开连接。热重启期间旧服务端会告知守护进程本次操作最多可能需要 150 秒，以免缓慢存盘被误判为卡死。无人在线或 `crash-hang-seconds=0` 时，卡死交由原版的 `max-tick-time` 处理。在控制台输入 `stop` 或 `/stop` 后，即使无人在线，卡死也会让守护进程直接退出而不再重启：见[服务端崩溃时](#when-the-server-crashes)。
+有玩家在线时，若服务端连续 `crash-hang-seconds` 秒（默认 25 秒）未推进游戏刻，守护进程会先发送 SIGQUIT 让系统有机会保留核心转储，2 秒后再发送 SIGKILL 强制终止。崩溃报告记为 `"Watching Server"`（与原版看门狗一致），随后按常规崩溃流程重启。在发送 SIGQUIT 前一秒，守护进程会询问服务端各维度的区块生成器正在处理什么，并把回答列在报告的 "Chunk generator" 部分。若守护进程开始监视时已到发送 SIGQUIT 的时间（例如向无人在线且已卡死的服务端输入 `stop`），它会在此时询问，SIGQUIT 最多等待一秒以获取回答。客户端在无响应 30 秒后会断开连接。热重启期间旧服务端会告知守护进程本次操作最多可能需要 150 秒，以免缓慢存盘被误判为卡死。无人在线或 `crash-hang-seconds=0` 时，卡死交由原版的 `max-tick-time` 处理。在控制台输入 `stop` 或 `/stop` 后，即使无人在线，卡死也会让守护进程直接退出而不再重启：见[服务端崩溃时](#when-the-server-crashes)。
 
 ### 崩溃处理配置项 {#crash-settings}
 
