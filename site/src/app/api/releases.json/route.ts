@@ -1,4 +1,4 @@
-import { buildPluginApi } from '@/lib/downloads';
+import { buildPluginApi, buildProtocol } from '@/lib/downloads';
 import { fetchReleaseCatalog } from '@/lib/releases';
 
 // Lightweight edge-cached release index for Calcite's self-updater (`update` and `upgrade`,
@@ -16,15 +16,18 @@ export async function GET() {
 			const builds = line.builds.slice(0, 10).map((b) => ({
 				tag: b.tag,
 				plugin_api: buildPluginApi(b),
+				protocol: buildProtocol(b),
 				commit: b.nightly?.commit ?? '',
 				built: b.nightly?.built ?? b.publishedAt,
 				changes: b.nightly?.changes?.length ?? 0,
 			}));
+			const current = builds.find((b) => b.tag === line.tag);
 			return {
 				version: line.version,
 				kind: line.kind,
 				tag: line.tag,
-				plugin_api: builds.find((b) => b.tag === line.tag)?.plugin_api,
+				plugin_api: current?.plugin_api,
+				protocol: current?.protocol,
 				commit: newest?.nightly?.commit ?? '',
 				built: newest?.nightly?.built ?? newest?.publishedAt ?? '',
 				changes: newest?.nightly?.changes?.length ?? 0,
