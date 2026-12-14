@@ -15,9 +15,8 @@
 module plugin.directory_index
 
 import plugin.bundle.{Artifact, BUNDLE_MAX, open_upload}
-import plugin.capabilities.{capability_bit}
 import plugin.directory_canonical.{canonical, parse_strict}
-import plugin.directory_listing.{link_problem, text_problem}
+import plugin.directory_members.{entry_head, entry_members}
 import plugin.directory_review.{Review, release_version, submission}
 import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, INDEX_RELEASES_MAX, INDEX_TEXT_MAX, KEYS_LIFETIME_MAX, KEYS_TEXT_MAX, KeySet, SignatureProblem, TrustedKey, check_signature, key_id_ok, lower_hex, signer}
 import plugin.directory_store.{ReleasePin}
@@ -354,7 +353,10 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
         let entry = item.get(String("entry")) else fail malformed("{place} has no entry")
         try signed_by(entry, online, expect(directory.copy(), DocType.Entry), now, place.copy())
         let (id, version, sha, size) = try approval(entry, place.copy())
-        try entry_members(entry, place.copy())
+        match entry_members(entry, place.copy()) {
+            err(m) => fail malformed(m),
+            _ => {},
+        }
         if orders.contains(order) or digests.contains(sha.copy()) {
             fail malformed("{place} repeats an order or a SHA-256")
         }
@@ -600,14 +602,9 @@ fn listed_keys(keys: Json, roots: List<TrustedKey>) -> List<TrustedKey> ! IndexP
 // A release entry's approval, as (id, version, sha256, size), with the members around it
 // checked as the doc comment on `verify_text` says.
 fn approval(entry: Json, place: String) -> (String, String, String, i64) ! IndexProblem {
-    if entry.get(String("schema_version")) != some(Json.Int(1)) {
-        fail malformed("{place} isn't schema version 1")
-    }
-    if entry.get(String("free")) != some(Json.Bool(true)) {
-        fail malformed("{place} isn't free")
-    }
-    if text_problem((entry.get(String("name")) ?? Json.Null).as_str() ?? String()) != none {
-        fail malformed("{place} has no name entry-v1 allows")
+    match entry_head(entry, place.copy()) {
+        err(m) => fail malformed(m),
+        _ => {},
     }
     let block = entry.get(String("approval")) else fail malformed("{place} has no approval")
     if (block.get(String("decision")) ?? Json.Null).as_str() != some(String("manually_approved")) {
@@ -616,176 +613,6 @@ fn approval(entry: Json, place: String) -> (String, String, String, i64) ! Index
     let (id, version, sha) = try identity(block, place.copy())
     let size = positive(block, "size") else fail malformed("{place} has no size")
     return (id, version, sha, size)
-}
-
-// The native targets entry-v1 names, each with a "Safe Native Calx" or "Trusted Native" badge.
-const NATIVE_KEYS: [str; 6] = ["linux-x64", "linux-arm64", "windows-x64", "windows-arm64", "macos-x64", "macos-arm64"]
-
-// Fails unless the members of `entry` an updater reads, beside its approval and name, hold to
-// entry-v1's rules for them: `api_version`, `targets`, `capabilities`, `compatibility` and, when
-// it's there, `port`. Inside them, members entry-v1 doesn't name are passed over, as they are
-// at the top, and so are target keys it doesn't name.
-fn entry_members(entry: Json, place: String) ! IndexProblem {
-    if not api_version_ok((entry.get(String("api_version")) ?? Json.Null).as_str() ?? String()) {
-        fail malformed("{place} has no api_version entry-v1 allows")
-    }
-    let Json.Object(targets) = entry.get(String("targets")) ?? Json.Null else fail malformed("{place} has no targets")
-    if targets.is_empty() {
-        fail malformed("{place} lists no targets")
-    }
-    for (key, badge) in targets {
-        let b = badge.as_str() ?? String()
-        var allowed = true
-        if key == "plugin.wasm" {
-            allowed = b == "WASM Sandboxed"
-        } else {
-            for n in NATIVE_KEYS {
-                if key == n {
-                    allowed = b == "Safe Native Calx" or b == "Trusted Native"
-                }
-            }
-        }
-        if not allowed {
-            fail malformed("{place} gives a target a badge entry-v1 doesn't allow for it")
-        }
-    }
-    let Json.Array(capabilities) = entry.get(String("capabilities")) ?? Json.Null else fail malformed("{place} has no capabilities list")
-    var asked = Set<String>()
-    for c in capabilities {
-        let name = c.as_str() ?? String()
-        if capability_bit(name.copy()) == none or name == "session_op" or asked.contains(name.copy()) {
-            fail malformed("{place} lists a capability entry-v1 doesn't allow, or one twice")
-        }
-        asked.insert(name)
-    }
-    try compatibility_ok(entry.get(String("compatibility")) ?? Json.Null, place.copy())
-    if let port = entry.get(String("port")) {
-        try port_ok(port, place)
-    }
-}
-
-// `^1(\.[0-9]+)?$`: calcite_v1, with or without a minor version.
-fn api_version_ok(text: String) -> bool {
-    if text == "1" {
-        return true
-    }
-    let b = text.to_bytes()
-    if b.len() < 3 or b[0] != 0x31 or b[1] != 0x2E {
-        return false
-    }
-    for i in 2usize..b.len() {
-        if b[i] < 0x30 or b[i] > 0x39 {
-            return false
-        }
-    }
-    return true
-}
-
-// Whether `value` is text entry-v1 allows: a string `text_problem` takes.
-fn text_ok(value: Json?) -> bool {
-    let v = value else return false
-    let Json.Str(s) = v else return false
-    return text_problem(s.copy()) == none
-}
-
-// Whether `m` has `name` as text entry-v1 allows.
-fn member_ok(m: LinkedMap<String, Json>, name: str) -> bool {
-    if let v = m.find(name) {
-        return text_ok(some(v.copy()))
-    }
-    return false
-}
-
-fn compatibility_ok(value: Json, place: String) ! IndexProblem {
-    let Json.Array(rows) = value else fail malformed("{place} has no compatibility list")
-    if rows.is_empty() {
-        fail malformed("{place} has no compatibility row")
-    }
-    var forms = Set<String>()
-    for row in rows {
-        let at = "{place}'s compatibility row"
-        let Json.Object(_) = row else fail malformed("{at} isn't an object")
-        if not text_ok(row.get(String("mc_version"))) {
-            fail malformed("{at} has no mc_version entry-v1 allows")
-        }
-        let Json.Int(protocol) = row.get(String("protocol")) ?? Json.Null else fail malformed("{at} has no protocol")
-        if protocol < 0 or protocol > 2147483647 {
-            fail malformed("{at} has a protocol outside 0 to 2147483647")
-        }
-        let server = row.get(String("server")) ?? Json.Null
-        if not text_ok(server.get(String("calcite_version"))) {
-            fail malformed("{at} has no server calcite_version entry-v1 allows")
-        }
-        let Json.Object(deps) = server.get(String("dependencies")) ?? Json.Null else fail malformed("{at} has no server dependencies")
-        for (id, req) in deps {
-            if id_problem(id.copy()) != none or not text_ok(some(req.copy())) {
-                fail malformed("{at} has a server dependency entry-v1 doesn't allow")
-            }
-        }
-        match row.get(String("players")) ?? Json.Null {
-            Json.Str(s) => {
-                if s != "no_client_install" {
-                    fail malformed("{at} has players entry-v1 doesn't allow")
-                }
-            },
-            Json.Object(m) => {
-                for name in ["mod", "mod_version", "loader", "loader_version"] {
-                    if not member_ok(m, name) {
-                        fail malformed("{at} has no players {name} entry-v1 allows")
-                    }
-                }
-                let listed = if let v = m.find("dependencies") { v.copy() } else { Json.Null }
-                let Json.Object(client) = listed else fail malformed("{at} has no players dependencies")
-                for (name, req) in client {
-                    if text_problem(name.copy()) != none or not text_ok(some(req.copy())) {
-                        fail malformed("{at} has a players dependency entry-v1 doesn't allow")
-                    }
-                }
-            },
-            _ => fail malformed("{at} has no players"),
-        }
-        let form = match canonical(row) {
-            ok(t) => t,
-            err(e) => fail malformed("{at}: {e}"),
-        }
-        if forms.contains(form.copy()) {
-            fail malformed("{place} repeats a compatibility row")
-        }
-        forms.insert(form)
-    }
-}
-
-fn port_ok(port: Json, place: String) ! IndexProblem {
-    let at = "{place}'s port"
-    let Json.Object(_) = port else fail malformed("{at} isn't an object")
-    for name in ["upstream", "license_or_permission"] {
-        if not text_ok(port.get(String(name))) {
-            fail malformed("{at} has no {name} entry-v1 allows")
-        }
-    }
-    let page = (port.get(String("project_page")) ?? Json.Null).as_str() ?? String()
-    let lower = page.to_lower_root()
-    if link_problem(page.copy()) != none or not page[8..].contains("/") or lower.ends_with(".jar") or lower.ends_with(".zip") {
-        fail malformed("{at} has no project_page entry-v1 allows: an https page, never a download")
-    }
-    for name in ["authors", "maintainers"] {
-        let Json.Array(credits) = port.get(String(name)) ?? Json.Null else fail malformed("{at} has no {name}")
-        if credits.is_empty() {
-            fail malformed("{at} credits no {name}")
-        }
-        var named = Set<String>()
-        for c in credits {
-            let Json.Str(s) = c else fail malformed("{at} has {name} entry-v1 doesn't allow")
-            if text_problem(s.copy()) != none or named.contains(s.copy()) {
-                fail malformed("{at} has {name} entry-v1 doesn't allow, or one twice")
-            }
-            named.insert(s.copy())
-        }
-    }
-    let status = (port.get(String("status")) ?? Json.Null).as_str() ?? String()
-    if status != "unofficial" and status != "confirmed_official" {
-        fail malformed("{at} has no status entry-v1 allows")
-    }
 }
 
 fn identity(block: Json, place: String) -> (String, String, String) ! IndexProblem {
