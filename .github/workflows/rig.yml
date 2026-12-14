@@ -32,9 +32,25 @@ on:
         description: Optional Calx git ref (branch, tag, or SHA) to test instead of the latest complete release
         type: string
         default: ""
+      refresh_baseline:
+        description: Refresh main CI baseline caches and ci-red-main status for a new Calx release
+        type: boolean
+        default: false
+      target_calx_sha:
+        description: Optional expected 40-hex Calx commit SHA bound when refresh_baseline is true
+        type: string
+        default: ""
+      target_main_sha:
+        description: Optional expected 40-hex main commit SHA bound when refresh_baseline is true
+        type: string
+        default: ""
+      force_refresh:
+        description: Bypass receiver completed-run suppression when refresh_baseline is true
+        type: boolean
+        default: false
 
 concurrency:
-  group: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.')) && format('rig-{0}-{1}', github.ref, github.run_id) || ((github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') && format('rig-noop-{0}', github.run_id) || format('rig-{0}', github.ref)) }}
+  group: ${{ (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '') && format('rig-refresh-{0}', github.ref) || ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.')) && format('rig-{0}-{1}', github.ref, github.run_id) || ((github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') && format('rig-noop-{0}', github.run_id) || format('rig-{0}', github.ref))) }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/26.') && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
 
 env:
@@ -73,7 +89,13 @@ jobs:
       need_jar: ${{ steps.plan.outputs.need_jar }}
       need_wasmtime: ${{ steps.plan.outputs.need_wasmtime }}
       need_compiler_tests: ${{ steps.plan.outputs.need_compiler_tests }}
+      build_server_suite: ${{ steps.plan.outputs.build_server_suite }}
+      build_unit_suite: ${{ steps.plan.outputs.build_unit_suite }}
     steps:
+      - name: Calx baseline refresh
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == ''
+        run: echo "calx-baseline-refresh=true"
+
       - uses: actions/checkout@v4
         with:
           path: calcite
@@ -111,7 +133,7 @@ jobs:
             [ .[]
               | select((.tag_name | startswith("v")) and (.draft | not))
               | (.tag_name | ltrimstr("v")) as $v
-              | (.assets | map(.name)) as $names
+              | (.assets | map(select(.state == "uploaded") | .name)) as $names
               | select(
                   ($names | index("calx-" + $v + "-linux-x64.tar.gz")) != null
                   and ($names | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null
@@ -142,10 +164,17 @@ jobs:
           CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
           REF_BRANCH: ${{ github.base_ref || github.ref_name }}
           CALX_REF: ${{ inputs.calx_ref || '' }}
+          REFRESH_BASELINE: ${{ inputs.refresh_baseline || false }}
+          TARGET_CALX_SHA: ${{ inputs.target_calx_sha || '' }}
+          TARGET_MAIN_SHA: ${{ inputs.target_main_sha || '' }}
+          FORCE_REFRESH: ${{ inputs.force_refresh || false }}
           EVENT: ${{ github.event_name }}
-          PUSH_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
+          if [ "$REFRESH_BASELINE" = "true" ] && [ -n "$CALX_REF" ]; then
+            echo "::error::refresh_baseline cannot be combined with calx_ref ($CALX_REF)."
+            exit 1
+          fi
           run_created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
           choice_file="$RUNNER_TEMP/calx-choice.env"
           rm -f "$choice_file"
@@ -161,22 +190,47 @@ jobs:
             echo "::error::Could not resolve 40-hex Calx commit SHA: $sha"
             exit 1
           fi
-          base_sha=""
-          if [ "$EVENT" = "pull_request" ] && git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
-            base_sha=$(git rev-parse HEAD^1)
-          elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            base_sha="$PUSH_BEFORE"
-          fi
           baseline_file="$RUNNER_TEMP/calx-baseline.env"
           rm -f "$baseline_file"
-          bargs=(tools/ci_plan.calx --resolve-calx-baseline --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$sha" --as-of "$run_created_at" --github-output "$baseline_file")
-          if [ -n "$base_sha" ]; then
-            bargs+=(--base-sha "$base_sha")
-          fi
-          calx "${bargs[@]}"
+          calx tools/ci_plan.calx --resolve-calx-baseline --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$sha" --as-of "$run_created_at" --github-output "$baseline_file"
           calx_changed=$(grep -E '^changed=' "$baseline_file" | head -1 | cut -d= -f2-)
           baseline_run=$(grep -E '^baseline_run=' "$baseline_file" | head -1 | cut -d= -f2-)
+          skip_refresh="false"
+          skip_reason=""
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$REFRESH_BASELINE" = "true" ] && [ -z "$CALX_REF" ]; then
+            verify_file="$RUNNER_TEMP/calx-verify-refresh.env"
+            rm -f "$verify_file"
+            vargs=(tools/ci_plan.calx --verify-refresh-target --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$sha" --head "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --as-of "$run_created_at" --releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file .github/calx-min-commit --github-output "$verify_file")
+            if [ -n "$TARGET_CALX_SHA" ]; then
+              vargs+=(--expected-calx-sha "$TARGET_CALX_SHA")
+            fi
+            if [ -n "$TARGET_MAIN_SHA" ]; then
+              vargs+=(--expected-main-sha "$TARGET_MAIN_SHA")
+            fi
+            if [ "$FORCE_REFRESH" = "true" ]; then
+              vargs+=(--force)
+            fi
+            calx "${vargs[@]}"
+            should_run=$(grep -E '^should_run=' "$verify_file" | head -1 | cut -d= -f2-)
+            if [ "$should_run" != "true" ]; then
+              skip_refresh="true"
+              skip_reason=$(grep -E '^reason=' "$verify_file" | head -1 | cut -d= -f2-)
+            fi
+          fi
           echo "calx-commit=$sha"
+          if [ -n "$release" ]; then
+            echo "calx-release=$release"
+          fi
+          if [ -n "$CALX_REF" ]; then
+            echo "calx-dispatch-override=true"
+          else
+            echo "calx-dispatch-override=false"
+          fi
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$REFRESH_BASELINE" = "true" ] && [ -z "$CALX_REF" ]; then
+            echo "calx-baseline-refresh=true"
+          else
+            echo "calx-baseline-refresh=false"
+          fi
           echo "calx-build-linux-$sha"
           echo "Calx HEAD: $sha (release: ${release:-none, will build from source}; baseline run: ${baseline_run:-none}; changed since last Rig-gate-green $REF_BRANCH: $calx_changed)"
           {
@@ -184,6 +238,8 @@ jobs:
             echo "release=$release"
             echo "version=$version"
             echo "changed=$calx_changed"
+            echo "skip_refresh=$skip_refresh"
+            echo "skip_reason=$skip_reason"
           } >> "$GITHUB_OUTPUT"
 
       - name: Compute smart CI plan
@@ -195,12 +251,16 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_FULL_LABEL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           PUSH_BEFORE: ${{ github.event.before }}
-          FORCE_FULL: ${{ inputs.full || false }}
+          FORCE_FULL: ${{ inputs.full || (inputs.refresh_baseline && inputs.calx_ref == '') || false }}
           CALX_CHANGED: ${{ steps.calx.outputs.changed }}
+          SKIP_REFRESH: ${{ steps.calx.outputs.skip_refresh }}
+          SKIP_REASON: ${{ steps.calx.outputs.skip_reason }}
         run: |
           set -euo pipefail
           args=(tools/ci_plan.calx --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY")
-          if [ "$FORCE_FULL" = "true" ] || [ "$PR_FULL_LABEL" = "true" ]; then
+          if [ "$SKIP_REFRESH" = "true" ]; then
+            args+=(--skip-reason "${SKIP_REASON:-stale or duplicate baseline refresh}")
+          elif [ "$FORCE_FULL" = "true" ] || [ "$PR_FULL_LABEL" = "true" ]; then
             args+=(--full)
           elif [ "$EVENT" = "pull_request" ]; then
             if git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
@@ -289,21 +349,29 @@ jobs:
           echo "${{ github.workspace }}/calx/build/compiler/linux" >> "$GITHUB_PATH"
 
       - uses: actions/cache/restore@v4
-        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
-        id: obj-cache
+        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_server_suite == 'true'
+        id: obj-cache-server
         with:
-          path: calx-cache/obj
-          key: calx-objects-linux-release-ci2-${{ steps.calx.outputs.sha }}-${{ github.sha }}
+          path: calx-cache/server/obj
+          key: calx-objects-linux-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
           restore-keys: |
-            calx-objects-linux-release-ci2-${{ steps.calx.outputs.sha }}-
-            calx-objects-linux-release-ci2-
+            calx-objects-linux-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-
+
+      - uses: actions/cache/restore@v4
+        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_unit_suite == 'true'
+        id: obj-cache-unit
+        with:
+          path: calx-cache/unit/obj
+          key: calx-objects-linux-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
+          restore-keys: |
+            calx-objects-linux-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-
 
       - uses: actions/cache@v4
         id: ci-cc-cache
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         with:
           path: calcite/build/ci-cc
-          key: ci-cc-v2-linux-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}
+          key: ci-cc-v3-linux-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}
 
       - uses: actions/cache@v4
         id: plugin-fixtures-cache
@@ -347,13 +415,15 @@ jobs:
           touch "$RUNNER_TEMP/build-start"
           sleep 1
 
-      - name: Build unified CI binary and release runners
+      - name: Build CI suite binaries and release runners
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         working-directory: calcite
         env:
           CALX_CC: ${{ env.CI_WRAP_CLANG }}
           CI_PLATFORM: linux
           RUN_TESTS: ${{ steps.plan.outputs.run_tests }}
+          BUILD_SERVER_SUITE: ${{ steps.plan.outputs.build_server_suite }}
+          BUILD_UNIT_SUITE: ${{ steps.plan.outputs.build_unit_suite }}
           NEED_PLUGIN_FIXTURES: ${{ steps.plan.outputs.need_plugin_fixtures }}
           PLUGIN_FIXTURES_HIT: ${{ steps.plugin-fixtures-cache.outputs.cache-hit }}
           RUN_PACKETS: ${{ steps.plan.outputs.run_packets }}
@@ -365,38 +435,73 @@ jobs:
           # Temporary CLX-585 workaround (remove once CLX-585 is fixed upstream).
           CALCITE_CLX585_RETRY: "1"
           CALCITE_CLX585_JOB: "Build release (ubuntu-latest)"
-          CALCITE_CLX585_CACHE_RESTORED: ${{ steps.obj-cache.outputs.cache-matched-key != '' && 'true' || 'false' }}
-          CALCITE_CLX585_CACHE_KEY: ${{ steps.obj-cache.outputs.cache-matched-key }}
-          CALCITE_CLX585_MARKER: ${{ runner.temp }}/clx585-retried
+          SERVER_CACHE_RESTORED: ${{ steps.obj-cache-server.outputs.cache-matched-key != '' && 'true' || 'false' }}
+          SERVER_CACHE_KEY: ${{ steps.obj-cache-server.outputs.cache-matched-key }}
+          UNIT_CACHE_RESTORED: ${{ steps.obj-cache-unit.outputs.cache-matched-key != '' && 'true' || 'false' }}
+          UNIT_CACHE_KEY: ${{ steps.obj-cache-unit.outputs.cache-matched-key }}
         run: |
           set -euo pipefail
           out="build/ci-bin"
           mkdir -p "$out"
+          server_cache="$GITHUB_WORKSPACE/calx-cache/server"
+          unit_cache="$GITHUB_WORKSPACE/calx-cache/unit"
+          mkdir -p "$server_cache" "$unit_cache"
+          # Each suite compiles with its own wrapper profile into its own object cache.
+          use_server() {
+            export CI_CC_PROFILE=server CALX_CACHE="$server_cache" CALCITE_CLX585_MARKER="$RUNNER_TEMP/clx585-retried-server"
+            export CALCITE_CLX585_CACHE_RESTORED="$SERVER_CACHE_RESTORED" CALCITE_CLX585_CACHE_KEY="$SERVER_CACHE_KEY"
+          }
+          use_unit() {
+            export CI_CC_PROFILE=unit CALX_CACHE="$unit_cache" CALCITE_CLX585_MARKER="$RUNNER_TEMP/clx585-retried-unit"
+            export CALCITE_CLX585_CACHE_RESTORED="$UNIT_CACHE_RESTORED" CALCITE_CLX585_CACHE_KEY="$UNIT_CACHE_KEY"
+          }
           CALX_CACHE="$RUNNER_TEMP/clx585-runner-cache" calx build src/test/run.calx -o "$RUNNER_TEMP/ci-run"
-          "$RUNNER_TEMP/ci-run" --suite --ci-all --mode release --no-tests --no-docs --no-builds --no-packets
-          cp "build/test-suite/${CI_PLATFORM}/ci-all-release" "$out/ci-all-release"
+          if [ "$BUILD_SERVER_SUITE" = "true" ]; then
+            use_server
+            "$RUNNER_TEMP/ci-run" --ci-group server --mode release --no-tests --no-docs --no-builds --no-packets
+            cp "build/test-suite/${CI_PLATFORM}/ci-server-release" "$out/ci-server-release"
+          fi
+          if [ "$BUILD_UNIT_SUITE" = "true" ]; then
+            use_unit
+            "$RUNNER_TEMP/ci-run" --ci-group unit --mode release --no-tests --no-docs --no-builds --no-packets
+            cp "build/test-suite/${CI_PLATFORM}/ci-unit-release" "$out/ci-unit-release"
+          fi
           if [ "$NEED_PLUGIN_FIXTURES" = "true" ]; then
+            if [ "$BUILD_SERVER_SUITE" != "true" ]; then
+              echo "::error::Plugin fixtures need the server suite, but the plan did not build it."
+              exit 1
+            fi
             fx="build/plugin-fixtures"
             if [ "$PLUGIN_FIXTURES_HIT" != "true" ]; then
               rm -rf "$fx"
               mkdir -p "$fx"
+              use_server
               saved_cache="$CALX_CACHE"
               export CALX_CACHE="$RUNNER_TEMP/clx585-sub-cache"
-              CALCITE_BUILD_BOOT_FIXTURES="$fx/plugin-boot" "$out/ci-all-release" plugin_boot
-              CALCITE_BUILD_EVENT_FIXTURES="$fx/plugin-events" "$out/ci-all-release" plugin_events
-              CALCITE_BUILD_JOIN_QUIT_FIXTURES="$fx/plugin-join-quit" "$out/ci-all-release" plugin_join_quit_events
-              CALCITE_BUILD_BREAK_FIXTURES="$fx/plugin-break" "$out/ci-all-release" plugin_block_break
-              CALCITE_BUILD_WALK_FIXTURES="$fx/plugin-walk" "$out/ci-all-release" plugin_walk
-              CALCITE_BUILD_PERMISSION_FIXTURES="$fx/plugin-permissions" "$out/ci-all-release" plugin_command_permissions
-              CALCITE_BUILD_LIVE_FIXTURES="$fx/plugin-live" "$out/ci-all-release" plugin_live_services
-              CALCITE_BUILD_DIRECTORY_FIXTURES="$fx/plugin-directory" "$out/ci-all-release" plugin_directory
-              CALCITE_BUILD_HOMES_FIXTURES="$fx/plugin-homes" "$out/ci-all-release" plugin_homes
-              CALCITE_BUILD_TERRAIN_FIXTURES="$fx/plugin-terrain" "$out/ci-all-release" plugin_terrain_jobs
-              CALCITE_BUILD_TERRAIN_FIXTURES="$fx/plugin-terrain" "$out/ci-all-release" plugin_terrain_replay
-              CALCITE_BUILD_MOB_AI_FIXTURES="$fx/plugin-mob-ai" "$out/ci-all-release" plugin_mob_ai
+              CALCITE_BUILD_BOOT_FIXTURES="$fx/plugin-boot" "$out/ci-server-release" plugin_boot
+              CALCITE_BUILD_EVENT_FIXTURES="$fx/plugin-events" "$out/ci-server-release" plugin_events
+              CALCITE_BUILD_JOIN_QUIT_FIXTURES="$fx/plugin-join-quit" "$out/ci-server-release" plugin_join_quit_events
+              CALCITE_BUILD_BREAK_FIXTURES="$fx/plugin-break" "$out/ci-server-release" plugin_block_break
+              CALCITE_BUILD_WALK_FIXTURES="$fx/plugin-walk" "$out/ci-server-release" plugin_walk
+              CALCITE_BUILD_PERMISSION_FIXTURES="$fx/plugin-permissions" "$out/ci-server-release" plugin_command_permissions
+              CALCITE_BUILD_LIVE_FIXTURES="$fx/plugin-live" "$out/ci-server-release" plugin_live_services
+              CALCITE_BUILD_DIRECTORY_FIXTURES="$fx/plugin-directory" "$out/ci-server-release" plugin_directory
+              CALCITE_BUILD_HOMES_FIXTURES="$fx/plugin-homes" "$out/ci-server-release" plugin_homes
+              CALCITE_BUILD_TERRAIN_FIXTURES="$fx/plugin-terrain" "$out/ci-server-release" plugin_terrain_jobs
+              CALCITE_BUILD_TERRAIN_FIXTURES="$fx/plugin-terrain" "$out/ci-server-release" plugin_terrain_replay
+              CALCITE_BUILD_MOB_AI_FIXTURES="$fx/plugin-mob-ai" "$out/ci-server-release" plugin_mob_ai
               export CALX_CACHE="$saved_cache"
             fi
             cp -r "$fx"/* "$out/"
+          fi
+          # Helpers share an object cache a suite already warmed, else the server's, unrestored.
+          if [ "$BUILD_SERVER_SUITE" = "true" ]; then
+            use_server
+          elif [ "$BUILD_UNIT_SUITE" = "true" ]; then
+            use_unit
+          else
+            use_server
+            export CALCITE_CLX585_CACHE_RESTORED=false CALCITE_CLX585_CACHE_KEY=""
           fi
           CALX_CACHE="$RUNNER_TEMP/clx585-retry-cache" calx build tools/clx585_retry.calx -o "$RUNNER_TEMP/clx585_retry"
           build_rel() { "$RUNNER_TEMP/clx585_retry" calx build --release "$@"; }
@@ -440,50 +545,64 @@ jobs:
           RUN_SIGNALS: ${{ steps.plan.outputs.run_signals }}
           RUN_SCORE: ${{ steps.plan.outputs.run_score }}
           RUN_BOT_BUILD: ${{ steps.plan.outputs.run_bot_build }}
+          BUILD_SERVER_SUITE: ${{ steps.plan.outputs.build_server_suite }}
+          BUILD_UNIT_SUITE: ${{ steps.plan.outputs.build_unit_suite }}
         run: |
           set -euo pipefail
-          obj="$GITHUB_WORKSPACE/calx-cache/obj"
-          if [ -d "$obj" ]; then
-            all_built="$RUN_TESTS:$RUN_PACKETS:$RUN_LOCKSTEP:$RUN_SIGNALS:$RUN_SCORE:$RUN_BOT_BUILD"
+          all_built="$RUN_TESTS:$RUN_PACKETS:$RUN_LOCKSTEP:$RUN_SIGNALS:$RUN_SCORE:$RUN_BOT_BUILD"
+          for group in server unit; do
+            if [ "$group" = "server" ]; then built="$BUILD_SERVER_SUITE"; else built="$BUILD_UNIT_SUITE"; fi
+            obj="$GITHUB_WORKSPACE/calx-cache/$group/obj"
+            if [ "$built" != "true" ] || [ ! -d "$obj" ]; then
+              continue
+            fi
             size_kb=$(du -sk "$obj" 2>/dev/null | awk 'NR==1 {print $1}') || size_kb=0
-            if [ "$PLAN_MODE" = "full" ] || [ "$all_built" = "true:true:true:true:true:true" ] || [ "${size_kb:-0}" -gt 327680 ]; then
+            if [ "$PLAN_MODE" = "full" ] || [ "$all_built" = "true:true:true:true:true:true" ] || [ "${size_kb:-0}" -gt 204800 ]; then
               find "$obj" -type f ! -newer "$RUNNER_TEMP/build-start" -delete
             else
-              echo "Preserving unused helper objects (mode=$PLAN_MODE, size=${size_kb:-0}K <= 327680K)"
+              echo "Preserving unused $group objects (mode=$PLAN_MODE, size=${size_kb:-0}K <= 204800K)"
             fi
             du -sh "$obj" || true
-          fi
+          done
 
       - uses: actions/cache/save@v4
-        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && github.run_attempt == '1' && steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache.outputs.cache-matched-key == '')
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_server_suite == 'true' && github.run_attempt == '1' && steps.obj-cache-server.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache-server.outputs.cache-matched-key == '')
         with:
-          path: calx-cache/obj
-          key: calx-objects-linux-release-ci2-${{ steps.calx.outputs.sha }}-${{ github.sha }}
+          path: calx-cache/server/obj
+          key: calx-objects-linux-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
+
+      - uses: actions/cache/save@v4
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_unit_suite == 'true' && github.run_attempt == '1' && steps.obj-cache-unit.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache-unit.outputs.cache-matched-key == '')
+        with:
+          path: calx-cache/unit/obj
+          key: calx-objects-linux-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
 
       - name: Prune superseded object caches
-        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && github.run_attempt == '1'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_PREFIX: calx-objects-linux-release-ci2-
+          CACHE_PREFIXES: calx-objects-linux-release-ci3-server- calx-objects-linux-release-ci3-unit-
         run: |
           set -euo pipefail
-          candidates=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/caches" \
-            -f ref="refs/heads/main" -f key="$CACHE_PREFIX" -f sort="created_at" -f direction="desc" -F per_page=100 \
-            | jq -rs --arg prefix "$CACHE_PREFIX" \
-              '[.[].actions_caches[]? | select(.ref == "refs/heads/main" and (.key | startswith($prefix)))] | unique_by(.id) | sort_by(.created_at) | reverse | .[2:][] | "\(.id)\t\(.created_at)\t\(.size_in_bytes)\t\(.key)"' \
-            | tr -d '\r')
-          if [ -z "$candidates" ]; then
-            echo "No superseded $CACHE_PREFIX caches to delete on refs/heads/main."
-            exit 0
-          fi
-          echo "Superseded caches to delete on refs/heads/main (keeping newest 2 for $CACHE_PREFIX):"
-          printf '%s\n' "$candidates"
-          while IFS=$'\t' read -r id created size key; do
-            [ -n "$id" ] || continue
-            echo "Deleting superseded cache $id ($key)"
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
-          done <<< "$candidates"
+          for CACHE_PREFIX in $CACHE_PREFIXES; do
+            candidates=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/caches" \
+              -f ref="refs/heads/main" -f key="$CACHE_PREFIX" -f sort="created_at" -f direction="desc" -F per_page=100 \
+              | jq -rs --arg prefix "$CACHE_PREFIX" \
+                '[.[].actions_caches[]? | select(.ref == "refs/heads/main" and (.key | startswith($prefix)))] | unique_by(.id) | sort_by(.created_at) | reverse | .[2:][] | "\(.id)\t\(.created_at)\t\(.size_in_bytes)\t\(.key)"' \
+              | tr -d '\r')
+            if [ -z "$candidates" ]; then
+              echo "No superseded $CACHE_PREFIX caches to delete on refs/heads/main."
+              continue
+            fi
+            echo "Superseded caches to delete on refs/heads/main (keeping newest 2 for $CACHE_PREFIX):"
+            printf '%s\n' "$candidates"
+            while IFS=$'\t' read -r id created size key; do
+              [ -n "$id" ] || continue
+              echo "Deleting superseded cache $id ($key)"
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
+            done <<< "$candidates"
+          done
 
       - uses: actions/cache@v4
         id: jar-cache
@@ -552,9 +671,12 @@ jobs:
           TEST_SCOPE: ${{ steps.plan.outputs.test_scope }}
           TESTS: ${{ steps.plan.outputs.tests }}
           RUN_PACKETS: ${{ steps.plan.outputs.run_packets }}
+          BUILD_SERVER_SUITE: ${{ steps.plan.outputs.build_server_suite }}
+          BUILD_UNIT_SUITE: ${{ steps.plan.outputs.build_unit_suite }}
           CALCITE_BOOT_FIXTURES: build/ci-bin/plugin-boot
           CALCITE_EVENT_FIXTURES: build/ci-bin/plugin-events
           CALCITE_JOIN_QUIT_FIXTURES: build/ci-bin/plugin-join-quit
+          CALCITE_BREAK_FIXTURES: build/ci-bin/plugin-break
           CALCITE_WALK_FIXTURES: build/ci-bin/plugin-walk
           CALCITE_PERMISSION_FIXTURES: build/ci-bin/plugin-permissions
           CALCITE_LIVE_FIXTURES: build/ci-bin/plugin-live
@@ -564,8 +686,10 @@ jobs:
           CALCITE_MOB_AI_FIXTURES: build/ci-bin/plugin-mob-ai
         run: |
           set -euo pipefail
-          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release"
-          args=(--prebuilt-suite "$ci_bin" --jobs 4 --shard 1/1 --mode release --no-docs --no-builds --no-packets)
+          suite_args=()
+          if [ "$BUILD_SERVER_SUITE" = "true" ]; then suite_args+=(--prebuilt-server "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release"); fi
+          if [ "$BUILD_UNIT_SUITE" = "true" ]; then suite_args+=(--prebuilt-unit "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-unit-release"); fi
+          args=("${suite_args[@]}" --jobs 4 --shard 1/1 --mode release --no-docs --no-builds --no-packets)
           if [ "$RUN_TESTS" != "true" ]; then
             args+=(--no-tests)
           elif [ "$TEST_SCOPE" = "subset" ]; then
@@ -586,7 +710,7 @@ jobs:
           SCORE_PROBES: ${{ steps.plan.outputs.score_probes }}
         run: |
           set -euo pipefail
-          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release"
+          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release"
           args=(score --strict --jobs 4 --shard 1/1)
           if [ "$SCORE_SCOPE" != "all" ]; then
             for p in $SCORE_PROBES; do
@@ -601,7 +725,7 @@ jobs:
         working-directory: calcite
         run: |
           set -euo pipefail
-          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release"
+          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release"
           fp_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/free_port"
           CALCITE_CI_BIN="$ci_bin" CALCITE_FREE_PORT_BIN="$fp_bin" ./build/ci-bin/lockstep
 
@@ -612,7 +736,7 @@ jobs:
           CALCITE_CI_ROLE: server
         run: |
           set -euo pipefail
-          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release"
+          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release"
           ./build/ci-bin/signals --server "$ci_bin"
 
       - name: Keep the lockstep world (inline)
@@ -679,6 +803,8 @@ jobs:
       need_jar: ${{ steps.plan.outputs.need_jar }}
       need_wasmtime: ${{ steps.plan.outputs.need_wasmtime }}
       need_compiler_tests: ${{ steps.plan.outputs.need_compiler_tests }}
+      build_server_suite: ${{ steps.plan.outputs.build_server_suite }}
+      build_unit_suite: ${{ steps.plan.outputs.build_unit_suite }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -699,7 +825,7 @@ jobs:
             [ .[]
               | select((.tag_name | startswith("v")) and (.draft | not))
               | (.tag_name | ltrimstr("v")) as $v
-              | (.assets | map(.name)) as $names
+              | (.assets | map(select(.state == "uploaded") | .name)) as $names
               | select(
                   ($names | index("calx-" + $v + "-windows-x64.zip")) != null
                   and ($names | index("calx-" + $v + "-windows-x64.zip.sha256")) != null
@@ -731,10 +857,17 @@ jobs:
           CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
           REF_BRANCH: ${{ github.base_ref || github.ref_name }}
           CALX_REF: ${{ inputs.calx_ref || '' }}
+          REFRESH_BASELINE: ${{ inputs.refresh_baseline || false }}
+          TARGET_CALX_SHA: ${{ inputs.target_calx_sha || '' }}
+          TARGET_MAIN_SHA: ${{ inputs.target_main_sha || '' }}
+          FORCE_REFRESH: ${{ inputs.force_refresh || false }}
           EVENT: ${{ github.event_name }}
-          PUSH_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
+          if [ "$REFRESH_BASELINE" = "true" ] && [ -n "$CALX_REF" ]; then
+            echo "::error::refresh_baseline cannot be combined with calx_ref ($CALX_REF)."
+            exit 1
+          fi
           run_created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at | tr -d '\r')
           choice_file="$RUNNER_TEMP/calx-choice.env"
           rm -f "$choice_file"
@@ -750,22 +883,47 @@ jobs:
             echo "::error::Could not resolve 40-hex Calx commit SHA: $sha"
             exit 1
           fi
-          base_sha=""
-          if [ "$EVENT" = "pull_request" ] && git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
-            base_sha=$(git rev-parse HEAD^1 | tr -d '\r')
-          elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            base_sha="$PUSH_BEFORE"
-          fi
           baseline_file="$RUNNER_TEMP/calx-baseline.env"
           rm -f "$baseline_file"
-          bargs=(tools/ci_plan.calx --resolve-calx-baseline --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$sha" --as-of "$run_created_at" --github-output "$baseline_file")
-          if [ -n "$base_sha" ]; then
-            bargs+=(--base-sha "$base_sha")
-          fi
-          calx "${bargs[@]}"
+          calx tools/ci_plan.calx --resolve-calx-baseline --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$sha" --as-of "$run_created_at" --github-output "$baseline_file"
           calx_changed=$(grep -E '^changed=' "$baseline_file" | head -1 | cut -d= -f2- | tr -d '\r')
           baseline_run=$(grep -E '^baseline_run=' "$baseline_file" | head -1 | cut -d= -f2- | tr -d '\r')
+          skip_refresh="false"
+          skip_reason=""
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$REFRESH_BASELINE" = "true" ] && [ -z "$CALX_REF" ]; then
+            verify_file="$RUNNER_TEMP/calx-verify-refresh.env"
+            rm -f "$verify_file"
+            vargs=(tools/ci_plan.calx --verify-refresh-target --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$sha" --head "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --as-of "$run_created_at" --releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file .github/calx-min-commit --github-output "$verify_file")
+            if [ -n "$TARGET_CALX_SHA" ]; then
+              vargs+=(--expected-calx-sha "$TARGET_CALX_SHA")
+            fi
+            if [ -n "$TARGET_MAIN_SHA" ]; then
+              vargs+=(--expected-main-sha "$TARGET_MAIN_SHA")
+            fi
+            if [ "$FORCE_REFRESH" = "true" ]; then
+              vargs+=(--force)
+            fi
+            calx "${vargs[@]}"
+            should_run=$(grep -E '^should_run=' "$verify_file" | head -1 | cut -d= -f2- | tr -d '\r')
+            if [ "$should_run" != "true" ]; then
+              skip_refresh="true"
+              skip_reason=$(grep -E '^reason=' "$verify_file" | head -1 | cut -d= -f2- | tr -d '\r')
+            fi
+          fi
           echo "calx-commit=$sha"
+          if [ -n "$release" ]; then
+            echo "calx-release=$release"
+          fi
+          if [ -n "$CALX_REF" ]; then
+            echo "calx-dispatch-override=true"
+          else
+            echo "calx-dispatch-override=false"
+          fi
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$REFRESH_BASELINE" = "true" ] && [ -z "$CALX_REF" ]; then
+            echo "calx-baseline-refresh=true"
+          else
+            echo "calx-baseline-refresh=false"
+          fi
           echo "calx-build-windows-$sha"
           echo "Calx HEAD: $sha (release: ${release:-none, will build from source}; baseline run: ${baseline_run:-none}; changed since last Rig-gate-green $REF_BRANCH: $calx_changed)"
           {
@@ -773,6 +931,8 @@ jobs:
             echo "release=$release"
             echo "version=$version"
             echo "changed=$calx_changed"
+            echo "skip_refresh=$skip_refresh"
+            echo "skip_reason=$skip_reason"
           } >> "$GITHUB_OUTPUT"
 
       - name: Compute smart CI plan
@@ -785,12 +945,16 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_FULL_LABEL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           PUSH_BEFORE: ${{ github.event.before }}
-          FORCE_FULL: ${{ inputs.full || false }}
+          FORCE_FULL: ${{ inputs.full || (inputs.refresh_baseline && inputs.calx_ref == '') || false }}
           CALX_CHANGED: ${{ steps.calx.outputs.changed }}
+          SKIP_REFRESH: ${{ steps.calx.outputs.skip_refresh }}
+          SKIP_REASON: ${{ steps.calx.outputs.skip_reason }}
         run: |
           set -euo pipefail
           args=(tools/ci_plan.calx --github-output "$GITHUB_OUTPUT")
-          if [ "$FORCE_FULL" = "true" ] || [ "$PR_FULL_LABEL" = "true" ]; then
+          if [ "$SKIP_REFRESH" = "true" ]; then
+            args+=(--skip-reason "${SKIP_REASON:-stale or duplicate baseline refresh}")
+          elif [ "$FORCE_FULL" = "true" ] || [ "$PR_FULL_LABEL" = "true" ]; then
             args+=(--full)
           elif [ "$EVENT" = "pull_request" ]; then
             if git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
@@ -882,21 +1046,29 @@ jobs:
           echo "${{ github.workspace }}/calx/build/compiler/windows" >> "$GITHUB_PATH"
 
       - uses: actions/cache/restore@v4
-        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
-        id: obj-cache
+        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_server_suite == 'true'
+        id: obj-cache-server
         with:
-          path: calx-cache/obj
-          key: calx-objects-windows-release-ci2-${{ steps.calx.outputs.sha }}-${{ github.sha }}
+          path: calx-cache/server/obj
+          key: calx-objects-windows-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
           restore-keys: |
-            calx-objects-windows-release-ci2-${{ steps.calx.outputs.sha }}-
-            calx-objects-windows-release-ci2-
+            calx-objects-windows-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-
+
+      - uses: actions/cache/restore@v4
+        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_unit_suite == 'true'
+        id: obj-cache-unit
+        with:
+          path: calx-cache/unit/obj
+          key: calx-objects-windows-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
+          restore-keys: |
+            calx-objects-windows-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-
 
       - uses: actions/cache@v4
         id: ci-cc-cache
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         with:
           path: calcite/build/ci-cc
-          key: ci-cc-v2-windows-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}
+          key: ci-cc-v3-windows-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}
 
       - uses: actions/cache@v4
         id: plugin-fixtures-cache
@@ -942,7 +1114,7 @@ jobs:
           touch "$RUNNER_TEMP/build-start"
           sleep 1
 
-      - name: Build unified CI binary and release runners
+      - name: Build CI suite binaries and release runners
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         working-directory: calcite
         shell: bash
@@ -950,6 +1122,8 @@ jobs:
           CALX_CC: ${{ env.CI_WRAP_CLANG }}
           CI_PLATFORM: windows
           RUN_TESTS: ${{ steps.plan.outputs.run_tests }}
+          BUILD_SERVER_SUITE: ${{ steps.plan.outputs.build_server_suite }}
+          BUILD_UNIT_SUITE: ${{ steps.plan.outputs.build_unit_suite }}
           NEED_PLUGIN_FIXTURES: ${{ steps.plan.outputs.need_plugin_fixtures }}
           PLUGIN_FIXTURES_HIT: ${{ steps.plugin-fixtures-cache.outputs.cache-hit }}
           RUN_PACKETS: ${{ steps.plan.outputs.run_packets }}
@@ -961,38 +1135,73 @@ jobs:
           # Temporary CLX-585 workaround (remove once CLX-585 is fixed upstream).
           CALCITE_CLX585_RETRY: "1"
           CALCITE_CLX585_JOB: "Build release (windows-latest)"
-          CALCITE_CLX585_CACHE_RESTORED: ${{ steps.obj-cache.outputs.cache-matched-key != '' && 'true' || 'false' }}
-          CALCITE_CLX585_CACHE_KEY: ${{ steps.obj-cache.outputs.cache-matched-key }}
-          CALCITE_CLX585_MARKER: ${{ runner.temp }}/clx585-retried
+          SERVER_CACHE_RESTORED: ${{ steps.obj-cache-server.outputs.cache-matched-key != '' && 'true' || 'false' }}
+          SERVER_CACHE_KEY: ${{ steps.obj-cache-server.outputs.cache-matched-key }}
+          UNIT_CACHE_RESTORED: ${{ steps.obj-cache-unit.outputs.cache-matched-key != '' && 'true' || 'false' }}
+          UNIT_CACHE_KEY: ${{ steps.obj-cache-unit.outputs.cache-matched-key }}
         run: |
           set -euo pipefail
           out="build/ci-bin"
           mkdir -p "$out"
+          mkdir -p "$GITHUB_WORKSPACE/calx-cache/server" "$GITHUB_WORKSPACE/calx-cache/unit"
+          server_cache="$(cygpath -w "$GITHUB_WORKSPACE/calx-cache/server")"
+          unit_cache="$(cygpath -w "$GITHUB_WORKSPACE/calx-cache/unit")"
+          # Each suite compiles with its own wrapper profile into its own object cache.
+          use_server() {
+            export CI_CC_PROFILE=server CALX_CACHE="$server_cache" CALCITE_CLX585_MARKER="$RUNNER_TEMP/clx585-retried-server"
+            export CALCITE_CLX585_CACHE_RESTORED="$SERVER_CACHE_RESTORED" CALCITE_CLX585_CACHE_KEY="$SERVER_CACHE_KEY"
+          }
+          use_unit() {
+            export CI_CC_PROFILE=unit CALX_CACHE="$unit_cache" CALCITE_CLX585_MARKER="$RUNNER_TEMP/clx585-retried-unit"
+            export CALCITE_CLX585_CACHE_RESTORED="$UNIT_CACHE_RESTORED" CALCITE_CLX585_CACHE_KEY="$UNIT_CACHE_KEY"
+          }
           CALX_CACHE="$RUNNER_TEMP/clx585-runner-cache" calx build src/test/run.calx -o "$RUNNER_TEMP/ci-run.exe"
-          "$RUNNER_TEMP/ci-run.exe" --suite --ci-all --mode release --no-tests --no-docs --no-builds --no-packets
-          cp "build/test-suite/${CI_PLATFORM}/ci-all-release.exe" "$out/ci-all-release.exe"
+          if [ "$BUILD_SERVER_SUITE" = "true" ]; then
+            use_server
+            "$RUNNER_TEMP/ci-run.exe" --ci-group server --mode release --no-tests --no-docs --no-builds --no-packets
+            cp "build/test-suite/${CI_PLATFORM}/ci-server-release.exe" "$out/ci-server-release.exe"
+          fi
+          if [ "$BUILD_UNIT_SUITE" = "true" ]; then
+            use_unit
+            "$RUNNER_TEMP/ci-run.exe" --ci-group unit --mode release --no-tests --no-docs --no-builds --no-packets
+            cp "build/test-suite/${CI_PLATFORM}/ci-unit-release.exe" "$out/ci-unit-release.exe"
+          fi
           if [ "$NEED_PLUGIN_FIXTURES" = "true" ]; then
+            if [ "$BUILD_SERVER_SUITE" != "true" ]; then
+              echo "::error::Plugin fixtures need the server suite, but the plan did not build it."
+              exit 1
+            fi
             fx="build/plugin-fixtures"
             if [ "$PLUGIN_FIXTURES_HIT" != "true" ]; then
               rm -rf "$fx"
               mkdir -p "$fx"
+              use_server
               saved_cache="$CALX_CACHE"
               export CALX_CACHE="$RUNNER_TEMP/clx585-sub-cache"
-              CALCITE_BUILD_BOOT_FIXTURES="$fx/plugin-boot" "$out/ci-all-release.exe" plugin_boot
-              CALCITE_BUILD_EVENT_FIXTURES="$fx/plugin-events" "$out/ci-all-release.exe" plugin_events
-              CALCITE_BUILD_JOIN_QUIT_FIXTURES="$fx/plugin-join-quit" "$out/ci-all-release.exe" plugin_join_quit_events
-              CALCITE_BUILD_BREAK_FIXTURES="$fx/plugin-break" "$out/ci-all-release.exe" plugin_block_break
-              CALCITE_BUILD_WALK_FIXTURES="$fx/plugin-walk" "$out/ci-all-release.exe" plugin_walk
-              CALCITE_BUILD_PERMISSION_FIXTURES="$fx/plugin-permissions" "$out/ci-all-release.exe" plugin_command_permissions
-              CALCITE_BUILD_LIVE_FIXTURES="$fx/plugin-live" "$out/ci-all-release.exe" plugin_live_services
-              CALCITE_BUILD_DIRECTORY_FIXTURES="$fx/plugin-directory" "$out/ci-all-release.exe" plugin_directory
-              CALCITE_BUILD_HOMES_FIXTURES="$fx/plugin-homes" "$out/ci-all-release.exe" plugin_homes
-              CALCITE_BUILD_TERRAIN_FIXTURES="$fx/plugin-terrain" "$out/ci-all-release.exe" plugin_terrain_jobs
-              CALCITE_BUILD_TERRAIN_FIXTURES="$fx/plugin-terrain" "$out/ci-all-release.exe" plugin_terrain_replay
-              CALCITE_BUILD_MOB_AI_FIXTURES="$fx/plugin-mob-ai" "$out/ci-all-release.exe" plugin_mob_ai
+              CALCITE_BUILD_BOOT_FIXTURES="$fx/plugin-boot" "$out/ci-server-release.exe" plugin_boot
+              CALCITE_BUILD_EVENT_FIXTURES="$fx/plugin-events" "$out/ci-server-release.exe" plugin_events
+              CALCITE_BUILD_JOIN_QUIT_FIXTURES="$fx/plugin-join-quit" "$out/ci-server-release.exe" plugin_join_quit_events
+              CALCITE_BUILD_BREAK_FIXTURES="$fx/plugin-break" "$out/ci-server-release.exe" plugin_block_break
+              CALCITE_BUILD_WALK_FIXTURES="$fx/plugin-walk" "$out/ci-server-release.exe" plugin_walk
+              CALCITE_BUILD_PERMISSION_FIXTURES="$fx/plugin-permissions" "$out/ci-server-release.exe" plugin_command_permissions
+              CALCITE_BUILD_LIVE_FIXTURES="$fx/plugin-live" "$out/ci-server-release.exe" plugin_live_services
+              CALCITE_BUILD_DIRECTORY_FIXTURES="$fx/plugin-directory" "$out/ci-server-release.exe" plugin_directory
+              CALCITE_BUILD_HOMES_FIXTURES="$fx/plugin-homes" "$out/ci-server-release.exe" plugin_homes
+              CALCITE_BUILD_TERRAIN_FIXTURES="$fx/plugin-terrain" "$out/ci-server-release.exe" plugin_terrain_jobs
+              CALCITE_BUILD_TERRAIN_FIXTURES="$fx/plugin-terrain" "$out/ci-server-release.exe" plugin_terrain_replay
+              CALCITE_BUILD_MOB_AI_FIXTURES="$fx/plugin-mob-ai" "$out/ci-server-release.exe" plugin_mob_ai
               export CALX_CACHE="$saved_cache"
             fi
             cp -r "$fx"/* "$out/"
+          fi
+          # Helpers share an object cache a suite already warmed, else the server's, unrestored.
+          if [ "$BUILD_SERVER_SUITE" = "true" ]; then
+            use_server
+          elif [ "$BUILD_UNIT_SUITE" = "true" ]; then
+            use_unit
+          else
+            use_server
+            export CALCITE_CLX585_CACHE_RESTORED=false CALCITE_CLX585_CACHE_KEY=""
           fi
           CALX_CACHE="$RUNNER_TEMP/clx585-retry-cache" calx build tools/clx585_retry.calx -o "$RUNNER_TEMP/clx585_retry.exe"
           build_rel() { "$RUNNER_TEMP/clx585_retry.exe" calx build --release "$@"; }
@@ -1037,52 +1246,66 @@ jobs:
           RUN_SIGNALS: ${{ steps.plan.outputs.run_signals }}
           RUN_SCORE: ${{ steps.plan.outputs.run_score }}
           RUN_BOT_BUILD: ${{ steps.plan.outputs.run_bot_build }}
+          BUILD_SERVER_SUITE: ${{ steps.plan.outputs.build_server_suite }}
+          BUILD_UNIT_SUITE: ${{ steps.plan.outputs.build_unit_suite }}
         run: |
           set -euo pipefail
-          obj="$GITHUB_WORKSPACE/calx-cache/obj"
-          if [ -d "$obj" ]; then
-            all_built="$RUN_TESTS:$RUN_PACKETS:$RUN_LOCKSTEP:$RUN_SIGNALS:$RUN_SCORE:$RUN_BOT_BUILD"
+          all_built="$RUN_TESTS:$RUN_PACKETS:$RUN_LOCKSTEP:$RUN_SIGNALS:$RUN_SCORE:$RUN_BOT_BUILD"
+          for group in server unit; do
+            if [ "$group" = "server" ]; then built="$BUILD_SERVER_SUITE"; else built="$BUILD_UNIT_SUITE"; fi
+            obj="$GITHUB_WORKSPACE/calx-cache/$group/obj"
+            if [ "$built" != "true" ] || [ ! -d "$obj" ]; then
+              continue
+            fi
             size_kb=$(du -sk "$obj" 2>/dev/null | awk 'NR==1 {print $1}') || size_kb=0
-            if [ "$PLAN_MODE" = "full" ] || [ "$all_built" = "true:true:true:true:true:true" ] || [ "${size_kb:-0}" -gt 327680 ]; then
+            if [ "$PLAN_MODE" = "full" ] || [ "$all_built" = "true:true:true:true:true:true" ] || [ "${size_kb:-0}" -gt 204800 ]; then
               find "$obj" -type f ! -newer "$RUNNER_TEMP/build-start" -delete
             else
-              echo "Preserving unused helper objects (mode=$PLAN_MODE, size=${size_kb:-0}K <= 327680K)"
+              echo "Preserving unused $group objects (mode=$PLAN_MODE, size=${size_kb:-0}K <= 204800K)"
             fi
             du -sh "$obj" || true
-          fi
+          done
 
       - uses: actions/cache/save@v4
-        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && github.run_attempt == '1' && steps.obj-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache.outputs.cache-matched-key == '')
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_server_suite == 'true' && github.run_attempt == '1' && steps.obj-cache-server.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache-server.outputs.cache-matched-key == '')
         with:
-          path: calx-cache/obj
-          key: calx-objects-windows-release-ci2-${{ steps.calx.outputs.sha }}-${{ github.sha }}
+          path: calx-cache/server/obj
+          key: calx-objects-windows-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
+
+      - uses: actions/cache/save@v4
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_unit_suite == 'true' && github.run_attempt == '1' && steps.obj-cache-unit.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache-unit.outputs.cache-matched-key == '')
+        with:
+          path: calx-cache/unit/obj
+          key: calx-objects-windows-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
 
       - name: Prune superseded object caches
-        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && github.run_attempt == '1'
         continue-on-error: true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_PREFIX: calx-objects-windows-release-ci2-
+          CACHE_PREFIXES: calx-objects-windows-release-ci3-server- calx-objects-windows-release-ci3-unit-
           MSYS_NO_PATHCONV: "1"
         run: |
           set -euo pipefail
-          candidates=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/caches" \
-            -f ref="refs/heads/main" -f key="$CACHE_PREFIX" -f sort="created_at" -f direction="desc" -F per_page=100 \
-            | jq -rs --arg prefix "$CACHE_PREFIX" \
-              '[.[].actions_caches[]? | select(.ref == "refs/heads/main" and (.key | startswith($prefix)))] | unique_by(.id) | sort_by(.created_at) | reverse | .[2:][] | "\(.id)\t\(.created_at)\t\(.size_in_bytes)\t\(.key)"' \
-            | tr -d '\r')
-          if [ -z "$candidates" ]; then
-            echo "No superseded $CACHE_PREFIX caches to delete on refs/heads/main."
-            exit 0
-          fi
-          echo "Superseded caches to delete on refs/heads/main (keeping newest 2 for $CACHE_PREFIX):"
-          printf '%s\n' "$candidates"
-          while IFS=$'\t' read -r id created size key; do
-            [ -n "$id" ] || continue
-            echo "Deleting superseded cache $id ($key)"
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
-          done <<< "$candidates"
+          for CACHE_PREFIX in $CACHE_PREFIXES; do
+            candidates=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/caches" \
+              -f ref="refs/heads/main" -f key="$CACHE_PREFIX" -f sort="created_at" -f direction="desc" -F per_page=100 \
+              | jq -rs --arg prefix "$CACHE_PREFIX" \
+                '[.[].actions_caches[]? | select(.ref == "refs/heads/main" and (.key | startswith($prefix)))] | unique_by(.id) | sort_by(.created_at) | reverse | .[2:][] | "\(.id)\t\(.created_at)\t\(.size_in_bytes)\t\(.key)"' \
+              | tr -d '\r')
+            if [ -z "$candidates" ]; then
+              echo "No superseded $CACHE_PREFIX caches to delete on refs/heads/main."
+              continue
+            fi
+            echo "Superseded caches to delete on refs/heads/main (keeping newest 2 for $CACHE_PREFIX):"
+            printf '%s\n' "$candidates"
+            while IFS=$'\t' read -r id created size key; do
+              [ -n "$id" ] || continue
+              echo "Deleting superseded cache $id ($key)"
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
+            done <<< "$candidates"
+          done
 
       - uses: actions/cache@v4
         id: jar-cache
@@ -1163,9 +1386,12 @@ jobs:
           TEST_SCOPE: ${{ steps.plan.outputs.test_scope }}
           TESTS: ${{ steps.plan.outputs.tests }}
           RUN_PACKETS: ${{ steps.plan.outputs.run_packets }}
+          BUILD_SERVER_SUITE: ${{ steps.plan.outputs.build_server_suite }}
+          BUILD_UNIT_SUITE: ${{ steps.plan.outputs.build_unit_suite }}
           CALCITE_BOOT_FIXTURES: build/ci-bin/plugin-boot
           CALCITE_EVENT_FIXTURES: build/ci-bin/plugin-events
           CALCITE_JOIN_QUIT_FIXTURES: build/ci-bin/plugin-join-quit
+          CALCITE_BREAK_FIXTURES: build/ci-bin/plugin-break
           CALCITE_WALK_FIXTURES: build/ci-bin/plugin-walk
           CALCITE_PERMISSION_FIXTURES: build/ci-bin/plugin-permissions
           CALCITE_LIVE_FIXTURES: build/ci-bin/plugin-live
@@ -1175,8 +1401,10 @@ jobs:
           CALCITE_MOB_AI_FIXTURES: build/ci-bin/plugin-mob-ai
         run: |
           set -euo pipefail
-          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release.exe")"
-          args=(--prebuilt-suite "$ci_bin" --jobs 4 --shard 1/1 --mode release --no-docs --no-builds --no-packets)
+          suite_args=()
+          if [ "$BUILD_SERVER_SUITE" = "true" ]; then suite_args+=(--prebuilt-server "$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release.exe")"); fi
+          if [ "$BUILD_UNIT_SUITE" = "true" ]; then suite_args+=(--prebuilt-unit "$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-unit-release.exe")"); fi
+          args=("${suite_args[@]}" --jobs 4 --shard 1/1 --mode release --no-docs --no-builds --no-packets)
           if [ "$RUN_TESTS" != "true" ]; then
             args+=(--no-tests)
           elif [ "$TEST_SCOPE" = "subset" ]; then
@@ -1198,7 +1426,7 @@ jobs:
           SCORE_PROBES: ${{ steps.plan.outputs.score_probes }}
         run: |
           set -euo pipefail
-          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release.exe")"
+          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release.exe")"
           args=(score --strict --jobs 4 --shard 1/1)
           if [ "$SCORE_SCOPE" != "all" ]; then
             for p in $SCORE_PROBES; do
@@ -1214,7 +1442,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release.exe")"
+          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release.exe")"
           fp_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/free_port.exe")"
           CALCITE_CI_BIN="$ci_bin" CALCITE_FREE_PORT_BIN="$fp_bin" ./build/ci-bin/lockstep.exe
 
@@ -1226,7 +1454,7 @@ jobs:
           CALCITE_CI_ROLE: server
         run: |
           set -euo pipefail
-          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release.exe")"
+          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release.exe")"
           ./build/ci-bin/signals.exe --server "$ci_bin"
 
       - name: Keep the lockstep world (inline)
@@ -1385,6 +1613,8 @@ jobs:
           TEST_SCOPE: ${{ needs.release-build-linux.outputs.test_scope }}
           TESTS: ${{ needs.release-build-linux.outputs.tests }}
           RUN_PACKETS: ${{ needs.release-build-linux.outputs.run_packets }}
+          BUILD_SERVER_SUITE: ${{ needs.release-build-linux.outputs.build_server_suite }}
+          BUILD_UNIT_SUITE: ${{ needs.release-build-linux.outputs.build_unit_suite }}
           SHARD: ${{ matrix.shard }}
           CALCITE_BOOT_FIXTURES: build/ci-bin/plugin-boot
           CALCITE_EVENT_FIXTURES: build/ci-bin/plugin-events
@@ -1399,8 +1629,10 @@ jobs:
           CALCITE_MOB_AI_FIXTURES: build/ci-bin/plugin-mob-ai
         run: |
           set -euo pipefail
-          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release"
-          args=(--prebuilt-suite "$ci_bin" --jobs 4 --shard "$SHARD" --mode release --no-docs --no-builds --no-packets)
+          suite_args=()
+          if [ "$BUILD_SERVER_SUITE" = "true" ]; then suite_args+=(--prebuilt-server "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release"); fi
+          if [ "$BUILD_UNIT_SUITE" = "true" ]; then suite_args+=(--prebuilt-unit "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-unit-release"); fi
+          args=("${suite_args[@]}" --jobs 4 --shard "$SHARD" --mode release --no-docs --no-builds --no-packets)
           if [ "$RUN_TESTS" != "true" ]; then
             args+=(--no-tests)
           elif [ "$TEST_SCOPE" = "subset" ]; then
@@ -1418,7 +1650,7 @@ jobs:
               fi
             done
             if [ "${#packet_tests[@]}" -gt 0 ]; then
-              ./build/ci-bin/run --prebuilt-suite "$ci_bin" --jobs 4 --mode release --no-docs --no-builds --no-packets "${packet_tests[@]}"
+              ./build/ci-bin/run "${suite_args[@]}" --jobs 4 --mode release --no-docs --no-builds --no-packets "${packet_tests[@]}"
             fi
             ./build/ci-bin/check_packets
           fi
@@ -1571,6 +1803,8 @@ jobs:
           TEST_SCOPE: ${{ needs.release-build-windows.outputs.test_scope }}
           TESTS: ${{ needs.release-build-windows.outputs.tests }}
           RUN_PACKETS: ${{ needs.release-build-windows.outputs.run_packets }}
+          BUILD_SERVER_SUITE: ${{ needs.release-build-windows.outputs.build_server_suite }}
+          BUILD_UNIT_SUITE: ${{ needs.release-build-windows.outputs.build_unit_suite }}
           SHARD: ${{ matrix.shard }}
           CALCITE_BOOT_FIXTURES: build/ci-bin/plugin-boot
           CALCITE_EVENT_FIXTURES: build/ci-bin/plugin-events
@@ -1585,8 +1819,10 @@ jobs:
           CALCITE_MOB_AI_FIXTURES: build/ci-bin/plugin-mob-ai
         run: |
           set -euo pipefail
-          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release.exe")"
-          args=(--prebuilt-suite "$ci_bin" --jobs 4 --shard "$SHARD" --mode release --no-docs --no-builds --no-packets)
+          suite_args=()
+          if [ "$BUILD_SERVER_SUITE" = "true" ]; then suite_args+=(--prebuilt-server "$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release.exe")"); fi
+          if [ "$BUILD_UNIT_SUITE" = "true" ]; then suite_args+=(--prebuilt-unit "$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-unit-release.exe")"); fi
+          args=("${suite_args[@]}" --jobs 4 --shard "$SHARD" --mode release --no-docs --no-builds --no-packets)
           if [ "$RUN_TESTS" != "true" ]; then
             args+=(--no-tests)
           elif [ "$TEST_SCOPE" = "subset" ]; then
@@ -1604,7 +1840,7 @@ jobs:
               fi
             done
             if [ "${#packet_tests[@]}" -gt 0 ]; then
-              ./build/ci-bin/run.exe --prebuilt-suite "$ci_bin" --jobs 4 --mode release --no-docs --no-builds --no-packets "${packet_tests[@]}"
+              ./build/ci-bin/run.exe "${suite_args[@]}" --jobs 4 --mode release --no-docs --no-builds --no-packets "${packet_tests[@]}"
             fi
             ./build/ci-bin/check_packets.exe
           fi
@@ -1654,7 +1890,7 @@ jobs:
           SCORE_PROBES: ${{ needs.release-build-linux.outputs.score_probes }}
         run: |
           set -euo pipefail
-          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release"
+          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release"
           args=(score --strict --jobs 4 --shard 1/1)
           if [ "$SCORE_SCOPE" != "all" ]; then
             for p in $SCORE_PROBES; do
@@ -1669,7 +1905,7 @@ jobs:
         working-directory: calcite
         run: |
           set -euo pipefail
-          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release"
+          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release"
           fp_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/free_port"
           CALCITE_CI_BIN="$ci_bin" CALCITE_FREE_PORT_BIN="$fp_bin" ./build/ci-bin/lockstep
 
@@ -1680,7 +1916,7 @@ jobs:
           CALCITE_CI_ROLE: server
         run: |
           set -euo pipefail
-          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release"
+          ci_bin="$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release"
           ./build/ci-bin/signals --server "$ci_bin"
 
       - name: Keep the lockstep world
@@ -1735,7 +1971,7 @@ jobs:
           SCORE_PROBES: ${{ needs.release-build-windows.outputs.score_probes }}
         run: |
           set -euo pipefail
-          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release.exe")"
+          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release.exe")"
           args=(score --strict --jobs 4 --shard 1/1)
           if [ "$SCORE_SCOPE" != "all" ]; then
             for p in $SCORE_PROBES; do
@@ -1751,7 +1987,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release.exe")"
+          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release.exe")"
           fp_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/free_port.exe")"
           CALCITE_CI_BIN="$ci_bin" CALCITE_FREE_PORT_BIN="$fp_bin" ./build/ci-bin/lockstep.exe
 
@@ -1763,7 +1999,7 @@ jobs:
           CALCITE_CI_ROLE: server
         run: |
           set -euo pipefail
-          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-all-release.exe")"
+          ci_bin="$(cygpath -w "$GITHUB_WORKSPACE/calcite/build/ci-bin/ci-server-release.exe")"
           ./build/ci-bin/signals.exe --server "$ci_bin"
 
       - name: Keep the lockstep world
@@ -1795,6 +2031,8 @@ jobs:
           WINDOWS_CALX_SHA: ${{ needs.release-build-windows.outputs.calx_sha }}
           LINUX_MODE: ${{ needs.release-build-linux.outputs.mode }}
           WINDOWS_MODE: ${{ needs.release-build-windows.outputs.mode }}
+          LINUX_SUITES: ${{ needs.release-build-linux.outputs.build_server_suite }}/${{ needs.release-build-linux.outputs.build_unit_suite }}
+          WINDOWS_SUITES: ${{ needs.release-build-windows.outputs.build_server_suite }}/${{ needs.release-build-windows.outputs.build_unit_suite }}
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           set -euo pipefail
@@ -1815,20 +2053,32 @@ jobs:
             echo "::error::Linux and Windows computed different CI plan modes (linux=$LINUX_MODE, windows=$WINDOWS_MODE)."
             exit 1
           fi
+          if [ "$LINUX_SUITES" != "$WINDOWS_SUITES" ]; then
+            echo "::error::Linux and Windows planned different release suites (server/unit: linux=$LINUX_SUITES, windows=$WINDOWS_SUITES)."
+            exit 1
+          fi
 
       - uses: actions/checkout@v4
-        if: always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
+        if: always() && !cancelled() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
         with:
           path: calcite
 
-      - name: Report main release status
-        if: always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
+      - uses: actions/cache@v4
+        id: ci-red-main-cache
+        if: always() && !cancelled() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
+        continue-on-error: true
+        with:
+          path: calcite/build/ci-red-main
+          key: ci-red-main-bin-v2-linux-${{ hashFiles('calcite/calx.toml', 'calcite/tools/ci_red_main.calx', 'calcite/tools/repo.calx', 'calcite/.github/workflows/rig.yml') }}
+
+      - name: Build ci-red-main binary
+        if: always() && !cancelled() && steps.ci-red-main-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
         continue-on-error: true
         working-directory: calcite
         env:
           GH_TOKEN: ${{ github.token }}
-          OUTCOME: ${{ steps.verify.outcome == 'success' && 'success' || 'failure' }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CALX_CACHE: ${{ runner.temp }}/ci-red-main-cache
+          CALX_LTO: "0"
         run: |
           set -euo pipefail
           llvm=""
@@ -1837,15 +2087,55 @@ jobs:
           done
           if [ -n "$llvm" ]; then export PATH="$llvm:$PATH"; fi
           gh api "repos/ellipog/calx/releases?per_page=30" > "$RUNNER_TEMP/calx-releases.json"
-          rel=$(jq -r '[ .[] | select((.tag_name | startswith("v")) and (.draft | not)) | (.tag_name | ltrimstr("v")) as $v | (.assets | map(.name)) as $n | select(($n | index("calx-" + $v + "-linux-x64.tar.gz")) != null and ($n | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null) | .tag_name ][0] // ""' "$RUNNER_TEMP/calx-releases.json")
-          ver=${rel#v}
-          dir="$RUNNER_TEMP/calx-report"
-          mkdir -p "$dir"
-          archive="calx-$ver-linux-x64.tar.gz"
-          gh release download "$rel" -R ellipog/calx -D "$dir" -p "$archive" -p "$archive.sha256"
-          (cd "$dir" && sha256sum -c "$archive.sha256" && tar -xzf "$archive")
-          export PATH="$dir/calx/bin:$PATH"
-          CALX_CACHE="$RUNNER_TEMP/ci-red-main-cache" calx tools/ci_red_main.calx \
-            --family release --outcome "$OUTCOME" \
-            --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" \
-            --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL"
+          mapfile -t report_releases < <(jq -r '
+            [ .[]
+              | select((.tag_name | startswith("v")) and (.draft | not))
+              | (.tag_name | ltrimstr("v")) as $v
+              | (.assets | map(select(.state == "uploaded") | .name)) as $n
+              | select(($n | index("calx-" + $v + "-linux-x64.tar.gz")) != null and ($n | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null)
+              | .tag_name
+            ][:3][]
+          ' "$RUNNER_TEMP/calx-releases.json")
+          mkdir -p build
+          built="false"
+          for rel in "${report_releases[@]}"; do
+            ver=${rel#v}
+            dir="$RUNNER_TEMP/calx-report-$ver"
+            rm -rf -- "$dir"
+            mkdir -p "$dir"
+            archive="calx-$ver-linux-x64.tar.gz"
+            if gh release download "$rel" -R ellipog/calx -D "$dir" -p "$archive" -p "$archive.sha256" \
+              && (cd "$dir" && sha256sum -c "$archive.sha256" && tar -xzf "$archive") \
+              && PATH="$dir/calx/bin:$PATH" calx build --release tools/ci_red_main.calx -o "$dir/ci-red-main" \
+              && cp "$dir/ci-red-main" build/ci-red-main; then
+              built="true"
+              break
+            fi
+            echo "::warning::Calx release $rel failed to build tools/ci_red_main.calx; trying previous release."
+          done
+          if [ "$built" != "true" ]; then
+            echo "::error::Failed to build tools/ci_red_main.calx with any of the 3 newest Linux Calx releases."
+            exit 1
+          fi
+
+      - name: Report main release status
+        if: always() && !cancelled() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
+        continue-on-error: true
+        working-directory: calcite
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.verify.outcome == 'success' && 'success' || 'failure' }}
+          CALX_SHA: ${{ needs.release-build-linux.outputs.calx_sha || needs.release-build-windows.outputs.calx_sha || inputs.target_calx_sha || '' }}
+          IS_BASELINE_REFRESH: ${{ github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          chmod +x build/ci-red-main
+          args=(--family release --outcome "$OUTCOME" --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL")
+          if [ -n "$CALX_SHA" ]; then
+            args+=(--calx-sha "$CALX_SHA")
+          fi
+          if [ "$IS_BASELINE_REFRESH" = "true" ]; then
+            args+=(--baseline-refresh)
+          fi
+          ./build/ci-red-main "${args[@]}"

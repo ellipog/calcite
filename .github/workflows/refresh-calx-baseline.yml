@@ -1,0 +1,200 @@
+# Automatically refreshes main's Rig gate baseline and release object caches when a new Calx
+# nightly release publishes (CAL-1884), so open PRs do not each fall back to cold `mode=full`.
+# - Triggered immediately via `repository_dispatch` (`calx-nightly-published`) when configured
+#   upstream, with a 15-minute `schedule` fallback and manual `workflow_dispatch`.
+# - Uses a cached standalone `tools/ci_plan.calx` binary so no-op ticks skip downloading or
+#   invoking the Calx compiler (API lookup time depends on recent workflow history).
+# - Fails closed on GitHub API errors, skips when main's baseline already matches or a matching
+#   main run is active, and stops after a failed run on the same (main SHA, Calx SHA) pair.
+name: refresh-calx-baseline
+
+on:
+  repository_dispatch:
+    types: [calx-nightly-published]
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Dispatch a main baseline refresh even if main already ran with this Calx release
+        type: boolean
+        default: false
+      dry_run:
+        description: Evaluate baseline state without dispatching rig.yml
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: refresh-calx-baseline
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check Calx baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Fetch Calx releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/ellipog/calx/releases?per_page=100" > "$RUNNER_TEMP/calx-releases.json"
+
+      - uses: actions/cache@v4
+        id: ci-plan-cache
+        with:
+          path: build/ci-plan
+          key: ci-plan-bin-v2-linux-${{ hashFiles('calx.toml', 'tools/ci_plan.calx', 'tools/ci_suite_groups.calx', 'tools/repo.calx', '.github/workflows/refresh-calx-baseline.yml') }}
+
+      - name: Build ci-plan binary
+        if: steps.ci-plan-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
+          CALX_LTO: "0"
+        run: |
+          set -euo pipefail
+          llvm=""
+          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
+            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
+              llvm="$d"
+            fi
+          done
+          if [ -n "$llvm" ]; then
+            export PATH="$llvm:$PATH"
+          fi
+          mapfile -t plan_releases < <(jq -r '
+            [ .[]
+              | select((.tag_name | startswith("v")) and (.draft | not))
+              | (.tag_name | ltrimstr("v")) as $v
+              | (.assets | map(select(.state == "uploaded") | .name)) as $names
+              | select(
+                  ($names | index("calx-" + $v + "-linux-x64.tar.gz")) != null
+                  and ($names | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null
+                )
+              | .tag_name
+            ][:3][]
+          ' "$RUNNER_TEMP/calx-releases.json")
+          if [ "${#plan_releases[@]}" -eq 0 ]; then
+            echo "::error::Could not find a published Calx Linux release."
+            exit 1
+          fi
+          mkdir -p build
+          built="false"
+          for plan_release in "${plan_releases[@]}"; do
+            plan_version=${plan_release#v}
+            dir="$RUNNER_TEMP/calx-bootstrap-$plan_version"
+            rm -rf -- "$dir"
+            mkdir -p "$dir"
+            archive="calx-$plan_version-linux-x64.tar.gz"
+            echo "Trying Calx bootstrap release $plan_release..."
+            if gh release download "$plan_release" -R ellipog/calx -D "$dir" -p "$archive" -p "$archive.sha256" \
+              && (cd "$dir" && sha256sum -c "$archive.sha256" && tar -xzf "$archive") \
+              && PATH="$dir/calx/bin:$PATH" calx build --release tools/ci_plan.calx -o "$dir/ci-plan" \
+              && cp "$dir/ci-plan" build/ci-plan; then
+              built="true"
+              break
+            fi
+            echo "::warning::Calx bootstrap release $plan_release failed to build tools/ci_plan.calx; trying previous release."
+          done
+          if [ "$built" != "true" ]; then
+            echo "::error::Failed to build tools/ci_plan.calx with any of the 3 newest Linux Calx releases."
+            exit 1
+          fi
+
+      - name: Check whether main baseline needs refresh
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          chmod +x build/ci-plan
+          args=(--check-calx-refresh --repo "$GITHUB_REPOSITORY" --branch main --releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file .github/calx-min-commit --github-output "$GITHUB_OUTPUT")
+          if [ "$FORCE" = "true" ]; then
+            args+=(--force)
+          fi
+          ./build/ci-plan "${args[@]}"
+
+      - name: Dispatch main Rig baseline refresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHOULD_DISPATCH: ${{ steps.check.outputs.should_dispatch }}
+          REASON: ${{ steps.check.outputs.reason }}
+          CALX_SHA: ${{ steps.check.outputs.calx_sha }}
+          CALX_RELEASE: ${{ steps.check.outputs.calx_release }}
+          MAIN_SHA: ${{ steps.check.outputs.main_sha }}
+          BASELINE_RUN: ${{ steps.check.outputs.baseline_run }}
+          BASELINE_CALX_SHA: ${{ steps.check.outputs.baseline_calx_sha }}
+          FORCE: ${{ inputs.force || false }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          CURRENT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          dispatched="false"
+          final_should_dispatch="$SHOULD_DISPATCH"
+          final_reason="$REASON"
+          final_calx_sha="$CALX_SHA"
+          final_calx_release="$CALX_RELEASE"
+          final_main_sha="$MAIN_SHA"
+          final_baseline_run="$BASELINE_RUN"
+          final_baseline_calx_sha="$BASELINE_CALX_SHA"
+          if [ "$SHOULD_DISPATCH" = "true" ]; then
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "Dry run enabled; skipping dispatch for Calx $CALX_SHA ($CALX_RELEASE)."
+            elif [ "$CURRENT_REF" != "refs/heads/main" ]; then
+              echo "Running on $CURRENT_REF (not refs/heads/main); refusing to dispatch main baseline refresh."
+            else
+              gh api "repos/ellipog/calx/releases?per_page=100" > "$RUNNER_TEMP/calx-releases-recheck.json"
+              recheck_file="$RUNNER_TEMP/calx-recheck.env"
+              rm -f -- "$recheck_file"
+              recheck_args=(--check-calx-refresh --repo "$GITHUB_REPOSITORY" --branch main --releases-json "$RUNNER_TEMP/calx-releases-recheck.json" --min-commit-file .github/calx-min-commit --github-output "$recheck_file")
+              if [ "$FORCE" = "true" ]; then
+                recheck_args+=(--force)
+              fi
+              ./build/ci-plan "${recheck_args[@]}"
+              final_should_dispatch=$(grep -E '^should_dispatch=' "$recheck_file" | head -1 | cut -d= -f2-)
+              final_reason=$(grep -E '^reason=' "$recheck_file" | head -1 | cut -d= -f2-)
+              final_calx_sha=$(grep -E '^calx_sha=' "$recheck_file" | head -1 | cut -d= -f2-)
+              final_calx_release=$(grep -E '^calx_release=' "$recheck_file" | head -1 | cut -d= -f2-)
+              final_main_sha=$(grep -E '^main_sha=' "$recheck_file" | head -1 | cut -d= -f2-)
+              final_baseline_run=$(grep -E '^baseline_run=' "$recheck_file" | head -1 | cut -d= -f2-)
+              final_baseline_calx_sha=$(grep -E '^baseline_calx_sha=' "$recheck_file" | head -1 | cut -d= -f2-)
+              if [ "$final_should_dispatch" = "true" ]; then
+                echo "Dispatching rig.yml baseline refresh on main for Calx $final_calx_sha ($final_calx_release) on $final_main_sha."
+                gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/rig.yml/dispatches" \
+                  -f ref="main" \
+                  -f "inputs[full]=true" \
+                  -f "inputs[refresh_baseline]=true" \
+                  -f "inputs[target_calx_sha]=$final_calx_sha" \
+                  -f "inputs[target_main_sha]=$final_main_sha" \
+                  -f "inputs[force_refresh]=$FORCE"
+                dispatched="true"
+              else
+                echo "Skipped dispatch after pre-POST revalidation: $final_reason"
+              fi
+            fi
+          else
+            echo "No refresh needed: $REASON"
+          fi
+          {
+            echo "### Calx baseline refresh check"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Resolved Calx | \`${final_calx_sha:-none}\` (${final_calx_release:-source}) |"
+            echo "| Main HEAD | \`${final_main_sha:-none}\` |"
+            echo "| Baseline run | ${final_baseline_run:-none} (\`${final_baseline_calx_sha:-none}\`) |"
+            echo "| Should dispatch | \`$final_should_dispatch\` |"
+            echo "| Dispatched | \`$dispatched\` |"
+            echo "| Reason | $final_reason |"
+          } >> "$GITHUB_STEP_SUMMARY"

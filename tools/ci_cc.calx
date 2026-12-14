@@ -1,68 +1,129 @@
 module tools.ci_cc
 
-// Compiler wrapper for CI release runs:
-// - Downgrades `-O3` to `-O1` for library/worldgen/runtime modules (~2x faster cold compiles
-//   while preserving Calx's wrapping/strict-FP release semantics and fast execution).
-// - Downgrades `-O3` to `-O0` (dropping `-include-pch`) for test harness modules (`src/test/`)
-//   and `-O1 -fno-inline` (dropping `-include-pch`) for `src/server/network.calx` (preserving
-//   stack-slot reuse while avoiding cross-module inlining bloat in the 102K-line file).
-// Nightly release builds run without this wrapper at full `-O3` + ThinLTO.
+// Compiler wrapper for CI release runs (ci-cc-v3). It reads the `#line` paths of the `.c` file it
+// compiles and turns `-O3` into:
+// - `-O0`, dropping `-include-pch`, for generated files that merge two or more of Calcite's large
+//   modules (`__cx_gen__s*.c`), which take longest to optimize and run little of the tests' time.
+// - for the server suite (`CI_CC_PROFILE` unset or `server`): `-O0` without the PCH for test
+//   harness modules (`src/test/`) and `src/server/network.calx`, else `-O1`.
+// - for the unit suite (`CI_CC_PROFILE=unit`): `-O1` for the hot worldgen and chunk modules the
+//   unit tests spend their time in, else `-O0` without the PCH.
+// `-O1` keeps Calx's wrapping and strict-FP release semantics. Nightly release builds run without
+// this wrapper at full `-O3` + ThinLTO.
 
 import std.env.{args, variable}
-import std.fs.{read_part}
+import std.fs.{read_part, remove_dir_all, temp_dir, write_text}
+import std.path
 import std.process.{Command, exit}
 
-fn first_source_line(path: String) -> String {
-    var offset: u64 = 0
+/// Calcite's large standalone or sharded modules.
+fn is_large_module(p: String) -> bool {
+    for m in [
+        "/src/world/mob.calx", "/src/world/entities.calx", "/src/world/living.calx", "/src/world/loot.calx",
+        "/src/world/brain.calx", "/src/world/block_facts.calx", "/src/world/menu.calx",
+        "/src/worldgen/noise.calx", "/src/worldgen/features.calx", "/src/worldgen/sampler.calx",
+        "/src/worldgen/generator.calx", "/src/worldgen/scheduler.calx", "/src/worldgen/terrain.calx",
+        "/src/worldgen/region.calx", "/src/worldgen/jigsaw.calx", "/src/worldgen/template.calx",
+        "/src/server/network.calx", "/src/server/level.calx", "/src/server/commands.calx",
+        "/src/protocol/play.calx", "/src/storage/chunk.calx", "/src/plugin/abi_v1.calx",
+        "/src/datafix/fixes.calx", "/src/datafix/legacy_tables.calx",
+    ] {
+        if p.ends_with(m) {
+            return true
+        }
+    }
+    return false
+}
+
+/// The modules the unit suite optimizes.
+fn is_unit_hot(p: String) -> bool {
+    return p.contains("/src/worldgen/") or p.ends_with("/src/world/chunk.calx") or p.ends_with("/src/world/light.calx") or p.ends_with("/src/world/palette.calx")
+}
+
+/// The path of a `#line N "path"` directive, with `/` separators, or "" for any other line.
+fn line_path(bytes: List<u8>, from: usize, to: usize) -> String {
+    if to - from <= 8 or bytes[from] != 35u8 or bytes[from + 1] != 108u8 or bytes[from + 2] != 105u8 or bytes[from + 3] != 110u8 or bytes[from + 4] != 101u8 or bytes[from + 5] != 32u8 {
+        return String()
+    }
+    var open = from
+    while open < to and bytes[open] != 34u8 {
+        open += 1
+    }
+    var close = to
+    while close > open + 1 and bytes[close - 1] != 34u8 {
+        close -= 1
+    }
+    if open >= to or close <= open + 1 {
+        return String()
+    }
+    var slice: List<u8> = []
+    for k in open + 1..close - 1 {
+        slice.push(bytes[k])
+    }
+    let text = String.from_utf8(slice) ?? String()
+    return text.replace("\\\\", "/").replace("\\", "/")
+}
+
+/// The optimization mode for a `.c` file: 0 is `-O0` without the PCH, 2 is `-O1`. Reads at most
+/// 8 MiB of `#line` directives, in 256 KiB chunks, stopping once the answer is known.
+fn opt_mode_for(c_path: String, profile: String) -> i32 {
+    let unit = profile == "unit"
     let chunk: usize = 262144
-    let overlap: u64 = 256
-    let limit: u64 = 33554432
-    while offset < limit {
-        let bytes = match read_part(path.copy(), offset, chunk) {
+    let overlap: usize = 256
+    let limit: u64 = 8388608
+    var offset: u64 = 0
+    var first = String()
+    var large: List<String> = []
+    var hot = false
+    var done = false
+    while offset < limit and not done {
+        let bytes = match read_part(c_path.copy(), offset, chunk) {
             ok(b) => b,
-            err(_) => return String(""),
+            err(_) => break,
         }
         if bytes.is_empty() {
-            return String("")
+            break
         }
+        let last = bytes.len() < chunk
         var pos: usize = 0
+        var consumed: usize = 0
         while pos < bytes.len() {
             var end = pos
             while end < bytes.len() and bytes[end] != 10u8 {
                 end += 1
             }
-            if end - pos > 8 and bytes[pos] == 35u8 and bytes[pos + 1] == 108u8 and bytes[pos + 2] == 105u8 and bytes[pos + 3] == 110u8 and bytes[pos + 4] == 101u8 and bytes[pos + 5] == 32u8 {
-                var slice: List<u8> = []
-                for k in pos..end {
-                    slice.push(bytes[k])
-                }
-                if let text = String.from_utf8(slice) {
-                    if text.contains("\"") {
-                        return text.replace("\\\\", "/").replace("\\", "/")
+            if end == bytes.len() and not last {
+                break
+            }
+            let p = line_path(bytes, pos, end)
+            if not p.is_empty() {
+                if first.is_empty() {
+                    first = p.copy()
+                    if not unit and (first.contains("/src/test/") or first.ends_with("/src/server/network.calx")) {
+                        return 0
                     }
+                }
+                if is_large_module(p.copy()) and not large.contains(p) {
+                    large.push(p.copy())
+                    if large.len() >= 2 {
+                        return 0
+                    }
+                }
+                if is_unit_hot(p) {
+                    hot = true
                 }
             }
             pos = end + 1
+            consumed = pos
         }
-        if bytes.len() < chunk {
-            return String("")
+        if last {
+            done = true
+        } else {
+            offset += u64(if consumed > 0 { consumed } else { bytes.len() - overlap })
         }
-        offset += u64(bytes.len()) - overlap
     }
-    return String("")
-}
-
-fn opt_mode(c_path: String) -> i32 {
-    // 0 = -O0 (drop PCH), 1 = -O1 -fno-inline, 2 = -O1
-    let line = first_source_line(c_path)
-    if line.is_empty() {
-        return 2
-    }
-    if line.contains("/src/test/") {
-        return 0
-    }
-    if line.contains("/src/server/network.calx\"") {
-        return 1
+    if unit {
+        return if hot { 2 } else { 0 }
     }
     return 2
 }
@@ -73,6 +134,7 @@ fn main() {
         eprintln("ci_cc: CI_REAL_CLANG is not set")
         exit(2)
     }
+    let profile = variable("CI_CC_PROFILE") ?? String("server")
     let argv = args()
     var has_o3 = false
     var c_file = String("")
@@ -83,7 +145,7 @@ fn main() {
             c_file = a.copy()
         }
     }
-    let mode = if has_o3 and not c_file.is_empty() { opt_mode(c_file) } else { 2 }
+    let mode = if has_o3 and not c_file.is_empty() { opt_mode_for(c_file, profile) } else { 2 }
     var forwarded: List<String> = []
     var i: usize = 0
     while i < argv.len() {
@@ -93,14 +155,7 @@ fn main() {
             continue
         }
         if a == "-O3" {
-            if mode == 0 {
-                forwarded.push(String("-O0"))
-            } else if mode == 1 {
-                forwarded.push(String("-O1"))
-                forwarded.push(String("-fno-inline"))
-            } else {
-                forwarded.push(String("-O1"))
-            }
+            forwarded.push(if mode == 0 { String("-O0") } else { String("-O1") })
         } else {
             forwarded.push(a)
         }
@@ -114,4 +169,63 @@ fn main() {
         }
     }
     exit(u8.wrap(status.code ?? 1))
+}
+
+/// Writes a `.c` file whose `#line` directives name `sources`, each under a fake checkout.
+fn write_c(dir: String, name: String, sources: List<String>) -> String {
+    var lines: List<String> = [String("#include <stdint.h>")]
+    for s in sources {
+        lines.push("#line 1 \"{s}\"")
+        lines.push(String("static int x;"))
+    }
+    let file = path.join(dir, name)
+    write_text(file.copy(), "{lines.join("\n")}\n")!
+    return file
+}
+
+@test
+fn server_profile_modes() {
+    let dir = temp_dir()!
+    let co = "/w/calcite"
+    assert(opt_mode_for(write_c(dir.copy(), String("t.c"), ["{co}/src/test/anvil.calx", "{co}/src/world/chunk.calx"]), String("server")) == 0)
+    assert(opt_mode_for(write_c(dir.copy(), String("n.c"), ["{co}/src/server/network.calx"]), String("server")) == 0)
+    assert(opt_mode_for(write_c(dir.copy(), String("g.c"), ["{co}/src/world/mob.calx", "{co}/src/worldgen/noise.calx"]), String("server")) == 0)
+    assert(opt_mode_for(write_c(dir.copy(), String("s.c"), ["{co}/src/worldgen/noise.calx", "/calx/std/list.calx", "{co}/src/worldgen/noise.calx"]), String("server")) == 2)
+    assert(opt_mode_for(write_c(dir.copy(), String("c.c"), ["{co}/src/world/chunk.calx"]), String("server")) == 2)
+    assert(opt_mode_for(write_c(dir.copy(), String("l.c"), ["{co}/src/server/level.calx"]), String("server")) == 2)
+    assert(opt_mode_for(write_c(dir.copy(), String("l2.c"), ["{co}/src/server/level.calx"]), String("")) == 2, "unset profile is server")
+    assert(opt_mode_for(path.join(dir.copy(), "missing.c"), String("server")) == 2)
+    remove_dir_all(dir)!
+}
+
+@test
+fn unit_profile_modes() {
+    let dir = temp_dir()!
+    let co = "/w/calcite"
+    assert(opt_mode_for(write_c(dir.copy(), String("n.c"), ["{co}/src/worldgen/noise.calx"]), String("unit")) == 2)
+    assert(opt_mode_for(write_c(dir.copy(), String("c.c"), ["/calx/std/list.calx", "{co}/src/world/chunk.calx"]), String("unit")) == 2)
+    assert(opt_mode_for(write_c(dir.copy(), String("g.c"), ["{co}/src/worldgen/noise.calx", "{co}/src/world/mob.calx"]), String("unit")) == 0)
+    assert(opt_mode_for(write_c(dir.copy(), String("p.c"), ["{co}/src/protocol/play.calx"]), String("unit")) == 0)
+    assert(opt_mode_for(write_c(dir.copy(), String("t.c"), ["{co}/src/test/anvil.calx"]), String("unit")) == 0)
+    remove_dir_all(dir)!
+}
+
+@test
+fn windows_paths_and_long_files() {
+    let dir = temp_dir()!
+    let win = write_c(dir.copy(), String("w.c"), [#"C:\\a\\calcite\\src\\server\\network.calx"#])
+    assert(opt_mode_for(win, String("server")) == 0)
+    let win_hot = write_c(dir.copy(), String("wh.c"), [#"C:\\a\\calcite\\src\\worldgen\\noise.calx"#])
+    assert(opt_mode_for(win_hot, String("unit")) == 2)
+    // A second large module past the first 256 KiB chunk still marks a generated file.
+    var lines: List<String> = [String(#"#line 1 "/w/calcite/src/world/mob.calx""#)]
+    for i in 0..20000 {
+        lines.push("static int pad_{i} = {i};")
+    }
+    lines.push(String(#"#line 9 "/w/calcite/src/storage/chunk.calx""#))
+    let long = path.join(dir.copy(), "long.c")
+    write_text(long.copy(), "{lines.join("\n")}\n")!
+    assert(opt_mode_for(long.copy(), String("server")) == 0)
+    assert(opt_mode_for(long, String("unit")) == 0)
+    remove_dir_all(dir)!
 }
