@@ -65,7 +65,7 @@ import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BL
 import plugin.loader.{EventOutcome}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
-import plugin.host.{NetCall, NetSubject}
+import plugin.host.{NetCall, NetSubject, Post}
 import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, player_slot_id}
 import plugin.host.{MobBlocks, MobCall, MobView, mob_handle}
 import plugin.abi_v1.{BlockBox}
@@ -23301,9 +23301,27 @@ impl Network {
             d.host.posts.clear()
             queued
         } else { return }
-        for (connection, on, data) in posts {
-            _ = self.plugin_send(connection, on, data)
+        for sent in posts {
+            match sent {
+                Post.Payload(connection, on, data) => { _ = self.plugin_send(connection, on, data) },
+                Post.Packet(connection, packet) => self.plugin_packet(connection, packet.copy()),
+            }
         }
+    }
+
+    // `packet_send` from a region or the global scope: `packet`, a play packet's ID and body, to
+    // the connection `connection`, a `connection` handle the plugin's call found online. Dropped
+    // where the connection has gone, its slot is another's, or it has left play since (CAL-2069).
+    fn plugin_packet(mut self, connection: u64, packet: own List<u8>) {
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        var held = self.connections[slot].take()
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone and plugin_state(con) == some(PROTOCOL_STATE_PLAY) {
+                self.send_bytes(mut con, packet)
+            }
+        }
+        self.connections[slot] = held
     }
 
     /// `custom_payload_send` from a region or the global scope: `payload` on the channel `on` to the
@@ -23408,6 +23426,11 @@ impl Network {
         for o in con.hooks.take_outbox() {
             let state = allowed else continue
             if o.state != state {
+                continue
+            }
+            // A packet `packet_send` built, its ID and body, as the plugin wrote it (CAL-2069).
+            if o.packet {
+                self.send_bytes(mut con, o.payload.copy())
                 continue
             }
             let id = match Identifier.parse(o.channel) {

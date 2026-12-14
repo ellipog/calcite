@@ -105,7 +105,23 @@ Cada handshake pasa por todas las intercepciones como una llamada `CALL_KIND_PAC
 | `packet_read()` | El cuerpo del paquete interceptado. Para el handshake es lo que da `handshake_read`. | `wrong_phase` fuera de una llamada de paquete. |
 | `packet_replace(data)` | Reemplaza el cuerpo del paquete interceptado. Para el handshake es `handshake_replace`. | Como `handshake_replace`. |
 | `packet_cancel()` | Descarta el paquete interceptado. | `unsupported`. |
-| `packet_send(connection, state, packet, data)` | Envía un paquete que construyó el plugin. | `unsupported`. |
+| `packet_send(connection, state, packet, data)` | Envía un paquete que construyó el plugin: ver [Enviar paquetes](#sending-packets). | Ver abajo. |
+
+## Enviar paquetes {#sending-packets}
+
+`packet_send(connection, state, packet, data)` envía al cliente un paquete que construyó el plugin. `packet` es su ID en `state` en esta versión del protocolo, y `data` es su cuerpo, sin su longitud ni su ID. Calcite no lee el cuerpo, así que un cuerpo que el cliente no puede leer desconecta a ese cliente, como cualquier paquete erróneo. Sale igual que los paquetes propios de Calcite, comprimido y cifrado con ellos, y la reasignación de registros de la conexión también se le aplica.
+
+Desde una llamada net, va a la propia conexión de la llamada, en el estado actual de la conexión, cuando la llamada termina, en orden con los payloads personalizados de la llamada. Desde una región o la instancia global, va a una conexión en juego, mediante el handle activo que da `player_connection`. El éxito significa que está en cola: la red lo envía al empezar el siguiente tick, o lo descarta si para entonces la conexión ya no existe o ha salido del juego.
+
+| Falla con | Cuándo |
+| --- | --- |
+| `unsupported` | `state` es login. |
+| `bad_argument` | `state` no tiene ningún paquete hacia el cliente con ese ID (aquí el handshake y el estado no tienen ninguno), o el cuerpo pasa de 1 MiB. |
+| `denied` | El paquete es `bundle_delimiter` o `start_configuration` de juego, o `finish_configuration` de configuración. Cambian cómo lee el cliente lo que sigue, así que solo los envía Calcite. |
+| `wrong_phase` | En una llamada net, `state` no es el estado de la conexión. Desde una región o la instancia global, `state` no es juego. |
+| `stale_handle` | En una llamada net, otra conexión. Desde una región o la instancia global, el handle de la conexión actual, o un jugador que se ha ido o se está yendo. |
+| `bad_handle` | `connection` no es un handle de conexión. |
+| `budget_exceeded` | Los cambios en cola de la llamada pasan de 8 MiB. |
 
 ## Canales de payloads personalizados {#custom-payload-channels}
 
@@ -120,7 +136,7 @@ Durante el inicio de sesión, un payload que envía el plugin sale como una cons
 | `channel_register(channel, states)` | Registra un canal, al cargar. Un nombre sin espacio de nombres recibe `minecraft:`. Registrar el mismo canal otra vez con los mismos estados no hace nada. | `bad_argument` para un nombre que no es un ID con espacio de nombres, ningún estado, o un estado distinto de inicio de sesión, configuración y juego. `conflict` para el canal de otro plugin, el mismo canal con otros estados, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` y `velocity:player_info`. `wrong_phase` después de la carga. |
 | `custom_payload_send(connection, channel, payload)` | Envía un payload por uno de los canales del plugin. En una llamada net sale cuando la llamada termina. | `bad_argument` por encima de 1 MiB. `not_found` para un canal que ningún plugin registró. `denied` para el canal de otro plugin. En una llamada net, `wrong_phase` para un canal que no está abierto en el estado de la conexión, y `stale_handle` para otra conexión. |
 
-Desde una región o la instancia global, el éxito significa que el payload está en cola. La red lo envía después de la llamada, o lo descarta si la conexión ya no existe, si su estado no es uno en el que el canal está abierto o, en juego, si el cliente no ha anunciado el canal. Esas llamadas necesitan el handle activo de la conexión (el handle de la conexión actual falla allí con `stale_handle`), y todavía nada da uno: `player_connection` devuelve `unsupported` y los eventos de conexión no se disparan. Hasta que lo hagan, envía desde una llamada net.
+Desde una región o la instancia global, el éxito significa que el payload está en cola. La red lo envía después de la llamada, o lo descarta si la conexión ya no existe, si su estado no es uno en el que el canal está abierto o, en juego, si el cliente no ha anunciado el canal. Esas llamadas necesitan el handle activo de la conexión, que `player_connection` da para un jugador conectado. El handle de la conexión actual falla allí con `stale_handle`.
 
 ## Tareas de configuración {#configuration-tasks}
 
@@ -143,6 +159,6 @@ Un cliente cuyos mods añaden entradas de registro puede numerarlas de forma dis
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Reasigna los IDs de red de un registro para una conexión. Funciona en cualquier llamada net salvo en una llamada de paquete. | `bad_argument` para un registro desconocido, una longitud que no es múltiplo de 8, un ID del servidor que aparece dos veces, dos IDs del servidor asignados a un mismo ID del cliente, un ID del cliente fuera de rango, o un registro basado en datos cuyos pares no intercambian IDs entre sí. Para bloques, también `bad_argument` para un ID que no es un bloque, un bloque distinto del aire asignado al aire (0), o un bloque asignado a uno con un número distinto de estados, salvo que los bloques intercambien IDs en un ciclo. `wrong_phase` en una llamada de paquete. `stale_handle` para otra conexión. |
 
-Aún no están en el host: `packet_cancel`, `packet_send`, `player_connection`. Devuelven `unsupported`.
+Aún no están en el host: `packet_cancel`. Devuelve `unsupported`.
 
 Referencia (en inglés): [red](../../../../../docs/plugins/api/net.md).
