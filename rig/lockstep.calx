@@ -5,7 +5,7 @@ module rig.lockstep
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
 //                            [--world DIR] [--server EXE] [--swarm EXE]
-//                            [--terrain [--provider LIB]] [--build-provider DIR]
+//                            [--terrain]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
 // build/lockstep/<platform>/, with `chunk-workers` threads generating, reading and lighting chunks
@@ -23,18 +23,17 @@ module rig.lockstep
 // did (CAL-114).
 //
 // --terrain runs two sessions with a terrain provider loaded instead, each in a new world: one
-// recorded on one chunk worker and one on `--workers` (CAL-1696). The provider, a native plugin
-// built from PROVIDER below or given with --provider, puts a granite column in each chunk near the
-// middle of the world and faults on those further out, which only the bots walking out reach, so
-// the host disables it with them, its operators, online. A replay sends the recorded chunks from
-// the input log, running no provider, and has to tell the operators on the same tick, sweeping the
-// plugin's notices in its own loop. --build-provider builds the plugin into a folder and does
-// nothing else, for CI's release build, which has calx, where the lockstep job doesn't.
+// recorded on one chunk worker and one on `--workers` (CAL-1696). The provider, a source plugin
+// from PROVIDER below that the server builds with calx as it starts, puts a granite column in each
+// chunk near the middle of the world and faults on those further out, which only the bots walking
+// out reach, so the host disables it with them, its operators, online. A replay sends the recorded
+// chunks from the input log, running no provider, and has to tell the operators on the same tick,
+// sweeping the plugin's notices in its own loop.
 
 import rig.runner.servers.{players_json}
 import std.cli.{cli}
 import std.env.{variable}
-import std.fs.{absolute, copy, copy_dir_all, exists, glob, is_file, make_dir_all, metadata, remove_dir_all, write_text}
+import std.fs.{absolute, copy_dir_all, exists, glob, is_file, make_dir_all, metadata, remove_dir_all, write_text}
 import std.path
 import std.process.{Child, Command, Stdio}
 import std.regex.{Regex}
@@ -45,7 +44,7 @@ import tools.repo.{die, exe, find_calx, platform, root, under}
 const VIEW: i64 = 8
 const SEED: str = "20261103"
 
-// The terrain provider's id, which its library, sidecar and grant are named by (CAL-1696).
+// The terrain provider's id, which its folder, trust and grant are named by (CAL-1696).
 const PROVIDER_ID: str = "lockstep_terrain"
 
 // What the server logs as its host disables the provider, and as a player joins.
@@ -159,42 +158,21 @@ fn made(dir: String) {
     }
 }
 
-/// What a native library's file ends with on this system.
-fn library_ext() -> str {
-    let o = platform()
-    return if o == "windows" { "dll" } else if o == "macos" { "dylib" } else { "so" }
-}
-
-/// Builds the terrain provider with `calx` into the folder `out`, and gives its library.
-fn build_provider(calx: String, out: String) -> String {
-    let src = path.join(build_dir(), "terrain-src")
-    made(src.copy())
-    made(out.copy())
-    let sdk = path.join(root(), "plugins/sdk").replace("\\", "/")
-    put(path.join(src, "calx.toml"), "[package]\nname = \"{PROVIDER_ID}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")
-    put(path.join(src, "{PROVIDER_ID}.calx"), String(PROVIDER))
-    let lib = path.join(given(out), "{PROVIDER_ID}.{library_ext()}")
-    // With calx's own compiler, not a CI wrapper.
-    let got = match Command.new(calx).args(["build", "--plugin", "{PROVIDER_ID}.calx", "-o", lib.copy()]).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output() {
-        ok(o) => o,
-        err(e) => die("lockstep: building the terrain provider: {e}"),
-    }
-    if not got.status.success() {
-        die("lockstep: building the terrain provider failed:\n{got.text()}{got.error_text()}")
-    }
-    return lib
-}
-
-/// Puts the terrain provider's library `lib` in the world folder's plugins, granted terrain, and
-/// makes the bots, `bots` of them, operators, so the host tells them when it disables it.
-fn plugin_world(world: String, lib: String, bots: i64) {
+/// Puts the terrain provider's source in the world folder's plugins, with the SDK it builds
+/// against, granted terrain, and makes the bots, `bots` of them, operators, so the host tells them
+/// when it disables it. A terrain provider runs only as a source plugin the server builds itself,
+/// with --safe-only, not as a prebuilt library.
+fn plugin_world(world: String, bots: i64) {
     let plugins = path.join(world, "plugins")
-    made(plugins.copy())
-    let into = path.join(plugins, "{PROVIDER_ID}.{library_ext()}")
-    if let err(e) = copy(lib.copy(), into) {
-        die("lockstep: copying {lib}: {e}")
+    let folder = path.join(plugins, PROVIDER_ID)
+    made(folder.copy())
+    let sdk = path.join(root(), "plugins/sdk")
+    if let err(e) = copy_dir_all(sdk.copy(), path.join(plugins, "sdk")) {
+        die("lockstep: copying {sdk}: {e}")
     }
-    put(path.join(plugins, "{PROVIDER_ID}.toml"), "id = \"{PROVIDER_ID}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")
+    put(path.join(folder, "plugin.toml"), "id = \"{PROVIDER_ID}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")
+    put(path.join(folder, "calx.toml"), "[package]\nname = \"{PROVIDER_ID}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")
+    put(path.join(folder, "{PROVIDER_ID}.calx"), String(PROVIDER))
     put(path.join(plugins, "capabilities.toml"), "[plugins.{PROVIDER_ID}]\ngrant = [\"providers\"]\n")
     var names = List<String>()
     for i in 0..bots {
@@ -239,7 +217,8 @@ fn free_port() -> i64 {
 }
 
 /// Writes the server's settings in the world folder, for a session whose players see `view`
-/// chunks, the server on `port`, trusting the terrain provider where it's a `terrain` session.
+/// chunks, the server on `port`, building and trusting the terrain provider's source where it's a
+/// `terrain` session.
 fn settings(world: String, workers: i64, view: i64, port: i64, terrain: bool) {
     // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42), which Calcite reads
     // as vanilla does (CAL-507).
@@ -251,7 +230,7 @@ fn settings(world: String, workers: i64, view: i64, port: i64, terrain: bool) {
     // kick itself against vanilla.
     put(path.join(world, "server.properties"), "online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port={port}\nmax-players=100\nview-distance={view}\nsimulation-distance={view}\nlevel-seed={SEED}\nallow-flight=true\nmotd=Calcite lockstep check\n")
     // Five faults in the session disable the provider however slowly the bots get out to them.
-    let plugin = if terrain { "trusted-plugins={PROVIDER_ID}\nplugin-fault-limit=5\nplugin-fault-window-seconds=3600\n" } else { "" }
+    let plugin = if terrain { "compile-source-plugins=true\ntrusted-source-plugins={PROVIDER_ID}\nplugin-fault-limit=5\nplugin-fault-window-seconds=3600\n" } else { "" }
     put(path.join(world, "calcite.properties"), "console-dashboard=off\nrecord-inputs=true\ncrash-guard=false\nheartbeat=false\nchunk-workers={workers}\n{plugin}")
 }
 
@@ -364,12 +343,16 @@ fn read_to_end(server: Child, lines: mut List<String>) -> bool {
 }
 
 /// Runs the server with the bots on it, seeing `view` chunks, and gives the input log it
-/// recorded, the bots' report and the last of the server's lines (CAL-1347).
-fn record(server: String, swarm: String, world: String, bots: i64, seconds: i64, view: i64, port: i64, ci_role: bool) -> (String, String, List<String>) {
+/// recorded, the bots' report and the last of the server's lines (CAL-1347). With `calx`, the
+/// server builds its source plugins with it.
+fn record(server: String, swarm: String, world: String, bots: i64, seconds: i64, view: i64, port: i64, ci_role: bool, calx: String?) -> (String, String, List<String>) {
     var lines: List<String> = []
     var srv_cmd = Command.new(server).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout)
     if ci_role {
         srv_cmd = srv_cmd.env(String("CALCITE_CI_ROLE"), String("server"))
+    }
+    if let c = calx {
+        srv_cmd = srv_cmd.env(String("CALX"), c.copy())
     }
     var p = match srv_cmd.spawn() {
         ok(c) => c,
@@ -442,12 +425,15 @@ fn record(server: String, swarm: String, world: String, bots: i64, seconds: i64,
 
 /// Plays the input log back, and gives whether it went as recorded, its last lines: 6, or 60
 /// where it failed, so a panic's message shows above its whole trace (CAL-297), and whether it
-/// disabled the terrain provider (CAL-1696).
-fn replay(server: String, world: String, log: String, ci_role: bool) -> (bool, List<String>, bool) {
+/// disabled the terrain provider (CAL-1696). With `calx`, as the recording had.
+fn replay(server: String, world: String, log: String, ci_role: bool, calx: String?) -> (bool, List<String>, bool) {
     let name = path.file_name(log) ?? log.copy()
     var cmd = Command.new(server).args(["--replay", "recordings/{name}"]).dir(world)
     if ci_role {
         cmd = cmd.env(String("CALCITE_CI_ROLE"), String("server"))
+    }
+    if let c = calx {
+        cmd = cmd.env(String("CALX"), c.copy())
     }
     let got = match cmd.output() {
         ok(o) => o,
@@ -496,10 +482,6 @@ struct Args {
     world: String?
     /// Runs the sessions with a terrain provider loaded: one on one chunk worker, one on `--workers`.
     terrain: bool = false
-    /// The terrain provider already built, instead of building it.
-    provider: String?
-    /// Builds the terrain provider into this folder, and does nothing else.
-    build_provider: String?
 }
 
 /// Makes the world folder new, holding a copy of the saved world `--world` names, if it names one.
@@ -515,11 +497,6 @@ fn fresh(world: String, args: Args) {
 
 pub fn main() {
     let args = Args.parse()
-    if let out = args.build_provider {
-        let lib = build_provider(find_calx(), out.copy())
-        println("built {lib}")
-        return
-    }
     if args.workers < 2 {
         die("lockstep: the recording needs at least 2 chunk workers, or there's nothing to compare")
     }
@@ -551,19 +528,19 @@ pub fn main() {
     }
     let world = path.join(build_dir(), "world")
     if args.terrain {
-        let lib = if let p = args.provider { given(p.copy()) } else { build_provider(find_calx(), path.join(build_dir(), "terrain")) }
+        let calx = find_calx()
         let runs: List<(i64, i64)> = [(1, 1), (2, args.workers)]
         for (session, workers) in runs {
             fresh(world.copy(), args)
-            plugin_world(world.copy(), lib.copy(), args.bots)
-            check(server.copy(), swarm.copy(), world.copy(), args, session, workers, VIEW, ci_role, true)
+            plugin_world(world.copy(), args.bots)
+            check(server.copy(), swarm.copy(), world.copy(), args, session, workers, VIEW, ci_role, some(calx.copy()))
         }
         println("same: a terrain provider's chunks and notices replayed as recorded on one chunk worker and on {args.workers}")
         return
     }
     fresh(world.copy(), args)
     for session in 1..args.sessions + 1 {
-        check(server.copy(), swarm.copy(), world.copy(), args, session, args.workers, VIEW + 2 * (session - 1), ci_role, false)
+        check(server.copy(), swarm.copy(), world.copy(), args, session, args.workers, VIEW + 2 * (session - 1), ci_role, none)
     }
     println("same: one thread and many gave the same packets and lines")
 }
@@ -574,15 +551,16 @@ pub fn main() {
 /// walk far before they're moved back for moving too quickly. A session some of whose bots didn't
 /// join, having every chunk of their view, checks too little, so it fails before it's replayed,
 /// with the bots' report and the last of the server's lines (CAL-1347), as does one a bot of which
-/// left before the end, with the server's lines saying why (CAL-1958). A `terrain` session fails
-/// too unless the host disabled the provider with a bot online, in the recording, and in the
-/// replay on its own (CAL-1696).
-fn check(server: String, swarm: String, world: String, args: Args, session: i64, workers: i64, view: i64, ci_role: bool, terrain: bool) {
+/// left before the end, with the server's lines saying why (CAL-1958). A terrain session, whose
+/// server builds its provider with `calx`, fails too unless the host disabled the provider with a
+/// bot online, in the recording, and in the replay on its own (CAL-1696).
+fn check(server: String, swarm: String, world: String, args: Args, session: i64, workers: i64, view: i64, ci_role: bool, calx: String?) {
+    let terrain = calx != none
     // A port of its own each session, which its replay listens on too (CAL-1235).
     let port = free_port()
     settings(world.copy(), workers, view, port, terrain)
     var began = unsafe { Instant.now() }
-    let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args.bots, args.seconds, view, port, ci_role)
+    let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args.bots, args.seconds, view, port, ci_role, calx.copy())
     let recorded = unsafe { Instant.now() }.secs_since(began)
     let (started, joined) = joined_of(bots)
     if joined < started {
@@ -622,7 +600,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         }
     }
     began = unsafe { Instant.now() }
-    let (same, tail, replay_disabled) = replay(server, world, log.copy(), ci_role)
+    let (same, tail, replay_disabled) = replay(server, world, log.copy(), ci_role, calx.copy())
     let replayed = unsafe { Instant.now() }.secs_since(began)
     let size = match metadata(log.copy()) {
         ok(m) => f64.nearest(m.size) / 1048576.0,

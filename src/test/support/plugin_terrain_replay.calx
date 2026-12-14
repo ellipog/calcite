@@ -288,8 +288,8 @@ struct Recording {
 // after each poll.
 fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, path: String, workers: i32, waves: List<List<ChunkPos>>, ordered: bool, saved: bool, park: bool = false) -> Recording {
     var link = Link.record(Net.new()!)
-    // As `Network.open_world` keeps it, with a provider selected.
-    if host.records_terrain() { link.block_numbering(host.block_numbering()) }
+    // As `Network.open_world` keeps it, with terrain providers live.
+    if host.settings.live_terrain { link.block_numbering(host.block_numbering()) }
     var ticks = 0u64
     var seen = Effects {}
     var chunks = Map<i64, Chunk>()
@@ -391,7 +391,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
         ok(l) => l,
         err(e) => panic("the log doesn't replay: {e}"),
     }
-    link.block_numbering(host.block_numbering())
+    if host.settings.live_terrain { link.block_numbering(host.block_numbering()) }
     var level = Level.new(4, 4)
     var flat = FlatWorld.empty(world.ctx.table.copy(), -64, 24, world.ctx.format.plains)
     level.ground(flat.take_chunk()!)
@@ -1412,6 +1412,7 @@ fn tags() {
     kept.block_numbering(numbering.copy())
     let Input.Tick(50) = kept.next_input()! else panic("the numbering was read as an input")
     let Input.Tick(100) = kept.next_input()! else panic("the numbering was read as an input")
+    assert(kept.terrain_was_live(), "a log that kept a numbering says no terrain provider ran live")
     assert(kept.report().stopped == none, "the same numbering stopped the replay")
     var renumbered = replayed(numbered_log)
     renumbered.block_numbering([1u8, 3u8])
@@ -1422,6 +1423,7 @@ fn tags() {
     var older = replayed(unnumbered.take_log())
     older.block_numbering(numbering)
     let Input.Tick(50) = older.next_input()! else panic("the tick didn't come back")
+    assert(not older.terrain_was_live() and not numbered.terrain_was_live(), "a log that kept no numbering, or one being recorded, says terrain providers ran live")
     assert(older.report().stopped == none, "a log that kept no numbering was checked against one")
 }
 
@@ -1473,25 +1475,50 @@ pub fn run_replay_worlds() {
 }
 
 // A host of the WASM build `name` as the provider "ridge", recording or replaying, with a 50 ms
-// budget for each stage and fuel for hours, so the epoch deadline stops a spinning stage.
-fn wasm_host(world: World, dir: String, builds: Builds, wasm: String, name: str, replays: bool) -> PluginHost {
+// budget for each stage and fuel for hours, so the epoch deadline stops a spinning stage. With
+// terrain providers not `live`, the provider doesn't load, as worldgen isn't offered.
+fn wasm_host(world: World, dir: String, builds: Builds, wasm: String, name: str, replays: bool, live: bool) -> PluginHost {
     var settings = wasm_fixture(dir, builds, wasm, name)
     settings.terrain_inputs = true
     settings.replays = replays
+    settings.live_terrain = live
     settings.budgets.worldgen_ms = 50
     settings.wasm = some(WasmConfig { allow_download: true, limits: WasmLimits { fuel_per_ms: 1000000000000 } })
     var h = PluginHost.before_packs(settings)
     h.bind_registries(world.regs)
-    var dimensions = List<(u64, String)>()
-    for d in 0u32..3u32 {
-        dimensions.push((AbiHandle.make(HANDLE_WORLD, d, 1).raw, "example:world_{d}"))
-    }
     var tape = LiveInputs {}
-    h.publish_services(Snapshot { worlds: dimensions }, mut tape)
-    if h.load_order != ["ridge"] {
+    // The worlds the provider's claims name, as the chunk worker tests publish them.
+    h.publish_services(Snapshot {
+        worlds: [
+            (AbiHandle.make(HANDLE_WORLD, 0, 1).raw, "minecraft:overworld"),
+            (AbiHandle.make(HANDLE_WORLD, 1, 1).raw, "example:moon"),
+            (AbiHandle.make(HANDLE_WORLD, 2, 1).raw, "example:sky"),
+        ],
+    }, mut tape)
+    if live and h.load_order != ["ridge"] {
         panic("the WASM provider didn't load: {h.take_notices()}")
     }
+    assert(live or h.load_order.is_empty(), "a WASM provider loaded with no terrain provider live")
     return h
+}
+
+// A log recorded before terrain providers ran while recording, as every log was before CAL-1696:
+// the WASM provider didn't load, so no chunk took a provider's terrain, and the log kept no block
+// numbering. Its replay loads its plugins as the recording did, as the log tells it, so it selects
+// no provider and makes the same chunks with the same notices.
+fn unlive_replay(world: World, dir: String, builds: Builds, wasm: String) {
+    var unlive = wasm_host(world, "{dir}/unlive-record", builds, wasm, "ridge", false, false)
+    assert(unlive.terrain_hook(2, 3, world.type_id, world.setup.seed, -64, 384) == none, "a provider was selected with none live")
+    let rec = record_waves(world, mut unlive, none, "{dir}/unlive-chunks", 3, [row(0)], false, false)
+    unlive.shutdown()
+    let live = replayed(rec.log.copy()).terrain_was_live()
+    assert(not live, "a log recorded with no terrain provider live says one was")
+    var replay = wasm_host(world, "{dir}/unlive-replay", builds, wasm, "ridge", true, live)
+    let ids = replay.replay_terrain(2, 3, world.type_id, world.setup.seed, -64, 384)
+    assert(ids == none, "the replay of a log recorded with no terrain provider live selected {ids}")
+    let back = replay_log(world, rec.log, mut replay, ids, row(0))
+    matches(rec, back, row(0), "a log recorded with no terrain provider live")
+    replay.shutdown()
 }
 
 // The spinning WASM provider at `row(0)` of world 2 on three chunk workers, where the epoch
@@ -1499,7 +1526,7 @@ fn wasm_host(world: World, dir: String, builds: Builds, wasm: String, name: str,
 // so stops nothing, and makes the same chunks, with the same faults and notices at the same
 // ticks (CAL-1696).
 fn deadline_replay(world: World, dir: String, builds: Builds, wasm: String) {
-    var live = wasm_host(world, "{dir}/record", builds, wasm, "ridge_spin", false)
+    var live = wasm_host(world, "{dir}/record", builds, wasm, "ridge_spin", false, true)
     let hook = live.terrain_hook(2, 3, world.type_id, world.setup.seed, -64, 384)!
     let rec = record_waves(world, mut live, some(hook), "{dir}/record-chunks", 3, [row(0)], false, false)
     let faults = live.plugins[0].guard.faults
@@ -1509,8 +1536,9 @@ fn deadline_replay(world: World, dir: String, builds: Builds, wasm: String) {
         if line.contains(" fault ridge ") { stopped += 1 }
     }
     assert(faults == 3 and stopped == 3, "the deadline stopped {faults} stages, with {stopped} faults said: {rec.seen.ticked}")
+    assert(replayed(rec.log.copy()).terrain_was_live(), "a log recorded with a terrain provider live says none was")
 
-    var replay = wasm_host(world, "{dir}/replay", builds, wasm, "ridge_spin", true)
+    var replay = wasm_host(world, "{dir}/replay", builds, wasm, "ridge_spin", true, true)
     let ids = replay.replay_terrain(2, 3, world.type_id, world.setup.seed, -64, 384)
     assert(ids == some([String("ridge")]), "the replay selected {ids}")
     let back = replay_log(world, rec.log, mut replay, ids, row(0))
@@ -1538,7 +1566,9 @@ pub fn run_replay_wasm() {
         println("no wasm-ld, so the WASM terrain providers are skipped")
         return
     }
-    deadline_replay(make_world_only(), dir, builds, wasm)
+    let world = make_world_only()
+    deadline_replay(world, dir, builds, wasm)
+    unlive_replay(world, dir, builds, wasm)
 }
 
 pub fn run_replay_withdrawn(workers: i32) {
