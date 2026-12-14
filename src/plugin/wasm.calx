@@ -89,6 +89,12 @@ pub struct WasmLimits {
     /// The address of the service clock of the call running, which holds the time of its service
     /// calls that faulted, not the call's own, or 0.
     pub clock: u64 = 0
+    /// A service's call: the time its caller lets it run, 0 for its own budget alone, measured
+    /// less what the clock at `cap_clock` gains as it runs (CAL-1760).
+    pub cap_ns: u64 = 0
+    pub cap_clock: u64 = 0
+    /// A service's call: the most fuel it gets, 0 for its own budget's.
+    pub cap_fuel: u64 = 0
 }
 
 impl WasmLimits {
@@ -189,6 +195,10 @@ struct StoreState {
     // The service clock and what it held as the call started.
     clock: u64
     clock_before: u64
+    // A service's cap and the clock it's measured on, with what that held as the call started.
+    cap_ns: u64
+    cap_clock: u64
+    cap_before: u64
     timed_out: bool
     output: String
     rng: u64
@@ -504,9 +514,14 @@ fn epoch_callback(ctx: *u8, data: *u8, epoch_deadline_delta: *u64, update_kind: 
     let api = unsafe { data.cast<Api>().read() }
     let at_ctx = unsafe { Raw { p: ctx } }
     var state = unsafe { api.get_data(at_ctx).p.cast<StoreState>().to_box() }
-    let elapsed = own_ns(unsafe { Instant.now() }.nanos_since(state.value.call_start), state.value.clock, state.value.clock_before)
-    if elapsed < state.value.call_budget_ns {
-        let rem_ns = state.value.call_budget_ns - elapsed
+    let wall = unsafe { Instant.now() }.nanos_since(state.value.call_start)
+    let elapsed = own_ns(wall, state.value.clock, state.value.clock_before)
+    // A service's cap counts its own service calls' time too, as its caller is charged it.
+    let capped = state.value.cap_ns > 0
+    let charged = if capped { own_ns(wall, state.value.cap_clock, state.value.cap_before) } else { 0 }
+    if elapsed < state.value.call_budget_ns and (not capped or charged < state.value.cap_ns) {
+        var rem_ns = state.value.call_budget_ns - elapsed
+        if capped and state.value.cap_ns - charged < rem_ns { rem_ns = state.value.cap_ns - charged }
         let rem_ms = rem_ns / 1000000
         let delta = if rem_ms == 0 { 1u64 } else { rem_ms }
         unsafe {
@@ -894,11 +909,17 @@ impl WasmPlugin {
     fn global_call(mut self, host: mut (dyn HostV1)?, export: u32, args: List<u64>, budget_ms: u32) -> i32 ! PluginFault {
         var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
         g.limits.clock = self.limits.clock
+        g.limits.cap_ns = self.limits.cap_ns
+        g.limits.cap_clock = self.limits.cap_clock
+        g.limits.cap_fuel = self.limits.cap_fuel
         let got = match g.invoke(mut host, export, args, budget_ms) {
             ok(v) => Outcome.Done(v),
             err(f) => Outcome.Faulted(f),
         }
         g.limits.clock = 0
+        g.limits.cap_ns = 0
+        g.limits.cap_clock = 0
+        g.limits.cap_fuel = 0
         if let Outcome.Done(status) = got {
             if export == EXPORT_ON_LOAD and status >= 0 { self.publish(mut g) }
             if export == EXPORT_ON_UNLOAD { self.publish(mut g, unloading: true) }
@@ -1044,6 +1065,9 @@ impl WasmInstance {
             call_budget_ns: 0,
             clock: 0,
             clock_before: 0,
+            cap_ns: 0,
+            cap_clock: 0,
+            cap_before: 0,
             timed_out: false,
             output: String(),
             rng: seed,
@@ -1099,18 +1123,25 @@ impl WasmInstance {
         return inst
     }
 
-    // Gives the store fuel and an epoch deadline for a call of `budget_ms`.
+    // Gives the store fuel and an epoch deadline for a call of `budget_ms`, or a service's cap
+    // where that's less.
     fn arm(self, budget_ms: u32) {
         let ms = if budget_ms == 0 { 1u64 } else { u64(budget_ms) }
-        let fuel = if self.limits.fuel_per_ms > u64.MAX / ms { u64.MAX } else { ms * self.limits.fuel_per_ms }
+        var fuel = if self.limits.fuel_per_ms > u64.MAX / ms { u64.MAX } else { ms * self.limits.fuel_per_ms }
+        if self.limits.cap_fuel > 0 and self.limits.cap_fuel < fuel { fuel = self.limits.cap_fuel }
+        let cap = if self.limits.cap_ns > 0 and self.limits.cap_ns < ms * 1000000 { self.limits.cap_ns } else { 0u64 }
         var s = self.take_state()
         s.value.call_start = unsafe { Instant.now() }
         s.value.call_budget_ns = ms * 1000000
         s.value.clock = self.limits.clock
         s.value.clock_before = clock_ns(self.limits.clock)
+        s.value.cap_ns = cap
+        s.value.cap_clock = if cap > 0 { self.limits.cap_clock } else { 0 }
+        s.value.cap_before = clock_ns(s.value.cap_clock)
         s.value.timed_out = false
         self.put_state(s)
-        unsafe { self.api.arm(self.ctx, fuel, ms) }
+        let ticks = if cap > 0 { (cap + 999999) / 1000000 } else { ms }
+        unsafe { self.api.arm(self.ctx, fuel, ticks) }
     }
 
     // Takes the store's state out of Wasmtime for a moment; `put_state` gives it back. No plugin

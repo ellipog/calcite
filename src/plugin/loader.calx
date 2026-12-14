@@ -922,6 +922,10 @@ const MAX_SERVICE_DEPTH: u32 = 4
 // returns (CAL-1760): a caller with less left is refused, and the service runs on the rest.
 const SERVICE_RESERVE_MS: i64 = 1
 
+// How far past its cap a service's call may end before that's its fault (CAL-1760). Short of it,
+// the call is dropped and nobody faults.
+const SERVICE_GRACE_NS: u64 = 2000000
+
 // The fuel the thread's call has left, -1 where it has no budget: in a host function, the calling
 // plugin's (calx_rt.h).
 extern "C" fn cx_fuel_left() -> i64
@@ -945,6 +949,10 @@ struct ServiceFrame {
     // what the service clock holds.
     epoch: Instant
     deadline_ns: u64
+    // Whether a call routed in this invocation came back `budget_exceeded`, so no other runs.
+    exhausted: bool = false
+    // The address of the loader's `RouteTape`, 0 for none.
+    tape: u64 = 0
 }
 
 // The charged time of the call `frame` lends for, now: see `ServiceFrame.deadline_ns`.
@@ -952,6 +960,103 @@ fn charged_ns(frame: ServiceFrame) -> u64 {
     let wall = unsafe { Instant.now() }.nanos_since(frame.epoch)
     let reports = clock_ns(frame.bindings.service_clock)
     return if reports >= wall { 0 } else { wall - reports }
+}
+
+// What became of a routed call, as the clock decided (CAL-1760). Its outcome stands as it came.
+const ROUTE_RAN: u8 = 0
+// It was stopped at its cap: what it did is dropped, and nobody faults.
+const ROUTE_CAPPED: u8 = 1
+// It ended past its cap, within the grace: dropped, and nobody faults.
+const ROUTE_LATE: u8 = 2
+// It ended past its cap and the grace: dropped, and the service faults.
+const ROUTE_OVERRAN: u8 = 3
+
+/// What the clock decided of a routed call: whether its caller's time refused it, the fuel it was
+/// capped at, what became of it, a `ROUTE_*`, and its own budget's verdict (CAL-1760).
+pub struct RouteVerdict {
+    pub refused: bool = false
+    pub fuel: i64 = -1
+    pub end: u8 = ROUTE_RAN
+    pub clock: Clocked = Clocked()
+}
+
+const TAPE_LIVE: u8 = 0
+const TAPE_RECORDING: u8 = 1
+const TAPE_REPLAYING: u8 = 2
+
+/// The verdicts of routed calls in the order the calls began, kept while recording and forced
+/// while replaying, so a replay routes as its recording did whatever its own timing (CAL-1760).
+pub struct RouteTape {
+    mode: u8 = TAPE_LIVE
+    kept: List<RouteVerdict> = []
+    forced: Deque<RouteVerdict> = Deque<RouteVerdict>()
+    // Replaying: the routed calls the recording had no verdict for.
+    missing: u64 = 0
+}
+
+impl RouteTape {
+    // The verdict of a call beginning, `live` as this clock has it, or the recording's in its
+    // place: it, whether it's the recording's, and where `end` fills in the rest.
+    fn begin(mut self, live: RouteVerdict) -> (RouteVerdict, bool, usize) {
+        if self.mode == TAPE_REPLAYING {
+            if let v = self.forced.pop_first() { return (v, true, 0) }
+            self.missing += 1
+        } else if self.mode == TAPE_RECORDING {
+            self.kept.push(live)
+            return (live, false, self.kept.len() - 1)
+        }
+        return (live, false, 0)
+    }
+
+    // Recording, what became of the call `begin` kept at `at`.
+    fn end(mut self, at: usize, end: u8, clock: Clocked) {
+        if self.mode != TAPE_RECORDING or at >= self.kept.len() { return }
+        self.kept[at].end = end
+        self.kept[at].clock = clock
+    }
+}
+
+fn tape_begin(at: u64, live: RouteVerdict) -> (RouteVerdict, bool, usize) {
+    if at == 0 { return (live, false, 0) }
+    let cell: [u64; 1] = [at]
+    var tape = unsafe { cell.as_ptr().cast<*RouteTape>().read().to_box() }
+    let got = tape.value.begin(live)
+    unsafe { _ = tape.into_ptr() }
+    return got
+}
+
+fn tape_end(at: u64, slot: usize, end: u8, clock: Clocked) {
+    if at == 0 { return }
+    let cell: [u64; 1] = [at]
+    var tape = unsafe { cell.as_ptr().cast<*RouteTape>().read().to_box() }
+    tape.value.end(slot, end, clock)
+    unsafe { _ = tape.into_ptr() }
+}
+
+fn encode_verdicts(verdicts: List<RouteVerdict>) -> List<u8> {
+    var w = Writer.new()
+    for v in verdicts {
+        w.bool(v.refused)
+        w.i64(v.fuel)
+        w.u8(v.end)
+        w.i64(v.clock.ms)
+        w.u8(v.clock.fault)
+    }
+    return w.into_bytes()
+}
+
+fn decode_verdicts(bytes: own List<u8>) -> List<RouteVerdict> ! DecodeError {
+    var r = Reader.new(bytes)
+    var out = List<RouteVerdict>()
+    while r.left() > 0 {
+        let refused = try r.bool()
+        let fuel = try r.i64()
+        let end = try r.u8()
+        let ms = try r.i64()
+        let fault = try r.u8()
+        out.push(RouteVerdict { refused: refused, fuel: fuel, end: end, clock: Clocked { ms: ms, fault: fault } })
+    }
+    return out
 }
 
 struct Router {
@@ -981,31 +1086,44 @@ impl ServiceRouter for Router {
             unsafe { _ = frame.into_ptr() }
             return Routed { status: STATUS_STALE_HANDLE }
         }
-        // A mob AI provider's call gets no services: their outcomes go by the clock, which a
-        // replay of the mob's tick doesn't record.
+        // A mob AI provider's call gets no services. The host's `route` denies it first; this
+        // stays as a second guard.
         if frame.value.bindings.mob != none {
             unsafe { _ = frame.into_ptr() }
             return Routed { status: STATUS_DENIED }
         }
-        // The caller keeps a reserve of its time and fuel to go on with: with less left, nothing
-        // runs for it. The service gets its own per-call budget, but no more than the caller has
-        // left past that reserve, in time and in fuel.
+        // Once a call in this invocation came back `budget_exceeded`, no other runs.
+        if frame.value.exhausted {
+            unsafe { _ = frame.into_ptr() }
+            return Routed { status: STATUS_BUDGET_EXCEEDED }
+        }
+        // The service's cap: its own per-call budget, but no more than the caller has left past
+        // the reserve it keeps to go on with, in time and in fuel. With nothing past the reserve,
+        // nothing runs. A recording keeps what the clock decided here and a replay forces it.
         let reserve_ns = u64.wrap(SERVICE_RESERVE_MS) * 1000000
         let deadline = frame.value.deadline_ns
         let begun_at = charged_ns(frame.value)
         let fuel_left = unsafe { cx_fuel_left() }
         let reserve_fuel = SERVICE_RESERVE_MS * FUEL_PER_MS
-        if begun_at >= deadline or deadline - begun_at <= reserve_ns or (fuel_left >= 0 and fuel_left <= reserve_fuel) {
+        let budget_ns = frame.value.plugins[k].plugin.guard.left_ns(Budget.Service)
+        let room_ns = if begun_at >= deadline or deadline - begun_at <= reserve_ns { 0u64 } else { deadline - begun_at - reserve_ns }
+        let cap_ns = if budget_ns < room_ns { budget_ns } else { room_ns }
+        var live_fuel = i64.wrap(cap_ns / 1000) * (FUEL_PER_MS / 1000)
+        if fuel_left >= 0 and fuel_left - reserve_fuel < live_fuel { live_fuel = fuel_left - reserve_fuel }
+        let live = RouteVerdict { refused: cap_ns == 0 or live_fuel <= 0, fuel: live_fuel }
+        let tape = frame.value.tape
+        let (verdict, forced, slot) = tape_begin(tape, live)
+        if verdict.refused {
+            frame.value.exhausted = true
             unsafe { _ = frame.into_ptr() }
             return Routed { status: STATUS_BUDGET_EXCEEDED }
         }
         var lent = frame.value.plugins.remove(k)
-        let budget_ns = lent.plugin.guard.left_ns(Budget.Service)
-        let until = deadline - reserve_ns
-        frame.value.deadline_ns = if budget_ns < until - begun_at { begun_at + budget_ns } else { until }
+        frame.value.deadline_ns = begun_at + cap_ns
         frame.value.depth += 1
         var b = frame.value.bindings.copy()
-        b.service_fuel = if fuel_left >= 0 { fuel_left - reserve_fuel } else { -1 }
+        b.service_fuel = verdict.fuel
+        b.service_cap_ns = if forced { 0u64 } else { cap_ns }
         b.serving = true
         // Release the frame before the service runs: its own calls take it again.
         unsafe { _ = frame.into_ptr() }
@@ -1029,19 +1147,49 @@ impl ServiceRouter for Router {
             b.service_ctx = token.raw
             b.router = some(Router { at: self.at })
             var runtimes = List<dyn Runtime>()
+            // A replay's service decides on its own budget as the recording's did. One stopped at
+            // its cap never settled, so there's nothing to force.
+            _ = lent.plugin.guard.take_clock()
+            if forced and verdict.clock.ms > 0 { lent.plugin.guard.force_clock(some(verdict.clock)) }
             let held = clock_ns(clock)
             let routed_held = clock_ns(routed_clock(clock))
             let called = unsafe { Instant.now() }
             let out = invoke(mut lent.plugin, mut runtimes, b, String("service"), Entry.Call, scope, false, Budget.Service, CALL_KIND_SERVICE, service.raw, given, false)
             let took = unsafe { Instant.now() }.nanos_since(called)
+            let clocked = lent.plugin.guard.take_clock()
+            // Its time as its caller is charged it: less what its own service calls kept out.
+            let inside = clock_ns(clock) - held
+            let charged = if inside >= took { 0u64 } else { took - inside }
+            let end = if forced { verdict.end } else if out.outer { ROUTE_CAPPED } else if out.fault != none or charged <= cap_ns { ROUTE_RAN } else if charged > cap_ns + SERVICE_GRACE_NS { ROUTE_OVERRAN } else { ROUTE_LATE }
+            tape_end(tape, slot, end, clocked)
+            var failed = out.fault.copy()
+            if end == ROUTE_OVERRAN and failed == none {
+                failed = some(lent.plugin.guard.overran(String("service"), charged, cap_ns))
+            }
+            // Stopping a WASM service poisons its instance: it gets a fresh one, as a pooled
+            // worker does. A replay's gets one too, whether or not its own run was stopped.
+            if end == ROUTE_CAPPED {
+                if let Backend.Wasm(w, _) = mut lent.plugin.backend { w.reset_global() }
+            }
             // A call that faulted, its capture and report included, is the service's time, not its
-            // callers': with what its own services added, the clock gains all of it.
-            if out.fault != none { set_clock(clock, held + took) }
+            // callers': with what its own services added, the clock gains all of it. Any other
+            // call is charged to its callers up to its cap, never past it.
+            if failed != none {
+                set_clock(clock, held + took)
+            } else if charged > cap_ns {
+                set_clock(clock, held + inside + (charged - cap_ns))
+            }
             // Every call's time, its own services' included once, which a calling service's own
             // time leaves out.
             set_clock(routed_clock(clock), routed_held + took)
-            var kept = out.fault == none and out.status != none and out.code() >= 0
-            routed.status = if out.outer { STATUS_BUDGET_EXCEEDED } else if out.fault != none or out.status == none { STATUS_SERVICE_FAILED } else { out.code() }
+            let over = match failed {
+                some(f) => f.kind == FaultKind.OverBudget or f.kind == FaultKind.OutOfFuel,
+                none => false,
+            }
+            // One that ended at or past its cap comes back `budget_exceeded`, what it did dropped.
+            let dropped = end != ROUTE_RAN or out.outer
+            var kept = not dropped and failed == none and out.status != none and out.code() >= 0
+            routed.status = if dropped or over { STATUS_BUDGET_EXCEEDED } else if failed != none or out.status == none { STATUS_SERVICE_FAILED } else { out.code() }
             if kept {
                 let result = plugin_output(lent.plugin)
                 if result.len() > MAX_SERVICE_BYTES {
@@ -1052,28 +1200,17 @@ impl ServiceRouter for Router {
                     routed.output = result
                 }
             }
-            // A service that finished in its own budget but past its caller's has its call
-            // dropped, and isn't at fault.
-            if kept {
-                let check = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
-                let ended = charged_ns(check.value)
-                unsafe { _ = check.into_ptr() }
-                if ended > deadline {
-                    kept = false
-                    routed.status = STATUS_BUDGET_EXCEEDED
-                    routed.output = []
-                }
-            }
             var resumed = unsafe { services_at(b.services) }
             resumed.value.end_service(token, mark, kept)
             unsafe { _ = resumed.into_ptr() }
-            fault = out.fault.copy()
+            fault = failed
             lent.called = true
             if kept { ran = some(out) }
         }
         var back = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
         back.value.depth -= 1
         back.value.deadline_ns = deadline
+        if routed.status == STATUS_BUDGET_EXCEEDED { back.value.exhausted = true }
         if let f = fault { back.value.faults.push((lent.slot, f)) }
         if let out = ran {
             routed.players = ordered_players(out.effects, lent.slot)
@@ -1391,6 +1528,10 @@ pub struct PluginHost {
     // the address each call is handed stays put; none for a host with no plugins to load.
     services: Box<ServiceHost>? = none
     services_at: u64 = 0
+    // The verdicts of routed service calls, in a box of its own so the address each call is
+    // handed stays put; none while nothing records or replays them (CAL-1760).
+    routes: Box<RouteTape>? = none
+    routes_at: u64 = 0
     // D50: packet -> global and global -> world can run this tick, region -> region waits.
     mail: Deque<Delivery> = Deque<Delivery>()
     // The players whose plugin data is loaded, as of the last tick.
@@ -2780,7 +2921,7 @@ impl PluginHost {
         var clock: [u64; 2] = [0, 0]
         self.bindings.service_clock = unsafe { u64(clock.as_mut_ptr().addr()) }
         let left = caller.guard.left_ns(budget)
-        let lent = ServiceFrame { plugins: others, bindings: self.bindings.copy(), epoch: unsafe { Instant.now() }, deadline_ns: left }
+        let lent = ServiceFrame { plugins: others, bindings: self.bindings.copy(), epoch: unsafe { Instant.now() }, deadline_ns: left, tape: self.routes_at }
         var lent_at = 0u64
         var frame = unsafe {
             let ptr = Box(lent).into_ptr()
@@ -2994,6 +3135,63 @@ impl PluginHost {
 
     pub fn release_services(mut self) {
         self.released = true
+    }
+
+    // --- Routed calls' verdicts (CAL-1760) ---------------------------------------------------------
+
+    fn route_tape(mut self) {
+        if self.routes != none { return }
+        unsafe {
+            let p = Box(RouteTape {}).into_ptr()
+            self.routes_at = u64(p.addr())
+            self.routes = some(p.to_box())
+        }
+    }
+
+    /// Keeps what the clock decides of each service call routed from now on, for `take_routes`
+    /// to give a recording.
+    pub fn record_routes(mut self) {
+        self.route_tape()
+        if let t = mut self.routes { t.value.mode = TAPE_RECORDING }
+    }
+
+    /// Has each service call routed from now on decided as `verdicts`, what a recording's
+    /// `take_routes` gave, says, in order: false if they can't be read.
+    pub fn replay_routes(mut self, verdicts: own List<u8>) -> bool {
+        let got = match decode_verdicts(verdicts) {
+            ok(v) => v,
+            err(_) => return false,
+        }
+        self.route_tape()
+        if let t = mut self.routes {
+            t.value.mode = TAPE_REPLAYING
+            for v in got { t.value.forced.push_last(v) }
+        }
+        return true
+    }
+
+    /// Recording, the verdicts kept since this was last asked, encoded, empty for none. Asked
+    /// only between calls, when no routed call is under way.
+    pub fn take_routes(mut self) -> List<u8> {
+        let t = mut self.routes else return []
+        if t.value.kept.is_empty() { return [] }
+        let bytes = encode_verdicts(t.value.kept)
+        t.value.kept.clear()
+        return bytes
+    }
+
+    /// Replaying, the routed calls the recording had no verdict for, and the verdicts it had
+    /// that no call has used yet.
+    pub fn routes_unmatched(self) -> (u64, usize) {
+        let t = self.routes else return (0, 0)
+        return (t.value.missing, t.value.forced.len())
+    }
+
+    /// Takes over `from`'s verdicts, recording or replaying, as a host replacing it does.
+    pub fn adopt_routes(mut self, from: mut PluginHost) {
+        self.routes = from.routes.take()
+        self.routes_at = from.routes_at
+        from.routes_at = 0
     }
 
     pub fn cut_io<T: IoTape>(mut self, tape: mut T) -> List<Completion> {
@@ -3368,9 +3566,12 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
             if ms <= 0 {
                 return Outcome { status: none, fault: none, micros: 0 }
             }
-            // A WASM service runs on its own budget only: a trap poisons its instance, so the host
-            // never stops one for its caller's sake, and drops a call that ends past its caller's
-            // time instead (CAL-1760).
+            // A WASM service is stopped at its cap as a native one is, in fuel and in time; the
+            // route gives it a fresh instance after, as a trap poisons this one (CAL-1760).
+            let serving = budget == Budget.Service
+            let cap_fuel = if not serving or bindings.service_fuel < 0 { 0u64 } else if u64.wrap(bindings.service_fuel) > u64.MAX / wasm.limits.fuel_per_ms { u64.MAX } else { u64.wrap(bindings.service_fuel) * wasm.limits.fuel_per_ms / u64.wrap(FUEL_PER_MS) }
+            let cap_ns = if serving { bindings.service_cap_ns } else { 0u64 }
+            let capped = (cap_fuel > 0 and bindings.service_fuel < ms * FUEL_PER_MS) or (cap_ns > 0 and cap_ns < u64.wrap(ms) * 1000000)
             let state = host.attach(bindings)
             let ctx = host.begin(scope, load, input)
             var api: (dyn HostV1)? = some(host.wasm_host())
@@ -3379,6 +3580,9 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
             let nested = clock_ns(clock)
             wasm.limits.tick_ms = u32.wrap(ms)
             wasm.limits.clock = clock
+            wasm.limits.cap_fuel = cap_fuel
+            wasm.limits.cap_ns = cap_ns
+            wasm.limits.cap_clock = if cap_ns > 0 { bindings.service_clock } else { 0 }
             let call = EndpointCall { ctx: ctx, kind: kind, target: subject, input_len: u32.wrap(input.len()) }
             var returned: i32? = none
             var stop: Stop? = none
@@ -3394,8 +3598,18 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
             }
             let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
             wasm.limits.clock = 0
+            wasm.limits.cap_fuel = 0
+            wasm.limits.cap_ns = 0
+            wasm.limits.cap_clock = 0
             let ns = own_ns(unsafe { Instant.now() }.nanos_since(start), clock, nested)
             pop_context()
+            // Stopped on its cap, below its own budget: no fault, as a native service.
+            if capped {
+                if let Stop.OutOfFuel(_) = stop.copy() {
+                    host.end(false)
+                    return p.guard.stopped_outer(ns)
+                }
+            }
             var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns)
             host.end(load and out.fault == none and out.code() >= 0)
             if out.fault == none and out.code() >= 0 { out.effects = effects }
