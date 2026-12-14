@@ -119,7 +119,7 @@ import server.i18n.{Locale, cmd_cant_change_data, cmd_cant_change_data_no_reg, c
 import server.layout.{Layout, Placed}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
-import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
+import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FillRow, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.link.{AdoptionStep, FileRead, InPass, Input, Link, Report, StreamOutcome}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
@@ -4246,6 +4246,9 @@ pub struct Network {
     pause_when_empty: i32 = 0
     empty_ticks: i32 = 0
     player_info_in: i32 = 0
+    fill_unoptimized_for_test: bool = false
+    fill_nav_calls_for_test: u32 = 0
+    fill_sent_scans_for_test: u64 = 0
     // Per-dimension cached bitmasks of which biomes set each of the 12 tick_place environment
     // attributes (1 u32 per biome), built lazily and cleared on reload so tick_place does 0
     // `Environment.sets()` JavaHashMap string hashes per tick.
@@ -54934,34 +54937,40 @@ impl Network {
     // already, or are out being ticked, which tells them of the rest as the next one's tick
     // begins (CAL-735).
     fn renavigate(mut self, d: usize) {
+        _ = self.renavigate_changed(d)
+    }
+
+    fn renavigate_changed(mut self, d: usize) -> bool {
         // Not in a dry run: its blocks are a private level's, which the live mobs don't walk;
         // the live run renavigates them as it changes the blocks (CAL-1685).
         if self.dry != none {
-            return
+            return false
         }
         if d < self.entities.len() {
             if let es = mut self.entities[d] {
                 if not es.list.renavigate_needs_mobs(self.levels[d]) {
-                    return
+                    return false
                 }
             } else {
-                return
+                return false
             }
         }
-        let lf = self.living_facts.take() else return
+        var changed = false
+        let lf = self.living_facts.take() else return false
         if let m = self.movement.take() {
             if let shared = self.levels[d].shared_env() {
                 var all = self.take_entities(d)
-                all.list.renavigate(lf, shared.value.facts, m, self.levels[d], self.world.dims[d].min_y)
+                changed = all.list.renavigate_changed(lf, shared.value.facts, m, self.levels[d], self.world.dims[d].min_y)
                 self.put_entities(d, all)
             } else if let f = self.block_facts(d) {
                 var all = self.take_entities(d)
-                all.list.renavigate(lf, f, m, self.levels[d], self.world.dims[d].min_y)
+                changed = all.list.renavigate_changed(lf, f, m, self.levels[d], self.world.dims[d].min_y)
                 self.put_entities(d, all)
             }
             self.movement = some(m)
         }
         self.living_facts = some(lf)
+        return changed
     }
 
     // A wither's bar, `bar`, taken from those who saw it as it goes, `stopSeenByPlayer` (CAL-401).
@@ -103665,6 +103674,165 @@ impl Network {
         return false
     }
 
+    pub fn set_fill_unoptimized_for_test(mut self, v: bool) {
+        self.fill_unoptimized_for_test = v
+    }
+
+    pub fn reset_fill_nav_calls_for_test(mut self) {
+        self.fill_nav_calls_for_test = 0
+        self.fill_sent_scans_for_test = 0
+    }
+
+    pub fn get_fill_nav_calls_for_test(self) -> u32 {
+        return self.fill_nav_calls_for_test
+    }
+
+    pub fn get_fill_sent_scans_for_test(self) -> u64 {
+        return self.fill_sent_scans_for_test
+    }
+
+    pub fn chunk_full_for_test(self, d: usize, cx: i32, cz: i32) -> bool {
+        return self.levels[d].full(ChunkPos { x: cx, z: cz })
+    }
+
+    pub fn mob_ids_for_test(self, d: usize) -> List<i32> {
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                return es.list.mob_ids_for_test()
+            }
+        }
+        return List<i32>()
+    }
+
+    pub fn setup_mob_nav_for_test(mut self, d: usize, id: i32, tx: f64, ty: f64, tz: f64, last_recompute: i64, delayed: bool) -> bool {
+        let lf = self.living_facts.take() else return false
+        var ok_move = false
+        if let m = self.movement.take() {
+            if let shared = self.levels[d].shared_env() {
+                var all = self.take_entities(d)
+                ok_move = all.list.setup_mob_nav_for_test(id, lf, shared.value.facts, m, self.levels[d], self.world.dims[d].min_y, tx, ty, tz, last_recompute, delayed)
+                self.put_entities(d, all)
+            }
+            self.movement = some(m)
+        }
+        self.living_facts = some(lf)
+        return ok_move
+    }
+
+    pub fn nav_audit_for_test(self, d: usize) -> String {
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                return es.list.nav_audit_for_test()
+            }
+        }
+        return String()
+    }
+
+    pub fn level_fill_audit_for_test(mut self, d: usize, poi_chunks: List<ChunkPos>) -> String {
+        return self.levels[d].fill_audit_for_test(poi_chunks)
+    }
+
+    pub fn set_block_pending_for_test(mut self, d: usize, x: i32, y: i32, z: i32, state: u32) -> bool {
+        return self.levels[d].set_block_limited(x, y, z, state, 2 | 256, UPDATE_LIMIT)
+    }
+
+    pub fn set_level_game_time_for_test(mut self, d: usize, t: i64) {
+        self.levels[d].game_time = t
+    }
+
+    pub fn park_level_light_for_test(mut self, d: usize, parked: bool) {
+        self.levels[d].park_light(parked)
+    }
+
+    pub fn block_state_for_test(self, d: usize, x: i32, y: i32, z: i32) -> u32 {
+        return self.levels[d].state_here(x, y, z) ?? 0u32
+    }
+
+    fn nav_sent_seen(self, d: usize) -> u64 {
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                return es.list.nav_sent_seen()
+            }
+        }
+        return self.levels[d].sent_total()
+    }
+
+    fn nav_spheres(self, d: usize) -> List<(f64, f64, f64, f64)> {
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                return es.list.nav_spheres(self.non_controlling_rider_kinds())
+            }
+        }
+        return List<(f64, f64, f64, f64)>()
+    }
+
+    fn sent_hits_nav_spheres(self, d: usize, f: Facts, from: u64, spheres: List<(f64, f64, f64, f64)>) -> bool {
+        let total = self.levels[d].sent_total()
+        if from >= total {
+            return false
+        }
+        var i = self.levels[d].sent_first()
+        if from > i {
+            i = from
+        }
+        while i < total {
+            let b = self.levels[d].sent_at(i)
+            i += 1
+            if let mv = self.movement {
+                if mv.same_shape(f, b.old, b.now, b.x, b.z) {
+                    continue
+                }
+            }
+            let bx = f64(b.x) + 0.5
+            let by = f64(b.y) + 0.5
+            let bz = f64(b.z) + 0.5
+            for (mx, my, mz, r_sq) in spheres {
+                let dx = bx - mx
+                let dy = by - my
+                let dz = bz - mz
+                if dx * dx + dy * dy + dz * dz < r_sq {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    fn ensure_neighbour_chunks(mut self, d: usize, x: i32, z: i32, known_full: mut OpenHashSet<i64>, row: mut FillRow) -> bool {
+        let lx = x & 15
+        let lz = z & 15
+        if lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and x >= -30000000 and x < 30000000 and z >= -30000000 and z < 30000000 {
+            let ck = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+            if known_full.contains(ck) {
+                return true
+            }
+        }
+        var all_full = true
+        for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let (nx, nz) = (x + dx, z + dz)
+            if nx < -30000000 or nx >= 30000000 or nz < -30000000 or nz >= 30000000 {
+                continue
+            }
+            let pos = ChunkPos { x: nx >> 4, z: nz >> 4 }
+            let nk = pos.pack()
+            if known_full.contains(nk) {
+                continue
+            }
+            if self.levels[d].full(pos) {
+                known_full.insert(nk)
+                continue
+            }
+            _ = self.read_now(d, pos)
+            row.valid = false
+            if self.levels[d].full(pos) {
+                known_full.insert(nk)
+            } else {
+                all_full = false
+            }
+        }
+        return all_full
+    }
+
     // `fill`, `FillCommand.fillBlocks` (CAL-165): the box between the corners, each's chunk
     // there, no more blocks than the game rule `max_block_modifications`, else
     // `commands.fill.toobig`; each block in it, x fastest, then y, then z, where `keep` finds air:
@@ -103692,24 +103860,131 @@ impl Network {
         let Env { facts: f, .. } = shared.value
         let strict = mode == "strict"
         let flags = if strict { 2 | 816 } else { 2 | 256 }
-        let core = BlockInput { state: f.ids.air_state, given: [], nbt: none }
+        if self.fill_unoptimized_for_test or self.levels[d].exp_cache_active() {
+            let core = BlockInput { state: f.ids.air_state, given: [], nbt: none }
+            var count = 0
+            var updates = List<(i32, i32, i32, u32)>()
+            let lent_maps = self.maps_acquire(d)
+            if mode == "destroy" {
+                self.sequences_to(d)
+            }
+            for z in min_z..max_z + 1 {
+                for y in min_y..max_y + 1 {
+                    for x in min_x..max_x + 1 {
+                        let old = self.block_loading(d, f, x, y, z) ?? f.ids.air_state
+                        if let test = filter {
+                            let matched = match self.block_matches(d, test, x, y, z) {
+                                ok(m) => m,
+                                err(e) => {
+                                    self.maps_release(d, lent_maps)
+                                    fail e
+                                },
+                            }
+                            if not matched {
+                                continue
+                            }
+                        }
+                        if mode == "keep" and not f.is_air(old) {
+                            continue
+                        }
+                        var affected = false
+                        if mode == "destroy" {
+                            if not f.is_air(old) {
+                                self.neighbour_chunks_now(d, x, z)
+                            }
+                            affected = match level_destroy_block(shared.value, mut self.levels[d], x, y, z, true, none, UPDATE_LIMIT) {
+                                ok(broke) => broke,
+                                err(thrown) => {
+                                    self.levels[d].unimplemented(thrown.message)
+                                    false
+                                },
+                            }
+                            self.heard_now(d)
+                        }
+                        let inside = x != min_x and x != max_x and y != min_y and y != max_y and z != min_z and z != max_z
+                        if mode == "outline" and inside {
+                            if affected {
+                                count += 1
+                            }
+                            continue
+                        }
+                        let block = if mode == "hollow" and inside { core.copy() } else { input.copy() }
+                        if not self.place_input(d, block, x, y, z, flags) {
+                            if affected {
+                                count += 1
+                            }
+                            continue
+                        }
+                        if not strict {
+                            updates.push((x, y, z, old))
+                        }
+                        count += 1
+                    }
+                }
+            }
+            for (x, y, z, old) in updates {
+                self.block_set(d, x, y, z, old)
+            }
+            self.maps_release(d, lent_maps)
+            if count == 0 {
+                fail Failure.alone(Component.translatable("commands.fill.failed", []))
+            }
+            self.success(source, Component.translatable_args("commands.fill.success", [Argument.Number(Tag.Int(count))]), true)
+            return count
+        }
+        let is_destroy = mode == "destroy"
+        let is_keep = mode == "keep"
+        let is_outline = mode == "outline"
+        let is_hollow = mode == "hollow"
+        let input_plain_shape = f.is_plain_shape(f.block(input.state))
+        let core_plain_shape = f.is_plain_shape(f.block(f.ids.air_state))
+        let has_input_nbt = input.nbt != none
+        let bottom = self.world.dims[d].min_y
+        let top = bottom + self.world.dims[d].height
         var count = 0
         var updates = List<(i32, i32, i32, u32)>()
         let lent_maps = self.maps_acquire(d)
-        if mode == "destroy" {
+        if is_destroy {
             self.sequences_to(d)
         }
+        var known_full = OpenHashSet<i64>()
+        var row = FillRow {}
+        var nav_spheres = self.nav_spheres(d)
+        var scanned_to = self.nav_sent_seen(d)
+        var need_renav = false
         for z in min_z..max_z + 1 {
+            let z_valid = z >= -30000000 and z < 30000000
+            let cz = z >> 4
             for y in min_y..max_y + 1 {
+                let y_valid = y >= bottom and y < top
                 for x in min_x..max_x + 1 {
                     // Each block read on the server's thread, its chunk loaded where it isn't, as
                     // the filter's `BlockInWorld(level, pos, true)` and `getBlockState` read it,
                     // though only the corners' were asked to be loaded (CAL-1129).
-                    let old = self.block_loading(d, f, x, y, z) ?? f.ids.air_state
+                    if y_valid and z_valid and x >= -30000000 and x < 30000000 {
+                        let cx = x >> 4
+                        let ck = ChunkPos { x: cx, z: cz }.pack()
+                        if not known_full.contains(ck) {
+                            let pos = ChunkPos { x: cx, z: cz }
+                            if self.levels[d].full(pos) {
+                                known_full.insert(ck)
+                            } else {
+                                _ = self.read_now(d, pos)
+                                row.valid = false
+                                if self.levels[d].full(pos) {
+                                    known_full.insert(ck)
+                                }
+                            }
+                        }
+                    }
+                    let old = self.levels[d].fill_read_block(f, x, y, z, row) ?? f.ids.air_state
                     if let test = filter {
                         let matched = match self.block_matches(d, test, x, y, z) {
                             ok(m) => m,
                             err(e) => {
+                                if need_renav {
+                                    self.renavigate(d)
+                                }
                                 self.maps_release(d, lent_maps)
                                 fail e
                             },
@@ -103718,15 +103993,15 @@ impl Network {
                             continue
                         }
                     }
-                    if mode == "keep" and not f.is_air(old) {
+                    if is_keep and not f.is_air(old) {
                         continue
                     }
                     var affected = false
-                    if mode == "destroy" {
+                    if is_destroy {
                         // A block there broken, its neighbours' chunks loaded as `setblock`'s
                         // are (CAL-750).
                         if not f.is_air(old) {
-                            self.neighbour_chunks_now(d, x, z)
+                            _ = self.ensure_neighbour_chunks(d, x, z, mut known_full, mut row)
                         }
                         affected = match level_destroy_block(shared.value, mut self.levels[d], x, y, z, true, none, UPDATE_LIMIT) {
                             ok(broke) => broke,
@@ -103735,17 +104010,102 @@ impl Network {
                                 false
                             },
                         }
+                        row.valid = false
                         self.heard_now(d)
+                        need_renav = false
+                        nav_spheres = self.nav_spheres(d)
+                        scanned_to = self.nav_sent_seen(d)
                     }
                     let inside = x != min_x and x != max_x and y != min_y and y != max_y and z != min_z and z != max_z
-                    if mode == "outline" and inside {
+                    if is_outline and inside {
                         if affected {
                             count += 1
                         }
                         continue
                     }
-                    let block = if mode == "hollow" and inside { core.copy() } else { input.copy() }
-                    if not self.place_input(d, block, x, y, z, flags) {
+                    let use_core = is_hollow and inside
+                    let orig_state = if use_core { f.ids.air_state } else { input.state }
+                    var state = orig_state
+                    let plain_shape = if use_core { core_plain_shape } else { input_plain_shape }
+                    if flags & 16 == 0 {
+                        let neighbours_full = self.ensure_neighbour_chunks(d, x, z, mut known_full, mut row)
+                        if plain_shape and neighbours_full {
+                            self.levels[d].fill_touch_neighbours_6(x, y, z, mut row)
+                        } else {
+                            state = match update_from_neighbours(shared.value, mut self.levels[d], orig_state, x, y, z) {
+                                ok(s) => s,
+                                err(thrown) => {
+                                    self.levels[d].unimplemented(thrown.message)
+                                    orig_state
+                                },
+                            }
+                        }
+                    }
+                    if f.is_air(state) {
+                        state = orig_state
+                    }
+                    if state != orig_state and not use_core {
+                        if let names = self.block_names() {
+                            let block = names.value.states.block_of(state)
+                            for p in input.given {
+                                let name = names.value.states.prop_name(p)
+                                if let q = names.value.states.prop(block, name) {
+                                    if q.id == p.id {
+                                        state = q.set(state, p.get(orig_state))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    var placed = self.levels[d].fill_set_block(shared.value, x, y, z, state, flags, UPDATE_LIMIT, mut row)
+                    if not use_core and has_input_nbt {
+                        if let Tag.Compound(tag) = input.nbt.copy() ?? Tag.End {
+                            var items: Shared<ItemCodecs>? = none
+                            if let set = self.commands {
+                                items = set.tree.items.copy()
+                            }
+                            var problems = List<String>()
+                            match self.levels[d].load_block_entity_input(x, y, z, tag, items, false, mut problems) {
+                                ok(changed) => {
+                                    placed = placed or changed
+                                    self.resolve_loaded(d, x, y, z)
+                                },
+                                err(what) => self.levels[d].unimplemented("A block entity loaded from the NBT given to setblock or fill: {what}"),
+                            }
+                            self.levels[d].log_load_problems(x, y, z, problems, "net.minecraft.commands.arguments.blocks.BlockInput", false)
+                            row.valid = false
+                        }
+                    }
+                    if self.levels[d].has_drops() or self.levels[d].has_events() or not self.levels[d].carts_unpacked.is_empty() {
+                        self.heard_now(d)
+                        row.valid = false
+                        need_renav = false
+                        nav_spheres = self.nav_spheres(d)
+                        scanned_to = self.levels[d].sent_total()
+                    } else {
+                        need_renav = true
+                        let total = self.levels[d].sent_total()
+                        if scanned_to < total {
+                            if not nav_spheres.is_empty() {
+                                self.fill_sent_scans_for_test += total - scanned_to
+                                if self.sent_hits_nav_spheres(d, f, scanned_to, nav_spheres) {
+                                    self.fill_nav_calls_for_test += 1
+                                    if self.renavigate_changed(d) {
+                                        nav_spheres = self.nav_spheres(d)
+                                        scanned_to = self.nav_sent_seen(d)
+                                    } else {
+                                        scanned_to = total
+                                    }
+                                    row.valid = false
+                                } else {
+                                    scanned_to = total
+                                }
+                            } else {
+                                scanned_to = total
+                            }
+                        }
+                    }
+                    if not placed {
                         if affected {
                             count += 1
                         }
@@ -103758,8 +104118,42 @@ impl Network {
                 }
             }
         }
+        var post_row = FillRow {}
         for (x, y, z, old) in updates {
-            self.block_set(d, x, y, z, old)
+            _ = self.ensure_neighbour_chunks(d, x, z, mut known_full, mut post_row)
+            self.levels[d].fill_block_set(shared.value, x, y, z, old, mut post_row)
+            if self.levels[d].has_drops() or self.levels[d].has_events() or not self.levels[d].carts_unpacked.is_empty() {
+                self.heard_now(d)
+                post_row.valid = false
+                need_renav = false
+                nav_spheres = self.nav_spheres(d)
+                scanned_to = self.levels[d].sent_total()
+            } else {
+                need_renav = true
+                let total = self.levels[d].sent_total()
+                if scanned_to < total {
+                    if not nav_spheres.is_empty() {
+                        self.fill_sent_scans_for_test += total - scanned_to
+                        if self.sent_hits_nav_spheres(d, f, scanned_to, nav_spheres) {
+                            self.fill_nav_calls_for_test += 1
+                            if self.renavigate_changed(d) {
+                                nav_spheres = self.nav_spheres(d)
+                                scanned_to = self.nav_sent_seen(d)
+                            } else {
+                                scanned_to = total
+                            }
+                            post_row.valid = false
+                        } else {
+                            scanned_to = total
+                        }
+                    } else {
+                        scanned_to = total
+                    }
+                }
+            }
+        }
+        if need_renav {
+            self.renavigate(d)
         }
         self.maps_release(d, lent_maps)
         if count == 0 {

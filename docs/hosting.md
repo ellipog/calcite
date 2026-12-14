@@ -64,7 +64,7 @@ Before D2268 the new process started only after the freeze, and the same seven t
 
 While the new process loads the world, the old one still holds its own, so for those seconds the machine needs memory for two servers. In a container with a memory limit, leave room for both, or the kernel's OOM killer may end one. If it ends the new process, the old one runs on with its players. If it ends the old one first, its players are disconnected.
 
-### Settings
+### Hot restart settings
 
 In calcite.properties:
 
@@ -453,7 +453,7 @@ If the server crashes `crash-loop-limit` times within `crash-loop-minutes`, 3 in
 
 A server that hasn't ticked for `crash-hang-seconds`, 25 by default, while players are in play, is killed: SIGQUIT first, so the system can keep a core dump, then SIGKILL 2 seconds later. Its report is "Watching Server", as the watchdog's is, and it's started again like any crash. Clients give up on a server after 30 seconds of silence. A hot restart tells the supervisor it may take up to 150 seconds, so a slow save isn't taken for a hang. With no players in play, or with `crash-hang-seconds=0`, hangs are left to `max-tick-time`, as in vanilla. After `stop` or `/stop` is typed on the console, a hang ends the supervisor instead, with no players in play too: see [When the server crashes](#when-the-server-crashes).
 
-### Settings
+### Crash settings
 
 In calcite.properties, read when the server starts and again before each start after a crash:
 

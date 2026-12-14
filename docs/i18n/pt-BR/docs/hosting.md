@@ -64,7 +64,7 @@ Antes da D2268 o novo processo só começava depois do congelamento, e os mesmos
 
 Enquanto o novo processo carrega o mundo, o antigo ainda segura o seu, então, durante esses segundos, a máquina precisa de memória para dois servidores. Em um contêiner com limite de memória, deixe espaço para os dois, ou o OOM killer do kernel pode encerrar um deles. Se ele encerrar o novo processo, o antigo continua rodando com seus jogadores. Se encerrar o antigo primeiro, os jogadores dele são desconectados.
 
-### Configurações {#settings}
+### Configurações dos reinícios sem queda {#hot-restart-settings}
 
 No calcite.properties:
 
@@ -453,7 +453,7 @@ Se o servidor der crash `crash-loop-limit` vezes dentro de `crash-loop-minutes`,
 
 Um servidor que não rodou ticks por `crash-hang-seconds`, 25 por padrão, enquanto há jogadores em jogo, é morto: primeiro com SIGQUIT, para que o sistema possa guardar um core dump, depois SIGKILL, 2 segundos mais tarde. O crash report dele é "Watching Server", como o do watchdog, e ele é iniciado de novo como qualquer crash. Os clientes desistem de um servidor depois de 30 segundos de silêncio. Um reinício sem queda avisa ao supervisor que pode levar até 150 segundos, para que um salvamento lento não seja confundido com um travamento. Sem jogadores em jogo, ou com `crash-hang-seconds=0`, os travamentos ficam a cargo de `max-tick-time`, como no vanilla. Depois de `stop` ou `/stop` ser digitado no console, um travamento encerra o supervisor em vez disso, também sem jogadores em jogo: veja [Quando o servidor dá crash](#when-the-server-crashes).
 
-### Configurações {#settings}
+### Configurações para crashes {#crash-settings}
 
 No calcite.properties, lidas quando o servidor inicia e de novo antes de cada inicialização depois de um crash:
 
