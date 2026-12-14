@@ -1,0 +1,325 @@
+module test.directory_client
+
+// The updater's fetch from a plugin directory (CAL-1990), against a file server on this machine
+// standing in for the directory's CDN: keys.json and index.json read within their caps and
+// checked at the clock floor (D2325), what was seen saved before the index is given back, so an
+// older index is refused after a restart, and bundles fetched by their SHA-256 and handed on only
+// once checked, so a tampered one is refused. A directory with no root key fetches nothing.
+
+import plugin.directory_client.{FetchProblem, Source, check_directory, clock_floor, fetch_release, tag_time}
+import plugin.directory_index.{Directory, INDEX_BYTES_MAX, IndexProblem, KEYS_BYTES_MAX, Release, Withdrawn, index_document, key_list}
+import plugin.directory_seen.{load_seen, seen_file}
+import plugin.directory_sign.{Context, DocType, TrustedKey, sign}
+import std.bytes.{hex}
+import std.crypto.{Ed25519Key}
+import std.fs.{is_file, make_dir, read, remove_dir_all, remove_file, temp_dir, write}
+import std.hash.{sha256}
+import std.http.server.{Response, Server}
+import std.json
+import std.json.{Json}
+import std.thread.{Task}
+import std.zip.{Writer}
+
+const NOW: i64 = 1797206400
+const DAY: i64 = 86400
+const DIR: str = "test"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// A file server on this machine for a directory's files, as its CDN serves them. It logs each
+// path asked for.
+struct Files {
+    root: String
+    ready: Sender<u16>
+    stop: Receiver<bool>
+    log: Sender<String>
+}
+
+impl Task for Files {
+    fn run(own self) {
+        var task = self
+        var server = Server.listen(0)!
+        server.log = false
+        task.ready.send(server.port)
+        loop {
+            if task.stop.next() != none {
+                break
+            }
+            if let req = server.next(20) {
+                task.log.send(req.path.copy())
+                let path = "{task.root}{req.path}"
+                if req.method == "GET" and not req.path.contains("..") and is_file(path.copy()) {
+                    server.respond(req, Response.new(200, String("application/octet-stream"), read(path)!))
+                } else {
+                    server.respond(req, Response.error(404))
+                }
+            }
+        }
+        server.shutdown(1000)
+    }
+}
+
+struct Host {
+    thread: Thread
+    stop: Sender<bool>
+    log: Receiver<String>
+    root: String
+    base: String
+}
+
+fn host() -> Host {
+    let root = temp_dir()!
+    make_dir("{root}/blobs")!
+    var ready = Receiver<u16>()
+    let stop = Receiver<bool>()
+    let stop_end = stop.sender()
+    let log = Receiver<String>()
+    let thread = unsafe { Thread.spawn(Files { root: root.copy(), ready: ready.sender(), stop: stop, log: log.sender() }) }
+    let port = ready.wait() ?? panic("the file server didn't start")
+    return Host { thread: thread, stop: stop_end, log: log, root: root, base: "http://127.0.0.1:{port}/" }
+}
+
+// The paths asked for since the last call.
+fn asked(h: mut Host) -> List<String> {
+    var paths = List<String>()
+    while let p = h.log.next() {
+        paths.push(p)
+    }
+    return paths
+}
+
+fn finish(h: own Host) {
+    var done = h
+    done.stop.send(true)
+    done.thread.join()
+    remove_dir_all(done.root)!
+}
+
+fn put(h: Host, file: String, bytes: List<u8>) {
+    write("{h.root}/{file}", bytes)!
+}
+
+fn source(h: Host) -> Source {
+    return match Source.new(h.base.copy()) {
+        ok(s) => s,
+        err(p) => panic("source: {p.describe()}"),
+    }
+}
+
+fn key(seed_byte: u8) -> Ed25519Key {
+    var seed: List<u8> = []
+    for _ in 0..32 {
+        seed.push(seed_byte)
+    }
+    return Ed25519Key.from_seed(seed) ?? panic("seed")
+}
+
+fn signed(doc: Json, k: Ed25519Key, id: str, kind: DocType) -> Json {
+    return match sign(doc, k, String(id), Context { doc: kind, directory: String(DIR) }) {
+        ok(d) => d,
+        err(e) => panic("sign: {e}"),
+    }
+}
+
+fn keys_text(issued: i64, expires: i64) -> String {
+    let online: List<TrustedKey> = [TrustedKey { key_id: String("online-1"), public: key(2).public_key().bytes(), not_after: some(expires) }]
+    return "{signed(key_list(3, issued, expires, 1, online), key(1), "root-1", DocType.Keys)}"
+}
+
+fn bundle(version: str, payload: str) -> List<u8> {
+    var zip = Writer.new()
+    zip.add(String("plugin.toml"), "id = 'sample'\nversion = '{version}'\napi_version = '1.0'\n".to_bytes())
+    zip.add(String("plugin.wasm"), String(payload).to_bytes())
+    return zip.finish()
+}
+
+fn release(order: i64, version: str, payload: str) -> (Release, List<u8>) {
+    let bytes = bundle(version, payload)
+    let sha = hex(sha256(bytes.copy()))
+    let size = i64.wrap(bytes.len())
+    let text = #"{"schema_version": 1, "free": true, "approval": {"decision": "manually_approved", "id": "sample", "version": "VERSION", "sha256": "SHA", "size": SIZE}, "name": "Sample", "submission": "manual", "api_version": "1.0", "targets": {"plugin.wasm": "WASM Sandboxed"}, "capabilities": [], "compatibility": [{"mc_version": "26.4", "protocol": 778, "server": {"calcite_version": "0.1.0", "dependencies": {}}, "players": "no_client_install"}]}"#
+    let doc = match json.parse(String(text).replace("VERSION", version).replace("SHA", sha.copy()).replace("SIZE", "{size}")) {
+        ok(d) => d,
+        err(e) => panic("entry: {e}"),
+    }
+    let e = signed(doc, key(2), "online-1", DocType.Entry)
+    return (Release { order: order, id: String("sample"), version: String(version), sha256: sha, size: size, entry: e }, bytes)
+}
+
+fn index_text(sequence: i64, releases: List<Release>, issued: i64, expires: i64) -> String {
+    return "{signed(index_document(sequence, issued, expires, releases, List<Withdrawn>()), key(2), "online-1", DocType.Index)}"
+}
+
+fn directory() -> Directory {
+    return Directory { id: String(DIR), roots: [TrustedKey { key_id: String("root-1"), public: key(1).public_key().bytes(), not_after: none }] }
+}
+
+// Serves a key list and an index with `sequence` and the releases in `releases`.
+fn publish(h: Host, sequence: i64, releases: List<Release>) {
+    put(h, String("keys.json"), keys_text(NOW - DAY, NOW + 365 * DAY).to_bytes())
+    put(h, String("index.json"), index_text(sequence, releases, NOW - DAY, NOW + 7 * DAY).to_bytes())
+}
+
+// What checking the directory at `wall` with build time `build` says: "index <n>" or the problem.
+fn checked(state: String, h: Host, wall: i64, build: i64) -> String {
+    return match check_directory(state, directory(), source(h), wall, build) {
+        ok(i) => "index {i.sequence}",
+        err(p) => p.describe(),
+    }
+}
+
+// What fetching `r` says: "verified <bytes>" or the problem.
+fn fetched(h: Host, r: own Release) -> String {
+    return match fetch_release(source(h), r) {
+        ok(b) => "verified {b.into_bytes().len()}",
+        err(p) => p.describe(),
+    }
+}
+
+fn clock() {
+    check(tag_time(String("nightly-2026-12-10")) == 1797206400 - 4 * DAY, "a nightly's date")
+    check(tag_time(String("26.4-2026-12-10.2")) == 1797206400 - 4 * DAY, "a dated release with a rebuild number")
+    check(tag_time(String("26.4-2026-12-10")) == tag_time(String("nightly-2026-12-10")), "the same day")
+    for tag in ["", "nightly", "nightly-26.4", "nightly-26.4.1", "26.4-2026-13-10", "26.4-2026-12-1", "2026-12-10", "x2026-12-10", "26.4-2026-12-10.", "26.4-2026-12-10.x"] {
+        check(tag_time(String(tag)) == 0, "no date in {tag}")
+    }
+    check(clock_floor(0, NOW) == NOW and clock_floor(NOW, 0) == NOW and clock_floor(NOW + 5, NOW) == NOW + 5, "the latest of the two")
+}
+
+fn sources() {
+    for good in ["https://example.org/", "https://example.org/plugins/", "http://127.0.0.1:8000/", "http://localhost/"] {
+        let took = match Source.new(String(good)) {
+            ok(_) => true,
+            err(_) => false,
+        }
+        check(took, "a good base: {good}")
+    }
+    for bad in ["http://example.org/", "https://example.org", "https://example.org/?x=1", "https://user@example.org/", "ftp://example.org/", "https:///", ""] {
+        let said = match Source.new(String(bad)) {
+            ok(_) => String("taken"),
+            err(FetchProblem.BadSource(_)) => String("refused"),
+            err(p) => p.describe(),
+        }
+        check(said == "refused", "a bad base: {bad}: {said}")
+    }
+}
+
+fn fetching() {
+    var h = host()
+    let state = temp_dir()!
+    let (r1, b1) = release(1, "1.0.0", "first")
+    let (r2, b2) = release(2, "1.1.0", "second")
+    put(h, "blobs/{r1.sha256}.calcite", b1.copy())
+    put(h, "blobs/{r2.sha256}.calcite", b2.copy())
+    publish(h, 10, [r1.copy(), r2.copy()])
+
+    // A directory with no root key fetches nothing.
+    let none_trusted = Directory { id: String(DIR), roots: List<TrustedKey>() }
+    let said = match check_directory(state.copy(), none_trusted, source(h), NOW, 0) {
+        ok(_) => String("taken"),
+        err(p) => p.describe(),
+    }
+    check(said == FetchProblem.NotSetUp.describe() and asked(mut h).is_empty() and not is_file(seen_file(state.copy(), String(DIR))), "no roots: {said}")
+
+    // The index is taken, and what was seen is saved before it's given back.
+    check(checked(state.copy(), h, NOW, 0) == "index 10", "the first index")
+    check(asked(mut h) == [String("/keys.json"), String("/index.json")], "the two documents, nothing else")
+    let seen = load_seen(state.copy(), String(DIR))!
+    check(seen.keys == 3 and seen.index == 10 and seen.index_key == hex(key(2).public_key().bytes()), "saved")
+
+    // Bundles come by their SHA-256 path, and only checked bytes are handed on.
+    check(fetched(h, r2.copy()) == "verified {b2.len()}", "a release")
+    check(asked(mut h) == ["/blobs/{r2.sha256}.calcite"], "by its hash")
+
+    // A tampered bundle of the same size, a longer one, a shorter one and a missing one are refused.
+    var tampered = b2.copy()
+    tampered[tampered.len() - 30] = tampered[tampered.len() - 30] ^ 1u8
+    put(h, "blobs/{r2.sha256}.calcite", tampered)
+    check(fetched(h, r2.copy()) == "blobs/{r2.sha256}.calcite isn't the release: the bytes' SHA-256 isn't the release's", "tampered: {fetched(h, r2.copy())}")
+    var longer = b2.copy()
+    longer.push(0u8)
+    put(h, "blobs/{r2.sha256}.calcite", longer)
+    check(fetched(h, r2.copy()) == "blobs/{r2.sha256}.calcite is longer than {b2.len()} bytes", "longer: {fetched(h, r2.copy())}")
+    put(h, "blobs/{r2.sha256}.calcite", b2[..b2.len() - 1].copy())
+    check(fetched(h, r2.copy()).ends_with("bytes, and the release is {b2.len()}"), "shorter: {fetched(h, r2.copy())}")
+    remove_file("{h.root}/blobs/{r2.sha256}.calcite")!
+    check(fetched(h, r2.copy()) == "blobs/{r2.sha256}.calcite was answered with HTTP 404", "missing")
+    // Another release's bytes under this release's name are refused too.
+    put(h, "blobs/{r2.sha256}.calcite", b1.copy())
+    check(fetched(h, r2.copy()).contains("isn't the release"), "another release's bytes")
+    put(h, "blobs/{r2.sha256}.calcite", b2.copy())
+    var no_size = r1.copy()
+    no_size.size = 0
+    check(fetched(h, no_size) == "blobs/{r1.sha256}.calcite has a size no bundle has", "a size no bundle has")
+    _ = asked(mut h)
+
+    // An older index is refused, as after a restart: the state is read back from the file.
+    let path = seen_file(state.copy(), String(DIR))
+    let before = read(path.copy())!
+    publish(h, 9, [r1.copy()])
+    let older = checked(state.copy(), h, NOW, 0)
+    check(older == "not trusted: {IndexProblem.Rollback(String("index.json"), 9, 10).describe()}", "older: {older}")
+    check(read(path.copy())! == before, "a refusal saves nothing")
+    publish(h, 11, [r1.copy(), r2.copy()])
+    check(checked(state.copy(), h, NOW, 0) == "index 11" and load_seen(state.copy(), String(DIR))!.index == 11, "moving forward")
+
+    // A host whose clock reads 1970 is judged by the build: documents that expired before the
+    // build are refused, and ones that didn't are taken.
+    let fresh = temp_dir()!
+    put(h, String("keys.json"), keys_text(NOW - 30 * DAY, NOW - 20 * DAY).to_bytes())
+    put(h, String("index.json"), index_text(12, [r1.copy()], NOW - 30 * DAY, NOW - 25 * DAY).to_bytes())
+    check(checked(fresh.copy(), h, 0, 0) == "index 12", "with no build time a 1970 clock takes them, as before the floor")
+    remove_dir_all(fresh)!
+    let later = temp_dir()!
+    let expired = checked(later.copy(), h, 0, NOW)
+    check(expired.starts_with("not trusted: ") and expired.contains("expired"), "a 1970 clock is judged by the build: {expired}")
+    check(not is_file(seen_file(later.copy(), String(DIR))), "nothing saved")
+    remove_dir_all(later)!
+
+    // Documents that can't be read are refused before anything is checked.
+    publish(h, 12, [r1.copy()])
+    put(h, String("index.json"), [0xFFu8, 0xFE, 0x7B])
+    check(checked(state.copy(), h, NOW, 0) == "index.json isn't UTF-8 text", "not text")
+    put(h, String("keys.json"), String(" ").repeat(KEYS_BYTES_MAX + 1).to_bytes())
+    check(checked(state.copy(), h, NOW, 0) == "keys.json is longer than {KEYS_BYTES_MAX} bytes", "keys.json over its cap")
+    remove_file("{h.root}/keys.json")!
+    check(checked(state.copy(), h, NOW, 0) == "keys.json was answered with HTTP 404", "no keys.json")
+    publish(h, 12, [r1.copy()])
+    put(h, String("index.json"), String("\{").to_bytes())
+    check(checked(state.copy(), h, NOW, 0).starts_with("not trusted: "), "a broken index")
+    check(INDEX_BYTES_MAX > KEYS_BYTES_MAX, "the index's cap is the larger")
+
+    // A damaged saved state is refused, never read as nothing seen.
+    publish(h, 12, [r1.copy()])
+    write(path.copy(), String("\{").to_bytes())!
+    check(checked(state.copy(), h, NOW, 0).starts_with("saved state: "), "a damaged state")
+    let still = match load_seen(state.copy(), String(DIR)) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    check(still, "still damaged")
+    remove_dir_all(state)!
+    finish(h)
+
+    // Nothing answering is a problem too, never an empty index. Port 1 rather than the file
+    // server's, whose port still takes connections after it stops (CLX-688).
+    let gone = temp_dir()!
+    let said_gone = match check_directory(gone.copy(), directory(), Source.new(String("http://127.0.0.1:1/"))!, NOW, 0) {
+        ok(_) => String("taken"),
+        err(FetchProblem.Unreachable(file, _)) => "unreachable {file}",
+        err(p) => p.describe(),
+    }
+    check(said_gone == "unreachable keys.json", "nothing answering: {said_gone}")
+    remove_dir_all(gone)!
+}
+
+pub fn main() {
+    clock()
+    sources()
+    fetching()
+    println("ok")
+}

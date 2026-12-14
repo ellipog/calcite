@@ -1,0 +1,194 @@
+/// The updater's fetch from a plugin directory (CAL-1990, slice D of CAL-1574).
+///
+/// `check_directory` reads the directory's `keys.json` and `index.json` within their byte caps
+/// and takes the index through `accept_index`, which checks both and saves what was seen before
+/// it gives the index back. It checks them at the clock floor (D2325): the latest of the wall
+/// clock and the time this build's release tag dates it, so a host whose clock reads 1970 can't
+/// take a key list or index that expired before this build was made. `fetch_release` fetches a
+/// release's bundle by its SHA-256 path, reads no more than the release's signed size, and hands
+/// on only the bytes `verified_blob` checked.
+///
+/// Every failure is a `FetchProblem` the updater shows. Nothing falls back to an older copy, a
+/// cached one, or bytes that weren't checked.
+module plugin.directory_client
+
+import directory.remote_blobs.{base_problem}
+import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, KEYS_BYTES_MAX, Release, VerifiedBlob, download_limit, verified_blob}
+import plugin.directory_seen.{Refusal, accept_index}
+import server.build_info.{BUILD_TAG}
+import std.http
+import std.http.{Header, Version}
+import std.time.{DateTime}
+
+// The longest a connection may take to make, the longest wait for anything to come, and the
+// longest a whole document request may take, in milliseconds.
+const CONNECT_MS: u32 = 15000
+const READ_MS: u32 = 30000
+const DOCUMENT_MS: u32 = 120000
+// A bundle may be up to 64 MiB, so its whole download gets longer.
+const BLOB_MS: u32 = 1800000
+// A directory behind a CDN may redirect once or twice; more is a loop.
+const REDIRECTS: u32 = 3
+
+/// Where a directory serves its documents and bundles: `keys.json`, `index.json` and
+/// `blobs/<sha256>.calcite` under one base URL.
+pub struct Source {
+    url: String
+}
+
+impl Source {
+    /// The directory at `base`, an `https://` URL ending in `/`, or `http://` only on this
+    /// machine.
+    pub fn new(base: own String) -> Source ! FetchProblem {
+        if let why = base_problem(base.copy()) {
+            fail FetchProblem.BadSource(why)
+        }
+        return Source { url: base }
+    }
+
+    /// The base URL.
+    pub fn base(self) -> String {
+        return self.url.copy()
+    }
+}
+
+/// Why the updater took nothing from a directory.
+pub enum FetchProblem {
+    /// No root key is trusted for the directory yet, so nothing was fetched.
+    NotSetUp
+    /// The directory's address isn't one Calcite fetches from: why.
+    BadSource(String)
+    /// A file couldn't be fetched: which, and why.
+    Unreachable(String, String)
+    /// A file was answered with this HTTP status, not 200: which, and the status.
+    Status(String, u32)
+    /// A file is longer than Calcite reads: which, and the most bytes it reads.
+    TooLong(String, u64)
+    /// A document isn't UTF-8 text: which.
+    NotText(String)
+    /// The key list and index weren't trusted, or what was seen before couldn't be read or saved.
+    Refused(Refusal)
+    /// A release's size isn't one a bundle can have, so it isn't downloaded: its file.
+    NoDownload(String)
+    /// A release's bundle isn't the release: its file, and why.
+    BadBlob(String, String)
+}
+
+impl FetchProblem {
+    /// In English, for logs and tests. Operators get the translated line the updater picks.
+    pub fn describe(self) -> String {
+        return match self {
+            FetchProblem.NotSetUp => String("no root key is trusted for the directory yet"),
+            FetchProblem.BadSource(why) => why.copy(),
+            FetchProblem.Unreachable(file, why) => "can't fetch {file}: {why}",
+            FetchProblem.Status(file, status) => "{file} was answered with HTTP {status}",
+            FetchProblem.TooLong(file, max) => "{file} is longer than {max} bytes",
+            FetchProblem.NotText(file) => "{file} isn't UTF-8 text",
+            FetchProblem.Refused(Refusal.Untrusted(p)) => "not trusted: {p.describe()}",
+            FetchProblem.Refused(Refusal.State(e)) => "saved state: {e.describe()}",
+            FetchProblem.NoDownload(file) => "{file} has a size no bundle has",
+            FetchProblem.BadBlob(file, why) => "{file} isn't the release: {why}",
+        }
+    }
+}
+
+/// The time a check is made at (D2325): the latest of the wall clock and this build's time. A
+/// clock behind the build is judged by the build, so documents that expired before it are refused.
+pub fn clock_floor(wall: i64, build: i64) -> i64 {
+    return wall.max(build)
+}
+
+/// The time this build's release tag dates it, or 0 for a build without a dated tag, such as a
+/// local one. It comes from the tag the release was stamped with, never from when it was compiled,
+/// so two builds of one release are the same.
+pub fn build_time() -> i64 {
+    return tag_time(String(BUILD_TAG))
+}
+
+/// The start, in UTC, of the day a release tag ends with: `nightly-2026-12-10` and
+/// `26.4-2026-12-10.2` are 2026-12-10. 0 for a tag without a date, such as `nightly-26.4`.
+pub fn tag_time(tag: String) -> i64 {
+    // The date follows the last `-` before it, and only `.` and digits may follow it.
+    var at = tag.len()
+    if let dot = tag.find_last(".") {
+        if dot + 1 < tag.len() and digits(tag[dot + 1..].copy()) and dot >= 10 {
+            at = dot
+        }
+    }
+    if at < 11 or tag.byte_at(at - 11) != 45 {
+        return 0
+    }
+    let date = tag[at - 10..at].copy()
+    if not digits(date[0..4].copy()) or date.byte_at(4) != 45 or not digits(date[5..7].copy()) or date.byte_at(7) != 45 or not digits(date[8..10].copy()) {
+        return 0
+    }
+    let year = i32.parse(date[0..4].copy()) ?? 0
+    let month = i32.parse(date[5..7].copy()) ?? 0
+    let day = i32.parse(date[8..10].copy()) ?? 0
+    let d = DateTime.new(year, month, day) else return 0
+    return d.timestamp(0).unix_ms / 1000
+}
+
+fn digits(text: String) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    for b in text.to_bytes() {
+        if b < 48u8 or b > 57u8 {
+            return false
+        }
+    }
+    return true
+}
+
+fn fetch(source: Source, file: own String, limit: u64, total_ms: u32) -> List<u8> ! FetchProblem {
+    let cap = usize.wrap(limit)
+    var r = http.get("{source.url}{file}", List<Header>(), total_ms, cap, Version.Http1, REDIRECTS, CONNECT_MS, READ_MS)
+    let resp = match r.wait() {
+        ok(x) => x,
+        err(http.Error.TooLong) => fail FetchProblem.TooLong(file, limit),
+        err(e) => fail FetchProblem.Unreachable(file, "{e}"),
+    }
+    if resp.status != 200 {
+        fail FetchProblem.Status(file, resp.status)
+    }
+    if u64(resp.body.len()) > limit {
+        fail FetchProblem.TooLong(file, limit)
+    }
+    return resp.body
+}
+
+fn fetch_text(source: Source, file: str, limit: usize) -> String ! FetchProblem {
+    let bytes = try fetch(source, String(file), u64(limit), DOCUMENT_MS)
+    let text = String.from_utf8(bytes) else fail FetchProblem.NotText(String(file))
+    return text
+}
+
+/// The directory's index, once its key list and index are trusted at the clock floor of the wall
+/// clock `wall` and the build time `build` (the updater passes `build_time()`), and what was seen
+/// is saved in `state_dir`. Act on an index only through this. A directory with no root key fails
+/// as `NotSetUp` before anything is fetched.
+pub fn check_directory(state_dir: String, directory: Directory, source: Source, wall: i64, build: i64) -> Index ! FetchProblem {
+    if directory.roots.is_empty() {
+        fail FetchProblem.NotSetUp
+    }
+    let keys = try fetch_text(source.copy(), "keys.json", KEYS_BYTES_MAX)
+    let index = try fetch_text(source, "index.json", INDEX_BYTES_MAX)
+    return match accept_index(state_dir, directory, keys, index, clock_floor(wall, build)) {
+        ok(i) => i,
+        err(r) => fail FetchProblem.Refused(r),
+    }
+}
+
+/// `release`'s bundle from the directory, fetched by its SHA-256 path, reading at most its
+/// signed size, once `verified_blob` found the bytes to be the release. Install only what this
+/// gives back.
+pub fn fetch_release(source: Source, release: own Release) -> VerifiedBlob ! FetchProblem {
+    let file = "blobs/{release.sha256}.calcite"
+    let limit = download_limit(release.copy()) else fail FetchProblem.NoDownload(file)
+    let bytes = try fetch(source, file.copy(), limit, BLOB_MS)
+    return match verified_blob(release, bytes) {
+        ok(b) => b,
+        err(why) => fail FetchProblem.BadBlob(file, why),
+    }
+}
