@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:)` は `fn(ctx, op: u32, input: List<u8>) -> List<u8>` に付けます。この関数は `AbiError` で失敗してもかまいません。`op` は下の表にある操作の ID で、`input` は入力の残りの部分です。`target` は `minecraft:overworld` などの取得の対象で、既定値はすべてを表す `*` です。`replace: true` はシステムを置き換えます。現在のホストは置き換えしか受け付けません。`replace: true` がない場合の取得はラップとなり、`bad_argument` で失敗するため、プラグインは読み込まれません。
+`@override("name", target:, replace:, priority:)` は `fn(ctx, op: u32, input: List<u8>) -> List<u8>` に付けます。この関数は `AbiError` で失敗してもかまいません。`op` は下の表にある操作の ID で、`input` は入力の残りの部分です。`target` は `minecraft:overworld` などの取得の対象で、既定値はすべてを表す `*` です。`replace: true` はシステムを置き換えます。現在のホストは置き換えしか受け付けません。`replace: true` がない場合の取得はラップとなり、失敗するため、プラグインは読み込まれません。
 
 プロバイダーの取得には `providers` 権限が必要です。この権限はサーバー管理者だけが付与できます。
 
@@ -56,7 +56,7 @@ permissions = "ranks"
 
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | 取得。プラグインの読み込み中に `@override` が代わりに行います。 | `providers` がなければ `missing_capability`。ホストがルーティングしないプロバイダー、または `worldgen` 機能なしの `"worldgen"` は `unsupported`。ラップ、すべて以外を対象とする `"permissions"`、対象が `*` でも名前空間付き ID でもない `"worldgen"` は `bad_argument`。同じ対象への 2 回目の取得は `conflict`。読み込み後は `wrong_phase`。 |
+| `provider_claim(provider, target, mode, priority)` | 取得。プラグインの読み込み中に `@override` が代わりに行います。 | `providers` がなければ `missing_capability`。ホストがルーティングしないプロバイダー、`worldgen` 機能なしの `"worldgen"`、または `"mob_ai"` のラップ、`*`、ゴールで動くモブでない種類は `unsupported`。`"permissions"` または `"worldgen"` のラップ、すべて以外を対象とする `"permissions"`、対象が `*` でも名前空間付き ID でもない `"worldgen"`、対象が名前空間付き ID でない `"mob_ai"` は `bad_argument`。同じ対象への 2 回目の取得は `conflict`。読み込み後は `wrong_phase`。 |
 | `provider_call_next(provider, input)` | 現在の操作に対する次のプロバイダーの出力。 | `unsupported`。 |
 | `provider_call_vanilla(provider, input)` | 現在の操作に対するバニラの出力。 | `unsupported`。 |
 | `permission_invalidate()` | なし。キャッシュされたパーミッションの応答がすべて失効し、オンラインのプレイヤーに新しいコマンドツリーが送られます。プレイヤーのランクが変わった後に呼び出してください。 | このプラグインが使用中のパーミッションプロバイダーでない場合、またはパーミッションチェック中に呼び出した場合は `denied`。 |
@@ -68,6 +68,44 @@ permissions = "ranks"
 `"permissions"` プロバイダーは、プラグインからのものもバニラのコマンドからのものも含め、すべての `permission_check` に応答します。操作 0 の `check` は、リトルエンディアンの `u64` としてプレイヤーのハンドルを受け取り、続いて UTF-8 のノードを受け取ります。戻り値は 1 バイトです：1 は許可、0 は拒否、2 は判断なしで、その場合はノードの既定値が適用されます。
 
 チェック中、プロバイダーはチェック対象のプレイヤーしか読み取れません。`player_location` と `player_game_mode` はそのプレイヤーについて応答し、ほかのプレイヤーのハンドルは `stale_handle` になります。チェック結果は、そのティックの残りの間、リージョン内でキャッシュされます。
+
+## モブの AI {#mob-ai}
+
+`"mob_ai"` プロバイダーは、あるモブの種類の AI ゴールを置き換えます。対象は `minecraft:zombie` などの種類の ID です。モブの移動、乗り物の操縦、センサーの実行はバニラが引き続き行います。村人、ピグリン、エンダードラゴンなど、AI がゴールでない種類はまだ取得できません。
+
+```calx
+import calcite.{AbiError, ENTITY_SNAPSHOT_SIZE, Entity, EntitySnapshot, RegionCtx, Vec3}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "homing")
+pub struct Homing {
+    zombies: Zombies
+}
+
+// Zombies walk to the middle of the world and wait there, looking at it.
+@override("mob_ai", target: "minecraft:zombie", replace: true)
+pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    if op != 1 or input.len() < ENTITY_SNAPSHOT_SIZE { return [] }
+    let me = EntitySnapshot.read(input, 0)
+    let mob = Entity { raw: me.entity }
+    let dx = me.x - 0.5
+    let dz = me.z - 0.5
+    if dx * dx + dz * dz < 4.0 {
+        try ctx.mob_stop(mob)
+    } else {
+        try ctx.mob_navigate(mob, Vec3 { x: 0.5, y: me.y, z: 0.5 }, 1.0)
+    }
+    try ctx.mob_look_at(mob, Vec3 { x: 0.5, y: me.y + 1.5, z: 0.5 })
+    return []
+}
+```
+
+各ティックで、プロバイダーは取得したモブごとに 2 回呼び出されます。
+
+- `sense`（op 0）は、どのエンティティも動く前に、モブの `EntitySnapshot` を受け取って呼ばれます。読み取りだけを行います。見えるモブはそのティックの `sense` 呼び出しが始まった時点の状態で、何かを変更する関数は `wrong_phase` を返します。返した最大 4 KiB のデータは `act` に渡されます。
+- `act`（op 1）は、モブ自身の番の最初に、その時点のスナップショットと、それに続けて `sense` が返したデータを受け取って呼ばれます。`mob_navigate`、`mob_stop`、`mob_look_at`、およびそのモブ自身への `entity_set_velocity` による命令は、呼び出しが成功した場合にだけ、ゴールが動くはずだったタイミングで適用されます。種類ごとに最後の命令だけが有効で、最後の `mob_navigate` または `mob_stop`、最後の `mob_look_at`、最後の `entity_set_velocity` が使われます。
+
+`sense` が失敗した、スキップされた、4 KiB を超えるデータを返した、またはその後に死んだモブは、そのティックに `act` を受けません。どちらの呼び出しでも `entity_snapshot` と `entities_in_box` はモブを読み取り、`random_u64` はバニラの乱数とは別の、プラグイン専用のストリームから値を引くので、記録は同じように再生されます。`plugins/overrides.toml` の `[mob_ai]` は、`"minecraft:zombie" = "homing"` のように種類をプラグインに指定します。使用中のプラグインが無効になると、次の取得がその種類を引き継ぐか、モブは元のゴールに戻ります。
 
 ## プロバイダー {#providers}
 
@@ -92,6 +130,6 @@ permissions = "ranks"
 
 各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md)にあります。
 
-現在ルーティングされるもの：`"permissions"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。
+現在ルーティングされるもの：`"mob_ai"`、`"permissions"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。
 
 リファレンス（英語）：[プロバイダー](../../../../../docs/plugins/api/provider.md)、[プロバイダー一覧](../../../../../docs/plugins/api/providers.md)。

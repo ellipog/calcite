@@ -1207,4 +1207,28 @@ int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uin
     return t->player_set_abilities(t->host, ctx, player, abilities_ptr, abilities_len);
 }
 
+int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len, double speed) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 147u || (size_t)t->struct_size < offsetof(CalciteHostV1, mob_navigate) + sizeof(t->mob_navigate) || t->mob_navigate == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->mob_navigate(t->host, ctx, entity, to_ptr, to_len, speed);
+}
+
+int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 148u || (size_t)t->struct_size < offsetof(CalciteHostV1, mob_stop) + sizeof(t->mob_stop) || t->mob_stop == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->mob_stop(t->host, ctx, entity);
+}
+
+int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 149u || (size_t)t->struct_size < offsetof(CalciteHostV1, mob_look_at) + sizeof(t->mob_look_at) || t->mob_look_at == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->mob_look_at(t->host, ctx, entity, at_ptr, at_len);
+}
+
 #endif

@@ -1,0 +1,249 @@
+module rig.mob_ai_bench
+
+// Times the server tick with a field of zombies, pigs and skeletons at night (CAL-1568): with no
+// plugin, with a plugin that claims nothing, and with one running the zombies' AI through
+// `mob_ai`. Each run starts a fresh flat world, ticks it a while, then times `Network.tick`.
+//
+//     calx run --release src/rig/mob_ai_bench.calx -- --build idle --into DIR/idle
+//     calx run --release src/rig/mob_ai_bench.calx -- --build herd --into DIR/herd
+//     calx run --release src/rig/mob_ai_bench.calx -- [--plugins DIR/idle] [--runs 5] [--csv FILE]
+//
+// `--build` builds a plugin folder against this checkout's `plugins/sdk`; `herd` needs an SDK
+// with `mob_ai`.
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import std.cli.{cli}
+import std.crypto.{RsaKey}
+import std.fs.{append_text, copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, exit}
+import std.time.{Instant}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, new_server, stopped}
+
+// Loads and claims nothing.
+const IDLE: str = #"
+import calcite.abi
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    return abi.log(ctx, 1, "idle")
+}
+
+@export_c("calcite_v1_on_call")
+fn call(_ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
+    return -1
+}
+"#
+
+// Claims the zombie's AI and walks each zombie to the middle of the field, looking there.
+const HERD: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MODE_REPLACE, STATUS_OK, Vec3}
+import std.bytes.{u32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut h)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, _target: u64, len: u32) -> i32 {
+    if kind != CALL_KIND_PROVIDER { return -1 }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -1 }
+    if u32_le(input, 0) != PROVIDER_MOB_AI_OP_ACT { return 0 }
+    let me = EntitySnapshot.read(input, 4)
+    let goal = Vec3 { x: 0.5, y: me.y, z: 0.5 }
+    if (me.x - 0.5) * (me.x - 0.5) + (me.z - 0.5) * (me.z - 0.5) < 4.0 {
+        if abi.mob_stop(ctx, me.entity) != STATUS_OK { return -2 }
+    } else if abi.mob_navigate(ctx, me.entity, goal.encode(), 1.0) != STATUS_OK {
+        return -3
+    }
+    if abi.mob_look_at(ctx, me.entity, Vec3 { x: 0.5, y: me.y + 1.5, z: 0.5 }.encode()) != STATUS_OK { return -4 }
+    return 0
+}
+"#
+
+@cli(name: "mob-ai")
+struct Args {
+    /// A plugins folder to load, or none.
+    plugins: String = ""
+    /// Build the `idle` or `herd` plugin into `--into` and stop.
+    build: String = ""
+    into: String = ""
+    /// Zombies, pigs and skeletons each, on a grid around the origin.
+    mobs: i64 = 48
+    /// Ticks run before timing, after the mobs are summoned.
+    warmup: i64 = 40
+    /// Ticks timed.
+    ticks: i64 = 400
+    /// Runs; the medians are given.
+    runs: i64 = 5
+    /// Append a row of medians to this CSV file, named by `--label`.
+    csv: String = ""
+    label: String = ""
+}
+
+fn die(message: String) -> never {
+    eprintln(message)
+    exit(1)
+}
+
+fn ms(later: Instant, earlier: Instant) -> f64 {
+    return f64.nearest(later.nanos_since(earlier)) / 1000000.0
+}
+
+fn sorted(values: List<f64>) -> List<f64> {
+    var out = values.copy()
+    for i in 1..out.len() {
+        let key = out[i]
+        var j = i
+        while j > 0 and out[j - 1] > key {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = key
+    }
+    return out
+}
+
+fn mean(values: List<f64>) -> f64 {
+    var sum = 0.0
+    for v in values {
+        sum += v
+    }
+    return sum / f64.nearest(values.len().max(1))
+}
+
+fn median(values: List<f64>) -> f64 {
+    let ordered = sorted(values)
+    let n = ordered.len()
+    if n % 2 == 1 {
+        return ordered[n / 2]
+    }
+    return (ordered[n / 2 - 1] + ordered[n / 2]) * 0.5
+}
+
+fn quantile(values: List<f64>, p: f64) -> f64 {
+    let ordered = sorted(values)
+    let rank = usize.wrap(i64.saturate(f64.nearest(ordered.len()) * p).max(0))
+    return ordered[rank.min(ordered.len() - 1)]
+}
+
+fn build(kind: String, into: String) {
+    let code = if kind == "idle" { IDLE } else if kind == "herd" { HERD } else { die("mob-ai: --build takes idle or herd") }
+    if into.is_empty() {
+        die("mob-ai: --build needs --into")
+    }
+    let sdk = join(current_dir()!, "plugins/sdk")
+    let src = join(temp_dir()!, "src")
+    make_dir_all(src.copy())!
+    make_dir_all(into.copy())!
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{kind}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"{sdk}\" \}\n")!
+    write_text(join(src.copy(), "{kind}.calx"), String(code))!
+    let args: List<String> = ["build", String("--plugin"), "{kind}.calx", String("-o"), join(into.copy(), "{kind}.{native_ext()}")]
+    let result = Command.new(String("calx")).args(args).dir(src.copy()).output()!
+    if not result.status.success() {
+        die("mob-ai: {kind} didn't build: {result.text()}{result.error_text()}")
+    }
+    write_text(join(into, "{kind}.toml"), "id = \"{kind}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"world_write\"]\n")!
+    remove_dir_all(src)!
+}
+
+// One run: each timed tick's time in milliseconds, and the plugins' calls.
+fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, i64) {
+    let net = Net.new()!
+    let server = new_server(v, net, rsa, join(dir.copy(), "world"))
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    if not args.plugins.is_empty() {
+        // A library binds to one host in a process, so each run loads a copy of its own.
+        let folder = join(dir.copy(), "plugins")
+        copy_dir_all(args.plugins.copy(), folder.copy())!
+        var settings = Settings { dir: folder, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: ["idle", "herd"] }
+        settings.budgets.tick_ms = 5000
+        var host = PluginHost.start(settings, [])
+        for n in host.take_notices() {
+            if let Notice.Refused(id, _) = n { die("mob-ai: {id} was refused") }
+        }
+        rig.server.install_plugins(host)
+    }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -48 -48 47 47"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    let side = i64.saturate(f64.nearest(args.mobs * 3).sqrt().ceil())
+    for i in 0..args.mobs * 3 {
+        let kind = ["zombie", "pig", "skeleton"][usize.wrap(i % 3)]
+        let x = (i % side) * 3 - side * 3 / 2
+        let z = (i / side) * 3 - side * 3 / 2
+        rig.console("summon {kind} {x}.5 -60 {z}.5")
+    }
+    for _ in 0..args.warmup {
+        rig.tick()
+    }
+    var times = List<f64>()
+    for _ in 0..args.ticks {
+        rig.now += 50000000
+        let start = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        let end = unsafe { Instant.now() }
+        times.push(ms(end, start))
+        rig.drain()
+    }
+    var calls = 0i64
+    if let d = rig.server.driver {
+        for p in d.host.plugins {
+            calls += i64.wrap(p.guard.calls)
+        }
+    }
+    stopped(mut rig)
+    return (times, calls)
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if not args.build.is_empty() {
+        build(args.build.copy(), args.into.copy())
+        return
+    }
+    if args.runs < 1 or args.ticks < 1 or args.warmup < 0 or args.mobs < 1 {
+        die("mob-ai: --runs, --ticks and --mobs must be positive, --warmup not negative")
+    }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    var means = List<f64>()
+    var p99s = List<f64>()
+    var calls = 0i64
+    println("run  MSPT mean  MSPT p99  plugin calls")
+    for r in 0..args.runs {
+        let dir = temp_dir()!
+        let (times, made) = one_run(args, v, rsa, dir.copy())
+        match remove_dir_all(dir.copy()) {
+            ok => {},
+            // Windows keeps a loaded plugin library's file until the process exits.
+            err(_) => println("left {dir}: a plugin library loaded from it is still mapped"),
+        }
+        let m = mean(times.copy())
+        let p = quantile(times, 0.99)
+        means.push(m)
+        p99s.push(p)
+        calls = made
+        println("{r:>3}  {m:>9.3}  {p:>8.3}  {made:>12}")
+    }
+    let tick_ms = median(means)
+    let p99 = median(p99s)
+    println("median  {tick_ms:.3} ms a tick, p99 {p99:.3} ms, {calls} plugin calls a run")
+    if not args.csv.is_empty() {
+        var row = String()
+        row.push_str("{args.label},{tick_ms:.4},{p99:.4},{calls}\n")
+        match append_text(args.csv.copy(), row) {
+            ok => {},
+            err(e) => die("mob-ai: {args.csv}: {e}"),
+        }
+    }
+}
