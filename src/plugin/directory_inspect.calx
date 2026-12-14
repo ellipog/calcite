@@ -1,10 +1,10 @@
 /// Static inspection of a plugin uploaded to the directory (CAL-1574): what its bundle holds and
 /// asks for, read from the bytes alone. Nothing is built, loaded or run.
 ///
-/// The report gives the review key (ID, literal version, SHA-256), each build target with its
-/// trust badge, the capabilities plugin.toml asks for and the ones `plugin.wasm`'s imports need,
-/// and every problem that keeps the upload out of the directory. A reviewer still decides; an
-/// upload without problems is only consistent, not approved.
+/// The report gives the review key (ID, version without build metadata, SHA-256), each build
+/// target with its trust badge, the capabilities plugin.toml asks for and the ones
+/// `plugin.wasm`'s imports need, and every problem that keeps the upload out of the directory. A
+/// reviewer still decides; an upload without problems is only consistent, not approved.
 ///
 /// A native library's host calls aren't visible in its file, so only `plugin.wasm` is checked
 /// against the capabilities it asks for. Native libraries are checked at run time, as always. A
@@ -12,22 +12,31 @@
 /// read with `std.plugin.file` without loading the library: it's the file's own claim about how
 /// it was built, which nothing here can check.
 ///
+/// An upload other zip tools would read as other files than the ones inspected is refused, as
+/// `layout` lists: files that overlap or come out of the central directory's order, a local
+/// header that differs from its central directory record, an Info-ZIP Unicode name, a name
+/// outside ASCII without the UTF-8 flag or not in NFC, a link or other special file, and bytes
+/// inside a file's compressed size that its deflate stream doesn't take.
+///
 /// Every name, message and other text that comes from the upload goes through `escaped` before
 /// it's part of a problem or an error. Every parser that reads the upload's parts runs under
 /// `isolate`, so a panic in one refuses the upload instead of ending the process.
 ///
+/// Time is linear in the upload's size: every record is checked before any file is inflated, the
+/// files can't overlap, and each is inflated once, plugin.toml twice.
+///
 /// Memory: an upload at `UPLOAD_MAX` peaks at about 2.1 times its size. The bytes are held once,
-/// from the call to the return. Beside them are the central directory as `std.zip` reads it,
-/// its map by name and one copy (each at most `UPLOAD_DIRECTORY_MAX` of names and
-/// `UPLOAD_ENTRIES_MAX` entries), one inflated file at a time (at most `UPLOAD_MAX`, as the
-/// inflated files share that limit), and for `plugin.wasm` its import list, whose names
-/// `wasm_imports` caps at `NAMES_MAX` in all.
+/// from the call to the return. Beside them are the layout check's list of files and, while the
+/// bundle is opened, the central directory as `std.zip` reads it, its map by name and one copy of
+/// its entries (each at most `UPLOAD_DIRECTORY_MAX` of names and `UPLOAD_ENTRIES_MAX` entries),
+/// then one inflated file at a time (at most `UPLOAD_MAX`, as the inflated files share that
+/// limit), and for `plugin.wasm` its import list, whose names `wasm_imports` caps at `NAMES_MAX`
+/// in all.
 module plugin.directory_inspect
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, fn_by_name, fn_info}
-import plugin.bundle.{MANIFEST, ReadError, WASM_ENTRY, open_upload, read_entry}
+import plugin.bundle.{MANIFEST, ReadError, WASM_ENTRY, open_upload}
 import plugin.capabilities.{CAPABILITY_NAMES, capability_bit, capability_names}
-import plugin.directory_review.{review_key}
 import plugin.escape.{escaped}
 import plugin.manifest.{Manifest}
 import plugin.native.{CALX_PLUGIN_ABI_VERSION, CALX_PLUGIN_DESCRIPTOR_MIN}
@@ -35,7 +44,8 @@ import plugin.wasm_imports.{KIND_FUNCTION, WasmImport, wasm_imports}
 import plugin.wasm_v1.{IMPORT_MODULE}
 import std.panic.{isolate}
 import std.plugin.file.{Head, read_head}
-import std.zip.{Entry}
+import std.unicode.{Form, is_normalized, normalize}
+import std.zlib.{Error as ZlibError, Format, crc32, crc32_range, decompress_stream}
 
 /// The badge of a `plugin.wasm` build.
 pub const WASM_SANDBOXED: str = "WASM Sandboxed"
@@ -68,8 +78,12 @@ const PARTS: [str; 6] = ["plugin.toml", "plugin.wasm", "native/", "src/", "data/
 
 // The zip records' signatures.
 const LOCAL: u32 = 0x04034b50
+const CENTRAL: u32 = 0x02014b50
 const DESCRIPTOR: u32 = 0x08074b50
 const END: u32 = 0x06054b50
+
+// A zip general purpose flag: the name and comment are UTF-8.
+const UTF8_FLAG: u16 = 0x0800
 
 /// What a native library's file says about itself, read without loading it.
 pub enum NativeHead {
@@ -215,14 +229,15 @@ pub struct Target {
 /// What inspection found in one upload.
 pub struct Inspection {
     pub id: String
-    /// The version exactly as plugin.toml writes it, the review key's.
+    /// The version plugin.toml gives, a semver version, without its build metadata: the review
+    /// key's, so `1.0.0+a` and `1.0.0+b` are one version.
     pub version: String
     /// The SHA-256 of the upload's bytes, in hex: of the bytes `inspect_upload` gives back.
     pub sha256: String
     /// The upload's size, in bytes.
     pub size: u64 = 0
     pub targets: List<Target> = List<Target>()
-    /// The capabilities plugin.toml asks for, as written.
+    /// The capabilities plugin.toml asks for, escaped.
     pub declared: List<String> = List<String>()
     /// The capabilities `plugin.wasm`'s imports need, in bit order.
     pub needed: List<String> = List<String>()
@@ -239,11 +254,10 @@ pub struct Inspection {
 ///
 /// Fails, dropping the bytes, when they aren't a bundle the directory reads: over `UPLOAD_MAX`;
 /// a zip archive with a Zip64 end record, over `UPLOAD_ENTRIES_MAX` entries or a central
-/// directory over `UPLOAD_DIRECTORY_MAX`; anything `read_bundle_bytes` refuses; a plugin.toml over
-/// `UPLOAD_MANIFEST_MAX` or one that doesn't parse; a build that can't be read; and, since other
-/// zip tools would show other files than the ones inspected, a central directory with records its
-/// end record doesn't count or a local header that names its file differently from the central
-/// directory. Everything else wrong with the upload is in `problems`.
+/// directory over `UPLOAD_DIRECTORY_MAX`; an archive other zip tools would read as other files
+/// than the ones inspected; anything `read_bundle_bytes` refuses; a plugin.toml over
+/// `UPLOAD_MANIFEST_MAX`, one that doesn't parse or one whose version isn't a semver version; and
+/// a build that can't be read. Everything else wrong with the upload is in `problems`.
 pub fn inspect_upload(bytes: own List<u8>) -> (Inspection, List<u8>) ! String {
     let size = u64(bytes.len())
     if size > UPLOAD_MAX {
@@ -257,36 +271,58 @@ pub fn inspect_upload(bytes: own List<u8>) -> (Inspection, List<u8>) ! String {
     if end.directory_size > UPLOAD_DIRECTORY_MAX {
         fail "the upload's central directory is over {UPLOAD_DIRECTORY_MAX} bytes"
     }
-    let (bundle, zip, entries) = match open_upload(String("upload.calcite"), bytes, UPLOAD_MAX, UPLOAD_MANIFEST_MAX) {
+    // Before anything is inflated, so that nothing is inflated twice over.
+    let (files, archive) = try layout(bytes, end)
+    let (bundle, zip) = match open_upload(String("upload.calcite"), bytes, UPLOAD_MAX, UPLOAD_MANIFEST_MAX) {
         ok(r) => r,
         err(e) => fail unread(e),
     }
+    let kept = zip.into_bytes()
     let manifest = try parsed(bundle.manifest.copy() ?? String())
-    let key = review_key(manifest, bundle.hash.copy())
-    var r = Inspection { id: key.id.copy(), version: key.version.copy(), sha256: key.sha256.copy(), size: size }
-    r.declared = manifest.capabilities.copy()
+    let version = release_version(manifest.version_text.copy()) else fail "plugin.toml: version: `{escaped(manifest.version_text.copy())}` isn't a semver version, such as 1.2.0"
+    var r = Inspection { id: manifest.id.copy(), version: version, sha256: bundle.hash.copy(), size: size }
+    for name in manifest.capabilities {
+        r.declared.push(escaped(name.copy()))
+    }
+    if let api = manifest.api_problem() {
+        problem(mut r, "plugin.toml: api_version {api.0}.{api.1} is for calcite_v1 {api.0}, and Calcite has calcite_v1 {ABI_MAJOR}")
+    } else if manifest.api_minor > ABI_MINOR {
+        problem(mut r, "plugin.toml: api_version {manifest.api_major}.{manifest.api_minor} is newer than Calcite's calcite_v1 {ABI_MAJOR}.{ABI_MINOR}")
+    }
 
-    for entry in bundle.build_entries {
-        let code = match read_entry(zip, entry.copy()) {
-            ok(b) => b,
-            err(e) => fail "upload.calcite: {e}",
+    // Each file is read once, plugin.toml twice, and no two overlap, so this reads each byte of
+    // the upload about once. `left` caps what it reads in all at the upload's size, which keeps
+    // that true whatever shape gets past the checks above.
+    var left = kept.len()
+    var builds = Set<String>()
+    for b in bundle.build_entries {
+        builds.insert(b.copy())
+    }
+    for f in files {
+        if not builds.contains(f.name.copy()) {
+            continue
         }
-        if entry == WASM_ENTRY {
-            r.targets.push(Target { key: String(WASM_ENTRY), entry: entry.copy(), badge: WASM_SANDBOXED })
+        let code = match read_file(kept, f, true, mut left) {
+            Got.Data(b) => b,
+            Got.Problem(m) => fail "upload.calcite: `{escaped(f.name.copy())}`: {m}",
+            Got.Refused(m) => fail m,
+        }
+        if f.name == WASM_ENTRY {
+            r.targets.push(Target { key: String(WASM_ENTRY), entry: f.name.copy(), badge: WASM_SANDBOXED })
             imports(code, manifest, mut r)
             continue
         }
-        let file = entry[7..].copy()
+        let file = f.name[7..].copy()
         let key_of = if let dot = file.find_last(".") { file[..dot].copy() } else { file.copy() }
-        if target_entry(key_of.copy()) != some(entry.copy()) {
-            problem(mut r, "targets: `{escaped(entry)}` isn't a build the directory lists, such as native/linux-x64.so")
+        if target_entry(key_of.copy()) != some(f.name.copy()) {
+            problem(mut r, "targets: `{escaped(f.name.copy())}` isn't a build the directory lists, such as native/linux-x64.so")
             continue
         }
-        let (badge, found) = native_check(entry.copy(), key_of.copy(), code)
+        let (badge, found) = native_check(f.name.copy(), key_of.copy(), code)
         for p in found {
             problem(mut r, p.copy())
         }
-        r.targets.push(Target { key: key_of, entry: entry.copy(), badge: badge })
+        r.targets.push(Target { key: key_of, entry: f.name.copy(), badge: badge })
     }
     if bundle.build_entries.is_empty() {
         problem(mut r, String("targets: the bundle has neither plugin.wasm nor a native library"))
@@ -300,23 +336,28 @@ pub fn inspect_upload(bytes: own List<u8>) -> (Inspection, List<u8>) ! String {
         }
     }
 
-    names(entries, mut r)
-    // Every other file is read too, so a method Calcite can't inflate or a wrong CRC-32 shows.
-    var builds = Set<String>()
-    for b in bundle.build_entries {
-        builds.insert(b.copy())
-    }
-    for e in entries {
-        if e.is_dir() or e.name == MANIFEST or builds.contains(e.name.copy()) {
+    names(files, mut r)
+    // Every other file and folder is read too, so a method Calcite can't inflate, a wrong CRC-32
+    // or bytes past a deflate stream show.
+    for f in files {
+        if builds.contains(f.name.copy()) {
             continue
         }
-        if let err(m) = read_entry(zip, e.name.copy()) {
-            problem(mut r, "`{escaped(e.name.copy())}`: {m}")
+        match read_file(kept, f, false, mut left) {
+            Got.Data(_) => {},
+            Got.Problem(m) => {
+                if f.name == MANIFEST {
+                    fail "upload.calcite: {MANIFEST}: {m}"
+                }
+                problem(mut r, "`{escaped(f.name.copy())}`: {m}")
+            },
+            Got.Refused(m) => fail m,
         }
     }
 
-    let kept = zip.into_bytes()
-    try layout(kept, entries, end, mut r)
+    for p in archive {
+        problem(mut r, p.copy())
+    }
     if r.left_out > 0 {
         r.problems.push("and {r.left_out} more problems")
     }
@@ -330,6 +371,71 @@ fn problem(r: mut Inspection, text: own String) {
     } else {
         r.left_out += 1
     }
+}
+
+// `text`, a plugin.toml version, without its build metadata, if it's a semver 2.0.0 version:
+// MAJOR.MINOR.PATCH, each without a leading zero, then optionally `-` and pre-release
+// identifiers, then optionally `+` and build identifiers. Identifiers are dot-separated, not
+// empty, and of ASCII letters, digits and `-`, and a numeric pre-release one has no leading zero.
+// So no `v`, no spaces and nothing a terminal or a review would show as something else.
+fn release_version(text: String) -> String? {
+    let plus = text.find("+")
+    let release = if let at = plus { text[..at].copy() } else { text.copy() }
+    if let at = plus {
+        if not identifiers(text[at + 1..].copy(), false) {
+            return none
+        }
+    }
+    let dash = release.find("-")
+    let core = if let at = dash { release[..at].copy() } else { release.copy() }
+    if let at = dash {
+        if not identifiers(release[at + 1..].copy(), true) {
+            return none
+        }
+    }
+    var parts: usize = 0
+    for part in core.split(".") {
+        let b = part.to_bytes()
+        if b.is_empty() or (b[0] == 0x30 and b.len() > 1) {
+            return none
+        }
+        for c in b {
+            if c < 0x30 or c > 0x39 {
+                return none
+            }
+        }
+        parts += 1
+    }
+    if parts != 3 {
+        return none
+    }
+    return some(release)
+}
+
+// Whether `text` is semver identifiers. `pre`: pre-release ones, where a number has no leading
+// zero.
+fn identifiers(text: String, pre: bool) -> bool {
+    for part in text.split(".") {
+        let b = part.to_bytes()
+        if b.is_empty() {
+            return false
+        }
+        var number = true
+        for c in b {
+            let digit = c >= 0x30 and c <= 0x39
+            let letter = (c >= 0x41 and c <= 0x5A) or (c >= 0x61 and c <= 0x7A)
+            if not digit and not letter and c != 0x2D {
+                return false
+            }
+            if not digit {
+                number = false
+            }
+        }
+        if pre and number and b[0] == 0x30 and b.len() > 1 {
+            return false
+        }
+    }
+    return true
 }
 
 // plugin.toml, parsed once, under isolate.
@@ -407,20 +513,21 @@ fn imports(code: List<u8>, manifest: Manifest, r: mut Inspection) {
 
 // Names that aren't part of a bundle, names with characters `escaped` hides, which can disguise
 // a name on disk, and names that are another's in a different case, which a file system that
-// ignores case, as Windows' and macOS' do, makes one file.
-fn names(entries: List<Entry>, r: mut Inspection) {
+// ignores case, as Windows' and macOS' do, makes one file. Names are NFC, which `layout` checks,
+// and compared in NFC after their case is folded, as a file system that normalises names would.
+fn names(files: List<File>, r: mut Inspection) {
     var folded = Map<String, String>()
-    for e in entries {
-        let shown = escaped(e.name.copy())
-        if shown != e.name {
-            problem(mut r, "files: `{shown}` has a control or bidirectional character in its name")
+    for f in files {
+        let shown = escaped(f.name.copy())
+        if shown != f.name {
+            problem(mut r, "files: `{shown}` has a control, invisible or bidirectional character in its name")
         }
-        let lower = e.name.to_lower_root()
+        let lower = f.name.to_lower_root()
         var part = String()
         var listed = false
         for p in PARTS {
             let folder = p.ends_with("/")
-            if (folder and e.name.starts_with(p)) or e.name == p {
+            if (folder and f.name.starts_with(p)) or f.name == p {
                 listed = true
             } else if (folder and lower.starts_with(p)) or lower == p {
                 part = String(p)
@@ -431,10 +538,11 @@ fn names(entries: List<Entry>, r: mut Inspection) {
         } else if not listed {
             problem(mut r, "files: `{shown}` isn't part of a bundle, which holds only plugin.toml, plugin.wasm, native/, src/, data/ and assets/")
         }
-        if let other = folded.find(lower.copy()) {
+        let key = normalize(lower, Form.NFC)
+        if let other = folded.find(key.copy()) {
             problem(mut r, "files: `{escaped(other.copy())}` and `{shown}` are one file where case is ignored")
         } else {
-            folded.insert(lower, e.name.copy())
+            folded.insert(key, f.name.copy())
         }
     }
 }
@@ -473,97 +581,261 @@ fn end_record(bytes: List<u8>) -> End ! String {
     return End { at: at, count: count, directory: usize(directory), directory_size: usize(directory_size), comment: usize(le16(bytes, at + 20)) }
 }
 
-// Checks the archive against its central directory, as other zip tools read it: the records the
-// end record counts fill the central directory exactly, and each local header names its file as
-// the central directory does (refused if not, as another tool would show another file); each
-// local header has the central directory's method, no encryption and, without a data descriptor,
-// its CRC-32 and sizes; the files follow one another from byte 0, in the central directory's
-// order, with nothing between or over them, then the central directory, then the end record,
-// with no comment and nothing after it.
-fn layout(bytes: List<u8>, entries: List<Entry>, end: End, r: mut Inspection) ! String {
+// A file or folder as its central directory record and its local header give it, checked to
+// agree: where its data starts, and how many bytes it takes there and inflated.
+struct File {
+    name: String
+    method: u16
+    crc: u32
+    data: usize
+    compressed: usize
+    size: usize
+}
+
+// The files of the upload in `bytes`, whose end record is `end`, from its central directory, and
+// the problems with how they lie in it. Run before anything is inflated, and refused where other
+// zip tools would read other files than the ones inspected, or the same bytes more than once:
+// - central directory records other than the ones the end record counts, which std.zip never
+//   reads, or a central directory that isn't before its end record;
+// - a file that's encrypted, in Zip64, with a broken extra field or an Info-ZIP Unicode one
+//   (`extras`), with a name that isn't UTF-8, outside ASCII without the UTF-8 flag in both its
+//   records, or not in NFC, or of a kind other than a file or a folder (`plain_kind`);
+// - a local header that's missing, runs past the end, or gives another name, method or
+//   encryption than the central directory, or another CRC-32 or size without a data descriptor;
+// - a stored file with a data descriptor, which only the central directory says the end of;
+// - a file that starts before the one listed before it ends, so files overlap or are out of the
+//   central directory's order, and a central directory that starts before the last file ends.
+// The problems: a data descriptor that doesn't match the central directory, bytes that belong to
+// no file, before, between or after the files, a comment, and bytes after the end record.
+fn layout(bytes: List<u8>, end: End) -> (List<File>, List<String>) ! String {
     let n = bytes.len()
-    // std.zip reads only the records the end record counts. A tool that reads the whole central
-    // directory would find more.
-    var record = end.directory
-    for _ in entries {
-        record += 46 + usize(le16(bytes, record + 28)) + usize(le16(bytes, record + 30)) + usize(le16(bytes, record + 32))
+    if end.directory > end.at or end.directory_size > end.at - end.directory {
+        fail String("the upload's central directory isn't before its end record")
     }
-    if record != end.directory + end.directory_size {
-        fail "the upload's central directory is {end.directory_size} bytes, and the {end.count} files its end record lists take {record - end.directory}"
-    }
+    let stop = end.directory + end.directory_size
+    let short = "the upload's central directory doesn't hold the {end.count} records its end record lists"
+    var files = List<File>()
+    var problems = List<String>()
+    var p = end.directory
     var next: usize = 0
-    for e in entries {
-        let shown = escaped(e.name.copy())
-        let at = e.offset
+    for _ in 0..end.count {
+        if stop - p < 46 or le32(bytes, p) != CENTRAL {
+            fail short.copy()
+        }
+        let name_len = usize(le16(bytes, p + 28))
+        let extra_len = usize(le16(bytes, p + 30))
+        let comment_len = usize(le16(bytes, p + 32))
+        if name_len + extra_len + comment_len > stop - p - 46 {
+            fail short.copy()
+        }
+        let raw = bytes[p + 46..p + 46 + name_len]
+        let name = String.from_utf8(raw.copy()) else fail String("a name in the upload's central directory isn't UTF-8")
+        let shown = escaped(name.copy())
+        let flags = le16(bytes, p + 8)
+        let method = le16(bytes, p + 10)
+        let crc = le32(bytes, p + 16)
+        let compressed = le32(bytes, p + 20)
+        let size = le32(bytes, p + 24)
+        let offset = le32(bytes, p + 42)
+        if (flags & 1) != 0 {
+            fail "`{shown}` is encrypted"
+        }
+        if compressed == 0xFFFFFFFF or size == 0xFFFFFFFF or offset == 0xFFFFFFFF {
+            fail "`{shown}` is in Zip64, which an upload this size never needs"
+        }
+        try extras(bytes, p + 46 + name_len, extra_len, shown)
+        var ascii = true
+        for b in raw {
+            if b >= 0x80 {
+                ascii = false
+            }
+        }
+        if not ascii and (flags & UTF8_FLAG) == 0 {
+            fail "`{shown}` has a name outside ASCII without the flag that says it's UTF-8, so other zip tools may read another name"
+        }
+        if not is_normalized(name, Form.NFC) {
+            fail "`{shown}` isn't in Unicode NFC, so a file system that normalises names may make it another file"
+        }
+        try plain_kind(name, shown, le32(bytes, p + 38), usize(size))
+        p += 46 + name_len + extra_len + comment_len
+
+        let at = usize(offset)
         if at > n or n - at < 30 or le32(bytes, at) != LOCAL {
             fail "`{shown}` has no local header where the central directory says"
         }
-        let flags = le16(bytes, at + 6)
-        let name_len = usize(le16(bytes, at + 26))
-        let extra_len = usize(le16(bytes, at + 28))
-        if name_len + extra_len > n - at - 30 {
+        let local_flags = le16(bytes, at + 6)
+        let local_name = usize(le16(bytes, at + 26))
+        let local_extra = usize(le16(bytes, at + 28))
+        if local_name + local_extra > n - at - 30 {
             fail "the local header of `{shown}` runs past the end"
         }
-        let want = e.name.to_bytes()
-        var same = name_len == want.len()
-        if same {
-            for i in 0..name_len {
-                if bytes[at + 30 + i] != want[i] {
-                    same = false
-                    break
-                }
-            }
+        let written = bytes[at + 30..at + 30 + local_name]
+        if written != raw {
+            let other = String.from_utf8(written) ?? String("(not UTF-8)")
+            fail "the local header of `{shown}` names it `{escaped(other)}`, so other zip tools would show another file"
         }
-        if not same {
-            var local = List<u8>()
-            for i in 0..name_len {
-                local.push(bytes[at + 30 + i])
-            }
-            let local_name = String.from_utf8(local) ?? String("(not UTF-8)")
-            fail "the local header of `{shown}` names it `{escaped(local_name)}`, so other zip tools would show another file"
+        if le16(bytes, at + 8) != method or (local_flags & 1) != 0 {
+            fail "the local header of `{shown}` gives another method or encryption than the central directory"
         }
-        if le16(bytes, at + 8) != e.method or (flags & 1) != 0 {
-            problem(mut r, "archive: the local header of `{shown}` gives another method or encryption than the central directory")
+        if not ascii and (local_flags & UTF8_FLAG) == 0 {
+            fail "the local header of `{shown}` doesn't have the flag that says its name is UTF-8, so other zip tools may read another name"
         }
-        let data = at + 30 + name_len + extra_len
-        if e.compressed > n - data {
+        try extras(bytes, at + 30 + local_name, local_extra, shown)
+        let data = at + 30 + local_name + local_extra
+        if usize(compressed) > n - data {
             fail "the data of `{shown}` runs past the end"
         }
-        var stop = data + e.compressed
-        if (flags & 8) == 0 {
-            if le32(bytes, at + 14) != e.crc or usize(le32(bytes, at + 18)) != e.compressed or usize(le32(bytes, at + 22)) != e.size {
-                problem(mut r, "archive: the local header of `{shown}` gives another CRC-32 or size than the central directory")
+        var after = data + usize(compressed)
+        if (local_flags & 8) == 0 {
+            if le32(bytes, at + 14) != crc or le32(bytes, at + 18) != compressed or le32(bytes, at + 22) != size {
+                fail "the local header of `{shown}` gives another CRC-32 or size than the central directory"
             }
+        } else if method == 0 {
+            fail "`{shown}` is stored with a data descriptor, so only the central directory says where it ends"
         } else {
-            let d = if n - stop >= 4 and le32(bytes, stop) == DESCRIPTOR { stop + 4 } else { stop }
-            if n - d >= 12 and le32(bytes, d) == e.crc and usize(le32(bytes, d + 4)) == e.compressed and usize(le32(bytes, d + 8)) == e.size {
-                stop = d + 12
+            let d = if n - after >= 4 and le32(bytes, after) == DESCRIPTOR { after + 4 } else { after }
+            if n - d >= 12 and le32(bytes, d) == crc and le32(bytes, d + 4) == compressed and le32(bytes, d + 8) == size {
+                after = d + 12
             } else {
-                problem(mut r, "archive: the data descriptor of `{shown}` doesn't match the central directory")
+                problems.push("archive: the data descriptor of `{shown}` doesn't match the central directory")
             }
         }
         if at < next {
-            problem(mut r, "archive: `{shown}` starts inside the file before it, or the central directory lists files out of their order")
-        } else if at > next {
-            problem(mut r, "archive: {at - next} bytes before `{shown}` belong to no file")
+            fail "`{shown}` starts inside the file before it, or the central directory lists files out of their order"
         }
-        next = next.max(stop)
+        if at > next {
+            problems.push("archive: {at - next} bytes before `{shown}` belong to no file")
+        }
+        next = after
+        files.push(File { name: name, method: method, crc: crc, data: data, compressed: usize(compressed), size: usize(size) })
+    }
+    // std.zip reads only the records the end record counts. A tool that reads the whole central
+    // directory would find more.
+    if p != stop {
+        fail "the upload's central directory is {end.directory_size} bytes, and the {end.count} files its end record lists take {p - end.directory}"
     }
     if end.directory < next {
-        problem(mut r, String("archive: the central directory overlaps the files"))
-    } else if end.directory > next {
-        problem(mut r, "archive: {end.directory - next} bytes before the central directory belong to no file")
+        fail String("the upload's central directory starts inside its files")
     }
-    if end.directory + end.directory_size != end.at {
-        problem(mut r, "archive: {end.at - end.directory - end.directory_size} bytes between the central directory and its end record belong to no file")
+    if end.directory > next {
+        problems.push("archive: {end.directory - next} bytes before the central directory belong to no file")
+    }
+    if stop != end.at {
+        problems.push("archive: {end.at - stop} bytes between the central directory and its end record belong to no file")
     }
     if end.comment > 0 {
-        problem(mut r, "archive: it has a comment of {end.comment} bytes")
+        problems.push("archive: it has a comment of {end.comment} bytes")
     }
     let tail = n - end.at - 22 - end.comment
     if tail > 0 {
-        problem(mut r, "archive: {tail} bytes after its end record belong to no file")
+        problems.push("archive: {tail} bytes after its end record belong to no file")
     }
+    return (files, problems)
+}
+
+// Checks the `len` bytes of extra fields at `at` in `bytes`, of the file `shown`: each a 2-byte ID,
+// a 2-byte length and that many bytes, filling them exactly. Refused: one that runs past the
+// others' end, Zip64's, and the Info-ZIP Unicode path and comment fields, whose name other zip
+// tools show in place of the one checked here.
+fn extras(bytes: List<u8>, at: usize, len: usize, shown: String) ! String {
+    let stop = at + len
+    var x = at
+    while x < stop {
+        if stop - x < 4 or usize(le16(bytes, x + 2)) > stop - x - 4 {
+            fail "the extra fields of `{shown}` are broken"
+        }
+        let id = le16(bytes, x)
+        if id == 0x0001 {
+            fail "`{shown}` has a Zip64 extra field, which an upload this size never needs"
+        }
+        if id == 0x7075 or id == 0x6375 {
+            fail "`{shown}` has an Info-ZIP Unicode extra field, whose name other zip tools show in place of this one"
+        }
+        x += 4 + usize(le16(bytes, x + 2))
+    }
+}
+
+// Checks that `name`, shown as `shown`, is a plain file or folder as other zip tools would make
+// it on disk, from `external`, its central directory record's external attributes, whose top half
+// is a Unix mode whatever system made the archive, and low byte DOS attributes, and `size`, its
+// size inflated. Refused: a link, a device or other special file; a folder by its Unix type or
+// its DOS folder bit, and a file by its Unix type, whose name says the other; a setuid or setgid
+// file; and a folder that holds data.
+fn plain_kind(name: String, shown: String, external: u32, size: usize) ! String {
+    let mode = external >> 16
+    let type_bits = mode & 0o170000
+    let folder = name.ends_with("/")
+    if type_bits != 0 and type_bits != 0o100000 and type_bits != 0o040000 {
+        fail "`{shown}` is a link or another special file, which other zip tools may make on disk"
+    }
+    if not folder and (type_bits == 0o040000 or (external & 0x10) != 0) {
+        fail "`{shown}` is marked as a folder, and its name doesn't end in `/`"
+    }
+    if folder and type_bits == 0o100000 {
+        fail "`{shown}` is marked as a file, and its name ends in `/`"
+    }
+    if (mode & 0o6000) != 0 {
+        fail "`{shown}` has the setuid or setgid bit"
+    }
+    if folder and size > 0 {
+        fail "the folder `{shown}` holds data"
+    }
+}
+
+// What reading a file gave: its bytes, why Calcite can't read it, or why the upload is refused.
+enum Got {
+    Data(List<u8>)
+    Problem(String)
+    Refused(String)
+}
+
+// `f`, read from `bytes` with `contents` under isolate and counted against `left`, the bytes the
+// upload may still have read: past it, refused.
+fn read_file(bytes: List<u8>, f: File, keep: bool, left: mut usize) -> Got {
+    if f.compressed > left {
+        return Got.Refused("the upload's files take more than its {bytes.len()} bytes to read")
+    }
+    left -= f.compressed
+    return match isolate(|| contents(bytes, f, keep)) {
+        ok(got) => got,
+        err(_) => Got.Problem(String("it can't be read")),
+    }
+}
+
+// What `f` holds, read from `bytes` as Calcite reads it, checked against its size and CRC-32, and
+// refused when its deflate stream ends before its compressed size does, as the bytes after it go
+// unread here and other zip tools may read them. Gives no bytes unless `keep`.
+fn contents(bytes: List<u8>, f: File, keep: bool) -> Got {
+    let end = f.data + f.compressed
+    if f.method == 0 {
+        if f.compressed != f.size {
+            return Got.Refused("`{escaped(f.name.copy())}` is stored, and the central directory gives it {f.compressed} bytes in the archive and {f.size} read")
+        }
+        if crc32_range(bytes, f.data, end) != f.crc {
+            return Got.Problem(String("its CRC-32 isn't the central directory's"))
+        }
+        return Got.Data(if keep { bytes[f.data..end] } else { List<u8>() })
+    }
+    if f.method != 8 {
+        return Got.Problem("it's compressed with method {f.method}, which Calcite can't read")
+    }
+    var out = List<u8>()
+    out.reserve(f.size)
+    let stop = match decompress_stream(bytes, f.data, end, Format.Raw, f.size, mut out) {
+        ok(s) => s,
+        err(ZlibError.TooLong) => return Got.Problem("it inflates to more than the {f.size} bytes the central directory gives"),
+        err(_) => return Got.Problem(String("its deflate data is broken")),
+    }
+    if stop != end {
+        return Got.Refused("`{escaped(f.name.copy())}` has {end - stop} bytes after its deflate data, inside its compressed size, which other zip tools may read")
+    }
+    if out.len() != f.size {
+        return Got.Problem("it inflates to {out.len()} bytes, and the central directory gives {f.size}")
+    }
+    if crc32(out) != f.crc {
+        return Got.Problem(String("its CRC-32 isn't the central directory's"))
+    }
+    return Got.Data(if keep { out } else { List<u8>() })
 }
 
 fn le16(b: List<u8>, at: usize) -> u16 {
