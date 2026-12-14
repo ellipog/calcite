@@ -86,6 +86,7 @@ import world.mob.{ALLAY, MobOrder, OMINOUS_LAYERS, OWN, box_follower, horse_coat
 import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets}
 import world.navigation.{MoveControl, NavLevel}
+import world.path_ahead.{PathAhead, PathAsk}
 import world.paths.{PathTypeCache, state_at}
 import world.poi.{Pois}
 import world.portal.{free_center}
@@ -1621,6 +1622,9 @@ pub struct Entities {
     // (CAL-157).
     path_types: PathTypeCache = PathTypeCache()
     sent_seen: u64 = 0
+    // The mobs given searches found ahead of their turns, which let go of them as the next are
+    // given (CAL-2038).
+    ahead_given: List<i32> = List<i32>()
 }
 
 impl Entities {
@@ -4354,6 +4358,86 @@ impl Entities {
             other => taken.value = other,
         }
         self.stores[self.home[i]].rows[self.offset[i]] = some(taken)
+    }
+
+    /// The searches each mob here will likely ask for in its turn this tick, `Mob.path_asks`, in
+    /// the order they came, read as the level is before any of them moves (CAL-2038): each one's
+    /// ID, the chunk it's in and its searches, for those that ask for any.
+    pub fn path_asks<B: CollisionBlocks + NavLevel>(self, lf: LivingFacts, f: Facts, blocks: B, players: List<Follower>, min_y: i32) -> List<(i32, i32, i32, List<PathAsk>)> {
+        var out = List<(i32, i32, i32, List<PathAsk>)>()
+        if self.frozen {
+            return out
+        }
+        for row in 0..self.home.len() {
+            if self.source(row) != self.home[row] {
+                continue
+            }
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(m) = e.value else continue
+            let asks = m.path_asks(lf, f, blocks, players, min_y)
+            if not asks.is_empty() {
+                let (cx, cz) = (i32.saturate(m.living.body.x.floor()) >> 4, i32.saturate(m.living.body.z.floor()) >> 4)
+                out.push((m.living.body.id, cx, cz, asks))
+            }
+        }
+        return out
+    }
+
+    /// Gives each mob in `found` the searches found ahead of its turn this tick, after those given
+    /// some before let go of theirs (CAL-2038).
+    pub fn give_paths_ahead(mut self, found: own List<(i32, List<PathAhead>)>) {
+        let before = self.ahead_given.copy()
+        self.ahead_given.clear()
+        for id in before {
+            _ = self.with_navigation(id, none)
+        }
+        var rest = found
+        rest.reverse()
+        while let (id, aheads) = rest.pop() {
+            if self.with_navigation(id, some(aheads)) {
+                self.ahead_given.push(id)
+            }
+        }
+    }
+
+    /// How many searches the mobs here took as found ahead of their turns (CAL-2038).
+    pub fn paths_taken_ahead(self) -> u64 {
+        var n: u64 = 0
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(m) = e.value else continue
+            n += m.paths_taken_ahead()
+        }
+        return n
+    }
+
+    // Gives the mob `id` the searches found ahead of its turn, `aheads`, or lets go of those it
+    // has where none, as it is in its row, nothing else of it touched. Whether it's a mob here.
+    fn with_navigation(mut self, id: i32, aheads: own List<PathAhead>?) -> bool {
+        if not self.at.contains(id) {
+            return false
+        }
+        let i = self.at[id]
+        if self.source(i) != self.home[i] {
+            return false
+        }
+        var taken = self.take_live_row(i) else return false
+        var given = false
+        match taken.value.take() {
+            some(Entity.Mob(m)) => {
+                var held = m
+                if let a = aheads {
+                    held.give_paths_ahead(a)
+                } else {
+                    held.clear_paths_ahead()
+                }
+                taken.value = some(Entity.Mob(held))
+                given = true
+            },
+            other => taken.value = other,
+        }
+        self.stores[self.home[i]].rows[self.offset[i]] = some(taken)
+        return given
     }
 
     /// Sets the species plugins' `mob_ai` claim from now, `claims`, each with its claim's handle

@@ -1,0 +1,188 @@
+/// Paths found ahead of their mobs' turns (CAL-2038). Before the level's mobs tick, the searches
+/// their navigations will likely ask for are found at once, in parallel, each reading the level
+/// as it is then and a cache of path types of its own; then, as a mob's navigation asks for a
+/// search, it takes the one found ahead where that's the very search it asks for, `PathAsk.same`,
+/// reading the level as it was, its `ReadStamp`, and its cache agrees with what the one ahead
+/// worked out, `PathTypeCache.agrees`. Its cache is then left as the search would have left it,
+/// `PathTypeCache.adopt`. Anything else and it searches itself, as it always did, so a path found
+/// ahead is the one its own search finds, randoms and all: a search that draws from the mob's
+/// random, a flying one's, is never found ahead.
+///
+/// Off by default (D2339): in a crowd they cost CPU for no tick gain yet, so they run only where
+/// `CALCITE_PATHS_AHEAD` turns them on, until CAL-2060 shows they pay their way.
+module world.path_ahead
+
+import random.source.{RandomSource}
+import world.collision.{Aabb, CollisionBlocks, ReadStamp}
+import world.movement.{MovementStates}
+import world.path_finder.{Path, Seeker, find_path}
+import world.paths.{PathStates, PathTypeCache}
+import worldgen.facts.{Facts}
+
+/// Whether `CALCITE_PATHS_AHEAD`'s value turns finding paths ahead on: unset, empty and `0` are
+/// off, anything else on (D2339).
+pub fn parse_paths_ahead(raw: String?) -> bool {
+    let value = raw else return false
+    return not value.is_empty() and value != "0"
+}
+
+/// A search as a navigation asks for one, `find_path`'s arguments but the level, its cache and
+/// the mob's random.
+pub struct PathAsk {
+    pub seeker: Seeker
+    pub min_y: i32
+    pub targets: List<(i32, i32, i32)>
+    pub max_length: f32
+    pub reach: i32
+    pub max_visited: i32
+    pub multiplier: f32
+}
+
+impl PathAsk {
+    /// Whether `other` is the very same search: equal, and each float the same bits, as a search
+    /// may tell 0.0 from -0.0.
+    pub fn same(self, other: PathAsk) -> bool {
+        if self != other {
+            return false
+        }
+        return same_seeker(self.seeker, other.seeker) and self.max_length.to_bits() == other.max_length.to_bits() and self.multiplier.to_bits() == other.multiplier.to_bits()
+    }
+}
+
+// Whether two equal seekers' floats are the same bits.
+fn same_seeker(a: Seeker, b: Seeker) -> bool {
+    if a.x.to_bits() != b.x.to_bits() or a.y.to_bits() != b.y.to_bits() or a.z.to_bits() != b.z.to_bits() {
+        return false
+    }
+    if not same_box(a.bounds, b.bounds) or a.width.to_bits() != b.width.to_bits() or a.height.to_bits() != b.height.to_bits() {
+        return false
+    }
+    if a.fall.to_bits() != b.fall.to_bits() or a.step.to_bits() != b.step.to_bits() {
+        return false
+    }
+    for i in 0..a.maluses.len() {
+        if a.maluses[i].to_bits() != b.maluses[i].to_bits() {
+            return false
+        }
+    }
+    if let (w0, n0, e0, s0) = a.border {
+        let (w1, n1, e1, s1) = b.border ?? (0.0, 0.0, 0.0, 0.0)
+        if w0.to_bits() != w1.to_bits() or n0.to_bits() != n1.to_bits() or e0.to_bits() != e1.to_bits() or s0.to_bits() != s1.to_bits() {
+            return false
+        }
+    }
+    return true
+}
+
+fn same_box(a: Aabb, b: Aabb) -> bool {
+    return a.min_x.to_bits() == b.min_x.to_bits() and a.min_y.to_bits() == b.min_y.to_bits() and a.min_z.to_bits() == b.min_z.to_bits() and a.max_x.to_bits() == b.max_x.to_bits() and a.max_y.to_bits() == b.max_y.to_bits() and a.max_z.to_bits() == b.max_z.to_bits()
+}
+
+/// A search found ahead: what was asked, what it read, the path it found, if any, and each place
+/// it worked a type out for, with the type, in order.
+pub struct PathAhead {
+    pub ask: PathAsk
+    pub stamp: ReadStamp
+    pub found: Path?
+    pub worked: List<(i64, u8)>
+}
+
+/// A random that a search ahead reads in place of its mob's: it gives nothing, and notes that
+/// it was drawn from, which throws the search away.
+pub struct NoDraws {
+    pub drew: bool = false
+}
+
+impl RandomSource for NoDraws {
+    fn set_seed(mut self, seed: i64) {
+        _ = seed
+        self.drew = true
+    }
+
+    fn next_int(mut self) -> i32 {
+        self.drew = true
+        return 0
+    }
+
+    fn next_int_below(mut self, bound: i32) -> i32 {
+        _ = bound
+        self.drew = true
+        return 0
+    }
+
+    fn next_long(mut self) -> i64 {
+        self.drew = true
+        return 0
+    }
+
+    fn next_boolean(mut self) -> bool {
+        self.drew = true
+        return false
+    }
+
+    fn next_float(mut self) -> f32 {
+        self.drew = true
+        return 0.0f32
+    }
+
+    fn next_double(mut self) -> f64 {
+        self.drew = true
+        return 0.0
+    }
+
+    fn next_gaussian(mut self) -> f64 {
+        self.drew = true
+        return 0.0
+    }
+}
+
+/// The search `ask` found ahead on `blocks`, which reads as `stamp` has it, with the level's
+/// chunk cache set aside, as a navigation's search reads it: none for a flying one's, which may
+/// draw, or one that drew all the same.
+pub fn find_ahead<B: CollisionBlocks>(p: PathStates, m: MovementStates, f: Facts, blocks: B, ask: own PathAsk, stamp: ReadStamp) -> PathAhead? {
+    if ask.seeker.flying or ask.targets.is_empty() {
+        return none
+    }
+    var cache = PathTypeCache.noting()
+    var random = NoDraws()
+    let found = find_path(p, m, f, blocks, mut cache, mut random, ask.seeker.copy(), ask.min_y, ask.targets, ask.max_length, ask.reach, ask.max_visited, ask.multiplier)
+    if random.drew {
+        return none
+    }
+    return some(PathAhead { ask: ask, stamp: stamp, found: found, worked: cache.take_worked() })
+}
+
+/// Takes the search found ahead in `aheads` that's the one `ask` asks for, reading `blocks` as
+/// it was found, and agreeing with `cache`, which it leaves as the search would have; none where
+/// none is. Where the level checks them, `checks_paths_ahead`, the search is found again and
+/// must find the same path and leave the cache the same.
+pub fn take_ahead<B: CollisionBlocks>(p: PathStates, m: MovementStates, f: Facts, aheads: mut List<PathAhead>, blocks: B, cache: mut PathTypeCache, ask: PathAsk) -> PathAhead? {
+    if aheads.is_empty() {
+        return none
+    }
+    let stamp = blocks.read_stamp() else return none
+    for i in 0..aheads.len() {
+        if aheads[i].stamp == stamp and aheads[i].ask.same(ask) and cache.agrees(aheads[i].worked) {
+            let taken = aheads.remove(i)
+            if blocks.checks_paths_ahead() {
+                check_taken(p, m, f, blocks, cache, ask, taken)
+            }
+            cache.adopt(taken.worked)
+            return some(taken)
+        }
+    }
+    return none
+}
+
+// Panics where the search `taken`, found ahead, isn't the one `ask`, the navigation's own, finds
+// now with `cache`: another path, a draw, or the cache left otherwise.
+fn check_taken<B: CollisionBlocks>(p: PathStates, m: MovementStates, f: Facts, blocks: B, cache: PathTypeCache, ask: PathAsk, taken: PathAhead) {
+    var now = cache.copy()
+    var random = NoDraws()
+    let found = find_path(p, m, f, blocks, mut now, mut random, ask.seeker.copy(), ask.min_y, ask.targets, ask.max_length, ask.reach, ask.max_visited, ask.multiplier)
+    var adopted = cache.copy()
+    adopted.adopt(taken.worked)
+    if random.drew or found != taken.found or now != adopted {
+        panic("a path found ahead isn't the one found now, toward {ask.targets.len()} targets from {ask.seeker.x}, {ask.seeker.y}, {ask.seeker.z}")
+    }
+}
