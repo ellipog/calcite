@@ -4,8 +4,8 @@
 /// A browser holds a session as a random token in a cookie. The database keeps only the token's
 /// SHA-256, so a copy of it signs no one in. Each session has its own random form token, which
 /// every request that changes something must send back, compared in constant time. A sign-in's
-/// state is kept the same way, taken once, and dropped after ten minutes, with as many open at
-/// once as the service allows.
+/// state is kept the same way, taken once, and dropped after ten minutes. Past as many open at
+/// once as the service allows, the oldest are dropped to make room.
 ///
 /// The upload log has one row an upload: who sent it, when, its length, and whether its blob is
 /// still kept. Uploads in the last hour and day count against the rate limits whatever became of
@@ -68,6 +68,7 @@ impl ServiceDb {
                 verifier TEXT NOT NULL,
                 expires INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS sign_ins_expires ON sign_ins (expires);
             CREATE TABLE IF NOT EXISTS sessions (
                 token TEXT PRIMARY KEY NOT NULL,
                 provider TEXT NOT NULL,
@@ -100,14 +101,35 @@ impl ServiceDb {
         try self.db.close()
     }
 
-    /// Keeps the sign-in `state` names until `SIGN_IN_SECONDS` from `now`, unless `open_max`
-    /// sign-ins are open already: false then, with nothing kept.
-    pub fn begin_sign_in(self, state: String, verifier: String, now: i64, open_max: i64) -> bool ! SqliteError {
-        let added = try self.db.execute(#"
-            INSERT INTO sign_ins (state, verifier, expires) SELECT ?, ?, ?
-            WHERE (SELECT count(*) FROM sign_ins WHERE expires > ?) < ?
-            "#, [Value.Text(hashed(state)), Value.Text(verifier.copy()), Value.Int(now + SIGN_IN_SECONDS), Value.Int(now), Value.Int(open_max)])
-        return added == 1
+    /// Keeps the sign-in `state` names until `SIGN_IN_SECONDS` from `now`. With `open_max` kept
+    /// already, the oldest go to make room, so sign-ins no one finishes can't refuse a new one.
+    pub fn begin_sign_in(self, state: String, verifier: String, now: i64, open_max: i64) ! SqliteError {
+        try self.db.begin()
+        if let err(e) = self.began(state, verifier, now, open_max) {
+            if let err(_) = self.db.rollback() {}
+            fail e
+        }
+        try self.commit()
+    }
+
+    fn began(self, state: String, verifier: String, now: i64, open_max: i64) ! SqliteError {
+        _ = try self.db.execute(#"
+            DELETE FROM sign_ins WHERE state IN (
+                SELECT state FROM sign_ins ORDER BY expires LIMIT max(0, (SELECT count(*) FROM sign_ins) - ? + 1)
+            )
+            "#, [Value.Int(open_max)])
+        _ = try self.db.execute("INSERT INTO sign_ins (state, verifier, expires) VALUES (?, ?, ?)",
+            [Value.Text(hashed(state)), Value.Text(verifier.copy()), Value.Int(now + SIGN_IN_SECONDS)])
+    }
+
+    // Commits the transaction begun, or rolls it back when that fails.
+    fn commit(self) ! SqliteError {
+        if let err(e) = self.db.commit() {
+            if self.db.in_transaction() {
+                if let err(_) = self.db.rollback() {}
+            }
+            fail e
+        }
     }
 
     /// The verifier of the sign-in `state` names, which is dropped: none if there's no such
@@ -193,12 +215,7 @@ impl ServiceDb {
             if let err(_) = self.db.rollback() {}
             fail e
         }
-        if let err(e) = self.db.commit() {
-            if self.db.in_transaction() {
-                if let err(_) = self.db.rollback() {}
-            }
-            fail e
-        }
+        try self.commit()
     }
 
     fn logged(self, account: Account, digest: String, bytes: u64, now: i64) ! SqliteError {

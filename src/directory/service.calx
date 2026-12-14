@@ -23,8 +23,9 @@
 ///   and over 16 KiB on every other route;
 /// - cap the connections it keeps open to the service so that one upload limit for each fits in
 ///   the service's memory: 16 at the default 128 MiB need 2 GiB;
-/// - time out clients that send slowly, and limit requests from one address, to
-///   `GET /api/v1/sign-in` and `/blobs/` above all, since those need no account.
+/// - time out clients that send slowly, and limit the connections and requests from one
+///   address, to `GET /api/v1/sign-in` and `/blobs/` above all, since those need no account;
+/// - cache `/blobs/`, whose answers never change.
 ///
 /// Run it with the settings file: `calx src/directory/service.calx directory.toml`.
 module directory.service
@@ -74,9 +75,10 @@ const KEYS_CONNECT_MS: u32 = 5000
 const KEYS_JSON_MAX: usize = 1048576
 // How long stopping waits for answers to go out, in milliseconds.
 const SHUTDOWN_MS: i64 = 5000
-// Sign-ins open at once, and calls to the sign-in provider under way, past which a sign-in is
-// answered busy.
-const SIGN_INS_MAX: i64 = 1000
+// Sign-ins open at once, past which the oldest are dropped: one finished within half a minute
+// is dropped only by over 300 new ones a second.
+const SIGN_INS_MAX: i64 = 10000
+// Calls to the sign-in provider under way, past which a sign-in is answered busy.
 const SIGN_IN_CALLS_MAX: usize = 32
 // Requests that need no account waiting for the store, past which another is answered busy.
 const PUBLIC_WAITING_MAX: usize = 32
@@ -280,12 +282,13 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
             err(e) => [failed(t, e)],
         },
         // A publish changes what the index lists unless the release is listed already, as when
-        // the publish is a retry; a revoke only when it was listed.
+        // the publish is a retry; a revoke only when it was listed. One that failed may have
+        // changed the store first, so a new index follows it too.
         StoreAsk.Publish(t, digest, now) => match store.published_size(digest.copy()) {
             ok(was) => match store.publish(digest.copy(), signer, now) {
                 ok(true) => changed(store, signer, lifetime, t, digest, now, was == none, mut resigned),
                 ok(false) => [StoreAnswer.Changed(t, some(false))],
-                err(e) => [failed(t, e)],
+                err(e) => [next_index(store, signer, now, lifetime, mut resigned), failed(t, e)],
             },
             err(e) => [failed(t, e)],
         },
@@ -293,7 +296,7 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
             ok(was) => match store.revoke(digest.copy(), admin, now) {
                 ok(true) => changed(store, signer, lifetime, t, digest, now, was != none, mut resigned),
                 ok(false) => [StoreAnswer.Changed(t, some(false))],
-                err(e) => [failed(t, e)],
+                err(e) => [next_index(store, signer, now, lifetime, mut resigned), failed(t, e)],
             },
             err(e) => [failed(t, e)],
         },
@@ -460,6 +463,8 @@ struct Upload {
 enum Then {
     // Sends it as it is.
     Plain
+    // A publish or revoke: not served yet while the store has a change no index lists.
+    Change
     // An upload by this account, of this many bytes, being staged: it's logged.
     Staged(Account, u64)
     // A decision on the upload with this digest: when it's a rejection that changed something,
@@ -484,6 +489,14 @@ impl Then {
             Then.Listing(_) => true,
             Then.Blob => true,
             Then.Handovers(_) => true,
+            _ => false,
+        }
+    }
+
+    // Whether it's for a publish or revoke.
+    fn change(self) -> bool {
+        return match self {
+            Then.Change => true,
             _ => false,
         }
     }
@@ -862,12 +875,12 @@ impl Loop {
             Route.Publish(digest) => {
                 let t = self.ticket()
                 self.store_asks.send(StoreAsk.Publish(t, digest.copy(), now))
-                self.park(t, at, Then.Plain)
+                self.park(t, at, Then.Change)
             },
             Route.Revoke(digest) => {
                 let t = self.ticket()
                 self.store_asks.send(StoreAsk.Revoke(t, digest.copy(), owner_of(session.account), now))
-                self.park(t, at, Then.Plain)
+                self.park(t, at, Then.Change)
             },
             Route.ForceHandover(id) => {
                 let given = forced_in(body_json(at.req.body) ?? Json.Null) else {
@@ -886,17 +899,10 @@ impl Loop {
 
     fn start_sign_in(mut self, at: own Parked, now: i64) {
         let started = self.sign_in.start()
-        match self.db.begin_sign_in(started.state.copy(), started.verifier.copy(), now, SIGN_INS_MAX) {
-            ok(true) => {},
-            ok(false) => {
-                self.busy(at)
-                return
-            },
-            err(e) => {
-                self.note("{e}")
-                self.unavailable(at)
-                return
-            },
+        if let err(e) = self.db.begin_sign_in(started.state.copy(), started.verifier.copy(), now, SIGN_INS_MAX) {
+            self.note("{e}")
+            self.unavailable(at)
+            return
         }
         let go = Response.redirect(started.location.copy()).with_header(String("Cache-Control"), String("no-store"))
         let res = go.with_header(String("Set-Cookie"), set_cookie(SIGN_IN_COOKIE, started.state.copy(), self.secure, SIGN_IN_SECONDS))
@@ -1271,16 +1277,17 @@ impl Loop {
                         self.note("{e}")
                     }
                 }
+                if self.timer.behind() and then.change() {
+                    self.send(at, unserved())
+                    return
+                }
                 self.send(at, answer(200, wrapped("changed", Json.Bool(true))))
             },
             StoreAnswer.Changed(_, some(false)) => self.send(at, refusal(409, "unchanged", directory_unchanged(loc))),
             StoreAnswer.Unserved(_, digest) => {
                 self.note("the publish or revoke of {digest} isn't in the served index yet; asking again in {CHANGE_RETRY_SECONDS} s")
                 self.timer.unserved(now)
-                var body = LinkedMap<String, Json>()
-                body.insert(String("changed"), Json.Bool(true))
-                body.insert(String("served"), Json.Bool(false))
-                self.send(at, answer(200, Json.Object(body)))
+                self.send(at, unserved())
             },
             StoreAnswer.Handovers(_, some(records)) => {
                 let Then.Handovers(id) = then else {
@@ -1360,6 +1367,15 @@ impl Loop {
 // The publisher a signed-in account is to the store.
 fn owner_of(a: Account) -> Owner {
     return Owner { provider: a.provider.copy(), account: a.account.copy() }
+}
+
+// The answer to a publish or revoke that changed the store while the index served doesn't list
+// the change yet.
+fn unserved() -> Response {
+    var body = LinkedMap<String, Json>()
+    body.insert(String("changed"), Json.Bool(true))
+    body.insert(String("served"), Json.Bool(false))
+    return answer(200, Json.Object(body))
 }
 
 // Whether `r` needs no account and waits for the store, so `PUBLIC_WAITING_MAX` caps it.
