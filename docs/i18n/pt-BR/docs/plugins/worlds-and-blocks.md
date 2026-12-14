@@ -30,7 +30,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Hoje o host já busca mundos, mas ainda não lê nem altera blocos: todas as chamadas de bloco, chunk, som e partícula retornam `unsupported`.
+O host busca mundos, e lê blocos e heightmaps dentro das chamadas de um [provedor de IA de mobs](providers.md#mob-ai). Ainda não altera blocos, e todas as outras chamadas de bloco, chunk, som e partícula retornam `unsupported`.
 
 ## Mundos {#worlds}
 
@@ -38,7 +38,7 @@ Hoje o host já busca mundos, mas ainda não lê nem altera blocos: todas as cha
 | --- | --- | --- |
 | `world_by_name(name)` | O mundo carregado de um ID de dimensão, como `minecraft:the_nether`. | `not_found`. `wrong_phase` onde o host não tem lista de mundos. |
 | `world_name(world)` | O ID de dimensão do mundo. Também funciona em chamadas de worldgen. | `stale_handle` para um mundo que não está carregado. |
-| `world_top_y(world, x, z, heightmap)` | O Y acima do bloco mais alto de uma coluna, por um dos heightmaps do vanilla, `HEIGHTMAP_WORLD_SURFACE` e os outros. | `unsupported`. |
+| `world_top_y(world, x, z, heightmap)` | O Y acima do bloco mais alto de uma coluna, por um dos heightmaps do vanilla, `HEIGHTMAP_WORLD_SURFACE` e os outros. Dentro das chamadas `mob_ai`, a partir dos mesmos blocos que `block_get` lê. | `bad_argument` para `HEIGHTMAP_WORLD_SURFACE_WG` e `HEIGHTMAP_OCEAN_FLOOR_WG`, que só um chunk sendo gerado guarda. `out_of_region` para outro mundo ou uma coluna fora da região que chama. `not_found` onde o chunk da coluna não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `unsupported` fora das chamadas `mob_ai`. |
 | `world_play_sound(world, sound, at, volume, pitch)` | Toca um evento de som para os jogadores ao alcance. Volume e tom normais são 1. | `unsupported`. |
 | `world_particles(world, particle, at, spread, count, speed)` | Mostra partículas aos jogadores ao alcance, como `/particle` faz. | `unsupported`. |
 | `world_create(name, settings)` | Cria ou carrega um mundo no namespace do plugin, pronto a partir do próximo tick. `settings` é um compound NBT: `dimension_type`, `generator`, `storage` e `seed`. Só na instância global. Exige o recurso e a capacidade `dynamic_worlds`. | `unsupported`. |
@@ -52,9 +52,9 @@ As escritas recebem flags `BLOCK_UPDATE_*`, como o `setBlock` do vanilla. O valo
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `block_get(world, pos)` | O estado de bloco em uma posição. | `unsupported`. |
+| `block_get(world, pos)` | O estado de bloco em uma posição, dentro das chamadas `mob_ai`: em `sense` como estava antes de qualquer entidade se mover neste tick, em `act` como está no início do turno do mob, com o que os turnos anteriores mudaram. Acima e abaixo do mundo é `minecraft:void_air`. | `out_of_region` para outro mundo ou uma posição fora da região que chama. `not_found` onde o chunk dela não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `unsupported` fora das chamadas `mob_ai`. |
 | `block_set(world, pos, state, flags)` | Define o estado de bloco em uma posição. | `unsupported`. |
-| `blocks_read(world, box)` | Todos os estados em um `BlockBox`, incluindo os dois cantos, como `u32`s little-endian na ordem Y, depois Z, depois X, então X muda mais rápido. | `unsupported`. |
+| `blocks_read(world, box)` | Todos os estados em um `BlockBox`, incluindo os dois cantos, como `u32`s little-endian na ordem Y, depois Z, depois X, então X muda mais rápido. No máximo 4.096 blocos, como um cubo de 16 por 16 por 16. Dentro das chamadas `mob_ai`, cada bloco como `block_get` o lê. | `bad_argument` para mais de 4.096 blocos ou um lado invertido. `out_of_region` para outro mundo ou uma caixa que alcança um chunk fora da região que chama. `not_found`, sem ler nada, onde um chunk da caixa não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `unsupported` fora das chamadas `mob_ai`. |
 | `blocks_write(world, box, states, flags)` | Define todos os estados em uma caixa, na mesma ordem. | `unsupported`. |
 | `block_entity_nbt_read(world, pos)` | O NBT de uma entidade de bloco, como `/data get block` o mostra. | `unsupported`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Mescla NBT em uma entidade de bloco, como `/data merge block` faz, e a envia aos clientes. | `unsupported`. |
@@ -68,6 +68,6 @@ As escritas recebem flags `BLOCK_UPDATE_*`, como o `setBlock` do vanilla. O valo
 | `chunk_at(world, chunk_x, chunk_z)` | O chunk nessas coordenadas de chunk, para ler o NBT dele. | `unsupported`. |
 | `chunk_nbt_read(chunk)` | O NBT do chunk como o Anvil o salva, em um buffer temporário para `scratch_read`. | `unsupported`. |
 
-Ainda não estão no host: `world_top_y`, `world_play_sound`, `world_particles`, `world_create`, `world_unload`, `block_get`, `block_set`, `blocks_read`, `blocks_write`, `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. Elas retornam `unsupported`.
+Ainda não estão no host: `world_play_sound`, `world_particles`, `world_create`, `world_unload`, `block_set`, `blocks_write`, `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. Elas retornam `unsupported`.
 
 Referência (em inglês): [world](../../../../../docs/plugins/api/world.md), [block](../../../../../docs/plugins/api/block.md).

@@ -1,0 +1,916 @@
+/// Static inspection of a plugin uploaded to the directory (CAL-1574): what its bundle holds and
+/// asks for, read from the bytes alone. Nothing is built, loaded or run.
+///
+/// The report gives the review key (ID, version without build metadata, SHA-256), each build
+/// target with its trust badge, the capabilities plugin.toml asks for and the ones
+/// `plugin.wasm`'s imports need, plugin.toml's name and `[directory]` table, and every problem
+/// that keeps the upload out of the directory. A reviewer still decides; an upload without
+/// problems is only consistent, not approved. Once a reviewer approves it, `entry_for` builds
+/// its entry from the inspection alone (CAL-1927).
+///
+/// A native library's host calls aren't visible in its file, so only `plugin.wasm` is checked
+/// against the capabilities it asks for. Native libraries are checked at run time, as always. A
+/// native library's badge comes from the descriptor head `calx build --plugin` writes into it,
+/// read with `std.plugin.file` without loading the library: it's the file's own claim about how
+/// it was built, which nothing here can check.
+///
+/// Only an upload in the form `calcite --pack-plugin` writes is inspected, and any other is
+/// refused, as `layout` lists: each record is the one std.zip's Writer gives its file, byte for
+/// byte, the files follow one another from the first byte, and the central directory and the end
+/// record follow them and end the upload. Every entry is a file, as the tool writes no folder
+/// entries. What's left to each file is its name, which
+/// `name_problem` limits to plain ASCII parts, its method, stored or deflated, its CRC-32 and
+/// sizes, which its two records must agree on, and its compressed bytes, which must read back as
+/// those say, with nothing after a deflate stream.
+///
+/// Every name, message and other text that comes from the upload goes through `escaped` before
+/// it's part of a problem or an error. Every parser that reads the upload's parts runs under
+/// `isolate`, so a panic in one refuses the upload instead of ending the process.
+///
+/// Time is linear in the upload's size: every record is checked before any file is inflated, the
+/// files can't overlap, and each is inflated once, plugin.toml twice.
+///
+/// Memory: the bytes are held once, from the call to the return. Beside them are the layout
+/// check's list of files and, while the bundle is opened, the central directory as `std.zip`
+/// reads it, its map by name and one copy of its entries (each at most `UPLOAD_DIRECTORY_MAX` of
+/// names and `UPLOAD_ENTRIES_MAX` entries), then one inflated file at a time (at most
+/// `UPLOAD_MAX`, as the inflated files share that limit), and for `plugin.wasm` its import list,
+/// whose names `wasm_imports` caps at `NAMES_MAX` in all.
+module plugin.directory_inspect
+
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, fn_by_name, fn_info}
+import plugin.bundle.{ReadError, WASM_ENTRY, name_problem, names_clash, open_upload}
+import plugin.capabilities.{CAPABILITY_NAMES, capability_bit, capability_names}
+import plugin.directory_listing.{Listing, VERIFIED_CI_BUILD, listed_members, listing_of}
+import plugin.directory_review.{Decision, Review, approved}
+import plugin.escape.{clipped, escaped}
+import plugin.manifest.{Manifest}
+import plugin.native.{CALX_PLUGIN_ABI_VERSION, CALX_PLUGIN_DESCRIPTOR_MIN}
+import plugin.wasm_imports.{KIND_FUNCTION, WasmImport, wasm_imports}
+import plugin.wasm_v1.{IMPORT_MODULE}
+import std.json.{Json}
+import std.panic.{isolate}
+import std.plugin.file.{Head, read_head}
+import std.zlib.{Error as ZlibError, Format, crc32, crc32_range, decompress_stream}
+
+/// The badge of a `plugin.wasm` build.
+pub const WASM_SANDBOXED: str = "WASM Sandboxed"
+/// The badge of a native library whose descriptor head says it was built by Calx with fuel and
+/// without needing trust. The library's own word, not a check.
+pub const SAFE_NATIVE_CALX: str = "Safe Native Calx"
+/// The badge of every other native library.
+pub const TRUSTED_NATIVE: str = "Trusted Native"
+
+/// The native targets the directory lists, as entry `targets` keys.
+pub const NATIVE_TARGETS: [str; 6] = ["linux-x64", "linux-arm64", "windows-x64", "windows-arm64", "macos-x64", "macos-arm64"]
+
+/// The capability the directory can't list (`entry-v1.schema.json`).
+pub const UNLISTED_CAPABILITY: str = "session_op"
+
+/// The largest upload the directory inspects, in bytes. Its files, inflated, share the same limit.
+pub const UPLOAD_MAX: u64 = 134217728
+/// The most entries, files and folders, an upload may have.
+pub const UPLOAD_ENTRIES_MAX: usize = 4096
+/// The largest central directory an upload may have, in bytes.
+pub const UPLOAD_DIRECTORY_MAX: usize = 2097152
+/// The longest plugin.toml in an upload, in bytes. A table header's parts, which std.toml doesn't
+/// limit (CLX-670), stay under about 8,000.
+pub const UPLOAD_MANIFEST_MAX: u64 = 16384
+/// The most problems an inspection lists. Past it, one more line says how many weren't listed.
+pub const PROBLEMS_MAX: usize = 100
+/// The longest version plugin.toml may give, in bytes.
+pub const VERSION_MAX: usize = 128
+
+/// The parts of a bundle, as names and folders at its top.
+const PARTS: [str; 6] = ["plugin.toml", "plugin.wasm", "native/", "src/", "data/", "assets/"]
+
+// The zip records' signatures.
+const LOCAL: u32 = 0x04034b50
+const CENTRAL: u32 = 0x02014b50
+const END: u32 = 0x06054b50
+
+/// What a native library's file says about itself, read without loading it.
+pub enum NativeHead {
+    /// Nothing usable: not read, no head this Calcite knows, or reading it failed.
+    Unknown
+    /// The head's claims: whether the library needs trust, and whether it was built with fuel.
+    Claims(bool, bool)
+}
+
+/// The badge of a native library whose file says `head`. The only place a native badge is
+/// chosen. A library can say anything about itself, so a claim of safety only changes the
+/// badge's wording: an operator must still trust every native plugin to run it.
+pub fn native_badge(head: NativeHead) -> str {
+    return match head {
+        NativeHead.Claims(trusted_required, fuel) => if not trusted_required and fuel { SAFE_NATIVE_CALX } else { TRUSTED_NATIVE },
+        NativeHead.Unknown => TRUSTED_NATIVE,
+    }
+}
+
+/// What the descriptor head in `bytes`, a native library's, says. No head, one this Calx can't
+/// read, and every other error are `Unknown`.
+pub fn native_head(bytes: List<u8>) -> NativeHead {
+    let h = head_in(bytes) else return NativeHead.Unknown
+    return NativeHead.Claims(h.trusted_required, h.fuel)
+}
+
+// The head in `lib`, or none, read under isolate so a panic in the reader is no head.
+fn head_in(lib: List<u8>) -> Head? {
+    return match isolate(|| {
+        match read_head(lib) {
+            ok(h) => some(h),
+            err(_) => none,
+        }
+    }) {
+        ok(h) => h,
+        err(_) => none,
+    }
+}
+
+/// The badge of `lib`, the native library a bundle has at `entry` for the target `key`, and what
+/// keeps it out of the directory. A file that isn't a shared library for that target, or whose
+/// head describes a descriptor Calcite's loader refuses, has a problem and the Trusted badge,
+/// whatever its head claims. `entry` is the path `target_entry(key)` gives.
+pub fn native_check(entry: String, key: String, lib: List<u8>) -> (str, List<String>) {
+    var problems: List<String> = []
+    if let p = format_problem(key, lib) {
+        problems.push("{entry}: {p}")
+    }
+    let h = head_in(lib) else return (TRUSTED_NATIVE, problems)
+    if h.abi_version != CALX_PLUGIN_ABI_VERSION {
+        problems.push("{entry}: its descriptor head says ABI version {h.abi_version}, and Calcite reads version {CALX_PLUGIN_ABI_VERSION}")
+    } else if h.struct_size < CALX_PLUGIN_DESCRIPTOR_MIN {
+        problems.push("{entry}: its descriptor head says the descriptor is {h.struct_size} bytes, under the {CALX_PLUGIN_DESCRIPTOR_MIN} Calcite reads")
+    }
+    if not problems.is_empty() {
+        return (TRUSTED_NATIVE, problems)
+    }
+    return (native_badge(NativeHead.Claims(h.trusted_required, h.fuel)), problems)
+}
+
+/// Why `lib` isn't a shared library for the target `key`, or none: a 64-bit little-endian ELF
+/// shared object for Linux, a PE32+ DLL for Windows, or a Mach-O dynamic library or bundle for
+/// macOS, each for the target's machine.
+pub fn format_problem(key: String, lib: List<u8>) -> String? {
+    let arm = key.ends_with("-arm64")
+    let n = lib.len()
+    if key.starts_with("linux-") {
+        if n < 64 or lib[0] != 0x7F or lib[1] != 0x45 or lib[2] != 0x4C or lib[3] != 0x46 {
+            return some(String("isn't an ELF file"))
+        }
+        if lib[4] != 2 or lib[5] != 1 {
+            return some(String("isn't a 64-bit little-endian ELF file"))
+        }
+        if le16(lib, 16) != 3 {
+            return some(String("isn't an ELF shared object"))
+        }
+        let machine = le16(lib, 18)
+        let want: u16 = if arm { 183 } else { 62 }
+        if machine != want {
+            return some("is an ELF file for machine {machine}, and {key} is machine {want}")
+        }
+        return none
+    }
+    if key.starts_with("windows-") {
+        if n < 64 or lib[0] != 0x4D or lib[1] != 0x5A {
+            return some(String("isn't a PE file"))
+        }
+        let pe = usize(le32(lib, 0x3C))
+        if pe > n - 26 or le32(lib, pe) != 0x00004550 {
+            return some(String("isn't a PE file"))
+        }
+        let machine = le16(lib, pe + 4)
+        let want: u16 = if arm { 0xAA64 } else { 0x8664 }
+        if machine != want {
+            return some("is a PE file for machine {machine:#06x}, and {key} is machine {want:#06x}")
+        }
+        if (le16(lib, pe + 22) & 0x2000) == 0 {
+            return some(String("isn't a DLL"))
+        }
+        if le16(lib, pe + 24) != 0x20B {
+            return some(String("isn't a PE32+ file"))
+        }
+        return none
+    }
+    if key.starts_with("macos-") {
+        if n < 32 or le32(lib, 0) != 0xFEEDFACF {
+            return some(String("isn't a 64-bit little-endian Mach-O file"))
+        }
+        let cpu = le32(lib, 4)
+        let want: u32 = if arm { 0x0100000C } else { 0x01000007 }
+        if cpu != want {
+            return some("is a Mach-O file for CPU type {cpu:#010x}, and {key} is {want:#010x}")
+        }
+        let kind = le32(lib, 12)
+        if kind != 6 and kind != 8 {
+            return some("is a Mach-O file of type {kind}, not a dynamic library or bundle")
+        }
+        return none
+    }
+    return some("`{escaped(key)}` isn't a target the directory lists")
+}
+
+/// The archive path of the build an entry's `targets` key names, or none for a key the directory
+/// doesn't list.
+pub fn target_entry(key: String) -> String? {
+    if key == WASM_ENTRY {
+        return some(String(WASM_ENTRY))
+    }
+    if not native_target(key.copy()) {
+        return none
+    }
+    let ext = if key.starts_with("windows-") { "dll" } else if key.starts_with("macos-") { "dylib" } else { "so" }
+    return some("native/{key}.{ext}")
+}
+
+/// One build in the bundle: its `targets` key, its archive path and its badge.
+pub struct Target {
+    pub key: String
+    pub entry: String
+    pub badge: str
+}
+
+/// What inspection found in one upload.
+pub struct Inspection {
+    pub id: String
+    /// The name plugin.toml gives, or its ID, escaped.
+    pub name: String = String()
+    /// The version plugin.toml gives, a semver version, without its build metadata: the review
+    /// key's, so `1.0.0+a` and `1.0.0+b` are one version.
+    pub version: String
+    /// The SHA-256 of the upload's bytes, in hex: of the bytes `inspect_upload` gives back.
+    pub sha256: String
+    /// The upload's size, in bytes.
+    pub size: u64 = 0
+    pub targets: List<Target> = List<Target>()
+    /// The capabilities plugin.toml asks for, escaped.
+    pub declared: List<String> = List<String>()
+    /// The capabilities `plugin.wasm`'s imports need, in bit order.
+    pub needed: List<String> = List<String>()
+    /// plugin.toml's `[directory]` table, or none when it has none or it has problems. Its text
+    /// has no character `hidden` names, so it shows as it is in a terminal; a page still encodes
+    /// it as text.
+    pub listing: Listing? = none
+    /// Why the directory can't list the upload, empty when nothing stands in the way. At most
+    /// `PROBLEMS_MAX`, and then a last line saying how many more there were.
+    pub problems: List<String> = List<String>()
+    // Problems past PROBLEMS_MAX, counted, not listed.
+    left_out: usize = 0
+    // plugin.toml as it was read, which `entry_for` builds the entry from.
+    manifest: Manifest? = none
+}
+
+/// How a release reached the directory.
+pub enum Route {
+    /// Uploaded by hand.
+    Manual
+    /// Sent by the publisher's own CI.
+    Ci
+    /// Sent by the publisher's own CI, from a build the directory verified.
+    VerifiedCi
+}
+
+/// The entry-v1 entry of the release `r` inspected, without its signature, which `sign` adds.
+/// Everything in it comes from the inspected bundle, `route` and `official`, never from what
+/// the uploader says beside the upload: the ID, literal version, SHA-256 and size; plugin.toml's
+/// name, capabilities, API version, dependencies and `[directory]` table; the badge of each
+/// build; the submission route, and for `VerifiedCi` the provenance badge; and for a port, its
+/// status, `confirmed_official` only when `official`, which the review sets once the upstream
+/// project confirms the port.
+///
+/// Fails when the inspection has problems, plugin.toml has no `[directory]` table, no single
+/// manual approval in `reviews` covers the ID, literal version and SHA-256, or `official` is set
+/// for a release that isn't a port.
+pub fn entry_for(r: Inspection, route: Route, official: bool, reviews: List<Review>) -> Json ! String {
+    if not r.problems.is_empty() {
+        fail "the upload has {r.problems.len()} problems, and an entry needs none"
+    }
+    let m = r.manifest else fail String("the upload wasn't inspected")
+    let listing = r.listing else fail String("plugin.toml has no [directory] table")
+    let key = Review { id: r.id.copy(), version: m.version_text.copy(), sha256: r.sha256.copy(), decision: Decision.Pending }
+    if not approved(key, reviews) {
+        fail "no single manual approval covers {r.id} {escaped(clipped(m.version_text.copy()))} with SHA-256 {r.sha256}"
+    }
+    if official and listing.port == none {
+        fail String("only a port is confirmed official, and this release isn't one")
+    }
+    var approval = LinkedMap<String, Json>()
+    approval.insert(String("decision"), Json.Str(String("manually_approved")))
+    approval.insert(String("id"), Json.Str(r.id.copy()))
+    approval.insert(String("version"), Json.Str(m.version_text.copy()))
+    approval.insert(String("sha256"), Json.Str(r.sha256.copy()))
+    // At most UPLOAD_MAX, so it fits.
+    approval.insert(String("size"), Json.Int(i64.wrap(r.size)))
+    var e = LinkedMap<String, Json>()
+    e.insert(String("schema_version"), Json.Int(1))
+    e.insert(String("free"), Json.Bool(true))
+    e.insert(String("approval"), Json.Object(approval))
+    e.insert(String("name"), Json.Str(m.name.copy()))
+    let status = if official { "confirmed_official" } else { "unofficial" }
+    for (k, v) in listed_members(listing, m, some(String(status))) {
+        e.insert(k.copy(), v.copy())
+    }
+    e.insert(String("submission"), Json.Str(String(if route == Route.Manual { "manual" } else { "byo_ci" })))
+    if route == Route.VerifiedCi {
+        e.insert(String("provenance_badge"), Json.Str(String(VERIFIED_CI_BUILD)))
+    }
+    e.insert(String("api_version"), Json.Str("{m.api_major}.{m.api_minor}"))
+    var targets = LinkedMap<String, Json>()
+    for t in r.targets {
+        targets.insert(t.key.copy(), Json.Str(String(t.badge)))
+    }
+    e.insert(String("targets"), Json.Object(targets))
+    var capabilities: List<Json> = []
+    for c in m.capabilities {
+        capabilities.push(Json.Str(c.copy()))
+    }
+    e.insert(String("capabilities"), Json.Array(capabilities))
+    return Json.Object(e)
+}
+
+/// The inspection of `bytes`, an uploaded `.calcite` bundle, and the same bytes back, unchanged
+/// and not copied. The bytes given back are the ones inspected and hash to `sha256`, so the
+/// slice that stores and signs a release keeps them rather than another copy.
+///
+/// Fails, dropping the bytes, when they aren't a bundle the directory reads: over `UPLOAD_MAX`;
+/// over `UPLOAD_ENTRIES_MAX` entries or a central directory over `UPLOAD_DIRECTORY_MAX`; not in
+/// the form `calcite --pack-plugin` writes, as `layout` checks; a file that doesn't read back as
+/// its records say; anything `read_bundle_bytes` refuses; a plugin.toml over
+/// `UPLOAD_MANIFEST_MAX`, one that doesn't parse, or one whose version is over `VERSION_MAX` or
+/// isn't a semver version. Everything else wrong with the upload is in `problems`.
+pub fn inspect_upload(bytes: own List<u8>) -> (Inspection, List<u8>) ! String {
+    let size = u64(bytes.len())
+    if size > UPLOAD_MAX {
+        fail "the upload is over {UPLOAD_MAX} bytes"
+    }
+    // Read before Zip.open, so the entry count bounds the table it builds.
+    let end = try end_record(bytes)
+    if end.count > UPLOAD_ENTRIES_MAX {
+        fail "the upload has {end.count} entries, more than {UPLOAD_ENTRIES_MAX}"
+    }
+    if end.directory_size > UPLOAD_DIRECTORY_MAX {
+        fail "the upload's central directory is over {UPLOAD_DIRECTORY_MAX} bytes"
+    }
+    // Before anything is inflated, so that nothing is inflated twice over.
+    let files = try layout(bytes, end)
+    let (bundle, zip) = match open_upload(String("upload.calcite"), bytes, UPLOAD_MAX, UPLOAD_MANIFEST_MAX) {
+        ok(r) => r,
+        err(e) => fail unread(e),
+    }
+    let kept = zip.into_bytes()
+    let text = bundle.manifest.copy() ?? String()
+    let manifest = try parsed(text.copy())
+    if manifest.version_text.len() > VERSION_MAX {
+        fail "plugin.toml: version: it's over {VERSION_MAX} bytes"
+    }
+    let version = release_version(manifest.version_text.copy()) else fail "plugin.toml: version: `{escaped(clipped(manifest.version_text.copy()))}` isn't a semver version, such as 1.2.0"
+    var r = Inspection { id: manifest.id.copy(), name: escaped(manifest.name.copy()), version: version, sha256: bundle.hash.copy(), size: size }
+    let (listing, table_problems) = table_of(text, manifest)
+    for p in table_problems {
+        problem(mut r, p.copy())
+    }
+    r.listing = listing
+    for name in manifest.capabilities {
+        r.declared.push(escaped(name.copy()))
+    }
+    if let api = manifest.api_problem() {
+        problem(mut r, "plugin.toml: api_version {api.0}.{api.1} is for calcite_v1 {api.0}, and Calcite has calcite_v1 {ABI_MAJOR}")
+    } else if manifest.api_minor > ABI_MINOR {
+        problem(mut r, "plugin.toml: api_version {manifest.api_major}.{manifest.api_minor} is newer than Calcite's calcite_v1 {ABI_MAJOR}.{ABI_MINOR}")
+    }
+
+    // Each file is read once, plugin.toml twice, and no two overlap, so this reads each byte of
+    // the upload about once. `left` caps what it reads in all at the upload's size, which keeps
+    // that true whatever shape gets past the checks above.
+    var left = kept.len()
+    var builds = Set<String>()
+    for b in bundle.build_entries {
+        builds.insert(b.copy())
+    }
+    for f in files {
+        if not builds.contains(f.name.copy()) {
+            continue
+        }
+        let code = try read_file(kept, f, true, mut left)
+        if f.name == WASM_ENTRY {
+            r.targets.push(Target { key: String(WASM_ENTRY), entry: f.name.copy(), badge: WASM_SANDBOXED })
+            imports(code, manifest, mut r)
+            continue
+        }
+        let file = f.name[7..].copy()
+        let key_of = if let dot = file.find_last(".") { file[..dot].copy() } else { file.copy() }
+        if target_entry(key_of.copy()) != some(f.name.copy()) {
+            problem(mut r, "targets: `{escaped(f.name.copy())}` isn't a build the directory lists, such as native/linux-x64.so")
+            continue
+        }
+        let (badge, found) = native_check(f.name.copy(), key_of.copy(), code)
+        for p in found {
+            problem(mut r, p.copy())
+        }
+        r.targets.push(Target { key: key_of, entry: f.name.copy(), badge: badge })
+    }
+    if bundle.build_entries.is_empty() {
+        problem(mut r, String("targets: the bundle has neither plugin.wasm nor a native library"))
+    }
+
+    for name in manifest.capabilities {
+        if capability_bit(name.copy()) == none {
+            problem(mut r, "capabilities: `{escaped(name.copy())}` isn't a capability")
+        } else if name == UNLISTED_CAPABILITY {
+            problem(mut r, "capabilities: the directory doesn't list plugins that ask for `{name}`")
+        }
+    }
+
+    names(files, mut r)
+    // Every other file and folder is read too, so that the whole upload reads back as its
+    // records say.
+    for f in files {
+        if not builds.contains(f.name.copy()) {
+            _ = try read_file(kept, f, false, mut left)
+        }
+    }
+    if r.left_out > 0 {
+        r.problems.push("and {r.left_out} more problems")
+    }
+    r.manifest = some(manifest)
+    return (r, kept)
+}
+
+// plugin.toml's `[directory]` table and its problems, read under isolate.
+fn table_of(text: String, manifest: Manifest) -> (Listing?, List<String>) {
+    return match isolate(|| listing_of(text.copy(), manifest.copy())) {
+        ok(r) => r,
+        err(_) => (none, [String("plugin.toml: its [directory] table can't be read")]),
+    }
+}
+
+// Adds `text` to the problems, or counts it once PROBLEMS_MAX are listed.
+fn problem(r: mut Inspection, text: own String) {
+    if r.problems.len() < PROBLEMS_MAX {
+        r.problems.push(text)
+    } else {
+        r.left_out += 1
+    }
+}
+
+// `text`, a plugin.toml version, without its build metadata, if it's a semver 2.0.0 version:
+// MAJOR.MINOR.PATCH, each without a leading zero, then optionally `-` and pre-release
+// identifiers, then optionally `+` and build identifiers. Identifiers are dot-separated, not
+// empty, and of ASCII letters, digits and `-`, and a numeric pre-release one has no leading zero.
+// So no `v`, no spaces and nothing a terminal or a review would show as something else.
+fn release_version(text: String) -> String? {
+    let plus = text.find("+")
+    let release = if let at = plus { text[..at].copy() } else { text.copy() }
+    if let at = plus {
+        if not identifiers(text[at + 1..].copy(), false) {
+            return none
+        }
+    }
+    let dash = release.find("-")
+    let core = if let at = dash { release[..at].copy() } else { release.copy() }
+    if let at = dash {
+        if not identifiers(release[at + 1..].copy(), true) {
+            return none
+        }
+    }
+    var parts: usize = 0
+    for part in core.split(".") {
+        let b = part.to_bytes()
+        if b.is_empty() or (b[0] == 0x30 and b.len() > 1) {
+            return none
+        }
+        for c in b {
+            if c < 0x30 or c > 0x39 {
+                return none
+            }
+        }
+        parts += 1
+    }
+    if parts != 3 {
+        return none
+    }
+    return some(release)
+}
+
+// Whether `text` is semver identifiers. `pre`: pre-release ones, where a number has no leading
+// zero.
+fn identifiers(text: String, pre: bool) -> bool {
+    for part in text.split(".") {
+        let b = part.to_bytes()
+        if b.is_empty() {
+            return false
+        }
+        var number = true
+        for c in b {
+            let digit = c >= 0x30 and c <= 0x39
+            let letter = (c >= 0x41 and c <= 0x5A) or (c >= 0x61 and c <= 0x7A)
+            if not digit and not letter and c != 0x2D {
+                return false
+            }
+            if not digit {
+                number = false
+            }
+        }
+        if pre and number and b[0] == 0x30 and b.len() > 1 {
+            return false
+        }
+    }
+    return true
+}
+
+// plugin.toml, parsed once, under isolate.
+fn parsed(text: String) -> Manifest ! String {
+    let (m, why) = match isolate(|| {
+        match Manifest.parse(text.copy()) {
+            ok(m) => (some(m), String()),
+            err(e) => (none, e),
+        }
+    }) {
+        ok(r) => r,
+        err(_) => fail String("plugin.toml: it can't be read"),
+    }
+    let manifest = m else fail escaped(why)
+    return manifest
+}
+
+// Checks each of `plugin.wasm`'s imports against what Calcite provides and what plugin.toml asks
+// for, the same links `wasm.calx` makes when it loads the module.
+fn imports(code: List<u8>, manifest: Manifest, r: mut Inspection) {
+    let (got, why) = match isolate(|| {
+        match wasm_imports(code) {
+            ok(l) => (some(l), String()),
+            err(e) => (none, e),
+        }
+    }) {
+        ok(result) => result,
+        err(_) => (none, String("it can't be read")),
+    }
+    let list: List<WasmImport> = got else {
+        problem(mut r, "plugin.wasm: {escaped(why)}")
+        return
+    }
+    var declared: u64 = 0
+    for name in manifest.capabilities {
+        if let bit = capability_bit(name.copy()) {
+            declared |= 1u64 << u64(bit)
+        }
+    }
+    var needed: u64 = 0
+    for it in list {
+        let shown = "{escaped(it.from.copy())}.{escaped(it.name.copy())}"
+        if it.from == IMPORT_MODULE {
+            if it.kind != KIND_FUNCTION {
+                problem(mut r, "plugin.wasm: `{shown}` isn't a function")
+                continue
+            }
+            let id = fn_by_name(it.name.copy()) else {
+                problem(mut r, "plugin.wasm: `{shown}` isn't in calcite_v1 {ABI_MAJOR}.{ABI_MINOR}")
+                continue
+            }
+            let info = fn_info(id) else continue
+            if info.since_minor > manifest.api_minor {
+                problem(mut r, "plugin.wasm: `{shown}` is from calcite_v1 {ABI_MAJOR}.{info.since_minor}, but plugin.toml says api_version {manifest.api_major}.{manifest.api_minor}")
+            }
+            if info.protocol and manifest.protocol.is_empty() {
+                problem(mut r, "plugin.wasm: `{shown}` is protocol-pinned, so plugin.toml needs a `protocol`")
+            }
+            if info.capability >= 0 {
+                let bit = u64.wrap(info.capability)
+                needed |= 1u64 << bit
+                if (declared & (1u64 << bit)) == 0 {
+                    problem(mut r, "plugin.wasm: `{shown}` needs the `{CAPABILITY_NAMES[usize.wrap(bit)]}` capability, which plugin.toml doesn't ask for")
+                }
+            }
+            continue
+        }
+        let runtime = (it.from == "calx" and it.name == "registration") or (it.from == "env" and (it.name == "calx_panic" or it.name == "calx_write" or it.name == "calx_random"))
+        if not runtime or it.kind != KIND_FUNCTION {
+            problem(mut r, "plugin.wasm: imports `{shown}`, which Calcite doesn't provide")
+        }
+    }
+    r.needed = capability_names(needed)
+}
+
+// Names that aren't part of a bundle, or are one of its parts in another case. `layout` has
+// checked every name against `name_problem` and all of them against `names_clash`, so each is
+// plain ASCII and one file where case is ignored.
+fn names(files: List<File>, r: mut Inspection) {
+    for f in files {
+        let lower = f.name.to_lower_root()
+        var part = String()
+        var listed = false
+        for p in PARTS {
+            let folder = p.ends_with("/")
+            if (folder and f.name.starts_with(p)) or f.name == p {
+                listed = true
+            } else if (folder and lower.starts_with(p)) or lower == p {
+                part = String(p)
+            }
+        }
+        if not part.is_empty() {
+            problem(mut r, "files: `{f.name}` is `{part}` in another case")
+        } else if not listed {
+            problem(mut r, "files: `{f.name}` isn't part of a bundle, which holds only plugin.toml, plugin.wasm, native/, src/, data/ and assets/")
+        }
+    }
+}
+
+// The form `calcite --pack-plugin` writes with std.zip's Writer, which every record of an upload
+// must have byte for byte. Only each file's name, method, CRC-32, sizes and compressed bytes are
+// its own; where its records are follows from the files before it.
+// Zip 2.0, as needed to extract and as made by.
+const VERSION: u32 = 20
+// Made by Unix with zip 2.0, so the attributes' top half is a Unix mode.
+const MADE_BY: u32 = 0x0314
+// Only the flag that says the name is UTF-8: no encryption, data descriptor or anything else.
+const FLAGS: u32 = 0x0800
+// 1980-01-01 00:00, the earliest MS-DOS date zip can say, so the same files make the same bytes.
+const DOS_TIME: u32 = 0
+const DOS_DATE: u32 = 33
+// A regular file with mode 0o644.
+const FILE_ATTRIBUTES: u32 = 0x81A40000
+
+// The refusal of an upload that isn't in the form `calcite --pack-plugin` writes, saying `why`.
+fn unpacked(why: String) -> String {
+    return "the upload isn't in the form `calcite --pack-plugin` writes: {why}. Pack the plugin with `calcite --pack-plugin`"
+}
+
+fn put16(out: mut List<u8>, v: u32) {
+    out.push(u8.wrap(v))
+    out.push(u8.wrap(v >> 8))
+}
+
+fn put32(out: mut List<u8>, v: u32) {
+    put16(mut out, v & 0xFFFF)
+    put16(mut out, v >> 16)
+}
+
+// The local header the writer gives a file named `name`, ASCII, with these fields.
+fn local_header(name: String, method: u16, crc: u32, compressed: u32, size: u32) -> List<u8> {
+    var out = List<u8>()
+    put32(mut out, LOCAL)
+    put16(mut out, VERSION)
+    put16(mut out, FLAGS)
+    put16(mut out, u32(method))
+    put16(mut out, DOS_TIME)
+    put16(mut out, DOS_DATE)
+    put32(mut out, crc)
+    put32(mut out, compressed)
+    put32(mut out, size)
+    put16(mut out, u32.wrap(name.len()))
+    put16(mut out, 0)    // no extra field
+    out.extend(name.to_bytes())
+    return out
+}
+
+// The central directory record the writer gives the same, whose local header is at `offset`.
+fn central_record(name: String, method: u16, crc: u32, compressed: u32, size: u32, offset: usize) -> List<u8> {
+    var out = List<u8>()
+    put32(mut out, CENTRAL)
+    put16(mut out, MADE_BY)
+    put16(mut out, VERSION)
+    put16(mut out, FLAGS)
+    put16(mut out, u32(method))
+    put16(mut out, DOS_TIME)
+    put16(mut out, DOS_DATE)
+    put32(mut out, crc)
+    put32(mut out, compressed)
+    put32(mut out, size)
+    put16(mut out, u32.wrap(name.len()))
+    put16(mut out, 0)    // no extra field
+    put16(mut out, 0)    // no comment
+    put16(mut out, 0)    // disk 0
+    put16(mut out, 0)    // no internal attributes
+    put32(mut out, FILE_ATTRIBUTES)
+    put32(mut out, u32.wrap(offset))
+    out.extend(name.to_bytes())
+    return out
+}
+
+// The end record the writer gives `count` records in `size` bytes from `directory`: one disk, no
+// comment.
+fn end_bytes(count: usize, size: usize, directory: usize) -> List<u8> {
+    var out = List<u8>()
+    put32(mut out, END)
+    put16(mut out, 0)    // this disk
+    put16(mut out, 0)    // the central directory's disk
+    put16(mut out, u32.wrap(count))
+    put16(mut out, u32.wrap(count))
+    put32(mut out, u32.wrap(size))
+    put32(mut out, u32.wrap(directory))
+    put16(mut out, 0)    // no comment
+    return out
+}
+
+// The first byte from `at` where `bytes` doesn't hold `want`, or none if it holds all of it.
+fn differs(bytes: List<u8>, at: usize, want: List<u8>) -> usize? {
+    for (i, b) in want.enumerate() {
+        if at + i >= bytes.len() or bytes[at + i] != b {
+            return some(at + i)
+        }
+    }
+    return none
+}
+
+// The end record: the last 22 bytes, as the writer leaves them, right after the central
+// directory.
+//
+// Zip tools look for a Zip64 locator in the 20 bytes before it. With no records, `layout` leaves
+// nothing before it; with any, those bytes are in the last central record, which `layout`
+// compares with the writer's byte for byte. A locator's signature fits there only as that
+// record's local header offset, 117,853,008, under a 16-byte name, whose bytes then give the
+// locator's disk as other than 0 and the Zip64 end record's offset as at least
+// 0x2d2d2d2d2d2d2d2d, past the end of any upload, so no reader finds other records by it.
+// A bundle of that shape is the writer's, and the loader reads it, so it isn't refused here.
+struct End {
+    count: usize
+    directory: usize
+    directory_size: usize
+}
+
+fn end_record(bytes: List<u8>) -> End ! String {
+    let n = bytes.len()
+    if n < 22 or le32(bytes, n - 22) != END {
+        fail unpacked(String("it doesn't end with a zip end record"))
+    }
+    let at = n - 22
+    let count = usize(le16(bytes, at + 10))
+    let directory_size = usize(le32(bytes, at + 12))
+    let directory = usize(le32(bytes, at + 16))
+    if let i = differs(bytes, at, end_bytes(count, directory_size, directory)) {
+        fail unpacked("its end record differs at byte {i}")
+    }
+    if directory > at or directory_size != at - directory {
+        fail unpacked(String("its central directory doesn't end where its end record starts"))
+    }
+    return End { count: count, directory: directory, directory_size: directory_size }
+}
+
+/// Why `bytes` doesn't end with an end record as `calcite --pack-plugin` writes it, right after
+/// its central directory, or none: the first check `inspect_upload` makes, before the records.
+pub fn end_problem(bytes: List<u8>) -> String? {
+    return match end_record(bytes) {
+        ok(_) => none,
+        err(e) => some(e),
+    }
+}
+
+// A file or folder as its central directory record and local header give it: where its data
+// starts, and how many bytes it takes there and inflated.
+struct File {
+    name: String
+    method: u16
+    crc: u32
+    data: usize
+    compressed: usize
+    size: usize
+}
+
+// The files of the upload in `bytes`, whose end record is `end`, checked against the form
+// `calcite --pack-plugin` writes, before anything is inflated, and refused where they differ:
+// - every entry is a file, since the tool writes no folder entries;
+// - each central directory record and each local header is the writer's for its name, method,
+//   CRC-32 and sizes, byte for byte: no extra field, comment, Zip64 field, data descriptor or
+//   other flag, the writer's versions, date and disk, and a regular file's attributes;
+// - the files start at the archive's first byte and follow one another in the central
+//   directory's order, which follows the last of them, and its records fill it exactly;
+// - a file is stored, or deflated to fewer bytes than it has, as the writer leaves it;
+// - every name passes `name_problem`, and all of them `names_clash`.
+// What's left free is each file's name, method, CRC-32, sizes and compressed bytes, which the
+// records' two copies agree on and `read_file` checks against what inflating gives.
+fn layout(bytes: List<u8>, end: End) -> List<File> ! String {
+    let stop = end.directory + end.directory_size
+    var files = List<File>()
+    var all = List<String>()
+    var p = end.directory
+    var next: usize = 0
+    for _ in 0..end.count {
+        if stop - p < 46 or le32(bytes, p) != CENTRAL or usize(le16(bytes, p + 28)) > stop - p - 46 {
+            fail unpacked("its central directory doesn't hold the {end.count} records its end record lists")
+        }
+        let name_len = usize(le16(bytes, p + 28))
+        let name = String.from_utf8(bytes[p + 46..p + 46 + name_len]) else fail String("a name in the upload's central directory isn't UTF-8")
+        if let why = name_problem(name.copy()) {
+            fail "`{escaped(name.copy())}` isn't a name a bundle can have: {why}"
+        }
+        if name.ends_with("/") {
+            fail unpacked("`{name}` is a folder entry, and the tool writes only files")
+        }
+        let method = le16(bytes, p + 10)
+        let crc = le32(bytes, p + 16)
+        let compressed = le32(bytes, p + 20)
+        let size = le32(bytes, p + 24)
+        if let at = differs(bytes, p, central_record(name.copy(), method, crc, compressed, size, next)) {
+            fail unpacked("the central directory record of `{name}` differs at byte {at}")
+        }
+        if method == 0 {
+            if compressed != size {
+                fail unpacked("`{name}` is stored, and its two sizes differ")
+            }
+        } else if method == 8 {
+            if size == 0 or compressed >= size {
+                fail unpacked("`{name}` is deflated to no fewer bytes than it has")
+            }
+        } else {
+            fail unpacked("`{name}` is compressed with method {method}")
+        }
+        if let at = differs(bytes, next, local_header(name.copy(), method, crc, compressed, size)) {
+            fail unpacked("the local header of `{name}` differs at byte {at}")
+        }
+        let data = next + 30 + name_len
+        if data > end.directory or usize(compressed) > end.directory - data {
+            fail unpacked("the data of `{name}` runs into the central directory")
+        }
+        files.push(File { name: name.copy(), method: method, crc: crc, data: data, compressed: usize(compressed), size: usize(size) })
+        all.push(name)
+        next = data + usize(compressed)
+        p += 46 + name_len
+    }
+    if p != stop {
+        fail unpacked("its central directory holds more than the {end.count} records its end record lists")
+    }
+    if next != end.directory {
+        fail unpacked("{end.directory - next} bytes between its last file and its central directory belong to no file")
+    }
+    if let why = names_clash(all) {
+        fail why
+    }
+    return files
+}
+
+// What reading a file gave: its bytes, or why the upload is refused.
+enum Got {
+    Data(List<u8>)
+    Refused(String)
+}
+
+// `f`, read from `bytes` with `contents` under isolate and counted against `left`, the bytes the
+// upload may still have read: past it, refused. Gives no bytes unless `keep`.
+fn read_file(bytes: List<u8>, f: File, keep: bool, left: mut usize) -> List<u8> ! String {
+    if f.compressed > left {
+        fail "the upload's files take more than its {bytes.len()} bytes to read"
+    }
+    left -= f.compressed
+    return match isolate(|| contents(bytes, f, keep)) {
+        ok(Got.Data(b)) => b,
+        ok(Got.Refused(why)) => fail "upload.calcite: `{f.name}` {why}",
+        err(_) => fail "upload.calcite: `{f.name}` can't be read",
+    }
+}
+
+// What `f` holds, read from `bytes` as Calcite reads it, or how it differs from what the writer
+// leaves: a stored file as it is, or a deflate stream that ends where its compressed size does,
+// either reading back as its size and CRC-32 say. `layout` has checked that the method is one of
+// the two and a stored file's sizes agree. Gives no bytes unless `keep`.
+fn contents(bytes: List<u8>, f: File, keep: bool) -> Got {
+    let end = f.data + f.compressed
+    if f.method == 0 {
+        if crc32_range(bytes, f.data, end) != f.crc {
+            return Got.Refused(String("doesn't have the CRC-32 its records give"))
+        }
+        return Got.Data(if keep { bytes[f.data..end] } else { List<u8>() })
+    }
+    var out = List<u8>()
+    out.reserve(f.size)
+    let stop = match decompress_stream(bytes, f.data, end, Format.Raw, f.size, mut out) {
+        ok(s) => s,
+        err(ZlibError.TooLong) => return Got.Refused("inflates to more than the {f.size} bytes its records give"),
+        err(_) => return Got.Refused(String("has broken deflate data")),
+    }
+    if stop != end {
+        return Got.Refused("has {end - stop} bytes after its deflate data, inside its compressed size")
+    }
+    if out.len() != f.size {
+        return Got.Refused("inflates to {out.len()} bytes, and its records give {f.size}")
+    }
+    if crc32(out) != f.crc {
+        return Got.Refused(String("doesn't have the CRC-32 its records give"))
+    }
+    return Got.Data(if keep { out } else { List<u8>() })
+}
+
+fn le16(b: List<u8>, at: usize) -> u16 {
+    return u16.wrap(u32(b[at]) | (u32(b[at + 1]) << 8))
+}
+
+fn le32(b: List<u8>, at: usize) -> u32 {
+    return u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16) | (u32(b[at + 3]) << 24)
+}
+
+fn unread(e: ReadError) -> String {
+    return match e {
+        ReadError.Failed(m) => m.copy(),
+        ReadError.Changed(p) => "{p} changed while it was read",
+        ReadError.TooLarge(p, max) => "{p} is over {max} bytes",
+        ReadError.DuplicateEntry(p, name) => "{p} has `{name}` twice",
+    }
+}
+
+fn native_target(key: String) -> bool {
+    for t in NATIVE_TARGETS {
+        if key == t {
+            return true
+        }
+    }
+    return false
+}

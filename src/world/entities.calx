@@ -39,6 +39,7 @@ import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DEL
 import chat.component.{Component}
 import world.combat.{Blame}
 import server.log.{Entry}
+import std.env.{variable}
 import std.time.{Instant}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource, Landing}
@@ -570,11 +571,305 @@ pub struct LivingTrackState {
 // requeues an entity cancels its old turn without touching another queue.
 struct EntityStore {
     rows: List<Box<Entity?>?> = List<Box<Entity?>?>()
+    cut_len: usize = 0
+    dirty: List<usize> = List<usize>()
     turns: List<usize> = List<usize>()
     cursor: usize = 0
     mail: List<(EntityMail, usize?)> = List<(EntityMail, usize?)>()
     worker: bool = false
     yielded: Box<MobEffect>? = none
+}
+
+// Full deep-copy oracle captured at `begin_tick` when `CALCITE_CHECK_ENTITIES` is on,
+// verifying every remote read, `end_owner`, and `end_tick` against the lazy frozen cut.
+struct EntityOracle {
+    stores: List<List<Box<Entity?>?>>
+    cut_chunks: Map<i64, List<i64>>
+    cut_sections: Map<i64, List<i32>>
+    cut_parts: OpenHashMap<i32, i32>
+}
+
+/// Whether `CALCITE_CHECK_ENTITIES`'s value turns entity cut verification on: unset, empty,
+/// or `"0"` is off; any other value is on.
+pub fn parse_check_entities(raw: String?) -> bool {
+    let text = raw else return false
+    return text != "" and text != "0"
+}
+
+fn check_entities_env() -> bool {
+    return parse_check_entities(variable("CALCITE_CHECK_ENTITIES"))
+}
+
+fn freeze_entity_own(e: own Entity) -> (Entity, Entity) {
+    return match e {
+        Entity.Mob(m) => {
+            let (live, snap) = m.freeze_copy_own()
+            (Entity.Mob(live), Entity.Mob(snap))
+        },
+        Entity.Stand(s) => {
+            var live = s
+            live.living.data.share()
+            live.living.attributes.share()
+            let snap = live.copy()
+            (Entity.Stand(live), Entity.Stand(snap))
+        },
+        other => {
+            let snap = other.copy()
+            (other, snap)
+        },
+    }
+}
+
+fn mark_entity_frozen_in_place(e: mut Entity) {
+    if let Entity.Mob(m) = mut e {
+        m.mark_frozen_in_place()
+    }
+}
+
+fn same_f64_bits(a: f64, b: f64) -> bool {
+    return a.to_bits() == b.to_bits()
+}
+
+fn same_f32_bits(a: f32, b: f32) -> bool {
+    return a.to_bits() == b.to_bits()
+}
+
+fn body_equal_for_check(a: Body, b: Body) -> String? {
+    if a.id != b.id { return some("body.id {a.id} != {b.id}") }
+    if a.uuid != b.uuid { return some("body.uuid mismatch") }
+    if not same_f64_bits(a.x, b.x) or not same_f64_bits(a.y, b.y) or not same_f64_bits(a.z, b.z) {
+        return some("body.pos ({a.x},{a.y},{a.z}) != ({b.x},{b.y},{b.z})")
+    }
+    if not same_f64_bits(a.vx, b.vx) or not same_f64_bits(a.vy, b.vy) or not same_f64_bits(a.vz, b.vz) {
+        return some("body.vel mismatch")
+    }
+    if not same_f32_bits(a.y_rot, b.y_rot) or not same_f32_bits(a.x_rot, b.x_rot) {
+        return some("body.rot mismatch")
+    }
+    if not same_f32_bits(a.width, b.width) or not same_f32_bits(a.height, b.height) or not same_f32_bits(a.eyes, b.eyes) {
+        return some("body.size mismatch")
+    }
+    if a.on_ground != b.on_ground or a.in_water != b.in_water or a.removed != b.removed or a.invulnerable != b.invulnerable {
+        return some("body.flags mismatch")
+    }
+    if a.tick_count != b.tick_count or a.entered != b.entered or a.fire != b.fire or a.frozen() != b.frozen() {
+        return some("body.counters mismatch")
+    }
+    if a.vehicle != b.vehicle or a.passengers != b.passengers {
+        return some("body.riding mismatch")
+    }
+    if a.no_gravity != b.no_gravity or a.no_physics != b.no_physics {
+        return some("body.misc mismatch")
+    }
+    return none
+}
+
+fn living_equal_for_check(a: Living, b: Living) -> String? {
+    if let diff = body_equal_for_check(a.body, b.body) {
+        return some(diff)
+    }
+    if a.kind != b.kind or a.dead != b.dead or a.hurt_time != b.hurt_time or a.death_time != b.death_time or a.invulnerable_time != b.invulnerable_time {
+        return some("living.state mismatch")
+    }
+    if not same_f32_bits(a.health(), b.health()) or not same_f32_bits(a.y_body_rot, b.y_body_rot) or not same_f32_bits(a.y_head_rot, b.y_head_rot) {
+        return some("living.health/rot mismatch")
+    }
+    if a.sleeping != b.sleeping or a.last_player() != b.last_player() {
+        return some("living.sleep/last_player mismatch")
+    }
+    if not a.data.equals_for_check(b.data) {
+        return some("living.data mismatch")
+    }
+    if not a.attributes.equals_for_check(b.attributes) {
+        return some("living.attributes mismatch")
+    }
+    if a.effects.len() != b.effects.len() {
+        return some("living.effects len {a.effects.len()} != {b.effects.len()}")
+    }
+    if a.equipment.len() != b.equipment.len() {
+        return some("living.equipment len")
+    }
+    return none
+}
+
+fn saved_entity_for_check(e: Entity) -> Tag {
+    return match e {
+        Entity.Item(a) => a.saved(),
+        Entity.Orb(a) => a.saved(),
+        Entity.Stand(a) => a.saved(),
+        Entity.Mob(a) => a.saved(),
+        Entity.Arrow(a) => a.saved(),
+        Entity.Thrown(a) => a.saved(),
+        Entity.Cloud(a) => a.saved(),
+        Entity.Crystal(a) => a.saved(),
+        Entity.Eye(a) => a.saved(),
+        Entity.Fireball(a) => a.saved(),
+        Entity.Tnt(a) => a.saved(),
+        Entity.Falling(a) => a.saved(),
+        Entity.Boat(a) => a.saved(),
+        Entity.Cart(a) => a.saved(),
+        Entity.Knot(a) => a.saved(),
+        Entity.Hanging(a) => a.saved(),
+        Entity.Fangs(a) => a.saved(),
+        Entity.Bolt(a) => a.saved(),
+        Entity.Omen(a) => a.saved(),
+        Entity.Prop(a) => a.saved(),
+    }
+}
+
+fn entity_fields_equal_for_check(lazy: Entity, oracle: Entity) -> String? {
+    match lazy {
+        Entity.Mob(a) => {
+            let Entity.Mob(b) = oracle else return some(String("entity variant mismatch"))
+            if let diff = living_equal_for_check(a.living, b.living) {
+                return some("mob: {diff}")
+            }
+            if a.species != b.species or a.category != b.category or a.age != b.age or a.in_love != b.in_love or a.variant != b.variant or a.sound_variant != b.sound_variant {
+                return some("mob.core mismatch")
+            }
+            if a.target != b.target or a.no_ai() != b.no_ai() or a.owner_here != b.owner_here or a.owner_team != b.owner_team or a.vex_owner != b.vex_owner or a.illager_friend != b.illager_friend or a.get_team() != b.get_team() {
+                return some("mob.owner/team mismatch")
+            }
+            if a.school_size != b.school_size or a.villager_xp != b.villager_xp or a.cannot_be_hunted != b.cannot_be_hunted or a.carries_mob != b.carries_mob or a.controlled != b.controlled or a.can_pick_up_loot != b.can_pick_up_loot or a.persistence_required != b.persistence_required or a.no_action_time != b.no_action_time {
+                return some("mob.flags mismatch")
+            }
+            if a.panicking() != b.panicking() or a.goal_panicking() != b.goal_panicking() or a.defended() != b.defended() {
+                return some("mob.frozen_ai panic/defended mismatch")
+            }
+            if a.target_unchecked() != b.target_unchecked() or a.allegiance() != b.allegiance() or a.interaction_target() != b.interaction_target() {
+                return some("mob.frozen_ai target/allegiance/interaction mismatch")
+            }
+            if a.brain_has(MEMORY_HUNTED_RECENTLY) != b.brain_has(MEMORY_HUNTED_RECENTLY) or a.brain_has(MEMORY_HURT_BY) != b.brain_has(MEMORY_HURT_BY) {
+                return some("mob.frozen_ai brain_has mismatch")
+            }
+            if a.path_about() != b.path_about() or a.job_site_dimension() != b.job_site_dimension() or a.job_seen(String()) != b.job_seen(String()) or a.navigating() != b.navigating() {
+                return some("mob.frozen_ai path/job/nav mismatch")
+            }
+            if a.wants_golem_at(a.game_time) != b.wants_golem_at(b.game_time) or a.listener() != b.listener() {
+                return some("mob.frozen_ai golem/listener mismatch")
+            }
+            if a.packed_brain_for_check() != b.packed_brain_for_check() {
+                return some("mob.frozen_ai packed_brain mismatch")
+            }
+            if let da = a.dragon {
+                let db = b.dragon else return some(String("mob.dragon presence mismatch"))
+                if da.parts != db.parts {
+                    return some("mob.dragon.parts mismatch")
+                }
+            } else if b.dragon != none {
+                return some(String("mob.dragon presence mismatch"))
+            }
+            return none
+        },
+        Entity.Stand(a) => {
+            let Entity.Stand(b) = oracle else return some(String("entity variant mismatch"))
+            if let diff = living_equal_for_check(a.living, b.living) { return some("stand: {diff}") }
+            if a.marker() != b.marker() { return some("stand.marker mismatch") }
+            return none
+        },
+        Entity.Item(a) => {
+            let Entity.Item(b) = oracle else return some(String("entity variant mismatch"))
+            if let diff = body_equal_for_check(a.body, b.body) { return some("item: {diff}") }
+            if a.age != b.age or a.pickup_delay != b.pickup_delay or a.target != b.target or a.count() != b.count() { return some("item.state mismatch") }
+            return none
+        },
+        Entity.Orb(a) => {
+            let Entity.Orb(b) = oracle else return some(String("entity variant mismatch"))
+            if let diff = body_equal_for_check(a.body, b.body) { return some("orb: {diff}") }
+            if a.value != b.value or a.age != b.age { return some("orb.state mismatch") }
+            return none
+        },
+        Entity.Arrow(a) => {
+            let Entity.Arrow(b) = oracle else return some(String("entity variant mismatch"))
+            if let diff = body_equal_for_check(a.body, b.body) { return some("arrow: {diff}") }
+            if a.owner != b.owner or a.in_ground() != b.in_ground() or a.pickup != b.pickup { return some("arrow.state mismatch") }
+            return none
+        },
+        Entity.Thrown(a) => {
+            let Entity.Thrown(b) = oracle else return some(String("entity variant mismatch"))
+            if let diff = body_equal_for_check(a.body, b.body) { return some("thrown: {diff}") }
+            if a.owner != b.owner { return some("thrown.state mismatch") }
+            return none
+        },
+        Entity.Cloud(a) => {
+            let Entity.Cloud(b) = oracle else return some(String("entity variant mismatch"))
+            if let diff = body_equal_for_check(a.body, b.body) { return some("cloud: {diff}") }
+            if a.duration != b.duration or a.owner != b.owner { return some("cloud.state mismatch") }
+            return none
+        },
+        Entity.Crystal(a) => {
+            let Entity.Crystal(b) = oracle else return some(String("entity variant mismatch"))
+            return body_equal_for_check(a.body, b.body)
+        },
+        Entity.Eye(a) => {
+            let Entity.Eye(b) = oracle else return some(String("entity variant mismatch"))
+            return body_equal_for_check(a.body, b.body)
+        },
+        Entity.Fireball(a) => {
+            let Entity.Fireball(b) = oracle else return some(String("entity variant mismatch"))
+            if let diff = body_equal_for_check(a.body, b.body) { return some("fireball: {diff}") }
+            if a.kind != b.kind or a.no_deflect != b.no_deflect or a.owner != b.owner { return some("fireball.state mismatch") }
+            return none
+        },
+        Entity.Tnt(a) => {
+            let Entity.Tnt(b) = oracle else return some(String("entity variant mismatch"))
+            if let diff = body_equal_for_check(a.body, b.body) { return some("tnt: {diff}") }
+            if a.fuse() != b.fuse() { return some("tnt.fuse mismatch") }
+            return none
+        },
+        Entity.Falling(a) => {
+            let Entity.Falling(b) = oracle else return some(String("entity variant mismatch"))
+            if let diff = body_equal_for_check(a.body, b.body) { return some("falling: {diff}") }
+            if a.time != b.time or a.block != b.block { return some("falling.state mismatch") }
+            return none
+        },
+        Entity.Boat(a) => {
+            let Entity.Boat(b) = oracle else return some(String("entity variant mismatch"))
+            if let diff = body_equal_for_check(a.body, b.body) { return some("boat: {diff}") }
+            if a.kind != b.kind { return some("boat.kind mismatch") }
+            return none
+        },
+        Entity.Cart(a) => {
+            let Entity.Cart(b) = oracle else return some(String("entity variant mismatch"))
+            if let diff = body_equal_for_check(a.body, b.body) { return some("cart: {diff}") }
+            if a.kind != b.kind { return some("cart.kind mismatch") }
+            return none
+        },
+        Entity.Knot(a) => {
+            let Entity.Knot(b) = oracle else return some(String("entity variant mismatch"))
+            return body_equal_for_check(a.body, b.body)
+        },
+        Entity.Fangs(a) => {
+            let Entity.Fangs(b) = oracle else return some(String("entity variant mismatch"))
+            return body_equal_for_check(a.body, b.body)
+        },
+        Entity.Bolt(a) => {
+            let Entity.Bolt(b) = oracle else return some(String("entity variant mismatch"))
+            return body_equal_for_check(a.body, b.body)
+        },
+        Entity.Omen(a) => {
+            let Entity.Omen(b) = oracle else return some(String("entity variant mismatch"))
+            return body_equal_for_check(a.body, b.body)
+        },
+        Entity.Hanging(a) => {
+            let Entity.Hanging(b) = oracle else return some(String("entity variant mismatch"))
+            return body_equal_for_check(a.body, b.body)
+        },
+        Entity.Prop(a) => {
+            let Entity.Prop(b) = oracle else return some(String("entity variant mismatch"))
+            return body_equal_for_check(a.body, b.body)
+        },
+    }
+}
+
+fn entity_equal_for_check(lazy: Entity, oracle: Entity) -> String? {
+    if let diff = entity_fields_equal_for_check(lazy, oracle) {
+        return some(diff)
+    }
+    if saved_entity_for_check(lazy) != saved_entity_for_check(oracle) {
+        return some(String("entity.saved NBT mismatch"))
+    }
+    return none
 }
 
 struct MobEffect {
@@ -784,6 +1079,10 @@ pub struct MobSight {
     /// Its shared flags, `DATA_SHARED_FLAGS_ID`.
     pub shared: i32
     pub no_ai: bool
+    /// Whether it's a tame animal or a horse with an owner, `OwnableEntity.getOwnerReference`, and
+    /// whether its type has an attack damage, `Mob.strikes` (CAL-1799).
+    pub owned: bool
+    pub strikes: bool
 }
 
 fn sight_of(m: Mob) -> MobSight {
@@ -794,6 +1093,7 @@ fn sight_of(m: Mob) -> MobSight {
         yaw: m.living.body.y_rot, pitch: m.living.body.x_rot, health: m.living.health(),
         on_ground: m.living.body.on_ground, on_fire: m.living.on_fire(),
         shared: i32(m.living.data.byte(SHARED_FLAGS)), no_ai: m.no_ai(),
+        owned: m.pet_owner() != none, strikes: m.strikes(),
     }
 }
 
@@ -859,9 +1159,20 @@ pub struct Entities {
     // Each chunk's sections that have something in them, by `ChunkPos.pack`.
     chunk_sections: Map<i64, List<i64>> = Map<i64, List<i64>>()
     // A crossing projectile queries nonlocal rows at their sections at the cut.
-    cut_sections: Map<i64, List<i32>> = Map<i64, List<i32>>()
+    // Sparse overlays record only sections/chunks mutated during a split tick.
+    cut_active: bool = false
+    cut_sections_saved: Map<i64, List<i32>?> = Map<i64, List<i32>?>()
     left_section: Set<i32> = Set<i32>()
-    cut_chunks: Map<i64, List<i64>> = Map<i64, List<i64>>()
+    cut_chunks_saved: Map<i64, List<i64>?> = Map<i64, List<i64>?>()
+    /// Whether `CALCITE_CHECK_ENTITIES` verification against a deep-copy oracle is enabled.
+    pub check_entities: bool = false
+    check_entities_init: bool = false
+    oracle: Box<EntityOracle>? = none
+    /// Test-only switches for single-barrier negative controls, live-remote control, and eager-copy reference mode.
+    pub debug_skip_row_barrier_id: i32? = none
+    pub debug_skip_section_barrier_once: bool = false
+    pub debug_force_live_remote: bool = false
+    pub debug_eager_cut: bool = false
     /// With the rescue journal, the chunks an entity came into or went out of since it last took
     /// them, so the chunks an entity moves between are journaled together (CAL-1040).
     pub journaling: bool = false
@@ -891,8 +1202,10 @@ pub struct Entities {
     llama_ids: List<i32> = List<i32>()
     pearl_ids: List<i32> = List<i32>()
     mob_ids: List<i32> = List<i32>()
-    /// Whether `refresh_entity_place` must refresh because a Cart or Cat was removed or initial state is pending.
+    /// Whether `refresh_entity_place` must refresh because a Cart or Cat was added, removed, or mutated.
     pub place_dirty: bool = true
+    /// Monotonic generation bumped whenever an Item, Minecart, Boat, or chunk accessibility changes.
+    pub hopper_gen: u64 = 1
     any_riders: bool = false
     // When each entity and player here came, by ID, counted up as they came, as vanilla's
     // `EntityLookup` keeps them in the order they were added, which selectors go through
@@ -964,8 +1277,12 @@ pub struct Entities {
     pub frozen: bool = false
     /// The species whose AI a plugin's `mob_ai` replaces this tick, none mostly. Their mobs tick
     /// on the server's thread, where its `act` runs as each turn begins, and follow its orders in
-    /// place of their goals. Set by the server before each tick (CAL-1568).
-    pub mob_claims: List<i32> = List<i32>()
+    /// place of their goals. Set by the server before each tick (CAL-1568). Each with the handle
+    /// of its claim, which another plugin taking the type over changes (CAL-1799).
+    pub mob_claims: Map<i32, u64> = Map<i32, u64>()
+    /// The plugin host whose claims `mob_claims` are, by the server's count of hosts, as a
+    /// claim's handle names a plugin only in its own host (CAL-1799).
+    pub mob_claims_host: u64 = 0
     /// With `--crash-test entity=NAME`, the custom name of an entity that panics as its tick
     /// begins, for the crash rig (CAL-1045).
     pub crash_test: String? = none
@@ -1307,22 +1624,244 @@ pub struct Entities {
 }
 
 impl Entities {
+    fn check_frozen_row_at(self, store: usize, k: usize, off: usize, site: str) {
+        let oracle = self.oracle else return
+        let expected_exists = off < oracle.value.stores[k].len()
+        if not expected_exists {
+            if off < self.stores[store].rows.len() and self.stores[store].rows[off] != none {
+                panic("CALCITE_CHECK_ENTITIES ({site}): store {k} off {off} expected none (spawned mid-tick), got some")
+            }
+            return
+        }
+        if let lazy_bx = self.stores[store].rows[off] {
+            if let oracle_bx = oracle.value.stores[k][off] {
+                if let diff = entity_equal_for_check(lazy_bx.value!, oracle_bx.value!) {
+                    panic("CALCITE_CHECK_ENTITIES ({site}): store {k} off {off} mismatch: {diff}")
+                }
+            } else {
+                panic("CALCITE_CHECK_ENTITIES ({site}): store {k} off {off} expected none, got some")
+            }
+        } else if oracle.value.stores[k][off] != none {
+            panic("CALCITE_CHECK_ENTITIES ({site}): store {k} off {off} expected some, got none")
+        }
+    }
+
+    fn frozen_store_for(self, k: usize, off: usize, site: str) -> usize {
+        if self.debug_force_live_remote {
+            self.check_frozen_row_at(k, k, off, site)
+            return k
+        }
+        let chosen = if off >= self.stores[k].cut_len {
+            self.width + k
+        } else if off < self.stores[self.width + k].rows.len() and self.stores[self.width + k].rows[off] != none {
+            self.width + k
+        } else {
+            k
+        }
+        self.check_frozen_row_at(chosen, k, off, site)
+        return chosen
+    }
+
+    fn ensure_frozen_slot(mut self, k: usize, off: usize) {
+        if not self.cut_active {
+            return
+        }
+        if off >= self.stores[k].cut_len {
+            return
+        }
+        if self.stores[self.width + k].rows[off] != none {
+            return
+        }
+        if let skip_id = self.debug_skip_row_barrier_id {
+            let hit = match self.stores[k].rows[off] {
+                some(live_ref) => id_of(live_ref.value!) == skip_id,
+                none => false,
+            }
+            if hit {
+                self.debug_skip_row_barrier_id = none
+                return
+            }
+        }
+        let live_bx = self.stores[k].rows[off].take() else return
+        let (live_e, snap_e) = freeze_entity_own(unbox_entity(live_bx))
+        self.stores[k].rows[off] = some(box_entity(live_e))
+        self.stores[self.width + k].rows[off] = some(box_entity(snap_e))
+        self.stores[k].dirty.push(off)
+    }
+
+    fn ensure_frozen_handle(mut self, i: usize) {
+        if self.cut_active {
+            let k = self.home[i]
+            let off = self.offset[i]
+            self.ensure_frozen_slot(k, off)
+        }
+    }
+
+    fn take_live_row(mut self, i: usize) -> Box<Entity?>? {
+        let k = self.home[i]
+        let off = self.offset[i]
+        if self.cut_active {
+            self.ensure_frozen_slot(k, off)
+        }
+        return self.stores[k].rows[off].take()
+    }
+
+    fn save_cut_section(mut self, key: i64) {
+        if not self.cut_active {
+            return
+        }
+        if self.debug_skip_section_barrier_once {
+            self.debug_skip_section_barrier_once = false
+            return
+        }
+        if not self.cut_sections_saved.contains(key) {
+            let prev: List<i32>? = if let existing = self.sections.find(key) { some(existing.copy()) } else { none }
+            self.cut_sections_saved.insert(key, prev)
+        }
+    }
+
+    fn save_cut_chunk(mut self, k: i64) {
+        if not self.cut_active {
+            return
+        }
+        if not self.cut_chunks_saved.contains(k) {
+            let prev: List<i64>? = if let existing = self.chunk_sections.find(k) { some(existing.copy()) } else { none }
+            self.cut_chunks_saved.insert(k, prev)
+        }
+    }
+
+    fn cut_chunk_list(self, ck: i64, site: str) -> List<i64>? {
+        let got: List<i64>? = if let saved = self.cut_chunks_saved.find(ck) {
+            saved.copy()
+        } else if let cur = self.chunk_sections.find(ck) {
+            some(cur.copy())
+        } else {
+            none
+        }
+        if let oracle = self.oracle {
+            let want: List<i64>? = if let cur = oracle.value.cut_chunks.find(ck) { some(cur.copy()) } else { none }
+            if got != want {
+                panic("CALCITE_CHECK_ENTITIES ({site}): cut_chunks mismatch at chunk {ck}")
+            }
+        }
+        return got
+    }
+
+    fn cut_section_list(self, key: i64, site: str) -> List<i32>? {
+        let got: List<i32>? = if let saved = self.cut_sections_saved.find(key) {
+            saved.copy()
+        } else if let cur = self.sections.find(key) {
+            some(cur.copy())
+        } else {
+            none
+        }
+        if let oracle = self.oracle {
+            let want: List<i32>? = if let cur = oracle.value.cut_sections.find(key) { some(cur.copy()) } else { none }
+            if got != want {
+                panic("CALCITE_CHECK_ENTITIES ({site}): cut_sections mismatch at section {key}")
+            }
+        }
+        return got
+    }
+
+    fn verify_oracle(self, phase: str) {
+        let oracle = self.oracle else return
+        for k in 0..self.width {
+            let cut_len = self.stores[k].cut_len
+            if cut_len != oracle.value.stores[k].len() {
+                panic("CALCITE_CHECK_ENTITIES ({phase}): store {k} cut_len {cut_len} != oracle len {oracle.value.stores[k].len()}")
+            }
+            for off in 0..self.stores[k].rows.len() {
+                let store = self.frozen_store_for(k, off, phase)
+                if off < cut_len and store == self.width + k {
+                    if let bx = self.stores[store].rows[off] {
+                        if let Entity.Mob(m) = bx.value! {
+                            if not self.debug_eager_cut and not m.is_frozen_cut() {
+                                panic("CALCITE_CHECK_ENTITIES ({phase}): store {k} off {off} frozen mob missing frozen_ai tag")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (ck, _) in oracle.value.cut_chunks {
+            _ = self.cut_chunk_list(ck, phase)
+        }
+        for (ck, _) in self.cut_chunks_saved {
+            _ = self.cut_chunk_list(ck, phase)
+        }
+        for (ck, _) in self.chunk_sections {
+            _ = self.cut_chunk_list(ck, phase)
+        }
+        for (key, _) in oracle.value.cut_sections {
+            _ = self.cut_section_list(key, phase)
+        }
+        for (key, _) in self.cut_sections_saved {
+            _ = self.cut_section_list(key, phase)
+        }
+        for (key, _) in self.sections {
+            _ = self.cut_section_list(key, phase)
+        }
+        if let cut = self.cut_parts {
+            if cut.value.original.len() != oracle.value.cut_parts.len() {
+                panic("CALCITE_CHECK_ENTITIES ({phase}): cut_parts len mismatch")
+            }
+            for (pid, owner) in oracle.value.cut_parts {
+                if cut.value.original.get(pid) != some(owner) {
+                    panic("CALCITE_CHECK_ENTITIES ({phase}): cut_parts mismatch for part {pid}")
+                }
+            }
+        }
+        for (_, pair) in self.at.departed {
+            let (owner, idx) = pair
+            let off = self.offset[idx]
+            if off >= self.stores[owner].cut_len {
+                panic("CALCITE_CHECK_ENTITIES ({phase}): departed handle {idx} has off {off} >= cut_len")
+            }
+            _ = self.frozen_store_for(owner, off, phase)
+        }
+    }
+
     // Only the owner reads its live rows during simulation. The coordinator
     // (commands, saves, tracking) runs between turns and sees committed state.
     fn source(self, i: usize) -> usize {
         let k = self.home[i]
         if not self.commanding and ((self.at.reader != none and self.running != some(k)) or self.shot_cause == some(i)) {
-            return self.width + k
+            return self.frozen_store_for(k, self.offset[i], "source")
         }
         return k
     }
 
-    fn read_cut(mut self, k: usize) {
+    pub fn set_check_entities(mut self, on: bool) {
+        self.check_entities = on
+        self.check_entities_init = true
+    }
+
+    pub fn dirty_cut_count(self) -> usize {
+        var total: usize = 0
+        for k in 0..self.width {
+            total += self.stores[k].dirty.len()
+        }
+        return total
+    }
+
+    pub fn read_cut(mut self, k: usize) {
         self.at.reader = some(k)
     }
 
-    fn close_cut(mut self) {
+    pub fn close_cut(mut self) {
         self.at.reader = none
+    }
+
+    pub fn found_in_cut(self, b: Aabb, except: i32, kinds: i32) -> List<i32> {
+        return self.found_in(b, except, kinds, true)
+    }
+
+    pub fn parts_in_cut(self, b: Aabb, except: i32) -> usize {
+        if let cut = self.cut_parts {
+            return self.parts_in(cut.value.original, b, except).len()
+        }
+        return self.parts_in(self.part_ids, b, except).len()
     }
 
     // Shown effects run after tick_next closes its reader. Reopen the same
@@ -1400,7 +1939,8 @@ impl Entities {
             return if player.home != sender { some(player.uuid) } else { none }
         }
         let i = self.remote_row(id) else return none
-        let row = self.stores[self.width + self.home[i]].rows[self.offset[i]] else return none
+        let store = self.frozen_store_for(self.home[i], self.offset[i], "remote_impact")
+        let row = self.stores[store].rows[self.offset[i]] else return none
         return some(uuid_of_entity(row.value!))
     }
 
@@ -1426,7 +1966,7 @@ impl Entities {
     pub fn can_redirect(self, id: i32) -> bool {
         let remote = self.remote_row(id)
         let i = remote ?? self.at.get(id) else return false
-        let store = if remote != none { self.width + self.home[i] } else { self.source(i) }
+        let store = if remote != none { self.frozen_store_for(self.home[i], self.offset[i], "can_redirect") } else { self.source(i) }
         let row = self.stores[store].rows[self.offset[i]] else return false
         if let Entity.Fireball(b) = row.value! {
             if b.kind == WIND_CHARGE and b.no_deflect > 0 {
@@ -1590,6 +2130,9 @@ impl Entities {
     // At a barrier the entire group directory is settled before any live
     // box moves. Neither a split nor a merge changes insertion or tick order.
     pub fn migrate(mut self, homes: Map<i32, usize>, size: usize) {
+        if self.cut_active {
+            panic("Entities.migrate called during an active tick cut")
+        }
         var next = List<EntityStore>()
         for _ in 0..size {
             next.push(EntityStore())
@@ -1617,6 +2160,9 @@ impl Entities {
     // New entities initially arrive in the coordinator's store. Admit them
     // before the cut without moving existing residents on a mid-tick teleport.
     pub fn admit(mut self, id: i32, k: usize) {
+        if self.cut_active {
+            panic("Entities.admit called during an active tick cut")
+        }
         let i = self.at.get(id) else return
         if self.home[i] == k {
             return
@@ -1636,6 +2182,9 @@ impl Entities {
     pub fn end_owner(mut self) {
         let k = self.running.take() else return
         self.stores[k].cursor = self.cursor
+        if self.oracle != none {
+            self.verify_oracle("end_owner")
+        }
     }
 
     pub fn worker_head<B: EntityTicking>(self, before: u64, blocks: B) -> bool {
@@ -1650,7 +2199,7 @@ impl Entities {
         let row = self.stores[self.home[i]].rows[self.offset[i]] else return false
         let Entity.Mob(a) = row.value else return false
         // A plugin's `act` for a claimed mob runs on the server's thread (CAL-1568).
-        if not self.mob_claims.is_empty() and self.mob_claims.contains(a.species) {
+        if a.ai_claimed {
             return false
         }
         let pos = ChunkPos.containing(a.living.body.x, a.living.body.z)
@@ -1669,7 +2218,7 @@ impl Entities {
         let id = self.scheduled(self.cursor)!
         self.cursor += 1
         let i = self.at[id]
-        var row = self.stores[k].rows[self.offset[i]].take()!
+        var row = self.take_live_row(i)!
         if let Entity.Mob(a) = mut row.value {
             if self.prepare_mob(mut a, true, false, lf, f, blocks, items, players) != none {
                 panic("unready mob turn")
@@ -1709,7 +2258,15 @@ impl Entities {
     }
 
     pub fn publish_turn(mut self, k: usize, i: usize, ctx: mut Entities, sample: (i32, i32, i32)?, elapsed: u64) {
-        self.stores[k].rows[self.offset[i]] = ctx.stores[0].rows.pop()!
+        let row = ctx.stores[0].rows.pop()!
+        if let bx = row {
+            if let Entity.Mob(m) = bx.value {
+                if m.species == CAT {
+                    self.place_dirty = true
+                }
+            }
+        }
+        self.stores[k].rows[self.offset[i]] = row
         var effect = ctx.stores[0].yielded.take()!
         effect.value.at = i
         if let info = sample {
@@ -1797,6 +2354,15 @@ impl Entities {
         }
         var out = List<(i32, i32, i32, u64)>()
         if any {
+            if self.cut_active {
+                for k in 0..prefixes.len() {
+                    for (off, ticks) in prefixes[k] {
+                        if ticks {
+                            self.ensure_frozen_slot(k, off)
+                        }
+                    }
+                }
+            }
             var timings = List<List<(i32, u64)>>()
             for _ in prefixes {
                 timings.push(List<(i32, u64)>())
@@ -1906,7 +2472,7 @@ impl Entities {
             return false
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return false
+        let taken_bx = self.take_live_row(i) else return false
         let taken = unbox_entity(taken_bx)
         var rides = false
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match taken {
@@ -1932,7 +2498,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         var at: (f64, f64, f64)? = none
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match taken {
@@ -2886,7 +3452,7 @@ impl Entities {
             return out
         }
         let i = self.at[id]
-        let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return out
+        let e_bx = self.take_live_row(i) else return out
         let e = unbox_entity(e_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match e {
             Entity.Mob(m) => {
@@ -2911,7 +3477,7 @@ impl Entities {
             return
         }
         let i = self.at[id]
-        let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let e_bx = self.take_live_row(i) else return
         let e = unbox_entity(e_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match e {
             Entity.Mob(m) => {
@@ -3141,7 +3707,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Cart(c) => {
@@ -3166,6 +3732,8 @@ impl Entities {
         let key = section_key(c.body.x, c.body.y, c.body.z)
         let removed = c.body.removed
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Cart(c)))
+        self.place_dirty = true
+        self.hopper_gen += 1
         if removed {
             self.remove(id)
         } else {
@@ -3391,6 +3959,7 @@ impl Entities {
     }
 
     pub fn set_accessible(mut self, k: i64, open: bool) {
+        let had_set = self.accessible != none
         var known = self.accessible.take() ?? OpenHashSet<i64>()
         let was = known.contains(k)
         if open {
@@ -3399,6 +3968,9 @@ impl Entities {
             known.remove(k)
         }
         self.accessible = some(known)
+        if not had_set or open != was {
+            self.hopper_gen += 1
+        }
         if open and not was {
             for id in self.in_chunk(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }) {
                 if id >= 0 and self.arrival.contains(id) {
@@ -3772,7 +4344,7 @@ impl Entities {
         if self.source(i) != self.home[i] {
             return
         }
-        var taken = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        var taken = self.take_live_row(i) else return
         match taken.value.take() {
             some(Entity.Mob(m)) => {
                 var given = m
@@ -3784,14 +4356,66 @@ impl Entities {
         self.stores[self.home[i]].rows[self.offset[i]] = some(taken)
     }
 
-    /// Whether `id` is a mob of a species a plugin's `mob_ai` claimed this tick (CAL-1568).
+    /// Sets the species plugins' `mob_ai` claim from now, `claims`, each with its claim's handle
+    /// in the plugin host `host`, between ticks (CAL-1799). Each mob of a species claimed before
+    /// and not now, or now by another claim or host, lets go of the target its plugin gave it.
+    /// Each mob of a species whose claim began, ended or passed on is marked claimed or not,
+    /// `ai_claimed`, so it's right before the tick reads anything of it.
+    pub fn claim_mobs(mut self, claims: List<(i32, u64)>, host: u64) {
+        let rehosted = host != self.mob_claims_host
+        var same = not rehosted and claims.len() == self.mob_claims.len()
+        for (s, handle) in claims {
+            if self.mob_claims.get(s) != some(handle) { same = false }
+        }
+        if same {
+            return
+        }
+        var next = Map<i32, u64>()
+        for (s, handle) in claims {
+            next.insert(s, handle)
+        }
+        // Each species whose claim changed, and whether its claim ended or passed on.
+        var changed = Map<i32, bool>()
+        for (s, handle) in self.mob_claims {
+            if rehosted or next.get(s) != some(handle) { changed.insert(s, true) }
+        }
+        for (s, _) in next {
+            if not self.mob_claims.contains(s) { changed.insert(s, false) }
+        }
+        self.mob_claims = next
+        self.mob_claims_host = host
+        var ids = List<i32>()
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(m) = e.value else continue
+            if changed.contains(m.species) { ids.push(m.living.body.id) }
+        }
+        for id in ids {
+            if let lent = self.lend_mob(id) {
+                var m = lent
+                if changed.get(m.species) == some(true) {
+                    m.unclaim()
+                }
+                m.ai_claimed = self.mob_claims.contains(m.species)
+                self.give_back_mob(m)
+            }
+        }
+    }
+
+    /// Whether the claim of `handle` on the species `s` is the one the level holds this tick
+    /// (CAL-1799).
+    pub fn holds_claim(self, s: i32, handle: u64) -> bool {
+        return self.mob_claims.get(s) == some(handle)
+    }
+
+    /// Whether `id` is a mob of a species a plugin's `mob_ai` claims this tick (CAL-1568).
     pub fn ai_claimed(self, id: i32) -> bool {
         if self.mob_claims.is_empty() or not self.at.contains(id) {
             return false
         }
         let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
         let Entity.Mob(m) = slot.value else return false
-        return self.mob_claims.contains(m.species)
+        return m.ai_claimed
     }
 
     /// What the mob `id` wears and holds, in `EquipmentSlot`'s order, copied without the rest of
@@ -3985,6 +4609,7 @@ impl Entities {
     /// CAL-1419).
     pub fn seat_made(mut self, rider: i32, vehicle: i32) {
         let i = self.at.get(vehicle) else return
+        self.ensure_frozen_handle(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let e = mut bx.value {
                 match mut e {
@@ -4211,6 +4836,9 @@ impl Entities {
         if self.illager_friends != none {
             mob.illager_friend = some(self.is_illager_friend_mob(mob.species))
         }
+        // A plugin's claim on its type holds from the moment it's here, before its first turn, for
+        // what it deals and what it's dealt too (CAL-1799).
+        mob.ai_claimed = not self.mob_claims.is_empty() and self.mob_claims.contains(mob.species)
         let id = mob.living.body.id
         let key = section_key(mob.living.body.x, mob.living.body.y, mob.living.body.z)
         self.put_new(id, key, Entity.Mob(mob))
@@ -4375,7 +5003,7 @@ impl Entities {
             return
         }
         let i = self.at[id]
-        let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let e_bx = self.take_live_row(i) else return
         let e = unbox_entity(e_bx)
         // A living entity's 8 seconds as its burning time makes them (CAL-490).
         let lit = match e {
@@ -4423,7 +5051,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Bolt(p) => return some(p),
@@ -4469,7 +5097,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Omen(p) => return some(p),
@@ -4517,7 +5145,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Prop(p) => return some(p),
@@ -4560,7 +5188,7 @@ impl Entities {
     pub fn snap_at(mut self, id: i32, x: f64, y: f64, z: f64) {
         if self.at.contains(id) {
             let i = self.at[id]
-            if let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() {
+            if let taken_bx = self.take_live_row(i) {
                 let taken = unbox_entity(taken_bx)
                 match taken {
                     Entity.Hanging(h) => {
@@ -4624,7 +5252,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Fangs(p) => return some(p),
@@ -4713,7 +5341,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let e_bx = self.take_live_row(i) else return none
         let e = unbox_entity(e_bx)
         match e {
             Entity.Hanging(h) => return some(h),
@@ -4811,7 +5439,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Knot(k) => return some(k),
@@ -4854,7 +5482,7 @@ impl Entities {
         }
         let h = self.knot_hold(knot) else return
         let i = self.at[mob]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let taken_bx = self.take_live_row(i) else return
         let taken = unbox_entity(taken_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match taken {
             Entity.Mob(m) => {
@@ -4913,6 +5541,15 @@ impl Entities {
         }
         if is_cat and not self.cat_ids.contains(id) {
             self.cat_ids.push(id)
+        }
+        if is_cat or is_cart {
+            self.place_dirty = true
+        }
+        match e {
+            Entity.Item(_) => self.hopper_gen += 1,
+            Entity.Cart(_) => self.hopper_gen += 1,
+            Entity.Boat(_) => self.hopper_gen += 1,
+            _ => {},
         }
         if is_chicken and not self.chicken_ids.contains(id) {
             self.chicken_ids.push(id)
@@ -4974,7 +5611,7 @@ impl Entities {
         self.home.push(k)
         self.offset.push(self.stores[k].rows.len())
         self.stores[k].rows.push(some(box_entity(e)))
-        if self.stores.len() > self.width {
+        if self.cut_active {
             self.stores[self.width + k].rows.push(none)
         }
         self.track_parts(place, id, true)
@@ -4999,7 +5636,7 @@ impl Entities {
         if not dragon {
             return
         }
-        if self.stores.len() > self.width {
+        if self.cut_active {
             if self.cut_parts == none {
                 self.cut_parts = some(Box(PartCut { original: self.part_ids.copy() }))
             }
@@ -5053,7 +5690,7 @@ impl Entities {
         self.tick_place.insert(id, self.tick_list.len())
         self.tick_list.push(some(id))
         let i = self.at[id]
-        if let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() {
+        if let e_bx = self.take_live_row(i) {
             let e = unbox_entity(e_bx)
             self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(with_entered(e, entered)))
         }
@@ -5173,6 +5810,9 @@ impl Entities {
         if self.cat_ids.contains(id) or self.cart_ids.contains(id) {
             self.place_dirty = true
         }
+        if self.is_hopper_entity_at(i) {
+            self.hopper_gen += 1
+        }
         if self.collider_ids.contains(id) {
             var kept_colliders = List<i32>()
             for c in self.collider_ids {
@@ -5267,16 +5907,30 @@ impl Entities {
         }
         self.track_parts(i, id, false)
         let gone_uuid: (i64, i64)? = if let eb = self.stores[self.source(i)].rows[self.offset[i]] { some(body_of(eb.value!).uuid) } else { none }
+        let k = self.home[i]
+        let off = self.offset[i]
+        let existed_at_cut = self.cut_active and off < self.stores[k].cut_len and (self.stores[self.width + k].rows[off] != none or self.stores[k].rows[off] != none)
         if let u = gone_uuid {
             if self.by_uuid.get(u) == some(id) {
                 _ = self.by_uuid.remove(u)
             }
-            if self.stores.len() > self.width and self.stores[self.width + self.home[i]].rows[self.offset[i]] != none {
-                self.at.departed.insert(id, (self.home[i], i))
+            if existed_at_cut {
+                self.at.departed.insert(id, (k, i))
                 self.at.departed_uuid.insert(u, (id, i))
             }
         }
-        self.stores[self.home[i]].rows[self.offset[i]] = none
+        if existed_at_cut and self.stores[self.width + k].rows[off] == none {
+            if let removed_bx = self.stores[k].rows[off].take() {
+                var moved = removed_bx
+                if let e = mut moved.value {
+                    mark_entity_frozen_in_place(mut e)
+                }
+                self.stores[self.width + k].rows[off] = some(moved)
+                self.stores[k].dirty.push(off)
+            }
+        } else {
+            self.stores[k].rows[off] = none
+        }
         _ = self.at.live.remove(id)
         _ = self.arrival.remove(id)
         self.empty += 1
@@ -5361,27 +6015,29 @@ impl Entities {
     // that went is where it went; a player gone from the server where this one last found them.
     fn hurt_by_went(self, a: Mob, lf: LivingFacts, players: List<Follower>) -> List<Near> {
         var out = List<Near>()
-        let b = a.brain else return out
-        var wanted = List<i32>()
-        if let w = b.entity(MEMORY_HURT_BY_ENTITY) {
-            wanted.push(w)
-        }
-        if let p = b.entity(MEMORY_NEAREST_VISIBLE_PLAYER) {
-            if not wanted.contains(p) {
-                wanted.push(p)
+        let wanted = a.with_live_brain(|b| {
+            var ids = List<i32>()
+            if let w = b.entity(MEMORY_HURT_BY_ENTITY) {
+                ids.push(w)
             }
-        }
-        // `NearestVisibleLivingEntities` holds direct `LivingEntity` references (and caches
-        // `lineOfSightTest` per entity) until `NearestLivingEntitySensor` next refreshes, so a
-        // player who just disconnected or changed dimension remains in `nearbyEntities` (CAL-1528).
-        for id in b.entities(MEMORY_NEAREST_LIVING_ENTITIES) {
-            if self.at.contains(id) {
-                continue
+            if let p = b.entity(MEMORY_NEAREST_VISIBLE_PLAYER) {
+                if not ids.contains(p) {
+                    ids.push(p)
+                }
             }
-            if not wanted.contains(id) {
-                wanted.push(id)
+            // `NearestVisibleLivingEntities` holds direct `LivingEntity` references (and caches
+            // `lineOfSightTest` per entity) until `NearestLivingEntitySensor` next refreshes, so a
+            // player who just disconnected or changed dimension remains in `nearbyEntities` (CAL-1528).
+            for id in b.entities(MEMORY_NEAREST_LIVING_ENTITIES) {
+                if self.at.contains(id) {
+                    continue
+                }
+                if not ids.contains(id) {
+                    ids.push(id)
+                }
             }
-        }
+            ids
+        }) ?? List<i32>()
         if wanted.is_empty() {
             return out
         }
@@ -5491,7 +6147,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Item(e) => return some(e),
@@ -5512,6 +6168,7 @@ impl Entities {
         let key = section_key(e.body.x, e.body.y, e.body.z)
         let removed = e.body.removed
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Item(e)))
+        self.hopper_gen += 1
         if not removed {
             self.move_section(id, key)
         }
@@ -5523,7 +6180,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Orb(o) => return some(o),
@@ -5555,7 +6212,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Stand(a) => return some(a),
@@ -5590,7 +6247,7 @@ impl Entities {
         if self.source(i) != self.home[i] {
             return none
         }
-        var taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        var taken_bx = self.take_live_row(i) else return none
         match taken_bx.value.take() {
             some(Entity.Mob(m)) => {
                 // With the range any mob's sensors last set, which what it's asked of what it sees
@@ -5617,7 +6274,11 @@ impl Entities {
         let i = self.at[id]
         let key = section_key(m.living.body.x, m.living.body.y, m.living.body.z)
         let removed = m.living.body.removed
+        let is_cat = m.species == CAT
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Mob(m)))
+        if is_cat {
+            self.place_dirty = true
+        }
         if not removed {
             self.move_section(id, key)
         }
@@ -5629,7 +6290,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Arrow(a) => return some(a),
@@ -5661,7 +6322,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Thrown(p) => return some(p),
@@ -5691,7 +6352,17 @@ impl Entities {
     /// `ServerPlayer`, which no cloud's `victims` holds (CAL-1208).
     pub fn forget_dosed(mut self, id: i32) {
         for i in 0..self.home.len() {
-            let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else continue
+            let is_cloud = match self.stores[self.home[i]].rows[self.offset[i]] {
+                some(ref_e) => match ref_e.value {
+                    some(Entity.Cloud(_)) => true,
+                    _ => false,
+                },
+                none => false,
+            }
+            if not is_cloud {
+                continue
+            }
+            let taken_bx = self.take_live_row(i) else continue
             let taken = unbox_entity(taken_bx)
             match taken {
                 Entity.Cloud(c) => {
@@ -5711,6 +6382,17 @@ impl Entities {
     pub fn rockets_let_go(mut self, id: i32, stuck: Stuck) -> bool {
         var changed = false
         for i in 0..self.home.len() {
+            let matches = match self.stores[self.home[i]].rows[self.offset[i]] {
+                some(ref_e) => match ref_e.value {
+                    some(Entity.Thrown(p)) => p.rocket and p.attached == some(id) and p.stuck_gone == none,
+                    _ => false,
+                },
+                none => false,
+            }
+            if not matches {
+                continue
+            }
+            self.ensure_frozen_handle(i)
             let bx = mut self.stores[self.home[i]].rows[self.offset[i]] else continue
             let e = mut bx.value else continue
             match mut e {
@@ -5733,7 +6415,17 @@ impl Entities {
     /// level the rocket is.
     pub fn rockets_moved(mut self, id: i32, x: f64, y: f64, z: f64, yaw: f32, x_rot: f32) {
         for i in 0..self.home.len() {
-            let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else continue
+            let matches = match self.stores[self.home[i]].rows[self.offset[i]] {
+                some(ref_e) => match ref_e.value {
+                    some(Entity.Thrown(p)) => p.rocket and p.attached == some(id) and p.stuck_gone != none,
+                    _ => false,
+                },
+                none => false,
+            }
+            if not matches {
+                continue
+            }
+            let taken_bx = self.take_live_row(i) else continue
             let taken = unbox_entity(taken_bx)
             match taken {
                 Entity.Thrown(t) => {
@@ -5765,8 +6457,21 @@ impl Entities {
     /// them is the one removed, which each holds from now on by `ghost`, an ID no entity has, as
     /// it reads them: not alive, gone, where they were.
     pub fn player_renewed(mut self, p: Follower, ghost: i32, lf: LivingFacts) {
+        if self.cut_active {
+            panic("Entities.player_renewed called during an active tick cut")
+        }
         for i in 0..self.home.len() {
-            let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else continue
+            let is_mob = match self.stores[self.home[i]].rows[self.offset[i]] {
+                some(ref_e) => match ref_e.value {
+                    some(Entity.Mob(_)) => true,
+                    _ => false,
+                },
+                none => false,
+            }
+            if not is_mob {
+                continue
+            }
+            let taken_bx = self.take_live_row(i) else continue
             let taken = unbox_entity(taken_bx)
             match taken {
                 Entity.Mob(m) => {
@@ -5790,7 +6495,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Cloud(c) => return some(c),
@@ -5822,7 +6527,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Crystal(c) => return some(c),
@@ -5854,7 +6559,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Eye(e) => return some(e),
@@ -5886,7 +6591,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Fireball(b) => return some(b),
@@ -5918,7 +6623,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Boat(b) => return some(b),
@@ -5940,6 +6645,7 @@ impl Entities {
         let key = section_key(b.body.x, b.body.y, b.body.z)
         let removed = b.body.removed
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(b)))
+        self.hopper_gen += 1
         if removed {
             self.remove(id)
         } else {
@@ -5953,7 +6659,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Falling(p) => return some(p),
@@ -5996,7 +6702,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let taken_bx = self.take_live_row(i) else return none
         let taken = unbox_entity(taken_bx)
         match taken {
             Entity.Tnt(p) => return some(p),
@@ -6402,6 +7108,7 @@ impl Entities {
         var handled = false
         var packed: List<u8>? = none
         var attrs = List<Snapshot>()
+        self.ensure_frozen_handle(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -6473,6 +7180,7 @@ impl Entities {
     pub fn track_item_send(mut self, id: i32, tr: mut ItemTracker, ticking: bool, out: mut List<Sent>) -> bool {
         let idx = self.at.get(id) else return false
         var handled = false
+        self.ensure_frozen_handle(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -6501,6 +7209,7 @@ impl Entities {
         let idx = self.at.get(id) else return (false, none)
         var handled = false
         var packed: List<u8>? = none
+        self.ensure_frozen_handle(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -7170,13 +7879,48 @@ impl Entities {
         return settled_place(e.value!)
     }
 
+    fn note_place_id(mut self, id: i32) {
+        if not self.place_dirty and (self.cat_ids.contains(id) or self.cart_ids.contains(id)) {
+            self.place_dirty = true
+        }
+    }
+
+    fn is_hopper_entity_at(self, i: usize) -> bool {
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        return match slot.value {
+            some(Entity.Item(_)) => true,
+            some(Entity.Cart(_)) => true,
+            some(Entity.Boat(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn note_hopper_id(mut self, id: i32) {
+        let i = self.at.get(id) else return
+        if self.is_hopper_entity_at(i) {
+            self.hopper_gen += 1
+        }
+    }
+
     // The entity `id`'s body made `b`, where it's here and not lent, mutated in place (CAL-589).
     fn put_body(mut self, id: i32, b: own Body) {
         let i = self.at.get(id) else return
+        self.ensure_frozen_handle(i)
+        var is_hopper = false
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let e = mut bx.value {
+                is_hopper = match e {
+                    Entity.Item(_) => true,
+                    Entity.Cart(_) => true,
+                    Entity.Boat(_) => true,
+                    _ => false,
+                }
                 set_body_in_place(mut e, b)
             }
+        }
+        self.note_place_id(id)
+        if is_hopper {
+            self.hopper_gen += 1
         }
         if self.merge_place.contains(id) {
             let key = self.section_of[id]
@@ -7545,7 +8289,7 @@ impl Entities {
         }
         if self.at.contains(rider) {
             let i = self.at[rider]
-            if let held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() {
+            if let held_bx = self.take_live_row(i) {
                 let held = unbox_entity(held_bx)
                 self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match held {
                     Entity.Mob(m) => {
@@ -7563,8 +8307,15 @@ impl Entities {
             }
         }
         var rb = self.riding_body(rider) else return false
+        let rider_carries = not rb.passengers.is_empty()
         rb.vehicle = some(vehicle)
         self.put_riding_body(rider, rb)
+        if rider_carries {
+            if not self.cart_ids.is_empty() {
+                self.place_dirty = true
+            }
+            self.hopper_gen += 1
+        }
         var vb = self.riding_body(vehicle) else return false
         let was_empty = vb.passengers.is_empty()
         vb.passengers.push(rider)
@@ -7595,7 +8346,7 @@ impl Entities {
             return
         }
         let i = self.at[rider]
-        let held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let held_bx = self.take_live_row(i) else return
         let held = unbox_entity(held_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match held {
             Entity.Mob(m) => {
@@ -7652,7 +8403,7 @@ impl Entities {
             return
         }
         let i = self.at[id]
-        let held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let held_bx = self.take_live_row(i) else return
         let held = unbox_entity(held_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match held {
             Entity.Mob(m) => {
@@ -7726,11 +8477,18 @@ impl Entities {
         // gets off, as it isn't living (CAL-896).
         var rb = self.riding_body(rider) else return
         let vehicle = rb.vehicle else return
+        let rider_carries = not rb.passengers.is_empty()
         rb.vehicle = none
         rb.riding_with = List<i32>()
         rb.boarding_cooldown = 60
         let removed = rb.removed
         self.put_riding_body(rider, rb)
+        if rider_carries {
+            if not self.cart_ids.is_empty() {
+                self.place_dirty = true
+            }
+            self.hopper_gen += 1
+        }
         let off = self.off_from(vehicle, rider, gone, present)
         self.refresh_player_rider(vehicle)
         if not self.at.contains(rider) {
@@ -7739,7 +8497,7 @@ impl Entities {
         // `Shulker.stopRiding` (CAL-489): a shulker's body turned back to none.
         if self.is_mob(rider) and self.mob(rider).species == SHULKER {
             let k = self.at[rider]
-            if let held_bx = self.stores[self.home[k]].rows[self.offset[k]].take() {
+            if let held_bx = self.take_live_row(k) {
                 let held = unbox_entity(held_bx)
                 self.stores[self.home[k]].rows[self.offset[k]] = some(box_entity(match held {
                     Entity.Mob(m) => {
@@ -7886,7 +8644,7 @@ impl Entities {
             return
         }
         let i = self.at[vehicle]
-        let held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let held_bx = self.take_live_row(i) else return
         let held = unbox_entity(held_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match held {
             Entity.Mob(m) => {
@@ -7913,7 +8671,7 @@ impl Entities {
             return List<RiderTold>()
         }
         let i = self.at[vehicle]
-        let held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return List<RiderTold>()
+        let held_bx = self.take_live_row(i) else return List<RiderTold>()
         let held = unbox_entity(held_bx)
         var out = List<RiderTold>()
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match held {
@@ -8090,7 +8848,7 @@ impl Entities {
             return
         }
         let i = self.at[vehicle]
-        let held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let held_bx = self.take_live_row(i) else return
         let held = unbox_entity(held_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match held {
             Entity.Boat(b) => {
@@ -8158,7 +8916,7 @@ impl Entities {
             return false
         }
         let i = self.at[vehicle]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return false
+        let taken_bx = self.take_live_row(i) else return false
         let taken = unbox_entity(taken_bx)
         var began = false
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match taken {
@@ -8180,7 +8938,7 @@ impl Entities {
             return false
         }
         let i = self.at[vehicle]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return false
+        let taken_bx = self.take_live_row(i) else return false
         let taken = unbox_entity(taken_bx)
         var jumped = false
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match taken {
@@ -8241,7 +8999,7 @@ impl Entities {
             return
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let taken_bx = self.take_live_row(i) else return
         let taken = unbox_entity(taken_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match taken {
             Entity.Mob(mob) => {
@@ -8284,7 +9042,7 @@ impl Entities {
             return
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let taken_bx = self.take_live_row(i) else return
         let taken = unbox_entity(taken_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match taken {
             Entity.Mob(mob) => {
@@ -8481,7 +9239,7 @@ impl Entities {
         } else {
             return none
         }
-        let held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let held_bx = self.take_live_row(i) else return none
         let held = unbox_entity(held_bx)
         var out: GhastSync? = none
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match held {
@@ -8508,7 +9266,7 @@ impl Entities {
         }
         let roots = if boarded { self.ghast_player_roots(vehicle, self.players_now) } else { List<(f64, f64, f64)>() }
         let i = self.at[vehicle]
-        let held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let held_bx = self.take_live_row(i) else return
         let held = unbox_entity(held_bx)
         var heard = List<EntitySound>()
         var sync: GhastSync? = none
@@ -8607,7 +9365,7 @@ impl Entities {
         let rider = player else return
         let i = self.at[vehicle]
         var from: Body? = none
-        if let held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() {
+        if let held_bx = self.take_live_row(i) {
             let held = unbox_entity(held_bx)
             self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match held {
                 Entity.Mob(mb) => {
@@ -8958,7 +9716,7 @@ impl Entities {
     // has it before; in another block than `raw`'s after its first tick, its peek none, synced.
     fn shulker_put(mut self, id: i32, raw: (f64, f64, f64)) {
         let i = self.at[id]
-        let held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let held_bx = self.take_live_row(i) else return
         let held = unbox_entity(held_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match held {
             Entity.Mob(mob) => {
@@ -9063,7 +9821,7 @@ impl Entities {
             return Steered.Nothing
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return Steered.Nothing
+        let taken_bx = self.take_live_row(i) else return Steered.Nothing
         let taken = unbox_entity(taken_bx)
         var it = match taken {
             Entity.Mob(mob) => mob,
@@ -9097,6 +9855,7 @@ impl Entities {
                 self.keep_acted(id, back.body.bounding_box(), acted, after)
                 let (bx, by, bz) = (back.body.x, back.body.y, back.body.z)
                 self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(back)))
+                self.hopper_gen += 1
                 self.move_section(id, section_key(bx, by, bz))
                 return got
             },
@@ -9174,7 +9933,7 @@ impl Entities {
             return (false, (0.0, 0.0, 0.0))
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return (false, (0.0, 0.0, 0.0))
+        let taken_bx = self.take_live_row(i) else return (false, (0.0, 0.0, 0.0))
         let taken = unbox_entity(taken_bx)
         var it = match taken {
             Entity.Mob(mob) => mob,
@@ -9256,12 +10015,25 @@ impl Entities {
         let (ex, ey, ez) = turned(rise, vb.y_rot)
         let (sx, sy, sz) = (ax + ex, ay + ey, az + ez)
         var moved_key: i64? = none
+        self.ensure_frozen_handle(ri)
         if let bx = mut self.stores[self.home[ri]].rows[self.offset[ri]] {
             if let e = mut bx.value {
                 let (rb_y_rot, h_off) = (body_y_rot_of(e), held_at(e, vb.width))
                 let (hx, hy, hz) = turned(h_off, rb_y_rot)
                 let (x, y, z) = (vb.x + sx - hx, vb.y + sy - hy, vb.z + sz - hz)
                 set_pos_in_place(mut e, x, y, z, snap)
+                if let Entity.Item(_) = e {
+                    self.hopper_gen += 1
+                } else if let Entity.Cart(_) = e {
+                    self.place_dirty = true
+                    self.hopper_gen += 1
+                } else if let Entity.Boat(_) = e {
+                    self.hopper_gen += 1
+                } else if let Entity.Mob(m) = e {
+                    if m.species == CAT {
+                        self.place_dirty = true
+                    }
+                }
                 if let r = turn {
                     match mut e {
                         Entity.Mob(t) => t.living.y_body_rot = r,
@@ -9474,7 +10246,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let e_bx = self.take_live_row(i) else return none
         let e = unbox_entity(e_bx)
         var taken: PearlTaken? = none
         let back = match e {
@@ -9621,6 +10393,8 @@ impl Entities {
         }
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(back))
         if taken != none {
+            self.note_place_id(id)
+            self.note_hopper_id(id)
             self.move_section(id, section_key(x, y, z))
         }
         return taken
@@ -9732,7 +10506,7 @@ impl Entities {
             return false
         }
         let place = self.at[id]
-        if let e_bx = self.stores[self.home[place]].rows[self.offset[place]].take() {
+        if let e_bx = self.take_live_row(place) {
             let e = unbox_entity(e_bx)
             var took: bool? = none
             self.stores[self.home[place]].rows[self.offset[place]] = some(box_entity(match e {
@@ -9753,18 +10527,21 @@ impl Entities {
         if vehicle {
             // A chest vehicle's own slot, `setChestVehicleItem` (CAL-386).
             let at = self.at[id]
-            let e_bx = self.stores[self.home[at]].rows[self.offset[at]].take() else return false
+            let e_bx = self.take_live_row(at) else return false
             let e = unbox_entity(e_bx)
             let s = usize.wrap(slot)
             self.stores[self.home[at]].rows[self.offset[at]] = some(box_entity(match e {
                 Entity.Cart(c) => {
                     var t = c
                     t.items[s] = stack.copy()
+                    self.place_dirty = true
+                    self.hopper_gen += 1
                     Entity.Cart(t)
                 },
                 Entity.Boat(b) => {
                     var t = b
                     t.items[s] = stack.copy()
+                    self.hopper_gen += 1
                     Entity.Boat(t)
                 },
                 other => other,
@@ -9773,7 +10550,7 @@ impl Entities {
         }
         let k = worn_index(slot) else return false
         let i = self.at[id]
-        let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return false
+        let e_bx = self.take_live_row(i) else return false
         let e = unbox_entity(e_bx)
         let checked = k == 2 or k == 3 or k == 4 or k == 6 or k == 7
         var took = false
@@ -10047,7 +10824,7 @@ impl Entities {
                 continue
             }
             let i = self.at[w]
-            let held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else continue
+            let held_bx = self.take_live_row(i) else continue
             let held = unbox_entity(held_bx)
             self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match held {
                 Entity.Mob(m) => {
@@ -10154,7 +10931,7 @@ impl Entities {
             self.command_look(id, at)
         }
         let i = self.at[id]
-        let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let e_bx = self.take_live_row(i) else return none
         let e = unbox_entity(e_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match e {
             Entity.Mob(m) => {
@@ -10163,7 +10940,7 @@ impl Entities {
                     t.living.body.vy = t.living.body.vy * 0.0
                     t.living.body.settle(f, ms, blocks)
                 }
-                t.navigation.stop()
+                t.stop_navigation()
                 Entity.Mob(t)
             },
             Entity.Stand(a) => {
@@ -10193,7 +10970,7 @@ impl Entities {
             return
         }
         let i = self.at[id]
-        let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let e_bx = self.take_live_row(i) else return
         let e = unbox_entity(e_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match e {
             Entity.Mob(m) => {
@@ -10225,7 +11002,7 @@ impl Entities {
             return
         }
         let i = self.at[id]
-        let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let e_bx = self.take_live_row(i) else return
         let e = unbox_entity(e_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match e {
             Entity.Mob(m) => {
@@ -10262,7 +11039,7 @@ impl Entities {
             return false
         }
         let i = self.at[id]
-        let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return false
+        let e_bx = self.take_live_row(i) else return false
         let e = unbox_entity(e_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match e {
             Entity.Mob(m) => {
@@ -10349,7 +11126,7 @@ impl Entities {
             _ = self.command_moved(p, px, py, pz, relatives, p_y_rot, p_x_rot)
         }
         let i = self.at[id]
-        let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
+        let e_bx = self.take_live_row(i) else return none
         let e = unbox_entity(e_bx)
         var body = body_of(e)
         body.teleport_set(x, y, z, relatives, y_rot, x_rot)
@@ -10445,6 +11222,8 @@ impl Entities {
             },
         }))
         let (sx, sy, sz) = (taken.x, taken.y, taken.z)
+        self.note_place_id(id)
+        self.note_hopper_id(id)
         self.move_section(id, section_key(sx, sy, sz))
         self.moved_along.push((sx, sz))
         return some(taken)
@@ -10851,6 +11630,7 @@ impl Entities {
     /// each is finite, and its tracker to send it (CAL-182).
     pub fn push_entity(mut self, id: i32, x: f64, y: f64, z: f64) {
         let i = self.at.get(id) else return
+        self.ensure_frozen_handle(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let ent = mut bx.value {
                 push_in_place(mut ent, x, y, z)
@@ -10860,6 +11640,7 @@ impl Entities {
 
     pub fn push_tnt_free(mut self, id: i32, x: f64, y: f64, z: f64) -> bool {
         let i = self.at.get(id) else return true
+        self.ensure_frozen_handle(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let ent = mut bx.value {
                 if let Entity.Tnt(p) = mut ent {
@@ -10876,6 +11657,7 @@ impl Entities {
 
     pub fn push_tnt_free_at(mut self, idx: usize, id: i32, x: f64, y: f64, z: f64) -> bool {
         if idx < self.home.len() {
+            self.ensure_frozen_handle(idx)
             if let bx = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                 if let ent = mut bx.value {
                     if let Entity.Tnt(p) = mut ent {
@@ -11121,10 +11903,12 @@ impl Entities {
 
     pub fn hurt_item_in_place<W: Wearing>(mut self, id: i32, types: DamageTypes, items: W, kind: i32, amount: f32, creative: bool, by: EventSource, heard: usize) -> (bool, List<((f64, f64, f64), EventSource)>, List<((f64, f64, f64), List<Tag>)>)? {
         let i = self.at.get(id) else return none
+        self.ensure_frozen_handle(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let ent = mut bx.value {
                 if let Entity.Item(item) = mut ent {
                     _ = item.hurt(types, items, kind, amount, creative, by, heard)
+                    self.hopper_gen += 1
                     let gone = item.body.removed
                     let events = item.take_damage_events()
                     let spills = item.take_emptied()
@@ -11153,7 +11937,7 @@ impl Entities {
             }
             let vehicle = self.vehicle_of(id)
             let i = self.at[id]
-            let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else continue
+            let e_bx = self.take_live_row(i) else continue
             let e = unbox_entity(e_bx)
             var body = body_of(e)
             var alive = true
@@ -11209,7 +11993,7 @@ impl Entities {
             return
         }
         let i = self.at[id]
-        let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let e_bx = self.take_live_row(i) else return
         let e = unbox_entity(e_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match e {
             Entity.Arrow(a) => {
@@ -11259,7 +12043,7 @@ impl Entities {
                 continue
             }
             let idx = self.at.get(owner) ?? self.remote_row(owner) else continue
-            let store = if self.nonlocal(idx) { self.width + self.home[idx] } else { self.source(idx) }
+            let store = if self.nonlocal(idx) { self.frozen_store_for(self.home[idx], self.offset[idx], "parts_in") } else { self.source(idx) }
             let slot = self.stores[store].rows[self.offset[idx]] else continue
             let Entity.Mob(m) = slot.value else continue
             let dr = m.dragon else continue
@@ -11789,12 +12573,15 @@ impl Entities {
     // has them (CAL-190); and with `LENT`, a mob lent out of the level as it ticks, in its place
     // among the rest, whose box the caller tests (CAL-201).
     fn found(self, b: Aabb, except: i32, kinds: i32, merging: bool = false) -> List<i32> {
-        return self.found_in(b, except, kinds, self.chunk_sections, self.sections, false, merging)
+        return self.found_in(b, except, kinds, false, merging)
     }
 
-    fn found_in(self, b: Aabb, except: i32, kinds: i32, chunks: Map<i64, List<i64>>, sections: Map<i64, List<i32>>, remote: bool, merging: bool = false) -> List<i32> {
+    fn found_in(self, b: Aabb, except: i32, kinds: i32, remote: bool, merging: bool = false) -> List<i32> {
         var out = List<i32>()
-        if chunks.is_empty() {
+        if not remote and self.chunk_sections.is_empty() {
+            return out
+        }
+        if remote and self.chunk_sections.is_empty() and self.cut_chunks_saved.is_empty() {
             return out
         }
         let x0 = section(b.min_x - 2.0)
@@ -11821,90 +12608,126 @@ impl Entities {
                     if not self.chunk_accessible(ck) {
                         continue
                     }
-                    let secs = chunks.find(ck) else continue
-                    for key in secs {
-                        let sy = i32.wrap((key << 44) >> 44)
-                        if sy < y0 or sy > y1 {
-                            continue
+                    if remote {
+                        if self.oracle != none {
+                            _ = self.cut_chunk_list(ck, "found_in")
                         }
-                        if merging {
-                            if let boxes = self.merge_boxes.find(key) {
-                                for (id, bounds) in boxes {
-                                    let other = bounds else continue
-                                    if other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) and id != except and not (has_thrown and self.thrown_off.contains(id)) {
-                                        let idx = self.at.get(id) else continue
-                                        if not self.nonlocal(idx) {
-                                            out.push(id)
+                        if let saved_secs = self.cut_chunks_saved.find(ck) {
+                            if let secs = saved_secs {
+                                self.scan_found_remote_chunk(secs, y0, y1, b, except, kinds, has_thrown, has_players, mut out)
+                            }
+                        } else if let secs = self.chunk_sections.find(ck) {
+                            self.scan_found_remote_chunk(secs, y0, y1, b, except, kinds, has_thrown, has_players, mut out)
+                        }
+                    } else {
+                        let secs = self.chunk_sections.find(ck) else continue
+                        for key in secs {
+                            let sy = i32.wrap((key << 44) >> 44)
+                            if sy < y0 or sy > y1 {
+                                continue
+                            }
+                            if merging {
+                                if let boxes = self.merge_boxes.find(key) {
+                                    for (id, bounds) in boxes {
+                                        let other = bounds else continue
+                                        if other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) and id != except and not (has_thrown and self.thrown_off.contains(id)) {
+                                            let idx = self.at.get(id) else continue
+                                            if not self.nonlocal(idx) {
+                                                out.push(id)
+                                            }
                                         }
                                     }
-                                }
-                                continue
-                            }
-                        }
-                        let sec = sections.find(key) else continue
-                        for id in sec {
-                            if id == except or (has_thrown and self.thrown_off.contains(id)) {
-                                continue
-                            }
-                            if has_players and (if remote { self.area_players.contains(id) } else { self.players_in.contains(id) }) {
-                                if kinds & PLAYERS != 0 and (self.remote_player(id) != none) == remote {
-                                    out.push(id)
-                                }
-                                continue
-                            }
-                            let idx = self.at.get(id) else continue
-                            // A teleport may already have changed sections, but
-                            // only the next handoff admits it to local physics,
-                            // breeding and other bounded queries (D53).
-                            if self.nonlocal(idx) != remote {
-                                continue
-                            }
-                            let e = self.stores[self.source(idx)].rows[self.offset[idx]] else {
-                                if kinds & LENT != 0 {
-                                    out.push(id)
-                                }
-                                continue
-                            }
-                            let kind = match e.value! {
-                                Entity.Item(_) => 1,
-                                Entity.Orb(_) => 2,
-                                Entity.Stand(_) => 4,
-                                Entity.Mob(mob) => {
-                                    if kinds & 8 != 0 and mob_intersects(mob.living.body, b) {
-                                        out.push(id)
-                                    }
                                     continue
-                                },
-                                Entity.Arrow(_) => 16,
-                                Entity.Thrown(_) => 32,
-                                Entity.Cloud(_) => 64,
-                                Entity.Crystal(_) => 128,
-                                Entity.Eye(_) => 256,
-                                Entity.Fireball(_) => 512,
-                                Entity.Tnt(_) => 1024,
-                                Entity.Falling(_) => FALLING,
-                                Entity.Boat(_) => BOATS,
-                                Entity.Cart(_) => CARTS,
-                                Entity.Knot(_) => 2048,
-                                Entity.Hanging(_) => HANGING,
-                                Entity.Fangs(_) => 8192,
-                                Entity.Bolt(_) => 32768,
-                                Entity.Omen(_) => OMENS,
-                                Entity.Prop(_) => PROPS,
+                                }
                             }
-                            if kind & kinds == 0 {
-                                continue
-                            }
-                            let other = box_of(e.value!)
-                            if other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                                out.push(id)
-                            }
+                            let sec = self.sections.find(key) else continue
+                            self.scan_found_section(sec, b, except, kinds, false, has_thrown, has_players, mut out)
                         }
                     }
                 }
             }
         }
         return out
+    }
+
+    fn scan_found_remote_chunk(self, secs: List<i64>, y0: i32, y1: i32, b: Aabb, except: i32, kinds: i32, has_thrown: bool, has_players: bool, out: mut List<i32>) {
+        for key in secs {
+            let sy = i32.wrap((key << 44) >> 44)
+            if sy < y0 or sy > y1 {
+                continue
+            }
+            if self.oracle != none {
+                _ = self.cut_section_list(key, "found_in")
+            }
+            if let saved_sec = self.cut_sections_saved.find(key) {
+                if let sec = saved_sec {
+                    self.scan_found_section(sec, b, except, kinds, true, has_thrown, has_players, mut out)
+                }
+            } else if let sec = self.sections.find(key) {
+                self.scan_found_section(sec, b, except, kinds, true, has_thrown, has_players, mut out)
+            }
+        }
+    }
+
+    fn scan_found_section(self, sec: List<i32>, b: Aabb, except: i32, kinds: i32, remote: bool, has_thrown: bool, has_players: bool, out: mut List<i32>) {
+        for id in sec {
+            if id == except or (has_thrown and self.thrown_off.contains(id)) {
+                continue
+            }
+            if has_players and (if remote { self.area_players.contains(id) } else { self.players_in.contains(id) }) {
+                if kinds & PLAYERS != 0 and (self.remote_player(id) != none) == remote {
+                    out.push(id)
+                }
+                continue
+            }
+            let idx = self.at.get(id) else continue
+            // A teleport may already have changed sections, but
+            // only the next handoff admits it to local physics,
+            // breeding and other bounded queries (D53).
+            if self.nonlocal(idx) != remote {
+                continue
+            }
+            let e = self.stores[self.source(idx)].rows[self.offset[idx]] else {
+                if kinds & LENT != 0 {
+                    out.push(id)
+                }
+                continue
+            }
+            let kind = match e.value! {
+                Entity.Item(_) => 1,
+                Entity.Orb(_) => 2,
+                Entity.Stand(_) => 4,
+                Entity.Mob(mob) => {
+                    if kinds & 8 != 0 and mob_intersects(mob.living.body, b) {
+                        out.push(id)
+                    }
+                    continue
+                },
+                Entity.Arrow(_) => 16,
+                Entity.Thrown(_) => 32,
+                Entity.Cloud(_) => 64,
+                Entity.Crystal(_) => 128,
+                Entity.Eye(_) => 256,
+                Entity.Fireball(_) => 512,
+                Entity.Tnt(_) => 1024,
+                Entity.Falling(_) => FALLING,
+                Entity.Boat(_) => BOATS,
+                Entity.Cart(_) => CARTS,
+                Entity.Knot(_) => 2048,
+                Entity.Hanging(_) => HANGING,
+                Entity.Fangs(_) => 8192,
+                Entity.Bolt(_) => 32768,
+                Entity.Omen(_) => OMENS,
+                Entity.Prop(_) => PROPS,
+            }
+            if kind & kinds == 0 {
+                continue
+            }
+            let other = box_of(e.value!)
+            if other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                out.push(id)
+            }
+        }
     }
 
     /// `ExperienceOrb.tryMergeToExisting`: the first orb in the box a block across around x, y,
@@ -12016,7 +12839,7 @@ impl Entities {
                 if same {
                     continue
                 }
-                let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else continue
+                let taken_bx = self.take_live_row(i) else continue
                 let taken = unbox_entity(taken_bx)
                 let Entity.Mob(m) = taken else {
                     self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(taken))
@@ -12040,7 +12863,7 @@ impl Entities {
             if skip {
                 continue
             }
-            let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else continue
+            let taken_bx = self.take_live_row(i) else continue
             let taken = unbox_entity(taken_bx)
             let Entity.Mob(m) = taken else {
                 self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(taken))
@@ -12147,21 +12970,73 @@ impl Entities {
 
     /// Starts a tick of the entities there are now.
     pub fn begin_tick(mut self) {
+        if not self.check_entities_init {
+            self.check_entities_init = true
+            if not self.check_entities {
+                self.check_entities = check_entities_env()
+            }
+        }
         self.cursor = 0
         self.end = self.tick_list.len()
         if self.width > 1 {
-            self.cut_chunks = self.chunk_sections.copy()
-            self.cut_sections = self.sections.copy()
-            var cut = List<EntityStore>()
-            for _ in 0..self.width {
-                cut.push(EntityStore())
+            self.cut_active = true
+            self.cut_chunks_saved.clear()
+            self.cut_sections_saved.clear()
+            while self.stores.len() < self.width * 2 {
+                self.stores.push(EntityStore())
             }
-            parallel for k in 0usize..cut.len() {
-                cut[k].rows = self.stores[k].rows.copy()
+            for k in 0..self.width {
+                if self.check_entities {
+                    if not self.stores[k].dirty.is_empty() {
+                        panic("CALCITE_CHECK_ENTITIES (begin_tick): store {k} still has {self.stores[k].dirty.len()} dirty frozen slots from previous tick")
+                    }
+                    for off in 0..self.stores[self.width + k].rows.len() {
+                        if let _ = self.stores[self.width + k].rows[off] {
+                            panic("CALCITE_CHECK_ENTITIES (begin_tick): store {k} off {off} still holds a stale frozen row from previous tick")
+                        }
+                    }
+                }
+                let n = self.stores[k].rows.len()
+                self.stores[k].cut_len = n
+                self.stores[k].dirty.clear()
+                while self.stores[self.width + k].rows.len() < n {
+                    self.stores[self.width + k].rows.push(none)
+                }
             }
-            cut.reverse()
-            while let frozen = cut.pop() {
-                self.stores.push(frozen)
+            if self.debug_eager_cut {
+                for k in 0..self.width {
+                    let n = self.stores[k].rows.len()
+                    for off in 0..n {
+                        let snap: Box<Entity?>? = match self.stores[k].rows[off] {
+                            some(live_bx) => some(box_entity(live_bx.value!.copy())),
+                            none => none,
+                        }
+                        if let bx = snap {
+                            self.stores[self.width + k].rows[off] = some(bx)
+                            self.stores[k].dirty.push(off)
+                        }
+                    }
+                }
+                for (ck, list) in self.chunk_sections {
+                    self.cut_chunks_saved.insert(ck, some(list.copy()))
+                }
+                for (sk, list) in self.sections {
+                    self.cut_sections_saved.insert(sk, some(list.copy()))
+                }
+            }
+            if self.check_entities {
+                var snap_stores = List<List<Box<Entity?>?>>()
+                for k in 0..self.width {
+                    snap_stores.push(self.stores[k].rows.copy())
+                }
+                self.oracle = some(Box(EntityOracle {
+                    stores: snap_stores,
+                    cut_chunks: self.chunk_sections.copy(),
+                    cut_sections: self.sections.copy(),
+                    cut_parts: self.part_ids.copy(),
+                }))
+            } else {
+                self.oracle = none
             }
             for place in 0..self.end {
                 let id = self.tick_list[place] else continue
@@ -12463,7 +13338,7 @@ impl Entities {
     /// context says which entity it is, `entity UUID_MOST UUID_LEAST BLOCK_POS`, as vanilla's
     /// `guardEntityTick` names it in its crash report (CAL-1044).
     pub fn tick_next<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, before: u64, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) -> bool {
-        self.take_sent(lf, f, m, blocks, min_y)
+        _ = self.take_sent(lf, f, m, blocks, min_y)
         if let k = self.running {
             self.read_cut(k)
         }
@@ -12605,7 +13480,7 @@ impl Entities {
                 self.stores[k].yielded = none
                 return true
             }
-            let bx = self.stores[k].rows[self.offset[i]].take()!
+            let bx = self.take_live_row(i)!
             self.tick_mob_box(i, bx, MobStage.Apply, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
             return true
         }
@@ -12714,24 +13589,80 @@ impl Entities {
             some(ref_e) => needs_opened(ref_e.value!, open, end_open),
             none => false,
         }
-        var held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return false
+        var precomputed = false
+        var pre_listed = false
+        var pre_ticks = false
+        var pre_own_id = 0
+        var pre_rides: i32? = none
+        if not need_open and self.cut_active and not self.debug_eager_cut {
+            var skip_tick = false
+            var mark_ticking: i32? = none
+            if let ref_e = self.stores[self.home[i]].rows[self.offset[i]] {
+                let (rx, _, rz) = place_of(ref_e.value!)
+                let (rcx, rcz) = (i32.saturate(rx.floor()) >> 4, i32.saturate(rz.floor()) >> 4)
+                let r_listed = blocks.listed(rcx, rcz)
+                let r_ticks = r_listed and blocks.ticks_entities(rcx, rcz)
+                let (r_own_id, r_rides, _) = riding_of(ref_e.value!)
+                precomputed = true
+                pre_listed = r_listed
+                pre_ticks = r_ticks
+                pre_own_id = r_own_id
+                pre_rides = r_rides
+                if self.frozen and not self.carries_a_player(r_own_id) {
+                    skip_tick = true
+                } else if (r_rides == none or not r_ticks) and idle_at(ref_e.value!, r_listed, r_ticks, self.peaceful) {
+                    if r_ticks and self.ticking == none {
+                        mark_ticking = some(r_own_id)
+                    }
+                    skip_tick = true
+                } else if r_listed and not r_ticks {
+                    if let Entity.Mob(mob_view) = ref_e.value! {
+                        let taping = if let lr = self.level_random { lr.taping() } else { false }
+                        let holds = mob_view.living.equipment.len() > 1 and (mob_view.living.equipment[0] != none or mob_view.living.equipment[1] != none)
+                        let needs_tp_boxes = self.any_boats and (mob_view.species == ENDERMAN or mob_view.species == CAT or mob_view.species == FOX or holds)
+                        if not taping and mob_view.living.body.others.is_empty() and mob_view.living.teleport_boxes.is_empty() and not needs_tp_boxes and mob_view.owner_found == none and self.owner_found_for(mob_view, players) == none {
+                            if mob_view.check_despawn_readonly(self.peaceful, nearest_to(mob_view, players)) == 0 {
+                                skip_tick = true
+                            }
+                        }
+                    }
+                }
+            }
+            if skip_tick {
+                if let tid = mark_ticking {
+                    self.ticking = some((tid, none))
+                }
+                self.cursor += 1
+                self.heard = 0
+                return true
+            }
+        }
+        var held_bx = self.take_live_row(i) else return false
         if need_open {
             if let e = mut held_bx.value {
                 open_in_place(mut e, open, end_open, self.pearls_kept)
             }
         }
-        let (x, _, z) = place_of(held_bx.value!)
         self.cursor += 1
         self.heard = 0
         // What's in the tick list looks at whether it goes, `checkDespawn`, and of that, what's in
         // range ticks, as `ServerLevel.tick` runs its tick list (D452).
-        let (cx, cz) = (i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
-        let listed = blocks.listed(cx, cz)
-        let ticks = listed and blocks.ticks_entities(cx, cz)
-        // What rides something that has it ticks after that, `tickPassenger`, here only looking at
-        // whether it goes, which it never does from afar while it rides; what rides something gone
-        // gets off it and ticks as it is (D708).
-        let (own_id, rides, _) = riding_of(held_bx.value!)
+        var listed = pre_listed
+        var ticks = pre_ticks
+        var own_id = pre_own_id
+        var rides = pre_rides
+        if not precomputed {
+            let (x, _, z) = place_of(held_bx.value!)
+            let (cx, cz) = (i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
+            listed = blocks.listed(cx, cz)
+            ticks = listed and blocks.ticks_entities(cx, cz)
+            // What rides something that has it ticks after that, `tickPassenger`, here only looking at
+            // whether it goes, which it never does from afar while it rides; what rides something gone
+            // gets off it and ticks as it is (D708).
+            let (r_id, r_veh, _) = riding_of(held_bx.value!)
+            own_id = r_id
+            rides = r_veh
+        }
         // A frozen game's entities wait, but what carries a player, `isEntityFrozen` (CAL-360).
         if self.frozen and not self.carries_a_player(own_id) {
             self.stores[self.home[i]].rows[self.offset[i]] = some(held_bx)
@@ -12759,7 +13690,7 @@ impl Entities {
         self.heard = sounds.len()
         self.got_off(own_id, vehicle)
         self.stop_riding(own_id)
-        let again_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return true
+        let again_bx = self.take_live_row(i) else return true
         return self.tick_at(i, again_bx, true, true, f, m, t, lf, codecs, blocks, min_y, fast_lava, players, mut sounds)
     }
 
@@ -12768,7 +13699,7 @@ impl Entities {
     fn resume_rest<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, entered: bool, bred: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, codecs: S, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
-        let held_bx = self.stores[self.home[at]].rows[self.offset[at]].take() else return
+        let held_bx = self.take_live_row(at) else return
         self.tick_mob_box(at, held_bx, MobStage.Rest((entered, bred)), lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
     }
 
@@ -12777,7 +13708,7 @@ impl Entities {
     fn resume_used<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, bred: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, codecs: S, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
-        let held_bx = self.stores[self.home[at]].rows[self.offset[at]].take() else return
+        let held_bx = self.take_live_row(at) else return
         self.tick_mob_box(at, held_bx, MobStage.Used(bred), lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
     }
 
@@ -12785,7 +13716,7 @@ impl Entities {
     fn resume_on<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, bred: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, codecs: S, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
-        let held_bx = self.stores[self.home[at]].rows[self.offset[at]].take() else return
+        let held_bx = self.take_live_row(at) else return
         self.tick_mob_box(at, held_bx, MobStage.On(bred), lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
     }
 
@@ -12793,7 +13724,7 @@ impl Entities {
     fn resume_base<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, bred: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, codecs: S, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
-        let held_bx = self.stores[self.home[at]].rows[self.offset[at]].take() else return
+        let held_bx = self.take_live_row(at) else return
         self.tick_mob_box(at, held_bx, MobStage.AfterBase(bred), lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
     }
 
@@ -12802,7 +13733,7 @@ impl Entities {
     fn resume_equip<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, bred: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, codecs: S, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
-        let held_bx = self.stores[self.home[at]].rows[self.offset[at]].take() else return
+        let held_bx = self.take_live_row(at) else return
         self.tick_mob_box(at, held_bx, MobStage.Thinking(bred), lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
     }
 
@@ -12810,7 +13741,7 @@ impl Entities {
     fn resume_stand_base<B: CollisionBlocks + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, codecs: S, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
-        let held_bx = self.stores[self.home[at]].rows[self.offset[at]].take() else return
+        let held_bx = self.take_live_row(at) else return
         self.tick_stand_box(at, held_bx, 1, lf, f, m, t, blocks, codecs, 0, fast_lava, players, mut sounds)
     }
 
@@ -12819,7 +13750,7 @@ impl Entities {
     fn resume_stand_equip<B: CollisionBlocks + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, codecs: S, fast_lava: bool, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
-        let held_bx = self.stores[self.home[at]].rows[self.offset[at]].take() else return
+        let held_bx = self.take_live_row(at) else return
         self.tick_stand_box(at, held_bx, 2, lf, f, m, t, blocks, codecs, 0, fast_lava, List<Follower>(), mut sounds)
     }
 
@@ -12827,7 +13758,7 @@ impl Entities {
     fn resume_arrow<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
-        let held_bx = self.stores[self.home[at]].rows[self.offset[at]].take() else return
+        let held_bx = self.take_live_row(at) else return
         let held = unbox_entity(held_bx)
         match held {
             Entity.Arrow(a) => self.arrow_on(at, a, f, m, t, codecs, blocks, min_y, fast_lava, players, mut sounds),
@@ -12839,7 +13770,7 @@ impl Entities {
     fn resume_hook<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways>(mut self, at: usize, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
-        let held_bx = self.stores[self.home[at]].rows[self.offset[at]].take() else return
+        let held_bx = self.take_live_row(at) else return
         let held = unbox_entity(held_bx)
         match held {
             Entity.Thrown(p) => self.hook_on(at, p, f, m, t, blocks, mut sounds),
@@ -12852,7 +13783,7 @@ impl Entities {
     fn resume_boat<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways>(mut self, at: usize, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
-        let held_bx = self.stores[self.home[at]].rows[self.offset[at]].take() else return
+        let held_bx = self.take_live_row(at) else return
         let held = unbox_entity(held_bx)
         match held {
             Entity.Boat(b) => {
@@ -12868,7 +13799,7 @@ impl Entities {
     fn resume_cart<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, at: usize, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
-        let held_bx = self.stores[self.home[at]].rows[self.offset[at]].take() else return
+        let held_bx = self.take_live_row(at) else return
         let held = unbox_entity(held_bx)
         match held {
             Entity.Cart(c) => self.cart_on(at, c, f, m, t, lf, codecs, blocks, fast_lava, players, mut sounds),
@@ -12990,7 +13921,7 @@ impl Entities {
         // A boat's rider looks for fluids above it only, where it isn't under water,
         // `modifyPassengerFluidInteractionBox` (CAL-530).
         let boat_top = self.boat_top(vehicle)
-        var held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        var held_bx = self.take_live_row(i) else return
         if let e = mut held_bx.value {
             if boat_top != none {
                 set_boat_top_in_place(mut e, boat_top)
@@ -13014,6 +13945,7 @@ impl Entities {
         _ = self.tick_at(i, held_bx, true, true, f, m, t, lf, codecs, blocks, min_y, fast_lava, players, mut sounds)
         if boat_top != none {
             if let ridx = self.at.get(rider) {
+                self.ensure_frozen_handle(ridx)
                 if let bx = mut self.stores[self.home[ridx]].rows[self.offset[ridx]] {
                     if let e = mut bx.value {
                         set_boat_top_in_place(mut e, none)
@@ -13048,6 +13980,7 @@ impl Entities {
         let ri = self.at.get(rider) else return
         let vi = self.at.get(vehicle) else return
         var to: Follower? = none
+        self.ensure_frozen_handle(ri)
         if let bx = mut self.stores[self.home[ri]].rows[self.offset[ri]] {
             if let e = mut bx.value {
                 if let Entity.Mob(a) = mut e {
@@ -13058,6 +13991,7 @@ impl Entities {
             }
         }
         let p = to else return
+        self.ensure_frozen_handle(vi)
         if let bx = mut self.stores[self.home[vi]].rows[self.offset[vi]] {
             if let e = mut bx.value {
                 if let Entity.Mob(v) = mut e {
@@ -13072,6 +14006,7 @@ impl Entities {
     fn throw_riders(mut self, id: i32) {
         let i = self.at.get(id) else return
         var from: Body? = none
+        self.ensure_frozen_handle(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let e = mut bx.value {
                 if let Entity.Mob(a) = mut e {
@@ -13178,6 +14113,7 @@ impl Entities {
     // (D710), where it's here.
     fn steered_back(mut self, vehicle: i32, s: Steering) {
         let i = self.at.get(vehicle) else return
+        self.ensure_frozen_handle(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let e = mut bx.value {
                 if let Entity.Mob(t) = mut e {
@@ -13246,6 +14182,7 @@ impl Entities {
             var steered: Steering? = none
             let (turn, pathfinder) = self.body_turn_of(rode)
             if let i = self.at.get(id) {
+                self.ensure_frozen_handle(i)
                 if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
                     if let e = mut bx.value {
                         match mut e {
@@ -13657,7 +14594,7 @@ impl Entities {
                 self.shown_by.push(id)
                 self.shown_after.push(heard)
             }
-            let held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+            let held_bx = self.take_live_row(i) else return
             let held = unbox_entity(held_bx)
             match held {
                 Entity.Boat(again) => b = again,
@@ -13699,6 +14636,7 @@ impl Entities {
             self.shown_by.push(id)
             self.shown_after.push(sounds.len())
             self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(b)))
+            self.hopper_gen += 1
             self.heard = sounds.len()
             self.paused_boat = some(i)
             return
@@ -13746,6 +14684,7 @@ impl Entities {
         let riders = not b.body.passengers.is_empty()
         let b_body_after = b.body.copy()
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(b)))
+        self.hopper_gen += 1
         if removed {
             let mine_team = self.thing_team(id)
             let departing = if moved_away { self.recursive_passengers(id) } else { List<i32>() }
@@ -13863,6 +14802,8 @@ impl Entities {
     // its own, as `tick_cart` has it.
     fn cart_ticked<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes>(mut self, i: usize, cart: own Minecart, ticked: CartTicked, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var c = cart
+        self.place_dirty = true
+        self.hopper_gen += 1
         c.body.others.clear()
         c.near.clear()
         if ticked.paused {
@@ -14963,6 +15904,7 @@ impl Entities {
         }
         xa = xa * pow * f64(0.1f32) * 0.5
         za = za * pow * f64(0.1f32) * 0.5
+        self.ensure_frozen_handle(cidx)
         if let bx = mut self.stores[self.home[cidx]].rows[self.offset[cidx]] {
             if let e = mut bx.value {
                 if let Entity.Cart(c) = mut e {
@@ -14975,6 +15917,7 @@ impl Entities {
             return
         }
         // An armor stand's or mob's push in place (CAL-490, CAL-589).
+        self.ensure_frozen_handle(oidx)
         if let bx = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
             if let e = mut bx.value {
                 match mut e {
@@ -15217,6 +16160,7 @@ impl Entities {
         let q = push_between(bx_pos, bz_pos, ox, oz) else return
         let (xa, za) = q
         if b_empty {
+            self.ensure_frozen_handle(bidx)
             if let bx = mut self.stores[self.home[bidx]].rows[self.offset[bidx]] {
                 if let e = mut bx.value {
                     if let Entity.Boat(b) = mut e {
@@ -15227,26 +16171,29 @@ impl Entities {
         }
         if player {
             self.player_pushes.push((other, xa, za))
-        } else if let bx = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
-            if let e = mut bx.value {
-                match mut e {
-                    Entity.Boat(o) => {
-                        if o.body.passengers.is_empty() {
-                            o.body.push(xa, 0.0, za)
-                        }
-                    },
-                    Entity.Cart(o) => {
-                        if o.body.passengers.is_empty() {
-                            o.body.push(xa, 0.0, za)
-                        }
-                    },
-                    Entity.Mob(o) => {
-                        let ticks = ticking_at(blocks, o.living.body.x, o.living.body.z)
-                        if o.living.body.passengers.is_empty() and o.pushable(lf, f, blocks, ticks) {
-                            o.living.body.push(xa, 0.0, za)
-                        }
-                    },
-                    _ => {},
+        } else {
+            self.ensure_frozen_handle(oidx)
+            if let bx = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
+                if let e = mut bx.value {
+                    match mut e {
+                        Entity.Boat(o) => {
+                            if o.body.passengers.is_empty() {
+                                o.body.push(xa, 0.0, za)
+                            }
+                        },
+                        Entity.Cart(o) => {
+                            if o.body.passengers.is_empty() {
+                                o.body.push(xa, 0.0, za)
+                            }
+                        },
+                        Entity.Mob(o) => {
+                            let ticks = ticking_at(blocks, o.living.body.x, o.living.body.z)
+                            if o.living.body.passengers.is_empty() and o.pushable(lf, f, blocks, ticks) {
+                                o.living.body.push(xa, 0.0, za)
+                            }
+                        },
+                        _ => {},
+                    }
                 }
             }
         }
@@ -15961,7 +16908,7 @@ impl Entities {
     }
 
     fn frozen_found(self, b: Aabb, except: i32, kinds: i32) -> List<i32> {
-        return self.found_in(b, except, kinds, self.cut_chunks, self.cut_sections, true)
+        return self.found_in(b, except, kinds, true)
     }
 
     // An ordered query can still include a remote player who changed levels
@@ -16003,7 +16950,7 @@ impl Entities {
             if last != some(key) {
                 last = some(key)
                 ranks.clear()
-                if let cut = self.cut_sections.find(key) {
+                if let cut = self.cut_section_list(key, "ordered_found") {
                     for (i, other) in cut.enumerate() {
                         ranks.insert(other, i)
                     }
@@ -16672,7 +17619,7 @@ impl Entities {
         let riders = self.passengers_of(id)
         let steered = not riders.is_empty() and (self.players_in.contains(riders[0]) or self.riding_player(riders[0]) != none)
         let i = self.at[id]
-        let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let e_bx = self.take_live_row(i) else return
         let e = unbox_entity(e_bx)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match e {
             Entity.Item(it) => {
@@ -17151,7 +18098,7 @@ impl Entities {
         for row in 0..self.home.len() {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             let Entity.Mob(o) = e.value else continue
-            for held in [o.target, o.targets.defended()] {
+            for held in [o.target, o.defended()] {
                 let wanted = held else continue
                 if not self.at.contains(wanted) and not out.contains(wanted) {
                     out.push(wanted)
@@ -17163,7 +18110,9 @@ impl Entities {
 
     /// The UUIDs of the owners of its tame animals and arrows/tridents that aren't a mob or armor
     /// stand here, for the server to look for among the other levels' living entities, as
-    /// `getOwner` finds an owner in any level, `getEntityInAnyDimension` (CAL-1251, CAL-1419).
+    /// `getOwner` finds an owner in any level, `getEntityInAnyDimension` (CAL-1251, CAL-1419); and
+    /// of its horses whose type a plugin's `mob_ai` claims, which `owner_found_for` finds the same
+    /// way (CAL-1799).
     pub fn owners_away(mut self) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
         self.dependency_rows += self.home.len()
@@ -17175,11 +18124,10 @@ impl Entities {
             }
             match e.value! {
                 Entity.Mob(o) => {
-                    if o.tamable() {
-                        if let u = o.living.data.uuid(OWN + 1) {
-                            if not out.contains(u) and self.living_by_uuid(u) == none {
-                                out.push(u)
-                            }
+                    let owner = if o.tamable() { o.living.data.uuid(OWN + 1) } else if o.ai_claimed and o.equine() { o.owner_reference() } else { none }
+                    if let u = owner {
+                        if not out.contains(u) and self.living_by_uuid(u) == none {
+                            out.push(u)
                         }
                     }
                     if o.species == WARDEN {
@@ -17221,12 +18169,14 @@ impl Entities {
     // level's (CAL-1251): the mob or armor stand here of the UUID it holds, not gone, as
     // `getEntityInAnyDimension` finds it in its own level first, with what a mob's owner-hurt
     // goals and its sitting read of them; else the player or living entity of it in another
-    // level, `away`.
+    // level, `away`. A horse's the same way, `OwnableEntity.getOwner`, where a plugin's `mob_ai`
+    // claims its type, whose orders ask what it wants (CAL-1799); nothing else reads it, so a
+    // horse no plugin claims reads its flag and looks up no one.
     fn owner_found_for(self, a: Mob, players: List<Follower>) -> Follower? {
-        if not a.tamable() {
+        if a.equine() and not a.ai_claimed {
             return none
         }
-        let u = a.living.data.uuid(OWN + 1) else return none
+        let u = a.pet_owner() else return none
         for p in players {
             if not p.mob and p.uuid == some(u) {
                 return none
@@ -17506,7 +18456,12 @@ impl Entities {
     /// `sendBlockUpdated` tells them as each block is set, not as the next entity's tick begins: a
     /// wither's breaking of the blocks about it, block by block (CAL-401).
     pub fn renavigate<B: CollisionBlocks + NavLevel>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) {
-        self.take_sent(lf, f, m, blocks, min_y)
+        _ = self.take_sent(lf, f, m, blocks, min_y)
+    }
+
+    /// Runs `take_sent` and returns `true` iff at least one mob's navigation was told to recompute.
+    pub fn renavigate_changed<B: CollisionBlocks + NavLevel>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) -> bool {
+        return self.take_sent(lf, f, m, blocks, min_y)
     }
 
     /// Whether it's read every block its level sent again, so `renavigate` would tell its mobs
@@ -17514,6 +18469,62 @@ impl Entities {
     pub fn told_of_sent<B: NavLevel>(self, blocks: B) -> bool {
         let total = blocks.sent_total()
         return self.sent_seen >= total or blocks.sent_first() >= total
+    }
+
+    /// Current navigation `sent_seen` cursor for scanning pending block updates.
+    pub fn nav_sent_seen(self) -> u64 {
+        return self.sent_seen
+    }
+
+    pub fn mob_ids_for_test(self) -> List<i32> {
+        return self.mob_ids.copy()
+    }
+
+    pub fn nav_audit_for_test(self) -> String {
+        var out = "seen={self.sent_seen}|pt={self.path_types.snapshot_for_test()}|mobs="
+        for id in self.mob_ids {
+            if let idx = self.at.get(id) {
+                if let slot = self.stores[self.source(idx)].rows[self.offset[idx]] {
+                    if let Entity.Mob(mob) = slot.value {
+                        out.push_str("[{id}:{mob.nav_snapshot_for_test()}]")
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    pub fn setup_mob_nav_for_test<B: CollisionBlocks + NavLevel>(mut self, id: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32, tx: f64, ty: f64, tz: f64, last_recompute: i64, delayed: bool) -> bool {
+        var mob = self.lend_mob(id) else return false
+        mob.living.body.on_ground = true
+        let ok_move = mob.move_to(lf, f, m, blocks, mut self.path_types, min_y, tx, ty, tz, 1.0)
+        mob.set_nav_recompute_state_for_test(last_recompute, delayed)
+        self.give_back_mob(mob)
+        return ok_move
+    }
+
+    /// Collects the active `shouldRecomputePath` spheres `(mx, my, mz, r_sq)` for all non-delayed
+    /// navigating mobs whose own navigation `take_sent` tests (excluding steering riders whose
+    /// navigation belongs to their ridden vehicle).
+    pub fn nav_spheres(self, non_controlling: List<u32>?) -> List<(f64, f64, f64, f64)> {
+        var spheres = List<(f64, f64, f64, f64)>()
+        if not self.mob_ids.is_empty() {
+            for id in self.mob_ids {
+                if let idx = self.at.get(id) {
+                    if let slot = self.stores[self.source(idx)].rows[self.offset[idx]] {
+                        if let Entity.Mob(mob) = slot.value {
+                            if mob.living.body.vehicle != none and self.navigation_owner(id, non_controlling) != id {
+                                continue
+                            }
+                            if let sp = mob.nav_recompute_sphere() {
+                                spheres.push(sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return spheres
     }
 
     /// Advances `sent_seen` and invalidates `path_types` in place whenever no mob is currently
@@ -17552,7 +18563,7 @@ impl Entities {
         return false
     }
 
-    fn take_sent<B: CollisionBlocks + NavLevel>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) {
+    fn take_sent<B: CollisionBlocks + NavLevel>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) -> bool {
         let total = blocks.sent_total()
         var i = blocks.sent_first()
         if self.sent_seen > i {
@@ -17560,7 +18571,7 @@ impl Entities {
         }
         self.sent_seen = total
         if i >= total {
-            return
+            return false
         }
         // Each mob's navigation, `getNavigation`, a steering rider's what it rides', which so is
         // told twice, as each of them has it (CAL-1129).
@@ -17576,6 +18587,7 @@ impl Entities {
                 going.push(owner)
             }
         }
+        var recomputed = false
         while i < total {
             let b = blocks.sent_at(i)
             i += 1
@@ -17594,12 +18606,16 @@ impl Entities {
                     told.push(id)
                 }
             }
+            if not told.is_empty() {
+                recomputed = true
+            }
             for id in told {
                 var mob = self.lend_mob(id) else continue
                 mob.path_again(lf, f, m, blocks, mut self.path_types, min_y)
                 self.give_back_mob(mob)
             }
         }
+        return recomputed
     }
 
     // What holds the leash `l` as its mob's tick finds it (CAL-179): a player among `players` that
@@ -17703,6 +18719,9 @@ impl Entities {
             if let e = mut bx.value {
                 if let Entity.Mob(a) = mut e {
                     is_mob = true
+                    if a.species == CAT {
+                        self.place_dirty = true
+                    }
                     res = match stage {
                         MobStage.Apply => self.apply_turn(i, mut sounds),
                         MobStage.AfterRest((entered, bred, stopped)) => self.after_rest(mut a, entered, bred, false, stopped, lf, f, m, blocks, min_y, players, sounds),
@@ -17730,15 +18749,15 @@ impl Entities {
             }
             match res {
                 MobPause.AfterRest(info) => {
-                    bx = self.stores[self.home[i]].rows[self.offset[i]].take()!
+                    bx = self.take_live_row(i)!
                     stage = MobStage.AfterRest(info)
                 },
                 MobPause.NeedsBase(bred) => {
-                    bx = self.stores[self.home[i]].rows[self.offset[i]].take()!
+                    bx = self.take_live_row(i)!
                     stage = MobStage.AfterBase(bred)
                 },
                 MobPause.NeedsLevel(bred) => {
-                    let next_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+                    let next_bx = self.take_live_row(i) else return
                     bx = next_bx
                     stage = MobStage.Thinking(bred)
                 },
@@ -17761,7 +18780,7 @@ impl Entities {
                         }
                     }
                     self.seat_off(f, m, blocks)
-                    let next_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+                    let next_bx = self.take_live_row(i) else return
                     bx = next_bx
                     stage = MobStage.StartAfterDespawn
                 },
@@ -17777,7 +18796,7 @@ impl Entities {
                         self.stop_riding(id)
                         self.seat_off(f, m, blocks)
                     }
-                    var next_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+                    var next_bx = self.take_live_row(i) else return
                     if let e = mut next_bx.value {
                         if let Entity.Mob(off) = mut e {
                             off.living.body.others = self.mob_boat_boxes(off)
@@ -17820,7 +18839,7 @@ impl Entities {
                         self.stop_riding(id)
                         self.seat_off(f, m, blocks)
                     }
-                    var next_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+                    var next_bx = self.take_live_row(i) else return
                     if let e = mut next_bx.value {
                         if let Entity.Mob(off) = mut e {
                             off.living.body.others = self.mob_boat_boxes(off)
@@ -17848,7 +18867,7 @@ impl Entities {
                 },
                 MobPause.SquidPush((id, entered, bred_before)) => {
                     self.push_entities(id, lf, f, m, blocks, items, players, mut sounds)
-                    let next_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+                    let next_bx = self.take_live_row(i) else return
                     bx = next_bx
                     stage = MobStage.RestAfterSquid((entered, bred_before))
                 },
@@ -18102,7 +19121,7 @@ impl Entities {
                     a.prey.push(self.mob_follower(m2))
                 }
             }
-            for held in [a.target, a.targets.defended()] {
+            for held in [a.target, a.defended()] {
                 let wanted = held else continue
                 if self.at.contains(wanted) or players.any(|q| q.id == wanted) or a.prey.any(|q| q.id == wanted) {
                     continue
@@ -18137,7 +19156,7 @@ impl Entities {
         a.ominous_layers = self.ominous_layers
         a.tnt_explodes = self.tnt_explodes
         a.forget_ghosts()
-        if a.brain != none {
+        if a.has_brain() {
             a.near_went = self.hurt_by_went(a, lf, players)
             a.near_away = self.trackers_away(a, lf, players)
             a.near = self.brain_near(a, lf, players)
@@ -18313,7 +19332,7 @@ impl Entities {
         // POI access can load records from disk, and these special turns
         // update shared boss, shoulder or raid state while thinking.
         if let k = self.running {
-            if self.stores[k].worker and (villages or a.brain != none or a.species == ENDER_DRAGON or a.species == PARROT or raider_kind(a.species) or a.raid != none or a.banner_item >= 0 or a.species == FOX or a.species == SULFUR_CUBE or llama_kind(a.species) or a.species == PANDA or a.species == DOLPHIN) {
+            if self.stores[k].worker and (villages or a.has_brain() or a.species == ENDER_DRAGON or a.species == PARROT or raider_kind(a.species) or a.raid != none or a.banner_item >= 0 or a.species == FOX or a.species == SULFUR_CUBE or llama_kind(a.species) or a.species == PANDA or a.species == DOLPHIN) {
                 return MobPause.NeedsLevel(bred_before)
             }
         }
@@ -18382,7 +19401,6 @@ impl Entities {
         }
         a.sensor_range = self.sensor_range
         a.gone_before_ai = a.living.body.removed
-        a.ai_claimed = not self.mob_claims.is_empty() and self.mob_claims.contains(a.species)
         var bred_now = bred_before
         let entered = a.tick_thinking_on(lf, f, m, blocks, items, mut self.path_types, players, min_y, mut sounds)
         if a.fox_tp_dismount != none {
@@ -18745,7 +19763,7 @@ impl Entities {
     // put `Box<Entity?>` back and run post-put-back callbacks (CAL-589).
     fn tick_mob_rest_in<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, entered: bool, bred_before: bool, after_squid: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) -> MobPause {
         let id = a.living.body.id
-        let brained = a.brain != none
+        let brained = a.has_brain()
         let crossbows = a.species == PIGLIN
         if not after_squid and brained and a.brain_held() {
             for k in 0..a.near.len() {
@@ -18834,7 +19852,7 @@ impl Entities {
 
     fn after_rest<B: CollisionBlocks + NavLevel>(mut self, a: mut Mob, entered: bool, bred_now: bool, after_squid: bool, stopped: bool, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32, players: List<Follower>, sounds: List<EntitySound>) -> MobPause {
         let id = a.living.body.id
-        let brained = a.brain != none
+        let brained = a.has_brain()
         self.tramples(mut a.living, a.mob_griefing, a.species == BAT)
         if stopped {
             let told = a.told.copy()
@@ -19594,7 +20612,7 @@ impl Entities {
     // without its path, its navigation being its vehicle's (CAL-419).
     fn trace_line(mut self, i: usize, riding: bool) {
         let steered = if self.trace_controls and riding { self.steered_moves(i) } else { none }
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let taken_bx = self.take_live_row(i) else return
         let taken = unbox_entity(taken_bx)
         var line = traced(self.game_time, taken, self.trace_controls)
         if let moves = steered {
@@ -19845,7 +20863,7 @@ impl Entities {
             age: o.age,
             in_love: o.in_love > 0,
             alive: o.living.alive(),
-            panicking: o.goals.panicking(),
+            panicking: o.goal_panicking(),
             variant: o.breed_variant(),
             school_size: o.school_size,
             follower: follower,
@@ -19969,6 +20987,12 @@ impl Entities {
             }
         }
         if let t = a.target {
+            if t != me and self.at.contains(t) and not ids.contains(t) {
+                ids.push(t)
+            }
+        }
+        // Those a plugin's `mob_ai` told it to target or attack this tick (CAL-1799).
+        for t in a.ordered_prey() {
             if t != me and self.at.contains(t) and not ids.contains(t) {
                 ids.push(t)
             }
@@ -20579,6 +21603,7 @@ impl Entities {
     // `AbstractNautilus.tick` (CAL-420).
     fn panda_rolls(mut self, id: i32) {
         let idx = self.at.get(id) else return
+        self.ensure_frozen_handle(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -20647,6 +21672,7 @@ impl Entities {
         var species = -1
         var mine: i32? = none
         var b = Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
+        self.ensure_frozen_handle(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -20716,6 +21742,7 @@ impl Entities {
             let range = self.sensor_range
             var drew = false
             var crams = false
+            self.ensure_frozen_handle(midx)
             if let slot = mut self.stores[self.home[midx]].rows[self.offset[midx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -20805,6 +21832,7 @@ impl Entities {
             let range = self.sensor_range
             var pushed_player: (f64, f64)? = none
             var found_mob = false
+            self.ensure_frozen_handle(midx)
             if let slot = mut self.stores[self.home[midx]].rows[self.offset[midx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -21040,6 +22068,7 @@ impl Entities {
     fn ghost(mut self, id: i32, on: bool) -> bool {
         let idx = self.at.get(id) else return false
         var vex = false
+        self.ensure_frozen_handle(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -21109,6 +22138,7 @@ impl Entities {
     fn pushable_in_place<B: CollisionBlocks + EntityTicking>(mut self, idx: usize, ticks: bool?, push: (f64, f64)?, pushing: bool, lf: LivingFacts, f: Facts, blocks: B) -> bool? {
         let range = self.sensor_range
         var result: bool? = none
+        self.ensure_frozen_handle(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -21223,6 +22253,7 @@ impl Entities {
     // mob that pushes one of it, every tick.
     fn unclimbing_in_place<B: CollisionBlocks>(mut self, idx: usize, state: u32, lf: LivingFacts, f: Facts, blocks: B) -> bool {
         let range = self.sensor_range
+        self.ensure_frozen_handle(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -21354,6 +22385,7 @@ impl Entities {
             let oidx = self.at.get(other) else continue
             let range = self.sensor_range
             var player_push: (f64, f64)? = none
+            self.ensure_frozen_handle(oidx)
             if let slot = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -21857,7 +22889,7 @@ impl Entities {
                     self.stop_riding(id)
                     self.seat_off(f, m, blocks)
                 }
-                let next_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+                let next_bx = self.take_live_row(i) else return
                 bx = next_bx
                 stage = if pause == 10 { 10 } else { 1 }
                 continue
@@ -21948,6 +22980,7 @@ impl Entities {
         if not was_item {
             return
         }
+        self.hopper_gen += 1
         if not removed {
             self.move_section(id, key)
         }
@@ -21971,7 +23004,7 @@ impl Entities {
             self.merge_near(i, codecs)
         }
         let idx = self.at.get(id) else return
-        var bx = self.stores[self.home[idx]].rows[self.offset[idx]].take() else return
+        var bx = self.take_live_row(idx) else return
         var acted = List<Acted>()
         var acted_after = List<usize>()
         var bb = Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
@@ -22000,6 +23033,7 @@ impl Entities {
         if not was_item {
             return
         }
+        self.hopper_gen += 1
         if not done {
             self.move_section(id, key)
         }
@@ -22041,7 +23075,7 @@ impl Entities {
             // (CAL-489), updating its section immediately (`setPos` -> `onMove`, CAL-1464).
             if self.is_mob(id) and self.mob(id).species == SHULKER {
                 let i = self.at[id]
-                if let held_bx = self.stores[self.home[i]].rows[self.offset[i]].take() {
+                if let held_bx = self.take_live_row(i) {
                     var box_e = held_bx
                     var moved_key: i64? = none
                     if let cx_ev = mut box_e.value {
@@ -22219,7 +23253,7 @@ impl Entities {
             return
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let taken_bx = self.take_live_row(i) else return
         let taken = unbox_entity(taken_bx)
         var mob = false
         var vehicle_removed: (Aabb, bool, List<Acted>, List<usize>, (usize, usize)?)? = none
@@ -22408,6 +23442,8 @@ impl Entities {
         }
         let gone = body_of(done).removed and not mob and not self.keeps_blast(id)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(done))
+        self.note_place_id(id)
+        self.note_hopper_id(id)
         if let (bb, cart, acted, acted_after, removed_at) = vehicle_removed {
             if not self.keeps_blast(id) {
                 let (ra, rsnd) = removed_at ?? (acted.len(), sounds.len())
@@ -22510,7 +23546,7 @@ impl Entities {
             }
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let taken_bx = self.take_live_row(i) else return
         let taken = unbox_entity(taken_bx)
         var fell: f64? = none
         var mob = false
@@ -22824,6 +23860,8 @@ impl Entities {
         let gone = body_of(done).removed and not mob and not self.keeps_blast(id)
         let (x, y, z) = place_of(done)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(done))
+        self.note_place_id(id)
+        self.note_hopper_id(id)
         if let (bb, cart, acted, acted_after, removed_at) = vehicle_removed {
             if not self.keeps_blast(id) {
                 let (ra, rsnd) = removed_at ?? (acted.len(), sounds.len())
@@ -22898,7 +23936,7 @@ impl Entities {
                 continue
             }
             let ri = self.at[rider]
-            let taken_bx = self.stores[self.home[ri]].rows[self.offset[ri]].take() else continue
+            let taken_bx = self.take_live_row(ri) else continue
             let taken = unbox_entity(taken_bx)
             match taken {
                 Entity.Mob(m_held) => {
@@ -22928,7 +23966,11 @@ impl Entities {
                     }
                     mob.living.shown = kept
                     mob.living.shown_after = kept_after
+                    let is_cat = mob.species == CAT
                     self.stores[self.home[ri]].rows[self.offset[ri]] = some(box_entity(Entity.Mob(mob)))
+                    if is_cat {
+                        self.place_dirty = true
+                    }
                     for (pf, pm, ps) in sub_falls {
                         self.shove_pass_fall(lf, f, blocks, codecs, sub_riders, pf, pm, ps, mut sounds)
                     }
@@ -23034,7 +24076,7 @@ impl Entities {
             return
         }
         let i = self.at[id]
-        let taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+        let taken_bx = self.take_live_row(i) else return
         let taken = unbox_entity(taken_bx)
         let lifted = match taken {
             Entity.Item(e) => {
@@ -23140,6 +24182,8 @@ impl Entities {
         }
         let (x, y, z) = place_of(lifted)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(lifted))
+        self.note_place_id(id)
+        self.note_hopper_id(id)
         self.move_section(id, section_key(x, y, z))
     }
 
@@ -23301,18 +24345,32 @@ impl Entities {
     /// Ends a tick: the empty places go once there are as many as entities.
     pub fn end_tick(mut self) {
         if self.width > 1 {
+            if self.oracle != none {
+                self.verify_oracle("end_tick")
+                self.oracle = none
+            }
             self.cut_parts = none
             self.foreign_owners.clear()
             self.far_homing.clear()
             self.at.departed_uuid.clear()
             self.at.departed.clear()
-            self.cut_chunks.clear()
-            self.cut_sections.clear()
+            self.cut_chunks_saved.clear()
+            self.cut_sections_saved.clear()
             self.left_section.clear()
-            self.stores.truncate(self.width)
-            for store in mut self.stores {
-                store.turns.clear()
-                store.cursor = 0
+            self.cut_active = false
+            for k in 0..self.width {
+                let dirty = self.stores[k].dirty.copy()
+                for off in dirty {
+                    self.stores[self.width + k].rows[off] = none
+                }
+                self.stores[k].dirty.clear()
+                self.stores[k].cut_len = 0
+                self.stores[k].turns.clear()
+                self.stores[k].cursor = 0
+                let live_len = self.stores[k].rows.len()
+                if self.stores[self.width + k].rows.len() > live_len {
+                    self.stores[self.width + k].rows.truncate(live_len)
+                }
             }
         }
         self.merge_boxes.clear()
@@ -23499,6 +24557,7 @@ impl Entities {
                 return
             }
             self.out_of_section(id, old)
+            self.note_hopper_id(id)
             let (was, now) = (section_chunk(old).pack(), section_chunk(key).pack())
             if was != now {
                 if not self.players_in.contains(id) {
@@ -23557,7 +24616,7 @@ impl Entities {
             return
         }
         let i = self.at[id]
-        if let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() {
+        if let e_bx = self.take_live_row(i) {
             let e = unbox_entity(e_bx)
             self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(with_entered(e, entered)))
         }
@@ -23567,9 +24626,11 @@ impl Entities {
         if self.journaling and not self.players_in.contains(id) {
             self.journal_moved.insert(section_chunk(key).pack())
         }
+        self.save_cut_section(key)
         if not self.sections.contains(key) {
             self.sections.insert(key, List<i32>())
             let k = section_chunk(key).pack()
+            self.save_cut_chunk(k)
             if not self.chunk_sections.contains(k) {
                 self.chunk_sections.insert(k, List<i64>())
             }
@@ -23606,15 +24667,18 @@ impl Entities {
             index += 1
         }
         if index < self.sections[key].len() {
-            if not self.cut_sections.is_empty() {
+            self.save_cut_section(key)
+            if self.cut_active {
                 self.left_section.insert(id)
             }
             _ = self.sections[key].remove(index)
         }
         if self.sections[key].is_empty() {
+            self.save_cut_section(key)
             _ = self.sections.remove(key)
             let k = section_chunk(key).pack()
             if self.chunk_sections.contains(k) {
+                self.save_cut_chunk(k)
                 var left = List<i64>()
                 for other in self.chunk_sections[k] {
                     if other != key {
@@ -23635,7 +24699,7 @@ impl Entities {
         var w: usize = 0
         self.at.live.clear()
         for i in 0..self.home.len() {
-            if let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() {
+            if let e_bx = self.take_live_row(i) {
                 let e = unbox_entity(e_bx)
                 self.at.live.insert(id_of(e), w)
                 self.stores[self.home[w]].rows[self.offset[w]] = some(box_entity(e))
@@ -24848,13 +25912,14 @@ fn path_traced(e: Entity) -> (i32, String, String)? {
     match e {
         Entity.Mob(a) => {
             let id = a.living.body.id
-            let p = a.navigation.path else return some((id, String("none"), String("none")))
+            let p = a.live_path() else return some((id, String("none"), String("none")))
+            let next = a.live_nav_next()
             let (tx, ty, tz) = p.target
-            var text = "{a.navigation.next} {tx},{ty},{tz}"
+            var text = "{next} {tx},{ty},{tz}"
             for n in p.nodes {
                 text.push_str(" {n.x},{n.y},{n.z}")
             }
-            return some((id, "{p.id}:{a.navigation.next}", text))
+            return some((id, "{p.id}:{next}", text))
         },
         _ => return none,
     }
@@ -24870,21 +25935,22 @@ pub const NO_CONTROLS: str = " 0.0 0.0 0.0 0.0 false 0.0 0.0 0.0 false 0"
 // what isn't a mob. The lines of the trace marked `M` hold them.
 fn memories_traced(e: Entity) -> (i32, String)? {
     let Entity.Mob(a) = e else return none
-    var text = String()
-    if let b = a.brain {
+    var text = a.with_live_brain(|b| {
+        var t = String()
         if let with = b.entity(MEMORY_INTERACTION_TARGET) {
-            text.push_str(" with {with}")
+            t.push_str(" with {with}")
         }
         if let look = b.tracker(MEMORY_LOOK_TARGET) {
-            text.push_str(" look {tracker_traced(look)}")
+            t.push_str(" look {tracker_traced(look)}")
         }
         if let walk = b.walk(MEMORY_WALK_TARGET) {
-            text.push_str(" to {tracker_traced(walk.target)}")
+            t.push_str(" to {tracker_traced(walk.target)}")
         }
         if b.has(MEMORY_NEAREST_LIVING_ENTITIES) {
-            text.push_str(" near {ids_traced(b.entities(MEMORY_NEAREST_LIVING_ENTITIES))}")
+            t.push_str(" near {ids_traced(b.entities(MEMORY_NEAREST_LIVING_ENTITIES))}")
         }
-    }
+        t
+    }) ?? String()
     if text.is_empty() {
         text = String(" -")
     }
@@ -24898,20 +25964,21 @@ fn memories_traced(e: Entity) -> (i32, String)? {
 // lines of the trace marked `G` hold them.
 fn brain_traced(e: Entity) -> (i32, String)? {
     let Entity.Mob(a) = e else return none
-    var text = String()
-    if let b = a.brain {
+    var text = a.with_live_brain(|b| {
+        var t = String()
         if let runs = b.runs {
             for r in runs {
                 if not r.deed.running {
                     continue
                 }
-                if not text.is_empty() {
-                    text.push_str(",")
+                if not t.is_empty() {
+                    t.push_str(",")
                 }
-                text.push_str("{r.priority}/{activity_name(r.activity)} {deed_traced(r.deed)}")
+                t.push_str("{r.priority}/{activity_name(r.activity)} {deed_traced(r.deed)}")
             }
         }
-    }
+        t
+    }) ?? String()
     if text.is_empty() {
         text = String("-")
     }

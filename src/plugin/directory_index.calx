@@ -16,6 +16,7 @@ module plugin.directory_index
 
 import plugin.bundle.{Artifact, BUNDLE_MAX, read_bundle_bytes}
 import plugin.directory_canonical.{canonical, parse_strict}
+import plugin.directory_listing.{text_problem}
 import plugin.directory_review.{Review, submission}
 import plugin.directory_sign.{Context, DocType, KeySet, SignatureProblem, TrustedKey, check_signature, key_id_ok, lower_hex, signer}
 import plugin.directory_store.{ReleasePin}
@@ -62,6 +63,9 @@ pub enum IndexProblem {
     /// The document has the sequence of one seen before, with other contents: the document and
     /// the sequence.
     Changed(String, i64)
+    /// The index's sequence is below the index floor of the key list it was checked against:
+    /// its sequence and the floor.
+    BelowFloor(i64, i64)
 }
 
 impl IndexProblem {
@@ -74,6 +78,7 @@ impl IndexProblem {
             IndexProblem.Expired(doc, at) => "{doc} expired at {at}",
             IndexProblem.Rollback(doc, got, seen) => "{doc} has sequence {got}, below {seen} seen before",
             IndexProblem.Changed(doc, got) => "{doc} has sequence {got}, as one seen before with other contents",
+            IndexProblem.BelowFloor(got, floor) => "index.json has sequence {got}, below keys.json's index floor {floor}",
         }
     }
 }
@@ -252,42 +257,46 @@ pub fn verified_blob(release: own Release, bytes: own List<u8>) -> VerifiedBlob 
 /// 4. It lists 1 to `KEYS_MAX` keys, each under its own key ID, none with a root's key ID or
 ///    public key, and `public_key` takes each.
 /// 5. `index` is at most `INDEX_BYTES_MAX` bytes of such JSON. A listed key, unexpired, signed it
-///    as `index` for `directory`. It's a v1 index with only the members index-v1 names, it
-///    hasn't expired, and its sequence is above `seen.index`, or the same with the same form.
+///    as `index` for `directory`. It's a v1 index, it hasn't expired, its sequence is at least
+///    the key list's `index_floor`, and it's above `seen.index`, or the same with the same form.
 ///    When the key list's sequence is above `seen.keys` and it no longer lists `seen.index_key`,
-///    `seen.index` counts as 0: no index that key signed verifies any more, so a stolen online
-///    key that signed an index far ahead holds clients back only until the root drops it. A key
-///    is its public key, whatever its ID. After the reset any unexpired index a key in the new
-///    list signed is taken, older ones too, so a list that drops a key names no key that signed
-///    an index still unexpired, and a dropped key is never listed again (D2296).
+///    `seen.index` doesn't count, only the floor: no index that key signed verifies any more, so
+///    a stolen online key that signed an index far ahead holds clients back only until the root
+///    drops it. A key is its public key, whatever its ID. The root sets the floor of a list that
+///    drops a key above every index signed before it, so no older index a key still listed signed
+///    is taken after the reset, and a dropped key is never listed again.
 /// 6. It lists at most `RELEASES_MAX` releases and as many withdrawals. Each release entry is a
 ///    free, manually approved v1 entry a listed key, unexpired, signed as an `entry` for
 ///    `directory`. Every ID, version, SHA-256 and size is one entry-v1 allows, and no order or
 ///    SHA-256 appears twice among releases and withdrawals.
 ///
-/// Of an entry this checks the signature, `schema_version`, `free`, `approval` and `name`, and
-/// that it has no member entry-v1 doesn't name. The values of `submission`, `provenance_badge`,
-/// `api_version`, `targets`, `capabilities`, `compatibility` and `port` are signed but not
-/// checked here: Calcite decides nothing from them, and the loader reads each bundle's own
-/// plugin.toml for its capabilities, builds and versions. The directory checks them against the
-/// schema and the bundle before it signs.
+/// Of an entry this checks the signature, `schema_version`, `free`, `approval` and `name`, whose
+/// text has no character `hidden` names, so it shows as it is in a terminal. The other members
+/// are signed but not checked here: Calcite decides nothing from them, and the loader reads each
+/// bundle's own plugin.toml for its capabilities, builds and versions. The directory checks them
+/// against the schema and the bundle before it signs. Members the index, a release, a withdrawal,
+/// an entry or its approval has beyond the ones read here are passed over, so a later v1 can add
+/// optional ones (CAL-1927); keys.json still has only the members keys-v1 names.
 ///
 /// Anything else fails, and nothing from either document should be used.
 pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, seen: Seen) -> Index ! IndexProblem {
-    let (keys_sequence, keys_sha, online, named) = try checked_keys(directory.copy(), keys, now, true, seen.copy())
+    let list = try checked_keys(directory.copy(), keys, now, true, seen.copy())
+    let keys_sequence = list.sequence
+    let named = list.keys.copy()
+    let online = list.online.copy()
 
     let i = try document(index, INDEX_BYTES_MAX, "index.json")
     try signed_by(i, online, expect(directory, DocType.Index), now, String("index.json"))
-    try members(i, ["schema_version", "sequence", "issued", "expires", "releases", "withdrawn", "signature"].to_list(), String("index.json"))
     let (sequence, issued, expires) = try header(i, "index.json")
     if now > expires {
         fail IndexProblem.Expired(String("index.json"), expires)
     }
     let index_sha = try digest(i, "index.json")
+    if sequence < list.index_floor {
+        fail IndexProblem.BelowFloor(sequence, list.index_floor)
+    }
     let dropped = keys_sequence > seen.keys and not seen.index_key.is_empty() and not lists(named.copy(), seen.index_key.copy())
-    if dropped {
-        try forward("index.json", sequence, index_sha.copy(), 0, String())
-    } else {
+    if not dropped {
         try forward("index.json", sequence, index_sha.copy(), seen.index, seen.index_sha256.copy())
     }
     let index_key = try signing_key(i, named)
@@ -303,7 +312,6 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
     for item in items {
         let order = positive(item, "order") else fail malformed("a release has no order")
         let place = "release {order}"
-        try members(item, ["order", "entry"].to_list(), place.copy())
         let entry = item.get(String("entry")) else fail malformed("{place} has no entry")
         try signed_by(entry, online, expect(directory, DocType.Entry), now, place.copy())
         let (id, version, sha, size) = try approval(entry, place.copy())
@@ -323,7 +331,6 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
     for item in pulled {
         let order = positive(item, "order") else fail malformed("a withdrawn release has no order")
         let place = "withdrawn release {order}"
-        try members(item, ["order", "id", "version", "sha256"].to_list(), place.copy())
         let (id, version, sha) = try identity(item, place.copy())
         if orders.contains(order) or digests.contains(sha.copy()) {
             fail malformed("{place} repeats an order or a SHA-256")
@@ -332,21 +339,38 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
         digests.insert(sha.copy())
         withdrawn.push(Withdrawn { order: order, id: id, version: version, sha256: sha })
     }
-    let now_seen = Seen { keys: keys_sequence, keys_sha256: keys_sha, index: sequence, index_sha256: index_sha, index_key: index_key }
+    let now_seen = Seen { keys: keys_sequence, keys_sha256: list.sha256.copy(), index: sequence, index_sha256: index_sha, index_key: index_key }
     return Index { sequence: sequence, keys_sequence: keys_sequence, issued: issued, expires: expires, releases: releases, withdrawn: withdrawn, seen: now_seen }
 }
 
-/// The sequence of `keys`, a key list as `directory` published it, once steps 1 to 4 of
-/// `verify_text` hold for it with nothing seen before, but for its expiry: a key tool reads the
-/// last list it published, which may have expired, to number the next one.
-pub fn published_keys_sequence(directory: Directory, keys: String, now: i64) -> i64 ! IndexProblem {
-    let (sequence, _, _, _) = try checked_keys(directory, keys, now, false, Seen {})
-    return sequence
+/// A key list as its root published it: what a key tool numbers and checks the next one from.
+pub struct PublishedKeys {
+    pub sequence: i64
+    pub index_floor: i64
+    /// Its online keys, as listed.
+    pub keys: List<TrustedKey>
 }
 
-// Steps 1 to 4 of `verify_text`, the list's expiry only when `expiry`: its sequence, the
-// SHA-256 of its RFC 8785 form and its online keys, as a set and as listed.
-fn checked_keys(directory: Directory, keys: String, now: i64, expiry: bool, seen: Seen) -> (i64, String, KeySet, List<TrustedKey>) ! IndexProblem {
+/// `keys`, a key list as `directory` published it, once steps 1 to 4 of `verify_text` hold for
+/// it with nothing seen before, but for its expiry: a key tool reads the last list it published,
+/// which may have expired, to number the next one.
+pub fn published_keys(directory: Directory, keys: String, now: i64) -> PublishedKeys ! IndexProblem {
+    let list = try checked_keys(directory, keys, now, false, Seen {})
+    return PublishedKeys { sequence: list.sequence, index_floor: list.index_floor, keys: list.keys }
+}
+
+// A key list that steps 1 to 4 of `verify_text` hold for.
+struct CheckedKeys {
+    sequence: i64
+    // The SHA-256 of its RFC 8785 form, as lowercase hex.
+    sha256: String
+    index_floor: i64
+    online: KeySet
+    keys: List<TrustedKey>
+}
+
+// Steps 1 to 4 of `verify_text`, the list's expiry only when `expiry`.
+fn checked_keys(directory: Directory, keys: String, now: i64, expiry: bool, seen: Seen) -> CheckedKeys ! IndexProblem {
     if directory.roots.is_empty() {
         fail IndexProblem.NoRoots
     }
@@ -356,11 +380,12 @@ fn checked_keys(directory: Directory, keys: String, now: i64, expiry: bool, seen
     }
     let k = try document(keys, KEYS_BYTES_MAX, "keys.json")
     try signed_by(k, roots, expect(directory.copy(), DocType.Keys), now, String("keys.json"))
-    try members(k, ["schema_version", "sequence", "issued", "expires", "keys", "signature"].to_list(), String("keys.json"))
+    try members(k, ["schema_version", "sequence", "issued", "expires", "index_floor", "keys", "signature"].to_list(), String("keys.json"))
     let (sequence, _, expires) = try header(k, "keys.json")
     if expiry and now > expires {
         fail IndexProblem.Expired(String("keys.json"), expires)
     }
+    let index_floor = positive(k, "index_floor") else fail malformed("keys.json has no index floor")
     let sha = try digest(k, "keys.json")
     try forward("keys.json", sequence, sha.copy(), seen.keys, seen.keys_sha256.copy())
     let listed = try listed_keys(k, directory.roots)
@@ -368,7 +393,7 @@ fn checked_keys(directory: Directory, keys: String, now: i64, expiry: bool, seen
         ok(s) => s,
         err(e) => fail malformed("keys.json: {e}"),
     }
-    return (sequence, sha, online, listed)
+    return CheckedKeys { sequence: sequence, sha256: sha, index_floor: index_floor, online: online, keys: listed }
 }
 
 // Whether `listed` has the public key `public`, in lowercase hex.
@@ -515,18 +540,16 @@ fn listed_keys(keys: Json, roots: List<TrustedKey>) -> List<TrustedKey> ! IndexP
 // A release entry's approval, as (id, version, sha256, size), with the members around it
 // checked as the doc comment on `verify_text` says.
 fn approval(entry: Json, place: String) -> (String, String, String, i64) ! IndexProblem {
-    try members(entry, ["schema_version", "free", "approval", "name", "submission", "provenance_badge", "api_version", "targets", "capabilities", "compatibility", "port", "signature"].to_list(), place.copy())
     if entry.get(String("schema_version")) != some(Json.Int(1)) {
         fail malformed("{place} isn't schema version 1")
     }
     if entry.get(String("free")) != some(Json.Bool(true)) {
         fail malformed("{place} isn't free")
     }
-    if not text_ok((entry.get(String("name")) ?? Json.Null).as_str() ?? String()) {
-        fail malformed("{place} has no name of 1 to 256 characters")
+    if text_problem((entry.get(String("name")) ?? Json.Null).as_str() ?? String()) != none {
+        fail malformed("{place} has no name entry-v1 allows")
     }
     let block = entry.get(String("approval")) else fail malformed("{place} has no approval")
-    try members(block, ["decision", "id", "version", "sha256", "size"].to_list(), "{place}'s approval")
     if (block.get(String("decision")) ?? Json.Null).as_str() != some(String("manually_approved")) {
         fail malformed("{place} isn't manually approved")
     }
@@ -610,23 +633,9 @@ fn dotted(text: String) -> bool {
     return true
 }
 
-// Whether `text` is entry-v1's text: a character that isn't white space, and at most 256
-// characters.
-fn text_ok(text: String) -> bool {
-    if text.trim().is_empty() {
-        return false
-    }
-    var chars: usize = 0
-    for b in text.to_bytes() {
-        if (b & 0xC0) != 0x80 {
-            chars += 1
-        }
-    }
-    return chars <= 256
-}
-
-/// A v1 key list naming `keys`, unsigned. Every key needs `not_after`.
-pub fn key_list(sequence: i64, issued: i64, expires: i64, keys: List<TrustedKey>) -> Json {
+/// A v1 key list naming `keys`, with no index below `index_floor`, unsigned. Every key needs
+/// `not_after`.
+pub fn key_list(sequence: i64, issued: i64, expires: i64, index_floor: i64, keys: List<TrustedKey>) -> Json {
     var items: List<Json> = []
     for k in keys {
         var m = LinkedMap<String, Json>()
@@ -640,6 +649,7 @@ pub fn key_list(sequence: i64, issued: i64, expires: i64, keys: List<TrustedKey>
     doc.insert(String("sequence"), Json.Int(sequence))
     doc.insert(String("issued"), Json.Int(issued))
     doc.insert(String("expires"), Json.Int(expires))
+    doc.insert(String("index_floor"), Json.Int(index_floor))
     doc.insert(String("keys"), Json.Array(items))
     return Json.Object(doc)
 }

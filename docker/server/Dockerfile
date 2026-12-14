@@ -1,5 +1,6 @@
 # Calcite server image: a release build of Calcite on Debian 12, run as a non-root user with the
-# world and config in /data. The image tag is the version, so auto-update and hot restart are off.
+# world and config in /data. The image tag is the version, so auto-update is off. Hot restarts
+# are on: they start the same root-owned program again.
 #
 #   docker build --build-arg CALCITE_TAG=nightly-2026-12-13 -f docker/server/Dockerfile docker/server
 #

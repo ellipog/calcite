@@ -19,21 +19,49 @@ api_version = "1.0"
 
 插件 ID、清单中的版本字符串（包括 `+build` 等后缀）和 `.calcite` 压缩包的 SHA-256 必须与审批通过时的值完全一致。如果清单写的是 `v1.2.3`，请在打包前修改。如果压缩包已经通过审批，请重新打包并再次提交审批。不要只删除目录条目中的 `v`。
 
+## 插件目录中的展示信息 {#directory-listing}
+
+发布到插件目录的版本还需要在 `plugin.toml` 中包含 `[directory]` 表。加载器不读取这个表。插件目录只根据这个表和压缩包中的其余内容生成该版本的公开条目，不使用随上传一起发送的任何其他信息。
+
+```toml
+[directory]
+summary = "Set homes and go back to them"
+category = "utility"
+tags = ["homes", "teleport"]
+homepage = "https://example.org/homes"
+source = "https://example.org/homes/src"
+issues = "https://example.org/homes/issues"
+
+[[directory.compatibility]]
+mc_version = "26.4"
+protocol = 778
+calcite_version = "0.1.0"
+players = "no_client_install"
+```
+
+- `summary`（必填）：不超过 256 个字符的文本。
+- `category`（必填）：`admin`、`chat`、`economy`、`gameplay`、`library`、`minigames`、`protection`、`utility`、`world` 或 `other` 之一。
+- `tags`：最多 5 个，每个由 1 到 24 个 `a` 到 `z`、`0` 到 `9` 和 `-` 组成，不能重复。
+- `homepage`、`source`、`issues`：不超过 256 字节的 `https://` 链接，指向 `example.org` 这样的域名，路径可选，不能包含端口、用户、查询或片段。
+- `[[directory.compatibility]]`（至少一行）：该版本支持的 Minecraft 版本和协议，以及它运行所需的 Calcite 版本。如果 `plugin.toml` 设置了 `mc_version` 或 `protocol`，每一行都必须与之一致。`players` 为 `no_client_install`，或者是一个 `[directory.compatibility.players]` 表，写明玩家需要安装的模组：`mod`、`mod_version`、`loader`、`loader_version`，以及可选的 `dependencies` 表（模组名称和版本）。条目中的每一行都会带上 `[dependencies]` 中的硬依赖。
+
+模组移植版需要添加 `[directory.port]` 表，包含 `upstream`、`project_page`（带路径的 `https://` 页面，不能是 `.jar` 或 `.zip` 下载）、`authors`、`maintainers` 和 `license_or_permission`，并且每一行都要写明 `players`。
+
+表中的文本和清单中的 `name` 不能包含控制字符、不可见字符或改变文字方向的字符。表中不写发布者、移植状态、提交途径、徽章或媒体：发布者取自上传该版本的账号，其余由插件目录设置。
+
 ## 创建并检查压缩包 {#create-and-inspect-the-archive}
 
-使用 Info-ZIP 的 `zip` 和 `unzip` 执行以下命令。每次都要新建 `package/` 目录，因为更新现有 ZIP 可能会留下旧的二进制文件。如果 `mkdir` 失败，请停止操作，换用新目录。
+在新建的 `package/` 目录中按压缩包内的结构放好文件，然后用 Calcite 程序的 `--pack-plugin` 选项打包。该选项会在目录旁写出 `package.calcite` 后退出。如果 `mkdir` 失败，请停止操作，换用新目录。
 
 ```sh
 mkdir package && mkdir package/native &&
 cp plugin.toml package/ &&
 cp libhello.so package/native/linux-x64.so &&
-(cd package && zip hello.calcite plugin.toml native/linux-x64.so) &&
-unzip -t package/hello.calcite &&
-unzip -Z1 package/hello.calcite &&
-unzip -p package/hello.calcite plugin.toml
+path/to/calcite --pack-plugin package &&
+unzip -Z1 package.calcite
 ```
 
-确认完整性检查通过，且输出的清单与原件一致。文件列表应当只有以下两条路径，不能有 `package/` 前缀：
+文件列表应当只有以下两条路径，不能有 `package/` 前缀：
 
 ```text
 plugin.toml
@@ -42,7 +70,7 @@ native/linux-x64.so
 
 ## 选择目标平台 {#choose-the-target}
 
-Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一个包中支持多个平台，请将为各平台分别编译的库复制到对应路径，并在 `zip` 命令中逐一列出。重命名库文件不会改变其目标平台。
+Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一个包中支持多个平台，请在打包前将为各平台分别编译的库复制到 `package/native/` 下的对应路径。重命名库文件不会改变其目标平台。
 
 | OS | x86-64 | ARM64 |
 | --- | --- | --- |
@@ -50,9 +78,22 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 | Windows | `native/windows-x64.dll` | `native/windows-arm64.dll` |
 | macOS | `native/macos-x64.dylib` | `native/macos-arm64.dylib` |
 
+## 接受的格式和名称 {#accepted-form-and-names}
+
+`--pack-plugin` 会打包 `plugin.toml`、`plugin.wasm` 以及 `native/`、`src/`、`data/`、`assets/` 目录，其余内容一律不打包。遇到链接或其他特殊文件、这些目录中名称以 `.` 开头的文件或目录（例如 `.gitkeep` 或 `.DS_Store`）、`native/` 中直接存放的 `.so`、`.dll` 或 `.dylib` 以外的文件，或者不是 UTF-8 的 `plugin.toml` 时会停止。打包结束前不要修改该目录：期间被替换为链接的文件，可能会以链接指向的文件被打包。
+
+只有当包中的每条路径都符合以下规则时，Calcite 才会加载该插件包：
+
+- 以 `/` 分隔的每一部分只包含 ASCII 字母、数字、`.`、`_` 和 `-`，且不以 `.` 开头或结尾。
+- 任何部分都不是 Windows 设备名（`CON`、`PRN`、`AUX`、`NUL`、`COM0` 到 `COM9`、`LPT0` 到 `LPT9`），无论是否带扩展名。
+- 每一部分最多 100 字节，整条路径最多 200 字节。
+- 不能有仅大小写不同的两条路径或两个目录，也不能有在不区分大小写时与目录同名的文件。
+
+插件目录只接受 `--pack-plugin` 写出的格式的压缩包。用其他 zip 工具制作的压缩包即使内容相同也会被拒绝。此外，在插件目录中，`plugin.toml` 的 `version` 最多 128 字节。插件目录最多接受 4096 个文件，打包后和解压后都不超过 128 MiB（134217728 字节），`plugin.toml` 不超过 16 KiB（16384 字节）。`--pack-plugin` 最多打包 65534 个文件，每个文件不超过 128 MiB（134217728 字节），`plugin.toml` 不超过 1 MiB（1048576 字节），打包后和解压后都不超过 512 MiB；包每超过一项插件目录的上限，就会显示一条对应的警告。
+
 ## 安装并检查信任设置 {#install-and-check-trust}
 
-停止服务器后，只将 `package/hello.calcite` 复制到服务器目录下的 `plugins/hello.calcite`，不要解压。为免重复发现同一插件，请将相同 ID 的独立库文件、源码目录和旧版插件包放在 `plugins/` 之外。
+停止服务器后，只将 `package.calcite` 复制到服务器目录下的 `plugins/hello.calcite`，不要解压。为免重复发现同一插件，请将相同 ID 的独立库文件、源码目录和旧版插件包放在 `plugins/` 之外。
 
 如果 Calcite 拒绝加载预编译库，请在 [calcite.properties](../guide/configuration.md) 中核对清单里的 ID。启用源码编译后，`trusted-source-plugins` 允许在本地使用 `--safe-only` 编译，但不允许加载预编译库，即使使用 `--dev` 也不例外。
 
