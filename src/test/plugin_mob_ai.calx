@@ -1,0 +1,845 @@
+/// Plugins' `mob_ai` providers (CAL-1568): which mob types they may claim, what their `sense` and
+/// `act` calls may read and do, that they leave every vanilla random alone, that a faulting one
+/// hands its type to the next, and that a recording's clock verdicts replay as recorded.
+module test.plugin_mob_ai
+
+import auth.services.{Services}
+import chat.component.{Component}
+import plugin.bundle.{native_ext}
+import plugin.isolation.{FaultKind}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{entries, ops_chat, why}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.status.{ServerStatus}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_dir, make_dir_all, remove_dir_all, remove_file, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe, which}
+import storage.level.{Spawn}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, stopped}
+import world.chunk.{BlockStates}
+import world.living.{LivingFacts}
+import world.mob.{ENDER_DRAGON, FROSTBITE, MANNEQUIN, Mob, MobOrder, goal_driven, queue_order, species_named}
+import world.pos.{BlockPos}
+import world.random_sequences.{RandomSequences}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+// Claims the zombie's AI, and walks each zombie to 9.5, 2.5, looking there, with a hop now and
+// then, checking on the way what `sense` and `act` may and may not do; a check that fails
+// returns its own negative number. Each call draws one random number that decides, then @DRAWS@
+// more that decide nothing; with @STALL@, about one `act` in four stalls a while first.
+const HERD: str = #"
+import calcite.abi
+import calcite.{BlockBox, CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_OK, STATUS_WRONG_PHASE, Vec3}
+import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
+import std.registration
+
+const DRAWS: i32 = @DRAWS@
+const STALL: bool = @STALL@
+const GOAL_X: f64 = 9.5
+const GOAL_Z: f64 = 2.5
+
+fn claim(ctx: u64, target: str, mode: u32) -> (i32, u64) {
+    var h = 0u64
+    let status = abi.provider_claim(ctx, PROVIDER_MOB_AI, String(target), mode, 0, mut h)
+    return (status, h)
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    let (bad, _) = claim(ctx, "zombie", PROVIDER_MODE_REPLACE)
+    let (wrap, _) = claim(ctx, "minecraft:zombie", PROVIDER_MODE_WRAP)
+    let (all, _) = claim(ctx, "*", PROVIDER_MODE_REPLACE)
+    let (brain, _) = claim(ctx, "minecraft:villager", PROVIDER_MODE_REPLACE)
+    let (item, _) = claim(ctx, "minecraft:item", PROVIDER_MODE_REPLACE)
+    let (claimed, handle) = claim(ctx, "minecraft:zombie", PROVIDER_MODE_REPLACE)
+    let (again, _) = claim(ctx, "minecraft:zombie", PROVIDER_MODE_REPLACE)
+    if not registration.set(1, i64.wrap(handle)) { return -1 }
+    return abi.log(ctx, LOG_LEVEL_INFO, "claims {bad} {wrap} {all} {brain} {item} {claimed} {again}")
+}
+
+// Asks the host for the mobs around `me` 5000 times: milliseconds by the clock, but little fuel,
+// since the host's own work burns none, so a short budget ends it over budget, not out of fuel.
+fn stall(ctx: u64, me: EntitySnapshot) -> i32 {
+    var world = 0u64
+    if abi.world_by_name(ctx, String("minecraft:overworld"), mut world) != STATUS_OK { return -1 }
+    let (x, z) = (i32.saturate(me.x.floor()), i32.saturate(me.z.floor()))
+    let box = BlockBox { min_x: x - 32, min_y: -64, min_z: z - 32, max_x: x + 32, max_y: 64, max_z: z + 32 }.encode()
+    var found = List<u8>()
+    for _ in 0..5000 {
+        if abi.entities_in_box(ctx, world, box, mut found) < 0 { return -1 }
+    }
+    return 0
+}
+
+fn sense(ctx: u64, me: EntitySnapshot) -> i32 {
+    var snap = List<u8>()
+    if abi.entity_snapshot(ctx, me.entity, mut snap) < 0 or snap != me.encode() { return -10 }
+    var world = 0u64
+    if abi.world_by_name(ctx, String("minecraft:overworld"), mut world) != STATUS_OK { return -11 }
+    let (x, y, z) = (i32.saturate(me.x.floor()), i32.saturate(me.y.floor()), i32.saturate(me.z.floor()))
+    let box = BlockBox { min_x: x - 12, min_y: y - 4, min_z: z - 12, max_x: x + 12, max_y: y + 4, max_z: z + 12 }
+    var found = List<u8>()
+    if abi.entities_in_box(ctx, world, box.encode(), mut found) < 0 { return -12 }
+    let seen = EntitySnapshot.decode_all(found) else return -13
+    var mine = false
+    var other = 0u64
+    for s in seen {
+        if s.entity == me.entity {
+            mine = true
+        } else if other == 0 and s.flags & 128 == 0 {
+            other = s.entity
+        }
+    }
+    if not mine { return -14 }
+    if other != 0 {
+        var theirs = List<u8>()
+        if abi.entity_snapshot(ctx, other, mut theirs) < 0 { return -15 }
+    }
+    let at = Vec3 { x: GOAL_X, y: me.y, z: GOAL_Z }.encode()
+    if abi.mob_navigate(ctx, me.entity, at, 1.0) != STATUS_WRONG_PHASE { return -16 }
+    if abi.mob_look_at(ctx, me.entity, at) != STATUS_WRONG_PHASE { return -17 }
+    if abi.mob_stop(ctx, me.entity) != STATUS_WRONG_PHASE { return -18 }
+    if abi.entity_set_velocity(ctx, me.entity, Vec3 {}.encode()) != STATUS_WRONG_PHASE { return -19 }
+    if abi.data_write(ctx, 0, 0, 0, String("seen"), [10u8, 0]) != STATUS_WRONG_PHASE { return -20 }
+    if abi.permission_invalidate(ctx) != STATUS_WRONG_PHASE { return -22 }
+    var state = List<u8>()
+    put_u64_le(mut state, other)
+    put_u32_le(mut state, u32.wrap(seen.len()))
+    if abi.invocation_output(ctx, state) != STATUS_OK { return -21 }
+    return 0
+}
+
+fn act(ctx: u64, me: EntitySnapshot, input: List<u8>, decide: u64) -> i32 {
+    let at = 4 + ENTITY_SNAPSHOT_SIZE
+    if input.len() != at + 12 { return -30 }
+    let other = u64_le(input, at)
+    if u32_le(input, at + 8) == 0 { return -31 }
+    var live = List<u8>()
+    if abi.entity_snapshot(ctx, me.entity, mut live) < 0 or live != me.encode() { return -32 }
+    let goal = Vec3 { x: GOAL_X, y: me.y, z: GOAL_Z }
+    let nowhere = Vec3 { x: 0.0 / 0.0, y: me.y, z: GOAL_Z }
+    if abi.mob_navigate(ctx, me.entity, nowhere.encode(), 1.0) != STATUS_BAD_ARGUMENT { return -33 }
+    if abi.mob_navigate(ctx, me.entity, goal.encode(), 11.0) != STATUS_BAD_ARGUMENT { return -34 }
+    if abi.entity_set_velocity(ctx, me.entity, Vec3 { x: 11.0 }.encode()) != STATUS_BAD_ARGUMENT { return -35 }
+    // Past 4,096 up or down, where the search for the surface would walk too far.
+    for y in [19999999.0, -19999999.0, 4096.5, -4096.5] {
+        if abi.mob_navigate(ctx, me.entity, Vec3 { x: GOAL_X, y: y, z: GOAL_Z }.encode(), 1.0) != STATUS_BAD_ARGUMENT { return -44 }
+    }
+    // A flood of orders, each replaced by the next of its kind and in the end by the orders
+    // below, so it costs the zombie no path search and changes nothing it does.
+    let decoy = Vec3 { x: me.x - 8.0, y: 4096.0, z: me.z + 8.0 }.encode()
+    for _ in 0..1000 {
+        if abi.mob_navigate(ctx, me.entity, decoy, 1.0) != STATUS_OK { return -45 }
+        if abi.mob_look_at(ctx, me.entity, decoy) != STATUS_OK { return -46 }
+    }
+    if other != 0 {
+        if abi.mob_navigate(ctx, other, goal.encode(), 1.0) != STATUS_DENIED { return -36 }
+        if abi.mob_stop(ctx, other) != STATUS_DENIED { return -37 }
+        if abi.entity_set_velocity(ctx, other, Vec3 {}.encode()) != STATUS_DENIED { return -38 }
+    }
+    if STALL and decide % 4 == 1 {
+        if stall(ctx, me) != 0 { return -43 }
+    }
+    let (dx, dz) = (GOAL_X - me.x, GOAL_Z - me.z)
+    if dx * dx + dz * dz < 1.0 {
+        if abi.mob_stop(ctx, me.entity) != STATUS_OK { return -39 }
+    } else if abi.mob_navigate(ctx, me.entity, goal.encode(), 1.0) != STATUS_OK {
+        return -40
+    }
+    if abi.mob_look_at(ctx, me.entity, Vec3 { x: GOAL_X, y: me.y + 1.5, z: GOAL_Z }.encode()) != STATUS_OK { return -41 }
+    if decide % 16 == 0 and me.flags & 1 != 0 {
+        if abi.entity_set_velocity(ctx, me.entity, Vec3 { x: me.vx, y: 0.42, z: me.vz }.encode()) != STATUS_OK { return -42 }
+    }
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    let claimed = registration.get(1) ?? 0
+    if kind != CALL_KIND_PROVIDER or target != u64.wrap(claimed) { return -2 }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -3 }
+    let me = EntitySnapshot.read(input, 4)
+    var decide = 0u64
+    if abi.random_u64(ctx, mut decide) != STATUS_OK { return -4 }
+    var extra = 0u64
+    for _ in 0..DRAWS {
+        if abi.random_u64(ctx, mut extra) != STATUS_OK { return -4 }
+    }
+    let op = u32_le(input, 0)
+    if op == PROVIDER_MOB_AI_OP_SENSE { return sense(ctx, me) }
+    if op == PROVIDER_MOB_AI_OP_ACT { return act(ctx, me, input, decide) }
+    return -5
+}
+"#
+
+// Loads and claims nothing.
+const IDLE: str = #"
+import calcite.abi
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    return abi.log(ctx, 1, "idle")
+}
+
+@export_c("calcite_v1_on_call")
+fn call(_ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
+    return -1
+}
+"#
+
+// Claims the zombie's AI and the husk's at @PRIORITY@, and returns @RESULT@ from each call, giving
+// no orders.
+const RIVAL: str = #"
+import calcite.abi
+import calcite.{PROVIDER_MOB_AI, PROVIDER_MODE_REPLACE}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    let zombie = abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, @PRIORITY@, mut h)
+    if zombie != 0 { return zombie }
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:husk"), PROVIDER_MODE_REPLACE, @PRIORITY@, mut h)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(_ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
+    return @RESULT@
+}
+"#
+
+// Claims the zombie's AI. Its `sense` checks that a handle naming no mob is stale and gives a
+// state of 4096 or, about half the time, 4097 bytes; its `act` logs the state it got, orders the
+// zombie to 9.5, 2.5 and fails.
+const LIMITS: str = #"
+import calcite.abi
+import calcite.{ENTITY_SNAPSHOT_SIZE, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_OK, STATUS_STALE_HANDLE, Vec3}
+import std.bytes.{u32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut h)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -50 }
+    let me = EntitySnapshot.read(input, 4)
+    let op = u32_le(input, 0)
+    if op == PROVIDER_MOB_AI_OP_SENSE {
+        // The same kind of handle as the mob's own, for an entity no mob in the world has.
+        var gone = List<u8>()
+        if abi.entity_snapshot(ctx, me.entity + 1000000, mut gone) != STATUS_STALE_HANDLE { return -51 }
+        var decide = 0u64
+        if abi.random_u64(ctx, mut decide) != STATUS_OK { return -52 }
+        let size = if decide % 2 == 0 { 4097 } else { 4096 }
+        var state = List<u8>()
+        for _ in 0..size {
+            state.push(7u8)
+        }
+        if abi.invocation_output(ctx, state) != STATUS_OK { return -53 }
+        return abi.log(ctx, LOG_LEVEL_INFO, "sense {size}")
+    }
+    if op != PROVIDER_MOB_AI_OP_ACT { return -54 }
+    let kept = input.len() - 4 - ENTITY_SNAPSHOT_SIZE
+    _ = abi.log(ctx, LOG_LEVEL_INFO, "act {kept}")
+    if abi.mob_navigate(ctx, me.entity, Vec3 { x: 9.5, y: me.y, z: 2.5 }.encode(), 1.0) != STATUS_OK { return -55 }
+    return -1
+}
+"#
+
+// Claims the zombie's AI and logs each call: `sense west` or `act west` for the zombie west of
+// x 8, and for the one east of there `sense east` or `act east` with what reading the west one
+// gave, 0 or a status. The west one was summoned just before the east one, so its handle is the
+// same but for an ID one less. The east one's `act` checks it may not order the west one.
+const MORTAL: str = #"
+import calcite.abi
+import calcite.{ENTITY_SNAPSHOT_SIZE, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_DENIED, Vec3}
+import std.bytes.{u32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut h)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -60 }
+    let me = EntitySnapshot.read(input, 4)
+    let op = u32_le(input, 0)
+    if op != PROVIDER_MOB_AI_OP_SENSE and op != PROVIDER_MOB_AI_OP_ACT { return -61 }
+    let what = if op == PROVIDER_MOB_AI_OP_SENSE { "sense" } else { "act" }
+    if me.x < 8.0 { return abi.log(ctx, LOG_LEVEL_INFO, "{what} west") }
+    let west = me.entity - 1
+    var seen = List<u8>()
+    let read = abi.entity_snapshot(ctx, west, mut seen)
+    if read >= 0 {
+        if seen.len() != ENTITY_SNAPSHOT_SIZE or EntitySnapshot.read(seen, 0).x >= 8.0 { return -62 }
+    }
+    if op == PROVIDER_MOB_AI_OP_ACT {
+        if abi.mob_navigate(ctx, west, Vec3 { x: me.x, y: me.y, z: me.z }.encode(), 1.0) != STATUS_DENIED { return -64 }
+    }
+    let got = if read >= 0 { 0 } else { read }
+    return abi.log(ctx, LOG_LEVEL_INFO, "{what} east {got}")
+}
+"#
+
+// Where the herd walks its zombies.
+const GOAL_X: f64 = 9.5
+const GOAL_Z: f64 = 2.5
+// How long the scene runs once its mobs are summoned.
+const SCENE_TICKS: i32 = 60
+// The base of each entity's random seed.
+const ENTITY_SEED: i64 = 1568
+
+fn source(code: str, pairs: List<(str, str)>) -> String {
+    var out = String(code)
+    for (key, value) in pairs {
+        out = out.replace(key, value)
+    }
+    return out
+}
+
+// Builds `code` as the plugin `id` into `dest`, from the folder `folder` of `dir`, with
+// `capabilities`.
+fn build(dir: String, calx: String, folder: str, id: str, code: String, dest: String) {
+    let src = join(dir.copy(), String(folder))
+    make_dir_all(src.copy())!
+    make_dir_all(dest.copy())!
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    write_text(join(src.copy(), "{id}.calx"), code)!
+    let args: List<String> = ["build", String("--plugin"), "{id}.calx", String("-o"), join(dest.copy(), "{id}.{native_ext()}")]
+    let result = Command.new(calx).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
+    assert(result.status.success(), "{result.text()}{result.error_text()}")
+    write_text(join(dest, "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"world_write\", \"persistence\"]\n")!
+}
+
+// The fixtures' folders under `plugins`, each a server's plugins.
+fn build_all(dir: String, calx: String, plugins: String) {
+    let herd = source(HERD, [("@DRAWS@", "16"), ("@STALL@", "true")])
+    build(dir.copy(), calx.copy(), "herd", "herd", herd, join(plugins.copy(), "herd"))
+    let calm = source(HERD, [("@DRAWS@", "0"), ("@STALL@", "false")])
+    build(dir.copy(), calx.copy(), "calm", "herd", calm, join(plugins.copy(), "calm"))
+    build(dir.copy(), calx.copy(), "idle", "idle", String(IDLE), join(plugins.copy(), "idle"))
+    let rivals = join(plugins.copy(), "rivals")
+    copy_dir_all(join(plugins.copy(), "calm"), rivals.copy())!
+    build(dir.copy(), calx.copy(), "rival", "rival", source(RIVAL, [("@PRIORITY@", "0"), ("@RESULT@", "0")]), rivals)
+    let faulty = join(plugins.copy(), "faulty")
+    copy_dir_all(join(plugins.copy(), "calm"), faulty.copy())!
+    build(dir.copy(), calx.copy(), "faulty", "faulty", source(RIVAL, [("@PRIORITY@", "5"), ("@RESULT@", "-1")]), faulty)
+    build(dir.copy(), calx.copy(), "limits", "limits", String(LIMITS), join(plugins.copy(), "limits"))
+    build(dir, calx, "mortal", "mortal", String(MORTAL), join(plugins, "mortal"))
+}
+
+// Every species with a brain is one no plugin may claim, and the only others are the dragon,
+// run by its phases, and the mannequin, which has no AI.
+fn claimable(v: Vanilla) {
+    let blocks = v.registries.value.find_builtin(String("block"))!
+    let fluids = v.registries.value.find_builtin(String("fluid"))!
+    let f = Facts.new(v.registries.value.builtin[blocks].copy(), v.registries.value.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let kinds = MobFacts.vanilla(4, [1], [2])
+    for s in 0..(FROSTBITE + 1) {
+        let m = Mob.made(lf, kinds, s, 0u32, 1, 1i64, 0.5, 64.0, 0.5)
+        let brained = m.brain != none
+        let expected = not brained and s != ENDER_DRAGON and s != MANNEQUIN
+        assert(goal_driven(s) == expected, "species {s}: a brain {brained}, but claimable {goal_driven(s)}")
+    }
+    assert(species_named(String("minecraft:zombie")) != none and species_named(String("minecraft:item")) == none, "species names")
+}
+
+// An `act`'s orders keep only the last of each kind, one to set its path, one its look and one
+// its motion, however many calls it made.
+fn queued() {
+    var orders = List<MobOrder>()
+    for n in 0..1000 {
+        queue_order(mut orders, MobOrder.Navigate(f64(n), -60.0, 0.5, 1.0))
+        queue_order(mut orders, MobOrder.LookAt(f64(n), -58.5, 0.5))
+    }
+    queue_order(mut orders, MobOrder.Velocity(0.0, 0.42, 0.0))
+    queue_order(mut orders, MobOrder.Stop)
+    assert(orders == [MobOrder.LookAt(999.0, -58.5, 0.5), MobOrder.Velocity(0.0, 0.42, 0.0), MobOrder.Stop], "queued: {orders}")
+    queue_order(mut orders, MobOrder.Navigate(9.5, -60.0, 2.5, 1.0))
+    queue_order(mut orders, MobOrder.Velocity(0.1, 0.0, 0.0))
+    assert(orders == [MobOrder.LookAt(999.0, -58.5, 0.5), MobOrder.Navigate(9.5, -60.0, 2.5, 1.0), MobOrder.Velocity(0.1, 0.0, 0.0)], "queued again: {orders}")
+}
+
+// A host named `name` for the plugins in `plugins`. A library binds to one host in a process, so
+// each host loads a copy of its own.
+fn mob_host(dir: String, plugins: String, name: str, tick_ms: i32, fault_limit: i32, inputs: bool, replays: bool) -> PluginHost {
+    let folder = join(dir.copy(), "plugins-{name}")
+    assert(not is_dir(folder.copy()), "two hosts named {name}")
+    copy_dir_all(plugins, folder.copy())!
+    var settings = Settings {
+        dir: folder, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir.copy(), "universe-{name}"),
+        trusted: ["herd", "idle", "rival", "faulty", "limits", "mortal"], fault_limit: fault_limit, terrain_inputs: inputs, replays: replays,
+    }
+    settings.budgets.tick_ms = tick_ms
+    return PluginHost.start(settings, [])
+}
+
+// A server on vanilla's flat world kept in `folder`, made empty first, its entities' randoms
+// seeded from their IDs, tracing its mobs and taping its levels' draws.
+fn mob_server(v: Vanilla, link: own Link, folder: String) -> Network {
+    let replaying = link.replaying()
+    if is_dir(folder.copy()) {
+        remove_dir_all(folder.copy())!
+    }
+    var world = v.world.copy()
+    world.sequences = some(RandomSequences())
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
+    var network = Network.new(link, status, settings, v.lang.value.copy(), Services.offline(), v.configuration.copy(), world)
+    network.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+    var regions = List<String>()
+    var entities = List<String>()
+    var pois = List<String>()
+    if not replaying {
+        for d in 0..3 {
+            let dim = "{folder}/dim{d}"
+            make_dir_all(dim.copy())!
+            regions.push("{dim}/region")
+            entities.push("{dim}/entities")
+            pois.push("{dim}/poi")
+        }
+    }
+    network.open_world(regions)
+    network.open_entities(entities)
+    network.open_pois(pois)
+    network.prepare_levels()
+    network.seed_entities(ENTITY_SEED)
+    network.trace_entities()
+    network.trace_mob_controls()
+    network.tape_levels()
+    return network
+}
+
+// The night scene: a pig, a skeleton and a zombie in forced chunks, ticking.
+fn play_scene(rig: mut Rig) {
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    rig.console(String(#"summon pig 4.5 -60 12.5 {Tags:["pig"]}"#))
+    rig.console(String(#"summon skeleton 12.5 -60 12.5 {Tags:["skeleton"]}"#))
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {Tags:["zombie"]}"#))
+    for _ in 0..SCENE_TICKS {
+        rig.tick()
+    }
+}
+
+// What a scene came to: each mob's trace lines, the levels' draws, how far the zombie ended
+// from the herd's goal, each plugin's state, and what the plugin host said.
+struct Scene {
+    pig: List<String> = []
+    skeleton: List<String> = []
+    zombie: List<String> = []
+    tape: String = String()
+    goal: f64 = -1.0
+    plugins: String = String()
+    over: usize = 0
+    notices: List<Notice> = []
+    log: List<u8> = []
+}
+
+fn scene_of(server: mut Network) -> Scene {
+    var scene = Scene {}
+    var tags = List<(String, String)>()
+    for (p, _, _, _, _) in server.entity_turns(0) {
+        if p.tags.is_empty() { continue }
+        tags.push(("{p.id}", p.tags[0].copy()))
+        if p.tags[0] == "zombie" {
+            scene.goal = ((p.x - GOAL_X) * (p.x - GOAL_X) + (p.z - GOAL_Z) * (p.z - GOAL_Z)).sqrt()
+        }
+    }
+    for line in server.take_trace().split("\n") {
+        let words = line.split_whitespace()
+        if words.len() < 2 { continue }
+        if i64.parse(words[0].copy()) == none { continue }
+        for (id, tag) in tags {
+            if words[1] != id { continue }
+            if tag == "pig" { scene.pig.push(line.copy()) }
+            if tag == "skeleton" { scene.skeleton.push(line.copy()) }
+            if tag == "zombie" { scene.zombie.push(line.copy()) }
+        }
+    }
+    scene.tape = server.take_tape(false)
+    if let d = mut server.driver {
+        for p in d.host.plugins {
+            scene.plugins.push_str("{p.manifest.id} {p.enabled} {p.guard.calls} {p.guard.faults}; ")
+        }
+        scene.notices = d.host.take_notices()
+    }
+    for n in scene.notices {
+        if let Notice.Faulted(f) = n {
+            if f.kind == FaultKind.OverBudget { scene.over += 1 }
+        }
+    }
+    assert(not scene.pig.is_empty() and not scene.skeleton.is_empty() and not scene.zombie.is_empty(), "the scene's mobs weren't traced")
+    return scene
+}
+
+// The scene played live with the plugins in `plugins`, if any, on `threads` workers.
+fn live_scene(v: Vanilla, dir: String, plugins: String?, name: str, threads: usize, fault_limit: i32 = 5) -> Scene {
+    let original = unsafe { workers() }
+    set_workers(threads)
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-{name}"))
+    var loaded = List<Notice>()
+    if let folder = plugins {
+        var host = mob_host(dir.copy(), folder, name, 5000, fault_limit, false, false)
+        loaded = host.take_notices()
+        for n in loaded {
+            if let Notice.Refused(id, problem) = n { panic("{name}: {id}: {why(problem, Locale.En)}") }
+        }
+        server.install_plugins(host)
+    }
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    play_scene(mut rig)
+    var scene = scene_of(mut rig.server)
+    loaded.extend(scene.notices)
+    scene.notices = loaded
+    stopped(mut rig)
+    set_workers(original)
+    return scene
+}
+
+// The scene recorded with the plugins in `plugins`, `tick_ms` a tick.
+fn recorded_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32) -> Scene {
+    let net = Net.new()!
+    var server = mob_server(v, Link.record(net), join(dir.copy(), "world-{name}"))
+    var host = mob_host(dir, plugins, name, tick_ms, 1000, true, false)
+    _ = host.take_notices()
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    play_scene(mut rig)
+    var scene = scene_of(mut rig.server)
+    _ = rig.server.take_logs()
+    scene.log = rig.server.take_log()
+    stopped(mut rig)
+    return scene
+}
+
+// The recording `log` replayed with the plugins in `plugins`, `tick_ms` a tick: it must send and
+// log what the recording did.
+fn replayed_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, log: List<u8>) -> Scene {
+    var server = mob_server(v, Link.replay(log.copy())!, join(dir.copy(), "world-{name}"))
+    var host = mob_host(dir, plugins, name, tick_ms, 1000, true, true)
+    _ = host.take_notices()
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), "{name}: the replay differs: {report.to_string()}")
+    return scene_of(mut server)
+}
+
+fn same_lines(a: List<String>, b: List<String>, what: String) {
+    assert(a.len() == b.len(), "{what}: {a.len()} lines against {b.len()}")
+    for i in 0..a.len() {
+        assert(a[i] == b[i], "{what}: line {i} differs:\n{a[i]}\n{b[i]}")
+    }
+}
+
+fn logs_of(notices: List<Notice>, id: str) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        if let Notice.Log(from, _, text) = n {
+            if from == id { out.push(text.copy()) }
+        }
+    }
+    return out
+}
+
+fn faults_of(notices: List<Notice>, id: str) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        if let Notice.Faulted(f) = n {
+            if f.plugin == id { out.push("{f.handler} {f.message}") }
+        }
+    }
+    return out
+}
+
+// What the server would log of `notices`, a line each.
+fn said(notices: List<Notice>) -> String {
+    var out = String()
+    for n in notices {
+        for e in entries(n.copy(), Locale.En, 60, 60) {
+            out.push_str("\n{e.message}")
+        }
+    }
+    return out
+}
+
+// The pig and the skeleton went as they did with no plugin, and the herd never faulted.
+fn untouched(plain: Scene, other: Scene, what: str) {
+    let faults = faults_of(other.notices, "herd")
+    assert(faults.is_empty(), "the herd faulted beside {what}: {faults}")
+    same_lines(plain.pig, other.pig, "the pig beside {what}")
+    same_lines(plain.skeleton, other.skeleton, "the skeleton beside {what}")
+}
+
+// No plugin, a plugin with no claim and a plugin running the zombie's AI leave the pig's and the
+// skeleton's randoms, and every level's, as they are; the plugin's draws leave the zombie's own
+// alone; and workers change none of it.
+fn randoms(v: Vanilla, dir: String, plugins: String) {
+    let plain = live_scene(v, dir.copy(), none, "plain", 1)
+    let idle = live_scene(v, dir.copy(), some(join(plugins.copy(), "idle")), "idle", 1)
+    let herd = live_scene(v, dir.copy(), some(join(plugins.copy(), "herd")), "herd", 1)
+    let calm = live_scene(v, dir.copy(), some(join(plugins.copy(), "calm")), "calm", 1)
+    let crowd = live_scene(v, dir.copy(), some(join(plugins.copy(), "herd")), "herd-workers", 4)
+    let idle_logs = logs_of(idle.notices, "idle")
+    assert(idle_logs == [String("idle")], "idle: {idle_logs}")
+    let claims = logs_of(herd.notices, "herd")
+    assert(claims == [String("claims -1 -4 -4 -4 -4 0 -12")], "herd's claims: {claims}")
+    untouched(plain, idle, "a plugin with no claim")
+    untouched(plain, herd, "a mob_ai plugin")
+    untouched(plain, calm, "a mob_ai plugin with no draws")
+    untouched(plain, crowd, "a mob_ai plugin on four workers")
+    same_lines(plain.zombie, idle.zombie, "the zombie beside a plugin with no claim")
+    assert(plain.tape == idle.tape, "a plugin with no claim changed the levels' draws")
+    same_lines(herd.zombie, calm.zombie, "the claimed zombie with and without the plugin's draws")
+    assert(herd.tape == calm.tape, "the plugin's draws changed the levels' draws")
+    same_lines(herd.zombie, crowd.zombie, "the claimed zombie on four workers")
+    assert(herd.tape == crowd.tape, "four workers changed the levels' draws")
+    assert(plain.zombie != herd.zombie, "the claimed zombie went its own way")
+    assert(herd.goal >= 0.0 and herd.goal < 1.5, "the claimed zombie ended {herd.goal} blocks from where it was sent")
+}
+
+// A claim at a higher priority that faults each `sense` is disabled at the fault limit, with an
+// alert to operators in each language, and the zombie's AI passes to the next claim.
+fn handover(v: Vanilla, dir: String, plugins: String) {
+    let s = live_scene(v, dir, some(join(plugins, "faulty")), "faulty", 1)
+    assert(s.notices.contains(Notice.MobAiConflict(String("minecraft:zombie"), String("faulty"), [String("herd")])), "no conflict notice")
+    let faults = faults_of(s.notices, "faulty")
+    assert(faults.len() == 5, "faulty faulted {faults.len()} times: {faults}")
+    for f in faults {
+        assert(f == "mob_ai.sense returned -1 (bad_argument)", "faulty's fault: {f}")
+    }
+    var alerts = List<String>()
+    for n in s.notices {
+        if let Notice.Faulted(f) = n {
+            if not f.disabled { continue }
+            for loc in Locale.all() {
+                let text = ops_chat(n.copy(), loc, 60) ?? panic("no alert in a language")
+                assert(not alerts.contains(text.copy()), "an alert repeats another language's: {text}")
+                alerts.push(text)
+            }
+        }
+    }
+    assert(alerts.len() == 5, "the disabled plugin's alerts: {alerts}")
+    // Its load and five failed calls.
+    assert(s.plugins.starts_with("faulty false 6 5; herd true "), "plugins: {s.plugins}")
+    // Five ticks later than the herd alone, it has most of the seven blocks behind it.
+    assert(s.goal >= 0.0 and s.goal < 2.5, "the zombie ended {s.goal} blocks from where the herd sent it")
+}
+
+// A `sense` state over 4 KiB is dropped, so its mob gets no `act` that tick; a handle naming no
+// mob is stale; and the orders of an `act` that fails are dropped, leaving its zombie where it
+// stood.
+fn limits(v: Vanilla, dir: String, plugins: String) {
+    let s = live_scene(v, dir, some(join(plugins, "limits")), "limits", 1, 1000)
+    var senses: usize = 0
+    var dropped: usize = 0
+    var acts: usize = 0
+    for line in logs_of(s.notices, "limits") {
+        if line == "sense 4097" {
+            senses += 1
+            dropped += 1
+        } else if line == "sense 4096" {
+            senses += 1
+        } else if line == "act 4096" {
+            acts += 1
+        } else {
+            panic("limits logged {line}")
+        }
+    }
+    assert(dropped > 0 and acts > 0 and acts == senses - dropped, "{senses} senses, {dropped} of them over 4 KiB, and {acts} acts")
+    let faults = faults_of(s.notices, "limits")
+    assert(faults.len() == acts, "{acts} acts but {faults.len()} faults")
+    for f in faults {
+        assert(f == "mob_ai.act returned -1 (bad_argument)", "limits faulted: {f}")
+    }
+    assert(s.goal > 6.5, "the zombie ended {s.goal} blocks from the goal of orders that were all dropped")
+}
+
+// A zombie standing on TNT that ticks before it dies in the blast between the tick's `sense`
+// calls and its turn, and gets no `act`. The other zombie reads it as it dies, then finds its
+// handle stale once it's removed, and may never order it.
+fn deaths(v: Vanilla, dir: String, plugins: String) {
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-mortal"))
+    var host = mob_host(dir, join(plugins, "mortal"), "mortal", 5000, 1000, false, false)
+    var notices = host.take_notices()
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    // The TNT first, so it ticks before the zombie on it.
+    rig.console(String(#"summon tnt 2.5 -60 2.5 {fuse:10}"#))
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {Tags:["west"]}"#))
+    rig.console(String(#"summon zombie 13.5 -60 2.5 {Tags:["east"]}"#))
+    for _ in 0..50 {
+        rig.tick()
+    }
+    if let d = mut rig.server.driver { notices.extend(d.host.take_notices()) }
+    stopped(mut rig)
+    let faults = faults_of(notices, "mortal")
+    assert(faults.is_empty(), "mortal faulted: {faults}")
+    let lines = logs_of(notices, "mortal")
+    var west_senses: usize = 0
+    var west_acts: usize = 0
+    var last_west: String = String()
+    var dying_reads: usize = 0
+    var stale_reads: usize = 0
+    var east_senses: usize = 0
+    var east_acts: usize = 0
+    for line in lines {
+        if line == "sense west" or line == "act west" {
+            assert(stale_reads == 0 and dying_reads == 0, "the west zombie was called after it died: {lines}")
+            if line == "sense west" { west_senses += 1 } else { west_acts += 1 }
+            last_west = line.copy()
+            continue
+        }
+        let words = line.split_whitespace()
+        assert(words.len() == 3 and words[1] == "east", "mortal logged {line}")
+        if words[0] == "sense" { east_senses += 1 } else { east_acts += 1 }
+        if words[2] == "-3" {
+            stale_reads += 1
+        } else {
+            assert(words[2] == "0" and stale_reads == 0, "the east zombie read {words[2]} after {stale_reads} stale reads")
+            // Its turn comes after the west one's, which had an `act` there while it lived.
+            if words[0] == "act" and last_west == "sense west" { dying_reads += 1 }
+        }
+    }
+    assert(west_acts >= 5 and west_senses == west_acts + 1 and last_west == "sense west", "the west zombie had {west_senses} senses and {west_acts} acts, the last {last_west}")
+    assert(dying_reads > 0 and stale_reads > 0, "the east zombie read the west one {dying_reads} times as it died and found it stale {stale_reads} times")
+    assert(east_senses == east_acts and east_acts >= 40, "the east zombie had {east_senses} senses and {east_acts} acts")
+}
+
+// Which claim wins a type, and what an override in `overrides.toml` changes.
+fn conflicts(dir: String, plugins: String) {
+    let folder = join(plugins, "rivals")
+    let overrides = join(folder.copy(), "overrides.toml")
+    var host = mob_host(dir.copy(), folder.copy(), "rivals", 5000, 5, false, false)
+    let notices = host.take_notices()
+    assert(notices.contains(Notice.MobAiConflict(String("minecraft:zombie"), String("herd"), [String("rival")])), "no conflict notice")
+    assert(host.mob_ai_conflicts == [Notice.MobAiConflict(String("minecraft:zombie"), String("herd"), [String("rival")])], "the conflicts kept: {host.mob_ai_conflicts.len()}")
+    var won = List<String>()
+    for (target, i, _) in host.mob_ai_claims() {
+        won.push("{target} {host.plugins[i].manifest.id}")
+    }
+    assert(won == [String("minecraft:husk rival"), String("minecraft:zombie herd")], "winners: {won}")
+    host.shutdown()
+    assert(host.mob_ai_claims().is_empty() and not host.has_mob_ai(), "claims outlived the shutdown")
+
+    write_text(overrides.copy(), "[mob_ai]\n\"minecraft:zombie\" = \"rival\"\n")!
+    var pinned = mob_host(dir.copy(), folder.copy(), "pinned", 5000, 5, false, false)
+    let pins = pinned.take_notices()
+    assert(not pins.contains(Notice.InvalidMobAiOverride), "a valid pin warned:{said(pins)}")
+    var chosen = List<String>()
+    for (target, i, _) in pinned.mob_ai_claims() {
+        chosen.push("{target} {pinned.plugins[i].manifest.id}")
+    }
+    assert(chosen == [String("minecraft:husk rival"), String("minecraft:zombie rival")], "pinned winners: {chosen}")
+    pinned.shutdown()
+
+    write_text(overrides.copy(), "[mob_ai]\n\"minecraft:zombie\" = \"missing\"\n")!
+    var missing = mob_host(dir.copy(), folder.copy(), "missing", 5000, 5, false, false)
+    let warned = missing.take_notices()
+    var count = 0
+    for n in warned {
+        if n == Notice.InvalidMobAiOverride { count += 1 }
+    }
+    assert(count == 1, "a pin naming no plugin warned {count} times:{said(warned)}")
+    var kept = List<String>()
+    for (target, i, _) in missing.mob_ai_claims() {
+        kept.push("{target} {missing.plugins[i].manifest.id}")
+    }
+    assert(kept == [String("minecraft:husk rival"), String("minecraft:zombie herd")], "winners with a lost pin: {kept}")
+    missing.shutdown()
+    remove_file(overrides)!
+}
+
+// A recording whose `act` calls went over a 1 ms tick budget replays the same where the budget is
+// 5 seconds, and one with none over replays the same where the budget is 1 ms and the calls go
+// over it: each call ends as its recording's clock said.
+fn clocks(v: Vanilla, dir: String, plugins: String) {
+    let herd = join(plugins, "herd")
+    let tight = recorded_scene(v, dir.copy(), herd.copy(), "tight", 1)
+    let tight_faults = faults_of(tight.notices, "herd")
+    assert(tight.over > 0 and tight_faults.len() == tight.over, "the faults with a 1 ms budget, {tight.over} of them over it: {tight_faults}")
+    let loose = replayed_scene(v, dir.copy(), herd.copy(), "tight-back", 5000, tight.log)
+    assert(loose.over == tight.over and loose.plugins == tight.plugins, "replayed with time to spare: {loose.plugins}, {loose.over} over, against {tight.plugins}, {tight.over} over")
+    same_lines(tight.zombie, loose.zombie, "the zombie replayed with time to spare")
+    same_lines(tight.pig, loose.pig, "the pig replayed with time to spare")
+    assert(tight.tape == loose.tape, "the levels' draws replayed otherwise with time to spare")
+
+    let easy = recorded_scene(v, dir.copy(), herd.copy(), "easy", 5000)
+    let easy_faults = faults_of(easy.notices, "herd")
+    assert(easy.over == 0 and easy_faults.is_empty(), "the herd faulted with 5 seconds a tick: {easy_faults}")
+    let hurried = replayed_scene(v, dir, herd, "easy-back", 1, easy.log)
+    assert(hurried.over == 0 and hurried.plugins == easy.plugins, "replayed in a hurry: {hurried.plugins}, {hurried.over} over, against {easy.plugins}")
+    same_lines(easy.zombie, hurried.zombie, "the zombie replayed in a hurry")
+    assert(easy.tape == hurried.tape, "the levels' draws replayed otherwise in a hurry")
+}
+
+fn exercise(root: String) {
+    let v = load_vanilla_data()
+    claimable(v)
+    queued()
+    let dir = join(root.copy(), "run")
+    make_dir_all(dir.copy())!
+    let plugins = join(root, "plugins")
+    conflicts(dir.copy(), plugins.copy())
+    randoms(v, dir.copy(), plugins.copy())
+    handover(v, dir.copy(), plugins.copy())
+    limits(v, dir.copy(), plugins.copy())
+    deaths(v, dir.copy(), plugins.copy())
+    // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so
+    // the parent removes `dir` with the rest.
+    clocks(v, dir, plugins)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_MOB_AI_DIR") {
+        exercise(dir)
+        return
+    }
+    // Release workers receive the suite and its fixtures, not the compiler.
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = variable("CALCITE_MOB_AI_FIXTURES") {
+        copy_dir_all(root, plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("the mob_ai fixtures need calx")
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build_all(dir.copy(), calx, plugins.copy())
+        if let root = variable("CALCITE_BUILD_MOB_AI_FIXTURES") {
+            copy_dir_all(plugins, root)!
+            remove_dir_all(dir)!
+            return
+        }
+    }
+    // The child releases the mapped libraries before the parent removes the fixtures.
+    let child = Command.new(current_exe()).arg("plugin_mob_ai").env("CALCITE_MOB_AI_DIR", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:)` goes on `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, which may also fail with `AbiError`. `op` is the operation's ID from the table below and `input` is the rest of its input. `target` is what the claim covers, such as `minecraft:overworld`, and defaults to `*`, everything. `replace: true` replaces the system. The host only takes replacements today: without `replace: true` the claim is a wrap, which fails with `bad_argument`, so the plugin doesn't load.
+`@override("name", target:, replace:, priority:)` goes on `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, which may also fail with `AbiError`. `op` is the operation's ID from the table below and `input` is the rest of its input. `target` is what the claim covers, such as `minecraft:overworld`, and defaults to `*`, everything. `replace: true` replaces the system. The host only takes replacements today: without `replace: true` the claim is a wrap, which fails, so the plugin doesn't load.
 
 Claiming a provider needs the `providers` capability, which only the operator grants:
 
@@ -56,7 +56,7 @@ A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim
 
 | Call | Returns | Fails with |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | The claim. `@override` makes it for you, while the plugin loads. | `missing_capability` without `providers`. `unsupported` for a provider the host doesn't route, or `"worldgen"` without the `worldgen` feature. `bad_argument` for a wrap, a `"permissions"` target other than everything, or a `"worldgen"` target that isn't `*` or a namespaced ID. `conflict` for a second claim on the same target. `wrong_phase` after load. |
+| `provider_claim(provider, target, mode, priority)` | The claim. `@override` makes it for you, while the plugin loads. | `missing_capability` without `providers`. `unsupported` for a provider the host doesn't route, `"worldgen"` without the `worldgen` feature, or a `"mob_ai"` wrap, `*` or type that isn't a goal-driven mob. `bad_argument` for a `"permissions"` or `"worldgen"` wrap, a `"permissions"` target other than everything, a `"worldgen"` target that isn't `*` or a namespaced ID, or a `"mob_ai"` target that isn't a namespaced ID. `conflict` for a second claim on the same target. `wrong_phase` after load. |
 | `provider_call_next(provider, input)` | The next provider's output for the current operation. | `unsupported`. |
 | `provider_call_vanilla(provider, input)` | Vanilla's output for the current operation. | `unsupported`. |
 | `permission_invalidate()` | Nothing. Every cached permission answer expires and online players get fresh command trees. Call it after a player's ranks change. | `denied` unless this plugin is the permissions provider in use, or when called during a permission check. |
@@ -68,6 +68,44 @@ Not in the host yet: `provider_call_next`, `provider_call_vanilla`, `auth_comple
 A `"permissions"` provider answers every `permission_check`, from plugins and from vanilla's commands. Op 0, `check`, gets the player's handle as a little-endian `u64` and then the node in UTF-8. It returns one byte: 1 granted, 0 denied, 2 no opinion, so the node's default applies.
 
 During a check the provider may read only the player being checked: `player_location` and `player_game_mode` answer for that player, and other players' handles are `stale_handle`. A check result is cached in the region for the rest of the tick.
+
+## Mob AI
+
+A `"mob_ai"` provider replaces the goals of one mob type. The target is the type's ID, such as `minecraft:zombie`. Vanilla still moves the mob, steers its vehicle and runs its sensing. Types whose AI isn't goals, such as villagers, piglins and the ender dragon, can't be claimed yet.
+
+```calx
+import calcite.{AbiError, ENTITY_SNAPSHOT_SIZE, Entity, EntitySnapshot, RegionCtx, Vec3}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "homing")
+pub struct Homing {
+    zombies: Zombies
+}
+
+// Zombies walk to the middle of the world and wait there, looking at it.
+@override("mob_ai", target: "minecraft:zombie", replace: true)
+pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    if op != 1 or input.len() < ENTITY_SNAPSHOT_SIZE { return [] }
+    let me = EntitySnapshot.read(input, 0)
+    let mob = Entity { raw: me.entity }
+    let dx = me.x - 0.5
+    let dz = me.z - 0.5
+    if dx * dx + dz * dz < 4.0 {
+        try ctx.mob_stop(mob)
+    } else {
+        try ctx.mob_navigate(mob, Vec3 { x: 0.5, y: me.y, z: 0.5 }, 1.0)
+    }
+    try ctx.mob_look_at(mob, Vec3 { x: 0.5, y: me.y + 1.5, z: 0.5 })
+    return []
+}
+```
+
+Each tick the provider gets two calls for every mob it claims:
+
+- `sense`, op 0, before any entity moves, with the mob's `EntitySnapshot`. It only reads: the mobs it sees are as they were when the tick's `sense` calls began, and functions that change something return `wrong_phase`. What it returns, up to 4 KiB, is handed to `act`.
+- `act`, op 1, at the start of the mob's own turn, with its snapshot as it is then, followed by what `sense` returned. Its orders, `mob_navigate`, `mob_stop`, `mob_look_at` and `entity_set_velocity` on the mob itself, apply where its goals would have run, and only if the call succeeds. Only the last of each kind counts: the last `mob_navigate` or `mob_stop`, the last `mob_look_at` and the last `entity_set_velocity`.
+
+A mob whose `sense` fails, is skipped or returns more than 4 KiB, or that dies after it, gets no `act` that tick. In both calls `entity_snapshot` and `entities_in_box` read mobs, and `random_u64` draws from a stream of the plugin's own, apart from vanilla's randoms, so a recording replays the same. `[mob_ai]` in `plugins/overrides.toml` pins a type to a plugin, as `"minecraft:zombie" = "homing"`. When the plugin in use is disabled, the next claim takes the type over, or its mobs go back to their goals.
 
 ## Providers
 
@@ -92,6 +130,6 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 
 The [provider reference](api/providers.md) gives each op's input and output bytes.
 
-Routed today: `"permissions"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage.
+Routed today: `"mob_ai"`, `"permissions"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage.
 
 Reference: [provider](api/provider.md), [providers](api/providers.md).

@@ -15,7 +15,7 @@ cases:
 - **A name outside ASCII.** `std.net.resolve` fails a name with any character other than ASCII letters, digits, `.`, `-`, `_`, `:` and `%`, or one of 256 bytes or more, without asking the name service. `std.net.host_name` gives `""` for a name that isn't UTF-8. So a machine named `localhoſt` that the hosts file knows gets Calcite's fallback (the loopback, as for `localhost` in another case), where Java gets the hosts file's answer. On macOS it gets the interfaces' addresses, and elsewhere a name like `my host` gets the warning and `0.0.0.0`.
 - **An interface without a link.** On macOS, `std.net.interfaces` counts an interface as up only while it's also running (`IFF_RUNNING`), so an interface that's up with no link isn't one of the addresses Calcite takes there.
 
-**Why:** `std.net` can't keep the answer's family yet, or see `IFF_UP` alone ([CLX-654](https://acta.aaenz.no/aaen-studios/clx#CLX-654)), and its resolver checks a name's characters before it asks the system ([CLX-656](https://acta.aaenz.no/aaen-studios/clx#CLX-656)). Each needs a machine set up for it:
+**Why:** `std.net` can't keep the answer's family yet, or see `IFF_UP` alone (CLX-654), and its resolver checks a name's characters before it asks the system (CLX-656). Each needs a machine set up for it:
 - A name service answers the machine's own name with a mapped address only where a hosts file or a resolver is set up to.
 - Machine names are ASCII host names nearly everywhere. `hostnamectl`, for one, keeps any other name only as the pretty name and sets an ASCII host name from it.
 - An interface that's up without a link rarely has an address.
