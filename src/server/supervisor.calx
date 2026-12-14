@@ -278,7 +278,7 @@ pub fn supervises(calcite: List<String>) -> bool {
         return false
     }
     for a in calcite {
-        if a == "--replay" or a == "--hold" or a == "--holder" or a == "--handoff" or a == "--gated" or a == "--check-world" {
+        if a == "--replay" or a == "--hold" or a == "--holder" or a == "--handoff" or a == "--gated" or a == "--hang-diag" or a == "--check-world" {
             return false
         }
     }
@@ -381,6 +381,8 @@ struct Supervisor {
     stopping: bool = false
     exit_code: u8? = none
     details: List<(String, String)> = List<(String, String)>()
+    diag: Conn? = none
+    gen_diag: List<(String, String)> = List<(String, String)>()
     reported: String? = none
     control_buf: List<u8> = List<u8>()
     // What it wrote to standard error: the last `TAIL_BYTES`, where in that this server's output
@@ -509,6 +511,9 @@ impl Supervisor {
     // Starts a server, `--after-crash` the report of the crash before it where there is one.
     // False where it can't be.
     fn start(mut self, after: String?) -> bool {
+        if let c = self.diag.take() {
+            self.net.close(c)
+        }
         self.control = none
         self.errors = none
         self.child = none
@@ -519,6 +524,7 @@ impl Supervisor {
         self.stopping = false
         self.exit_code = none
         self.details.clear()
+        self.gen_diag.clear()
         self.reported = none
         self.control_buf.clear()
         self.quit_at = none
@@ -543,7 +549,16 @@ impl Supervisor {
                 return false
             },
         }
+        var diag_conn: Conn? = none
+        var their_diag: i64 = -1
+        if let ok((d, td)) = self.net.pair() {
+            diag_conn = some(d)
+            their_diag = td
+        }
         var command = Command.new(self.program.copy()).args(self.arguments.copy()).args([String("--gated"), "{theirs}"]).pass(theirs)
+        if their_diag >= 0 {
+            command = command.args([String("--hang-diag"), "{their_diag}"]).pass(their_diag)
+        }
         // Behind the gate, it listens on no port, and connects to the gate for each client.
         if let p = self.proxy {
             command = command.args([String("--gate-socket"), p.local.copy(), String("--gate-port"), "{p.port}"])
@@ -575,7 +590,13 @@ impl Supervisor {
         }
         close_socket(theirs)
         close_socket(their_errors)
+        if their_diag >= 0 {
+            close_socket(their_diag)
+        }
         let child = spawned else {
+            if let dc = diag_conn {
+                self.net.close(dc)
+            }
             let program = self.program.copy()
             let loc = self.out.locale()
             self.say(Level.Error, log_supervisor_spawn_failed(loc, program, failed))
@@ -585,6 +606,7 @@ impl Supervisor {
         self.child = some(child)
         self.control = some(control)
         self.errors = some(errors)
+        self.diag = diag_conn
         self.started = some(unsafe { Instant.now() })
         self.started_ms = unsafe { Timestamp.now() }.unix_ms
         self.gate_messages()
@@ -684,6 +706,9 @@ impl Supervisor {
             self.read_errors()
         }
         if let c = self.errors.take() {
+            self.net.close(c)
+        }
+        if let c = self.diag.take() {
             self.net.close(c)
         }
         if not self.partial.is_empty() {
@@ -905,8 +930,63 @@ impl Supervisor {
         let players = self.players
         let loc = self.out.locale()
         self.say(Level.Error, log_supervisor_hung(loc, since / 1000, usize.wrap(players.max(0))))
+        self.probe_hang_diag()
         self.kill(3)
         self.quit_at = some(unsafe { Instant.now() })
+    }
+
+    // Asks the hung server's off-tick `HangResponder` thread for each dimension's generator
+    // ask-sequence state before sending SIGQUIT (CAL-1795).
+    fn probe_hang_diag(mut self) {
+        let d = self.diag else return
+        self.gen_diag.clear()
+        self.net.write(d, String("probe\n").to_bytes())
+        self.net.flush()
+        let began = unsafe { Instant.now() }
+        var buf = List<u8>()
+        var evs = List<Event>()
+        while ms_since(began) < 500 {
+            self.net.poll(50, mut evs)
+            for e in evs {
+                match e {
+                    Event.Received(c) => {
+                        if c == d {
+                            _ = self.net.read(d, mut buf)
+                        } else if self.errors == some(c) {
+                            self.read_errors()
+                        } else if self.control == some(c) {
+                            self.read_control()
+                        }
+                    },
+                    Event.Closed(c) => {
+                        if c == d {
+                            return
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            var end: usize? = none
+            for i in 0..buf.len() {
+                if buf[i] == 10 {
+                    end = some(i)
+                    break
+                }
+            }
+            if let at = end {
+                let line = decode_lossy(buf, 0, at)
+                if line.starts_with("gen-diag") {
+                    let parts = line.split("\u{1E}")
+                    for i in 1..parts.len() {
+                        let kv = parts[i].split("\u{1F}")
+                        if kv.len() == 2 {
+                            self.gen_diag.push((kv[0].copy(), kv[1].copy()))
+                        }
+                    }
+                }
+                return
+            }
+        }
     }
 
     // The crash report: the one the server wrote itself as it crashed, else one written here from
@@ -967,6 +1047,9 @@ impl Supervisor {
             process.push((String("Panic location"), p.location.copy()))
         }
         report.add_category(String("Server process"), process)
+        if not self.gen_diag.is_empty() {
+            report.add_category(String("Chunk generator"), self.gen_diag.copy())
+        }
         if found == none {
             var lines = List<(String, String)>()
             let all = text.trim().split("\n")

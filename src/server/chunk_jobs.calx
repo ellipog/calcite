@@ -1681,6 +1681,16 @@ pub enum Ask {
     Gate
     /// The rescue journal's batches up to this game time are on the disk.
     Durable(u64)
+    /// Diagnostic query for an outstanding `ask_seq` (CAL-1795).
+    Diag(u64, Sender<IoAskDiag>)
+}
+
+pub struct IoAskDiag {
+    pub found: bool = false
+    pub chunk_x: i32 = 0
+    pub chunk_z: i32 = 0
+    pub age_ms: u64 = 0
+    pub state: String = ""
 }
 
 // What a chunk worker is handed: a chunk the IO thread read, with what it logged, or a chunk to
@@ -1804,6 +1814,7 @@ pub struct IoState {
     // queued behind pending saves (CAL-1750).
     inbox: Deque<Ask> = Deque<Ask>()
     pub inbox_reads: usize = 0
+    ask_ring: List<(u64, i32, i32, u64)> = List<(u64, i32, i32, u64)>()
     began: Instant
 }
 
@@ -2059,6 +2070,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             s.waker.wake()
         },
         Ask.Chunk(pos, seq) => {
+            s.note_ask(pos, seq)
             let key = chunk_key(pos.x, pos.z)
             var served = false
             if s.recent.contains(key) {
@@ -2200,6 +2212,10 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             }
         },
         Ask.Hold(pos) => s.hold(pos),
+        Ask.Diag(seq, to) => {
+            var reply = to
+            reply.send(s.diag_ask(seq))
+        },
     }
     return true
 }
@@ -2207,6 +2223,39 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
 impl IoState {
     fn now_ns(self) -> u64 {
         return unsafe { Instant.now() }.nanos_since(self.began)
+    }
+
+    fn note_ask(mut self, pos: ChunkPos, seq: u64) {
+        if seq == 0 {
+            return
+        }
+        if self.ask_ring.is_empty() {
+            self.ask_ring = [(0u64, 0i32, 0i32, 0u64); 4096]
+        }
+        self.ask_ring[usize.wrap(seq & 4095)] = (seq, pos.x, pos.z, self.now_ns())
+    }
+
+    fn diag_ask(self, seq: u64) -> IoAskDiag {
+        if seq == 0 or self.ask_ring.is_empty() {
+            return IoAskDiag {}
+        }
+        let (recorded, x, z, at_ns) = self.ask_ring[usize.wrap(seq & 4095)]
+        if recorded != seq {
+            return IoAskDiag {}
+        }
+        let now = self.now_ns()
+        let age_ms = if now >= at_ns { (now - at_ns) / 1000000 } else { 0 }
+        var state = String("worker")
+        for (_, hseq) in self.held {
+            if hseq == seq {
+                state = String("held")
+                break
+            }
+        }
+        if state == "worker" and self.sealed {
+            state = String("deferred")
+        }
+        return IoAskDiag { found: true, chunk_x: x, chunk_z: z, age_ms: age_ms, state: state }
     }
 
     pub fn drain_asks(mut self, asks: mut Receiver<Ask>) {
@@ -2665,6 +2714,15 @@ impl IoState {
             Ask.Bits(_, to) => {
                 var reply = to
                 reply.send([0xFFFFFFFFFFFFFFFFu64; 16])
+            },
+            Ask.Diag(seq, to) => {
+                var reply = to
+                reply.send(self.diag_ask(seq))
+            },
+            Ask.Chunk(pos, seq) => {
+                self.note_ask(pos, seq)
+                self.deferred_reads += 1
+                self.deferred.push_last(Ask.Chunk(pos, seq))
             },
             other => {
                 if is_read_ask(other) {
@@ -3640,6 +3698,7 @@ enum GenIn {
     PauseTerrain(Sender<bool>)
     ResumeTerrain
     PeekLines(Sender<List<Entry>>)
+    Diag(Sender<GenSeqDiag>)
     Drop(ChunkPos, u64)
     Locate(LocateAsk)
     /// A map's claim of the start of a structure, by its ID, in the chunk x, z (CAL-449).
@@ -3742,6 +3801,7 @@ struct GenWork {
     init: bool = false
     // Monotonic `ChunkJobs.ask_chunk` sequence, or 0 for an internal reread (CAL-1795).
     ask_seq: u64 = 0
+    queued_ns: u64 = 0
 }
 
 // What a generator worker is handed: jobs to do in order, with their scheduler's epoch, or the
@@ -4198,6 +4258,7 @@ struct GenState {
     // (CAL-1795).
     next_ask_seq: u64 = 1
     pending_seq: Map<u64, PendingSeq> = Map<u64, PendingSeq>()
+    pending_since_ns: u64 = 0
     done_asks: Set<u64> = Set<u64>()
     finished: Map<i64, SavedChunk> = Map<i64, SavedChunk>()
     held: List<i64> = List<i64>()
@@ -4339,7 +4400,7 @@ impl GenState {
 
 fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
-        GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) => false,
+        GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.Diag(_) | GenIn.AskDone(_) => false,
         _ => true,
     }
 }
@@ -4464,6 +4525,9 @@ impl GenOut {
                     self.take_make(mut s, given)
                     self.drain_pending_seq(mut s)
                 } else {
+                    if s.pending_seq.is_empty() {
+                        s.pending_since_ns = unsafe { Instant.now() }.nanos_since(s.began)
+                    }
                     s.pending_seq.insert(given.ask_seq, PendingSeq.Make(given))
                 }
             },
@@ -4483,6 +4547,9 @@ impl GenOut {
                     GenOut.init_only(mut s, pos, what)
                     self.drain_pending_seq(mut s)
                 } else {
+                    if s.pending_seq.is_empty() {
+                        s.pending_since_ns = unsafe { Instant.now() }.nanos_since(s.began)
+                    }
                     s.pending_seq.insert(seq, PendingSeq.InitOnly(pos, what))
                 }
             },
@@ -4494,6 +4561,9 @@ impl GenOut {
                     self.refs_saved(mut s, pos)
                     self.drain_pending_seq(mut s)
                 } else {
+                    if s.pending_seq.is_empty() {
+                        s.pending_since_ns = unsafe { Instant.now() }.nanos_since(s.began)
+                    }
                     s.pending_seq.insert(seq, PendingSeq.RefsSaved(pos))
                 }
             },
@@ -4505,6 +4575,9 @@ impl GenOut {
                     self.drop_chunk(mut s, pos)
                     self.drain_pending_seq(mut s)
                 } else {
+                    if s.pending_seq.is_empty() {
+                        s.pending_since_ns = unsafe { Instant.now() }.nanos_since(s.began)
+                    }
                     s.pending_seq.insert(seq, PendingSeq.Drop(pos))
                 }
             },
@@ -4534,6 +4607,9 @@ impl GenOut {
                     }
                     self.drain_pending_seq(mut s)
                 } else {
+                    if s.pending_seq.is_empty() {
+                        s.pending_since_ns = unsafe { Instant.now() }.nanos_since(s.began)
+                    }
                     s.pending_seq.insert(seq, PendingSeq.Claim(x, z, id))
                 }
             },
@@ -4743,6 +4819,10 @@ impl GenOut {
             GenIn.PeekLines(to) => {
                 var reply = to
                 reply.send(s.lines.copy())
+            },
+            GenIn.Diag(to) => {
+                var reply = to
+                reply.send(gen_seq_diag(s))
             },
             GenIn.Free => {
                 s.tasks_out -= 1
@@ -5345,10 +5425,16 @@ impl GenOut {
             }
             break
         }
+        if s.pending_seq.is_empty() {
+            s.pending_since_ns = 0
+        } else {
+            s.pending_since_ns = unsafe { Instant.now() }.nanos_since(s.began)
+        }
     }
 
     fn take_make(mut self, s: mut GenState, given: own GenWork) {
         var w = given
+        w.queued_ns = unsafe { Instant.now() }.nanos_since(s.began)
         let key = chunk_key(w.pos.x, w.pos.z)
         // For a level-34 holder, decorated and no further (CAL-901).
         w.init = s.init_asks.contains(key)
@@ -6043,6 +6129,162 @@ impl ChunkFlush {
         let reply = Receiver<bool>()
         self.to.send(Ask.Flush(reply.sender()))
         return reply
+    }
+}
+
+/// Snapshot of a dimension generator's ask-sequence ordering state for watchdog and hang-guard
+/// crash reports (CAL-1795).
+pub struct GenSeqDiag {
+    pub next_ask_seq: u64 = 1
+    pub lowest_seq: u64 = 0
+    pub kind: String = "none"
+    pub chunk_x: i32 = 0
+    pub chunk_z: i32 = 0
+    pub age_ms: u64 = 0
+    pub pending_seq_len: usize = 0
+    pub lowest_buffered_seq: u64 = 0
+    pub lowest_buffered_kind: String = "none"
+    pub lowest_buffered_x: i32 = 0
+    pub lowest_buffered_z: i32 = 0
+    pub asked_len: usize = 0
+    pub io_state: String = ""
+    pub unresponsive: bool = false
+}
+
+impl GenSeqDiag {
+    pub fn summary(self) -> String {
+        if self.unresponsive {
+            return String("unresponsive (timed out)")
+        }
+        if self.lowest_seq == 0 {
+            return "next_ask_seq={self.next_ask_seq}, lowest_seq=none, pending_seq={self.pending_seq_len}, asked={self.asked_len}"
+        }
+        let io_part = if self.io_state.is_empty() { String() } else { ", io={self.io_state}" }
+        if self.pending_seq_len > 0 {
+            return "next_ask_seq={self.next_ask_seq}, lowest_seq={self.lowest_seq} (kind={self.kind}, chunk=({self.chunk_x}, {self.chunk_z}), age={self.age_ms}ms{io_part}), pending_seq={self.pending_seq_len} (first_buffered={self.lowest_buffered_seq} {self.lowest_buffered_kind} ({self.lowest_buffered_x}, {self.lowest_buffered_z})), asked={self.asked_len}"
+        }
+        return "next_ask_seq={self.next_ask_seq}, lowest_seq={self.lowest_seq} (kind={self.kind}, chunk=({self.chunk_x}, {self.chunk_z}), age={self.age_ms}ms{io_part}), pending_seq=0, asked={self.asked_len}"
+    }
+}
+
+fn gen_seq_diag(s: GenState) -> GenSeqDiag {
+    let now = unsafe { Instant.now() }.nanos_since(s.began)
+    var out = GenSeqDiag { next_ask_seq: s.next_ask_seq, pending_seq_len: s.pending_seq.len(), asked_len: s.asked.len() }
+    if not s.pending_seq.is_empty() {
+        out.lowest_seq = s.next_ask_seq
+        out.kind = String("Chunk")
+        if s.pending_since_ns > 0 and now >= s.pending_since_ns {
+            out.age_ms = (now - s.pending_since_ns) / 1000000
+        }
+        var best: u64 = 0
+        for (seq, item) in s.pending_seq {
+            if best == 0 or seq < best {
+                best = seq
+                out.lowest_buffered_seq = seq
+                match item {
+                    PendingSeq.Make(w) => {
+                        out.lowest_buffered_kind = String("Make")
+                        out.lowest_buffered_x = w.pos.x
+                        out.lowest_buffered_z = w.pos.z
+                    },
+                    PendingSeq.InitOnly(pos, _) => {
+                        out.lowest_buffered_kind = String("InitOnly")
+                        out.lowest_buffered_x = pos.x
+                        out.lowest_buffered_z = pos.z
+                    },
+                    PendingSeq.RefsSaved(pos) => {
+                        out.lowest_buffered_kind = String("RefsSaved")
+                        out.lowest_buffered_x = pos.x
+                        out.lowest_buffered_z = pos.z
+                    },
+                    PendingSeq.Drop(pos) => {
+                        out.lowest_buffered_kind = String("Drop")
+                        out.lowest_buffered_x = pos.x
+                        out.lowest_buffered_z = pos.z
+                    },
+                    PendingSeq.Claim(x, z, _) => {
+                        out.lowest_buffered_kind = String("Claim")
+                        out.lowest_buffered_x = x
+                        out.lowest_buffered_z = z
+                    },
+                }
+            }
+        }
+        return out
+    }
+    if not s.asked.is_empty() {
+        var found = false
+        var best_seq: u64 = 0
+        var best_x: i32 = 0
+        var best_z: i32 = 0
+        var best_ns: u64 = 0
+        for (_, works) in s.asked {
+            for w in works {
+                if not found or (w.ask_seq > 0 and (best_seq == 0 or w.ask_seq < best_seq)) {
+                    found = true
+                    best_seq = w.ask_seq
+                    best_x = w.pos.x
+                    best_z = w.pos.z
+                    best_ns = w.queued_ns
+                }
+            }
+        }
+        if found {
+            out.lowest_seq = best_seq
+            out.kind = String("Make")
+            out.chunk_x = best_x
+            out.chunk_z = best_z
+            if now >= best_ns {
+                out.age_ms = (now - best_ns) / 1000000
+            }
+        }
+    }
+    return out
+}
+
+/// Probe handle for a dimension's generator and IO threads, read off the server tick thread when
+/// a hang report is written (CAL-1795).
+pub struct GenDiag {
+    to_gen: Sender<GenIn>?
+    to_io: Sender<Ask>
+}
+
+impl GenDiag {
+    pub fn snapshot(self, timeout_ms: u64) -> GenSeqDiag {
+        let gen = self.to_gen else return GenSeqDiag {}
+        var g = gen.copy()
+        var reply = Receiver<GenSeqDiag>()
+        g.send(GenIn.Diag(reply.sender()))
+        let timeout_ns = timeout_ms * 1000000
+        var diag = match unsafe { reply.wait_for(timeout_ns) } {
+            some(d) => d,
+            none => return GenSeqDiag { unresponsive: true },
+        }
+        if diag.pending_seq_len > 0 or diag.lowest_seq == 0 {
+            var io = self.to_io.copy()
+            var io_reply = Receiver<IoAskDiag>()
+            io.send(Ask.Diag(diag.next_ask_seq, io_reply.sender()))
+            match unsafe { io_reply.wait_for(timeout_ns) } {
+                some(got) => {
+                    if got.found {
+                        diag.lowest_seq = diag.next_ask_seq
+                        diag.kind = String("Chunk")
+                        diag.chunk_x = got.chunk_x
+                        diag.chunk_z = got.chunk_z
+                        if got.age_ms > diag.age_ms {
+                            diag.age_ms = got.age_ms
+                        }
+                        diag.io_state = got.state
+                    }
+                },
+                none => {
+                    if diag.pending_seq_len > 0 {
+                        diag.io_state = String("io-unresponsive")
+                    }
+                },
+            }
+        }
+        return diag
     }
 }
 
@@ -6746,6 +6988,15 @@ impl ChunkJobs {
             return none
         }
         return some(ChunkFlush { to: self.to_asks.copy() })
+    }
+
+    /// Probe handle for watchdog and supervisor hang reports, or `none` before the threads start
+    /// or where this dimension has no generator (CAL-1795).
+    pub fn gen_diag(self) -> GenDiag? {
+        if self.storage != none or self.to_gen == none {
+            return none
+        }
+        return some(GenDiag { to_gen: self.to_gen.copy(), to_io: self.to_asks.copy() })
     }
 
     /// Asks the IO thread, if it's started, to say once it's written all it's been handed, without
