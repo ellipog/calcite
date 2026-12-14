@@ -28,7 +28,7 @@ import std.process.{Command, current_exe, which}
 import std.thread.{sleep}
 import std.time.{Instant}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, open_server_on, packet, stopped}
-import test.support.plugin_fixture.{build_plugin, plugin_host, recorded_server}
+import test.support.plugin_fixture.{build_plugin, closed, plugin_host, recorded_server}
 
 const ID: str = "keeper"
 const CAPABILITIES: str = "\"commands\", \"events\", \"files\", \"modded_clients\", \"persistence\", \"providers\""
@@ -455,6 +455,9 @@ fn live(dir: String, fixtures: String, runtime: str) {
     assert(not rig.server.driver!.host.listens(EVENT_PLAYER_JOIN), "the fault left keeper hearing joins")
     let ben = greets(mut rig, "Ben")
     assert(ben.is_empty(), "after the unload: {ben}")
+    // A server that reloads keeps no tape of what the clock decides of plugins' calls: only a
+    // recording or a replay has one, and both refuse the command.
+    assert(rig.server.driver!.host.bindings.clocks == 0, "a live server has a clock tape")
     assert(not rig.clients[alex].closed, "Alex was let go")
     stopped(mut rig)
     println("{runtime}: reloaded live")
@@ -504,22 +507,52 @@ fn copies(dir: String) {
 }
 
 // A recording refuses the reload, and its replay refuses it the same.
+// The recording keeps what the clock decides of each call on the tick budget. The first version
+// greets each player who leaves, before and after the refused reload, so the tape has calls on it
+// from both sides of the refusal.
 fn record(dir: String) {
     var rig = recorded_server(dir.copy(), [String(ID)], load_vanilla_data(), join(dir.copy(), "recorded"))
+    assert(rig.server.driver!.host.bindings.clocks != 0, "the recording keeps no clock tape")
+    var heard = left(mut rig, "Steve")
     let reply = answer(mut rig, "calcite plugin reload keeper")
     assert(reply.contains("recorded or replayed"), reply)
     assert(not rig.server.driver!.host.reloading())
+    heard.extend(left(mut rig, "Ann"))
+    assert(heard == [String("v1 greets Steve"), String("v1 greets Ann")], "recorded: {heard}")
     rig.tick()
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(dir, "reload.log"), rig.server.take_log())!
 }
 
+// Has `name` join and leave, and gives the greetings the plugin logged.
+fn left(rig: mut Rig, name: str) -> List<String> {
+    let client = rig.join(String(name))
+    closed(mut rig, client)
+    var out = List<String>()
+    for _ in 0..20 {
+        rig.tick()
+        if let d = mut rig.server.driver {
+            for n in d.host.take_notices() {
+                if let Notice.Log(_, _, line) = n {
+                    if line.contains(" greets ") { out.push(line.copy()) }
+                }
+            }
+        }
+    }
+    return out
+}
+
+// The replay forces each call's clock decision from the recording's tape, and matches every one.
 fn replay(dir: String) {
     var replaying = open_server_on(load_vanilla_data(), Link.replay(read(join(dir.copy(), "reload.log"))!)!, join(dir.copy(), "replayed"), true, false)
     replaying.install_plugins(plugin_host(dir, [String(ID)], 5, true))
+    assert(replaying.driver!.host.bindings.clocks != 0, "the recording kept no clock decisions")
     let report = replaying.replay_all()
     assert(report.same(), "replay: {report.to_string()}")
+    let (missing, left_over) = replaying.driver!.host.clocks_unmatched()
+    assert(missing == 0 and left_over == 0, "clock decisions unmatched: {missing} the recording lacks, {left_over} the replay didn't make")
+    println("replay: {report.to_string()}; clock decisions unmatched ({missing}, {left_over})")
 }
 
 pub fn main() {
@@ -577,6 +610,9 @@ pub fn main() {
     for key in ["CALCITE_RELOAD_RECORD_DIR", "CALCITE_RELOAD_REPLAY_DIR"] {
         let run = Command.new(current_exe()).arg("plugin_reload").env(key, recorded.copy()).output()!
         assert(run.status.success(), "{key}: {run.text()}{run.error_text()}")
+        for line in run.text().split("\n") {
+            if line.starts_with("replay: ") { println(line) }
+        }
     }
     remove_dir_all(dir)!
     println("ok")
