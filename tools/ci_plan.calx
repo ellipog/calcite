@@ -18,7 +18,7 @@ import std.path
 import std.process.{Command}
 import std.regex.{Regex}
 import std.time.{Timestamp}
-import tools.ci_suite_groups.{classify_all_test_groups, packet_check_tests, plugin_fixture_tests, test_group}
+import tools.ci_suite_groups.{classify_all_test_groups, packet_check_tests, parse_module_source, plugin_fixture_tests, test_group}
 import tools.repo.{die, root, under}
 
 struct Graph {
@@ -30,6 +30,8 @@ struct Graph {
     imports: Map<String, List<String>>
     // module name -> direct dependent module names (reverse edges)
     dependents: Map<String, List<String>>
+    // test/support modules that read or publish prebuilt CALCITE_*_FIXTURES directories
+    fixture_seeds: Set<String>
 }
 
 fn regex(pattern: String) -> Regex {
@@ -52,12 +54,12 @@ fn rel_path(abs: String, repo_root: String) -> String {
 /// Builds the module dependency graph across src/, rig/, oracle/, and tools/.
 fn build_graph() -> Graph {
     let repo_root = root()
-    var mod_re = regex(#"(?m)^module\s+([A-Za-z_][\w.]*)"#)
-    var imp_re = regex(#"(?m)^import\s+([A-Za-z_][\w.]*?)(?:\.\{|\s*$)"#)
+    var fx_re = regex(#"CALCITE_[A-Z0-9_]*FIXTURES"#)
     var file_to_mod = Map<String, String>()
     var mod_to_file = Map<String, String>()
     var imports = Map<String, List<String>>()
     var dependents = Map<String, List<String>>()
+    var fixture_seeds = Set<String>()
 
     for dir in ["src", "rig", "oracle", "tools"] {
         let pattern = "{under(String(dir))}/**/*.calx"
@@ -74,31 +76,25 @@ fn build_graph() -> Graph {
                 ok(t) => t ?? String(),
                 err(_) => continue,
             }
-            let mod_name = if let m = mod_re.captures(text.copy()) {
-                m.get(1) ?? String()
-            } else {
-                String()
-            }
+            let (mod_name, imps) = parse_module_source(text.copy())
             if mod_name.is_empty() {
                 continue
             }
             file_to_mod.insert(rel.copy(), mod_name.copy())
-            mod_to_file.insert(mod_name.copy(), rel)
-            var imps: List<String> = []
-            for c in imp_re.captures_all(text) {
-                let target = c.get(1) ?? String()
-                if not target.is_empty() and not target.starts_with("std.") and target != "std" {
-                    imps.push(target.copy())
-                    if not dependents.contains(target) {
-                        dependents.insert(target.copy(), [])
-                    }
-                    dependents[target].push(mod_name.copy())
+            mod_to_file.insert(mod_name.copy(), rel.copy())
+            if rel.starts_with("src/test/") and fx_re.is_match(text) {
+                fixture_seeds.insert(mod_name.copy())
+            }
+            for target in imps {
+                if not dependents.contains(target) {
+                    dependents.insert(target.copy(), [])
                 }
+                dependents[target].push(mod_name.copy())
             }
             imports.insert(mod_name, imps)
         }
     }
-    return Graph { file_to_mod: file_to_mod, mod_to_file: mod_to_file, imports: imports, dependents: dependents }
+    return Graph { file_to_mod: file_to_mod, mod_to_file: mod_to_file, imports: imports, dependents: dependents, fixture_seeds: fixture_seeds }
 }
 
 /// All modules transitively reachable from `seeds` following reverse dependency edges.
@@ -497,14 +493,15 @@ fn plan_inline_release(run_ci: bool, mode: String, release_shards: List<String>)
     return run_ci and mode == "smart" and release_shards.len() == 1
 }
 
-fn plan_need_plugin_fixtures(run_tests: bool, test_scope: String, tests: List<String>) -> bool {
+fn plan_need_plugin_fixtures(g: Graph, run_tests: bool, test_scope: String, tests: List<String>) -> bool {
     if not run_tests {
         return false
     }
     if test_scope == "all" {
         return true
     }
-    return tests.any(|t| t.starts_with("plugin_"))
+    let fixture_mods = affected_modules(g, g.fixture_seeds)
+    return tests.any(|t| fixture_mods.contains("test.{t}"))
 }
 
 fn is_compiler_dependent_test(stem: String) -> bool {
@@ -1108,7 +1105,7 @@ fn compute_plan_with_revisions_in(repo_dir: String, changed: List<String>, calx_
     }
 
     let run_debug = run_tests or run_docs or run_rig_tests or run_oracle_tests or run_bot_build
-    let need_plugin_fixtures = plan_need_plugin_fixtures(run_tests, test_scope.copy(), selected_tests.copy())
+    let need_plugin_fixtures = plan_need_plugin_fixtures(g, run_tests, test_scope.copy(), selected_tests.copy())
     let need_compiler_tests = plan_need_compiler_tests(run_tests, test_scope.copy(), selected_tests.copy())
     let release_shards = plan_release_shards(run_tests, test_scope.copy(), selected_tests.len())
 
@@ -3466,6 +3463,8 @@ fn full_runs_build_both_release_suites() {
     let groups_edit = compute_plan([String("tools/ci_suite_groups.calx")])
     assert(groups_edit.mode == "full", "tools/ci_suite_groups.calx forces full CI, got {groups_edit.mode}")
     assert(compute_pr_plan([String("tools/ci_suite_groups.calx")], false).run_debug, "tools/ci_suite_groups.calx runs Debug on PRs")
+    let deep_yml = read_text(under(String(".github/workflows/rig-deep.yml")))! ?? String()
+    assert(deep_yml.contains("'tools/ci_suite_groups.calx'"), "rig-deep.yml PR paths must include tools/ci_suite_groups.calx")
 }
 
 @test
@@ -3477,6 +3476,16 @@ fn smart_runs_build_only_the_suites_they_use() {
     assert(suites_of([String("src/test/anvil.calx"), String("src/test/play.calx")]) == (true, true), "mixed tests build both")
     assert(suites_of([String("src/server/waypoints.calx"), String("src/server/network.calx")]) == (true, true), "waypoints reaches unit tests")
     assert(suites_of([String("src/test/plugin_homes.calx")]) == (true, false), "plugin fixtures need the server suite")
+    let dir_entry = compute_pr_plan([String("src/test/plugin_directory_entry.calx")], false)
+    assert(not dir_entry.need_plugin_fixtures and plan_suite_builds(dir_entry, classify_all_test_groups()) == (false, true), "standalone plugin unit test builds unit suite only")
+    for standalone in ["src/test/plugin_abi.calx", "src/test/plugin_sdk.calx", "src/test/plugin_manifest_digest.calx"] {
+        let sp = compute_pr_plan([String(standalone)], false)
+        assert(not sp.need_plugin_fixtures and plan_suite_builds(sp, classify_all_test_groups()) == (false, true), "{standalone} builds unit suite only without plugin fixtures")
+    }
+    for fx_test in ["src/test/plugin_events.calx", "src/test/plugin_block_break_aborts.calx", "src/test/plugin_homes_wasm.calx", "src/test/plugin_terrain_replay_worlds.calx"] {
+        let fp = compute_pr_plan([String(fx_test)], false)
+        assert(fp.need_plugin_fixtures and plan_suite_builds(fp, classify_all_test_groups()) == (true, false), "{fx_test} needs plugin fixtures and server suite only")
+    }
     assert(suites_of([String("docs/decisions.md")]) == (false, false), "docs build nothing")
     let bot = compute_plan([String("src/rig/session.calx")])
     assert(plan_need_release_bin(bot) and plan_suite_builds(bot, classify_all_test_groups()) == (false, false), "a bot-only build needs no suite")
