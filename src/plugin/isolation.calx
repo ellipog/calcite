@@ -114,6 +114,16 @@ pub struct Outcome {
     pub micros: u64
     /// Elapsed time before rounding, zero for a skipped call.
     pub nanos: u64 = 0
+    /// A service call that stopped when its caller's fuel ran out, before its own did.
+    pub outer: bool = false
+}
+
+// Whether a call given `fuel` ticks that ran out of fuel with `message` ran out of its caller's
+// instead. A native call inside another gets no more than the outer call has left, and when that
+// runs out first, the stop names the outer call's budget, not this one's.
+fn outer_fuel(message: String, fuel: i64) -> bool {
+    let named = "the code ran past its budget of "
+    return message.starts_with(named) and message != "{named}{fuel} ticks"
 }
 
 impl Outcome {
@@ -394,8 +404,6 @@ pub struct Guard {
     input_ns: u64? = none
     tick_spent_ns: u64 = 0
     epoch: Instant
-    /// How long writing its last fault's report took, in nanoseconds.
-    pub report_ns: u64 = 0
     // What the clock decided of the next call, as a recording had it, which a replay forces
     // in place of its own clock's verdict, and what it decided of the last call (CAL-1568).
     forced: Clocked? = none
@@ -435,8 +443,9 @@ fn record_load(at: u64, status: i32) -> bool {
 }
 
 /// The nanoseconds the service clock at `at` holds, 0 without one. A routed service call that
-/// faults adds the time its service took to write the fault's report, so its callers' own time
-/// leaves that out (CAL-1760). Everything else a service takes is its caller's time too.
+/// faults adds its whole time, the fault's capture and report included, so its callers' own time
+/// leaves that out: the fault is the service's (CAL-1760). Every other call's time is its caller's
+/// too.
 pub fn clock_ns(at: u64) -> u64 {
     if at == 0 { return 0 }
     return unsafe {
@@ -454,7 +463,7 @@ pub fn set_clock(at: u64, ns: u64) {
     }
 }
 
-/// `ns` of a call less the time its services spent on fault reports: what the clock at `at`
+/// `ns` of a call less the time of its service calls that faulted: what the clock at `at`
 /// gained since it read `before`.
 pub fn own_ns(ns: u64, at: u64, before: u64) -> u64 {
     let nested = clock_ns(at) - before
@@ -724,9 +733,9 @@ impl Guard {
     }
 
     /// Runs `f`, a call into the plugin named `handler`, in its heap on `budget`. With
-    /// `status_faults`, a negative status it returns is a fault too, as `on_call`'s is. The time the
-    /// services it calls spend on fault reports, which they add to the service clock at `clock`,
-    /// isn't its own.
+    /// `status_faults`, a negative status it returns is a fault too, as `on_call`'s is. The time of the
+    /// service calls it makes that fault, which they add to the service clock at `clock`, isn't its
+    /// own.
     pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false, clock: u64 = 0) -> Outcome {
         let ms = self.call_ms(budget)
         if ms <= 0 {
@@ -779,6 +788,17 @@ impl Guard {
         if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
         let ns = own_ns(unsafe { Instant.now() }.nanos_since(start), clock, nested)
         pop_context()
+        // A service that ran out of its caller's fuel, not its own, isn't at fault (CAL-1760).
+        if budget == Budget.Service {
+            if let Stop.OutOfFuel(p) = stop.copy() {
+                if outer_fuel(p.message, fuel) {
+                    self.calls += 1
+                    self.busy_ns += ns
+                    self.busy_micros += ns / 1000
+                    return Outcome { status: none, fault: none, micros: ns / 1000, nanos: ns, outer: true }
+                }
+            }
+        }
         var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns)
         if out.fault == none and out.code() >= 0 {
             out.effects = effects
@@ -884,11 +904,8 @@ impl Guard {
             if let stages = self.stages { stages.close() }
         }
         var report: String? = none
-        self.report_ns = 0
         if kind != FaultKind.Failed {
-            let writing = unsafe { Instant.now() }
             report = write_report(self.reports.copy(), self.id.copy(), handler.copy(), kind, message.copy(), micros, count, trip, p)
-            self.report_ns = unsafe { Instant.now() }.nanos_since(writing)
         }
         let fault = Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message, micros: micros, report: report, count: count, disabled: disabled, deferred: deferred }
         if deferred { self.deferred_notice = some(fault.copy()) }

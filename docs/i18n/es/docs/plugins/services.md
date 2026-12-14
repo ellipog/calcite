@@ -11,12 +11,14 @@ Las llamadas requieren la característica `services` y la capacidad `messaging`,
 
 ## Exportar {#exporting}
 
-`@export_service(name:, version:)` se pone en `fn(ctx, input: List<u8>) -> List<u8>`, que también puede fallar con `AbiError`. Exporta el servicio al cargarse el plugin y ejecuta la función en cada llamada, en el ámbito de quien llama, con los argumentos como `input`; lo que devuelve es el resultado para quien llama. `version` es `1.0.0` por defecto.
+`@export_service(name:, version:)` se pone en `fn(ctx, caller: String, input: List<u8>) -> List<u8>`, que también puede fallar con `AbiError`. Exporta el servicio al cargarse el plugin y ejecuta la función en cada llamada, en el ámbito de quien llama, con el ID del plugin que llama como `caller` y los argumentos como `input`; lo que devuelve es el resultado para quien llama. `version` es `1.0.0` por defecto. Un servicio que no necesita saber quién lo llama puede omitir `caller`: `fn(ctx, input: List<u8>) -> List<u8>`.
 
-Este banco guarda un total de monedas y exporta un servicio de depósito que suma al total y responde con el nuevo total como texto:
+Cualquier plugin cargado puede buscar un servicio y llamarlo. El host fija `caller`, así que un plugin no puede llamar haciéndose pasar por otro, y un servicio que actúa en nombre de quien lo llama, o que se fía de lo que le dicen, comprueba `caller` primero y rechaza a los plugins que no conoce.
+
+Este banco guarda un total de monedas y exporta un servicio de depósito, solo para la tienda, que suma al total y responde con el nuevo total como texto:
 
 ```calx
-import calcite.{AbiError, GlobalCtx, STATUS_BAD_ARGUMENT}
+import calcite.{AbiError, GlobalCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
 import calcite.attrs.{Owner, export_service, plugin, save}
 
 @plugin(id: "bank", name: "Bank", version: "1.0.0")
@@ -31,7 +33,8 @@ pub struct Vault {
 }
 
 @export_service("bank.deposit", version: "1.1.0")
-pub fn deposit(ctx: GlobalCtx, input: List<u8>) -> List<u8> ! AbiError {
+pub fn deposit(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! AbiError {
+    if caller != "shop" { fail AbiError { code: STATUS_DENIED } }
     if input.len() != 1 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
     var v = try Vault.of(ctx)
     v.coins += i32(input[0])
@@ -40,7 +43,7 @@ pub fn deposit(ctx: GlobalCtx, input: List<u8>) -> List<u8> ! AbiError {
 }
 ```
 
-Una llamada a un servicio exportado llega como una llamada `service`: su objetivo es el handle del servicio, y su entrada empieza con el índice de la función, en 4 bytes, y después los argumentos. `@export_service` da a cada servicio una función e ignora el índice. Un plugin que atiende él mismo las llamadas `service` puede dar varias a un servicio.
+Una llamada a un servicio exportado llega como una llamada `service`: su objetivo es el handle del servicio, y su entrada es el índice de la función, en 4 bytes, little-endian, después el ID de quien llama, como su longitud en 1 byte y esa cantidad de bytes, y después los argumentos. `service_input` de `calcite.kit` la separa en `function`, `caller` y `args`. `@export_service` da a cada servicio una función e ignora el índice. Un plugin que atiende él mismo las llamadas `service` puede dar varias a un servicio.
 
 ## Llamar a un servicio {#calling}
 
@@ -73,9 +76,17 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 
 Un servicio se ejecuta dentro de la llamada de quien lo llama, en su ámbito, y lo que hace pasa a formar parte de esa llamada. Cuando la llamada más externa tiene éxito, lo que hizo cada servicio al que llegó se mantiene con ella. Cuando esa llamada falla o da un fallo grave, todo se deshace, incluidas las escrituras de datos, los mensajes, las tareas y los cambios a jugadores de los servicios. Dentro de una misma llamada externa, un servicio lee lo que escribió una llamada anterior a él.
 
-Un servicio que falla o da un fallo grave deshace su propio trabajo y lo que llamó, y quien lo llamó recibe el estado y sigue. Un fallo grave cuenta para el servicio que lo tuvo, nunca para quien lo llamó, y suficientes de ellos desactivan el plugin del servicio como desactivarían cualquier plugin.
+Un servicio que falla o da un fallo grave deshace su propio trabajo y lo que llamó, y quien lo llamó recibe el estado y sigue. Un fallo grave cuenta para el servicio que lo tuvo, nunca para quien lo llamó, y suficientes de ellos desactivan el plugin del servicio como desactivarían cualquier plugin. Un servicio WebAssembly que provoca un trap queda roto: cada llamada posterior recibe `service_failed` y cuenta otro fallo grave, hasta que suficientes de ellos desactivan su plugin y las llamadas reciben `stale_handle`.
 
-Un plugin no puede llamar a sus propios servicios, ni a un plugin que ya se está ejecutando en la cadena de llamadas, incluido quien llamó a quien lo llama.
+Un cambio que un servicio hace a un jugador, como un prefijo, es del plugin del servicio, no de quien lo llama: ese plugin puede deshacerlo, y desaparece cuando ese plugin se desactiva.
+
+Un plugin no puede llamar a sus propios servicios, ni a un plugin que ya se está ejecutando en la cadena de llamadas, incluido quien llamó a quien lo llama. Una cadena de llamadas llega como mucho a 4 de profundidad.
+
+## Tiempo {#time}
+
+Cada llamada a un servicio recibe el presupuesto de tick propio del servicio, aparte del tiempo que el plugin del servicio dedica a sus propias llamadas en el tick. Un servicio que lo supera da un fallo grave, como cualquier llamada que supera su presupuesto.
+
+El tiempo que tarda un servicio es de quien lo llama: cuenta para el presupuesto de quien llama, salvo una llamada en la que el servicio da un fallo grave, que es tiempo del servicio, informe incluido. Cuando se acaba el tiempo de quien llama, una llamada no empieza, y una llamada que termina después se deshace; en ambos casos quien llama recibe `budget_exceeded` y el servicio no tiene la culpa. Quien llama y sigue más allá de su presupuesto da un fallo grave como siempre.
 
 ## Llamadas {#calls}
 
@@ -90,9 +101,9 @@ Con qué falla `service_call`:
 | Estado | Cuándo |
 | --- | --- |
 | `stale_handle` | El plugin del servicio se desactivó o se descargó después de la búsqueda. |
-| `denied` | El servicio es de quien llama, o su plugin ya se está ejecutando en esta cadena de llamadas, o la cadena tiene 8 llamadas de profundidad. |
-| `service_failed` | El servicio entró en pánico, provocó un trap, superó su propio combustible o tiempo, o respondió con más de 1 MiB. No se mantiene nada de lo que hizo. |
-| `budget_exceeded` | Lo que hizo el servicio dejaría a quien llama por encima de su propio presupuesto. |
+| `denied` | El servicio es de quien llama, o su plugin ya se está ejecutando en esta cadena de llamadas, o la cadena tiene 4 llamadas de profundidad. |
+| `service_failed` | El servicio entró en pánico, provocó un trap, superó su propio combustible o tiempo, o respondió con más de 1 MiB. No se mantiene nada de lo que hizo. Cada uno de estos casos cuenta un fallo grave para el servicio, salvo una respuesta de más de 1 MiB, que no cuenta ninguno. |
+| `budget_exceeded` | El tiempo de quien llama se acabó antes de que la llamada empezara o antes de que terminara, o lo que cambió el servicio llevaría los cambios en cola de quien llama más allá de su límite. No se mantiene nada de lo que hizo el servicio, y el servicio no tiene la culpa. |
 | `bad_argument` | `input` supera 1 MiB. |
 | El estado propio del servicio | El servicio falló con un estado negativo, que quien llama recibe sin cambios. No se mantiene nada de lo que hizo. |
 

@@ -11,12 +11,14 @@ The calls need the `services` feature and the `messaging` capability, which is g
 
 ## Exporting
 
-`@export_service(name:, version:)` goes on `fn(ctx, input: List<u8>) -> List<u8>`, which may also fail with `AbiError`. It exports the service as the plugin loads, and runs the function for each call, in the caller's scope, with the arguments as `input`; what it returns is the caller's result. `version` defaults to `1.0.0`.
+`@export_service(name:, version:)` goes on `fn(ctx, caller: String, input: List<u8>) -> List<u8>`, which may also fail with `AbiError`. It exports the service as the plugin loads, and runs the function for each call, in the caller's scope, with the calling plugin's ID as `caller` and the arguments as `input`; what it returns is the caller's result. `version` defaults to `1.0.0`. A service that doesn't need its caller can leave `caller` out: `fn(ctx, input: List<u8>) -> List<u8>`.
 
-This bank keeps a total of coins and exports a deposit service that adds to it and answers with the new total as text:
+Any loaded plugin can look a service up and call it. The host sets `caller`, so a plugin can't call as another, and a service that acts for its caller, or trusts what it's told, checks `caller` first and refuses plugins it doesn't know.
+
+This bank keeps a total of coins and exports a deposit service, for the shop only, that adds to it and answers with the new total as text:
 
 ```calx
-import calcite.{AbiError, GlobalCtx, STATUS_BAD_ARGUMENT}
+import calcite.{AbiError, GlobalCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
 import calcite.attrs.{Owner, export_service, plugin, save}
 
 @plugin(id: "bank", name: "Bank", version: "1.0.0")
@@ -31,7 +33,8 @@ pub struct Vault {
 }
 
 @export_service("bank.deposit", version: "1.1.0")
-pub fn deposit(ctx: GlobalCtx, input: List<u8>) -> List<u8> ! AbiError {
+pub fn deposit(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! AbiError {
+    if caller != "shop" { fail AbiError { code: STATUS_DENIED } }
     if input.len() != 1 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
     var v = try Vault.of(ctx)
     v.coins += i32(input[0])
@@ -40,7 +43,7 @@ pub fn deposit(ctx: GlobalCtx, input: List<u8>) -> List<u8> ! AbiError {
 }
 ```
 
-A call to an exported service arrives as a `service` call: its target is the service's handle, and its input starts with the function's index, in 4 bytes, then the arguments. `@export_service` gives each service one function and ignores the index. A plugin that handles `service` calls itself can give a service several.
+A call to an exported service arrives as a `service` call: its target is the service's handle, and its input is the function's index, in 4 bytes, little-endian, then the caller's ID, as its length in 1 byte and that many bytes, then the arguments. `service_input` from `calcite.kit` splits it into `function`, `caller` and `args`. `@export_service` gives each service one function and ignores the index. A plugin that handles `service` calls itself can give a service several.
 
 ## Calling
 
@@ -73,9 +76,17 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 
 A service runs inside its caller's call, in the caller's scope, and what it does becomes part of that call. When the outermost call succeeds, what every service it reached did stands with it. When that call fails or faults, all of it is undone: the services' data writes, messages, tasks and changes to players included. Within one outer call, a service reads what an earlier call to it wrote.
 
-A service that fails or faults undoes its own work and whatever it called, and its caller gets the status and carries on. A fault counts against the service that had it, never its caller, and enough of them disable the service's plugin as they would any plugin's.
+A service that fails or faults undoes its own work and whatever it called, and its caller gets the status and carries on. A fault counts against the service that had it, never its caller, and enough of them disable the service's plugin as they would any plugin's. A WebAssembly service that traps stays broken: each later call to it gets `service_failed` and counts another fault, until enough of them disable its plugin and calls get `stale_handle`.
 
-A plugin can't call its own services, or a plugin already running in the chain of calls, its caller's caller included.
+A change a service makes to a player, such as a prefix, is the service's plugin's, not its caller's: that plugin can undo it, and it goes when that plugin is disabled.
+
+A plugin can't call its own services, or a plugin already running in the chain of calls, its caller's caller included. A chain of calls goes at most 4 deep.
+
+## Time
+
+Each call to a service gets the service's own tick budget, apart from the time the service's plugin spends on its own calls in the tick. A service that runs past it faults, as any call that runs past its budget does.
+
+The time a service takes is its caller's: it counts against the caller's budget, except a call in which the service faults, which is the service's time, report included. When the caller's time is up, a call doesn't start, and a call that ends after it is undone; either way the caller gets `budget_exceeded` and the service isn't at fault. A caller that carries on past its budget faults as usual.
 
 ## Calls
 
@@ -90,9 +101,9 @@ What `service_call` fails with:
 | Status | When |
 | --- | --- |
 | `stale_handle` | The service's plugin was disabled or unloaded since the lookup. |
-| `denied` | The service is the caller's own, or its plugin is already running in this chain of calls, or the chain is 8 calls deep. |
-| `service_failed` | The service panicked, trapped, ran past its own fuel or time, or answered with more than 1 MiB. Nothing it did stands. |
-| `budget_exceeded` | What the service did would put the caller over its own budget. |
+| `denied` | The service is the caller's own, or its plugin is already running in this chain of calls, or the chain is 4 calls deep. |
+| `service_failed` | The service panicked, trapped, ran past its own fuel or time, or answered with more than 1 MiB. Nothing it did stands. Each of these counts a fault against the service, except an answer over 1 MiB, which counts none. |
+| `budget_exceeded` | The caller's time ran out before the call started or before it ended, or what the service changed would take the caller's queued changes past their limit. Nothing the service did stands, and the service isn't at fault. |
 | `bad_argument` | `input` is over 1 MiB. |
 | The service's own status | The service failed with a negative status, which the caller gets unchanged. Nothing it did stands. |
 

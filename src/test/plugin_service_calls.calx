@@ -1,19 +1,28 @@
 /// One plugin calls another's service through the live loader, native and WASM alike (CAL-1760).
 /// What a service does stands only if the outermost call succeeds, a later call in the same outer
 /// call reads what an earlier one wrote, and a service that faults counts the fault as its own.
+/// A service is told its caller's ID, chains of calls stop at the depth limit, a caller that runs
+/// out of time is the one at fault, and the player changes a service makes stay its plugin's.
 module test.plugin_service_calls
 
 import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL}
 import plugin.bundle.{native_ext}
+import plugin.host.{OnlinePlayer, PlayerChange}
 import plugin.isolation.{Budget, FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.state.{State}
+import server.access.{Access}
 import server.i18n.{Locale}
+import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.fs.{copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
+import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
 
 // Counters are session records {n: count}, whose int's four bytes, big-endian, are 5 to 8.
 const COUNTER: str = #"
@@ -34,8 +43,8 @@ fn put(ctx: GlobalCtx, name: str, n: u32) {
 
 const ASK: str = #"
 // A call's result, or its status as a positive byte.
-fn ask(ctx: GlobalCtx, owner: str, name: str, input: List<u8>, function: u32) -> List<u8> {
-    let s = match ctx.service_lookup(String(owner), String(name), String("1")) {
+fn ask(ctx: GlobalCtx, owner: String, name: String, input: List<u8>, function: u32) -> List<u8> {
+    let s = match ctx.service_lookup(owner, name, String("1")) {
         ok(s) => s,
         err(e) => return [0, u8.wrap(0 - e.code)],
     }
@@ -44,9 +53,33 @@ fn ask(ctx: GlobalCtx, owner: str, name: str, input: List<u8>, function: u32) ->
         err(e) => [u8.wrap(0 - e.code)],
     }
 }
+
+// A 1 for this plugin, then what the plugins named in `path`, between commas, answer as each
+// calls the next.
+fn hop(ctx: GlobalCtx, path: List<u8>) -> List<u8> {
+    var out: List<u8> = [1]
+    if path.is_empty() { return out }
+    var at = path.len()
+    for (k, b) in path.enumerate() {
+        if b == 44 and at == path.len() { at = k }
+    }
+    let next = String.from_utf8(path[0..at]) ?? String()
+    let rest = if at < path.len() { path[at + 1..] } else { List<u8>() }
+    if next == "bank" {
+        out.extend(ask(ctx, next.copy(), next.copy(), rest, 10))
+    } else if next == "vault" {
+        var given: List<u8> = [5]
+        given.extend(rest)
+        out.extend(ask(ctx, next.copy(), next.copy(), given, 0))
+    } else {
+        out.extend(ask(ctx, next.copy(), next.copy(), rest, 0))
+    }
+    return out
+}
 "#
 
-// The service `bank`, raw: the function index picks what it does.
+// The service `bank`, raw: the function index picks what it does. Its input is the function, the
+// caller's ID after its length, then the arguments.
 const BANK: str = #"
 import calcite.{CALL_KIND_SERVICE, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION}
 
@@ -61,9 +94,12 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     _ = target
     let ctx = GlobalCtx { token: token }
     let data = ctx.invocation_input()!
-    if kind != CALL_KIND_SERVICE or data.len() != usize(len) or data.len() < 4 { return -1 }
+    if kind != CALL_KIND_SERVICE or data.len() != usize(len) or data.len() < 5 { return -1 }
     let f = data[0]
-    let args = data[4..]
+    let named = usize(data[4])
+    if data.len() < 5 + named { return -1 }
+    let caller = data[5..5 + named]
+    let args = data[5 + named..]
     if f == 0 {
         let n = count(ctx, "n") + 1
         put(ctx, "n", n)
@@ -93,6 +129,20 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
         var out = List<u8>()
         for _ in 0..1000 { out.push(7) }
         ctx.invocation_output(out)!
+    } else if f == 8 {
+        // The vault, asked on the bank's own account.
+        ctx.invocation_output(ask(ctx, "vault", "vault", [args[0]], 0))!
+    } else if f == 9 {
+        ctx.invocation_output(caller)!
+    } else if f == 10 {
+        ctx.invocation_output(hop(ctx, args))!
+    } else if f == 11 {
+        ctx.team_create(String("bank1"))!
+    } else if f == 12 {
+        // A little work, well inside the bank's fuel for a call.
+        var x: u64 = 1
+        for i in 0..20000 { x = x ^ (x >> 3) ^ u64.wrap(i) }
+        ctx.invocation_output([u8.wrap(x)])!
     } else {
         return -1
     }
@@ -100,7 +150,8 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
 }
 "#
 
-// The service `vault`, through the SDK: the input's first byte picks what it does.
+// The service `vault`, through the SDK, which is told its caller: the input's first byte picks
+// what it does.
 const VAULT: str = #"
 import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION}
 import calcite.attrs.{export_service, plugin}
@@ -111,7 +162,7 @@ pub struct Vaults {
 }
 
 @export_service("vault", version: "1.0.0")
-pub fn vault(ctx: GlobalCtx, input: List<u8>) -> List<u8> ! AbiError {
+pub fn vault(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! AbiError {
     if input.is_empty() { fail AbiError { code: -1 } }
     if input[0] == 0 {
         let n = count(ctx, "v") + 1
@@ -123,8 +174,37 @@ pub fn vault(ctx: GlobalCtx, input: List<u8>) -> List<u8> ! AbiError {
         put(ctx, "v", count(ctx, "v") + 50)
         panic("vault broke")
     }
+    if input[0] == 4 {
+        // Only the desk may withdraw.
+        if caller != "desk" { fail AbiError { code: -30 } }
+        return [42]
+    }
+    if input[0] == 5 { return hop(ctx, input[1..]) }
     // Back to desk through bank: desk is still running.
     return ask(ctx, "bank", "bank", [], 6)
+}
+"#
+
+// A link in a chain of calls, raw: its input's arguments are the rest of the chain.
+const HOP: str = #"
+import calcite.{CALL_KIND_SERVICE, GlobalCtx}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    _ = ctx.service_export(ctx.plugin_id()!, String("1.0.0"))!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = target
+    _ = len
+    let ctx = GlobalCtx { token: token }
+    let data = ctx.invocation_input()!
+    if kind != CALL_KIND_SERVICE or data.len() < 5 or data.len() < 5 + usize(data[4]) { return -1 }
+    ctx.invocation_output(hop(ctx, data[5 + usize(data[4])..]))!
+    return 0
 }
 "#
 
@@ -186,6 +266,26 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
         "wreck {vault(ctx, 2)} {vault(ctx, 2)} {vault(ctx, 2)}"
     } else if target == 15 {
         "bank {bank(ctx, 1, [])}"
+    } else if target == 16 {
+        "who {bank(ctx, 9, [])} withdraw {vault(ctx, 4)} by bank {bank(ctx, 8, [4])}"
+    } else if target == 17 {
+        "deep {hop(ctx, "bank,vault,hop1,hop2,hop3".to_bytes())} full {hop(ctx, "vault,hop1,hop2,hop3".to_bytes())}"
+    } else if target == 18 {
+        ctx.team_create(String("desk1"))!
+        let got = bank(ctx, 11, [])
+        ctx.team_create(String("desk2"))!
+        "teams {got}"
+    } else if target == 20 {
+        "report {vault(ctx, 2)}"
+    } else if target == 21 {
+        // Spends the desk's time in the bank till the host stops it: the desk is at fault.
+        var calls = 0
+        while calls < 100000 {
+            let got = bank(ctx, 12, [])
+            if got.len() == 1 and got[0] == 15 { break }
+            calls += 1
+        }
+        "spent"
     } else {
         "after {vault(ctx, 1)}"
     }
@@ -194,13 +294,87 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
 }
 "#
 
-fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: bool) {
+// The ranks plugin: a prefix service only the chat plugin may call, and its own commands.
+const RANKS: str = #"
+import calcite.{AbiError, GlobalCtx, Player}
+import calcite.attrs.{command, export_service, plugin}
+import calcite.kit.{Source, Text, u64_le}
+
+@plugin(id: "ranks")
+pub struct Ranks {
+    prefix: Prefix
+    unrank: Unrank
+    crash: Crash
+}
+
+// The player's handle in 8 bytes, then the prefix.
+@export_service("prefix", version: "1.0.0")
+pub fn prefix(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! AbiError {
+    if caller != "chat" or input.len() < 8 { fail AbiError { code: -30 } }
+    let text = String.from_utf8(input[8..]) else fail AbiError { code: -1 }
+    try ctx.player_set_prefix(Player { raw: u64_le(input[0..8]) }, text)
+    return []
+}
+
+@command("unrank")
+pub fn unrank(ctx: GlobalCtx, src: Source) ! Text {
+    let p = src.player() else fail Text.plain(String("players only"))
+    if let err(e) = ctx.player_set_prefix(p, String()) { fail Text.plain("unrank {e.code}") }
+}
+
+@command("crash")
+pub fn crash(ctx: GlobalCtx) {
+    _ = ctx
+    panic("ranks crash")
+}
+"#
+
+// The chat plugin, which asks the ranks plugin for its sender's prefix.
+const CHAT: str = #"
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "chat")
+pub struct Chat {
+    rankme: Rankme
+    crash: Crash
+}
+
+@command("rankme")
+pub fn rankme(ctx: GlobalCtx, src: Source) ! Text {
+    let p = src.player() else fail Text.plain(String("players only"))
+    let s = match ctx.service_lookup(String("ranks"), String("prefix"), String("1")) {
+        ok(s) => s,
+        err(e) => fail Text.plain("lookup {e.code}"),
+    }
+    var input = List<u8>()
+    var shift: u64 = 0
+    while shift < 64 {
+        input.push(u8.wrap(p.raw >> shift))
+        shift += 8
+    }
+    input.extend("[R] ".to_bytes())
+    if let err(e) = ctx.service_call(s, 0, input) { fail Text.plain("call {e.code}") }
+}
+
+@command("crash")
+pub fn crash(ctx: GlobalCtx) {
+    _ = ctx
+    panic("chat crash")
+}
+"#
+
+const HOPS: [str; 3] = ["hop1", "hop2", "hop3"]
+
+fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: bool, into: str = "plugins") {
     let src = join(dir.copy(), String(id))
     make_dir_all(src.copy())!
     write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
-    // The helpers go after the plugin's own imports. Desk keeps no counter.
-    let counter = if id == "desk" { "" } else { COUNTER }
-    write_text(join(src.copy(), "{id}.calx"), "{code}\n{counter}\n{ASK}")!
+    // The helpers go after the plugin's own imports. Only bank and vault keep counters.
+    let counter = if id == "bank" or id == "vault" { COUNTER } else { "" }
+    let helpers = if id == "ranks" or id == "chat" { "" } else { ASK }
+    write_text(join(src.copy(), "{id}.calx"), "{code}\n{counter}\n{helpers}")!
     let ext = if wasm { "wasm" } else { native_ext() }
     var args: List<String> = ["build"]
     if wasm {
@@ -209,16 +383,16 @@ fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: 
     } else {
         args.push("--plugin")
     }
-    args.extend(["{id}.calx", String("-o"), join(dir.copy(), "plugins/{id}.{ext}")])
+    args.extend(["{id}.calx", String("-o"), join(dir.copy(), "{into}/{id}.{ext}")])
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{id}: {result.text()}{result.error_text()}")
-    let events = if sdk_plugin { "\"events\", " } else { "" }
-    write_text(join(dir.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{events}\"messaging\", \"persistence\"]\n")!
+    let caps = if id == "ranks" or id == "chat" { "\"events\", \"commands\", \"virtual\", " } else if sdk_plugin { "\"events\", " } else { "" }
+    write_text(join(dir.copy(), "{into}/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{caps}\"messaging\", \"persistence\", \"world_write\"]\n")!
 }
 
 // What each scenario logs, and the faults it leaves, in order. Byte lists are a call's output, or
-// its status as a positive byte: 20 is `service_failed`, 10 `denied`, 9 `not_found` and 3
-// `stale_handle`.
+// its status as a positive byte: 30 is a refusal of the vault's, 20 `service_failed`, 10
+// `denied`, 9 `not_found` and 3 `stale_handle`.
 const EXPECTED: str = #"
 add [1]
 twice [2] [3]
@@ -232,6 +406,9 @@ relay [4, 1]
 bank [4] vault [1]
 self [10] cycle [10] loop [10]
 big 1000
+who [100, 101, 115, 107] withdraw [42] by bank [30]
+deep [1, 1, 1, 1, 1, 10] full [1, 1, 1, 1, 1]
+teams []
 vault faulted: Panicked
 relay [101]
 bank [4]
@@ -250,7 +427,24 @@ after [0, 9]
 // service faults come last: a WASM plugin's trap poisons its instance, which refuses every later
 // call, so after one the checks leave that plugin alone, and native and WASM answer alike.
 fn scenarios() -> List<u64> {
-    return [1, 2, 3, 4, 6, 4, 9, 4, 10, 4, 11, 12, 8, 15, 7, 15, 5, 13, 14]
+    return [1, 2, 3, 4, 6, 4, 9, 4, 10, 4, 11, 12, 16, 17, 18, 8, 15, 7, 15, 5, 13, 14]
+}
+
+fn kind_of(f: FaultKind) -> str {
+    return match f { FaultKind.Panicked => "Panicked", FaultKind.OutOfFuel => "OutOfFuel", FaultKind.OverBudget => "OverBudget", FaultKind.Failed => "Failed" }
+}
+
+// The plugin that made each player change the host holds, and what it is.
+fn changes(host: PluginHost) -> List<String> {
+    var out = List<String>()
+    for (slot, change) in host.player_changes {
+        let what = match change {
+            PlayerChange.Create(team) => team.copy(),
+            _ => String("other"),
+        }
+        out.push("{host.plugins[slot].manifest.id} {what}")
+    }
+    return out
 }
 
 fn run(host: mut PluginHost) -> List<String> {
@@ -258,39 +452,57 @@ fn run(host: mut PluginHost) -> List<String> {
     var out = List<String>()
     for target in scenarios() {
         host.new_tick()
+        // Team changes need a player directory, even an empty one.
+        host.bindings.online = some(Shared(List<OnlinePlayer>()))
         let result = host.call(desk, String("task"), SCOPE_GLOBAL, Budget.Tick, CALL_KIND_TASK, target, [])
+        host.bindings.online = none
         for n in host.take_notices() {
             match n {
                 Notice.Log(_, _, text) => {
                     if result.status == some(-3) { out.push("desk failed: {text}") } else { out.push(text.copy()) }
                 },
                 Notice.Faulted(f) => {
-                    let kind = match f.kind { FaultKind.Panicked => "Panicked", FaultKind.OutOfFuel => "OutOfFuel", FaultKind.OverBudget => "OverBudget", FaultKind.Failed => "Failed" }
-                    if f.plugin != "desk" { out.push("{f.plugin} faulted: {kind}") }
+                    if f.plugin != "desk" { out.push("{f.plugin} faulted: {kind_of(f.kind)}") }
                 },
                 _ => {},
             }
         }
         assert(result.fault == none or target == 3 or target == 9, "scenario {target}: desk faulted: {result.fault}")
+        if target == 18 {
+            // The bank's team is the bank's, between the desk's two, in the order they were made.
+            let made = changes(host)
+            assert(made == [String("desk desk1"), "bank bank1", "desk desk2"], "team changes: {made}")
+        }
+        host.player_changes.clear()
     }
     return out
 }
 
-// One server from scratch, which must give exactly the expected answers. A second one, in its own
-// process for native plugins, then answers as the first did: nothing depends on timing or order.
-fn exercise(dir: String) {
-    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["bank", "desk", "vault"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+fn settings_for(dir: String, plugins: own String) -> Settings {
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["bank", "desk", "vault", "hop1", "hop2", "hop3", "ranks", "chat"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
     // Budgets and the fault window far past what any call takes, so a slow machine's panic
     // reports never use up a plugin's tick and no fault ages out: the answers stay the same.
     settings.budgets.tick_ms = 60000
     settings.fault_window_seconds = 3600
-    // The vault's fourth fault disables it, in the middle of `wreck`.
-    settings.fault_limit = 4
+    return settings
+}
+
+fn started(settings: own Settings) -> PluginHost {
     var host = PluginHost.start(settings, [])
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
         if let Notice.Faulted(f) = n { panic("{f.plugin} faulted loading: {f.message}") }
     }
+    return host
+}
+
+// One server from scratch, which must give exactly the expected answers. A second one, in its own
+// process for native plugins, then answers as the first did: nothing depends on timing or order.
+fn exercise(dir: String) {
+    var settings = settings_for(dir.copy(), join(dir.copy(), "plugins"))
+    // The vault's fourth fault disables it, in the middle of `wreck`.
+    settings.fault_limit = 4
+    var host = started(settings)
     let lines = run(mut host)
     let want = EXPECTED.trim().split("\n")
     assert(lines == want, "service calls:\n{lines.join("\n")}")
@@ -303,9 +515,107 @@ fn exercise(dir: String) {
     host.shutdown()
 }
 
+// The desk on a 50 ms tick and the bank on 10 ms. A service's fault report isn't the desk's time,
+// and when the desk spends its time in the bank's calls, the desk is the one at fault: the bank
+// keeps its own budget and stays clean and enabled.
+fn budget(dir: String) {
+    let plugins = join(dir.copy(), "budget")
+    copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.desk]\ntick-budget-ms = 50\n\n[plugins.bank]\ntick-budget-ms = 10\n")!
+    var host = started(settings_for(dir.copy(), plugins))
+    let desk = host.find("desk")!
+    let bank = host.find("bank")!
+    var lines = List<String>()
+    var desk_faults = List<String>()
+    for target in [20u64, 21] {
+        host.new_tick()
+        let result = host.call(desk, String("task"), SCOPE_GLOBAL, Budget.Tick, CALL_KIND_TASK, target, [])
+        if let f = result.fault { desk_faults.push("{target} {kind_of(f.kind)} {f.message}") }
+        for n in host.take_notices() {
+            match n {
+                Notice.Log(_, _, text) => lines.push(text.copy()),
+                Notice.Faulted(f) => {
+                    if f.plugin != "desk" { lines.push("{f.plugin} faulted: {kind_of(f.kind)}") }
+                },
+                _ => {},
+            }
+        }
+    }
+    // The desk's 21 logs "spent" only where the host's answer stopped it before its clock did.
+    lines.retain(|l| l != "spent")
+    assert(lines == [String("vault faulted: Panicked"), "report [20]"], "budget: {lines}")
+    assert(desk_faults.len() == 1 and desk_faults[0].starts_with("21 "), "the desk's faults: {desk_faults}")
+    let blamed = host.plugins[bank].guard.faults
+    assert(blamed == 0 and not host.plugins[bank].guard.disabled and host.plugins[bank].enabled, "the bank was blamed: {blamed} faults")
+    let left = host.plugins[bank].guard.budget_ms(Budget.Tick)
+    assert(left == 10, "the bank's tick budget was spent: {left} ms left")
+    host.shutdown()
+}
+
+// Steve's command `line`, and the ticks that apply what it changed.
+fn command(rig: mut Rig, steve: usize, line: str) {
+    rig.send(steve, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+    rig.tick_n(2)
+}
+
+// Steve asks the chat plugin for a prefix, which the ranks plugin's service sets: the prefix is
+// the ranks plugin's, which can clear it, and goes when that plugin is disabled, not the chat
+// plugin. `chat_first` disables the chat plugin first, else the ranks plugin.
+fn ranks(dir: String, chat_first: bool) {
+    var settings = settings_for(dir.copy(), join(dir.copy(), "plugins/ranks"))
+    settings.fault_limit = 1
+    let host = started(settings)
+    let r = host.find("ranks")!
+    let c = host.find("chat")!
+    let net = Net.new()!
+    let world = if chat_first { "ranks-world-chat" } else { "ranks-world-ranks" }
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir.copy(), world), false)
+    server.set_access(Access.empty(false))
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    var wrong = List<String>()
+    let ranked = some((r, String("[R] ")))
+    command(mut rig, steve, "chat:rankme")
+    if rig.server.plugin_rank("Steve") != ranked { wrong.push("set: {rig.server.plugin_rank("Steve")}") }
+    command(mut rig, steve, "ranks:unrank")
+    if rig.server.plugin_rank("Steve") != none { wrong.push("cleared by ranks: {rig.server.plugin_rank("Steve")}") }
+    command(mut rig, steve, "chat:rankme")
+    if rig.server.plugin_rank("Steve") != ranked { wrong.push("set again: {rig.server.plugin_rank("Steve")}") }
+    if chat_first {
+        command(mut rig, steve, "chat:crash")
+        if rig.server.driver!.host.plugins[c].enabled { wrong.push("chat still enabled") }
+        if rig.server.plugin_rank("Steve") != ranked { wrong.push("chat disabled: {rig.server.plugin_rank("Steve")}") }
+        command(mut rig, steve, "ranks:crash")
+        if rig.server.plugin_rank("Steve") != none { wrong.push("ranks disabled: {rig.server.plugin_rank("Steve")}") }
+    } else {
+        command(mut rig, steve, "ranks:crash")
+        if rig.server.driver!.host.plugins[r].enabled { wrong.push("ranks still enabled") }
+        if rig.server.plugin_rank("Steve") != none { wrong.push("ranks disabled: {rig.server.plugin_rank("Steve")}") }
+        command(mut rig, steve, "chat:rankme")
+        if rig.server.plugin_rank("Steve") != none { wrong.push("set with ranks disabled: {rig.server.plugin_rank("Steve")}") }
+        command(mut rig, steve, "chat:crash")
+        if rig.server.plugin_rank("Steve") != none { wrong.push("chat disabled: {rig.server.plugin_rank("Steve")}") }
+    }
+    assert(wrong.is_empty(), "ranks, {if chat_first { "chat" } else { "ranks" }} disabled first: {wrong}")
+    stopped(mut rig)
+}
+
+// Runs the part `name` of the checks on the plugins in `dir`.
+fn run_part(dir: String, name: String) {
+    if name == "calls" {
+        exercise(dir)
+    } else if name == "budget" {
+        budget(dir)
+    } else {
+        ranks(dir, name == "ranks-chat")
+    }
+}
+
 pub fn main() {
     if let dir = variable("CALCITE_SERVICE_NATIVE_DIR") {
-        exercise(dir)
+        run_part(dir, variable("CALCITE_SERVICE_PART") ?? String("calls"))
         return
     }
     // Release workers receive the suite and its fixtures, not the compiler.
@@ -328,25 +638,30 @@ pub fn main() {
             copy_dir_all(join(root.copy(), kind.copy()), plugins.copy())!
         } else {
             let calx = variable("CALX") ?? which("calx") else panic("plugin service fixtures require calx")
-            make_dir_all(plugins.copy())!
+            make_dir_all(join(plugins.copy(), "ranks"))!
             copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
             build(dir.copy(), calx.copy(), "bank", BANK, false, wasm)
             build(dir.copy(), calx.copy(), "vault", VAULT, true, wasm)
-            build(dir.copy(), calx, "desk", DESK, false, wasm)
+            build(dir.copy(), calx.copy(), "desk", DESK, false, wasm)
+            for id in HOPS {
+                build(dir.copy(), calx.copy(), id, HOP, false, wasm)
+            }
+            build(dir.copy(), calx.copy(), "ranks", RANKS, true, wasm, "plugins/ranks")
+            build(dir.copy(), calx, "chat", CHAT, true, wasm, "plugins/ranks")
         }
         if let root = publish {
             copy_dir_all(plugins, join(root.copy(), kind))!
             remove_dir_all(dir)!
             continue
         }
-        for _ in 0..2 {
+        for p in ["calls", "calls", "budget", "ranks-chat", "ranks-ranks"] {
             if wasm {
-                exercise(dir.copy())
+                run_part(dir.copy(), String(p))
             } else {
                 // A library binds to one process once. The child also releases it before the
                 // parent removes the fixtures.
-                let child = Command.new(current_exe()).arg("plugin_service_calls").env("CALCITE_SERVICE_NATIVE_DIR", dir.copy()).output()!
-                assert(child.status.success(), "{child.text()}{child.error_text()}")
+                let child = Command.new(current_exe()).arg("plugin_service_calls").env("CALCITE_SERVICE_NATIVE_DIR", dir.copy()).env("CALCITE_SERVICE_PART", String(p)).output()!
+                assert(child.status.success(), "{p}: {child.text()}{child.error_text()}")
             }
         }
         remove_dir_all(dir)!

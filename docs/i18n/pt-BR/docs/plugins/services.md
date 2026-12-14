@@ -11,12 +11,14 @@ As chamadas exigem o recurso `services` e a capacidade `messaging`, que é conce
 
 ## Exportar {#exporting}
 
-`@export_service(name:, version:)` vai em `fn(ctx, input: List<u8>) -> List<u8>`, que também pode falhar com `AbiError`. Ele exporta o serviço quando o plugin carrega e executa a função em cada chamada, no escopo de quem chama, com os argumentos em `input`; o que ela retorna é o resultado de quem chama. O padrão de `version` é `1.0.0`.
+`@export_service(name:, version:)` vai em `fn(ctx, caller: String, input: List<u8>) -> List<u8>`, que também pode falhar com `AbiError`. Ele exporta o serviço quando o plugin carrega e executa a função em cada chamada, no escopo de quem chama, com o ID do plugin que chama em `caller` e os argumentos em `input`; o que ela retorna é o resultado de quem chama. O padrão de `version` é `1.0.0`. Um serviço que não precisa saber quem chama pode omitir `caller`: `fn(ctx, input: List<u8>) -> List<u8>`.
 
-Este banco guarda um total de moedas e exporta um serviço de depósito que soma ao total e responde com o novo total como texto:
+Qualquer plugin carregado pode procurar um serviço e chamá-lo. O host define `caller`, então um plugin não pode chamar como se fosse outro, e um serviço que age por quem chama, ou que confia no que recebe, verifica `caller` primeiro e recusa plugins que não conhece.
+
+Este banco guarda um total de moedas e exporta um serviço de depósito, só para a loja, que soma ao total e responde com o novo total como texto:
 
 ```calx
-import calcite.{AbiError, GlobalCtx, STATUS_BAD_ARGUMENT}
+import calcite.{AbiError, GlobalCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
 import calcite.attrs.{Owner, export_service, plugin, save}
 
 @plugin(id: "bank", name: "Bank", version: "1.0.0")
@@ -31,7 +33,8 @@ pub struct Vault {
 }
 
 @export_service("bank.deposit", version: "1.1.0")
-pub fn deposit(ctx: GlobalCtx, input: List<u8>) -> List<u8> ! AbiError {
+pub fn deposit(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! AbiError {
+    if caller != "shop" { fail AbiError { code: STATUS_DENIED } }
     if input.len() != 1 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
     var v = try Vault.of(ctx)
     v.coins += i32(input[0])
@@ -40,7 +43,7 @@ pub fn deposit(ctx: GlobalCtx, input: List<u8>) -> List<u8> ! AbiError {
 }
 ```
 
-Uma chamada a um serviço exportado chega como uma chamada `service`: seu alvo é o handle do serviço, e sua entrada começa com o índice da função, em 4 bytes, seguido dos argumentos. `@export_service` dá a cada serviço uma função e ignora o índice. Um plugin que trata as chamadas `service` por conta própria pode dar várias a um serviço.
+Uma chamada a um serviço exportado chega como uma chamada `service`: seu alvo é o handle do serviço, e sua entrada é o índice da função, em 4 bytes, little-endian, depois o ID de quem chama, como seu tamanho em 1 byte e essa quantidade de bytes, e então os argumentos. `service_input`, de `calcite.kit`, a divide em `function`, `caller` e `args`. `@export_service` dá a cada serviço uma função e ignora o índice. Um plugin que trata as chamadas `service` por conta própria pode dar várias a um serviço.
 
 ## Chamar um serviço {#calling}
 
@@ -73,9 +76,17 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 
 Um serviço roda dentro da chamada de quem o chama, no escopo de quem chama, e o que ele faz passa a fazer parte dessa chamada. Quando a chamada mais externa tem sucesso, o que cada serviço alcançado por ela fez permanece junto. Quando essa chamada falha ou tem uma falha grave, tudo é desfeito, incluindo as gravações de dados, mensagens, tarefas e mudanças em jogadores dos serviços. Dentro de uma mesma chamada externa, um serviço lê o que uma chamada anterior a ele gravou.
 
-Um serviço que falha ou tem uma falha grave desfaz o próprio trabalho e o que ele chamou, e quem o chamou recebe o status e continua. Uma falha grave conta para o serviço que a teve, nunca para quem o chamou, e falhas suficientes desativam o plugin do serviço como desativariam qualquer plugin.
+Um serviço que falha ou tem uma falha grave desfaz o próprio trabalho e o que ele chamou, e quem o chamou recebe o status e continua. Uma falha grave conta para o serviço que a teve, nunca para quem o chamou, e falhas suficientes desativam o plugin do serviço como desativariam qualquer plugin. Um serviço WebAssembly que gera um trap continua quebrado: cada chamada seguinte a ele recebe `service_failed` e conta mais uma falha grave, até que falhas suficientes desativem o plugin dele e as chamadas recebam `stale_handle`.
 
-Um plugin não pode chamar os próprios serviços, nem um plugin que já está rodando na cadeia de chamadas, incluindo quem chamou quem o chama.
+Uma mudança que um serviço faz em um jogador, como um prefixo, é do plugin do serviço, não de quem o chamou: esse plugin pode desfazê-la, e ela some quando esse plugin é desativado.
+
+Um plugin não pode chamar os próprios serviços, nem um plugin que já está rodando na cadeia de chamadas, incluindo quem chamou quem o chama. Uma cadeia de chamadas tem no máximo 4 de profundidade.
+
+## Tempo {#time}
+
+Cada chamada a um serviço recebe o orçamento por tick do próprio serviço, separado do tempo que o plugin do serviço gasta nas próprias chamadas no tick. Um serviço que passa dele tem uma falha grave, como qualquer chamada que passa do orçamento.
+
+O tempo que um serviço leva é de quem o chama: conta para o orçamento de quem chama, exceto uma chamada em que o serviço tem uma falha grave, que é tempo do serviço, relatório incluído. Quando o tempo de quem chama acaba, uma chamada não começa, e uma chamada que termina depois disso é desfeita; nos dois casos quem chama recebe `budget_exceeded` e o serviço não tem culpa. Quem chama e continua além do próprio orçamento tem uma falha grave como sempre.
 
 ## Chamadas {#calls}
 
@@ -90,9 +101,9 @@ Com o que `service_call` falha:
 | Status | Quando |
 | --- | --- |
 | `stale_handle` | O plugin do serviço foi desativado ou descarregado depois da busca. |
-| `denied` | O serviço é do próprio chamador, ou o plugin dele já está rodando nesta cadeia de chamadas, ou a cadeia tem 8 chamadas de profundidade. |
-| `service_failed` | O serviço entrou em pânico, gerou um trap, passou do próprio combustível ou tempo, ou respondeu com mais de 1 MiB. Nada do que ele fez permanece. |
-| `budget_exceeded` | O que o serviço fez deixaria quem chama acima do próprio orçamento. |
+| `denied` | O serviço é do próprio chamador, ou o plugin dele já está rodando nesta cadeia de chamadas, ou a cadeia tem 4 chamadas de profundidade. |
+| `service_failed` | O serviço entrou em pânico, gerou um trap, passou do próprio combustível ou tempo, ou respondeu com mais de 1 MiB. Nada do que ele fez permanece. Cada um desses casos conta uma falha grave para o serviço, exceto uma resposta acima de 1 MiB, que não conta nenhuma. |
+| `budget_exceeded` | O tempo de quem chama acabou antes de a chamada começar ou antes de ela terminar, ou o que o serviço mudou levaria as mudanças na fila de quem chama além do limite. Nada do que o serviço fez permanece, e o serviço não tem culpa. |
 | `bad_argument` | `input` passa de 1 MiB. |
 | O status do próprio serviço | O serviço falhou com um status negativo, que quem chama recebe sem mudança. Nada do que ele fez permanece. |
 
