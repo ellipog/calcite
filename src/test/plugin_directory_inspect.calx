@@ -1,0 +1,365 @@
+module test.plugin_directory_inspect
+
+// Static inspection of directory uploads (CAL-1574): reading a WASM module's imports from its
+// bytes, refusing modules the reader can't account for, and checking an upload's builds,
+// capabilities and imports without loading anything.
+
+import plugin.directory_inspect.{Inspection, NativeHead, SAFE_NATIVE_CALX, TRUSTED_NATIVE, WASM_SANDBOXED, inspect_upload, native_badge, target_entry}
+import plugin.wasm_imports.{IMPORTS_MAX, KIND_FUNCTION, KIND_GLOBAL, KIND_MEMORY, KIND_TABLE, KIND_TAG, NAME_MAX, WasmImport, wasm_imports}
+import std.bytes.{hex}
+import std.hash.{sha256}
+import std.zip.{Writer}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn leb(n: u64, out: mut List<u8>) {
+    var v = n
+    loop {
+        let b = u8.wrap(v & 0x7F)
+        v = v >> 7
+        if v == 0 {
+            out.push(b)
+            return
+        }
+        out.push(b | 0x80)
+    }
+}
+
+fn name_of(s: str, out: mut List<u8>) {
+    let bytes = String(s).to_bytes()
+    leb(u64(bytes.len()), mut out)
+    out.extend(bytes)
+}
+
+fn section(id: u8, body: List<u8>, out: mut List<u8>) {
+    out.push(id)
+    leb(u64(body.len()), mut out)
+    out.extend(body.copy())
+}
+
+// One import entry: names, kind and its description bytes.
+fn entry(from: str, name: str, kind: u8, desc: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    name_of(from, mut out)
+    name_of(name, mut out)
+    out.push(kind)
+    out.extend(desc.copy())
+    return out
+}
+
+fn func(from: str, name: str) -> List<u8> {
+    return entry(from, name, KIND_FUNCTION, [0u8].to_list())
+}
+
+fn header() -> List<u8> {
+    return [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8].to_list()
+}
+
+fn import_body(entries: List<List<u8>>) -> List<u8> {
+    var body = List<u8>()
+    leb(u64(entries.len()), mut body)
+    for e in entries {
+        body.extend(e.copy())
+    }
+    return body
+}
+
+// A module with one `() -> ()` type, `entries` as its import section, and a custom section and an
+// empty code section around it that the reader must skip.
+fn wasm_module(entries: List<List<u8>>) -> List<u8> {
+    var out = header()
+    var custom = List<u8>()
+    name_of("name", mut custom)
+    custom.extend([1u8, 2u8, 3u8].to_list())
+    section(0, custom, mut out)
+    section(1, [1u8, 0x60u8, 0u8, 0u8].to_list(), mut out)
+    section(2, import_body(entries), mut out)
+    section(10, [0u8].to_list(), mut out)
+    return out
+}
+
+fn read(bytes: List<u8>) -> List<WasmImport> {
+    return match wasm_imports(bytes) {
+        ok(l) => l,
+        err(e) => panic("read: {e}"),
+    }
+}
+
+fn refused(bytes: List<u8>, what: str) -> String {
+    return match wasm_imports(bytes) {
+        ok(_) => panic("read {what}"),
+        err(e) => e,
+    }
+}
+
+fn reader() {
+    let mut_global = entry("env", "g", KIND_GLOBAL, [0x7Fu8, 1u8].to_list())
+    let table = entry("env", "t", KIND_TABLE, [0x70u8, 1u8, 1u8, 4u8].to_list())
+    let memory = entry("env", "m", KIND_MEMORY, [0u8, 0x80u8, 0x02u8].to_list())
+    let memory64 = entry("env", "m64", KIND_MEMORY, [5u8, 1u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8].to_list())
+    let tag = entry("env", "e", KIND_TAG, [0u8, 0u8].to_list())
+    let all = wasm_module([func("calcite_v1", "abi_version"), mut_global.copy(), table.copy(), memory.copy(), memory64.copy(), tag.copy(), func("env", "calx_write")].to_list())
+    let got = read(all.copy())
+    var shown: List<String> = []
+    for it in got {
+        shown.push("{it.from}.{it.name}:{it.kind}")
+    }
+    let want = [String("calcite_v1.abi_version:0"), String("env.g:3"), String("env.t:1"), String("env.m:2"), String("env.m64:2"), String("env.e:4"), String("env.calx_write:0")].to_list()
+    check(shown == want, "every kind of import, in order: {shown}")
+
+    check(read(header()).is_empty(), "a module with no sections has no imports")
+    var no_imports = header()
+    section(1, [0u8].to_list(), mut no_imports)
+    check(read(no_imports).is_empty(), "a module without an import section has no imports")
+
+    // A module cut inside its import section, and an import section cut short with its length
+    // fixed to match, are both refused at every byte.
+    let whole = import_body([func("calcite_v1", "abi_version"), mut_global.copy(), table.copy(), memory.copy(), memory64.copy(), tag.copy(), func("env", "calx_write")].to_list())
+    let body_at = import_section_at(all.copy())
+    for cut in 1usize..whole.len() {
+        var part = List<u8>()
+        for i in 0..body_at + cut {
+            part.push(all[i])
+        }
+        check(read_fails(part), "a module cut at byte {body_at + cut} was read")
+        var short_body = List<u8>()
+        for i in 0..cut {
+            short_body.push(whole[i])
+        }
+        var short_section = header()
+        section(2, short_body, mut short_section)
+        check(read_fails(short_section), "an import section cut to {cut} bytes was read")
+    }
+
+    check(refused(String("not wasm").to_bytes(), "text").contains("not a WebAssembly module"), "magic")
+    check(refused([0u8, 0x61u8, 0x73u8].to_list(), "three bytes").contains("not a WebAssembly module"), "short")
+    var v2 = header()
+    v2[4] = 2
+    check(refused(v2, "version 2").contains("version 1"), "version")
+
+    var past = header()
+    past.extend([2u8, 9u8, 0u8].to_list())
+    check(refused(past, "a section past the end").contains("runs past the end"), "section length")
+
+    var trailing = header()
+    var body = import_body([func("env", "calx_write")].to_list())
+    body.push(0)
+    section(2, body, mut trailing)
+    check(refused(trailing, "trailing bytes").contains("after its last import"), "trailing bytes")
+
+    var twice = header()
+    section(2, import_body([func("env", "calx_write")].to_list()), mut twice)
+    section(2, import_body([func("env", "calx_panic")].to_list()), mut twice)
+    check(refused(twice, "two import sections").contains("more than one import section"), "two import sections")
+
+    var bad_utf8 = List<u8>()
+    bad_utf8.push(2)
+    bad_utf8.extend([0xC3u8, 0x28u8].to_list())
+    name_of("x", mut bad_utf8)
+    bad_utf8.extend([0u8, 0u8].to_list())
+    var utf8_module = header()
+    var utf8_body = List<u8>()
+    utf8_body.push(1)
+    utf8_body.extend(bad_utf8)
+    section(2, utf8_body, mut utf8_module)
+    check(refused(utf8_module, "a name that isn't UTF-8").contains("isn't UTF-8"), "UTF-8")
+
+    var long_name = String()
+    for _ in 0usize..NAME_MAX + 1 {
+        long_name.push_str("a")
+    }
+    var long_body = List<u8>()
+    long_body.push(1)
+    leb(u64(long_name.len()), mut long_body)
+    long_body.extend(long_name.to_bytes())
+    name_of("x", mut long_body)
+    long_body.extend([0u8, 0u8].to_list())
+    var long_module = header()
+    section(2, long_body, mut long_module)
+    check(refused(long_module, "a long name").contains("longer than"), "name length")
+
+    var overlong = header()
+    overlong.extend([2u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8].to_list())
+    check(refused(overlong, "a six-byte u32").contains("too long"), "LEB128 length")
+    var wide = header()
+    wide.extend([2u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x1Fu8].to_list())
+    check(refused(wide, "a 36-bit u32").contains("too big"), "LEB128 width")
+
+    var many = header()
+    var many_body = List<u8>()
+    leb(u64(IMPORTS_MAX) + 1, mut many_body)
+    section(2, many_body, mut many)
+    check(refused(many, "too many imports").contains("more than"), "import count")
+    var short = header()
+    var short_body = List<u8>()
+    leb(2, mut short_body)
+    short_body.extend(func("env", "calx_write"))
+    section(2, short_body, mut short)
+    check(refused(short, "a count past the entries").contains("ends early"), "count past the entries")
+
+    let odd = [
+        (entry("env", "x", 5, [0u8].to_list()), "unknown kind"),
+        (entry("env", "x", KIND_GLOBAL, [0x63u8, 0x70u8, 0u8].to_list()), "unsupported value type"),
+        (entry("env", "x", KIND_GLOBAL, [0x7Fu8, 2u8].to_list()), "mutability"),
+        (entry("env", "x", KIND_TABLE, [0x7Fu8, 0u8, 1u8].to_list()), "unsupported table type"),
+        (entry("env", "x", KIND_MEMORY, [8u8, 1u8].to_list()), "unknown limits flags"),
+        (entry("env", "x", KIND_TAG, [1u8, 0u8].to_list()), "attribute"),
+    ].to_list()
+    for (e, why) in odd {
+        check(refused(wasm_module([e.copy()].to_list()), why).contains(why), "refused for {why}")
+    }
+}
+
+// Where the import section's body starts in a module made by `wasm_module`.
+fn import_section_at(bytes: List<u8>) -> usize {
+    var at = 8usize
+    loop {
+        let id = bytes[at]
+        let size = usize(bytes[at + 1])
+        if id == 2 {
+            return at + 2
+        }
+        at += 2 + size
+    }
+}
+
+const TOML: str = #"
+id = "sample"
+name = "Sample"
+version = "1.2.0+build.5"
+api_version = "1.0"
+"#
+
+fn toml(extra: str) -> String {
+    return "{TOML}\n{extra}\n"
+}
+
+fn bundle(toml_text: String, files: List<(String, List<u8>)>) -> List<u8> {
+    var zip = Writer.new()
+    zip.add(String("plugin.toml"), toml_text.to_bytes())
+    for (name, bytes) in files {
+        zip.add(name.copy(), bytes.copy())
+    }
+    return zip.finish()
+}
+
+fn wasm_bundle(extra: str, imports: List<List<u8>>) -> List<u8> {
+    return bundle(toml(extra), [(String("plugin.wasm"), wasm_module(imports))].to_list())
+}
+
+fn inspected(bytes: own List<u8>) -> Inspection {
+    return match inspect_upload(bytes) {
+        ok(r) => r,
+        err(e) => panic("inspect: {e}"),
+    }
+}
+
+fn has(problems: List<String>, part: str) -> bool {
+    for p in problems {
+        if p.contains(part) {
+            return true
+        }
+    }
+    return false
+}
+
+fn uploads() {
+    let good = wasm_bundle(#"capabilities = ["commands", "events"]"#, [func("calcite_v1", "abi_version"), func("calcite_v1", "command_register"), func("env", "calx_write"), func("env", "calx_panic"), func("env", "calx_random"), func("calx", "registration")].to_list())
+    let r = inspected(good.copy())
+    check(r.problems.is_empty(), "clean upload: {r.problems}")
+    check(r.id == "sample" and r.version == "1.2.0+build.5", "review key keeps the literal version: {r.id} {r.version}")
+    check(r.sha256 == hex(sha256(good)), "SHA-256 of the upload")
+    check(r.declared == [String("commands"), String("events")].to_list(), "declared: {r.declared}")
+    check(r.needed == [String("commands")].to_list(), "needed counts only what imports use: {r.needed}")
+    check(r.targets.len() == 1 and r.targets[0].key == "plugin.wasm" and r.targets[0].badge == WASM_SANDBOXED, "a WASM build")
+
+    let missing = inspected(wasm_bundle(#"capabilities = ["commands"]"#, [func("calcite_v1", "command_register"), func("calcite_v1", "player_teleport")].to_list()))
+    check(missing.problems.len() == 1 and has(missing.problems, "`world_write` capability"), "undeclared capability: {missing.problems}")
+    check(missing.needed == [String("commands"), String("world_write")].to_list(), "needed in bit order: {missing.needed}")
+
+    let unpinned = inspected(wasm_bundle(#"capabilities = ["raw_packets"]"#, [func("calcite_v1", "packet_read")].to_list()))
+    check(unpinned.problems.len() == 1 and has(unpinned.problems, "protocol-pinned"), "pinned import without a protocol: {unpinned.problems}")
+    let pinned = inspected(wasm_bundle("capabilities = [\"raw_packets\"]\nprotocol = [778]", [func("calcite_v1", "packet_read")].to_list()))
+    check(pinned.problems.is_empty(), "pinned import with a protocol: {pinned.problems}")
+
+    let foreign = inspected(wasm_bundle("", [
+        func("calcite_v1", "no_such_function"),
+        func("wasi_snapshot_preview1", "fd_write"),
+        func("env", "calx_other"),
+        entry("calcite_v1", "abi_version", KIND_MEMORY, [0u8, 1u8].to_list()),
+        entry("env", "calx_write", KIND_GLOBAL, [0x7Fu8, 0u8].to_list()),
+    ].to_list()))
+    check(foreign.problems.len() == 5, "each import Calcite doesn't provide: {foreign.problems}")
+    check(has(foreign.problems, "`calcite_v1.no_such_function` isn't in calcite_v1 1.0"), "unknown host function")
+    check(has(foreign.problems, "`wasi_snapshot_preview1.fd_write`, which Calcite doesn't provide"), "WASI")
+    check(has(foreign.problems, "`env.calx_other`"), "unknown runtime hook")
+    check(has(foreign.problems, "`calcite_v1.abi_version` isn't a function"), "non-function host import")
+    check(has(foreign.problems, "`env.calx_write`, which"), "runtime hook as a global")
+
+    let asks = inspected(wasm_bundle(#"capabilities = ["teleport", "session_op"]"#, List<List<u8>>()))
+    check(asks.problems.len() == 2 and has(asks.problems, "`teleport` isn't a capability") and has(asks.problems, "doesn't list plugins that ask for `session_op`"), "capability names: {asks.problems}")
+
+    let garbage = inspected(bundle(toml(""), [(String("plugin.wasm"), String("not wasm").to_bytes())].to_list()))
+    check(garbage.problems == [String("plugin.wasm: not a WebAssembly module")].to_list(), "unreadable module: {garbage.problems}")
+
+    let natives = inspected(bundle(toml(""), [
+        (String("native/linux-x64.so"), String("elf").to_bytes()),
+        (String("native/windows-arm64.dll"), String("pe").to_bytes()),
+        (String("native/macos-arm64.dylib"), String("macho").to_bytes()),
+        (String("native/freebsd-x64.so"), String("elf").to_bytes()),
+        (String("native/linux-arm64.dll"), String("pe").to_bytes()),
+    ].to_list()))
+    check(natives.targets.len() == 3, "three listed native builds: {natives.targets.len()}")
+    for t in natives.targets {
+        check(t.badge == TRUSTED_NATIVE, "{t.key} is Trusted Native until its file can be read")
+        check(target_entry(t.key.copy()) == some(t.entry.copy()), "{t.key} at {t.entry}")
+    }
+    check(natives.problems.len() == 2 and has(natives.problems, "native/freebsd-x64.so") and has(natives.problems, "native/linux-arm64.dll"), "unlisted native builds: {natives.problems}")
+    check(natives.needed.is_empty(), "native imports aren't read")
+
+    let empty = inspected(bundle(toml(""), [(String("data/readme.txt"), String("hi").to_bytes())].to_list()))
+    check(empty.problems == [String("targets: the bundle has neither plugin.wasm nor a native library")].to_list(), "no builds: {empty.problems}")
+
+    check(upload_fails(String("not a zip").to_bytes()), "not a zip")
+    var no_manifest = Writer.new()
+    no_manifest.add(String("plugin.wasm"), wasm_module(List<List<u8>>()))
+    check(upload_fails(no_manifest.finish()), "no plugin.toml")
+    check(upload_fails(bundle(String("id = \"sample\""), List<(String, List<u8>)>())), "plugin.toml without a version")
+}
+
+fn badges() {
+    check(native_badge(NativeHead.Unknown) == TRUSTED_NATIVE, "unread")
+    check(native_badge(NativeHead.Claims(false, true)) == SAFE_NATIVE_CALX, "says safe, with fuel")
+    check(native_badge(NativeHead.Claims(true, true)) == TRUSTED_NATIVE, "says it needs trust")
+    check(native_badge(NativeHead.Claims(false, false)) == TRUSTED_NATIVE, "no fuel")
+    check(target_entry(String("plugin.wasm")) == some(String("plugin.wasm")), "wasm entry")
+    check(target_entry(String("linux-arm64")) == some(String("native/linux-arm64.so")), "linux")
+    check(target_entry(String("windows-x64")) == some(String("native/windows-x64.dll")), "windows")
+    check(target_entry(String("macos-x64")) == some(String("native/macos-x64.dylib")), "macos")
+    check(target_entry(String("freebsd-x64")) == none and target_entry(String("native/linux-x64.so")) == none, "unlisted keys")
+}
+
+pub fn main() {
+    reader()
+    uploads()
+    badges()
+    println("ok")
+}
+
+fn read_fails(bytes: List<u8>) -> bool {
+    return match wasm_imports(bytes) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}
+
+fn upload_fails(bytes: own List<u8>) -> bool {
+    return match inspect_upload(bytes) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}

@@ -1,0 +1,197 @@
+/// Static inspection of a plugin uploaded to the directory (CAL-1574): what its bundle holds and
+/// asks for, read from the bytes alone. Nothing is built, loaded or run.
+///
+/// The report gives the review key (ID, literal version, SHA-256), each build target with its
+/// trust badge, the capabilities plugin.toml asks for and the ones `plugin.wasm`'s imports need,
+/// and every problem that keeps the upload out of the directory. A reviewer still decides; an
+/// upload without problems is only consistent, not approved.
+///
+/// A native library's host calls aren't visible in its file, so only `plugin.wasm` is checked
+/// against the capabilities it asks for. Native libraries are checked at run time, as always.
+module plugin.directory_inspect
+
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, fn_by_name, fn_info}
+import plugin.bundle.{ReadError, WASM_ENTRY, read_bundle_and_entry}
+import plugin.capabilities.{CAPABILITY_NAMES, capability_bit, capability_names}
+import plugin.directory_review.{submission}
+import plugin.manifest.{Manifest}
+import plugin.wasm_imports.{KIND_FUNCTION, wasm_imports}
+import plugin.wasm_v1.{IMPORT_MODULE}
+
+/// The badge of a `plugin.wasm` build.
+pub const WASM_SANDBOXED: str = "WASM Sandboxed"
+/// The badge of a native library whose file says it was built by Calx with fuel and without
+/// needing trust. The file's own word, not a check.
+pub const SAFE_NATIVE_CALX: str = "Safe Native Calx"
+/// The badge of every other native library.
+pub const TRUSTED_NATIVE: str = "Trusted Native"
+
+/// The native targets the directory lists, as entry `targets` keys.
+pub const NATIVE_TARGETS: [str; 6] = ["linux-x64", "linux-arm64", "windows-x64", "windows-arm64", "macos-x64", "macos-arm64"]
+
+/// The capability the directory can't list (`entry-v1.schema.json`).
+pub const UNLISTED_CAPABILITY: str = "session_op"
+
+/// What a native library's file says about itself, read without loading it.
+pub enum NativeHead {
+    /// Nothing usable: not read, no head this Calcite knows, or reading it failed.
+    Unknown
+    /// The head's claims: whether the library needs trust, and whether it was built with fuel.
+    Claims(bool, bool)
+}
+
+/// The badge of a native library whose file says `head`. The only place a native badge is
+/// chosen. A library can say anything about itself, so a claim of safety only changes the
+/// badge's wording: an operator must still trust every native plugin to run it.
+pub fn native_badge(head: NativeHead) -> str {
+    return match head {
+        NativeHead.Claims(trusted_required, fuel) => if not trusted_required and fuel { SAFE_NATIVE_CALX } else { TRUSTED_NATIVE },
+        NativeHead.Unknown => TRUSTED_NATIVE,
+    }
+}
+
+/// The archive path of the build an entry's `targets` key names, or none for a key the directory
+/// doesn't list.
+pub fn target_entry(key: String) -> String? {
+    if key == WASM_ENTRY {
+        return some(String(WASM_ENTRY))
+    }
+    if not native_target(key.copy()) {
+        return none
+    }
+    let ext = if key.starts_with("windows-") { "dll" } else if key.starts_with("macos-") { "dylib" } else { "so" }
+    return some("native/{key}.{ext}")
+}
+
+/// One build in the bundle: its `targets` key, its archive path and its badge.
+pub struct Target {
+    pub key: String
+    pub entry: String
+    pub badge: str
+}
+
+/// What inspection found in one upload.
+pub struct Inspection {
+    pub id: String
+    /// The version exactly as plugin.toml writes it, the review key's.
+    pub version: String
+    pub sha256: String
+    pub targets: List<Target> = List<Target>()
+    /// The capabilities plugin.toml asks for, as written.
+    pub declared: List<String> = List<String>()
+    /// The capabilities `plugin.wasm`'s imports need, in bit order.
+    pub needed: List<String> = List<String>()
+    /// Why the directory can't list the upload, empty when nothing stands in the way.
+    pub problems: List<String> = List<String>()
+}
+
+/// The inspection of `bytes`, an uploaded `.calcite` bundle. Fails when the bytes aren't a bundle
+/// with a readable plugin.toml; everything else wrong with the upload is in `problems`.
+pub fn inspect_upload(bytes: own List<u8>) -> Inspection ! String {
+    let (bundle, wasm) = match read_bundle_and_entry(String("upload.calcite"), bytes, String(WASM_ENTRY)) {
+        ok(r) => r,
+        err(e) => fail unread(e),
+    }
+    let manifest = match Manifest.parse(bundle.manifest.copy() ?? String()) {
+        ok(m) => m,
+        err(e) => fail e,
+    }
+    let key = submission(bundle) else fail String("plugin.toml has no text version")
+    var r = Inspection { id: key.id.copy(), version: key.version.copy(), sha256: key.sha256.copy() }
+    r.declared = manifest.capabilities.copy()
+
+    for entry in bundle.build_entries {
+        if entry == WASM_ENTRY {
+            r.targets.push(Target { key: String(WASM_ENTRY), entry: entry.copy(), badge: WASM_SANDBOXED })
+            continue
+        }
+        let file = entry[7..].copy()
+        let key_of = if let dot = file.find_last(".") { file[..dot].copy() } else { file.copy() }
+        if target_entry(key_of.copy()) != some(entry.copy()) {
+            r.problems.push("targets: `{entry}` isn't a build the directory lists, such as native/linux-x64.so")
+            continue
+        }
+        r.targets.push(Target { key: key_of, entry: entry.copy(), badge: native_badge(NativeHead.Unknown) })
+    }
+    if bundle.build_entries.is_empty() {
+        r.problems.push(String("targets: the bundle has neither plugin.wasm nor a native library"))
+    }
+
+    for name in manifest.capabilities {
+        if capability_bit(name.copy()) == none {
+            r.problems.push("capabilities: `{name}` isn't a capability")
+        } else if name == UNLISTED_CAPABILITY {
+            r.problems.push("capabilities: the directory doesn't list plugins that ask for `{name}`")
+        }
+    }
+
+    if let code = wasm {
+        imports(code, manifest, mut r)
+    }
+    return r
+}
+
+// Checks each of `plugin.wasm`'s imports against what Calcite provides and what plugin.toml asks
+// for, the same links `wasm.calx` makes when it loads the module.
+fn imports(code: List<u8>, manifest: Manifest, r: mut Inspection) {
+    let list = match wasm_imports(code) {
+        ok(l) => l,
+        err(e) => {
+            r.problems.push("plugin.wasm: {e}")
+            return
+        },
+    }
+    var needed: u64 = 0
+    for it in list {
+        let shown = "{it.from}.{it.name}"
+        if it.from == IMPORT_MODULE {
+            if it.kind != KIND_FUNCTION {
+                r.problems.push("plugin.wasm: `{shown}` isn't a function")
+                continue
+            }
+            let id = fn_by_name(it.name.copy()) else {
+                r.problems.push("plugin.wasm: `{shown}` isn't in calcite_v1 {ABI_MAJOR}.{ABI_MINOR}")
+                continue
+            }
+            let info = fn_info(id) else continue
+            if info.since_minor > manifest.api_minor {
+                r.problems.push("plugin.wasm: `{shown}` is from calcite_v1 {ABI_MAJOR}.{info.since_minor}, but plugin.toml says api_version {manifest.api_major}.{manifest.api_minor}")
+            }
+            if info.protocol and manifest.protocol.is_empty() {
+                r.problems.push("plugin.wasm: `{shown}` is protocol-pinned, so plugin.toml needs a `protocol`")
+            }
+            if info.capability >= 0 {
+                let bit = u64.wrap(info.capability)
+                needed |= 1u64 << bit
+                let cap = String(CAPABILITY_NAMES[usize.wrap(bit)])
+                if not manifest.capabilities.contains(cap.copy()) {
+                    r.problems.push("plugin.wasm: `{shown}` needs the `{cap}` capability, which plugin.toml doesn't ask for")
+                }
+            }
+            continue
+        }
+        let runtime = (it.from == "calx" and it.name == "registration") or (it.from == "env" and (it.name == "calx_panic" or it.name == "calx_write" or it.name == "calx_random"))
+        if not runtime or it.kind != KIND_FUNCTION {
+            r.problems.push("plugin.wasm: imports `{shown}`, which Calcite doesn't provide")
+        }
+    }
+    r.needed = capability_names(needed)
+}
+
+fn unread(e: ReadError) -> String {
+    return match e {
+        ReadError.Failed(m) => m.copy(),
+        ReadError.Changed(p) => "{p} changed while it was read",
+        ReadError.TooLarge(p, max) => "{p} is over {max} bytes",
+        ReadError.DuplicateEntry(p, name) => "{p} has `{name}` twice",
+    }
+}
+
+fn native_target(key: String) -> bool {
+    for t in NATIVE_TARGETS {
+        if key == t {
+            return true
+        }
+    }
+    return false
+}
