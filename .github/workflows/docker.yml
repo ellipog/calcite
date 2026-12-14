@@ -1,6 +1,7 @@
 # The Calcite server image, ghcr.io/ellipog/calcite (CAL-1753), built from docker/server from a
-# release's Linux tarballs for x86-64 and ARM64. Each build is run to `Done (` and stopped with
-# SIGTERM, which must end it with status 0, then started again on the same volume.
+# release's Linux tarballs for x86-64 and ARM64. Each build is run to `Done (`, hot-restarted twice
+# with two bots connected, and stopped with SIGTERM, which must end it with status 0, then started
+# again on the same volume.
 #
 # Pull requests build and test the newest main nightly and push nothing. Images are pushed only:
 # - after a nightly or maintenance build is published (workflow_run of `nightly`), for the release
@@ -28,11 +29,13 @@ on:
       - docker/server/**
       - docker/compose.yaml
       - .github/workflows/docker.yml
+      - .github/actions/test-bots/**
   push:
     branches: [main]
     paths:
       - docker/server/**
       - .github/workflows/docker.yml
+      - .github/actions/test-bots/**
   workflow_run:
     workflows: [nightly]
     types: [completed]
@@ -232,7 +235,14 @@ jobs:
           out=$(timeout 120 docker run --rm "$TEST_IMAGE" 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
           grep -qF "You need to agree to the EULA in order to run the server. Go to eula.txt for more info." <<< "$out"
+      - name: Build the test bots
+        id: bots
+        uses: ./.github/actions/test-bots
+        with:
+          release: ${{ env.TAG }}
       - name: Runs to ready, stops cleanly, starts again
+        env:
+          SWARM: ${{ steps.bots.outputs.swarm }}
         run: |
           set -euo pipefail
           docker volume create calcite-test-data > /dev/null
@@ -265,6 +275,8 @@ jobs:
           docker run -d --name calcite-test -p 127.0.0.1:25565:25565 -v calcite-test-data:/data \
             -e EULA=true -e MOTD='Calcite \ CI' -e MAX_PLAYERS=7 \
             -e SERVER_PROPERTY_QUERY__PORT=25566 -e CALCITE_PROPERTY_CHUNK_WORKERS=2 \
+            -e ONLINE_MODE=false -e VIEW_DISTANCE=4 -e SIMULATION_DISTANCE=4 -e DIFFICULTY=peaceful \
+            -e SERVER_PROPERTY_LEVEL_TYPE=minecraft:flat \
             "$TEST_IMAGE" > /dev/null
           wait_ready 1
           # The port answers on the host and in the healthcheck.
@@ -278,7 +290,23 @@ jobs:
           # Hot restarts keep Calcite's default (on), so the image writes no hot-restart line.
           if grep -q 'hot-restart' settings.txt; then cat settings.txt; echo "::error::The image set hot-restart"; exit 1; fi
           [ "$(docker exec calcite-test id -u)" = 1000 ]
-          # Two hot restarts: each new process takes over while the container and its PID 1 stay.
+          # Two hot restarts with two bots connected: each new process takes over while the
+          # container and its PID 1 stay, and a bot's chat reaches it. The bots never connect
+          # again, so swarm's count at the end (2 joined, none closed or kicked) shows their
+          # first connections lasted through both restarts. Each says "hello from bot N" every
+          # 10 seconds, for 240 seconds.
+          "$SWARM" 25565 2 2 240 4 > swarm.json 2> swarm.err &
+          bots=$!
+          for _ in $(seq 1 120); do
+            if [ "$(docker logs calcite-test 2>&1 | grep -c 'bot[01] joined')" -ge 2 ]; then break; fi
+            sleep 1
+          done
+          if [ "$(docker logs calcite-test 2>&1 | grep -c 'bot[01] joined')" -lt 2 ]; then
+            docker logs calcite-test
+            cat swarm.err
+            echo "::error::The bots didn't join"
+            exit 1
+          fi
           for want in 1 2; do
             docker kill --signal USR2 calcite-test > /dev/null
             for _ in $(seq 1 120); do
@@ -292,7 +320,29 @@ jobs:
             fi
             [ "$(docker inspect -f '{{.State.Running}}' calcite-test)" = true ]
             docker exec calcite-test calcite-healthcheck
+            chats=$(docker logs calcite-test 2>&1 | grep -c 'hello from bot 0' || true)
+            for _ in $(seq 1 30); do
+              if [ "$(docker logs calcite-test 2>&1 | grep -c 'hello from bot 0')" -gt "$chats" ]; then break; fi
+              sleep 1
+            done
+            if [ "$(docker logs calcite-test 2>&1 | grep -c 'hello from bot 0')" -le "$chats" ]; then
+              docker logs calcite-test
+              echo "::error::No chat from bot 0 reached the new process after hot restart $want"
+              exit 1
+            fi
           done
+          if ! wait "$bots"; then
+            cat swarm.err
+            echo "::error::The bots failed"
+            exit 1
+          fi
+          cat swarm.json
+          if ! jq -e '.joined == 2 and .closed == 0 and ((.kicked // []) | length) == 0' swarm.json > /dev/null; then
+            docker logs calcite-test
+            cat swarm.err
+            echo "::error::A bot's connection didn't last through both hot restarts"
+            exit 1
+          fi
           stop_clean
           docker start calcite-test > /dev/null
           wait_ready "$(( $(grep -c ')! For help, type "help"' server.log) + 1 ))"

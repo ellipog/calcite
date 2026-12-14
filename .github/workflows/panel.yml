@@ -3,7 +3,8 @@
 # entrypoint with hostile panel variables; run the eggs' install script in its installer container
 # against made-up releases (bad layouts, links, absolute names, a bad release list, an install
 # stopped partway, Minecraft versions found or not) and against real ones; and run the installed
-# server in the image as a panel does, to its done line, through two hot restarts and `stop`.
+# server in the image as a panel does, to its done line, through two hot restarts with two bots
+# connected, and `stop`.
 #
 # The build and test jobs only read: they never hold a token that can push. After both
 # architectures pass on main, the publish job rebuilds the image from the layers the test jobs
@@ -16,12 +17,14 @@ on:
       - docker/runtime/**
       - docker/eggs/**
       - .github/workflows/panel.yml
+      - .github/actions/test-bots/**
   push:
     branches: [main]
     paths:
       - docker/runtime/**
       - docker/eggs/**
       - .github/workflows/panel.yml
+      - .github/actions/test-bots/**
   workflow_dispatch:
 
 permissions:
@@ -336,7 +339,8 @@ jobs:
 
           # Minecraft versions, from the release list. Lines with a version or tag that isn't
           # one, or that aren't objects, are left out, and 26.2's tag is a release for another
-          # version. Versions compare as text: 26.40 isn't 26.4.
+          # version. Versions compare as text: 26.40 isn't 26.4. A version or tag holding a line
+          # break makes no line of its own.
           cat > "$work/fake/calcitemc.com/api/releases.json" << 'EOF'
           {"lines": [
             {"version": "26.4", "kind": "nightly", "tag": "nightly-2000-01-07"},
@@ -345,7 +349,9 @@ jobs:
             {"version": "26.2", "kind": "maintenance", "tag": "nightly-2000-01-01"},
             {"version": "../x", "kind": "maintenance", "tag": "nightly-2000-01-04"},
             {"version": "26.1", "kind": "maintenance", "tag": "../../x"},
-            {"version": 26, "kind": "maintenance", "tag": "nightly-2000-01-04"}
+            {"version": 26, "kind": "maintenance", "tag": "nightly-2000-01-04"},
+            {"version": "26.4", "kind": "nightly", "tag": "nightly-2000-01-07\n26.40 nightly-2000-01-04"},
+            {"version": "1.20\n26.30", "kind": "maintenance", "tag": "nightly-2000-01-04"}
           ]}
           EOF
           versions="$work/versions"
@@ -397,7 +403,22 @@ jobs:
           grep -qF 'calcite.properties turns off: hot-restart heartbeat profile-upload. To turn them on, remove those lines:' "$work/out.log"
           [ "$(sudo sha256sum "$versions/calcite.properties")" = "$before" ]
 
+      - name: Find the newest release
+        id: newest
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/releases.json" https://calcitemc.com/api/releases.json
+          echo "tag=$(jq -r '.lines[0].tag' "$RUNNER_TEMP/releases.json")" >> "$GITHUB_OUTPUT"
+
+      - name: Build the test bots
+        id: bots
+        uses: ./.github/actions/test-bots
+        with:
+          release: ${{ steps.newest.outputs.tag }}
+
       - name: Install and run real releases as a panel does
+        env:
+          SWARM: ${{ steps.bots.outputs.swarm }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/panel"
@@ -410,7 +431,7 @@ jobs:
           docker pull --quiet "$installer"
 
           # The newest nightly and the one before it, as a pinned tag that is still published.
-          curl -fsSL --retry 3 -o "$work/releases.json" https://calcitemc.com/api/releases.json
+          cp "$RUNNER_TEMP/releases.json" "$work/releases.json"
           latest=$(jq -r '.lines[0].tag' "$work/releases.json")
           pinned=$(jq -r '.lines[0].builds[1].tag' "$work/releases.json")
           echo "latest is $latest, pinned is $pinned"
@@ -426,18 +447,25 @@ jobs:
 
           # As Wings does: the server's port in server.properties, its files owned by the
           # container's user, the egg's startup in STARTUP, P_SERVER_UUID set, and `stop` on stdin.
-          # With "tty", standard input and output are a terminal, as Wings gives them. With
-          # "restart", `restart` on the console twice: each time a new process takes over and
-          # answers `list`, and `stop` reaches the last one. CI=true keeps the heartbeat off.
+          # With "tty", standard input and output are a terminal, as Wings gives them. CI=true
+          # keeps the heartbeat off. With "restart", two bots join a small flat world, then
+          # `restart` on the console twice: each time a new process takes over, `list` shows both
+          # bots, and a bot's chat reaches the new process. The bots never connect again, so
+          # swarm's count at the end (2 joined, none closed or kicked) shows their first
+          # connections lasted through both restarts. `stop` reaches the last process.
           run() {
-            local dir="$1" mode="$2" log="$work/run-$2-${1##*/}.log" status=0 n
+            local dir="$1" mode="$2" log="$work/run-$2-${1##*/}.log" status=0 n bots chats
             printf 'eula=true\n' | sudo tee "$dir/eula.txt" > /dev/null
             printf 'server-ip=0.0.0.0\nserver-port=25565\nquery.port=25565\n' | sudo tee "$dir/server.properties" > /dev/null
+            if [ "${3:-}" = restart ]; then
+              printf '%s\n' online-mode=false view-distance=4 simulation-distance=4 difficulty=peaceful 'level-type=minecraft\:flat' |
+                sudo tee -a "$dir/server.properties" > /dev/null
+            fi
             sudo chown -R 999:999 "$dir"
             rm -f "$work/stdin"
             mkfifo "$work/stdin"
             exec 3<> "$work/stdin"
-            local args=(--rm --name calcite-panel-test --user 999:999
+            local args=(--rm --name calcite-panel-test --user 999:999 -p 127.0.0.1:25565:25565
               -e STARTUP="$startup" -e P_SERVER_UUID=00000000-0000-4000-8000-000000000000
               -e SERVER_PORT=25565 -e SERVER_MEMORY=2048 -e TZ=UTC -e CI=true
               -v "$dir:/home/container" calcite-runtime:test)
@@ -453,6 +481,14 @@ jobs:
               exit 1
             fi
             if [ "${3:-}" = restart ]; then
+              # Two bots for 240 seconds, each saying "hello from bot N" every 10.
+              "$SWARM" 25565 2 2 240 4 > "$work/swarm.json" 2> "$work/swarm.err" &
+              bots=$!
+              if ! timeout 120 grep -m 2 'bot[01] joined the game' <(tail --pid="$pid" -n +1 -F "$log") > /dev/null; then
+                cat "$log" "$work/swarm.err"
+                echo "::error::The bots did not join ($mode, ${{ matrix.arch }})"
+                exit 1
+              fi
               for n in 1 2; do
                 printf 'restart\n' >&3
                 if ! timeout 180 grep -m "$n" 'is running, so this one.*lets go' <(tail --pid="$pid" -n +1 -F "$log") > /dev/null; then
@@ -460,13 +496,34 @@ jobs:
                   echo "::error::Hot restart $n did not hand over ($mode, ${{ matrix.arch }})"
                   exit 1
                 fi
+                chats=$(grep -c 'hello from bot 0' "$log" || true)
                 printf 'list\n' >&3
-                if ! timeout 60 grep -m "$n" 'players online' <(tail --pid="$pid" -n +1 -F "$log") > /dev/null; then
+                if ! timeout 60 grep -m "$n" 'There are 2 of a max' <(tail --pid="$pid" -n +1 -F "$log") > /dev/null; then
                   cat "$log"
-                  echo "::error::The new process did not answer list after hot restart $n"
+                  echo "::error::The new process did not list both bots after hot restart $n"
+                  exit 1
+                fi
+                for _ in $(seq 1 30); do
+                  if [ "$(grep -c 'hello from bot 0' "$log")" -gt "$chats" ]; then break; fi
+                  sleep 1
+                done
+                if [ "$(grep -c 'hello from bot 0' "$log")" -le "$chats" ]; then
+                  cat "$log"
+                  echo "::error::No chat from bot 0 reached the new process after hot restart $n"
                   exit 1
                 fi
               done
+              if ! wait "$bots"; then
+                cat "$work/swarm.err"
+                echo "::error::The bots failed"
+                exit 1
+              fi
+              cat "$work/swarm.json"
+              if ! jq -e '.joined == 2 and .closed == 0 and ((.kicked // []) | length) == 0' "$work/swarm.json" > /dev/null; then
+                cat "$log" "$work/swarm.err"
+                echo "::error::A bot's connection did not last through both hot restarts"
+                exit 1
+              fi
             fi
             printf 'stop\n' >&3
             wait "$pid" || status=$?

@@ -115,10 +115,14 @@ newest_in_feed() {
 # The feed lists the newest first, so the first tag for a version is its newest build.
 version_lines() {
     local lines v t
-    # A list that doesn't parse as a whole counts as no list.
+    # A list that doesn't parse as a whole counts as no list. Each version and tag is checked
+    # whole here, so one holding a line break or a space can't make a line of its own.
     lines=$(curl -fsSL --retry 3 --max-time 30 "$RELEASES" |
         jq -r '.lines | arrays | .[] | objects
             | select((.version | type) == "string" and (.tag | type) == "string")
+            | select((.version | test("\\A[0-9]{1,4}(\\.[0-9]{1,4}){1,2}\\z"))
+                and (.tag | test("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\\z"))
+                and (.tag | contains("..") | not))
             | "\(.version) \(.tag)"' 2> /dev/null) || lines=""
     LINES=""
     while read -r v t; do
