@@ -35,6 +35,14 @@
 ///   said `beat` for `crash-hang-seconds`, and isn't `busy`, is sent SIGQUIT, for its core dump,
 ///   then SIGKILL two seconds later, and crashed: its report is "Watching Server", as the
 ///   watchdog's is.
+/// - **The hang diagnostics channel** is a fourth pair, `-Dcalcite.hangDiag=FD`, which a hot
+///   restart hands on as it does the console channel (CAL-1958). A second before the hang guard's
+///   SIGQUIT is due, or half `crash-hang-seconds` where that's less, it asks once, `probe N`, and a
+///   thread off the server's answers with a line for each dimension, `gen N`, saying what its
+///   chunk generator is working on, then `end N`. The answer is read as the rest are, and the
+///   hang guard's report has it as "Chunk generator". A beat before the SIGQUIT forgets it: the
+///   server wasn't hung, and nothing's said. The SIGQUIT is sent when it was before, answered or
+///   not.
 ///
 /// With `crash-keep-players`, this process is the gate too (`server.proxy`, CAL-1041, CAL-1042): it
 /// holds the server's port and every client's connection, passes each on to the server, and keeps
@@ -58,7 +66,7 @@ import server.log.{Entry, Level, Log, Look, Style}
 import server.options.{parse, split}
 import server.properties.{ServerProperties, load}
 import server.proxy.{Proxy, Said}
-import server.restart.{CONSOLE_CHANNEL}
+import server.restart.{CONSOLE_CHANNEL, HANG_DIAG_CHANNEL}
 import server.status.{ServerStatus}
 import std.c.{CLibrary}
 import std.env.{os}
@@ -83,6 +91,10 @@ const PANIC_STATUS: i32 = 101
 
 /// How long after SIGQUIT a hung server is sent SIGKILL.
 const QUIT_MS: u64 = 2000
+
+/// How long before the hang guard's SIGQUIT is due it asks the server what its chunk generators
+/// are working on, at most (CAL-1958): four times what the answer may take, `GEN_DIAG_MS`.
+const PROBE_LEAD_MS: u64 = 1000
 
 /// How long after SIGQUIT a hung server writing its core dump is let write it before SIGKILL.
 const DUMP_MS: u64 = 60000
@@ -285,7 +297,7 @@ pub fn supervises(calcite: List<String>) -> bool {
         return false
     }
     for a in calcite {
-        if a == "--replay" or a == "--hold" or a == "--holder" or a == "--handoff" or a == "--gated" or a == "--hang-diag" or a == "--check-world" {
+        if a == "--replay" or a == "--hold" or a == "--holder" or a == "--handoff" or a == "--gated" or a == "--check-world" {
             return false
         }
     }
@@ -388,8 +400,6 @@ struct Supervisor {
     stopping: bool = false
     exit_code: u8? = none
     details: List<(String, String)> = List<(String, String)>()
-    diag: Conn? = none
-    gen_diag: List<(String, String)> = List<(String, String)>()
     reported: String? = none
     control_buf: List<u8> = List<u8>()
     // What it wrote to standard error: the last `TAIL_BYTES`, where in that this server's output
@@ -413,6 +423,15 @@ struct Supervisor {
     // then, or from the last `starting` it said after, its start still going on (CAL-1937).
     stop_typed_at: Instant? = none
     start_note_at: Instant? = none
+    // The hang diagnostics channel (CAL-1958) and what came on it short of a line; the number the
+    // last probe had, and the probe whose answer is kept, 0 for none, with each dimension's line
+    // of it, and whether all of it came.
+    diag: Conn? = none
+    diag_buf: List<u8> = List<u8>()
+    probes_sent: u64 = 0
+    probing: u64 = 0
+    gen_diag: List<(String, String)> = List<(String, String)>()
+    probe_ended: bool = false
     // How processes ended, as the system told it.
     statuses: List<(u32, Status)> = List<(u32, Status)>()
     // The crashes counted toward the guard: when, and their reports.
@@ -536,8 +555,10 @@ impl Supervisor {
     // False where it can't be.
     fn start(mut self, after: String?) -> bool {
         if let c = self.diag.take() {
-            self.net.close(c)
+            self.net.close(c, 0)
         }
+        self.diag_buf.clear()
+        self.forget_probe()
         self.control = none
         self.errors = none
         if let c = self.console.take() {
@@ -553,7 +574,6 @@ impl Supervisor {
         self.stopping = false
         self.exit_code = none
         self.details.clear()
-        self.gen_diag.clear()
         self.reported = none
         self.control_buf.clear()
         self.quit_at = none
@@ -588,18 +608,22 @@ impl Supervisor {
             },
             err(_) => {},
         }
-        var diag_conn: Conn? = none
+        // The hang diagnostics channel (CAL-1958): without one, the hang guard's report goes without
+        // what the chunk generators were working on.
         var their_diag: i64 = -1
-        if let ok((d, td)) = self.net.pair() {
-            diag_conn = some(d)
-            their_diag = td
+        match self.net.pair() {
+            ok((mine, t)) => {
+                self.diag = some(mine)
+                their_diag = t
+            },
+            err(_) => {},
         }
         var command = Command.new(self.program.copy()).args(self.arguments.copy()).args([String("--gated"), "{theirs}"]).pass(theirs)
         if their_console >= 0 {
             command = command.arg("{CONSOLE_CHANNEL}{their_console}").pass(their_console)
         }
         if their_diag >= 0 {
-            command = command.args([String("--hang-diag"), "{their_diag}"]).pass(their_diag)
+            command = command.arg("{HANG_DIAG_CHANNEL}{their_diag}").pass(their_diag)
         }
         // Behind the gate, it listens on no port, and connects to the gate for each client.
         if let p = self.proxy {
@@ -639,9 +663,6 @@ impl Supervisor {
             close_socket(their_diag)
         }
         let child = spawned else {
-            if let dc = diag_conn {
-                self.net.close(dc)
-            }
             let program = self.program.copy()
             let loc = self.out.locale()
             self.say(Level.Error, log_supervisor_spawn_failed(loc, program, failed))
@@ -651,7 +672,6 @@ impl Supervisor {
         self.child = some(child)
         self.control = some(control)
         self.errors = some(errors)
-        self.diag = diag_conn
         self.started = some(unsafe { Instant.now() })
         self.started_ms = unsafe { Timestamp.now() }.unix_ms
         self.gate_messages()
@@ -679,6 +699,8 @@ impl Supervisor {
                             self.read_errors()
                         } else if self.console == some(c) {
                             self.read_console()
+                        } else if self.diag == some(c) {
+                            self.read_diag()
                         } else if self.gate_event(e) {
                             gate_active = true
                         }
@@ -694,6 +716,10 @@ impl Supervisor {
                             self.read_console()
                             self.net.close(c, 0)
                             self.console = none
+                        } else if self.diag == some(c) {
+                            self.read_diag()
+                            self.net.close(c, 0)
+                            self.diag = none
                         } else if self.gate_event(e) {
                             gate_closed = true
                         }
@@ -738,6 +764,8 @@ impl Supervisor {
                             self.read_errors()
                         } else if self.console == some(c) {
                             self.read_console()
+                        } else if self.diag == some(c) {
+                            self.read_diag()
                         } else {
                             _ = self.gate_event(e)
                         }
@@ -750,6 +778,10 @@ impl Supervisor {
                             self.read_console()
                             self.net.close(c, 0)
                             self.console = none
+                        } else if self.diag == some(c) {
+                            self.read_diag()
+                            self.net.close(c, 0)
+                            self.diag = none
                         } else {
                             _ = self.gate_event(e)
                         }
@@ -772,8 +804,12 @@ impl Supervisor {
         if let c = self.console.take() {
             self.net.close(c, 0)
         }
+        // And the hang diagnostics channel: the end of an answer that came as the server went.
+        if self.diag != none {
+            self.read_diag()
+        }
         if let c = self.diag.take() {
-            self.net.close(c)
+            self.net.close(c, 0)
         }
         if not self.partial.is_empty() {
             eprintln(decode_lossy(self.partial, 0, self.partial.len()))
@@ -824,6 +860,10 @@ impl Supervisor {
             self.beat_at = some(unsafe { Instant.now() })
             self.players = i32.parse(words[2]) ?? 0
             self.busy_from = none
+            // It ticks, so it wasn't hung: a probe since is forgotten, unless it was killed.
+            if self.quit_at == none {
+                self.forget_probe()
+            }
             if first {
                 self.gate_up()
             }
@@ -842,6 +882,11 @@ impl Supervisor {
         } else if what == "starting" {
             // Its start went on a step, before its first tick (CAL-1937).
             self.start_note_at = some(unsafe { Instant.now() })
+            // Before its first tick, the hang guard watches from the note: a probe since is
+            // forgotten, unless it was killed.
+            if self.quit_at == none and self.beat_at == none {
+                self.forget_probe()
+            }
         } else if what == "stopping" {
             self.stopping = true
         } else if what == "exit" and words.len() >= 2 {
@@ -1033,70 +1078,108 @@ impl Supervisor {
             }
         }
         let since = ms_since(at)
-        if since < u64.wrap(limit) * 1000 {
+        let limit_ms = u64.wrap(limit) * 1000
+        // Shortly before the SIGQUIT's due, the server's asked once what its chunk generators are
+        // working on (CAL-1958). The answer's read as anything else that comes, and nothing waits
+        // for it: the SIGQUIT goes when it would without it.
+        if self.probing == 0 and since + PROBE_LEAD_MS.min(limit_ms / 2) >= limit_ms {
+            self.probe()
+        }
+        if since < limit_ms {
             return
         }
         let players = self.players
         let loc = self.out.locale()
         let hung = if self.stop_typed { log_supervisor_hung_stop_typed(loc, since / 1000, usize.wrap(players.max(0))) } else { log_supervisor_hung(loc, since / 1000, usize.wrap(players.max(0))) }
         self.say(Level.Error, hung)
-        self.probe_hang_diag()
         self.kill(3)
         self.quit_at = some(unsafe { Instant.now() })
     }
 
-    // Asks the hung server's off-tick `HangResponder` thread for each dimension's generator
-    // state before sending SIGQUIT (CAL-1958).
-    fn probe_hang_diag(mut self) {
+    // Asks the server, on the hang diagnostics channel, what its chunk generators are working on
+    // (CAL-1958): `probe N`, the probe's own number, so an answer to one forgotten isn't taken for
+    // this one's.
+    fn probe(mut self) {
         let d = self.diag else return
+        self.probes_sent += 1
+        self.probing = self.probes_sent
         self.gen_diag.clear()
-        self.net.write(d, String("probe\n").to_bytes())
+        self.probe_ended = false
+        self.net.write(d, "probe {self.probing}\n".to_bytes())
         self.net.flush()
-        let began = unsafe { Instant.now() }
-        var buf = List<u8>()
-        var evs = List<Event>()
-        while ms_since(began) < 500 {
-            self.net.poll(50, mut evs)
-            for e in evs {
-                match e {
-                    Event.Received(c) => {
-                        if c == d {
-                            _ = self.net.read(d, mut buf)
-                        } else if self.errors == some(c) {
-                            self.read_errors()
-                        } else if self.control == some(c) {
-                            self.read_control()
-                        }
-                    },
-                    Event.Closed(c) => {
-                        if c == d {
-                            return
-                        }
-                    },
-                    _ => {},
-                }
-            }
+    }
+
+    // Forgets the probe out, if any: the server ticked, so it wasn't hung, or another started.
+    fn forget_probe(mut self) {
+        self.probing = 0
+        self.gen_diag.clear()
+        self.probe_ended = false
+    }
+
+    // What came on the hang diagnostics channel, a line at a time: `gen N` lines, each a
+    // dimension's, and `end N`, kept for the probe out, and nothing for another.
+    fn read_diag(mut self) {
+        let c = self.diag else return
+        _ = self.net.read(c, mut self.diag_buf)
+        loop {
             var end: usize? = none
-            for i in 0..buf.len() {
-                if buf[i] == 10 {
+            for i in 0..self.diag_buf.len() {
+                if self.diag_buf[i] == 10 {
                     end = some(i)
                     break
                 }
             }
-            if let at = end {
-                let line = decode_lossy(buf, 0, at)
-                if line.starts_with("gen-diag") {
-                    let parts = line.split("\u{1E}")
-                    for i in 1..parts.len() {
-                        let kv = parts[i].split("\u{1F}")
-                        if kv.len() == 2 {
-                            self.gen_diag.push((kv[0].copy(), kv[1].copy()))
-                        }
-                    }
-                }
-                return
+            let at = end else break
+            let line = decode_lossy(self.diag_buf, 0, at)
+            self.diag_buf = self.diag_buf[at + 1..]
+            let parts = line.split("\u{1F}")
+            let head = parts[0].split(" ")
+            if head.len() != 2 or self.probing == 0 or self.probe_ended or u64.parse(head[1]) != some(self.probing) {
+                continue
+            }
+            if head[0] == "gen" and parts.len() == 3 and self.gen_diag.len() < 64 {
+                self.gen_diag.push((parts[1].copy(), parts[2].copy()))
+            } else if head[0] == "end" {
+                self.probe_ended = true
             }
         }
+        // A line's never this long: what's short of an end past it is let go.
+        if self.diag_buf.len() > 65536 {
+            self.diag_buf.clear()
+        }
+    }
+
+    // Whether the server ended by the hang guard's SIGQUIT or SIGKILL, not a signal of its own.
+    fn hung_by_guard(self, status: Status?) -> bool {
+        let own_signal = match status {
+            some(st) => match st.signal {
+                some(n) => n != 3 and n != 9,
+                none => false,
+            },
+            none => false,
+        }
+        return self.quit_at != none and not own_signal
+    }
+
+    // The crash report's "Chunk generator" lines, only in the hang guard's own report (CAL-1958):
+    // each dimension's, as the server answered the probe, and where it didn't answer in full before
+    // the SIGQUIT, that it didn't. None where no probe was out.
+    fn generator_lines(self, status: Status?) -> List<(String, String)> {
+        var lines = List<(String, String)>()
+        if self.probing == 0 or not self.hung_by_guard(status) {
+            return lines
+        }
+        for (k, v) in self.gen_diag {
+            lines.push((k.copy(), v.copy()))
+        }
+        if lines.is_empty() and not self.probe_ended {
+            lines.push((String("Answer"), String("none came before the server was killed")))
+        } else if not self.probe_ended {
+            lines.push((String("Answer"), String("not all of it came before the server was killed")))
+        } else if lines.is_empty() {
+            lines.push((String("Answer"), String("no dimension's generator had started")))
+        }
+        return lines
     }
 
     // The crash report: the one the server wrote itself as it crashed, else one written here from
@@ -1118,14 +1201,7 @@ impl Supervisor {
         var exception = String()
         var head = List<String>()
         // Hung, where it ended by the hang guard's SIGQUIT or SIGKILL, not a signal of its own.
-        let own_signal = match status {
-            some(st) => match st.signal {
-                some(n) => n != 3 and n != 9,
-                none => false,
-            },
-            none => false,
-        }
-        if self.quit_at != none and not own_signal {
+        if self.hung_by_guard(status) {
             title = String("Watching Server")
             exception = "calx.Hang: no tick for {self.config.crash_hang_seconds} seconds while {self.players} players played, so the supervisor killed the server"
         } else if let p = found {
@@ -1157,8 +1233,10 @@ impl Supervisor {
             process.push((String("Panic location"), p.location.copy()))
         }
         report.add_category(String("Server process"), process)
-        if not self.gen_diag.is_empty() {
-            report.add_category(String("Chunk generator"), self.gen_diag.copy())
+        // What the chunk generators were working on (CAL-1958).
+        let gen = self.generator_lines(status)
+        if not gen.is_empty() {
+            report.add_category(String("Chunk generator"), gen)
         }
         if found == none {
             var lines = List<(String, String)>()
@@ -1537,6 +1615,58 @@ impl Supervisor {
                 }
             }
         }
+    }
+}
+
+/// What the supervisor saw, watching a server a test plays (CAL-1958): whether the hang guard sent
+/// it SIGQUIT and how long after its last tick, how many probes it sent, whether a stop was typed,
+/// the details it said, the crash report's "Chunk generator" lines, what it wrote to standard
+/// error, and how it ended.
+pub struct Watched {
+    pub hung: bool
+    pub quit_after_ms: u64
+    pub probes: u64
+    pub stop_typed: bool
+    pub details: List<(String, String)>
+    pub generator: List<(String, String)>
+    pub errors: String
+    pub status: Status?
+}
+
+/// For tests (CAL-1958): watches a server a test plays on the far ends of `control`, `errors`,
+/// `console` and `diag`, as the supervisor watches the one it started, with `gate` and
+/// `crash-hang-seconds` at `hang_seconds`, till its control channel closes. The hang guard
+/// signals `server`, a process that stands in for it, which is killed after if it wasn't.
+pub fn watch_played(net: Net, control: Conn, errors: Conn, console: Conn, diag: Conn, gate: own Proxy?, server: own Child, hang_seconds: i32) -> Watched {
+    var config = CalciteConfig.defaults()
+    config.crash_hang_seconds = hang_seconds
+    var s = Supervisor { program: String("calcite"), arguments: List<String>(), net: net, out: Log.console(), config: config, libc: Libc.open() }
+    s.control = some(control)
+    s.errors = some(errors)
+    s.console = some(console)
+    s.diag = some(diag)
+    s.proxy = gate
+    s.pid = server.id()
+    s.child = some(server)
+    s.started = some(unsafe { Instant.now() })
+    s.watch()
+    let quit_after_ms = match (s.beat_at, s.quit_at) {
+        (some(b), some(q)) => q.nanos_since(b) / 1000000,
+        _ => 0,
+    }
+    if not s.killed {
+        s.kill(9)
+    }
+    let status = s.end_status()
+    return Watched {
+        hung: s.quit_at != none,
+        quit_after_ms: quit_after_ms,
+        probes: s.probes_sent,
+        stop_typed: s.stop_typed,
+        details: s.details.copy(),
+        generator: s.generator_lines(status),
+        errors: decode_lossy(s.tail, s.mark, s.tail.len()),
+        status: status,
     }
 }
 

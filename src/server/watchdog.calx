@@ -5,11 +5,11 @@
 module server.watchdog
 
 import java.text.{format_fixed}
-import server.chunk_jobs.{GenDiag}
+import server.chunk_jobs.{GenDiag, GenSeqDiag}
 import server.crash.{CrashReport, ReportKind, ServerNow, crash_file, system_details}
 import server.i18n.{log_watchdog_stop}
 import server.log.{Level, Log, Look}
-import std.net.{Event, Net, close_socket}
+import std.net.{Conn, Event, Net}
 import std.process.{exit}
 import std.text.utf8.{decode_lossy}
 import std.thread.{Task, set_name as thread_name}
@@ -25,51 +25,95 @@ pub enum Watch {
     Next(u64, f32)
     /// What the crash report says of the server now (CAL-958, CAL-1131).
     Details(ServerNow)
-    /// Generator probe handles for started dimensions, read only if a hang report is written
-    /// (CAL-1795).
+    /// Each started dimension's generator, asked what it's working on only as a report is
+    /// written, and told again whenever the number of them changes (CAL-1958).
     Probes(List<(String, GenDiag)>)
     /// The server's stopping, so the watchdog ends, as vanilla's does once it isn't running.
     Stop
 }
 
-/// Formats generator ask-sequence snapshots for a watchdog or supervisor hang report (CAL-1795).
-pub fn gen_diag_details(probes: List<(String, GenDiag)>, timeout_ms: u64) -> List<(String, String)> {
-    var out = List<(String, String)>()
-    for (dim, probe) in probes {
-        out.push((dim.copy(), probe.snapshot(timeout_ms).summary()))
-    }
-    return out
+/// How long the watchdog and the hang guard's responder wait for the dimensions' generators to say
+/// what they're working on, all of them together (CAL-1958).
+pub const GEN_DIAG_MS: u64 = 250
+
+/// Each started dimension's generator, asked what it's working on, all at once, and waited for
+/// together, so three dimensions take no longer than one (CAL-1958).
+pub struct GenAsks {
+    names: List<String>
+    replies: List<Receiver<GenSeqDiag>>
+    began: Instant
+    timeout_ns: u64
+    at: usize = 0
 }
 
-/// Commands sent from the server thread to `HangResponder` (`--hang-diag`).
+impl GenAsks {
+    /// Asks each of `probes` now, and waits for them together up to `timeout_ms`.
+    pub fn new(probes: List<(String, GenDiag)>, timeout_ms: u64) -> GenAsks {
+        var names = List<String>()
+        var replies = List<Receiver<GenSeqDiag>>()
+        for (dim, probe) in probes {
+            names.push(dim.copy())
+            replies.push(probe.ask())
+        }
+        return GenAsks { names: names, replies: replies, began: unsafe { Instant.now() }, timeout_ns: timeout_ms * 1000000 }
+    }
+
+    /// The next dimension, in order, and what its generator said, or why it said nothing: its
+    /// thread has ended, or it didn't answer in time. None once each has been given.
+    pub fn next(mut self) -> (String, String)? {
+        if self.at >= self.names.len() {
+            return none
+        }
+        let i = self.at
+        self.at += 1
+        let spent = unsafe { Instant.now() }.nanos_since(self.began)
+        let left = if spent < self.timeout_ns { self.timeout_ns - spent } else { 0 }
+        let said = match unsafe { self.replies[i].wait_for(left) } {
+            some(d) => d.summary(),
+            none => {
+                // Nothing came: either the time ran out, or its thread dropped the question,
+                // which ends the wait at once.
+                if unsafe { Instant.now() }.nanos_since(self.began) < self.timeout_ns {
+                    String("its thread has ended")
+                } else {
+                    "no answer in {self.timeout_ns / 1000000} ms"
+                }
+            },
+        }
+        return some((self.names[i].copy(), said))
+    }
+}
+
+/// What the server thread tells the hang guard's responder: each started dimension's generator,
+/// again whenever the number of them changes, and that the server's stopping (CAL-1958).
 pub enum HangDiagCmd {
     Probes(List<(String, GenDiag)>)
     Stop
 }
 
-/// Responds on the supervisor's `--hang-diag` socket when the hang guard probes before SIGQUIT
-/// (CAL-1795). Sleeps in `Net.poll` at zero CPU until probed or stopped.
+/// The hang guard's responder (CAL-1958): on the channel a supervisor started the server with,
+/// `-Dcalcite.hangDiag=FD`, it answers each `probe N` line, off the server thread, which is the one
+/// that may be stuck. Each dimension's generator is asked at once, and as each answers, or once
+/// `GEN_DIAG_MS` is up, a line `gen N` says what it's working on, then `end N` says that's all.
+/// It waits in its poll till then. The channel's socket is never closed here: a hot restart hands
+/// it on to the next process.
 pub struct HangResponder {
-    pub fd: i64
+    pub channel: i64
     pub cmds: Receiver<HangDiagCmd>
 }
 
 impl Task for HangResponder {
     fn run(own self) {
         thread_name("Hang diag")
-        let HangResponder { fd: fd, cmds: rx } = self
+        let HangResponder { channel: channel, cmds: rx } = self
         var cmds = rx
         let net = match Net.new() {
             ok(n) => n,
-            err(_) => {
-                close_socket(fd)
-                return
-            },
+            err(_) => return,
         }
-        let conn = match net.adopt(fd) {
+        let conn = match net.adopt(channel) {
             ok(c) => c,
             err(_) => {
-                close_socket(fd)
                 net.free()
                 return
             },
@@ -77,67 +121,67 @@ impl Task for HangResponder {
         var probes = List<(String, GenDiag)>()
         var buf = List<u8>()
         var events = List<Event>()
-        var running = true
-        while running {
+        loop {
+            // What the server told it, before each probe is answered with it.
             while let cmd = cmds.next() {
                 match cmd {
                     HangDiagCmd.Probes(p) => probes = p,
-                    HangDiagCmd.Stop => running = false,
+                    HangDiagCmd.Stop => return,
                 }
             }
-            if not running {
-                break
-            }
-            net.poll(250, mut events)
-            while let cmd = cmds.next() {
-                match cmd {
-                    HangDiagCmd.Probes(p) => probes = p,
-                    HangDiagCmd.Stop => running = false,
-                }
-            }
-            if not running {
-                break
-            }
+            var gone = false
             for e in events {
                 match e {
                     Event.Received(c) => {
                         if c == conn {
                             _ = net.read(conn, mut buf)
-                            var has_line = false
-                            for b in buf {
-                                if b == 10 {
-                                    has_line = true
-                                    break
-                                }
-                            }
-                            if has_line {
-                                let text = decode_lossy(buf, 0, buf.len())
-                                buf.clear()
-                                if text.contains("probe") {
-                                    let details = gen_diag_details(probes, 250)
-                                    var line = String("gen-diag")
-                                    for (k, v) in details {
-                                        line.push_str("\u{1E}{k}\u{1F}{v}")
-                                    }
-                                    line.push('\n')
-                                    net.write(conn, line.to_bytes())
-                                    net.flush()
-                                }
-                            }
                         }
                     },
                     Event.Closed(c) => {
                         if c == conn {
-                            running = false
+                            gone = true
                         }
                     },
                     _ => {},
                 }
             }
+            loop {
+                var end: usize? = none
+                for i in 0..buf.len() {
+                    if buf[i] == 10 {
+                        end = some(i)
+                        break
+                    }
+                }
+                let at = end else break
+                let line = decode_lossy(buf, 0, at)
+                buf = buf[at + 1..]
+                if line.starts_with("probe ") {
+                    answer(net, conn, line[6..], probes)
+                }
+            }
+            // Only probes come on it: more than a line's worth short of an end is let go.
+            if buf.len() > 256 {
+                buf.clear()
+            }
+            // The supervisor's gone, so no probe will come.
+            if gone {
+                return
+            }
+            net.poll(1000, mut events)
         }
-        net.close(conn)
-        net.free()
     }
+}
+
+// Answers the probe `id`: a line for each of `probes` as its generator answers, then the end.
+fn answer(net: Net, conn: Conn, id: String, probes: List<(String, GenDiag)>) {
+    var asks = GenAsks.new(probes, GEN_DIAG_MS)
+    while let (dim, said) = asks.next() {
+        net.write(conn, "gen {id}\u{1F}{dim}\u{1F}{said}\n".to_bytes())
+        net.flush()
+    }
+    net.write(conn, "end {id}\n".to_bytes())
+    net.flush()
 }
 
 /// The watchdog, as `initServer` starts it where `max-tick-time` is more than 0.
@@ -186,7 +230,11 @@ impl Task for Watchdog {
                     report.system_detail(k.copy(), v.copy())
                 }
                 report.add_category(String("Performance stats"), [(String("Random tick rate"), server.tick_speed.copy())])
-                let gen_details = gen_diag_details(probes, 250)
+                var asks = GenAsks.new(probes, GEN_DIAG_MS)
+                var gen_details = List<(String, String)>()
+                while let line = asks.next() {
+                    gen_details.push(line)
+                }
                 if not gen_details.is_empty() {
                     report.add_category(String("Chunk generator"), gen_details)
                 }

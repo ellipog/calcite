@@ -1919,7 +1919,6 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // What a hot restart needs, and in a program one started, its handoff (CAL-909).
     // A supervisor's channel is the holder's (CAL-1038).
     let gated_fd = i64.parse(flag(arguments, "--gated") ?? String("-1")) ?? -1
-    let hang_diag_fd = i64.parse(flag(arguments, "--hang-diag") ?? String("-1")) ?? -1
     let holder_fd = if gated_fd >= 0 { gated_fd } else { i64.parse(flag(arguments, "--holder") ?? String("-1")) ?? -1 }
     var restarter = Restarter.new(program_path(flag(arguments, "--program")), args(), holder_fd)
     let handoff_flag = flag(arguments, "--handoff")
@@ -3111,11 +3110,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         watching = some(watch.sender())
         _ = unsafe { Thread.spawn(Watchdog { max_ms: props.max_tick_time, start: start, watch: watch, out: out.share(), before_players: before_players, after_players: after_players, processors: processors() }) }
     }
+    // The supervisor's hang guard asks, on a channel of its own, what the chunk generators are
+    // working on before it kills a hung server, and a thread off the server's answers (CAL-1958).
     var hang_diag: Sender<HangDiagCmd>? = none
-    if hang_diag_fd >= 0 {
+    if restarter.hang_diag >= 0 {
         let cmds = Receiver<HangDiagCmd>()
         hang_diag = some(cmds.sender())
-        _ = unsafe { Thread.spawn(HangResponder { fd: hang_diag_fd, cmds: cmds }) }
+        _ = unsafe { Thread.spawn(HangResponder { channel: restarter.hang_diag, cmds: cmds }) }
     }
     let bar = out.dashboard()
     var jobs: Receiver<Job>? = none
@@ -3767,27 +3768,27 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     s.send(Watch.Next(next, f32.nearest(network.tick_nanos()) / 1000000.0f32))
                     if now >= next_details {
                         s.send(Watch.Details(network.watchdog_details()))
+                    }
+                    watch = some(s)
+                }
+                // Once a second, what asks each started dimension's generator what it's working
+                // on, told to the watchdog and the hang guard's responder only when the number of
+                // them changed, as a dimension's generator starts (CAL-1958).
+                if now >= next_details {
+                    if watch != none or hang_diag != none {
                         let diags = network.gen_diags()
                         if diags.len() != diag_probes_sent {
                             diag_probes_sent = diags.len()
-                            s.send(Watch.Probes(diags.copy()))
+                            if let w = watch.take() {
+                                var s = w
+                                s.send(Watch.Probes(diags.copy()))
+                                watch = some(s)
+                            }
                             if let hd = hang_diag.take() {
                                 var h = hd
                                 h.send(HangDiagCmd.Probes(diags))
                                 hang_diag = some(h)
                             }
-                        }
-                        next_details = now + 1000000000
-                    }
-                    watch = some(s)
-                } else if hang_diag != none and now >= next_details {
-                    let diags = network.gen_diags()
-                    if diags.len() != diag_probes_sent {
-                        diag_probes_sent = diags.len()
-                        if let hd = hang_diag.take() {
-                            var h = hd
-                            h.send(HangDiagCmd.Probes(diags))
-                            hang_diag = some(h)
                         }
                     }
                     next_details = now + 1000000000
