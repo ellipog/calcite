@@ -246,18 +246,87 @@ fn sdk_attributes() -> List<str> {
     ]
 }
 
-// ASCII letters, digits, `_`, and any byte of a non-ASCII character: what continues a name.
-fn is_name_byte(b: u8) -> bool {
-    return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b >= 128
-}
-
-// Whether a byte stops the scan: a backtick, `\`, `]`, `<` or `@`.
-fn is_markup_byte(b: u8) -> bool {
-    return b == 96 or b == 92 or b == 93 or b == 60 or b == 64
+fn is_ascii_name_byte(b: u8) -> bool {
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
 }
 
 fn is_ascii_punct(b: u8) -> bool {
     return (b >= 33 and b <= 47) or (b >= 58 and b <= 64) or (b >= 91 and b <= 96) or (b >= 123 and b <= 126)
+}
+
+fn is_space_byte(b: u8) -> bool {
+    return b == 32 or b == 9 or b == 10 or b == 13
+}
+
+// The code point of the UTF-8 character that starts at byte `at`.
+fn char_at(s: String, at: usize) -> u32 {
+    let b = s.byte_at(at)
+    if b < 128 {
+        return u32(b)
+    }
+    var len: usize = 1
+    var cp: u32 = u32(b & 31)
+    if b >= 240 {
+        len = 4
+        cp = u32(b & 7)
+    } else if b >= 224 {
+        len = 3
+        cp = u32(b & 15)
+    } else if b >= 192 {
+        len = 2
+    } else {
+        return u32(b)
+    }
+    var k: usize = 1
+    while k < len and at + k < s.len() {
+        cp = cp * 64 + u32(s.byte_at(at + k) & 63)
+        k += 1
+    }
+    return cp
+}
+
+// The code point of the character that ends just before byte `at`.
+fn char_before(s: String, at: usize) -> u32 {
+    var k = at - 1
+    while k > 0 and s.byte_at(k) >= 128 and s.byte_at(k) < 192 {
+        k -= 1
+    }
+    return char_at(s, k)
+}
+
+// Non-ASCII spaces, punctuation and symbols, which end a name as ASCII punctuation does: Latin-1's
+// (no-break space, guillemets), General Punctuation's (curly quotes, dashes, ellipsis), arrows and
+// symbols, and CJK and fullwidth punctuation.
+fn is_unicode_break(cp: u32) -> bool {
+    let ranges: List<(u32, u32)> = [
+        (128, 191),
+        (215, 215),
+        (247, 247),
+        (8192, 8303),
+        (8592, 11263),
+        (12288, 12351),
+        (65072, 65103),
+        (65281, 65295),
+        (65306, 65312),
+        (65339, 65344),
+        (65371, 65381),
+    ]
+    for (lo, hi) in ranges {
+        if cp >= lo and cp <= hi {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the character at `at` continues a name: an ASCII letter, digit or `_`, or a non-ASCII
+// character that isn't a space or punctuation.
+fn continues_name_at(s: String, at: usize) -> bool {
+    let b = s.byte_at(at)
+    if b < 128 {
+        return is_ascii_name_byte(b)
+    }
+    return not is_unicode_break(char_at(s, at))
 }
 
 fn lower_ascii(b: u8) -> u8 {
@@ -306,7 +375,8 @@ fn code_span_end(s: String, from: usize, n: usize) -> usize? {
     return none
 }
 
-// The byte past the `)` that closes the `(` at `open`, counting nested ones, or none.
+// The byte past the `)` that closes the `(` at `open`, counting nested ones and skipping
+// backslash escapes, or none.
 fn paren_end(s: String, open: usize) -> usize? {
     var depth: i64 = 0
     var k = open
@@ -317,6 +387,90 @@ fn paren_end(s: String, open: usize) -> usize? {
             continue
         }
         if b == 40 {
+            depth += 1
+        } else if b == 41 {
+            depth -= 1
+            if depth == 0 {
+                return some(k + 1)
+            }
+        }
+        k += 1
+    }
+    return none
+}
+
+// The byte past a link's destination and title that start at the `(` at `open`: `(<dest>)` with
+// `)` allowed inside the angle brackets, or `(dest "title")` with nested parentheses.
+fn link_target_end(s: String, open: usize) -> usize? {
+    if open + 1 < s.len() and s.byte_at(open + 1) == 60 {
+        var k = open + 2
+        while k < s.len() {
+            let b = s.byte_at(k)
+            if b == 92 and k + 1 < s.len() {
+                k += 2
+                continue
+            }
+            if b == 10 or b == 60 {
+                return none
+            }
+            if b == 62 {
+                return title_end(s, k + 1)
+            }
+            k += 1
+        }
+        return none
+    }
+    return paren_end(s, open)
+}
+
+// The byte past the `)` that ends a link after its destination, from `from`: an optional title in
+// quotes, whose parentheses don't count, then the `)`.
+fn title_end(s: String, from: usize) -> usize? {
+    var quote: u8 = 0
+    var k = from
+    while k < s.len() {
+        let b = s.byte_at(k)
+        if b == 92 and k + 1 < s.len() {
+            k += 2
+            continue
+        }
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+        } else if b == 34 or b == 39 {
+            quote = b
+        } else if b == 41 {
+            return some(k + 1)
+        }
+        k += 1
+    }
+    return none
+}
+
+// The byte past an attribute's argument list at the `(` at `open`: nested parentheses, and
+// parentheses inside `"..."` strings ignored. None if it doesn't close on the line, or has a
+// backtick in it.
+fn args_end(s: String, open: usize) -> usize? {
+    var depth: i64 = 0
+    var in_string = false
+    var k = open
+    while k < s.len() {
+        let b = s.byte_at(k)
+        if b == 10 or b == 96 {
+            return none
+        }
+        if in_string {
+            if b == 92 {
+                k += 2
+                continue
+            }
+            if b == 34 {
+                in_string = false
+            }
+        } else if b == 34 {
+            in_string = true
+        } else if b == 40 {
             depth += 1
         } else if b == 41 {
             depth -= 1
@@ -341,43 +495,104 @@ fn find_ci_end(s: String, from: usize, lit: str) -> usize? {
     return none
 }
 
-// Where the HTML element or autolink opening at `at` ends, for text a mention can't be in:
-// `<code>...</code>`, or `<scheme:...>` with no space in it.
+// Where the HTML or autolink opening at `at` ends, for text that isn't scanned: a comment, a
+// `<code>` element with its content, an autolink `<scheme:...>` or `<user@host>`, or a tag with
+// its attributes (the text between tags is scanned).
 fn angle_end(s: String, at: usize) -> usize? {
+    if has_at_ci(s, at, "<!--") {
+        return find_ci_end(s, at + 4, "-->")
+    }
     if has_at_ci(s, at, "<code>") or has_at_ci(s, at, "<code ") {
         return find_ci_end(s, at + 5, "</code>")
     }
+    // An autolink: no space or `<` before its `>`, and a `:` or `@` in it.
     var k = at + 1
-    var colon = false
+    var mark = false
     while k < s.len() {
         let b = s.byte_at(k)
         if b == 62 {
-            return if colon and k > at + 1 { some(k + 1) } else { none }
+            if mark and k > at + 1 {
+                return some(k + 1)
+            }
+            break
         }
-        if b == 32 or b == 9 or b == 60 or b == 10 {
+        if is_space_byte(b) or b == 60 {
+            break
+        }
+        if b == 58 or b == 64 {
+            mark = true
+        }
+        k += 1
+    }
+    // A tag: `<` then a letter, `/`, `!` or `?`, through its `>` outside quoted attribute values.
+    if at + 1 >= s.len() {
+        return none
+    }
+    let first = s.byte_at(at + 1)
+    if not ((first >= 65 and first <= 90) or (first >= 97 and first <= 122) or first == 47 or first == 33 or first == 63) {
+        return none
+    }
+    var quote: u8 = 0
+    k = at + 1
+    while k < s.len() {
+        let b = s.byte_at(k)
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+        } else if b == 34 or b == 39 {
+            quote = b
+        } else if b == 62 {
+            return some(k + 1)
+        } else if b == 60 {
             return none
-        }
-        if b == 58 {
-            colon = true
         }
         k += 1
     }
     return none
 }
 
+// Where a bare URL starting at `at` ends, as the code host links them: `http://`, `https://`,
+// `ftp://`, `mailto:` or `www.` after something that isn't a name, through the next space or `<`.
+fn bare_url_end(s: String, at: usize) -> usize? {
+    if at > 0 and continues_name_at(s, at - 1) {
+        return none
+    }
+    if not (has_at_ci(s, at, "http://") or has_at_ci(s, at, "https://") or has_at_ci(s, at, "ftp://") or has_at_ci(s, at, "mailto:") or has_at_ci(s, at, "www.")) {
+        return none
+    }
+    var k = at
+    while k < s.len() and not is_space_byte(s.byte_at(k)) and s.byte_at(k) != 60 {
+        k += 1
+    }
+    return some(k)
+}
+
+// Whether a byte may start something the scan treats on its own: a backtick, `\`, `]`, `<`, `@`,
+// or the first letter of a bare URL's scheme.
+fn is_markup_byte(b: u8) -> bool {
+    let l = lower_ascii(b)
+    return b == 96 or b == 92 or b == 93 or b == 60 or b == 64 or l == 104 or l == 102 or l == 109 or l == 119
+}
+
 // If an SDK attribute token starts at the `@` at `at`, the byte past it, with its argument list
-// when one follows without a space; else none. The token stands alone: no name, `.`, `-`, `+`,
-// `/`, `@` or `\` just before it, and no name, `-` or `@` just after it, nor a `.` or `/` that
-// goes on into a name, so `@items`, `user@item.example` and `@item/x` aren't it.
+// when one follows without a space; else none. The token stands alone: no name character, `.`,
+// `-`, `+`, `/`, `@` or `\` just before it, and no name character, `-` or `@` just after it, nor a
+// `.` or `/` that goes on into a name, so `@items`, `@itemé`, `user@item.example` and `@item/x`
+// aren't it. Non-ASCII punctuation such as `’` or `…` ends it.
 fn attribute_end(s: String, at: usize, attrs: List<str>) -> usize? {
     if at > 0 {
         let p = s.byte_at(at - 1)
-        if is_name_byte(p) or p == 46 or p == 45 or p == 43 or p == 47 or p == 64 or p == 92 {
+        if p < 128 {
+            if is_ascii_name_byte(p) or p == 46 or p == 45 or p == 43 or p == 47 or p == 64 or p == 92 {
+                return none
+            }
+        } else if not is_unicode_break(char_before(s, at)) {
             return none
         }
     }
     var j = at + 1
-    while j < s.len() and is_name_byte(s.byte_at(j)) {
+    while j < s.len() and is_ascii_name_byte(s.byte_at(j)) {
         j += 1
     }
     if j == at + 1 {
@@ -394,19 +609,19 @@ fn attribute_end(s: String, at: usize, attrs: List<str>) -> usize? {
         return none
     }
     if j < s.len() {
+        if continues_name_at(s, j) {
+            return none
+        }
         let nb = s.byte_at(j)
         if nb == 45 or nb == 64 {
             return none
         }
-        if (nb == 46 or nb == 47) and j + 1 < s.len() and is_name_byte(s.byte_at(j + 1)) {
+        if (nb == 46 or nb == 47) and j + 1 < s.len() and continues_name_at(s, j + 1) {
             return none
         }
         if nb == 40 {
-            if let pe = paren_end(s, j) {
-                let inner = s[j..pe].copy()
-                if not inner.contains("`") and not inner.contains("\n") {
-                    return some(pe)
-                }
+            if let pe = args_end(s, j) {
+                return some(pe)
             }
         }
     }
@@ -414,8 +629,9 @@ fn attribute_end(s: String, at: usize, attrs: List<str>) -> usize? {
 }
 
 /// `text` with each SDK attribute token in backticks, as Markdown: `@block` becomes `` `@block` ``
-/// and `@range(0, 15)` becomes `` `@range(0, 15)` ``. Code spans, backslash escapes, link targets,
-/// `<code>` elements and autolinks are copied as they are.
+/// and `@range(0, 15)` becomes `` `@range(0, 15)` ``. Code spans, backslash escapes, link
+/// destinations and reference labels, HTML tags, comments and `<code>` elements, autolinks and
+/// bare URLs are copied as they are.
 pub fn wrap_sdk_attributes(text: String) -> String {
     let attrs = sdk_attributes()
     let n = text.len()
@@ -442,7 +658,15 @@ pub fn wrap_sdk_attributes(text: String) -> String {
             continue
         }
         if b == 93 and i + 1 < n and text.byte_at(i + 1) == 40 {
-            if let end = paren_end(text, i + 1) {
+            if let end = link_target_end(text, i + 1) {
+                out.push_str(text[i..end])
+                i = end
+                continue
+            }
+        }
+        if b == 93 and i + 1 < n and text.byte_at(i + 1) == 91 {
+            if let close = text[i + 2..].find("]") {
+                let end = i + 2 + close + 1
                 out.push_str(text[i..end])
                 i = end
                 continue
@@ -450,6 +674,13 @@ pub fn wrap_sdk_attributes(text: String) -> String {
         }
         if b == 60 {
             if let end = angle_end(text, i) {
+                out.push_str(text[i..end])
+                i = end
+                continue
+            }
+        }
+        if b != 64 and b != 93 and b != 92 {
+            if let end = bare_url_end(text, i) {
                 out.push_str(text[i..end])
                 i = end
                 continue
@@ -550,6 +781,12 @@ fn automation_names() -> List<str> {
         "codex",
         "gemini",
         "gemini code assist",
+        "gemini cli",
+        "gemini-cli",
+        "google-labs-jules",
+        "junie",
+        "sourcegraph cody",
+        "windsurf",
         "devin ai",
         "devin-ai",
         "devin-ai-integration",
@@ -587,7 +824,26 @@ fn automation_prefixes() -> List<str> {
 
 // Mail domains of AI vendors, whose no-reply and agent addresses aren't people.
 fn ai_vendor_domains() -> List<str> {
-    return ["anthropic.com", "openai.com", "cursor.com", "cursor.sh", "cognition.ai", "cognition-labs.com", "devin.ai"]
+    return ["anthropic.com", "openai.com", "cursor.com", "cursor.sh", "cognition.ai", "cognition.com", "cognition-labs.com", "devin.ai", "google.com", "github.com", "jetbrains.com", "sourcegraph.com", "tabnine.com", "codeium.com", "windsurf.com"]
+}
+
+// Whether the local part of an address at an AI vendor is a mailbox no person reads: no-reply,
+// a bot or agent, or an assistant's name.
+fn is_assistant_mailbox(local: String) -> bool {
+    if local.contains("noreply") or local.contains("no-reply") or local.contains("do-not-reply") or local.contains("donotreply") {
+        return true
+    }
+    for s in ["bot", "agent"] {
+        if local == s or local.starts_with("{s}-") or local.starts_with("{s}+") or local.starts_with("{s}_") or local.ends_with("-{s}") or local.ends_with("_{s}") or local.ends_with("[{s}]") or local.contains("-{s}-") {
+            return true
+        }
+    }
+    for a in ["claude", "codex", "devin", "gemini", "jules", "copilot", "cursor", "cursoragent", "chatgpt", "assistant", "ai", "junie", "cody", "cascade"] {
+        if local == a {
+            return true
+        }
+    }
+    return false
 }
 
 fn is_automation_name(raw: String) -> bool {
@@ -631,7 +887,7 @@ fn is_automation(id: Identity) -> bool {
         let domain = email[at + 1..].copy()
         for d in ai_vendor_domains() {
             if domain == d or domain.ends_with(".{d}") {
-                if local.contains("noreply") or local.contains("no-reply") or local.contains("bot") or local.contains("agent") or is_automation_name(local.copy()) {
+                if is_automation_name(local.copy()) or is_assistant_mailbox(local.copy()) {
                     return true
                 }
             }
@@ -640,21 +896,17 @@ fn is_automation(id: Identity) -> bool {
     return false
 }
 
-// The login for an identity: its own, the one in a no-reply address, or one `known` has for its
-// address; else empty.
+// The login for an identity: its own, the one the code host gave for its address (`known`), or
+// the one in a no-reply address, which an account renamed since keeps; else empty.
 fn resolve_login(id: Identity, known: Map<String, String>) -> String {
     if not id.login.is_empty() {
         return id.login.copy()
-    }
-    let nr = noreply_login(id.email.copy())
-    if not nr.is_empty() {
-        return nr
     }
     let email = id.email.trim().to_lower_root()
     if let l = known.find(email) {
         return l.copy()
     }
-    return String("")
+    return noreply_login(id.email.copy())
 }
 
 // Address to login, from each identity that has both.
@@ -671,11 +923,26 @@ fn known_logins(changes: List<List<Identity>>) -> Map<String, String> {
     return known
 }
 
+// The lowercased logins of automation accounts among `changes`: those the code host says are bots,
+// and those with an automation name.
+fn bot_logins(changes: List<List<Identity>>) -> Set<String> {
+    var bots = Set<String>()
+    for ids in changes {
+        for id in ids {
+            if not id.login.is_empty() and (id.bot or is_automation_name(id.login.copy())) {
+                bots.insert(id.login.to_lower_root())
+            }
+        }
+    }
+    return bots
+}
+
 /// The people on `changes`, one list of identities per change: bots and AI assistants left out,
 /// each person once, by login where one is known, else by address, else by name; ordered by the
 /// number of changes they're on, most first, then by name.
 fn contributors(changes: List<List<Identity>>) -> List<Contributor> {
     let known = known_logins(changes.copy())
+    let bots = bot_logins(changes.copy())
     var people: List<Contributor> = []
     var index = Map<String, usize>()
     for ids in changes {
@@ -685,6 +952,10 @@ fn contributors(changes: List<List<Identity>>) -> List<Contributor> {
                 continue
             }
             let login = resolve_login(id.copy(), known.copy())
+            // An address can resolve to an automation account the identity didn't name.
+            if not login.is_empty() and (bots.contains(login.to_lower_root()) or is_automation_name(login.copy())) {
+                continue
+            }
             let email = id.email.trim().to_lower_root()
             let name = id.name.trim()
             if login.is_empty() and email.is_empty() and name.is_empty() {
@@ -715,15 +986,14 @@ fn contributors(changes: List<List<Identity>>) -> List<Contributor> {
 // A commit name as Markdown text: characters that would format it, link it or mention someone
 // escaped.
 fn escape_markdown(text: String) -> String {
-    var out = String("")
+    var out: List<u8> = []
     for b in text.to_bytes() {
-        if b == 92 or b == 96 or b == 42 or b == 95 or b == 91 or b == 93 or b == 60 or b == 62 or b == 64 or b == 35 or b == 124 or b == 33 or b == 40 or b == 41 {
-            out.push_str("\\")
+        if b == 92 or b == 96 or b == 42 or b == 95 or b == 91 or b == 93 or b == 60 or b == 62 or b == 64 or b == 35 or b == 124 or b == 33 or b == 40 or b == 41 or b == 126 or b == 38 {
+            out.push(92)
         }
-        let one: List<u8> = [b]
-        out.push_str(String.from_utf8(one) ?? String(""))
+        out.push(b)
     }
-    return out
+    return String.from_utf8(out) ?? text.copy()
 }
 
 fn render_contributors(people: List<Contributor>) -> List<String> {
@@ -809,7 +1079,7 @@ fn query_escape(text: String) -> String {
     let hex = "0123456789ABCDEF"
     var out: List<u8> = []
     for b in text.to_bytes() {
-        if (is_name_byte(b) and b < 128) or b == 45 or b == 46 or b == 126 {
+        if is_ascii_name_byte(b) or b == 45 or b == 46 or b == 126 {
             out.push(b)
         } else {
             out.push(37)
@@ -920,17 +1190,17 @@ fn gather_people(dir: String, repo: String, entries: List<CommitEntry>, api: boo
             let author = output_text(outs[2 * k].copy())
             let commits = output_text(outs[2 * k + 1].copy())
             if author == none or commits == none {
-                eprintln("nightly_changelog: gh api failed for change {slot}; using git's people for it")
-            } else {
-                for id in parse_pr_people(author ?? String(""), commits ?? String("")) {
-                    changes[slot].push(id.copy())
-                }
+                eprintln("nightly_changelog: gh api failed for part of change {slot}; using what it gave and git's people")
+            }
+            for id in parse_pr_people(author ?? String(""), commits ?? String("")) {
+                changes[slot].push(id.copy())
             }
             k += 1
         }
     }
 
-    // Addresses no identity in the range has a login for: ask the host whose commits they author.
+    // Addresses no identity in the range has a login for, no-reply ones too, whose account may
+    // have been renamed since: ask the host whose commits they author.
     let known = known_logins(changes.copy())
     var asked = Set<String>()
     var emails: List<String> = []
@@ -938,14 +1208,16 @@ fn gather_people(dir: String, repo: String, entries: List<CommitEntry>, api: boo
     for ids in changes {
         for id in ids {
             let email = id.email.trim().to_lower_root()
-            if email.is_empty() or not id.login.is_empty() or asked.contains(email.copy()) or is_automation(id.copy()) {
-                continue
-            }
-            if not resolve_login(id.copy(), known.copy()).is_empty() {
+            if email.is_empty() or not id.login.is_empty() or asked.contains(email.copy()) or known.contains(email.copy()) or is_automation(id.copy()) {
                 continue
             }
             asked.insert(email.copy())
-            lookups.push(gh_command([String("api"), "repos/{repo}/commits?author={query_escape(email.copy())}&per_page=1", String("--jq"), String(#".[0].author.login // """#)]))
+            lookups.push(gh_command([
+                String("api"),
+                "repos/{repo}/commits?author={query_escape(email.copy())}&per_page=1",
+                String("--jq"),
+                String(#".[0].author | if . == null then "" else [.login, .type] | @tsv end"#),
+            ]))
             emails.push(email)
         }
     }
@@ -957,11 +1229,16 @@ fn gather_people(dir: String, repo: String, entries: List<CommitEntry>, api: boo
         err(_) => return changes,
     }
     var resolved = Map<String, String>()
+    var bot_emails = Set<String>()
     var k: usize = 0
     for email in emails {
         if let text = output_text(outs[k].copy()) {
-            let login = text.trim()
+            let parts = text.trim().split("\t")
+            let login = parts[0].trim()
             if not login.is_empty() {
+                if parts.len() > 1 and parts[1].trim() == "Bot" {
+                    bot_emails.insert(email.copy())
+                }
                 resolved.insert(email.copy(), login)
             }
         }
@@ -973,8 +1250,12 @@ fn gather_people(dir: String, repo: String, entries: List<CommitEntry>, api: boo
         for id in ids {
             var c = id.copy()
             if c.login.is_empty() {
-                if let l = resolved.find(c.email.trim().to_lower_root()) {
+                let email = c.email.trim().to_lower_root()
+                if let l = resolved.find(email.copy()) {
                     c.login = l.copy()
+                }
+                if bot_emails.contains(email) {
+                    c.bot = true
                 }
             }
             next.push(c)
@@ -1165,7 +1446,10 @@ pub fn main() {
     let head = resolve_sha(dir.copy(), args.head.copy())
     let base = if args.base.is_empty() { String("") } else { resolve_sha(dir.copy(), args.base.copy()) }
     let (entries, has_base) = collect_commits(dir.copy(), base.copy(), head.copy(), args.max_commits)
-    let people = if entries.is_empty() { List<Contributor>() } else { contributors(gather_people(dir, args.repo.copy(), entries.copy(), not args.offline)) }
+    // Everyone in the range is credited, past the changes the notes have room to list.
+    let limit = if args.max_commits > 0 { args.max_commits } else { 100 }
+    let (credited, _) = if has_base and i64.wrap(entries.len()) >= limit { collect_commits(dir.copy(), base.copy(), head.copy(), 1000000) } else { (entries.copy(), has_base) }
+    let people = if entries.is_empty() { List<Contributor>() } else { contributors(gather_people(dir, args.repo.copy(), credited, not args.offline)) }
     let md = render_markdown(
         entries.copy(),
         args.repo,
@@ -1263,6 +1547,11 @@ fn wraps_the_three_attributes() {
     wraps("Fix @item: stack size", "Fix `@item`: stack size")
     wraps("[@item docs](https://example.com/@item)", "[`@item` docs](https://example.com/@item)")
     wraps("café @item", "café `@item`")
+    wraps("Use @item’s hooks", "Use `@item`’s hooks")
+    wraps("Use @item…", "Use `@item`…")
+    wraps("«@block» and “@entity”", "«`@block`» and “`@entity`”")
+    wraps("名前：@item。", "名前：`@item`。")
+    wraps("@item\u{a0}x", "`@item`\u{a0}x")
 }
 
 @test
@@ -1272,6 +1561,8 @@ fn wraps_other_sdk_attributes_with_arguments() {
     wraps("@was(\"old\") reads @save fields", "`@was(\"old\")` reads `@save` fields")
     wraps("@export_service, @migrate, @permission, @plugin", "`@export_service`, `@migrate`, `@permission`, `@plugin`")
     wraps("@range(0, (15)", "`@range`(0, (15)")
+    wraps("@values(\")\", \"a\") here", "`@values(\")\", \"a\")` here")
+    wraps("@values(\"a\\\"(\") x", "`@values(\"a\\\"(\")` x")
 }
 
 @test
@@ -1287,6 +1578,10 @@ fn leaves_code_and_links_alone() {
     wraps("Unclosed [a](b @item", "Unclosed [a](b `@item`")
     wraps("Unclosed ` then @item", "Unclosed ` then <code>@item</code>")
     wraps("@item then unclosed `", "`@item` then unclosed `")
+    wraps("<b>@item</b> and <a href=\"x\">@block</a>", "<b>`@item`</b> and <a href=\"x\">`@block`</a>")
+    wraps("[x](<a)@item>) then @item", "[x](<a)@item>) then `@item`")
+    wraps("https://example.org/@item @item", "https://example.org/@item `@item`")
+    wraps("<!-- @item --> @item", "<!-- @item --> `@item`")
 }
 
 @test
@@ -1312,6 +1607,16 @@ fn leaves_near_misses_alone() {
         "@",
         "@ item",
         "email@example.com",
+        "See https://example.org/?q=@item",
+        "See http://x.example/@block and www.example.org/@entity",
+        "mailto:a@item",
+        "[x](<a)@item>)",
+        "[x](<a)@item> \"t (@item)\")",
+        "<a href=\"?q=@item\">x</a>",
+        "<img alt='@block'>",
+        "<!-- @item -->",
+        "[x][@item]",
+        "<ann@item.example>",
     ] {
         wraps(s, s)
     }
@@ -1423,6 +1728,11 @@ fn filters_bots_and_ai() {
         person("", "Web Flow", "noreply@github.com"),
         person("coderabbitai", "", ""),
         person("", "Ann", "ann-agent@cursor.sh"),
+        person("", "Devin", "devin@cognition.ai"),
+        person("", "Gemini CLI", "noreply@google.com"),
+        person("", "Build", "noreply@cognition.com"),
+        person("", "google-labs-jules[bot]", "161369871+google-labs-jules[bot]@users.noreply.github.com"),
+        person("", "Junie", "junie@jetbrains.com"),
     ]
     for b in bots {
         assert(is_automation(b.copy()), "{b.login} {b.name} {b.email} should be left out")
@@ -1440,6 +1750,9 @@ fn filters_bots_and_ai() {
         person("botanist", "", ""),
         person("", "Gemini Liu", "gl@example.com"),
         person("", "Robot Wars", "rw@example.com"),
+        person("", "Devin", "devin@example.com"),
+        person("", "Abbott", "abbott@google.com"),
+        person("", "Ada Agentson", "agentson@google.com"),
     ]
     for p in people {
         assert(not is_automation(p.copy()), "{p.login} {p.name} {p.email} is a person")
@@ -1477,4 +1790,20 @@ fn lists_each_person_once_in_order() {
     assert(listed(people) == "Bo:2:false, ellipog:2:true, TrygveDev:2:true, ann:1:false, MSedgeMC:1:true, Zed:1:false", listed(people))
     assert(contributors([]).is_empty(), "no changes")
     assert(contributors([[person("dependabot[bot]", "", "")]]).is_empty(), "bots only")
+
+    // An address the host links to a bot account doesn't bring the bot back under another name.
+    let via_email: List<List<Identity>> = [[person("ci[bot]", "Build", "ci@example.org"), person("", "Build", "ci@example.org")]]
+    assert(contributors(via_email).is_empty(), listed(contributors(via_email)))
+    var typed = person("buildy", "Buildy", "b@example.org")
+    typed.bot = true
+    let via_type: List<List<Identity>> = [[typed, person("", "Buildy", "b@example.org")]]
+    assert(contributors(via_type).is_empty(), listed(contributors(via_type)))
+
+    // A renamed account: the host's login for the address wins over the old no-reply login.
+    let renamed: List<List<Identity>> = [[person("", "Old", "42+oldlogin@users.noreply.github.com")], [person("newlogin", "New", "42+oldlogin@users.noreply.github.com")]]
+    assert(listed(contributors(renamed)) == "newlogin:2:true", listed(contributors(renamed)))
+
+    // Names outside ASCII keep every character.
+    assert(escape_markdown(String("Zoë 李 [x]_*")) == "Zoë 李 \\[x\\]\\_\\*", escape_markdown(String("Zoë 李 [x]_*")))
+    assert(escape_markdown(String("山田")) == "山田", "cjk")
 }
