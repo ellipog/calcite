@@ -1,0 +1,295 @@
+/// Checks the SDK's `@block`, `@item` and `@entity` (CAL-1759) against the real loader: a native
+/// plugin built with them loads through `PluginHost`, and the host reads what they register as
+/// the struct says: a block's template, its properties' values and its default state from the
+/// fields' defaults, at the limits of each integer type too, and every key of an item's and an
+/// entity type's definition from their fields. The keys the SDK takes are the keys the host reads,
+/// and the keys `read_def` reads.
+module test.plugin_sdk_content
+
+import nbt.tag.{Tag}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM}
+import plugin.registries.{Def, ENTITY_CALLBACKS, ENTITY_HURT, ENTITY_KEYS, ENTITY_TICK, ITEM_KEYS}
+import registry.registries.{Registries, builtin_registries}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.fs.{current_dir, read_text, remove_dir_all, temp_dir}
+import std.path.{join}
+import test.support.plugin_fixture.{build_plugin, run_child}
+
+const CONTENT: str = ##"
+import calcite.attrs.{block, entity, item, plugin}
+
+@plugin(id: "content", name: "Content", version: "1.0.0")
+pub struct Content {
+    lamp: Lamp
+    plain: Plain
+    edges: Edges
+    forms: Forms
+    lamp_item: LampItem
+    wisp: Wisp
+}
+
+@block("content:lamp", template: "minecraft:redstone_lamp")
+pub struct Lamp {
+    pub lit: bool = false
+    @range(0, 3)
+    pub power: i32 = 2
+    @values("north", "south", "east", "west")
+    pub facing: String = "east"
+}
+
+@block("content:plain")
+pub struct Plain {}
+
+@block("content:edges")
+pub struct Edges {
+    @range(-128, -127)
+    pub low: i8 = -128
+    @range(254, 255)
+    pub high: u8 = 255
+    @range(-9223372036854775808, -9223372036854775807)
+    pub bottom: i64 = -9223372036854775807
+    @range(9223372036854775806, 9223372036854775807)
+    pub wide: i64 = 9223372036854775806
+    @range(18446744073709551614, 18446744073709551615)
+    pub top: u64 = 18446744073709551615
+}
+
+@block("content:forms")
+pub struct Forms {
+    @range(0X_0, 0B1_)
+    pub bit: u8 = 1u8
+    @range(1_000_, 0O17_51)
+    pub many: i32 = 1_001
+}
+
+@item("content:lamp")
+pub struct LampItem {
+    pub max_stack: i32 = 0X1_0
+    pub components: String? = some("\{'minecraft:rarity': 'rare'\}")
+    pub block: String = "content\u{3a}lamp"
+}
+
+@entity("content:wisp")
+pub struct Wisp {
+    pub width: f32 = 2_5e-2f32
+    pub height: f32 = 0.5_f32
+    pub eye_height: f32 = 0.375f32
+    pub category: String = "ambient"
+    pub tracking_range: i32 = 0_
+    pub update_interval: i32 = 0b1
+    pub fire_immune: bool = true
+    pub summonable: bool = false
+    pub data: String = #"[{name: 'glow', index: 8, serializer: 1, codec: 'varint', default: 3}]"#
+    pub callbacks: List<String> = ["t\u{69}ck", "hurt"]
+}
+"##
+
+fn strings(xs: List<str>) -> List<String> {
+    var out = List<String>()
+    for x in xs {
+        out.push(String(x))
+    }
+    return out
+}
+
+// The keys or names the SDK's table `name` in plugins/sdk/attrs.calx lists, one per line, each
+// the first quoted text of its line.
+fn sdk_keys(attrs: String, name: str) -> List<String> {
+    var out = List<String>()
+    var inside = false
+    for line in attrs.split("\n") {
+        let t = line.trim()
+        if t.starts_with("fn {name}()") {
+            inside = true
+        } else if inside and t == "]" {
+            return out
+        } else if inside and (t.starts_with("(\"") or t.starts_with("\"")) {
+            let rest = t[(t.find("\"") ?? 0) + 1..].copy()
+            let end = rest.find("\"") ?? panic("an entry in {name} without its closing quote: {t}")
+            out.push(rest[..end].copy())
+        }
+    }
+    panic("no table {name} in plugins/sdk/attrs.calx")
+}
+
+// Whether `b` can be part of a name.
+fn word_byte(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_'
+}
+
+// Adds to `keys` each key `text` reads from the map `m`: `m, "key"`, `m.contains("key")` and
+// `m["key"]`. It reads the text, not the code, so it misses a key read through another name for
+// `m`, a key that's computed or held in a variable, and a helper called from a helper.
+fn keys_in(text: String, keys: mut List<String>) {
+    let bytes = text.to_bytes()
+    for mark in ["m, \"", "m.contains(\"", "m[\""] {
+        var at = 0usize
+        loop {
+            let found = text[at..].find(mark) else break
+            let i = at + found
+            let start = i + mark.len()
+            let close = text[start..].find("\"") ?? panic("a key without its closing quote")
+            let key = text[start..start + close].copy()
+            if (i == 0 or not word_byte(bytes[i - 1])) and not keys.contains(key) {
+                keys.push(key)
+            }
+            at = start
+        }
+    }
+}
+
+// The keys `read_def` in src/plugin/registries.calx reads for `registry`: those its branch reads,
+// and those the `read_…(m)` helpers it calls read.
+fn read_keys(host: String, registry: str) -> List<String> {
+    let mark = "registry == {registry} \{"
+    let from = host.find(mark) ?? panic("no branch for {registry} in read_def")
+    let rest = host[from + mark.len()..].copy()
+    let end = rest.find("\} else if registry ==") ?? panic("no end to the branch for {registry}")
+    let branch = rest[..end].copy()
+    var keys = List<String>()
+    keys_in(branch.copy(), mut keys)
+    var at = 0usize
+    loop {
+        let found = branch[at..].find("read_") else break
+        let i = at + found
+        let open = branch[i..].find("(") ?? panic("a call without its arguments")
+        let helper = branch[i..i + open].copy()
+        if branch[i + open..].starts_with("(m)") {
+            let head = "fn {helper}("
+            let start = host.find(head) ?? panic("no fn {helper}")
+            let body = host[start..].copy()
+            let stop = body.find("\n\}\n") ?? panic("no end to fn {helper}")
+            keys_in(body[..stop].copy(), mut keys)
+        }
+        at = i + open
+    }
+    return keys
+}
+
+// Whether `a` and `b` hold the same names, in any order.
+fn same_names(a: List<String>, b: List<String>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for x in a {
+        if not b.contains(x) {
+            return false
+        }
+    }
+    return true
+}
+
+// The SDK's tables of item and entity keys and of entity callbacks are the host's, and the host's
+// key lists are the keys `read_def` reads.
+fn same_keys() {
+    let attrs = read_text(join(current_dir()!, "plugins/sdk/attrs.calx"))! ?? panic("no plugins/sdk/attrs.calx")
+    let host = read_text(join(current_dir()!, "src/plugin/registries.calx"))! ?? panic("no src/plugin/registries.calx")
+    var host_items = List<String>()
+    for k in ITEM_KEYS {
+        host_items.push(String(k))
+    }
+    var host_entities = List<String>()
+    for k in ENTITY_KEYS {
+        host_entities.push(String(k))
+    }
+    var host_callbacks = List<String>()
+    for k in ENTITY_CALLBACKS {
+        host_callbacks.push(String(k))
+    }
+    let items = sdk_keys(attrs.copy(), "item_keys")
+    let entities = sdk_keys(attrs.copy(), "entity_keys")
+    let callbacks = sdk_keys(attrs, "entity_callbacks")
+    assert(items == host_items, "@item's keys {items} are the host's {host_items}")
+    assert(entities == host_entities, "@entity's keys {entities} are the host's {host_entities}")
+    assert(callbacks == host_callbacks, "@entity's callbacks {callbacks} are the host's {host_callbacks}")
+    let item_reads = read_keys(host.copy(), "REGISTRY_ITEM")
+    let entity_reads = read_keys(host, "REGISTRY_ENTITY_TYPE")
+    assert(same_names(item_reads.copy(), host_items.copy()), "read_def reads {item_reads} for an item, and ITEM_KEYS is {host_items}")
+    assert(same_names(entity_reads.copy(), host_entities.copy()), "read_def reads {entity_reads} for an entity type, and ENTITY_KEYS is {host_entities}")
+}
+
+// The property `at` of `b` is `name` with `values`.
+fn property(props: List<(String, List<String>)>, at: usize, name: str, values: List<str>) {
+    let (got, have) = props[at].copy()
+    assert(got == name and have == strings(values), "property {at}: {got} {have}, not {name} {values}")
+}
+
+fn exercise(dir: String) {
+    let settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["content"] }
+    var host = PluginHost.boot(settings, [], some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order == [String("content")], "the plugin loads: {host.load_order}")
+    let custom = host.bindings.custom.value.copy()
+
+    let lamp = custom.named(REGISTRY_BLOCK, "content:lamp") ?? panic("no content:lamp block")
+    let Def.Block(b) = lamp.def else panic("content:lamp isn't a block")
+    assert(b.template == "minecraft:redstone_lamp", "the block's template: {b.template}")
+    // In name order, each with its values.
+    assert(b.properties.len() == 3, "three properties: {b.properties.len()}")
+    property(b.properties, 0, "facing", ["north", "south", "east", "west"])
+    property(b.properties, 1, "lit", ["false", "true"])
+    property(b.properties, 2, "power", ["0", "1", "2", "3"])
+    assert(b.states.len() == 32 and b.numbered, "4 * 2 * 4 states, numbered: {b.states.len()}")
+    // facing=east (2), lit=false (0), power=2 (2), the last changing fastest.
+    assert(b.default_offset == 2 * 8 + 0 * 4 + 2, "the default state is the fields' defaults: {b.default_offset}")
+
+    let plain = custom.named(REGISTRY_BLOCK, "content:plain") ?? panic("no content:plain block")
+    let Def.Block(p) = plain.def else panic("content:plain isn't a block")
+    assert(p.template == "minecraft:stone" and p.properties.is_empty() and p.states.len() == 1, "a block with no fields has one state, as stone")
+
+    let edges = custom.named(REGISTRY_BLOCK, "content:edges") ?? panic("no content:edges block")
+    let Def.Block(e) = edges.def else panic("content:edges isn't a block")
+    property(e.properties, 0, "bottom", ["-9223372036854775808", "-9223372036854775807"])
+    property(e.properties, 1, "high", ["254", "255"])
+    property(e.properties, 2, "low", ["-128", "-127"])
+    property(e.properties, 3, "top", ["18446744073709551614", "18446744073709551615"])
+    property(e.properties, 4, "wide", ["9223372036854775806", "9223372036854775807"])
+    // bottom=1, high=1, low=0, top=1, wide=0.
+    assert(e.states.len() == 32 and e.default_offset == 16 + 8 + 2, "the ranges at each type's limits: {e.default_offset}")
+
+    // Hex, binary, octal, `_` and a suffix, read as Calx reads them.
+    let forms = custom.named(REGISTRY_BLOCK, "content:forms") ?? panic("no content:forms block")
+    let Def.Block(fb) = forms.def else panic("content:forms isn't a block")
+    property(fb.properties, 0, "bit", ["0", "1"])
+    property(fb.properties, 1, "many", ["1000", "1001"])
+    // bit=1, many=1.
+    assert(fb.states.len() == 4 and fb.default_offset == 3, "the literal forms' default: {fb.default_offset}")
+
+    let item = custom.named(REGISTRY_ITEM, "content:lamp") ?? panic("no content:lamp item")
+    let Def.Item(i) = item.def else panic("content:lamp isn't an item")
+    assert(i.max_stack == 16 and i.block == some(String("content:lamp")), "the item's max_stack and block: {i.max_stack}")
+    let components = i.components.copy() ?? panic("the item's components")
+    let Tag.Compound(cm) = components else panic("the item's components aren't a compound")
+    assert(cm.contains("minecraft:rarity"), "the item's components")
+
+    let wisp = custom.named(REGISTRY_ENTITY_TYPE, "content:wisp") ?? panic("no content:wisp entity type")
+    let Def.Entity(w) = wisp.def else panic("content:wisp isn't an entity type")
+    assert(w.width == 0.25f32 and w.height == 0.5f32 and w.eye_height == 0.375f32, "the entity type's size: {w.width} {w.height} {w.eye_height}")
+    assert(w.category == "ambient" and w.tracking_range == 0 and w.update_interval == 1, "its category and tracking: {w.category} {w.tracking_range} {w.update_interval}")
+    assert(w.fire_immune and not w.summonable, "its fire_immune and summonable")
+    assert(w.data.len() == 1 and w.data[0].name == "glow" and w.data[0].index == 8 and w.data[0].serializer == 1, "its synced data: {w.data.len()}")
+    assert(w.callbacks == ENTITY_TICK | ENTITY_HURT, "its callbacks: {w.callbacks}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_SDK_CONTENT_DIR") {
+        exercise(dir)
+        return
+    }
+    same_keys()
+    let dir = temp_dir()!
+    if not build_plugin(dir.copy(), "content", CONTENT, "\"registries\"") {
+        remove_dir_all(dir)!
+        println("no calx, so the SDK content checks are skipped")
+        println("ok")
+        return
+    }
+    // Windows keeps a native plugin's library mapped till the process that loaded it exits.
+    run_child("plugin_sdk_content", "CALCITE_SDK_CONTENT_DIR", dir)
+    println("ok")
+}
