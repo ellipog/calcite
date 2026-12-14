@@ -3,18 +3,26 @@ module rig.mob_ai_bench
 // Times the server tick with a field of zombies, pigs and skeletons at night (CAL-1568): with no
 // plugin, with a plugin that claims nothing, and with one running the zombies' AI through
 // `mob_ai`, reading no blocks, 256 with `block_get` or 8 full `blocks_read` boxes each `act`
-// (CAL-1832). Each run starts a fresh flat world, ticks it a while, then times `Network.tick`.
+// (CAL-1832), or with a goal of a plugin's own added to the zombies or one of theirs taken out
+// (CAL-1853). Each run starts a fresh flat world, ticks it a while, then times `Network.tick`.
 //
 //     calx run --release src/rig/mob_ai_bench.calx -- --build idle --into DIR/idle
 //     calx run --release src/rig/mob_ai_bench.calx -- --build herd --into DIR/herd
 //     calx run --release src/rig/mob_ai_bench.calx -- --build getter --into DIR/getter
 //     calx run --release src/rig/mob_ai_bench.calx -- --build reader --into DIR/reader
+//     calx run --release src/rig/mob_ai_bench.calx -- --build goaled --into DIR/goaled
+//     calx run --release src/rig/mob_ai_bench.calx -- --build remover --into DIR/remover
 //     calx run --release src/rig/mob_ai_bench.calx -- [--plugins DIR/idle] [--runs 5] [--csv FILE]
+//         [--areas 4] [--workers 8]
 //
 // `--build` builds a plugin folder against this checkout's `plugins/sdk`; `herd` needs an SDK
-// with `mob_ai`, `getter` and `reader` one with its block reads. The time the plugins' calls
-// took is given beside the tick's, so the reads' cost a call is the getter's or reader's less
-// the herd's, over the reads made.
+// with `mob_ai`, `getter` and `reader` one with its block reads, `goaled` and `remover` one with
+// goal edits. The time the plugins' calls took is given beside the tick's, so the reads' cost a
+// call is the getter's or reader's less the herd's, over the reads made.
+//
+// `--areas` puts the mobs in that many forceloaded areas far enough apart to be regions of their
+// own, whose entities tick on worker threads side by side, `--workers` of them, where their types
+// allow it: a type with a plugin goal ticks on the server's thread alone.
 
 import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Settings}
@@ -23,6 +31,7 @@ import std.crypto.{RsaKey}
 import std.fs.{append_text, copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
+import std.pool.{set_workers}
 import std.process.{Command, exit}
 import std.time.{Instant}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, new_server, stopped}
@@ -71,6 +80,41 @@ fn call(ctx: u64, kind: u32, _target: u64, len: u32) -> i32 {
     if abi.mob_look_at(ctx, me.entity, Vec3 { x: 0.5, y: me.y + 1.5, z: 0.5 }.encode()) != STATUS_OK { return -4 }
     // READS
     return 0
+}
+"#
+
+// Adds a goal to the zombies that never starts, so each zombie's selector asks the plugin
+// `can_use` at each full goal tick, and the zombies tick on the server's thread (CAL-1853).
+const GOALED: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, GOAL_SELECTOR_GOALS}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    return abi.goal_add(ctx, String("minecraft:zombie"), GOAL_SELECTOR_GOALS, 5, 1, false, mut h)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
+    if kind != CALL_KIND_PROVIDER { return -1 }
+    return abi.invocation_output(ctx, [0u8])
+}
+"#
+
+// Takes the zombies' `RandomLookAroundGoal` out, which leaves them on worker threads (CAL-1853).
+const REMOVER: str = #"
+import calcite.abi
+import calcite.{GOAL_SELECTOR_GOALS}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    return abi.goal_remove(ctx, String("minecraft:zombie"), GOAL_SELECTOR_GOALS, String("RandomLookAroundGoal"), -1)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(_ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
+    return -1
 }
 "#
 
@@ -123,6 +167,10 @@ struct Args {
     /// Append a row of medians to this CSV file, named by `--label`.
     csv: String = ""
     label: String = ""
+    /// Forceloaded areas the mobs are shared out over, each a region of its own.
+    areas: i64 = 1
+    /// Worker threads, or 0 for the default.
+    workers: i64 = 0
 }
 
 fn die(message: String) -> never {
@@ -176,7 +224,13 @@ fn source(kind: String) -> String {
     if kind == "idle" {
         return String(IDLE)
     }
-    let (uses, reads) = if kind == "herd" { ("", "") } else if kind == "getter" { (GETTER_USES, GETTER_READS) } else if kind == "reader" { (READER_USES, READER_READS) } else { die("mob-ai: --build takes idle, herd, getter or reader") }
+    if kind == "goaled" {
+        return String(GOALED)
+    }
+    if kind == "remover" {
+        return String(REMOVER)
+    }
+    let (uses, reads) = if kind == "herd" { ("", "") } else if kind == "getter" { (GETTER_USES, GETTER_READS) } else if kind == "reader" { (READER_USES, READER_READS) } else { die("mob-ai: --build takes idle, herd, getter, reader, goaled or remover") }
     // A raw string keeps no newline at its end, so the reads get one back.
     return String(HERD).replace(String(USES_AT), String(uses)).replace(String(READS_AT), "{reads}\n")
 }
@@ -201,11 +255,16 @@ fn build(kind: String, into: String) {
     remove_dir_all(src)!
 }
 
-// What one run's plugins did: their calls, and the time those took in milliseconds.
+// What one run's plugins did: their calls, and the time those took in milliseconds; and the
+// entity regions the overworld ticked in.
 struct Calls {
     made: i64 = 0
     busy_ms: f64 = 0.0
+    regions: usize = 0
 }
+
+// Blocks between one area's centre and the next's.
+const AREA_SPACING: i64 = 512
 
 // One run: each timed tick's time in milliseconds, and the plugins' calls.
 fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, Calls) {
@@ -216,7 +275,7 @@ fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, Call
         // A library binds to one host in a process, so each run loads a copy of its own.
         let folder = join(dir.copy(), "plugins")
         copy_dir_all(args.plugins.copy(), folder.copy())!
-        var settings = Settings { dir: folder, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: ["idle", "herd", "getter", "reader"] }
+        var settings = Settings { dir: folder, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: ["idle", "herd", "getter", "reader", "goaled", "remover"] }
         settings.budgets.tick_ms = 5000
         var host = PluginHost.start(settings, [])
         for n in host.take_notices() {
@@ -224,21 +283,32 @@ fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, Call
         }
         rig.server.install_plugins(host)
     }
-    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -48 -48 47 47"] {
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000"] {
         rig.console(String(c))
+    }
+    // Areas 512 blocks apart are far past the distance at which two regions merge.
+    for a in 0..args.areas {
+        let cx = a * AREA_SPACING
+        rig.console("forceload add {cx - 48} -48 {cx + 47} 47")
     }
     for _ in 0..20 {
         rig.tick()
     }
-    let side = i64.saturate(f64.nearest(args.mobs * 3).sqrt().ceil())
+    let each = (args.mobs * 3 + args.areas - 1) / args.areas
+    let side = i64.saturate(f64.nearest(each).sqrt().ceil())
     for i in 0..args.mobs * 3 {
         let kind = ["zombie", "pig", "skeleton"][usize.wrap(i % 3)]
-        let x = (i % side) * 3 - side * 3 / 2
-        let z = (i / side) * 3 - side * 3 / 2
+        let j = i / args.areas
+        let x = (i % args.areas) * AREA_SPACING + (j % side) * 3 - side * 3 / 2
+        let z = (j / side) * 3 - side * 3 / 2
         rig.console("summon {kind} {x}.5 -60 {z}.5")
     }
     for _ in 0..args.warmup {
         rig.tick()
+    }
+    let regions = rig.server.entity_region_count_for_test(0)
+    if regions < usize.wrap(args.areas) {
+        die("mob-ai: {args.areas} areas made {regions} entity regions")
     }
     var times = List<f64>()
     for _ in 0..args.ticks {
@@ -250,7 +320,7 @@ fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, Call
         rig.drain()
     }
     // Every call is timed, warmup ones too, so the busy time is the run's, timed ticks or not.
-    var calls = Calls()
+    var calls = Calls { regions: regions }
     if let d = rig.server.driver {
         for p in d.host.plugins {
             if p.guard.faults > 0 {
@@ -270,8 +340,11 @@ pub fn main() {
         build(args.build.copy(), args.into.copy())
         return
     }
-    if args.runs < 1 or args.ticks < 1 or args.warmup < 0 or args.mobs < 1 {
-        die("mob-ai: --runs, --ticks and --mobs must be positive, --warmup not negative")
+    if args.runs < 1 or args.ticks < 1 or args.warmup < 0 or args.mobs < 1 or args.areas < 1 or args.areas > 16 or args.workers < 0 {
+        die("mob-ai: --runs, --ticks and --mobs must be positive, --areas 1 to 16, --warmup and --workers not negative")
+    }
+    if args.workers > 0 {
+        set_workers(usize.wrap(args.workers))
     }
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
@@ -279,7 +352,7 @@ pub fn main() {
     var p99s = List<f64>()
     var per_call = List<f64>()
     var calls = 0i64
-    println("run  MSPT mean  MSPT p99  plugin calls  us a call")
+    println("run  MSPT mean  MSPT p99  plugin calls  us a call  regions")
     for r in 0..args.runs {
         let dir = temp_dir()!
         let (times, run_calls) = one_run(args, v, rsa, dir.copy())
@@ -296,7 +369,7 @@ pub fn main() {
         p99s.push(p)
         per_call.push(us)
         calls = made
-        println("{r:>3}  {m:>9.3}  {p:>8.3}  {made:>12}  {us:>9.3}")
+        println("{r:>3}  {m:>9.3}  {p:>8.3}  {made:>12}  {us:>9.3}  {run_calls.regions:>7}")
     }
     let tick_ms = median(means)
     let p99 = median(p99s)

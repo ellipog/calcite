@@ -238,11 +238,32 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 | `command` | 1 | A command. The target is the command handle and the input its arguments as an NBT compound. |
 | `task` | 2 | A task fired. The target is the callback number given to `task_schedule` and the input its captures. |
 | `message` | 3 | A message arrived. The target is its channel and the input its payload. |
-| `provider` | 4 | A provider operation. The target is the provider handle; the operation and input are as the provider's op says. |
+| `provider` | 4 | A provider operation. The target is the provider handle, or for `mob_ai`'s `goal` op the handle `goal_add` gave; the operation and input are as the provider's op says. |
 | `service` | 5 | Another plugin called an exported service. The target is the service handle; the input starts with the function index. |
 | `async` | 6 | An async operation completed. The target is the callback number; read the result with `async_result`. |
 | `packet` | 7 | An intercepted packet. The target is the subscription handle; read it with `packet_read`. |
 | `config_task` | 8 | A configuration task step. The target is the task handle. At start, input is the client's NUL-separated channel list (possibly empty). On reply it is the channel as a protocol string followed by the payload. |
+
+### GoalSelector
+
+Which of a mob's goal selectors a goal edit is for.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `goals` | 0 | Its goals, `goalSelector`. |
+| `targets` | 1 | Its target goals, `targetSelector`. |
+
+### GoalPhase
+
+What a mob's goal selector asks a plugin goal in `mob_ai`'s `goal` op.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `can_use` | 0 | Whether it can start, `canUse`. |
+| `can_continue` | 1 | Whether it can go on running, `canContinueToUse`. |
+| `start` | 2 | It starts, `start`. |
+| `stop` | 3 | It stops, `stop`. |
+| `tick` | 4 | It runs this tick, `tick`. |
 
 ### MoveCause
 

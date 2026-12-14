@@ -8,7 +8,7 @@
 //   `calcite_v1_on_load` registers each part, and `calcite_v1_on_call` hands each call to the part
 //   it's for.
 // - `@config`, `@save`, `@session`, `@nbt`, `@message`, `@event`, `@item`, `@entity`, `@block` and
-//   `@permission` go on structs; `@command`, `@on`, `@override`, `@every`, `@task`, `@io`,
+//   `@permission` go on structs; `@command`, `@on`, `@override`, `@goal`, `@every`, `@task`, `@io`,
 //   `@export_service` and `@migrate` on functions. Each attributed declaration is a part, and a
 //   function's part is a struct named after it in UpperCamelCase, `sethome` making `Sethome`.
 // - On fields: `@was("old")` reads a stored field under an older name, `@derived` keeps a
@@ -1015,7 +1015,7 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
     return out
 }
 
-// --- @on, @every, @task, @io, @override, @export_service -----------------------------------------
+// --- @on, @every, @task, @io, @override, @goal, @export_service ----------------------------------
 
 /// Handles a built-in event by its name, such as `player_join`, as `fn(ctx, e: Event)` with the
 /// context of the event's scope, at `priority`. Ties run in plugin field order.
@@ -1279,6 +1279,78 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
                 let ctx = #{ctx_of(scope)}
         #{result}
                 return match output(ctx, answer) {
+                    ok => some(0),
+                    err(fault) => some(fault.code),
+                }
+            }
+        }
+        "#)
+    return out
+}
+
+/// Adds a goal of the plugin's own to the goal-driven mob type `target`, such as
+/// `minecraft:zombie`, with `goal_add`: one of its goals, or of its target goals with
+/// `targets: true`, at `priority`, taking the controls `flags` names (1 move, 2 look, 4 jump,
+/// 8 target), and ticked every tick with `every_tick`. The function,
+/// `fn(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool`, runs each `GoalPhase` of the goal
+/// for one mob, `me` as it is then. What it returns is the answer in `can_use` and `can_continue`
+/// and is left unread in `start`, `stop` and `tick`.
+@attribute
+pub fn goal(decl: FnDecl, target: String, priority: i32, flags: u32 = 0, targets: bool = false, every_tick: bool = false) -> Generated ! String {
+    let scope = try scope_of(decl, "@goal")
+    if scope != "RegionCtx" or decl.params.len() != 3 or decl.params[1].ty.text != "u32" or type_name(decl.params[2].ty) != "EntitySnapshot" or decl.result.text != "bool" {
+        fail "`@goal` goes on `fn {decl.name}(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool`"
+    }
+    if priority < 0 {
+        fail "`@goal`'s priority is 0 or more, not {priority}"
+    }
+    if flags > 15 {
+        fail "`@goal`'s flags are 1 move, 2 look, 4 jump and 8 target, added together, not {flags}"
+    }
+    let part = camel(decl.name)
+    let selector = if targets { "GOAL_SELECTOR_TARGETS" } else { "GOAL_SELECTOR_GOALS" }
+    var g = Gen.new(part)
+    for k in ["Part", "matches_target", "output", "u64_le"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AbiError", "CALL_KIND_PROVIDER", "ENTITY_SNAPSHOT_SIZE", "EntitySnapshot", "GOAL_PHASE_CAN_CONTINUE", "GlobalCtx", "PROVIDER_MOB_AI_OP_GOAL", "RegionCtx", selector] {
+        g.use_sdk(String(s))
+    }
+    let key = quote("calcite:goal:{decl.name}")
+    let answer = if decl.can_fail {
+        #"
+                let yes = match #{decl.name}(ctx, phase, EntitySnapshot.read(data, 8)) {
+                    ok(a) => a,
+                    err(e) => return some(e.code),
+                }
+        "#
+    } else {
+        "        let yes = {decl.name}(ctx, phase, EntitySnapshot.read(data, 8))\n"
+    }
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        /// The part of the goal `#{decl.name}`.
+        pub struct #{part} {}
+
+        impl Part for #{part} {
+            fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+                let added = try ctx.goal_add(String(#{quote(target)}), #{selector}, #{priority}, #{flags}, #{every_tick})
+                targets.insert(String(#{key}), added.raw)
+            }
+
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_PROVIDER or not matches_target(token, String(#{key}), target) or data.len() != 8 + ENTITY_SNAPSHOT_SIZE or u32.wrap(u64_le(data[0..4])) != PROVIDER_MOB_AI_OP_GOAL {
+                    return none
+                }
+                let phase = u32.wrap(u64_le(data[4..8]))
+                let ctx = RegionCtx { token: token }
+        #{answer}
+                if phase > GOAL_PHASE_CAN_CONTINUE {
+                    return some(0)
+                }
+                let said: List<u8> = if yes { [1u8] } else { [0u8] }
+                return match output(ctx, said) {
                     ok => some(0),
                     err(fault) => some(fault.code),
                 }

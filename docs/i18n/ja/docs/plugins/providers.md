@@ -60,6 +60,9 @@ permissions = "ranks"
 | `provider_call_next(provider, input)` | 現在の操作に対する次のプロバイダーの出力。 | `unsupported`。 |
 | `provider_call_vanilla(provider, input)` | 現在の操作に対するバニラの出力。 | `unsupported`。 |
 | `permission_invalidate()` | なし。キャッシュされたパーミッションの応答がすべて失効し、オンラインのプレイヤーに新しいコマンドツリーが送られます。プレイヤーのランクが変わった後に呼び出してください。 | このプラグインが使用中のパーミッションプロバイダーでない場合、またはパーミッションチェック中に呼び出した場合は `denied`。 |
+| `goal_remove(target, selector, goal, priority)` | なし。[モブのゴール](#mob-goals)のとおり、モブの種類のゴールからゴールを取り除きます。 | `providers` がなければ `missing_capability`。どのバニラのゴールにもない名前は `not_found`。村人など、ゴールで動くモブでない種類は `unsupported`。0 と 1 以外のセレクター、`*` や名前空間付き ID でない対象、-1 より小さい優先度は `bad_argument`。以前の変更が扱っているゴールは `conflict`。読み込み後は `wrong_phase`。 |
+| `goal_move(target, selector, goal, priority, to)` | なし。ゴールに優先度 `to` を与えます。 | `goal_remove` と同じで、0 より小さい `to` は `bad_argument`。 |
+| `goal_add(target, selector, priority, flags, every_tick)` | ゴールのハンドル。ゴールの `goal` 呼び出しの対象です。プラグインの読み込み中に `@goal` が代わりに作ります。 | `not_found` を除いて `goal_remove` と同じで、0 より小さい優先度や、1、2、4、8 の合計でない flags は `bad_argument`。 |
 
 まだホストにないもの：`provider_call_next`、`provider_call_vanilla`、`auth_complete`。これらは `unsupported` を返します。
 
@@ -126,6 +129,77 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 どのプラグインもその種類を取得しなくなったとき、または別のプラグインが引き継いだとき、そのモブは次のティックの始めにプラグインが与えたターゲットを外します。それまでは、ティックの途中で無効になったプラグインも命令なしで取得を保ちます。プラグインが与えた効果は、`/effect give` と同じように残ります。
 
+## モブのゴール {#mob-goals}
+
+プラグインは、ゴールで動くモブの種類の AI を取得しなくても、そのゴールを変えられます。`goal_remove` でバニラのゴールを取り除く、`goal_move` で別の優先度を与える、`goal_add` で独自のゴールを追加する、の 3 つです。`goal_add` は `@goal` が代わりに呼び出します。どれも `providers` 権限が必要で、プラグインの読み込み中にしか使えません。変更はその種類のすべてのモブに適用されます。それ以降に作られるモブには最初から、すでに読み込まれているモブには次のティックから適用されます。
+
+```calx
+import calcite.{AbiError, Entity, EntitySnapshot, GOAL_PHASE_CAN_CONTINUE, GOAL_PHASE_CAN_USE, GOAL_PHASE_START, GOAL_SELECTOR_GOALS, GlobalCtx, RegionCtx, Vec3}
+import calcite.attrs.{goal, plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "homebound")
+pub struct Homebound {
+    edits: Edits
+    go_home: GoHome
+}
+
+// Zombies don't break doors, and look around before they stroll.
+pub struct Edits {}
+
+impl Part for Edits {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.goal_remove(String("minecraft:zombie"), GOAL_SELECTOR_GOALS, String("BreakDoorGoal"), -1)
+        try ctx.goal_move(String("minecraft:zombie"), GOAL_SELECTOR_GOALS, String("RandomLookAroundGoal"), 8, 6)
+    }
+}
+
+// A zombie more than 32 blocks from the middle of the world walks back, unless a goal
+// with a lower number, such as its attack at 2, holds its legs.
+@goal("minecraft:zombie", priority: 4, flags: 1)
+pub fn go_home(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool ! AbiError {
+    let far = me.x * me.x + me.z * me.z > 1024.0
+    if phase == GOAL_PHASE_CAN_USE or phase == GOAL_PHASE_CAN_CONTINUE {
+        return far
+    }
+    if phase == GOAL_PHASE_START {
+        try ctx.mob_navigate(Entity { raw: me.entity }, Vec3 { x: 0.5, y: me.y, z: 0.5 }, 1.0)
+    }
+    return false
+}
+```
+
+ゴールは、`RandomStrollGoal` のように、パッケージを除いたバニラのクラス名で指定します。種類のゴール（`GOAL_SELECTOR_GOALS`、0）かターゲットゴール（`GOAL_SELECTOR_TARGETS`、1）のうち、その種類がゴールを追加するときの優先度で指定し、-1 はすべての優先度を表します。
+
+- どのバニラのゴールにもない名前は、打ち間違いなので `not_found` を返します。
+- その種類が追加しない名前や、ある状態でしか追加しない名前も受け付けます。たとえば `BreakDoorGoal` は、ドアを壊せるゾンビだけが追加します。こうした変更は、その種類がゴールを追加する場所すべてに適用されます。武器や難易度が変わってモブがゴールを追加し直す、後からの追加にも適用されます。
+- このプラグインかほかのプラグインの以前の変更がすでに扱っているゴールを、同じ優先度で、またはどちらかが -1 で変更すると `conflict` を返します。そのため、先に読み込まれたプラグインがそのゴールを持ち続けます。1 つのゴールへの 2 つの変更が組み合わさることはありません。
+- ほかのゴールが持つ優先度へ移したゴールは、その種類がゴールを追加する順番の中で元の位置を保ちます。これはセレクターがゴールに問い合わせる順番です。同じ優先度の 2 つのゴールでは、その種類が先に追加したほうに先に問い合わせます。バニラと同じく、ゴールが動作中のゴールのコントロールを奪えるのは自分の優先度の数値のほうが小さいときだけなので、同じ優先度のゴールどうしは置き換わりません。
+
+取り除いたゴールはリストに残りますが、開始することはなく、乱数も引かないため、ほかのゴールはそのゴールがない場合と同じように動きます。変更が適用されたときに動作中のゴールは、モブの次の完全なゴールティックで、そのゴール自身の `stop` によって止まります。
+
+`@goal(target, priority:, flags:, targets:, every_tick:)` は `fn(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool` に付けます。この関数は `AbiError` で失敗してもかまいません。ゴールは種類自身のゴールの後に、0 以上の `priority` で追加されます。`flags` はゴールが取るコントロールの合計で、1 が移動、2 が視線、4 がジャンプ、8 がターゲットです。`targets: true` にするとターゲットゴールに追加します。`every_tick: true` にすると毎ティック動きます。バニラのゴールの多くは 2 ティックごとに動きます。複数のプラグインが 1 つの種類に追加したゴールは、読み込み順に並びます。
+
+ゴールのセレクターは、`"mob_ai"` の op 2 `goal` を通じて、ゴールのハンドルを対象として関数を呼び出します。`"mob_ai"` の取得は必要ありません。`phase` は次のいずれかで、`me` は呼び出し時点のモブです。
+
+| フェーズ | 値 | 呼ばれるとき | 応答 |
+| --- | --- | --- | --- |
+| `GOAL_PHASE_CAN_USE` | 0 | 動作していない間、2 ティックごとの完全なゴールティックのたびに呼ばれます。各コントロールが空いているか、より大きい数値の動作中のゴールが持っている場合に限ります。 | 開始するかどうか。 |
+| `GOAL_PHASE_CAN_CONTINUE` | 1 | 動作中、完全なゴールティックのたびに呼ばれます。 | 続けるかどうか。 |
+| `GOAL_PHASE_START` | 2 | 開始するとき。 | 読み取られません。 |
+| `GOAL_PHASE_STOP` | 3 | 止まるとき。いいえと答えた、ほかのゴールがコントロールを奪った、またはモブが乗り物に乗ったときのようにコントロールが無効になった場合です。 | 読み取られません。 |
+| `GOAL_PHASE_TICK` | 4 | 動作中、2 ティックごと、`every_tick` があれば毎ティック。 | 読み取られません。 |
+
+呼び出しはモブの番の途中にサーバーのスレッドで実行され、できることはフェーズによって異なります。
+
+- `can_use` と `can_continue` は、`sense` と同じく読み取りだけを行います。`block_get`、`blocks_read`、`world_top_y`、`entities_in_box`、`entity_snapshot`、`random_u64` が使えます。何かを変更する関数は `wrong_phase` を返します。
+- `start`、`stop`、`tick` では、さらに `mob_navigate`、`mob_stop`、`mob_look_at`、`entity_set_velocity`、`mob_set_target`、`mob_attack` でモブを動かせます。これらは `act` の命令と同じく、呼び出しが戻るときに、種類ごとに最後のものだけが適用されます。`entity_damage`、`entity_heal`、`entity_add_effect`、`entity_remove_effect` は `wrong_phase` を返します。
+- どのフェーズでも、ブロックは呼び出し時点の状態で、このティックのそれまでの番による変更を含みます。一方、`entities_in_box` とほかのモブのハンドルからは、このティックでどのエンティティも動く前のモブが見えます。`goal_remove`、`goal_move`、`goal_add` は `wrong_scope` を返し、プレイヤーを変更する関数やペイロードを送る関数は `wrong_phase` を返します。
+
+フォールトした呼び出し、時間切れになった呼び出し、エラーを返した呼び出しは、`can_use` と `can_continue` ではいいえと答え、ほかのフェーズでは何もしません。プラグインが応答できない `stop` では、ゴールが移動のコントロールを持っていればモブの経路を捨て、ターゲットのコントロールを持っていればターゲットを外します。ティックの途中で無効になったプラグインには、それ以上何も問い合わせず、次のティックまでいいえと答えたものとして扱います。次のティックでその変更は元に戻ります。取り除いたゴールは戻り、移したゴールは元の優先度に戻り、プラグイン独自のゴールは `stop` を呼ばずに取り除かれます。そのゴールが動作中だったモブは、上と同じように経路とターゲットを捨てます。`"mob_ai"` の取得で AI が置き換えられている種類は、プラグインのゴールも含めてゴールを動かしません。
+
+プラグインのゴールを持つ種類は、ゴールが各モブの番の途中でプラグインを呼び出すため、ワーカースレッドでは動かず、サーバーのスレッドだけで動きます。そのモブが多いサーバーでは、その分ティック時間がかかります。ゴールを取り除いたり移したりするだけなら、種類はワーカースレッドで動き続けます。
+
 ## プロバイダー {#providers}
 
 各プロバイダーには、必要な機能が示されています。プラグインは機能に依存する前に `has_feature` で確認できます。
@@ -134,7 +208,7 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`、1 `spawn_position`、2 `locate_structure` | ディメンションのチャンク生成（全体またはステージ単位）。[ワールド生成](worldgen.md)を参照してください。 |
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | ワールドのチャンクの保存先。[チャンクストレージ](../../../../../docs/plugins/STORAGE.md)を参照してください。 |
-| `"mob_ai"` | `providers` | 0 `sense`、1 `act` | モブの種類ごとの AI。読み取り専用のフェーズと、変更を行うフェーズに分かれます。 |
+| `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | モブの種類ごとの AI。読み取り専用のフェーズと、変更を行うフェーズに分かれます。プラグインが追加するゴールも含みます。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | モブの経路探索とノードのコスト。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然スポーンと特殊スポーン。 |
 | `"combat"` | `providers` | 0 `damage`、1 `attack_strength` | ダメージ、防具、ノックバック、攻撃力。 |

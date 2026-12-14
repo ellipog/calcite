@@ -72,7 +72,7 @@ import world.omen_spawner.{OmenDue, OminousItemSpawner}
 import world.display.{INTERACTION, ITEM_DISPLAY, MARKER, Prop, prop_type}
 import world.entity_classes.{entity_class_place, entity_type_index}
 import world.leash.{Held, Holding, Leash, lead_stack, leash_area}
-import world.goals.{Kin, TEMPT_PANDA_GROUND, TEMPT_SULFUR_SWALLOWABLE}
+import world.goals.{GoalTable, Kin, TEMPT_PANDA_GROUND, TEMPT_SULFUR_SWALLOWABLE}
 import world.inside.{Acted, PortalProcess, Rain, box_clip, Gateways}
 import world.item_entity.{ItemEntity}
 import world.item_tracker.{Sent, Tracker as ItemTracker}
@@ -1085,7 +1085,18 @@ pub struct MobSight {
     pub strikes: bool
 }
 
-fn sight_of(m: Mob) -> MobSight {
+/// Whether the mob `a` may have its turn on a worker, its chunk ticking its entities: not one
+/// riding or ridden, nor a creaking. Nor one whose AI a plugin's `mob_ai` claims, whose `act` runs
+/// on the server's thread (CAL-1568), nor one of a type plugins add goals to, whose `goal` ops do
+/// (CAL-1853); one of a type plugins only take goals out of or move stays on workers.
+pub fn worker_mob(a: Mob) -> bool {
+    if a.ai_claimed or a.asks_plugins {
+        return false
+    }
+    return a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.species != CREAKING
+}
+
+pub fn sight_of(m: Mob) -> MobSight {
     return MobSight {
         id: m.living.body.id, species: m.species, kind: m.living.kind, uuid: m.living.body.uuid,
         x: m.living.body.x, y: m.living.body.y, z: m.living.body.z,
@@ -2198,12 +2209,8 @@ impl Entities {
         let i = self.at[id]
         let row = self.stores[self.home[i]].rows[self.offset[i]] else return false
         let Entity.Mob(a) = row.value else return false
-        // A plugin's `act` for a claimed mob runs on the server's thread (CAL-1568).
-        if a.ai_claimed {
-            return false
-        }
         let pos = ChunkPos.containing(a.living.body.x, a.living.body.z)
-        return a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.species != CREAKING and blocks.ticks_entities(pos.x, pos.z)
+        return worker_mob(a) and blocks.ticks_entities(pos.x, pos.z)
     }
 
     // Resolve neighbors against the one cut, with this owner's latest rows
@@ -4402,6 +4409,28 @@ impl Entities {
         }
     }
 
+    /// Its mobs' goals edited in place between ticks as `table` says from now on, where their
+    /// types' edits are among `species`, the types whose edits plugins changed (CAL-1853),
+    /// `Mob.re_edit_goals`.
+    pub fn edit_mob_goals(mut self, table: GoalTable, species: Set<i32>) {
+        if species.is_empty() {
+            return
+        }
+        var ids = List<i32>()
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(m) = e.value else continue
+            if species.contains(m.species) { ids.push(m.living.body.id) }
+        }
+        for id in ids {
+            if let lent = self.lend_mob(id) {
+                var m = lent
+                m.re_edit_goals(table)
+                self.give_back_mob(m)
+            }
+        }
+    }
+
     /// Whether the claim of `handle` on the species `s` is the one the level holds this tick
     /// (CAL-1799).
     pub fn holds_claim(self, s: i32, handle: u64) -> bool {
@@ -4416,6 +4445,26 @@ impl Entities {
         let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
         let Entity.Mob(m) = slot.value else return false
         return m.ai_claimed
+    }
+
+    /// Whether `id` is a mob of a type plugins add goals to, whose turn may call them (CAL-1853).
+    pub fn asks_plugins(self, id: i32) -> bool {
+        if not self.at.contains(id) {
+            return false
+        }
+        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
+        let Entity.Mob(m) = slot.value else return false
+        return m.asks_plugins
+    }
+
+    /// Whether any of its mobs is of a type plugins add goals to (CAL-1853).
+    pub fn any_asks_plugins(self) -> bool {
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(m) = e.value else continue
+            if m.asks_plugins { return true }
+        }
+        return false
     }
 
     /// What the mob `id` wears and holds, in `EquipmentSlot`'s order, copied without the rest of

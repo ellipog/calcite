@@ -60,6 +60,9 @@ Uma fixação para uma dimensão tem precedência sobre a fixação `*`. Uma fix
 | `provider_call_next(provider, input)` | A saída do próximo provedor para a operação atual. | `unsupported`. |
 | `provider_call_vanilla(provider, input)` | A saída do vanilla para a operação atual. | `unsupported`. |
 | `permission_invalidate()` | Nada. Todas as respostas de permissão em cache expiram e os jogadores online recebem árvores de comandos novas. Chame-a depois que os cargos de um jogador mudarem. | `denied` a menos que este plugin seja o provedor de permissões em uso, ou quando chamada durante uma verificação de permissão. |
+| `goal_remove(target, selector, goal, priority)` | Nada. Tira uma meta das metas de um tipo de mob, como diz [Metas de mobs](#mob-goals). | `missing_capability` sem `providers`. `not_found` para um nome que nenhuma meta do vanilla tem. `unsupported` para um tipo que não seja um mob guiado por metas, como um aldeão. `bad_argument` para um seletor diferente de 0 ou 1, `*` ou um alvo que não seja um ID com namespace, ou uma prioridade menor que -1. `conflict` para uma meta que uma mudança anterior cobre. `wrong_phase` depois da carga. |
+| `goal_move(target, selector, goal, priority, to)` | Nada. Dá à meta a prioridade `to`. | Como `goal_remove`, e `bad_argument` para um `to` menor que 0. |
+| `goal_add(target, selector, priority, flags, every_tick)` | O handle da meta, o alvo das chamadas `goal` dela. `@goal` o cria por você enquanto o plugin carrega. | Como `goal_remove` sem `not_found`, e `bad_argument` para uma prioridade menor que 0 ou flags que não sejam 1, 2, 4 e 8 somados. |
 
 Ainda não estão no host: `provider_call_next`, `provider_call_vanilla`, `auth_complete`. Elas retornam `unsupported`.
 
@@ -126,6 +129,77 @@ As ordens aplicadas quando a chamada retorna seguem a ordem das últimas chamada
 
 Quando nenhum plugin reivindica mais um tipo, ou outro plugin o assume, os mobs dele largam o alvo que o plugin deu a eles no início do próximo tick; até lá, um plugin desativado durante o tick mantém sua reivindicação, sem ordens. Os efeitos que um plugin deu persistem, como `/effect give` os deixa.
 
+## Metas de mobs {#mob-goals}
+
+Um plugin pode mudar as metas de um tipo de mob guiado por metas sem assumir a IA dele: tirar uma meta do vanilla com `goal_remove`, dar outra prioridade a uma com `goal_move`, ou adicionar uma meta própria com `goal_add`, que `@goal` chama por você. Elas precisam da capacidade `providers` e só funcionam enquanto o plugin carrega. Cada uma vale para todos os mobs do tipo: os criados a partir de então, e os já carregados a partir do próximo tick.
+
+```calx
+import calcite.{AbiError, Entity, EntitySnapshot, GOAL_PHASE_CAN_CONTINUE, GOAL_PHASE_CAN_USE, GOAL_PHASE_START, GOAL_SELECTOR_GOALS, GlobalCtx, RegionCtx, Vec3}
+import calcite.attrs.{goal, plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "homebound")
+pub struct Homebound {
+    edits: Edits
+    go_home: GoHome
+}
+
+// Zombies don't break doors, and look around before they stroll.
+pub struct Edits {}
+
+impl Part for Edits {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.goal_remove(String("minecraft:zombie"), GOAL_SELECTOR_GOALS, String("BreakDoorGoal"), -1)
+        try ctx.goal_move(String("minecraft:zombie"), GOAL_SELECTOR_GOALS, String("RandomLookAroundGoal"), 8, 6)
+    }
+}
+
+// A zombie more than 32 blocks from the middle of the world walks back, unless a goal
+// with a lower number, such as its attack at 2, holds its legs.
+@goal("minecraft:zombie", priority: 4, flags: 1)
+pub fn go_home(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool ! AbiError {
+    let far = me.x * me.x + me.z * me.z > 1024.0
+    if phase == GOAL_PHASE_CAN_USE or phase == GOAL_PHASE_CAN_CONTINUE {
+        return far
+    }
+    if phase == GOAL_PHASE_START {
+        try ctx.mob_navigate(Entity { raw: me.entity }, Vec3 { x: 0.5, y: me.y, z: 0.5 }, 1.0)
+    }
+    return false
+}
+```
+
+As metas são nomeadas pelo nome de classe do vanilla sem o pacote, como `RandomStrollGoal`, nas metas do tipo (`GOAL_SELECTOR_GOALS`, 0) ou nas metas de alvo dele (`GOAL_SELECTOR_TARGETS`, 1), com a prioridade com que o tipo as adiciona, ou -1 para todas as prioridades.
+
+- Um nome que nenhuma meta do vanilla tem retorna `not_found`, porque é um erro de digitação.
+- Um nome que o tipo não adiciona, ou só adiciona em alguns estados, como `BreakDoorGoal`, que um zumbi só adiciona quando pode quebrar portas, é aceito. Ele vale onde quer que o tipo adicione a meta, inclusive mais tarde, quando uma arma ou a dificuldade muda e o mob adiciona a meta de novo.
+- Uma mudança de uma meta que uma mudança anterior já cobre, deste plugin ou de outro, com a mesma prioridade ou com uma das duas em -1, retorna `conflict`, então o plugin que carregou primeiro fica com a meta. Duas mudanças de uma mesma meta nunca se combinam.
+- Uma meta movida para uma prioridade que outra meta tem mantém o lugar dela na ordem em que o tipo adiciona suas metas, que é a ordem em que o seletor as consulta: de duas metas com a mesma prioridade, a que o tipo adiciona primeiro é consultada primeiro. Como no vanilla, uma meta só toma os controles de uma meta em execução quando o número de prioridade dela é menor, então metas de prioridade igual não substituem uma à outra.
+
+Uma meta tirada continua na lista mas nunca começa, e não tira valores aleatórios, então as outras metas rodam como rodariam sem ela. Uma que está em execução quando a mudança vale para no próximo tick completo de metas do mob, pelo próprio `stop`.
+
+`@goal(target, priority:, flags:, targets:, every_tick:)` vai em `fn(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool`, que também pode falhar com `AbiError`. Ele adiciona a meta depois das do tipo, com `priority`, 0 ou mais. `flags` são os controles que ela toma, somados: 1 movimento, 2 olhar, 4 pulo, 8 alvo. `targets: true` a adiciona às metas de alvo. `every_tick: true` a roda a cada tick, enquanto a maioria das metas do vanilla roda a cada dois ticks. As metas que vários plugins adicionam a um tipo vêm na ordem de carga.
+
+O seletor da meta chama a função pela op 2 de `"mob_ai"`, `goal`, com o handle da meta como alvo. Não é preciso reivindicar `"mob_ai"`. `phase` é uma destas, e `me` é o mob como está na chamada:
+
+| Fase | Valor | Consultada | Resposta |
+| --- | --- | --- | --- |
+| `GOAL_PHASE_CAN_USE` | 0 | A cada tick completo de metas, a cada dois ticks, enquanto ela não está em execução e cada um dos controles dela está livre ou com uma meta em execução de número maior. | Se ela começa. |
+| `GOAL_PHASE_CAN_CONTINUE` | 1 | A cada tick completo de metas enquanto ela está em execução. | Se ela continua. |
+| `GOAL_PHASE_START` | 2 | Quando ela começa. | Não é lida. |
+| `GOAL_PHASE_STOP` | 3 | Quando ela para: ela disse que não, outra meta tomou os controles dela, ou os controles dela foram desativados, como quando o mob está montado. | Não é lida. |
+| `GOAL_PHASE_TICK` | 4 | Enquanto ela está em execução, a cada dois ticks, ou a cada tick com `every_tick`. | Não é lida. |
+
+As chamadas rodam na thread do servidor no meio do turno do mob, e o que podem fazer depende da fase:
+
+- `can_use` e `can_continue` só leem, como `sense`. `block_get`, `blocks_read`, `world_top_y`, `entities_in_box`, `entity_snapshot` e `random_u64` funcionam. Funções que mudam algo retornam `wrong_phase`.
+- `start`, `stop` e `tick` também podem conduzir o mob com `mob_navigate`, `mob_stop`, `mob_look_at`, `entity_set_velocity`, `mob_set_target` e `mob_attack`. Elas se aplicam quando a chamada retorna, só a última de cada tipo, como as ordens de um `act`. `entity_damage`, `entity_heal`, `entity_add_effect` e `entity_remove_effect` retornam `wrong_phase`.
+- Em todas as fases, os blocos são lidos como estão na chamada, com o que os turnos anteriores deste tick mudaram, enquanto `entities_in_box` e os handles de outros mobs veem os mobs como estavam antes de qualquer entidade se mover neste tick. `goal_remove`, `goal_move` e `goal_add` retornam `wrong_scope`, e funções que mudam jogadores ou enviam payloads retornam `wrong_phase`.
+
+Uma chamada que falha, fica sem tempo ou retorna um erro responde não em `can_use` e `can_continue`, e não faz nada nas outras fases. Um `stop` que o plugin dela não consegue responder larga o caminho do mob onde a meta tem o controle de movimento, e o alvo dele onde ela tem o controle de alvo. Um plugin desativado durante um tick não é mais consultado e responde não até o próximo tick. Então as mudanças dele são desfeitas: as metas tiradas voltam, as movidas voltam às suas prioridades, e as metas próprias dele são retiradas sem uma chamada a `stop`, e um mob em que uma estava em execução larga o caminho e o alvo como acima. Um tipo cuja IA uma reivindicação de `"mob_ai"` substitui não roda metas, nem as de plugins.
+
+Um tipo com uma meta de plugin só roda na thread do servidor, nunca em threads de trabalho, porque as metas dele chamam o plugin no meio do turno de cada mob. Isso custa algum tempo de tick a um servidor com muitos desses mobs. Tirar ou mover metas não tira um tipo das threads de trabalho.
+
 ## Provedores {#providers}
 
 Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recurso com `has_feature` antes de depender dele.
@@ -134,7 +208,7 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure` | A geração de chunks de uma dimensão, inteira ou por estágio. Veja [Geração de mundo](worldgen.md). |
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Onde os chunks de um mundo são guardados. Veja [armazenamento de chunks](../../../../../docs/plugins/STORAGE.md). |
-| `"mob_ai"` | `providers` | 0 `sense`, 1 `act` | A IA de um tipo de mob, em uma fase somente leitura e uma fase de alteração. |
+| `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A IA de um tipo de mob, em uma fase somente leitura e uma fase de alteração, e as metas que os plugins adicionam. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Buscas de caminho e custos de nós para mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Spawners naturais e especiais. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength` | Dano, armadura, knockback e força de ataque. |

@@ -1,0 +1,742 @@
+/// Plugins' goal edits in a running server (CAL-1853): what an edit returns, each loaded mob's goals
+/// as a plugin's edits come and go, entry for entry, what each phase of a plugin goal answers or
+/// does when its call ends early, every way a call ends leaving the mob's turn and the server as
+/// they were, a goal taken out against one its type never added, and goal calls replayed.
+module test.plugin_goals
+
+import plugin.abi_v1.{STATUS_CONFLICT}
+import plugin.isolation.{FaultKind}
+import plugin.loader.{Notice, PluginHost}
+import plugin.notices.{why}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.network.{Network}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe, which}
+import test.plugin_mob_ai.{build_goals, faults_of, logs_of, mob_host, mob_server, recorded_scene, replayed_scene, same_lines, tagged_id, ticks_of}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, stopped}
+import world.goal_names.{edit_name}
+import world.goals.{FLAG_MOVED, FLAG_REMOVED, GoalSelector}
+import world.mob.{species_named}
+
+// The block whose z is this plus a goal phase ends that phase's calls; the halt block, set, makes
+// the goals plugin's goal answer no.
+const TRIGGER_Z: i32 = -8
+const HALT_Z: i32 = -2
+// The goal phases, as `GoalPhase` numbers them.
+const CAN_USE: i32 = 0
+const CAN_CONTINUE: i32 = 1
+const START: i32 = 2
+const STOP: i32 = 3
+const TICK: i32 = 4
+// The controls the goals plugin's goal takes: move and look.
+const MOVE_LOOK: u32 = 3
+// What the zombie's goal call that returns an error faults with.
+const FAILED: str = "mob_ai.goal returned -1 (bad_argument)"
+
+// A goal as a listing shows it: its priority, its edit name, and its controls with the edit marks.
+type Entry = (i32, String, u32)
+
+// The plugin host of the plugins in `folder` under `plugins`, named `name`, `tick_ms` a tick,
+// faulting a plugin out after `fault_limit` faults, on Wasmtime with `wasm`, bound to vanilla's
+// registries as a server binds them, with what it said loading them.
+fn host_of(v: Vanilla, dir: String, plugins: String, folder: str, name: String, tick_ms: i32, fault_limit: i32, wasm: bool) -> (PluginHost, List<Notice>) {
+    var host = mob_host(dir, join(plugins, String(folder)), name.copy(), tick_ms, fault_limit, false, false, wasm)
+    host.bind_registries(v.registries.copy())
+    let notices = host.take_notices()
+    for n in notices {
+        if let Notice.Refused(id, problem) = n { panic("{name}: {id}: {why(problem, Locale.En)}") }
+    }
+    return (host, notices)
+}
+
+// A server on vanilla's flat world at night with the plugins of `host`, if any, its spawn chunks
+// forced, 20 ticks in.
+fn rig_of(v: Vanilla, dir: String, name: String, host: own PluginHost?) -> Rig {
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir, "world-{name}"))
+    if let h = host { server.install_plugins(h) }
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31", "execute in minecraft:the_nether run forceload add 0 0"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    return rig
+}
+
+// What the plugin host said since it was last asked.
+fn heard(rig: mut Rig) -> List<Notice> {
+    if let d = mut rig.server.driver { return d.host.take_notices() }
+    return List<Notice>()
+}
+
+// The calls the plugin `id` has had.
+fn calls_of(rig: Rig, id: str) -> u64 {
+    if let d = rig.server.driver {
+        for p in d.host.plugins {
+            if p.manifest.id == id { return p.guard.calls }
+        }
+    }
+    return 0
+}
+
+// No level holds a goal caller or a mob's turn between ticks, and the end of a level's entities
+// never had to clear one: every turn's own end did.
+fn turns_ended(server: Network, what: String) {
+    for d in 0usize..3 {
+        let (set, lent, left) = server.goal_turns_for_test(d)
+        assert(not set and lent == 0 and left == 0, "{what}: level {d} holds a goal caller {set}, {lent} turns lent, {left} cleared at its end")
+    }
+}
+
+// Each line without its first word, the mob the goals plugin logged it of.
+fn bare(lines: List<String>) -> List<String> {
+    var out = List<String>()
+    for line in lines {
+        let at = line.find(" ") else panic("a log line with one word: {line}")
+        out.push(line[at + 1..].copy())
+    }
+    return out
+}
+
+// The goals of `g` of a mob of the kind `species` in their order, taken out ones too.
+fn entries(species: i32, g: GoalSelector) -> List<Entry> {
+    var out = List<Entry>()
+    for (priority, flags, held) in g.entries_for_test() {
+        let name = if let goal = held { String(edit_name(species, goal)) } else { String("-") }
+        out.push((priority, name, flags))
+    }
+    return out
+}
+
+// The goals and target goals of the overworld's mob `id`, of the kind `species`.
+fn listed(server: mut Network, species: i32, id: i32) -> (List<Entry>, List<Entry>) {
+    let (goals, targets, _) = server.mob_goals_for_test(0, id)
+    return (entries(species, goals), entries(species, targets))
+}
+
+fn same_entries(got: List<Entry>, want: List<Entry>, what: String) {
+    assert(got.len() == want.len(), "{what}: {got.len()} goals, not {want.len()}: {got} against {want}")
+    for i in 0..got.len() {
+        assert(got[i] == want[i], "{what}: goal {i} is {got[i]}, not {want[i]}")
+    }
+}
+
+// `plain` with the goal `name` at `priority`, or at each for -1, marked as taken out.
+fn taken(plain: List<Entry>, name: str, priority: i32) -> List<Entry> {
+    var out = List<Entry>()
+    var hits = 0
+    for (p, n, f) in plain {
+        if n == name and (priority == -1 or p == priority) {
+            hits += 1
+            out.push((p, n.copy(), f | FLAG_REMOVED))
+        } else {
+            out.push((p, n.copy(), f))
+        }
+    }
+    assert(hits > 0, "no {name} at {priority} to take out: {plain}")
+    return out
+}
+
+// `plain` with the goal `name` at `priority` moved to `to`, marked as moved.
+fn moved(plain: List<Entry>, name: str, priority: i32, to: i32) -> List<Entry> {
+    var out = List<Entry>()
+    var hits = 0
+    for (p, n, f) in plain {
+        if n == name and p == priority {
+            hits += 1
+            out.push((to, n.copy(), f | FLAG_MOVED))
+        } else {
+            out.push((p, n.copy(), f))
+        }
+    }
+    assert(hits > 0, "no {name} at {priority} to move: {plain}")
+    return out
+}
+
+// The overworld's mob `id`'s plugin goals: whether each runs.
+fn plugin_running(server: mut Network, id: i32) -> List<bool> {
+    let (goals, _, _) = server.mob_goals_for_test(0, id)
+    var out = List<bool>()
+    for (_, _, running, _) in goals.plugin_entries() {
+        out.push(running)
+    }
+    return out
+}
+
+// Whether the overworld's mob `id` has a path, and whether one of its strolls runs, which may have
+// given it one.
+fn pathing(server: mut Network, species: i32, id: i32) -> (bool, bool) {
+    let (goals, _, navigating) = server.mob_goals_for_test(0, id)
+    var strolling = false
+    let all = goals.entries_for_test()
+    for i in 0..all.len() {
+        let (_, _, held) = all[i]
+        if let goal = held {
+            if edit_name(species, goal).contains("Stroll") and goals.running(i) { strolling = true }
+        }
+    }
+    return (navigating, strolling)
+}
+
+// One plugin's goal edit beside another's of the same goal: the one loaded second gets `conflict`
+// for it and keeps its other edits; the table has each goal once.
+fn rivals(v: Vanilla, dir: String, plugins: String) {
+    let (host, notices) = host_of(v, dir, plugins, "goal-rivals", String("goal-rivals"), 5000, 5, false)
+    var order = List<String>()
+    for p in host.plugins {
+        assert(p.enabled, "{p.manifest.id} isn't enabled")
+        order.push(p.manifest.id.copy())
+    }
+    assert(order.len() == 2, "the rivals loaded: {order}")
+    let goals_first = order[0] == "goals"
+    let (first, second) = if goals_first { (0, STATUS_CONFLICT) } else { (STATUS_CONFLICT, 0) }
+    same_lines(logs_of(notices, "goals"), ["remove RandomLookAroundGoal {first}"], "the goals plugin's edit, loaded first {goals_first}")
+    same_lines(logs_of(notices, "remover"), [String("remove ZombieAttackGoal 0"), "remove RandomLookAroundGoal {second}"], "the remover's edits, loaded first {not goals_first}")
+    let table = host.goal_table()
+    let zombie = species_named(String("minecraft:zombie"))!
+    var removed = List<String>()
+    if let e = table.goals.find(zombie) {
+        for r in e.value.removals {
+            removed.push(r.name.copy())
+        }
+    }
+    removed.sort()
+    let want: List<String> = [String("RandomLookAroundGoal"), String("WaterAvoidingRandomStrollGoal"), String("ZombieAttackGoal")]
+    assert(removed == want, "the zombie's goals taken out: {removed}")
+    var h = host
+    h.shutdown()
+    assert(h.goal_table().is_empty(), "goal edits outlived the shutdown")
+}
+
+// Mobs vanilla made, then the goals plugin enabled: from the next tick each mob has its edits, in
+// place, and its plugin goal last; then a goal tick's call faults the plugin out in the middle of
+// a pass. That pass changes no mob's goals, and asks the disabled plugin nothing more; the next
+// tick each mob has its goals back as its type added them, entry for entry, with the plugin's goal
+// taken out without a call, and its path dropped.
+fn edited(v: Vanilla, dir: String, plugins: String) {
+    var rig = rig_of(v, dir.copy(), String("edited"), none)
+    let mobs: List<(str, str)> = [("zombie", "2.5 -60 2.5"), ("husk", "2.5 -60 6.5"), ("stray", "-3.5 -60 2.5"), ("skeleton", "-3.5 -60 6.5"), ("spider", "2.5 -60 10.5")]
+    for (kind, at) in mobs {
+        rig.console("summon {kind} {at} \{PersistenceRequired:1b,Tags:[\"{kind}\"]\}")
+    }
+    rig.console(String(#"summon pig 12.5 -60 12.5 {NoAI:1b,Tags:["pig"]}"#))
+    // On the ground before their plugin goals start, as a mob in the air finds no path,
+    // `canUpdatePath`.
+    for _ in 0..5 {
+        rig.tick()
+    }
+    var ids = List<i32>()
+    var kinds = List<i32>()
+    var plain = List<(List<Entry>, List<Entry>)>()
+    for (kind, _) in mobs {
+        let id = tagged_id(rig.server, kind)
+        assert(id >= 0, "no {kind}")
+        let s = species_named("minecraft:{kind}")!
+        ids.push(id)
+        kinds.push(s)
+        plain.push(listed(mut rig.server, s, id))
+    }
+    let (host, _) = host_of(v, dir, plugins, "goals", String("edited"), 5000, 1, false)
+    rig.server.install_plugins(host)
+    rig.tick()
+    var edits = List<(List<Entry>, List<Entry>)>()
+    for i in 0..mobs.len() {
+        let (plain_goals, plain_targets) = plain[i].copy()
+        var goals = plain_goals
+        var targets = plain_targets
+        if i == 0 {
+            goals = taken(goals, "RandomLookAroundGoal", -1)
+            goals = taken(goals, "WaterAvoidingRandomStrollGoal", 7)
+            goals = moved(goals, "LookAtPlayerGoal", 8, 1)
+            targets = taken(targets, "HurtByTargetGoal", -1)
+        }
+        goals.push((if i == 0 { 5 } else { 1 }, String("PluginGoal"), MOVE_LOOK))
+        let (got_goals, got_targets) = listed(mut rig.server, kinds[i], ids[i])
+        same_entries(got_goals, goals.copy(), "the {mobs[i].0}'s goals edited")
+        same_entries(got_targets, targets.copy(), "the {mobs[i].0}'s target goals edited")
+        edits.push((goals, targets))
+    }
+    for _ in 0..4 {
+        rig.tick()
+        turns_ended(rig.server, String("edited"))
+    }
+    let early = faults_of(heard(mut rig), "goals")
+    assert(early.is_empty(), "the goals plugin faulted early: {early}")
+    var going = List<String>()
+    var all_going = true
+    for i in 0..mobs.len() {
+        let running = plugin_running(mut rig.server, ids[i])
+        let (navigating, strolling) = pathing(mut rig.server, kinds[i], ids[i])
+        going.push("{mobs[i].0} {ids[i]} runs {running} path {navigating} stroll {strolling}")
+        if running != [true] or not navigating { all_going = false }
+    }
+    assert(all_going, "the plugin goals: {going}")
+    rig.console("setblock -8 -60 {TRIGGER_Z + TICK} minecraft:stone")
+    rig.tick()
+    rig.console("setblock -8 -60 {TRIGGER_Z + TICK} minecraft:air")
+    turns_ended(rig.server, String("edited, the fault's tick"))
+    let fault = heard(mut rig)
+    var disabled = 0
+    for n in fault {
+        if let Notice.Faulted(f) = n {
+            if f.disabled { disabled += 1 }
+        }
+    }
+    let faults = faults_of(fault, "goals")
+    assert(faults == [String(FAILED)] and disabled == 1, "the goal tick that faulted the plugin out: {faults}, {disabled} disabled")
+    let calls = calls_of(rig, "goals")
+    // The pass the fault ended in changed no mob's goals.
+    for i in 0..mobs.len() {
+        let (goals, targets) = edits[i].copy()
+        let (got_goals, got_targets) = listed(mut rig.server, kinds[i], ids[i])
+        same_entries(got_goals, goals, "the {mobs[i].0}'s goals in the tick its plugin was disabled")
+        same_entries(got_targets, targets, "the {mobs[i].0}'s target goals in the tick its plugin was disabled")
+    }
+    rig.tick()
+    turns_ended(rig.server, String("edited, the tick after the fault"))
+    for i in 0..mobs.len() {
+        let (plain_goals, plain_targets) = plain[i].copy()
+        let (got_goals, got_targets) = listed(mut rig.server, kinds[i], ids[i])
+        same_entries(got_goals, plain_goals, "the {mobs[i].0}'s goals after its plugin was disabled")
+        same_entries(got_targets, plain_targets, "the {mobs[i].0}'s target goals after its plugin was disabled")
+        let (navigating, strolling) = pathing(mut rig.server, kinds[i], ids[i])
+        assert(not navigating or strolling, "the {mobs[i].0} kept the path its plugin's goal gave it")
+    }
+    var ticks = List<i32>()
+    for (kind, _) in mobs {
+        ticks.push(ticks_of(rig.server, kind))
+    }
+    for t in 0..5 {
+        rig.tick()
+        turns_ended(rig.server, "edited, tick {t} after its plugin was disabled")
+        for i in 0..ids.len() {
+            let now = ticks_of(rig.server, mobs[i].0)
+            assert(now == ticks[i] + 1, "the {mobs[i].0} went from {ticks[i]} ticks to {now}")
+            ticks[i] = now
+        }
+    }
+    let after = heard(mut rig)
+    let said = logs_of(after, "goals")
+    assert(calls_of(rig, "goals") == calls and said.is_empty(), "the disabled plugin was called {calls_of(rig, "goals") - calls} times more, logging {said}")
+    stopped(mut rig)
+}
+
+// What a phase scene came to: what the goals plugin logged in each step, without the tick calls,
+// how many tick calls each had, and the zombie's trace lines.
+struct Phased {
+    steps: List<List<String>>
+    ticked: List<i32>
+    zombie: List<String>
+}
+
+// Sets the blocks at `set` in z, ticks twice, one of them the zombie's full goal tick, and sets
+// them back: what the goals plugin logged but its tick calls, those calls, and its faults.
+fn step(rig: mut Rig, set: List<i32>, what: String) -> (List<String>, i32, List<String>) {
+    for z in set {
+        rig.console("setblock -8 -60 {z} minecraft:stone")
+    }
+    for _ in 0..2 {
+        rig.tick()
+        turns_ended(rig.server, what.copy())
+    }
+    for z in set {
+        rig.console("setblock -8 -60 {z} minecraft:air")
+    }
+    let notices = heard(mut rig)
+    var lines = List<String>()
+    var ticked = 0
+    for line in bare(logs_of(notices, "goals")) {
+        if line == "tick" {
+            ticked += 1
+        } else {
+            lines.push(line.copy())
+        }
+    }
+    return (lines, ticked, faults_of(notices, "goals"))
+}
+
+// The zombie with the goals plugin's goal, beside pigs, on `threads` workers, natively or on
+// Wasmtime with `wasm`, has each phase's call end early in turn, each returning an error, then
+// runs normally. A `can_use` or `can_continue` that ends early answers no; a `start`, `stop` or
+// `tick` that does does nothing, a `stop` dropping the path its goal holds.
+fn phase_scene(v: Vanilla, dir: String, plugins: String, wasm: bool, threads: usize) -> Phased {
+    let original = unsafe { workers() }
+    set_workers(threads)
+    let runtime = if wasm { "wasm" } else { "native" }
+    let name = "phases-{runtime}-{threads}"
+    let (host, _) = host_of(v, dir.copy(), plugins, if wasm { "goals-wasm" } else { "goals" }, name.copy(), 5000, 1000, wasm)
+    var rig = rig_of(v, dir, name.copy(), some(host))
+    for z in 0..6 {
+        rig.console("summon pig 12.5 -60 {z * 2}.5")
+    }
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
+    let zombie = tagged_id(rig.server, "zombie")
+    let species = species_named(String("minecraft:zombie"))!
+    // On the ground before its goal starts, as a mob in the air finds no path, `canUpdatePath`:
+    // its `can_use` fails till then.
+    rig.console("setblock -8 -60 {TRIGGER_Z + CAN_USE} minecraft:stone")
+    for _ in 0..5 {
+        rig.tick()
+    }
+    rig.console("setblock -8 -60 {TRIGGER_Z + CAN_USE} minecraft:air")
+    _ = heard(mut rig)
+    var steps = List<List<String>>()
+    var ticked = List<i32>()
+    // Each step: the blocks it sets, what the plugin logs, whether a fault comes of it, and then
+    // whether the goal runs and the zombie has a path.
+    let script: List<(List<i32>, List<str>, i32, bool, bool)> = [
+        ([TRIGGER_Z + CAN_USE], [], 1, false, false),
+        ([], ["can_use true", "start"], 0, true, true),
+        ([TRIGGER_Z + TICK], ["can_continue true"], 2, true, true),
+        ([TRIGGER_Z + CAN_CONTINUE], ["stop", "can_use true", "start"], 1, true, true),
+        ([HALT_Z, TRIGGER_Z + STOP], ["can_continue false", "can_use false"], 1, false, false),
+        ([], ["can_use true", "start"], 0, true, true),
+        ([HALT_Z], ["can_continue false", "stop", "can_use false"], 0, false, false),
+        ([TRIGGER_Z + START], ["can_use true"], 1, true, false),
+        ([], ["can_continue true"], 0, true, false),
+    ]
+    for n in 0..script.len() {
+        let (set, want, faults, runs, path) = script[n].copy()
+        let what = "{name}, step {n}"
+        let (lines, ticks, got) = step(mut rig, set, what.copy())
+        var expected = List<String>()
+        for w in want {
+            expected.push(String(w))
+        }
+        same_lines(lines.copy(), expected, "{what}: the plugin's calls")
+        assert(i32.wrap(got.len()) == faults, "{what}: faults {got}")
+        for f in got {
+            assert(f == FAILED, "{what}: fault {f}")
+        }
+        let running = plugin_running(mut rig.server, zombie)
+        let (navigating, _) = pathing(mut rig.server, species, zombie)
+        assert(running == [runs] and navigating == path, "{what}: the goal runs {running}, with a path {navigating}")
+        steps.push(lines)
+        ticked.push(ticks)
+    }
+    var trace = List<String>()
+    for line in rig.server.take_trace().split("\n") {
+        let words = line.split_whitespace()
+        if words.len() < 2 or i64.parse(words[0].copy()) == none { continue }
+        if words[1] == "{zombie}" { trace.push(line.copy()) }
+    }
+    stopped(mut rig)
+    set_workers(original)
+    return Phased { steps: steps, ticked: ticked, zombie: trace }
+}
+
+// Each phase's results, natively on one worker and on four, and on Wasmtime where it was built,
+// all alike.
+fn phases(v: Vanilla, dir: String, plugins: String, runtimes: List<bool>) {
+    let first = phase_scene(v, dir.copy(), plugins.copy(), false, 1)
+    for (wasm, threads) in [(false, 4usize), (true, 1usize)] {
+        if wasm and not runtimes.contains(true) { continue }
+        let other = phase_scene(v, dir.copy(), plugins.copy(), wasm, threads)
+        let what = "wasm {wasm} on {threads} workers"
+        assert(other.steps == first.steps and other.ticked == first.ticked, "{what}: {other.steps} {other.ticked} against {first.steps} {first.ticked}")
+        same_lines(first.zombie.copy(), other.zombie, "{what}: the zombie")
+    }
+}
+
+// How a goal call ends, for `endings`: the mob whose call it is, the budget a tick and the fault
+// limit its scene runs with, and the kind of fault it ends in natively and on Wasmtime.
+struct Ending {
+    mob: str
+    tick_ms: i32
+    fault_limit: i32
+    native: FaultKind
+    wasm: FaultKind
+}
+
+// The goals plugin's goal tick of `e`'s mob, beside a pig, ending as `e` says after it reads a
+// block, natively or on Wasmtime with `wasm`. Each tick from then on, the mob and the pig tick, no
+// level holds a goal caller or a turn, and the mob's goal calls go on unless the plugin was
+// disabled or Wasmtime's instance is unusable; a disabled plugin's goal is taken out.
+fn ending_scene(v: Vanilla, dir: String, plugins: String, e: Ending, wasm: bool) {
+    let runtime = if wasm { "wasm" } else { "native" }
+    let name = "goal-end-{e.mob}-{runtime}"
+    let (host, _) = host_of(v, dir.copy(), plugins, if wasm { "goals-wasm" } else { "goals" }, name.copy(), e.tick_ms, e.fault_limit, wasm)
+    var rig = rig_of(v, dir, name.copy(), some(host))
+    rig.console("summon {e.mob} 2.5 -60 2.5 \{PersistenceRequired:1b,Tags:[\"claimed\"]\}")
+    rig.console(String(#"summon pig 10.5 -60 10.5 {NoAI:1b,Tags:["pig"]}"#))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let id = tagged_id(rig.server, "claimed")
+    let running = plugin_running(mut rig.server, id)
+    let early = faults_of(heard(mut rig), "goals")
+    assert(running == [true] and early.is_empty(), "{name}: the goal runs {running}, faults {early}")
+    var mob = ticks_of(rig.server, "claimed")
+    var pig = ticks_of(rig.server, "pig")
+    var notices = List<Notice>()
+    rig.console("setblock -8 -60 {TRIGGER_Z + TICK} minecraft:stone")
+    for t in 0..12 {
+        if t == 2 { rig.console("setblock -8 -60 {TRIGGER_Z + TICK} minecraft:air") }
+        if t == 2 { notices = heard(mut rig) }
+        rig.tick()
+        turns_ended(rig.server, "{name}, tick {t}")
+        let (m, p) = (ticks_of(rig.server, "claimed"), ticks_of(rig.server, "pig"))
+        assert(m == mob + 1 and p == pig + 1, "{name}: tick {t}, the mob went from {mob} ticks to {m} and the pig from {pig} to {p}")
+        mob = m
+        pig = p
+    }
+    let after = heard(mut rig)
+    let left = plugin_running(mut rig.server, id)
+    stopped(mut rig)
+    var kinds = List<FaultKind>()
+    var disabled = false
+    for n in notices {
+        if let Notice.Faulted(f) = n {
+            if f.plugin != "goals" { continue }
+            kinds.push(f.kind)
+            if f.disabled { disabled = true }
+        }
+    }
+    let expected = if wasm { e.wasm } else { e.native }
+    let lines = logs_of(after, "goals")
+    let what = "{name}: faults {faults_of(notices, "goals")}, disabled {disabled}, then {lines.len()} calls logged and faults {faults_of(after, "goals")}"
+    assert(not kinds.is_empty() and kinds[0] == expected, "{what}: not {expected.name()} first")
+    if e.fault_limit == 1 {
+        // Disabled by its first fault, it's asked nothing more, and its goal is gone.
+        assert(disabled and kinds.len() == 1 and lines.is_empty() and left.is_empty(), what)
+    } else if wasm and expected != FaultKind.Failed {
+        // Wasmtime's instance is unusable till the plugin is reloaded: each call after faults.
+        assert(not disabled and lines.is_empty() and not faults_of(after, "goals").is_empty(), what)
+    } else {
+        // Its calls go on.
+        assert(not disabled and not lines.is_empty() and faults_of(after, "goals").is_empty() and left == [true], what)
+    }
+}
+
+// A goal call that returns an error, panics, runs out of fuel, runs out of time, or disables the
+// plugin, natively and on Wasmtime with `wasm` in `runtimes`. Wasmtime reports running out of
+// time as running out of fuel.
+fn endings(v: Vanilla, dir: String, plugins: String, runtimes: List<bool>) {
+    let all: List<Ending> = [
+        Ending { mob: "zombie", tick_ms: 5000, fault_limit: 1000, native: FaultKind.Failed, wasm: FaultKind.Failed },
+        Ending { mob: "husk", tick_ms: 5000, fault_limit: 1000, native: FaultKind.Panicked, wasm: FaultKind.Panicked },
+        Ending { mob: "stray", tick_ms: 50, fault_limit: 1000, native: FaultKind.OutOfFuel, wasm: FaultKind.OutOfFuel },
+        Ending { mob: "skeleton", tick_ms: 50, fault_limit: 1000, native: FaultKind.OverBudget, wasm: FaultKind.OutOfFuel },
+        Ending { mob: "spider", tick_ms: 5000, fault_limit: 1, native: FaultKind.Failed, wasm: FaultKind.Failed },
+    ]
+    for wasm in runtimes {
+        for e in all {
+            ending_scene(v, dir.copy(), plugins.copy(), e, wasm)
+        }
+    }
+}
+
+// The level `d`'s entity tagged `tag`, -1 where there's none.
+fn tagged_in(server: Network, d: usize, tag: str) -> i32 {
+    for (p, _, _, _, _) in server.entity_turns(d) {
+        if not p.tags.is_empty() and p.tags[0] == tag { return p.id }
+    }
+    return -1
+}
+
+// A mob with a plugin goal killed, whose body goes in its own turn, and one walking on its goal
+// into a nether portal, leaving the overworld in its own turn: neither leaves a goal caller or a
+// turn on any level.
+fn turns(v: Vanilla, dir: String, plugins: String) {
+    let (host, _) = host_of(v, dir.copy(), plugins, "goals", String("goal-turns"), 5000, 1000, false)
+    var rig = rig_of(v, dir, String("goal-turns"), some(host))
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
+    rig.console(String(#"summon husk -3.5 -60 8.5 {PersistenceRequired:1b,Tags:["husk"]}"#))
+    for t in 0..4 {
+        rig.tick()
+        turns_ended(rig.server, "turns, tick {t}")
+    }
+    let husk = tagged_id(rig.server, "husk")
+    assert(plugin_running(mut rig.server, husk) == [true], "the husk's goal isn't running")
+    rig.console(String("kill @e[tag=husk]"))
+    var portal = false
+    for t in 0..60 {
+        if not portal {
+            for (p, _, _, _, _) in rig.server.entity_turns(0) {
+                if not p.tags.is_empty() and p.tags[0] == "zombie" {
+                    rig.console("setblock {i32.saturate(p.x.floor())} -60 {i32.saturate(p.z.floor())} minecraft:nether_portal")
+                    portal = true
+                }
+            }
+        }
+        rig.tick()
+        turns_ended(rig.server, "turns, tick {t} after the kill")
+    }
+    let (gone, away, there) = (tagged_in(rig.server, 0, "husk"), tagged_in(rig.server, 0, "zombie"), tagged_in(rig.server, 1, "zombie"))
+    let faults = faults_of(heard(mut rig), "goals")
+    stopped(mut rig)
+    assert(gone < 0 and away < 0 and there >= 0, "the husk's body is {gone}, the zombie {away} in the overworld and {there} in the nether")
+    assert(faults.is_empty(), "turns: the goals plugin faulted: {faults}")
+}
+
+// The trace lines of the overworld's entity `id`.
+fn traced(trace: String, id: i32) -> List<String> {
+    var out = List<String>()
+    for line in trace.split("\n") {
+        let words = line.split_whitespace()
+        if words.len() < 2 or i64.parse(words[0].copy()) == none { continue }
+        if words[1] == "{id}" { out.push(line.copy()) }
+    }
+    return out
+}
+
+// What a parity scene came to: the zombie's, the villager's and the pig's trace lines, and the
+// levels' draws.
+struct Parity {
+    zombie: List<String>
+    villager: List<String>
+    pig: List<String>
+    tape: String
+}
+
+// A zombie after a villager that can't move, beside a pig: with the remover's edits with
+// `removed`, or with the same goals deleted from the zombie's with `deleted`, or neither.
+fn parity_scene(v: Vanilla, dir: String, plugins: String, name: str, removed: bool, deleted: bool) -> Parity {
+    var host: PluginHost? = none
+    if removed {
+        let (h, _) = host_of(v, dir.copy(), plugins, "remover", String(name), 5000, 1000, false)
+        host = some(h)
+    }
+    var rig = rig_of(v, dir, String(name), host)
+    rig.console(String(#"summon villager 8.5 -60 2.5 {NoAI:1b,Tags:["villager"]}"#))
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
+    rig.console(String(#"summon pig 4.5 -60 10.5 {Tags:["pig"]}"#))
+    let (zombie, villager, pig) = (tagged_id(rig.server, "zombie"), tagged_id(rig.server, "villager"), tagged_id(rig.server, "pig"))
+    if deleted {
+        for goal in ["ZombieAttackGoal", "RandomLookAroundGoal"] {
+            assert(rig.server.delete_goal_for_test(0, zombie, goal), "{name}: no {goal} to delete")
+        }
+    }
+    for _ in 0..50 {
+        rig.tick()
+    }
+    let trace = rig.server.take_trace()
+    let tape = rig.server.take_tape(false)
+    stopped(mut rig)
+    return Parity { zombie: traced(trace.copy(), zombie), villager: traced(trace.copy(), villager), pig: traced(trace, pig), tape: tape }
+}
+
+// A goal a plugin took out is as one its type never added: it starts never, asks nothing, draws
+// nothing and changes no other goal's turn, so the zombie with the remover's edits goes, draws and
+// leaves the levels' draws as one whose `ZombieAttackGoal` and `RandomLookAroundGoal` were deleted
+// from its goals. With them, it goes otherwise.
+fn parity(v: Vanilla, dir: String, plugins: String) {
+    let removed = parity_scene(v, dir.copy(), plugins.copy(), "parity-removed", true, false)
+    let deleted = parity_scene(v, dir.copy(), plugins.copy(), "parity-deleted", false, true)
+    let plain = parity_scene(v, dir, plugins, "parity-plain", false, false)
+    same_lines(removed.zombie.copy(), deleted.zombie, String("the zombie with its goals taken out and deleted"))
+    same_lines(removed.villager, deleted.villager, String("the villager beside them"))
+    same_lines(removed.pig, deleted.pig, String("the pig beside them"))
+    assert(removed.tape == deleted.tape, "the levels' draws with the zombie's goals taken out and deleted differ")
+    assert(removed.zombie != plain.zombie, "the zombie went the same with its goals as without")
+}
+
+// A zombie on its way to a villager when the remover's host is installed: its `ZombieAttackGoal`
+// stops through its own `stop` at its next full goal tick, dropping the path, and starts no more.
+fn mid_path(v: Vanilla, dir: String, plugins: String) {
+    var rig = rig_of(v, dir.copy(), String("mid-path"), none)
+    rig.console(String(#"summon villager 12.5 -60 2.5 {NoAI:1b,Tags:["villager"]}"#))
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
+    let zombie = tagged_id(rig.server, "zombie")
+    let species = species_named(String("minecraft:zombie"))!
+    var chasing = false
+    for _ in 0..40 {
+        rig.tick()
+        let (goals, _, navigating) = rig.server.mob_goals_for_test(0, zombie)
+        if navigating and attacking(species, goals) {
+            chasing = true
+            break
+        }
+    }
+    assert(chasing, "the zombie never went after the villager")
+    let (host, _) = host_of(v, dir, plugins, "remover", String("mid-path"), 5000, 1000, false)
+    rig.server.install_plugins(host)
+    for t in 0..12 {
+        rig.tick()
+        let (goals, _, navigating) = rig.server.mob_goals_for_test(0, zombie)
+        let (_, strolling) = pathing(mut rig.server, species, zombie)
+        if t >= 1 {
+            assert(not attacking(species, goals) and (not navigating or strolling), "tick {t} after the remover came, the zombie attacks {attacking(species, goals)}, with a path {navigating}")
+        }
+    }
+    stopped(mut rig)
+}
+
+// Whether `goals`' `ZombieAttackGoal` runs.
+fn attacking(species: i32, goals: GoalSelector) -> bool {
+    let all = goals.entries_for_test()
+    for i in 0..all.len() {
+        let (_, _, held) = all[i]
+        if let goal = held {
+            if edit_name(species, goal) == "ZombieAttackGoal" and goals.running(i) { return true }
+        }
+    }
+    return false
+}
+
+// Goal calls recorded over a 1 ms budget replay the same where it's 5 seconds, a `can_use` over
+// it answering no as it did; and ones recorded with 5 seconds replay the same over 1 ms.
+fn clocks(v: Vanilla, dir: String, plugins: String) {
+    let stall = join(plugins, "goals-stall")
+    let tight = recorded_scene(v, dir.copy(), stall.copy(), "goal-tight", 1, true)
+    let tight_faults = faults_of(tight.notices, "goals")
+    assert(tight.over > 0 and tight_faults.len() == tight.over, "the goal faults with a 1 ms budget, {tight.over} of them over it: {tight_faults}")
+    let loose = replayed_scene(v, dir.copy(), stall.copy(), "goal-tight-back", 5000, tight.log, true)
+    assert(loose.over == tight.over and loose.plugins == tight.plugins, "replayed with time to spare: {loose.plugins}, {loose.over} over, against {tight.plugins}, {tight.over} over")
+    same_lines(tight.zombie, loose.zombie, String("the zombie replayed with time to spare"))
+    same_lines(tight.skeleton, loose.skeleton, String("the skeleton replayed with time to spare"))
+    assert(tight.tape == loose.tape, "the levels' draws replayed otherwise with time to spare")
+    let easy = recorded_scene(v, dir.copy(), stall.copy(), "goal-easy", 5000, true)
+    let easy_faults = faults_of(easy.notices, "goals")
+    assert(easy.over == 0 and easy_faults.is_empty(), "the goals plugin faulted with 5 seconds a tick: {easy_faults}")
+    let hurried = replayed_scene(v, dir, stall, "goal-easy-back", 1, easy.log, true)
+    assert(hurried.over == 0 and hurried.plugins == easy.plugins, "replayed in a hurry: {hurried.plugins}, {hurried.over} over, against {easy.plugins}")
+    same_lines(easy.zombie, hurried.zombie, String("the zombie replayed in a hurry"))
+    same_lines(easy.skeleton, hurried.skeleton, String("the skeleton replayed in a hurry"))
+    assert(easy.tape == hurried.tape, "the levels' draws replayed otherwise in a hurry")
+}
+
+fn exercise(root: String) {
+    let v = load_vanilla_data()
+    let dir = join(root.copy(), "run")
+    make_dir_all(dir.copy())!
+    let plugins = join(root, "plugins")
+    rivals(v, dir.copy(), plugins.copy())
+    edited(v, dir.copy(), plugins.copy())
+    let runtimes: List<bool> = if is_dir(join(plugins.copy(), "goals-wasm")) { [false, true] } else { [false] }
+    phases(v, dir.copy(), plugins.copy(), runtimes.copy())
+    endings(v, dir.copy(), plugins.copy(), runtimes)
+    turns(v, dir.copy(), plugins.copy())
+    parity(v, dir.copy(), plugins.copy())
+    mid_path(v, dir.copy(), plugins.copy())
+    clocks(v, dir, plugins)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_GOALS_DIR") {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = variable("CALCITE_MOB_AI_FIXTURES") {
+        copy_dir_all(root, plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("the goal fixtures need calx")
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build_goals(dir.copy(), calx, plugins.copy())
+    }
+    if not is_dir(join(plugins.copy(), "goals-wasm")) { println("no wasm-ld, skipped the goals plugin on Wasmtime") }
+    // The child releases the mapped libraries before the parent removes the fixtures.
+    let child = Command.new(current_exe()).arg("plugin_goals").env("CALCITE_GOALS_DIR", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}
