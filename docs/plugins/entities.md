@@ -28,7 +28,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-The host can only find players' entities today, through `player_entity`, and `entity_snapshot` is the only other entity call it has. The rest return `unsupported`.
+The host finds players' entities through `player_entity`, and mobs only in a [mob AI provider's](providers.md#mob-ai) calls. Besides `entity_snapshot`, those calls also have `entities_in_box`, and `act` has `entity_set_velocity` for its own mob. The rest return `unsupported`.
 
 ## Snapshots
 
@@ -45,24 +45,24 @@ The host can only find players' entities today, through `player_entity`, and `en
 | `health` | Health, or 0 for an entity that isn't living. |
 | `flags` | 1 on ground, 2 sneaking, 4 sprinting, 8 on fire, 16 invisible, 32 glowing, 64 living, 128 a player. |
 
-It fails with `stale_handle` for an entity it can't find, and `out_of_region` for one in another region.
+It fails with `stale_handle` for an entity it can't find, and `out_of_region` for one in another region. A mob's handle outside mob AI calls returns `unsupported`.
 
 ## Calls
 
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Reads the entity, as above. | `stale_handle`, `out_of_region`. |
-| `entities_in_box(world, box)` | A snapshot of every entity whose position is in a `BlockBox`, in a fixed order. | `unsupported`. |
+| `entities_in_box(world, box)` | A snapshot of every entity whose position is in a `BlockBox`, in a fixed order: players, then mobs as they were when the tick's `sense` calls began. Only in mob AI calls. | `unsupported` elsewhere. |
 | `entity_spawn(world, kind, at, nbt)` | Spawns an entity, as `/summon` does, and returns it. `nbt` is extra entity NBT, or empty. Needs `world_write`. | `unsupported`. |
 | `entity_remove(entity)` | Removes the entity without killing it, so it drops nothing. Needs `world_write`. | `unsupported`. |
 | `entity_teleport(entity, to)` | Moves the entity to a `Location`, handing it over to another region if the destination is there. Needs `world_write`. | `unsupported`. |
-| `entity_set_velocity(entity, velocity)` | Sets the motion, in blocks per tick. Needs `world_write`. | `unsupported`. |
+| `entity_set_velocity(entity, velocity)` | Sets the motion, in blocks per tick. Needs `world_write`. Only for the acting mob in a mob AI provider's `act`, applied with its other orders. | `unsupported` elsewhere. |
 | `entity_damage(entity, amount, source, attacker)` | Damages the entity by vanilla's rules and any combat provider. `source` is a damage type, `attacker` an entity or none. Needs `world_write`. | `unsupported`. |
 | `entity_heal(entity, amount)` | Heals a living entity, up to its maximum health. Needs `world_write`. | `unsupported`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Gives a living entity a mob effect for `duration` ticks (-1 for ever). `flags`: 1 ambient, 2 show particles, 4 show icon. Needs `world_write`. | `unsupported`. |
 | `entity_nbt_read(entity)` | The entity's NBT, as `/data get entity` shows it. | `unsupported`. |
 | `entity_nbt_merge(entity, nbt)` | Merges NBT into the entity, as `/data merge entity` does. Needs `world_write`. | `unsupported`. |
 
-Not in the host yet: `entities_in_box`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_read`, `entity_nbt_merge`. They return `unsupported`.
+Not in the host yet: `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_read`, `entity_nbt_merge`. They return `unsupported`.
 
 Reference: [entity](api/entity.md).
