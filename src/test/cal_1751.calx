@@ -2,18 +2,24 @@
 /// further, as it holds those at its view's edge, and tells it the time each tick (CAL-1751): it
 /// settles and starts its scheduler again, which makes again the starts and biomes about that
 /// chunk, and then waits, where it started again every few seconds and made them again each time.
+/// Asking for a new chunk after the quiet spell wakes it and settles again, and a transient
+/// storage failure while parking rearms settlement so the parked neighbor reaches disk once
+/// storage recovers.
 module test.cal_1751
 
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
 import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded}
+import server.log.{Entry}
 import server.play.{block_states}
-import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, temp_dir}
+import std.fs.{is_file, make_dir_all, read_text, remove_dir, remove_dir_all, temp_dir}
 import std.net.{Event, Net}
 import std.path.{join}
 import std.time.{Instant}
 import storage.chunk.{ChunkFormat}
+import storage.regions.{ChunkRead, RegionStorage}
+import world.chunk.{Chunk}
 import world.difficulty.{Moon}
 import world.modes.{Difficulty}
 import world.pos.{ChunkPos}
@@ -43,19 +49,63 @@ fn tick(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, ticks: mut i64) 
     jobs.set_gen_time(GenTime { base: Difficulty.Normal, total: ticks, moon: Moon.of(1.0f32), game_time: ticks })
 }
 
-pub fn main() {
-    let vanilla = load_vanilla()!
-    let regs = vanilla.registries
-    let table = block_states(regs)!
-    let blocks = regs.builtin[regs.find_builtin("block")!].copy()
-    let setup = GenSetup {
-        settings: "minecraft:overworld", seed: 1751, structures: true,
-        data: some(Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.jar")!))),
-        uncarvable: blocks.tag_values("uncarvable"), blocks: blocks, table: table.copy(),
-        fluids: regs.builtin[regs.find_builtin("fluid")!].copy(),
-        biomes: regs.synced[regs.find("worldgen/biome")!].copy(),
+// Waits until stage times are non-empty and unchanged for `QUIET`.
+fn wait_quiet(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, ticks: mut i64, stage_file: String) -> String {
+    let began = unsafe { Instant.now() }
+    var last = stages(stage_file.copy())
+    var changes = 0
+    var since = began
+    loop {
+        let now = unsafe { Instant.now() }
+        if not last.trim().is_empty() and now.nanos_since(since) >= QUIET {
+            return last
+        }
+        assert(now.nanos_since(began) < MOST, "the generator kept working with nothing asked: its stage times changed {changes} times, last to {last.trim()}")
+        tick(mut jobs, net, mut events, mut ticks)
+        _ = jobs.take_done()
+        let seen = stages(stage_file.copy())
+        if seen != last {
+            last = seen
+            changes += 1
+            since = unsafe { Instant.now() }
+        }
     }
-    let ctx = ChunkContext { format: ChunkFormat.new(regs)!, table: table, min_section: -4, sections: 24, sky_light: true }
+}
+
+fn close_jobs(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, start: Instant) {
+    jobs.close()
+    var closed = false
+    while not closed {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 2 * MOST + 30000000000, "the generator didn't close")
+        net.poll(250, mut events)
+        var pending = jobs.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Drained => jobs.close_io(),
+                Done.Closed(_) => closed = true,
+                _ => {},
+            }
+        }
+    }
+}
+
+fn has_non_air(saved: Chunk) -> bool {
+    for i in 0..saved.section_count() {
+        let sec = saved.section(i)
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    if sec.block(x, y, z) != 0 {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn test_quiet_then_new_chunk(setup: own GenSetup, ctx: own ChunkContext) {
     let root = temp_dir()!
     let dir = join(root.copy(), "world")
     make_dir_all(dir.copy())!
@@ -70,7 +120,6 @@ pub fn main() {
     var events = List<Event>()
     var ticks: i64 = 0
     let start = unsafe { Instant.now() }
-    // Each is handed back once made, and the one decorated again as decorations beside it change it.
     var finished = false
     var decorated = false
     while not finished or not decorated {
@@ -93,40 +142,126 @@ pub fn main() {
             }
         }
     }
-    // Asked for nothing more, its stage times go unchanged for a while.
-    let made = unsafe { Instant.now() }
-    var last = stages(stage_file.copy())
-    var changes = 0
-    var since = made
-    loop {
-        let now = unsafe { Instant.now() }
-        if now.nanos_since(since) >= QUIET {
-            break
-        }
-        assert(now.nanos_since(made) < MOST, "the generator kept working with nothing asked: its stage times changed {changes} times, last to {last.trim()}")
+    // First quiet period: must have a non-empty stage file and stay unchanged for QUIET.
+    let first_quiet = wait_quiet(mut jobs, net, mut events, mut ticks, stage_file.copy())
+    assert(not first_quiet.trim().is_empty(), "stage times stayed empty")
+
+    // Request a new chunk after idle: must complete with valid terrain and then settle quietly again.
+    let after = unsafe { Instant.now() }
+    jobs.ask_chunk(ChunkPos { x: 2, z: 0 })
+    var got_new = false
+    while not got_new {
+        assert(unsafe { Instant.now() }.nanos_since(after) < MOST, "new chunk after idle wasn't made")
         tick(mut jobs, net, mut events, mut ticks)
-        _ = jobs.take_done()
-        let seen = stages(stage_file.copy())
-        if seen != last {
-            last = seen
-            changes += 1
-            since = unsafe { Instant.now() }
-        }
-    }
-    jobs.close()
-    var closed = false
-    while not closed {
-        assert(unsafe { Instant.now() }.nanos_since(start) < 2 * MOST + 30000000000, "the generator didn't close")
-        net.poll(250, mut events)
         var pending = jobs.take_done()
         while let done = pending.pop_first() {
             match done {
-                Done.Drained => jobs.close_io(),
-                Done.Closed(_) => closed = true,
+                Done.Chunk(pos, _, _, _, loaded) => {
+                    if pos.x == 2 and pos.z == 0 {
+                        let Loaded.Saved(saved) = loaded else panic("no chunk at 2, 0")
+                        assert(not saved.init_only, "chunk 2, 0 should be full")
+                        assert(has_non_air(saved.chunk.value), "chunk 2, 0 had no blocks")
+                        got_new = true
+                    }
+                },
+                Done.Logged(e) => panic("generation after idle failed: {e}"),
                 _ => {},
             }
         }
     }
+    let second_quiet = wait_quiet(mut jobs, net, mut events, mut ticks, stage_file.copy())
+    assert(second_quiet != first_quiet, "stage times did not advance for chunk requested after idle")
+
+    close_jobs(mut jobs, net, mut events, start)
     remove_dir_all(root)!
+}
+
+// A transient storage write failure during the first idle park must rearm settlement so the
+// rebuilt biome-only neighbor is parked once storage recovers, without needing a new request.
+fn test_retry_failed_park_write(setup: own GenSetup, ctx: own ChunkContext) {
+    let root = temp_dir()!
+    let dir = join(root.copy(), "world")
+    let region_dir = join(dir.copy(), "region")
+    // Block r.0.-1.mca with a directory so ParkBiomes for (1, -1) fails on the first settle.
+    let blocked = join(region_dir.copy(), "r.0.-1.mca")
+    make_dir_all(blocked.copy())!
+    let stage_file = join(dir.copy(), "stages.txt")
+    let net = Net.new()!
+    var jobs = ChunkJobs.new(region_dir.copy(), ctx, some(setup), net.waker()!, 2, false)
+    jobs.set_stage_times(stage_file.copy())
+    jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
+    jobs.init_only(ChunkPos { x: 1, z: 0 }, INIT_WANT)
+    jobs.ask_chunk(ChunkPos { x: 1, z: 0 })
+    var events = List<Event>()
+    var ticks: i64 = 0
+    let start = unsafe { Instant.now() }
+    var finished = false
+    var decorated = false
+    while not finished or not decorated {
+        assert(unsafe { Instant.now() }.nanos_since(start) < MOST, "the chunks weren't made")
+        tick(mut jobs, net, mut events, mut ticks)
+        var pending = jobs.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Chunk(pos, _, _, _, loaded) => {
+                    let Loaded.Saved(_) = loaded else panic("no chunk at {pos.x}, {pos.z}")
+                    if pos.x == 1 {
+                        decorated = true
+                    } else {
+                        finished = true
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    // Wait past the first 2 s settle so ParkBiomes hits the blocked region file and fails.
+    let wait_fail = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.nanos_since(wait_fail) < 4000000000 {
+        tick(mut jobs, net, mut events, mut ticks)
+        _ = jobs.take_done()
+    }
+    assert(not is_file(blocked.copy()), "blocked path should still be a directory")
+
+    // Storage recovers: remove the blocking directory and keep ticking with nothing new asked.
+    remove_dir(blocked.copy())!
+    let recovered = unsafe { Instant.now() }
+    while not is_file(blocked.copy()) {
+        assert(unsafe { Instant.now() }.nanos_since(recovered) < 20000000000, "failed parking write was not retried after storage recovered")
+        tick(mut jobs, net, mut events, mut ticks)
+        _ = jobs.take_done()
+    }
+
+    // Once the retry write succeeds, the generator must go quiet again.
+    _ = wait_quiet(mut jobs, net, mut events, mut ticks, stage_file.copy())
+
+    // Verify (1, -1) actually landed on disk in r.0.-1.mca while still idle, BEFORE close_jobs.
+    var storage = RegionStorage.new(region_dir, false)
+    var lines = List<Entry>()
+    let read = storage.read_chunk(ChunkPos { x: 1, z: -1 }, mut lines)
+    storage.close()!
+    match read {
+        ChunkRead.Stored(_) => {},
+        _ => panic("parked biome neighbor (1, -1) missing from disk after retry"),
+    }
+    close_jobs(mut jobs, net, mut events, start)
+    remove_dir_all(root)!
+}
+
+pub fn main() {
+    let vanilla = load_vanilla()!
+    let regs = vanilla.registries
+    let table = block_states(regs)!
+    let blocks = regs.builtin[regs.find_builtin("block")!].copy()
+    let setup = GenSetup {
+        settings: "minecraft:overworld", seed: 1751, structures: true,
+        data: some(Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.jar")!))),
+        uncarvable: blocks.tag_values("uncarvable"), blocks: blocks, table: table.copy(),
+        fluids: regs.builtin[regs.find_builtin("fluid")!].copy(),
+        biomes: regs.synced[regs.find("worldgen/biome")!].copy(),
+    }
+    let ctx = ChunkContext { format: ChunkFormat.new(regs)!, table: table, min_section: -4, sections: 24, sky_light: true }
+    test_quiet_then_new_chunk(setup.copy(), ctx.copy())
+    test_retry_failed_park_write(setup, ctx)
     println("ok")
 }

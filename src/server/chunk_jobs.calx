@@ -1606,6 +1606,7 @@ impl Task for IoThread {
                 Ask.Saved(pos, n, bytes) => {
                     let key = chunk_key(pos.x, pos.z)
                     // One older than a save of the chunk written already isn't written over it.
+                    let encode_failed = bytes == none
                     if (s.written.get(key) ?? 0) < n {
                         if let b = bytes {
                             s.write(pos, some(b))
@@ -1616,6 +1617,10 @@ impl Task for IoThread {
                     if left == 0 {
                         _ = s.encoding.remove(key)
                         _ = s.written.remove(key)
+                        if encode_failed and s.parking.contains(key) and not s.pending.contains(key) {
+                            s.parking.remove(key)
+                            s.gen.send(GenIn.Written(List<i64>(), [key], List<Entry>()))
+                        }
                         s.read_held(key)
                     } else {
                         s.encoding.insert(key, left)
@@ -1835,7 +1840,7 @@ impl IoState {
         // written, and makes it again, or reads what's on the disk, if it's asked for again
         // (CAL-1046).
         if self.kept.contains(key) {
-            self.gen.send(GenIn.Written([key], List<Entry>()))
+            self.gen.send(GenIn.Written([key], List<i64>(), List<Entry>()))
             return
         }
         if self.pending.contains(key) {
@@ -1944,7 +1949,7 @@ impl IoState {
                 err(e) => {
                     var lines = List<Entry>()
                     on([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], io_thread(), mut lines)
-                    self.gen.send(GenIn.Written(List<i64>(), lines))
+                    self.gen.send(GenIn.Written(List<i64>(), List<i64>(), lines))
                 },
             }
         }
@@ -2261,7 +2266,7 @@ impl IoState {
             // Logged as a failed write's lines are.
             var lines = List<Entry>()
             on(logged, io_thread(), mut lines)
-            self.gen.send(GenIn.Written(List<i64>(), lines))
+            self.gen.send(GenIn.Written(List<i64>(), List<i64>(), lines))
         }
         self.sealed = true
         var reply = to
@@ -2322,11 +2327,13 @@ impl IoState {
     }
 }
 
-// Writes the chunks waiting, then tells the generator's thread which are on the disk: none if
-// the write failed, when each logs vanilla's `IOWorker` line, and they're kept to hand back.
+// Writes the chunks waiting, then tells the generator's thread which are on the disk and which
+// failed: none written if the write failed, when each logs vanilla's `IOWorker` line, and they're
+// kept to hand back.
 fn write_out(storage: mut RegionStorage, writes: mut List<(ChunkPos, List<u8>?)>, gen: mut Sender<GenIn>, report: IoReport?) {
     var logged = List<Entry>()
     var keys = List<i64>()
+    var failed = List<i64>()
     let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
     match storage.write(writes, now, mut logged) {
         ok => {
@@ -2336,6 +2343,7 @@ fn write_out(storage: mut RegionStorage, writes: mut List<(ChunkPos, List<u8>?)>
         },
         err(e) => {
             for w in writes {
+                failed.push(chunk_key(w.0.x, w.0.z))
                 logged.push(Entry.error("Failed to store chunk {at(w.0)}: {e}"))
                 // `reportChunkSaveFailure` (CAL-507).
                 logged.push(Entry.error("Failed to save chunk {w.0.x},{w.0.z}").with_thrown("java.io.IOException: {e}"))
@@ -2346,7 +2354,7 @@ fn write_out(storage: mut RegionStorage, writes: mut List<(ChunkPos, List<u8>?)>
     writes.clear()
     var lines = List<Entry>()
     on(logged, io_thread(), mut lines)
-    gen.send(GenIn.Written(keys, lines))
+    gen.send(GenIn.Written(keys, failed, lines))
 }
 
 // A chunk worker: it makes each chunk the IO thread read, sends it back, and wakes the poll; one
@@ -3197,7 +3205,7 @@ enum GenIn {
     Terrain(i32, i32, List<u8>)
     Made(u32, Made, u64)
     Finished(u32, i32, i32, SavedChunk, u64, List<Entry>)
-    Written(List<i64>, List<Entry>)
+    Written(List<i64>, List<i64>, List<Entry>)
     Origin(i32, i32, String?)
     Spawn
     // A worker's done the jobs of a task, having handed back what each made.
@@ -3861,7 +3869,7 @@ impl Task for GenThread {
             // What's come, without waiting.
             while let m = inbox.next() {
                 let needs_init = match m {
-                    GenIn.Written(_, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain => false,
+                    GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain => false,
                     _ => true,
                 }
                 if needs_init {
@@ -3901,7 +3909,7 @@ impl Task for GenThread {
                 }
                 let m = next else return
                 let needs_init = match m {
-                    GenIn.Written(_, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain => false,
+                    GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain => false,
                     _ => true,
                 }
                 if needs_init {
@@ -3919,7 +3927,7 @@ impl GenOut {
     // Takes in what came to the generator's thread: all but a note of what was written is work.
     fn take_in(mut self, s: mut GenState, m: own GenIn) {
         let work = match m {
-            GenIn.Written(_, _) | GenIn.Time(_) => false,
+            GenIn.Written(_, _, _) | GenIn.Time(_) => false,
             _ => true,
         }
         if work {
@@ -3927,7 +3935,7 @@ impl GenOut {
         }
         // What its jobs and looks bring back isn't asked of it (CAL-1751).
         let asked = match m {
-            GenIn.Written(_, _) | GenIn.Time(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
+            GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
             _ => true,
         }
         if asked {
@@ -4176,9 +4184,19 @@ impl GenOut {
                 s.protos_now.push(w)
                 s.protos_dirty = true
             },
-            GenIn.Written(keys, lines) => {
+            GenIn.Written(keys, failed, lines) => {
                 for e in lines {
                     s.lines.push(e.copy())
+                }
+                var park_failed = false
+                for k in failed {
+                    if s.parking.remove(k) != none {
+                        park_failed = true
+                    }
+                }
+                if park_failed {
+                    s.idle_renewed = false
+                    s.busy()
                 }
                 for k in keys {
                     _ = s.parking.remove(k)
