@@ -1,0 +1,759 @@
+/// Unit tests for CAL-1843:
+/// 1. `SpawnState` local-cap tracking (`under_cap_mask`, `player_under_mask`, `local_cap_gen`,
+///    `can_spawn_any_local`, `local_eligible_mask_for_span`, `filter_categories_by_mask`).
+/// 2. Non-entity-ticking chunks (`view_distance = 8`, `simulation_distance = 2`): chunks outside
+///    entity-ticking range skip `spawn_for_chunk_span` while still advancing `inhabit(pos)` and
+///    preserving exact thunderstorm RNG draws and parity with `tick_spawning_chunk`.
+/// 3. World border filtering:
+///    - Partial border (`worldborder set 64`): entity-ticking chunks outside the border skip
+///      `spawn_for_chunk_span` while still running `inhabit(pos)` and thunderstorm RNG draws.
+///    - All spawning chunks outside border (`eligible_count == 0`): takes the fast `place == none`
+///      path (`attempted == 0`) while still running `inhabit(pos)` and triggering thunder strikes.
+/// 4. Local-cap exhaustion:
+///    - Mid-pass exhaustion (single player starts at 66/70 monsters, hits 70/70 mid-pass): drops
+///      `MONSTER` mid-pass and skips remaining chunks while preserving `inhabit(pos)` and
+///      thunderstorm RNG draws with exact parity.
+///    - Pre-loop exhaustion (two overlapping players below global cap, both already at 70/70 local
+///      cap): filters `MONSTER` before entering the loop (`attempted == 0`) while preserving
+///      `inhabit(pos)` and thunderstorm RNG draws.
+///    - Asymmetric split-region pass (Player A locally capped at 70/70, Player B uncapped at 0/70):
+///      skips spawning attempts near Player A without skipping eligible chunks near Player B,
+///      preserving `inhabit(pos)`, thunder draws, and exact `SpawnState` / RNG parity.
+/// 5. Cross-category swamp surface slime regression (B1): when `MONSTER` is globally eligible yet
+///    locally capped (dropped from `active_spawning`) while `minecraft:slime` spawns via `AMBIENT`
+///    in a swamp, `SpawnPlace.slime_chances` must still be populated from original `spawning` so
+///    swamp surface slime spawning and RNG match the unhoisted path.
+/// 6. Independent differential verification (N3): compares `SpawnState` cap-mask queries against
+///    an independent per-player local mob count table across 400+ spawns over all 7 categories.
+module test.cal_1843
+
+import nbt.tag.{Tag}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import std.crypto.{RsaKey}
+import storage.world_gen.{WorldGenSettings}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, one_player, stopped}
+import world.entity_facts.{AMBIENT, AXOLOTLS, CREATURE, MONSTER, UNDERGROUND_WATER_CREATURE, WATER_AMBIENT, WATER_CREATURE}
+import world.natural.{MobSettings, Mobs, SpawnCost, SpawnLevel, SpawnState, Spawner, StartAt, category_mask, filter_categories_by_mask, max_per_chunk}
+import world.spawners.{SpawnerPlayer}
+import worldgen.providers.{IntProvider}
+
+struct MockLevel {
+    far: i32
+}
+
+impl SpawnLevel for MockLevel {
+    fn surface(self, kind: i32, x: i32, z: i32) -> i32 {
+        _ = (kind, x, z)
+        return 64
+    }
+    fn chunk_state(self, x: i32, y: i32, z: i32) -> u32 {
+        _ = (x, y, z)
+        return 0u32
+    }
+    fn spawn_state(self, x: i32, y: i32, z: i32) -> u32 {
+        _ = (x, y, z)
+        return 0u32
+    }
+    fn biome(mut self, x: i32, y: i32, z: i32) -> i32 {
+        _ = (x, y, z)
+        return 0
+    }
+    fn noise_biome(self, qx: i32, qy: i32, qz: i32) -> i32 {
+        _ = (qx, qy, qz)
+        return 0
+    }
+    fn light(self, sky: bool, x: i32, y: i32, z: i32) -> i32 {
+        _ = (sky, x, y, z)
+        return 0
+    }
+    fn entities_tick(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+    fn inhabited_at(self, chunk_x: i32, chunk_z: i32) -> i64? {
+        _ = (chunk_x, chunk_z)
+        return some(0)
+    }
+    fn players_near(mut self, chunk_x: i32, chunk_z: i32) -> bool {
+        return chunk_x < self.far and chunk_z < self.far
+    }
+    fn starts_at(mut self, x: i32, y: i32, z: i32) -> List<StartAt> {
+        _ = (x, y, z)
+        return List<StartAt>()
+    }
+}
+
+fn mock_player(x: f64, z: f64, spectator: bool) -> SpawnerPlayer {
+    return SpawnerPlayer { spectator: spectator, x: x, z: z }
+}
+
+fn empty_mobs() -> Mobs {
+    return Mobs { by_biome: List<MobSettings>(), attributes: List<Tag>(), reduced_water: List<bool>(), surface_slimes: List<bool>() }
+}
+
+fn test_spawn_state_local_cap_masks() {
+    var level = MockLevel { far: 100 }
+    let mobs = empty_mobs()
+
+    // Spectator-only level has zero local-eligible categories.
+    var spec_only = SpawnState.new(289, [mock_player(8.0, 8.0, true)])
+    assert(spec_only.local_eligible_mask() == 0u32, "spectator-only level must have empty local mask")
+    assert(not spec_only.can_spawn_any_local(MONSTER), "spectator-only level must not allow MONSTER")
+    assert(not spec_only.can_spawn_local(mut level, MONSTER, 0, 0), "spectator-only chunk must deny MONSTER")
+
+    // Two active players (at chunk 0,0 and chunk 10,0; distance 160 blocks) plus one spectator.
+    // Chunk (5, 0) center is at (88, 8): 80 blocks from player 0 and 80 blocks from player 1 (overlapping!).
+    let players: List<SpawnerPlayer> = [mock_player(8.0, 8.0, false), mock_player(168.0, 8.0, false), mock_player(8.0, 8.0, true)]
+    var state = SpawnState.new(578, players)
+    let creature_bit = 1u32 << u32.wrap(CREATURE)
+    let ambient_bit = 1u32 << u32.wrap(AMBIENT)
+    let monster_bit = 1u32 << u32.wrap(MONSTER)
+    assert(state.can_spawn_any_local(CREATURE), "CREATURE must start locally eligible")
+    assert(state.local_cap_gen() == 0u32, "initial local_cap_gen must be 0")
+
+    // 9 creatures near player 0 only (chunk -2,0 is 32 blocks from p0, 192 blocks from p1): still under cap (10).
+    for _ in 0..9 {
+        state.after_spawn(mut level, mobs, CREATURE, 1, -24.0, 64.0, 8.0)
+    }
+    assert(state.local_cap_gen() == 0u32, "9 creatures must not trigger local cap transition")
+    assert(state.can_spawn_any_local(CREATURE), "CREATURE still eligible at 9/10")
+
+    // 10th creature near player 0 caps player 0 for CREATURE while player 1 stays uncapped.
+    state.after_spawn(mut level, mobs, CREATURE, 1, -24.0, 64.0, 8.0)
+    assert(state.local_cap_gen() == 1u32, "10th creature must bump local_cap_gen")
+    assert(state.can_spawn_any_local(CREATURE), "player 1 still keeps CREATURE globally-locally eligible")
+    let (s0, e0) = state.local_span_for_chunk(mut level, -2, 0)
+    let m0 = state.local_eligible_mask_for_span(s0, e0)
+    assert((m0 & creature_bit) == 0u32, "player 0 chunk must lose CREATURE bit")
+    assert((m0 & ambient_bit) != 0u32 and (m0 & monster_bit) != 0u32, "player 0 chunk must keep other categories")
+    let (s_ov, e_ov) = state.local_span_for_chunk(mut level, 5, 0)
+    let m_ov = state.local_eligible_mask_for_span(s_ov, e_ov)
+    assert((m_ov & creature_bit) != 0u32, "overlapping chunk near uncapped player 1 must keep CREATURE bit")
+    let (s1, e1) = state.local_span_for_chunk(mut level, 12, 0)
+    let m1 = state.local_eligible_mask_for_span(s1, e1)
+    assert((m1 & creature_bit) != 0u32, "player 1 chunk must keep CREATURE bit")
+
+    // 11th creature near player 0 must NOT double-decrement under_cap or bump cap_gen.
+    state.after_spawn(mut level, mobs, CREATURE, 1, -24.0, 64.0, 8.0)
+    assert(state.local_cap_gen() == 1u32, "over-cap increment must not bump local_cap_gen again")
+    assert(state.can_spawn_any_local(CREATURE), "player 1 must still keep CREATURE eligible after over-cap on p0")
+
+    // 10 creatures near player 1 only (chunk 12,0) exhaust CREATURE across all active players.
+    for _ in 0..10 {
+        state.after_spawn(mut level, mobs, CREATURE, 1, 200.0, 64.0, 8.0)
+    }
+    assert(state.local_cap_gen() == 2u32, "second player hitting cap must bump local_cap_gen to 2")
+    assert(not state.can_spawn_any_local(CREATURE), "CREATURE must be exhausted once all active players hit cap")
+    assert((state.local_eligible_mask() & creature_bit) == 0u32, "local_eligible_mask must clear CREATURE bit")
+    assert((state.local_eligible_mask_for_span(s_ov, e_ov) & creature_bit) == 0u32, "overlapping chunk must lose CREATURE once both players cap")
+    let filtered = filter_categories_by_mask([MONSTER, CREATURE, AMBIENT], state.local_eligible_mask())
+    assert(filtered == [MONSTER, AMBIENT], "filter_categories_by_mask must drop CREATURE only, got {filtered}")
+    assert(category_mask(filtered) == (monster_bit | ambient_bit), "category_mask mismatch")
+    println("ok 1 SpawnState local-cap masks and transitions")
+}
+
+fn load_spawning_vanilla(view: i32, sim: i32) -> Vanilla {
+    let base = load_vanilla_data()
+    let zip = vanilla_jar(String("oracle/jars/server-26.4.jar"))!
+    let data = Shared(Data.of_zip(zip))
+    var props = ServerProperties.defaults()
+    props.level_type = String("minecraft:flat")
+    props.spawn_protection = 0
+    props.view_distance = view
+    props.simulation_distance = sim
+    let seed = 20261214i64
+    let gen = WorldGenSettings.new_world(seed, false, String("minecraft:flat"))
+    var world = World.load(props, seed, base.registries.copy(), base.chat_types.copy(), gen.dimensions, some(data.copy()), base.lang.copy())!
+    world.set_data(data)
+    world.advancements = some(base.advancements.copy())
+    world.recipes = some(base.recipes.copy())
+    return Vanilla {
+        registries: base.registries,
+        lang: base.lang,
+        resources: base.resources,
+        chat_types: base.chat_types,
+        advancements: base.advancements,
+        recipes: base.recipes,
+        configuration: base.configuration,
+        world: world,
+    }
+}
+
+fn make_settings(monster: own List<Spawner>?, creature: own List<Spawner>?, costs: own List<SpawnCost>) -> MobSettings {
+    var s = MobSettings.empty()
+    s.lists[usize.wrap(MONSTER)] = monster
+    s.lists[usize.wrap(CREATURE)] = creature
+    s.costs = costs
+    return s
+}
+
+fn enable_spawning(rig: mut Rig) {
+    rig.console(String("gamerule spawn_mobs true"))
+    rig.console(String("gamerule spawn_monsters false"))
+    rig.console(String("gamerule spawn_monsters true"))
+}
+
+fn prepare_rig(v: Vanilla, rsa: RsaKey, folder: String, unhoisted: bool) -> Rig {
+    let (r, _) = one_player(v, rsa, folder, String("tester"), true)
+    var rig = r
+    rig.server.set_force_unhoisted_spawning_for_test(unhoisted)
+    rig.server.set_record_spawn_state_for_test(true)
+    rig.console(String("difficulty hard"))
+    rig.console(String("gamerule spawn_monsters true"))
+    rig.console(String("gamerule advance_time false"))
+    rig.console(String("gamerule advance_weather false"))
+    rig.console(String("time set 18000"))
+    rig.console(String("weather clear"))
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+    return rig
+}
+
+fn summon_many_at(rig: mut Rig, entity: str, x: i32, y: i32, z: i32, count: i32) {
+    let cmd = "summon {entity} {x} {y} {z} \{NoAI:1b\}"
+    for _ in 0..count {
+        rig.console_fast(cmd.copy())
+    }
+    rig.settle()
+}
+
+fn cap_non_monster_categories(rig: mut Rig, mult: i32) {
+    summon_many_at(mut rig, "minecraft:bat", 0, -60, 0, 15 * mult)
+    summon_many_at(mut rig, "minecraft:axolotl", 0, -60, 0, 5 * mult)
+    summon_many_at(mut rig, "minecraft:glow_squid", 0, -60, 0, 5 * mult)
+    summon_many_at(mut rig, "minecraft:squid", 0, -60, 0, 5 * mult)
+    summon_many_at(mut rig, "minecraft:cod", 0, -60, 0, 20 * mult)
+}
+
+fn assert_pass_parity(a: mut Rig, b: mut Rig, radius: i32, label: str) {
+    let mobs_a = a.server.mob_snapshot_for_test(0)
+    let mobs_b = b.server.mob_snapshot_for_test(0)
+    assert(mobs_a == mobs_b, "{label}: mob snapshot mismatch:\n  filtered={mobs_a}\n  unhoisted={mobs_b}")
+    let bolts_a = a.server.bolt_count_for_test(0)
+    let bolts_b = b.server.bolt_count_for_test(0)
+    assert(bolts_a == bolts_b, "{label}: bolt count mismatch: {bolts_a} vs {bolts_b}")
+    let inh_a = a.server.inhabited_total_for_test(0, radius)
+    let inh_b = b.server.inhabited_total_for_test(0, radius)
+    assert(inh_a == inh_b, "{label}: inhabited total mismatch: {inh_a} vs {inh_b}")
+    let rng_a = a.server.peek_level_random_for_test(0)
+    let rng_b = b.server.peek_level_random_for_test(0)
+    assert(rng_a == rng_b, "{label}: final RNG mismatch: {rng_a} vs {rng_b}")
+    let st_a = a.server.last_spawn_state_for_test()
+    let st_b = b.server.last_spawn_state_for_test()
+    match (st_a, st_b) {
+        (some(sa), some(sb)) => {
+            assert(sa.counts == sb.counts, "{label}: SpawnState.counts mismatch: {sa.counts} vs {sb.counts}")
+            assert(sa.local_counts_for_test() == sb.local_counts_for_test(), "{label}: SpawnState.local mismatch")
+            assert(sa.charges_snapshot_for_test() == sb.charges_snapshot_for_test(), "{label}: SpawnState.charges mismatch")
+        },
+        (none, none) => {},
+        _ => panic("{label}: SpawnState presence mismatch"),
+    }
+}
+
+fn test_non_entity_ticking_chunks_preserve_inhabit_and_thunder(rsa: RsaKey) {
+    // view_distance=4, simulation_distance=2 => spawning_chunks includes ring 0..=4 (81
+    // entity-ticking chunks, of which only 25 are in_entity_ticking_range for thunder) PLUS
+    // ring 5 (non-entity-ticking BLOCK_TICKING chunks within 128 blocks).
+    let v_sim2 = load_spawning_vanilla(4, 2)
+    var h = prepare_rig(v_sim2, rsa, String("cal_1843_h_sim2"), false)
+    var r = prepare_rig(v_sim2, rsa, String("cal_1843_r_sim2"), true)
+    let zombie = h.server.entity_type_for_test("minecraft:zombie")
+    let settings = make_settings(some([Spawner { type_id: zombie, count: IntProvider.Constant(2), weight: 10 }]), none, List<SpawnCost>())
+    h.server.set_mobs_for_test(0, settings.copy())
+    r.server.set_mobs_for_test(0, settings)
+    h.console(String("weather thunder 6000"))
+    r.console(String("weather thunder 6000"))
+    h.server.force_thunder_for_test(0)
+    r.server.force_thunder_for_test(0)
+    h.tick()
+    r.tick()
+    enable_spawning(mut h)
+    enable_spawning(mut r)
+    let inh_before = h.server.inhabited_total_for_test(0, 6)
+    let seed = 184302i64
+    h.server.set_game_time_for_test(0, 1)
+    r.server.set_game_time_for_test(0, 1)
+    h.server.set_level_random_for_test(0, seed)
+    r.server.set_level_random_for_test(0, seed)
+    h.server.tick_chunks_for_test(0)
+    r.server.tick_chunks_for_test(0)
+    let (attempted, total) = h.server.last_spawn_chunks_attempted_for_test()
+    let inh_after = h.server.inhabited_total_for_test(0, 6)
+    assert(total > 81usize, "expected non-entity-ticking ring in spawning chunks (>81), got {total}")
+    assert(attempted > 0usize and attempted <= 81usize and attempted < total, "expected only <=81 entity-ticking chunks attempted, got {attempted} of {total}")
+    assert(inh_after - inh_before == i64.wrap(total), "all {total} spawning chunks (including non-entity-ticking) must increment inhabited time, got delta {inh_after - inh_before}")
+    assert(h.server.mob_rows_for_test(0).len() >= 1usize, "expected zombies to spawn in entity-ticking chunks")
+    assert_pass_parity(mut h, mut r, 6, "non-entity-ticking filter + thunder")
+    stopped(mut h)
+    stopped(mut r)
+    println("ok 2 non-entity-ticking chunks filtered while preserving inhabit and thunder ({attempted}/{total} attempted)")
+}
+
+fn test_world_border_filtering_preserves_inhabit_and_thunder(v: Vanilla, rsa: RsaKey) {
+    // 3a. Partial world border (center 0,0 size 64 => [-32, 32) => 4x4=16 full chunks inside border
+    // out of 81 entity-ticking chunks at view=4, sim=4).
+    var h = prepare_rig(v, rsa, String("cal_1843_h_border_part"), false)
+    var r = prepare_rig(v, rsa, String("cal_1843_r_border_part"), true)
+    let zombie = h.server.entity_type_for_test("minecraft:zombie")
+    let settings = make_settings(some([Spawner { type_id: zombie, count: IntProvider.Constant(2), weight: 10 }]), none, List<SpawnCost>())
+    h.server.set_mobs_for_test(0, settings.copy())
+    r.server.set_mobs_for_test(0, settings.copy())
+    h.console(String("worldborder center 0 0"))
+    r.console(String("worldborder center 0 0"))
+    h.console(String("worldborder set 64"))
+    r.console(String("worldborder set 64"))
+    h.console(String("weather thunder 6000"))
+    r.console(String("weather thunder 6000"))
+    h.server.force_thunder_for_test(0)
+    r.server.force_thunder_for_test(0)
+    h.tick()
+    r.tick()
+    enable_spawning(mut h)
+    enable_spawning(mut r)
+    let inh_before = h.server.inhabited_total_for_test(0, 6)
+    let seed = 322i64
+    h.server.set_game_time_for_test(0, 1)
+    r.server.set_game_time_for_test(0, 1)
+    h.server.set_level_random_for_test(0, seed)
+    r.server.set_level_random_for_test(0, seed)
+    h.server.tick_chunks_for_test(0)
+    r.server.tick_chunks_for_test(0)
+    let (attempted, total) = h.server.last_spawn_chunks_attempted_for_test()
+    let inh_after = h.server.inhabited_total_for_test(0, 6)
+    assert(total >= 81usize, "expected >=81 spawning chunks, got {total}")
+    assert(attempted > 0usize and attempted <= 16usize, "expected <=16 in-border chunks attempted, got {attempted} of {total}")
+    assert(inh_after - inh_before == i64.wrap(total), "outside-border chunks must still increment inhabited time")
+    assert_pass_parity(mut h, mut r, 6, "partial worldborder filter + thunder")
+    stopped(mut h)
+    stopped(mut r)
+
+    // 3b. All spawning chunks outside border (center 1000,1000 size 16 while player is at 0,0).
+    // Must take fast path (attempted == 0) while STILL running inhabit + thunder strike (seed 695).
+    var h0 = prepare_rig(v, rsa, String("cal_1843_h_border_none"), false)
+    var r0 = prepare_rig(v, rsa, String("cal_1843_r_border_none"), true)
+    h0.server.set_mobs_for_test(0, settings.copy())
+    r0.server.set_mobs_for_test(0, settings)
+    h0.console(String("worldborder center 1000 1000"))
+    r0.console(String("worldborder center 1000 1000"))
+    h0.console(String("worldborder set 16"))
+    r0.console(String("worldborder set 16"))
+    h0.console(String("weather thunder 6000"))
+    r0.console(String("weather thunder 6000"))
+    h0.server.force_thunder_for_test(0)
+    r0.server.force_thunder_for_test(0)
+    h0.tick()
+    r0.tick()
+    enable_spawning(mut h0)
+    enable_spawning(mut r0)
+    let inh0_before = h0.server.inhabited_total_for_test(0, 6)
+    let tseed_empty = 695i64
+    h0.server.set_game_time_for_test(0, 1)
+    r0.server.set_game_time_for_test(0, 1)
+    h0.server.set_level_random_for_test(0, tseed_empty)
+    r0.server.set_level_random_for_test(0, tseed_empty)
+    h0.server.tick_chunks_for_test(0)
+    r0.server.tick_chunks_for_test(0)
+    let (att0, tot0) = h0.server.last_spawn_chunks_attempted_for_test()
+    let inh0_after = h0.server.inhabited_total_for_test(0, 6)
+    assert(tot0 >= 81usize, "expected >=81 spawning chunks outside border, got {tot0}")
+    assert(att0 == 0usize, "expected 0 spawning attempts when all chunks are outside border, got {att0}")
+    assert(inh0_after - inh0_before == i64.wrap(tot0), "all outside-border chunks must still increment inhabited time")
+    assert(h0.server.bolt_count_for_test(0) >= 1usize, "thunder must still strike entity-ticking chunks outside border")
+    assert(h0.server.mob_rows_for_test(0).is_empty(), "no mobs may spawn outside border")
+    assert_pass_parity(mut h0, mut r0, 6, "all-outside worldborder + thunder strike")
+    stopped(mut h0)
+    stopped(mut r0)
+    println("ok 3 worldborder filtering preserves inhabit and thunder ({attempted}/{total} partial, {att0}/{tot0} all-outside)")
+}
+
+fn test_local_cap_exhaustion_mid_pass_and_pre_loop(v: Vanilla, rsa: RsaKey) {
+    // 4a. Single player starts at 66/70 MONSTER (all other non-persistent categories capped).
+    // First few chunks spawn 4+ zombies, hitting local cap 70 mid-pass and dropping MONSTER
+    // so remaining chunks skip spawn_for_chunk_span while still running inhabit + thunder draws.
+    var h = prepare_rig(v, rsa, String("cal_1843_h_midcap"), false)
+    var r = prepare_rig(v, rsa, String("cal_1843_r_midcap"), true)
+    let zombie = h.server.entity_type_for_test("minecraft:zombie")
+    let settings = make_settings(some([Spawner { type_id: zombie, count: IntProvider.Constant(4), weight: 10 }]), none, List<SpawnCost>())
+    h.server.set_mobs_for_test(0, settings.copy())
+    r.server.set_mobs_for_test(0, settings.copy())
+    h.console(String("weather thunder 6000"))
+    r.console(String("weather thunder 6000"))
+    h.server.force_thunder_for_test(0)
+    r.server.force_thunder_for_test(0)
+    h.tick()
+    r.tick()
+    cap_non_monster_categories(mut h, 1)
+    cap_non_monster_categories(mut r, 1)
+    summon_many_at(mut h, "minecraft:zombie", 0, -60, 0, 66)
+    summon_many_at(mut r, "minecraft:zombie", 0, -60, 0, 66)
+    enable_spawning(mut h)
+    enable_spawning(mut r)
+    let mobs_before = h.server.mob_rows_for_test(0).len()
+    let inh_before = h.server.inhabited_total_for_test(0, 6)
+    let seed = 184304i64
+    h.server.set_game_time_for_test(0, 1)
+    r.server.set_game_time_for_test(0, 1)
+    h.server.set_level_random_for_test(0, seed)
+    r.server.set_level_random_for_test(0, seed)
+    h.server.tick_chunks_for_test(0)
+    r.server.tick_chunks_for_test(0)
+    let (attempted, total) = h.server.last_spawn_chunks_attempted_for_test()
+    let inh_after = h.server.inhabited_total_for_test(0, 6)
+    let st = h.server.last_spawn_state_for_test()!
+    assert(h.server.mob_rows_for_test(0).len() > mobs_before, "expected zombies to spawn before hitting local cap")
+    assert(not st.can_spawn_any_local(MONSTER), "MONSTER must be locally exhausted after mid-pass spawns")
+    assert(attempted > 0usize and attempted < total / 2usize, "expected remaining chunks skipped after mid-pass cap, got {attempted}/{total}")
+    assert(inh_after - inh_before == i64.wrap(total), "remaining chunks after mid-pass exhaustion must still increment inhabited time")
+    assert_pass_parity(mut h, mut r, 6, "mid-pass local-cap exhaustion + thunder")
+    stopped(mut h)
+    stopped(mut r)
+
+    // 4b. Pre-loop local-cap exhaustion: two players 64 blocks apart have overlapping 128-block
+    // spheres so natural_spawn_chunk_count > 289 (global MONSTER cap > 70), while 70 zombies at
+    // (32, -60, 0) sit within 128 blocks of BOTH players (both at 70/70 local cap).
+    // Global spawning_categories still includes MONSTER, yet pre-loop local filtering drops it!
+    var hp = prepare_rig(v, rsa, String("cal_1843_h_precap"), false)
+    var rp = prepare_rig(v, rsa, String("cal_1843_r_precap"), true)
+    let c2h = hp.join(String("tester2"))
+    hp.console(String("tp tester2 64 -60 0"))
+    hp.accept_pending(c2h)
+    let c2r = rp.join(String("tester2"))
+    rp.console(String("tp tester2 64 -60 0"))
+    rp.accept_pending(c2r)
+    for _ in 0..8 {
+        hp.tick()
+        rp.tick()
+    }
+    hp.console(String("kill @e[type=!minecraft:player]"))
+    rp.console(String("kill @e[type=!minecraft:player]"))
+    hp.tick()
+    rp.tick()
+    hp.server.set_mobs_for_test(0, settings.copy())
+    rp.server.set_mobs_for_test(0, settings)
+    hp.console(String("weather thunder 6000"))
+    rp.console(String("weather thunder 6000"))
+    hp.server.force_thunder_for_test(0)
+    rp.server.force_thunder_for_test(0)
+    hp.tick()
+    rp.tick()
+    cap_non_monster_categories(mut hp, 2)
+    cap_non_monster_categories(mut rp, 2)
+    summon_many_at(mut hp, "minecraft:zombie", 32, -60, 0, 70)
+    summon_many_at(mut rp, "minecraft:zombie", 32, -60, 0, 70)
+    enable_spawning(mut hp)
+    enable_spawning(mut rp)
+    let pre_mobs = hp.server.mob_rows_for_test(0).len()
+    let pre_inh = hp.server.inhabited_total_for_test(0, 10)
+    let pre_seed = 184305i64
+    hp.server.set_game_time_for_test(0, 1)
+    rp.server.set_game_time_for_test(0, 1)
+    hp.server.set_level_random_for_test(0, pre_seed)
+    rp.server.set_level_random_for_test(0, pre_seed)
+    hp.server.tick_chunks_for_test(0)
+    rp.server.tick_chunks_for_test(0)
+    let (pre_att, pre_tot) = hp.server.last_spawn_chunks_attempted_for_test()
+    let pre_inh_after = hp.server.inhabited_total_for_test(0, 10)
+    let pre_st = hp.server.last_spawn_state_for_test()!
+    assert(pre_st.can_spawn_global(MONSTER), "expected MONSTER globally eligible (2 overlapping players => global cap > 70)")
+    assert(not pre_st.can_spawn_any_local(MONSTER), "expected MONSTER locally exhausted for both overlapping players")
+    assert(pre_att == 0usize, "expected 0 spawning attempts when all globally eligible categories are locally capped, got {pre_att}")
+    assert(pre_inh_after - pre_inh == i64.wrap(pre_tot), "all {pre_tot} chunks must still increment inhabited time")
+    assert(hp.server.mob_rows_for_test(0).len() == pre_mobs, "no new zombies may spawn when both players are locally capped")
+    assert_pass_parity(mut hp, mut rp, 10, "pre-loop local-cap exhaustion (globally eligible, locally capped)")
+    stopped(mut hp)
+    stopped(mut rp)
+    println("ok 4 local-cap exhaustion mid-pass ({attempted}/{total}) and pre-loop ({pre_att}/{pre_tot})")
+}
+
+fn test_asymmetric_split_region_local_caps(v: Vanilla, rsa: RsaKey) {
+    // Two players 320 blocks apart (split into >=2 entity regions with `masks`).
+    // Player A at (0, -60, 0) has 70 zombies (locally capped for MONSTER).
+    // Player B at (320, -60, 0) has 0 zombies (locally uncapped for MONSTER).
+    // Chunks near Player A must skip spawn_for_chunk_span while Player B spawns normally,
+    // with exact inhabit, thunder, SpawnState, and RNG parity against unhoisted.
+    var h = prepare_rig(v, rsa, String("cal_1843_h_asym"), false)
+    var r = prepare_rig(v, rsa, String("cal_1843_r_asym"), true)
+    let c2h = h.join(String("tester2"))
+    h.console(String("tp tester2 320 -60 0"))
+    h.accept_pending(c2h)
+    let c2r = r.join(String("tester2"))
+    r.console(String("tp tester2 320 -60 0"))
+    r.accept_pending(c2r)
+    for _ in 0..8 {
+        h.tick()
+        r.tick()
+    }
+    h.console(String("kill @e[type=!minecraft:player]"))
+    r.console(String("kill @e[type=!minecraft:player]"))
+    h.tick()
+    r.tick()
+    let zombie = h.server.entity_type_for_test("minecraft:zombie")
+    let settings = make_settings(some([Spawner { type_id: zombie, count: IntProvider.Constant(2), weight: 10 }]), none, List<SpawnCost>())
+    h.server.set_mobs_for_test(0, settings.copy())
+    r.server.set_mobs_for_test(0, settings)
+    h.console(String("weather thunder 6000"))
+    r.console(String("weather thunder 6000"))
+    h.server.force_thunder_for_test(0)
+    r.server.force_thunder_for_test(0)
+    h.tick()
+    r.tick()
+    cap_non_monster_categories(mut h, 3)
+    cap_non_monster_categories(mut r, 3)
+    summon_many_at(mut h, "minecraft:zombie", 0, -60, 0, 70)
+    summon_many_at(mut r, "minecraft:zombie", 0, -60, 0, 70)
+    enable_spawning(mut h)
+    enable_spawning(mut r)
+    var near_a_before = 0
+    for (_, _, x, _, _, _, _) in h.server.mob_rows_for_test(0) {
+        if x < 160.0 {
+            near_a_before += 1
+        }
+    }
+    let inh_before = h.server.inhabited_total_for_test(0, 26)
+    let seed = 28270i64
+    h.server.set_game_time_for_test(0, 1)
+    r.server.set_game_time_for_test(0, 1)
+    h.server.set_level_random_for_test(0, seed)
+    r.server.set_level_random_for_test(0, seed)
+    h.server.tick_chunks_for_test(0)
+    r.server.tick_chunks_for_test(0)
+    assert(h.server.entity_region_count_for_test(0) >= 2usize, "expected split regions (>=2)")
+    let (attempted, total) = h.server.last_spawn_chunks_attempted_for_test()
+    let inh_after = h.server.inhabited_total_for_test(0, 26)
+    var near_a_after = 0
+    var near_b_after = 0
+    for (_, _, x, _, _, _, _) in h.server.mob_rows_for_test(0) {
+        if x < 160.0 {
+            near_a_after += 1
+        } else {
+            near_b_after += 1
+        }
+    }
+    assert(near_a_after == near_a_before, "capped Player A must not spawn additional mobs: {near_a_before} -> {near_a_after}")
+    assert(near_b_after >= 1, "uncapped Player B must still spawn mobs, got {near_b_after}")
+    assert(total >= 160usize, "expected >=160 total spawning chunks across both players, got {total}")
+    assert(attempted > 0usize and attempted <= 90usize, "expected capped Player A chunks skipped (<=90 attempted of {total}), got {attempted}")
+    assert(inh_after - inh_before == i64.wrap(total), "all {total} chunks across both regions must increment inhabited time")
+    assert_pass_parity(mut h, mut r, 26, "asymmetric split-region local-cap filtering + thunder")
+    stopped(mut h)
+    stopped(mut r)
+    println("ok 5 asymmetric split-region local-cap filtering ({attempted}/{total} attempted, near_b={near_b_after})")
+}
+
+fn test_cross_category_swamp_slime_when_monster_locally_capped(v: Vanilla, rsa: RsaKey) {
+    // Regression test for B1: when MONSTER is globally eligible (in original `spawning`) yet
+    // locally capped across all players (filtered out of `active_spawning`), a datapack that
+    // places `minecraft:slime` in another still-eligible category (AMBIENT) in a swamp must still
+    // receive populated `SpawnPlace.slime_chances` and match the unhoisted path exactly.
+    var h = prepare_rig(v, rsa, String("cal_1843_h_slime"), false)
+    var r = prepare_rig(v, rsa, String("cal_1843_r_slime"), true)
+    let c2h = h.join(String("tester2"))
+    h.console(String("tp tester2 64 -60 0"))
+    h.accept_pending(c2h)
+    let c2r = r.join(String("tester2"))
+    r.console(String("tp tester2 64 -60 0"))
+    r.accept_pending(c2r)
+    for _ in 0..8 {
+        h.tick()
+        r.tick()
+    }
+    h.console(String("kill @e[type=!minecraft:player]"))
+    r.console(String("kill @e[type=!minecraft:player]"))
+    h.tick()
+    r.tick()
+    // Build stone spawn platforms at y=51,55,59,63,67 (air at y=52,56,60,64,68, all inside 51..69)
+    // and set those swamp quart layers to `minecraft:swamp`.
+    for y in [51, 55, 59, 63, 67] {
+        let fill_cmd = "fill -48 {y} -48 111 {y} 47 minecraft:stone"
+        let biome_cmd = "fillbiome -48 {y + 1} -48 111 {y + 1} 47 minecraft:swamp"
+        h.console(fill_cmd.copy())
+        r.console(fill_cmd)
+        h.console(biome_cmd.copy())
+        r.console(biome_cmd)
+    }
+    h.console(String("setblock 32 71 0 minecraft:stone"))
+    r.console(String("setblock 32 71 0 minecraft:stone"))
+    h.console(String("tp tester 0 68 0"))
+    r.console(String("tp tester 0 68 0"))
+    h.console(String("tp tester2 64 68 0"))
+    r.console(String("tp tester2 64 68 0"))
+    h.tick()
+    r.tick()
+    let zombie = h.server.entity_type_for_test("minecraft:zombie")
+    let slime = h.server.entity_type_for_test("minecraft:slime")
+    var settings = make_settings(some([Spawner { type_id: zombie, count: IntProvider.Constant(2), weight: 10 }]), none, List<SpawnCost>())
+    settings.lists[usize.wrap(AMBIENT)] = some([Spawner { type_id: slime, count: IntProvider.Constant(4), weight: 10 }])
+    h.server.set_mobs_for_test(0, settings.copy())
+    r.server.set_mobs_for_test(0, settings)
+    // Cap all water categories, leave AMBIENT uncapped (0/15), and locally cap MONSTER (70/70)
+    // for both overlapping players while keeping MONSTER globally eligible (chunks > 289).
+    summon_many_at(mut h, "minecraft:axolotl", 32, -60, 0, 10)
+    summon_many_at(mut r, "minecraft:axolotl", 32, -60, 0, 10)
+    summon_many_at(mut h, "minecraft:glow_squid", 32, -60, 0, 10)
+    summon_many_at(mut r, "minecraft:glow_squid", 32, -60, 0, 10)
+    summon_many_at(mut h, "minecraft:squid", 32, -60, 0, 10)
+    summon_many_at(mut r, "minecraft:squid", 32, -60, 0, 10)
+    summon_many_at(mut h, "minecraft:cod", 32, -60, 0, 40)
+    summon_many_at(mut r, "minecraft:cod", 32, -60, 0, 40)
+    summon_many_at(mut h, "minecraft:zombie", 32, 72, 0, 70)
+    summon_many_at(mut r, "minecraft:zombie", 32, 72, 0, 70)
+    enable_spawning(mut h)
+    enable_spawning(mut r)
+    var swamp_slimes = 0usize
+    for pass in 0..8 {
+        let seed = 184360i64 + i64(pass) * 97i64
+        h.server.set_game_time_for_test(0, 1)
+        r.server.set_game_time_for_test(0, 1)
+        h.server.set_level_random_for_test(0, seed)
+        r.server.set_level_random_for_test(0, seed)
+        h.server.tick_chunks_for_test(0)
+        r.server.tick_chunks_for_test(0)
+        let st = h.server.last_spawn_state_for_test()!
+        assert(st.can_spawn_global(MONSTER), "pass {pass}: MONSTER must remain globally eligible")
+        assert(not st.can_spawn_any_local(MONSTER), "pass {pass}: MONSTER must be locally capped across both players")
+        assert_pass_parity(mut h, mut r, 10, "cross-category swamp slime")
+        swamp_slimes = 0usize
+        for (_, _, _, y, _, _, _) in h.server.mob_rows_for_test(0) {
+            if y > 50.0 and y < 70.0 {
+                swamp_slimes += 1
+            }
+        }
+        if swamp_slimes > 0usize {
+            break
+        }
+    }
+    assert(swamp_slimes > 0usize, "expected >=1 swamp surface slime in 51..69 when MONSTER is locally capped and AMBIENT spawns slimes")
+    stopped(mut h)
+    stopped(mut r)
+    println("ok 6 cross-category swamp slime with locally capped MONSTER (swamp_slimes={swamp_slimes})")
+}
+
+fn direct_near(players: List<SpawnerPlayer>, far: i32, p: usize, cx: i32, cz: i32) -> bool {
+    if players[p].spectator or cx >= far or cz >= far {
+        return false
+    }
+    let dx = f64(cx * 16 + 8) - players[p].x
+    let dz = f64(cz * 16 + 8) - players[p].z
+    return dx * dx + dz * dz < 16384.0
+}
+
+fn test_differential_cap_masks_vs_direct_local_counts() {
+    // Independent differential oracle (N3): maintains direct per-player local mob counts without
+    // sharing any `SpawnState` cap-mask state and checks every mask, span, and category query
+    // across 7 spawning categories, overlapping/disjoint players, spectators, and boundary chunks.
+    let cats: List<i32> = [MONSTER, CREATURE, AMBIENT, AXOLOTLS, UNDERGROUND_WATER_CREATURE, WATER_CREATURE, WATER_AMBIENT]
+    let far = 14
+    var level = MockLevel { far: far }
+    let mobs = empty_mobs()
+    let players: List<SpawnerPlayer> = [
+        mock_player(8.0, 8.0, false),
+        mock_player(136.0, 8.0, false),
+        mock_player(8.0, 136.0, false),
+        mock_player(8.0, 8.0, true),
+        mock_player(264.0, 264.0, false),
+    ]
+    let np = players.len()
+    let nc = 8usize
+    var direct = List<i32>()
+    for _ in 0..np * nc {
+        direct.push(0)
+    }
+    var state = SpawnState.new(1156, players.copy())
+
+    let probe_chunks: List<(i32, i32)> = [
+        (-8, 0),
+        (-7, 0),
+        (0, 0),
+        (4, 0),
+        (4, 4),
+        (0, 8),
+        (8, 0),
+        (8, 8),
+        (13, 13),
+        (14, 0),
+        (16, 16),
+    ]
+
+    var rng = 184399u64
+    for step in 0..420 {
+        rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+        let cat = cats[usize.wrap((rng >> 32) % u64(cats.len()))]
+        rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+        let (cx, cz) = probe_chunks[usize.wrap((rng >> 32) % u64(probe_chunks.len()))]
+        let x = f64(cx * 16 + 3)
+        let z = f64(cz * 16 + 11)
+
+        if step % 3 == 0 {
+            state.count(mut level, mobs, cat, 1, x, 64.0, z)
+        } else {
+            state.after_spawn(mut level, mobs, cat, 1, x, 64.0, z)
+        }
+        for p in 0..np {
+            if direct_near(players, far, p, cx, cz) {
+                let slot = p * nc + usize.wrap(cat)
+                direct[slot] = direct[slot] + 1
+            }
+        }
+
+        // Compare global-local mask and filter_categories_by_mask against direct counts.
+        let got_mask = state.local_eligible_mask()
+        var want_cats = List<i32>()
+        for c in cats {
+            let cap = max_per_chunk(c)
+            var any_under = false
+            for p in 0..np {
+                if not players[p].spectator and direct[p * nc + usize.wrap(c)] < cap {
+                    any_under = true
+                    break
+                }
+            }
+            let bit = 1u32 << u32.wrap(c)
+            assert(state.can_spawn_any_local(c) == any_under, "step {step} cat {c}: can_spawn_any_local mismatch")
+            assert(((got_mask & bit) != 0u32) == any_under, "step {step} cat {c}: local_eligible_mask bit mismatch")
+            if any_under {
+                want_cats.push(c)
+            }
+        }
+        assert(filter_categories_by_mask(cats, got_mask) == want_cats, "step {step}: filter_categories_by_mask mismatch")
+
+        // Compare per-chunk span mask and can_spawn_local across every probe chunk.
+        if step % 7 == 0 or step == 419 {
+            for (qx, qz) in probe_chunks {
+                let (s, e) = state.local_span_for_chunk(mut level, qx, qz)
+                let span_mask = state.local_eligible_mask_for_span(s, e)
+                for c in cats {
+                    let cap = max_per_chunk(c)
+                    var chunk_under = false
+                    for p in 0..np {
+                        if direct_near(players, far, p, qx, qz) and direct[p * nc + usize.wrap(c)] < cap {
+                            chunk_under = true
+                            break
+                        }
+                    }
+                    let bit = 1u32 << u32.wrap(c)
+                    assert(((span_mask & bit) != 0u32) == chunk_under, "step {step} chunk ({qx},{qz}) cat {c}: span mask mismatch")
+                    assert(state.can_spawn_local(mut level, c, qx, qz) == chunk_under, "step {step} chunk ({qx},{qz}) cat {c}: can_spawn_local mismatch")
+                }
+            }
+        }
+    }
+    assert(state.local_counts_for_test() == direct, "direct per-player local counts must match SpawnState.local exactly")
+    println("ok 7 independent differential cap-mask oracle vs direct per-player counts (420 steps, 7 categories)")
+}
+
+pub fn main() {
+    test_spawn_state_local_cap_masks()
+    test_differential_cap_masks_vs_direct_local_counts()
+    test_non_entity_ticking_chunks_preserve_inhabit_and_thunder(RsaKey.generate(1024))
+    let v = load_spawning_vanilla(4, 4)
+    let rsa = RsaKey.generate(1024)
+    test_world_border_filtering_preserves_inhabit_and_thunder(v, rsa)
+    test_local_cap_exhaustion_mid_pass_and_pre_loop(v, rsa)
+    test_asymmetric_split_region_local_caps(v, rsa)
+    test_cross_category_swamp_slime_when_monster_locally_capped(v, rsa)
+    println("ok")
+}

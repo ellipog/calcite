@@ -30,7 +30,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-現在ホストはワールドを検索できますが、ブロックの読み取りや変更はまだできません。ブロック、チャンク、サウンド、パーティクルの呼び出しはすべて `unsupported` を返します。
+ホストはワールドを検索でき、[モブ AI プロバイダー](providers.md#mob-ai)の呼び出しの中ではブロックとハイトマップを読み取れます。ブロックの変更はまだできず、それ以外のブロック、チャンク、サウンド、パーティクルの呼び出しはすべて `unsupported` を返します。
 
 ## ワールド {#worlds}
 
@@ -38,7 +38,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `world_by_name(name)` | `minecraft:the_nether` などのディメンション ID に対応する、読み込まれたワールド。 | `not_found`。ホストにワールドの一覧がない場合は `wrong_phase`。 |
 | `world_name(world)` | ワールドのディメンション ID。ワールド生成の呼び出し内でも使えます。 | 読み込まれていないワールドは `stale_handle`。 |
-| `world_top_y(world, x, z, heightmap)` | バニラのハイトマップ（`HEIGHTMAP_WORLD_SURFACE` など）のいずれかで見た、列内で最も高いブロックの 1 つ上の Y。 | `unsupported`。 |
+| `world_top_y(world, x, z, heightmap)` | バニラのハイトマップ（`HEIGHTMAP_WORLD_SURFACE` など）のいずれかで見た、列内で最も高いブロックの 1 つ上の Y。`mob_ai` の呼び出しの中で、`block_get` と同じブロックから読み取ります。 | `HEIGHTMAP_WORLD_SURFACE_WG` と `HEIGHTMAP_OCEAN_FLOOR_WG` には `bad_argument`。この 2 つは生成中のチャンクだけが持ちます。別のワールドや呼び出し元のリージョン外の列には `out_of_region`。列のチャンクが完全に読み込まれていなければ `not_found`。読み込まれていないワールドには `stale_handle`。`mob_ai` の呼び出しの外では `unsupported`。 |
 | `world_play_sound(world, sound, at, volume, pitch)` | 範囲内のプレイヤーにサウンドイベントを再生します。音量とピッチは 1 が通常の値です。 | `unsupported`。 |
 | `world_particles(world, particle, at, spread, count, speed)` | `/particle` と同じように、範囲内のプレイヤーにパーティクルを表示します。 | `unsupported`。 |
 | `world_create(name, settings)` | プラグインの名前空間でワールドを作成または読み込みます。ワールドは次のティックから使えます。`settings` は NBT コンパウンドで、`dimension_type`、`generator`、`storage`、`seed` を持ちます。グローバルインスタンスのみ。`dynamic_worlds` の機能と権限が必要です。 | `unsupported`。 |
@@ -52,9 +52,9 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `block_get(world, pos)` | 位置にあるブロックステート。 | `unsupported`。 |
+| `block_get(world, pos)` | 位置にあるブロックステート。`mob_ai` の呼び出しの中で使えます。`sense` ではこのティックでどのエンティティも動く前の状態、`act` ではモブの番が始まった時点の状態で、それまでの番による変更を含みます。ワールドの上下は `minecraft:void_air` です。 | 別のワールドや呼び出し元のリージョン外の位置には `out_of_region`。チャンクが完全に読み込まれていなければ `not_found`。読み込まれていないワールドには `stale_handle`。`mob_ai` の呼び出しの外では `unsupported`。 |
 | `block_set(world, pos, state, flags)` | 位置のブロックステートを設定します。 | `unsupported`。 |
-| `blocks_read(world, box)` | `BlockBox` 内（両端の角を含む）のすべてのステート。Y、次に Z、次に X の順に並んだリトルエンディアンの `u32`。X が最も速く変わります。 | `unsupported`。 |
+| `blocks_read(world, box)` | `BlockBox` 内（両端の角を含む）のすべてのステート。Y、次に Z、次に X の順に並んだリトルエンディアンの `u32`。X が最も速く変わります。最大 4,096 ブロックで、たとえば 16×16×16 の立方体です。`mob_ai` の呼び出しの中で、各ブロックを `block_get` と同じように読み取ります。 | 4,096 ブロックを超える場合や、辺の向きが逆の場合は `bad_argument`。別のワールドや、呼び出し元のリージョン外のチャンクにかかるボックスには `out_of_region`。ボックス内のチャンクが完全に読み込まれていなければ、何も読まずに `not_found`。読み込まれていないワールドには `stale_handle`。`mob_ai` の呼び出しの外では `unsupported`。 |
 | `blocks_write(world, box, states, flags)` | 同じ順序で、ボックス内のすべてのステートを設定します。 | `unsupported`。 |
 | `block_entity_nbt_read(world, pos)` | `/data get block` で表示されるブロックエンティティの NBT。 | `unsupported`。 |
 | `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `unsupported`。 |
@@ -68,6 +68,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。NBT の取得に使います。 | `unsupported`。 |
 | `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `unsupported`。 |
 
-まだホストにないもの：`world_top_y`、`world_play_sound`、`world_particles`、`world_create`、`world_unload`、`block_get`、`block_set`、`blocks_read`、`blocks_write`、`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。これらは `unsupported` を返します。
+まだホストにないもの：`world_play_sound`、`world_particles`、`world_create`、`world_unload`、`block_set`、`blocks_write`、`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。これらは `unsupported` を返します。
 
 リファレンス（英語）：[ワールド](../../../../../docs/plugins/api/world.md)、[ブロック](../../../../../docs/plugins/api/block.md)。
