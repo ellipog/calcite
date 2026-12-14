@@ -107,6 +107,8 @@ Each tick the provider gets two calls for every mob it claims:
 
 A mob whose `sense` fails, is skipped or returns more than 4 KiB, or that dies after it, gets no `act` that tick. In both calls `entity_snapshot` and `entities_in_box` read mobs, and `random_u64` draws from a stream of the plugin's own, apart from vanilla's randoms, so a recording replays the same. `[mob_ai]` in `plugins/overrides.toml` pins a type to a plugin, as `"minecraft:zombie" = "homing"`. Claims change only between ticks: when the plugin in use is disabled, its mobs keep its claim, with no orders, until the next tick, and then the next claim takes the type over, or they go back to their goals.
 
+Both calls read blocks with `block_get`, `blocks_read` and `world_top_y`, in the calling region of the mob's world. In `sense` the blocks are as they were before any entity moved; in `act` they're as they are when the mob's turn begins, with what earlier turns changed. `blocks_read` takes at most 4,096 blocks, such as a 16 by 16 by 16 cube. Outside the region these return `out_of_region`, and where a chunk isn't fully loaded, `not_found`. See [Worlds and blocks](worlds-and-blocks.md#blocks).
+
 The orders, all on the mob itself:
 
 | Order | Does | Applies |
@@ -123,6 +125,8 @@ The orders, all on the mob itself:
 Orders that apply as the call returns go in the order of their last calls, and once one kills the mob, none of its other orders apply. A target or attacker is a mob or player in the region: one in another region is `out_of_region`, one that's gone is `stale_handle`, and the mob itself as a target is `bad_argument`. No player is credited with a plugin's damage or with a hit it orders: an attacker that is a player, or a tame animal or horse with an owner, is `bad_argument`, and a tame wolf whose type a plugin claims gives its owner nothing for what it deals. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla.
 
 When no plugin claims a type any more, or another plugin takes it over, its mobs drop the target the plugin gave them as the next tick begins; until then, a plugin disabled during the tick keeps its claim, with no orders. Effects a plugin gave persist, as `/effect give` leaves them.
+
+Neither call can call a service: `service_call` returns `denied`.
 
 ## Providers
 

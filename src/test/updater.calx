@@ -8,15 +8,21 @@ import command.dispatcher.{entity_types}
 import server.build_info.{current_target}
 import server.commands.{OWNERS, Parsed, UpdateAsk, UpgradeAsk, full_tree, parse_in}
 import server.config.{CalciteConfig, default_text}
+import plugin.wasm_sidecar.{library_name}
 import server.updater.{
-    UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, backup_world, compare_mc_versions,
-    extract_binary, parse_manifest, parse_sha256sums, prev_binary_path,
-    rollback_binary, staging_binary_path, swap_in_binary, valid_release_tag,
+    RestartWay, Settled, UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, backup_world,
+    compare_mc_versions, extract_binary, extract_release, is_hot, library_path, no_prev_library_path,
+    parse_manifest, parse_sha256sums, prev_binary_path, prev_library_path, restart_after_wait, restart_way,
+    rollback_binary, settle_swap, settle_update, staging_binary_path, staging_library_path, swap_in_release,
+    swap_journal_path, swap_mixed, valid_release_tag,
 }
+import server.i18n.{Locale}
+import server.log.{Log}
+import server.plugin_set.{RESTORE_PENDING}
 import java.properties.{Properties}
 import std.bytes.{hex}
 import std.env.{os}
-import std.fs.{is_dir, is_file, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.fs.{is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write_text}
 import std.hash.{sha256}
 import std.http.server.{Response, Server}
 import std.path
@@ -33,6 +39,92 @@ fn check_bool(got: bool, want: bool, label: str) {
     if got != want {
         panic("{label}: got {got}, want {want}")
     }
+}
+
+fn text_of(p: String) -> String {
+    return read_text(p)! ?? String()
+}
+
+// Stages a release beside `exe`: its program, and its Wasmtime library if it has one.
+fn stage(exe: String, program: str, library: String?) {
+    write_text(staging_binary_path(exe.copy()), String(program))!
+    if let l = library {
+        write_text(staging_library_path(exe), l)!
+    }
+}
+
+// The bytes of the plugin set and its rollback record in `dir`, to show settling at boot leaves
+// them as they were.
+fn plugin_files(dir: String) -> List<List<u8>> {
+    var got = List<List<u8>>()
+    for name in [String("plugins/p.wasm"), String("plugins-data/p/state"), "backups/{RESTORE_PENDING}"] {
+        got.push(read(path.join(dir.copy(), name.copy()))!)
+    }
+    return got
+}
+
+// Settling the program and its Wasmtime library at boot comes before the plugin set and stops
+// the server before it touches plugins where the pair may be mixed (CAL-1732): a cold start
+// settles what it can, and a hot restart's new process leaves the swap to the old server.
+fn check_boot_settle(root: String) {
+    let dir = path.join(root, "boot-settle")
+    make_dir_all(path.join(dir.copy(), "plugins"))!
+    make_dir_all(path.join(dir.copy(), "plugins-data/p"))!
+    make_dir_all(path.join(dir.copy(), "backups"))!
+    write_text(path.join(dir.copy(), "plugins/p.wasm"), String("PLUGIN"))!
+    write_text(path.join(dir.copy(), "plugins-data/p/state"), String("DATA"))!
+    write_text(path.join(dir.copy(), "backups/{RESTORE_PENDING}"), String("calcite plugin restore 1\nfrom\tbackups/plugins-x\n"))!
+    let before = plugin_files(dir.copy())
+    let exe = path.join(dir.copy(), "calcite")
+    let lib = library_path(exe.copy())
+    let journal = swap_journal_path(exe.copy())
+    write_text(exe.copy(), String("OLD"))!
+    write_text(lib.copy(), String("LIB_NEW"))!
+    var out = Log.console()
+    out.hold()
+
+    // Nothing under way: both start.
+    check_bool(settle_update(exe.copy(), false, Locale.En, mut out), true, "cold, no swap")
+    check_bool(settle_update(exe.copy(), true, Locale.En, mut out), true, "hot, no swap")
+
+    // A journal that can't be read can't be settled, and the pair may be mixed: a cold start stops.
+    write_text(journal.copy(), String("garbage\n"))!
+    check_bool(settle_update(exe.copy(), false, Locale.En, mut out), false, "cold, mixed")
+    check(text_of(journal.copy()), "garbage\n")
+    check_bool(plugin_files(dir.copy()) == before, true, "a cold start that stops leaves the plugin set")
+
+    // An update under way, the new library in and the staged program not yet: a hot restart's new
+    // process stops, and leaves the old server's swap and the plugin set as they were.
+    write_text(journal.copy(), String("update replace\n"))!
+    write_text(staging_binary_path(exe.copy()), String("NEW"))!
+    write_text("{exe}.kept", String("OLD"))!
+    check_bool(settle_update(exe.copy(), true, Locale.En, mut out), false, "hot, mixed")
+    check(text_of(journal.copy()), "update replace\n")
+    check(text_of(staging_binary_path(exe.copy())), "NEW")
+    check(text_of(exe.copy()), "OLD")
+    check(text_of(lib.copy()), "LIB_NEW")
+    check_bool(plugin_files(dir.copy()) == before, true, "a hot restart that stops leaves the plugin set")
+
+    // Both in, the tidy-up left: the pair matches. A hot restart's new process starts and leaves the
+    // journal to the old server; a cold start finishes it.
+    remove_file(staging_binary_path(exe.copy()))!
+    write_text(exe.copy(), String("NEW"))!
+    write_text("{lib}.kept", String("LIB_OLD"))!
+    check_bool(settle_update(exe.copy(), true, Locale.En, mut out), true, "hot, both in")
+    check_bool(is_file(journal.copy()), true, "a hot restart leaves the journal")
+    check_bool(settle_update(exe.copy(), false, Locale.En, mut out), true, "cold, both in")
+    check_bool(is_file(journal.copy()), false, "a cold start finishes the swap")
+    check(text_of(prev_binary_path(exe.copy())), "OLD")
+    check(text_of(prev_library_path(exe.copy())), "LIB_OLD")
+    check_bool(plugin_files(dir.copy()) == before, true, "settling leaves the plugin set")
+    out.discard()
+    out.close()
+}
+
+// Checks no swap is left under way beside `exe`.
+fn check_settled(exe: String) {
+    check_bool(is_file(swap_journal_path(exe.copy())), false, "a swap left its journal")
+    check_bool(settle_swap(exe)! == none, true, "a swap left under way")
 }
 
 fn check_commands() {
@@ -72,7 +164,52 @@ fn check_commands() {
     }
 }
 
+fn way_name(w: RestartWay) -> String {
+    return String(match w {
+        RestartWay.Hot => "hot",
+        RestartWay.Cold => "cold",
+        RestartWay.WaitEmpty => "wait-empty",
+        RestartWay.WaitRestart => "wait-restart",
+    })
+}
+
+// How a ready update restarts, for every mix of what it hangs on (CAL-1732): Windows always
+// cold, a plugin rollback cold everywhere, players waited for only where `empty` asks it, and
+// a restart under way waited for before any restart on Linux and macOS.
+fn check_restart_ways() {
+    for windows in [false, true] {
+        for when_empty in [false, true] {
+            for players in [false, true] {
+                for busy in [false, true] {
+                    for plugins in [false, true] {
+                        let want = if when_empty and players {
+                            "wait-empty"
+                        } else if windows {
+                            "cold"
+                        } else if busy {
+                            "wait-restart"
+                        } else if plugins {
+                            "cold"
+                        } else {
+                            "hot"
+                        }
+                        let label = "windows {windows} empty {when_empty} players {players} busy {busy} plugins {plugins}"
+                        if way_name(restart_way(windows, when_empty, players, busy, plugins)) != want {
+                            panic("{label}: got {way_name(restart_way(windows, when_empty, players, busy, plugins))}, want {want}")
+                        }
+                    }
+                }
+            }
+        }
+        for plugins in [false, true] {
+            let after = restart_after_wait(windows, plugins)
+            check_bool(is_hot(after), not windows and not plugins, "after a wait")
+            check(way_name(after), String(if windows or plugins { "cold" } else { "hot" }))
+        }
+    }
+}
 pub fn main() {
+    check_restart_ways()
     // 1. Config defaults and parsing
     let d = CalciteConfig.defaults()
     check("{d.auto_update} {d.auto_update_when} {d.auto_upgrade}", "check anytime false")
@@ -134,6 +271,40 @@ pub fn main() {
             check_bool(build.plugin_api == none, true, "invalid plugin API")
         }
     }
+    check_bool(m.lines[0].protocol == none and m.lines[0].builds[0].protocol == none, true, "legacy manifest protocol")
+
+    // The protocol: a positive i32, and the line's only when its own build says the same.
+    let protocols = ##"
+    {"lines":[
+        {"version":"26.5","tag":"nightly-2026-12-12","plugin_api":"2.3.0","protocol":779,"builds":[
+            {"tag":"nightly-2026-12-12","plugin_api":"2.3.0","protocol":779},
+            {"tag":"nightly-2026-12-11","protocol":2147483647},
+            {"tag":"nightly-2026-12-10","protocol":0},
+            {"tag":"nightly-2026-12-09","protocol":-778},
+            {"tag":"nightly-2026-12-08","protocol":2147483648},
+            {"tag":"nightly-2026-12-07","protocol":"778"},
+            {"tag":"nightly-2026-12-06","protocol":778.5},
+            {"tag":"nightly-2026-12-05","protocol":null}]},
+        {"version":"26.4","tag":"26.4-2026-12-12","protocol":778,"builds":[
+            {"tag":"26.4-2026-12-12","protocol":777}]},
+        {"version":"26.3","tag":"26.3-2026-12-12","protocol":0,"builds":[
+            {"tag":"26.3-2026-12-12","protocol":0}]},
+        {"version":"26.2","tag":"26.2-2026-12-12","plugin_api":"1.0.0","builds":[
+            {"tag":"26.2-2026-12-12","plugin_api":"1.0.0"}]}
+    ]}
+    "##
+    let with_protocol = parse_manifest(protocols) ?? panic("failed to parse the protocol manifest")
+    let newest = with_protocol.lines[0].copy()
+    check_bool(newest.protocol == some(779i64), true, "line protocol")
+    check_bool(newest.builds[0].protocol == some(779i64), true, "build protocol")
+    check_bool(newest.builds[1].protocol == some(2147483647i64), true, "largest protocol")
+    check("{newest.builds.len()}", "8")
+    for build in newest.builds[2..newest.builds.len()] {
+        check_bool(build.protocol == none, true, "invalid protocol")
+    }
+    check_bool(with_protocol.lines[1].protocol == none, true, "a protocol its build doesn't say")
+    check_bool(with_protocol.lines[2].protocol == none and with_protocol.lines[2].builds[0].protocol == none, true, "protocol 0")
+    check_bool(with_protocol.lines[3].protocol == none and with_protocol.lines[3].plugin_api == some(String("1.0.0")), true, "a release with no protocol")
 
     let fake_hash = String("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
     let sums = "{fake_hash}  calcite-linux-x64.tar.gz\n{fake_hash} *calcite-windows-x64.zip\n"
@@ -167,18 +338,180 @@ pub fn main() {
     _ = extract_binary(zip_bytes.copy(), true, zip_out.copy())!
     check(read_text(zip_out)! ?? String(), "NEW_ZIP_BINARY")
 
-    // Swap + rollback
+    // Extraction of the program with its Wasmtime library (CAL-1915)
+    let release_dir = path.join(root.copy(), "release")
+    make_dir_all(release_dir.copy())!
+    let release_exe = path.join(release_dir.copy(), "calcite")
+    // Longer files an interrupted download left are replaced whole, not written over.
+    write_text(staging_binary_path(release_exe.copy()), String("A LONGER PROGRAM AN EARLIER DOWNLOAD LEFT"))!
+    write_text(staging_library_path(release_exe.copy()), String("A LONGER LIBRARY AN EARLIER DOWNLOAD LEFT"))!
+    var tw_lib = TarWriter.new()
+    tw_lib.add(String("calcite/calcite"), String("TAR_PROGRAM").to_bytes(), mode: 0o755)
+    tw_lib.add("calcite/{library_name()}", String("TAR_LIBRARY").to_bytes(), mode: 0o644)
+    check_bool(extract_release(tw_lib.finish_gz(6), false, release_exe.copy())!, true, "tar.gz has the library")
+    check(text_of(staging_binary_path(release_exe.copy())), "TAR_PROGRAM")
+    check(text_of(staging_library_path(release_exe.copy())), "TAR_LIBRARY")
+    check_bool(extract_release(tar_gz.copy(), false, release_exe.copy())!, false, "tar.gz without the library")
+    check_bool(is_file(staging_library_path(release_exe.copy())), false, "a library staged before is cleared")
+
+    // Swap + rollback of the program alone
     let exe_name = if os() == "windows" { "calcite.exe" } else { "calcite" }
     let fake_exe = path.join(root.copy(), exe_name)
+    let lib = library_path(fake_exe.copy())
     write_text(fake_exe.copy(), String("OLD_V1"))!
-    let staged = staging_binary_path(fake_exe.copy())
-    write_text(staged.copy(), String("NEW_V2"))!
-    let prev = swap_in_binary(staged, fake_exe.copy())!
-    check(prev, prev_binary_path(fake_exe.copy()))
-    check(read_text(fake_exe.copy())! ?? String(), "NEW_V2")
-    check(read_text(prev)! ?? String(), "OLD_V1")
+    write_text(staging_binary_path(fake_exe.copy()), String("NEW_V2"))!
+    // A longer journal file an interrupted swap left is replaced whole too.
+    write_text("{swap_journal_path(fake_exe.copy())}.tmp", String("rollback remove and more an earlier swap left"))!
+    let swapped = swap_in_release(fake_exe.copy(), false)!
+    check_bool(swapped.unsettled == none, true, "a swap that tidied up says so")
+    let prev = swapped.prev
+    check(prev.copy(), prev_binary_path(fake_exe.copy()))
+    check(text_of(fake_exe.copy()), "NEW_V2")
+    check(text_of(prev), "OLD_V1")
+    check_bool(is_file(lib.copy()), false, "no library appears")
     _ = rollback_binary(fake_exe.copy())!
-    check(read_text(fake_exe.copy())! ?? String(), "OLD_V1")
+    check(text_of(fake_exe.copy()), "OLD_V1")
+    check_settled(fake_exe.copy())
+
+    // A release with a library onto an install without one: a rollback takes it away again
+    stage(fake_exe.copy(), "NEW_V3", some(String("LIB_V3")))
+    _ = swap_in_release(fake_exe.copy(), true)!
+    check(text_of(fake_exe.copy()), "NEW_V3")
+    check(text_of(lib.copy()), "LIB_V3")
+    check_bool(is_file(no_prev_library_path(fake_exe.copy())) and not is_file(prev_library_path(fake_exe.copy())), true, "no library before")
+    _ = rollback_binary(fake_exe.copy())!
+    check(text_of(fake_exe.copy()), "OLD_V1")
+    check_bool(is_file(lib.copy()), false, "rollback removes the added library")
+    check_settled(fake_exe.copy())
+
+    // A release with a library replaces the one there, and a rollback puts both back, twice over
+    write_text(lib.copy(), String("LIB_V1"))!
+    stage(fake_exe.copy(), "NEW_V4", some(String("LIB_V4")))
+    _ = swap_in_release(fake_exe.copy(), true)!
+    check(text_of(fake_exe.copy()), "NEW_V4")
+    check(text_of(lib.copy()), "LIB_V4")
+    check(text_of(prev_binary_path(fake_exe.copy())), "OLD_V1")
+    check(text_of(prev_library_path(fake_exe.copy())), "LIB_V1")
+    check_bool(is_file(no_prev_library_path(fake_exe.copy())), false, "a library before")
+    for _ in 0..2 {
+        _ = rollback_binary(fake_exe.copy())!
+        check(text_of(fake_exe.copy()), "OLD_V1")
+        check(text_of(lib.copy()), "LIB_V1")
+        check_settled(fake_exe.copy())
+    }
+
+    // A release without a library leaves the one there, and so does a rollback after it
+    stage(fake_exe.copy(), "NEW_V5", none)
+    _ = swap_in_release(fake_exe.copy(), false)!
+    check(text_of(fake_exe.copy()), "NEW_V5")
+    check(text_of(lib.copy()), "LIB_V1")
+    check_bool(is_file(prev_library_path(fake_exe.copy())), false, "an older update's library isn't kept for rollback")
+    _ = rollback_binary(fake_exe.copy())!
+    check(text_of(fake_exe.copy()), "OLD_V1")
+    check(text_of(lib.copy()), "LIB_V1")
+
+    // A swap that fails once the library is in puts the old pair back: here a folder stands where
+    // the program is kept, so the program can't be moved or copied there.
+    let blocker = path.join("{fake_exe}.kept", "blocker")
+    make_dir_all(blocker.copy())!
+    stage(fake_exe.copy(), "NEW_V6", some(String("LIB_V6")))
+    match swap_in_release(fake_exe.copy(), true) {
+        ok(_) => panic("a swap with its program blocked went through"),
+        err(_) => {},
+    }
+    check(text_of(fake_exe.copy()), "OLD_V1")
+    check(text_of(lib.copy()), "LIB_V1")
+    check_bool(is_file(staging_binary_path(fake_exe.copy())) or is_file(staging_library_path(fake_exe.copy())) or is_file("{lib}.kept"), false, "a failed swap leaves nothing staged")
+    check_settled(fake_exe.copy())
+    remove_dir_all("{fake_exe}.kept")!
+
+    // A swap cut short with the library in and the program not: the next start puts the old pair back
+    write_text(lib.copy(), String("LIB_V7"))!
+    write_text("{lib}.kept", String("LIB_V1"))!
+    write_text(staging_binary_path(fake_exe.copy()), String("NEW_V7"))!
+    write_text(swap_journal_path(fake_exe.copy()), String("update replace\n"))!
+    check_bool(settle_swap(fake_exe.copy())! == some(Settled.Undone), true, "undone")
+    check(text_of(fake_exe.copy()), "OLD_V1")
+    check(text_of(lib.copy()), "LIB_V1")
+    check_bool(is_file(staging_binary_path(fake_exe.copy())) or is_file("{lib}.kept"), false, "an undone swap leaves nothing staged")
+    check_settled(fake_exe.copy())
+
+    // A swap cut short with both in: the next start keeps what they replaced for rollback
+    write_text(fake_exe.copy(), String("NEW_V8"))!
+    write_text("{fake_exe}.kept", String("OLD_V1"))!
+    write_text(lib.copy(), String("LIB_V8"))!
+    write_text("{lib}.kept", String("LIB_V1"))!
+    write_text(swap_journal_path(fake_exe.copy()), String("update replace\n"))!
+    check_bool(settle_swap(fake_exe.copy())! == some(Settled.Finished), true, "finished")
+    check(text_of(fake_exe.copy()), "NEW_V8")
+    check(text_of(lib.copy()), "LIB_V8")
+    check(text_of(prev_binary_path(fake_exe.copy())), "OLD_V1")
+    check(text_of(prev_library_path(fake_exe.copy())), "LIB_V1")
+    check_settled(fake_exe.copy())
+    _ = rollback_binary(fake_exe.copy())!
+    check(text_of(fake_exe.copy()), "OLD_V1")
+    check(text_of(lib.copy()), "LIB_V1")
+
+    // An undo cut short once the old library was back, with the staged program still there: run
+    // again, it finishes the undo, and the files kept for rollback stay as they were
+    let prev_lib = prev_library_path(fake_exe.copy())
+    write_text(prev_binary_path(fake_exe.copy()), String("OLD_V0"))!
+    write_text(prev_lib.copy(), String("LIB_V0"))!
+    write_text(staging_binary_path(fake_exe.copy()), String("NEW_V9"))!
+    write_text(swap_journal_path(fake_exe.copy()), String("update replace\n"))!
+    check_bool(swap_mixed(fake_exe.copy()), true, "a swap to undo may have left a mixed pair")
+    check_bool(settle_swap(fake_exe.copy())! == some(Settled.Undone), true, "an undo run again")
+    check(text_of(fake_exe.copy()), "OLD_V1")
+    check(text_of(lib.copy()), "LIB_V1")
+    check(text_of(prev_binary_path(fake_exe.copy())), "OLD_V0")
+    check(text_of(prev_lib.copy()), "LIB_V0")
+    check_settled(fake_exe.copy())
+
+    // An undo cut short after the staged program went: the journal says undo, so it isn't taken
+    // for a swap that finished, which would keep the running program as the one to roll back to
+    write_text("{fake_exe}.kept", String("OLD_V1"))!
+    write_text(swap_journal_path(fake_exe.copy()), String("undo replace\n"))!
+    check_bool(settle_swap(fake_exe.copy())! == some(Settled.Undone), true, "an undo journal")
+    check(text_of(fake_exe.copy()), "OLD_V1")
+    check(text_of(lib.copy()), "LIB_V1")
+    check(text_of(prev_binary_path(fake_exe.copy())), "OLD_V0")
+    check(text_of(prev_lib.copy()), "LIB_V0")
+    check_bool(is_file("{fake_exe}.kept"), false, "an undo drops the kept program")
+    check_settled(fake_exe.copy())
+
+    // A swap that can't tidy up once both are in has still happened: it says why, the journal
+    // stays, and a later settle finishes it. Here a folder stands where the library is kept.
+    remove_file(prev_lib.copy())!
+    make_dir_all(path.join(prev_lib.copy(), "blocker"))!
+    stage(fake_exe.copy(), "NEW_V10", some(String("LIB_V10")))
+    let untidy = swap_in_release(fake_exe.copy(), true)!
+    check_bool(untidy.unsettled != none, true, "a failed tidy-up is said")
+    check(text_of(fake_exe.copy()), "NEW_V10")
+    check(text_of(lib.copy()), "LIB_V10")
+    check_bool(is_file(swap_journal_path(fake_exe.copy())), true, "the journal stays")
+    check_bool(swap_mixed(fake_exe.copy()), false, "both are in")
+    remove_dir_all(prev_lib.copy())!
+    check_bool(settle_swap(fake_exe.copy())! == some(Settled.Finished), true, "finished later")
+    check(text_of(prev_binary_path(fake_exe.copy())), "OLD_V1")
+    check(text_of(prev_lib.copy()), "LIB_V1")
+    check_settled(fake_exe.copy())
+
+    // A first update cut short before what it replaced was kept: a rollback finishes it first,
+    // then rolls it back
+    remove_file(prev_binary_path(fake_exe.copy()))!
+    remove_file(prev_lib.copy())!
+    write_text(fake_exe.copy(), String("NEW_V11"))!
+    write_text("{fake_exe}.kept", String("NEW_V10"))!
+    write_text(lib.copy(), String("LIB_V11"))!
+    write_text("{lib}.kept", String("LIB_V10"))!
+    write_text(swap_journal_path(fake_exe.copy()), String("update replace\n"))!
+    _ = rollback_binary(fake_exe.copy())!
+    check(text_of(fake_exe.copy()), "NEW_V10")
+    check(text_of(lib.copy()), "LIB_V10")
+    check_settled(fake_exe.copy())
+    // The pair the download below replaces.
+    write_text(fake_exe.copy(), String("OLD_V1"))!
+    write_text(lib.copy(), String("LIB_V1"))!
 
     // World backup (skips session.lock)
     let world_dir = path.join(root.copy(), "world")
@@ -195,7 +528,18 @@ pub fn main() {
     // Live loopback HTTP download + SHA-256 verify + mismatch rejection + background Updater worker
     let target = current_target() ?? String("linux-x64")
     let arch_file = archive_name(target.copy())!
-    let payload_bytes = if arch_file.ends_with(".zip") { zip_bytes } else { tar_gz }
+    // The release served has a Wasmtime library beside its program (CAL-1915).
+    let payload_bytes = if arch_file.ends_with(".zip") {
+        var zl = ZipWriter.new()
+        zl.add(String("calcite/calcite.exe"), String("NEW_ZIP_BINARY").to_bytes(), level: 6, mode: 0o755)
+        zl.add("calcite/{library_name()}", String("NEW_ZIP_LIBRARY").to_bytes(), level: 6, mode: 0o644)
+        zl.finish()
+    } else {
+        var tl = TarWriter.new()
+        tl.add(String("calcite/calcite"), String("NEW_TAR_BINARY").to_bytes(), mode: 0o755)
+        tl.add("calcite/{library_name()}", String("NEW_TAR_LIBRARY").to_bytes(), mode: 0o644)
+        tl.finish_gz(6)
+    }
     let good_hash = hex(sha256(payload_bytes))
     let good_sums = "{good_hash}  {arch_file}\n"
     let bad_sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  {arch_file}\n"
@@ -225,6 +569,7 @@ pub fn main() {
     var updater = up
     updater.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: false, force: false })
     var got_hot_restart = false
+    var said_library = false
     var guard = 0
     while not got_hot_restart and guard < 200 {
         if let req = srv.next(25) {
@@ -244,6 +589,11 @@ pub fn main() {
                     check(tag, "nightly-2026-12-11")
                     got_hot_restart = true
                 },
+                UpdateEvent.Log(_, msg) => {
+                    if msg.contains("Wasmtime library at {lib}") {
+                        said_library = true
+                    }
+                },
                 _ => {},
             }
         }
@@ -252,6 +602,10 @@ pub fn main() {
     check_bool(got_hot_restart, true, "received ReadyHotRestart")
     let expected_bin = if arch_file.ends_with(".zip") { "NEW_ZIP_BINARY" } else { "NEW_TAR_BINARY" }
     check(read_text(fake_exe.copy())! ?? String(), expected_bin)
+    let expected_lib = if arch_file.ends_with(".zip") { "NEW_ZIP_LIBRARY" } else { "NEW_TAR_LIBRARY" }
+    check(text_of(lib.copy()), expected_lib)
+    check(text_of(prev_library_path(fake_exe.copy())), "LIB_V1")
+    check_bool(said_library, true, "the update says it put the library in")
 
     // Verify SHA-256 mismatch is rejected cleanly
     var mismatch_rejected = false
@@ -317,6 +671,7 @@ pub fn main() {
     // Clean up any backups folder created in cwd by handle_apply_upgrade, and join worker cleanly.
     updater.stop()
     srv.shutdown(1000)
+    check_boot_settle(root.copy())
     remove_dir_all(root)!
     println("ok")
 }

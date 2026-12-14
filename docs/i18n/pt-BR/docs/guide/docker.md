@@ -177,10 +177,10 @@ Servidores instalados com uma versão anterior do egg têm `heartbeat=false`, `p
 
 ### Atualização automática num painel {#auto-update-on-a-panel}
 
-A atualização automática começa desligada num painel, porque o egg se atualiza pela reinstalação. Para ligá-la, defina `auto-update=apply` no `calcite.properties` e reinicie o servidor. O Calcite então baixa a build mais recente da versão do Minecraft dele, confere o SHA-256, guarda o programa antigo como `calcite.prev` e faz um reinício sem queda para o novo. `auto-update=check` só avisa no console que saiu uma build nova. As builds da 26.3 não têm atualização automática.
+A atualização automática começa desligada num painel, porque o egg se atualiza pela reinstalação. Para ligá-la, defina `auto-update=apply` no `calcite.properties` e reinicie o servidor. O Calcite então baixa a build mais recente da versão do Minecraft dele, confere o SHA-256, guarda o programa e o `libwasmtime.so` antigos como `calcite.prev` e `libwasmtime.so.prev` e faz um reinício sem queda para o novo. `auto-update=check` só avisa no console que saiu uma build nova. As builds da 26.3 não têm atualização automática.
 
 - `update check` no console mostra a build em execução. O `.calcite-build` mantém a tag que a instalação escreveu, então depois de uma atualização ele indica uma build mais antiga.
-- Uma atualização troca só o `calcite`. Uma reinstalação troca também o `libwasmtime.so` e os avisos.
+- Uma atualização troca o `calcite` e o `libwasmtime.so`. Uma reinstalação troca também os avisos.
 - Uma reinstalação instala o que o `MINECRAFT_VERSION` e o `CALCITE_BUILD` escolhem. Deixe o `CALCITE_BUILD` em `latest`, senão uma reinstalação volta para a release que ele indica.
 
 ## Limites {#limits}
@@ -195,7 +195,7 @@ A atualização automática está desligada na imagem e nos eggs: a tag da image
 docker exec calcite cp /opt/calcite/calcite /opt/calcite/libwasmtime.so /data/
 ```
 
-Depois inicie o contêiner com `-e CALCITE_PROPERTY_RESTART_BINARY=/data/calcite -e CALCITE_PROPERTY_AUTO_UPDATE=apply`. Cada início do contêiner roda primeiro o programa da imagem. Quando há uma build mais nova, ele a baixa em `/data/calcite` e faz um reinício sem queda para ela. Os reinícios seguintes iniciam `/data/calcite`, então uma tag de imagem nova muda só o programa que inicia primeiro. Num painel, veja [Atualização automática num painel](#auto-update-on-a-panel).
+Depois inicie o contêiner com `-e CALCITE_PROPERTY_RESTART_BINARY=/data/calcite -e CALCITE_PROPERTY_AUTO_UPDATE=apply`. Cada início do contêiner roda primeiro o programa da imagem. Quando há uma build mais nova, ele baixa o programa e o `libwasmtime.so` dela em `/data` e faz um reinício sem queda para ela. Os reinícios seguintes iniciam `/data/calcite`, então uma tag de imagem nova muda só o programa que inicia primeiro. Num painel, veja [Atualização automática num painel](#auto-update-on-a-panel).
 
 ### Limites de CPU {#cpu-limits}
 

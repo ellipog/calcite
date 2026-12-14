@@ -88,6 +88,7 @@ export interface NightlyPrevious {
 export interface Nightly {
 	tag?: string;
 	plugin_api?: string;
+	protocol?: number;
 	kind?: 'nightly' | 'maintenance' | 'custom';
 	minecraft?: string;
 	branch?: string;
@@ -119,6 +120,13 @@ export function buildPluginApi(build: ReleaseBuild): string | undefined {
 	if (meta?.tag !== build.tag || typeof meta.plugin_api !== 'string') return;
 	const match = /^([1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.0$/.exec(meta.plugin_api);
 	if (match && Number(match[1]) <= 65535 && Number(match[2]) <= 65535) return meta.plugin_api;
+}
+
+// The protocol number a build's clients use, as the updater reads it: a positive 32-bit integer.
+export function buildProtocol(build: ReleaseBuild): number | undefined {
+	const meta = build.nightly;
+	if (meta?.tag !== build.tag || typeof meta.protocol !== 'number') return;
+	if (Number.isInteger(meta.protocol) && meta.protocol >= 1 && meta.protocol <= 2147483647) return meta.protocol;
 }
 
 export interface VersionLine {

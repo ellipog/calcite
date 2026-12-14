@@ -2,7 +2,8 @@ module test.plugin_directory_seen
 
 // What a server last trusted of each plugin directory (CAL-1928): saved per directory in one
 // atomic write, read back exactly, never read as nothing seen when the file is damaged, and saved
-// before an index is given back, so a restart never takes an older key list or index.
+// before an index is given back, so a restart never takes an older key list or index. A state
+// with an index always has the key that signed it, on load and on save (CAL-1852).
 
 import plugin.directory_index.{Directory, IndexProblem, Release, Seen, Withdrawn, index_document, key_list}
 import plugin.directory_seen.{Refusal, SeenError, accept_index, load_seen, save_seen, seen_file, seen_lock}
@@ -47,6 +48,24 @@ fn loaded(dir: String, id: str) -> String {
 fn damaged(dir: String, text: String, what: str) {
     write(seen_file(dir.copy(), String(DIR)), text.to_bytes())!
     check(loaded(dir, DIR).starts_with("damaged "), "{what}: {loaded(dir, DIR)}")
+}
+
+// Writes `text` as DIR's state and gives what loading it says.
+fn reloaded(dir: String, text: String) -> String {
+    write(seen_file(dir.copy(), String(DIR)), text.to_bytes())!
+    return loaded(dir, DIR)
+}
+
+// Saving `state` over DIR's is refused for `want`, and the file stays as it was.
+fn not_saved(dir: String, state: Seen, want: str) {
+    let path = seen_file(dir.copy(), String(DIR))
+    let before = String.from_utf8(read(path.copy())!)!
+    var said = String("saved")
+    if let err(e) = save_seen(dir, String(DIR), state) {
+        said = e.describe()
+    }
+    check(said == "not saved: {want}", "{want}: {said}")
+    check(String.from_utf8(read(path.copy())!)! == before and not exists("{path}.part"), "nothing written: {want}")
 }
 
 // The saved form of `sample()` for DIR with `from` replaced by `to`.
@@ -98,6 +117,21 @@ fn files() {
     damaged(dir.copy(), edited(String("\"keys\":3"), String("\"keys\":0")), "a hash with no sequence")
     damaged(dir.copy(), edited(h("index"), String()), "a sequence with no hash")
     damaged(dir.copy(), "{edited(String(), String())}{String(" ").repeat(5000)}", "too long")
+
+    // An index always has the key that signed it, which the stolen-key reset looks for
+    // (CAL-1852). Without one the reset would never fire, so the file is refused, never reset.
+    check(reloaded(dir.copy(), edited(h("key"), String())) == "damaged the state has index 10 but no index_key", "an index with no key")
+    let no_index = edited(String("\"index\":10"), String("\"index\":0")).replace(h("index"), String())
+    check(reloaded(dir.copy(), no_index) == "damaged the state has index_key but no index", "a key with no index")
+    let not_hex = "damaged the state's index_key isn't 64 lowercase hex digits"
+    check(reloaded(dir.copy(), edited(h("key"), h("key").to_upper_root())) == not_hex, "an uppercase key")
+    check(reloaded(dir.copy(), edited(h("key"), h("key")[..62].copy())) == not_hex, "a short key")
+    check(reloaded(dir.copy(), edited(h("key"), "{h("key")}00")) == not_hex, "a long key")
+    check(reloaded(dir.copy(), edited(h("key"), String("z").repeat(64))) == "damaged the state's index_key isn't hex", "a key that isn't hex")
+    check(reloaded(dir.copy(), edited("\"{h("key")}\"", String("7"))) == "damaged the state's index_key isn't text", "a key that isn't text")
+    check(reloaded(dir.copy(), edited(String("\"index\":10"), String("\"index\":9007199254740992"))) == "damaged the state's index is out of range", "an index past 2^53 - 1")
+    let no_keys = edited(String("\"keys\":3"), String("\"keys\":0")).replace(h("keys"), String())
+    check(reloaded(dir.copy(), no_keys) == "damaged the state has index 10 but no keys", "an index with no key list")
     write(seen_file(dir.copy(), String(DIR)), [0xFFu8, 0xFE, 0x7B])!
     check(loaded(dir.copy(), DIR).starts_with("damaged "), "not UTF-8")
     let other = seen_file(dir.copy(), String("other"))
@@ -186,8 +220,37 @@ fn accepting() {
     remove_dir_all(dir)!
 }
 
+// A state `load_seen` would refuse is never written: the one saved before stays (CAL-1852).
+fn saving() {
+    let dir = temp_dir()!
+    save_seen(dir.copy(), String(DIR), sample())!
+    var no_key = sample()
+    no_key.index_key = String()
+    not_saved(dir.copy(), no_key, "the state has index 10 but no index_key")
+    var upper = sample()
+    upper.index_key = h("key").to_upper_root()
+    not_saved(dir.copy(), upper, "the state's index_key isn't 64 lowercase hex digits")
+    var short = sample()
+    short.index_key = h("key")[..62].copy()
+    not_saved(dir.copy(), short, "the state's index_key isn't 64 lowercase hex digits")
+    not_saved(dir.copy(), Seen { keys: 3, keys_sha256: h("keys"), index_key: h("key") }, "the state has index_key but no index")
+    var no_hash = sample()
+    no_hash.keys_sha256 = String()
+    not_saved(dir.copy(), no_hash, "the state has keys 3 but no keys_sha256")
+    var negative = sample()
+    negative.index = -1
+    not_saved(dir.copy(), negative, "the state's index is out of range")
+    var no_keys = sample()
+    no_keys.keys = 0
+    no_keys.keys_sha256 = String()
+    not_saved(dir.copy(), no_keys, "the state has index 10 but no keys")
+    check(same(load_seen(dir.copy(), String(DIR))!, sample()), "the saved state stays")
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
     files()
+    saving()
     accepting()
     println("ok")
 }

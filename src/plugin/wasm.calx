@@ -22,11 +22,11 @@
 module plugin.wasm
 
 import plugin.abi_v1.{
-    ABI_MAJOR, CALL_KIND_EVENT, CtxToken, FN_COUNT, FN_INVOCATION_INPUT, FN_INVOCATION_OUTPUT, HostV1, Memory,
+    ABI_MAJOR, CALL_KIND_EVENT, CtxToken, FN_COUNT, FN_INVOCATION_INPUT, FN_INVOCATION_OUTPUT, FN_SERVICE_CALL, HostV1, Memory,
     SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_STALE_CONTEXT,
     STATUS_UNSUPPORTED, check_call, dispatch, fn_by_name, fn_info,
 }
-import plugin.isolation.{native_heap}
+import plugin.isolation.{clock_ns, native_heap, own_ns, set_clock}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_capi.{
     Api, EXTERN_WORDS, INSTANCE_WORDS, Raw, TRAP_INTERRUPT, TRAP_OUT_OF_FUEL, Trapped, UPDATE_DEADLINE_CONTINUE,
@@ -86,6 +86,21 @@ pub struct WasmLimits {
     /// The most linear memory each store (the global store and each worker store) may have, in
     /// bytes.
     pub memory_bytes: u64 = 67108864
+    /// The address of the service clock of the call running, which holds the time of its service
+    /// calls that faulted, not the call's own, or 0.
+    pub clock: u64 = 0
+    /// A service's call: the time its caller lets it run, 0 for its own budget alone, measured
+    /// less what the clock at `cap_clock` gains as it runs (CAL-1760).
+    pub cap_ns: u64 = 0
+    pub cap_clock: u64 = 0
+    /// A service's call: the most fuel it gets, 0 for its own budget's.
+    pub cap_fuel: u64 = 0
+    /// Whether the global instance's next call has no epoch deadline, its fuel alone stopping it,
+    /// as a replay forcing what the recording's clock decided of the call runs it (CAL-1760).
+    pub untimed: bool = false
+    /// The address of the cell a service call from this call writes the store's fuel left to, for
+    /// the router to cap the service with, or 0 (CAL-1760).
+    pub fuel_cell: u64 = 0
 }
 
 impl WasmLimits {
@@ -183,7 +198,18 @@ struct StoreState {
     host_panicked: (String, String)?
     call_start: Instant
     call_budget_ns: u64
+    // The service clock and what it held as the call started.
+    clock: u64
+    clock_before: u64
+    // A service's cap and the clock it's measured on, with what that held as the call started.
+    cap_ns: u64
+    cap_clock: u64
+    cap_before: u64
     timed_out: bool
+    // Where a service call writes the fuel the store has left, 0 for nowhere, and the fuel a
+    // millisecond of budget gets, to say it in time.
+    fuel_cell: u64
+    fuel_per_ms: u64
     output: String
     rng: u64
     host_calls: u64
@@ -470,8 +496,22 @@ fn import_callback(env: *u8, caller: *u8, raw: *u8, _count: usize) -> *u8 {
         status: STATUS_INTERNAL,
     }
     state.value.host_calls += 1
+    // The router caps a service at what its caller has left, which for this caller is the store's
+    // fuel, not the runtime's (CAL-1760).
+    if e.id == FN_SERVICE_CALL and state.value.fuel_cell != 0 and state.value.fuel_per_ms > 0 {
+        let fuel = unsafe { api.fuel_left(ctx) }
+        let per = state.value.fuel_per_ms
+        let whole = fuel / per
+        let part = fuel % per
+        let frac = if per <= u64.MAX / 1000000 { part * 1000000 / per } else { part / (per / 1000000) }
+        let ns = if whole >= u64.MAX / 2000000 { u64.MAX / 2 } else { whole * 1000000 + frac }
+        set_clock(state.value.fuel_cell, ns + 1)
+    }
+    // A call refused before it reached the router leaves nothing for a later caller's.
+    let written = if e.id == FN_SERVICE_CALL { state.value.fuel_cell } else { 0u64 }
     match isolate_owned(call, run_import) {
         ok(done) => {
+            set_clock(written, 0)
             state.value.host = some(done.host)
             state.value.handoff_in = done.handoff_in
             state.value.handoff_out = done.handoff_out
@@ -482,6 +522,7 @@ fn import_callback(env: *u8, caller: *u8, raw: *u8, _count: usize) -> *u8 {
             }
         },
         err(p) => {
+            set_clock(written, 0)
             let name = String(wasm_import(e.id)?.name ?? "?")
             let text = "host panicked in {name}"
             state.value.host_panicked = some((name, p.message.copy()))
@@ -498,9 +539,14 @@ fn epoch_callback(ctx: *u8, data: *u8, epoch_deadline_delta: *u64, update_kind: 
     let api = unsafe { data.cast<Api>().read() }
     let at_ctx = unsafe { Raw { p: ctx } }
     var state = unsafe { api.get_data(at_ctx).p.cast<StoreState>().to_box() }
-    let elapsed = unsafe { Instant.now() }.nanos_since(state.value.call_start)
-    if elapsed < state.value.call_budget_ns {
-        let rem_ns = state.value.call_budget_ns - elapsed
+    let wall = unsafe { Instant.now() }.nanos_since(state.value.call_start)
+    let elapsed = own_ns(wall, state.value.clock, state.value.clock_before)
+    // A service's cap counts its own service calls' time too, as its caller is charged it.
+    let capped = state.value.cap_ns > 0
+    let charged = if capped { own_ns(wall, state.value.cap_clock, state.value.cap_before) } else { 0 }
+    if elapsed < state.value.call_budget_ns and (not capped or charged < state.value.cap_ns) {
+        var rem_ns = state.value.call_budget_ns - elapsed
+        if capped and state.value.cap_ns - charged < rem_ns { rem_ns = state.value.cap_ns - charged }
         let rem_ms = rem_ns / 1000000
         let delta = if rem_ms == 0 { 1u64 } else { rem_ms }
         unsafe {
@@ -887,10 +933,22 @@ impl WasmPlugin {
 
     fn global_call(mut self, host: mut (dyn HostV1)?, export: u32, args: List<u64>, budget_ms: u32) -> i32 ! PluginFault {
         var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
+        g.limits.clock = self.limits.clock
+        g.limits.cap_ns = self.limits.cap_ns
+        g.limits.cap_clock = self.limits.cap_clock
+        g.limits.cap_fuel = self.limits.cap_fuel
+        g.limits.untimed = self.limits.untimed
+        g.limits.fuel_cell = self.limits.fuel_cell
         let got = match g.invoke(mut host, export, args, budget_ms) {
             ok(v) => Outcome.Done(v),
             err(f) => Outcome.Faulted(f),
         }
+        g.limits.clock = 0
+        g.limits.cap_ns = 0
+        g.limits.cap_clock = 0
+        g.limits.cap_fuel = 0
+        g.limits.untimed = false
+        g.limits.fuel_cell = 0
         if let Outcome.Done(status) = got {
             if export == EXPORT_ON_LOAD and status >= 0 { self.publish(mut g) }
             if export == EXPORT_ON_UNLOAD { self.publish(mut g, unloading: true) }
@@ -918,6 +976,7 @@ impl WasmPlugin {
     pub fn unload_for_reload(mut self, host: mut (dyn HostV1)?, ctx: CtxToken) -> List<u8> ! PluginFault {
         let budget = self.limits.budget_ms(ctx)
         var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
+        g.limits.clock = 0
         g.set_capture(true)
         let got = match g.invoke(mut host, EXPORT_ON_UNLOAD, [ctx.raw], budget) {
             ok(v) => Outcome.Done(v),
@@ -936,6 +995,7 @@ impl WasmPlugin {
     pub fn load_after_reload(mut self, host: mut (dyn HostV1)?, ctx: CtxToken, state: List<u8>) -> i32 ! PluginFault {
         let budget = self.limits.budget_ms(ctx)
         var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
+        g.limits.clock = 0
         g.set_handoff(some(state.copy()))
         let got = match g.invoke(mut host, EXPORT_ON_LOAD, [ctx.raw], budget) {
             ok(v) => Outcome.Done(v),
@@ -949,6 +1009,14 @@ impl WasmPlugin {
         }
         self.global = some(g)
         return try got.result()
+    }
+
+    /// The fuel the global instance's last call burned.
+    pub fn global_fuel(self) -> u64 {
+        return match self.global {
+            some(g) => g.last_fuel,
+            none => 0,
+        }
     }
 
     /// Replaces the global instance with a fresh one, dropping its state, as after a fault or
@@ -1032,7 +1100,14 @@ impl WasmInstance {
             host_panicked: none,
             call_start: unsafe { Instant.now() },
             call_budget_ns: 0,
+            clock: 0,
+            clock_before: 0,
+            cap_ns: 0,
+            cap_clock: 0,
+            cap_before: 0,
             timed_out: false,
+            fuel_cell: 0,
+            fuel_per_ms: plugin.limits.fuel_per_ms,
             output: String(),
             rng: seed,
             host_calls: 0,
@@ -1052,6 +1127,8 @@ impl WasmInstance {
             calls: 0,
             last_fuel: 0,
         }
+        // A clock belongs to the call that set it, not to an instance made during that call.
+        inst.limits.clock = 0
         inst.arm(plugin.limits.load_ms)
         var instance = words(INSTANCE_WORDS)
         match unsafe { api.instantiate(plugin.linker, inst.ctx, plugin.compiled, mut instance) } {
@@ -1085,16 +1162,28 @@ impl WasmInstance {
         return inst
     }
 
-    // Gives the store fuel and an epoch deadline for a call of `budget_ms`.
+    // Gives the store fuel and an epoch deadline for a call of `budget_ms`, or a service's cap
+    // where that's less.
     fn arm(self, budget_ms: u32) {
         let ms = if budget_ms == 0 { 1u64 } else { u64(budget_ms) }
-        let fuel = if self.limits.fuel_per_ms > u64.MAX / ms { u64.MAX } else { ms * self.limits.fuel_per_ms }
+        var fuel = if self.limits.fuel_per_ms > u64.MAX / ms { u64.MAX } else { ms * self.limits.fuel_per_ms }
+        if self.limits.cap_fuel > 0 and self.limits.cap_fuel < fuel { fuel = self.limits.cap_fuel }
+        let cap = if not self.limits.untimed and self.limits.cap_ns > 0 and self.limits.cap_ns < ms * 1000000 { self.limits.cap_ns } else { 0u64 }
         var s = self.take_state()
         s.value.call_start = unsafe { Instant.now() }
-        s.value.call_budget_ns = ms * 1000000
+        // Untimed, the deadline only ever moves on: fuel stops the call.
+        s.value.call_budget_ns = if self.limits.untimed { u64.MAX } else { ms * 1000000 }
+        s.value.fuel_cell = self.limits.fuel_cell
+        s.value.fuel_per_ms = self.limits.fuel_per_ms
+        s.value.clock = self.limits.clock
+        s.value.clock_before = clock_ns(self.limits.clock)
+        s.value.cap_ns = cap
+        s.value.cap_clock = if cap > 0 { self.limits.cap_clock } else { 0 }
+        s.value.cap_before = clock_ns(s.value.cap_clock)
         s.value.timed_out = false
         self.put_state(s)
-        unsafe { self.api.arm(self.ctx, fuel, ms) }
+        let ticks = if cap > 0 { (cap + 999999) / 1000000 } else { ms }
+        unsafe { self.api.arm(self.ctx, fuel, ticks) }
     }
 
     // Takes the store's state out of Wasmtime for a moment; `put_state` gives it back. No plugin

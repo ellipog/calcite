@@ -107,6 +107,8 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 `sense` 失败、被跳过、返回超过 4 KiB，或在那之后死亡的生物，在该游戏刻不会收到 `act`。在两种调用中，`entity_snapshot` 和 `entities_in_box` 都能读取生物，`random_u64` 从插件自己的随机流取值，与原版的随机数分开，因此录制会以相同方式重放。`plugins/overrides.toml` 中的 `[mob_ai]` 可把一种类型指定给某个插件，如 `"minecraft:zombie" = "homing"`。声明只在游戏刻之间变化：当前使用的插件被禁用时，它的生物在下一个游戏刻之前仍归它声明，但没有命令；之后由下一个声明接管该类型，否则这些生物回到它们原本的 goal。
 
+两种调用都可以用 `block_get`、`blocks_read` 和 `world_top_y` 读取方块，范围是该生物所在世界的调用区域。在 `sense` 中，方块是任何实体移动之前的样子；在 `act` 中，是该生物回合开始时的样子，包含之前的回合所做的更改。`blocks_read` 最多读取 4,096 个方块，例如 16×16×16 的立方体。在区域之外，这些调用返回 `out_of_region`；区块未完全加载时返回 `not_found`。见[世界与方块](worlds-and-blocks.md#blocks)。
+
 这些命令都作用于该生物自身：
 
 | 命令 | 作用 | 生效时机 |
@@ -123,6 +125,8 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 在调用返回时生效的命令，按它们各自最后一次调用的顺序生效；一旦某条命令杀死了该生物，它的其他命令都不再生效。目标或攻击者是本区域中的生物或玩家：在其他区域的返回 `out_of_region`，已经不在的返回 `stale_handle`，把生物自身作为目标返回 `bad_argument`。插件造成的伤害和它命令的攻击都不会记在任何玩家名下：攻击者是玩家，或是有主人的被驯服动物或马时，返回 `bad_argument`；类型被插件声明的被驯服的狼造成的伤害，也不会记在它主人名下。被某个玩家在最近 100 刻内伤害过的生物，死亡时仍算作该玩家的击杀，与原版中的 `/damage` 相同。
 
 当不再有插件声明某种类型，或由另一个插件接管时，这些生物会在下一个游戏刻开始时放弃插件给它们的目标；在此之前，在游戏刻中途被禁用的插件仍保有声明，但没有命令。插件给予的效果会保留，与 `/effect give` 相同。
+
+这两种调用都不能调用服务：`service_call` 返回 `denied`。
 
 ## 提供者 {#providers}
 

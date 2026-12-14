@@ -48,6 +48,9 @@ enum Ask {
     Journal(JournalSetup, String)
     /// The rescue journal's writes of the tick given and before let go of: they're on the disk.
     Prune(u64)
+    /// A repeat of one of the rescue journal's writes of the tick given and before written again
+    /// from here, as it is once they're let go of (CAL-1945).
+    Repeat(u64)
     /// What it holds to write written, then `true` sent back, for a hot restart, whose new process
     /// reads the files next (CAL-909).
     Flush(Sender<bool>)
@@ -247,8 +250,21 @@ impl Task for EntityIoThread {
                     if not writes.is_empty() {
                         write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
                     }
+                    // An instance may keep the saves it accepted in memory till it's flushed:
+                    // the rescue journal's log that covers them may go only once it has
+                    // (CAL-1877). Anvil's are in its files once written.
+                    var flushed = true
+                    if not storage.is_anvil() {
+                        if let e = storage.sync() {
+                            var lines = List<Entry>()
+                            on_io([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], mut lines)
+                            done.send(EntityDone.Wrote(lines))
+                            self.waker.wake()
+                            flushed = false
+                        }
+                    }
                     var reply = to
-                    reply.send(true)
+                    reply.send(flushed)
                 },
                 Ask.Sync(to) => {
                     if not writes.is_empty() {
@@ -296,6 +312,13 @@ impl Task for EntityIoThread {
                             done.send(EntityDone.Wrote(logged))
                             self.waker.wake()
                         }
+                    }
+                },
+                Ask.Repeat(tick) => {
+                    if let j = wal.take() {
+                        var journal = j
+                        journal.repeat_through(tick)
+                        wal = some(journal)
                     }
                 },
                 Ask.Close => {
@@ -589,6 +612,15 @@ impl EntityJobs {
             return
         }
         self.to_asks.send(Ask.Prune(tick))
+    }
+
+    /// Has the rescue journal's log write a repeat of one of its writes of `tick` and before
+    /// again, not leave it out, till `prune(tick)` lets them go (CAL-1945).
+    pub fn repeat_through(mut self, tick: u64) {
+        if self.storage != none {
+            return
+        }
+        self.to_asks.send(Ask.Repeat(tick))
     }
 
     /// Asks the thread, if it's started, to say once it's written all it holds, without waiting
