@@ -41,7 +41,7 @@ import storage.region.{Compression}
 import storage.regions.{encode_tag}
 import storage.rescue.{Journal, JournalSetup, remove_journals, spatial_key}
 import storage.saved.{SavedFiles}
-import storage.world.{gzipped, join, replace_file, save_level_in}
+import storage.world.{gzipped, join, replace_file, save_level_in_checked}
 import world.pos.{ChunkPos}
 
 /// Something to save.
@@ -340,7 +340,11 @@ impl Saver {
                 },
                 Ask.EntityGate(g) => {
                     self.entity_gates.push(g)
-                    self.reply([])
+                    if held.is_empty() {
+                        self.reply([])
+                    } else {
+                        held.push_last((Ask.Hold, false))
+                    }
                 },
                 Ask.Context(key, context) => {
                     self.contexts.insert(key, context)
@@ -470,19 +474,17 @@ impl Saver {
             journaled.push(j)
         }
         var logged = List<List<Entry>?>()
+        var write_ok = List<bool>()
         for _ in 0..journaled.len() {
             logged.push(none)
+            write_ok.push(true)
         }
-        write_all(self.players, self.world, self.locale, saves, mut logged)
+        write_all(self.players, self.world, self.locale, saves, mut logged, mut write_ok)
         var live_ok = true
         for i in 0..journaled.len() {
-            if journaled[i] {
-                if let written = logged[i] {
-                    if not written.is_empty() {
-                        self.failed = true
-                        live_ok = false
-                    }
-                }
+            if journaled[i] and not write_ok[i] {
+                self.failed = true
+                live_ok = false
             }
         }
         if entry_count > 0 and journal_ok and entity_seq > 0 {
@@ -615,26 +617,44 @@ fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
 const WRITERS: usize = 8
 
 // Writes `save` to its file, with the players' data in `players` and the world's folder at
-// `world`.
-fn write_save(players: PlayerFiles, world: String, loc: Locale, save: own Save, lines: mut List<Entry>) {
+// `world`. Returns `true` when the file was written (including after transient `safe_replace`
+// retries that ultimately succeeded).
+fn write_save(players: PlayerFiles, world: String, loc: Locale, save: own Save, lines: mut List<Entry>) -> bool {
     match save {
-        Save.Player(id, name, data) => players.save(id, name, data, mut lines),
-        Save.Level(data) => save_level_in(world, data, mut lines),
+        Save.Player(id, name, data) => return players.save_checked(id, name, data, mut lines),
+        Save.Level(data) => return save_level_in_checked(world, data, mut lines),
         Save.Data(id, data) => match SavedFiles.at(join(world, "data")).save(id, data, mut lines) {
-            ok => {},
-            err(e) => lines.push(Entry.error(e)),
+            ok => return true,
+            err(e) => {
+                lines.push(Entry.error(e))
+                return false
+            },
         },
         Save.DimensionData(dim, id, data) => match SavedFiles.at(dimension_data(world, dim)).save(id, data, mut lines) {
-            ok => {},
-            err(e) => lines.push(Entry.error(e)),
+            ok => return true,
+            err(e) => {
+                lines.push(Entry.error(e))
+                return false
+            },
         },
-        Save.Progress(_, files, path, members) => files.save(path, members, mut lines),
-        Save.Properties(p) => store_properties(p, mut lines),
-        Save.Chunk(_, _, _) => {},
-        Save.Entities(_, _, _) => {},
+        Save.Progress(_, files, path, members) => {
+            let before = lines.len()
+            files.save(path, members, mut lines)
+            return lines.len() == before
+        },
+        Save.Properties(p) => {
+            let before = lines.len()
+            store_properties(p, mut lines)
+            return lines.len() == before
+        },
+        Save.Chunk(_, _, _) => return true,
+        Save.Entities(_, _, _) => return true,
         Save.Plugin(key, bytes, receipt) => {
+            let before = lines.len()
             write_plugin_file(world, loc, key, bytes, mut lines)
-            receipt.finish(key, lines.is_empty())
+            let wrote = lines.len() == before
+            receipt.finish(key, wrote)
+            return wrote
         },
     }
 }
@@ -678,7 +698,7 @@ fn file_key(save: Save) -> String {
 // `logged` at that place. Saves to one file are written in the order given, on one lane; the
 // lanes are written side by side, on up to `WRITERS` threads, as each file's write waits on the
 // disk by itself.
-fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<(usize, Save)>, logged: mut List<List<Entry>?>) {
+fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<(usize, Save)>, logged: mut List<List<Entry>?>, write_ok: mut List<bool>) {
     var left = saves
     var key_to_lane = Map<String, usize>()
     var lanes = List<Deque<(usize, Save)>>()
@@ -699,8 +719,9 @@ fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<
         for i in 0..lanes.len() {
             while let (at, save) = lanes[i].pop_first() {
                 var lines = List<Entry>()
-                write_save(players, world, loc, save, mut lines)
+                let wrote = write_save(players, world, loc, save, mut lines)
                 logged[at] = some(lines)
+                write_ok[at] = wrote
             }
         }
         return
@@ -715,7 +736,7 @@ fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<
             shares[i % threads].push_last(s)
         }
     }
-    var back = Receiver<(usize, List<Entry>)>()
+    var back = Receiver<(usize, List<Entry>, bool)>()
     var handles = List<Thread>()
     var count: usize = 0
     while let share = shares.pop() {
@@ -724,8 +745,9 @@ fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<
     }
     var got: usize = 0
     while got < count {
-        let (at, lines) = back.wait() else break
+        let (at, lines, wrote) = back.wait() else break
         logged[at] = some(lines)
+        write_ok[at] = wrote
         got += 1
     }
     while let h = handles.pop() {
@@ -740,7 +762,7 @@ struct Writer {
     world: String
     locale: Locale
     saves: Deque<(usize, Save)>
-    back: Sender<(usize, List<Entry>)>
+    back: Sender<(usize, List<Entry>, bool)>
 }
 
 impl Task for Writer {
@@ -749,8 +771,8 @@ impl Task for Writer {
         var me = self
         while let (at, save) = me.saves.pop_first() {
             var lines = List<Entry>()
-            write_save(me.players, me.world, me.locale, save, mut lines)
-            me.back.send((at, lines))
+            let wrote = write_save(me.players, me.world, me.locale, save, mut lines)
+            me.back.send((at, lines, wrote))
         }
     }
 }
@@ -967,6 +989,7 @@ impl Saving {
             return
         }
         self.to.send(Ask.EntityGate(g))
+        self.issued += 1
         self.pending += 1
     }
 
