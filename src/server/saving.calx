@@ -55,9 +55,9 @@ pub enum Save {
     /// A dimension's saved data, in the `data` of the folder of the dimension named first, of the
     /// type `id`: its `data`.
     DimensionData(Identifier, Identifier, Tag)
-    /// A player's progress file, of the folder given, at the path given, such as
-    /// `players/advancements/<uuid>.json`: its members (CAL-164).
-    Progress(ProgressFiles, String, List<Member>)
+    /// A player's progress file, of the owner UUID and folder given, at the path given, such as
+    /// `players/advancements/<uuid>.json` or legacy `<name>.json`: its members (CAL-164).
+    Progress(Uuid, ProgressFiles, String, List<Member>)
     /// server.properties, as a setting a command changed writes it back, `settings.update`
     /// (CAL-356).
     Properties(Properties)
@@ -247,11 +247,19 @@ impl Saver {
                 },
                 Ask.Gate(g) => {
                     self.gates.push(g)
-                    self.reply([])
+                    if held.is_empty() {
+                        self.reply([])
+                    } else {
+                        held.push_last((Ask.Hold, false))
+                    }
                 },
                 Ask.Context(key, context) => {
                     self.contexts.insert(key, context)
-                    self.reply([])
+                    if held.is_empty() {
+                        self.reply([])
+                    } else {
+                        held.push_last((Ask.Hold, false))
+                    }
                 },
                 Ask.Prune(t, to) => {
                     self.flush(tick, entries, held)
@@ -398,7 +406,7 @@ impl Saver {
             },
             Save.Data(id, data) => return saved_entry(self.world, join(self.world, "data"), id, data, tick),
             Save.DimensionData(dim, id, data) => return saved_entry(self.world, dimension_data(self.world, dim), id, data, tick),
-            Save.Progress(files, file, members) => {
+            Save.Progress(_, files, file, members) => {
                 let key = inside(self.world, file) else return none
                 return some((key, tick, files.text(members.copy()).to_bytes()))
             },
@@ -481,7 +489,7 @@ fn write_save(players: PlayerFiles, world: String, loc: Locale, save: own Save, 
             ok => {},
             err(e) => lines.push(Entry.error(e)),
         },
-        Save.Progress(files, path, members) => files.save(path, members, mut lines),
+        Save.Progress(_, files, path, members) => files.save(path, members, mut lines),
         Save.Properties(p) => store_properties(p, mut lines),
         Save.Chunk(_, _, _) => {},
         Save.Entities(_, _, _) => {},
@@ -519,7 +527,7 @@ fn file_key(save: Save) -> String {
         Save.Level(_) => String("level"),
         Save.Data(id, _) => "data {id.to_string()}",
         Save.DimensionData(dim, id, _) => "dimension {dim.to_string()} {id.to_string()}",
-        Save.Progress(_, path, _) => "progress {path}",
+        Save.Progress(_, _, path, _) => "progress {path}",
         Save.Properties(_) => String("properties"),
         Save.Chunk(_, _, _) => String("none"),
         Save.Entities(_, _, _) => String("none"),
@@ -643,6 +651,29 @@ fn inside(world: String, file: String) -> String? {
     return some(rel)
 }
 
+fn save_player_id(save: Save) -> Uuid? {
+    return match save {
+        Save.Player(id, _, _) => some(id),
+        Save.Progress(id, _, _, _) => some(id),
+        _ => none,
+    }
+}
+
+fn save_legacy_progress_path(save: Save) -> String? {
+    return match save {
+        Save.Progress(id, _, path, _) => {
+            let norm = path.replace("\\", "/")
+            let file = "{id.to_string()}.json"
+            if norm == file or norm.ends_with("/{file}") {
+                none
+            } else {
+                some(norm)
+            }
+        },
+        _ => none,
+    }
+}
+
 /// The saver, and the queues to and from it.
 pub struct Saving {
     to: Sender<Ask>
@@ -651,6 +682,10 @@ pub struct Saving {
     // over whose lines haven't been taken.
     held: Deque<List<Entry>>
     pending: usize
+    issued: u64 = 0
+    completed: u64 = 0
+    player_seq: Map<Uuid, u64> = Map<Uuid, u64>()
+    legacy_progress_seq: Map<String, u64> = Map<String, u64>()
     /// The world's folder, whose disk's room `warnOnLowDiskSpace` reads (CAL-505).
     pub world: String = String()
     /// The tick the saves handed over now are of, for the journal's batches.
@@ -697,8 +732,19 @@ impl Saving {
         }
     }
 
+    fn record_player_save(mut self, save: Save) {
+        if let id = save_player_id(save) {
+            self.player_seq.insert(id, self.issued)
+        }
+        if let legacy = save_legacy_progress_path(save) {
+            self.legacy_progress_seq.insert(legacy, self.issued)
+        }
+    }
+
     /// Hands `save` to the saver.
     pub fn save(mut self, save: own Save) {
+        self.issued += 1
+        self.record_player_save(save)
         self.to.send(Ask.Live(save, self.tick))
         self.pending += 1
     }
@@ -706,6 +752,7 @@ impl Saving {
     /// Opens the rescue journal as `setup` says, from now on (CAL-1039).
     pub fn open_journal(mut self, setup: own JournalSetup) {
         self.to.send(Ask.Open(setup))
+        self.issued += 1
         self.pending += 1
         self.journaling = true
     }
@@ -722,6 +769,11 @@ impl Saving {
         if not self.journaling {
             return
         }
+        self.issued += 1
+        for s in live {
+            self.issued += 1
+            self.record_player_save(s)
+        }
         self.pending += 1 + live.len()
         self.to.send(Ask.Snapshot(tick, saves, live))
     }
@@ -733,6 +785,7 @@ impl Saving {
             return
         }
         self.to.send(Ask.Context(key, context))
+        self.issued += 1
         self.pending += 1
     }
 
@@ -743,6 +796,7 @@ impl Saving {
             return
         }
         self.to.send(Ask.Gate(g))
+        self.issued += 1
         self.pending += 1
     }
 
@@ -756,6 +810,7 @@ impl Saving {
         }
         let reply = Receiver<bool>()
         self.to.send(Ask.Prune(tick, reply.sender()))
+        self.issued += 1
         self.pending += 1
         return some(reply)
     }
@@ -767,6 +822,7 @@ impl Saving {
             return
         }
         self.to.send(Ask.Base)
+        self.issued += 1
         self.pending += 1
     }
 
@@ -776,16 +832,99 @@ impl Saving {
             return
         }
         self.to.send(Ask.Clean)
+        self.issued += 1
         self.pending += 1
+    }
+
+    fn drain_done(mut self) {
+        while let lines = self.done.next() {
+            self.held.push_last(lines)
+            self.completed += 1
+        }
+    }
+
+    fn prune_completed_players(mut self) {
+        if self.player_seq.is_empty() and self.legacy_progress_seq.is_empty() {
+            return
+        }
+        if self.completed >= self.issued {
+            self.player_seq.clear()
+            self.legacy_progress_seq.clear()
+            return
+        }
+        var done_ids = List<Uuid>()
+        for (id, seq) in self.player_seq {
+            if seq <= self.completed {
+                done_ids.push(id)
+            }
+        }
+        for id in done_ids {
+            _ = self.player_seq.remove(id)
+        }
+        var done_paths = List<String>()
+        for (path, seq) in self.legacy_progress_seq {
+            if seq <= self.completed {
+                done_paths.push(path.copy())
+            }
+        }
+        for path in done_paths {
+            _ = self.legacy_progress_seq.remove(path)
+        }
+    }
+
+    fn pending_seq_for(mut self, id: Uuid, legacy_path: String?) -> u64 {
+        var need: u64 = 0
+        if let seq = self.player_seq.get(id) {
+            if self.completed >= seq {
+                _ = self.player_seq.remove(id)
+            } else {
+                need = seq
+            }
+        }
+        if not self.legacy_progress_seq.is_empty() {
+            if let raw = legacy_path {
+                let norm = raw.replace("\\", "/")
+                if let seq = self.legacy_progress_seq.get(norm) {
+                    if self.completed >= seq {
+                        _ = self.legacy_progress_seq.remove(norm)
+                    } else if seq > need {
+                        need = seq
+                    }
+                }
+            }
+        }
+        return need
+    }
+
+    /// Whether a file save for player `id` or `legacy_path` is still in flight on the saver.
+    pub fn has_pending_player_save(mut self, id: Uuid, legacy_path: String? = none) -> bool {
+        self.drain_done()
+        return self.pending_seq_for(id, legacy_path) != 0
+    }
+
+    /// Waits only until any in-flight save for player `id` (or `legacy_path`, if given) is written,
+    /// without blocking on unrelated saves when none is pending.
+    pub fn wait_player(mut self, id: Uuid, legacy_path: String? = none) {
+        self.drain_done()
+        let need = self.pending_seq_for(id, legacy_path)
+        if need == 0 {
+            return
+        }
+        self.release()
+        while self.completed < need {
+            let lines = self.done.wait() else return
+            self.held.push_last(lines)
+            self.completed += 1
+        }
+        self.prune_completed_players()
     }
 
     /// What each save logged since this was last asked, in the order they were handed over, an
     /// empty list for one that logged nothing.
     pub fn take_done(mut self) -> Deque<List<Entry>> {
-        while let lines = self.done.next() {
-            self.held.push_last(lines)
-        }
+        self.drain_done()
         self.pending -= self.held.len()
+        self.prune_completed_players()
         var back = Deque<List<Entry>>()
         while let lines = self.held.pop_first() {
             back.push_last(lines)
@@ -799,7 +938,10 @@ impl Saving {
         while self.held.len() < self.pending {
             let lines = self.done.wait() else return
             self.held.push_last(lines)
+            self.completed += 1
         }
+        self.player_seq.clear()
+        self.legacy_progress_seq.clear()
     }
 
     /// How many saves were handed over whose lines haven't been taken.
