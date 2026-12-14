@@ -11,7 +11,7 @@ import protocol.compression.{compress}
 import protocol.frame.{MAX_FRAME}
 import server.link.{Link}
 import server.proxy.{DATA, Records}
-import server.sending.{INLINE_BYTES, Outbox, SMALL_BATCH, Sending}
+import server.sending.{INLINE_BYTES, Outbox, SMALL_BATCH, Sending, THREAD_BYTES}
 import std.net.{Net, Event, Conn}
 
 fn check(got: String, want: String) {
@@ -175,6 +175,7 @@ pub fn main() {
     check("{problems.len()}", "2")
     test_preframe_plain_differential()
     test_preframed_fallback_order_and_raw(net, port, secret)
+    test_codec_thread_cap(net, port)
     println("ok")
 }
 
@@ -600,4 +601,127 @@ fn test_fanout_replay(net: Net, port: u16, secret: List<u8>) {
     check("{rep_sending.threads()} {rep_sending.away()}", "0 0")
     let report = rep.report()
     check("{report.compared} {report.differences}", "6 0")
+}
+
+fn test_codec_thread_cap(net: Net, port: u16) {
+    let link = Link.live(net)
+    var probs = List<String>()
+
+    // Cap of 1: small and large batches share the one codec thread (never 2).
+    var s1 = Sending.with_limit(1)
+    let (a1, ca1) = accept_pair(net, port)
+    let (a2, ca2) = accept_pair(net, port)
+    var oa1 = Outbox.new()
+    var oa2 = Outbox.new()
+    oa1.packet(packet(31, INLINE_BYTES + 100))
+    oa1.end()
+    s1.dispatch(a1, mut oa1, mut probs, link)
+    check("{s1.threads()}", "1")
+    oa2.packet(packet(32, THREAD_BYTES + 1024))
+    oa2.end()
+    s1.dispatch(a2, mut oa2, mut probs, link)
+    check("{s1.threads()}", "1")
+    var events = List<Event>()
+    var ra1 = List<u8>()
+    var ra2 = List<u8>()
+    var done_a1 = false
+    var done_a2 = false
+    while not done_a1 or not done_a2 {
+        net.poll(5000, mut events)
+        for e in events {
+            match e {
+                Event.Woken => {
+                    var back = s1.take_done()
+                    while let b = back.pop() {
+                        if b.conn == a1 {
+                            s1.arrived(b, mut oa1, mut probs, link)
+                        } else if b.conn == a2 {
+                            s1.arrived(b, mut oa2, mut probs, link)
+                        }
+                    }
+                },
+                Event.Received(c) => {
+                    if c == ca1 {
+                        _ = net.read(c, mut ra1)
+                    } else if c == ca2 {
+                        _ = net.read(c, mut ra2)
+                    }
+                },
+                Event.Closed(c) => {
+                    if c == ca1 {
+                        done_a1 = true
+                    } else if c == ca2 {
+                        done_a2 = true
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    check("{s1.threads()} {s1.away()} {probs.len()}", "1 0 0")
+    var dec1 = Codec.new()
+    dec1.push(ra1)
+    check(shown(dec1.next()!!), "31x{INLINE_BYTES + 100}")
+    var dec2 = Codec.new()
+    dec2.push(ra2)
+    check(shown(dec2.next()!!), "32x{THREAD_BYTES + 1024}")
+
+    // Cap of 3: 1 small-batch thread plus at most 2 large-batch threads (never 4).
+    var s3 = Sending.with_limit(3)
+    let (b0, cb0) = accept_pair(net, port)
+    let (b1, cb1) = accept_pair(net, port)
+    let (b2, cb2) = accept_pair(net, port)
+    let (b3, cb3) = accept_pair(net, port)
+    var ob0 = Outbox.new()
+    var ob1 = Outbox.new()
+    var ob2 = Outbox.new()
+    var ob3 = Outbox.new()
+    ob0.packet(packet(40, INLINE_BYTES + 100))
+    ob0.end()
+    s3.dispatch(b0, mut ob0, mut probs, link)
+    check("{s3.threads()}", "1")
+    let big_len = THREAD_BYTES * 2
+    ob1.packet(packet(41, big_len))
+    ob1.end()
+    ob2.packet(packet(42, big_len))
+    ob2.end()
+    ob3.packet(packet(43, big_len))
+    ob3.end()
+    s3.dispatch(b1, mut ob1, mut probs, link)
+    s3.dispatch(b2, mut ob2, mut probs, link)
+    s3.dispatch(b3, mut ob3, mut probs, link)
+    check("{s3.threads() <= 3}", "true")
+    var done_b = 0
+    while done_b < 4 {
+        net.poll(5000, mut events)
+        for e in events {
+            match e {
+                Event.Woken => {
+                    var back = s3.take_done()
+                    while let b = back.pop() {
+                        if b.conn == b0 {
+                            s3.arrived(b, mut ob0, mut probs, link)
+                        } else if b.conn == b1 {
+                            s3.arrived(b, mut ob1, mut probs, link)
+                        } else if b.conn == b2 {
+                            s3.arrived(b, mut ob2, mut probs, link)
+                        } else if b.conn == b3 {
+                            s3.arrived(b, mut ob3, mut probs, link)
+                        }
+                    }
+                },
+                Event.Received(c) => {
+                    var scratch = List<u8>()
+                    _ = net.read(c, mut scratch)
+                },
+                Event.Closed(c) => {
+                    if c == cb0 or c == cb1 or c == cb2 or c == cb3 {
+                        done_b += 1
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    check("{s3.threads() <= 3} {s3.away()} {probs.len()}", "true 0 0")
 }

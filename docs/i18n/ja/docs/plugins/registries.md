@@ -1,0 +1,115 @@
+---
+title: レジストリ
+description: プラグインの読み込み時にブロック、アイテム、エンティティの種類などのレジストリエントリを追加する方法と、クライアントからの見え方。
+---
+
+# レジストリ
+
+プラグインは読み込み中、ワールドが読み込まれる前に、ゲームのレジストリにエントリを追加します：ステート付きのブロック、アイテム、エンティティの種類などです。レジストリは追加のみです。カスタムエントリの数値 ID はそのレジストリのすべてのバニラのエントリの後に来るため、バニラの ID は動きません。また、セーブはエントリを名前空間付き ID で記録するため、プラグインの更新で番号が変わっても、ワールドはカスタムのブロックやアイテムを失いません。プラグインの読み込みが終わると、レジストリは固定されます。
+
+## 例 {#example}
+
+レッドストーンランプと同じように動作し、`lit` プロパティを持つランプのブロックと、それを設置するアイテムです。
+
+```calx
+import calcite.attrs.{block, item, plugin}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    lamp: Lamp
+    lamp_item: LampItem
+}
+
+@block("lamps:lamp", template: "minecraft:redstone_lamp")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+@item("lamps:lamp")
+pub struct LampItem {
+    pub block: String = "lamps:lamp"
+}
+```
+
+| アトリビュート | 登録するもの |
+| --- | --- |
+| `@block(id, template:)` | `template`（既定は `minecraft:stone`）と同じように動作するブロック。各フィールドがそのプロパティになります：`bool` の値は `false` と `true`、整数の値はその型に収まる `@range(min, max)` から、`String` の値は小文字、数字、`_` で書いた `@values("a", "b")` から取ります。各フィールドの既定値はリテラルで、それらがデフォルトのステートになります。1 つのブロックのステートは最大 65,536 個です。 |
+| `@item(id)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block`（`String`）。ほかの名前や型のフィールドがあるとビルドに失敗します。 |
+| `@entity(id)` | 同じようにして作るエンティティの種類。キーは `width`、`height`、`eye_height`（`f32`）、`category`（`String`）、`tracking_range`、`update_interval`（`i32`）、`fire_immune`、`summonable`（`bool`）、`data`（スロットのコンパウンドのリストの SNBT を書いた `String`）、`callbacks`（`List<String>`）。 |
+
+ブロックの `hardness` や一部のステートでの明るさなど、フィールドでは指定できないキーは、専用のパーツで `registry_register` と `block_states_register` を使って登録します。同じランプを、点灯時にレベル 12 の明るさで光るようにしたものです：
+
+```calx
+import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    content: Content
+}
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let lamp = try ctx.registry_register(REGISTRY_BLOCK, String("lamp"), try nbt(#"{template: "minecraft:redstone_lamp", hardness: 0.3f, item: "lamps:lamp"}"#))
+        _ = try ctx.block_states_register(lamp, try nbt(#"{properties: {lit: ["false", "true"]}, states: [{when: {lit: "true"}, light: 12}]}"#))
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("lamp"), try nbt(#"{block: "lamps:lamp"}"#))
+    }
+}
+
+fn nbt(snbt: str) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(String(snbt)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}
+```
+
+登録には `registries` 権限が必要です。この権限はサーバー管理者だけが付与できます：
+
+```toml
+# plugins/capabilities.toml
+[plugins.lamps]
+grant = ["registries"]
+```
+
+## 呼び出し {#calls}
+
+どちらの呼び出しも、プラグインの読み込み中にグローバルインスタンスでのみ使えます。
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `registry_register(registry, name, definition)` | `REGISTRY_*` のレジストリにエントリを追加し、そのハンドルを返します。`name` はプラグインの名前空間（プラグインの ID）に入ります：`lamp` と `lamps:lamp` は同じです。`definition` は下のキーからなる NBT コンパウンドです。 | `registries` がなければ `missing_capability`。読み込み後は `wrong_phase`。レジストリでないレジストリ、ID でないか別の名前空間にある名前、または NBT コンパウンドでないか読み取れない定義は `bad_argument`。使用済みの名前は `conflict`。呼び出しに対して大きすぎる定義は `budget_exceeded`。 |
+| `block_states_register(block, properties)` | カスタムブロックにステートを与え、最初のステートの ID を返します。残りのステートは混合基数の順で続きます。プロパティは名前順で、最後のプロパティが最も速く変わります。 | `missing_capability`。読み込み後、ステートがすでに与えられたブロック、または次のブロックが登録された後は `wrong_phase`。カスタムブロックでないハンドルは `bad_handle`。ほかのプラグインのブロックは `denied`。読み取れないプロパティは `bad_argument`。`budget_exceeded`。 |
+
+`properties` は次の要素からなるコンパウンドです：各プロパティの値のリストである `properties`、既定のステートの値である `default`、コンパウンドのリストである `states`。`states` の各コンパウンドは、一致するプロパティの値である `when` と、それらのステートが独自に持つ明るさ、形状、信号のブロックキーを持ちます。ブロックは 65,536 個までステートを持てます。ブロックのステートは、同じキーで定義の中に書くこともできます。次のブロックが登録される前に与えてください：何も与えられなかったブロックのステートは 1 つです。
+
+`id_resolve` は、バニラのエントリと同じようにカスタムエントリを名前で検索します。
+
+## 登録できるもの {#what-can-be-registered}
+
+| レジストリ | 定義のキー |
+| --- | --- |
+| `REGISTRY_BLOCK` | `template`（動作を受け継ぐバニラのブロック、既定値 `minecraft:stone`）、`hardness`、`resistance`、`sound`、`light` と `opacity`（0 から 15）、`collision` と `outline`（ブロックの 16 分の 1 単位の箱 `[x0, y0, z0, x1, y1, z1]` のリスト）、`weak`、`strong`、`conductor`（レッドストーン信号）、`replaceable`、`random_ticks`、`block_entity`、`item`、およびステート。 |
+| `REGISTRY_ITEM` | `max_stack`（1 から 99、既定値 64）、`components`（スタックが別の指定をしない限りすべてのスタックが持つデータコンポーネント）、`block`（設置するブロック）。 |
+| `REGISTRY_DATA_COMPONENT_TYPE` | `codec`、`persistent`、`synced`。 |
+| `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`（置かれうるブロック）、`ticks`、`sync`（変更をチャンクのプレイヤーに送るかどうか）。 |
+| `REGISTRY_ENTITY_TYPE` | `width`、`height`、`eye_height`、`category`、`tracking_range`（チャンク単位）と `update_interval`（ティック単位）、`fire_immune`、`summonable`、`data`（独自の同期データスロット）。 |
+| `REGISTRY_FLUID` | `block`、`bucket`、`tick_rate`、`spread`（1 から 8）、`source_conversion`。 |
+| `REGISTRY_MENU` | `slots`、`screen`。 |
+| `REGISTRY_PARTICLE_TYPE` | `always_show`、`codec`。 |
+| `REGISTRY_SOUND_EVENT` | `range`（聞こえる固定の距離）。 |
+| `REGISTRY_RECIPE_SERIALIZER` | `codec`。 |
+| `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`、`fallback`（バニラの引数の種類、既定値 `brigadier:string`）。 |
+| `REGISTRY_MOB_EFFECT` | `category`（`beneficial`、`harmful`、`neutral` のいずれか）、`color`（`0xRRGGBB`）、`instant`。 |
+
+エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取りますが、ホストはまだそのためにプラグインを呼び出しません。バイオーム、エンチャント、ダメージの種類など、ほかのすべてのレジストリは、定義を渡されたとおりに保持します。これはエントリのデータパックの内容で、ホストは確認しません。
+
+## クライアント {#clients}
+
+バイオーム、ディメンションの種類、エンチャント、ダメージの種類は同期されるレジストリです：サーバーは各クライアントのコンフィグレーション中にそれらを送り、カスタムエントリは送る内容に追加されます。
+
+ほかのレジストリは送られません。クライアントはそれらのエントリを自身の Mod から知っており、サーバーはカスタムのブロック、アイテム、エンティティを数値 ID で送るため、同じエントリを追加する Mod のないクライアントはそれを表示できません。ホストは、バニラのクライアントにカスタムのものの代わりにバニラのブロック、アイテム、エンティティを見せることはしません。例外はコマンドツリーで、カスタムの引数の種類の代わりにその `fallback` を指定します。Mod がエントリに異なる番号を付けている Mod 入りクライアントには、その接続用のリマップを通してクライアント自身の ID が送られます。これは[生のパケットと Mod 入りクライアント](raw-packets.md)で説明しています。
+
+リファレンス（英語）：[レジストリ](../../../../../docs/plugins/api/registry.md)。

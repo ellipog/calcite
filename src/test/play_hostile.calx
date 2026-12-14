@@ -20,14 +20,19 @@ import server.log.{Level}
 import std.crypto.{RsaKey}
 import std.env.{args}
 import std.fs.{make_dir_all}
-import std.net.{Net}
+import std.net.{Conn, Event, Net}
+import std.thread.{Task}
+import std.time.{Instant}
 import storage.players.{PlayerFiles}
 import storage.world.{read_compressed}
 import test.support.hostile.{PACKETS_PER_SEED, Rig, WORLDS, Vanilla, answer, answer_fast, check_before, click_slot, leave_heard, load_vanilla_data, named, new_server, one_player, open_server, run_seed, stopped, use_on}
 import world.pos.{BlockPos}
 
 pub fn main() {
-    let v = load_vanilla_data()
+    let durable = load_vanilla_data()
+    var v = durable.copy()
+    // Only stop_save_order inspects the saved files or reopens the world.
+    v.world.settings.sync_chunk_writes = false
     let rsa = RsaKey.generate(1024)
     // The last two arguments, where they're numbers, are the first seed and how many.
     let given = args()
@@ -58,8 +63,9 @@ pub fn main() {
     leave_order(v, rsa)
     enchant_invalid_button(v, rsa)
     post_effects_kept(v, rsa)
-    stop_save_order(v, rsa)
+    stop_save_order(durable, rsa)
     enchant_disconnect_drops_slot0(v, rsa)
+    loopback_split_and_delayed_eof(v, rsa)
     totem_wither_tick(v, rsa)
     wind_charged_before_weaving(v, rsa)
     invisibility_waypoint_order(v, rsa)
@@ -518,4 +524,195 @@ fn enchant_disconnect_drops_slot0(v: Vanilla, rsa: RsaKey) {
     assert(lapis_dropped.contains("Test passed"), "enchanting table slot 1 lapis was not dropped on disconnect: {lapis_dropped}")
     stopped(mut rig)
     println("ok enchant disconnect drops slot 0")
+}
+
+struct DelayProxy {
+    target_port: u16
+    ready: Sender<u16>
+    arm_split: Receiver<usize>
+    arm_ack: Sender<bool>
+    split_fired: Sender<bool>
+}
+
+impl Task for DelayProxy {
+    fn run(own self) {
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        self.ready.send(port)
+        var client: Conn? = none
+        var upstream: Conn? = none
+        var upstream_ready = false
+        var to_server: List<u8> = []
+        var split_want: usize = 0
+        var split_buf: List<u8> = []
+        var held_tail: List<u8> = []
+        var tail_at: Instant? = none
+        var eof_at: Instant? = none
+        var done = false
+        while not done {
+            if let want = self.arm_split.next() {
+                split_want = want
+                self.arm_ack.send(true)
+            }
+            if let t0 = tail_at {
+                if unsafe { Instant.now() }.secs_since(t0) >= 0.06 {
+                    if let u = upstream {
+                        net.write(u, held_tail.copy())
+                    }
+                    held_tail.clear()
+                    tail_at = none
+                    self.split_fired.send(true)
+                }
+            }
+            if let e0 = eof_at {
+                if unsafe { Instant.now() }.secs_since(e0) >= 0.06 {
+                    if let u = upstream.take() {
+                        net.close(u)
+                    }
+                    eof_at = none
+                    done = true
+                }
+            }
+            var events = List<Event>()
+            net.poll(5, mut events)
+            if let want = self.arm_split.next() {
+                split_want = want
+                self.arm_ack.send(true)
+            }
+            for e in events {
+                match e {
+                    Event.Accepted(c) => {
+                        client = some(c)
+                        upstream = some(net.connect("127.0.0.1", self.target_port)!)
+                    },
+                    Event.Connected(c) => {
+                        if upstream == some(c) {
+                            upstream_ready = true
+                            if not to_server.is_empty() {
+                                net.write(c, to_server.copy())
+                                to_server.clear()
+                            }
+                        }
+                    },
+                    Event.Received(c) => {
+                        var buf = List<u8>()
+                        _ = net.read(c, mut buf)
+                        if client == some(c) {
+                            if tail_at != none {
+                                held_tail.extend(buf)
+                            } else if split_want > 0 and upstream_ready {
+                                split_buf.extend(buf)
+                                if split_buf.len() >= split_want {
+                                    let u = upstream!
+                                    // Flush the 16 KiB prefix immediately while continuing to poll
+                                    // and forward server responses during the 60 ms tail hold.
+                                    net.write(u, split_buf[..16384].copy())
+                                    held_tail = split_buf[16384..].copy()
+                                    split_buf.clear()
+                                    split_want = 0
+                                    tail_at = some(unsafe { Instant.now() })
+                                }
+                            } else if upstream_ready {
+                                if let u = upstream { net.write(u, buf) }
+                            } else {
+                                to_server.extend(buf)
+                            }
+                        } else if upstream == some(c) {
+                            if let cl = client { net.write(cl, buf) }
+                        }
+                    },
+                    Event.Closed(c) => {
+                        if client == some(c) {
+                            client = none
+                            if upstream != none {
+                                eof_at = some(unsafe { Instant.now() })
+                            } else {
+                                done = true
+                            }
+                        } else if upstream == some(c) {
+                            upstream = none
+                            if let cl = client.take() {
+                                net.close(cl)
+                            }
+                            done = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+}
+
+// Regression for loopback client->server split delivery and delayed server EOF (CAL-1721).
+fn loopback_split_and_delayed_eof(v: Vanilla, rsa: RsaKey) {
+    let dir = "{WORLDS}/loopback-split-eof"
+    make_dir_all(dir.copy())!
+    let net = Net.new()!
+    let server = new_server(v, net, rsa, dir.copy())
+    let real_port = server.listen("127.0.0.1", 0)!
+
+    var ready_rx = Receiver<u16>()
+    let arm_rx = Receiver<usize>()
+    var arm_tx = arm_rx.sender()
+    var ack_rx = Receiver<bool>()
+    var fired_rx = Receiver<bool>()
+    let proxy = unsafe { Thread.spawn(DelayProxy {
+        target_port: real_port,
+        ready: ready_rx.sender(),
+        arm_split: arm_rx,
+        arm_ack: ack_rx.sender(),
+        split_fired: fired_rx.sender(),
+    }) }
+    let proxy_port = ready_rx.wait()!
+
+    var rig = Rig { net: net, server: server, port: proxy_port, clients: List(), now: 0, loud: false }
+    let c = rig.join(String("Splitter"))
+    rig.console(String("op Splitter"))
+    rig.console(String("gamerule keep_inventory false"))
+    assert(rig.server.rule_value(String("keep_inventory")) == some(0), "keep_inventory did not start false")
+
+    // 1. Split a >16 KiB raw write + immediate send_fast across a genuinely delayed 60 ms tail
+    //    while the proxy flushes the 16 KiB prefix immediately and forwards server responses.
+    var pad = Writer.new()
+    pad.string("test:pad", 32767)
+    pad.raw([0u8; 19600])
+    var cmd_w = Writer.new()
+    cmd_w.string("gamerule keep_inventory true", 32767)
+    let pad_wire = rig.clients[c].codec.encode(named(String("custom_payload"), pad))!
+    let cmd_pkt = named(String("chat_command"), cmd_w)
+    let expected_len = pad_wire.len() + rig.clients[c].codec.encode(cmd_pkt.copy())!.len()
+    assert(expected_len > 19600, "expected >19600 byte split burst, got {expected_len}")
+    arm_tx.send(expected_len)
+    assert(ack_rx.wait()! == true, "proxy did not arm split")
+    let split_start = unsafe { Instant.now() }
+    rig.write_raw(c, pad_wire)
+    rig.send_fast(c, cmd_pkt)
+    let split_elapsed = unsafe { Instant.now() }.secs_since(split_start)
+    assert(fired_rx.wait()! == true, "proxy split did not fire")
+    assert(split_elapsed >= 0.05, "send_fast returned before 60 ms split tail delay: {split_elapsed}s")
+    assert(rig.server.rule_value(String("keep_inventory")) == some(1), "send_fast returned before delayed split tail executed keep_inventory")
+
+    // 2. Automatic keep-alive reply must stay inside the settle boundary (0 unread bytes left).
+    rig.now += 15000000000
+    rig.server.tick(rig.now)
+    rig.settle()
+    if let peer = rig.clients[c].server_conn {
+        assert(rig.server.conn_received(peer) == some(rig.clients[c].sent_bytes), "keep-alive reply escaped settle boundary")
+    }
+
+    // 3. Delay server-observed EOF by 60 ms after local close; settle + tick must drop the player.
+    let eof_start = unsafe { Instant.now() }
+    let conn = rig.clients[c].conn
+    rig.net.close(conn)
+    rig.clients[c].closed = true
+    rig.settle()
+    let eof_elapsed = unsafe { Instant.now() }.secs_since(eof_start)
+    assert(eof_elapsed >= 0.05, "settle returned before 60 ms delayed server EOF: {eof_elapsed}s")
+    rig.tick()
+    assert(rig.server.players_online() == 0, "player still online after close + settle + tick with delayed EOF: {rig.server.players_online()}")
+
+    proxy.join()
+    stopped(mut rig)
+    println("ok loopback split and delayed eof")
 }

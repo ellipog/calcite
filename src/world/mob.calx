@@ -643,6 +643,47 @@ pub const CAMEL_HUSK: i32 = 78
 pub fn camel_kind(species: i32) -> bool {
     return species == CAMEL or species == CAMEL_HUSK
 }
+
+/// What a plugin's `mob_ai` `act` told a mob whose type it claims to do, which it does in place
+/// of its goals, where they'd run: the last of each kind it gave (CAL-1568).
+pub enum MobOrder {
+    /// Walk to a point at a speed modifier, as a goal's `PathNavigation.moveTo` does.
+    Navigate(f64, f64, f64, f64)
+    /// Drop its path, `PathNavigation.stop`.
+    Stop
+    /// Turn its head toward a point at its usual speeds, `LookControl.setLookAt`.
+    LookAt(f64, f64, f64)
+    /// Its motion, `setDeltaMovement`.
+    Velocity(f64, f64, f64)
+}
+
+impl MobOrder {
+    // What it sets: 0 the mob's path, 1 where it looks, 2 its motion.
+    fn control(self) -> i32 {
+        return match self {
+            MobOrder.Navigate(_, _, _, _) => 0,
+            MobOrder.Stop => 0,
+            MobOrder.LookAt(_, _, _) => 1,
+            MobOrder.Velocity(_, _, _) => 2,
+        }
+    }
+}
+
+/// Adds `order` to an `act`'s `orders` in place of the one there for the same thing, so each
+/// mob follows at most three a tick, one path search at most, however many calls its `act` made.
+/// The three set apart things, so their order doesn't matter (CAL-1568).
+pub fn queue_order(orders: mut List<MobOrder>, order: own MobOrder) {
+    let control = order.control()
+    orders.retain(|o| o.control() != control)
+    orders.push(order)
+}
+
+/// Whether a plugin's `mob_ai` can claim the species: one whose AI is its goals, not a brain's
+/// behaviors, an ender dragon's phases or a mannequin's nothing (CAL-1568).
+pub fn goal_driven(species: i32) -> bool {
+    let others = [BREEZE, CREAKING, WARDEN, ZOGLIN, PIGLIN_BRUTE, PIGLIN, TADPOLE, COPPER_GOLEM, VILLAGER, ARMADILLO, GOAT, FROG, AXOLOTL, ALLAY, HAPPY_GHAST, NAUTILUS, ZOMBIE_NAUTILUS, HOGLIN, CAMEL, CAMEL_HUSK, SNIFFER, ENDER_DRAGON, MANNEQUIN]
+    return not others.contains(species)
+}
 /// A sniffer, `Sniffer` (CAL-207).
 pub const SNIFFER: i32 = 79
 /// A frog, `Frog` (CAL-207).
@@ -2095,6 +2136,11 @@ pub struct Mob {
     /// ticks or is asked what it sees and takes it back after (CAL-697); and the living entities its
     /// level found near it for its brain this tick, `near` (CAL-160).
     pub brain: Brain? = none
+    /// Whether a plugin's `mob_ai` claims its type, so it follows `ai_orders` in place of its
+    /// goals, as its level sets it before it thinks; and the orders that plugin's `act` gave it at
+    /// the start of its turn, taken as it thinks (CAL-1568).
+    pub ai_claimed: bool = false
+    pub ai_orders: List<MobOrder>? = none
     pub level_random: TapedRandom? = none
     pub sensor_range: f64 = 16.0
     /// Whether it was gone as its AI step began this tick, despawned or done dying, so
@@ -9662,6 +9708,9 @@ impl Mob {
                 self.read_held(items)
             }
             self.think(lf, f, m, blocks, mut cache, players, min_y, mut sounds)
+        } else {
+            // Orders it didn't think through this tick are stale by its next.
+            self.ai_orders = none
         }
         return true
     }
@@ -23265,11 +23314,40 @@ impl Mob {
         // Its target goals, then its goals (CAL-159), in full where its tick count and ID together
         // are even, or in its first two ticks; else only those that tick every tick,
         // `tickRunningGoals(false)`.
+        // A plugin's `mob_ai` that claims its type gave its orders in place of its goals, none
+        // where its `act` failed or didn't run (CAL-1568).
+        if self.ai_claimed {
+            let orders = self.ai_orders.take() ?? List<MobOrder>()
+            self.follow_orders(orders, lf, f, m, blocks, mut cache, min_y)
+            self.thought = true
+            return
+        }
         let ticks = self.living.body.tick_count
         let full = not ((ticks + self.living.body.id) % 2 != 0 and ticks > 1)
         self.run_goals(true, full, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
         self.run_goals(false, full, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
         self.thought = true
+    }
+
+    // The orders a plugin's `act` gave it, the last of each kind, with the navigation and controls
+    // its goals would use (CAL-1568).
+    fn follow_orders<B: CollisionBlocks + MobLight + NavLevel>(mut self, orders: List<MobOrder>, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32) {
+        for order in orders {
+            match order {
+                MobOrder.Navigate(x, y, z, speed) => {
+                    let nf = nav_facts(lf, blocks, min_y)
+                    let w = self.walker(lf)
+                    _ = self.navigation.move_to(lf, f, nf, m, blocks, mut cache, mut self.living.body.random, w, x, y, z, speed)
+                },
+                MobOrder.Stop => self.navigation.stop(),
+                MobOrder.LookAt(x, y, z) => self.look.set_look_at(x, y, z, self.head_rot_speed(), self.max_head_x_rot()),
+                MobOrder.Velocity(x, y, z) => {
+                    self.living.body.vx = x
+                    self.living.body.vy = y
+                    self.living.body.vz = z
+                },
+            }
+        }
     }
 
     // The rest of `serverAiStep`, after its goals and the hit its level dealt there, as vanilla's

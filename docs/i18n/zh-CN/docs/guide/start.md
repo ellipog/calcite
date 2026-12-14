@@ -123,6 +123,8 @@ cd server
 
 ## Docker {#docker}
 
+Calcite 有官方镜像 `ghcr.io/ellipog/calcite`，以及 Pterodactyl 和 Pelican 的 egg：见 [Docker 与托管面板](docker.md)。如果要基于其他基础镜像自行构建：
+
 精简镜像需要额外安装 libcurl 与 CA 证书。以下 `Dockerfile` 会在 `/data` 目录运行每夜构建，并根据 Docker 的 `TARGETARCH` 自动选择 `calcite-linux-x64.tar.gz` 或 `calcite-linux-arm64.tar.gz`，同一份文件可同时在 x86-64 与 ARM64 架构下构建：
 
 ```dockerfile
@@ -151,3 +153,4 @@ docker run -d --name calcite -p 25565:25565 -v "$PWD/data:/data" --stop-timeout 
 - [配置](configuration.md)：可调整的配置项及说明。
 - [预生成区块](../pregen.md)：在玩家探索前提前生成世界区块。
 - [在代理后运行](proxies.md)：在 Velocity 代理后运行 Calcite。
+- [Docker 与托管面板](docker.md)：Docker 镜像、Docker Compose、Pterodactyl 与 Pelican。

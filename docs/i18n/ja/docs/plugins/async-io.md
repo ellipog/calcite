@@ -1,9 +1,9 @@
 ---
-title: ファイルの非同期読み込み
-description: プラグインホストで読み込みを要求し、結果をリプレイする方法。
+title: 非同期 I/O
+description: HTTP リクエスト、ファイル、SQLite、ソケットをティックの外で処理し、結果をリプレイ用に記録します。
 ---
 
-# ファイルの非同期読み込み
+# 非同期 I/O
 
 サーバーはゲームの各ティックの開始時に完了した処理をまとめ、`tick_start` の前にハンドル順で `@io` を呼び出します。`record-inputs` を有効にすると、リプレイで結果を再現できます。
 
@@ -48,8 +48,31 @@ pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
 
 キャンセルするにはハンドルを保持し、同じプラグインから `try kit.cancel_io(ctx, op)` を呼び出します。キャンセルが有効になると、それ以降に届いた結果は破棄されます。実行済みの処理は元に戻りません。読み込みが完了したハンドルは次の回収時に失効します。
 
+## 呼び出し {#the-calls}
+
+処理を開始する各呼び出しは `Loaded.callback()` などのコールバック番号を受け取り、すぐに `AsyncOp` を返します。結果は後のティックの開始時に、その `@io` ハンドラーの呼び出しとして NBT コンパウンドで届きます：`ok` と、続いて HTTP では `status`、`headers`、`body`、ファイルとソケットのメッセージでは `data`、SQL では `rows`、`ok` が false の場合は `error` です。`IoResult` がこれを読み取り、本体は `data` に入ります。表には、各呼び出しをラップする `kit` の関数を記載しています。
+
+どの呼び出しもリージョンとグローバルインスタンスで使えます。開始時に、必要な権限がなければ `missing_capability` で、プラグインの処理中の操作が 256 個ある間は `denied` で失敗します。`files` と `sqlite` は要求すれば付与されます。`net_http` と `sockets` は、サーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `async_http(request, callback)` | HTTP または HTTPS のリクエストを送ります：`method`（省略時は `GET`）、`url`、`headers`（それぞれ `name` と `value` のコンパウンド）、`body` からなる NBT コンパウンドです。`kit.http` が `Request` からこれを組み立てます。リクエストの制限時間は 30 秒で、16 MiB を超えるレスポンス本体は失敗します。`net_http` が必要です。 | `http://` や `https://` でない URL、空白を含む URL、`CONNECT`、`GET` や `HEAD` の本体、またはホストが設定する `Host`、`Content-Length`、`Transfer-Encoding`、`Connection` のヘッダーは `bad_argument`。 |
+| `async_file(op, path, data, callback)` | `plugins/<id>/files/` の下のパスに対して、読み込み、書き込み、追記、削除、一覧（`FileOp`）を行います。書き込みはファイル全体を置き換えます。書き込みと追記は必要なフォルダーを作ります。一覧は名前を並べ替えて 1 行に 1 つずつ返します。`kit.file` がこれをラップしています。`files` が必要です。 | 不明な操作、または 16 MiB を超えるデータは `bad_argument`。空のパス、絶対パス、512 バイトを超えるパス、または `.` や `..` の部分、`\`、`:` を含むパスは `denied`。シンボリックリンクを通るパスは結果の中で失敗します。 |
+| `async_sql(sql, params, callback)` | プラグイン専用のデータベース `plugins/<id>/plugin.sqlite` で、`?` パラメーター付きの文を 1 つ実行します。`params` はコンパウンドの NBT リストで、各コンパウンドは `int`、`real`、`text`、`blob` のいずれか 1 つを持つか、null なら何も持ちません。空のバイト列または NBT の終了タグは、パラメーターなしを意味します。`rows` は同じ形のコンパウンドを持ち、`last_insert_id` は最後に挿入された行の ID を持ちます。`kit.sql` は `SqlValue` を受け取ります。`sqlite` が必要です。 | 空の文、1 MiB を超える文、16 MiB を超える `params`、または 1,024 個を超えるパラメーターは `bad_argument`。`params` が空でも NBT リストでも終了タグでもなければ `bad_layout`。 |
+| `async_socket(kind, address, callback)` | `host:port`、または `ws://` や `wss://` の URL に対して、TCP、UDP、WebSocket の接続（`kit.Socket`）を開きます。受信したメッセージごとに操作が再び完了します：TCP のデータは最大 16 MiB の断片で、UDP は開いた先のアドレスからのデータグラムごとに、WebSocket はメッセージごとにまとめて届きます。16 MiB を超える WebSocket のメッセージは、ソケットを失敗で終了させます。TCP ソケットは接続時にも、データなしで 1 回完了します。閉じたか失敗したとき、最後の結果の `ok` は false です。`kit.socket` がこれをラップしています。`sockets` が必要です。 | 解析できないアドレス、または IP アドレスでも `localhost` でもない UDP のホストは `bad_argument`。 |
+| `async_send(op, data)` | 開いているソケットでバイト列を送ります。`kit.send_bytes` がこれをラップしています。 | 開いているソケットでない操作は `bad_handle`。なくなった後は `stale_handle`。ほかのプラグインの操作は `not_found`。 |
+| `async_result(op)` | 入力ログが記録した結果。`@io` が代わりに読み取ります。1 回限りの操作の結果は次の回収まで、ソケットの結果は次のメッセージまで保持されます。`kit.result` がこれをラップしています。 | 完了前は `pending`。なくなった後は `stale_handle`。ほかのプラグインの操作は `not_found`。 |
+| `async_cancel(op)` | 操作をキャンセルするか、ソケットを閉じます。その後に届いた結果は破棄されます。`kit.cancel_io` がこれをラップしています。 | なくなった後は `stale_handle`。ほかのプラグインの操作は `not_found`。 |
+
+グローバルインスタンスからは、`async_send`、`async_result`、`async_cancel` はこれらのエラーをすぐに返します。リージョンでは、そのティックに開始された操作をホストはバリアまで知らないため、確認は後で行われます：
+
+- `async_send` と `async_cancel` がすぐに失敗するのは、操作でないハンドルの `bad_handle` と、ほかのプラグインの操作の `not_found` だけで、それ以外は成功します。バリアでホストは、操作がそのプラグインのものであり、送信の場合は開いているソケットであれば、バイト列を送るかキャンセルします。そうでなければ、結果を返さずに要求を破棄します。
+- `async_result` は、そのティックにそのリージョンで開始された操作について、バリアまでは `pending` ではなく `stale_handle` を返します。
+
 ## 記録とリプレイ {#recording-and-replay}
 
 処理中の操作がある間、記録モードの `Link` は回収時（`ServiceHost.cut`）に毎回、空でも `PLUGIN_IO` のバッチを保存します。各項目には操作ハンドル、エンコードされた結果、終了フラグが含まれ、ハンドル順に並びます。リプレイではハンドルで同じ操作を照合し、ファイルを再度読み込まずに同じ回収時点で各バッチを返します。
 
 記録は非公開にしてください。プラグインがバイト数しかログに出力しなくても、ファイルの全内容やエラーメッセージが記録に含まれることがあります。
+
+リファレンス（英語）：[非同期](../../../../../docs/plugins/api/async.md)。

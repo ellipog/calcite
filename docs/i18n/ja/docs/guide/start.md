@@ -123,6 +123,8 @@ Minecraft で「マルチプレイ」→「サーバーを追加」を開き、`
 
 ## Docker {#docker}
 
+Calcite には公式イメージ `ghcr.io/ellipog/calcite` と、Pterodactyl・Pelican 用の egg があります。[Docker とホスティングパネル](docker.md)を参照してください。別のベースイメージで自分でビルドする場合は次のとおりです。
+
 最小イメージには libcurl と CA 証明書を追加する必要があります。以下の `Dockerfile` は `/data` にファイルを置いてナイトリービルドを実行し、Docker の `TARGETARCH` に応じて `calcite-linux-x64.tar.gz` または `calcite-linux-arm64.tar.gz` を選ぶため、同じファイルで x86-64 と ARM64 の両方をビルドできます。
 
 ```dockerfile
@@ -151,3 +153,4 @@ docker run -d --name calcite -p 25565:25565 -v "$PWD/data:/data" --stop-timeout 
 - [設定](configuration.md)：変更できる項目と設定方法
 - [チャンクの事前生成](../pregen.md)：プレイヤーが訪れる前にワールドのチャンクを生成しておく
 - [プロキシの背後での運用](proxies.md)：Velocity の背後で実行する
+- [Docker とホスティングパネル](docker.md)：Docker イメージ、Docker Compose、Pterodactyl と Pelican

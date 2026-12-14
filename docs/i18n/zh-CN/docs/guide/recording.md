@@ -39,7 +39,7 @@ Replayed recordings/2026-10-28-1.inputs: 55 ticks, 8 packets and lines compared,
 
 启动阶段读取的配置文件和世界文件不包含在输入日志中，因此回放时需要使用相同的配置与初始世界。回放过程不会向世界写入任何数据，日志也只输出到控制台。
 
-插件宿主有独立的回放流程，详见[异步读取文件](../plugins/async-io.md)。
+插件宿主有独立的回放流程，详见[异步 I/O](../plugins/async-io.md)。
 
 ## 工作原理 {#why-it-works}
 

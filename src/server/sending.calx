@@ -12,9 +12,10 @@
 /// codec thread with the connection's encoder, as vanilla compresses on its network threads, and
 /// the bytes and the encoder come back on a queue, waking the poll. Only one batch of a
 /// connection is away at a time, so its bytes keep their order, and what it queues meanwhile goes
-/// once the encoder is back. A batch of up to `SMALL_BATCH` bytes goes to the one codec thread
-/// for small batches; the others take bigger ones, and start as the bytes waiting need them, up
-/// to one fewer than the processors.
+/// once the encoder is back. Where the budget allows more than one codec thread, a batch of up
+/// to `SMALL_BATCH` bytes goes to one dedicated small-batch thread and the remaining threads take
+/// bigger ones, starting as the bytes waiting need them; at a cap of one, all offloaded batches
+/// share that single thread so total codec threads never exceed the budget.
 ///
 /// A chunk's packet that's kept for several players is compressed once, by whichever player's
 /// encoder gets it first: the body comes back for the level to keep, and the others are sent it
@@ -29,10 +30,10 @@ import protocol.wire.{Writer, write_packet}
 import server.contain.{CODEC_MARKER}
 import server.proxy.{CIPHER, CLOSE, DATA_SPLIT, Enveloped, THRESHOLD, record, threshold_body}
 import server.link.{Link}
+import server.threads.{here}
 import std.net.{Conn, Waker}
-import std.pool.{workers}
 import std.panic.{Panic, isolate_owned}
-import std.thread.{Task}
+import std.thread.{Task, set_name as thread_name}
 import world.chunk.{Chunk}
 import world.pos.{ChunkPos}
 
@@ -454,6 +455,7 @@ impl Task for CodecThread {
     // The poll is woken once the queue's empty, or after a batch of more than `INLINE_BYTES`, so
     // a broadcast's small batches wake it once, not once each, and a tick's chunks go at once.
     fn run(own self) {
+        thread_name("Codec")
         var jobs = self.jobs
         var done = self.done
         while let first = jobs.wait() {
@@ -661,8 +663,9 @@ pub struct Sending {
     to_small: Sender<Batch>
     done: Receiver<Encoded>
     to_done: Sender<Encoded>
-    // How many codec threads for bigger batches have started, how many may, whether the small
-    // batches' has, how many batches are away, and how many bigger ones, with how many bytes.
+    // How many codec threads for bigger batches have started, the most codec threads allowed in
+    // total (the small-batch thread included), whether the small batches' has, how many batches
+    // are away, and how many bigger ones, with how many bytes.
     started: usize
     most: usize
     small_started: bool = false
@@ -677,18 +680,35 @@ pub struct Sending {
 }
 
 impl Sending {
-    /// Sending, with no codec thread started yet.
-    pub fn new() -> Sending {
+    /// Sending, with no codec thread started yet, capped at `most` codec threads in total
+    /// (small-batch thread included, at least 1).
+    pub fn with_limit(most: usize) -> Sending {
         let jobs = Receiver<Batch>()
         let to_jobs = jobs.sender()
         let small_jobs = Receiver<Batch>()
         let to_small = small_jobs.sender()
         let done = Receiver<Encoded>()
         let to_done = done.sender()
-        // The tick thread is busy itself, so the codec threads leave it a processor.
-        let processors = unsafe { workers() }
-        let most = if processors > 2 { processors - 1 } else { 1 }
-        return Sending { waker: none, no_waker: false, jobs: jobs, to_jobs: to_jobs, small_jobs: small_jobs, to_small: to_small, done: done, to_done: to_done, started: 0, most: most, batches_away: 0, compressed: List<Compressed>() }
+        return Sending { waker: none, no_waker: false, jobs: jobs, to_jobs: to_jobs, small_jobs: small_jobs, to_small: to_small, done: done, to_done: to_done, started: 0, most: most.max(1), batches_away: 0, compressed: List<Compressed>() }
+    }
+
+    /// Sending, with no codec thread started yet.
+    pub fn new() -> Sending {
+        // From the server's one budget of threads, which leaves the tick thread a processor
+        // (CAL-1746).
+        return Sending.with_limit(here(0).codec)
+    }
+
+    // Whether a batch of `size` bytes uses the dedicated small-batch thread. At a total cap of 1,
+    // all offloaded batches share the single codec thread so the cap isn't exceeded (CAL-1746).
+    fn use_small_lane(self, size: usize) -> bool {
+        return self.most > 1 and size <= SMALL_BATCH
+    }
+
+    // How many codec threads may run on the main (`jobs`) queue while keeping total threads
+    // (small-batch thread included) at most `self.most`.
+    fn big_limit(self) -> usize {
+        return if self.most > 1 { self.most - 1 } else { 1usize }
     }
 
     /// Encodes what `out` queued for `conn`, and sends it through `link`: here if it's at most
@@ -767,7 +787,7 @@ impl Sending {
                 let size = out.bytes
                 out.reset_counts()
                 let batch = Batch { conn: conn, encoder: encoder, steps: steps, size: size, gated: out.gated, test: self.contain_test }
-                if size <= SMALL_BATCH {
+                if self.use_small_lane(size) {
                     self.to_small.send(batch)
                 } else {
                     self.to_jobs.send(batch)
@@ -841,7 +861,7 @@ impl Sending {
         }
         while let e = self.done.next() {
             self.batches_away -= 1
-            if e.size > SMALL_BATCH {
+            if not self.use_small_lane(e.size) {
                 self.big_away -= 1
                 self.big_bytes -= e.size
             }
@@ -892,7 +912,7 @@ impl Sending {
                 },
             }
         }
-        if size <= SMALL_BATCH {
+        if self.use_small_lane(size) {
             if not self.small_started {
                 let waker = self.waker!
                 _ = unsafe { Thread.spawn(CodecThread { jobs: self.small_jobs.share(), done: self.to_done.share(), waker: waker }) }
@@ -900,8 +920,9 @@ impl Sending {
             }
             return true
         }
+        let cap = self.big_limit()
         let busy = self.big_away >= self.started and self.big_bytes + size > self.started * THREAD_BYTES
-        if self.started < self.most and (self.started == 0 or busy) {
+        if self.started < cap and (self.started == 0 or busy) {
             let waker = self.waker!
             _ = unsafe { Thread.spawn(CodecThread { jobs: self.jobs.share(), done: self.to_done.share(), waker: waker }) }
             self.started += 1

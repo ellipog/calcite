@@ -78,10 +78,12 @@ import std.fs.{is_file, make_dir_all, read, remove_dir_all, write}
 import std.net.{Net, Conn, Event}
 import std.process.{processors}
 import std.thread.{Task, sleep}
-import std.time.{Timestamp}
+import std.time.{Instant, Timestamp}
 import storage.level.{LevelData, Spawn}
 import storage.players.{PlayerFiles}
 import storage.world.{read_compressed, write_compressed}
+import test.support.loopback
+import test.support.loopback.{Peer}
 import world.pos.{BlockPos, ChunkPos}
 
 fn check(got: String, want: String) {
@@ -231,18 +233,59 @@ struct Client {
     held: Got? = none
     // How many batches the last `Rig.batch` read.
     batches: usize = 0
+    server_conn: Conn? = none
+    sent_bytes: u64 = 0
+    frames: Deque<List<u8>> = Deque<List<u8>>()
+}
+
+impl Peer for Client {
+    fn ends(self) -> (Conn, Conn?) {
+        return (self.conn, self.server_conn)
+    }
+
+    fn bytes_sent(self) -> u64 {
+        return self.sent_bytes
+    }
+
+    fn is_closed(self) -> bool {
+        return self.closed
+    }
+
+    fn disconnected(mut self) {
+        self.closed = true
+    }
+
+    fn server_closed(mut self) {
+        self.server_conn = none
+    }
+
+    fn receive(mut self, net: Net) -> bool {
+        _ = self.codec.read_from(net, self.conn)
+        var fenced = false
+        while let body = self.codec.next()! {
+            if loopback.fence(body) {
+                fenced = true
+            } else {
+                // The caller advances the protocol state between reads, not between polls.
+                self.frames.push_last(body)
+            }
+        }
+        return fenced
+    }
 }
 
 impl Client {
     fn send(mut self, net: Net, p: own List<u8>) {
-        net.write(self.conn, self.codec.encode(p)!)
+        let wire = self.codec.encode(p)!
+        self.sent_bytes += u64(wire.len())
+        net.write(self.conn, wire)
     }
 
     fn next(mut self) -> Got {
         if let got = self.held.take() {
             return got
         }
-        let body = match self.codec.next()! {
+        let body = match self.frames.pop_first() {
             some(b) => b,
             none => return Got { name: if self.closed { String("closed") } else { String("nothing") }, body: [] },
         }
@@ -339,66 +382,42 @@ struct Rig {
 }
 
 impl Rig {
-    // Polls until nothing more comes for 50 ms, the chunk workers have handed back all they were
-    // asked for and the codec threads every batch of packets, giving the server its events and
-    // the clients what they were sent: the threads' results come when they come, which on a busy
-    // machine is past 50 ms (CAL-524).
     fn settle(mut self) {
-        // At most a minute's waiting on the threads. Windows' loopback hands a client what the
-        // server wrote later than Linux's does, most of all in a debug build, so a quiet poll
-        // there is 10 ms: at 5 ms the Windows debug run read nothing where it wanted
-        // `level_chunk_with_light` (run 47705246160, after PR #12).
-        let windows = os() == "windows"
-        let slow_ms = if windows { 10i64 } else { 5i64 }
-        let cap = if windows { 6000 } else { 12000 }
-        var quiet = 0
-        loop {
-            var events = List<Event>()
-            let wait_ms = if quiet == 0 and not windows { 2i64 } else { slow_ms }
-            self.net.poll(wait_ms, mut events)
-            if events.is_empty() {
-                quiet += 1
-                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= cap {
-                    return
-                }
-            } else {
-                quiet = 0
-            }
-            for e in events {
-                if self.server.handle(e, self.now) {
-                    continue
-                }
-                for i in 0..self.clients.len() {
-                    match e {
-                        Event.Received(c) => {
-                            if c == self.clients[i].conn {
-                                _ = self.clients[i].codec.read_from(self.net, c)
-                            }
-                        },
-                        Event.Closed(c) => {
-                            if c == self.clients[i].conn {
-                                self.clients[i].closed = true
-                            }
-                        },
-                        _ => {},
-                    }
-                }
-            }
+        loopback.settle(self.net, mut self.server, self.now, mut self.clients)
+    }
+
+    fn drain_send(mut self, client: usize) {
+        if not self.clients[client].closed {
+            loopback.settle(self.net, mut self.server, self.now, mut self.clients)
         }
     }
 
     fn send(mut self, client: usize, p: own List<u8>) {
+        if let peer = self.clients[client].server_conn {
+            if let got = self.server.conn_received(peer) {
+                if got > self.clients[client].sent_bytes {
+                    self.clients[client].sent_bytes = got
+                }
+            }
+        }
         let net = self.net
         self.clients[client].send(net, p)
-        self.settle()
+        self.drain_send(client)
     }
 
     // Two packets a client sends at once, which the server reads together (CAL-1152).
     fn send_two(mut self, client: usize, first: own List<u8>, second: own List<u8>) {
+        if let peer = self.clients[client].server_conn {
+            if let got = self.server.conn_received(peer) {
+                if got > self.clients[client].sent_bytes {
+                    self.clients[client].sent_bytes = got
+                }
+            }
+        }
         let net = self.net
         self.clients[client].send(net, first)
         self.clients[client].send(net, second)
-        self.settle()
+        self.drain_send(client)
     }
 
     // A server tick, `ms` milliseconds after the last.
@@ -487,9 +506,12 @@ impl Rig {
 
     // Settles until the saver's written all it was handed and the server's taken what it logged.
     fn saved(mut self) {
-        while self.server.saves_away() > 0 {
-            self.settle()
+        let start = unsafe { Instant.now() }
+        while self.server.saves_away() > 0 and unsafe { Instant.now() }.secs_since(start) < 60.0 {
+            _ = loopback.step(self.net, mut self.server, self.now, mut self.clients, 50)
         }
+        assert(self.server.saves_away() == 0, "timed out with {self.server.saves_away()} pending saves")
+        self.settle()
     }
 
     // The server's log since the last call.
@@ -501,12 +523,18 @@ impl Rig {
         return out
     }
 
+    fn connect_client(mut self, state: State, capture: own String?) -> usize {
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: state, own_capture: capture, slot: self.ctx.slot, tx: self.ctx.tx.copy() })
+        let at = self.clients.len() - 1
+        let peer = loopback.accept(self.net, mut self.server, self.now, mut self.clients)
+        self.clients[at].server_conn = some(peer)
+        return at
+    }
+
     // A client that connects and sends the handshake for a login, and nothing else.
     fn try_login(mut self) -> usize {
-        let conn = self.net.connect("127.0.0.1", self.port)!
-        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, own_capture: none, slot: self.ctx.slot, tx: self.ctx.tx.copy() })
-        let at = self.clients.len() - 1
-        self.settle()
+        let at = self.connect_client(State.Login, none)
         let intention = ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
         self.send(at, packet(intention, State.Handshake))
         return at
@@ -514,10 +542,7 @@ impl Rig {
 
     // What the server list's asked for is answered with, its JSON (CAL-1170).
     fn server_list(mut self) -> String {
-        let conn = self.net.connect("127.0.0.1", self.port)!
-        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Status, own_capture: none, slot: self.ctx.slot, tx: self.ctx.tx.copy() })
-        let at = self.clients.len() - 1
-        self.settle()
+        let at = self.connect_client(State.Status, none)
         let intention = ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Status }
         self.send(at, packet(intention, State.Handshake))
         self.send(at, packet(ServerboundStatusRequest {}, State.Status))
@@ -530,10 +555,8 @@ impl Rig {
     // A player who logs in, goes through configuration and finishes it, and joins as the next
     // tick runs that, which sends their first chunks too (CAL-150).
     fn join(mut self, name: String, first_command: String? = none) -> usize {
-        let conn = self.net.connect("127.0.0.1", self.port)!
-        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, own_capture: own_capture(self.capture_dir, name), slot: self.ctx.slot, tx: self.ctx.tx.copy() })
-        let at = self.clients.len() - 1
-        self.settle()
+        let capture = own_capture(self.capture_dir, name)
+        let at = self.connect_client(State.Login, capture)
         let intention = ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
         let net = self.net
         self.clients[at].send(net, packet(intention, State.Handshake))
@@ -570,7 +593,8 @@ impl Rig {
     // Takes the batches the client was sent, if any came, past the time sent each second and the
     // attributes, entity data, health and experience a player's tick and tracker send before a
     // tick's chunks (D375, D380): the chunks' positions, in order. A tick's chunks can come in
-    // several (D270), which `clients[client].batches` counts.
+    // several (D270), which `clients[client].batches` counts. The tick's fence follows
+    // every batch start and finish, including a delayed first or subsequent batch.
     fn batch(mut self, client: usize) -> List<ChunkPos> {
         var out = List<ChunkPos>()
         self.clients[client].batches = 0
@@ -583,6 +607,7 @@ impl Rig {
             var n: usize = 0
             loop {
                 let got = self.next(client)
+                assert(got.name != "nothing", "incomplete chunk batch at the tick fence")
                 if got.name == "chunk_batch_finished" {
                     var r = Reader.new(got.body)
                     check_int(i64(r.varint()!), i64.wrap(n))
@@ -2133,6 +2158,11 @@ fn adopt_players(rig: mut Rig, restart: own HandedServer) {
     }
     assert(rig.server.staged_ready(), "restart players not ready")
     assert(rig.server.adopt_handed(rig.net, handed.players, [], rig.now) == 2, "missing adopted players")
+    let peers = rig.server.open_conns()
+    assert(peers.len() == rig.clients.len(), "missing adopted server connections")
+    for i in 0..rig.clients.len() {
+        rig.clients[i].server_conn = some(peers[i])
+    }
     rig.settle()
 }
 
@@ -2674,6 +2704,11 @@ pub fn plugin_command_carry_new(host: own PluginHost, restart: own HandedServer)
     assert(rig.server.staged_ready(), "restart players not ready")
     rig.server.install_plugins(host)
     assert(rig.server.adopt_handed(rig.net, handed.players, List<String>(), rig.now) == 1, "Steve wasn't taken over")
+    let peers = rig.server.open_conns()
+    assert(peers.len() == rig.clients.len(), "missing adopted server connections")
+    for i in 0..rig.clients.len() {
+        rig.clients[i].server_conn = some(peers[i])
+    }
     rig.server.settle_carried_plugins()
     rig.settle()
     let carried = changed_tree(mut rig, 0)
@@ -2866,6 +2901,11 @@ pub fn plugin_carry_new(host: own PluginHost, restart: own HandedServer, reconfi
     rig.server.install_plugins(host)
     let changes: List<String> = if reconfigure { [String("registries")] } else { List<String>() }
     assert(rig.server.adopt_handed(rig.net, handed.players, changes, rig.now) == 1, "Steve wasn't taken over")
+    let peers = rig.server.open_conns()
+    assert(peers.len() == rig.clients.len(), "missing adopted server connections")
+    for i in 0..rig.clients.len() {
+        rig.clients[i].server_conn = some(peers[i])
+    }
     rig.server.settle_carried_plugins()
     let steve = GameProfile.offline("Steve").id
     let alex = GameProfile.offline("Alex").id
@@ -5016,10 +5056,9 @@ fn filter_answer(text: String?) -> Answer {
 // Ticks the rig and answers the filter service till it's had `count` requests in all, as each
 // names who and what, and the server's taken in every answer.
 fn serve_filter(rig: mut Rig, service: mut Server, seen: mut List<String>, count: usize) {
-    var rounds = 0
+    let start = unsafe { Instant.now() }
     while seen.len() < count or rig.server.filter_requests() > 0 {
-        rounds += 1
-        if rounds > 2000 {
+        if unsafe { Instant.now() }.secs_since(start) >= 30.0 {
             panic("the filter wasn't answered: {seen.join(",")}")
         }
         rig.tick(50)
@@ -5086,9 +5125,22 @@ fn filtered_chat(ctx: PlayCtx) {
     let config = "\{\"apiServer\":\"{service.url()}\",\"apiKey\":\"key\"\}"
     var rig = new_rig(ctx.copy())
     rig.server.set_text_filter(some(TextFilter.legacy_for_test(config)!))
-    let (steve, alex) = two(mut rig)
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
     var seen = List<String>()
+    let steve = rig.join("Steve")
+    // Let Steve's request arrive first, but keep it outstanding while Alex joins.
+    rig.tick(50)
+    let first = service.next(5000) else panic("missing Steve filter join")
+    assert(first.text()!.contains("Steve"))
+    seen.push("Steve {first.path}")
+    let alex = rig.join("Alex")
+    rig.tick(50)
+    assert(rig.server.filter_requests() == 2, "expected two pending filter joins")
+    service.respond(first, filter_answer(none))
     serve_filter(mut rig, mut service, mut seen, 2)
+    rig.clients[steve].drain()
+    rig.clients[alex].drain()
+    _ = rig.logs()
     check(seen.join(","), "Steve /v1/join,Alex /v1/join")
     var filtering = information()
     filtering.text_filtering_enabled = true
