@@ -86,18 +86,27 @@ impl PluginPaths {
 // takes it, a step's name such as `copy` or `swap-plugins`, and `:N` for the Nth time it runs
 // (the first without it), or empty for none.
 struct Run {
-    at: String = String()
-    nth: usize = 1
+    // Each step a test fails, and at which time that step is reached.
+    faults: List<(String, usize)> = List<(String, usize)>()
     seen: List<(String, usize)> = List<(String, usize)>()
 }
 
 impl Run {
+    // `step`, `step:n` for its nth time, or several of those joined by `+`.
     fn new(fault: String) -> Run {
-        if let colon = fault.find(":") {
-            let n = usize.parse(fault[colon + 1..].copy()) ?? 1
-            return Run { at: fault[..colon].copy(), nth: n }
+        var run = Run {}
+        for part in fault.split("+") {
+            if part.is_empty() {
+                continue
+            }
+            if let colon = part.find(":") {
+                let n = usize.parse(part[colon + 1..].copy()) ?? 1
+                run.faults.push((part[..colon].copy(), n))
+            } else {
+                run.faults.push((part.copy(), 1))
+            }
         }
-        return Run { at: fault.copy() }
+        return run
     }
 
     fn hit(mut self, step: str) ! SetProblem {
@@ -115,8 +124,10 @@ impl Run {
         if not found {
             self.seen.push((String(step), 1))
         }
-        if self.at == step and self.nth == count {
-            fail SetProblem.Injected(String(step))
+        for f in self.faults {
+            if f.0 == step and f.1 == count {
+                fail SetProblem.Injected(String(step))
+            }
         }
     }
 }
@@ -577,9 +588,10 @@ pub enum RestoreProblem {
     /// It stopped part way and couldn't put everything back: why. The pending record stays, so
     /// the next boot finishes or undoes it. `replaced` holds what was there.
     Stuck(SetProblem, String)
-    /// A boot stopped before it changed anything, with a live folder moved aside: why, the live
-    /// folder, and where it is. The pending record stays, so the next boot tries again.
-    Aside(SetProblem, String, String)
+    /// A boot stopped with a live folder moved aside: why, the live folder, where it is, and the
+    /// copy of what was there where an earlier boot stopped part way and made one (else empty,
+    /// and nothing else has changed). The pending record stays, so the next boot tries again.
+    Aside(SetProblem, String, String, String)
     /// This is a hot restart's new process, and the old one can still take the server back and
     /// run on with `plugins/` and `plugins-data/`, so nothing was done. The pending record stays
     /// for the next start with no old process. True where an earlier boot stopped part way
@@ -597,7 +609,7 @@ pub fn restore_at_boot(paths: PluginPaths, backups: String, handed_over: bool, f
         return none
     }
     if restore_pending(backups.copy()) {
-        try wait_for_release(paths.copy(), RELEASE_WAIT_NS)
+        try wait_for_release(paths.copy(), backups.copy(), RELEASE_WAIT_NS)
     }
     return try apply_pending(paths, backups, fault)
 }
@@ -638,15 +650,19 @@ pub fn probe_of(live: String) -> String {
 // it. A folder a stop left aside between the two moves comes back first. Where one can't come
 // back, or the live folder is there again beside it, the rollback stops with that folder aside,
 // and the next start tries again.
-fn wait_for_release(paths: PluginPaths, wait_ns: u64) ! RestoreProblem {
+fn wait_for_release(paths: PluginPaths, backups: String, wait_ns: u64) ! RestoreProblem {
+    let copy = match read_pending(path.join(backups, String(RESTORE_PENDING))) {
+        some(p) => if p.swapped { String() } else { p.replaced.copy() },
+        none => String(),
+    }
     for live in [paths.plugins.copy(), paths.data.copy()] {
         let probe = probe_of(live.copy())
         if exists_at(probe.copy()) {
             if exists_at(live.copy()) {
-                fail RestoreProblem.Aside(SetProblem.Exists(live.copy()), live.copy(), probe)
+                fail RestoreProblem.Aside(SetProblem.Exists(live.copy()), live.copy(), probe, copy.copy())
             }
             if let err(e) = move_waiting(probe.copy(), live.copy(), wait_ns) {
-                fail RestoreProblem.Aside(e, live.copy(), probe)
+                fail RestoreProblem.Aside(e, live.copy(), probe, copy.copy())
             }
         }
         if not is_dir(live.copy()) {
@@ -656,7 +672,7 @@ fn wait_for_release(paths: PluginPaths, wait_ns: u64) ! RestoreProblem {
             continue
         }
         if let err(e) = move_waiting(probe.copy(), live.copy(), wait_ns) {
-            fail RestoreProblem.Aside(e, live.copy(), probe)
+            fail RestoreProblem.Aside(e, live.copy(), probe, copy.copy())
         }
     }
 }
@@ -850,10 +866,7 @@ pub fn apply_pending(paths: PluginPaths, backups: String, fault: String = String
         ok => {},
         err(e) => {
             match undo_swaps(paths.copy(), had.copy()) {
-                ok => {
-                    if let err(_) = remove_file(file) {}
-                    fail RestoreProblem.NotDone(e)
-                },
+                ok => fail undone(file, e, p.replaced.copy(), mut run),
                 err(_) => fail RestoreProblem.Stuck(e, p.replaced.copy()),
             }
         },
@@ -863,14 +876,25 @@ pub fn apply_pending(paths: PluginPaths, backups: String, fault: String = String
         // The pending record still says not swapped, so the next boot would undo a finished
         // rollback; undo it now instead, so what it says is what's there.
         match undo_swaps(paths.copy(), had) {
-            ok => {
-                if let err(_) = remove_file(file) {}
-                fail RestoreProblem.NotDone(e)
-            },
+            ok => fail undone(file, e, p.replaced.copy(), mut run),
             err(_) => fail RestoreProblem.Stuck(e, p.replaced.copy()),
         }
     }
     return some(try finish(paths, backups, file, p))
+}
+
+// A swap undone after the pending record named the replaced copy: the record goes, and it's
+// `NotDone`. Where the record can't go, the next boot would take the replaced copy for what's
+// there while plugins wrote more since, and its finish would remove that; so it's `Stuck`
+// instead, which loads no plugin, and the next boot goes on from a copy that's still right.
+fn undone(file: own String, why: own SetProblem, replaced: own String, run: mut Run) -> RestoreProblem {
+    if let err(e) = run.hit("drop") {
+        return RestoreProblem.Stuck(e, replaced)
+    }
+    if let err(e) = remove_file(file.copy()) {
+        return RestoreProblem.Stuck(SetProblem.Remove(file, fs_words(e)), replaced)
+    }
+    return RestoreProblem.NotDone(why)
 }
 
 // Stages both folders from the snapshot `from`, checked, then swaps each in.
