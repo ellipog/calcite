@@ -85,7 +85,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 
 ### 升级版本 {#upgrading}
 
-将新构建放到服务端最初启动的路径（或 `restart-binary` 指定的路径），然后执行 `restart`。Linux 不允许直接覆盖正在运行的可执行文件（会报 `"Text file busy"`），因此应先复制到同目录再重命名替换：`cp calcite-new /srv/mc/calcite.tmp && mv /srv/mc/calcite.tmp /srv/mc/calcite`。运行中的进程会继续持有旧文件句柄，而重启会启动替换后的新文件。重启时启动的是路径本身而非启动时符号链接曾指向的旧目标，因此更新符号链接指向新构建同样有效。如果想在不替换现有文件的情况下试运行新构建，可以使用 `restart into /path/to/calcite`；若新构建启动失败，旧服务端会继续运行。
+将新构建放到服务端最初启动的路径（或 `restart-binary` 指定的路径），然后执行 `restart`。Linux 不允许直接覆盖正在运行的可执行文件（会报 `"Text file busy"`），因此应先复制到同目录再重命名替换：`cp calcite-new /srv/mc/calcite.tmp && mv /srv/mc/calcite.tmp /srv/mc/calcite`。如果新文件没有执行权限（例如通过 SFTP 或面板的文件管理器上传后），重启会为其所有者加上执行权限。运行中的进程会继续持有旧文件句柄，而重启会启动替换后的新文件。重启时启动的是路径本身而非启动时符号链接曾指向的旧目标，因此更新符号链接指向新构建同样有效。如果想在不替换现有文件的情况下试运行新构建，可以使用 `restart into /path/to/calcite`；若新构建启动失败，旧服务端会继续运行。
 
 如果新构建需要对磁盘上的世界文件进行格式升级，在旧服务端仍打开这些文件时无法直接接管，旧服务端会继续运行并提示原因：此时请先停止服务端，再启动新构建。
 
