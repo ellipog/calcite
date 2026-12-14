@@ -16,7 +16,8 @@ import server.boot.{Boot, boot_matches_vanilla_default, boot_pid, boot_temp_path
 import server.log.{Entry, Level, Look}
 import std.build.{build_id}
 import std.env.{os}
-import std.fs.{exists, is_dir, list as list_dir, make_dir_all, make_link, metadata, remove_dir_all, remove_file, rename, separator, set_modified, temp_dir, write}
+import std.fs.{exists, is_dir, list as list_dir, make_dir_all, make_link, metadata, read, remove_dir_all, remove_file, rename, separator, set_modified, temp_dir, write}
+import std.hash.{Algorithm, Digest, sha256}
 import std.process.{Command}
 import std.zip.{Zip}
 import std.zlib.{Format, compress, crc32}
@@ -516,6 +517,240 @@ fn zip_central_directory_and_crc_tests() {
     let del_files = del_res.list(String("recipe"), String(".json"), mut del_logs)!
     check("{del_files.len()}", "1")
     check(String.from_utf8(del_res.read(del_files[0])!)!, "alpha")
+
+    remove_dir_all(root)!
+}
+
+fn make_zip_cd(
+    files: List<(String, String)>,
+    cd_flags: usize,
+    cd_extra: List<u8>,
+    cd_comment: List<u8>,
+    reverse_cd: bool,
+) -> List<u8> {
+    var out = List<u8>()
+    var records = List<List<u8>>()
+    for f in files {
+        let data = f.1.to_bytes()
+        let offset = out.len()
+        let name = f.0.to_bytes()
+        var lh = List<u8>()
+        push32(mut lh, 0x04034b50u64)
+        push16(mut lh, 20)
+        push16(mut lh, 0)
+        push16(mut lh, 0)
+        push16(mut lh, 0)
+        push16(mut lh, 0)
+        push32(mut lh, u64(crc32(data)))
+        push32(mut lh, u64(data.len()))
+        push32(mut lh, u64(data.len()))
+        push16(mut lh, name.len())
+        push16(mut lh, 0)
+        lh.extend(name)
+        out.extend(lh)
+        out.extend(data)
+
+        var ch = List<u8>()
+        push32(mut ch, 0x02014b50u64)
+        push16(mut ch, 20)
+        push16(mut ch, 20)
+        push16(mut ch, cd_flags)
+        push16(mut ch, 0)
+        push16(mut ch, 0)
+        push16(mut ch, 0)
+        push32(mut ch, u64(crc32(data)))
+        push32(mut ch, u64(data.len()))
+        push32(mut ch, u64(data.len()))
+        push16(mut ch, name.len())
+        push16(mut ch, cd_extra.len())
+        push16(mut ch, cd_comment.len())
+        push16(mut ch, 0)
+        push16(mut ch, 0)
+        push32(mut ch, 0)
+        push32(mut ch, u64(offset))
+        ch.extend(name)
+        ch.extend(cd_extra)
+        ch.extend(cd_comment)
+        records.push(ch)
+    }
+    var central = List<u8>()
+    let count = records.len()
+    for i in 0..count {
+        let idx = if reverse_cd { count - 1 - i } else { i }
+        central.extend(records[idx])
+    }
+    let dir_at = out.len()
+    out.extend(central)
+    push32(mut out, 0x06054b50u64)
+    push16(mut out, 0)
+    push16(mut out, 0)
+    push16(mut out, count)
+    push16(mut out, count)
+    push32(mut out, u64(central.len()))
+    push32(mut out, u64(dir_at))
+    push16(mut out, 0)
+    return out
+}
+
+fn hex_of(bytes: List<u8>) -> String {
+    let digits: [rune; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    var out = String()
+    for b in bytes {
+        out.push(digits[usize(b / 16)])
+        out.push(digits[usize(b % 16)])
+    }
+    return out
+}
+
+fn both_fps(setup: Setup) -> (String?, String?, List<Entry>) {
+    let fp = fingerprint(setup)
+    var allow = AllowList.nothing()
+    var logs = List<Entry>()
+    let repo = discover_for_boot(mini_vanilla(), setup, mut allow, mut logs)
+    return (fp, repo.fingerprint.copy(), logs)
+}
+
+fn raw_zip_central_directory_stamp_tests() {
+    let root = temp_dir()!
+    let sep = separator()
+    let dp = "{root}{sep}raw_cd{sep}datapacks"
+    make_dir_all(dp)!
+    let zip_path = "{dp}{sep}pack.zip"
+    let mcmeta = String(#"{"pack":{"description":"raw","min_format":129,"max_format":129}}"#)
+    let files: List<(String, String)> = [
+        (String("pack.mcmeta"), mcmeta.copy()),
+        (String("data/raw/recipe/r.json"), String("1234")),
+    ]
+    let setup = Setup {
+        datapacks: dp.copy(),
+        make: false,
+        safe: false,
+        init: false,
+        config: DataPacks { enabled: ["vanilla", "file/pack.zip"], disabled: [] },
+        features: VANILLA_FEATURES,
+    }
+
+    let base_bytes = make_zip_cd(files.copy(), 0, [], [], false)
+    write(zip_path.copy(), base_bytes.copy())!
+    let (base_fp_opt, base_disc_opt, _) = both_fps(setup)
+    let base_fp = base_fp_opt!
+    check(base_disc_opt!, base_fp.copy())
+    // Unchanged file read twice produces the exact same stamp.
+    check(fingerprint(setup)!, base_fp.copy())
+
+    // Flag change (UTF-8 bit 11) changes the stamp and matches across both callers.
+    write(zip_path.copy(), make_zip_cd(files.copy(), 0x0800, [], [], false))!
+    let (flag_fp, flag_disc, _) = both_fps(setup)
+    check("{flag_fp! == base_fp}", "false")
+    check(flag_disc!, flag_fp!)
+
+    // Extra field addition and same-length extra field byte change both change the stamp.
+    write(zip_path.copy(), make_zip_cd(files.copy(), 0, [0x99u8, 0x99u8, 0x02u8, 0x00u8, 0x01u8, 0x02u8], [], false))!
+    let (extra1_fp, extra1_disc, _) = both_fps(setup)
+    check("{extra1_fp! == base_fp}", "false")
+    check(extra1_disc!, extra1_fp!)
+    write(zip_path.copy(), make_zip_cd(files.copy(), 0, [0x99u8, 0x99u8, 0x02u8, 0x00u8, 0x01u8, 0x03u8], [], false))!
+    let (extra2_fp, extra2_disc, _) = both_fps(setup)
+    check("{extra2_fp! == extra1_fp!}", "false")
+    check(extra2_disc!, extra2_fp!)
+
+    // Entry comment addition and same-length comment byte change both change the stamp.
+    write(zip_path.copy(), make_zip_cd(files.copy(), 0, [], String("c1").to_bytes(), false))!
+    let (com1_fp, com1_disc, _) = both_fps(setup)
+    check("{com1_fp! == base_fp}", "false")
+    check(com1_disc!, com1_fp!)
+    write(zip_path.copy(), make_zip_cd(files.copy(), 0, [], String("c2").to_bytes(), false))!
+    let (com2_fp, com2_disc, _) = both_fps(setup)
+    check("{com2_fp! == com1_fp!}", "false")
+    check(com2_disc!, com2_fp!)
+
+    // Reversing central-directory entry order (identical local headers, file_len, cd_offset, cd_size).
+    write(zip_path.copy(), make_zip_cd(files.copy(), 0, [], [], true))!
+    let (order_fp, order_disc, _) = both_fps(setup)
+    check("{order_fp! == base_fp}", "false")
+    check(order_disc!, order_fp!)
+
+    // Changing CRC-32, compressed size, or uncompressed size in the second CD record each changes the stamp.
+    let cd_sig: List<u8> = [0x50u8, 0x4bu8, 0x01u8, 0x02u8]
+    let cd1 = find_bytes(base_bytes, cd_sig)
+    let cd2_off = cd1 + 46 + String("pack.mcmeta").len()
+    check("{base_bytes[cd2_off] == 0x50u8 and base_bytes[cd2_off + 1] == 0x4bu8 and base_bytes[cd2_off + 2] == 0x01u8 and base_bytes[cd2_off + 3] == 0x02u8}", "true")
+    for field_off in [16usize, 20usize, 24usize] {
+        var mutated = base_bytes.copy()
+        mutated[cd2_off + field_off] = mutated[cd2_off + field_off] ^ 1u8
+        write(zip_path.copy(), mutated)!
+        let (m_fp, m_disc, _) = both_fps(setup)
+        check("{m_fp! == base_fp}", "false")
+        check(m_disc!, m_fp!)
+    }
+
+    // Reducing EOCD entry count from 2 to 1 (same file_len, cd_offset, cd_size, raw CD bytes) changes the stamp.
+    var fewer = base_bytes.copy()
+    let eocd_at = fewer.len() - 22
+    fewer[eocd_at + 10] = 1u8
+    write(zip_path.copy(), fewer)!
+    let (fewer_fp, fewer_disc, _) = both_fps(setup)
+    check("{fewer_fp! == base_fp}", "false")
+    check(fewer_disc!, fewer_fp!)
+
+    // Valid 0-entry ZIP (empty central directory) stamps cleanly across both callers.
+    write(zip_path.copy(), make_zip([]))!
+    let (empty_zip_fp, empty_zip_disc, _) = both_fps(setup)
+    check("{empty_zip_fp! == base_fp}", "false")
+    check(empty_zip_disc!, empty_zip_fp!)
+
+    // Malformed & truncated ZIP handling matches previous behavior across both callers:
+    // empty or truncated ZIP (no valid EOCD) falls back to `zerr:` and logs ZipException.
+    write(zip_path.copy(), [])!
+    let (zero_fp, zero_disc, zero_logs) = both_fps(setup)
+    check(zero_disc!, zero_fp!)
+    check("{zero_logs.len() > 0}", "true")
+    var trunc = base_bytes.copy()
+    trunc.truncate(base_bytes.len() / 2)
+    write(zip_path.copy(), trunc)!
+    let (trunc_fp, trunc_disc, trunc_logs) = both_fps(setup)
+    check(trunc_disc!, trunc_fp!)
+    check("{trunc_fp! == zero_fp!}", "false")
+    check("{trunc_logs.len() > 0}", "true")
+
+    // Valid EOCD/CD bounds with corrupt CEN signature or encrypted flag refuses caching (`none`).
+    var bad_sig = base_bytes.copy()
+    bad_sig[cd1 + 3] = 0x03u8
+    write(zip_path.copy(), bad_sig)!
+    let (bad_sig_fp, bad_sig_disc, _) = both_fps(setup)
+    check("{bad_sig_fp == none and bad_sig_disc == none}", "true")
+
+    write(zip_path.copy(), make_zip_cd(files.copy(), 1, [], [], false))!
+    let (enc_fp, enc_disc, _) = both_fps(setup)
+    check("{enc_fp == none and enc_disc == none}", "true")
+
+    // Old boot cache made with the previous `full-v6:` + `ZipCdEntry` stamp is a clean miss, not an error.
+    write(zip_path.copy(), base_bytes.copy())!
+    let open_base = Zip.open(base_bytes.copy())!
+    let cd_size = base_bytes.len() - 22 - cd1
+    var wd = Digest.new(Algorithm.Sha256)
+    wd.add_text("1[z8:pack.zip{base_bytes.len()}:{cd1}:{cd_size}:{open_base.entries().len()}[")
+    for e in open_base.entries() {
+        wd.add_text("{e.name.len()}:{e.name}{e.compressed}:{e.size}:{e.crc}:{e.method}:{e.offset};")
+    }
+    let mc_bytes = mcmeta.to_bytes()
+    wd.add_text("]m1:{mc_bytes.len()}:")
+    wd.add(sha256(mc_bytes))
+    wd.add_text("]")
+    let old_world_hex = hex_of(wd.finish())
+    var fd = Digest.new(Algorithm.Sha256)
+    fd.add_text("full-v6:{setup.datapacks.len()}:{setup.datapacks}{setup.safe}/{setup.init}/{setup.features}/2[7:vanilla13:file/pack.zip0[{old_world_hex}0[")
+    let old_v6_fp = hex_of(fd.finish())
+    check("{old_v6_fp == base_fp}", "false")
+    let old_cache = "{root}{sep}old_v6_cache{sep}boot.bin"
+    save_boot(old_cache.copy(), cache_key(old_v6_fp), sample())!
+    let raw_cache = read(old_cache.copy())!
+    match decode(raw_cache, cache_key(base_fp.copy())) {
+        ok(none) => {},
+        ok(some(_)) => panic("old v6 boot cache unexpectedly matched new stamp"),
+        err(e) => panic("old v6 boot cache caused decode error: {e.message}"),
+    }
+    check("{load_boot(old_cache, cache_key(base_fp)) == none}", "true")
 
     remove_dir_all(root)!
 }
@@ -1352,5 +1587,6 @@ pub fn main() {
     }
     new_world_cache_and_invalidation()
     zip_central_directory_and_crc_tests()
+    raw_zip_central_directory_stamp_tests()
     println("ok")
 }

@@ -285,6 +285,7 @@ impl Task for EntityIoThread {
                     if ready(writes, needs, gated, durable) {
                         write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                     }
+                    sync_instance(mut storage, mut done, self.waker, mut sync_failed)
                     let good = failed_writes.is_empty() and not sync_failed and not wal_failed and (not gated or (gate_failed_from == 0 and writes.is_empty()))
                     var reply = to
                     reply.send(good)
@@ -293,18 +294,20 @@ impl Task for EntityIoThread {
                     if ready(writes, needs, gated, durable) {
                         write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                     }
+                    sync_instance(mut storage, mut done, self.waker, mut sync_failed)
                     let good = failed_writes.is_empty() and not sync_failed and not wal_failed
                     var reply = to
                     reply.send(good)
                 },
                 Ask.FlushAt(seq, to) => {
-                    if gated and gate_failed_from > 0 and seq >= gate_failed_from {
+                    if gated and gate_failed_from > 0 and (seq >= gate_failed_from or seq > durable) {
                         var reply = to
                         reply.send(false)
                     } else if not gated or durable >= seq {
                         if ready(writes, needs, gated, durable) {
                             write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                         }
+                        sync_instance(mut storage, mut done, self.waker, mut sync_failed)
                         let good = failed_writes.is_empty() and not sync_failed and not wal_failed
                         var reply = to
                         reply.send(good)
@@ -392,12 +395,16 @@ impl Task for EntityIoThread {
                             if ready(writes, needs, gated, durable) {
                                 write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                             }
+                            sync_instance(mut storage, mut done, self.waker, mut sync_failed)
                             let good = failed_writes.is_empty() and not sync_failed and not wal_failed
                             var still = List<(u64, Sender<bool>)>()
                             while let (need, to) = waiting_flushes.pop() {
                                 if need <= durable {
                                     var reply = to
                                     reply.send(good)
+                                } else if gate_failed_from > 0 {
+                                    var reply = to
+                                    reply.send(false)
                                 } else {
                                     still.push((need, to))
                                 }
@@ -416,7 +423,7 @@ impl Task for EntityIoThread {
                     if not waiting_flushes.is_empty() and gate_failed_from > 0 {
                         var still = List<(u64, Sender<bool>)>()
                         while let (need, to) = waiting_flushes.pop() {
-                            if need >= gate_failed_from and need > durable {
+                            if need > durable {
                                 var reply = to
                                 reply.send(false)
                             } else {
@@ -487,6 +494,23 @@ fn recorded(storage: mut RecordStore) -> List<(ChunkPos, Tag)> {
         }
     }
     return out
+}
+
+// An instance may keep the saves it accepted in memory till it's flushed: the rescue journal's log
+// that covers them may go only once it has (CAL-1877). Anvil's are in its files once written.
+fn sync_instance(storage: mut RecordStore, done: mut Sender<EntityDone>, waker: Waker, sync_failed: mut bool) {
+    if not storage.is_anvil() {
+        match storage.sync() {
+            none => sync_failed = false,
+            some(e) => {
+                sync_failed = true
+                var lines = List<Entry>()
+                on_io([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], mut lines)
+                done.send(EntityDone.Wrote(lines))
+                waker.wake()
+            },
+        }
+    }
 }
 
 // Those of `chunks` saved in the folder's region files with any section data, with their NBT,

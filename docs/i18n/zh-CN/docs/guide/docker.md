@@ -177,10 +177,10 @@ auto-update=off
 
 ### 面板上的自动更新 {#auto-update-on-a-panel}
 
-面板上的自动更新默认关闭，因为 egg 通过重新安装来更新。要开启它，在 `calcite.properties` 中设置 `auto-update=apply` 并重启服务器。之后 Calcite 会下载其 Minecraft 版本最新的构建，校验 SHA-256，把旧程序保存为 `calcite.prev`，并热重启到新程序。`auto-update=check` 只会在控制台提示有新构建。26.3 的构建没有自动更新。
+面板上的自动更新默认关闭，因为 egg 通过重新安装来更新。要开启它，在 `calcite.properties` 中设置 `auto-update=apply` 并重启服务器。之后 Calcite 会下载其 Minecraft 版本最新的构建，校验 SHA-256，把旧程序和 `libwasmtime.so` 保存为 `calcite.prev` 和 `libwasmtime.so.prev`，并热重启到新程序。`auto-update=check` 只会在控制台提示有新构建。26.3 的构建没有自动更新。
 
 - 在控制台输入 `update check` 可查看正在运行的构建。`.calcite-build` 保留安装时写入的标签，因此更新后它记录的是较旧的构建。
-- 更新只替换 `calcite`。重新安装还会替换 `libwasmtime.so` 和声明文件。
+- 更新会替换 `calcite` 和 `libwasmtime.so`。重新安装还会替换声明文件。
 - 重新安装会安装 `MINECRAFT_VERSION` 和 `CALCITE_BUILD` 选定的版本。请让 `CALCITE_BUILD` 保持为 `latest`，否则重新安装会回到它指定的版本。
 
 ## 限制 {#limits}
@@ -195,7 +195,7 @@ auto-update=off
 docker exec calcite cp /opt/calcite/calcite /opt/calcite/libwasmtime.so /data/
 ```
 
-然后用 `-e CALCITE_PROPERTY_RESTART_BINARY=/data/calcite -e CALCITE_PROPERTY_AUTO_UPDATE=apply` 启动容器。每次容器启动时，先运行的是镜像自带的程序。有更新的构建时，它会把该构建下载到 `/data/calcite` 并热重启到它。之后的重启都启动 `/data/calcite`，因此新的镜像标签只改变最先启动的那个程序。面板上的做法见[面板上的自动更新](#auto-update-on-a-panel)。
+然后用 `-e CALCITE_PROPERTY_RESTART_BINARY=/data/calcite -e CALCITE_PROPERTY_AUTO_UPDATE=apply` 启动容器。每次容器启动时，先运行的是镜像自带的程序。有更新的构建时，它会把该构建的程序和 `libwasmtime.so` 下载到 `/data` 并热重启到它。之后的重启都启动 `/data/calcite`，因此新的镜像标签只改变最先启动的那个程序。面板上的做法见[面板上的自动更新](#auto-update-on-a-panel)。
 
 ### CPU 限制 {#cpu-limits}
 

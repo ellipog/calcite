@@ -177,10 +177,10 @@ auto-update=off
 
 ### パネルでの自動更新 {#auto-update-on-a-panel}
 
-egg は再インストールで更新するので、パネルでは自動更新は最初オフです。オンにするには、`calcite.properties` に `auto-update=apply` を設定してサーバーを再起動します。すると Calcite はその Minecraft バージョンの最新ビルドをダウンロードし、SHA-256 を確認し、古いプログラムを `calcite.prev` として残して、新しいプログラムにホットリスタートします。`auto-update=check` は新しいビルドが出たことをコンソールに表示するだけです。26.3 のビルドには自動更新がありません。
+egg は再インストールで更新するので、パネルでは自動更新は最初オフです。オンにするには、`calcite.properties` に `auto-update=apply` を設定してサーバーを再起動します。すると Calcite はその Minecraft バージョンの最新ビルドをダウンロードし、SHA-256 を確認し、古いプログラムと `libwasmtime.so` を `calcite.prev` と `libwasmtime.so.prev` として残して、新しいプログラムにホットリスタートします。`auto-update=check` は新しいビルドが出たことをコンソールに表示するだけです。26.3 のビルドには自動更新がありません。
 
 - コンソールの `update check` で動いているビルドがわかります。`.calcite-build` はインストールが書いたタグのままなので、更新後は古いビルドを示します。
-- 更新で置き換わるのは `calcite` だけです。再インストールでは `libwasmtime.so` と通知ファイルも置き換わります。
+- 更新では `calcite` と `libwasmtime.so` が置き換わります。再インストールでは通知ファイルも置き換わります。
 - 再インストールは `MINECRAFT_VERSION` と `CALCITE_BUILD` で決まるものをインストールします。`CALCITE_BUILD` は `latest` のままにしてください。そうしないと、再インストールで指定したリリースに戻ります。
 
 ## 制限 {#limits}
@@ -195,7 +195,7 @@ egg は再インストールで更新するので、パネルでは自動更新�
 docker exec calcite cp /opt/calcite/calcite /opt/calcite/libwasmtime.so /data/
 ```
 
-そのうえで `-e CALCITE_PROPERTY_RESTART_BINARY=/data/calcite -e CALCITE_PROPERTY_AUTO_UPDATE=apply` を付けてコンテナを起動します。コンテナを起動するたびに、まずイメージのプログラムが動きます。新しいビルドが出ていれば、それを `/data/calcite` にダウンロードしてホットリスタートします。その後の再起動は `/data/calcite` を起動するので、新しいイメージのタグで変わるのは最初に起動するプログラムだけです。パネルについては[パネルでの自動更新](#auto-update-on-a-panel)を見てください。
+そのうえで `-e CALCITE_PROPERTY_RESTART_BINARY=/data/calcite -e CALCITE_PROPERTY_AUTO_UPDATE=apply` を付けてコンテナを起動します。コンテナを起動するたびに、まずイメージのプログラムが動きます。新しいビルドが出ていれば、そのプログラムと `libwasmtime.so` を `/data` にダウンロードしてホットリスタートします。その後の再起動は `/data/calcite` を起動するので、新しいイメージのタグで変わるのは最初に起動するプログラムだけです。パネルについては[パネルでの自動更新](#auto-update-on-a-panel)を見てください。
 
 ### CPU 制限 {#cpu-limits}
 

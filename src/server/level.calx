@@ -78,6 +78,7 @@ import server.entity_io.{EntityDone, EntityFlush, EntityJobs}
 import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_at}
 import storage.level.{VANILLA_FEATURES}
 import storage.world.{read_gzipped}
+import std.bytes.{put_u32_le}
 import std.env.{variable}
 import std.fs.{is_file, read as read_file}
 import std.panic.{pop_context, push_context_values}
@@ -231,6 +232,8 @@ const MOST_TICKS: usize = 65536
 // (CAL-145).
 const EAGER_SAVES: usize = 20
 const EAGER_COOLDOWN_MS: i64 = 10000
+// Maximum `Done.NotSaved` re-marks per loaded chunk before unload or close (CAL-1879).
+const MAX_ENCODE_RETRIES: u8 = 3
 // `LevelEvent.END_GATEWAY_SPAWN`, which a dragon fight's new gateway makes heard (D627).
 const GATEWAY_SPAWNED: i32 = 3000
 
@@ -1880,6 +1883,8 @@ pub struct Level {
     preflush_light_target: u64 = 0
     preflushed: OpenHashSet<i64> = OpenHashSet<i64>()
     preflush_unloaded: Map<i64, Whole> = Map<i64, Whole>()
+    // Total encode failures reported via `Done.NotSaved` per loaded chunk lifetime (CAL-1879).
+    encode_failures: OpenHashMap<i64, u8> = OpenHashMap<i64, u8>()
     parked: List<i64> = List<i64>()
     // The holders whose chunks are to tick their entities once the 5×5 around them is loaded,
     // each with its place on the level's `clock` as it came to wait; and those that may have
@@ -5598,6 +5603,13 @@ impl Level {
         return out
     }
 
+    /// Clears pending broadcast order when neither blocks nor light are queued.
+    pub fn clear_broadcast_order(mut self) {
+        if not self.broadcast_order.is_empty() {
+            self.broadcast_order.clear()
+        }
+    }
+
     /// The blocks set since this was last asked in each chunk that ticks, as
     /// `broadcastChangedChunks` goes over the holders with changes once the chunks have ticked, a
     /// section at a time from the bottom (D321). The chunks go in the order they first had one, as
@@ -5623,6 +5635,19 @@ impl Level {
         var out = List<ChunkPos>()
         for k in self.to_broadcast {
             out.push(unpacked(k))
+        }
+        return out
+    }
+
+    /// The sendable chunks with blocks set since the last broadcast, skipping non-sendable chunks
+    /// before scanning players.
+    pub fn sendable_broadcast_chunks(self) -> List<ChunkPos> {
+        var out = List<ChunkPos>()
+        for k in self.to_broadcast {
+            let pos = unpacked(k)
+            if self.sendable(pos) {
+                out.push(pos)
+            }
         }
         return out
     }
@@ -5680,6 +5705,27 @@ impl Level {
         return out
     }
 
+    /// Whether any chunks have pending light changes to broadcast.
+    pub fn has_light_changes(self) -> bool {
+        return not self.light_order.is_empty()
+    }
+
+    /// The sendable non-flat chunks with light changed since the last broadcast, skipping
+    /// non-sendable or unlit chunks before scanning players.
+    pub fn sendable_light_chunks(self) -> List<ChunkPos> {
+        var out = List<ChunkPos>()
+        if not self.lighting {
+            return out
+        }
+        for k in self.light_order {
+            let pos = unpacked(k)
+            if self.sendable(pos) and not self.flat_around(pos) {
+                out.push(pos)
+            }
+        }
+        return out
+    }
+
     /// The light that changed in each chunk that ticks since this was last asked, as
     /// `broadcastChanges` sends it before the chunk's blocks, in the order the chunks first had
     /// some (D342): the sections' light as the chunk's light is now, `LightUpdatePacketData` of
@@ -5696,6 +5742,18 @@ impl Level {
     /// whose light still isn't here, as light's thread stopped, keeps its marks till it comes.
     /// The waits are kept for the network to record, `take_light_waited`.
     pub fn take_light_changes(mut self) -> List<LightChanges> {
+        var watched = OpenHashSet<i64>()
+        for k in self.light_order {
+            watched.insert(k)
+        }
+        return self.take_watched_light_changes(watched)
+    }
+
+    /// `take_light_changes`, where only the chunks in `watched` lie on a player's tracked border,
+    /// as `ChunkHolder.broadcastChanges` queries `getPlayers(pos, true)` before constructing
+    /// `ClientboundLightUpdatePacket` while still clearing changed-light filters and preserving
+    /// missing-light waits on sendable chunks.
+    pub fn take_watched_light_changes(mut self, watched: OpenHashSet<i64>) -> List<LightChanges> {
         var out = List<LightChanges>()
         if self.light_order.is_empty() {
             return out
@@ -5725,7 +5783,9 @@ impl Level {
                 self.mark_again(k, bits)
                 continue
             }
-            out.push(LightChanges { chunk: pos, light: compact_light_part(self.light_data[k].value, bits) })
+            if watched.contains(k) {
+                out.push(LightChanges { chunk: pos, light: compact_light_part(self.light_data[k].value, bits) })
+            }
         }
         return out
     }
@@ -13269,6 +13329,7 @@ impl Level {
     // The chunk at `k`, unsaved, handed to be saved as the server stops, `close_chunks`, and no
     // longer held.
     fn close_chunk(mut self, k: i64) {
+        _ = self.encode_failures.remove(k)
         let ticks = self.ticks_now(k)
         // What waits in it promoted, as its save reads each place; nothing ticks after, so
         // nothing's registered (CAL-913).
@@ -15879,6 +15940,7 @@ impl Level {
     // hasn't begun to (D243).
     fn unloaded(mut self, k: i64) {
         self.terrain_revision += 1
+        _ = self.encode_failures.remove(k)
         if self.reading.failed.contains(k) {
             if not self.far.contains(k) { self.reading.failed.remove(k) }
             self.reading.chunks.remove(k)
@@ -16473,12 +16535,19 @@ impl Level {
         }
     }
 
-    /// The chunk at `pos`, handed to be saved, panicked as it was encoded, so it wasn't saved: one
-    /// still held is unsaved again, and saved at the next save (CAL-1046).
+    /// The chunk at `pos`, handed to be saved, failed to encode (either panicking or hitting an
+    /// ordinary encode error such as a damaged biome palette), so it wasn't saved: one still held
+    /// is marked unsaved again up to `MAX_ENCODE_RETRIES` (3) times so transient faults retry
+    /// without looping forever on a deterministic damaged chunk (CAL-1046, CAL-1879).
     pub fn not_saved(mut self, pos: ChunkPos) {
         let k = pos.pack()
         self.preflushed.remove(k)
-        if self.saves_whole(k) {
+        if not self.saves_whole(k) {
+            return
+        }
+        let tries = (self.encode_failures.get(k) ?? 0) + 1
+        self.encode_failures.insert(k, tries)
+        if tries <= MAX_ENCODE_RETRIES {
             self.unsaved.insert(k)
         }
     }
@@ -23442,6 +23511,89 @@ impl Level {
         }
         return self.columns.state(k, x, y, z)
     }
+
+    /// The block at `x`, `y`, `z` as a plugin's `mob_ai` call reads it, with nothing asked of the
+    /// chunk cache: void air above and below the world, before its chunk is looked at, as
+    /// `getBlockState` reads there, and none where its chunk isn't full (CAL-1832).
+    pub fn read_block(self, x: i32, y: i32, z: i32) -> u32? {
+        if not self.in_height(y) {
+            return some(self.void_air())
+        }
+        let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+        if not self.full(pos) {
+            return none
+        }
+        return self.own_state(pos.pack(), x, y, z)
+    }
+
+    /// The blocks from `x0`, `y0`, `z0` to `x1`, `y1`, `z1` as `read_block` reads each, pushed
+    /// onto `out` as little-endian `u32` states in Y, then Z, then X order. False, with nothing
+    /// pushed, where the box reaches into the world in a chunk that isn't full (CAL-1832).
+    pub fn read_box(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, out: mut List<u8>) -> bool {
+        // A box wholly above or below the world is void air, whatever its chunks hold.
+        let reaches = y0 < (self.min_section + self.sections) * 16 and y1 >= self.min_section * 16
+        for cx in x0 >> 4..=x1 >> 4 {
+            for cz in z0 >> 4..=z1 >> 4 {
+                if reaches and not self.full(ChunkPos { x: cx, z: cz }) {
+                    return false
+                }
+            }
+        }
+        let void_air = self.void_air()
+        let start = out.len()
+        for y in y0..=y1 {
+            let inside = self.in_height(y)
+            for z in z0..=z1 {
+                // Each run of the row in one chunk is read from that chunk, found once.
+                var x = x0
+                loop {
+                    let end = x1.min(x | 15)
+                    if not inside {
+                        for _ in x..=end {
+                            put_u32_le(mut out, void_air)
+                        }
+                    } else if not self.push_row(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), x, end, y, z, mut out) {
+                        out.truncate(start)
+                        return false
+                    }
+                    if end == x1 {
+                        break
+                    }
+                    x = end + 1
+                }
+            }
+        }
+        return true
+    }
+
+    // The state of `minecraft:void_air`, what a block above or below the world reads as.
+    fn void_air(self) -> u32 {
+        if let e = self.env {
+            return e.value.facts.ids.void_air_state
+        }
+        return AIR_STATE
+    }
+
+    // Pushes the blocks from `x0` to `x1` of the row at `y`, `z` of the chunk at `k`, each a
+    // little-endian `u32`, as `own_state` reads them; false where its blocks aren't here.
+    fn push_row(self, k: i64, x0: i32, x1: i32, y: i32, z: i32, out: mut List<u8>) -> bool {
+        if let t = self.terrain {
+            for x in x0..=x1 {
+                let state = t.value.columns.state(k, x, y, z) else return false
+                put_u32_le(mut out, state)
+            }
+            return true
+        }
+        return self.columns.push_row(k, x0, x1, y, z, mut out)
+    }
+}
+
+// Pushes the blocks from `x0` to `x1` of the row at `y`, `z` of `chunk`, each a little-endian
+// `u32` (CAL-1832).
+fn push_chunk_row(chunk: Chunk, x0: i32, x1: i32, y: i32, z: i32, out: mut List<u8>) {
+    for x in x0..=x1 {
+        put_u32_le(mut out, chunk.block(x & 15, y, z & 15))
+    }
 }
 
 fn flat_columns(columns: Columns, pos: ChunkPos) -> bool {
@@ -23470,6 +23622,29 @@ fn flat_terrain(columns: TerrainColumns, pos: ChunkPos) -> bool {
 }
 
 impl Columns {
+    // As `state`, for the blocks from `x0` to `x1` of the row at `y`, `z` of the chunk at `k`,
+    // found once, each pushed as a little-endian `u32`: false, pushing none, where its blocks
+    // aren't here (CAL-1832). It skips `state`'s random tick cache, which reads the same chunk's
+    // blocks, so the two agree; a change that lets that cache differ must change this too.
+    fn push_row(self, k: i64, x0: i32, x1: i32, y: i32, z: i32, out: mut List<u8>) -> bool {
+        if not self.live_chunks.is_empty() {
+            if let idx = self.live_idx.get(k) {
+                push_chunk_row(self.live_chunks[idx], x0, x1, y, z, mut out)
+                return true
+            }
+        }
+        let held = self.slots.find(k) else return false
+        match held {
+            Body.Saved(s) => push_chunk_row(s.chunk.value, x0, x1, y, z, mut out),
+            Body.Flat => {
+                let f = self.flat else return false
+                push_chunk_row(f.chunk, x0, x1, y, z, mut out)
+            },
+            Body.Loading => return false,
+        }
+        return true
+    }
+
     fn held(self, k: i64, pos: BlockPos) -> Tag? {
         if let entries = self.block_entities.find(k) {
             let tag = entries.find(pos) else return none
