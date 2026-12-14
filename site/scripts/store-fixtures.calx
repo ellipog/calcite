@@ -1,0 +1,199 @@
+/// Draws the plugin store's fixture media into public/store-fixtures: a pixel icon for each sample
+/// listing, landscape screenshots for the galleries, and a short clip for the video player.
+/// Everything is drawn here from the store's own banner palettes. Each file is named by its
+/// SHA-256, and src/lib/store/fixtures/media.json lists them by name with their type and size.
+/// Needs ffmpeg with libvpx-vp9 for the clip.
+///
+/// From site/: calx scripts/store-fixtures.calx
+import std.bytes.{hex}
+import std.fs.{read, write, write_text, make_dir_all, remove_file}
+import std.hash.{sha256}
+import std.math.{cos}
+import std.image.{Image, Kind, Color, Filter}
+import std.process.{Command}
+
+const OUT: str = "public/store-fixtures"
+const MANIFEST: str = "src/lib/store/fixtures/media.json"
+
+const LISTINGS: [str; 18] = [
+    "pillowferry", "mothmail", "pulseplum", "puddleswap", "cloudcustoms", "hatsenate", "stormsocket", "snailpress", "hedgejury",
+    "whalefall", "moonballot", "quartzchoir", "benchgossip", "foldling", "frostfolio", "brothclock", "sparetuesday", "napline",
+]
+
+fn color(code: String) -> Color {
+    return Color.hex(code) ?? Color.rgb(0, 0, 0)
+}
+
+fn mix(a: Color, b: Color, t: f64) -> Color {
+    return Color.rgb(lerp(a.r, b.r, t), lerp(a.g, b.g, t), lerp(a.b, b.b, t))
+}
+
+fn lerp(x: u8, y: u8, t: f64) -> u8 {
+    return u8.wrap(i64.saturate(f64(x) + (f64(y) - f64(x)) * t))
+}
+
+/// Park and Miller's generator, as the store's banner art uses.
+fn next(seed: mut i64, n: i64) -> i64 {
+    seed = seed * 16807 % 2147483647
+    return seed % n
+}
+
+fn rect(img: mut Image, x: i64, y: i64, w: i64, h: i64, c: Color) {
+    if w > 0 and h > 0 {
+        img.fill_rect(x, y, usize.wrap(w), usize.wrap(h), c)
+    }
+}
+
+fn orb(img: mut Image, x: i64, y: i64, r: i64, c: Color) {
+    for i in -r..(r + 1) {
+        let dx = i64.saturate(f64.nearest(r * r - i * i).sqrt())
+        rect(mut img, x - dx, y + i, dx * 2 + 1, 1, c)
+    }
+}
+
+fn pine(img: mut Image, x: i64, y: i64, h: i64, c: Color) {
+    rect(mut img, x - 1, y - h, 2, h, c)
+    for i in 0..(h - 4) {
+        let w = i64.saturate(f64.nearest(i) * 0.2 + f64.nearest(i % 6) * 0.55)
+        rect(mut img, x - w, y - h + i, 2 * w + 1, 1, c)
+    }
+}
+
+/// A pixel landscape in one of the banner palettes: sky, sun or stars, three ridges.
+fn scene(palette: List<String>, seed0: i64, w: i64, h: i64, night: bool, peaks: bool) -> Image {
+    var img = Image.new(usize.wrap(w), usize.wrap(h), Kind.Rgb, color(palette[0]))
+    let top = color(palette[0])
+    let horizon = color(palette[1])
+    let light = color(palette[2])
+    var seed = seed0
+    for y in 0..h {
+        let t = (f64.nearest(y) / (f64.nearest(h) * 0.7)).min(1.0)
+        rect(mut img, 0, y, w, 1, mix(top, horizon, t))
+    }
+    if night {
+        for _ in 0..(w / 2) {
+            let x = next(mut seed, w)
+            let y = next(mut seed, h / 2)
+            rect(mut img, x, y, 1, 1, light)
+        }
+    } else {
+        for _ in 0..(w / 16) {
+            let x = next(mut seed, w)
+            let y = next(mut seed, h / 3) + 4
+            rect(mut img, x, y, next(mut seed, 28) + 8, 2, light)
+            rect(mut img, x + 5, y - 2, next(mut seed, 10) + 3, 2, light)
+        }
+    }
+    orb(mut img, w * 3 / 4, h / 4, if night { 12 } else { 9 }, light)
+    for layer in 0i64..3 {
+        let c = color(palette[usize.wrap(3 + layer)])
+        let phase = next(mut seed, 20)
+        let floor = h * 55 / 100 + layer * h * 16 / 100
+        for x in 0..w {
+            var y = floor + i64.saturate(7.0 * cos(f64.nearest(x) / 18.0 + f64.nearest(phase)) + 4.0 * cos(f64.nearest(x) / 8.0 + f64.nearest(phase)))
+            if peaks {
+                y = floor + 5 - i64.saturate(f64.nearest((32 - (x + phase * 3) % 64).abs()) * 1.1) + next(mut seed, 3)
+            }
+            rect(mut img, x, y, 1, h - y, c)
+            if not peaks and next(mut seed, 6) == 0 {
+                pine(mut img, x, y, 7 + layer * 6 + next(mut seed, 9), c)
+            }
+        }
+    }
+    return img
+}
+
+/// A 12 by 12 badge from a seed: a tile with clipped corners and a dark edge, its upper half in the
+/// palette's far shade and its lower half in the middle one, and a glyph in the light shade inside
+/// it, mirrored down the middle.
+fn icon_svg(seed0: i64, palette: List<String>) -> String {
+    var seed = seed0
+    var glyph: List<bool> = []
+    for _ in 0i64..36 {
+        glyph.push(next(mut seed, 2) == 0)
+    }
+    var rects: List<String> = []
+    for y in 0i64..12 {
+        for x in 0i64..12 {
+            let edge_x = x == 1 or x == 10
+            let edge_y = y == 1 or y == 10
+            let outside = x < 1 or x > 10 or y < 1 or y > 10 or (edge_x and edge_y)
+            if not outside {
+                let half = if x < 6 { x } else { 11 - x }
+                let inner = y >= 3 and y <= 8 and half >= 3
+                var fill = if y < 6 { palette[3].copy() } else { palette[4].copy() }
+                if edge_x or edge_y or (x == 2 and (y == 2 or y == 9)) or (x == 9 and (y == 2 or y == 9)) {
+                    fill = palette[5].copy()
+                } else if inner and glyph[usize.wrap((y - 3) * 6 + half)] {
+                    fill = palette[2].copy()
+                }
+                rects.push("<rect x=\"{x}\" y=\"{y}\" width=\"1\" height=\"1\" fill=\"{fill}\"/>")
+            }
+        }
+    }
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 12 12\" width=\"96\" height=\"96\" shape-rendering=\"crispEdges\">{rects.join("")}</svg>\n"
+}
+
+/// Moves a written file to its hash's name and adds its line to the manifest.
+fn publish(manifest: mut List<String>, name: String, path: String, ext: String, kind: String) ! Error {
+    let bytes = try read(path)
+    let sum = hex(sha256(bytes.copy()))
+    let target = "{OUT}/{sum}.{ext}"
+    try write(target, bytes.copy())
+    if path != target {
+        try remove_file(path)
+    }
+    manifest.push("  \"{name}\": \{ \"sha256\": \"{sum}\", \"type\": \"{kind}\", \"size\": {bytes.len()} \}")
+}
+
+fn main() ! Error {
+    let palettes: List<(String, List<String>, bool, bool)> = [
+        (String("pines"), [String("#3e9c99"), "#f6ecad", "#fffad9", "#81ba8f", "#286c64", "#123b44"], false, false),
+        (String("summit"), [String("#4665ba"), "#bcf3ff", "#e7ffff", "#7899d4", "#3653a1", "#172d65"], false, true),
+        (String("orchard"), [String("#eb91b0"), "#ffdebe", "#fff2cf", "#e79599", "#bd587a", "#67254e"], false, false),
+        (String("moonrise"), [String("#171b53"), "#7464be", "#fff3d4", "#9782d1", "#44408d", "#171b53"], true, false),
+        (String("dunes"), [String("#e17b4d"), "#ffe6a5", "#ffffd9", "#efb656", "#c97843", "#723341"], false, false),
+        (String("embers"), [String("#211431"), "#ee603c", "#ffdb7d", "#c13435", "#691f35", "#2a142e"], true, true),
+        (String("mesa"), [String("#e4585b"), "#ffbb68", "#fff5bc", "#e47548", "#ad4148", "#542546"], false, true),
+        (String("aurora"), [String("#09264d"), "#54d5b6", "#baffde", "#41819a", "#144761", "#091d36"], true, false),
+        (String("seabreeze"), [String("#2585cf"), "#a8effa", "#fff9dd", "#45c9d1", "#1177a4", "#143970"], false, false),
+        (String("cobalt"), [String("#1838d0"), "#9db4fd", "#f8f8f5", "#6688fb", "#2747d4", "#0d1f77"], false, true),
+    ]
+    try make_dir_all(OUT)
+    var manifest: List<String> = []
+
+    for (i, id) in LISTINGS.enumerate() {
+        var seed: i64 = 7 + i64.wrap(i)
+        for b in id.to_bytes() {
+            seed = (seed * 31 + i64(b)) % 2147483647
+        }
+        let palette = palettes[i % palettes.len()].1.copy()
+        let path = "{OUT}/icon.svg"
+        try write_text(path, icon_svg(seed, palette))
+        try publish(mut manifest, "icon/{id}", path, String("svg"), String("image/svg+xml"))
+    }
+
+    for (i, (name, palette, night, peaks)) in palettes.enumerate() {
+        let small = scene(palette, 19 + i64.wrap(i) * 7, 192, 108, night, peaks)
+        let path = "{OUT}/shot.png"
+        try small.resize(768, 432, Filter.Nearest).save(path)
+        try publish(mut manifest, "shot/{name}", path, String("png"), String("image/png"))
+    }
+
+    // The clip pans across one wide landscape.
+    let wide = scene(palettes[0].1, 5, 384, 108, false, false)
+    let frame = "{OUT}/clip-source.png"
+    try wide.resize(1536, 432, Filter.Nearest).save(frame)
+    let clip = "{OUT}/clip.webm"
+    let ffmpeg: List<String> = [
+        String("-hide_banner"), "-loglevel", "error", "-y", "-loop", "1", "-i", frame.copy(),
+        "-vf", "crop=768:432:x='t*96':y=0,format=yuv420p", "-t", "8", "-r", "24",
+        "-c:v", "libvpx-vp9", "-b:v", "350k", "-an", "-fflags", "+bitexact", "-flags:v", "+bitexact", clip.copy(),
+    ]
+    try Command.new("ffmpeg").args(ffmpeg).run()
+    try remove_file(frame)
+    try publish(mut manifest, String("clip/bench"), clip, String("webm"), String("video/webm"))
+
+    try write_text(MANIFEST, "\{\n{manifest.join(",\n")}\n\}\n")
+    println("{manifest.len()} files")
+}

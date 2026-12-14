@@ -18,13 +18,13 @@ module test.held_writes
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
-import server.chunk_jobs.{Ask, Done, IoGenReader, IoState, PendingWrites, Scanned, WRITE_HELD_BYTES, WRITE_WAIT_NS, Work, open_io_state, pending_read, step_io, writes_first_due}
+import server.chunk_jobs.{Ask, Done, HELD_GEN, IoGenReader, IoState, PendingWrites, Scanned, WRITE_HELD_BYTES, WRITE_WAIT_NS, Work, open_io_state, pending_read, step_io, writes_first_due}
 import server.log.{Entry}
 import std.fs.{exists, make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Net}
 import std.thread.{sleep}
 import storage.region.{Compression, unpack}
-import storage.regions.{RegionStorage, encode_tag, unpack_root}
+import storage.regions.{ChunkRead, RegionStorage, encode_tag, unpack_root}
 import storage.store.{RecordKind, RecordStore, StoreId}
 import world.pos.{ChunkPos}
 import worldgen.references.{chunk_key}
@@ -53,12 +53,20 @@ impl IoLoopHarness {
         self.to_asks.send(Ask.Write(pos, bytes))
     }
 
-    fn send_park_starts(mut self, pos: ChunkPos, structures: own Tag) {
-        self.to_asks.send(Ask.ParkStarts(pos, structures))
+    fn send_park_starts(mut self, pos: ChunkPos, gen: u64, structures: own Tag) {
+        self.to_asks.send(Ask.ParkStarts(pos, gen, Shared(structures)))
     }
 
-    fn send_saved(mut self, pos: ChunkPos, n: u64, bytes: own List<u8>?) {
-        self.to_asks.send(Ask.Saved(pos, n, bytes))
+    fn send_saved(mut self, pos: ChunkPos, n: u64, gen: u64, bytes: own List<u8>?) {
+        self.to_asks.send(Ask.Saved(pos, n, gen, bytes))
+    }
+
+    fn send_hold(mut self, pos: ChunkPos) {
+        self.to_asks.send(Ask.Hold(pos))
+    }
+
+    fn put_gen(mut self, pos: ChunkPos, bytes: own List<u8>, gen: u64) {
+        self.state.write_gen(pos, some(bytes), gen)
     }
 
     fn put_clear(mut self, pos: ChunkPos) {
@@ -163,6 +171,10 @@ impl IoLoopHarness {
 
     fn next_written(mut self) -> (List<i64>, List<i64>)? {
         return self.gen.next_written()
+    }
+
+    fn next_written_gens(mut self) -> (List<(i64, u64)>, List<(i64, u64)>)? {
+        return self.gen.next_written_gens()
     }
 
     fn next_done_closed(mut self) -> bool {
@@ -912,7 +924,7 @@ fn io_starts_held_on_encode_read_held() {
 
     // Start an encode for p_enc, then ask `Ask.Starts(p_enc)` while encoding is in flight.
     let empty_structures = parse_compound("\{starts: \{\}, References: \{\}\}")!
-    h.send_park_starts(p_enc, empty_structures)
+    h.send_park_starts(p_enc, 1, empty_structures)
     var r_enc = h.send_starts(p_enc)
     check(h.step(), String("expected park_starts p_enc"))
     check(h.step(), String("expected starts p_enc to be held"))
@@ -926,7 +938,7 @@ fn io_starts_held_on_encode_read_held() {
 
     // Encode finishes (`Ask.Saved`): puts p_enc in held writes and calls `read_held`, answering
     // the held `Ask.Starts` directly from memory without flushing p_enc or the remaining region.
-    h.send_saved(p_enc, 1, some(chunk_with_start(p_enc)))
+    h.send_saved(p_enc, 1, 1, some(chunk_with_start(p_enc)))
     check(h.step(), String("expected saved p_enc"))
     let s_mem = r_enc.next() ?? panic("read_held did not reply to held Ask.Starts")
     check(s_mem.stored and not s_mem.failed and s_mem.lines.is_empty(), String("read_held Ask.Starts failed"))
@@ -1011,58 +1023,149 @@ fn io_region_flush_reports_failed_keys() {
     remove_dir_all(dir)!
 }
 
-// Pins the current bug (tracked for follow-up fix): a failed parking encode
-// (`Ask.Saved(_, _, none)`) is suppressed when an older held write for the same key exists in
-// `PendingWrites`, so the older bytes reach disk and are acknowledged as success by key while the
-// newer failed update is not retried. When no older held write exists for the key, the failed
-// parking encode reports the key in `failed`.
-fn io_failed_encode_swallowed_with_older_held_write() {
+// CAL-1879: per-key save generation prevents older held writes from acknowledging newer failed
+// encodes without rejecting older valid protos behind a failed newer level save:
+// 1. Older write (gen=1) held, newer ParkStarts (gen=2) fails -> failed=[(K, 2)]; flushing the
+//    older write emits keys=[(K, 1)] (older gen, never gen=2); retry (gen=3) flushes keys=[(K, 3)]
+//    and writes newer bytes to disk.
+// 2. Older write (gen=1) flushes while newer ParkStarts (gen=2) is still encoding -> emits
+//    keys=[(K, 1)], then gen=2 failure emits failed=[(K, 2)].
+// 3. Out-of-order concurrent encodes: newer n=5 (level save, gen=0) fails before older n=4 (proto
+//    park, gen=1) succeeds -> n=5 reports failed=[(K, 0)], and n=4 is NOT dropped (reaches
+//    PendingWrites with gen=1).
+// 4. Out-of-order newer success: n=7 (gen=2) succeeds before n=6 (gen=1) fails -> n=6 neither
+//    overwrites n=7 nor emits a spurious failure.
+// 5. Unheld key: failed ParkStarts (gen=1) reports failed=[(K, 1)].
+// 6. Ask.Hold drops a held write and emits keys=[(K, HELD_GEN)].
+fn io_failed_encode_retried_and_written() {
     let dir = temp_dir()!
     var h = IoLoopHarness.new(dir.copy())
-    let p_held = ChunkPos { x: 5, z: 5 }
-    let key_held = chunk_key(p_held.x, p_held.z)
+    let p_seq = ChunkPos { x: 5, z: 5 }
+    let key_seq = chunk_key(p_seq.x, p_seq.z)
+    let p_race = ChunkPos { x: 6, z: 5 }
+    let key_race = chunk_key(p_race.x, p_race.z)
+    let p_ooo = ChunkPos { x: 7, z: 5 }
+    let key_ooo = chunk_key(p_ooo.x, p_ooo.z)
+    let p_newer = ChunkPos { x: 8, z: 5 }
+    let key_newer = chunk_key(p_newer.x, p_newer.z)
     let p_empty = ChunkPos { x: 6, z: 6 }
     let key_empty = chunk_key(p_empty.x, p_empty.z)
-
-    // Hold an older write for p_held, then fail a newer parking encode for the same key.
-    h.send_write(p_held, chunk_with_start(p_held))
-    check(h.step(), String("expected older write for p_held"))
+    let p_hold = ChunkPos { x: 7, z: 6 }
+    let key_hold = chunk_key(p_hold.x, p_hold.z)
     let empty_structures = parse_compound("\{starts: \{\}, References: \{\}\}")!
-    h.send_park_starts(p_held, empty_structures.copy())
-    check(h.step(), String("expected park_starts for p_held"))
-    h.send_saved(p_held, 1, none)
-    check(h.step(), String("expected failed Ask.Saved for p_held"))
-    check(h.next_written() == none, String("failed encode with older held write should be swallowed"))
-    check(h.writes_len() == 1, String("older held write should remain in PendingWrites"))
 
-    // Reads after the swallowed failure see the same older held bytes.
-    var r_mem = h.send_starts(p_held)
-    check(h.step(), String("expected in-memory starts read for p_held"))
-    let s_mem = r_mem.next() ?? panic("no in-memory starts reply for p_held")
-    check(s_mem.stored and not s_mem.failed and s_mem.fields != none, String("in-memory starts read failed"))
+    // Case 1: older held write (gen=1) in PendingWrites, newer ParkStarts (gen=2) fails.
+    let old_seq = parked(p_seq, 1)
+    let new_seq = parked(p_seq, 9)
+    h.put_gen(p_seq, old_seq.copy(), 1)
+    check(h.writes_len() == 1, String("expected older held write p_seq"))
+    h.send_park_starts(p_seq, 2, empty_structures.copy())
+    check(h.step(), String("expected park_starts p_seq"))
+    h.send_saved(p_seq, 1, 2, none)
+    check(h.step(), String("expected failed saved p_seq"))
+    let (k1, f1) = h.next_written_gens() ?? panic("failed encode with older held write did not emit GenIn.Written")
+    check(k1.is_empty() and f1.len() == 1 and f1[0].0 == key_seq and f1[0].1 == 2, String("expected failed=[(key_seq, 2)] on failed encode"))
 
-    // Flushing writes those older bytes to disk and acknowledges key_held as succeeded.
-    var rf = h.send_flush()
-    check(h.step(), String("expected flush for p_held"))
-    check(rf.next() == some(true) and h.writes_len() == 0, String("flush did not drain p_held"))
-    let (keys_held, failed_held) = h.next_written() ?? panic("expected GenIn.Written after flush")
-    check(keys_held.len() == 1 and keys_held[0] == key_held and failed_held.is_empty(), String("older held write ack mismatch"))
+    // Flushing the older held write carries its older generation (gen=1), never gen=2.
+    var rf1 = h.send_flush()
+    check(h.step(), String("expected flush older p_seq"))
+    check(rf1.next() == some(true), String("flush older p_seq failed"))
+    let (k2, f2) = h.next_written_gens() ?? panic("missing GenIn.Written for older flush")
+    check(k2.len() == 1 and k2[0].0 == key_seq and k2[0].1 == 1 and f2.is_empty(), String("older held write did not carry stale gen=1"))
 
-    var r_disk = h.send_starts(p_held)
-    check(h.step(), String("expected disk starts read for p_held"))
-    let s_disk = r_disk.next() ?? panic("no disk starts reply for p_held")
-    check(s_disk.stored and not s_disk.failed and s_disk.fields == s_mem.fields, String("disk starts differed from older held bytes"))
+    // Retried ParkStarts (gen=3) succeeds and flushes: acknowledged with gen=3 and newer bytes on disk.
+    h.send_park_starts(p_seq, 3, empty_structures.copy())
+    check(h.step(), String("expected retry park_starts p_seq"))
+    h.send_saved(p_seq, 2, 3, some(new_seq.copy()))
+    check(h.step(), String("expected retry saved p_seq"))
+    var rf2 = h.send_flush()
+    check(h.step(), String("expected flush retry p_seq"))
+    check(rf2.next() == some(true), String("flush retry p_seq failed"))
+    let (k3, f3) = h.next_written_gens() ?? panic("missing GenIn.Written for retried flush")
+    check(k3.len() == 1 and k3[0].0 == key_seq and k3[0].1 == 3 and f3.is_empty(), String("retried p_seq was not acknowledged with gen=3"))
 
-    // Contrast: with no older held write for p_empty, a failed parking encode reports key_empty.
-    h.send_park_starts(p_empty, empty_structures)
-    check(h.step(), String("expected park_starts for p_empty"))
-    h.send_saved(p_empty, 2, none)
-    check(h.step(), String("expected failed Ask.Saved for p_empty"))
-    let (keys_empty, failed_empty) = h.next_written() ?? panic("expected GenIn.Written for unheld failed encode")
-    check(keys_empty.is_empty() and failed_empty.len() == 1 and failed_empty[0] == key_empty, String("unheld failed encode did not report failed key"))
+    // Case 2: older held write (gen=1) flushes while newer ParkStarts (gen=2) is still in flight.
+    h.put_gen(p_race, parked(p_race, 2), 1)
+    h.send_park_starts(p_race, 2, empty_structures.copy())
+    check(h.step(), String("expected park_starts p_race"))
+    // Idle step flushes older held write (gen=1) while p_race is still encoding (n = 3, gen=2).
+    check(h.step(), String("expected idle flush while p_race encoding"))
+    let (kr1, fr1) = h.next_written_gens() ?? panic("missing GenIn.Written for in-flight older flush")
+    check(kr1.len() == 1 and kr1[0].0 == key_race and kr1[0].1 == 1 and fr1.is_empty(), String("in-flight older flush did not carry gen=1"))
+    h.send_saved(p_race, 3, 2, none)
+    check(h.step(), String("expected failed saved p_race"))
+    let (kr2, fr2) = h.next_written_gens() ?? panic("missing failed report after in-flight older flush")
+    check(kr2.is_empty() and fr2.len() == 1 and fr2[0].0 == key_race and fr2[0].1 == 2, String("expected failed=[(key_race, 2)]"))
+
+    // Case 3 (Note 1): concurrent out-of-order encodes (n=5 gen=0 fails before n=4 gen=1 succeeds).
+    // Older valid proto park n=4 must NOT be dropped behind failed n=5!
+    h.send_park_starts(p_ooo, 1, empty_structures.copy())
+    check(h.step(), String("expected park_starts p_ooo n=4"))
+    h.send_park_starts(p_ooo, 0, empty_structures.copy())
+    check(h.step(), String("expected park_starts p_ooo n=5"))
+    h.send_saved(p_ooo, 5, 0, none)
+    check(h.step(), String("expected failed saved p_ooo n=5"))
+    let (ko1, fo1) = h.next_written_gens() ?? panic("missing failed report for n=5")
+    check(ko1.is_empty() and fo1.len() == 1 and fo1[0].0 == key_ooo and fo1[0].1 == 0, String("expected failed=[(key_ooo, 0)]"))
+    h.send_saved(p_ooo, 4, 1, some(parked(p_ooo, 3)))
+    check(h.step(), String("expected older saved p_ooo n=4"))
+    check(h.writes_len() == 1 and h.state.writes.gen_of(key_ooo) == 1, String("older n=4 proto park was dropped behind failed n=5"))
+    var rfo = h.send_flush()
+    check(h.step(), String("expected flush p_ooo n=4"))
+    check(rfo.next() == some(true), String("flush p_ooo failed"))
+    let (ko2, fo2) = h.next_written_gens() ?? panic("missing ack for preserved n=4 proto")
+    check(ko2.len() == 1 and ko2[0].0 == key_ooo and ko2[0].1 == 1 and fo2.is_empty(), String("preserved n=4 proto did not ack with gen=1"))
+
+    // Case 4: newer n=7 (gen=2) succeeds before older n=6 (gen=1) fails -> n=6 ignored.
+    h.send_park_starts(p_newer, 1, empty_structures.copy())
+    check(h.step(), String("expected park_starts p_newer n=6"))
+    h.send_park_starts(p_newer, 2, empty_structures.copy())
+    check(h.step(), String("expected park_starts p_newer n=7"))
+    h.send_saved(p_newer, 7, 2, some(parked(p_newer, 8)))
+    check(h.step(), String("expected newer saved p_newer n=7"))
+    h.send_saved(p_newer, 6, 1, none)
+    check(h.step(), String("expected older failed saved p_newer n=6"))
+    check(h.next_gen_event() == none, String("older failed n=6 behind newer ok n=7 emitted spurious failure"))
+    var rfn = h.send_flush()
+    check(h.step(), String("expected flush p_newer n=7"))
+    check(rfn.next() == some(true), String("flush p_newer failed"))
+    let (kn, fn_) = h.next_written_gens() ?? panic("missing ack for p_newer n=7")
+    check(kn.len() == 1 and kn[0].0 == key_newer and kn[0].1 == 2 and fn_.is_empty(), String("p_newer did not ack with gen=2"))
+
+    // Case 5: with no older held write, a failed parking encode also reports (key_empty, 1).
+    h.send_park_starts(p_empty, 1, empty_structures)
+    check(h.step(), String("expected park_starts p_empty"))
+    h.send_saved(p_empty, 8, 1, none)
+    check(h.step(), String("expected failed Ask.Saved p_empty"))
+    let (ke, fe) = h.next_written_gens() ?? panic("missing GenIn.Written for unheld failed encode")
+    check(ke.is_empty() and fe.len() == 1 and fe[0].0 == key_empty and fe[0].1 == 1, String("unheld failed encode did not report (key_empty, 1)"))
+
+    // Case 6 (Note 2b): Ask.Hold drops a held write and sends HELD_GEN so GenState clears state.
+    h.put_gen(p_hold, parked(p_hold, 4), 5)
+    check(h.writes_len() == 1, String("expected held write p_hold"))
+    h.send_hold(p_hold)
+    check(h.step(), String("expected Ask.Hold p_hold"))
+    check(h.writes_len() == 0, String("Ask.Hold did not drop held write"))
+    let (kh, fh) = h.next_written_gens() ?? panic("Ask.Hold did not send GenIn.Written(HELD_GEN)")
+    check(kh.len() == 1 and kh[0].0 == key_hold and kh[0].1 == HELD_GEN and fh.is_empty(), String("Ask.Hold did not send HELD_GEN"))
 
     h.send_close()
     check(h.step(), String("expected close"))
+
+    // Verify retried newer bytes for p_seq are on disk (not the older held write).
+    var store = RegionStorage.new(dir.copy(), false)
+    var lines = List<Entry>()
+    let read = store.read_chunk(p_seq, mut lines)
+    store.close()!
+    match read {
+        ChunkRead.Stored(stored) => {
+            var mem_lines = List<Entry>()
+            let ok(some(disk_root)) = unpack_root(p_seq, stored, mut lines) else panic("could not unpack p_seq from disk")
+            let ok(some(want_root)) = unpack_root(p_seq, pending_read(new_seq), mut mem_lines) else panic("could not unpack expected new_seq")
+            check(disk_root == want_root, String("disk NBT for p_seq did not match retried newer save"))
+        },
+        _ => panic("p_seq missing from disk after retry"),
+    }
     remove_dir_all(dir)!
 }
 
@@ -1074,6 +1177,6 @@ pub fn main() {
     io_starts_held_on_encode_read_held()
     io_loop_and_seal_ordering()
     io_region_flush_reports_failed_keys()
-    io_failed_encode_swallowed_with_older_held_write()
+    io_failed_encode_retried_and_written()
     println("ok")
 }

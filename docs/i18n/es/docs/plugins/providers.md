@@ -107,6 +107,8 @@ En cada tick el proveedor recibe dos llamadas por cada mob que reclama:
 
 Un mob cuyo `sense` falla, se omite o devuelve más de 4 KiB, o que muere después, no recibe `act` en ese tick. En ambas llamadas `entity_snapshot` y `entities_in_box` leen mobs, y `random_u64` saca valores de un flujo propio del plugin, aparte de los aleatorios de vanilla, así que una grabación se reproduce igual. `[mob_ai]` en `plugins/overrides.toml` fija un tipo a un plugin, como `"minecraft:zombie" = "homing"`. Las reclamaciones solo cambian entre ticks: cuando se desactiva el plugin en uso, sus mobs siguen reclamados por él, sin órdenes, hasta el siguiente tick, y entonces la siguiente reclamación se queda con el tipo, o vuelven a sus metas.
 
+Ambas llamadas leen bloques con `block_get`, `blocks_read` y `world_top_y`, en la región que llama del mundo del mob. En `sense` los bloques están como estaban antes de que se moviera ninguna entidad; en `act`, como están al empezar el turno del mob, con lo que cambiaron los turnos anteriores. `blocks_read` toma como mucho 4.096 bloques, por ejemplo un cubo de 16 por 16 por 16. Fuera de la región devuelven `out_of_region`, y donde un chunk no está cargado del todo, `not_found`. Consulta [Mundos y bloques](worlds-and-blocks.md#blocks).
+
 Las órdenes, todas sobre el propio mob:
 
 | Orden | Hace | Se aplica |

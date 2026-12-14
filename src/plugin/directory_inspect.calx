@@ -3,8 +3,10 @@
 ///
 /// The report gives the review key (ID, version without build metadata, SHA-256), each build
 /// target with its trust badge, the capabilities plugin.toml asks for and the ones
-/// `plugin.wasm`'s imports need, and every problem that keeps the upload out of the directory. A
-/// reviewer still decides; an upload without problems is only consistent, not approved.
+/// `plugin.wasm`'s imports need, plugin.toml's name and `[directory]` table, and every problem
+/// that keeps the upload out of the directory. A reviewer still decides; an upload without
+/// problems is only consistent, not approved. Once a reviewer approves it, `entry_for` builds
+/// its entry from the inspection alone (CAL-1927).
 ///
 /// A native library's host calls aren't visible in its file, so only `plugin.wasm` is checked
 /// against the capabilities it asks for. Native libraries are checked at run time, as always. A
@@ -39,11 +41,14 @@ module plugin.directory_inspect
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, fn_by_name, fn_info}
 import plugin.bundle.{ReadError, WASM_ENTRY, name_problem, names_clash, open_upload}
 import plugin.capabilities.{CAPABILITY_NAMES, capability_bit, capability_names}
+import plugin.directory_listing.{Listing, VERIFIED_CI_BUILD, listed_members, listing_of}
+import plugin.directory_review.{Decision, Review, approved}
 import plugin.escape.{clipped, escaped}
 import plugin.manifest.{Manifest}
-import plugin.native.{CALX_PLUGIN_ABI_VERSION, CALX_PLUGIN_DESCRIPTOR_MIN}
+import plugin.native_descriptor.{CALX_PLUGIN_ABI_VERSION, CALX_PLUGIN_DESCRIPTOR_MIN}
 import plugin.wasm_imports.{KIND_FUNCTION, WasmImport, wasm_imports}
 import plugin.wasm_v1.{IMPORT_MODULE}
+import std.json.{Json}
 import std.panic.{isolate}
 import std.plugin.file.{Head, read_head}
 import std.zlib.{Error as ZlibError, Format, crc32, crc32_range, decompress_stream}
@@ -228,6 +233,8 @@ pub struct Target {
 /// What inspection found in one upload.
 pub struct Inspection {
     pub id: String
+    /// The name plugin.toml gives, or its ID, escaped.
+    pub name: String = String()
     /// The version plugin.toml gives, a semver version, without its build metadata: the review
     /// key's, so `1.0.0+a` and `1.0.0+b` are one version.
     pub version: String
@@ -240,11 +247,85 @@ pub struct Inspection {
     pub declared: List<String> = List<String>()
     /// The capabilities `plugin.wasm`'s imports need, in bit order.
     pub needed: List<String> = List<String>()
+    /// plugin.toml's `[directory]` table, or none when it has none or it has problems. Its text
+    /// has no character `hidden` names, so it shows as it is in a terminal; a page still encodes
+    /// it as text.
+    pub listing: Listing? = none
     /// Why the directory can't list the upload, empty when nothing stands in the way. At most
     /// `PROBLEMS_MAX`, and then a last line saying how many more there were.
     pub problems: List<String> = List<String>()
     // Problems past PROBLEMS_MAX, counted, not listed.
     left_out: usize = 0
+    // plugin.toml as it was read, which `entry_for` builds the entry from.
+    manifest: Manifest? = none
+}
+
+/// How a release reached the directory.
+pub enum Route {
+    /// Uploaded by hand.
+    Manual
+    /// Sent by the publisher's own CI.
+    Ci
+    /// Sent by the publisher's own CI, from a build the directory verified.
+    VerifiedCi
+}
+
+/// The entry-v1 entry of the release `r` inspected, without its signature, which `sign` adds.
+/// Everything in it comes from the inspected bundle, `route` and `official`, never from what
+/// the uploader says beside the upload: the ID, literal version, SHA-256 and size; plugin.toml's
+/// name, capabilities, API version, dependencies and `[directory]` table; the badge of each
+/// build; the submission route, and for `VerifiedCi` the provenance badge; and for a port, its
+/// status, `confirmed_official` only when `official`, which the review sets once the upstream
+/// project confirms the port.
+///
+/// Fails when the inspection has problems, plugin.toml has no `[directory]` table, no single
+/// manual approval in `reviews` covers the ID, literal version and SHA-256, or `official` is set
+/// for a release that isn't a port.
+pub fn entry_for(r: Inspection, route: Route, official: bool, reviews: List<Review>) -> Json ! String {
+    if not r.problems.is_empty() {
+        fail "the upload has {r.problems.len()} problems, and an entry needs none"
+    }
+    let m = r.manifest else fail String("the upload wasn't inspected")
+    let listing = r.listing else fail String("plugin.toml has no [directory] table")
+    let key = Review { id: r.id.copy(), version: m.version_text.copy(), sha256: r.sha256.copy(), decision: Decision.Pending }
+    if not approved(key, reviews) {
+        fail "no single manual approval covers {r.id} {escaped(clipped(m.version_text.copy()))} with SHA-256 {r.sha256}"
+    }
+    if official and listing.port == none {
+        fail String("only a port is confirmed official, and this release isn't one")
+    }
+    var approval = LinkedMap<String, Json>()
+    approval.insert(String("decision"), Json.Str(String("manually_approved")))
+    approval.insert(String("id"), Json.Str(r.id.copy()))
+    approval.insert(String("version"), Json.Str(m.version_text.copy()))
+    approval.insert(String("sha256"), Json.Str(r.sha256.copy()))
+    // At most UPLOAD_MAX, so it fits.
+    approval.insert(String("size"), Json.Int(i64.wrap(r.size)))
+    var e = LinkedMap<String, Json>()
+    e.insert(String("schema_version"), Json.Int(1))
+    e.insert(String("free"), Json.Bool(true))
+    e.insert(String("approval"), Json.Object(approval))
+    e.insert(String("name"), Json.Str(m.name.copy()))
+    let status = if official { "confirmed_official" } else { "unofficial" }
+    for (k, v) in listed_members(listing, m, some(String(status))) {
+        e.insert(k.copy(), v.copy())
+    }
+    e.insert(String("submission"), Json.Str(String(if route == Route.Manual { "manual" } else { "byo_ci" })))
+    if route == Route.VerifiedCi {
+        e.insert(String("provenance_badge"), Json.Str(String(VERIFIED_CI_BUILD)))
+    }
+    e.insert(String("api_version"), Json.Str("{m.api_major}.{m.api_minor}"))
+    var targets = LinkedMap<String, Json>()
+    for t in r.targets {
+        targets.insert(t.key.copy(), Json.Str(String(t.badge)))
+    }
+    e.insert(String("targets"), Json.Object(targets))
+    var capabilities: List<Json> = []
+    for c in m.capabilities {
+        capabilities.push(Json.Str(c.copy()))
+    }
+    e.insert(String("capabilities"), Json.Array(capabilities))
+    return Json.Object(e)
 }
 
 /// The inspection of `bytes`, an uploaded `.calcite` bundle, and the same bytes back, unchanged
@@ -277,12 +358,18 @@ pub fn inspect_upload(bytes: own List<u8>) -> (Inspection, List<u8>) ! String {
         err(e) => fail unread(e),
     }
     let kept = zip.into_bytes()
-    let manifest = try parsed(bundle.manifest.copy() ?? String())
+    let text = bundle.manifest.copy() ?? String()
+    let manifest = try parsed(text.copy())
     if manifest.version_text.len() > VERSION_MAX {
         fail "plugin.toml: version: it's over {VERSION_MAX} bytes"
     }
     let version = release_version(manifest.version_text.copy()) else fail "plugin.toml: version: `{escaped(clipped(manifest.version_text.copy()))}` isn't a semver version, such as 1.2.0"
-    var r = Inspection { id: manifest.id.copy(), version: version, sha256: bundle.hash.copy(), size: size }
+    var r = Inspection { id: manifest.id.copy(), name: escaped(manifest.name.copy()), version: version, sha256: bundle.hash.copy(), size: size }
+    let (listing, table_problems) = table_of(text, manifest)
+    for p in table_problems {
+        problem(mut r, p.copy())
+    }
+    r.listing = listing
     for name in manifest.capabilities {
         r.declared.push(escaped(name.copy()))
     }
@@ -345,7 +432,16 @@ pub fn inspect_upload(bytes: own List<u8>) -> (Inspection, List<u8>) ! String {
     if r.left_out > 0 {
         r.problems.push("and {r.left_out} more problems")
     }
+    r.manifest = some(manifest)
     return (r, kept)
+}
+
+// plugin.toml's `[directory]` table and its problems, read under isolate.
+fn table_of(text: String, manifest: Manifest) -> (Listing?, List<String>) {
+    return match isolate(|| listing_of(text.copy(), manifest.copy())) {
+        ok(r) => r,
+        err(_) => (none, [String("plugin.toml: its [directory] table can't be read")]),
+    }
 }
 
 // Adds `text` to the problems, or counts it once PROBLEMS_MAX are listed.

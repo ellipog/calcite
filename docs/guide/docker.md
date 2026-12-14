@@ -177,10 +177,10 @@ Servers installed with an earlier version of the egg have `heartbeat=false`, `pr
 
 ### Auto-update on a panel
 
-Auto-update starts off on a panel, since a reinstall is how the egg updates. To turn it on, set `auto-update=apply` in `calcite.properties` and restart the server. Calcite then downloads the newest build for its Minecraft version, checks its SHA-256, keeps the old program as `calcite.prev` and hot-restarts into the new one. `auto-update=check` only says in the console that a new build is out. The 26.3 builds have no auto-update.
+Auto-update starts off on a panel, since a reinstall is how the egg updates. To turn it on, set `auto-update=apply` in `calcite.properties` and restart the server. Calcite then downloads the newest build for its Minecraft version, checks its SHA-256, keeps the old program and `libwasmtime.so` as `calcite.prev` and `libwasmtime.so.prev`, and hot-restarts into the new one. `auto-update=check` only says in the console that a new build is out. The 26.3 builds have no auto-update.
 
 - `update check` in the console shows the build that's running. `.calcite-build` keeps the tag the install wrote, so after an update it names an older build.
-- An update replaces only `calcite`. A reinstall also replaces `libwasmtime.so` and the notices.
+- An update replaces `calcite` and `libwasmtime.so`. A reinstall also replaces the notices.
 - A reinstall installs what `MINECRAFT_VERSION` and `CALCITE_BUILD` pick. Keep `CALCITE_BUILD` at `latest`, or a reinstall goes back to the release it names.
 
 ## Limits
@@ -195,7 +195,7 @@ Auto-update is off in the image and the eggs: the image tag or the egg's variabl
 docker exec calcite cp /opt/calcite/calcite /opt/calcite/libwasmtime.so /data/
 ```
 
-Then start the container with `-e CALCITE_PROPERTY_RESTART_BINARY=/data/calcite -e CALCITE_PROPERTY_AUTO_UPDATE=apply`. Each container start runs the image's program first. When a newer build is out, it downloads that build to `/data/calcite` and hot-restarts into it. Later restarts start `/data/calcite`, so a new image tag changes only the program that starts first. On a panel, see [Auto-update on a panel](#auto-update-on-a-panel).
+Then start the container with `-e CALCITE_PROPERTY_RESTART_BINARY=/data/calcite -e CALCITE_PROPERTY_AUTO_UPDATE=apply`. Each container start runs the image's program first. When a newer build is out, it downloads that build's program and `libwasmtime.so` to `/data` and hot-restarts into it. Later restarts start `/data/calcite`, so a new image tag changes only the program that starts first. On a panel, see [Auto-update on a panel](#auto-update-on-a-panel).
 
 ### CPU limits
 

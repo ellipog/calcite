@@ -94,7 +94,7 @@ Calcite 自身的命令、游戏内提示（热重启与崩溃快捷栏提示、
 
 Calcite 将同版本更新与跨 Minecraft 大版本升级分开处理：
 
-- `update` 会下载当前 Minecraft 版本对应的最新构建，直接根据 `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` 校验 SHA-256 哈希，将当前二进制备份为 `calcite.prev`，替换新二进制并执行热重启而不踢出玩家（支持 Linux 和 macOS；Windows 会重命名正在运行的 `.exe` 并正常重启）。使用 `update check` 仅检查不安装，`update <tag>` 指定构建，`update rollback` 回退到 `calcite.prev`，待插件商店上线后可使用 `update --plugins`。
+- `update` 会下载当前 Minecraft 版本对应的最新构建，直接根据 `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` 校验 SHA-256 哈希，将当前二进制及其旁边的 Wasmtime 库备份为 `calcite.prev` 和 `libwasmtime.so.prev`（`wasmtime.dll.prev`、`libwasmtime.dylib.prev`），一并替换为新文件并执行热重启而不踢出玩家（支持 Linux 和 macOS；Windows 会重命名正在运行的 `.exe` 并正常重启）。不带 Wasmtime 库的构建（例如 26.3 的构建）不会改动服务器旁边的库。使用 `update check` 仅检查不安装，`update <tag>` 指定构建，`update rollback` 恢复之前的二进制和库，待插件商店上线后可使用 `update --plugins`。
 - `upgrade`（或 `upgrade <version>`）用于升级到更新的 Minecraft 版本（不允许降级）。默认会将世界目录备份至 `backups/pre-upgrade-<from>-<timestamp>/`（`--no-backup` 可跳过），并在插件商店上线后包含插件升级（`--no-plugins` 可跳过），随后向玩家发送新版本提示并启动升级后的二进制。执行 `upgrade check` 可列出更新的 Minecraft 版本。
 
 版本发现通过 `https://calcitemc.com/api/releases.json` 读取，避免共享托管 IP 触发 GitHub API 速率限制；所有归档与校验文件仍直接从 GitHub Releases 下载。可在 `calcite.properties` 中配置 `auto-update=off|check|apply`（默认 `check`）、`auto-update-when=anytime|empty` 和 `auto-upgrade=false`。
