@@ -7,24 +7,116 @@ description: Functions one plugin exports under a name and a version for other p
 
 A service is a set of functions one plugin exports for others to call, with bytes in and bytes out, whether each plugin is native or WebAssembly. A plugin exports a service by name and semantic version while it loads, and another looks it up by the exporting plugin's ID, the name and a version requirement, then calls its functions by index.
 
-None of this works yet. The calls need the `services` feature, which the host doesn't offer, and each returns `unsupported`. This page has no example for that reason. Check `has_feature(FEATURE_SERVICES)` before relying on it.
+The calls need the `services` feature and the `messaging` capability, which is granted on request.
 
 ## Exporting
 
-`@export_service(name:, version:)` goes on `fn(ctx, input: List<u8>) -> List<u8>`, which may also fail with `AbiError`. It exports the service as the plugin loads, and runs the function for each call, in the caller's scope, with the arguments as `input`; what it returns is the caller's result. `version` defaults to `1.0.0`. A plugin with an `@export_service` part fails to load with `unsupported` until the calls work.
+`@export_service(name:, version:)` goes on `fn(ctx, caller: String, input: List<u8>) -> List<u8>`, which may also fail with `AbiError`. It exports the service as the plugin loads, and runs the function for each call, in the caller's scope, with the calling plugin's ID as `caller` and the arguments as `input`; what it returns is the caller's result. `version` defaults to `1.0.0`. A service that doesn't need its caller can leave `caller` out: `fn(ctx, input: List<u8>) -> List<u8>`.
 
-A call to an exported service arrives as a `service` call: its target is the service's handle, and its input starts with the function's index, in 4 bytes, then the arguments.
+Any loaded plugin can look a service up and call it. The host sets `caller`, so a plugin can't call as another, and a service that acts for its caller, or trusts what it's told, checks `caller` first and refuses plugins it doesn't know.
+
+This bank keeps a total of coins and exports a deposit service, for the shop only, that adds to it and answers with the new total as text:
+
+```calx
+import calcite.{AbiError, GlobalCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import calcite.attrs.{Owner, export_service, plugin, save}
+
+@plugin(id: "bank", name: "Bank", version: "1.0.0")
+pub struct Bank {
+    vault: Vault
+    deposit: Deposit
+}
+
+@save(per: Owner.Global)
+pub struct Vault {
+    pub coins: i32 = 0
+}
+
+@export_service("bank.deposit", version: "1.1.0")
+pub fn deposit(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! AbiError {
+    if caller != "shop" { fail AbiError { code: STATUS_DENIED } }
+    if input.len() != 1 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    var v = try Vault.of(ctx)
+    v.coins += i32(input[0])
+    try v.put(ctx)
+    return "{v.coins}".to_bytes()
+}
+```
+
+A call to an exported service arrives as a `service` call: its target is the service's handle, and its input is the function's index, in 4 bytes, little-endian, then the caller's ID, as its length in 1 byte and that many bytes, then the arguments. `service_input` from `calcite.kit` splits it into `function`, `caller` and `args`. `@export_service` gives each service one function and ignores the index. A plugin that handles `service` calls itself can give a service several.
+
+## Calling
+
+`service_lookup` finds the service and `service_call` calls one of its functions. This shop deposits 5 coins in the bank above when a player runs `/sell`:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "shop", name: "Shop", version: "1.0.0")
+pub struct Shop {
+    sell: Sell
+}
+
+@command("sell")
+pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
+    _ = src
+    let bank = match ctx.service_lookup("bank", "bank.deposit", "^1.1") {
+        ok(s) => s,
+        err(_) => fail Text.plain("The bank isn't open."),
+    }
+    let total = match ctx.service_call(bank, 0, [5]) {
+        ok(out) => String.from_utf8(out) ?? String("?"),
+        err(e) => fail Text.plain("The bank refused: {e.name()}."),
+    }
+    return Text.plain("Sold. The bank holds {total} coins.")
+}
+```
+
+A service runs inside its caller's call, in the caller's scope, and what it does becomes part of that call. When the outermost call succeeds, what every service it reached did stands with it. When that call fails or faults, all of it is undone: the services' data writes, messages, tasks and changes to players included. Within one outer call, a service reads what an earlier call to it wrote. The messages the call and its services send go out in the order they were sent: a caller that sends one message, then calls a service that sends another, delivers its own first.
+
+Undoing a call reaches what it asked the host to do, not the service plugin itself: its memory, the lines it logged, the draws from its random stream and its metrics stay. A service that keeps state in memory derives it from its stored data rather than counting calls, so an undone call leaves it right.
+
+A service that fails or faults undoes its own work and whatever it called, and its caller gets the status and carries on. A fault counts against the service that had it, never its caller, and enough of them disable the service's plugin as they would any plugin's. A WebAssembly service that traps stays broken: each later call to it gets `service_failed` and counts another fault, until enough of them disable its plugin and calls get `stale_handle`.
+
+A change a service makes to a player, such as a prefix, is the service's plugin's, not its caller's: that plugin can undo it, and it goes when that plugin is disabled.
+
+A plugin can't call its own services, or a plugin already running in the chain of calls, its caller's caller included. A chain of calls goes at most 4 deep.
+
+A `"mob_ai"` provider's calls can't call services: `service_call` from one returns `denied`. In a service's call, the mob orders `mob_navigate`, `mob_stop`, `mob_look_at` and `entity_set_velocity` return `wrong_phase`.
+
+## Time
+
+Each call to a service gets the service's own tick budget, the full `tick_ms`, separate from the time the service's plugin spends on its own calls in the tick. A service that runs past it faults, as any call that runs past its budget does.
+
+A call also runs on its caller's time. Its cap is the smaller of the service's own budget and what the caller has left less 1 ms, in time and in fuel: the 1 ms is the caller's reserve, to go on with once the call returns. A WebAssembly caller's fuel is what its own call has left. When nothing is left past the reserve, the call doesn't start.
+
+The service is stopped at its cap: a native one when the fuel runs out, a WebAssembly one when the fuel or the time does, which gives it a fresh instance for its next call. A call that's stopped at its cap or ends past it is undone, and the caller gets `budget_exceeded` as a status. When the cap was the service's own budget, because the caller had more left, a service stopped on it or ending more than 2 ms past it gets `service_failed` instead, as a service that runs out of its own budget does: the caller can tell the service's budget running out from its own. A WebAssembly caller doesn't trap, and once a call returns `budget_exceeded`, every later service call in the same outermost call returns it too without starting, at any depth.
+
+The caller pays for the call's time up to the cap and never more, so after a call that's stopped or late it still has its reserve. A caller that then carries on past its own budget faults as usual. Nobody is at fault for a call that's stopped at its cap or ends within 2 ms past it (18 ms for a WebAssembly service on Windows). A service that ends later than that is at fault, not its caller, even inside its own budget: a native service that sleeps, for example, isn't stopped on fuel. A call in which the service faults is the service's time, report included, and isn't charged to its caller.
+
+A service pays for the services it calls in the same way: their time is its own, so each level of a chain gets less, keeping its own 1 ms. The tick waits for a service until it stops, though, which can be past its cap. Fuel counts loop turns and calls, not time, so a native service stops later the slower its code runs for its fuel, and one that waits, as in a sleep, isn't stopped until it returns. A WebAssembly service is also stopped on time, within about 1 ms past its cap, or about 16 ms on Windows, where the system's timer runs in 15.6 ms steps.
+
+A recording keeps what the clock decided of each call, and a replay decides each call the same way, whatever its own timing. A replayed service runs on the recorded fuel, not on its own clock, and its caller is charged no more of its time than the recording charged.
 
 ## Calls
 
-The calls need the `messaging` capability, which is granted on request.
-
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `service_export(name, version)` | Exports a service and returns its handle. Global instance, while the plugin loads. | `unsupported`. |
-| `service_lookup(plugin, name, version)` | Finds another plugin's service whose version meets a requirement, such as `^1.2`, and returns its handle. Region, global instance, worldgen and network thread. | `unsupported`. |
-| `service_call(service, function, input)` | Calls a function of a service, by its index, in the caller's scope, and returns its result. The service defines what `input` and the result hold. Region, global instance, worldgen and network thread. | `unsupported`. |
+| `service_export(name, version)` | Exports a service and returns its handle. Global instance, while the plugin loads. | `bad_argument` for a name or version that isn't valid, `conflict` when the plugin already exports that name. |
+| `service_lookup(plugin, name, version)` | Finds another plugin's service whose version meets a requirement, such as `^1.2`, and returns its handle. Region, global instance and network thread. | `not_found` when the plugin isn't loaded or exports no such service, `bad_argument` for a malformed ID, name or requirement. |
+| `service_call(service, function, input)` | Calls a function of a service, by its index, in the caller's scope, and returns its result. The service defines what `input` and the result hold. Region, global instance and network thread. | The statuses below. |
 
-Not in the host yet: `service_export`, `service_lookup`, `service_call`. They return `unsupported`.
+What `service_call` fails with:
+
+| Status | When |
+| --- | --- |
+| `stale_handle` | The service's plugin was disabled or unloaded since the lookup. |
+| `denied` | The service is the caller's own, its plugin is already running in this chain of calls or runs on another runtime than native or WebAssembly, the chain is 4 calls deep, or the caller is a `"mob_ai"` provider. |
+| `service_failed` | The service panicked, trapped or answered with more than 1 MiB, or its own budget ran out: the caller had more left, and the service was stopped on its budget or ended more than 2 ms past it (18 ms for a WebAssembly service on Windows). Nothing it did stands. Each of these counts a fault against the service, except an answer over 1 MiB, which counts none. |
+| `budget_exceeded` | The caller had nothing left past its 1 ms reserve of time or fuel when the call started, an earlier call in the same outermost call returned `budget_exceeded`, the service was stopped at the cap the caller's time or fuel set or ended past it, a service on its own budget ended up to 2 ms past it, or what the service changed would take the caller's queued changes past their limit. Nothing the service did stands. The service is at fault only when it ended more than 2 ms past its cap (18 ms for a WebAssembly service on Windows). |
+| `bad_argument` | `input` is over 1 MiB. |
+| The service's own status | The service failed with a negative status, which the caller gets unchanged. Nothing it did stands. |
 
 Reference: [service](api/service.md).
