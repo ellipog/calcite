@@ -86,11 +86,11 @@ import json.tree.{Json, parse_object}
 import nbt.tag.{Accounter, Tag}
 import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_problem}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_recovered, log_rescue_refused, log_rescue_start_failed, log_rescue_unfinished, log_rescue_write_failed}
+import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_other_level, log_rescue_recovered, log_rescue_refused, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed}
 import server.log.{Entry}
 import std.bytes.{from_hex, hex, put_u16_le, put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
-import std.fs.{File, Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, open, read, remove_dir_all, remove_file, rename, rename_synced, walk, write_parts}
+import std.fs.{File, Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, open, read, remove_dir, remove_dir_all, remove_file, rename, rename_synced, walk, write_parts}
 import std.hash.{sha256}
 import std.path
 import std.time.{Timestamp}
@@ -858,6 +858,14 @@ pub const ATTEMPT_MAGIC: str = "calcite-rescue-attempt\n"
 /// The flag in an attempt's folder written before its first change to the world or a store.
 pub const CHANGING: str = "changing"
 
+/// What's added to the name of a file or folder an attempt makes in its own folder while it's made
+/// there, beside its place, then moved into it.
+pub const PART: str = ".part"
+
+/// The same in `replaced/`, where the names are the journal's keys: `#` is in none, so it's never a
+/// key's own name or one of its folders'.
+pub const KEPT_PART: str = "#part"
+
 /// A restartable recovery begun, as its marker has it (D2306).
 pub struct Attempt {
     /// The level it's for.
@@ -930,49 +938,159 @@ pub fn parse_attempt(bytes: List<u8>) -> Attempt? {
     return some(a)
 }
 
+/// Why a start can't go on from what was begun in a rescue folder (D2306).
+pub enum AttemptProblem {
+    /// A start before this one may have changed the world part way, and which journals it was
+    /// applying can't be told, with why: a marker can't be read, two were begun, or a folder holds
+    /// what one writes once it may change the world, the flag or copies, and no marker of its own.
+    HalfDone(String)
+    /// The one begun, in the folder named first, is the level named second's, not this one's: the
+    /// two levels' names make one rescue folder, or it was moved or copied there. Then why, in
+    /// English.
+    OtherLevel(String, String, String)
+}
+
+impl AttemptProblem {
+    /// Why, in English.
+    pub fn why(self) -> String {
+        return match self {
+            AttemptProblem.HalfDone(w) => w.copy(),
+            AttemptProblem.OtherLevel(_, _, w) => w.copy(),
+        }
+    }
+}
+
 /// The restartable recovery a start before this one began in `rescue` and didn't finish, by its
-/// marker: none where there's none. A folder named like an attempt's isn't one unless it holds a
-/// file `ATTEMPT` that reads as a marker of its ID. Why not, where the folder or a marker can't be
-/// read, two attempts were begun, or the one begun is another level's than `level`.
+/// marker: none where there's none. Only a folder named `recovering-<id>`, the ID 32 hex digits, is
+/// looked in, and it isn't an attempt's unless it holds a file `ATTEMPT` that reads as a marker of
+/// its ID. Why not, where the folder or a marker can't be read, two attempts were begun, one began
+/// changing the world with no marker of its own, or the one begun is another level's than `level`.
 pub fn find_attempt(rescue: String, level: String) -> Attempt? ! String {
     let names = try listed(rescue.copy())
-    return try find_attempt_in(rescue, level, names)
+    let found = match find_attempt_in(rescue, level, names) {
+        ok(a) => a,
+        err(p) => {
+            fail p.why()
+        },
+    }
+    return found
 }
 
 // `find_attempt`, among `names`, those in `rescue`.
-fn find_attempt_in(rescue: String, level: String, names: List<String>) -> Attempt? ! String {
+fn find_attempt_in(rescue: String, level: String, names: List<String>) -> Attempt? ! AttemptProblem {
     var found: Attempt? = none
     for name in names {
-        if not name.starts_with(RECOVERING) {
+        if not attempt_named(name.copy()) or name.ends_with(PART) {
             continue
         }
-        let marker = join(join(rescue.copy(), name.copy()), String(ATTEMPT))
+        let folder = join(rescue.copy(), name.copy())
+        let marker = join(folder.copy(), String(ATTEMPT))
+        var bytes = List<u8>()
         match file_kind(marker.copy()) {
-            ok(some(Kind.File)) => {},
-            ok(_) => continue,
+            ok(some(Kind.File)) => {
+                bytes = match read(marker.copy()) {
+                    ok(b) => b,
+                    err(e) => {
+                        fail AttemptProblem.HalfDone("{marker} can't be read: {e}")
+                    },
+                }
+            },
+            ok(_) => {},
             err(e) => {
-                fail "{marker} can't be read: {e}"
+                fail AttemptProblem.HalfDone("{marker} can't be read: {e}")
             },
         }
-        let bytes = match read(marker.copy()) {
-            ok(b) => b,
-            err(e) => {
-                fail "{marker} can't be read: {e}"
-            },
+        let parsed = parse_attempt(bytes)
+        var marked = false
+        if let p = parsed {
+            marked = p.folder() == name
         }
-        let a = parse_attempt(bytes) else continue
-        if a.folder() != name {
+        if not marked {
+            try unmarked_begun(folder, name)
             continue
         }
+        let a = parsed else continue
         if a.level != level {
-            fail "the recovery begun in {name} is the level {a.level}'s, not {level}'s"
+            fail AttemptProblem.OtherLevel(name.copy(), a.level.copy(), "the recovery begun in {name} is the level {a.level}'s, not {level}'s")
         }
         if let f = found {
-            fail "two recoveries were begun, in {f.folder()} and {name}"
+            fail AttemptProblem.HalfDone("two recoveries were begun, in {f.folder()} and {name}")
         }
         found = some(a)
     }
     return found
+}
+
+// Why not to go on, where `folder`, `name` in the rescue folder, named as an attempt's is, holds no
+// marker of its own but the file `CHANGING`, or anything in `replaced/`, which a start writes only
+// once it may change the world: which journals it was applying is lost. A level's rescue folder
+// named like it holds no file `CHANGING`, and a `replaced` only where another level's name goes on
+// with `replaced`, which no start makes by itself.
+fn unmarked_begun(folder: String, name: String) ! AttemptProblem {
+    match file_kind(join(folder.copy(), String(CHANGING))) {
+        ok(some(Kind.File)) => {
+            fail AttemptProblem.HalfDone("{name} holds {CHANGING}, so a start began changing the world, but no marker of its own to say which journals it was applying")
+        },
+        ok(_) => {},
+        err(e) => {
+            fail AttemptProblem.HalfDone("{folder} can't be read: {e}")
+        },
+    }
+    let replaced = join(folder.copy(), String("replaced"))
+    match file_kind(replaced.copy()) {
+        ok(some(Kind.Dir)) => {
+            match list(replaced.copy()) {
+                ok(inside) => {
+                    if not inside.is_empty() {
+                        fail AttemptProblem.HalfDone("{name} holds copies in replaced, so a start began changing the world, but no marker of its own to say which journals it was applying")
+                    }
+                },
+                err(e) => {
+                    fail AttemptProblem.HalfDone("{replaced} can't be listed: {e}")
+                },
+            }
+        },
+        ok(_) => {},
+        err(e) => {
+            fail AttemptProblem.HalfDone("{folder} can't be read: {e}")
+        },
+    }
+}
+
+// None where `dir` holds only what an attempt writes before its first change, as its folder or as it's
+// made or removed (`attempt.bin`, `attempt.bin.part`, `changing.part`, an empty `replaced` or
+// `replaced.part`); otherwise the first thing it holds that isn't, or why it can't be read.
+fn beyond_its_start(dir: String) -> String? {
+    let inside = match walk(dir.copy()) {
+        ok(w) => w,
+        err(e) => return some("{dir} can't be read: {e}"),
+    }
+    // By each one's path in it: `walk` joins as `std.path` does, with `/` on Windows where the
+    // path has both separators, which `join` here never uses there.
+    let files = [String(ATTEMPT), "{ATTEMPT}{PART}", "{CHANGING}{PART}"]
+    let folders = [String("replaced"), "replaced{PART}"]
+    for e in inside {
+        let name_in = if e.path.len() > dir.len() + 1 and e.path.starts_with(dir) { e.path[dir.len() + 1..].copy() } else { e.path.copy() }
+        let known = if e.kind == Kind.File { files.contains(name_in) } else if e.kind == Kind.Dir { folders.contains(name_in) } else { false }
+        if not known {
+            return some(name_in)
+        }
+    }
+    return none
+}
+
+// Whether `name` is named as an attempt's folder is, `recovering-<id>`, or as one is while it's made
+// or removed, `recovering-<id>.part`, the ID 16 bytes in hex.
+fn attempt_named(name: String) -> bool {
+    if not name.starts_with(RECOVERING) {
+        return false
+    }
+    let end = if name.ends_with(PART) { name.len() - PART.len() } else { name.len() }
+    if end < RECOVERING.len() {
+        return false
+    }
+    let id = name[RECOVERING.len()..end].copy()
+    return id.len() == 32 and from_hex(id) != none
 }
 
 // The SHA-256, in hex, of what a recovery writes: each key in `order` and its payload's SHA-256,
@@ -1060,7 +1178,7 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
     // first change left the world as it was, so this start is a first one.
     let names = match listed(rescue.copy()) {
         ok(n) => n,
-        err(e) => return unfinished(rescue, e, loc, mut lines),
+        err(e) => return cant_read(rescue, e, loc, mut lines),
     }
     clear_cut_attempts(rescue.copy(), names)
     var begun: Attempt? = none
@@ -1070,10 +1188,16 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
             match file_kind(join(folder.copy(), String(CHANGING))) {
                 ok(some(_)) => begun = some(a),
                 ok(none) => {
-                    // Moved aside first, so a crash as it's removed leaves only what the next
-                    // start clears.
-                    let aside = "{folder}.part"
-                    if let err(e) = rename(folder.copy(), aside.copy()) {
+                    // Only where it holds what an attempt writes before its first change: copies in
+                    // `replaced/`, or journals moved in, say a start went further and the flag is
+                    // gone.
+                    if let beyond = beyond_its_start(folder.copy()) {
+                        return half_done(rescue, "{a.folder()} holds {beyond}, which a start writes only once it may have changed the world, but not {CHANGING}", loc, mut lines)
+                    }
+                    // Moved aside first, its folder synced, so a crash as it's removed leaves only
+                    // what the next start clears.
+                    let aside = "{folder}{PART}"
+                    if let err(e) = rename_synced(folder.copy(), aside.copy()) {
                         return unfinished(rescue, "{folder} can't be moved to {aside}: {e}", loc, mut lines)
                     }
                     if let err(e) = remove_dir_all(aside.copy()) {
@@ -1084,7 +1208,11 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
             }
         },
         ok(none) => {},
-        err(e) => return half_done(rescue, e, loc, mut lines),
+        err(AttemptProblem.HalfDone(why)) => return half_done(rescue, why, loc, mut lines),
+        err(AttemptProblem.OtherLevel(name, other, why)) => {
+            lines.push(Entry.error(log_rescue_other_level(loc, rescue.copy(), join(rescue.copy(), name), other, level.copy())))
+            return Recovery.Retry(why)
+        },
     }
     let half_applied = begun != none
     // The journals: those the attempt begun applies, each proved to be as it was, where one was
@@ -1099,7 +1227,7 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
     } else {
         match listed_journals(rescue.copy()) {
             ok(j) => journals = j,
-            err(e) => return unfinished(rescue, e, loc, mut lines),
+            err(e) => return cant_read(rescue, e, loc, mut lines),
         }
     }
     var files = List<(u64, String)>()
@@ -1588,7 +1716,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
         failed = plan_files(world, latest, order, mut planned_files)
     }
     if failed == none {
-        failed = plan_records(latest, order, mut folders, mut planned, mut done)
+        failed = plan_records(latest, order, mut folders, mut planned, mut done, loc, mut lines)
     }
     var changes = false
     for p in planned_files {
@@ -1598,7 +1726,19 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
         changes = changes or p.differs
     }
     if failed == none and not changes and not resumed {
-        close_all(mut folders)
+        // Each closed, its last flush checked, as after changes: the journal is let go only once
+        // what it holds is on the disk through each store.
+        var closed: String? = none
+        for f in mut folders {
+            if let why = f.store.close() {
+                if closed == none {
+                    closed = some("the store of {f.folder} can't be closed: {why}")
+                }
+            }
+        }
+        if let why = closed {
+            return unfinished(rescue, why, loc, mut lines)
+        }
         for (_, file) in files {
             forget(file.copy())
         }
@@ -1613,14 +1753,14 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     if failed == none and not resumed {
         // Made beside its place with its marker in it, then moved into it, so the attempt's folder
         // is never there without one.
-        let part = "{recovering}.part"
+        let part = "{recovering}{PART}"
         stores.before_change()
         if let err(e) = make_dir(part.copy()) {
             failed = some("{part} can't be made: {e}")
         }
         if failed == none {
             stores.before_change()
-            failed = write_synced(join(part.copy(), String(ATTEMPT)), attempt.bytes())
+            failed = write_synced(join(part.copy(), String(ATTEMPT)), attempt.bytes(), PART)
         }
         if failed == none {
             stores.before_change()
@@ -1631,11 +1771,14 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     }
     if failed == none {
         stores.before_change()
-        failed = make_dirs_synced(recovering.copy(), String("replaced"))
+        failed = make_dirs_synced(recovering.copy(), String("replaced"), PART)
     }
-    if failed == none and not resumed {
+    // On a resumed attempt too, over the one there: the rename that put it there may have failed
+    // after the move, before its folder was synced, so it's synced again before anything changes,
+    // and `replaced/` with it.
+    if failed == none {
         stores.before_change()
-        failed = write_synced(join(recovering.copy(), String(CHANGING)), List<u8>())
+        failed = write_synced(join(recovering.copy(), String(CHANGING)), List<u8>(), PART)
     }
     // The files, each that differs from its record written, what it held copied first.
     if failed == none {
@@ -1792,8 +1935,9 @@ fn plan_files(world: String, latest: Map<String, Latest>, order: List<String>, o
 
 // Each chunk and entity chunk the journal writes, in `order`, as `latest` has it and as its store
 // in `folders` holds it now, the chunks and entity chunks counted in `done`, and those saved
-// after the journal's record of them: none, or why one can't be read.
-fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut List<FolderStore>, out: mut List<PlannedRecord>, done: mut Applied) -> String? {
+// after the journal's record of them, each the store can't read told of in `lines`: none, or why
+// one can't be planned.
+fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut List<FolderStore>, out: mut List<PlannedRecord>, done: mut Applied, loc: Locale, lines: mut List<Entry>) -> String? {
     for key in order {
         let target = target_of(key) else continue
         var folder = String()
@@ -1835,15 +1979,18 @@ fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut L
             }
             bytes = some(payload.copy())
         }
-        // What the store holds now; one that doesn't read is written over, nothing of it kept.
+        // What the store holds now. One that doesn't read is written over, as one that reads is,
+        // nothing of it kept, and the log says so: the journal's record is what the world had at
+        // its last batch, as a newer chunk is put back to it, and a start that waited for it to
+        // read would never start a world whose store a crash left a record torn in.
         var old: List<u8>? = none
-        var unreadable = false
+        var unreadable: String? = none
         match folders[at].store.read_chunk(pos, mut ignored) {
             ChunkRead.Absent => {},
             ChunkRead.Stored(s) => {
                 match unpack(pos, s.copy(), mut ignored) {
                     ok(some(n)) => old = some(n),
-                    _ => unreadable = true,
+                    _ => unreadable = some(String("what it holds doesn't unpack")),
                 }
                 if chunk {
                     let journaled = match chunk_root(pos, payload) {
@@ -1862,14 +2009,17 @@ fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut L
                     }
                 }
             },
-            ChunkRead.Failed(_) => unreadable = true,
+            ChunkRead.Failed(e) => unreadable = some(e.message.copy()),
+        }
+        if let why = unreadable {
+            lines.push(Entry.warn(log_rescue_unread(loc, key.copy(), why.copy())))
         }
         let differs = match nbt {
             some(n) => match old {
                 some(o) => o != n,
                 none => true,
             },
-            none => old != none or unreadable,
+            none => old != none or unreadable != none,
         }
         if chunk {
             done.chunks += 1
@@ -1955,25 +2105,26 @@ fn close_all(folders: mut List<FolderStore>) {
 // `bytes`, what `key` held before a restartable recovery changed it, kept as `key` in `replaced`,
 // unless a recovery before this one kept it already: that one is what it held before any, and
 // what's there now may be what that one wrote. Written beside it, then moved into place, so a
-// crash never leaves half a copy: why not, if it can't be.
+// crash never leaves half a copy: why not, if it can't be. Beside it as `<name>#part`, as a key
+// such as `data/x.dat.part/y.dat` beside `data/x.dat` may name `<name>.part` itself.
 fn keep_once(replaced: String, key: String, bytes: List<u8>) -> String? {
     let to = join(replaced.copy(), key.copy())
     if exists(to.copy()) {
         return none
     }
     if let slash = key.find_last("/") {
-        if let e = make_dirs_synced(replaced.copy(), key[..slash].copy()) {
+        if let e = make_dirs_synced(replaced.copy(), key[..slash].copy(), KEPT_PART) {
             return some(e)
         }
     }
-    return write_synced(to, bytes)
+    return write_synced(to, bytes, KEPT_PART)
 }
 
-// `bytes` written to `file`: beside it as `<file>.part`, synced, then moved into place with its
+// `bytes` written to `file`: beside it as `<file><temp>`, synced, then moved into place with its
 // folder synced, so a crash leaves the old file or the new one, and the new one's on the disk once
 // this returns. Why not, if it can't be.
-fn write_synced(file: String, bytes: List<u8>) -> String? {
-    let part = "{file}.part"
+fn write_synced(file: String, bytes: List<u8>, temp: str) -> String? {
+    let part = "{file}{temp}"
     // One a cut-off attempt left may be longer than these bytes, which `write_parts` writes over
     // without cutting it short.
     if exists(part.copy()) {
@@ -1991,10 +2142,10 @@ fn write_synced(file: String, bytes: List<u8>) -> String? {
 }
 
 // The folders `rel` names, `/` between them, made in `base` where they're missing: each beside its
-// place as `<name>.part`, then moved into it, which syncs the folder it's in, so it's on the disk
+// place as `<name><temp>`, then moved into it, which syncs the folder it's in, so it's on the disk
 // before anything's written in it. Calx syncs no folder by itself yet (CLX-678). Why not, if it
 // can't be.
-fn make_dirs_synced(base: String, rel: String) -> String? {
+fn make_dirs_synced(base: String, rel: String, temp: str) -> String? {
     var at = base.copy()
     for name in rel.split("/") {
         if name.is_empty() {
@@ -2002,12 +2153,13 @@ fn make_dirs_synced(base: String, rel: String) -> String? {
         }
         let dir = join(at.copy(), name.copy())
         if not is_dir(dir.copy()) {
-            let part = "{dir}.part"
-            // One a cut-off attempt left, empty or not, is this recovery's own.
+            let part = "{dir}{temp}"
+            // One a cut-off attempt left is this recovery's own, and empty, as nothing's put in one
+            // till it's moved into place; one that isn't is left as it is, and this fails.
             match file_kind(part.copy()) {
                 ok(none) => {},
                 ok(some(Kind.Dir)) => {
-                    if let err(e) = remove_dir_all(part.copy()) {
+                    if let err(e) = remove_dir(part.copy()) {
                         return some("{part} can't be removed: {e}")
                     }
                 },
@@ -2036,31 +2188,11 @@ fn make_dirs_synced(base: String, rel: String) -> String? {
 // it as it is.
 fn clear_cut_attempts(rescue: String, names: List<String>) {
     for name in names {
-        if not name.starts_with(RECOVERING) or not name.ends_with(".part") {
-            continue
-        }
-        let id = name[RECOVERING.len()..name.len() - 5].copy()
-        if id.len() != 32 or from_hex(id) == none {
+        if not name.ends_with(PART) or not attempt_named(name.copy()) {
             continue
         }
         let dir = join(rescue.copy(), name.copy())
-        let inside = match walk(dir.copy()) {
-            ok(w) => w,
-            err(_) => continue,
-        }
-        // By each one's path in it: `walk` joins as `std.path` does, with `/` on Windows where
-        // the path has both separators, which `join` here never uses there.
-        let files = [String(ATTEMPT), "{ATTEMPT}.part", "{CHANGING}.part"]
-        let folders = [String("replaced"), String("replaced.part")]
-        var only_its_own = true
-        for e in inside {
-            let name_in = if e.path.len() > dir.len() + 1 and e.path.starts_with(dir) { e.path[dir.len() + 1..].copy() } else { String() }
-            let known = if e.kind == Kind.File { files.contains(name_in) } else if e.kind == Kind.Dir { folders.contains(name_in) } else { false }
-            if not known {
-                only_its_own = false
-            }
-        }
-        if only_its_own {
+        if beyond_its_start(dir.copy()) == none {
             forget_dir(dir)
         }
     }
@@ -2135,6 +2267,13 @@ fn attempt_journals(rescue: String, a: Attempt, missing: mut List<String>) -> Li
 // A recovery that couldn't be applied in full, for `why`: the line saying so, and a retry.
 fn unfinished(rescue: String, why: own String, loc: Locale, lines: mut List<Entry>) -> Recovery {
     lines.push(Entry.error(log_rescue_unfinished(loc, rescue, why.copy())))
+    return Recovery.Retry(why)
+}
+
+// The rescue folder can't be listed or read, `why`: the server doesn't start, so a journal in it is
+// never taken for gone, whatever keeps the world.
+fn cant_read(rescue: String, why: own String, loc: Locale, lines: mut List<Entry>) -> Recovery {
+    lines.push(Entry.error(log_rescue_unreadable(loc, rescue, why.copy())))
     return Recovery.Retry(why)
 }
 
