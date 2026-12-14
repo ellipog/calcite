@@ -240,6 +240,75 @@ impl Records {
     }
 }
 
+/// Shared scratch buffer for client socket reads with hysteresis before releasing an oversized
+/// backing allocation.
+pub struct ScratchBuf {
+    pub buf: List<u8> = List<u8>()
+    quiet: u32 = 0
+    last_large: Instant? = none
+}
+
+impl ScratchBuf {
+    pub fn new() -> ScratchBuf {
+        return ScratchBuf()
+    }
+
+    pub fn capacity(self) -> usize {
+        return self.buf.capacity()
+    }
+
+    /// Clears `buf` after one read, releasing an oversized backing allocation once
+    /// `RECORDS_SHRINK_DRAINS` small reads or `RECORDS_SHRINK_MS` quiet time has elapsed.
+    /// Returns whether an oversized allocation was released.
+    pub fn finish_read(mut self) -> bool {
+        let used = self.buf.len()
+        if self.buf.capacity() > RECORDS_KEEP_CAP {
+            if used > RECORDS_KEEP_CAP {
+                self.buf.clear()
+                self.quiet = 0
+                self.last_large = some(unsafe { Instant.now() })
+                return false
+            }
+            self.quiet += 1
+            let stale = match self.last_large {
+                some(at) => ms_since(at) >= RECORDS_SHRINK_MS,
+                none => true,
+            }
+            if self.quiet >= RECORDS_SHRINK_DRAINS or stale {
+                self.buf = List<u8>()
+                self.quiet = 0
+                self.last_large = none
+                return true
+            }
+            self.buf.clear()
+            return false
+        }
+        self.buf.clear()
+        self.quiet = 0
+        self.last_large = none
+        return false
+    }
+
+    /// Releases an oversized backing buffer once `RECORDS_SHRINK_MS` has elapsed since its last
+    /// large read, returning whether it was released.
+    pub fn shrink_if_idle(mut self, now: Instant) -> bool {
+        if self.buf.capacity() <= RECORDS_KEEP_CAP {
+            return false
+        }
+        let stale = match self.last_large {
+            some(at) => now.nanos_since(at) / 1000000 >= RECORDS_SHRINK_MS,
+            none => true,
+        }
+        if not stale {
+            return false
+        }
+        self.buf = List<u8>()
+        self.quiet = 0
+        self.last_large = none
+        return true
+    }
+}
+
 /// What a batch of a gated connection's steps encodes to: the bytes, with each run of frames in
 /// `Data` records and the other records between them, in order. For a connection that isn't
 /// gated, the bytes alone.
@@ -714,9 +783,7 @@ pub struct Proxy {
     // The next keep-alive challenge.
     challenge: i64 = 1
     // Shared scratch buffer for client socket reads and its shrink-hysteresis state.
-    read_buf: List<u8> = List<u8>()
-    read_quiet: u32 = 0
-    read_last_large: Instant? = none
+    read_buf: ScratchBuf = ScratchBuf()
     // Whether any local server connection may currently hold an oversized `Records` buffer,
     // and when `tick()` last scanned them for time-based shrink.
     has_oversized_records: bool = false
@@ -864,70 +931,52 @@ impl Proxy {
         self.gated[slot] = some(g)
     }
 
+    /// Current backing capacity of the shared client socket read buffer.
+    pub fn read_buf_capacity(self) -> usize {
+        return self.read_buf.capacity()
+    }
+
     // Keeps an oversized scratch read buffer while large reads keep arriving, releasing it once
     // `RECORDS_SHRINK_DRAINS` small reads or `RECORDS_SHRINK_MS` quiet time has elapsed.
     fn trim_read_buf(mut self) {
-        let used = self.read_buf.len()
-        if self.read_buf.capacity() > RECORDS_KEEP_CAP {
-            if used > RECORDS_KEEP_CAP {
-                self.read_buf.clear()
-                self.read_quiet = 0
-                self.read_last_large = some(unsafe { Instant.now() })
-            } else {
-                self.read_quiet += 1
-                let stale = match self.read_last_large {
-                    some(at) => ms_since(at) >= RECORDS_SHRINK_MS,
-                    none => true,
-                }
-                if self.read_quiet >= RECORDS_SHRINK_DRAINS or stale {
-                    self.large_burst = true
-                    self.read_buf = List<u8>()
-                    self.read_quiet = 0
-                    self.read_last_large = none
-                } else {
-                    self.read_buf.clear()
-                }
-            }
-        } else {
-            self.read_buf.clear()
-            self.read_quiet = 0
-            self.read_last_large = none
+        if self.read_buf.finish_read() {
+            self.large_burst = true
         }
     }
 
     // What the client sent: to the server, or kept for one, and read in the gate's copy.
     fn from_client(mut self, c: Conn) {
-        self.read_buf.clear()
+        self.read_buf.buf.clear()
         let net = self.net
-        _ = net.read(c, mut self.read_buf)
+        _ = net.read(c, mut self.read_buf.buf)
         let slot = c.slot()
         var g = self.gated[slot].take() else {
             self.trim_read_buf()
             return
         }
-        g.inbound.push(self.read_buf)
+        g.inbound.push(self.read_buf.buf)
         match g.stage {
             Stage.Bound => {
                 if let s = g.server {
-                    net.write(s, self.read_buf)
+                    net.write(s, self.read_buf.buf)
                 }
                 if not g.answered and g.replayable {
-                    if g.given.len() + self.read_buf.len() > MOST_GIVEN {
+                    if g.given.len() + self.read_buf.buf.len() > MOST_GIVEN {
                         g.replayable = false
                         g.given = List<u8>()
                     } else {
-                        g.given.extend(self.read_buf)
+                        g.given.extend(self.read_buf.buf)
                     }
                 }
             },
             Stage.Waiting => {
-                g.waiting.extend(self.read_buf)
+                g.waiting.extend(self.read_buf.buf)
                 // The server list's status, answered here while no server's up.
                 if not self.up and g.inbound.state == State.Status {
                     g.stage = Stage.Answering
                 }
             },
-            Stage.Resuming => g.waiting.extend(self.read_buf),
+            Stage.Resuming => g.waiting.extend(self.read_buf.buf),
             _ => {},
         }
         self.gated[slot] = some(g)
@@ -1474,17 +1523,8 @@ impl Proxy {
                     }
                     self.has_oversized_records = any_left
                 }
-                if self.read_buf.capacity() > RECORDS_KEEP_CAP {
-                    let stale = match self.read_last_large {
-                        some(at) => now.nanos_since(at) / 1000000 >= RECORDS_SHRINK_MS,
-                        none => true,
-                    }
-                    if stale {
-                        self.read_buf = List<u8>()
-                        self.read_quiet = 0
-                        self.read_last_large = none
-                        self.large_burst = true
-                    }
+                if self.read_buf.shrink_if_idle(now) {
+                    self.large_burst = true
                 }
             }
         }
@@ -1553,9 +1593,7 @@ impl Proxy {
     pub fn forget_all(mut self) {
         self.gated = List<Gated?>()
         self.locals = List<(Conn, u32?, Records)?>()
-        self.read_buf = List<u8>()
-        self.read_quiet = 0
-        self.read_last_large = none
+        self.read_buf = ScratchBuf.new()
         self.has_oversized_records = false
         self.last_shrink_check = none
         self.large_burst = false

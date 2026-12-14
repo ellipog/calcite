@@ -19,10 +19,12 @@ import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, Serv
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
 import chat.component.{Component}
-import server.proxy.{CIPHER, DATA, DATA_SPLIT, Enveloped, Inbound, MOST_RECORD, Offer, Outbound, PHASE, PROFILE, Proxy, RECORDS_KEEP_CAP, RECORDS_SHRINK_DRAINS, Records, Resume, THRESHOLD, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, threshold_body}
+import server.proxy.{CIPHER, DATA, DATA_SPLIT, Enveloped, Inbound, MOST_RECORD, Offer, Outbound, PHASE, PROFILE, Proxy, RECORDS_KEEP_CAP, RECORDS_SHRINK_DRAINS, RECORDS_SHRINK_MS, Records, Resume, ScratchBuf, THRESHOLD, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, threshold_body}
+import server.supervisor.{ALLOC_CLOSE_MS, ALLOC_IDLE_MS, TrimAction, TrimDispatcher, TrimSchedule}
 import std.bytes.{put_u32_be}
 import std.crypto.{random_bytes}
 import std.net.{Conn, Event, Net}
+import std.thread.{sleep}
 import std.time.{Instant}
 
 fn check(got: String, want: String, what: String) {
@@ -773,7 +775,9 @@ fn bytes_across_shrink_and_handoff() {
         }
     }
 
-    // 2. Client -> server large burst (> RECORDS_KEEP_CAP on the wire), then small packet after.
+    // 2. Client -> server large burst (> RECORDS_KEEP_CAP on the wire), then RECORDS_SHRINK_DRAINS
+    //    distinct small packets so an oversized read_buf is released by quiet reads, verifying
+    //    exact byte parity across every packet.
     var c2s_want = List<List<u8>>()
     var c2s_wire = List<u8>()
     for i in 0..3200 {
@@ -791,24 +795,68 @@ fn bytes_across_shrink_and_handoff() {
         run.pump(10)
         server.take(other, State.Play)
     }
-    let c2s_tail = packet_bytes(ServerboundKeepAlive { challenge: 999999 }, State.Play)
-    c2s_want.push(c2s_tail.copy())
-    run.send(c2s_tail)
-    other.flush()
-    let c2s_tail_deadline = unsafe { Instant.now() }
-    while server.read_bodies.len() < c2s_want.len() and unsafe { Instant.now() }.nanos_since(c2s_tail_deadline) / 1000000 < 5000 {
-        run.pump(10)
-        server.take(other, State.Play)
-    }
-    // Single-read chunk size varies by OS socket buffer (e.g. Windows IOCP reads <= 16 KiB per
-    // poll), so clear any burst flag without assuming one recv() exceeded RECORDS_KEEP_CAP.
+    let c2s_oversized = run.gate.read_buf_capacity() > RECORDS_KEEP_CAP
     _ = run.gate.take_large_burst()
+    for i in 0u32..RECORDS_SHRINK_DRAINS + 1 {
+        let c2s_small = packet_bytes(ServerboundKeepAlive { challenge: i64(900000 + i) }, State.Play)
+        c2s_want.push(c2s_small.copy())
+        run.send(c2s_small)
+        other.flush()
+        let small_deadline = unsafe { Instant.now() }
+        while server.read_bodies.len() < c2s_want.len() and unsafe { Instant.now() }.nanos_since(small_deadline) / 1000000 < 2000 {
+            run.pump(5)
+            server.take(other, State.Play)
+        }
+    }
+    let c2s_released = run.gate.take_large_burst()
+    if c2s_oversized {
+        check("{c2s_released} {run.gate.read_buf_capacity() <= RECORDS_KEEP_CAP}", "true true", "c2s oversized read_buf released after quiet reads")
+    }
     check("{server.read_bodies.len()}", "{c2s_want.len()}", "c2s packet count across burst")
     for i in 0..c2s_want.len() {
         if server.read_bodies[i] != c2s_want[i] {
             panic("c2s packet {i} differed across read_buf shrink")
         }
     }
+
+    // 2b. Idle tick shrink: a drained oversized s2c Records buffer is released by Proxy.tick()
+    //     after RECORDS_SHRINK_MS with no further traffic, while an incomplete oversized record
+    //     is preserved across an idle tick and completes with exact byte parity.
+    run.got_bodies.clear()
+    _ = run.gate.take_large_burst()
+    let idle_big = packet_bytes(ClientboundSystemChat { content: Component.literal(incompressible_text(28000, 505)), overlay: false }, State.Play)
+    server.data(other, idle_big.copy())
+    other.flush()
+    let idle_got_deadline = unsafe { Instant.now() }
+    while run.got_bodies.len() < 1 and unsafe { Instant.now() }.nanos_since(idle_got_deadline) / 1000000 < 2000 {
+        run.pump(5)
+    }
+    check("{run.got_bodies.len() == 1 and run.got_bodies[0] == idle_big} {run.gate.take_large_burst()}", "true false", "idle big record delivered and kept while fresh")
+    // Start a partial oversized record on the local stream: an idle tick past RECORDS_SHRINK_MS
+    // must NOT drop it.
+    let split_idle = packet_bytes(ClientboundSystemChat { content: Component.literal(incompressible_text(28000, 606)), overlay: false }, State.Play)
+    var split_env = Enveloped.new(true)
+    split_env.frames(server.encoder.encode(split_idle.copy())!)
+    let split_wire = split_env.finish()
+    let split_half = split_wire.len() / 2
+    other.write(conn, split_wire[..split_half])
+    other.flush()
+    run.pump(50)
+    unsafe { sleep((RECORDS_SHRINK_MS + 100) * 1000000) }
+    run.gate.tick()
+    check("{run.gate.take_large_burst()}", "false", "idle tick preserves incomplete oversized record")
+    other.write(conn, split_wire[split_half..])
+    other.flush()
+    let split_done_deadline = unsafe { Instant.now() }
+    while run.got_bodies.len() < 2 and unsafe { Instant.now() }.nanos_since(split_done_deadline) / 1000000 < 2000 {
+        run.pump(5)
+    }
+    check("{run.got_bodies.len() == 2 and run.got_bodies[1] == split_idle}", "true", "incomplete oversized record completed after idle tick")
+    // Now drained with no further traffic: waiting RECORDS_SHRINK_MS and ticking must release it.
+    _ = run.gate.take_large_burst()
+    unsafe { sleep((RECORDS_SHRINK_MS + 100) * 1000000) }
+    run.gate.tick()
+    check("{run.gate.take_large_burst()}", "true", "idle tick releases drained oversized Records without further traffic")
 
     // 3. Hot-restart codec handoff over the live local socket: split frames in both directions,
     //    then another large (> RECORDS_KEEP_CAP) s2c burst + c2s packet after handoff.
@@ -909,9 +957,105 @@ fn bytes_across_shrink_and_handoff() {
     other.close(client)
 }
 
+fn scratch_buf_shrink() {
+    var s = ScratchBuf.new()
+    // 1. Small read never shrinks/triggers release.
+    s.buf.extend(patterned_bytes(1024, 1))
+    check("{s.finish_read()} {s.buf.len()} {s.capacity() <= RECORDS_KEEP_CAP}", "false 0 true", "small scratch read retained")
+
+    // 2. Oversized read is retained across quiet reads below RECORDS_SHRINK_DRAINS, then released
+    //    on the RECORDS_SHRINK_DRAINS-th quiet read.
+    s.buf.extend(patterned_bytes(RECORDS_KEEP_CAP * 2, 2))
+    check("{s.finish_read()} {s.capacity() > RECORDS_KEEP_CAP}", "false true", "large scratch read retained by hysteresis")
+    let retained = s.capacity()
+    check("{s.shrink_if_idle(unsafe { Instant.now() })}", "false", "fresh scratch buffer kept by shrink_if_idle")
+    for i in 0u32..RECORDS_SHRINK_DRAINS {
+        s.buf.extend(patterned_bytes(128, u8.wrap(i + 3)))
+        let released = s.finish_read()
+        if i + 1 < RECORDS_SHRINK_DRAINS {
+            check("{released} {s.capacity()}", "false {retained}", "scratch retained before quiet read {RECORDS_SHRINK_DRAINS}")
+        } else {
+            check("{released} {s.capacity()}", "true 0", "scratch released on quiet read {RECORDS_SHRINK_DRAINS}")
+        }
+    }
+
+    // 3. Idle time-based shrink releases an oversized scratch buffer after RECORDS_SHRINK_MS
+    //    with no further reads, and Records.shrink_if_idle preserves partial data before releasing
+    //    once drained and stale.
+    s.buf.extend(patterned_bytes(RECORDS_KEEP_CAP * 2, 9))
+    check("{s.finish_read()}", "false", "second large scratch read retained")
+    var rec = Records.new()
+    let big_body = patterned_bytes(RECORDS_KEEP_CAP * 2, 13)
+    let big_wire = record(DATA, big_body)
+    rec.push(big_wire[..RECORDS_KEEP_CAP + 128])
+    check("{rec.next()! == none}", "true", "partial record waits")
+    unsafe { sleep((RECORDS_SHRINK_MS + 100) * 1000000) }
+    let now = unsafe { Instant.now() }
+    check("{s.shrink_if_idle(now)} {s.capacity()}", "true 0", "idle scratch released after RECORDS_SHRINK_MS")
+    check("{rec.shrink_if_idle(now)} {rec.waiting()}", "false {RECORDS_KEEP_CAP + 128}", "idle shrink preserves partial record")
+    rec.push(big_wire[RECORDS_KEEP_CAP + 128..])
+    let (k, b) = rec.next()!!
+    check("{k} {b == big_body} {rec.capacity() > RECORDS_KEEP_CAP}", "{DATA} true true", "partial record completes after idle check")
+    unsafe { sleep((RECORDS_SHRINK_MS + 100) * 1000000) }
+    check("{rec.shrink_if_idle(unsafe { Instant.now() })} {rec.capacity()}", "true 0", "drained oversized record released by shrink_if_idle")
+}
+
+fn supervisor_trim_schedule_and_worker() {
+    var sched = TrimSchedule.new()
+    // 1. Clean idle loop does nothing.
+    check("{sched.step(0, false, false, false, false)}", "{TrimAction.None}", "clean idle does not trim")
+
+    // 2. Large burst waits for ALLOC_IDLE_MS quiet window, then schedules one Async trim.
+    check("{sched.step(100, true, false, true, true)}", "{TrimAction.None}", "burst does not trim immediately")
+    check("{sched.step(100 + ALLOC_IDLE_MS - 1, false, false, false, true)}", "{TrimAction.None}", "burst waits full ALLOC_IDLE_MS")
+    check("{sched.step(100 + ALLOC_IDLE_MS, false, false, false, true)}", "{TrimAction.Async}", "burst schedules Async trim after quiet window")
+    check("{sched.step(100 + ALLOC_IDLE_MS + 50, false, false, false, true)}", "{TrimAction.None}", "no repeat trim once clean")
+
+    // 3. Partial close (connections remain) respects ALLOC_IDLE_MS rate limit from previous trim,
+    //    and once past ALLOC_IDLE_MS settles after ALLOC_CLOSE_MS.
+    let t_close = 100 + ALLOC_IDLE_MS + 100
+    check("{sched.step(t_close, false, true, false, true)}", "{TrimAction.None}", "partial close does not trim synchronously")
+    check("{sched.step(t_close + ALLOC_CLOSE_MS, false, false, false, true)}", "{TrimAction.None}", "partial close rate-limited by last_trim")
+    check("{sched.step(100 + ALLOC_IDLE_MS * 2, false, false, false, true)}", "{TrimAction.Async}", "partial close dispatches Async once rate limit passes")
+
+    // 4. Recent burst suppresses partial-close trim until ALLOC_IDLE_MS passes.
+    let t_both = 20000u64
+    check("{sched.step(t_both, true, true, true, true)}", "{TrimAction.None}", "burst + partial close waits")
+    check("{sched.step(t_both + ALLOC_CLOSE_MS, false, false, false, true)}", "{TrimAction.None}", "burst suppresses close_settled")
+    check("{sched.step(t_both + ALLOC_IDLE_MS, false, false, false, true)}", "{TrimAction.Async}", "burst + partial close trims at ALLOC_IDLE_MS")
+
+    // 5. Final close (no connections remain) trims synchronously at once and clears dirty state.
+    let t_final = 30000u64
+    check("{sched.step(t_final, true, false, true, true)}", "{TrimAction.None}", "activity before final close")
+    check("{sched.step(t_final + 10, false, true, false, false)}", "{TrimAction.Sync}", "final close trims synchronously")
+    check("{sched.step(t_final + ALLOC_IDLE_MS + 100, false, false, false, false)}", "{TrimAction.None}", "final close cleared dirty state")
+
+    // 6. Idle gate activity without burst/close trims after ALLOC_IDLE_MS once inactive.
+    let t_act = 40000u64
+    check("{sched.step(t_act, true, false, false, true)}", "{TrimAction.None}", "active gate does not trim")
+    check("{sched.step(t_act + ALLOC_IDLE_MS, true, false, false, true)}", "{TrimAction.None}", "still active gate does not trim")
+    check("{sched.step(t_act + ALLOC_IDLE_MS * 2, false, false, false, true)}", "{TrimAction.Async}", "idle gate trims after ALLOC_IDLE_MS")
+
+    // 7. TrimDispatcher: idle stop with no requests is a no-op; burst of requests coalesces
+    //    and stop() joins cleanly without hanging.
+    var unused = TrimDispatcher.new()
+    check("{unused.stop()}", "0", "unused dispatcher stop returns 0")
+    var disp = TrimDispatcher.new()
+    for _ in 0..8 {
+        disp.request()
+    }
+    let ran = disp.stop()
+    if ran > 8 {
+        panic("unexpected trim count: {ran}")
+    }
+    check("{disp.stop()}", "0", "second stop is a no-op")
+}
+
 pub fn main() {
     records()
     records_shrink()
+    scratch_buf_shrink()
+    supervisor_trim_schedule_and_worker()
     inbound()
     outbound()
     lines()

@@ -88,21 +88,96 @@ const MOST_PARKED: usize = 64
 
 /// Quiet window before the supervisor trims freed allocator pages after a large gate burst or
 /// idle gate activity, and after partial connection closes, in ms.
-const ALLOC_IDLE_MS: u64 = 2000
-const ALLOC_CLOSE_MS: u64 = 500
+pub const ALLOC_IDLE_MS: u64 = 2000
+pub const ALLOC_CLOSE_MS: u64 = 500
 
 extern "C" fn cx_alloc_idle()
+
+/// What allocator-trim step `TrimSchedule.step` selects for one poll iteration.
+pub enum TrimAction {
+    None
+    Sync
+    Async
+}
+
+/// Tracks quiet windows and rate-limiting for supervisor allocator trims after proxy bursts,
+/// partial closes, final close, and idle activity.
+pub struct TrimSchedule {
+    alloc_dirty: bool = false
+    last_gate_ms: u64? = none
+    last_burst_ms: u64? = none
+    last_close_ms: u64? = none
+    last_trim_ms: u64? = none
+}
+
+impl TrimSchedule {
+    pub fn new() -> TrimSchedule {
+        return TrimSchedule()
+    }
+
+    pub fn step(mut self, now_ms: u64, active: bool, closed: bool, burst: bool, has_connections: bool) -> TrimAction {
+        if active or closed or burst {
+            self.alloc_dirty = true
+            if active {
+                self.last_gate_ms = some(now_ms)
+            }
+            if burst {
+                self.last_burst_ms = some(now_ms)
+            }
+            if closed {
+                self.last_close_ms = some(now_ms)
+            }
+        }
+        if closed and not has_connections {
+            self.alloc_dirty = false
+            self.last_burst_ms = none
+            self.last_close_ms = none
+            self.last_trim_ms = some(now_ms)
+            return TrimAction.Sync
+        }
+        if not self.alloc_dirty {
+            return TrimAction.None
+        }
+        let burst_quiet = match self.last_burst_ms {
+            some(at) => now_ms >= at and now_ms - at >= ALLOC_IDLE_MS,
+            none => true,
+        }
+        let close_settled = match self.last_close_ms {
+            some(at) => now_ms >= at and now_ms - at >= ALLOC_CLOSE_MS,
+            none => false,
+        }
+        let gate_idle = not active and match self.last_gate_ms {
+            some(at) => now_ms >= at and now_ms - at >= ALLOC_IDLE_MS,
+            none => true,
+        }
+        let trim_ready = match self.last_trim_ms {
+            some(at) => now_ms >= at and now_ms - at >= ALLOC_IDLE_MS,
+            none => true,
+        }
+        if trim_ready and burst_quiet and (self.last_burst_ms != none or close_settled or gate_idle) {
+            self.alloc_dirty = false
+            self.last_burst_ms = none
+            self.last_close_ms = none
+            self.last_trim_ms = some(now_ms)
+            return TrimAction.Async
+        }
+        return TrimAction.None
+    }
+}
 
 // Runs `cx_alloc_idle()` off the supervisor's packet-forwarding loop while connections remain
 // open so OS `munmap`/TLB-shootdown latency (measured up to 6-8 ms at 100 connections) cannot
 // stall client forwarding. Coalesces back-to-back trim requests; `false` stops the worker.
 struct TrimWorker {
     rx: Receiver<bool>
+    done: Sender<u32>? = none
 }
 
 impl Task for TrimWorker {
     fn run(own self) {
         var rx = self.rx
+        var done = self.done
+        var ran: u32 = 0
         while let req = rx.wait() {
             var keep = req
             while let more = rx.next() {
@@ -114,7 +189,58 @@ impl Task for TrimWorker {
                 break
             }
             unsafe { cx_alloc_idle() }
+            ran += 1
         }
+        if let tx = done.take() {
+            var s = tx
+            s.send(ran)
+        }
+    }
+}
+
+/// Lazy-spawned background allocator trim dispatcher with request coalescing and clean join.
+pub struct TrimDispatcher {
+    tx: Sender<bool>? = none
+    thread: Thread? = none
+    done_rx: Receiver<u32>? = none
+}
+
+impl TrimDispatcher {
+    pub fn new() -> TrimDispatcher {
+        return TrimDispatcher()
+    }
+
+    /// Requests one coalesced background `cx_alloc_idle()`, spawning the worker lazily on first use.
+    pub fn request(mut self) {
+        if self.tx == none {
+            let inbox = Receiver<bool>()
+            let done = Receiver<u32>()
+            let done_tx = done.sender()
+            self.tx = some(inbox.sender())
+            self.done_rx = some(done)
+            self.thread = some(unsafe { Thread.spawn(TrimWorker { rx: inbox, done: some(done_tx) }) })
+        }
+        if let tx = self.tx.take() {
+            var s = tx
+            s.send(true)
+            self.tx = some(s)
+        }
+    }
+
+    /// Signals the worker to stop, joins it, and returns how many trims it executed.
+    pub fn stop(mut self) -> u32 {
+        if let tx = self.tx.take() {
+            var s = tx
+            s.send(false)
+        }
+        if let worker = self.thread.take() {
+            worker.join()
+        }
+        if let rx = self.done_rx.take() {
+            var r = rx
+            return r.next() ?? 0
+        }
+        return 0
     }
 }
 
@@ -443,13 +569,9 @@ impl Supervisor {
     // keeps what it says and writes, reaps, and guards against a hang.
     fn watch(mut self) {
         var events = List<Event>()
-        var alloc_dirty = false
-        var last_gate: Instant? = none
-        var last_burst: Instant? = none
-        var last_close: Instant? = none
-        var last_trim: Instant? = none
-        var trim_tx: Sender<bool>? = none
-        var trim_thread: Thread? = none
+        let watch_began = unsafe { Instant.now() }
+        var trim_sched = TrimSchedule.new()
+        var trim_disp = TrimDispatcher.new()
         loop {
             self.net.poll(250, mut events)
             var ended = false
@@ -486,58 +608,11 @@ impl Supervisor {
             }
             self.gate_tick()
             let burst = self.gate_take_large_burst()
-            if gate_active or gate_closed or burst {
-                let now = unsafe { Instant.now() }
-                alloc_dirty = true
-                if gate_active {
-                    last_gate = some(now)
-                }
-                if burst {
-                    last_burst = some(now)
-                }
-                if gate_closed {
-                    last_close = some(now)
-                }
-            }
-            if gate_closed and not self.gate_has_connections() {
-                unsafe { cx_alloc_idle() }
-                alloc_dirty = false
-                last_burst = none
-                last_close = none
-                last_trim = some(unsafe { Instant.now() })
-            } else if alloc_dirty {
-                let burst_quiet = match last_burst {
-                    some(at) => ms_since(at) >= ALLOC_IDLE_MS,
-                    none => true,
-                }
-                let close_settled = match last_close {
-                    some(at) => ms_since(at) >= ALLOC_CLOSE_MS,
-                    none => false,
-                }
-                let gate_idle = not gate_active and match last_gate {
-                    some(at) => ms_since(at) >= ALLOC_IDLE_MS,
-                    none => true,
-                }
-                let trim_ready = match last_trim {
-                    some(at) => ms_since(at) >= ALLOC_IDLE_MS,
-                    none => true,
-                }
-                if trim_ready and burst_quiet and (last_burst != none or close_settled or gate_idle) {
-                    if trim_tx == none {
-                        let inbox = Receiver<bool>()
-                        trim_tx = some(inbox.sender())
-                        trim_thread = some(unsafe { Thread.spawn(TrimWorker { rx: inbox }) })
-                    }
-                    if let tx = trim_tx.take() {
-                        var s = tx
-                        s.send(true)
-                        trim_tx = some(s)
-                    }
-                    alloc_dirty = false
-                    last_burst = none
-                    last_close = none
-                    last_trim = some(unsafe { Instant.now() })
-                }
+            let has_conns = if gate_closed { self.gate_has_connections() } else { true }
+            match trim_sched.step(ms_since(watch_began), gate_active, gate_closed, burst, has_conns) {
+                TrimAction.Sync => unsafe { cx_alloc_idle() },
+                TrimAction.Async => trim_disp.request(),
+                TrimAction.None => {},
             }
             self.pass_signals()
             self.reap_all()
@@ -589,13 +664,7 @@ impl Supervisor {
             eprintln(decode_lossy(self.partial, 0, self.partial.len()))
             self.partial.clear()
         }
-        if let tx = trim_tx.take() {
-            var s = tx
-            s.send(false)
-        }
-        if let worker = trim_thread.take() {
-            worker.join()
-        }
+        _ = trim_disp.stop()
         unsafe { cx_alloc_idle() }
     }
 
