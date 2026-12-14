@@ -45,6 +45,20 @@ CALX_PROFILE=1 calx build --release src/calcite.calx -o calcite
 
 Windows 构建不需要此选项：Windows 上的性能分析器会直接使用所有 x64 程序自带的栈展开表。
 
+## 插件 {#plugins}
+
+无论是否正在录制性能分析，每一次插件调用都会计时。插件的耗时只算它自己的部分：它的处理器调用另一个插件的服务时，服务的耗时记在提供服务的插件名下，而不是调用方。这一点与 `plugin-tick-budget-ms` 不同：预算会把调用方等待服务的时间也算给调用方。世界生成等工作线程阶段不在游戏刻内运行，单独统计。
+
+每个插件按处理器（`on_load`、`command`、`task`、各个事件等）分别记录调用次数、耗时、最长的一次调用、超出预算次数和故障次数。每刻耗时是约最近一分钟的移动平均值。
+
+- 加载了插件时，`/tps`、`/mspt` 和 `/health` 会显示插件的每刻耗时；`/profile plugins` 列出每个插件的数据以及最耗时的处理器，性能分析录制期间则显示自录制开始以来的数据。
+- 如果某个游戏刻中有插件耗时，卡顿峰值记录和 `/profile monitor` 的输出会指出该刻耗时最多的插件及其最慢的处理器。
+- 性能分析报告包含 `plugins` 列表，记录录制期间每个插件的数据（包括工作线程阶段的耗时、超出预算次数和故障次数），以及每个游戏刻和每次峰值中插件的耗时。摘要中的 `plugin_ns` 是游戏刻内的插件耗时，`plugin_between_ns` 是游戏刻之间的耗时（例如玩家数据包触发的事件），两者之和等于各插件数据的耗时。
+- [热重载](../plugins/reloading.md)会保留插件的数据，其耗时跨两个版本累计；`on_reload` 单独记录为一个处理器。
+- 控制台状态栏显示已启用的插件数量及其每刻耗时。
+- 启用 `enable-query` 时，完整查询会像 Bukkit 一样列出已启用的插件及其版本；在 `calcite.properties` 中设置 `query-plugins=false` 则与原版一样不列出任何插件。
+- 管理服务器支持 `calcite:plugins` 方法，以 JSON 返回每个插件的数据（包括工作线程阶段）。`rpc.discover` 不会列出它，因此其文档与原版保持一致。
+
 ## 过载警告说明 {#overload-warnings}
 
 与原版一致，当游戏刻循环落后超过 `1 s + 20 * step`（20 TPS 下为 2 秒），且距上次警告已经过至少 `10 s + 100 * step` 的游戏时间（20 TPS 下为 15 秒，即 300 刻）时，Calcite 会输出过载警告。`logs/latest.log` 与 `console-style=vanilla` 始终保留原版逐字一致的 `Can't keep up! Is the server overloaded? Running Xms or Y ticks behind` 行。
