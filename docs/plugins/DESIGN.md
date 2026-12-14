@@ -298,6 +298,8 @@ Link to the original project's Modrinth, CurseForge or official page, never to a
 
 One admin panel covers **all plugins**, including Mod Ports. Admins inspect the submitted version, artifact hash, compatibility, capabilities, provenance and rights information, then **approve** or **reject** that submission. Every new digest, whether an initial release, an update or replacement bytes, starts **pending**. Restaging bytes already on file keeps their decision. Approval applies only to the reviewed plugin ID, literal version and SHA-256, and each digest gets one decision. Changing the version or the bytes needs a new decision, even for a previously approved author.
 
+Inspection results quote text from the upload: entry names, capability and import names, and `plugin.toml` values, the last cut to 128 bytes. `src/plugin/escape.calx` makes that text safe for a terminal or a log only, writing control, bidirectional and invisible characters as `\u{...}`. It leaves Markdown and HTML as they are, so a capability named `<b>x</b>` or one holding a Markdown link passes through unchanged. The admin panel and every other page that shows inspection results must encode that text for its own output, such as HTML-escaping it, and never render it as Markdown.
+
 Approved is not yet public. Publication is a separate step that checks the staged bytes still match the approved key. Installs and auto-updates pick only published, approved releases. A pending or rejected update leaves the last approved release in place for new installs and update checks, and an auto-update only moves forward from a known publication, never back.
 
 G7.8 exercises these cases for a regular plugin and a port, from both manual and CI submissions:

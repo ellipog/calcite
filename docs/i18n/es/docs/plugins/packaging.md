@@ -50,16 +50,16 @@ Calcite busca la ruta exacta para el sistema operativo y la CPU del servidor. Pa
 
 ## Forma y nombres aceptados {#accepted-form-and-names}
 
-`--pack-plugin` empaqueta `plugin.toml`, `plugin.wasm` y las carpetas `native/`, `src/`, `data/` y `assets/`, y deja fuera todo lo demás. Se detiene ante un enlace u otro archivo especial.
+`--pack-plugin` empaqueta `plugin.toml`, `plugin.wasm` y las carpetas `native/`, `src/`, `data/` y `assets/`, y deja fuera todo lo demás. Se detiene ante un enlace u otro archivo especial. No cambies la carpeta hasta que termine el empaquetado: un archivo sustituido por un enlace mientras tanto puede empaquetarse como el archivo al que lleva el enlace.
 
 Calcite solo carga un paquete si todas sus rutas cumplen estas reglas:
 
 - Cada parte entre `/` contiene solo letras ASCII, dígitos, `.`, `_` y `-`, y no empieza ni termina con `.`.
 - Ninguna parte es un nombre de dispositivo de Windows (`CON`, `PRN`, `AUX`, `NUL`, de `COM0` a `COM9`, de `LPT0` a `LPT9`), con o sin extensión.
 - Cada parte tiene como máximo 100 bytes y cada ruta 200.
-- No hay dos rutas que solo se diferencien en mayúsculas y minúsculas, y ningún archivo tiene el nombre de una carpeta.
+- No hay dos rutas ni dos carpetas que solo se diferencien en mayúsculas y minúsculas, y ningún archivo tiene el nombre de una carpeta, sin distinguir mayúsculas y minúsculas.
 
-El directorio de plugins solo acepta archivos con la forma que escribe `--pack-plugin`. Rechaza un archivo creado con otra herramienta zip, aunque contenga los mismos archivos. Allí, la `version` de `plugin.toml` puede tener como máximo 128 bytes.
+El directorio de plugins solo acepta archivos con la forma que escribe `--pack-plugin`. Rechaza un archivo creado con otra herramienta zip, aunque contenga los mismos archivos. Allí, la `version` de `plugin.toml` puede tener como máximo 128 bytes. Acepta como máximo 4096 archivos, 128 MiB (134217728 bytes) tanto empaquetado como sin comprimir, y un `plugin.toml` de como máximo 16 KiB (16384 bytes). `--pack-plugin` empaqueta hasta 65534 archivos y 512 MiB, que Calcite carga, y muestra un aviso por cada uno de estos límites del directorio que el paquete supere.
 
 ## Instalar y comprobar la confianza {#install-and-check-trust}
 

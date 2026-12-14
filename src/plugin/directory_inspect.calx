@@ -39,7 +39,7 @@ module plugin.directory_inspect
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, fn_by_name, fn_info}
 import plugin.bundle.{ReadError, WASM_ENTRY, name_problem, names_clash, open_upload}
 import plugin.capabilities.{CAPABILITY_NAMES, capability_bit, capability_names}
-import plugin.escape.{escaped}
+import plugin.escape.{clipped, escaped}
 import plugin.manifest.{Manifest}
 import plugin.native.{CALX_PLUGIN_ABI_VERSION, CALX_PLUGIN_DESCRIPTOR_MIN}
 import plugin.wasm_imports.{KIND_FUNCTION, WasmImport, wasm_imports}
@@ -83,7 +83,6 @@ const PARTS: [str; 6] = ["plugin.toml", "plugin.wasm", "native/", "src/", "data/
 const LOCAL: u32 = 0x04034b50
 const CENTRAL: u32 = 0x02014b50
 const END: u32 = 0x06054b50
-const LOCATOR64: u32 = 0x07064b50
 
 /// What a native library's file says about itself, read without loading it.
 pub enum NativeHead {
@@ -282,7 +281,7 @@ pub fn inspect_upload(bytes: own List<u8>) -> (Inspection, List<u8>) ! String {
     if manifest.version_text.len() > VERSION_MAX {
         fail "plugin.toml: version: it's over {VERSION_MAX} bytes"
     }
-    let version = release_version(manifest.version_text.copy()) else fail "plugin.toml: version: `{escaped(manifest.version_text.copy())}` isn't a semver version, such as 1.2.0"
+    let version = release_version(manifest.version_text.copy()) else fail "plugin.toml: version: `{escaped(clipped(manifest.version_text.copy()))}` isn't a semver version, such as 1.2.0"
     var r = Inspection { id: manifest.id.copy(), version: version, sha256: bundle.hash.copy(), size: size }
     for name in manifest.capabilities {
         r.declared.push(escaped(name.copy()))
@@ -618,7 +617,15 @@ fn differs(bytes: List<u8>, at: usize, want: List<u8>) -> usize? {
 }
 
 // The end record: the last 22 bytes, as the writer leaves them, right after the central
-// directory. Nothing before it is a Zip64 locator, which zip tools look for there.
+// directory.
+//
+// Zip tools look for a Zip64 locator in the 20 bytes before it. With no records, `layout` leaves
+// nothing before it; with any, those bytes are in the last central record, which `layout`
+// compares with the writer's byte for byte. A locator's signature fits there only as that
+// record's local header offset, 117,853,008, under a 16-byte name, whose bytes then give the
+// locator's disk as other than 0 and the Zip64 end record's offset as at least
+// 0x2d2d2d2d2d2d2d2d, past the end of any upload, so no reader finds other records by it.
+// A bundle of that shape is the writer's, and the loader reads it, so it isn't refused here.
 struct End {
     count: usize
     directory: usize
@@ -640,10 +647,16 @@ fn end_record(bytes: List<u8>) -> End ! String {
     if directory > at or directory_size != at - directory {
         fail unpacked(String("its central directory doesn't end where its end record starts"))
     }
-    if at >= 20 and le32(bytes, at - 20) == LOCATOR64 {
-        fail unpacked(String("it has a Zip64 locator before its end record"))
-    }
     return End { count: count, directory: directory, directory_size: directory_size }
+}
+
+/// Why `bytes` doesn't end with an end record as `calcite --pack-plugin` writes it, right after
+/// its central directory, or none: the first check `inspect_upload` makes, before the records.
+pub fn end_problem(bytes: List<u8>) -> String? {
+    return match end_record(bytes) {
+        ok(_) => none,
+        err(e) => some(e),
+    }
 }
 
 // A file or folder as its central directory record and local header give it: where its data

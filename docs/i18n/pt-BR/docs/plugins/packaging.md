@@ -50,16 +50,16 @@ O Calcite procura o caminho exato para o sistema operacional e a CPU do servidor
 
 ## Forma e nomes aceitos {#accepted-form-and-names}
 
-`--pack-plugin` empacota `plugin.toml`, `plugin.wasm` e as pastas `native/`, `src/`, `data/` e `assets/`, e deixa de fora todo o resto. Ele para diante de um link ou outro arquivo especial.
+`--pack-plugin` empacota `plugin.toml`, `plugin.wasm` e as pastas `native/`, `src/`, `data/` e `assets/`, e deixa de fora todo o resto. Ele para diante de um link ou outro arquivo especial. Não altere a pasta até o empacotamento terminar: um arquivo trocado por um link nesse meio-tempo pode ser empacotado como o arquivo para o qual o link aponta.
 
 O Calcite só carrega um pacote se todos os caminhos nele seguirem estas regras:
 
 - Cada parte entre `/` tem apenas letras ASCII, dígitos, `.`, `_` e `-`, e não começa nem termina com `.`.
 - Nenhuma parte é um nome de dispositivo do Windows (`CON`, `PRN`, `AUX`, `NUL`, de `COM0` a `COM9`, de `LPT0` a `LPT9`), com ou sem extensão.
 - Cada parte tem no máximo 100 bytes e cada caminho no máximo 200.
-- Não há dois caminhos que diferem apenas em maiúsculas e minúsculas, e nenhum arquivo tem o nome de uma pasta.
+- Não há dois caminhos nem duas pastas que diferem apenas em maiúsculas e minúsculas, e nenhum arquivo tem o nome de uma pasta, sem diferenciar maiúsculas e minúsculas.
 
-O diretório de plugins só aceita arquivos na forma que `--pack-plugin` grava. Ele recusa um arquivo criado com outra ferramenta zip, mesmo que contenha os mesmos arquivos. Lá, a `version` de `plugin.toml` pode ter no máximo 128 bytes.
+O diretório de plugins só aceita arquivos na forma que `--pack-plugin` grava. Ele recusa um arquivo criado com outra ferramenta zip, mesmo que contenha os mesmos arquivos. Lá, a `version` de `plugin.toml` pode ter no máximo 128 bytes. Ele aceita no máximo 4096 arquivos, 128 MiB (134217728 bytes) tanto empacotado quanto descompactado, e um `plugin.toml` de no máximo 16 KiB (16384 bytes). `--pack-plugin` empacota até 65534 arquivos e 512 MiB, que o Calcite carrega, e mostra um aviso para cada um desses limites do diretório que o pacote ultrapassar.
 
 ## Instalar e verificar a confiança {#install-and-check-trust}
 

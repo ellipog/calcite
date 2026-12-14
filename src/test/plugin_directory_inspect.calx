@@ -6,8 +6,8 @@ module test.plugin_directory_inspect
 // with what the upload names escaped.
 
 import plugin.abi_v1.{ABI_MINOR}
-import plugin.directory_inspect.{Inspection, NativeHead, PROBLEMS_MAX, SAFE_NATIVE_CALX, TRUSTED_NATIVE, UPLOAD_DIRECTORY_MAX, UPLOAD_ENTRIES_MAX, UPLOAD_MANIFEST_MAX, VERSION_MAX, WASM_SANDBOXED, inspect_upload, native_badge, native_head, target_entry}
-import plugin.escape.{escaped}
+import plugin.directory_inspect.{Inspection, NativeHead, PROBLEMS_MAX, SAFE_NATIVE_CALX, TRUSTED_NATIVE, UPLOAD_DIRECTORY_MAX, UPLOAD_ENTRIES_MAX, UPLOAD_MANIFEST_MAX, VERSION_MAX, WASM_SANDBOXED, end_problem, inspect_upload, native_badge, native_head, target_entry}
+import plugin.escape.{SHOWN_MAX, escaped}
 import plugin.wasm_imports.{IMPORTS_MAX, KIND_FUNCTION, KIND_GLOBAL, KIND_MEMORY, KIND_TABLE, KIND_TAG, NAMES_MAX, NAME_MAX, WasmImport, wasm_imports}
 import std.bytes.{hex}
 import std.hash.{sha256}
@@ -1085,13 +1085,17 @@ fn first_difference(a: List<u8>, b: List<u8>) -> usize {
 // descriptors, Zip64 records, gaps, other methods, and files out of order or overlapping.
 fn framing() {
     // A Zip64 locator before the end record, which Python's zipfile and libarchive follow to a
-    // second central directory, refused even where nothing else differs.
+    // second central directory: those bytes are the last central record's, which differs then.
     let clean = raw_bundle(List<Raw>())
     var located = clean.copy()
     let before_end = located.len() - 42
     put32(mut located, before_end, 0x07064b50)
-    check(not_packed(located, "a Zip64 locator").contains("it has a Zip64 locator before its end record"), "a Zip64 locator")
-    check(not_packed(hidden_directory(true), "a second central directory in a comment, found by a Zip64 locator").contains("it has a Zip64 locator before its end record"), "a second central directory and a locator")
+    let at_locator = not_packed(located, "a Zip64 locator")
+    check(at_locator.contains("the central directory record of `plugin.wasm` differs at byte {before_end}."), at_locator)
+    let hidden_at = record(hidden_directory(true), "data/blob.bin").central + 32
+    let hidden_locator = not_packed(hidden_directory(true), "a second central directory in a comment, found by a Zip64 locator")
+    check(hidden_locator.contains("the central directory record of `data/blob.bin` differs at byte {hidden_at}."), hidden_locator)
+    locator_shape()
     let comment_at = record(hidden_directory(false), "data/blob.bin").central + 32
     check(not_packed(hidden_directory(false), "a second central directory in a comment").contains("the central directory record of `data/blob.bin` differs at byte {comment_at}."), "a second central directory in a comment")
     var zip64 = clean.copy()
@@ -1305,6 +1309,24 @@ fn descriptor(signed: bool, crc: usize, compressed: usize, size: usize) -> List<
     return out
 }
 
+// The one shape of the writer's whose 20 bytes before the end record start with a Zip64
+// locator's signature: a last name of 16 bytes, whose local header is at 117,853,008
+// (0x07064b50). A real one is a bundle of 117,853,307 bytes, which the loader reads, so this
+// builds only its central directory and end record, after bytes `end_record` doesn't read.
+fn locator_shape() {
+    let name = String("data/abcdefghijk")
+    check(name.len() == 16, "a 16-byte name")
+    var before = List<u8>()
+    for _ in 0..100 {
+        before.push(0)
+    }
+    let bytes = finish_zip(before, central_record(stored_raw(name.copy(), String("x").to_bytes()), 0x07064b50), 1)
+    let end_at = bytes.len() - 22
+    check(bytes[end_at - 20..end_at - 16] == [0x50u8, 0x4Bu8, 0x06u8, 0x07u8].to_list(), "a locator's signature before the end record")
+    let problem = end_problem(bytes)
+    check(problem == none, "the end record of the shape is the writer's: {problem}")
+}
+
 // The archive a reviewer built: plugin.toml and data/blob.bin, which holds a second plugin.toml's
 // and data/hidden.txt's local headers and data; in the comment of blob.bin's central record, a
 // second central directory listing those two, a Zip64 end record pointing at it and a Zip64
@@ -1399,6 +1421,13 @@ fn entry_names() {
     check(nested == "`data/x` is a file, and other entries are in a folder of that name", nested)
     let folded = refusal(bundle(toml(""), [empty_wasm(), (String("data/X/y"), String("a").to_bytes()), (String("data/x"), String("b").to_bytes())].to_list()), "a file and a folder of one name in two cases")
     check(folded == "`data/x` is a file, and other entries are in a folder of that name", folded)
+    // The file's name in the other case than the folder's, so only lowering the file's name finds it.
+    let upper_file = refusal(bundle(toml(""), [empty_wasm(), (String("data/X"), String("a").to_bytes()), (String("data/x/y"), String("b").to_bytes())].to_list()), "a file in upper case and a folder of its name")
+    check(upper_file == "`data/X` is a file, and other entries are in a folder of that name", upper_file)
+    let folders = refusal(bundle(toml(""), [empty_wasm(), (String("data/x/y"), String("a").to_bytes()), (String("data/X/z"), String("b").to_bytes())].to_list()), "two folders in two cases")
+    check(folders == "two folders are named `data/X/` when case is ignored", folders)
+    let tops = refusal(bundle(toml(""), [empty_wasm(), (String("Data/a.txt"), String("a").to_bytes()), (String("data/b.txt"), String("b").to_bytes())].to_list()), "data/ in two cases")
+    check(tops == "two folders are named `data/` when case is ignored", tops)
 
     let odd = inspected(bundle(toml(""), [empty_wasm(), (String("Native/linux-x64.so"), String("x").to_bytes()), (String("payload.exe"), String("MZ").to_bytes()), (String("Data/x.txt"), String("x").to_bytes())].to_list()))
     check(has(odd.problems, "files: `Native/linux-x64.so` is `native/` in another case"), "a folder in another case: {odd.problems}")
@@ -1497,6 +1526,16 @@ fn versions() {
     check(over == "plugin.toml: version: it's over {VERSION_MAX} bytes", over)
     let huge = refusal(bundle(versioned("1.0.0+{String("b").repeat(12282)}", String("1.0")), wasm.copy()), "a version of 12 KiB")
     check(huge == over, huge)
+
+    // A version or ID quoted in a refusal is cut to what's shown in SHOWN_MAX bytes, then `…`.
+    let long_version = refusal(bundle(versioned(String("x").repeat(3000), String("1.0")), wasm.copy()), "a version of 3,000 bytes that doesn't parse")
+    check(long_version == "plugin.toml: version: `{String("x").repeat(SHOWN_MAX)}…` isn't a version, such as 1.2.3", long_version)
+    let controls = "1.0.0+{String("\\u001B").repeat(VERSION_MAX - 6)}"
+    let escapes = refusal(bundle(versioned(controls, String("1.0")), wasm.copy()), "a version of control characters")
+    check(escapes == "plugin.toml: version: `1.0.0+{esc(0x1B).repeat(20)}…` isn't a semver version, such as 1.2.0", escapes)
+    let long_id = "id = \"{String("A").repeat(3000)}\"\nname = \"Sample\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"
+    let id = refusal(bundle(long_id, wasm.copy()), "an ID of 3,000 bytes")
+    check(id == "plugin.toml: `{String("A").repeat(SHOWN_MAX)}…` isn't a plugin ID: it's 1 to 64 characters", id)
 }
 
 // api_version is checked against the calcite_v1 this Calcite has.
