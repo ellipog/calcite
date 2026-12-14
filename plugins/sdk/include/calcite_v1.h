@@ -267,6 +267,9 @@ extern "C" {
 #define CALCITE_V1_MOVE_CAUSE_TELEPORT 1u
 #define CALCITE_V1_MOVE_CAUSE_VEHICLE 2u
 #define CALCITE_V1_MOVE_CAUSE_PUSHED 3u
+#define CALCITE_V1_ADOPTION_KEPT 0u
+#define CALCITE_V1_ADOPTION_RECONFIGURED 1u
+#define CALCITE_V1_ADOPTION_TRANSFERRED 2u
 #define CALCITE_V1_HAND_MAIN 0u
 #define CALCITE_V1_HAND_OFF 1u
 #define CALCITE_V1_FACE_DOWN 0u
@@ -347,6 +350,11 @@ extern "C" {
 #define CALCITE_V1_EVENT_AUTOSAVE 44u
 #define CALCITE_V1_EVENT_PLUGIN_ENABLED 45u
 #define CALCITE_V1_EVENT_PLUGIN_DISABLED 46u
+#define CALCITE_V1_EVENT_PLAYER_LOGIN 47u
+#define CALCITE_V1_EVENT_PLAYER_TRANSFER 48u
+#define CALCITE_V1_EVENT_HOT_RESTART_ADOPT 49u
+#define CALCITE_V1_EVENT_PLAYER_MOVE 50u
+#define CALCITE_V1_EVENT_TAB_COMPLETE 51u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -828,7 +836,10 @@ CALCITE_V1_IMPORT("player_locale") int32_t calcite_v1_player_locale(uint64_t ctx
 CALCITE_V1_IMPORT("player_inventory") int32_t calcite_v1_player_inventory(uint64_t ctx, uint64_t player, uint64_t* out);
 /* A player's connection, for custom payloads and raw packets. (ID 38) */
 CALCITE_V1_IMPORT("player_connection") int32_t calcite_v1_player_connection(uint64_t ctx, uint64_t player, uint64_t* out);
-/* Sends a player to another server, as `/transfer` does. (ID 39) */
+/* Sends a player to another server, as `/transfer` does. The send is queued: once the handler or
+ * callback that made the call returns, `player_transfer` fires as it does for `/transfer`, and a
+ * cancel drops the send. The caller sees the outcome in its own `player_transfer` handler. (ID 39)
+ */
 CALCITE_V1_IMPORT("player_transfer") int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len, uint32_t port);
 /* An entity's position, motion, health and flags. Players are served everywhere. Mobs are served
  * in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's `sense`

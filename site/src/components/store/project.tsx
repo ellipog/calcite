@@ -9,7 +9,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project, ProjectRelease } from '@/lib/store/catalogue';
 import { INSTALL_COMMAND, tabPath } from '@/lib/store/config';
-import { badgesOf, mcVersions, targetsWith, type Capability, type ClientMod, type Entry } from '@/lib/store/directory';
+import { loadedBadges, mcVersions, runsOn, type Capability, type ClientMod, type Entry } from '@/lib/store/directory';
 import { count, date, size } from '@/lib/store/format';
 import { hostOf, httpsUrl } from '@/lib/store/safe';
 import { Banner, Byline, Emblem } from './art';
@@ -177,8 +177,8 @@ function Install({ project, release, onVersion }: { project: Project; release: P
 
 function Trust({ project, entry }: { project: Project; entry: Entry }) {
 	const { d } = useStore();
-	const builds = badgesOf(entry);
-	const wasm = entry.targets['plugin.wasm'] !== undefined;
+	const builds = loadedBadges(entry);
+	const wasm = runsOn(entry, 'WASM Sandboxed').length > 0;
 	const [before, after] = d.page.trustNative.split('{id}');
 	const [middle, end] = after.split('{setting}');
 	return (
@@ -193,7 +193,7 @@ function Trust({ project, entry }: { project: Project; entry: Entry }) {
 						</h3>
 						<p>{d.page.means[b]}</p>
 						<small>
-							{targetsWith(entry, b)
+							{runsOn(entry, b)
 								.map((t) => d.targets[t])
 								.join(' · ')}
 						</small>

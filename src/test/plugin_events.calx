@@ -3,7 +3,7 @@ module test.plugin_events
 
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
-import plugin.abi_v1.{EVENT_COUNT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, SCOPE_GLOBAL, SCOPE_REGION}
+import plugin.abi_v1.{EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION}
 import plugin.bundle.{native_ext}
 import plugin.clocks.{ClockTape}
 import plugin.hooks.{ActiveHooks, HOOK_WORDS, HookSet}
@@ -11,10 +11,12 @@ import plugin.isolation.{Clocked}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
+import protocol.common.{ClientboundTransfer}
 import protocol.frame.{FrameReader, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
 import protocol.login.{ServerboundCustomQueryAnswer, ServerboundHello}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundPlayerPosition, ServerboundAcceptTeleportation, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerRot}
 import protocol.state.{State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
@@ -28,7 +30,7 @@ import std.net.{Event, Ip, Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
-import test.support.hostile.{Rig, check_before, load_vanilla_data, open_server_on, stopped}
+import test.support.hostile.{Rig, check_before, load_vanilla_data, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{case_workers, run_child, run_child_on, system_chats}
 
 const MIXED: str = #"
@@ -290,7 +292,137 @@ pub fn joined(_ctx: RegionCtx, _e: Event) ! AbiError {
 }
 "#
 
-fn build(dir: String, calx: String, id: str, code: str, deps: str, wasm: bool) {
+// The usher, native, on a live server of its own: a login's, a move's, a completion's and a
+// transfer's events, and the function that sends a player on.
+const USHER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx, Player, RegionCtx, STATUS_DENIED, Vec3}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "usher")
+pub struct Usher {
+    login: Login
+    sent: Sent
+    moved: Moved
+    walked: Walked
+    completed: Completed
+}
+
+fn text(e: Event, name: str) -> String {
+    let t = e.fields.find(String(name)) else return String("-")
+    return match t {
+        Tag.String(s) => s.copy(),
+        _ => String("?"),
+    }
+}
+
+fn player_of(e: Event) -> Player {
+    let raw: u64? = e.get("player")
+    return Player { raw: raw ?? 0 }
+}
+
+// Eve is refused with the usher's reason, Zed with the server's. Wanda, whom the whitelist keeps
+// out, is let in. Eve's handler finds Steve online: a plugin hearing only this net event still
+// reads the tick's directory.
+@on("player_login")
+pub fn login(ctx: NetCtx, e: Event) ! AbiError {
+    let name = try ctx.player_name(player_of(e))
+    let transferred: bool? = e.get("transferred")
+    try ctx.log(LOG_LEVEL_INFO, "login {name} {text(e, "address")} {transferred ?? true} {try ctx.event_cancelled()}")
+    if name == "Eve" {
+        let steve = match ctx.player_by_name(String("Steve")) {
+            ok(p) => match ctx.player_online(p) {
+                ok(b) => "{b}",
+                err(f) => "error {f.code}",
+            },
+            err(f) => "error {f.code}",
+        }
+        try ctx.log(LOG_LEVEL_INFO, "Steve online {steve}")
+        try Event.cancel(ctx, true)
+        try ctx.event_set_field("reason", try Text.plain("No Eve").component(ctx))
+    } else if name == "Zed" {
+        try Event.cancel(ctx, true)
+    } else if name == "Wanda" {
+        try Event.cancel(ctx, false)
+    }
+}
+
+// A send to stay.example is cancelled; one to old.example goes to new.example:25570 instead.
+// The function can't send the player on from inside.
+@on("player_transfer")
+pub fn sent(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = player_of(e)
+    let port: i32? = e.get("port")
+    let host = text(e, "host")
+    let again = match ctx.player_transfer(p, String("nested.example"), 25565) {
+        ok => String("ok"),
+        err(f) => if f.code == STATUS_DENIED { String("denied") } else { "error {f.code}" },
+    }
+    try ctx.log(LOG_LEVEL_INFO, "transfer {try ctx.player_name(p)} {host} {port ?? -1} {again}")
+    if host == "stay.example" {
+        try Event.cancel(ctx, true)
+    } else if host == "old.example" {
+        try ctx.event_set_field("host", to_bytes(Tag.String("new.example")))
+        try ctx.event_set_field("port", to_bytes(Tag.Int(25570)))
+    }
+}
+
+// A move past x 3, or a look further down than 80, is cancelled.
+@on("player_move")
+pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
+    let from: Vec3? = e.get("from")
+    let to: Vec3? = e.get("to")
+    let yaw: f32? = e.get("to_yaw")
+    let pitch: f32? = e.get("to_pitch")
+    let a = from else return
+    let b = to else return
+    let down = pitch ?? 0.0f32
+    try ctx.log(LOG_LEVEL_INFO, "move {a.x} {b.x} {yaw ?? -1.0f32} {down}")
+    if b.x > 3.0 or down > 80.0f32 { try Event.cancel(ctx, true) }
+}
+
+@on("player_move_block")
+pub fn walked(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "block")
+}
+
+// Logs each completion, and whether the handler sees more than the 1000 a client is sent. For
+// `kill @`, `@e` goes and `@x` comes; for `msg `, 2000 of its own take the place of the rest.
+// `msg old` and `msg stay` send the player on.
+@on("tab_complete")
+pub fn completed(ctx: RegionCtx, e: Event) ! AbiError {
+    let command = text(e, "command")
+    var found = List<String>()
+    if let t = e.fields.find(String("suggestions")) {
+        if let Tag.List(items) = t {
+            for item in items {
+                if let Tag.String(s) = item { found.push(s.copy()) }
+            }
+        }
+    }
+    try ctx.log(LOG_LEVEL_INFO, "complete {command} {found.len() > 1000}")
+    if command == "kill @" {
+        var kept = List<Tag>()
+        for s in found {
+            if s != "@e" { kept.push(Tag.String(s.copy())) }
+        }
+        kept.push(Tag.String("@x"))
+        try ctx.event_set_field("suggestions", to_bytes(Tag.List(kept)))
+    } else if command == "msg " {
+        var many = List<Tag>()
+        for i in 0..2000 { many.push(Tag.String("u{i}")) }
+        try ctx.event_set_field("suggestions", to_bytes(Tag.List(many)))
+    } else if command == "msg old" {
+        try ctx.player_transfer(player_of(e), String("old.example"), 25565)
+        try ctx.log(LOG_LEVEL_INFO, "sent old")
+    } else if command == "msg stay" {
+        try ctx.player_transfer(player_of(e), String("stay.example"), 25565)
+    }
+}
+"#
+
+fn build(dir: String, calx: String, id: str, code: str, deps: str, wasm: bool, caps: str = "\"events\"") {
     let src = join(dir.copy(), String(id))
     make_dir_all(src.copy())!
     write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
@@ -306,7 +438,7 @@ fn build(dir: String, calx: String, id: str, code: str, deps: str, wasm: bool) {
     args.extend(["{id}.calx", String("-o"), join(dir.copy(), "plugins/{id}.{ext}")])
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
-    write_text(join(dir.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\"]\n{deps}")!
+    write_text(join(dir.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{caps}]\n{deps}")!
 }
 
 // Each handler sees the fields as the ones before it left them. Only mutable fields of the right
@@ -402,6 +534,9 @@ fn hook_sets() {
     make_dir_all(join(dir.copy(), "plugins"))!
     var host = PluginHost.start(Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }, [])
     assert(host.hooks.is_empty() and not host.listens(EVENT_PLAYER_JOIN), "no plugins")
+    for e in [EVENT_PLAYER_LOGIN, EVENT_PLAYER_TRANSFER, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_MOVE, EVENT_TAB_COMPLETE] {
+        assert(not host.listens(e), "no plugins, yet event {e} is handled")
+    }
     host.shutdown()
     remove_dir_all(dir)!
 }
@@ -666,7 +801,7 @@ fn forwarding(secret: String, name: String, address: String) -> List<u8> {
 // forwards `name` from `address`. Polls till the server closes the connection, or has read the
 // forwarded data and sends nothing more: the packet IDs the proxy got, and why the server closed
 // it, if it did. What earlier logins' connections still get is dropped.
-fn login_behind(net: Net, server: mut Network, port: u16, secret: String, name: str, address: str) -> (List<i32>, String?) {
+fn login_behind(net: Net, server: mut Network, port: u16, secret: String, name: String, address: String) -> (List<i32>, String?) {
     var send = List<u8>()
     framed(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake, mut send)
     framed(ServerboundHello { name: "Steve", profile_id: Uuid.new(0, 0) }, State.Login, mut send)
@@ -706,7 +841,7 @@ fn login_behind(net: Net, server: mut Network, port: u16, secret: String, name: 
                         // The proxy's query, which it answers with the player it forwards.
                         if id == 4 {
                             var answer = List<u8>()
-                            framed(ServerboundCustomQueryAnswer { transaction_id: r.varint()!, payload: forwarding(secret.copy(), String(name), String(address)) }, State.Login, mut answer)
+                            framed(ServerboundCustomQueryAnswer { transaction_id: r.varint()!, payload: forwarding(secret.copy(), name.copy(), address.copy()) }, State.Login, mut answer)
                             net.write(c, answer)
                             answered = true
                         }
@@ -803,6 +938,341 @@ fn velocity(dir: String) {
     if let d = mut server.driver { d.host.shutdown() }
 }
 
+// The usher started, alone.
+fn usher_host(dir: String, replays: bool) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["usher"], fault_limit: 1, replays: replays }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// Why the server turned away the login of `name`, as it logged it, or "" where it didn't.
+fn turned_away(rig: mut Rig, name: str) -> String {
+    var said = String()
+    for e in rig.server.take_logs() {
+        if e.message.starts_with("Disconnecting {name}") { said = e.message.copy() }
+    }
+    return said
+}
+
+// The answer to the client at `c` asking for suggestions for `command`: where they start, how
+// much they take the place of, and each, marked `*` where it has a tooltip.
+fn completions(rig: mut Rig, c: usize, request: i32, command: str) -> (i32, i32, List<String>) {
+    rig.clients[c].command_packets = some(List<(String, List<u8>)>())
+    rig.send(c, packet(ServerboundCommandSuggestion { request: request, command: String(command) }, State.Play))
+    rig.tick()
+    let got = rig.clients[c].command_packets.take() ?? List<(String, List<u8>)>()
+    for (name, body) in got {
+        if name != "command_suggestions" { continue }
+        var r = Reader.new(body.copy())
+        let reply = ClientboundCommandSuggestions.read(mut r)!
+        if reply.request != request { continue }
+        var shown = List<String>()
+        for s in reply.suggestions {
+            shown.push(if s.tooltip != none { "{s.text}*" } else { s.text.copy() })
+        }
+        return (reply.start, reply.length, shown)
+    }
+    panic("no answer to {command}")
+}
+
+// Where the server has sent the client at `c` on since it was last asked, each `host:port`.
+fn transfers(rig: mut Rig, c: usize) -> List<String> {
+    let id = ClientboundTransfer.id(State.Play)
+    var out = List<String>()
+    let got = rig.clients[c].play_bytes.take() ?? List<(i32, List<u8>)>()
+    for (kind, body) in got {
+        if kind != id { continue }
+        var r = Reader.new(body.copy())
+        let t = ClientboundTransfer.read(mut r)!
+        out.push("{t.host}:{t.port}")
+    }
+    rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    return out
+}
+
+// The console's answer to `command`.
+fn replied(rig: mut Rig, command: str) -> String {
+    rig.server.rcon(String(command))
+    let reply = rig.server.rcon_reply()
+    rig.settle()
+    return reply
+}
+
+// The last teleport the server sent the client at `c` since `play_bytes` was emptied, accepted
+// as a client accepts one, at its place and facing: its yaw, pitch and x.
+fn accept_sent(rig: mut Rig, c: usize) -> (f32, f32, f64) {
+    let id = ClientboundPlayerPosition.id(State.Play)
+    var sent: ClientboundPlayerPosition? = none
+    var found = false
+    var tries = 0
+    while not found {
+        assert(tries < 500, "no teleport sent")
+        let got = rig.clients[c].play_bytes.take() ?? List<(i32, List<u8>)>()
+        rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+        for (kind, body) in got {
+            if kind != id { continue }
+            var r = Reader.new(body.copy())
+            sent = some(ClientboundPlayerPosition.read(mut r)!)
+            found = true
+        }
+        if not found {
+            rig.wait_step()
+            tries += 1
+        }
+    }
+    let p = sent else panic("no teleport sent")
+    rig.clients[c].pending = false
+    rig.clients[c].accepted_teleport = some(p.teleport_id)
+    rig.send(c, packet(ServerboundAcceptTeleportation { teleport_id: p.teleport_id, x: p.x, y: p.y, z: p.z, y_rot: p.y_rot, x_rot: p.x_rot }, State.Play))
+    return (p.y_rot, p.x_rot, p.x)
+}
+
+fn turn(rig: mut Rig, c: usize, y_rot: f32, x_rot: f32) {
+    rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.send(c, packet(ServerboundMovePlayerRot { y_rot: y_rot, x_rot: x_rot, flags: 1 }, State.Play))
+    rig.tick()
+}
+
+fn step(rig: mut Rig, c: usize, x: f64) {
+    rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.send(c, packet(ServerboundMovePlayerPos { x: x, y: -60.0, z: 0.5, flags: 1 }, State.Play))
+    rig.tick()
+}
+
+// The usher on a live server, recorded in `usher.log` for `usher_replayed`.
+fn ushered(dir: String) {
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world"), true)
+    server.install_plugins(usher_host(dir.copy(), false))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    let first = logged(mut rig)
+    assert(first == "login Steve 127.0.0.1 false false", "Steve: {first}")
+    // `player_login` turns a login away with its reason, or the server's where it gives none.
+    _ = rig.server.take_logs()
+    let eve = rig.configure("Eve")
+    let eve_told = turned_away(mut rig, "Eve")
+    let zed = rig.configure("Zed")
+    let zed_told = turned_away(mut rig, "Zed")
+    assert(rig.clients[eve].closed and rig.clients[zed].closed, "Eve or Zed got in")
+    assert(eve_told.ends_with(": No Eve") and zed_told.ends_with(": This server refused your login."), "Eve: {eve_told}, Zed: {zed_told}")
+    let refused = logged(mut rig)
+    assert(refused == "login Eve 127.0.0.1 false false, Steve online true, login Zed 127.0.0.1 false false", "Eve and Zed: {refused}")
+    // A login the whitelist keeps out starts cancelled; the usher lets Wanda in, and Nina stays
+    // out with the server's reason.
+    rig.console("whitelist on")
+    let wanda = rig.join("Wanda")
+    let nina = rig.configure("Nina")
+    let nina_told = turned_away(mut rig, "Nina")
+    assert(not rig.clients[wanda].closed and rig.clients[nina].closed, "the whitelist: Wanda {rig.clients[wanda].closed}, Nina {rig.clients[nina].closed}")
+    assert(nina_told.contains("white-listed"), "Nina: {nina_told}")
+    let listed = logged(mut rig)
+    assert(listed == "login Wanda 127.0.0.1 false true, login Nina 127.0.0.1 false true", "the whitelist: {listed}")
+    rig.console("whitelist off")
+    let wanda_conn = rig.clients[wanda].conn
+    rig.net.close(wanda_conn)
+    rig.clients[wanda].closed = true
+    rig.settle()
+    rig.tick()
+    // Of logins in one tick, `NET_EVENTS_PER_TICK` ask `player_login`; the next waits for the next
+    // tick's turn, and as one from its address waits, the one after is refused.
+    let cap = usize(NET_EVENTS_PER_TICK)
+    var crowd = List<usize>()
+    for i in 0..cap + 2 {
+        crowd.push(rig.hello("Crowd{i}"))
+    }
+    rig.tick()
+    var asked = List<String>()
+    for i in 0..cap {
+        asked.push("login Crowd{i} 127.0.0.1 false false")
+    }
+    let crowded = logged(mut rig)
+    assert(crowded == asked.join(", "), "a crowd's logins: {crowded}")
+    let second = crowd.pop()!
+    assert(rig.clients[second].closed and not rig.clients[second].finished, "a second login from one address waited")
+    rig.tick()
+    let later = logged(mut rig)
+    assert(later == "login Crowd{cap} 127.0.0.1 false false", "the login that waited: {later}")
+    for at in crowd {
+        rig.until_finished(at)
+        assert(rig.clients[at].finished and not rig.clients[at].closed, "{rig.clients[at].name} wasn't let on")
+        let conn = rig.clients[at].conn
+        rig.net.close(conn)
+        rig.clients[at].closed = true
+    }
+    rig.settle()
+    rig.tick()
+    _ = rig.server.take_logs()
+    // A turn alone fires `player_move`, as does a step within a block; a step into the next block
+    // fires it before `player_move_block`. The yaw comes wrapped and the pitch clamped. A
+    // cancelled turn sends Steve back facing as he did; a cancelled step sends him back and fires
+    // no `player_move_block`.
+    rig.console("op Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.tick()
+    _ = logged(mut rig)
+    turn(mut rig, steve, 90.0, 30.0)
+    step(mut rig, steve, 0.7)
+    step(mut rig, steve, 1.5)
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    turn(mut rig, steve, 270.0, 120.0)
+    let (back_yaw, back_pitch, back_x) = accept_sent(mut rig, steve)
+    assert(back_yaw == 90.0f32 and back_pitch == 30.0f32 and back_x == 1.5, "a cancelled turn sent Steve to {back_x} facing {back_yaw} {back_pitch}")
+    step(mut rig, steve, 3.5)
+    let (_, _, stepped_back) = accept_sent(mut rig, steve)
+    assert(stepped_back == 1.5, "a cancelled step sent Steve to {stepped_back}")
+    rig.clients[steve].play_bytes = none
+    let moves = logged(mut rig)
+    let (x0, x1, x2, x3) = (0.5f64, 0.7f64, 1.5f64, 3.5f64)
+    let (yaw, pitch, wrapped, clamped) = (90.0f32, 30.0f32, -90.0f32, 90.0f32)
+    let want = "move {x0} {x0} {yaw} {pitch}, move {x0} {x1} {yaw} {pitch}, move {x1} {x2} {yaw} {pitch}, block, move {x2} {x2} {wrapped} {clamped}, move {x2} {x3} {yaw} {pitch}"
+    assert(moves == want, "moves: {moves}")
+    // `tab_complete`: a removed suggestion goes, the rest keep their tooltips, and one added has
+    // none. The handler sees them all, past 1000; the client is sent the first 1000 it leaves,
+    // over the range the server found.
+    let (start, length, shown) = completions(mut rig, steve, 1, "/kill @")
+    let selectors: List<String> = ["@a*", "@n*", "@p*", "@r*", "@s*", "@x"]
+    assert(start == 6 and length == 1 and shown == selectors, "kill @: {start} {length} {shown}")
+    let (from, span, many) = completions(mut rig, steve, 2, "/msg ")
+    assert(from == 5 and span == 0 and many.len() == 1000 and many[0] == "u0" and many[999] == "u999", "msg: {from} {span} {many.len()}")
+    let (_, _, items) = completions(mut rig, steve, 3, "/give Steve ")
+    assert(items.len() == 1000, "give: {items.len()}")
+    let completed = logged(mut rig)
+    assert(completed == "complete kill @ false, complete msg  false, complete give Steve  true", "completions: {completed}")
+    // `player_transfer`: the function's send is queued and fires the event after the handler,
+    // which takes it elsewhere or cancels it, and can't call the function itself. `/transfer`
+    // fires it the same, and doesn't count a send it cancels.
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    _ = completions(mut rig, steve, 4, "/msg old")
+    _ = completions(mut rig, steve, 5, "/msg stay")
+    let sends = logged(mut rig)
+    assert(sends == "complete msg old false, sent old, transfer Steve old.example 25565 denied, complete msg stay false, transfer Steve stay.example 25565 denied", "the function's sends: {sends}")
+    let went = transfers(mut rig, steve)
+    assert(went == [String("new.example:25570")], "the function sent Steve to {went}")
+    let stayed = replied(mut rig, "transfer stay.example 25565 Steve")
+    let moved = replied(mut rig, "transfer old.example 25565 Steve")
+    assert(stayed == "Transferring 0 players to stay.example:25565" and moved == "Transferring Steve to old.example:25565", "/transfer: {stayed}; {moved}")
+    let commands = logged(mut rig)
+    assert(commands == "transfer Steve stay.example 25565 denied, transfer Steve old.example 25565 denied", "/transfer's sends: {commands}")
+    let went_again = transfers(mut rig, steve)
+    assert(went_again == [String("new.example:25570")], "/transfer sent Steve to {went_again}")
+    rig.tick()
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir.copy(), "usher.log"), rig.server.take_log())!
+    if let d = mut rig.server.driver { d.host.shutdown() }
+}
+
+// The recording `ushered` made, replayed on `case_workers()` workers: the usher decides the same.
+fn usher_replayed(dir: String) {
+    let threads = case_workers()
+    let prior = unsafe { workers() }
+    set_workers(threads)
+    let log = read(join(dir.copy(), "usher.log"))!
+    var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(dir.copy(), "replay-{threads}"), true, false)
+    server.install_plugins(usher_host(dir.copy(), true))
+    let report = server.replay_all()
+    assert(report.same(), "{threads} workers: {report.to_string()}")
+    if let d = mut server.driver { d.host.shutdown() }
+    set_workers(prior)
+}
+
+// Behind Velocity, with no `pre_auth` handler, a login that waits for its turn at `player_login`
+// counts against the address the proxy forwards: past a tick's `NET_EVENTS_PER_TICK` logins,
+// Ann's wait keeps Bob, from her address, out, but not Cy, from another, who is asked with Ann
+// the tick after. Where a handler lets a player past one check, the server's others are still
+// asked (D2336).
+fn usher_behind(dir: String) {
+    let net = Net.new()!
+    let secret = String("hunter2")
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir.copy(), "behind"), true, true, some(secret.copy()))
+    server.install_plugins(usher_host(dir.copy(), false))
+    let port = server.listen("127.0.0.1", 0)!
+    // Logins are verified as the connections tick, which waits for the levels to be prepared.
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for _ in 0..400 {
+        if rig.server.ready() { break }
+        rig.tick()
+    }
+    assert(rig.server.ready(), "the server behind Velocity wasn't ready")
+    _ = plugin_lines(mut rig.server)
+    var now = rig.now
+    let cap = usize(NET_EVENTS_PER_TICK)
+    var asked = List<String>()
+    for i in 0..cap {
+        let name = "Early{i}"
+        let address = "203.0.113.{20 + i}"
+        let (ids, closed) = login_behind(net, mut rig.server, port, secret.copy(), name, address)
+        assert(ids == [4] and closed == none, "{name}: {ids} {closed ?? String()}")
+        asked.push("login {name} {address} false false")
+    }
+    for (name, address) in [("Ann", "203.0.113.7"), ("Bob", "203.0.113.7"), ("Cy", "203.0.113.8")] {
+        let (ids, closed) = login_behind(net, mut rig.server, port, secret.copy(), name, address)
+        assert(ids == [4] and closed == none, "{name}: {ids} {closed ?? String()}")
+    }
+    now += 50000000
+    rig.server.tick(now)
+    let first = plugin_lines(mut rig.server)
+    assert(first == asked.join(", "), "the first tick's logins: {first}")
+    now += 50000000
+    rig.server.tick(now)
+    let later = plugin_lines(mut rig.server)
+    assert(later == "login Ann 203.0.113.7 false false, login Cy 203.0.113.8 false false", "the logins that waited: {later}")
+    // The usher lets Wanda past the whitelist, the check she was refused by; her address's ban,
+    // asked after, still turns her away at login.
+    rig.server.command(String("whitelist on"))
+    rig.server.command(String("ban-ip 203.0.113.40"))
+    now += 50000000
+    rig.server.tick(now)
+    _ = rig.server.take_logs()
+    let (wanda, closed) = login_behind(net, mut rig.server, port, secret.copy(), "Wanda", "203.0.113.40")
+    assert(wanda == [4] and closed == none, "Wanda: {wanda} {closed ?? String()}")
+    now += 50000000
+    rig.server.tick(now)
+    let wandas = plugin_lines(mut rig.server)
+    assert(wandas == "login Wanda 203.0.113.40 false true", "Wanda, whitelisted out: {wandas}")
+    var told = String()
+    for e in rig.server.take_logs() {
+        if e.message.starts_with("Disconnecting Wanda") { told = e.message.copy() }
+    }
+    assert(told.contains("IP address is banned"), "Wanda: {told}")
+    if let d = mut rig.server.driver { d.host.shutdown() }
+}
+
+// The usher in a folder of its own, native. Recorded once, then replayed on one worker and on
+// four.
+fn ushers(prebuilt: String?, publish: String?) {
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = prebuilt {
+        copy_dir_all(join(root.copy(), "usher"), plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
+        make_dir_all(plugins.copy())!
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build(dir.copy(), calx, "usher", USHER, "", false, "\"events\", \"player_admin\"")
+    }
+    if let root = publish {
+        copy_dir_all(plugins, join(root.copy(), "usher"))!
+        remove_dir_all(dir)!
+        return
+    }
+    run_child("plugin_events", "CALCITE_EVENT_USHER_DIR", dir.copy(), true)
+    for threads in [1usize, 4] {
+        run_child_on("plugin_events", "CALCITE_EVENT_USHER_REPLAY_DIR", dir.copy(), threads, true)
+    }
+    // A process starts a native plugin once, so the usher behind Velocity has its own.
+    run_child("plugin_events", "CALCITE_EVENT_USHER_BEHIND_DIR", dir.copy(), true)
+    remove_dir_all(dir)!
+    println("usher events ok")
+}
+
 // The live run's plugins in a folder of their own: the porter native, the keeper on Wasmtime
 // where it runs here, else native. Recorded once, then replayed on one worker and on four, and
 // a login behind Velocity.
@@ -852,6 +1322,18 @@ pub fn main() {
         velocity(dir)
         return
     }
+    if let dir = variable("CALCITE_EVENT_USHER_DIR") {
+        ushered(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_USHER_BEHIND_DIR") {
+        usher_behind(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_USHER_REPLAY_DIR") {
+        usher_replayed(dir)
+        return
+    }
     hook_sets()
     origins()
     // Release workers receive the suite and its fixtures, not the compiler.
@@ -895,5 +1377,6 @@ pub fn main() {
         println(if wasm { "WASM events ok" } else { "native events ok" })
     }
     gates(prebuilt.copy(), publish.copy())
+    ushers(prebuilt.copy(), publish.copy())
     println("ok")
 }
