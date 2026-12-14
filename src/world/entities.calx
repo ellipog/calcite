@@ -891,8 +891,10 @@ pub struct Entities {
     llama_ids: List<i32> = List<i32>()
     pearl_ids: List<i32> = List<i32>()
     mob_ids: List<i32> = List<i32>()
-    /// Whether `refresh_entity_place` must refresh because a Cart or Cat was removed or initial state is pending.
+    /// Whether `refresh_entity_place` must refresh because a Cart or Cat was added, removed, or mutated.
     pub place_dirty: bool = true
+    /// Monotonic generation bumped whenever an Item, Minecart, Boat, or chunk accessibility changes.
+    pub hopper_gen: u64 = 1
     any_riders: bool = false
     // When each entity and player here came, by ID, counted up as they came, as vanilla's
     // `EntityLookup` keeps them in the order they were added, which selectors go through
@@ -1709,7 +1711,15 @@ impl Entities {
     }
 
     pub fn publish_turn(mut self, k: usize, i: usize, ctx: mut Entities, sample: (i32, i32, i32)?, elapsed: u64) {
-        self.stores[k].rows[self.offset[i]] = ctx.stores[0].rows.pop()!
+        let row = ctx.stores[0].rows.pop()!
+        if let bx = row {
+            if let Entity.Mob(m) = bx.value {
+                if m.species == CAT {
+                    self.place_dirty = true
+                }
+            }
+        }
+        self.stores[k].rows[self.offset[i]] = row
         var effect = ctx.stores[0].yielded.take()!
         effect.value.at = i
         if let info = sample {
@@ -3166,6 +3176,8 @@ impl Entities {
         let key = section_key(c.body.x, c.body.y, c.body.z)
         let removed = c.body.removed
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Cart(c)))
+        self.place_dirty = true
+        self.hopper_gen += 1
         if removed {
             self.remove(id)
         } else {
@@ -3391,6 +3403,7 @@ impl Entities {
     }
 
     pub fn set_accessible(mut self, k: i64, open: bool) {
+        let had_set = self.accessible != none
         var known = self.accessible.take() ?? OpenHashSet<i64>()
         let was = known.contains(k)
         if open {
@@ -3399,6 +3412,9 @@ impl Entities {
             known.remove(k)
         }
         self.accessible = some(known)
+        if not had_set or open != was {
+            self.hopper_gen += 1
+        }
         if open and not was {
             for id in self.in_chunk(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }) {
                 if id >= 0 and self.arrival.contains(id) {
@@ -4914,6 +4930,15 @@ impl Entities {
         if is_cat and not self.cat_ids.contains(id) {
             self.cat_ids.push(id)
         }
+        if is_cat or is_cart {
+            self.place_dirty = true
+        }
+        match e {
+            Entity.Item(_) => self.hopper_gen += 1,
+            Entity.Cart(_) => self.hopper_gen += 1,
+            Entity.Boat(_) => self.hopper_gen += 1,
+            _ => {},
+        }
         if is_chicken and not self.chicken_ids.contains(id) {
             self.chicken_ids.push(id)
         }
@@ -5172,6 +5197,9 @@ impl Entities {
         }
         if self.cat_ids.contains(id) or self.cart_ids.contains(id) {
             self.place_dirty = true
+        }
+        if self.is_hopper_entity_at(i) {
+            self.hopper_gen += 1
         }
         if self.collider_ids.contains(id) {
             var kept_colliders = List<i32>()
@@ -5512,6 +5540,7 @@ impl Entities {
         let key = section_key(e.body.x, e.body.y, e.body.z)
         let removed = e.body.removed
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Item(e)))
+        self.hopper_gen += 1
         if not removed {
             self.move_section(id, key)
         }
@@ -5617,7 +5646,11 @@ impl Entities {
         let i = self.at[id]
         let key = section_key(m.living.body.x, m.living.body.y, m.living.body.z)
         let removed = m.living.body.removed
+        let is_cat = m.species == CAT
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Mob(m)))
+        if is_cat {
+            self.place_dirty = true
+        }
         if not removed {
             self.move_section(id, key)
         }
@@ -5940,6 +5973,7 @@ impl Entities {
         let key = section_key(b.body.x, b.body.y, b.body.z)
         let removed = b.body.removed
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(b)))
+        self.hopper_gen += 1
         if removed {
             self.remove(id)
         } else {
@@ -7170,13 +7204,47 @@ impl Entities {
         return settled_place(e.value!)
     }
 
+    fn note_place_id(mut self, id: i32) {
+        if not self.place_dirty and (self.cat_ids.contains(id) or self.cart_ids.contains(id)) {
+            self.place_dirty = true
+        }
+    }
+
+    fn is_hopper_entity_at(self, i: usize) -> bool {
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        return match slot.value {
+            some(Entity.Item(_)) => true,
+            some(Entity.Cart(_)) => true,
+            some(Entity.Boat(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn note_hopper_id(mut self, id: i32) {
+        let i = self.at.get(id) else return
+        if self.is_hopper_entity_at(i) {
+            self.hopper_gen += 1
+        }
+    }
+
     // The entity `id`'s body made `b`, where it's here and not lent, mutated in place (CAL-589).
     fn put_body(mut self, id: i32, b: own Body) {
         let i = self.at.get(id) else return
+        var is_hopper = false
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let e = mut bx.value {
+                is_hopper = match e {
+                    Entity.Item(_) => true,
+                    Entity.Cart(_) => true,
+                    Entity.Boat(_) => true,
+                    _ => false,
+                }
                 set_body_in_place(mut e, b)
             }
+        }
+        self.note_place_id(id)
+        if is_hopper {
+            self.hopper_gen += 1
         }
         if self.merge_place.contains(id) {
             let key = self.section_of[id]
@@ -7563,8 +7631,15 @@ impl Entities {
             }
         }
         var rb = self.riding_body(rider) else return false
+        let rider_carries = not rb.passengers.is_empty()
         rb.vehicle = some(vehicle)
         self.put_riding_body(rider, rb)
+        if rider_carries {
+            if not self.cart_ids.is_empty() {
+                self.place_dirty = true
+            }
+            self.hopper_gen += 1
+        }
         var vb = self.riding_body(vehicle) else return false
         let was_empty = vb.passengers.is_empty()
         vb.passengers.push(rider)
@@ -7726,11 +7801,18 @@ impl Entities {
         // gets off, as it isn't living (CAL-896).
         var rb = self.riding_body(rider) else return
         let vehicle = rb.vehicle else return
+        let rider_carries = not rb.passengers.is_empty()
         rb.vehicle = none
         rb.riding_with = List<i32>()
         rb.boarding_cooldown = 60
         let removed = rb.removed
         self.put_riding_body(rider, rb)
+        if rider_carries {
+            if not self.cart_ids.is_empty() {
+                self.place_dirty = true
+            }
+            self.hopper_gen += 1
+        }
         let off = self.off_from(vehicle, rider, gone, present)
         self.refresh_player_rider(vehicle)
         if not self.at.contains(rider) {
@@ -9097,6 +9179,7 @@ impl Entities {
                 self.keep_acted(id, back.body.bounding_box(), acted, after)
                 let (bx, by, bz) = (back.body.x, back.body.y, back.body.z)
                 self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(back)))
+                self.hopper_gen += 1
                 self.move_section(id, section_key(bx, by, bz))
                 return got
             },
@@ -9262,6 +9345,18 @@ impl Entities {
                 let (hx, hy, hz) = turned(h_off, rb_y_rot)
                 let (x, y, z) = (vb.x + sx - hx, vb.y + sy - hy, vb.z + sz - hz)
                 set_pos_in_place(mut e, x, y, z, snap)
+                if let Entity.Item(_) = e {
+                    self.hopper_gen += 1
+                } else if let Entity.Cart(_) = e {
+                    self.place_dirty = true
+                    self.hopper_gen += 1
+                } else if let Entity.Boat(_) = e {
+                    self.hopper_gen += 1
+                } else if let Entity.Mob(m) = e {
+                    if m.species == CAT {
+                        self.place_dirty = true
+                    }
+                }
                 if let r = turn {
                     match mut e {
                         Entity.Mob(t) => t.living.y_body_rot = r,
@@ -9621,6 +9716,8 @@ impl Entities {
         }
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(back))
         if taken != none {
+            self.note_place_id(id)
+            self.note_hopper_id(id)
             self.move_section(id, section_key(x, y, z))
         }
         return taken
@@ -9760,11 +9857,14 @@ impl Entities {
                 Entity.Cart(c) => {
                     var t = c
                     t.items[s] = stack.copy()
+                    self.place_dirty = true
+                    self.hopper_gen += 1
                     Entity.Cart(t)
                 },
                 Entity.Boat(b) => {
                     var t = b
                     t.items[s] = stack.copy()
+                    self.hopper_gen += 1
                     Entity.Boat(t)
                 },
                 other => other,
@@ -10445,6 +10545,8 @@ impl Entities {
             },
         }))
         let (sx, sy, sz) = (taken.x, taken.y, taken.z)
+        self.note_place_id(id)
+        self.note_hopper_id(id)
         self.move_section(id, section_key(sx, sy, sz))
         self.moved_along.push((sx, sz))
         return some(taken)
@@ -11125,6 +11227,7 @@ impl Entities {
             if let ent = mut bx.value {
                 if let Entity.Item(item) = mut ent {
                     _ = item.hurt(types, items, kind, amount, creative, by, heard)
+                    self.hopper_gen += 1
                     let gone = item.body.removed
                     let events = item.take_damage_events()
                     let spills = item.take_emptied()
@@ -13699,6 +13802,7 @@ impl Entities {
             self.shown_by.push(id)
             self.shown_after.push(sounds.len())
             self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(b)))
+            self.hopper_gen += 1
             self.heard = sounds.len()
             self.paused_boat = some(i)
             return
@@ -13746,6 +13850,7 @@ impl Entities {
         let riders = not b.body.passengers.is_empty()
         let b_body_after = b.body.copy()
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(b)))
+        self.hopper_gen += 1
         if removed {
             let mine_team = self.thing_team(id)
             let departing = if moved_away { self.recursive_passengers(id) } else { List<i32>() }
@@ -13863,6 +13968,8 @@ impl Entities {
     // its own, as `tick_cart` has it.
     fn cart_ticked<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes>(mut self, i: usize, cart: own Minecart, ticked: CartTicked, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var c = cart
+        self.place_dirty = true
+        self.hopper_gen += 1
         c.body.others.clear()
         c.near.clear()
         if ticked.paused {
@@ -17703,6 +17810,9 @@ impl Entities {
             if let e = mut bx.value {
                 if let Entity.Mob(a) = mut e {
                     is_mob = true
+                    if a.species == CAT {
+                        self.place_dirty = true
+                    }
                     res = match stage {
                         MobStage.Apply => self.apply_turn(i, mut sounds),
                         MobStage.AfterRest((entered, bred, stopped)) => self.after_rest(mut a, entered, bred, false, stopped, lf, f, m, blocks, min_y, players, sounds),
@@ -21948,6 +22058,7 @@ impl Entities {
         if not was_item {
             return
         }
+        self.hopper_gen += 1
         if not removed {
             self.move_section(id, key)
         }
@@ -22000,6 +22111,7 @@ impl Entities {
         if not was_item {
             return
         }
+        self.hopper_gen += 1
         if not done {
             self.move_section(id, key)
         }
@@ -22408,6 +22520,8 @@ impl Entities {
         }
         let gone = body_of(done).removed and not mob and not self.keeps_blast(id)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(done))
+        self.note_place_id(id)
+        self.note_hopper_id(id)
         if let (bb, cart, acted, acted_after, removed_at) = vehicle_removed {
             if not self.keeps_blast(id) {
                 let (ra, rsnd) = removed_at ?? (acted.len(), sounds.len())
@@ -22824,6 +22938,8 @@ impl Entities {
         let gone = body_of(done).removed and not mob and not self.keeps_blast(id)
         let (x, y, z) = place_of(done)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(done))
+        self.note_place_id(id)
+        self.note_hopper_id(id)
         if let (bb, cart, acted, acted_after, removed_at) = vehicle_removed {
             if not self.keeps_blast(id) {
                 let (ra, rsnd) = removed_at ?? (acted.len(), sounds.len())
@@ -22928,7 +23044,11 @@ impl Entities {
                     }
                     mob.living.shown = kept
                     mob.living.shown_after = kept_after
+                    let is_cat = mob.species == CAT
                     self.stores[self.home[ri]].rows[self.offset[ri]] = some(box_entity(Entity.Mob(mob)))
+                    if is_cat {
+                        self.place_dirty = true
+                    }
                     for (pf, pm, ps) in sub_falls {
                         self.shove_pass_fall(lf, f, blocks, codecs, sub_riders, pf, pm, ps, mut sounds)
                     }
@@ -23140,6 +23260,8 @@ impl Entities {
         }
         let (x, y, z) = place_of(lifted)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(lifted))
+        self.note_place_id(id)
+        self.note_hopper_id(id)
         self.move_section(id, section_key(x, y, z))
     }
 
@@ -23499,6 +23621,7 @@ impl Entities {
                 return
             }
             self.out_of_section(id, old)
+            self.note_hopper_id(id)
             let (was, now) = (section_chunk(old).pack(), section_chunk(key).pack())
             if was != now {
                 if not self.players_in.contains(id) {
