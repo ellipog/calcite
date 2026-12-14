@@ -24,6 +24,7 @@ Se a nova versão não ficar pronta, ou se o `on_load` dela falhar ou der falha 
 | Mensagens esperando por ele. | Tarefas agendadas. A nova versão agenda as suas. |
 | Seus fluxos aleatórios. | A E/S assíncrona que a versão antiga iniciou, que é cancelada como um descarregamento a cancela. |
 | Seu lugar na ordem de carregamento, e os tipos de mob que ele reivindica de novo no `on_load`. | Os eventos que ele assinou. A nova versão assina no `on_load`. |
+| As metas que ele adiciona de novo no `on_load` como a versão antiga as adicionou, com a mesma prioridade e os mesmos controles e na mesma ordem. Elas mantêm o lugar nos mobs, rodando ou não, e a nova versão responde às chamadas delas. | Mudanças de metas. A nova versão faz as suas no `on_load`. Uma meta que ela não adiciona mais, ou adiciona de outro jeito, é tirada dos mobs no próximo tick sem uma chamada de `stop`. |
 
 A configuração é lida de novo antes do `on_load` da nova versão, então `Config.get` devolve o que o arquivo tem agora.
 

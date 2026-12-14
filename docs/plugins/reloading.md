@@ -24,6 +24,7 @@ If the new version fails to get ready, or its `on_load` fails or faults, the old
 | Messages waiting for it. | Scheduled tasks. The new version schedules its own. |
 | Its random streams. | Async I/O the old version started, which is cancelled as an unload cancels it. |
 | Its place in the load order, and the mob types it claims again in `on_load`. | Events it subscribed to. The new version subscribes in `on_load`. |
+| The goals it adds again in `on_load` as the old version added them, with the same priority and controls and in the same order. They keep their places in mobs, running or not, and the new version answers their calls. | Goal edits. The new version makes its own in `on_load`. A goal it no longer adds, or adds another way, is taken out of its mobs at the next tick without a `stop` call. |
 
 The config is read again before the new version's `on_load`, so `Config.get` returns what the file holds now.
 

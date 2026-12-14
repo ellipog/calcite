@@ -5,19 +5,21 @@
 module test.plugin_goals
 
 import plugin.abi_v1.{STATUS_CONFLICT}
+import plugin.bundle.{native_ext}
 import plugin.isolation.{CLOCK_NONE, FaultKind}
-import plugin.loader.{Notice, PluginHost}
+import plugin.loader.{Notice, PluginHost, ReloadAsked}
 import plugin.notices.{why}
 import protocol.wire.{Reader, Writer}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.network.{Network}
 import std.env.{variable}
-import std.fs.{copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
+import std.thread.{sleep}
 import test.plugin_mob_ai.{Scene, build_goals, faults_of, logs_of, mob_host, mob_server, recorded_scene, replayed_scene, same_lines, scene_of, tagged_id, ticks_of}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, stopped}
 import world.goal_names.{edit_name}
@@ -629,6 +631,79 @@ fn hunting(v: Vanilla, dir: String, plugins: String) {
     assert(hurt, "hunting: the zombie never hurt the pig: {healths}")
 }
 
+// The overworld's mob `id`'s plugin goals: each one's handle and whether it runs.
+fn plugin_goals_of(server: mut Network, id: i32) -> List<(u64, bool)> {
+    let (goals, _, _) = server.mob_goals_for_test(0, id)
+    var out = List<(u64, bool)>()
+    for (_, p, running, _) in goals.plugin_entries() {
+        out.push((p.handle, running))
+    }
+    return out
+}
+
+// A live reload of plugins that edit goals, each to the version it runs (CAL-1734): the new
+// versions' edits take the old ones' place, numbered from the first handle again, rather than
+// clash with them or come beside them, and the goal the hunter adds as it did keeps its place in
+// its zombie, running, its calls going to the new version.
+fn reloading(v: Vanilla, dir: String, plugins: String) {
+    let set = join(dir.copy(), "goal-reload-set")
+    copy_dir_all(join(plugins.copy(), "hunter"), set.copy())!
+    for file in ["remover.{native_ext()}", String("remover.toml")] {
+        copy(join(join(plugins.copy(), "remover"), file.copy()), join(set.copy(), file))!
+    }
+    let (host, _) = host_of(v, dir.copy(), dir.copy(), "goal-reload-set", String("goal-reload"), 5000, 1000, false)
+    var rig = rig_of(v, dir, String("goal-reload"), some(host))
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
+    rig.console(String(#"summon pig 6.5 -60 2.5 {NoAI:1b,Invulnerable:1b,Tags:["pig"]}"#))
+    let zombie = tagged_id(rig.server, "zombie")
+    for _ in 0..20 {
+        rig.tick()
+    }
+    let before = plugin_goals_of(mut rig.server, zombie)
+    assert(before.len() == 1 and before[0].1, "reloading: the zombie's plugin goals before {before}")
+    let version = rig.server.driver!.host.goal_version
+    _ = heard(mut rig)
+    var asked = false
+    if let d = mut rig.server.driver {
+        if let ReloadAsked.Readying(_) = d.host.ask_reload(none) { asked = true }
+    }
+    assert(asked, "reloading: the reload wasn't asked")
+    var notices = List<Notice>()
+    var reloaded = List<String>()
+    var waits = 0
+    while reloaded.len() < 2 and waits < 1000 {
+        rig.tick()
+        turns_ended(rig.server, "reloading, wait {waits}")
+        let got = heard(mut rig)
+        for n in got {
+            if let Notice.Reloaded(id, _, _, _, _) = n { reloaded.push(id.copy()) }
+            if let Notice.NotReloaded(id, _, problem) = n { panic("reloading: {id} wasn't reloaded: {why(problem, Locale.En)}") }
+        }
+        notices.extend(got)
+        unsafe { sleep(10000000) }
+        waits += 1
+    }
+    reloaded.sort()
+    assert(reloaded == [String("hunter"), String("remover")], "reloading: reloaded {reloaded} in {waits} waits")
+    let removals = logs_of(notices, "remover")
+    assert(removals == [String("remove ZombieAttackGoal 0"), String("remove RandomLookAroundGoal 0")], "reloading: the remover's new version removed {removals}")
+    let table = rig.server.driver!.host.goal_table()
+    let edits = table.of(species_named(String("minecraft:zombie"))!, false)!
+    assert(edits.value.added.len() == 1 and edits.value.added[0].goal.handle == before[0].0 and edits.value.removals.len() == 2, "reloading: the zombie's goal edits {edits.value.added.len()} added, {edits.value.removals.len()} removed")
+    assert(rig.server.driver!.host.goal_version > version, "reloading: the goal edits' version stayed {version}")
+    for t in 0..10 {
+        rig.tick()
+        turns_ended(rig.server, "reloading, tick {t}")
+    }
+    let after = plugin_goals_of(mut rig.server, zombie)
+    let called = calls_of(rig, "hunter")
+    let faults = faults_of(heard(mut rig), "hunter")
+    stopped(mut rig)
+    assert(after == before, "reloading: the zombie's plugin goals {before} before, {after} after")
+    assert(called >= 10, "reloading: the hunter's new version had {called} calls in 10 ticks")
+    assert(faults.is_empty(), "reloading: the hunter faulted: {faults}")
+}
+
 // The trace lines of the overworld's entity `id`.
 fn traced(trace: String, id: i32) -> List<String> {
     var out = List<String>()
@@ -834,6 +909,7 @@ fn exercise(root: String) {
     turns(v, dir.copy(), plugins.copy())
     untraced(v, dir.copy(), plugins.copy())
     hunting(v, dir.copy(), plugins.copy())
+    reloading(v, dir.copy(), plugins.copy())
     parity(v, dir.copy(), plugins.copy())
     mid_path(v, dir.copy(), plugins.copy())
     clocks(v, dir, plugins)
