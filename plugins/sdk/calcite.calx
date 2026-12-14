@@ -20,7 +20,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 147
+pub const FN_COUNT: u32 = 150
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 47
 /// How many providers the ABI defines.
@@ -42,8 +42,9 @@ pub const STATUS_UNSUPPORTED: i32 = -4
 /// The function can't be called from the scope of this context token, such as a region function
 /// from a worldgen worker.
 pub const STATUS_WRONG_SCOPE: i32 = -5
-/// The function is only valid while the plugin loads, before the world does, and the load has
-/// finished.
+/// The function isn't valid at this point: it's only valid while the plugin loads, before the world
+/// does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s
+/// `sense` does.
 pub const STATUS_WRONG_PHASE: i32 = -6
 /// The plugin wasn't granted the capability the function needs.
 pub const STATUS_MISSING_CAPABILITY: i32 = -7
@@ -645,13 +646,25 @@ pub const PROVIDER_CHUNK_STORAGE_OP_SAVE: u32 = 1
 /// The `chunk_storage` provider's `flush` op. Makes every save so far durable, before the world's
 /// save is reported done.
 pub const PROVIDER_CHUNK_STORAGE_OP_FLUSH: u32 = 2
-/// The `mob_ai` provider. A mob type's AI, whole or by goals, sensors and brain behaviors, in two
-/// phases so crowded regions can run the first in parallel (CAL-1561).
+/// The `mob_ai` provider. A mob type's AI, in two phases so crowded regions can run the first in
+/// parallel (CAL-1561). Replacing a goal-driven type, such as `minecraft:zombie`, runs `sense` and
+/// `act` in place of its goals each tick; vanilla still moves it, steers its vehicle and runs its
+/// sensing. Wraps, `*`, types that aren't mobs and brain-driven types such as villagers and piglins
+/// return `unsupported`. `[mob_ai]` in `plugins/overrides.toml` picks among plugins claiming one
+/// type.
 pub const PROVIDER_MOB_AI: u32 = 2
-/// The `mob_ai` provider's `sense` op. Reads the world without changing it: targets, line of sight,
-/// nearby entities. May run on several threads at once.
+/// The `mob_ai` provider's `sense` op. Reads the world without changing it, before any entity moves
+/// this tick, for every claimed mob in the region in tick order. May run on several threads at
+/// once. Functions that change something return `wrong_phase`; `random_u64` and `random_bytes` draw
+/// from a stream seeded from the world seed, the plugin, the mob, the game time and the op, apart
+/// from every vanilla random.
 pub const PROVIDER_MOB_AI_OP_SENSE: u32 = 0
-/// The `mob_ai` provider's `act` op. Changes the mob and the world, in entity order.
+/// The `mob_ai` provider's `act` op. Gives the mob its orders at the start of its own turn, in
+/// entity order on the tick thread. They apply only if the call succeeds, where its goals would
+/// run, and only the last of each kind counts: the last `mob_navigate` or `mob_stop`, the last
+/// `mob_look_at` and the last `entity_set_velocity`. Functions that change players or send payloads
+/// return `wrong_phase`. A mob whose `sense` failed, was skipped or gave more than 4 KiB, or that
+/// died after it, gets no `act` and no orders this tick.
 pub const PROVIDER_MOB_AI_OP_ACT: u32 = 1
 /// The `pathfinding` provider. Path searches and node costs for mobs.
 pub const PROVIDER_PATHFINDING: u32 = 3
@@ -2957,6 +2970,27 @@ fn do_player_set_abilities(token: u64, player: Player, abilities: Abilities) ! A
     }
 }
 
+fn do_mob_navigate(token: u64, entity: Entity, to: Vec3, speed: f64) ! AbiError {
+    let status = abi.mob_navigate(token, entity.raw, to.encode(), speed)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_mob_stop(token: u64, entity: Entity) ! AbiError {
+    let status = abi.mob_stop(token, entity.raw)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_mob_look_at(token: u64, entity: Entity, at: Vec3) ! AbiError {
+    let status = abi.mob_look_at(token, entity.raw, at.encode())
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -3168,7 +3202,9 @@ impl RegionCtx {
         try do_player_transfer(self.token, player, server, port)
     }
 
-    /// An entity's position, motion, health and flags.
+    /// An entity's position, motion, health and flags. Players are served everywhere. Mobs are
+    /// served in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's
+    /// `sense` calls began. A mob's handle outside them returns `unsupported`.
     pub fn entity_snapshot(self, entity: Entity) -> EntitySnapshot ! AbiError {
         return try do_entity_snapshot(self.token, entity)
     }
@@ -3188,7 +3224,8 @@ impl RegionCtx {
         try do_entity_teleport(self.token, entity, to)
     }
 
-    /// Sets an entity's velocity.
+    /// Sets an entity's velocity. Served in `mob_ai`'s `act` for the acting mob, applied with its
+    /// other orders before it moves. Elsewhere it returns `unsupported`.
     pub fn entity_set_velocity(self, entity: Entity, velocity: Vec3) ! AbiError {
         try do_entity_set_velocity(self.token, entity, velocity)
     }
@@ -3218,7 +3255,9 @@ impl RegionCtx {
         try do_entity_nbt_merge(self.token, entity, nbt)
     }
 
-    /// Snapshots of every entity whose position is in a box, in one call.
+    /// Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls:
+    /// players first, then mobs in tick order, as they were when the tick's `sense` calls began.
+    /// Elsewhere it returns `unsupported`.
     pub fn entities_in_box(self, world: World, box: BlockBox) -> List<EntitySnapshot> ! AbiError {
         return try do_entities_in_box(self.token, world, box)
     }
@@ -3574,6 +3613,25 @@ impl RegionCtx {
     /// at commit.
     pub fn player_set_abilities(self, player: Player, abilities: Abilities) ! AbiError {
         try do_player_set_abilities(self.token, player, abilities)
+    }
+
+    /// Orders the acting mob in `mob_ai`'s `act` to walk to a point, as a goal's `moveTo` does: its
+    /// navigation finds the path and moves it. Returns `wrong_phase` in `sense` and `denied`
+    /// elsewhere or for another mob.
+    pub fn mob_navigate(self, entity: Entity, to: Vec3, speed: f64) ! AbiError {
+        try do_mob_navigate(self.token, entity, to, speed)
+    }
+
+    /// Orders the acting mob in `mob_ai`'s `act` to drop its path. Returns `wrong_phase` in `sense`
+    /// and `denied` elsewhere or for another mob.
+    pub fn mob_stop(self, entity: Entity) ! AbiError {
+        try do_mob_stop(self.token, entity)
+    }
+
+    /// Orders the acting mob in `mob_ai`'s `act` to turn its head toward a point at its usual
+    /// speed. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+    pub fn mob_look_at(self, entity: Entity, at: Vec3) ! AbiError {
+        try do_mob_look_at(self.token, entity, at)
     }
 }
 

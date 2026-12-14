@@ -396,6 +396,25 @@ pub struct Guard {
     epoch: Instant
     /// How long writing its last fault's report took, in nanoseconds.
     pub report_ns: u64 = 0
+    // What the clock decided of the next call, as a recording had it, which a replay forces
+    // in place of its own clock's verdict, and what it decided of the last call (CAL-1568).
+    forced: Clocked? = none
+    last_clock: Clocked = Clocked()
+}
+
+/// The clock decided nothing of a call: it ran within its budget, or wasn't run.
+pub const CLOCK_NONE: u8 = 0
+/// The clock decided a call ran over its budget.
+pub const CLOCK_OVER: u8 = 1
+/// The clock decided a call ran out of fuel or time and stopped it.
+pub const CLOCK_FUEL: u8 = 2
+
+/// What the clock decided of a call: the milliseconds it was given, 0 if it wasn't run because
+/// the budget was spent, and its verdict, a `CLOCK_*`. Recorded so a replay decides the same
+/// on a machine of any speed (CAL-1568).
+pub struct Clocked {
+    pub ms: i64 = 0
+    pub fault: u8 = CLOCK_NONE
 }
 
 /// Heap.new panics on slot exhaustion or reservation failure. Isolate only the allocation
@@ -652,6 +671,39 @@ impl Guard {
         return u64.wrap(self.budget_ms(budget)) * 1000000
     }
 
+    /// Makes the next call decide as `clocked` says, whatever its clock reads, as a replay of a
+    /// recording that had it so does; none lets the clock decide again (CAL-1568).
+    pub fn force_clock(mut self, clocked: Clocked?) {
+        self.forced = clocked
+    }
+
+    /// What the clock decided of the last call, or forced, since this was last asked: nothing
+    /// if no call ran. Drops a forced verdict no call used.
+    pub fn take_clock(mut self) -> Clocked {
+        let c = self.last_clock
+        self.last_clock = Clocked()
+        self.forced = none
+        return c
+    }
+
+    /// The milliseconds the next call on `budget` gets, 0 if it isn't to run: the plugin is
+    /// disabled or the budget spent. A forced clock gives what it recorded.
+    pub fn call_ms(mut self, budget: Budget) -> i64 {
+        self.last_clock = Clocked()
+        if self.disabled {
+            self.forced = none
+            return 0
+        }
+        let ms = match self.forced {
+            some(f) => f.ms,
+            none => self.budget_ms(budget),
+        }
+        if ms <= 0 {
+            self.forced = none
+        }
+        return ms
+    }
+
     /// The bytes its heap holds now, 0 once it's disabled.
     pub fn heap_used(self) -> usize {
         return match self.heap {
@@ -676,10 +728,7 @@ impl Guard {
     /// services it calls spend on fault reports, which they add to the service clock at `clock`,
     /// isn't its own.
     pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false, clock: u64 = 0) -> Outcome {
-        if self.disabled {
-            return Outcome { status: none, fault: none, micros: 0 }
-        }
-        let ms = self.budget_ms(budget)
+        let ms = self.call_ms(budget)
         if ms <= 0 {
             return Outcome { status: none, fault: none, micros: 0 }
         }
@@ -753,28 +802,48 @@ impl Guard {
         let spent = if budget == Budget.Tick { self.tick_spent_ns } else { ns }
         let limit = if budget == Budget.Tick { i64(self.budgets.tick_ms) } else { ms }
         let over = spent > u64.wrap(limit) * 1000000
+        let natural = match stop {
+            some(Stop.OutOfFuel(_)) => CLOCK_FUEL,
+            none => if over { CLOCK_OVER } else { CLOCK_NONE },
+            _ => CLOCK_NONE,
+        }
+        // A forced verdict stands, except that a call this clock stopped can't be made to finish.
+        let verdict = match self.forced.take() {
+            some(f) => if f.fault != CLOCK_NONE or natural != CLOCK_FUEL { f.fault } else { natural },
+            none => natural,
+        }
+        self.last_clock = Clocked { ms: ms, fault: verdict }
         let status = returned ?? 0
-        var out = match stop {
-            none => {
-                if over {
-                    let fault = self.fault(handler, FaultKind.OverBudget, "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms", micros, none)
-                    Outcome { status: some(status), fault: some(fault), micros: micros }
-                } else if status_faults and status < 0 {
-                    let fault = self.fault(handler, FaultKind.Failed, "returned {status} ({status_name(status)})", micros, none)
-                    Outcome { status: some(status), fault: some(fault), micros: micros }
-                } else {
-                    Outcome { status: some(status), fault: none, micros: micros }
-                }
-            },
-            some(Stop.Panicked(p)) => {
-                let fault = self.fault(handler, FaultKind.Panicked, p.message.copy(), micros, some(p.copy()))
-                Outcome { status: none, fault: some(fault), micros: micros }
-            },
-            some(Stop.OutOfFuel(p)) => {
-                let fault = self.fault(handler, FaultKind.OutOfFuel, "ran past its {ms} ms budget", micros, some(p.copy()))
-                Outcome { status: none, fault: some(fault), micros: micros }
-            },
-            some(Stop.Stopped) => Outcome { status: none, fault: none, micros: micros },
+        var out = if verdict == CLOCK_OVER {
+            let fault = self.fault(handler, FaultKind.OverBudget, "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms", micros, none)
+            Outcome { status: some(status), fault: some(fault), micros: micros }
+        } else if verdict == CLOCK_FUEL {
+            let p = match stop {
+                some(Stop.OutOfFuel(p)) => some(p.copy()),
+                _ => none,
+            }
+            let fault = self.fault(handler, FaultKind.OutOfFuel, "ran past its {ms} ms budget", micros, p)
+            Outcome { status: none, fault: some(fault), micros: micros }
+        } else {
+            match stop {
+                none => {
+                    if status_faults and status < 0 {
+                        let fault = self.fault(handler, FaultKind.Failed, "returned {status} ({status_name(status)})", micros, none)
+                        Outcome { status: some(status), fault: some(fault), micros: micros }
+                    } else {
+                        Outcome { status: some(status), fault: none, micros: micros }
+                    }
+                },
+                some(Stop.Panicked(p)) => {
+                    let fault = self.fault(handler, FaultKind.Panicked, p.message.copy(), micros, some(p.copy()))
+                    Outcome { status: none, fault: some(fault), micros: micros }
+                },
+                some(Stop.OutOfFuel(p)) => {
+                    let fault = self.fault(handler, FaultKind.OutOfFuel, "ran past its {ms} ms budget", micros, some(p.copy()))
+                    Outcome { status: none, fault: some(fault), micros: micros }
+                },
+                some(Stop.Stopped) => Outcome { status: none, fault: none, micros: micros },
+            }
         }
         out.nanos = ns
         return out
