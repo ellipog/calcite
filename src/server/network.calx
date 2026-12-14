@@ -144,7 +144,7 @@ import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.saving.{Save, Saving}
 import storage.rescue.{JournalSetup, remove_journals}
-import server.waypoints.{Beacon, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
+import server.waypoints.{Beacon, DimBounds, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
 import std.io.{is_terminal}
 import std.crypto.{RsaPublicKey, X25519Key, compare_digest}
 import std.bytes.{hex as bytes_hex, put_u32_le, u64_le}
@@ -4238,6 +4238,7 @@ pub struct Network {
     // `Environment.sets()` JavaHashMap string hashes per tick.
     tick_attr_masks: List<List<(usize, u32)>> = List<List<(usize, u32)>>()
     waypoint_defaults_dim: List<bool> = List<bool>()
+    waypoint_bounds_dim: List<DimBounds?> = List<DimBounds?>()
     waypoint_defaults_valid: bool = false
     // Entity slices interleave with player ticks. Reuse only within begin_items..end_items;
     // changes to follower_of_with inputs must refresh that slot or clear the snapshot.
@@ -13931,30 +13932,69 @@ impl Network {
         return c.player.mode != GameType.Spectator and c.player.vehicle == none and c.player.x.abs() <= 100000.0 and c.player.y.abs() <= 100000.0 and c.player.z.abs() <= 100000.0 and c.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID) >= 1000000.0 and c.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID) >= 1000000.0
     }
 
-    fn all_default_waypoints(mut self, d: usize, con: Connection) -> bool {
-        if not Network.is_default_waypoint_player(con) {
-            return false
+    fn clear_waypoint_defaults(mut self) {
+        self.waypoint_defaults_valid = false
+        self.waypoint_defaults_dim.clear()
+        self.waypoint_bounds_dim.clear()
+    }
+
+    fn expand_waypoint_bounds(mut self, d: usize, con: Connection) {
+        if not self.waypoint_defaults_valid or d >= self.waypoint_bounds_dim.len() {
+            return
         }
-        if self.waypoint_defaults_valid and d < self.waypoint_defaults_dim.len() {
-            return self.waypoint_defaults_dim[d]
+        if let b = mut self.waypoint_bounds_dim[d] {
+            b.include(con.player.x, con.player.y, con.player.z, con.player.center_x, con.player.center_z, con.player.view, false)
+        }
+    }
+
+    fn waypoint_dim_state(mut self, d: usize, con: Connection) -> (bool, DimBounds?) {
+        if con.player.removed or not Network.is_default_waypoint_player(con) {
+            return (false, none)
+        }
+        if let ps = self.playing_slot {
+            if ps < self.connections.len() and self.connections[ps] == none and con.conn.slot() != ps {
+                return (false, none)
+            }
+        }
+        if self.waypoint_defaults_valid and d < self.waypoint_defaults_dim.len() and d < self.waypoint_bounds_dim.len() {
+            if not self.waypoint_defaults_dim[d] {
+                return (false, none)
+            }
+            return (true, self.waypoint_bounds_dim[d])
         }
         var all_ok = true
+        var bounds = DimBounds.single(con.player.x, con.player.y, con.player.z, con.player.center_x, con.player.center_z, con.player.view)
+        let my_id = con.player.entity_id
         for slot in 0..self.connections.len() {
             let c = self.connections[slot] else continue
             if c.phase != Phase.Play or c.gone or c.player.removed or c.player.dim != d {
+                continue
+            }
+            if c.player.entity_id == my_id {
                 continue
             }
             if not Network.is_default_waypoint_player(c) {
                 all_ok = false
                 break
             }
+            bounds.include(c.player.x, c.player.y, c.player.z, c.player.center_x, c.player.center_z, c.player.view, true)
         }
+        let b_out: DimBounds? = if all_ok { some(bounds) } else { none }
         if self.waypoint_defaults_valid {
             while self.waypoint_defaults_dim.len() <= d {
                 self.waypoint_defaults_dim.push(false)
             }
+            while self.waypoint_bounds_dim.len() <= d {
+                self.waypoint_bounds_dim.push(none)
+            }
             self.waypoint_defaults_dim[d] = all_ok
+            self.waypoint_bounds_dim[d] = b_out
         }
+        return (all_ok, b_out)
+    }
+
+    fn all_default_waypoints(mut self, d: usize, con: Connection) -> bool {
+        let (all_ok, _) = self.waypoint_dim_state(d, con)
         return all_ok
     }
 
@@ -13976,10 +14016,11 @@ impl Network {
             moving.list.move_player(con.player.entity_id, con.player.x, con.player.y, con.player.z)
             self.put_entities(con.player.dim, moving)
         }
+        let d = con.player.dim
+        self.expand_waypoint_bounds(d, con)
         if not con.player.based or con.player.removed or not self.world.locator_bar {
             return false
         }
-        let d = con.player.dim
         let block_dist = (now_bx - was_bx).abs() + (now_by - was_by).abs() + (now_bz - was_bz).abs()
         if block_dist == 0 {
             var same_noop = false
@@ -13996,50 +14037,88 @@ impl Network {
             if same_noop and self.all_default_waypoints(d, con) {
                 return true
             }
-        } else if block_dist == 1 and d < self.entities.len() {
-            var can_step = false
-            let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
-            let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
-            if let es_ref = self.entities[d] {
-                if not es_ref.list.has_any_riders() and not es_ref.list.has_passengers(con.player.entity_id) and con.player.vehicle == none {
-                    can_step = true
-                }
-            }
-            if can_step and self.all_default_waypoints(d, con) {
-                var es = self.take_entities(d)
-                let fast = es.waypoints.step_block_fast(con.player.entity_id, now_bx, now_by, now_bz, tx, rx, con.player.mode == GameType.Spectator, false)
-                self.put_entities(d, es)
-                if let (receivers, body) = fast {
-                    let packet = encode_play(ClientboundWaypoint { operation: 2, body: body })
-                    self.send_to_seen(receivers, packet)
-                    return true
-                }
-            }
         }
-        if d < self.entities.len() and self.pairs_held != some(d) {
+        if d < self.entities.len() {
             var can_fast = false
-            let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
-            let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
+            var rcv_count: usize = 0
             if let es_ref = self.entities[d] {
                 if not es_ref.list.has_any_riders() and not es_ref.list.has_passengers(con.player.entity_id) and con.player.vehicle == none {
                     can_fast = true
+                    rcv_count = es_ref.waypoints.receiver_count()
                 }
             }
-            if can_fast and self.all_default_waypoints(d, con) {
-                let (style, own_color) = icon_of(con)
-                let color = if own_color != none { own_color } else { self.waypoint_color(con) }
-                let uuid = match con.profile {
-                    some(p) => (p.id.most, p.id.least),
-                    none => (0i64, 0i64),
-                }
-                let me_view = PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
-                var es = self.take_entities(d)
-                var batches = List<ToldBatch>()
-                let done = es.waypoints.update_moved_fast(con.player.entity_id, me_view, uuid, style, color, tx, rx, con.player.mode == GameType.Spectator, false, d, self, mut batches)
-                self.put_entities(d, es)
-                if done {
-                    self.tell_waypoint_batches(batches, mut con)
-                    return true
+            if can_fast {
+                let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
+                let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
+                let (all_def, bounds) = self.waypoint_dim_state(d, con)
+                if all_def {
+                    let spec = con.player.mode == GameType.Spectator
+                    var try_step = block_dist == 1
+                    var multi_icon: ((i64, i64), String, i32?)? = none
+                    if block_dist >= 2 {
+                        if let b = bounds {
+                            if b.count >= rcv_count and b.all_in_block_range(con.player.x, con.player.y, con.player.z, now_bx >> 4, now_bz >> 4) {
+                                let (style, own_color) = icon_of(con)
+                                let color = if own_color != none { own_color } else { self.waypoint_color(con) }
+                                let uuid = match con.profile {
+                                    some(p) => (p.id.most, p.id.least),
+                                    none => (0i64, 0i64),
+                                }
+                                multi_icon = some((uuid, style, color))
+                                try_step = true
+                            }
+                        }
+                    }
+                    if try_step {
+                        var es = self.take_entities(d)
+                        let fast = es.waypoints.step_block_fast(con.player.entity_id, now_bx, now_by, now_bz, tx, rx, spec, false, multi_icon)
+                        if let (receivers, op, body) = fast {
+                            self.put_entities(d, es)
+                            let packet = encode_play(ClientboundWaypoint { operation: op, body: body })
+                            self.send_to_seen(receivers, packet)
+                            return true
+                        }
+                        if self.pairs_held != some(d) {
+                            let (uuid, style, color) = match multi_icon {
+                                some(ic) => (ic.0, ic.1.copy(), ic.2),
+                                none => {
+                                    let (st, own_c) = icon_of(con)
+                                    let col = if own_c != none { own_c } else { self.waypoint_color(con) }
+                                    let u = match con.profile {
+                                        some(p) => (p.id.most, p.id.least),
+                                        none => (0i64, 0i64),
+                                    }
+                                    (u, st, col)
+                                },
+                            }
+                            let me_view = PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
+                            var batches = List<ToldBatch>()
+                            let done = es.waypoints.update_moved_fast(con.player.entity_id, me_view, uuid, style, color, tx, rx, spec, false, d, self, mut batches)
+                            self.put_entities(d, es)
+                            if done {
+                                self.tell_waypoint_batches(batches, mut con)
+                                return true
+                            }
+                        } else {
+                            self.put_entities(d, es)
+                        }
+                    } else if self.pairs_held != some(d) {
+                        let (style, own_color) = icon_of(con)
+                        let color = if own_color != none { own_color } else { self.waypoint_color(con) }
+                        let uuid = match con.profile {
+                            some(p) => (p.id.most, p.id.least),
+                            none => (0i64, 0i64),
+                        }
+                        let me_view = PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
+                        var es = self.take_entities(d)
+                        var batches = List<ToldBatch>()
+                        let done = es.waypoints.update_moved_fast(con.player.entity_id, me_view, uuid, style, color, tx, rx, spec, false, d, self, mut batches)
+                        self.put_entities(d, es)
+                        if done {
+                            self.tell_waypoint_batches(batches, mut con)
+                            return true
+                        }
+                    }
                 }
             }
         }
@@ -17421,20 +17500,17 @@ impl Network {
     // session ID goes once there are no connections not handled. What was typed into the console
     // runs right after, `console_inputs` (D432).
     fn tick_connections(mut self, now: u64) {
-        self.waypoint_defaults_valid = false
-        self.waypoint_defaults_dim.clear()
+        self.clear_waypoint_defaults()
         var journal_fresh = false
         for i in self.by_accepting() {
             var con = self.connections[i].take() else continue
             if con.gone {
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
                 journal_fresh = self.lost_with(mut con, journal_fresh)
                 continue
             }
             if con.closing and not con.handled {
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
                 journal_fresh = self.lost_with(mut con, journal_fresh)
                 con.handled = true
             }
@@ -17445,13 +17521,11 @@ impl Network {
                 journal_fresh = false
                 match con.phase {
                     Phase.Login => {
-                        self.waypoint_defaults_valid = false
-                        self.waypoint_defaults_dim.clear()
+                        self.clear_waypoint_defaults()
                         self.tick_login(mut con)
                     },
                     Phase.Configuration => {
-                        self.waypoint_defaults_valid = false
-                        self.waypoint_defaults_dim.clear()
+                        self.clear_waypoint_defaults()
                         self.tick_configuration(mut con, now)
                     },
                     Phase.Play => {
@@ -17461,8 +17535,7 @@ impl Network {
                             let wp_dim = con.player.dim
                             let wp_attr_ver = con.player.attributes.version()
                             if con.rejoin.remount != none {
-                                self.waypoint_defaults_valid = false
-                                self.waypoint_defaults_dim.clear()
+                                self.clear_waypoint_defaults()
                             } else {
                                 self.waypoint_defaults_valid = true
                             }
@@ -17474,32 +17547,27 @@ impl Network {
                             self.playing_slot = none
                             keep_wp_cache = play_rest != none and not con.closing and not con.gone and not con.player.removed and con.player.dim == wp_dim and con.player.attributes.version() == wp_attr_ver and Network.is_default_waypoint_player(con) and not self.has_pending_cleanup() and self.held_grants.is_empty() and con.player.suggest_request == none
                         } else {
-                            self.waypoint_defaults_valid = false
-                            self.waypoint_defaults_dim.clear()
+                            self.clear_waypoint_defaults()
                         }
                     },
                     _ => {
-                        self.waypoint_defaults_valid = false
-                        self.waypoint_defaults_dim.clear()
+                        self.clear_waypoint_defaults()
                     },
                 }
             }
             if not keep_wp_cache {
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
             }
             if let alive = play_rest {
                 if self.held_grants.is_empty() and con.player.suggest_request == none {
                     let timeout = self.idle_timeout
                     if alive and not con.closing and con.player.last_action > 0 and timeout > 0 and millis(now) - con.player.last_action > i64(timeout) * 60000 and not con.player.won_game {
-                        self.waypoint_defaults_valid = false
-                        self.waypoint_defaults_dim.clear()
+                        self.clear_waypoint_defaults()
                         self.disconnect(mut con, Component.translatable("multiplayer.disconnect.idling", []))
                         self.close(mut con)
                     }
                 } else {
-                    self.waypoint_defaults_valid = false
-                    self.waypoint_defaults_dim.clear()
+                    self.clear_waypoint_defaults()
                     self.connections[i] = some(con)
                     self.grants_due_slots()
                     self.tick_play_end(i, alive, now)
@@ -17518,13 +17586,11 @@ impl Network {
             self.connections[i] = some(con)
             if not self.held_grants.is_empty() {
                 journal_fresh = false
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
             }
             self.grants_due_slots()
         }
-        self.waypoint_defaults_valid = false
-        self.waypoint_defaults_dim.clear()
+        self.clear_waypoint_defaults()
         if not self.world.settings.rig_gate {
             self.link.flush()
         }
@@ -29001,6 +29067,7 @@ impl Network {
         // Their view's then empty, `ChunkTrackingView.EMPTY`, till they're in the new level, so
         // the waypoints their move there links them to go by chunk (D577).
         con.player.view = -1
+        self.clear_waypoint_defaults()
         if not con.player.ticketless {
             self.levels[from].remove_player(ChunkPos { x: con.player.section_x, z: con.player.section_z }, con.player.entity_id)
         }
@@ -29236,6 +29303,7 @@ impl Network {
         con.player.center_x = center.x
         con.player.center_z = center.z
         con.player.view = view
+        self.expand_waypoint_bounds(con.player.dim, con)
         if first or old.x != center.x or old.z != center.z {
             self.send(mut con, ClientboundSetChunkCacheCenter { x: center.x, z: center.z }, State.Play)
         }
@@ -86154,8 +86222,7 @@ impl Network {
     }
 
     fn run_scheduled(mut self, now: u64) {
-        self.waypoint_defaults_valid = false
-        self.waypoint_defaults_dim.clear()
+        self.clear_waypoint_defaults()
         while let s = self.scheduled.pop_first() {
             let id = s.conn.id()
             let slot = s.conn.slot()
@@ -86206,8 +86273,7 @@ impl Network {
             if is_move_packet {
                 self.waypoint_defaults_valid = true
             } else {
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
             }
             self.sequences_to(con.player.dim)
             self.playing_slot = some(slot)
@@ -86243,13 +86309,11 @@ impl Network {
             self.connections[slot] = some(con)
             if not is_play { self.expire_network_changes() }
             if not keep_wp_cache {
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
             }
             if not self.held_grants.is_empty() {
                 self.grants_due_slots()
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
             }
             // What its entities heard as it ran, told them now, as `GameEventDispatcher.post` has
             // each listener handle it there and then, not as the next tick starts: an allay a
@@ -86271,15 +86335,13 @@ impl Network {
             }
             if ran_deferred {
                 self.hear_all_entities()
-                self.waypoint_defaults_valid = false
-                self.waypoint_defaults_dim.clear()
+                self.clear_waypoint_defaults()
             }
             if not is_play or not open or self.world.settings.rig_gate {
                 self.flush()
             }
         }
-        self.waypoint_defaults_valid = false
-        self.waypoint_defaults_dim.clear()
+        self.clear_waypoint_defaults()
         self.flush()
     }
 

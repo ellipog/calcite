@@ -185,8 +185,7 @@ fn test_retry_failed_park_write(setup: own GenSetup, ctx: own ChunkContext) {
     let dir = join(root.copy(), "world")
     let region_dir = join(dir.copy(), "region")
     // Block r.0.-1.mca with a directory so parking neighbors of held decorated chunk (1, -1)
-    // fails on the first settle, while r.0.0.mca remains writable so we observe settle #1 wrote.
-    let region_ok = join(region_dir.copy(), "r.0.0.mca")
+    // fails on the first settle.
     let blocked = join(region_dir.copy(), "r.0.-1.mca")
     make_dir_all(blocked.copy())!
     let stage_file = join(dir.copy(), "stages.txt")
@@ -219,16 +218,22 @@ fn test_retry_failed_park_write(setup: own GenSetup, ctx: own ChunkContext) {
             }
         }
     }
-    // Wait until the first settle actually parks and writes r.0.0.mca, then flush the IO thread
-    // (without touching the generator thread) so every Park* write from settle #1, including the
-    // failing write to r.0.-1.mca, has actually run before we remove the obstruction.
-    let wait_settle = unsafe { Instant.now() }
-    while not is_file(region_ok.copy()) {
-        assert(unsafe { Instant.now() }.nanos_since(wait_settle) < MOST, "first settle never wrote r.0.0.mca")
+    // Wait until the generator has received the real "Failed to store chunk [1, -2]:" log line
+    // before removing the blocking directory, so another chunk failing first or descheduling
+    // inside park() cannot let (1, -2) land on its first write without a retry.
+    let wait_fail = unsafe { Instant.now() }
+    var saw_write_failure = false
+    while not saw_write_failure {
+        assert(unsafe { Instant.now() }.nanos_since(wait_fail) < MOST, "no real storage write failure was observed before recovery")
         tick(mut jobs, net, mut events, mut ticks)
         _ = jobs.take_done()
+        for e in jobs.gen_lines() {
+            if e.message.starts_with("Failed to store chunk [1, -2]:") {
+                saw_write_failure = true
+                break
+            }
+        }
     }
-    jobs.flush()
     assert(not is_file(blocked.copy()), "blocked path should still be a directory after failed write")
 
     // Storage recovers: remove the blocking directory and keep ticking with nothing new asked.
@@ -253,33 +258,6 @@ fn test_retry_failed_park_write(setup: own GenSetup, ctx: own ChunkContext) {
         ChunkRead.Stored(_) => {},
         _ => panic("parked biome neighbor (1, -2) missing from disk after retry"),
     }
-
-    // Ask for one more chunk to drain GenState.lines and verify a real write failure was logged.
-    let drain_start = unsafe { Instant.now() }
-    jobs.ask_chunk(ChunkPos { x: 3, z: 0 })
-    var saw_write_failure = false
-    var got_drain = false
-    while not got_drain {
-        assert(unsafe { Instant.now() }.nanos_since(drain_start) < MOST, "drain chunk wasn't made")
-        tick(mut jobs, net, mut events, mut ticks)
-        var pending = jobs.take_done()
-        while let done = pending.pop_first() {
-            match done {
-                Done.Chunk(pos, _, _, made, _) => {
-                    for e in made {
-                        if e.message.starts_with("Failed to store chunk") {
-                            saw_write_failure = true
-                        }
-                    }
-                    if pos.x == 3 and pos.z == 0 {
-                        got_drain = true
-                    }
-                },
-                _ => {},
-            }
-        }
-    }
-    assert(saw_write_failure, "no real storage write failure was observed before recovery")
 
     close_jobs(mut jobs, net, mut events, start)
     remove_dir_all(root)!
