@@ -1,0 +1,99 @@
+# The players the panel and Docker tests keep connected through hot restarts: src/rig/swarm.calx
+# from the commit a release was built from, built with the Calx that release was built with, so
+# the bots speak the protocol of the server under test. As the nightly build does, Calx is that
+# release's archive from GitHub, checked against its SHA-256, or, where the nightly built Calx
+# from source, the compiler built from the same Calx commit; either builds with the image's
+# clang. A debug build is enough for two bots.
+name: Test bots
+description: Builds src/rig/swarm.calx from a Calcite release's commit.
+inputs:
+  release:
+    description: The Calcite release tag, such as nightly-2026-12-14.
+    required: true
+outputs:
+  swarm:
+    description: The built swarm program.
+    value: ${{ steps.build.outputs.swarm }}
+  stop_file:
+    description: Whether the built swarm program supports --stop-file=PATH.
+    value: ${{ steps.build.outputs.stop_file }}
+runs:
+  using: composite
+  steps:
+    - id: build
+      shell: bash
+      env:
+        RELEASE: ${{ inputs.release }}
+      run: |
+        set -euo pipefail
+        if ! [[ "$RELEASE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ && "$RELEASE" != *..* ]]; then
+          echo "::error::\"$RELEASE\" is not a release tag"
+          exit 1
+        fi
+        case "$(uname -m)" in
+          x86_64) target=linux-x64 ;;
+          aarch64) target=linux-arm64 ;;
+          *) echo "::error::No Calx build for $(uname -m)"; exit 1 ;;
+        esac
+        dir="$RUNNER_TEMP/test-bots"
+        mkdir -p "$dir"
+        info=$(curl -fsSL --retry 3 "https://github.com/ellipog/calcite/releases/download/$RELEASE/nightly.json")
+        commit=$(jq -r '.commit // ""' <<< "$info")
+        calx_commit=$(jq -r '.calx // ""' <<< "$info")
+        calx_release=$(jq -r '.calx_release // ""' <<< "$info")
+        if ! [[ "$commit" =~ ^[0-9a-f]{40}$ && "$calx_commit" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::$RELEASE's nightly.json names no commit or Calx commit"
+          exit 1
+        fi
+        if [ -n "$calx_release" ] && ! [[ "$calx_release" =~ ^v[0-9A-Za-z.+-]{1,100}$ ]]; then
+          echo "::error::$RELEASE's nightly.json names \"$calx_release\" as its Calx release"
+          exit 1
+        fi
+        echo "Bots from $commit, built with Calx ${calx_release:-$calx_commit (from source)}"
+
+        # clang, clang++ and ld.lld: the image's newest LLVM that has all three, else the ones on
+        # the path, else Ubuntu's.
+        llvm=""
+        for d in $(printf '%s\n' /usr/lib/llvm-*/bin | sort -V); do
+          if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then llvm="$d"; fi
+        done
+        if [ -n "$llvm" ]; then
+          export PATH="$llvm:$PATH"
+        elif ! command -v clang > /dev/null || ! command -v clang++ > /dev/null || ! command -v ld.lld > /dev/null; then
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang lld
+        fi
+        clang --version | head -n 1
+
+        fetch() {
+          git init -q "$3"
+          git -C "$3" fetch -q --depth 1 "https://github.com/ellipog/$1" "$2"
+          git -C "$3" checkout -q FETCH_HEAD
+        }
+        fetch calcite "$commit" "$dir/src"
+        if [ -n "$calx_release" ]; then
+          archive="calx-${calx_release#v}-$target.tar.gz"
+          mkdir "$dir/calx-release"
+          (
+            cd "$dir/calx-release"
+            url="https://github.com/ellipog/calx/releases/download/$calx_release/$archive"
+            curl -fsSL --retry 3 -o "$archive" "$url" -o "$archive.sha256" "$url.sha256"
+            sha256sum -c "$archive.sha256"
+            tar -xzf "$archive"
+          )
+          calx="$dir/calx-release/calx/bin/calx"
+        else
+          fetch calx "$calx_commit" "$dir/calx-src"
+          cmake -S "$dir/calx-src/compiler" -B "$dir/calx-src/build/compiler/$target" -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
+          ninja -C "$dir/calx-src/build/compiler/$target"
+          calx="$dir/calx-src/build/compiler/$target/calx"
+        fi
+        "$calx" --version
+        (cd "$dir/src" && "$calx" build src/rig/swarm.calx -o "$dir/swarm")
+        echo "swarm=$dir/swarm" >> "$GITHUB_OUTPUT"
+        if grep -q -- '--stop-file=' "$dir/src/src/rig/swarm.calx"; then
+          echo "stop_file=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "stop_file=false" >> "$GITHUB_OUTPUT"
+        fi

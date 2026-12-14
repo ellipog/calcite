@@ -784,6 +784,10 @@ pub struct MobSight {
     /// Its shared flags, `DATA_SHARED_FLAGS_ID`.
     pub shared: i32
     pub no_ai: bool
+    /// Whether it's a tame animal or a horse with an owner, `OwnableEntity.getOwnerReference`, and
+    /// whether its type has an attack damage, `Mob.strikes` (CAL-1799).
+    pub owned: bool
+    pub strikes: bool
 }
 
 fn sight_of(m: Mob) -> MobSight {
@@ -794,6 +798,7 @@ fn sight_of(m: Mob) -> MobSight {
         yaw: m.living.body.y_rot, pitch: m.living.body.x_rot, health: m.living.health(),
         on_ground: m.living.body.on_ground, on_fire: m.living.on_fire(),
         shared: i32(m.living.data.byte(SHARED_FLAGS)), no_ai: m.no_ai(),
+        owned: m.pet_owner() != none, strikes: m.strikes(),
     }
 }
 
@@ -891,8 +896,10 @@ pub struct Entities {
     llama_ids: List<i32> = List<i32>()
     pearl_ids: List<i32> = List<i32>()
     mob_ids: List<i32> = List<i32>()
-    /// Whether `refresh_entity_place` must refresh because a Cart or Cat was removed or initial state is pending.
+    /// Whether `refresh_entity_place` must refresh because a Cart or Cat was added, removed, or mutated.
     pub place_dirty: bool = true
+    /// Monotonic generation bumped whenever an Item, Minecart, Boat, or chunk accessibility changes.
+    pub hopper_gen: u64 = 1
     any_riders: bool = false
     // When each entity and player here came, by ID, counted up as they came, as vanilla's
     // `EntityLookup` keeps them in the order they were added, which selectors go through
@@ -964,8 +971,12 @@ pub struct Entities {
     pub frozen: bool = false
     /// The species whose AI a plugin's `mob_ai` replaces this tick, none mostly. Their mobs tick
     /// on the server's thread, where its `act` runs as each turn begins, and follow its orders in
-    /// place of their goals. Set by the server before each tick (CAL-1568).
-    pub mob_claims: List<i32> = List<i32>()
+    /// place of their goals. Set by the server before each tick (CAL-1568). Each with the handle
+    /// of its claim, which another plugin taking the type over changes (CAL-1799).
+    pub mob_claims: Map<i32, u64> = Map<i32, u64>()
+    /// The plugin host whose claims `mob_claims` are, by the server's count of hosts, as a
+    /// claim's handle names a plugin only in its own host (CAL-1799).
+    pub mob_claims_host: u64 = 0
     /// With `--crash-test entity=NAME`, the custom name of an entity that panics as its tick
     /// begins, for the crash rig (CAL-1045).
     pub crash_test: String? = none
@@ -1650,7 +1661,7 @@ impl Entities {
         let row = self.stores[self.home[i]].rows[self.offset[i]] else return false
         let Entity.Mob(a) = row.value else return false
         // A plugin's `act` for a claimed mob runs on the server's thread (CAL-1568).
-        if not self.mob_claims.is_empty() and self.mob_claims.contains(a.species) {
+        if a.ai_claimed {
             return false
         }
         let pos = ChunkPos.containing(a.living.body.x, a.living.body.z)
@@ -1709,7 +1720,15 @@ impl Entities {
     }
 
     pub fn publish_turn(mut self, k: usize, i: usize, ctx: mut Entities, sample: (i32, i32, i32)?, elapsed: u64) {
-        self.stores[k].rows[self.offset[i]] = ctx.stores[0].rows.pop()!
+        let row = ctx.stores[0].rows.pop()!
+        if let bx = row {
+            if let Entity.Mob(m) = bx.value {
+                if m.species == CAT {
+                    self.place_dirty = true
+                }
+            }
+        }
+        self.stores[k].rows[self.offset[i]] = row
         var effect = ctx.stores[0].yielded.take()!
         effect.value.at = i
         if let info = sample {
@@ -3166,6 +3185,8 @@ impl Entities {
         let key = section_key(c.body.x, c.body.y, c.body.z)
         let removed = c.body.removed
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Cart(c)))
+        self.place_dirty = true
+        self.hopper_gen += 1
         if removed {
             self.remove(id)
         } else {
@@ -3391,6 +3412,7 @@ impl Entities {
     }
 
     pub fn set_accessible(mut self, k: i64, open: bool) {
+        let had_set = self.accessible != none
         var known = self.accessible.take() ?? OpenHashSet<i64>()
         let was = known.contains(k)
         if open {
@@ -3399,6 +3421,9 @@ impl Entities {
             known.remove(k)
         }
         self.accessible = some(known)
+        if not had_set or open != was {
+            self.hopper_gen += 1
+        }
         if open and not was {
             for id in self.in_chunk(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }) {
                 if id >= 0 and self.arrival.contains(id) {
@@ -3784,14 +3809,66 @@ impl Entities {
         self.stores[self.home[i]].rows[self.offset[i]] = some(taken)
     }
 
-    /// Whether `id` is a mob of a species a plugin's `mob_ai` claimed this tick (CAL-1568).
+    /// Sets the species plugins' `mob_ai` claim from now, `claims`, each with its claim's handle
+    /// in the plugin host `host`, between ticks (CAL-1799). Each mob of a species claimed before
+    /// and not now, or now by another claim or host, lets go of the target its plugin gave it.
+    /// Each mob of a species whose claim began, ended or passed on is marked claimed or not,
+    /// `ai_claimed`, so it's right before the tick reads anything of it.
+    pub fn claim_mobs(mut self, claims: List<(i32, u64)>, host: u64) {
+        let rehosted = host != self.mob_claims_host
+        var same = not rehosted and claims.len() == self.mob_claims.len()
+        for (s, handle) in claims {
+            if self.mob_claims.get(s) != some(handle) { same = false }
+        }
+        if same {
+            return
+        }
+        var next = Map<i32, u64>()
+        for (s, handle) in claims {
+            next.insert(s, handle)
+        }
+        // Each species whose claim changed, and whether its claim ended or passed on.
+        var changed = Map<i32, bool>()
+        for (s, handle) in self.mob_claims {
+            if rehosted or next.get(s) != some(handle) { changed.insert(s, true) }
+        }
+        for (s, _) in next {
+            if not self.mob_claims.contains(s) { changed.insert(s, false) }
+        }
+        self.mob_claims = next
+        self.mob_claims_host = host
+        var ids = List<i32>()
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(m) = e.value else continue
+            if changed.contains(m.species) { ids.push(m.living.body.id) }
+        }
+        for id in ids {
+            if let lent = self.lend_mob(id) {
+                var m = lent
+                if changed.get(m.species) == some(true) {
+                    m.unclaim()
+                }
+                m.ai_claimed = self.mob_claims.contains(m.species)
+                self.give_back_mob(m)
+            }
+        }
+    }
+
+    /// Whether the claim of `handle` on the species `s` is the one the level holds this tick
+    /// (CAL-1799).
+    pub fn holds_claim(self, s: i32, handle: u64) -> bool {
+        return self.mob_claims.get(s) == some(handle)
+    }
+
+    /// Whether `id` is a mob of a species a plugin's `mob_ai` claims this tick (CAL-1568).
     pub fn ai_claimed(self, id: i32) -> bool {
         if self.mob_claims.is_empty() or not self.at.contains(id) {
             return false
         }
         let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
         let Entity.Mob(m) = slot.value else return false
-        return self.mob_claims.contains(m.species)
+        return m.ai_claimed
     }
 
     /// What the mob `id` wears and holds, in `EquipmentSlot`'s order, copied without the rest of
@@ -4211,6 +4288,9 @@ impl Entities {
         if self.illager_friends != none {
             mob.illager_friend = some(self.is_illager_friend_mob(mob.species))
         }
+        // A plugin's claim on its type holds from the moment it's here, before its first turn, for
+        // what it deals and what it's dealt too (CAL-1799).
+        mob.ai_claimed = not self.mob_claims.is_empty() and self.mob_claims.contains(mob.species)
         let id = mob.living.body.id
         let key = section_key(mob.living.body.x, mob.living.body.y, mob.living.body.z)
         self.put_new(id, key, Entity.Mob(mob))
@@ -4914,6 +4994,15 @@ impl Entities {
         if is_cat and not self.cat_ids.contains(id) {
             self.cat_ids.push(id)
         }
+        if is_cat or is_cart {
+            self.place_dirty = true
+        }
+        match e {
+            Entity.Item(_) => self.hopper_gen += 1,
+            Entity.Cart(_) => self.hopper_gen += 1,
+            Entity.Boat(_) => self.hopper_gen += 1,
+            _ => {},
+        }
         if is_chicken and not self.chicken_ids.contains(id) {
             self.chicken_ids.push(id)
         }
@@ -5172,6 +5261,9 @@ impl Entities {
         }
         if self.cat_ids.contains(id) or self.cart_ids.contains(id) {
             self.place_dirty = true
+        }
+        if self.is_hopper_entity_at(i) {
+            self.hopper_gen += 1
         }
         if self.collider_ids.contains(id) {
             var kept_colliders = List<i32>()
@@ -5512,6 +5604,7 @@ impl Entities {
         let key = section_key(e.body.x, e.body.y, e.body.z)
         let removed = e.body.removed
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Item(e)))
+        self.hopper_gen += 1
         if not removed {
             self.move_section(id, key)
         }
@@ -5617,7 +5710,11 @@ impl Entities {
         let i = self.at[id]
         let key = section_key(m.living.body.x, m.living.body.y, m.living.body.z)
         let removed = m.living.body.removed
+        let is_cat = m.species == CAT
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Mob(m)))
+        if is_cat {
+            self.place_dirty = true
+        }
         if not removed {
             self.move_section(id, key)
         }
@@ -5940,6 +6037,7 @@ impl Entities {
         let key = section_key(b.body.x, b.body.y, b.body.z)
         let removed = b.body.removed
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(b)))
+        self.hopper_gen += 1
         if removed {
             self.remove(id)
         } else {
@@ -7196,13 +7294,47 @@ impl Entities {
         return settled_place(e.value!)
     }
 
+    fn note_place_id(mut self, id: i32) {
+        if not self.place_dirty and (self.cat_ids.contains(id) or self.cart_ids.contains(id)) {
+            self.place_dirty = true
+        }
+    }
+
+    fn is_hopper_entity_at(self, i: usize) -> bool {
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        return match slot.value {
+            some(Entity.Item(_)) => true,
+            some(Entity.Cart(_)) => true,
+            some(Entity.Boat(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn note_hopper_id(mut self, id: i32) {
+        let i = self.at.get(id) else return
+        if self.is_hopper_entity_at(i) {
+            self.hopper_gen += 1
+        }
+    }
+
     // The entity `id`'s body made `b`, where it's here and not lent, mutated in place (CAL-589).
     fn put_body(mut self, id: i32, b: own Body) {
         let i = self.at.get(id) else return
+        var is_hopper = false
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let e = mut bx.value {
+                is_hopper = match e {
+                    Entity.Item(_) => true,
+                    Entity.Cart(_) => true,
+                    Entity.Boat(_) => true,
+                    _ => false,
+                }
                 set_body_in_place(mut e, b)
             }
+        }
+        self.note_place_id(id)
+        if is_hopper {
+            self.hopper_gen += 1
         }
         if self.merge_place.contains(id) {
             let key = self.section_of[id]
@@ -7589,8 +7721,15 @@ impl Entities {
             }
         }
         var rb = self.riding_body(rider) else return false
+        let rider_carries = not rb.passengers.is_empty()
         rb.vehicle = some(vehicle)
         self.put_riding_body(rider, rb)
+        if rider_carries {
+            if not self.cart_ids.is_empty() {
+                self.place_dirty = true
+            }
+            self.hopper_gen += 1
+        }
         var vb = self.riding_body(vehicle) else return false
         let was_empty = vb.passengers.is_empty()
         vb.passengers.push(rider)
@@ -7752,11 +7891,18 @@ impl Entities {
         // gets off, as it isn't living (CAL-896).
         var rb = self.riding_body(rider) else return
         let vehicle = rb.vehicle else return
+        let rider_carries = not rb.passengers.is_empty()
         rb.vehicle = none
         rb.riding_with = List<i32>()
         rb.boarding_cooldown = 60
         let removed = rb.removed
         self.put_riding_body(rider, rb)
+        if rider_carries {
+            if not self.cart_ids.is_empty() {
+                self.place_dirty = true
+            }
+            self.hopper_gen += 1
+        }
         let off = self.off_from(vehicle, rider, gone, present)
         self.refresh_player_rider(vehicle)
         if not self.at.contains(rider) {
@@ -9123,6 +9269,7 @@ impl Entities {
                 self.keep_acted(id, back.body.bounding_box(), acted, after)
                 let (bx, by, bz) = (back.body.x, back.body.y, back.body.z)
                 self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(back)))
+                self.hopper_gen += 1
                 self.move_section(id, section_key(bx, by, bz))
                 return got
             },
@@ -9288,6 +9435,18 @@ impl Entities {
                 let (hx, hy, hz) = turned(h_off, rb_y_rot)
                 let (x, y, z) = (vb.x + sx - hx, vb.y + sy - hy, vb.z + sz - hz)
                 set_pos_in_place(mut e, x, y, z, snap)
+                if let Entity.Item(_) = e {
+                    self.hopper_gen += 1
+                } else if let Entity.Cart(_) = e {
+                    self.place_dirty = true
+                    self.hopper_gen += 1
+                } else if let Entity.Boat(_) = e {
+                    self.hopper_gen += 1
+                } else if let Entity.Mob(m) = e {
+                    if m.species == CAT {
+                        self.place_dirty = true
+                    }
+                }
                 if let r = turn {
                     match mut e {
                         Entity.Mob(t) => t.living.y_body_rot = r,
@@ -9647,6 +9806,8 @@ impl Entities {
         }
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(back))
         if taken != none {
+            self.note_place_id(id)
+            self.note_hopper_id(id)
             self.move_section(id, section_key(x, y, z))
         }
         return taken
@@ -9786,11 +9947,14 @@ impl Entities {
                 Entity.Cart(c) => {
                     var t = c
                     t.items[s] = stack.copy()
+                    self.place_dirty = true
+                    self.hopper_gen += 1
                     Entity.Cart(t)
                 },
                 Entity.Boat(b) => {
                     var t = b
                     t.items[s] = stack.copy()
+                    self.hopper_gen += 1
                     Entity.Boat(t)
                 },
                 other => other,
@@ -10471,6 +10635,8 @@ impl Entities {
             },
         }))
         let (sx, sy, sz) = (taken.x, taken.y, taken.z)
+        self.note_place_id(id)
+        self.note_hopper_id(id)
         self.move_section(id, section_key(sx, sy, sz))
         self.moved_along.push((sx, sz))
         return some(taken)
@@ -11151,6 +11317,7 @@ impl Entities {
             if let ent = mut bx.value {
                 if let Entity.Item(item) = mut ent {
                     _ = item.hurt(types, items, kind, amount, creative, by, heard)
+                    self.hopper_gen += 1
                     let gone = item.body.removed
                     let events = item.take_damage_events()
                     let spills = item.take_emptied()
@@ -12489,7 +12656,7 @@ impl Entities {
     /// context says which entity it is, `entity UUID_MOST UUID_LEAST BLOCK_POS`, as vanilla's
     /// `guardEntityTick` names it in its crash report (CAL-1044).
     pub fn tick_next<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, before: u64, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) -> bool {
-        self.take_sent(lf, f, m, blocks, min_y)
+        _ = self.take_sent(lf, f, m, blocks, min_y)
         if let k = self.running {
             self.read_cut(k)
         }
@@ -13725,6 +13892,7 @@ impl Entities {
             self.shown_by.push(id)
             self.shown_after.push(sounds.len())
             self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(b)))
+            self.hopper_gen += 1
             self.heard = sounds.len()
             self.paused_boat = some(i)
             return
@@ -13772,6 +13940,7 @@ impl Entities {
         let riders = not b.body.passengers.is_empty()
         let b_body_after = b.body.copy()
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(b)))
+        self.hopper_gen += 1
         if removed {
             let mine_team = self.thing_team(id)
             let departing = if moved_away { self.recursive_passengers(id) } else { List<i32>() }
@@ -13889,6 +14058,8 @@ impl Entities {
     // its own, as `tick_cart` has it.
     fn cart_ticked<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes>(mut self, i: usize, cart: own Minecart, ticked: CartTicked, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var c = cart
+        self.place_dirty = true
+        self.hopper_gen += 1
         c.body.others.clear()
         c.near.clear()
         if ticked.paused {
@@ -17189,7 +17360,9 @@ impl Entities {
 
     /// The UUIDs of the owners of its tame animals and arrows/tridents that aren't a mob or armor
     /// stand here, for the server to look for among the other levels' living entities, as
-    /// `getOwner` finds an owner in any level, `getEntityInAnyDimension` (CAL-1251, CAL-1419).
+    /// `getOwner` finds an owner in any level, `getEntityInAnyDimension` (CAL-1251, CAL-1419); and
+    /// of its horses whose type a plugin's `mob_ai` claims, which `owner_found_for` finds the same
+    /// way (CAL-1799).
     pub fn owners_away(mut self) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
         self.dependency_rows += self.home.len()
@@ -17201,11 +17374,10 @@ impl Entities {
             }
             match e.value! {
                 Entity.Mob(o) => {
-                    if o.tamable() {
-                        if let u = o.living.data.uuid(OWN + 1) {
-                            if not out.contains(u) and self.living_by_uuid(u) == none {
-                                out.push(u)
-                            }
+                    let owner = if o.tamable() { o.living.data.uuid(OWN + 1) } else if o.ai_claimed and o.equine() { o.owner_reference() } else { none }
+                    if let u = owner {
+                        if not out.contains(u) and self.living_by_uuid(u) == none {
+                            out.push(u)
                         }
                     }
                     if o.species == WARDEN {
@@ -17247,12 +17419,14 @@ impl Entities {
     // level's (CAL-1251): the mob or armor stand here of the UUID it holds, not gone, as
     // `getEntityInAnyDimension` finds it in its own level first, with what a mob's owner-hurt
     // goals and its sitting read of them; else the player or living entity of it in another
-    // level, `away`.
+    // level, `away`. A horse's the same way, `OwnableEntity.getOwner`, where a plugin's `mob_ai`
+    // claims its type, whose orders ask what it wants (CAL-1799); nothing else reads it, so a
+    // horse no plugin claims reads its flag and looks up no one.
     fn owner_found_for(self, a: Mob, players: List<Follower>) -> Follower? {
-        if not a.tamable() {
+        if a.equine() and not a.ai_claimed {
             return none
         }
-        let u = a.living.data.uuid(OWN + 1) else return none
+        let u = a.pet_owner() else return none
         for p in players {
             if not p.mob and p.uuid == some(u) {
                 return none
@@ -17532,7 +17706,12 @@ impl Entities {
     /// `sendBlockUpdated` tells them as each block is set, not as the next entity's tick begins: a
     /// wither's breaking of the blocks about it, block by block (CAL-401).
     pub fn renavigate<B: CollisionBlocks + NavLevel>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) {
-        self.take_sent(lf, f, m, blocks, min_y)
+        _ = self.take_sent(lf, f, m, blocks, min_y)
+    }
+
+    /// Runs `take_sent` and returns `true` iff at least one mob's navigation was told to recompute.
+    pub fn renavigate_changed<B: CollisionBlocks + NavLevel>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) -> bool {
+        return self.take_sent(lf, f, m, blocks, min_y)
     }
 
     /// Whether it's read every block its level sent again, so `renavigate` would tell its mobs
@@ -17540,6 +17719,62 @@ impl Entities {
     pub fn told_of_sent<B: NavLevel>(self, blocks: B) -> bool {
         let total = blocks.sent_total()
         return self.sent_seen >= total or blocks.sent_first() >= total
+    }
+
+    /// Current navigation `sent_seen` cursor for scanning pending block updates.
+    pub fn nav_sent_seen(self) -> u64 {
+        return self.sent_seen
+    }
+
+    pub fn mob_ids_for_test(self) -> List<i32> {
+        return self.mob_ids.copy()
+    }
+
+    pub fn nav_audit_for_test(self) -> String {
+        var out = "seen={self.sent_seen}|pt={self.path_types.snapshot_for_test()}|mobs="
+        for id in self.mob_ids {
+            if let idx = self.at.get(id) {
+                if let slot = self.stores[self.source(idx)].rows[self.offset[idx]] {
+                    if let Entity.Mob(mob) = slot.value {
+                        out.push_str("[{id}:{mob.nav_snapshot_for_test()}]")
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    pub fn setup_mob_nav_for_test<B: CollisionBlocks + NavLevel>(mut self, id: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32, tx: f64, ty: f64, tz: f64, last_recompute: i64, delayed: bool) -> bool {
+        var mob = self.lend_mob(id) else return false
+        mob.living.body.on_ground = true
+        let ok_move = mob.move_to(lf, f, m, blocks, mut self.path_types, min_y, tx, ty, tz, 1.0)
+        mob.set_nav_recompute_state_for_test(last_recompute, delayed)
+        self.give_back_mob(mob)
+        return ok_move
+    }
+
+    /// Collects the active `shouldRecomputePath` spheres `(mx, my, mz, r_sq)` for all non-delayed
+    /// navigating mobs whose own navigation `take_sent` tests (excluding steering riders whose
+    /// navigation belongs to their ridden vehicle).
+    pub fn nav_spheres(self, non_controlling: List<u32>?) -> List<(f64, f64, f64, f64)> {
+        var spheres = List<(f64, f64, f64, f64)>()
+        if not self.mob_ids.is_empty() {
+            for id in self.mob_ids {
+                if let idx = self.at.get(id) {
+                    if let slot = self.stores[self.source(idx)].rows[self.offset[idx]] {
+                        if let Entity.Mob(mob) = slot.value {
+                            if mob.living.body.vehicle != none and self.navigation_owner(id, non_controlling) != id {
+                                continue
+                            }
+                            if let sp = mob.nav_recompute_sphere() {
+                                spheres.push(sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return spheres
     }
 
     /// Advances `sent_seen` and invalidates `path_types` in place whenever no mob is currently
@@ -17578,7 +17813,7 @@ impl Entities {
         return false
     }
 
-    fn take_sent<B: CollisionBlocks + NavLevel>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) {
+    fn take_sent<B: CollisionBlocks + NavLevel>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) -> bool {
         let total = blocks.sent_total()
         var i = blocks.sent_first()
         if self.sent_seen > i {
@@ -17586,7 +17821,7 @@ impl Entities {
         }
         self.sent_seen = total
         if i >= total {
-            return
+            return false
         }
         // Each mob's navigation, `getNavigation`, a steering rider's what it rides', which so is
         // told twice, as each of them has it (CAL-1129).
@@ -17602,6 +17837,7 @@ impl Entities {
                 going.push(owner)
             }
         }
+        var recomputed = false
         while i < total {
             let b = blocks.sent_at(i)
             i += 1
@@ -17620,12 +17856,16 @@ impl Entities {
                     told.push(id)
                 }
             }
+            if not told.is_empty() {
+                recomputed = true
+            }
             for id in told {
                 var mob = self.lend_mob(id) else continue
                 mob.path_again(lf, f, m, blocks, mut self.path_types, min_y)
                 self.give_back_mob(mob)
             }
         }
+        return recomputed
     }
 
     // What holds the leash `l` as its mob's tick finds it (CAL-179): a player among `players` that
@@ -17729,6 +17969,9 @@ impl Entities {
             if let e = mut bx.value {
                 if let Entity.Mob(a) = mut e {
                     is_mob = true
+                    if a.species == CAT {
+                        self.place_dirty = true
+                    }
                     res = match stage {
                         MobStage.Apply => self.apply_turn(i, mut sounds),
                         MobStage.AfterRest((entered, bred, stopped)) => self.after_rest(mut a, entered, bred, false, stopped, lf, f, m, blocks, min_y, players, sounds),
@@ -18408,7 +18651,6 @@ impl Entities {
         }
         a.sensor_range = self.sensor_range
         a.gone_before_ai = a.living.body.removed
-        a.ai_claimed = not self.mob_claims.is_empty() and self.mob_claims.contains(a.species)
         var bred_now = bred_before
         let entered = a.tick_thinking_on(lf, f, m, blocks, items, mut self.path_types, players, min_y, mut sounds)
         if a.fox_tp_dismount != none {
@@ -19995,6 +20237,12 @@ impl Entities {
             }
         }
         if let t = a.target {
+            if t != me and self.at.contains(t) and not ids.contains(t) {
+                ids.push(t)
+            }
+        }
+        // Those a plugin's `mob_ai` told it to target or attack this tick (CAL-1799).
+        for t in a.ordered_prey() {
             if t != me and self.at.contains(t) and not ids.contains(t) {
                 ids.push(t)
             }
@@ -21974,6 +22222,7 @@ impl Entities {
         if not was_item {
             return
         }
+        self.hopper_gen += 1
         if not removed {
             self.move_section(id, key)
         }
@@ -22026,6 +22275,7 @@ impl Entities {
         if not was_item {
             return
         }
+        self.hopper_gen += 1
         if not done {
             self.move_section(id, key)
         }
@@ -22434,6 +22684,8 @@ impl Entities {
         }
         let gone = body_of(done).removed and not mob and not self.keeps_blast(id)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(done))
+        self.note_place_id(id)
+        self.note_hopper_id(id)
         if let (bb, cart, acted, acted_after, removed_at) = vehicle_removed {
             if not self.keeps_blast(id) {
                 let (ra, rsnd) = removed_at ?? (acted.len(), sounds.len())
@@ -22850,6 +23102,8 @@ impl Entities {
         let gone = body_of(done).removed and not mob and not self.keeps_blast(id)
         let (x, y, z) = place_of(done)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(done))
+        self.note_place_id(id)
+        self.note_hopper_id(id)
         if let (bb, cart, acted, acted_after, removed_at) = vehicle_removed {
             if not self.keeps_blast(id) {
                 let (ra, rsnd) = removed_at ?? (acted.len(), sounds.len())
@@ -22954,7 +23208,11 @@ impl Entities {
                     }
                     mob.living.shown = kept
                     mob.living.shown_after = kept_after
+                    let is_cat = mob.species == CAT
                     self.stores[self.home[ri]].rows[self.offset[ri]] = some(box_entity(Entity.Mob(mob)))
+                    if is_cat {
+                        self.place_dirty = true
+                    }
                     for (pf, pm, ps) in sub_falls {
                         self.shove_pass_fall(lf, f, blocks, codecs, sub_riders, pf, pm, ps, mut sounds)
                     }
@@ -23166,6 +23424,8 @@ impl Entities {
         }
         let (x, y, z) = place_of(lifted)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(lifted))
+        self.note_place_id(id)
+        self.note_hopper_id(id)
         self.move_section(id, section_key(x, y, z))
     }
 
@@ -23525,6 +23785,7 @@ impl Entities {
                 return
             }
             self.out_of_section(id, old)
+            self.note_hopper_id(id)
             let (was, now) = (section_chunk(old).pack(), section_chunk(key).pack())
             if was != now {
                 if not self.players_in.contains(id) {

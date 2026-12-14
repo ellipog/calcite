@@ -2,8 +2,9 @@
 # (CAL-1753). Check both eggs; build the image for x86-64 and ARM64 on native runners; run the
 # entrypoint with hostile panel variables; run the eggs' install script in its installer container
 # against made-up releases (bad layouts, links, absolute names, a bad release list, an install
-# stopped partway) and against real ones; and run the installed server in the image as a panel
-# does, to its done line and through `stop`.
+# stopped partway, Minecraft versions found or not) and against real ones; and run the installed
+# server in the image as a panel does, to its done line, through two hot restarts with two bots
+# connected, and `stop`.
 #
 # The build and test jobs only read: they never hold a token that can push. After both
 # architectures pass on main, the publish job rebuilds the image from the layers the test jobs
@@ -16,12 +17,14 @@ on:
       - docker/runtime/**
       - docker/eggs/**
       - .github/workflows/panel.yml
+      - .github/actions/test-bots/**
   push:
     branches: [main]
     paths:
       - docker/runtime/**
       - docker/eggs/**
       - .github/workflows/panel.yml
+      - .github/actions/test-bots/**
   workflow_dispatch:
 
 permissions:
@@ -51,7 +54,7 @@ jobs:
           set -euo pipefail
           runtime_image="$IMAGE:bookworm"
           done_line=')! For help, type '
-          # Both: the runtime image, the done line, stop, the variable, the install script
+          # Both: the runtime image, the done line, stop, the variables, the install script
           # (docker/eggs/install.sh, byte for byte) and its installer pinned by digest.
           for egg in "$PTERODACTYL_EGG" "$PELICAN_EGG"; do
             echo "== $egg"
@@ -68,6 +71,7 @@ jobs:
               and (.scripts.installation.entrypoint == "bash")
               and (.scripts.installation.container | test("^[a-z0-9./-]+:[a-z0-9._-]+@sha256:[0-9a-f]{64}$"))
               and ([.variables[] | select(.env_variable == "CALCITE_BUILD" and .default_value == "latest" and .user_editable == true)] | length == 1)
+              and ([.variables[] | select(.env_variable == "MINECRAFT_VERSION" and .default_value == "latest" and .user_editable == true)] | length == 1)
             ' "$egg" > /dev/null || { echo "::error file=$egg::$egg is missing a required field or value"; exit 1; }
             if ! cmp <(jq -j .scripts.installation.script "$egg") docker/eggs/install.sh; then
               echo "::error file=$egg::The install script in $egg differs from docker/eggs/install.sh. Update it with: jq --indent 4 --rawfile s docker/eggs/install.sh '.scripts.installation.script = \$s'"
@@ -93,7 +97,8 @@ jobs:
             and (has("startup") | not)
           ' "$PELICAN_EGG" > /dev/null || { echo "::error file=$PELICAN_EGG::Not a PLCN_v3 Calcite egg"; exit 1; }
           # Both eggs install the same way and say the same thing.
-          for key in .description .author .features .docker_images .config.startup .config.stop .scripts.installation.container; do
+          for key in .description .author .features .docker_images .config.startup .config.stop .scripts.installation.container \
+            '[.variables[] | {name, description, env_variable, default_value, user_viewable, user_editable}]'; do
             if [ "$(jq -c "$key" "$PTERODACTYL_EGG")" != "$(jq -c "$key" "$PELICAN_EGG")" ]; then
               echo "::error::The eggs differ in $key"
               exit 1
@@ -204,21 +209,39 @@ jobs:
             (cd "$site/releases/download/$tag" && sha256sum "$asset" > SHA256SUMS)
           }
           all=(calcite libwasmtime.so LICENSE NOTICE README.txt THIRD_PARTY.txt)
+          required=(calcite LICENSE NOTICE README.txt)
           release nightly-2000-01-01 none "${all[@]}"
           release nightly-2000-01-02 extra "${all[@]}"
-          release nightly-2000-01-03 none calcite LICENSE NOTICE README.txt THIRD_PARTY.txt
+          release nightly-2000-01-03 none calcite libwasmtime.so LICENSE README.txt THIRD_PARTY.txt
           release nightly-2000-01-04 none "${all[@]}"
           release nightly-2000-01-05 hardlink "${all[@]}"
           release nightly-2000-01-06 absolute "${all[@]}"
           release nightly-2000-01-07 none "${all[@]}"
+          release nightly-2000-01-08 none "${all[@]}"
+          # Builds of a maintenance branch, without the optional files: named as older ones were,
+          # and as they are now.
+          release nightly-26.3 none "${required[@]}"
+          release 26.3-2000-01-09.2 none "${required[@]}"
+          # The Minecraft version each release says it's for.
+          for tag in nightly-2000-01-01 nightly-2000-01-07; do
+            echo '{"minecraft":"26.4"}' > "$site/releases/download/$tag/nightly.json"
+          done
+          for tag in nightly-26.3 26.3-2000-01-09.2; do
+            echo '{"minecraft":"26.3"}' > "$site/releases/download/$tag/nightly.json"
+          done
+          # One whose nightly.json has more after its JSON object.
+          printf '{"minecraft":"25.9"}garbage\n' > "$site/releases/download/nightly-2000-01-08/nightly.json"
           # The release list names a number, not a tag; the feed names 2000-01-04.
           mkdir -p "$work/fake/calcitemc.com/api"
           echo '{"lines":[{"tag":123}]}' > "$work/fake/calcitemc.com/api/releases.json"
           printf '<link rel="alternate" type="text/html" href="https://github.com/ellipog/calcite/releases/tag/nightly-2000-01-04"/>\n' > "$site/releases.atom"
 
           # FAIL_MV and FAIL_MV_HOW, when set, stop the install at a move (fake-mv.sh).
+          # MINECRAFT_VERSION is passed only when set, as on a server from before the variable.
           install() {
-            docker run --rm -e CALCITE_BUILD="$2" -e FAKE_ROOT=/fake \
+            local version=()
+            if [ -n "${MINECRAFT_VERSION:-}" ]; then version=(-e "MINECRAFT_VERSION=$MINECRAFT_VERSION"); fi
+            docker run --rm -e CALCITE_BUILD="$2" "${version[@]}" -e FAKE_ROOT=/fake \
               -e FAIL_MV="${FAIL_MV:-}" -e FAIL_MV_HOW="${FAIL_MV_HOW:-fail}" \
               -v "$work/install.sh:/mnt/install/install.sh:ro" \
               -v "$PWD/docker/eggs/test/fake-curl.sh:/usr/local/bin/curl:ro" \
@@ -256,12 +279,15 @@ jobs:
           [ "$(cat "$server/calcite")" = "nightly-2000-01-01 calcite" ]
           [ "$(cat "$server/libwasmtime.so")" = "nightly-2000-01-01 libwasmtime.so" ]
           [ -x "$server/calcite" ]
+          # The first install's settings: hot restarts, the heartbeat and profile upload keep
+          # Calcite's defaults, and auto-update starts off.
+          [ "$(cat "$server/calcite.properties")" = "$(printf 'console-style=vanilla\nauto-update=off')" ]
           [ "$(cat "${operator_files[@]}")" = "$(printf 'operator\noperator\noperator\noperator')" ]
           [ -z "$(sudo find "$server" -name '.calcite-install.*' -o -name '.calcite-previous.*')" ]
 
-          # An archive with a directory it shouldn't have, one without the library, one with a
-          # hard link and one with an absolute name: refused, on a fresh install and over the one
-          # above, before anything is unpacked.
+          # An archive with a directory it shouldn't have, one without NOTICE, one with a hard link
+          # and one with an absolute name: refused, on a fresh install and over the one above,
+          # before anything is unpacked.
           mkdir "$work/fresh"
           for dir in "$server" "$work/fresh"; do
             refused "$dir" nightly-2000-01-02 "calcite/extra/ in $asset is not a plain file (tar lists it as type d)"
@@ -301,7 +327,113 @@ jobs:
           [ "$(cat "$server/calcite" "$server/libwasmtime.so")" = "$(printf 'nightly-2000-01-07 calcite\nnightly-2000-01-07 libwasmtime.so')" ]
           [ -z "$(sudo find "$server" -name '.calcite-install.*' -o -name '.calcite-previous.*')" ]
 
+          # A release without the optional files takes them out of the server's folder, and an
+          # install of it stopped after they were moved aside puts them back.
+          optional=(libwasmtime.so THIRD_PARTY.txt)
+          old=$(cd "$server" && sudo sha256sum calcite "${optional[@]}")
+          FAIL_MV='/mnt/server/.calcite-install.*/calcite' \
+            refused "$server" nightly-26.3 "could not move the new calcite into /mnt/server"
+          [ "$(cd "$server" && sudo sha256sum calcite "${optional[@]}")" = "$old" ]
+          install "$server" nightly-26.3
+          [ "$(cat "$server/calcite" "$server/.calcite-build")" = "$(printf 'nightly-26.3 calcite\nnightly-26.3')" ]
+          for f in "${optional[@]}"; do [ ! -e "$server/$f" ] || { echo "::error::$f is still there"; exit 1; }; done
+          install "$server" nightly-2000-01-07
+          [ "$(cat "$server/libwasmtime.so" "$server/THIRD_PARTY.txt")" = "$(printf 'nightly-2000-01-07 libwasmtime.so\nnightly-2000-01-07 THIRD_PARTY.txt')" ]
+
+          # Minecraft versions, from the release list. Lines with a version or tag that isn't
+          # one, or that aren't objects, are left out. 26.2's tag is a release for another
+          # version, 26.0's has no nightly.json to say which it's for, and 25.9's has more after
+          # its JSON object. Versions compare as text: 26.40 isn't 26.4. A version or tag holding
+          # a line break makes no line of its own.
+          cat > "$work/fake/calcitemc.com/api/releases.json" << 'EOF'
+          {"lines": [
+            {"version": "26.4", "kind": "nightly", "tag": "nightly-2000-01-07"},
+            42, null, "26.3",
+            {"version": "26.3", "kind": "maintenance", "tag": "nightly-26.3"},
+            {"version": "26.2", "kind": "maintenance", "tag": "nightly-2000-01-01"},
+            {"version": "../x", "kind": "maintenance", "tag": "nightly-2000-01-04"},
+            {"version": "26.1", "kind": "maintenance", "tag": "../../x"},
+            {"version": "26.0", "kind": "maintenance", "tag": "nightly-2000-01-04"},
+            {"version": "25.9", "kind": "maintenance", "tag": "nightly-2000-01-08"},
+            {"version": 26, "kind": "maintenance", "tag": "nightly-2000-01-04"},
+            {"version": "26.4", "kind": "nightly", "tag": "nightly-2000-01-07\n26.40 nightly-2000-01-04"},
+            {"version": "1.20\n26.30", "kind": "maintenance", "tag": "nightly-2000-01-04"}
+          ]}
+          EOF
+          versions="$work/versions"
+          mkdir "$versions"
+          MINECRAFT_VERSION=26.3 install "$versions" latest | tee "$work/out.log"
+          grep -qx 'Minecraft 26.3: the newest build is nightly-26.3' "$work/out.log"
+          [ "$(cat "$versions/.calcite-build")" = nightly-26.3 ]
+          [ ! -e "$versions/libwasmtime.so" ]
+          MINECRAFT_VERSION=latest install "$versions" latest
+          [ "$(cat "$versions/.calcite-build")" = nightly-2000-01-07 ]
+          [ -e "$versions/libwasmtime.so" ]
+          for v in 1.20 26.1 '../x' nightly-26.3 26 26.40 26.30; do
+            MINECRAFT_VERSION="$v" refused "$versions" latest \
+              "Calcite has no build for Minecraft \"$v\". Use latest or one of: 26.4, 26.3, 26.2, 26.0, 25.9."
+          done
+          MINECRAFT_VERSION=26.2 refused "$versions" latest "nightly-2000-01-01 is a build for Minecraft 26.4, not 26.2."
+          MINECRAFT_VERSION=26.0 refused "$versions" latest "could not read which Minecraft version nightly-2000-01-04 is for"
+          MINECRAFT_VERSION=25.9 refused "$versions" latest "could not read which Minecraft version nightly-2000-01-08 is for"
+          # CALCITE_BUILD wins over the version, and says so.
+          MINECRAFT_VERSION=26.3 install "$versions" nightly-2000-01-04 | tee "$work/out.log"
+          grep -qF 'CALCITE_BUILD is nightly-2000-01-04, so it is installed and the Minecraft version (26.3) is not used.' "$work/out.log"
+          [ "$(cat "$versions/.calcite-build")" = nightly-2000-01-04 ]
+          MINECRAFT_VERSION=26.4 install "$versions" latest
+          [ "$(cat "$versions/.calcite-build")" = nightly-2000-01-07 ]
+          # A release list with more after its JSON counts as none, so latest comes from the
+          # feed, which names 2000-01-04.
+          printf '{"lines":[{"version":"26.4","tag":"nightly-2000-01-07"}]}garbage\n' > "$work/fake/calcitemc.com/api/releases.json"
+          install "$versions" latest | tee "$work/out.log"
+          grep -q 'reading the release feed' "$work/out.log"
+          [ "$(cat "$versions/.calcite-build")" = nightly-2000-01-04 ]
+          # Without the release list, from the feed on GitHub, newest first: main's version from
+          # the newest nightly's nightly.json, a maintenance branch from its newest release
+          # (<version>-YYYY-MM-DD.N, or nightly-<version> as older ones were named), and one no
+          # longer in the feed from its nightly-<version> release itself.
+          rm -- "$work/fake/calcitemc.com/api/releases.json"
+          printf '<link rel="alternate" type="text/html" href="https://github.com/ellipog/calcite/releases/tag/%s"/>\n' \
+            nightly-2000-01-07 26.3-2000-01-09.2 nightly-26.3 nightly-2000-01-04 > "$site/releases.atom"
+          MINECRAFT_VERSION=26.3 install "$versions" latest | tee "$work/out.log"
+          grep -q 'reading the releases on GitHub instead' "$work/out.log"
+          [ "$(cat "$versions/.calcite-build")" = 26.3-2000-01-09.2 ]
+          printf '<link rel="alternate" type="text/html" href="https://github.com/ellipog/calcite/releases/tag/%s"/>\n' \
+            nightly-2000-01-07 nightly-26.3 nightly-2000-01-04 > "$site/releases.atom"
+          MINECRAFT_VERSION=26.3 install "$versions" latest
+          [ "$(cat "$versions/.calcite-build")" = nightly-26.3 ]
+          MINECRAFT_VERSION=26.4 install "$versions" latest
+          [ "$(cat "$versions/.calcite-build")" = nightly-2000-01-07 ]
+          MINECRAFT_VERSION=1.20 refused "$versions" latest "Use latest or one of: 26.4, 26.3."
+          printf '<link rel="alternate" type="text/html" href="https://github.com/ellipog/calcite/releases/tag/nightly-2000-01-07"/>\n' > "$site/releases.atom"
+          MINECRAFT_VERSION=26.3 install "$versions" latest
+          [ "$(cat "$versions/.calcite-build")" = nightly-26.3 ]
+
+          # A server whose settings an earlier egg wrote is told what they turn off, and they stay.
+          printf 'console-style=vanilla\nhot-restart=false\nheartbeat=false\nprofile-upload=false\nauto-update=off\n' |
+            sudo tee "$versions/calcite.properties" > /dev/null
+          before=$(sudo sha256sum "$versions/calcite.properties")
+          install "$versions" latest | tee "$work/out.log"
+          grep -qF 'calcite.properties turns off: hot-restart heartbeat profile-upload. To turn them on, remove those lines:' "$work/out.log"
+          [ "$(sudo sha256sum "$versions/calcite.properties")" = "$before" ]
+
+      - name: Find the newest release
+        id: newest
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/releases.json" https://calcitemc.com/api/releases.json
+          echo "tag=$(jq -r '.lines[0].tag' "$RUNNER_TEMP/releases.json")" >> "$GITHUB_OUTPUT"
+
+      - name: Build the test bots
+        id: bots
+        uses: ./.github/actions/test-bots
+        with:
+          release: ${{ steps.newest.outputs.tag }}
+
       - name: Install and run real releases as a panel does
+        env:
+          SWARM: ${{ steps.bots.outputs.swarm }}
+          SWARM_STOP_FILE: ${{ steps.bots.outputs.stop_file }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/panel"
@@ -314,32 +446,43 @@ jobs:
           docker pull --quiet "$installer"
 
           # The newest nightly and the one before it, as a pinned tag that is still published.
-          curl -fsSL --retry 3 -o "$work/releases.json" https://calcitemc.com/api/releases.json
+          cp "$RUNNER_TEMP/releases.json" "$work/releases.json"
           latest=$(jq -r '.lines[0].tag' "$work/releases.json")
           pinned=$(jq -r '.lines[0].builds[1].tag' "$work/releases.json")
           echo "latest is $latest, pinned is $pinned"
 
           # As Wings does: the script at /mnt/install, the server's files at /mnt/server, as root.
           install() {
-            docker run --rm -e CALCITE_BUILD="$2" \
+            local version=()
+            if [ -n "${MINECRAFT_VERSION:-}" ]; then version=(-e "MINECRAFT_VERSION=$MINECRAFT_VERSION"); fi
+            docker run --rm -e CALCITE_BUILD="$2" "${version[@]}" \
               -v "$work/install.sh:/mnt/install/install.sh:ro" -v "$1:/mnt/server" \
               --entrypoint bash "$installer" /mnt/install/install.sh
           }
 
           # As Wings does: the server's port in server.properties, its files owned by the
           # container's user, the egg's startup in STARTUP, P_SERVER_UUID set, and `stop` on stdin.
-          # With "tty", standard input and output are a terminal, as Wings gives them.
+          # With "tty", standard input and output are a terminal, as Wings gives them. CI=true
+          # keeps the heartbeat off. With "restart", two bots join a small flat world with no
+          # whitelist, then `restart` on the console twice: each time a new process takes over,
+          # `list` shows both bots, and a bot's chat reaches the new process. The bots never
+          # connect again, so swarm's count at the end (2 joined, none closed or kicked) shows
+          # their first connections lasted through both restarts. `stop` reaches the last process.
           run() {
-            local dir="$1" mode="$2" log="$work/run-$2.log" status=0
+            local dir="$1" mode="$2" log="$work/run-$2-${1##*/}.log" status=0 n bots chats deadline lasted swarm_args
             printf 'eula=true\n' | sudo tee "$dir/eula.txt" > /dev/null
             printf 'server-ip=0.0.0.0\nserver-port=25565\nquery.port=25565\n' | sudo tee "$dir/server.properties" > /dev/null
+            if [ "${3:-}" = restart ]; then
+              printf '%s\n' online-mode=false white-list=false view-distance=4 simulation-distance=4 difficulty=peaceful 'level-type=minecraft\:flat' |
+                sudo tee -a "$dir/server.properties" > /dev/null
+            fi
             sudo chown -R 999:999 "$dir"
             rm -f "$work/stdin"
             mkfifo "$work/stdin"
             exec 3<> "$work/stdin"
-            local args=(--rm --name calcite-panel-test --user 999:999
+            local args=(--rm --name calcite-panel-test --user 999:999 -p 127.0.0.1:25565:25565
               -e STARTUP="$startup" -e P_SERVER_UUID=00000000-0000-4000-8000-000000000000
-              -e SERVER_PORT=25565 -e SERVER_MEMORY=2048 -e TZ=UTC
+              -e SERVER_PORT=25565 -e SERVER_MEMORY=2048 -e TZ=UTC -e CI=true
               -v "$dir:/home/container" calcite-runtime:test)
             if [ "$mode" = tty ]; then
               script -q -e -c "docker run -it ${args[*]@Q}" /dev/null < "$work/stdin" > "$log" 2>&1 &
@@ -352,6 +495,61 @@ jobs:
               echo "::error::Calcite did not print its done line ($mode, ${{ matrix.arch }})"
               exit 1
             fi
+            if [ "${3:-}" = restart ]; then
+              # Two bots for 300 seconds, each saying "hello from bot N" every 10. Every check
+              # below has to pass in the first 240, while both are still connected.
+              swarm_args=(25565 2 2 300 4)
+              if [ "${SWARM_STOP_FILE:-false}" = true ]; then
+                rm -f "$work/swarm.stop"
+                swarm_args+=("--stop-file=$work/swarm.stop")
+              fi
+              "$SWARM" "${swarm_args[@]}" > "$work/swarm.json" 2> "$work/swarm.err" &
+              bots=$!
+              # 26.3's swarm has no "closed" count; a closed connection ends its stage " closed".
+              lasted='.joined == 2 and (.closed // 0) == 0 and ((.kicked // []) | length) == 0 and all((.stages // [])[]; endswith(" closed") | not)'
+              deadline=$((SECONDS + 240))
+              left() { echo $((deadline - SECONDS > 1 ? deadline - SECONDS : 1)); }
+              if ! timeout "$(left)" grep -m 2 'bot[01] joined the game' <(tail --pid="$pid" -n +1 -F "$log") > /dev/null; then
+                cat "$log" "$work/swarm.err"
+                echo "::error::The bots did not join ($mode, ${{ matrix.arch }})"
+                exit 1
+              fi
+              for n in 1 2; do
+                printf 'restart\n' >&3
+                if ! timeout "$(left)" grep -m "$n" 'is running, so this one.*lets go' <(tail --pid="$pid" -n +1 -F "$log") > /dev/null; then
+                  cat "$log"
+                  echo "::error::Hot restart $n did not hand over ($mode, ${{ matrix.arch }})"
+                  exit 1
+                fi
+                chats=$(grep -c 'hello from bot 0' "$log" || true)
+                printf 'list\n' >&3
+                if ! timeout "$(left)" grep -m "$n" 'There are 2 of a max' <(tail --pid="$pid" -n +1 -F "$log") > /dev/null; then
+                  cat "$log"
+                  echo "::error::The new process did not list both bots after hot restart $n"
+                  exit 1
+                fi
+                while [ "$(grep -c 'hello from bot 0' "$log")" -le "$chats" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; done
+                if [ "$(grep -c 'hello from bot 0' "$log")" -le "$chats" ]; then
+                  cat "$log"
+                  echo "::error::No chat from bot 0 reached the new process after hot restart $n"
+                  exit 1
+                fi
+              done
+              if [ "${SWARM_STOP_FILE:-false}" = true ]; then
+                touch "$work/swarm.stop"
+              fi
+              if ! wait "$bots"; then
+                cat "$work/swarm.err"
+                echo "::error::The bots failed"
+                exit 1
+              fi
+              cat "$work/swarm.json"
+              if ! jq -e "$lasted" "$work/swarm.json" > /dev/null; then
+                cat "$log" "$work/swarm.err"
+                echo "::error::A bot's connection did not last through both hot restarts"
+                exit 1
+              fi
+            fi
             printf 'stop\n' >&3
             wait "$pid" || status=$?
             exec 3>&-
@@ -363,13 +561,21 @@ jobs:
             grep -q -F 'Stopping server' "$log" || { echo "::error::Calcite did not stop through stop"; exit 1; }
           }
 
-          # The newest release, run under a terminal.
+          # The newest release, run under a terminal through two hot restarts.
           mkdir "$work/latest"
           install "$work/latest" latest
           [ "$(cat "$work/latest/.calcite-build")" = "$latest" ]
-          grep -qx 'hot-restart=false' "$work/latest/calcite.properties"
-          grep -qx 'auto-update=off' "$work/latest/calcite.properties"
-          run "$work/latest" tty
+          [ "$(cat "$work/latest/calcite.properties")" = "$(printf 'console-style=vanilla\nauto-update=off')" ]
+          run "$work/latest" tty restart
+
+          # The newest build for each other Minecraft version in the release list.
+          for v in $(jq -r '.lines[1:][].version' "$work/releases.json"); do
+            tag=$(jq -r --arg v "$v" '.lines[] | select(.version == $v) | .tag' "$work/releases.json")
+            mkdir "$work/minecraft-$v"
+            MINECRAFT_VERSION="$v" install "$work/minecraft-$v" latest
+            [ "$(cat "$work/minecraft-$v/.calcite-build")" = "$tag" ]
+            run "$work/minecraft-$v" pipe
+          done
 
           # A pinned release, run with piped standard input, then reinstalled as the newest:
           # the world, plugins and settings stay, the program is replaced and executable.

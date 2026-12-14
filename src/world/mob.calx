@@ -655,27 +655,72 @@ pub enum MobOrder {
     LookAt(f64, f64, f64)
     /// Its motion, `setDeltaMovement`.
     Velocity(f64, f64, f64)
+    /// Take up the mob or player with this entity ID as its target, or drop its target,
+    /// `setTarget`, as a target goal does (CAL-1799).
+    Target(i32?)
+    /// Hit the mob or player with this entity ID where it reaches and sees them, as a melee goal's
+    /// `checkAndPerformAttack` does (CAL-1799).
+    Attack(i32)
+    /// Be hurt by an amount of the damage type named, by the entity with this ID where there's
+    /// one, `hurtServer`, as `damage` deals it (CAL-1799).
+    Hurt(String, f32, i32?)
+    /// Heal by an amount, `heal` (CAL-1799).
+    Heal(f32)
+    /// Take the effect named for a duration at an amplifier, with flags 1 ambient, 2 particles
+    /// and 4 icon, `addEffect`, as `effect give` gives it (CAL-1799).
+    Effect(String, i32, i32, u32)
+    /// Lose its effect of the kind named, `removeEffect` (CAL-1799).
+    RemoveEffect(String)
 }
 
 impl MobOrder {
-    // What it sets: 0 the mob's path, 1 where it looks, 2 its motion.
+    // What it sets: 0 the mob's path, 1 where it looks, 2 its motion, 3 its target, 4 its hit,
+    // 5 its hurt, 6 its heal, 7 one of its effects, which `effect` names.
     fn control(self) -> i32 {
         return match self {
             MobOrder.Navigate(_, _, _, _) => 0,
             MobOrder.Stop => 0,
             MobOrder.LookAt(_, _, _) => 1,
             MobOrder.Velocity(_, _, _) => 2,
+            MobOrder.Target(_) => 3,
+            MobOrder.Attack(_) => 4,
+            MobOrder.Hurt(_, _, _) => 5,
+            MobOrder.Heal(_) => 6,
+            MobOrder.Effect(_, _, _, _) => 7,
+            MobOrder.RemoveEffect(_) => 7,
         }
+    }
+
+    // The effect it gives or takes off, none for another order.
+    fn effect(self) -> String? {
+        return match self {
+            MobOrder.Effect(name, _, _, _) => some(name.copy()),
+            MobOrder.RemoveEffect(name) => some(name.copy()),
+            _ => none,
+        }
+    }
+
+    /// Whether it changes the mob as its `act` returns, its hurt, heal and effects, not where its
+    /// goals would run (CAL-1799).
+    pub fn at_once(self) -> bool {
+        return self.control() >= 5
     }
 }
 
 /// Adds `order` to an `act`'s `orders` in place of the one there for the same thing, so each
-/// mob follows at most three a tick, one path search at most, however many calls its `act` made.
-/// The three set apart things, so their order doesn't matter (CAL-1568).
+/// mob follows one of each kind a tick, one path search at most, however many calls its `act`
+/// made, and one change to each of its effects (CAL-1568, CAL-1799).
 pub fn queue_order(orders: mut List<MobOrder>, order: own MobOrder) {
     let control = order.control()
-    orders.retain(|o| o.control() != control)
-    orders.push(order)
+    let effect = order.effect()
+    var kept = List<MobOrder>()
+    for o in orders {
+        if o.control() != control or o.effect() != effect {
+            kept.push(o.copy())
+        }
+    }
+    kept.push(order)
+    orders = kept
 }
 
 /// Whether a plugin's `mob_ai` can claim the species: one whose AI is its goals, not a brain's
@@ -2028,7 +2073,8 @@ pub struct Mob {
     pub prey: List<Follower> = List<Follower>()
     /// Its owner where they aren't among its level's players, as its level found them for this
     /// tick by the UUID it holds, `getOwner`'s `getEntityInAnyDimension` (CAL-1251): a mob or an
-    /// armor stand of its level, else a player or living entity of another, `elsewhere`.
+    /// armor stand of its level, else a player or living entity of another, `elsewhere`. A tame
+    /// animal's, and a horse's whose type a plugin's `mob_ai` claims (CAL-1799).
     pub owner_found: Box<Follower>? = none
     /// Its scoreboard team by its serial, by its UUID, `Entity.getTeam`, as its level last read it;
     /// and the root owner's, a tame animal's or a vex's, where that's in its level, and whether
@@ -2137,8 +2183,10 @@ pub struct Mob {
     /// level found near it for its brain this tick, `near` (CAL-160).
     pub brain: Brain? = none
     /// Whether a plugin's `mob_ai` claims its type, so it follows `ai_orders` in place of its
-    /// goals, as its level sets it before it thinks; and the orders that plugin's `act` gave it at
-    /// the start of its turn, taken as it thinks (CAL-1568).
+    /// goals; and the orders that plugin's `act` gave it at the start of its turn, taken as it
+    /// thinks (CAL-1568). Its level sets the first as it's added and as a claim on its type begins,
+    /// ends or passes on, between ticks, so it holds before its first turn too, as what it deals
+    /// reads it, and doesn't change during a tick (CAL-1799).
     pub ai_claimed: bool = false
     pub ai_orders: List<MobOrder>? = none
     pub level_random: TapedRandom? = none
@@ -2371,6 +2419,8 @@ impl Mob {
         // tame, `TamableAnimal.die` (CAL-201), and logged where it's named, `LivingEntity.die`
         // (CAL-701).
         mb.living.combat = some(CombatTracker())
+        mb.living.data.shrink()
+        mb.living.attributes.shrink()
         return mb
     }
 
@@ -3307,6 +3357,8 @@ impl Mob {
             self.living.climber = true
         }
         self.register_goals()
+        self.goals.shrink()
+        self.targets.shrink()
         if self.species == BEE {
             // Then `Bee`'s fields: how long till it looks for a flower, 20 to 60 ticks.
             self.bee.flower_cooldown = self.living.body.random.next_int_between(20, 60)
@@ -4377,7 +4429,8 @@ impl Mob {
         if (self.zombie_class() and self.species != ZOMBIFIED_PIGLIN) or self.species == ENDERMAN or self.guardian_kind() or illager_kind(self.species) or self.species == RAVAGER or self.species == WITCH or self.species == VEX or self.species == IRON_GOLEM or self.species == SNOW_GOLEM or self.species == WITHER_BOSS or self.species == WOLF or self.species == OCELOT or self.species == CAT or self.species == RABBIT or self.species == CREEPER or self.species == SPIDER or self.species == CAVE_SPIDER or self.species == FOX or self.species == POLAR_BEAR or llama_kind(self.species) or self.species == PANDA or self.species == PUFFERFISH or squid_kind(self.species) or self.species == DOLPHIN or self.species == WANDERING_TRADER or self.species == STRIDER or (self.species == PHANTOM and self.phantom.swoop) or self.skeletal() or self.seeks_golems or (self.species == SHULKER and self.team != none) {
             return true
         }
-        return self.target != none or self.living.hurt_by_mob != none or self.goals.ranged_target() != none
+        // One a plugin's `mob_ai` told to target or attack another (CAL-1799).
+        return self.target != none or self.living.hurt_by_mob != none or self.goals.ranged_target() != none or not self.ordered_prey().is_empty()
     }
 
     /// Whether `Entities.prey_near` can skip building a `Follower` for a mob of `species` for
@@ -4469,6 +4522,7 @@ impl Mob {
         }
         self.goals.push_pinned_prey(mut out)
         self.targets.push_pinned_prey(mut out)
+        out.extend(self.ordered_prey())
         return out
     }
 
@@ -23318,7 +23372,7 @@ impl Mob {
         // where its `act` failed or didn't run (CAL-1568).
         if self.ai_claimed {
             let orders = self.ai_orders.take() ?? List<MobOrder>()
-            self.follow_orders(orders, lf, f, m, blocks, mut cache, min_y)
+            self.follow_orders(orders, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
             self.thought = true
             return
         }
@@ -23329,9 +23383,10 @@ impl Mob {
         self.thought = true
     }
 
-    // The orders a plugin's `act` gave it, the last of each kind, with the navigation and controls
-    // its goals would use (CAL-1568).
-    fn follow_orders<B: CollisionBlocks + MobLight + NavLevel>(mut self, orders: List<MobOrder>, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32) {
+    // The orders a plugin's `act` gave it, the last of each kind, with the navigation, controls,
+    // targeting and attack its goals would use (CAL-1568, CAL-1799). Its hurt, heal and effects
+    // its level gave it as the `act` returned.
+    fn follow_orders<B: CollisionBlocks + MobLight + NavLevel>(mut self, orders: List<MobOrder>, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) {
         for order in orders {
             match order {
                 MobOrder.Navigate(x, y, z, speed) => {
@@ -23346,8 +23401,77 @@ impl Mob {
                     self.living.body.vy = y
                     self.living.body.vz = z
                 },
+                MobOrder.Target(id) => {
+                    let found = if let who = id { self.followed(players, who) } else { none }
+                    // `Creeper.setTarget`, which takes no goat (CAL-489).
+                    let goat = if let p = found { self.species == CREEPER and p.species == GOAT } else { false }
+                    // A pet only one it would take up for its owner, else none.
+                    let wanted = if let p = found { self.pet_wants(p, players) } else { true }
+                    if not goat { self.target_checked(if wanted { found } else { none }, players) }
+                },
+                MobOrder.Attack(id) => {
+                    // Only one it may target, `asValidTarget`, and a pet would take up.
+                    if let p = self.followed(players, id) {
+                        if self.may_target_loaded(p) and self.pet_wants(p, players) {
+                            let me = self.looker()
+                            if self.within_melee(p) and sees_player(m, f, blocks, mut self.sensing, me, p) {
+                                let heard = sounds.len()
+                                self.melee_strike(p, heard, mut sounds)
+                            }
+                        }
+                    }
+                },
+                MobOrder.Hurt(_, _, _) => {},
+                MobOrder.Heal(_) => {},
+                MobOrder.Effect(_, _, _, _) => {},
+                MobOrder.RemoveEffect(_) => {},
             }
         }
+    }
+
+    // Whether a plugin's `mob_ai` may have it take `p` as its target or hit them, a pet, with an
+    // owner, `pet_owner` (CAL-1799): only what a tame wolf takes up for its owner,
+    // `Wolf.wantsToAttack`, whatever its kind, and not its owner. With its owner found, a player
+    // or living entity, as `owner_in` finds one, `wolf_wants` of them; else, with no owner to ask
+    // whether they may harm a player, `canHarmPlayer`, no player, and of a mob what
+    // `wants_mob` says by their UUID. One with no owner takes anyone.
+    fn pet_wants(self, p: Follower, players: List<Follower>) -> bool {
+        let o = self.pet_owner() else return true
+        if p.uuid == some(o) {
+            return false
+        }
+        if let owner = self.owner_among(players, o) {
+            return wolf_wants(p, owner, self.pvp)
+        }
+        return p.mob and wants_mob(p, some(o))
+    }
+
+    /// Lets go of what a plugin's `mob_ai` gave it as that plugin's claim on its type ends: its
+    /// orders, and its target, `setTarget(null)` (CAL-1799).
+    pub fn unclaim(mut self) {
+        self.ai_claimed = false
+        self.ai_orders = none
+        if self.target != none {
+            self.target_to(none)
+        }
+    }
+
+    /// The entities a plugin's `mob_ai` `act` told it to target or attack this tick, which its
+    /// level keeps among its prey wherever they are (CAL-1799).
+    pub fn ordered_prey(self) -> List<i32> {
+        var out = List<i32>()
+        if let orders = self.ai_orders {
+            for o in orders {
+                match o {
+                    MobOrder.Target(t) => {
+                        if let id = t { out.push(id) }
+                    },
+                    MobOrder.Attack(id) => out.push(id),
+                    _ => {},
+                }
+            }
+        }
+        return out
     }
 
     // The rest of `serverAiStep`, after its goals and the hit its level dealt there, as vanilla's
@@ -26220,6 +26344,13 @@ impl Mob {
         if not self.neutral() {
             return
         }
+        self.target_checked(found, players)
+    }
+
+    // `Mob.setTarget` of `found` as its own `setTarget` goes by it, with its target then only one
+    // it may target, `asValidTarget`: a plugin's `mob_ai` target (CAL-1799), and one it's angry at
+    // as it loads (CAL-729).
+    fn target_checked(mut self, found: Follower?, players: List<Follower>) {
         let had_none = self.without_target(players)
         var given: i32? = none
         var valid: i32? = none
@@ -28131,29 +28262,7 @@ impl Mob {
                     }
                 } else if g.until_attack <= 0 and self.within_melee(p) and sees_player(m, f, blocks, mut self.sensing, me, p) {
                     g.until_attack = g.attack_interval
-                    // A fox's no swing, `FoxMeleeAttackGoal.checkAndPerformAttack` (CAL-201).
-                    if self.species != FOX {
-                        self.swing_for_attack(heard)
-                    }
-                    if self.species != CREEPER {
-                        // A creeper's `doHurtTarget` does nothing.
-                        if self.species == RAVAGER {
-                            // `Ravager.doHurtTarget`: still for 10 ticks; its level shows the
-                            // attack and sounds it (CAL-200).
-                            self.attack_tick = 10
-                        }
-                        if self.species == PANDA and self.panda_variant() != GENE_AGGRESSIVE {
-                            // `Panda.doHurtTarget`: one that isn't aggressive has bitten
-                            // (CAL-201).
-                            self.panda.did_bite = true
-                        }
-                        let (ax, ay, az) = (self.living.body.x, self.living.body.y, self.living.body.z)
-                        self.living.show(Shown.Attack((p.id, ax, ay, az)), heard)
-                    }
-                    if self.species == FOX {
-                        // Its bite heard after (CAL-201).
-                        self.living.play(mut sounds, String("entity.fox.bite"), 1.0f32, 1.0f32)
-                    }
+                    self.melee_strike(p, heard, mut sounds)
                 }
             }
             if g.zombie {
@@ -29369,6 +29478,34 @@ impl Mob {
             _ = self.move_to(lf, f, m, blocks, mut cache, min_y, g.x, g.y, g.z, g.speed)
         }
         return false
+    }
+
+    // A melee goal's hit on `p`, `checkAndPerformAttack` past its checks and cooldown (CAL-159):
+    // its swing, but a fox's (CAL-201), then `doHurtTarget`, which its level deals, its sounds
+    // after those from `heard` on.
+    fn melee_strike(mut self, p: Follower, heard: usize, sounds: mut List<EntitySound>) {
+        // A fox's no swing, `FoxMeleeAttackGoal.checkAndPerformAttack` (CAL-201).
+        if self.species != FOX {
+            self.swing_for_attack(heard)
+        }
+        if self.species != CREEPER {
+            // A creeper's `doHurtTarget` does nothing.
+            if self.species == RAVAGER {
+                // `Ravager.doHurtTarget`: still for 10 ticks; its level shows the attack and sounds
+                // it (CAL-200).
+                self.attack_tick = 10
+            }
+            if self.species == PANDA and self.panda_variant() != GENE_AGGRESSIVE {
+                // `Panda.doHurtTarget`: one that isn't aggressive has bitten (CAL-201).
+                self.panda.did_bite = true
+            }
+            let (ax, ay, az) = (self.living.body.x, self.living.body.y, self.living.body.z)
+            self.living.show(Shown.Attack((p.id, ax, ay, az)), heard)
+        }
+        if self.species == FOX {
+            // Its bite heard after (CAL-201).
+            self.living.play(mut sounds, String("entity.fox.bite"), 1.0f32, 1.0f32)
+        }
     }
 
     // `isWithinMeleeAttackRange` of the player `p` (CAL-159), `melee_reaches`, against their
@@ -32810,9 +32947,11 @@ impl Mob {
 
     /// The player responsible for what it hurts, `resolvePlayerResponsibleForDamage`: a tame
     /// wolf's owner, and no other tame animal's (CAL-1121). A tame wolf always has one, as
-    /// `TamableAnimal.readAdditionalSaveData` makes it tame only with an `Owner`.
+    /// `TamableAnimal.readAdditionalSaveData` makes it tame only with an `Owner`. None while a
+    /// plugin's `mob_ai` claims its type: its bites are then the plugin's orders, and what they set
+    /// off, whose damage no player answers for (CAL-1799).
     pub fn wolf_owner(self) -> (i64, i64)? {
-        return if self.species == WOLF { self.tame_owner() } else { none }
+        return if self.species == WOLF and not self.ai_claimed { self.tame_owner() } else { none }
     }
 
     /// Who owns it, `OwnableEntity.getOwnerReference` (CAL-165): a tame animal's owner, whether
@@ -32828,6 +32967,26 @@ impl Mob {
             return self.vex_owner
         }
         return none
+    }
+
+    /// Its owner as a pet's, a tame animal's or a horse's, `owner_reference` but a vex's, which a
+    /// plugin's `mob_ai` takes as having one (CAL-1799).
+    pub fn pet_owner(self) -> (i64, i64)? {
+        if not (self.tamable() or self.equine()) {
+            return none
+        }
+        return self.owner_reference()
+    }
+
+    /// Whether its type has an attack damage, `ATTACK_DAMAGE`, which `Mob.doHurtTarget` reads and
+    /// a plugin's `mob_attack` needs (CAL-1799), and it isn't a tiny slime, which has one but
+    /// hurts nothing, `AbstractCubeMob.canDealDamage`.
+    pub fn strikes(self) -> bool {
+        if self.species == SLIME and self.slime_size() <= 1 {
+            return false
+        }
+        let a = attribute_id(String("attack_damage")) else return false
+        return self.living.attributes.has(a)
     }
 
     /// Its target as `getTarget` reads it, by ID, and whether that's checked, `asValidTarget`
@@ -32940,6 +33099,11 @@ impl Mob {
             return none
         }
         let o = self.living.data.uuid(OWN + 1) else return none
+        return self.owner_among(players, o)
+    }
+
+    // The living entity with the UUID `o`, its owner's, as `owner_in` finds it (CAL-1799).
+    fn owner_among(self, players: List<Follower>, o: (i64, i64)) -> Follower? {
         for p in players {
             if not p.mob and p.uuid == some(o) {
                 return some(p.copy())
@@ -37996,8 +38160,34 @@ impl Mob {
     /// Whether a block the level sent again with its shape changed is near enough to it and its
     /// path's end for its navigation to find its path again, `shouldRecomputePath`, as
     /// `sendBlockUpdated` asks it (CAL-157).
-    pub fn block_near_path(self, lf: LivingFacts, x: i32, y: i32, z: i32) -> bool {
-        return self.navigation.should_recompute(self.walker(lf), x, y, z)
+    pub fn block_near_path(self, _lf: LivingFacts, x: i32, y: i32, z: i32) -> bool {
+        if self.steered {
+            if let s = self.steering {
+                return self.navigation.should_recompute_at(s.walker.x, s.walker.y, s.walker.z, x, y, z)
+            }
+        }
+        return self.navigation.should_recompute_at(self.living.body.x, self.living.body.y, self.living.body.z, x, y, z)
+    }
+
+    /// Recompute sphere `(mx, my, mz, r_sq)` for this mob's active navigation, or `none`.
+    pub fn nav_recompute_sphere(self) -> (f64, f64, f64, f64)? {
+        if not self.navigating() {
+            return none
+        }
+        if self.steered {
+            if let s = self.steering {
+                return self.navigation.recompute_sphere(s.walker.x, s.walker.y, s.walker.z)
+            }
+        }
+        return self.navigation.recompute_sphere(self.living.body.x, self.living.body.y, self.living.body.z)
+    }
+
+    pub fn set_nav_recompute_state_for_test(mut self, last_recompute: i64, delayed: bool) {
+        self.navigation.set_recompute_state_for_test(last_recompute, delayed)
+    }
+
+    pub fn nav_snapshot_for_test(self) -> String {
+        return "{self.navigation.snapshot_for_test()}|rng={self.living.body.random.raw_seed()}"
     }
 
     /// Its navigation's path found again, `recomputePath`, as `sendBlockUpdated` has it once
@@ -42122,6 +42312,10 @@ impl Mob {
         let species = species_named(name) else return none
         var mob = Mob.made(lf, facts, species, kind, id, seed, 0.0, 0.0, 0.0)
         let turn = mob.living.y_head_rot
+        if tag.len() == 1 {
+            mob.load_empty(lf)
+            return some((mob, turn))
+        }
         if not mob.load_onto(lf, tag, mut lines) {
             return none
         }
@@ -42130,6 +42324,181 @@ impl Mob {
         mob.living.shown.clear()
         mob.living.shown_after.clear()
         return some((mob, turn))
+    }
+
+    /// Plain `/summon` with no NBT: shares `load_empty` with `loaded_turned` when `tag` carries
+    /// only `"id"`, skipping NBT map construction and deserialization probes while preserving
+    /// constructor RNG draws and all species defaults.
+    pub fn summoned_plain(lf: LivingFacts, facts: MobFacts, species: i32, kind: u32, id: i32, seed: i64) -> Mob {
+        var mob = Mob.made(lf, facts, species, kind, id, seed, 0.0, 0.0, 0.0)
+        mob.load_empty(lf)
+        return mob
+    }
+
+    /// Shared empty-tag load initialization for a freshly constructed `Mob` (equivalent to
+    /// `load_onto(lf, {"id": name}, ...)`), used by both `loaded_turned` on empty entity tags
+    /// (spawn eggs, spawners, empty NBT loads) and plain `/summon` / `execute summon`.
+    pub fn load_empty(mut self, lf: LivingFacts) {
+        let species = self.species
+        self.hand_epoch += 1
+        if species == MANNEQUIN {
+            self.living.load_empty(lf)
+            self.living.y_head_rot = 0.0f32
+            self.living.y_head_rot_o = 0.0f32
+            self.living.y_body_rot = 0.0f32
+            self.living.y_body_rot_o = 0.0f32
+            self.living.data.set(MODE_CUSTOMISATION, Value.Byte(i8.wrap(ALL_LAYERS)))
+            self.living.data.set(MAIN_HAND, Value.Number(1))
+            self.living.data.set(POSE_ID, Value.Number(STANDING))
+            self.refresh_size()
+            self.living.data.set(IMMOVABLE, Value.Bool(false))
+            self.hide_description = false
+            self.description = none
+            self.update_description()
+            self.living.shown.clear()
+            self.living.shown_after.clear()
+            self.living.attributes.shrink()
+            return
+        }
+        if cube_kind(species) {
+            self.set_slime_size(1, false)
+        }
+        self.living.load_empty(lf)
+        self.set_head_yaw(0.0f32)
+        self.living.y_head_rot_o = 0.0f32
+        self.living.y_body_rot = 0.0f32
+        self.living.y_body_rot_o = 0.0f32
+        self.can_pick_up_loot = false
+        self.persistence_required = false
+        self.set_flag(LEFT_HANDED_FLAG, false)
+        self.set_flag(NO_AI_FLAG, false)
+        if self.ageable and species != PARROT and species != ZOMBIE_NAUTILUS and species != CAMEL_HUSK and species != FROG {
+            self.set_age(0)
+        }
+        if species == MOOSHROOM {
+            self.living.data.set(MOOSHROOM_TYPE, Value.Number(0))
+        } else if self.equine() {
+            if camel_kind(species) {
+                self.set_camel_pose_tick(0i64)
+            }
+            if species == DONKEY or species == MULE or llama_kind(species) {
+                if llama_kind(species) {
+                    self.set_llama_strength(0)
+                }
+                if species == TRADER_LLAMA {
+                    self.despawn_delay = 47999
+                }
+                self.create_inventory()
+            }
+        } else if zombie_kind(species) {
+            self.set_zombie_baby(false)
+            if species == ZOMBIE_VILLAGER {
+                self.living.data.set(MONSTER_OWN + 4, Value.Bool(false))
+                self.cure_time = -1
+            } else if species == ZOMBIFIED_PIGLIN {
+                self.anger_end_time = -1
+            }
+        } else if species == CREEPER {
+            self.max_swell = 30
+            self.explosion_radius = 3
+        } else if species == SULFUR_CUBE {
+            self.sulfur.fuse = -1
+            self.living.data.set(OWN + 1, Value.Number(-1))
+        } else if species == GHAST {
+            self.ghast_power = 1
+        } else if species == PIGLIN_BRUTE {
+            self.can_pick_up_loot = true
+        } else if species == PIGLIN {
+            self.can_pick_up_loot = true
+            self.set_piglin_baby(false)
+        } else if species == SHULKER {
+            self.living.data.set(MONSTER_OWN + 2, Value.Byte(16i8))
+            self.living.body.x = 0.5
+            self.living.body.y = 0.0
+            self.living.body.z = 0.5
+            self.shulker_shape()
+        } else if species == ENDER_DRAGON {
+            self.dragon = some(self.dragon.take() ?? Dragon.made())
+        } else if species == PILLAGER {
+            self.can_pick_up_loot = true
+        } else if species == SNOW_GOLEM {
+            self.set_pumpkin(true)
+        } else if species == IRON_GOLEM or species == ENDERMAN {
+            self.anger_end_time = -1
+        } else if species == VILLAGER {
+            self.gossips.of.clear()
+            self.refresh_brain()
+        } else if species == GOAT {
+            self.living.data.set(OWN + 1, Value.Bool(true))
+            self.living.data.set(OWN + 2, Value.Bool(true))
+        } else if species == ARMADILLO {
+            self.switch_to_state(ARMADILLO_IDLE)
+        } else if species == PHANTOM {
+            self.set_phantom_size(0)
+        } else if species == COPPER_GOLEM {
+            self.next_weather_age = -1i64
+            self.set_copper_weather(0)
+        } else if species == WARDEN {
+            self.anger_draws += 1
+            var anger_rng = LegacyRandom.new(gate_seed(self.brain_seed, 1001 + i64(self.anger_draws)))
+            self.warden_anger = Anger.with_random(mut anger_rng)
+            self.living.data.set(MONSTER_OWN, Value.Number(self.warden_anger.highest))
+        } else if species == ALLAY {
+            self.set_duplication_cooldown(0i64)
+        } else if fish_kind(species) {
+            if species == SALMON {
+                self.set_salmon_size(1)
+            } else if species == TROPICAL_FISH {
+                let (p, b, o) = unpack_tropical(0)
+                self.living.data.set(TROPICAL_VARIANT, Value.Number(pack_tropical(p, b, o)))
+            } else if species == PUFFERFISH {
+                self.set_puff_size(0)
+            }
+        } else if species == DOLPHIN {
+            self.living.data.set(MOISTNESS, Value.Number(2400))
+        } else if species == BEE {
+            self.living.data.set(OWN + 1, Value.Long(-1i64))
+        } else if species != SPIDER and species != CAVE_SPIDER {
+            if species == WOLF {
+                self.set_base("minecraft:max_health", 8.0)
+                self.living.data.set(OWN + 3, Value.Number(14))
+                self.living.data.set(OWN + 4, Value.Long(-1i64))
+            } else if species == RABBIT {
+                self.set_rabbit_variant(rabbit_variant_named(0))
+            } else if species == FOX {
+                self.fox_target_goals()
+            } else if species == PANDA {
+                self.set_panda_genes(GENE_NORMAL, GENE_NORMAL)
+            } else if species == POLAR_BEAR {
+                self.anger_end_time = -1
+            } else if species == OCELOT {
+                self.reassess_tame_goals()
+            } else if species == BAT {
+                self.living.data.set(MONSTER_OWN, Value.Byte(0i8))
+            } else if species == TURTLE {
+                self.turtle.home = self.living.body.block()
+            } else if species == CAT {
+                self.reassess_tame_goals()
+                self.living.data.set(OWN + 5, Value.Number(14))
+            }
+        }
+        if species == VILLAGER or species == WANDERING_TRADER or species == PIGLIN or species == PILLAGER or species == ALLAY {
+            var slots = List<Tag?>()
+            for _ in 0..self.inventory_size() {
+                slots.push(none)
+            }
+            self.inventory = slots
+            self.inventory_read = true
+        }
+        self.living.shown.clear()
+        self.living.shown_after.clear()
+        self.living.attributes.shrink()
+    }
+
+    /// Whether `Inventory` has been initialized from a load (`inventory_read`), exposed for
+    /// empty-load parity checks.
+    pub fn is_inventory_read(self) -> bool {
+        return self.inventory_read
     }
 
     // A mannequin's `Entity.load` (CAL-485): what every living entity reads, its head and body
@@ -46234,13 +46603,7 @@ fn floor_of(v: f64) -> i32 {
 // where it keeps friendly fire off; not a tamed horse nor any other tame animal.
 fn wolf_wants(who: Follower, owner: Follower, pvp: bool) -> bool {
     if who.mob {
-        if who.species == CREEPER or who.species == GHAST {
-            return false
-        }
-        if who.species == WOLF {
-            return not who.tamed or who.owner != owner.uuid
-        }
-        return not who.tamed
+        return wants_mob(who, owner.uuid)
     }
     // A player owner's `canHarmPlayer`; an owner that isn't a player asks nothing of a player
     // target (CAL-1251).
@@ -46256,6 +46619,18 @@ fn wolf_wants(who: Follower, owner: Follower, pvp: bool) -> bool {
         }
     }
     return true
+}
+
+// `Wolf.wantsToAttack` of the mob `who`, its owner's UUID `owner`: not a creeper or a ghast; a
+// wolf only where it isn't tame or isn't theirs; not a tamed horse nor any other tame animal.
+fn wants_mob(who: Follower, owner: (i64, i64)?) -> bool {
+    if who.species == CREEPER or who.species == GHAST {
+        return false
+    }
+    if who.species == WOLF {
+        return not who.tamed or who.owner != owner
+    }
+    return not who.tamed
 }
 
 // Whether `DefendVillageTargetGoal.canUse` holds of the player it found, `found`: one found, not
