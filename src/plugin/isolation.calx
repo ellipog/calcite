@@ -139,6 +139,9 @@ pub struct Outcome {
     /// A service call that stopped on what its caller had left, which the host capped it at,
     /// before its own budget ran out.
     pub outer: bool = false
+    /// Whether it ran, and its whole time on the clock, the calls it made included (CAL-1733).
+    pub ran: bool = false
+    pub wall: u64 = 0
 }
 
 impl Outcome {
@@ -193,6 +196,12 @@ pub struct GuardMetrics {
     pub busy_ns: u64
     pub budget_hits: u64
     pub heap_bytes: usize
+    /// Of those, the worldgen stages the chunk workers ran, their time, budget hits and faults,
+    /// counted as the server thread settled them (CAL-1733).
+    pub stage_calls: u64 = 0
+    pub stage_ns: u64 = 0
+    pub stage_hits: u64 = 0
+    pub stage_faults: u64 = 0
 }
 
 pub struct StageReport {
@@ -395,6 +404,23 @@ impl StageAccount {
     }
 }
 
+/// Worker stage calls a guard has settled: calls, time, budget hits and faults.
+struct StageTally {
+    calls: u64 = 0
+    ns: u64 = 0
+    hits: u64 = 0
+    faults: u64 = 0
+}
+
+impl StageTally {
+    fn add(mut self, calls: u64, ns: u64, hits: u64, faults: u64) {
+        self.calls += calls
+        self.ns += ns
+        self.hits += hits
+        self.faults += faults
+    }
+}
+
 /// One plugin's calls: its heap, budgets, fault window and counters.
 pub struct Guard {
     pub id: String
@@ -407,6 +433,8 @@ pub struct Guard {
     pub busy_micros: u64 = 0
     busy_ns: u64 = 0
     budget_hits: u64 = 0
+    // In a box, as a plugin's call moves its guard with it.
+    stages_ran: Box<StageTally>
     /// Where its fault reports go.
     pub reports: String = REPORTS_DIR
     heap: Heap? = none
@@ -614,6 +642,7 @@ impl Guard {
         self.budget_hits += totals.hits
         self.busy_micros += totals.micros
         self.busy_ns += totals.nanos
+        self.stages_ran.value.add(totals.calls, totals.nanos, totals.hits, totals.faults)
         return some((totals, disable))
     }
 
@@ -709,6 +738,7 @@ impl Guard {
         self.budget_hits += settled.hits
         self.busy_micros += settled.micros
         self.busy_ns += settled.nanos
+        self.stages_ran.value.add(settled.calls, settled.nanos, settled.hits, settled.faults)
         if settled.records != 0 {
             let now = self.input_ns ?? 0
             for _ in 0usize..settled.records {
@@ -757,6 +787,7 @@ impl Guard {
             heap: heap,
             window: FaultWindow.new(limit, seconds),
             epoch: unsafe { Instant.now() },
+            stages_ran: Box(StageTally()),
         })
     }
 
@@ -878,6 +909,10 @@ impl Guard {
             busy_ns: self.busy_ns,
             budget_hits: self.budget_hits,
             heap_bytes: self.heap_used(),
+            stage_calls: self.stages_ran.value.calls,
+            stage_ns: self.stages_ran.value.ns,
+            stage_hits: self.stages_ran.value.hits,
+            stage_faults: self.stages_ran.value.faults,
         }
     }
 
@@ -940,13 +975,17 @@ impl Guard {
         self.call_clock.end()
         let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
         if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
-        let ns = own_ns(self.call_clock.since(start), clock, nested)
+        let wall = self.call_clock.since(start)
+        let ns = own_ns(wall, clock, nested)
         pop_context()
         // A service that ran out of what its caller had left, not its own fuel, isn't at fault
         // (CAL-1760).
         if capped {
             if let Stop.OutOfFuel(_) = stop.copy() {
-                return self.stopped_outer(ns)
+                var stopped = self.stopped_outer(ns)
+                stopped.ran = true
+                stopped.wall = wall
+                return stopped
             }
         }
         var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns)
@@ -954,6 +993,8 @@ impl Guard {
             out.effects = effects
             if loading { self.slots = fresh }
         }
+        out.ran = true
+        out.wall = wall
         return out
     }
 
