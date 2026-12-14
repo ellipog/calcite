@@ -3613,6 +3613,7 @@ enum GenIn {
     PauseTerrain(Sender<bool>)
     ResumeTerrain
     PeekLines(Sender<List<Entry>>)
+    Diag(Sender<GenSeqDiag>)
     Drop(ChunkPos)
     Locate(LocateAsk)
     /// A map's claim of the start of a structure, by its ID, in the chunk x, z (CAL-449).
@@ -3704,6 +3705,7 @@ struct GenWork {
     lit: SavedChunk? = none
     // Whether the server wants it decorated and no further, for a level-34 holder (CAL-901).
     init: bool = false
+    queued_ns: u64 = 0
 }
 
 // What a generator worker is handed: jobs to do in order, with their scheduler's epoch, or the
@@ -4295,7 +4297,7 @@ impl GenState {
 
 fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
-        GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_) | GenIn.RefsSaved(_) | GenIn.InitOnly(_, _) | GenIn.PeekLines(_) => false,
+        GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_) | GenIn.RefsSaved(_) | GenIn.InitOnly(_, _) | GenIn.PeekLines(_) | GenIn.Diag(_) => false,
         _ => true,
     }
 }
@@ -4412,6 +4414,7 @@ impl GenOut {
         match m {
             GenIn.Make(given) => {
                 var w = given
+                w.queued_ns = unsafe { Instant.now() }.nanos_since(s.began)
                 let key = chunk_key(w.pos.x, w.pos.z)
                 // For a level-34 holder, decorated and no further (CAL-901).
                 w.init = s.init_asks.contains(key)
@@ -4711,6 +4714,10 @@ impl GenOut {
             GenIn.PeekLines(to) => {
                 var reply = to
                 reply.send(s.lines.copy())
+            },
+            GenIn.Diag(to) => {
+                var reply = to
+                reply.send(gen_seq_diag(s))
             },
             GenIn.Free => {
                 s.tasks_out -= 1
@@ -5911,6 +5918,78 @@ impl ChunkFlush {
     }
 }
 
+/// Snapshot of a dimension generator's active asks for watchdog and hang-guard crash reports
+/// (CAL-1958). Sequencing fields (`next_ask_seq`, `pending_seq`, IO ring lookup) follow once #299
+/// lands on `main`.
+pub struct GenSeqDiag {
+    pub has_oldest: bool = false
+    pub chunk_x: i32 = 0
+    pub chunk_z: i32 = 0
+    pub age_ms: u64 = 0
+    pub asked_len: usize = 0
+    pub unresponsive: bool = false
+}
+
+impl GenSeqDiag {
+    pub fn summary(self) -> String {
+        if self.unresponsive {
+            return String("unresponsive (timed out)")
+        }
+        if not self.has_oldest {
+            return "oldest=none, asked={self.asked_len}"
+        }
+        return "oldest=(chunk=({self.chunk_x}, {self.chunk_z}), age={self.age_ms}ms), asked={self.asked_len}"
+    }
+}
+
+fn gen_seq_diag(s: GenState) -> GenSeqDiag {
+    let now = unsafe { Instant.now() }.nanos_since(s.began)
+    var out = GenSeqDiag { asked_len: s.asked.len() }
+    var found = false
+    var best_x: i32 = 0
+    var best_z: i32 = 0
+    var best_ns: u64 = 0
+    for (_, works) in s.asked {
+        for w in works {
+            if not found or w.queued_ns < best_ns {
+                found = true
+                best_x = w.pos.x
+                best_z = w.pos.z
+                best_ns = w.queued_ns
+            }
+        }
+    }
+    if found {
+        out.has_oldest = true
+        out.chunk_x = best_x
+        out.chunk_z = best_z
+        if now >= best_ns {
+            out.age_ms = (now - best_ns) / 1000000
+        }
+    }
+    return out
+}
+
+/// Probe handle for a dimension's generator thread, read off the server tick thread when a hang
+/// report is written (CAL-1958).
+pub struct GenDiag {
+    to_gen: Sender<GenIn>?
+}
+
+impl GenDiag {
+    pub fn snapshot(self, timeout_ms: u64) -> GenSeqDiag {
+        let gen = self.to_gen else return GenSeqDiag {}
+        var g = gen.copy()
+        var reply = Receiver<GenSeqDiag>()
+        g.send(GenIn.Diag(reply.sender()))
+        let timeout_ns = timeout_ms * 1000000
+        return match unsafe { reply.wait_for(timeout_ns) } {
+            some(d) => d,
+            none => GenSeqDiag { unresponsive: true },
+        }
+    }
+}
+
 /// What the rescue journal's saver holds to tell a level's IO thread how far its batches are on the
 /// disk, so it writes no chunk ahead of them (CAL-1040).
 pub struct ChunkGate {
@@ -6596,6 +6675,15 @@ impl ChunkJobs {
             return none
         }
         return some(ChunkFlush { to: self.to_asks.copy() })
+    }
+
+    /// Probe handle for watchdog and supervisor hang reports, or `none` before the threads start
+    /// or where this dimension has no generator (CAL-1958).
+    pub fn gen_diag(self) -> GenDiag? {
+        if self.storage != none or self.to_gen == none {
+            return none
+        }
+        return some(GenDiag { to_gen: self.to_gen.copy() })
     }
 
     /// Asks the IO thread, if it's started, to say once it's written all it's been handed, without
