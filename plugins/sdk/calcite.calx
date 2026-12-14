@@ -20,7 +20,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 150
+pub const FN_COUNT: u32 = 153
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 47
 /// How many providers the ABI defines.
@@ -671,11 +671,16 @@ pub const PROVIDER_MOB_AI: u32 = 2
 /// from every vanilla random.
 pub const PROVIDER_MOB_AI_OP_SENSE: u32 = 0
 /// The `mob_ai` provider's `act` op. Gives the mob its orders at the start of its own turn, in
-/// entity order on the tick thread. They apply only if the call succeeds, where its goals would
-/// run, and only the last of each kind counts: the last `mob_navigate` or `mob_stop`, the last
-/// `mob_look_at` and the last `entity_set_velocity`. Functions that change players or send payloads
-/// return `wrong_phase`. A mob whose `sense` failed, was skipped or gave more than 4 KiB, or that
-/// died after it, gets no `act` and no orders this tick.
+/// entity order on the tick thread. They apply only if the call succeeds, and only the last of each
+/// kind counts: the last `mob_navigate` or `mob_stop`, the last `mob_look_at`,
+/// `entity_set_velocity`, `mob_set_target`, `mob_attack`, `entity_damage` and `entity_heal`, and
+/// for each effect the last `entity_add_effect` or `entity_remove_effect`. Damage, healing and
+/// effects apply as the call returns, in the order of those last calls, and the other orders where
+/// its goals would run; once damage kills the mob, none of the rest apply. When no plugin claims
+/// the type any more, or another plugin takes it over, its mobs drop the target the plugin gave
+/// them; effects it gave stay, as `/effect give` leaves them. Functions that change players or send
+/// payloads return `wrong_phase`. A mob whose `sense` failed, was skipped or gave more than 4 KiB,
+/// or that died after it, gets no `act` and no orders this tick.
 pub const PROVIDER_MOB_AI_OP_ACT: u32 = 1
 /// The `pathfinding` provider. Path searches and node costs for mobs.
 pub const PROVIDER_PATHFINDING: u32 = 3
@@ -3002,6 +3007,28 @@ fn do_mob_look_at(token: u64, entity: Entity, at: Vec3) ! AbiError {
     }
 }
 
+fn do_mob_set_target(token: u64, entity: Entity, target: Entity?) ! AbiError {
+    let target_raw: u64 = if let h = target { h.raw } else { 0 }
+    let status = abi.mob_set_target(token, entity.raw, target_raw)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_mob_attack(token: u64, entity: Entity, target: Entity) ! AbiError {
+    let status = abi.mob_attack(token, entity.raw, target.raw)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_entity_remove_effect(token: u64, entity: Entity, effect: RegistryEntry) ! AbiError {
+    let status = abi.entity_remove_effect(token, entity.raw, effect.raw)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -3236,22 +3263,32 @@ impl RegionCtx {
     }
 
     /// Sets an entity's velocity. Served in `mob_ai`'s `act` for the acting mob, applied with its
-    /// other orders before it moves. Elsewhere it returns `unsupported`.
+    /// other orders before it moves. Returns `wrong_phase` in `sense`, `denied` for another entity
+    /// and `unsupported` elsewhere.
     pub fn entity_set_velocity(self, entity: Entity, velocity: Vec3) ! AbiError {
         try do_entity_set_velocity(self.token, entity, velocity)
     }
 
-    /// Damages an entity, running vanilla's damage rules and any combat provider.
+    /// Damages an entity, running vanilla's damage rules and any combat provider. Served in
+    /// `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/damage` deals it. No
+    /// player is credited with the damage, so an attacker that is a player, or a tame animal or
+    /// horse with an owner, returns `bad_argument`. A mob a player hurt in the last 100 ticks still
+    /// counts as that player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in
+    /// `sense`, `denied` for another entity and `unsupported` elsewhere.
     pub fn entity_damage(self, entity: Entity, amount: f32, source: RegistryEntry, attacker: Entity?) ! AbiError {
         try do_entity_damage(self.token, entity, amount, source, attacker)
     }
 
-    /// Heals a living entity, capped at its maximum health.
+    /// Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the
+    /// acting mob, applied as the call returns. Returns `wrong_phase` in `sense`, `denied` for
+    /// another entity and `unsupported` elsewhere.
     pub fn entity_heal(self, entity: Entity, amount: f32) ! AbiError {
         try do_entity_heal(self.token, entity, amount)
     }
 
-    /// Gives a living entity a mob effect.
+    /// Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied
+    /// as the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense`, `denied`
+    /// for another entity and `unsupported` elsewhere.
     pub fn entity_add_effect(self, entity: Entity, effect: RegistryEntry, duration: i32, amplifier: i32, flags: u32) ! AbiError {
         try do_entity_add_effect(self.token, entity, effect, duration, amplifier, flags)
     }
@@ -3646,6 +3683,42 @@ impl RegionCtx {
     /// speed. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
     pub fn mob_look_at(self, entity: Entity, at: Vec3) ! AbiError {
         try do_mob_look_at(self.token, entity, at)
+    }
+
+    /// Orders the acting mob in `mob_ai`'s `act` to take up a target, as a target goal does, or to
+    /// drop the one it has. A target it can't attack leaves it with none: a dead entity, a player
+    /// in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's
+    /// owner. A mob with an owner takes up only what a tame wolf would for its owner: not its
+    /// owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed
+    /// horse, or a player its owner can't harm, and no player while its owner is offline. A target
+    /// it may not take still returns `ok`, and leaves it with no target. A creeper ordered to take
+    /// a goat keeps the target it had, as in vanilla. Returns `wrong_phase` in `sense` and `denied`
+    /// elsewhere or for another mob.
+    pub fn mob_set_target(self, entity: Entity, target: Entity?) ! AbiError {
+        try do_mob_set_target(self.token, entity, target)
+    }
+
+    /// Orders the acting mob in `mob_ai`'s `act` to hit an entity, as a melee goal does: when it
+    /// thinks, if the entity is within its reach and in its sight, it swings and deals its attack.
+    /// An entity `mob_set_target` would leave it without, such as a dead one or a player in
+    /// creative mode, isn't hit, nor is one out of reach or sight, and the call still returns `ok`.
+    /// Nothing paces the hits, so the plugin sets the cooldown. A mob with an owner hits only what
+    /// `mob_set_target` would let it take up, and a tame wolf whose type a plugin claims gives its
+    /// owner nothing for what it deals. A mob with an attack damage but no melee attack in vanilla,
+    /// such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or a rabbit,
+    /// strikes for that damage, and a slime or magma cube for its size; a creeper swings and deals
+    /// nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or a
+    /// horse, and for a tiny slime, which hurts nothing, `wrong_phase` in `sense` and `denied`
+    /// elsewhere or for another mob.
+    pub fn mob_attack(self, entity: Entity, target: Entity) ! AbiError {
+        try do_mob_attack(self.token, entity, target)
+    }
+
+    /// Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob,
+    /// applied as the call returns. Returns `wrong_phase` in `sense`, `denied` for another entity
+    /// and `unsupported` elsewhere.
+    pub fn entity_remove_effect(self, entity: Entity, effect: RegistryEntry) ! AbiError {
+        try do_entity_remove_effect(self.token, entity, effect)
     }
 }
 
