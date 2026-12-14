@@ -212,6 +212,7 @@ Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within 
 3. **Mob AI, Pathfinding, Combat, Physics, and Gameplay Mechanics providers (`CAL-1568`):**
    - Full AI replacement (`@override(MobAi, ...)`) OR goal/sensor/brain injection/removal; two-phase `sense` (read-only parallelizable) + `act` (mutating) contract; custom pathfinder / node-evaluator cost overrides; custom natural and special spawner providers.
    - Custom combat/damage/armor/enchantment/knockback/sweep/shield/invulnerability formulas; custom entity/gravity/fluid/projectile physics; custom block/redstone/fluid/random-tick/explosion/loot/recipe/enchanting/anvil/villager-trade providers.
+   - Mob AI replace (`D2288`): a `mob_ai` provider replaces the goals of the mob types it claims. `sense` runs in order before the entity turns and `act` at the start of each claimed mob's turn, both on the tick thread; running `sense` on workers is a later slice.
 4. **Network, Virtual Objects, Auth, Vanilla-Client Archetypes, and Inter-Plugin Services (`CAL-1569`):**
    - Protocol-pinned raw packet intercept/modify/cancel/synthesize across all states; Login/Auth provider (compatible with Velocity forwarding, enabling Floodgate/Bedrock or custom auth).
    - Version-resilient virtual/packet-only API (per-player fake blocks, fake entities/displays, holograms, scoreboards, boss bars, tab lists, dialogs, cameras, particles, sounds, world borders).

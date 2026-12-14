@@ -39,7 +39,7 @@ Where a world's chunks are kept: in memory for ephemeral worlds, or a custom sto
 
 ## mob_ai
 
-A mob type's AI, whole or by goals, sensors and brain behaviors, in two phases so crowded regions can run the first in parallel (CAL-1561).
+A mob type's AI, in two phases so crowded regions can run the first in parallel (CAL-1561). Replacing a goal-driven type, such as `minecraft:zombie`, runs `sense` and `act` in place of its goals each tick; vanilla still moves it, steers its vehicle and runs its sensing. Wraps, `*`, types that aren't mobs and brain-driven types such as villagers and piglins return `unsupported`. `[mob_ai]` in `plugins/overrides.toml` picks among plugins claiming one type.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -47,8 +47,8 @@ A mob type's AI, whole or by goals, sensors and brain behaviors, in two phases s
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `sense` | 0 | Reads the world without changing it: targets, line of sight, nearby entities. May run on several threads at once. | The op ID, then the mob's `EntitySnapshot`. | The mob's sensed state, kept by the host and handed to `act`. |
-| `act` | 1 | Changes the mob and the world, in entity order. | The op ID, then the state `sense` gave. | Nothing. Change the mob with the entity functions. |
+| `sense` | 0 | Reads the world without changing it, before any entity moves this tick, for every claimed mob in the region in tick order. May run on several threads at once. Functions that change something return `wrong_phase`; `random_u64` and `random_bytes` draw from a stream seeded from the world seed, the plugin, the mob, the game time and the op, apart from every vanilla random. | The op ID, then the mob's `EntitySnapshot`. | Up to 4 KiB of state, kept by the host and handed to `act` this tick. |
+| `act` | 1 | Gives the mob its orders at the start of its own turn, in entity order on the tick thread. They apply only if the call succeeds, where its goals would run, and only the last of each kind counts: the last `mob_navigate` or `mob_stop`, the last `mob_look_at` and the last `entity_set_velocity`. Functions that change players or send payloads return `wrong_phase`. A mob whose `sense` failed, was skipped or gave more than 4 KiB, or that died after it, gets no `act` and no orders this tick. | The op ID, the mob's `EntitySnapshot` as it is now, then the state `sense` gave. | Nothing. Steer the mob with `mob_navigate`, `mob_stop`, `mob_look_at` and `entity_set_velocity`. |
 
 ## pathfinding
 

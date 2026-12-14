@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:)` se pone en `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, que también puede fallar con `AbiError`. `op` es el ID de la operación según la tabla de abajo e `input` es el resto de su entrada. `target` es lo que cubre la reclamación, como `minecraft:overworld`, y por defecto es `*`, todo. `replace: true` reemplaza el sistema. Hoy el host solo acepta reemplazos: sin `replace: true` la reclamación es un envoltorio, que falla con `bad_argument`, así que el plugin no carga.
+`@override("name", target:, replace:, priority:)` se pone en `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, que también puede fallar con `AbiError`. `op` es el ID de la operación según la tabla de abajo e `input` es el resto de su entrada. `target` es lo que cubre la reclamación, como `minecraft:overworld`, y por defecto es `*`, todo. `replace: true` reemplaza el sistema. Hoy el host solo acepta reemplazos: sin `replace: true` la reclamación es un envoltorio, que falla, así que el plugin no carga.
 
 Reclamar un proveedor requiere la capacidad `providers`, que solo concede el operador:
 
@@ -56,7 +56,7 @@ La fijación de una dimensión tiene preferencia sobre la fijación `*`. Una fij
 
 | Llamada | Devuelve | Falla con |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | La reclamación. `@override` la hace por ti mientras se carga el plugin. | `missing_capability` sin `providers`. `unsupported` para un proveedor que el host no enruta, o para `"worldgen"` sin la característica `worldgen`. `bad_argument` para un envoltorio, un objetivo de `"permissions"` que no sea todo, o un objetivo de `"worldgen"` que no sea `*` ni un ID con espacio de nombres. `conflict` para una segunda reclamación sobre el mismo objetivo. `wrong_phase` después de la carga. |
+| `provider_claim(provider, target, mode, priority)` | La reclamación. `@override` la hace por ti mientras se carga el plugin. | `missing_capability` sin `providers`. `unsupported` para un proveedor que el host no enruta, para `"worldgen"` sin la característica `worldgen`, o para un envoltorio de `"mob_ai"`, `*` o un tipo que no sea un mob guiado por metas. `bad_argument` para un envoltorio de `"permissions"` o `"worldgen"`, un objetivo de `"permissions"` que no sea todo, un objetivo de `"worldgen"` que no sea `*` ni un ID con espacio de nombres, o un objetivo de `"mob_ai"` que no sea un ID con espacio de nombres. `conflict` para una segunda reclamación sobre el mismo objetivo. `wrong_phase` después de la carga. |
 | `provider_call_next(provider, input)` | La salida del siguiente proveedor para la operación actual. | `unsupported`. |
 | `provider_call_vanilla(provider, input)` | La salida de vanilla para la operación actual. | `unsupported`. |
 | `permission_invalidate()` | Nada. Caducan todas las respuestas de permisos en caché y los jugadores conectados reciben árboles de comandos nuevos. Llámala después de que cambien los rangos de un jugador. | `denied` salvo que este plugin sea el proveedor de permisos en uso, o cuando se llama durante una comprobación de permisos. |
@@ -68,6 +68,44 @@ Aún no están en el host: `provider_call_next`, `provider_call_vanilla`, `auth_
 Un proveedor `"permissions"` responde a cada `permission_check`, tanto de los plugins como de los comandos de vanilla. La op 0, `check`, recibe el handle del jugador como un `u64` little-endian y después el nodo en UTF-8. Devuelve un byte: 1 concedido, 0 denegado, 2 sin opinión, de modo que se aplica el valor predeterminado del nodo.
 
 Durante una comprobación, el proveedor solo puede leer al jugador que se comprueba: `player_location` y `player_game_mode` responden para ese jugador, y los handles de otros jugadores dan `stale_handle`. El resultado de una comprobación se guarda en caché en la región durante el resto del tick.
+
+## IA de mobs {#mob-ai}
+
+Un proveedor `"mob_ai"` reemplaza las metas de IA de un tipo de mob. El objetivo es el ID del tipo, como `minecraft:zombie`. Vanilla sigue moviendo al mob, dirigiendo su vehículo y ejecutando sus sensores. Los tipos cuya IA no son metas, como los aldeanos, los piglins y el dragón del End, aún no se pueden reclamar.
+
+```calx
+import calcite.{AbiError, ENTITY_SNAPSHOT_SIZE, Entity, EntitySnapshot, RegionCtx, Vec3}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "homing")
+pub struct Homing {
+    zombies: Zombies
+}
+
+// Zombies walk to the middle of the world and wait there, looking at it.
+@override("mob_ai", target: "minecraft:zombie", replace: true)
+pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    if op != 1 or input.len() < ENTITY_SNAPSHOT_SIZE { return [] }
+    let me = EntitySnapshot.read(input, 0)
+    let mob = Entity { raw: me.entity }
+    let dx = me.x - 0.5
+    let dz = me.z - 0.5
+    if dx * dx + dz * dz < 4.0 {
+        try ctx.mob_stop(mob)
+    } else {
+        try ctx.mob_navigate(mob, Vec3 { x: 0.5, y: me.y, z: 0.5 }, 1.0)
+    }
+    try ctx.mob_look_at(mob, Vec3 { x: 0.5, y: me.y + 1.5, z: 0.5 })
+    return []
+}
+```
+
+En cada tick el proveedor recibe dos llamadas por cada mob que reclama:
+
+- `sense`, op 0, antes de que se mueva ninguna entidad, con el `EntitySnapshot` del mob. Solo lee: los mobs que ve están como estaban cuando empezaron las llamadas `sense` del tick, y las funciones que cambian algo devuelven `wrong_phase`. Lo que devuelve, hasta 4 KiB, se pasa a `act`.
+- `act`, op 1, al comienzo del turno del propio mob, con su snapshot tal como está entonces, seguido de lo que devolvió `sense`. Sus órdenes, `mob_navigate`, `mob_stop`, `mob_look_at` y `entity_set_velocity` sobre el propio mob, se aplican donde se habrían ejecutado sus metas, y solo si la llamada tiene éxito. Solo cuenta la última de cada tipo: el último `mob_navigate` o `mob_stop`, el último `mob_look_at` y el último `entity_set_velocity`.
+
+Un mob cuyo `sense` falla, se omite o devuelve más de 4 KiB, o que muere después, no recibe `act` en ese tick. En ambas llamadas `entity_snapshot` y `entities_in_box` leen mobs, y `random_u64` saca valores de un flujo propio del plugin, aparte de los aleatorios de vanilla, así que una grabación se reproduce igual. `[mob_ai]` en `plugins/overrides.toml` fija un tipo a un plugin, como `"minecraft:zombie" = "homing"`. Cuando se desactiva el plugin en uso, la siguiente reclamación se queda con el tipo, o sus mobs vuelven a sus metas.
 
 ## Proveedores {#providers}
 
@@ -92,6 +130,6 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 
 La [referencia de proveedores](../../../../../docs/plugins/api/providers.md) indica los bytes de entrada y salida de cada op.
 
-Se enrutan hoy: `"permissions"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`.
+Se enrutan hoy: `"mob_ai"`, `"permissions"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`.
 
 Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).
