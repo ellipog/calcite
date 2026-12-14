@@ -269,6 +269,46 @@ pub fn route_function<C: Contents, M: Send>(
 /// region-safe. Cycles of mutually-safe functions remain safe (greatest fixed point).
 pub fn analyze_functions(functions: mut List<Function>, base: usize, names: Registry) -> FunctionSafety {
     let n = if functions.len() > base { functions.len() - base } else { 0usize }
+    let safe = safe_closure(functions, base, names, false)
+    var table = FunctionSafety()
+    for i in 0..n {
+        functions[base + i].region_safe = safe[i]
+        table.functions.insert(functions[base + i].id.to_string(), safe[i])
+    }
+    for tag in names.tags {
+        var tag_safe = true
+        for target in names.tag_ids(tag.name) {
+            let t = usize.wrap(target)
+            if t < n and not safe[t] {
+                tag_safe = false
+                break
+            }
+        }
+        table.tags.insert(tag.name.to_string(), tag_safe)
+    }
+    return table
+}
+
+/// Precomputes `Function.rollback_safe` for every loaded function in `functions[base..]` once
+/// per `/reload` (CAL-1685).
+///
+/// A function is rollback-safe iff it has no macro lines, every command in it touches only what
+/// a dry run of a cancellable break or container restores, `rollback_command_in`, and every
+/// function or tag it calls is rollback-safe too. Cycles stay safe (greatest fixed point). What a
+/// command does to other entities, players or dimensions is checked as it runs, not here.
+pub fn analyze_rollback(functions: mut List<Function>, base: usize, names: Registry) {
+    let n = if functions.len() > base { functions.len() - base } else { 0usize }
+    let safe = safe_closure(functions, base, names, true)
+    for i in 0..n {
+        functions[base + i].rollback_safe = safe[i]
+    }
+}
+
+// The greatest fixed point of each function in `functions[base..]` being safe, each line checked
+// by `rollback_command_in` where `rollback`, else `static_command_safe`, and each function or tag
+// it calls safe too.
+fn safe_closure(functions: List<Function>, base: usize, names: Registry, rollback: bool) -> List<bool> {
+    let n = if functions.len() > base { functions.len() - base } else { 0usize }
     var safe = List<bool>()
     var rev = List<List<usize>>()
     for _ in 0..n {
@@ -285,7 +325,8 @@ pub fn analyze_functions(functions: mut List<Function>, base: usize, names: Regi
         var fn_safe = true
         var deps = List<(Identifier, bool)>()
         for line in functions[base + i].lines {
-            if not static_command_safe(line, mut deps) {
+            let fits = if rollback { rollback_command_in(line, mut deps) } else { static_command_safe(line, mut deps) }
+            if not fits {
                 fn_safe = false
                 break
             }
@@ -322,23 +363,7 @@ pub fn analyze_functions(functions: mut List<Function>, base: usize, names: Regi
             }
         }
     }
-    var table = FunctionSafety()
-    for i in 0..n {
-        functions[base + i].region_safe = safe[i]
-        table.functions.insert(functions[base + i].id.to_string(), safe[i])
-    }
-    for tag in names.tags {
-        var tag_safe = true
-        for target in names.tag_ids(tag.name) {
-            let t = usize.wrap(target)
-            if t < n and not safe[t] {
-                tag_safe = false
-                break
-            }
-        }
-        table.tags.insert(tag.name.to_string(), tag_safe)
-    }
-    return table
+    return safe
 }
 
 /// Whether `cmd` executed from `origin` in `scope.region` is provably region-safe (D51).
@@ -1786,5 +1811,69 @@ fn static_condition_safe(cond: Condition, state: StaticState, deps: mut List<(Id
             deps.push((id.copy(), is_tag))
             true
         },
+    }
+}
+
+// Whether `cmd` touches only what a dry run restores (CAL-1685): the private level, the acting
+// player, the scoreboard's scores, command storage, the function schedule, random sequences and
+// what's sent. Selectors, `execute in` and the dimensions `clone` names are checked as they run,
+// as one can find only the acting player there; a plugin's command is refused as it runs too.
+// What a dry run doesn't restore is never safe: other entities made or changed, bossbars, game
+// rules, the time, the weather, the world border, the difficulty, the world spawn, the default
+// game mode, stopwatches, waypoints, teams and objectives.
+fn rollback_command_in(cmd: Parsed, deps: mut List<(Identifier, bool)>) -> bool {
+    return match cmd {
+        Parsed.Version | Parsed.Seed | Parsed.Help(_) | Parsed.Trigger(_, _) | Parsed.Return(_) => true,
+        Parsed.Plugin(_, _, _) => true,
+        Parsed.Clear(_, _, _) | Parsed.Experience(_, _, _, _) | Parsed.Give(_, _, _) => true,
+        Parsed.Recipe(_, _, _) | Parsed.Advancement(_, _, _, _, _) | Parsed.Tag(_, _, _) => true,
+        Parsed.Title(_, _) | Parsed.TellRaw(_, _) | Parsed.PlaySound(_, _, _, _, _, _, _) | Parsed.StopSound(_, _, _) | Parsed.Particle(_) => true,
+        Parsed.Random(_, _, _) | Parsed.RandomReset(_, _) | Parsed.Schedule(_) => true,
+        Parsed.SetBlock(_, _, _) | Parsed.Fill(_, _, _, _, _) | Parsed.Clone(_, _, _, _, _, _, _, _) => true,
+        Parsed.Data(_) | Parsed.Item(_) => true,
+        Parsed.Scoreboard(action) => match action {
+            ScoreboardAction.ListObjectives | ScoreboardAction.ListHolders(_) | ScoreboardAction.Get(_, _) => true,
+            ScoreboardAction.Change(_, _, _, _) | ScoreboardAction.Reset(_, _) | ScoreboardAction.Enable(_, _) => true,
+            ScoreboardAction.ScoreName(_, _, _) | ScoreboardAction.ScoreFormat(_, _, _) | ScoreboardAction.Operation(_, _, _, _, _) => true,
+            _ => false,
+        },
+        Parsed.Function(id, is_tag, _) => {
+            deps.push((id.copy(), is_tag))
+            true
+        },
+        Parsed.Execute(steps, end) => rollback_execute(steps, end, mut deps),
+        _ => false,
+    }
+}
+
+fn rollback_execute(steps: List<ExecuteStep>, end: ExecuteEnd, deps: mut List<(Identifier, bool)>) -> bool {
+    for step in steps {
+        let fits = match step {
+            ExecuteStep.On(_) | ExecuteStep.Summon(_) => false,
+            ExecuteStep.Test(_, cond) => rollback_condition(cond, mut deps),
+            ExecuteStep.Store(_, target) => match target {
+                StoreTarget.Bossbar(_, _) => false,
+                _ => true,
+            },
+            _ => true,
+        }
+        if not fits {
+            return false
+        }
+    }
+    return match end {
+        ExecuteEnd.Run(inner) => rollback_command_in(inner.value, mut deps),
+        ExecuteEnd.Test(_, cond) => rollback_condition(cond, mut deps),
+    }
+}
+
+fn rollback_condition(cond: Condition, deps: mut List<(Identifier, bool)>) -> bool {
+    return match cond {
+        Condition.Predicate(_) | Condition.Stopwatch(_, _) => false,
+        Condition.Function(id, is_tag) => {
+            deps.push((id.copy(), is_tag))
+            true
+        },
+        _ => true,
     }
 }

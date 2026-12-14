@@ -1,0 +1,226 @@
+/// Checks the input log's record of a hot restart's takeover against what the live child takes
+/// over (CAL-1711). The child records each step as `Network` hands `Link.adoption` it: counts,
+/// stage, check, go. A replay reads the steps back with `next_input`. At `Go` it hands the join
+/// the players of the `Stage` before it, as `Network.replay_adoption_step` does, where the live
+/// child hands the join the players the handoff gave it (`restart.calx`, `adopt_handed`). A player
+/// whose cancelled break's STOP is retired, `Digging.stop_cancelled`, is to be joined with it in
+/// both. A log none of whose players has it keeps the bytes it has always had. Each check prints a
+/// line, "red" where it holds only once the record carries the bit, and the test fails at the end
+/// if any did.
+module test.adoption_record_guard
+
+import auth.profile.{GameProfile, ProfileProperty}
+import java.uuid.{Uuid}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus}
+import protocol.wire.{Writer}
+import server.handoff.{HandedPlayer}
+import server.link.{AdoptionStep, Input, Link}
+import std.bytes.{hex}
+import std.hash.{sha256}
+import std.net.{Net}
+import world.cooldowns.{ItemCooldowns}
+import world.digging.{Digging}
+
+// The length and SHA-256 of the records of three plain players' takeover after the log's head, as
+// the recorder before the bit writes them.
+const PLAIN_RECORDS: str = "1046 b6214858463794d28be94bc835f67d1596b4df88fceb223200ee3320d3bd7f65"
+
+// Where the log's version is: after the magic, "Calcite input log".
+const AT_VERSION: usize = 17
+
+// How many ticks the restart took, which the join puts each player's breaking on by.
+const BEHIND: i32 = 2
+
+// The checks that failed.
+struct Checks {
+    failed: List<String> = []
+}
+
+impl Checks {
+    // `kind` is "control" for what holds before the record carries the bit and after, "red" for
+    // what holds once it does.
+    fn check(mut self, kind: String, what: String, got: String, want: String) {
+        if got == want {
+            println("pass {kind}: {what}")
+        } else {
+            println("FAIL {kind}: {what}: got {got}, want {want}")
+            self.failed.push("{kind}: {what}")
+        }
+    }
+}
+
+fn information() -> ClientInformation {
+    return ClientInformation { language: "nb_no", view_distance: 7, chat_visibility: ChatVisibility.System, chat_colors: false, model_customisation: 21, main_hand: HumanoidArm.Left, text_filtering_enabled: true, allows_listing: false, particle_status: ParticleStatus.Minimal }
+}
+
+// A player with every field set, none as a new player has it, `n` in those that tell the players
+// apart, and no chat session, whose key is new each run, so the log is the same each run.
+fn handed_player(n: i32, bit: bool) -> HandedPlayer {
+    let profile = GameProfile { id: Uuid.new(1, i64(n)), name: "P{n}", properties: [ProfileProperty { name: "textures", value: "abc", signature: some(String("c2ln")) }] }
+    var cooldowns = ItemCooldowns()
+    cooldowns.add(String("minecraft:ender_pearl"), 20 + n)
+    return HandedPlayer { socket: i64(10 + n), unsent: [200, 201, u8.wrap(n)], decoder: [1, 2, 3], encoder: [4, 5], accepted: u64.wrap(7 + n), transferred: true, profile: profile, information: information(), keep_alive_challenge: 99887766, keep_alive_age: 4321, keep_alive_pending: true, latency: 40 + n, times_sent: 3, times_read: 2, entity_id: n, joined: u64.wrap(n), tick_count: 600 + n, teleport_id: 9, awaiting: true, awaiting_time: 590, awaiting_x: 1.5, awaiting_y: -60.0, awaiting_z: 2.25, ack: 17, container_counter: 4, menu_state: 33, asked: 7, action_age: 1500, sender: [6, 6], session: none, chain: [7], last_seen: [8], signatures: [9], next_chat_index: 12, entities: [3, 4, 5], bars: [Uuid.new(5, 6)], cooldowns: cooldowns.handed(), secure: true, digging: Digging { ticks: 800 + n, destroying: true, stop_cancelled: bit, start: 790, x: 175, y: 98, z: -140 - n, direction: 2, delayed: true, delayed_x: 1, delayed_y: -61, delayed_z: 3, delayed_start: 700, last_sent: 6 }, load_timer: 20 + n, waiting_for_respawn: true, peer: "203.0.113.{n} 5432{n}", locale_override: String("ja") }
+}
+
+// Three players, the bit on the second where `bit`.
+fn three(bit: bool) -> List<HandedPlayer> {
+    return [handed_player(1, false), handed_player(2, bit), handed_player(3, false)]
+}
+
+fn digging_text(d: Digging) -> String {
+    return "{d.ticks} {d.destroying} {d.start} {d.x} {d.y} {d.z} {d.direction} {d.delayed} {d.delayed_x} {d.delayed_y} {d.delayed_z} {d.delayed_start} {d.last_sent}"
+}
+
+// What the record carries of a player but for the bit: all but their stream.
+fn play_text(p: HandedPlayer) -> String {
+    return "{p.accepted} {p.transferred} {p.profile.id.to_string()} {p.profile.name} {p.profile.properties.len()} {p.information.language} {p.information.view_distance} {p.information.main_hand == HumanoidArm.Left} {p.keep_alive_challenge} {p.keep_alive_age} {p.keep_alive_pending} {p.latency} {p.times_sent} {p.times_read} {p.entity_id} {p.joined} {p.tick_count} {p.teleport_id} {p.awaiting} {p.awaiting_time} {p.awaiting_x} {p.awaiting_y} {p.awaiting_z} {p.ack} {p.container_counter} {p.menu_state} {p.asked} {p.action_age} {p.sender} {p.chain} {p.last_seen} {p.signatures} {p.next_chat_index} {p.entities} {p.bars.len()} {p.cooldowns} {p.secure} | {digging_text(p.digging)} {p.load_timer} {p.waiting_for_respawn} {p.peer} [{p.locale_override}]"
+}
+
+fn texts(players: List<HandedPlayer>) -> String {
+    var out = String()
+    for p in players {
+        out = "{out}{play_text(p)}\n"
+    }
+    return out
+}
+
+// Each player's bit.
+fn bits(players: List<HandedPlayer>) -> String {
+    var out = List<bool>()
+    for p in players {
+        out.push(p.digging.stop_cancelled)
+    }
+    return "{out}"
+}
+
+fn pinned_hash(b: List<u8>) -> String {
+    return "{b.len()} {hex(sha256(b))}"
+}
+
+// What a recording link's log starts with: the magic, the log's version and the game's.
+fn log_head() -> List<u8> {
+    var link = Link.record(Net.new()!)
+    return link.take_log()
+}
+
+// `log` after `head`.
+fn records(log: List<u8>, head: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    var i = head.len()
+    while i < log.len() {
+        out.push(log[i])
+        i += 1
+    }
+    return out
+}
+
+// The log a child records of taking `players` over, as `Network` hands `Link.adoption` each step:
+// `continue_counts`, `stage_handed`, `staged_ready` and `adopt_handed`.
+fn takeover_log(players: List<HandedPlayer>) -> List<u8> {
+    let net = Net.new()!
+    var link = Link.record(net)
+    link.adoption(AdoptionStep.Counts(345, 6, 9))
+    link.adoption(AdoptionStep.Stage(1000, players.copy()))
+    link.adoption(AdoptionStep.Check)
+    link.adoption(AdoptionStep.Go(2000, [], BEHIND, String("en"), false))
+    return link.take_log()
+}
+
+// The players the live child joins: those the handoff gave it, each one's breaking `BEHIND` ticks
+// on, as `join_handed` puts it.
+fn live_joined(players: List<HandedPlayer>) -> List<HandedPlayer> {
+    var out = List<HandedPlayer>()
+    for p in players {
+        var q = p.copy()
+        q.digging.ticks += BEHIND
+        out.push(q)
+    }
+    return out
+}
+
+// The players a replay of `log` joins: at `Go`, those of the `Stage` before it, as
+// `Network.replay_adoption_step` keeps them, each one's breaking put on by the `Go`'s ticks, as
+// `join_handed` does. With the steps it read, and why it stopped, if it did.
+fn replayed(log: List<u8>) -> (List<HandedPlayer>, String) {
+    var link = match Link.replay(log.copy()) {
+        ok(l) => l,
+        err(e) => return (List<HandedPlayer>(), "refused: {e}"),
+    }
+    var staged = List<HandedPlayer>()
+    var joined = List<HandedPlayer>()
+    var steps = String()
+    while let input = link.next_input() {
+        match input {
+            Input.Adoption(step) => {
+                match step {
+                    AdoptionStep.Stage(_, players) => {
+                        steps = "{steps}stage "
+                        staged = players
+                    },
+                    AdoptionStep.Go(_, _, behind, _, _) => {
+                        steps = "{steps}go "
+                        for p in staged {
+                            var q = p.copy()
+                            q.digging.ticks += behind
+                            joined.push(q)
+                        }
+                    },
+                    _ => {
+                        steps = "{steps}step "
+                    },
+                }
+            },
+            _ => {
+                steps = "{steps}other "
+            },
+        }
+    }
+    return (joined, "{steps}{link.report().stopped ?? String("-")}")
+}
+
+// A takeover of `players`, recorded and replayed: the join takes what the live child's did. `kind`
+// is the bit's check's: "red" where a player has it.
+fn takeover(c: mut Checks, kind: String, what: String, players: List<HandedPlayer>) {
+    let (joined, steps) = replayed(takeover_log(players))
+    let live = live_joined(players)
+    c.check("control", "{what}: the replay reads each step", steps, "step stage step go -")
+    c.check(kind, "{what}: the replay joins each player with the bit the live child joined them with", bits(joined), bits(live))
+    c.check("control", "{what}: the replay joins each player with every other field as the live child did", texts(joined), texts(live))
+}
+
+// Keep the outer record intact: a torn final record is deliberately ignored by Link.replay.
+fn damaged_stage(tag: u8, suffix: List<u8>) {
+    var stage = Writer.new()
+    stage.u8(tag)
+    stage.i64(1000)
+    stage.count(1)
+    handed_player(1, false).write_play(mut stage)
+    stage.raw(suffix)
+    var log = Writer.on(log_head())
+    log.u8(53) // ADOPTION
+    log.byte_array(stage.into_bytes())
+    let (_, steps) = replayed(log.into_bytes())
+    assert(steps.contains("the log is damaged:"), "stage {tag}, suffix {suffix}: {steps}")
+}
+
+pub fn main() {
+    damaged_stage(1, [1])
+    damaged_stage(6, [])
+    damaged_stage(6, [0])
+    damaged_stage(6, [2])
+    damaged_stage(6, [1, 0])
+    var c = Checks {}
+    let head = log_head()
+    let plain = takeover_log(three(false))
+    c.check("control", "the log's head: version 9, and the takeover's log starts with it", "{head[AT_VERSION]} {hex(plain).starts_with(hex(head))}", "9 true")
+    c.check("control", "three plain players' takeover: the records' pinned bytes", pinned_hash(records(plain, head)), String(PLAIN_RECORDS))
+    takeover(mut c, "control", "three plain players", three(false))
+    let guarded = takeover_log(three(true))
+    c.check("red", "the second player guarded: the log isn't the plain one's", "{guarded != plain}", "true")
+    takeover(mut c, "red", "the second player guarded", three(true))
+    takeover(mut c, "red", "all three guarded", [handed_player(1, true), handed_player(2, true), handed_player(3, true)])
+    if not c.failed.is_empty() {
+        panic("{c.failed.len()} of the adoption record's stop_cancelled checks failed: {c.failed}")
+    }
+    println("ok")
+}
