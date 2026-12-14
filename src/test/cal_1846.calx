@@ -5,12 +5,16 @@ module test.cal_1846
 
 import nbt.snbt.{parse}
 import pack.data.{Data}
+import pack.repository.{Setup as PackSetup}
 import pack.vanilla.{vanilla_jar}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import server.play.{World}
 import server.properties.{ServerProperties}
 import std.crypto.{RsaKey}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, write_text}
+import storage.level.{DataPacks, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
 import storage.world_gen.{WorldGenSettings}
 import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped, with_registries}
 import world.advancements.{Advancement, Advancements}
@@ -33,6 +37,9 @@ pub fn main() {
     test_b5_piston_shown_destroyed_preserves_outer_map_loan(v_struct, rsa)
     test_b6_trial_omen_reward_function_unframes_map(v_struct, rsa)
     test_b7_shown_destroyed_preserves_preexisting_map_loan(v, rsa)
+    test_b8_reward_function_cart_replace_not_overwritten_by_hopper_world(v_struct, rsa)
+    test_b9_conduit_wind_charged_stand_explosion_unframes_map(v_struct, rsa)
+    test_b10_water_outline_tag_reload_consistent_across_push(v_struct, rsa)
     test_relend_world_invalidates_scoreboard_storage_and_clocks(v, rsa)
     println("ok")
 }
@@ -349,9 +356,11 @@ fn flat_structure_map_vanilla(v: Vanilla) -> Vanilla {
     world.generate_flat(true)
     var all_advs = v_reg.advancements.value.all.copy()
     all_advs.push(Advancement.of("test:trial_omen_kill_frame", parse(#"{criteria:{omen:{trigger:"minecraft:effects_changed",conditions:{effects:{"minecraft:trial_omen":{}}}}},requirements:[["omen"]],rewards:{function:"test:kill_map_frame"}}"#)!))
+    all_advs.push(Advancement.of("test:trial_omen_cart_replace", parse(#"{criteria:{omen:{trigger:"minecraft:effects_changed",conditions:{effects:{"minecraft:trial_omen":{}}}}},requirements:[["omen"]],rewards:{function:"test:b8_cart_replace"}}"#)!))
     var adv_lines = List<Entry>()
     let advs = Shared(Advancements.made(all_advs, mut adv_lines))
     world.functions.files.push((Identifier.parse("test:kill_map_frame")!, String("kill @e[type=minecraft:item_frame]")))
+    world.functions.files.push((Identifier.parse("test:b8_cart_replace")!, String("execute if entity @e[tag=b8_cart] run setblock 9 -60 1 minecraft:stone\nexecute if entity @e[tag=b8_cart] run item replace entity @e[tag=b8_cart,limit=1] container.0 with minecraft:nether_star 1")))
     world.advancements = some(advs.copy())
     world.recipes = some(v_reg.recipes.copy())
     return Vanilla {
@@ -560,6 +569,218 @@ fn test_b7_shown_destroyed_preserves_preexisting_map_loan(v: Vanilla, rsa: RsaKe
     let lily_gone = answer(mut rig, String("execute if block 3 -59 0 minecraft:lily_pad"))
     assert(not lily_gone.contains("Test passed"), "B7 setup: expected shown_destroyed to destroy lily_pad: {lily_gone}")
     assert(kept, "B7/B5 regression: shown_destroyed stripped a pre-existing outer map loan")
+    stopped(mut rig)
+}
+
+// B8 regression: detaching the clean `hopper_world` during synchronous network callbacks prevents
+// a callback (`setblock` beside a comparator unpacking an unopened loot minecart, followed by
+// `item replace entity` on that cart) from mutating a retained snapshot that would later overwrite
+// the newer cart inventory change on `hopper_world_back`.
+fn test_b8_reward_function_cart_replace_not_overwritten_by_hopper_world(v_struct: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v_struct, rsa, String("cal1846-b8"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("tp Tester 2.5 -60 4.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // Redstone-locked hopper directly beneath (10, -60, 0) so `ticks_hoppers()` is true and
+    // `b8_cart` is inside `hopper_world.boxes`, while `hopper_world` stays clean across the yield.
+    rig.console(String("setblock 10 -61 0 minecraft:hopper[facing=down,enabled=false]"))
+    rig.console(String("setblock 11 -61 0 minecraft:redstone_block"))
+    rig.console(String("setblock 10 -60 0 minecraft:detector_rail[powered=true]"))
+    rig.console(String("summon minecraft:chest_minecart 10.5 -59.9 0.5 \{LootTable:\"minecraft:chests/abandoned_mineshaft\",LootTableSeed:12345L,Tags:[\"b8_cart\"]\}"))
+    rig.tick()
+    rig.console(String("setblock 10 -60 1 minecraft:comparator[facing=north,powered=false]"))
+    rig.tick()
+    let has_loot = answer(mut rig, String("data get entity @e[tag=b8_cart,limit=1] LootTable"))
+    assert(has_loot.contains("abandoned_mineshaft"), "B8 setup: expected b8_cart to start unopened: {has_loot}")
+
+    // Trigger synchronous trial-omen reward function (`test:b8_cart_replace`) during
+    // `resume_block_entities`: it places stone at (9,-60,1) to unpack `b8_cart` via the
+    // comparator, then replaces slot 0 with `minecraft:nether_star`.
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamerule spawn_mobs true"))
+    rig.console(String("gamemode survival Tester"))
+    rig.console(String("effect give Tester minecraft:bad_omen 60 0"))
+    rig.console(String("setblock 2 -60 6 minecraft:trial_spawner[trial_spawner_state=waiting_for_players]\{normal_config:\{spawn_potentials:[\{data:\{entity:\{id:\"minecraft:zombie\"\}\},weight:1\}]\},ominous_config:\{spawn_potentials:[\{data:\{entity:\{id:\"minecraft:zombie\"\}\},weight:1\}]\}\}"))
+    rig.tick_n(25)
+
+    let loot_after = answer(mut rig, String("data get entity @e[tag=b8_cart,limit=1] LootTable"))
+    assert(not loot_after.contains("abandoned_mineshaft"), "B8 setup: expected reward comparator update to unpack b8_cart: {loot_after}")
+    let items_after = answer(mut rig, String("data get entity @e[tag=b8_cart,limit=1] Items"))
+    assert(items_after.contains("minecraft:nether_star"), "B8 regression: retained hopper_world overwrote item replace entity nether_star on b8_cart: {items_after}")
+    stopped(mut rig)
+}
+
+// B9 regression: conduit attacking a dry wind-charged armor_stand (when `minecraft:magic` is in
+// `#minecraft:always_kills_armor_stands`) runs synchronous `shoot_stand -> gust -> explode ->
+// blast_entity -> kill_hanging -> hanging_loot -> unframe_map` during `resume_block_entities`
+// while the outer map loan is active. `unframe_map` must be loan-aware and remove map 0's marker.
+fn test_b9_conduit_wind_charged_stand_explosion_unframes_map(v_struct: Vanilla, rsa: RsaKey) {
+    var regs = v_struct.registries.value.copy()
+    let dt_reg = regs.find(String("damage_type")) ?? panic("no damage_type registry")
+    let magic_id = regs.synced[dt_reg].id(Identifier { namespace: "minecraft", path: String("magic") }) ?? panic("no minecraft:magic")
+    var patched_tag = false
+    for i in 0..regs.synced[dt_reg].tags.len() {
+        if regs.synced[dt_reg].tags[i].name.path == "always_kills_armor_stands" {
+            if not regs.synced[dt_reg].tags[i].values.contains(magic_id) {
+                regs.synced[dt_reg].tags[i].values.push(magic_id)
+            }
+            patched_tag = true
+            break
+        }
+    }
+    assert(patched_tag, "B9 setup: expected #minecraft:always_kills_armor_stands tag")
+    let v_b9 = with_registries(v_struct, regs)
+
+    let (made, c) = one_player(v_b9, rsa, String("cal1846-b9"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule mob_griefing true"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("tp Tester 8.5 -56 8.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // Roll map 0 and mount it on an exposed non-fixed item frame at (6, -56, 2) against a stone
+    // wall at (6, -56, 1) (dry, outside the glass-walled conduit tank, within 8 blocks of conduit).
+    rig.console(String("loot give Tester loot test:vault_village_map"))
+    rig.tick_n(2)
+    rig.console(String("setblock 6 -56 1 minecraft:stone"))
+    rig.console(String("summon minecraft:item_frame 6.5 -55.5 2.5 \{Facing:3b,Item:\{id:\"minecraft:filled_map\",count:1,components:\{\"minecraft:map_id\":0\}\}\}"))
+    rig.tick_n(3)
+    let markers_before = rig.server.map_frame_marker_count(0)
+    assert(markers_before == 1, "B9 setup: expected map 0 to track 1 item-frame marker before conduit attack, got {markers_before}")
+
+    // Full 42-block prismarine conduit frame centered at (0, -56, 0), enclosed in glass so water
+    // cannot flood the dry armor stand / item frame at (6, -56, 2).
+    rig.console(String("fill -4 -60 -4 4 -52 4 minecraft:glass hollow"))
+    rig.console(String("fill -3 -59 -3 3 -53 3 minecraft:water"))
+    rig.console(String("fill -2 -56 -2 2 -56 -2 minecraft:prismarine"))
+    rig.console(String("fill -2 -56 2 2 -56 2 minecraft:prismarine"))
+    rig.console(String("fill -2 -56 -2 -2 -56 2 minecraft:prismarine"))
+    rig.console(String("fill 2 -56 -2 2 -56 2 minecraft:prismarine"))
+    rig.console(String("fill -2 -58 0 2 -58 0 minecraft:prismarine"))
+    rig.console(String("fill -2 -54 0 2 -54 0 minecraft:prismarine"))
+    rig.console(String("fill -2 -58 0 -2 -54 0 minecraft:prismarine"))
+    rig.console(String("fill 2 -58 0 2 -54 0 minecraft:prismarine"))
+    rig.console(String("fill 0 -58 -2 0 -58 2 minecraft:prismarine"))
+    rig.console(String("fill 0 -54 -2 0 -54 2 minecraft:prismarine"))
+    rig.console(String("fill 0 -58 -2 0 -54 -2 minecraft:prismarine"))
+    rig.console(String("fill 0 -58 2 0 -54 2 minecraft:prismarine"))
+    rig.console(String("setblock 0 -56 0 minecraft:conduit[waterlogged=true]"))
+
+    // Dry wind-charged armor stand right next to the item frame, set as the conduit's saved Target.
+    rig.console(String("summon minecraft:armor_stand 6.5 -56 2.5 \{NoGravity:1b,Tags:[\"b9_stand\"]\}"))
+    rig.console(String("effect give @e[tag=b9_stand] minecraft:wind_charged 60 0"))
+    rig.console(String("data modify block 0 -56 0 Target set from entity @e[tag=b9_stand,limit=1] UUID"))
+    let exp_before = rig.server.level_exp_epoch(0)
+    rig.tick_n(45)
+    let exp_after = rig.server.level_exp_epoch(0)
+
+    let stand_left = answer(mut rig, String("execute if entity @e[tag=b9_stand]"))
+    assert(not stand_left.contains("Test passed"), "B9 setup: expected conduit magic attack to kill armor_stand (exp {exp_before}->{exp_after}): {stand_left}")
+    let frame_left = answer(mut rig, String("execute if entity @e[type=minecraft:item_frame]"))
+    assert(not frame_left.contains("Test passed"), "B9 setup: expected wind-charged explosion to break nearby item_frame (exp {exp_before}->{exp_after}): {frame_left}")
+    let markers_after = rig.server.map_frame_marker_count(0)
+    assert(markers_after == 0, "B9 regression: expected map 0 frame marker to be removed when conduit wind-charged explosion breaks item_frame, got {markers_after}")
+    stopped(mut rig)
+}
+
+// B10 regression: a same-tick command-block `/reload` that adds `minecraft:plains` to
+// `#minecraft:water_on_map_outlines` must apply consistently to every exploration map rolled in
+// that tick's `resume_block_entities` pass, both before and after an intervening piston push.
+fn test_b10_water_outline_tag_reload_consistent_across_push(v_struct: Vanilla, rsa: RsaKey) {
+    let packs_root = String("build/hostile/cal1846-b10-packs")
+    if is_dir(packs_root.copy()) {
+        remove_dir_all(packs_root.copy())!
+    }
+    make_dir_all(packs_root.copy())!
+    var v_b10 = v_struct.copy()
+    v_b10.world.packs_setup = some(PackSetup {
+        datapacks: packs_root.copy(),
+        make: false,
+        safe: false,
+        init: true,
+        features: VANILLA_FEATURES,
+        config: DataPacks { enabled: [String("vanilla")], disabled: [] },
+    })
+    v_b10.world.allow = some(AllowList.nothing())
+
+    let (made, c) = one_player(v_b10, rsa, String("cal1846-b10"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("tp Tester 4.5 -58 6.5 0 0"))
+    rig.accept_pending(c)
+    rig.server.find_packs_at_start()
+    rig.tick_n(3)
+
+    // Write a new datapack adding `minecraft:plains` to `#minecraft:water_on_map_outlines` and
+    // providing `test:vault_village_map` across reload.
+    let pack_dir = "{packs_root}/b10_water"
+    make_dir_all("{pack_dir}/data/minecraft/tags/worldgen/biome")!
+    make_dir_all("{pack_dir}/data/test/loot_table")!
+    write_text("{pack_dir}/pack.mcmeta", String(#"{"pack":{"description":"b10","min_format":129,"max_format":129}}"#))!
+    write_text("{pack_dir}/data/minecraft/tags/worldgen/biome/water_on_map_outlines.json", String(#"{"replace":false,"values":["minecraft:plains"]}"#))!
+    write_text("{pack_dir}/data/test/loot_table/vault_village_map.json", String(#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:filled_map","modifier":{"type":"minecraft:exploration_map","destination":"minecraft:village_plains","decoration":"minecraft:village_plains","zoom":2,"search_radius":50,"skip_existing_chunks":true}}]}]}"#))!
+
+    // Place Hopper A (locked) and the piston first; arm the piston one tick early so its
+    // `moving_piston` block entity (progress 0.5 -> 1.0 on tick T) is already in
+    // `block_entity_tickers` BEFORE Hopper B is placed after it.
+    rig.console(String("setblock 0 -60 0 minecraft:hopper[facing=down]"))
+    rig.console(String("setblock 0 -59 0 minecraft:chest\{LootTable:\"test:vault_village_map\"\}"))
+    rig.console(String("setblock 1 -60 0 minecraft:redstone_block"))
+
+    rig.console(String("setblock 4 -60 0 minecraft:piston[facing=east]"))
+    rig.console(String("setblock 5 -60 0 minecraft:stone"))
+    rig.console(String("setblock 0 -60 8 minecraft:command_block\{Command:\"reload\"\}"))
+    rig.tick()
+
+    // Tick T-1: extend piston so `moving_piston` (at 5,-60,0 and 6,-60,0) enters
+    // `block_entity_tickers` after Hopper A, then place Hopper B after `moving_piston`.
+    rig.console(String("setblock 3 -60 0 minecraft:redstone_block"))
+    rig.tick()
+    rig.console(String("setblock 8 -60 0 minecraft:hopper[facing=down]"))
+    rig.console(String("setblock 8 -59 0 minecraft:chest\{LootTable:\"test:vault_village_map\"\}"))
+
+    // Tick T: command block runs `reload` during `step_block_tick`, then `resume_block_entities`
+    // runs in exact ticker order: Hopper A (rolls map 0 on initial `maps_to`) -> `moving_piston`
+    // (`stopped_for_push` -> `maps_back` -> `push_lids` -> post-push `maps_to`) -> Hopper B
+    // (rolls map 1 on post-push `maps_to`).
+    rig.console(String("setblock 1 -60 8 minecraft:redstone_block"))
+    rig.console(String("setblock 1 -60 0 minecraft:air"))
+    rig.tick()
+
+    let h0_items = answer(mut rig, String("data get block 0 -60 0 Items"))
+    let h1_items = answer(mut rig, String("data get block 8 -60 0 Items"))
+    assert(h0_items.contains("minecraft:map_id\": 0") or h0_items.contains("minecraft:map_id\":0"), "B10 setup: expected Hopper A to roll map 0 on tick T: {h0_items}")
+    assert(h1_items.contains("minecraft:map_id\": 1") or h1_items.contains("minecraft:map_id\":1"), "B10 setup: expected Hopper B to roll map 1 on tick T: {h1_items}")
+    // Confirm the moving_piston that ticked between Hopper A and Hopper B finishes placing stone.
+    rig.tick()
+    let pushed_stone = answer(mut rig, String("execute if block 6 -60 0 minecraft:stone"))
+    assert(pushed_stone.contains("Test passed"), "B10 setup: expected piston push to finish stone at (6,-60,0): {pushed_stone}")
+
+    let c0 = rig.server.map_colors_snapshot(0)
+    let c1 = rig.server.map_colors_snapshot(1)
+    var nz0: usize = 0
+    for b in c0 {
+        if b != 0u8 {
+            nz0 += 1
+        }
+    }
+    var nz1: usize = 0
+    for b in c1 {
+        if b != 0u8 {
+            nz1 += 1
+        }
+    }
+    assert(nz0 > 0, "B10 regression: map 0 rolled before piston push missed reloaded #water_on_map_outlines tag (non-zero pixels={nz0})")
+    assert(nz1 > 0, "B10 regression: map 1 rolled after piston push missed reloaded #water_on_map_outlines tag (non-zero pixels={nz1})")
+    assert(c0 == c1, "B10 regression: exploration map preview pixels differed before vs after push (nz0={nz0}, nz1={nz1})")
     stopped(mut rig)
 }
 
