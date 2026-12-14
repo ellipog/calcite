@@ -54,6 +54,9 @@ pub enum Budget {
     Worldgen
     /// `on_load` or `on_unload`: `LOAD_BUDGET_MS`.
     Load
+    /// Another plugin's call of one of its services: the tick budget, for each call, apart from
+    /// the plugin's own calls in the tick.
+    Service
 }
 
 /// What went wrong in a call.
@@ -391,6 +394,8 @@ pub struct Guard {
     input_ns: u64? = none
     tick_spent_ns: u64 = 0
     epoch: Instant
+    /// How long writing its last fault's report took, in nanoseconds.
+    pub report_ns: u64 = 0
 }
 
 /// Heap.new panics on slot exhaustion or reservation failure. Isolate only the allocation
@@ -410,8 +415,9 @@ fn record_load(at: u64, status: i32) -> bool {
     return status >= 0
 }
 
-/// The nanoseconds the service clock at `at` holds, 0 without one. A routed service call adds the
-/// time its service ran, so its caller's own time leaves it out (CAL-1760).
+/// The nanoseconds the service clock at `at` holds, 0 without one. A routed service call that
+/// faults adds the time its service took to write the fault's report, so its callers' own time
+/// leaves that out (CAL-1760). Everything else a service takes is its caller's time too.
 pub fn clock_ns(at: u64) -> u64 {
     if at == 0 { return 0 }
     return unsafe {
@@ -429,8 +435,8 @@ pub fn set_clock(at: u64, ns: u64) {
     }
 }
 
-/// `ns` of a call less the time its services ran: what the clock at `at` gained since it read
-/// `before`.
+/// `ns` of a call less the time its services spent on fault reports: what the clock at `at`
+/// gained since it read `before`.
 pub fn own_ns(ns: u64, at: u64, before: u64) -> u64 {
     let nested = clock_ns(at) - before
     return if nested >= ns { 0 } else { ns - nested }
@@ -633,7 +639,17 @@ impl Guard {
             },
             Budget.Worldgen => i64(self.budgets.worldgen_ms),
             Budget.Load => i64(LOAD_BUDGET_MS),
+            Budget.Service => i64(self.budgets.tick_ms),
         }
+    }
+
+    /// The nanoseconds a call on `budget` may take now.
+    pub fn left_ns(self, budget: Budget) -> u64 {
+        if budget == Budget.Tick {
+            let total = u64.wrap(self.budgets.tick_ms) * 1000000
+            return if self.tick_spent_ns >= total { 0 } else { total - self.tick_spent_ns }
+        }
+        return u64.wrap(self.budget_ms(budget)) * 1000000
     }
 
     /// The bytes its heap holds now, 0 once it's disabled.
@@ -657,7 +673,8 @@ impl Guard {
 
     /// Runs `f`, a call into the plugin named `handler`, in its heap on `budget`. With
     /// `status_faults`, a negative status it returns is a fault too, as `on_call`'s is. The time the
-    /// services it calls run, which they add to the service clock at `clock`, isn't its own.
+    /// services it calls spend on fault reports, which they add to the service clock at `clock`,
+    /// isn't its own.
     pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false, clock: u64 = 0) -> Outcome {
         if self.disabled {
             return Outcome { status: none, fault: none, micros: 0 }
@@ -798,8 +815,11 @@ impl Guard {
             if let stages = self.stages { stages.close() }
         }
         var report: String? = none
+        self.report_ns = 0
         if kind != FaultKind.Failed {
+            let writing = unsafe { Instant.now() }
             report = write_report(self.reports.copy(), self.id.copy(), handler.copy(), kind, message.copy(), micros, count, trip, p)
+            self.report_ns = unsafe { Instant.now() }.nanos_since(writing)
         }
         let fault = Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message, micros: micros, report: report, count: count, disabled: disabled, deferred: deferred }
         if deferred { self.deferred_notice = some(fault.copy()) }

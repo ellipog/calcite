@@ -231,6 +231,9 @@ fn read_stack(item: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?) {
 pub struct Effects {
     pub sections: SectionEdits = SectionEdits()
     pub players: List<PlayerChange> = []
+    /// The player changes the services this call called made, each owned by the plugin whose
+    /// service made it: where among `players` it came, its plugin's load-order slot, the change.
+    pub service_players: List<(usize, usize, PlayerChange)> = []
     pub inventory: List<InventoryChange> = []
     pub invalidate: bool = false
     pub cancelled: bool? = none
@@ -346,18 +349,39 @@ pub struct PermissionSubject {
 pub const MAX_SERVICE_BYTES: usize = 1048576
 
 /// What a service's call came to (CAL-1760): its status, its result, and what it changed, which
-/// the caller's call takes on.
+/// the caller's call takes on. Its player changes stay the service's plugin's, by load-order slot,
+/// in the order they were made.
 pub struct Routed {
     pub status: i32
     pub output: List<u8> = []
     pub effects: Effects = Effects()
+    pub players: List<(usize, PlayerChange)> = []
 }
 
 /// Where a plugin's `service_call` goes: the loader's other plugins, lent for the call (CAL-1760).
 pub interface ServiceRouter {
-    /// Calls function `function` of plugin `owner`'s `service` with `input`, in `scope`, from the
-    /// call whose token with the services is `parent`.
-    fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, parent: CtxToken) -> Routed
+    /// Calls function `function` of plugin `owner`'s `service` with `input`, in `scope`, for plugin
+    /// `caller`, from the call whose token with the services is `parent`.
+    fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed
+}
+
+/// A call's player changes in the order they were made, each with its owner's load-order slot:
+/// `own` for the call's own, and the slot of the plugin whose service made each of the others.
+pub fn ordered_players(e: Effects, own: usize) -> List<(usize, PlayerChange)> {
+    var out = List<(usize, PlayerChange)>()
+    var next = 0usize
+    for (k, change) in e.players.enumerate() {
+        while next < e.service_players.len() and e.service_players[next].0 <= k {
+            out.push((e.service_players[next].1, e.service_players[next].2.copy()))
+            next += 1
+        }
+        out.push((own, change.copy()))
+    }
+    while next < e.service_players.len() {
+        out.push((e.service_players[next].1, e.service_players[next].2.copy()))
+        next += 1
+    }
+    return out
 }
 
 pub struct Bindings {
@@ -375,7 +399,8 @@ pub struct Bindings {
     pub permissions: u32? = none
     pub voter: dyn PermissionProvider? = none
     pub router: dyn ServiceRouter? = none
-    /// The address of the service clock of the call running, 0 outside a call that routes services.
+    /// The address of the service clock of the call running, 0 outside a call that routes services:
+    /// the time its services spent writing fault reports, which isn't the call's own.
     pub service_clock: u64 = 0
     pub subject: PermissionSubject? = none
     pub permission_version: u64 = 0
@@ -749,8 +774,9 @@ fn leave(s: own Box<CoreState>, e: own Box<Effects>, status: i32) -> i32 {
 }
 
 // What a service's effects cost the call that takes them on, in effect bytes: none for none.
-fn weigh(e: Effects) -> usize {
-    var bytes = (e.players.len() + e.inventory.len()) * EFFECT_OVERHEAD
+fn weigh(r: Routed) -> usize {
+    let e = r.effects
+    var bytes = (r.players.len() + e.inventory.len()) * EFFECT_OVERHEAD
     for (_, channel, payload) in e.posts {
         bytes += EFFECT_OVERHEAD + channel.len() + payload.len()
     }
@@ -758,13 +784,16 @@ fn weigh(e: Effects) -> usize {
     return bytes
 }
 
-// A service's effects, after the caller's own so far. A service gets no event, packet or command
-// of its caller's, so it has none of those effects.
-fn absorb(into: mut Effects, from: Effects) {
-    into.players.extend(from.players)
-    into.inventory.extend(from.inventory)
-    into.posts.extend(from.posts)
-    if from.invalidate { into.invalidate = true }
+// A service's effects, after the caller's own so far. Its player changes stay its plugin's. A
+// service gets no event, packet or command of its caller's, so it has none of those effects.
+fn absorb(into: mut Effects, from: Routed) {
+    let at = into.players.len()
+    for (slot, change) in from.players {
+        into.service_players.push((at, slot, change.copy()))
+    }
+    into.inventory.extend(from.effects.inventory)
+    into.posts.extend(from.effects.posts)
+    if from.effects.invalidate { into.invalidate = true }
 }
 
 /// The core functions for one plugin: its ID, grants and features, and the address of its
@@ -1785,10 +1814,10 @@ impl HostV1 for CoreHost {
         unsafe { _ = s.into_ptr() }
         var routed = Routed { status: STATUS_DENIED }
         if let r = mut router {
-            routed = r.route(ctx.scope(), id, service, function, input, token)
+            routed = r.route(ctx.scope(), id, service, function, input, self.id.copy(), token)
         }
         if routed.status < 0 { return routed.status }
-        let cost = weigh(routed.effects)
+        let cost = weigh(routed)
         if cost > 0 {
             var st = unsafe { state_at(self.state) }
             if not st.value.reserve(cost) {
@@ -1799,7 +1828,7 @@ impl HostV1 for CoreHost {
                 return STATUS_BUDGET_EXCEEDED
             }
             var e = st.value.changes()
-            absorb(mut e.value, routed.effects)
+            absorb(mut e.value, routed)
             _ = leave(st, e, STATUS_OK)
         }
         out = routed.output

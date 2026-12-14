@@ -908,8 +908,9 @@ fn plugin_output(p: Plugin) -> List<u8> {
     }
 }
 
-// The deepest a chain of service calls goes (CAL-1760).
-const MAX_SERVICE_DEPTH: u32 = 8
+// The deepest a chain of service calls goes (CAL-1760). Each WASM service in the chain runs in
+// its own store with its own 512 KiB stack on the tick thread's 8 MiB.
+const MAX_SERVICE_DEPTH: u32 = 4
 
 // A plugin lent to a service frame, with its place in the load order.
 struct Lent {
@@ -926,6 +927,17 @@ struct ServiceFrame {
     bindings: Bindings
     depth: u32 = 0
     faults: List<(usize, Fault)> = []
+    // When the call that runs now must end, in nanoseconds of charged time: since `epoch`, less
+    // what the service clock holds.
+    epoch: Instant
+    deadline_ns: u64
+}
+
+// The charged time of the call `frame` lends for, now: see `ServiceFrame.deadline_ns`.
+fn charged_ns(frame: ServiceFrame) -> u64 {
+    let wall = unsafe { Instant.now() }.nanos_since(frame.epoch)
+    let reports = clock_ns(frame.bindings.service_clock)
+    return if reports >= wall { 0 } else { wall - reports }
 }
 
 struct Router {
@@ -933,7 +945,7 @@ struct Router {
 }
 
 impl ServiceRouter for Router {
-    fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, parent: CtxToken) -> Routed {
+    fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed {
         let cell: [u64; 1] = [self.at]
         var frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
         var found: usize? = none
@@ -945,23 +957,36 @@ impl ServiceRouter for Router {
             unsafe { _ = frame.into_ptr() }
             return Routed { status: STATUS_DENIED }
         }
-        var lent = frame.value.plugins.remove(k)
-        if not lent.plugin.enabled or lent.plugin.guard.disabled {
-            frame.value.plugins.insert(k, lent)
+        // A plugin on another runtime gets its calls through the loader's runtimes, which the
+        // frame doesn't lend.
+        if let Backend.Foreign(_, _) = frame.value.plugins[k].plugin.backend {
+            unsafe { _ = frame.into_ptr() }
+            return Routed { status: STATUS_DENIED }
+        }
+        if not frame.value.plugins[k].plugin.enabled or frame.value.plugins[k].plugin.guard.disabled {
             unsafe { _ = frame.into_ptr() }
             return Routed { status: STATUS_STALE_HANDLE }
         }
+        // The caller's time: spent, nothing runs for it. The service gets its own per-call
+        // budget, and the services it calls get no more than the caller has left.
+        let deadline = frame.value.deadline_ns
+        let begun_at = charged_ns(frame.value)
+        if begun_at >= deadline {
+            unsafe { _ = frame.into_ptr() }
+            return Routed { status: STATUS_BUDGET_EXCEEDED }
+        }
+        var lent = frame.value.plugins.remove(k)
+        let own = lent.plugin.guard.left_ns(Budget.Service)
+        frame.value.deadline_ns = if own < deadline - begun_at { begun_at + own } else { deadline }
         frame.value.depth += 1
         var b = frame.value.bindings.copy()
         // Release the frame before the service runs: its own calls take it again.
         unsafe { _ = frame.into_ptr() }
-        // All the time from here on is the service's, the services it calls included, so the
-        // clock gains exactly that, whatever they added to it.
         let clock = b.service_clock
-        let before = clock_ns(clock)
-        let started = unsafe { Instant.now() }
         var given = List<u8>()
         put_u32_le(mut given, function)
+        given.push(u8.wrap(caller.len()))
+        given.extend(caller.to_bytes())
         given.extend(input)
         var services = unsafe { services_at(b.services) }
         let mark = services.value.service_mark(parent)
@@ -969,6 +994,7 @@ impl ServiceRouter for Router {
         unsafe { _ = services.into_ptr() }
         var routed = Routed { status: STATUS_STALE_CONTEXT }
         var fault: Fault? = none
+        var ran: Outcome? = none
         if let token = begun {
             b.plugin = u32.wrap(lent.slot)
             b.event = none
@@ -976,7 +1002,9 @@ impl ServiceRouter for Router {
             b.service_ctx = token.raw
             b.router = some(Router { at: self.at })
             var runtimes = List<dyn Runtime>()
-            let out = invoke(mut lent.plugin, mut runtimes, b, String("service"), Entry.Call, scope, false, Budget.Tick, CALL_KIND_SERVICE, service.raw, given, false)
+            let out = invoke(mut lent.plugin, mut runtimes, b, String("service"), Entry.Call, scope, false, Budget.Service, CALL_KIND_SERVICE, service.raw, given, false)
+            // The time the service took writing its fault's report isn't its callers'.
+            if out.fault != none { set_clock(clock, clock_ns(clock) + lent.plugin.guard.report_ns) }
             var kept = out.fault == none and out.status != none and out.code() >= 0
             routed.status = if out.fault != none or out.status == none { STATUS_SERVICE_FAILED } else { out.code() }
             if kept {
@@ -987,7 +1015,18 @@ impl ServiceRouter for Router {
                 } else {
                     routed.status = STATUS_OK
                     routed.output = result
-                    routed.effects = out.effects.copy()
+                }
+            }
+            // A service that finished in its own budget but past its caller's has its call
+            // dropped, and isn't at fault.
+            if kept {
+                var check = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+                let ended = charged_ns(check.value)
+                unsafe { _ = check.into_ptr() }
+                if ended > deadline {
+                    kept = false
+                    routed.status = STATUS_BUDGET_EXCEEDED
+                    routed.output = []
                 }
             }
             var resumed = unsafe { services_at(b.services) }
@@ -995,11 +1034,18 @@ impl ServiceRouter for Router {
             unsafe { _ = resumed.into_ptr() }
             fault = out.fault.copy()
             lent.called = true
+            if kept { ran = some(out) }
         }
-        set_clock(clock, before + unsafe { Instant.now() }.nanos_since(started))
         var back = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
         back.value.depth -= 1
+        back.value.deadline_ns = deadline
         if let f = fault { back.value.faults.push((lent.slot, f)) }
+        if let out = ran {
+            routed.players = ordered_players(out.effects, lent.slot)
+            routed.effects = out.effects.copy()
+            routed.effects.players = []
+            routed.effects.service_players = []
+        }
         back.value.plugins.insert(k, lent)
         unsafe { _ = back.into_ptr() }
         return routed
@@ -2001,9 +2047,10 @@ impl PluginHost {
         self.settle_service_faults()
         if out.effects.invalidate { self.permissions_changed() }
         if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
-        for change in out.effects.players {
+        // A change a service made stays its plugin's, so it can undo it and loses it on a disable.
+        for (owner, change) in ordered_players(out.effects, i) {
             self.bindings.project_player(change)
-            self.player_changes.push((i, change.copy()))
+            self.player_changes.push((owner, change.copy()))
         }
         if not out.effects.inventory.is_empty() { self.take_inventory(out.effects.inventory) }
         var p = self.plugins.remove(i)
@@ -2618,10 +2665,11 @@ impl PluginHost {
         for k in 0..others.len() {
             others[k].slot = if k >= i { k + 1 } else { k }
         }
-        // The time the services run, kept out of each caller's own (CAL-1760).
+        // The time the services spend on fault reports, kept out of each caller's own (CAL-1760).
         var clock: [u64; 1] = [0]
         self.bindings.service_clock = unsafe { u64(clock.as_mut_ptr().addr()) }
-        let lent = ServiceFrame { plugins: others, bindings: self.bindings.copy() }
+        let left = caller.guard.left_ns(budget)
+        let lent = ServiceFrame { plugins: others, bindings: self.bindings.copy(), epoch: unsafe { Instant.now() }, deadline_ns: left }
         var lent_at = 0u64
         var frame = unsafe {
             let ptr = Box(lent).into_ptr()
