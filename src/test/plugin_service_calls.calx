@@ -15,6 +15,7 @@ import plugin.isolation.{Budget, FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
+import plugin.stats.{SLOT_SERVICE, SLOT_TASK}
 import plugin.wasm.{WasmConfig, WasmLimits}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.state.{State}
@@ -780,6 +781,43 @@ fn relay(dir: String, wasm: bool) {
     host.shutdown()
 }
 
+// Each plugin's own time (CAL-1733): the desk asks hop1, which asks the bank to spin. Each counts
+// its call less the calls it made, on its own row, so the three add up to the desk's call exactly
+// and the bank's spin is the bank's; the budget view still charges the desk the whole chain.
+fn timings(dir: String, wasm: bool) {
+    var host = budgeted(dir.copy(), "timings", [("desk", 1000), ("hop1", 1000), ("bank", 1000)])
+    // What loading took is the load's, not a tick's.
+    _ = host.close_tick()
+    host.new_tick()
+    let desk = host.find("desk")!
+    let hop1 = host.find("hop1")!
+    let bank = host.find("bank")!
+    let turns = if wasm { "2000000" } else { "20000000" }
+    // Loading counted too, on each plugin's `on_load` row and in its budget.
+    var loaded = 0u64
+    for p in host.plugins { loaded += p.stats.total().self_ns }
+    let charged_before = host.plugins[desk].guard.metrics().busy_ns
+    let out = host.call(desk, String("task"), SCOPE_GLOBAL, Budget.Tick, CALL_KIND_TASK, 22, "hop1,spin,{turns}".to_bytes())
+    var wrong = List<String>()
+    if out.fault != none or not out.ran { wrong.push("the desk's call: {out.status} {out.fault}") }
+    let d = host.plugins[desk].stats.handlers[SLOT_TASK]
+    let h = host.plugins[hop1].stats.handlers[SLOT_SERVICE]
+    let b = host.plugins[bank].stats.handlers[SLOT_SERVICE]
+    if d.calls != 1 or h.calls != 1 or b.calls != 1 { wrong.push("calls: desk {d.calls}, hop1 {h.calls}, bank {b.calls}") }
+    var sum = 0u64
+    for p in host.plugins { sum += p.stats.total().self_ns }
+    sum -= loaded
+    if sum != out.wall { wrong.push("self times add up to {sum} ns, the desk's call took {out.wall}") }
+    if b.self_ns <= h.self_ns or b.self_ns <= d.self_ns { wrong.push("the spin isn't the bank's: desk {d.self_ns}, hop1 {h.self_ns}, bank {b.self_ns} ns") }
+    let charged = host.plugins[desk].guard.metrics().busy_ns - charged_before
+    if charged != out.wall { wrong.push("the desk's budget was charged {charged} ns of {out.wall}") }
+    let tick = host.close_tick()
+    if tick.ns != out.wall or tick.top != bank or tick.top_slot != SLOT_SERVICE or tick.top_call_ns != b.self_ns { wrong.push("the tick: {tick.ns} ns, top {tick.top} in {tick.top_slot} ({tick.top_call_ns} ns)") }
+    if host.plugins[desk].stats.tick_ns != 0 or host.close_tick().ns != 0 { wrong.push(String("the close didn't clear the tick")) }
+    assert(wrong.is_empty(), "timings: {wrong}")
+    host.shutdown()
+}
+
 // A service with far more work than its caller's ten milliseconds stops at its cap and answers
 // `budget_exceeded`, and nobody is at fault: no trap in a WASM caller, and the desk's next calls
 // reach the service (CAL-1760).
@@ -1203,6 +1241,8 @@ fn run_part(dir: String, name: String, wasm: bool) {
         equal_budgets(dir, wasm)
     } else if name == "relay" {
         relay(dir, wasm)
+    } else if name == "timings" {
+        timings(dir, wasm)
     } else if name == "capped" {
         capped(dir)
     } else if name == "deadlines" {
@@ -1268,7 +1308,7 @@ pub fn main() {
             remove_dir_all(dir)!
             continue
         }
-        var parts: List<str> = ["calls", "calls", "budget50", "budget10", "equal", "relay", "capped", "ranks-chat", "ranks-ranks"]
+        var parts: List<str> = ["calls", "calls", "budget50", "budget10", "equal", "relay", "timings", "capped", "ranks-chat", "ranks-ranks"]
         // Waiting takes unsafe code, which a WASM plugin can't run, so the sleeper is native's.
         // So is the store's fuel, which only a WASM caller has.
         if wasm {
