@@ -27,6 +27,7 @@ import java.long_set.{LongOpenHashSet}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest, RestStore, SavedTick}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.facts.{Facts}
+import worldgen.generator.{GenSetup}
 import worldgen.pieces.{read_structures}
 import worldgen.scheduler.{Saved}
 import storage.region.{Compression, External, Stored}
@@ -1049,6 +1050,111 @@ fn rest_store() {
     println("ok rest_store")
 }
 
+// `RestStore.copied` preserves exact packed bytes before and after `tidy()`, and strips taken
+// post-processing marks byte-for-byte identically to `PackedRest.of` without marks (CAL-1761).
+fn rest_store_copied_bytes() {
+    var store = RestStore()
+    let sample = sample_rest()
+    let empty = ChunkRest.empty(24)
+    let packed_sample = PackedRest.of(sample)
+    let packed_empty = PackedRest.of(empty)
+    let want_sample = packed_sample.to_bytes()
+    let want_empty = packed_empty.to_bytes()
+    var want_numbered = List<List<u8>>()
+    for i in 0..80 {
+        let p = PackedRest.of(numbered(i, 0))
+        want_numbered.push(p.to_bytes())
+        store.put(i64(i), p)
+    }
+    store.put(100, packed_sample)
+    store.put(101, packed_empty)
+    let got_sample = store.copied(100) else panic("copied missing key 100")
+    check(got_sample.to_bytes() == want_sample, "RestStore.copied bytes differ for sample rest")
+    let got_empty = store.copied(101) else panic("copied missing key 101")
+    check(got_empty.to_bytes() == want_empty, "RestStore.copied bytes differ for empty rest")
+    // Force compaction (`tidy()`) by removing most entries, then verify remaining copies match.
+    for i in 0..60 {
+        _ = store.take(i64(i))
+    }
+    for i in 60..80 {
+        let got = store.copied(i64(i)) else panic("copied missing key {i} after tidy")
+        need(got.to_bytes() == want_numbered[usize.wrap(i)], "RestStore.copied bytes differ for key {i} after tidy")
+    }
+    let got_sample2 = store.copied(100) else panic("copied missing key 100 after tidy")
+    check(got_sample2.to_bytes() == want_sample, "RestStore.copied bytes differ for sample rest after tidy")
+    // Taking marks switches `copied` to the unmarked path; verify exact bytes match a rest with
+    // section 3's marks cleared.
+    _ = store.take_marks(100)
+    var cleared = sample_rest()
+    cleared.post_processing[3] = none
+    let want_cleared = PackedRest.of(cleared).to_bytes()
+    let got_cleared = store.copied(100) else panic("copied missing key 100 after take_marks")
+    check(got_cleared.to_bytes() == want_cleared, "RestStore.copied unmarked bytes differ after take_marks")
+    println("ok rest_store_copied_bytes")
+}
+
+// `journal_snapshots_budget` caps per-tick snapshots by chunk count and elapsed time and leaves
+// remaining dirty chunks queued in FIFO order without duplicating re-dirtied chunks, while
+// `journal_snapshots` drains all remaining dirty chunks unboundedly (>256 chunks) (CAL-1761).
+fn journal_snapshots_budgeted_and_full() {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    level.journal_chunks()
+    let spawn = at(0, 0)
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(at(x, z), [], Loaded.Generate, []), "spawn chunk wasn't asked for")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "spawn isn't full")
+    // Load a 17x17 = 289 chunk grid (>256) so we can verify both the time budget cutoff
+    // against a large chunk cap and an unbounded full drain past the old 256-chunk cap.
+    for x in -8..9 {
+        for z in -8..9 {
+            level.load_now(at(x, z))
+        }
+    }
+    for x in -10..11 {
+        for z in -10..11 {
+            _ = level.read_chunk(at(x, z), [], Loaded.Generate, [])
+        }
+    }
+    var dirty = List<ChunkPos>()
+    for x in -8..9 {
+        for z in -8..9 {
+            let p = at(x, z)
+            need(level.set_block(x * 16 + 5, -60, z * 16 + 5, STONE, UPDATE_ALL), "set_block failed at {x},{z}")
+            dirty.push(p)
+        }
+    }
+    need(dirty.len() == 289usize, "expected 289 dirty chunks, got {dirty.len()}")
+    check(level.has_journal_dirty(), "has_journal_dirty should be true")
+    // Budget of 0 leaves everything queued.
+    check_int(i64.wrap(level.journal_snapshots_budget(0).len()), 0, "zero budget takes no snapshots")
+    // First budgeted batch of 3 takes the first 3 chunks in FIFO order.
+    let b1 = level.journal_snapshots_budget(3)
+    check_int(i64.wrap(b1.len()), 3, "first budgeted batch size")
+    for i in 0..3 {
+        need(b1[usize.wrap(i)].0 == dirty[usize.wrap(i)] and b1[usize.wrap(i)].1 != none, "first batch chunk {i}")
+    }
+    // Re-dirtying an already-queued chunk must not duplicate it in the queue.
+    check(level.set_block(dirty[4].x * 16 + 6, -60, dirty[4].z * 16 + 5, STONE, UPDATE_ALL), "re-dirty queued chunk")
+    // A 1 ns time budget with a 16-chunk cap must stop strictly below the chunk cap (would return
+    // 16 and fail if the timeout check were removed), while still taking at least 1 chunk.
+    let b2 = level.journal_snapshots_budget(16, 1)
+    need(b2.len() >= 1 and b2.len() < 16, "time-budgeted batch took {b2.len()} chunks (expected 1..15)")
+    // Full drain drains all remaining >256 dirty chunks unboundedly and empties the queue.
+    let rest = level.journal_snapshots()
+    need(rest.len() > 256usize, "full drain returned {rest.len()} chunks, expected >256")
+    check_int(i64.wrap(b1.len() + b2.len() + rest.len()), i64.wrap(dirty.len()), "total drained chunks")
+    check(not level.has_journal_dirty(), "has_journal_dirty should be false after full drain")
+    check_int(i64.wrap(level.journal_snapshots().len()), 0, "queue is empty after full drain")
+    println("ok journal_snapshots_budgeted_and_full")
+}
+
 // Chunks changed in play are saved (CAL-145): a block set in a flat chunk makes it unsaved, and
 // it's saved at the next eager save, then not again for 10 seconds, so a second block set waits
 // for them; an autosave saves it whatever the time. A chunk no block was set in isn't saved,
@@ -1596,6 +1702,85 @@ fn terrain(pos: ChunkPos, states: LightStates, draws: mut Draws) -> Loaded {
         block.push(none)
     }
     return Loaded.Saved(SavedChunk { chunk: Shared(chunk), sources: some(sources), sky: sky, block: block, lighted: false })
+}
+
+// A fresh far chunk must get its own sky and light from across the chunk boundary, without
+// extending simulation. Feed the generator replies by hand, as in a replay.
+fn far_light() {
+    let registry = Registry.new(Identifier { namespace: "minecraft", path: "empty" }, false)
+    let table = BlockStates.new([1], [1], 1)
+    let gen = GenSetup { settings: "minecraft:overworld", blocks: registry.copy(), fluids: registry.copy(), biomes: registry, table: table.copy(), uncarvable: [], seed: 42 }
+    var level = Level.new(48, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), some(gen))
+    level.serve(7)
+    let pos = at(40, 0)
+    check(level.next(pos, false) == Next.Skip, "a fresh far chunk didn't wait for light")
+    level.pump()
+    var near = Level.new(4, 4)
+    near.ground(flat_chunk())
+    near.open(none, context(), none)
+    near.add_player(pos, 1)
+    near.pump()
+    let states = LightStates.new()
+    for x in 38..43 {
+        for z in -2..3 {
+            var chunk = flat_chunk().chunk.copy()
+            if x == 41 and z == 0 {
+                _ = chunk.set_block(table, 0, -55, 8, glowstone())
+            }
+            var sources = SkySources.new(-64)
+            sources.fill_from(chunk, states)
+            let saved = SavedChunk { chunk: Shared(chunk), sources: some(sources), sky: [], block: [], lighted: false, fresh: true, spawn_due: at(x, z) == pos }
+            check(near.read_chunk(at(x, z), [], Loaded.Saved(saved.copy()), []), "missing near control read")
+            check(level.read_chunk(at(x, z), [], Loaded.Saved(saved), []), "missing far light neighbourhood read")
+        }
+    }
+    level.pump()
+    // Moving before the spawn step drops the request. On reacquiring the still-lit chunk
+    // there is no second light reply to wake generation.
+    level.reset_far_lighting(7)
+    level.pump()
+    check(level.take_spawn_ready().is_empty(), "demoted far chunk spawned mobs")
+    level.serve(7)
+    check(level.next(pos, false) == Next.Skip, "unfinished far chunk sent on reacquisition")
+    level.pump()
+    let ready = level.take_spawn_ready()
+    check(ready.len() == 1 and ready[0].0 == pos, "returning to a lit far chunk stalled generation")
+    level.spawned(pos)
+    level.pump()
+    level.light_answered()
+    check(not level.dm.in_block_ticking_range(pos.pack()), "far light expanded simulation")
+    check(level.next(pos, false) == Next.Send, "lit far chunk still waiting")
+    let world = FlatWorld.new(flat_blocks(), table)
+    let ChunkPacket.Pending(p) = level.packet_deferred(pos, world, false) else panic("missing far packet")
+    check_int(i64(light_value(p.light, true, -4, 24, 8, -55, 8)), 15, "far sky")
+    check_int(i64(light_value(p.light, false, -4, 24, 15, -55, 8)), 14, "far light across the border")
+    near.spawned(pos)
+    near.pump()
+    near.light_answered()
+    check(near.next(pos, true) == Next.Send, "near control not ready")
+    let ChunkPacket.Pending(control) = near.packet_deferred(pos, world, false) else panic("missing near control packet")
+    same_light(p.light, control.light, String("far and near light on the same terrain"))
+    check(level.dm.tickets.tickets_at(pos.pack()).is_empty(), "sent far chunk still held")
+    level.serve(7)
+    for i in 0..MOST_FAR_LOADS {
+        check(level.next(at(100, i), false) == Next.Skip, "far light window too small")
+    }
+    check(level.next(at(100, 64), false) == Next.Stop, "far light window unbounded")
+    level.serve(8)
+    check(level.next(at(100, 0), false) == Next.Skip, "shared far chunk sent before lighting")
+    level.forget_far(at(100, 0), 8)
+    check(not level.dm.tickets.tickets_at(at(100, 0).pack()).is_empty(), "non-owner dropped a shared ticket")
+    check(level.next(at(200, 0), false) == Next.Skip, "another player couldn't request far light")
+    level.serve(7)
+    check(level.next(at(99, 0), false) == Next.Skip, "a gap stalled the scan before the outstanding tickets")
+    level.reset_far_lighting(7)
+    check(level.dm.tickets.tickets_at(at(100, 0).pack()).is_empty(), "old view retained far ticket")
+    check(not level.dm.tickets.tickets_at(at(200, 0).pack()).is_empty(), "another player's ticket released")
+    level.forget_player(8)
+    check(level.dm.tickets.tickets_at(at(200, 0).pack()).is_empty(), "disconnect retained far ticket")
+    println("ok far light")
 }
 
 fn bytes_are(got: List<u8>, want: List<u8>, what: String) {
@@ -3187,6 +3372,7 @@ pub fn main() {
     light_lost_level()
     far()
     far_held()
+    far_light()
     prepared()
     relocated_part_way()
     saved_lit()
@@ -3194,6 +3380,8 @@ pub fn main() {
     structures_read()
     packed_rest()
     rest_store()
+    rest_store_copied_bytes()
+    journal_snapshots_budgeted_and_full()
     rest_marks()
     rest_structures()
     changed_saved()

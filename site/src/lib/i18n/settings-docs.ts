@@ -60,6 +60,7 @@ export const SETTING_ABOUT: Record<Exclude<Locale, 'en'>, Record<string, string>
 		'plugin-heap-mb': '每个插件堆内存的上限（MiB，1 至 1024，默认 256）。',
 		'plugin-fault-limit': '插件在 plugin-fault-window-seconds 秒内崩溃或超出预算达到此次数后将被停用，并通知管理员（1 至 1000，默认 5）。',
 		'plugin-fault-window-seconds': '配合 plugin-fault-limit 使用的统计时间窗口（秒，1 至 86400，默认 60）。',
+		'query-plugins': '启用 enable-query 时，完整查询会像 Bukkit 一样列出已启用的插件及其版本。设为 false 则与原版一样不列出任何插件。',
 	},
 	ja: {
 		'velocity-forwarding': 'Velocity プロキシ（モダンフォワーディング）経由のプレイヤーのみを受け入れます。認証はプロキシ側で行うため online-mode は無視されます。',
@@ -118,6 +119,7 @@ export const SETTING_ABOUT: Record<Exclude<Locale, 'en'>, Record<string, string>
 		'plugin-heap-mb': '各プラグインのヒープの上限（MiB、1〜1024、既定 256）。',
 		'plugin-fault-limit': 'plugin-fault-window-seconds 秒以内にパニックや予算超過がこの回数に達したプラグインは停止され、OP に通知されます（1〜1000、既定 5）。',
 		'plugin-fault-window-seconds': 'plugin-fault-limit が障害を数える期間（秒、1〜86400、既定 60）。',
+		'query-plugins': 'enable-query が有効なとき、Bukkit と同じようにフルクエリに有効なプラグインとそのバージョンを載せます。false にするとバニラと同じく何も載せません。',
 	},
 	es: {
 		'velocity-forwarding': 'Permite entrar solo a través de un proxy Velocity con reenvío moderno. El proxy autentica a los jugadores, así que se ignora online-mode.',
@@ -176,6 +178,7 @@ export const SETTING_ABOUT: Record<Exclude<Locale, 'en'>, Record<string, string>
 		'plugin-heap-mb': 'MiB de memoria que puede ocupar cada plugin (1 a 1024, por defecto 256).',
 		'plugin-fault-limit': 'Un plugin que entra en pánico o supera su presupuesto este número de veces en plugin-fault-window-seconds se desactiva y se avisa a los operadores (1 a 1000, por defecto 5).',
 		'plugin-fault-window-seconds': 'Segundos durante los que plugin-fault-limit cuenta los fallos (1 a 86400, por defecto 60).',
+		'query-plugins': 'Con enable-query, la consulta completa incluye los plugins activos y sus versiones, como hace Bukkit. Con false no incluye ninguno, igual que vanilla.',
 	},
 	pt: {
 		'velocity-forwarding': 'Só permite a entrada por um proxy Velocity com encaminhamento moderno. O proxy autentica os jogadores, então online-mode é ignorado.',
@@ -234,5 +237,6 @@ export const SETTING_ABOUT: Record<Exclude<Locale, 'en'>, Record<string, string>
 		'plugin-heap-mb': 'MiB de memória que cada plugin pode ocupar (1 a 1024, padrão 256).',
 		'plugin-fault-limit': 'Um plugin que entra em pânico ou estoura seu orçamento esse número de vezes em plugin-fault-window-seconds é desativado e os operadores são avisados (1 a 1000, padrão 5).',
 		'plugin-fault-window-seconds': 'Segundos em que plugin-fault-limit conta as falhas (1 a 86400, padrão 60).',
+		'query-plugins': 'Com enable-query, a consulta completa lista os plugins ativos e suas versões, como o Bukkit faz. Com false não lista nenhum, como o vanilla.',
 	},
 };

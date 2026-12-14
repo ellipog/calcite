@@ -25,6 +25,7 @@ import server.link.{Link}
 import server.network.{Network}
 import std.env.{variable}
 import std.fs.{copy_dir_all, current_dir, is_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.json.{Json, parse}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
@@ -420,15 +421,69 @@ fn recorded(v: Vanilla, run: String, fixtures: String, name: str, wasm: String?,
     return scene
 }
 
-// The recording `log` replayed on the plugins of `plan`, which must send and log as it did.
+// The recording `log` replayed on the plugins of `plan`, which must send and log as it did, and
+// profiled: the replay's ticks close the plugins' as the server's loop does, so its profile's
+// plugin time adds up to its rows (CAL-1733).
 fn replayed(v: Vanilla, run: String, fixtures: String, name: str, wasm: String?, plan: Plan, log: List<u8>) -> Scene {
     var server = open_server_on(v, Link.replay(log.copy())!, join(run.copy(), "world-{name}"), true, false)
-    server.install_plugins(scene_host(run, fixtures, plan.set.copy(), name, wasm, plan.tick_ms, plan.fault_limit, plan.window, true))
+    server.install_plugins(scene_host(run.copy(), fixtures, plan.set.copy(), name, wasm, plan.tick_ms, plan.fault_limit, plan.window, true))
+    server.start_cli_profile(join(run, "profile-{name}.json"))
     let report = server.replay_all()
     assert(report.same(), "{name}: the replay differs: {report.to_string()}")
+    let saved = server.finish_cli_profile() else panic("{name}: the replay's profile wasn't saved")
+    let (inside, _) = profile_adds_up(saved, name)
+    assert(inside > 0, "{name}: the replay's ticks closed no plugin time")
     let (missing, left) = if let d = server.driver { d.host.clocks_unmatched() } else { (0u64, 0usize) }
     assert(missing == 0 and left == 0, "{name}: {missing} decisions the recording didn't have, {left} it had left")
     return scene_of(mut server)
+}
+
+// The profile saved at `path`: its plugin time in the ticks and around them, which must add up
+// to its rows' own time, as `what`.
+fn profile_adds_up(path: String, what: str) -> (u64, u64) {
+    let text = read_text(path.copy())! ?? panic("{what}: no profile at {path}")
+    let j = match parse(text) {
+        ok(j) => j,
+        err(e) => panic("{what}: the profile doesn't read: {e}"),
+    }
+    let inside = profile_num(j, "/summary/plugin_ns", what)
+    let around = profile_num(j, "/summary/plugin_between_ns", what)
+    let rows = j.pointer(String("/plugins")) ?? panic("{what}: the profile has no plugins")
+    var took = 0u64
+    for i in 0..rows.len() {
+        took += profile_num(j, "/plugins/{i}/self_ns", what)
+    }
+    assert(inside + around == took, "{what}: {inside} ns of plugin time in the ticks and {around} around them, but the rows took {took}")
+    return (inside, around)
+}
+
+fn profile_num(j: Json, at: String, what: str) -> u64 {
+    let n = j.pointer(at.copy()) ?? panic("{what}: no {at} in the profile")
+    return n.as_u64() ?? panic("{what}: {at} isn't a whole number")
+}
+
+// A live run's profile, its ticks closed as the server's loop closes them: started with what
+// Alex's join and the ticks before took still to close, Bob joining between its ticks, Carol
+// after the last closed. Its plugin time in the ticks and around them adds up to its rows.
+fn profiled_live(v: Vanilla, run: String, fixtures: String) {
+    let net = Net.new()!
+    var server = open_server_on(v, Link.record(net), join(run.copy(), "world-live"), true)
+    server.install_plugins(scene_host(run.copy(), fixtures, String("pair"), "live", none, EASY_MS, 1000, 60, false))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join("Alex")
+    rig.tick()
+    rig.server.start_cli_profile(join(run, "profile-live.json"))
+    for i in 0..20 {
+        if i == 10 { _ = rig.join("Bob") }
+        rig.tick()
+        rig.server.tick_took(5000000)
+    }
+    _ = rig.join("Carol")
+    let saved = rig.server.finish_cli_profile() else panic("the live profile wasn't saved")
+    stopped(mut rig)
+    let (inside, around) = profile_adds_up(saved, "live")
+    assert(inside > 0 and around > 0, "the live profile: {inside} ns in the ticks, {around} around them")
 }
 
 // `log`'s records with the tag `tag`, and `log` without them.
@@ -738,6 +793,7 @@ fn exercise(dir: String, runtime: String) {
         forced_wasm_calls_end_by_fuel(run, fixtures, lib)
     } else {
         verdicts_never_carry_over(run.copy(), fixtures.copy())
+        profiled_live(v, run.copy(), fixtures.copy())
         fault_window(v, run, fixtures)
     }
 }
