@@ -8,6 +8,12 @@
 ///   the chunk's record, and the process ends there, as a crash would end it. Recovery through
 ///   the store finds the chunk with its change: the journal asked the chunk thread only once it
 ///   had the chunk, so the instance had flushed it.
+/// - `kept_across`: a server whose Overworld chunk thread stalls, as one on a disk that's stopped
+///   answering, across a full save, the batch that asks the threads about it, a second full save,
+///   which finds their answers not in and keeps them, and the batches after it, which ask nothing
+///   more. The thread let go on, the answers come in, and a third full save, with no tick
+///   between, lets go of the chunk's record on them; the process ends there. Recovery through
+///   the store finds the chunk (CAL-2100).
 module test.cal_1975
 
 import server.log.{Entry}
@@ -97,9 +103,9 @@ fn tick_till_handed(rig: mut Rig, case: String, than: usize, what: str) {
     }
 }
 
-// A tick while light's held: `Rig.tick` waits for light's steps to be taken in, which they
-// aren't till it's let go.
-fn tick_held(rig: mut Rig) {
+// A tick that waits on no other thread, for while light or a chunk thread is held: `Rig.tick`
+// waits for light's steps to be taken in, which they aren't till light's let go.
+fn tick_unwaited(rig: mut Rig) {
     rig.now += 50000000
     rig.server.tick(rig.now)
     rig.wait_step()
@@ -136,7 +142,7 @@ fn journal_chunk_holds(rescue: String, text: str) -> bool {
 }
 
 // The server of `light_held`, in the child.
-fn serve_child(case: String) {
+fn serve_light_held(case: String) {
     let (started, owners) = journaled_server(case.copy(), false)
     var rig = started
     let rescue = "{case}/rescue"
@@ -164,7 +170,7 @@ fn serve_child(case: String) {
     rig.server.stall_light_for_test(true)
     rig.server.save_everything()
     for _ in 0..12 {
-        tick_held(mut rig)
+        tick_unwaited(mut rig)
     }
     check(handed(case.copy()) == before, "the instance was handed the chunk while light held it: it was told {calls_in(case.copy())}")
     rig.server.stall_light_for_test(false)
@@ -179,22 +185,83 @@ fn serve_child(case: String) {
     }
     rig.tick_n(2)
     // A full save lets go of the chunk's record where the chunk thread answered it had written
-    // the save before, on the saver's thread. No tick: a batch would ask about this save, and the
-    // flush would hide a chunk the instance was handed after the answer.
+    // the save before, on the saver's thread, once nothing's away. One that comes before every
+    // answer is in keeps them for the next (CAL-2100). No tick: a batch would ask about this
+    // save, and the flush would hide a chunk the instance was handed after the answer.
     var let_go = false
     for _ in 0..SAVES {
         rig.server.save_everything()
-        let saved = unsafe { Instant.now() }
-        while journal_holds(rescue.copy(), key.copy()) and secs_since(saved) < WAIT_SECS {
-            rig.wait_step()
-        }
+        saves_taken(mut rig)
         if not journal_holds(rescue.copy(), key.copy()) {
             let_go = true
             break
         }
         rig.tick_n(12)
     }
-    check(let_go, "the journal held the chunk through {SAVES} full saves, {WAIT_SECS} s each: it holds {journal_keys(rescue.copy())}")
+    check(let_go, "the journal held the chunk through {SAVES} full saves: it holds {journal_keys(rescue.copy())}")
+    _ = owners
+    exit(KILLED)
+}
+
+// The threads' answers about the full save the journal's batches last asked about, with that
+// save's tick, and how many aren't in: none where none wait.
+fn unanswered(rig: mut Rig) -> (u64, usize)? {
+    return rig.server.journal_probes_left()
+}
+
+// The server of `kept_across`, in the child.
+fn serve_kept(case: String) {
+    let (started, owners) = journaled_server(case.copy(), false)
+    var rig = started
+    let rescue = "{case}/rescue"
+    let key = spatial_key(String(REGION), origin())
+    // The Overworld's chunk thread stalled across a full save and the batches till one asks about
+    // it: the chunk thread can't answer, as its answer waits on that thread.
+    let stall = rig.server.stall_chunk_io_for_test(0) ?? panic("cal_1975: the Overworld's chunk thread can't be stalled")
+    rig.server.save_everything()
+    let start = unsafe { Instant.now() }
+    var asked: u64 = 0
+    loop {
+        if let (at, left) = unanswered(mut rig) {
+            check(left > 0, "the threads answered about the full save of tick {at} with the Overworld's chunk thread stalled")
+            asked = at
+            break
+        }
+        check(secs_since(start) < WAIT_SECS, "no batch asked the threads about the full save within {WAIT_SECS} s")
+        tick_unwaited(mut rig)
+    }
+    // A full save before the answers are in keeps them, no tick after the batch that asked, and
+    // the batches after it ask nothing more till a full save's taken them.
+    rig.server.save_everything()
+    match unanswered(mut rig) {
+        some((at, left)) => check(at == asked and left > 0, "the full save before the answers about tick {asked} were in kept those about tick {at}, {left} not in"),
+        none => panic("cal_1975: the full save before the answers about tick {asked} were in dropped them"),
+    }
+    for _ in 0..12 {
+        tick_unwaited(mut rig)
+    }
+    match unanswered(mut rig) {
+        some((at, left)) => check(at == asked and left > 0, "the batches after the full save that kept the answers about tick {asked} put those about tick {at} over them, {left} not in"),
+        none => panic("cal_1975: the batches after the full save that kept the answers about tick {asked} dropped them"),
+    }
+    // The chunk thread let go on, and its answers in, waited for with no tick.
+    var release = stall
+    release.send(true)
+    let answering = unsafe { Instant.now() }
+    loop {
+        let (at, left) = unanswered(mut rig) ?? panic("cal_1975: the answers about tick {asked} went before a full save took them")
+        check(at == asked, "the answers about tick {asked} were put over by those about tick {at}")
+        if left == 0 {
+            break
+        }
+        check(secs_since(answering) < WAIT_SECS, "the threads didn't answer about tick {asked} within {WAIT_SECS} s of the chunk thread going on: {left} not in")
+        rig.wait_step()
+    }
+    // The next full save lets go of the chunk's record on them, once nothing's away.
+    rig.server.save_everything()
+    saves_taken(mut rig)
+    check(not journal_holds(rescue.copy(), key.copy()), "the full save after the answers about tick {asked} were in didn't let go of the chunk: the journal holds {journal_keys(rescue.copy())}")
+    check(unanswered(mut rig) == none, "the full save that let go of the chunk left the answers about tick {asked} waiting")
     _ = owners
     exit(KILLED)
 }
@@ -210,13 +277,29 @@ fn light_held(dir: String) {
     check(holds_text(read(file)!, LAST), "the chunk in the store is from before its last block was placed: the instance was told {calls_in(case.copy())}")
 }
 
+fn kept_across(dir: String) {
+    let case = "{dir}/kept-across"
+    make_dir_all(case.copy())!
+    let out = Command.new(current_exe()).arg("cal_1975").env("CAL_1975_CHILD", case.copy()).output()!
+    check(out.status.code == some(i32(KILLED)), "kept across: the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
+    recover_case(case.copy(), String("cal_1975: kept across"))
+    let file = file_in("{case}/store", RecordKind.Chunk, origin())
+    check(is_file(file.copy()), "kept across: the chunk the journal let go of is lost: the instance was told {calls_in(case.copy())}")
+    check(holds_text(read(file)!, "minecraft:gold_block"), "kept across: the chunk in the store is from before its block was placed: the instance was told {calls_in(case.copy())}")
+}
+
 pub fn main() {
     if let case = variable("CAL_1975_CHILD") {
-        serve_child(case)
+        if case.ends_with("/kept-across") {
+            serve_kept(case)
+        } else {
+            serve_light_held(case)
+        }
         return
     }
     let dir = temp_dir()!
     light_held(dir.copy())
+    kept_across(dir.copy())
     remove_dir_all(dir)!
     println("ok")
 }
