@@ -3646,7 +3646,14 @@ struct GenThread {
     // The server's one templates' service, which every level's generator asks, or none for one
     // of its own (CAL-1000).
     templates: Sender<TemplateAsk>?
+    init_tx: Sender<bool>
+    dispatch_tx: Sender<u8>?
+    start_hold: Receiver<bool>?
 }
+
+pub const GEN_WAIT_ENTER: u8 = 0
+pub const GEN_CLOSE_NEXT: u8 = 1
+pub const GEN_CLOSE_WAIT: u8 = 2
 
 // Where the generator's thread hands back what it made: the queue back, and what wakes the poll.
 struct GenOut {
@@ -3693,6 +3700,10 @@ struct GenState {
     task_rx: Receiver<GenGiven>? = none
     to_inbox: Sender<GenIn>? = none
     light_states: LightStates? = none
+    init_pending: bool = true
+    init_tx: Sender<bool>? = none
+    pending_time: GenTime? = none
+    pending_refs_saved: List<ChunkPos> = List<ChunkPos>()
     // The chunks wanted lately, oldest first, each with when, in nanoseconds from when the
     // thread began; the cells about them each marks, by `chunk_key` of the cell, with how many
     // of them mark it; and how many have been wanted since the far terrain was last counted.
@@ -3853,31 +3864,49 @@ impl GenState {
     }
 }
 
+fn gen_in_needs_init(m: GenIn) -> bool {
+    return match m {
+        GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_) | GenIn.RefsSaved(_) | GenIn.InitOnly(_, _) => false,
+        _ => true,
+    }
+}
+
 impl Task for GenThread {
     fn run(own self) {
         thread_name("Worldgen main")
-        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, stage_file: stage_file, record_looks: record_looks, templates: shared_templates } = self
+        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, stage_file: stage_file, record_looks: record_looks, templates: shared_templates, init_tx: init_tx, dispatch_tx: dispatch_tx, start_hold: start_hold } = self
         var inbox = taken
         var out = GenOut { done: done, waker: waker }
         let shared_ctx = Shared(context)
-        var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, context: some(shared_ctx.copy()) }
+        var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), init_tx: some(init_tx), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, context: some(shared_ctx.copy()) }
         s.live_terrain = setup.terrain_hook != none
         var pending_setup: GenSetup? = some(setup)
         var pending_templates: Sender<TemplateAsk>? = shared_templates
+        var dispatch_out = dispatch_tx
+        if let held = start_hold {
+            var hold = held
+            _ = hold.wait()
+        }
         loop {
             var progressed = false
             // What's come, without waiting.
             while let m = inbox.next() {
-                let needs_init = match m {
-                    GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain => false,
-                    _ => true,
+                let is_close = dispatch_out != none and match m {
+                    GenIn.Close => true,
+                    _ => false,
                 }
-                if needs_init {
+                if gen_in_needs_init(m) {
                     if let ps = pending_setup.take() {
+                        s.init_pending = false
                         init_gen_state(mut s, ps, pending_templates.take(), to_inbox.share())
                     }
                 }
                 out.take_in(mut s, m)
+                if is_close {
+                    if let tx = mut dispatch_out {
+                        tx.send(GEN_CLOSE_NEXT)
+                    }
+                }
                 progressed = true
             }
             if pending_setup == none and out.step(mut s) {
@@ -3905,19 +3934,28 @@ impl Task for GenThread {
                     }
                 }
                 if next == none {
+                    if let tx = mut dispatch_out {
+                        tx.send(GEN_WAIT_ENTER)
+                    }
                     next = inbox.wait()
                 }
                 let m = next else return
-                let needs_init = match m {
-                    GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain => false,
-                    _ => true,
+                let is_close = dispatch_out != none and match m {
+                    GenIn.Close => true,
+                    _ => false,
                 }
-                if needs_init {
+                if gen_in_needs_init(m) {
                     if let ps = pending_setup.take() {
+                        s.init_pending = false
                         init_gen_state(mut s, ps, pending_templates.take(), to_inbox.share())
                     }
                 }
                 out.take_in(mut s, m)
+                if is_close {
+                    if let tx = mut dispatch_out {
+                        tx.send(GEN_CLOSE_WAIT)
+                    }
+                }
             }
         }
     }
@@ -4043,6 +4081,8 @@ impl GenOut {
                     var sched = held
                     sched.set_time(t)
                     s.sched = some(sched)
+                } else if s.init_pending {
+                    s.pending_time = some(t)
                 }
             },
             GenIn.Bulk(active) => {
@@ -4166,7 +4206,12 @@ impl GenOut {
                 s.full_unwritten.insert(chunk_key(x, z), true)
                 self.finished(mut s, epoch, x, z, saved)
             },
-            GenIn.Close => s.closing = true,
+            GenIn.Close => {
+                s.closing = true
+                if s.sched == none and not s.close_sent {
+                    self.drained(mut s)
+                }
+            },
             GenIn.Proto(w) => {
                 if let g = s.sched.take() {
                     var sched = g
@@ -4870,6 +4915,10 @@ impl GenOut {
             s.sched = some(sched)
             self.done.send(Done.RefsSaved(pos, stage))
             self.waker.wake()
+        } else if s.init_pending {
+            s.pending_refs_saved.push(pos)
+            self.done.send(Done.RefsSaved(pos, 0u8))
+            self.waker.wake()
         }
     }
 
@@ -5168,6 +5217,9 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
 }
 
 fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Sender<TemplateAsk>?, to_inbox: own Sender<GenIn>) {
+    if let tx = mut s.init_tx {
+        tx.send(true)
+    }
     s.record_terrain = s.record_looks and setup.terrain_hook != none
     match setup_data(setup, mut s.lines) {
         ok(zip) => {
@@ -5189,6 +5241,13 @@ fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Se
                     sched.set_blend_tables(made.blend_tables())
                     sched.set_retained(made.retained_biomes())
                     sched.by_asking = true
+                    if let t = s.pending_time.take() {
+                        sched.set_time(t)
+                    }
+                    for pos in s.pending_refs_saved {
+                        sched.refs_saved(pos.x, pos.z)
+                    }
+                    s.pending_refs_saved.clear()
                     s.sched = some(sched)
                     let shared = Shared(made)
                     s.made = some(shared.copy())
@@ -5198,10 +5257,18 @@ fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Se
                     s.to_inbox = some(to_inbox)
                     s.light_states = some(LightStates.with_table(s.block_table()))
                 },
-                err(e) => s.lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread())),
+                err(e) => {
+                    _ = s.pending_time.take()
+                    s.pending_refs_saved.clear()
+                    s.lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread()))
+                },
             }
         },
-        err(e) => s.lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread())),
+        err(e) => {
+            _ = s.pending_time.take()
+            s.pending_refs_saved.clear()
+            s.lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread()))
+        },
     }
 }
 
@@ -5517,6 +5584,10 @@ pub struct ChunkJobs {
     templates: Sender<TemplateAsk>? = none
     // Whether idle bulk pregeneration is active (CAL-1512).
     bulk: bool = false
+    gen_init_rx: Receiver<bool>
+    gen_init_count: usize = 0
+    gen_dispatch_tx: Sender<u8>? = none
+    gen_start_hold: Receiver<bool>? = none
 }
 
 impl ChunkJobs {
@@ -5632,6 +5703,7 @@ impl ChunkJobs {
             chunks_away: 0,
             regions_away: 0,
             spawn_away: 0,
+            gen_init_rx: Receiver<bool>(),
         }
     }
 
@@ -6141,6 +6213,26 @@ impl ChunkJobs {
         return self.closing_away
     }
 
+    pub fn gen_inits(mut self) -> usize {
+        while let _ = self.gen_init_rx.next() {
+            self.gen_init_count += 1
+        }
+        return self.gen_init_count
+    }
+
+    pub fn observe_gen_dispatch(mut self) -> Receiver<u8> {
+        let rx = Receiver<u8>()
+        self.gen_dispatch_tx = some(rx.sender())
+        return rx
+    }
+
+    pub fn hold_gen_start(mut self) -> Sender<bool> {
+        let rx = Receiver<bool>()
+        let tx = rx.sender()
+        self.gen_start_hold = some(rx)
+        return tx
+    }
+
     // Starts the IO thread, if it hasn't, and the generator's, with its workers.
     fn start(mut self) {
         let storage = self.storage.take() else return
@@ -6166,7 +6258,7 @@ impl ChunkJobs {
         }
         let setup = self.gen.take() else return
         let to_gen = self.to_gen else return
-        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: self.context.copy(), inbox: self.gen_inbox.share(), to_inbox: to_gen.share(), to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, stage_file: self.stage_file.copy(), record_looks: self.record_looks, templates: self.templates.take() }) }
+        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: self.context.copy(), inbox: self.gen_inbox.share(), to_inbox: to_gen.share(), to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, stage_file: self.stage_file.copy(), record_looks: self.record_looks, templates: self.templates.take(), init_tx: self.gen_init_rx.sender(), dispatch_tx: self.gen_dispatch_tx.take(), start_hold: self.gen_start_hold.take() }) }
     }
 }
 

@@ -14,10 +14,10 @@
 /// expiry against, and what they saw last, and keep all of it off the tick thread.
 module plugin.directory_index
 
-import plugin.bundle.{read_bundle_bytes}
+import plugin.bundle.{Artifact, BUNDLE_MAX, read_bundle_bytes}
 import plugin.directory_canonical.{canonical, parse_strict}
 import plugin.directory_review.{Review, submission}
-import plugin.directory_sign.{Context, DocType, KeySet, SignatureProblem, TrustedKey, check_signature, key_id_ok, lower_hex}
+import plugin.directory_sign.{Context, DocType, KeySet, SignatureProblem, TrustedKey, check_signature, key_id_ok, lower_hex, signer}
 import plugin.directory_store.{ReleasePin}
 import plugin.manifest.{Version, id_problem}
 import std.bytes.{hex}
@@ -85,6 +85,8 @@ pub struct Seen {
     pub keys_sha256: String = String()
     pub index: i64 = 0
     pub index_sha256: String = String()
+    /// The public key that signed that index, as lowercase hex.
+    pub index_key: String = String()
 }
 
 /// A published release, as a trusted index lists it.
@@ -181,22 +183,62 @@ fn allows(pin: ReleasePin, r: Release) -> bool {
     }
 }
 
-/// Whether `bytes` are `release`: its signed size, then its signed SHA-256, then a plugin.toml
-/// giving the same ID and literal version. Nothing reads the archive before the length and
-/// digest match. Never run or load bytes for which this is false.
-pub fn blob_matches(release: Release, bytes: own List<u8>) -> bool {
-    if release.size < 1 or u64(bytes.len()) != u64.wrap(release.size) {
-        return false
+/// The most bytes a download of `release` reads: its signed size, where the download stops, or
+/// none for a size no bundle has, below 1 or over `BUNDLE_MAX`, which isn't downloaded at all.
+/// A signed size alone goes up to 2^53 - 1.
+pub fn download_limit(release: Release) -> u64? {
+    if release.size < 1 or u64.wrap(release.size) > BUNDLE_MAX {
+        return none
+    }
+    return some(u64.wrap(release.size))
+}
+
+/// A downloaded bundle that `verified_blob` found to be a release. Only `verified_blob` makes
+/// one, so the bytes an installer takes from it are the bytes that were checked.
+pub struct VerifiedBlob {
+    checked_release: Release
+    checked_bundle: Artifact
+    checked_bytes: List<u8>
+}
+
+impl VerifiedBlob {
+    /// The release the bytes are.
+    pub fn release(self) -> Release {
+        return self.checked_release.copy()
+    }
+
+    /// What reading the bytes as a bundle found.
+    pub fn bundle(self) -> Artifact {
+        return self.checked_bundle.copy()
+    }
+
+    /// The checked bytes, to install.
+    pub fn into_bytes(own self) -> List<u8> {
+        return self.checked_bytes
+    }
+}
+
+/// `bytes` as `release`, once they have its signed size, then its signed SHA-256, then a
+/// plugin.toml giving the same ID and literal version, or why not. Nothing reads the archive
+/// before the length and digest match. Install only the bytes this gives back. While it reads
+/// the archive it holds a second copy of the bytes.
+pub fn verified_blob(release: own Release, bytes: own List<u8>) -> VerifiedBlob ! String {
+    let limit = download_limit(release.copy()) else fail "the release's size, {release.size}, isn't one a bundle can have"
+    if u64(bytes.len()) != limit {
+        fail "{bytes.len()} bytes, and the release is {limit}"
     }
     if hex(sha256(bytes)) != release.sha256 {
-        return false
+        fail "the bytes' SHA-256 isn't the release's"
     }
-    let bundle = match read_bundle_bytes("{release.sha256}.calcite", bytes) {
+    let bundle = match read_bundle_bytes("{release.sha256}.calcite", bytes.copy()) {
         ok(b) => b,
-        err(_) => return false,
+        err(e) => fail "bundle: {e}",
     }
-    let key = submission(bundle) else return false
-    return key.sha256 == release.sha256 and key.id == release.id and key.version == release.version
+    let key = submission(bundle.copy()) else fail "bundle: plugin.toml has no text version"
+    if key.sha256 != release.sha256 or key.id != release.id or key.version != release.version {
+        fail "bundle: plugin.toml says {key.id} {key.version}, and the release is {release.id} {release.version}"
+    }
+    return VerifiedBlob { checked_release: release, checked_bundle: bundle, checked_bytes: bytes }
 }
 
 /// The index in `index`, `index.json` as downloaded, once each of these holds, in this order:
@@ -212,6 +254,12 @@ pub fn blob_matches(release: Release, bytes: own List<u8>) -> bool {
 /// 5. `index` is at most `INDEX_BYTES_MAX` bytes of such JSON. A listed key, unexpired, signed it
 ///    as `index` for `directory`. It's a v1 index with only the members index-v1 names, it
 ///    hasn't expired, and its sequence is above `seen.index`, or the same with the same form.
+///    When the key list's sequence is above `seen.keys` and it no longer lists `seen.index_key`,
+///    `seen.index` counts as 0: no index that key signed verifies any more, so a stolen online
+///    key that signed an index far ahead holds clients back only until the root drops it. A key
+///    is its public key, whatever its ID. After the reset any unexpired index a key in the new
+///    list signed is taken, older ones too, so a list that drops a key names no key that signed
+///    an index still unexpired, and a dropped key is never listed again (D2296).
 /// 6. It lists at most `RELEASES_MAX` releases and as many withdrawals. Each release entry is a
 ///    free, manually approved v1 entry a listed key, unexpired, signed as an `entry` for
 ///    `directory`. Every ID, version, SHA-256 and size is one entry-v1 allows, and no order or
@@ -226,24 +274,7 @@ pub fn blob_matches(release: Release, bytes: own List<u8>) -> bool {
 ///
 /// Anything else fails, and nothing from either document should be used.
 pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, seen: Seen) -> Index ! IndexProblem {
-    if directory.roots.is_empty() {
-        fail IndexProblem.NoRoots
-    }
-    let roots = match KeySet.of(directory.roots.copy()) {
-        ok(s) => s,
-        err(e) => fail IndexProblem.Untrusted("root keys: {e}"),
-    }
-
-    let k = try document(keys, KEYS_BYTES_MAX, "keys.json")
-    try signed_by(k, roots, expect(directory, DocType.Keys), now, String("keys.json"))
-    try members(k, ["schema_version", "sequence", "issued", "expires", "keys", "signature"].to_list(), String("keys.json"))
-    let (keys_sequence, _, keys_expire) = try header(k, "keys.json")
-    if now > keys_expire {
-        fail IndexProblem.Expired(String("keys.json"), keys_expire)
-    }
-    let keys_sha = try digest(k, "keys.json")
-    try forward("keys.json", keys_sequence, keys_sha.copy(), seen.keys, seen.keys_sha256.copy())
-    let online = try listed_keys(k, directory.roots)
+    let (keys_sequence, keys_sha, online, named) = try checked_keys(directory.copy(), keys, now, true, seen.copy())
 
     let i = try document(index, INDEX_BYTES_MAX, "index.json")
     try signed_by(i, online, expect(directory, DocType.Index), now, String("index.json"))
@@ -253,7 +284,13 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
         fail IndexProblem.Expired(String("index.json"), expires)
     }
     let index_sha = try digest(i, "index.json")
-    try forward("index.json", sequence, index_sha.copy(), seen.index, seen.index_sha256.copy())
+    let dropped = keys_sequence > seen.keys and not seen.index_key.is_empty() and not lists(named.copy(), seen.index_key.copy())
+    if dropped {
+        try forward("index.json", sequence, index_sha.copy(), 0, String())
+    } else {
+        try forward("index.json", sequence, index_sha.copy(), seen.index, seen.index_sha256.copy())
+    }
+    let index_key = try signing_key(i, named)
 
     var orders = Set<i64>()
     var digests = Set<String>()
@@ -295,8 +332,65 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
         digests.insert(sha.copy())
         withdrawn.push(Withdrawn { order: order, id: id, version: version, sha256: sha })
     }
-    let now_seen = Seen { keys: keys_sequence, keys_sha256: keys_sha, index: sequence, index_sha256: index_sha }
+    let now_seen = Seen { keys: keys_sequence, keys_sha256: keys_sha, index: sequence, index_sha256: index_sha, index_key: index_key }
     return Index { sequence: sequence, keys_sequence: keys_sequence, issued: issued, expires: expires, releases: releases, withdrawn: withdrawn, seen: now_seen }
+}
+
+/// The sequence of `keys`, a key list as `directory` published it, once steps 1 to 4 of
+/// `verify_text` hold for it with nothing seen before, but for its expiry: a key tool reads the
+/// last list it published, which may have expired, to number the next one.
+pub fn published_keys_sequence(directory: Directory, keys: String, now: i64) -> i64 ! IndexProblem {
+    let (sequence, _, _, _) = try checked_keys(directory, keys, now, false, Seen {})
+    return sequence
+}
+
+// Steps 1 to 4 of `verify_text`, the list's expiry only when `expiry`: its sequence, the
+// SHA-256 of its RFC 8785 form and its online keys, as a set and as listed.
+fn checked_keys(directory: Directory, keys: String, now: i64, expiry: bool, seen: Seen) -> (i64, String, KeySet, List<TrustedKey>) ! IndexProblem {
+    if directory.roots.is_empty() {
+        fail IndexProblem.NoRoots
+    }
+    let roots = match KeySet.of(directory.roots.copy()) {
+        ok(s) => s,
+        err(e) => fail IndexProblem.Untrusted("root keys: {e}"),
+    }
+    let k = try document(keys, KEYS_BYTES_MAX, "keys.json")
+    try signed_by(k, roots, expect(directory.copy(), DocType.Keys), now, String("keys.json"))
+    try members(k, ["schema_version", "sequence", "issued", "expires", "keys", "signature"].to_list(), String("keys.json"))
+    let (sequence, _, expires) = try header(k, "keys.json")
+    if expiry and now > expires {
+        fail IndexProblem.Expired(String("keys.json"), expires)
+    }
+    let sha = try digest(k, "keys.json")
+    try forward("keys.json", sequence, sha.copy(), seen.keys, seen.keys_sha256.copy())
+    let listed = try listed_keys(k, directory.roots)
+    let online = match KeySet.of(listed.copy()) {
+        ok(s) => s,
+        err(e) => fail malformed("keys.json: {e}"),
+    }
+    return (sequence, sha, online, listed)
+}
+
+// Whether `listed` has the public key `public`, in lowercase hex.
+fn lists(listed: List<TrustedKey>, public: String) -> bool {
+    for k in listed {
+        if hex(k.public.copy()) == public {
+            return true
+        }
+    }
+    return false
+}
+
+// The public key, in lowercase hex, of the key in `listed` that signed `doc`. Without one the
+// next reset couldn't fire, so it fails, though `signed_by` already found the key.
+fn signing_key(doc: Json, listed: List<TrustedKey>) -> String ! IndexProblem {
+    let id = signer(doc) ?? String()
+    for k in listed {
+        if k.key_id == id {
+            return hex(k.public.copy())
+        }
+    }
+    fail malformed("index.json's signer isn't in the key list")
 }
 
 fn malformed(m: own String) -> IndexProblem {
@@ -388,7 +482,7 @@ fn positive(doc: Json, name: str) -> i64? {
     return some(n)
 }
 
-fn listed_keys(keys: Json, roots: List<TrustedKey>) -> KeySet ! IndexProblem {
+fn listed_keys(keys: Json, roots: List<TrustedKey>) -> List<TrustedKey> ! IndexProblem {
     let listed = keys.get(String("keys")) else fail malformed("keys.json has no keys")
     let Json.Array(items) = listed else fail malformed("keys.json's keys aren't a list")
     if items.is_empty() {
@@ -415,10 +509,7 @@ fn listed_keys(keys: Json, roots: List<TrustedKey>) -> KeySet ! IndexProblem {
         }
         out.push(TrustedKey { key_id: id, public: public, not_after: some(end) })
     }
-    return match KeySet.of(out) {
-        ok(s) => s,
-        err(e) => fail malformed("keys.json: {e}"),
-    }
+    return out
 }
 
 // A release entry's approval, as (id, version, sha256, size), with the members around it
