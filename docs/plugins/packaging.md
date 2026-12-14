@@ -50,7 +50,7 @@ Calcite looks for the exact path for the server's OS and CPU. For a multi-platfo
 
 ## Accepted form and names
 
-`--pack-plugin` packs `plugin.toml`, `plugin.wasm` and the `native/`, `src/`, `data/` and `assets/` directories, and leaves out everything else. It stops at a link or other special file. Leave the directory unchanged until packing ends: a file swapped for a link meanwhile can be packed as the file the link leads to.
+`--pack-plugin` packs `plugin.toml`, `plugin.wasm` and the `native/`, `src/`, `data/` and `assets/` directories, and leaves out everything else. It stops at a link or other special file, at a file or directory in them whose name starts with `.`, such as `.gitkeep` or `.DS_Store`, at a file in `native/` other than a `.so`, `.dll` or `.dylib` directly in it, and at a `plugin.toml` that isn't UTF-8. Leave the directory unchanged until packing ends: a file swapped for a link meanwhile can be packed as the file the link leads to.
 
 Calcite loads a bundle only if every path in it follows these rules:
 
@@ -59,7 +59,7 @@ Calcite loads a bundle only if every path in it follows these rules:
 - A part is at most 100 bytes and a path at most 200.
 - No two paths or directories differ only in case, and no file has the name of a directory in any case.
 
-The plugin directory accepts only archives in the form `--pack-plugin` writes. It refuses an archive made with another zip tool, even one holding the same files. The `version` in `plugin.toml` can be at most 128 bytes there. It takes at most 4,096 files, 128 MiB (134,217,728 bytes) both packed and unpacked, and a `plugin.toml` of at most 16 KiB (16,384 bytes). `--pack-plugin` packs up to 65,534 files, 128 MiB (134,217,728 bytes) a file, a `plugin.toml` of at most 1 MiB (1,048,576 bytes) and 512 MiB both packed and unpacked, which Calcite loads, and prints a warning for each of these directory limits a bundle is over.
+The plugin directory accepts only archives in the form `--pack-plugin` writes. It refuses an archive made with another zip tool, even one holding the same files. The `version` in `plugin.toml` can be at most 128 bytes there. It takes at most 4,096 files, 128 MiB (134,217,728 bytes) both packed and unpacked, and a `plugin.toml` of at most 16 KiB (16,384 bytes). `--pack-plugin` packs up to 65,534 files, 128 MiB (134,217,728 bytes) a file, a `plugin.toml` of at most 1 MiB (1,048,576 bytes) and 512 MiB both packed and unpacked, and prints a warning for each of these directory limits a bundle is over.
 
 ## Install and check trust
 

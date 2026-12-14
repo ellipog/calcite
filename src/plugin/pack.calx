@@ -8,16 +8,18 @@
 /// `name_fault` refuses and names `find_clash` refuses stop the packing, so the bundle loads the
 /// same on every system.
 ///
-/// The packing stops at the loader's limits: `entry_max` bytes a file, and `BUNDLE_MAX` bytes for
-/// the files together and for the bundle. It also stops at `PACK_FILES_MAX` files. The plugin
-/// directory's limits are lower, and a bundle over them is packed with an `OverLimit` for each,
-/// which `--pack-plugin` prints as a warning.
+/// The packing also stops at everything else the loader refuses a bundle for (`read_bundle_bytes`):
+/// a file in `native/` other than a library right in it (`is_native_entry`), a plugin.toml that
+/// isn't UTF-8, `entry_max` bytes a file, and `BUNDLE_MAX` bytes for the files together and for the
+/// bundle. It also stops at `PACK_FILES_MAX` files. The plugin directory's limits are lower, and a
+/// bundle over them is packed with an `OverLimit` for each, which `--pack-plugin` prints as a
+/// warning.
 module plugin.pack
 
-import plugin.bundle.{BUNDLE_EXT, BUNDLE_MAX, MANIFEST, NAME_MAX, NAME_PART_MAX, NameClash, NameFault, WASM_ENTRY, entry_max, find_clash, name_fault}
+import plugin.bundle.{BUNDLE_EXT, BUNDLE_MAX, MANIFEST, NAME_MAX, NAME_PART_MAX, NameClash, NameFault, WASM_ENTRY, entry_max, find_clash, is_native_entry, name_fault}
 import plugin.directory_inspect.{UPLOAD_ENTRIES_MAX, UPLOAD_MANIFEST_MAX, UPLOAD_MAX}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, pack_bundle_too_large, pack_changed, pack_clash, pack_clash_case, pack_clash_folder, pack_clash_folder_case, pack_directory_refuses, pack_file_too_large, pack_gone, pack_name, pack_name_character, pack_name_device, pack_name_dot, pack_name_empty, pack_name_empty_part, pack_name_long, pack_name_long_part, pack_no_manifest, pack_not_a_file, pack_not_a_folder, pack_over_files, pack_over_manifest, pack_over_size, pack_over_unpacked, pack_read, pack_too_large, pack_too_many, pack_write}
+import server.i18n.{Locale, pack_bundle_too_large, pack_changed, pack_clash, pack_clash_case, pack_clash_folder, pack_clash_folder_case, pack_directory_refuses, pack_file_too_large, pack_gone, pack_manifest_not_utf8, pack_name, pack_name_character, pack_name_device, pack_name_dot, pack_name_empty, pack_name_empty_part, pack_name_long, pack_name_long_part, pack_no_manifest, pack_not_a_file, pack_not_a_folder, pack_not_native, pack_over_files, pack_over_manifest, pack_over_size, pack_over_unpacked, pack_read, pack_too_large, pack_too_many, pack_write}
 import std.fs.{File, FsError, Kind, create_new, kind, list, open_read, real_path, remove_file, rename_synced}
 import std.path.{file_name, join}
 import std.zip.{Writer}
@@ -35,9 +37,14 @@ pub enum PackError {
     NotAFolder(String)
     /// The folder has no plugin.toml.
     NoManifest
+    /// The folder's plugin.toml isn't UTF-8.
+    ManifestNotUtf8
     /// The entry the bundle would have, by its name there, is a link or another kind of file than
     /// a bundle can hold there.
     NotAFile(String)
+    /// The file the bundle would name so is in `native/` but isn't a library right in it
+    /// (`is_native_entry`).
+    NotNative(String)
     /// The entry can't be named so in a bundle, and why.
     Name(String, NameFault)
     /// The entries can't all be in one bundle, and why.
@@ -89,7 +96,9 @@ pub fn describe(loc: Locale, e: PackError) -> String {
     return match e {
         PackError.NotAFolder(path) => pack_not_a_folder(loc, escaped(path.copy())),
         PackError.NoManifest => pack_no_manifest(loc),
+        PackError.ManifestNotUtf8 => pack_manifest_not_utf8(loc),
         PackError.NotAFile(name) => pack_not_a_file(loc, escaped(name.copy())),
+        PackError.NotNative(name) => pack_not_native(loc, escaped(name.copy())),
         PackError.Name(name, fault) => pack_name(loc, escaped(name.copy()), fault_words(loc, fault)),
         PackError.Clash(clash) => pack_clash(loc, match clash {
             NameClash.Case(name) => pack_clash_case(loc, escaped(name.copy())),
@@ -196,6 +205,9 @@ pub fn pack_folder(folder: String, limit: u64 = BUNDLE_MAX) -> Packed ! PackErro
         total += u64(bytes.len())
         if name == MANIFEST {
             manifest = u64(bytes.len())
+            if String.from_utf8(bytes.copy()) == none {
+                fail PackError.ManifestNotUtf8
+            }
         }
         w.add(name.copy(), bytes)
     }
@@ -269,6 +281,9 @@ fn gather(disk: String, inside: String, names: mut List<String>) ! PackError {
             ok(some(Kind.File)) => {
                 if let fault = name_fault(entry.copy()) {
                     fail PackError.Name(entry, fault)
+                }
+                if entry.starts_with("native/") and not is_native_entry(entry.copy()) {
+                    fail PackError.NotNative(entry)
                 }
                 names.push(entry)
                 if names.len() > PACK_FILES_MAX {
