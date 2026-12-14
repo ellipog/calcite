@@ -5,7 +5,7 @@ description: Como tratar os eventos do servidor com @on, alterá-los e cancelá-
 
 # Eventos
 
-Um handler é uma função com `@on` e o nome do evento. Ele roda no escopo do evento, na região onde o evento aconteceu ou na instância global, e recebe o evento como um `Event`: `e.get` e `e.player` leem seus campos, `ctx.event_set_field` altera um mutável e `Event.cancel` cancela um evento cancelável. O host só despacha eventos que algum plugin ativado trata: um evento sem uso custa um teste de bit.
+Um handler é uma função com `@on` e o nome do evento. Ele roda no escopo do evento, na região onde o evento aconteceu, na instância global ou, para os eventos de uma conexão, na thread de rede, e recebe o evento como um `Event`: `e.get` e `e.player` leem seus campos, `ctx.event_set_field` altera um mutável e `Event.cancel` cancela um evento cancelável. O host só despacha eventos que algum plugin ativado trata: um evento sem uso custa um teste de bit.
 
 ## Exemplo {#example}
 

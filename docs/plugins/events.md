@@ -5,7 +5,7 @@ description: Handling the server's events with @on, changing and cancelling them
 
 # Events
 
-A handler is a function with `@on` and the event's name. It runs in the event's scope, in the region where the event happened or in the global instance, and gets the event as an `Event`: `e.get` and `e.player` read its fields, `ctx.event_set_field` changes a mutable one, and `Event.cancel` cancels a cancellable one. The host only dispatches events an enabled plugin handles: an unused event costs one bit test.
+A handler is a function with `@on` and the event's name. It runs in the event's scope, in the region where the event happened, in the global instance or, for a connection's events, on the network thread, and gets the event as an `Event`: `e.get` and `e.player` read its fields, `ctx.event_set_field` changes a mutable one, and `Event.cancel` cancels a cancellable one. The host only dispatches events an enabled plugin handles: an unused event costs one bit test.
 
 ## Example
 

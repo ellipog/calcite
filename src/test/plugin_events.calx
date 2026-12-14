@@ -163,9 +163,10 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
 }
 "#
 
-// The net events' first handlers, native on the live server.
+// The net events' first handlers, native on the live server. The porter hooks nothing else, yet
+// its net calls read the directory.
 const PORTER: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx, STATUS_DENIED}
+import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx, Player, STATUS_DENIED}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
@@ -191,7 +192,11 @@ pub fn ping(ctx: NetCtx, e: Event) ! AbiError {
     let protocol: u32? = e.get("protocol")
     let online: i32? = e.get("online")
     let version = protocol ?? 0
-    try ctx.log(LOG_LEVEL_INFO, "porter ping {version} {online ?? -1}")
+    let players = match ctx.server_players() {
+        ok(list) => "{list.len()}",
+        err(f) => "error {f.code}",
+    }
+    try ctx.log(LOG_LEVEL_INFO, "porter ping {version} {online ?? -1} {players}")
     try ctx.event_set_field("online", to_bytes(Tag.Int(7)))
     try ctx.event_set_field("version_name", to_bytes(Tag.String("Porter {version}")))
 }
@@ -213,18 +218,28 @@ pub fn watch(ctx: NetCtx, e: Event) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "observe {text(e, "name")} {text(e, "address")} {try ctx.event_cancelled()} {denied}")
 }
 
+// The player isn't online yet, but has a name.
 @on("configuration_start")
 pub fn configured(ctx: NetCtx, e: Event) ! AbiError {
     let connection: u64? = e.get("connection")
-    let player: u64? = e.get("player")
-    try ctx.log(LOG_LEVEL_INFO, "porter configuration {connection != none} {player != none}")
+    let raw: u64? = e.get("player")
+    let player = Player { raw: raw ?? 0 }
+    let name = match ctx.player_name(player) {
+        ok(n) => n,
+        err(f) => "error {f.code}",
+    }
+    let online = match ctx.player_online(player) {
+        ok(b) => "{b}",
+        err(f) => "error {f.code}",
+    }
+    try ctx.log(LOG_LEVEL_INFO, "porter configuration {connection != none} {name} {online}")
 }
 "#
 
 // The net events' other handlers, on Wasmtime where it runs, from a plugin that depends on the
 // porter, so it goes after it though its ID comes first. Its first join's handler fails it.
 const KEEPER: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx, RegionCtx}
+import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx, Player, RegionCtx}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, Text, to_bytes}
 import std.nbt.{Tag}
@@ -266,8 +281,12 @@ pub fn refuse(ctx: NetCtx, e: Event) ! AbiError {
 @on("configuration_start")
 pub fn configured(ctx: NetCtx, e: Event) ! AbiError {
     let connection: u64? = e.get("connection")
-    let player: u64? = e.get("player")
-    try ctx.log(LOG_LEVEL_INFO, "keeper configuration {connection != none} {player != none}")
+    let raw: u64? = e.get("player")
+    let uuid = match ctx.player_uuid(Player { raw: raw ?? 0 }) {
+        ok(u) => "{u.most != 0 or u.least != 0}",
+        err(f) => "error {f.code}",
+    }
+    try ctx.log(LOG_LEVEL_INFO, "keeper configuration {connection != none} {uuid}")
 }
 
 @on("player_join")
@@ -477,7 +496,7 @@ fn live(dir: String) {
     let first = ping(mut rig)
     assert(first.contains("\"max\":99,\"online\":7") and first.contains("\"name\":\"Porter {PROTOCOL_VERSION}\"") and first.contains("Keeper"), first)
     let pinged = logged(mut rig)
-    assert(pinged == "porter ping {PROTOCOL_VERSION} 0, keeper ping 7", "ping: {pinged}")
+    assert(pinged == "porter ping {PROTOCOL_VERSION} 0 0, keeper ping 7", "ping: {pinged}")
     // The keeper refuses Mallory before she's authenticated, and the porter lets it stand.
     let mallory = rig.configure("Mallory")
     assert(rig.clients[mallory].closed, "Mallory got in")
@@ -492,7 +511,7 @@ fn live(dir: String) {
     // first, as the keeper depends on it. His join fails the keeper.
     let bob = rig.join("Bob")
     let bobs = logged(mut rig)
-    assert(bobs == "keeper pre_auth Bob false, porter pre_auth Bob true, observe Bob 127.0.0.1 false true, porter configuration true true, keeper configuration true true, faulted keeper", "Bob: {bobs}")
+    assert(bobs == "keeper pre_auth Bob false, porter pre_auth Bob true, observe Bob 127.0.0.1 false true, porter configuration true Bob false, keeper configuration true true, faulted keeper", "Bob: {bobs}")
     let keeper = rig.server.driver!.host.find(String("keeper"))!
     assert(not rig.server.driver!.host.plugins[keeper].enabled, "the keeper's still enabled")
     // No enabled plugin handles joins now, so Ann's is said as with none: before she's in the
@@ -507,12 +526,12 @@ fn live(dir: String) {
     let joins = system_chats(rig.server.take_logs())
     assert(joins == [String("Ann joined the game")], "Ann's join: {joins}")
     let anns = logged(mut rig)
-    assert(anns == "porter pre_auth Ann false, observe Ann 127.0.0.1 false true, porter configuration true true", "Ann: {anns}")
+    assert(anns == "porter pre_auth Ann false, observe Ann 127.0.0.1 false true, porter configuration true Ann false", "Ann: {anns}")
     // The keeper's changes to the status are gone with it.
     let last = ping(mut rig)
     assert(last.contains("\"online\":7") and last.contains("\"name\":\"Porter {PROTOCOL_VERSION}\"") and not last.contains("Keeper") and not last.contains("\"max\":99"), last)
     let pings = logged(mut rig)
-    assert(pings.starts_with("porter ping {PROTOCOL_VERSION} ") and not pings.contains(","), "ping: {pings}")
+    assert(pings == "porter ping {PROTOCOL_VERSION} 2 2", "ping: {pings}")
     // The tick lets the ping's closed connection go.
     rig.tick()
     stopped(mut rig)
