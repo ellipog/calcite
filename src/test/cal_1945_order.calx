@@ -19,6 +19,11 @@
 /// - `kept_where_the_saver_fails`: where the saver can't start its new file, the entity log keeps
 ///   its records, and a crash then brings E back with the count the log has, 2, not the saver's
 ///   older snapshot's, 1.
+/// - `kept_where_time_stands`: with the game's time frozen, a full save's write of E after the
+///   threads were asked at the tick that stands is kept by the next prune, which lets go of only
+///   the ticks before it.
+/// - `kept_where_time_stood`: the same with E unloading at the tick that stands, and the time
+///   running again before the next full save, which writes E no more.
 module test.cal_1945_order
 
 import server.log.{Entry}
@@ -398,6 +403,129 @@ fn kept_where_the_saver_fails(v: Vanilla, rsa: RsaKey, failures: mut List<String
     finish(mut rig, folder, rescue)
 }
 
+// With the game's time frozen, E loaded, a full save asks the threads to say they've written it at
+// the end of the tick that stands; E's item's count is then set to 3, and the next full save writes
+// E, of that tick but after the threads were asked. Its prune lets go of only the ticks before, so
+// the log keeps that write once the saver's reply is read, where letting go of that tick too would
+// leave nothing of it a recovery could read while a store that buffers hasn't written it.
+fn kept_where_time_stands(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
+    let (started, folder, rescue, _) = start(v, rsa, String("frozen"))
+    var rig = started
+    rig.console(String("forceload add 160 160 175 175"))
+    rig.tick_n(40)
+    rig.console(String("tick freeze"))
+    rig.tick_n(1)
+    rig.server.save_everything()
+    wait_saves(mut rig)
+    let at = probes_answered(mut rig)
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    rig.console(String("data modify entity @e[tag=e,limit=1] Item.count set value 3"))
+    rig.tick_n(1)
+    let before = e_records(rescue.copy(), LOG).len()
+    rig.server.save_everything()
+    let waiting = rig.server.journal_logs_waiting()
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    let writes = e_records(rescue.copy(), LOG)
+    if writes.len() <= before or writes[writes.len() - 1].0 != at {
+        failures.push("kept_where_time_stands: the full save didn't write E to the log at tick {at}: {writes.len()} records, {before} before")
+        finish(mut rig, folder, rescue)
+        return
+    }
+    let latest = writes[writes.len() - 1].1.copy()
+    if waiting != some(at - 1) {
+        failures.push("kept_where_time_stands: the logs wait on {waiting}, not tick {at - 1}, the one before the tick the threads were asked at, which stands")
+    }
+    // The saver's reply read, and the logs' prune done.
+    var ticks = 0
+    while rig.server.journal_logs_waiting() != none and ticks < 400 {
+        rig.tick_step()
+        wait_saves(mut rig)
+        ticks += 1
+    }
+    drain_io(mut rig)
+    var kept = false
+    for (t, bytes) in e_records(rescue.copy(), LOG) {
+        if t == at and bytes == latest {
+            kept = true
+        }
+    }
+    if not kept {
+        failures.push("kept_where_time_stands: the entity log let go of E's write of tick {at}, made after the threads said they'd written that tick")
+    }
+    finish(mut rig, folder, rescue)
+}
+
+// The game's time frozen at the tick the threads were asked at, E unloads, its write of that tick
+// after them, and the time runs again before the next full save: its prune still lets go of only
+// the ticks before, as no full save writes E again.
+fn kept_where_time_stood(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
+    let (started, folder, rescue, _) = start(v, rsa, String("stood"))
+    var rig = started
+    rig.console(String("forceload add 160 160 175 175"))
+    rig.tick_n(40)
+    rig.console(String("tick freeze"))
+    rig.tick_n(1)
+    rig.server.save_everything()
+    wait_saves(mut rig)
+    let at = probes_answered(mut rig)
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    rig.console(String("data modify entity @e[tag=e,limit=1] Item.count set value 3"))
+    rig.tick_n(1)
+    let before = e_records(rescue.copy(), LOG).len()
+    rig.console(String("forceload remove 160 160 175 175"))
+    var ticks = 0
+    loop {
+        drain_io(mut rig)
+        if e_records(rescue.copy(), LOG).len() > before {
+            break
+        }
+        if ticks == 400 {
+            failures.push("kept_where_time_stood: E never unloaded while the time stood")
+            finish(mut rig, folder, rescue)
+            return
+        }
+        rig.tick_step()
+        wait_saves(mut rig)
+        ticks += 1
+    }
+    let writes = e_records(rescue.copy(), LOG)
+    if writes[writes.len() - 1].0 != at {
+        failures.push("kept_where_time_stood: E unloaded with its write of tick {writes[writes.len() - 1].0}, not {at}, which stands")
+        finish(mut rig, folder, rescue)
+        return
+    }
+    let latest = writes[writes.len() - 1].1.copy()
+    rig.console(String("tick unfreeze"))
+    rig.tick_n(2)
+    rig.server.save_everything()
+    let waiting = rig.server.journal_logs_waiting()
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    if waiting != some(at - 1) {
+        failures.push("kept_where_time_stood: the logs wait on {waiting}, not tick {at - 1}, the one before the tick the threads were asked at, which stood after")
+    }
+    ticks = 0
+    while rig.server.journal_logs_waiting() != none and ticks < 400 {
+        rig.tick_step()
+        wait_saves(mut rig)
+        ticks += 1
+    }
+    drain_io(mut rig)
+    var kept = false
+    for (t, bytes) in e_records(rescue.copy(), LOG) {
+        if t == at and bytes == latest {
+            kept = true
+        }
+    }
+    if not kept {
+        failures.push("kept_where_time_stood: the entity log let go of E's unload of tick {at}, written after the threads said they'd written that tick")
+    }
+    finish(mut rig, folder, rescue)
+}
+
 pub fn main() {
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
@@ -405,6 +533,8 @@ pub fn main() {
     pruned_after_the_reply(v, rsa, mut failures)
     kept_where_a_file_stays(v, rsa, mut failures)
     kept_where_the_saver_fails(v, rsa, mut failures)
+    kept_where_time_stands(v, rsa, mut failures)
+    kept_where_time_stood(v, rsa, mut failures)
     for f in failures {
         eprintln("cal_1945_order: {f}")
     }
