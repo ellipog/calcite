@@ -43,6 +43,7 @@ import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, STATUS
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u64_le}
+import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
@@ -881,6 +882,12 @@ impl TerrainWorker {
 
     pub fn stage(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> (Outcome, List<LogLine>) ! i32 {
         return try self.run(x, z, states, mut chunk, false)
+    }
+
+    /// Makes its next stage decide as `clocked` says, whatever its clock reads, a WASM stage
+    /// stopped by its fuel alone, as `Guard.force_clock` makes a call (CAL-1696).
+    pub fn force_clock(mut self, clocked: Clocked?) {
+        self.guard.force_clock(clocked)
     }
 
     fn run(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, compact: bool) -> (Outcome, List<LogLine>) ! i32 {
@@ -2473,6 +2480,23 @@ impl PluginHost {
         return false
     }
 
+    /// How plugins' custom block states are numbered, digested: the state total and each custom
+    /// block's name, properties with their values, and default state, in the order the state
+    /// codec numbers them. Terrain records hold raw state IDs, so a replay that numbers them
+    /// otherwise would take other blocks from the recording (CAL-1696).
+    pub fn block_numbering(self) -> List<u8> {
+        var lines = List<String>()
+        lines.push("states {self.bindings.custom.value.state_total()}")
+        for b in self.bindings.custom.value.extra_blocks() {
+            var props = List<String>()
+            for (name, values) in b.properties {
+                props.push("{name}={values.join(",")}")
+            }
+            lines.push("{b.name} [{props.join(";")}] {b.default_offset}")
+        }
+        return sha256(lines.join("\n").to_bytes())
+    }
+
     /// Both the recording and replay count every plugin's faults at the tick's recorded
     /// nanoseconds, `now`, even on ticks with no terrain calls, so a plugin is disabled at the
     /// same fault on a machine of any speed (CAL-1737). Guards outside a recording or replay keep
@@ -3953,10 +3977,19 @@ fn wasm_stage(guard: mut Guard, api: own dyn HostV1, stores: WasmStores, store: 
     var host: (dyn HostV1)? = some(api)
     var returned: i32? = none
     var stop: Stop? = none
+    // A stage whose verdict is forced isn't stopped by this clock, only by its fuel, as `invoke`
+    // runs a call, so it ends at the same instruction on every machine (CAL-1696).
+    let forced = guard.forced_clock()
+    let fuel = match forced {
+        some(f) => if f.fault == CLOCK_FUEL { f.fuel } else { -1 },
+        none => -1,
+    }
+    inst.time_by_fuel(forced != none, fuel)
     match inst.call_export(mut host, EXPORT_ON_CALL, [token, u64(CALL_KIND_PROVIDER), target, 4], u32.wrap(ms)) {
         ok(status) => returned = some(status),
         err(f) => stop = some(wasm_stop(f)),
     }
+    inst.time_by_fuel(false, -1)
     stores.give(inst)
     let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
     if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }

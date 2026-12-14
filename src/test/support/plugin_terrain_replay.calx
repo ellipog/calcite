@@ -8,6 +8,7 @@ import plugin.host.{LOG_BYTES, LOG_LINES}
 import plugin.isolation.{MAX_STAGE_REPORTS}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.service_host.{LiveInputs, Snapshot}
+import plugin.wasm.{WasmConfig, WasmLimits}
 import protocol.wire.{Writer}
 import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
@@ -16,6 +17,7 @@ import server.level.{Level}
 import server.link.{AdoptionStep, Input, Link, StreamOutcome}
 import server.log.{Entry}
 import server.play.{block_states}
+import std.env.{variable}
 import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.net.{Event, Net}
 import std.palette.{PalettedContainer}
@@ -23,7 +25,7 @@ import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
 import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, StartsScan, encode_tag}
-import test.support.plugin_terrain_jobs.{Builds, CUSTOM_PROVIDER, child_builds, custom_plugins, custom_world, in_child, provider, run_child}
+import test.support.plugin_terrain_jobs.{Builds, CUSTOM_PROVIDER, child_builds, custom_plugins, custom_world, in_child, provider, run_child, wasm_builds, wasm_fixture}
 import test.refs_saved_staged.{decorated_text, references_text}
 import world.biome_palette.{BiomeContainer}
 import world.blocks.{STATE_COUNT}
@@ -32,7 +34,7 @@ import world.flat.{FlatWorld}
 import world.pos.{ChunkPos}
 import worldgen.flat_gen.{FlatGen}
 import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider, TerrainResult}
-import worldgen.terrain_tape.{MAX_HELD, PendingTerrain, TerrainTape, biome_snapshot, decode_terrain, encode_terrain}
+import worldgen.terrain_tape.{MAX_HELD, PendingTerrain, ReplayTerrain, TerrainTape, biome_snapshot, decode_terrain, encode_terrain}
 
 // Marks the first blocks of the section at Y 304, the second with two more than the dimension
 // type's ID, and sets a biome cell there, logs at the chunks the waves ask for, and fails:
@@ -286,6 +288,8 @@ struct Recording {
 // after each poll.
 fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, path: String, workers: i32, waves: List<List<ChunkPos>>, ordered: bool, saved: bool, park: bool = false) -> Recording {
     var link = Link.record(Net.new()!)
+    // As `Network.open_world` keeps it, with a provider selected.
+    if host.records_terrain() { link.block_numbering(host.block_numbering()) }
     var ticks = 0u64
     var seen = Effects {}
     var chunks = Map<i64, Chunk>()
@@ -379,12 +383,15 @@ struct Replayed {
     left: usize
 }
 
-// Process each arrival before reading the next input, as Network.given does.
-fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<String>?, asks: List<ChunkPos>) -> Replayed {
+// Process each arrival before reading the next input, as Network.given does. With `lookups`, the
+// generator looks up the noise biomes ahead of each chunk it makes, as a command might, which
+// takes no chunk's terrain record (CAL-1696).
+fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<String>?, asks: List<ChunkPos>, lookups: bool = false) -> Replayed {
     var link = match Link.replay(log.copy()) {
         ok(l) => l,
         err(e) => panic("the log doesn't replay: {e}"),
     }
+    link.block_numbering(host.block_numbering())
     var level = Level.new(4, 4)
     var flat = FlatWorld.empty(world.ctx.table.copy(), -64, 24, world.ctx.format.plains)
     level.ground(flat.take_chunk()!)
@@ -409,6 +416,11 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
             Input.InitRead(0, pos) => level.init_read_next(pos),
             Input.Chunk(0, pos, io, bytes) => {
                 var lines = List<Entry>()
+                if lookups {
+                    var looked = List<Entry>()
+                    let biomes = level.noise_biomes_at([(pos.x * 4, 16, pos.z * 4), (pos.x * 4 + 3, 16, pos.z * 4 + 3)], mut looked)
+                    if biomes.len() != 2 or biomes.contains(-1) { link.diverged("a lookup at {pos.x}, {pos.z} found no biomes: {looked}") }
+                }
                 let loaded = level.make(pos, bytes, mut lines)
                 if let why = level.terrain_problem() {
                     link.diverged(why)
@@ -464,7 +476,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
 
 // The replay went as the recording did: the same effects at the same ticks, every record taken,
 // the same chunks.
-fn matches(rec: Recording, back: Replayed, asks: List<ChunkPos>, what: str) {
+fn matches(rec: Recording, back: Replayed, asks: List<ChunkPos>, what: String) {
     let why = back.stopped.copy() ?? String()
     assert(back.stopped == none, "{what}: the replay stopped: {why}")
     assert(back.seen.ticked == rec.seen.ticked, "{what}: the replay's effects differ: {rec.seen.ticked} against {back.seen.ticked}")
@@ -522,7 +534,7 @@ fn plugins(dir: String, providers: List<(str, String)>) {
 // A host of the plugins in `set`, recording or replaying, as the server makes it then. Each host
 // builds its plugins in a cache of its own, `name`: a library loaded again from the same file is
 // the one already started, which another host can't bind.
-fn open_host(world: World, dir: String, builds: Builds, set: str, name: str, trusted: List<String>, limit: i32, replays: bool, count: usize = 3) -> PluginHost {
+fn open_host(world: World, dir: String, builds: Builds, set: str, name: String, trusted: List<String>, limit: i32, replays: bool, count: usize = 3) -> PluginHost {
     var h = PluginHost.before_packs(Settings {
         dir: "{dir}/{set}/plugins", cache: builds.cache_at("{dir}/{set}/{name}/cache"), reports: "{dir}/{set}/reports", universe: "{dir}/{set}",
         compile_source: true, trusted_source: trusted.copy(), calx: builds.calx.copy(), live_terrain: true, fault_limit: limit,
@@ -735,6 +747,30 @@ fn codec(table: BlockStates, plains: u32) {
     let flat = fresh.take_in(3, 0, bytes, table, 23, ids) ?? String()
     assert(flat.contains("damaged"), "a record of another height was held")
 
+    // Terrain a lookup or placement makes takes no record, as the recording's lookups ran on a
+    // generator with no provider; it's left for the chunk's own generation, and the replay stops
+    // (CAL-1696).
+    let roles = TerrainTape.new()
+    assert(roles.take_in(0, 0, bytes, table, 24, ids) == none, "a provider's record wasn't held")
+    let replay = ReplayTerrain.new(roles.copy())
+    roles.looking(true)
+    var looked = Chunk.new(table, -64, 24, plains)
+    let by_lookup = match replay.replace(0, 0, table, mut looked) {
+        TerrainResult.Vanilla => true,
+        _ => false,
+    }
+    roles.looking(false)
+    assert(by_lookup and roles.len() == 1, "a lookup took the chunk's record")
+    let looked_why = roles.problem() ?? String()
+    assert(looked_why.contains("a lookup made the terrain of chunk 0, 0"), "terrain a lookup made went on: {looked_why}")
+    var generated = Chunk.new(table, -64, 24, plains)
+    let by_own = match replay.replace(0, 0, table, mut generated) {
+        TerrainResult.Replaced(id) => id == "ridge",
+        _ => false,
+    }
+    assert(by_own and roles.len() == 0, "the chunk's own generation didn't take its record")
+    same(after, generated, String("a record taken after a lookup"))
+
     // A worker can finish after withdrawal. Only the neighbour's shared result reaches the
     // tape; the unused result leaves with its parked proto, even across more than a tape full.
     var pending = PendingTerrain {}
@@ -900,13 +936,13 @@ fn settlement(host: mut PluginHost) {
 }
 
 // A replay of a recording of `row(0)` in world 2 with ridge makes the same chunks, with the same
-// effects at the same ticks, and every record taken.
-fn replays_as_recorded(world: World, dir: String, builds: Builds, rec: Recording, what: str, name: str, settle: bool) {
+// effects at the same ticks, and every record taken, with `lookups` between its chunks too.
+fn replays_as_recorded(world: World, dir: String, builds: Builds, rec: Recording, what: String, name: String, settle: bool, lookups: bool = false) {
     let one: List<String> = [String("ridge")]
     var p = open_host(world, dir, builds, "one", name, one, 40, true)
     let ids = p.replay_terrain(2, 3, world.type_id, world.setup.seed, -64, 384) ?? panic("{what}: the replay selected no provider")
     assert(ids == one, "{what}: the replay selected {ids}")
-    let back = replay_log(world, rec.log, mut p, some(ids), row(0))
+    let back = replay_log(world, rec.log, mut p, some(ids), row(0), lookups)
     matches(rec, back, row(0), what)
     assert(back.terrain.len() == 75 and back.terrain.contains("0 0 ridge") and back.terrain.contains("16 0 ridge"), "{what}: the terrain recorded: {back.terrain}")
     assert(p.plugins[0].enabled and p.plugins[0].guard.faults == 0, "{what}: the replay faulted")
@@ -923,40 +959,65 @@ fn custom_flat(world: World, host: PluginHost) -> World {
     return World { setup: flat, ctx: ctx, regs: world.regs.copy(), type_id: world.type_id }
 }
 
-// The same native writes as the decoration and region tests. A rejected
-// replacement must record vanilla, not the valid section written after it.
+// The same native writes as the decoration and region tests, on one chunk worker and on three,
+// which make the same chunks. A rejected replacement must record vanilla, not the valid section
+// written after it. Each replay numbers the plugin's block states as its recording did, and calls
+// no provider; a replay that numbers them otherwise stops (CAL-1696).
 fn custom_states(world: World, dir: String, builds: Builds, one: List<String>) {
     custom_plugins("{dir}/custom")
     let asks = row(0)
-    for (index, name, again) in [(0usize, "accepted", "accepted-back"), (2usize, "rejected", "rejected-back")] {
-        var live = open_host(world, dir, builds, "custom", name, one, 40, false)
-        let flat = custom_flat(world, live)
-        let hook = live.terrain_hook(index, 3, world.type_id, flat.setup.seed, -64, 384)!
-        let rec = record_waves(flat, mut live, some(hook), "{dir}/custom-{index}", 3, [asks.copy()], true, false)
-        let faults = live.plugins[0].guard.faults
-        live.shutdown()
+    var accepted_log = List<u8>()
+    for (index, name) in [(0usize, "accepted"), (2usize, "rejected")] {
+        var by_workers = List<Recording>()
+        for (workers, run, again) in [(1, "1", "1-back"), (3, "3", "3-back")] {
+            let what = "{name} on {workers} workers"
+            var live = open_host(world, dir, builds, "custom", "{name}-{run}", one, 40, false)
+            let flat = custom_flat(world, live)
+            let hook = live.terrain_hook(index, 3, world.type_id, flat.setup.seed, -64, 384)!
+            let rec = record_waves(flat, mut live, some(hook), "{dir}/custom-{index}-{workers}", workers, [asks.copy()], true, false)
+            let faults = live.plugins[0].guard.faults
+            live.shutdown()
 
-        var replay = open_host(world, dir, builds, "custom", again, one, 40, true)
-        let fresh = custom_flat(world, replay)
-        let ids = replay.replay_terrain(index, 3, world.type_id, fresh.setup.seed, -64, 384)
-        assert(ids == some(one.copy()), "custom replay did not select ridge")
-        let back = replay_log(fresh, rec.log, mut replay, ids, asks)
-        matches(rec, back, asks, name)
-        assert(replay.plugins[0].guard.faults == faults, "custom replay fault count differs")
-        replay.shutdown()
-        let center = back.chunks.find(key(0, 0)) else panic("missing custom chunk")
-        if index == 0 {
-            assert(faults == 0 and back.terrain.contains("0 0 ridge"), "custom terrain fell back")
-            assert(center.block(0, -62, 0) == STATE_COUNT and center.block(0, -63, 0) == 65535, "lost custom terrain")
-            rejects(replaced("ridge", 24, 65536, none), fresh.ctx.table, "wider than the terrain buffer")
-        } else {
-            assert(faults == 1 and back.seen.logs == ["log ridge writes -1 0"], "missing rejected terrain write: {back.seen.ticked}")
-            assert(back.terrain.contains("0 0 vanilla") and back.terrain.contains("8 0 ridge"), "wrong fallback: {back.terrain}")
-            for y in [-48, -63] {
-                assert(center.block(0, y, 0) == 0 and center.block(1, y, 0) == 0, "replayed a partial replacement at {y}")
+            var replay = open_host(world, dir, builds, "custom", "{name}-{again}", one, 40, true)
+            let fresh = custom_flat(world, replay)
+            let ids = replay.replay_terrain(index, 3, world.type_id, fresh.setup.seed, -64, 384)
+            assert(ids == some(one.copy()), "{what}: custom replay did not select ridge")
+            let back = replay_log(fresh, rec.log, mut replay, ids, asks)
+            matches(rec, back, asks, "custom {what}")
+            assert(replay.plugins[0].guard.faults == faults, "{what}: custom replay fault count differs")
+            // A provider the replay called would have calls of its own to settle.
+            assert(replay.settle_terrain(skip_empty: true).is_empty(), "{what}: the replay called its provider")
+            replay.shutdown()
+            let center = back.chunks.find(key(0, 0)) else panic("{what}: missing custom chunk")
+            if index == 0 {
+                assert(faults == 0 and back.terrain.contains("0 0 ridge"), "{what}: custom terrain fell back")
+                assert(center.block(0, -62, 0) == STATE_COUNT and center.block(0, -63, 0) == 65535, "{what}: lost custom terrain")
+                rejects(replaced("ridge", 24, 65536, none), fresh.ctx.table, "wider than the terrain buffer")
+                if workers == 1 { accepted_log = rec.log.copy() }
+            } else {
+                assert(faults == 1 and back.seen.logs == ["log ridge writes -1 0"], "{what}: missing rejected terrain write: {back.seen.ticked}")
+                assert(back.terrain.contains("0 0 vanilla") and back.terrain.contains("8 0 ridge"), "{what}: wrong fallback: {back.terrain}")
+                for y in [-48, -63] {
+                    assert(center.block(0, y, 0) == 0 and center.block(1, y, 0) == 0, "{what}: replayed a partial replacement at {y}")
+                }
             }
+            by_workers.push(rec)
+        }
+        assert(by_workers[0].seen.logs == by_workers[1].seen.logs, "{name}: the logs differ by workers: {by_workers[0].seen.logs} against {by_workers[1].seen.logs}")
+        for p in asks {
+            let a = by_workers[0].chunks.find(key(p.x, p.z)) else panic("{name}: no chunk {p.x} on one worker")
+            let b = by_workers[1].chunks.find(key(p.x, p.z)) else panic("{name}: no chunk {p.x} on three")
+            same(a, b, "{name}, one worker against three, chunk {p.x}")
         }
     }
+
+    // The plain ridge registers no block, so numbers the states otherwise.
+    var plain = open_host(world, dir, builds, "one", "custom-unnumbered", one, 40, true)
+    var other = replayed(accepted_log)
+    other.block_numbering(plain.block_numbering())
+    plain.shutdown()
+    let why = other.report().stopped ?? String()
+    assert(why.contains("numbers plugins' block states otherwise"), "a replay numbering the plugins' block states otherwise went on: {why}")
 }
 
 fn make_world_only() -> World {
@@ -1023,7 +1084,7 @@ fn exercise_core(dir: String, builds: Builds) {
         assert(a.section(23).biomes().get((cell & 3) * 4, 0, (cell >> 2) * 4) == 1, "the provider's biome is missing at {p.x}")
     }
     replays_as_recorded(world, dir, builds, serial, "one worker", "serial-replay", true)
-    replays_as_recorded(world, dir, builds, concurrent, "three workers in reverse", "concurrent-replay", false)
+    replays_as_recorded(world, dir, builds, concurrent, "three workers in reverse", "concurrent-replay", false, true)
 
     // No provider: no terrain is recorded or settled, and the generator's own terrain is made,
     // recording and replaying alike. A replay with no provider selected stops at either record.
@@ -1337,6 +1398,31 @@ fn tags() {
     }
     let damaged_why = damaged.report().stopped ?? String()
     assert(damaged_why.contains("damaged"), "a damaged terrain record replayed: {damaged_why}")
+
+    // How plugins' block states were numbered stands outside the inputs, wherever it was kept.
+    // The same numbering replays on, another stops the replay, and a log from before it was kept
+    // isn't checked (CAL-1696).
+    let numbering: List<u8> = [1u8, 2u8]
+    var numbered = Link.record(Net.new()!)
+    numbered.tick(50)
+    numbered.block_numbering(numbering.copy())
+    numbered.tick(100)
+    let numbered_log = numbered.take_log()
+    var kept = replayed(numbered_log.copy())
+    kept.block_numbering(numbering.copy())
+    let Input.Tick(50) = kept.next_input()! else panic("the numbering was read as an input")
+    let Input.Tick(100) = kept.next_input()! else panic("the numbering was read as an input")
+    assert(kept.report().stopped == none, "the same numbering stopped the replay")
+    var renumbered = replayed(numbered_log)
+    renumbered.block_numbering([1u8, 3u8])
+    let renumbered_why = renumbered.report().stopped ?? String()
+    assert(renumbered_why.contains("numbers plugins' block states otherwise"), "another numbering replayed on: {renumbered_why}")
+    var unnumbered = Link.record(Net.new()!)
+    unnumbered.tick(50)
+    var older = replayed(unnumbered.take_log())
+    older.block_numbering(numbering)
+    let Input.Tick(50) = older.next_input()! else panic("the tick didn't come back")
+    assert(older.report().stopped == none, "a log that kept no numbering was checked against one")
 }
 
 fn all_replay_sources() -> List<(str, String)> {
@@ -1384,6 +1470,75 @@ pub fn run_replay_worlds() {
     if let (dir, builds) = child_builds(all_replay_sources()) {
         exercise_worlds(dir, builds)
     }
+}
+
+// A host of the WASM build `name` as the provider "ridge", recording or replaying, with a 50 ms
+// budget for each stage and fuel for hours, so the epoch deadline stops a spinning stage.
+fn wasm_host(world: World, dir: String, builds: Builds, wasm: String, name: str, replays: bool) -> PluginHost {
+    var settings = wasm_fixture(dir, builds, wasm, name)
+    settings.terrain_inputs = true
+    settings.replays = replays
+    settings.budgets.worldgen_ms = 50
+    settings.wasm = some(WasmConfig { allow_download: true, limits: WasmLimits { fuel_per_ms: 1000000000000 } })
+    var h = PluginHost.before_packs(settings)
+    h.bind_registries(world.regs)
+    var dimensions = List<(u64, String)>()
+    for d in 0u32..3u32 {
+        dimensions.push((AbiHandle.make(HANDLE_WORLD, d, 1).raw, "example:world_{d}"))
+    }
+    var tape = LiveInputs {}
+    h.publish_services(Snapshot { worlds: dimensions }, mut tape)
+    if h.load_order != ["ridge"] {
+        panic("the WASM provider didn't load: {h.take_notices()}")
+    }
+    return h
+}
+
+// The spinning WASM provider at `row(0)` of world 2 on three chunk workers, where the epoch
+// deadline stops each of the three stages, recorded, then replayed: the replay calls no provider,
+// so stops nothing, and makes the same chunks, with the same faults and notices at the same
+// ticks (CAL-1696).
+fn deadline_replay(world: World, dir: String, builds: Builds, wasm: String) {
+    var live = wasm_host(world, "{dir}/record", builds, wasm, "ridge_spin", false)
+    let hook = live.terrain_hook(2, 3, world.type_id, world.setup.seed, -64, 384)!
+    let rec = record_waves(world, mut live, some(hook), "{dir}/record-chunks", 3, [row(0)], false, false)
+    let faults = live.plugins[0].guard.faults
+    live.shutdown()
+    var stopped = 0
+    for line in rec.seen.ticked {
+        if line.contains(" fault ridge ") { stopped += 1 }
+    }
+    assert(faults == 3 and stopped == 3, "the deadline stopped {faults} stages, with {stopped} faults said: {rec.seen.ticked}")
+
+    var replay = wasm_host(world, "{dir}/replay", builds, wasm, "ridge_spin", true)
+    let ids = replay.replay_terrain(2, 3, world.type_id, world.setup.seed, -64, 384)
+    assert(ids == some([String("ridge")]), "the replay selected {ids}")
+    let back = replay_log(world, rec.log, mut replay, ids, row(0))
+    matches(rec, back, row(0), "deadline-stopped WASM stages")
+    assert(replay.plugins[0].guard.faults == faults and replay.plugins[0].enabled, "the replay's faults differ: {replay.plugins[0].guard.faults}")
+    assert(replay.settle_terrain(skip_empty: true).is_empty(), "the replay called its provider")
+    replay.shutdown()
+    for p in row(0) {
+        assert(back.terrain.contains("{p.x} {p.z} vanilla"), "a stopped stage's chunk {p.x} wasn't the generator's own: {back.terrain}")
+        let chunk = back.chunks.find(key(p.x, p.z)) else panic("no chunk {p.x} replayed")
+        assert(chunk.block(0, 304, 0) == 0, "a stopped stage kept its writes at {p.x}")
+    }
+}
+
+/// A WASM terrain provider's stages the epoch deadline stopped, recorded and replayed
+/// (CAL-1696), on the WASM builds of the chunk worker tests.
+pub fn run_replay_wasm() {
+    if not in_child() {
+        run_child("plugin_terrain_replay_wasm", "plugin_terrain_jobs")
+        return
+    }
+    let (dir, builds) = child_builds([]) else return
+    let wasm = wasm_builds(dir, builds) else {
+        assert(variable("CI") == none, "CI runs the WASM terrain providers, but there's no wasm-ld and no CALCITE_TERRAIN_WASM")
+        println("no wasm-ld, so the WASM terrain providers are skipped")
+        return
+    }
+    deadline_replay(make_world_only(), dir, builds, wasm)
 }
 
 pub fn run_replay_withdrawn(workers: i32) {

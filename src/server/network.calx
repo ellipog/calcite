@@ -4698,6 +4698,11 @@ pub struct Network {
     // (CAL-556).
     preparing_total: i32 = 0
     levels_ready: bool = true
+    // Replaying, whether the last tick handed over began with the levels prepared, so was the
+    // server loop's, not a preparation step's; and whether the input just handed over was that
+    // loop's sweep, after which the loop hands on what the plugin host has to say (CAL-1696).
+    loop_tick: bool = false
+    loop_swept: bool = false
     // Whether a new world's spawn is chosen as the server starts, `setInitialSpawn`, which the
     // log says (CAL-556).
     choosing_spawn: bool = false
@@ -7766,6 +7771,14 @@ impl Network {
                 self.levels[d].replay_terrain(selected)
             }
         }
+        // Terrain providers' records hold plugins' block states by number, so the recording
+        // keeps how they were numbered, and a replay that numbers them otherwise stops here
+        // (CAL-1696).
+        var numbering: List<u8>? = none
+        if let driver = self.driver {
+            if self.link.replaying() or driver.host.records_terrain() { numbering = some(driver.host.block_numbering()) }
+        }
+        if let n = numbering { self.link.block_numbering(n) }
         // `MinecraftServer.createLevels` (CAL-1541): a debug world opens frozen on every load,
         // whether or not it has already been initialized.
         if not self.world.dims.is_empty() and self.world.dims[0].debug {
@@ -7990,8 +8003,22 @@ impl Network {
             return false
         }
         self.replay_starts()
+        self.loop_swept = false
         self.given(input)
+        // Terrain a lookup made, which took no record, stops it there (CAL-1696).
+        for d in 0..self.levels.len() {
+            if let why = self.levels[d].terrain_problem() {
+                self.link.diverged(why)
+            }
+        }
         return true
+    }
+
+    /// Replaying, whether the input `replay_step` just handed over was a sweep of the server's
+    /// loop, after which the loop hands on what the plugin host has to say, as it did as it was
+    /// recorded (CAL-1696). A preparation step's sweep isn't.
+    pub fn swept_in_loop(self) -> bool {
+        return self.loop_swept
     }
 
     // What the server's loop, or a main-thread pass in its tick, handed it as it ran, handed
@@ -8002,13 +8029,17 @@ impl Network {
             Input.Event(e, now) => _ = self.handle(e, now),
             Input.Tick(now) => {
                 let t0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
+                self.loop_tick = self.levels_ready
                 self.tick(now)
                 if self.profiler.active and self.levels_ready {
                     let t1 = self.profiler.clock_ns()
                     _ = self.profiler.end_tick(if t1 >= t0 { t1 - t0 } else { 0 })
                 }
             },
-            Input.Sweep(now) => self.sweep(now),
+            Input.Sweep(now) => {
+                self.sweep(now)
+                self.loop_swept = self.loop_tick
+            },
             Input.Clock(t) => self.set_clock(t),
             Input.Command(line) => self.command(line),
             Input.Rcon(line) => self.rcon(line),
