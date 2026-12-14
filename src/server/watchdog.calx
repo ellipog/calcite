@@ -5,13 +5,10 @@
 module server.watchdog
 
 import java.text.{format_fixed}
-import server.chunk_jobs.{GenDiag, GenSeqDiag}
 import server.crash.{CrashReport, ReportKind, ServerNow, crash_file, system_details}
 import server.i18n.{log_watchdog_stop}
 import server.log.{Level, Log, Look}
-import std.net.{Conn, Event, Net}
 import std.process.{exit}
-import std.text.utf8.{decode_lossy}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 
@@ -25,171 +22,8 @@ pub enum Watch {
     Next(u64, f32)
     /// What the crash report says of the server now (CAL-958, CAL-1131).
     Details(ServerNow)
-    /// Each started dimension's generator, asked what it's working on only as a report is
-    /// written, and told again whenever the number of them changes (CAL-1958).
-    Probes(List<(String, GenDiag)>)
     /// The server's stopping, so the watchdog ends, as vanilla's does once it isn't running.
     Stop
-}
-
-/// How long the watchdog and the hang guard's responder wait for the dimensions' generators to say
-/// what they're working on, all of them together (CAL-1958).
-pub const GEN_DIAG_MS: u64 = 250
-
-/// Each started dimension's generator, asked what it's working on, all at once, and waited for
-/// together, so three dimensions take no longer than one (CAL-1958).
-pub struct GenAsks {
-    names: List<String>
-    replies: List<Receiver<GenSeqDiag>>
-    began: Instant
-    timeout_ns: u64
-    at: usize = 0
-}
-
-impl GenAsks {
-    /// Asks each of `probes` now, and waits for them together up to `timeout_ms`.
-    pub fn new(probes: List<(String, GenDiag)>, timeout_ms: u64) -> GenAsks {
-        var names = List<String>()
-        var replies = List<Receiver<GenSeqDiag>>()
-        for (dim, probe) in probes {
-            names.push(dim.copy())
-            replies.push(probe.ask())
-        }
-        return GenAsks { names: names, replies: replies, began: unsafe { Instant.now() }, timeout_ns: timeout_ms * 1000000 }
-    }
-
-    /// The next dimension, in order, and what its generator said, or why it said nothing: its
-    /// thread has ended, or it didn't answer in time. None once each has been given.
-    pub fn next(mut self) -> (String, String)? {
-        if self.at >= self.names.len() {
-            return none
-        }
-        let i = self.at
-        self.at += 1
-        let spent = unsafe { Instant.now() }.nanos_since(self.began)
-        let left = if spent < self.timeout_ns { self.timeout_ns - spent } else { 0 }
-        let said = match unsafe { self.replies[i].wait_for(left) } {
-            some(d) => gen_said(d),
-            none => {
-                // Nothing came: either the time ran out, or its thread dropped the question,
-                // which ends the wait at once.
-                if unsafe { Instant.now() }.nanos_since(self.began) < self.timeout_ns {
-                    String("its thread has ended")
-                } else {
-                    "no answer in {self.timeout_ns / 1000000} ms"
-                }
-            },
-        }
-        return some((self.names[i].copy(), said))
-    }
-}
-
-/// What a dimension's generator said it's working on, as the reports give it.
-fn gen_said(d: GenSeqDiag) -> String {
-    if not d.has_oldest {
-        return "oldest=none, asked={d.asked_len}"
-    }
-    return "oldest=(chunk=({d.chunk_x}, {d.chunk_z}), age={d.age_ms}ms), asked={d.asked_len}"
-}
-
-/// What the server thread tells the hang guard's responder: each started dimension's generator,
-/// again whenever the number of them changes, and that the server's stopping (CAL-1958).
-pub enum HangDiagCmd {
-    Probes(List<(String, GenDiag)>)
-    Stop
-}
-
-/// The hang guard's responder (CAL-1958): on the channel a supervisor started the server with,
-/// `-Dcalcite.hangDiag=FD`, it answers each `probe N` line, off the server thread, which is the one
-/// that may be stuck. Each dimension's generator is asked at once, and as each answers, or once
-/// `GEN_DIAG_MS` is up, a line `gen N` says what it's working on, then `end N` says that's all.
-/// It waits in its poll till then. The channel's socket is never closed here: a hot restart hands
-/// it on to the next process.
-pub struct HangResponder {
-    pub channel: i64
-    pub cmds: Receiver<HangDiagCmd>
-}
-
-impl Task for HangResponder {
-    fn run(own self) {
-        thread_name("Hang diag")
-        let HangResponder { channel: channel, cmds: rx } = self
-        var cmds = rx
-        let net = match Net.new() {
-            ok(n) => n,
-            err(_) => return,
-        }
-        let conn = match net.adopt(channel) {
-            ok(c) => c,
-            err(_) => {
-                net.free()
-                return
-            },
-        }
-        var probes = List<(String, GenDiag)>()
-        var buf = List<u8>()
-        var events = List<Event>()
-        loop {
-            // What the server told it, before each probe is answered with it.
-            while let cmd = cmds.next() {
-                match cmd {
-                    HangDiagCmd.Probes(p) => probes = p,
-                    HangDiagCmd.Stop => return,
-                }
-            }
-            var gone = false
-            for e in events {
-                match e {
-                    Event.Received(c) => {
-                        if c == conn {
-                            _ = net.read(conn, mut buf)
-                        }
-                    },
-                    Event.Closed(c) => {
-                        if c == conn {
-                            gone = true
-                        }
-                    },
-                    _ => {},
-                }
-            }
-            loop {
-                var end: usize? = none
-                for i in 0..buf.len() {
-                    if buf[i] == 10 {
-                        end = some(i)
-                        break
-                    }
-                }
-                let at = end else break
-                let line = decode_lossy(buf, 0, at)
-                buf = buf[at + 1..]
-                if line.starts_with("probe ") {
-                    answer(net, conn, line[6..], probes)
-                }
-            }
-            // Only probes come on it: more than a line's worth short of an end is let go.
-            if buf.len() > 256 {
-                buf.clear()
-            }
-            // The supervisor's gone, so no probe will come.
-            if gone {
-                return
-            }
-            net.poll(1000, mut events)
-        }
-    }
-}
-
-// Answers the probe `id`: a line for each of `probes` as its generator answers, then the end.
-fn answer(net: Net, conn: Conn, id: String, probes: List<(String, GenDiag)>) {
-    var asks = GenAsks.new(probes, GEN_DIAG_MS)
-    while let (dim, said) = asks.next() {
-        net.write(conn, "gen {id}\u{1F}{dim}\u{1F}{said}\n".to_bytes())
-        net.flush()
-    }
-    net.write(conn, "end {id}\n".to_bytes())
-    net.flush()
 }
 
 /// The watchdog, as `initServer` starts it where `max-tick-time` is more than 0.
@@ -217,7 +51,6 @@ impl Task for Watchdog {
         var next = unsafe { Instant.now() }.nanos_since(self.start)
         var ms_per_tick = 50.0f32
         var server = ServerNow()
-        var probes = List<(String, GenDiag)>()
         loop {
             while let m = watch.next() {
                 match m {
@@ -226,7 +59,6 @@ impl Task for Watchdog {
                         ms_per_tick = ms
                     },
                     Watch.Details(d) => server = d,
-                    Watch.Probes(p) => probes = p,
                     Watch.Stop => return,
                 }
             }
@@ -238,14 +70,6 @@ impl Task for Watchdog {
                     report.system_detail(k.copy(), v.copy())
                 }
                 report.add_category(String("Performance stats"), [(String("Random tick rate"), server.tick_speed.copy())])
-                var asks = GenAsks.new(probes, GEN_DIAG_MS)
-                var gen_details = List<(String, String)>()
-                while let line = asks.next() {
-                    gen_details.push(line)
-                }
-                if not gen_details.is_empty() {
-                    report.add_category(String("Chunk generator"), gen_details)
-                }
                 crash(mut out, report, now - next, ms_per_tick)
             }
             let wait = if next + max > now { next + max - now } else { 1000000 }
@@ -257,7 +81,6 @@ impl Task for Watchdog {
                         ms_per_tick = ms
                     },
                     Watch.Details(d) => server = d,
-                    Watch.Probes(p) => probes = p,
                     Watch.Stop => return,
                 },
                 none => {

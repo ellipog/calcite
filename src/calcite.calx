@@ -111,7 +111,7 @@ import server.contain.{ContainTest}
 import server.crash.{CrashReport, ReportKind, crash_file, culprit_of, frames_in}
 import server.quarantine.{QUARANTINE_FILE, Quarantine}
 import server.supervisor.{supervise, supervises}
-import server.watchdog.{HangDiagCmd, HangResponder, Watch, Watchdog}
+import server.watchdog.{Watch, Watchdog}
 import server.text_filter.{TextFilter, from_config as text_filter_of}
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
@@ -3196,22 +3196,6 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         watching = some(watch.sender())
         _ = unsafe { Thread.spawn(Watchdog { max_ms: props.max_tick_time, start: start, watch: watch, out: out.share(), before_players: before_players, after_players: after_players, processors: processors() }) }
     }
-    // The supervisor's hang guard asks, on a channel of its own, what the chunk generators are
-    // working on before it kills a hung server, and a thread off the server's answers (CAL-1958).
-    // A hot restart's program starts it once the old server's gone, as it reads the console then:
-    // till then the old server answers on the same channel.
-    var hang_diag: Sender<HangDiagCmd>? = none
-    var responder: HangResponder? = none
-    if restarter.hang_diag >= 0 {
-        let cmds = Receiver<HangDiagCmd>()
-        hang_diag = some(cmds.sender())
-        let r = HangResponder { channel: restarter.hang_diag, cmds: cmds }
-        if handoff_flag == none {
-            _ = unsafe { Thread.spawn(r) }
-        } else {
-            responder = some(r)
-        }
-    }
     let bar = out.dashboard()
     var jobs: Receiver<Job>? = none
     if let m = management.take() {
@@ -3233,7 +3217,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
     var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale))
     var cold_exec = false
-    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, hang_diag, responder, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
+    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
     if let d = mut network.driver { d.host.shutdown() }
     network.clear_plugin_players()
     plugin_notices(mut network, mut out)
@@ -3487,7 +3471,7 @@ const DRAIN_NS: u64 = 3000000000
 // for the bar and the benchmark alone: nothing the server does depends on them. With
 // `--rng-tape FILE`, what the levels' randoms drew is written to the file as it ends (D312), and
 // with `--entity-trace FILE`, each mob's state as each of its ticks was done (CAL-159).
-fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, hang_diag_in: own Sender<HangDiagCmd>?, responder_in: own HangResponder?, restarter: mut Restarter, updater: mut Updater?, update_exe: String, auto_update_when: String, cold_exec: mut bool, out: mut Log) {
+fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, restarter: mut Restarter, updater: mut Updater?, update_exe: String, auto_update_when: String, cold_exec: mut bool, out: mut Log) {
     var console = typed
     var rpc_jobs = jobs
     var bar = dashboard
@@ -3514,9 +3498,6 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
     // Where the watchdog's told the next tick's time, and when it's next told the server's
     // details (CAL-507).
     var watch = watchdog
-    var hang_diag = hang_diag_in
-    var responder = responder_in
-    var diag_probes_sent: usize = 0
     var next_details: u64 = 0
     // With `rig-unpaced`, whether the last tick's next was due as soon as the gate opened, so the
     // tick it starts is on time, its next a tick's time after it (CAL-1229).
@@ -3528,10 +3509,6 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             if let w = watch.take() {
                 var s = w
                 s.send(Watch.Stop)
-            }
-            if let hd = hang_diag.take() {
-                var h = hd
-                h.send(HangDiagCmd.Stop)
             }
             restarter.stopping(net)
         }
@@ -3559,10 +3536,6 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         let handed_input = restarter.probation(mut out)
         if restarter.parent_released() {
             if let d = mut network.driver { d.host.release_services() }
-            // And answers the hang guard itself (CAL-1958).
-            if let r = responder.take() {
-                _ = unsafe { Thread.spawn(r) }
-            }
         }
         // Once the old server's gone, a hot restart's program reads the console itself.
         if let setting = restarter.console_to_start() {
@@ -3878,30 +3851,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     s.send(Watch.Next(next, f32.nearest(network.tick_nanos()) / 1000000.0f32))
                     if now >= next_details {
                         s.send(Watch.Details(network.watchdog_details()))
+                        next_details = now + 1000000000
                     }
                     watch = some(s)
-                }
-                // Once a second, what asks each started dimension's generator what it's working
-                // on, told to the watchdog and the hang guard's responder only when the number of
-                // them changed, as a dimension's generator starts (CAL-1958).
-                if now >= next_details {
-                    if watch != none or hang_diag != none {
-                        let diags = network.gen_diags()
-                        if diags.len() != diag_probes_sent {
-                            diag_probes_sent = diags.len()
-                            if let w = watch.take() {
-                                var s = w
-                                s.send(Watch.Probes(diags.copy()))
-                                watch = some(s)
-                            }
-                            if let hd = hang_diag.take() {
-                                var h = hd
-                                h.send(HangDiagCmd.Probes(diags))
-                                hang_diag = some(h)
-                            }
-                        }
-                    }
-                    next_details = now + 1000000000
                 }
                 network.tick(now)
                 network.sweep(now)
