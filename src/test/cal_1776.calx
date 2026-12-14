@@ -2,19 +2,22 @@
 /// 1. `FillRow`, `fill_read_block`, `fill_touch_neighbours_6`, `fill_set_block`, and
 ///    `fill_block_set` low-level parity (including full `Level` audit of sent blocks,
 ///    `changed_blocks`, broadcast sets, `asked_chunks` slots, `UNKNOWN` tickets, light asks,
-///    unsaved chunks, and POIs).
-/// 2. Production `Network.fill_command` navigation gate parity (B1): navigating mob hit twice in
+///    unsaved chunks, and POIs), plus chunk-edge (`lx == 15`) neighbor `UNKNOWN`-ticket parity.
+/// 2. Production `Network.fill_command` navigation gate parity: navigating mob hit twice in
 ///    one fill, out-of-range navigating mob, and delayed mob, comparing path nodes,
 ///    `last_recompute`, `delayed`, `path_types`, and mob RNG seed.
-/// 3. Pending `sent_seen < sent_total` cursor parity at fill start (review item #2).
+/// 3. Pending `sent_seen < sent_total` cursor parity at fill start.
 /// 4. Production `Network.fill_command` parity across `destroy`, block entities + NBT, POIs,
-///    `keep`, `hollow`, `outline`, `strict`, `replace <filter>`, unloaded neighbour chunks
-///    (`ensure_neighbour_chunks` + row reset), and a section Y-boundary crossing.
+///    `keep`, `hollow`, `outline`, `strict`, `replace <filter>`, a section Y-boundary crossing,
+///    and mid-fill chunk loads through both `ensure_neighbour_chunks` (`read_now` at the loaded
+///    area edge) and the placement loop (`read_now` across an unloaded gap between loaded corners).
 /// 5. Production `Network.fill_command` invoked from a `minecraft:entity_hurt_player` advancement
 ///    reward function during a live TNT explosion (`exp_cache.valid == true`), verifying filled
 ///    area, advancement grant, crater blocks, and client packets.
-/// 6. Navigation sphere boundary (`+1`/`-1`) and same-shape swap (`stone` -> `dirt`) gate parity,
-///    plus chunk-edge (`lx == 15`) neighbor `UNKNOWN`-ticket parity in test 1.
+/// 6. Navigation sphere boundary (`+1`/`-1`) and same-shape swap (`stone` -> `dirt`) gate parity.
+/// 7. Post-recompute `nav_spheres` refresh parity: a single fill whose first hit expands a mob's
+///    recompute sphere and whose later block hits only the expanded sphere (and a third block after
+///    `delayed=true` skips further `renavigate_changed` calls).
 module test.cal_1776
 
 import nbt.snbt.{parse}
@@ -333,7 +336,7 @@ fn test_fill_navigation_gate_b1(v: Vanilla, rsa: RsaKey) {
 
     stopped(mut ref_r)
     stopped(mut opt_r)
-    println("ok 2 fill navigation gate B1 parity (hit twice, out of range, delayed)")
+    println("ok 2 fill navigation gate parity (hit twice, out of range, delayed)")
 }
 
 fn test_fill_pending_sent_cursor_item2(v: Vanilla, rsa: RsaKey) {
@@ -398,7 +401,7 @@ fn test_fill_pending_sent_cursor_item2(v: Vanilla, rsa: RsaKey) {
 
     stopped(mut ref_r)
     stopped(mut opt_r)
-    println("ok 3 fill pending sent_seen cursor parity (item #2)")
+    println("ok 3 fill pending sent_seen cursor parity")
 }
 
 fn test_fill_modes_and_level_audit_item6(v: Vanilla, rsa: RsaKey) {
@@ -429,8 +432,6 @@ fn test_fill_modes_and_level_audit_item6(v: Vanilla, rsa: RsaKey) {
         ChunkPos { x: 0, z: 0 },
         ChunkPos { x: 1, z: 0 },
         ChunkPos { x: 0, z: 1 },
-        ChunkPos { x: 8, z: 0 },
-        ChunkPos { x: 9, z: 0 },
     ] {
         poi_chunks.push(p)
     }
@@ -454,8 +455,6 @@ fn test_fill_modes_and_level_audit_item6(v: Vanilla, rsa: RsaKey) {
         "fill 0 -58 0 3 -58 3 minecraft:redstone_block strict",
         // 8. replace <filter> mode.
         "fill 0 -60 0 4 -60 4 minecraft:dirt replace minecraft:stone",
-        // 9. Unloaded neighbour chunks (forces ensure_neighbour_chunks + read_now + row reset).
-        "fill 128 -60 0 148 -60 2 minecraft:stone",
     ]
 
     for cmd in cmds {
@@ -464,12 +463,76 @@ fn test_fill_modes_and_level_audit_item6(v: Vanilla, rsa: RsaKey) {
         let r = answer(mut ref_r, cmd)
         let o = answer(mut opt_r, cmd)
         assert(r == o, "cmd '{cmd}' output mismatch: ref={r} opt={o}")
+        assert(r.contains("Successfully filled"), "cmd '{cmd}' must succeed: {r}")
         let ar = ref_r.server.level_fill_audit_for_test(0, poi_chunks.copy())
         let ao = opt_r.server.level_fill_audit_for_test(0, poi_chunks.copy())
         assert(ar == ao, "cmd '{cmd}' level audit mismatch:\nref={ar}\nopt={ao}")
     }
 
-    // Verify block states across both the main test region and the unloaded-neighbour region.
+    // 9a. Loaded-area edge fill: both corners live in the outermost loaded chunk `(edge_cx, 0)`
+    //     while `(edge_cx + 1, 0)` is unloaded, forcing `ensure_neighbour_chunks` -> `read_now`
+    //     and `row.valid = false`.
+    var edge_cx = -1
+    for cx in 0..20 {
+        let full_r = ref_r.server.chunk_full_for_test(0, cx, 0)
+        let full_o = opt_r.server.chunk_full_for_test(0, cx, 0)
+        assert(full_r == full_o, "initial full mismatch at chunk ({cx},0): ref={full_r} opt={full_o}")
+        if full_o and not opt_r.server.chunk_full_for_test(0, cx + 1, 0) {
+            edge_cx = cx
+            break
+        }
+    }
+    assert(edge_cx >= 0, "expected to find loaded-area edge chunk along +x")
+    assert(not ref_r.server.chunk_full_for_test(0, edge_cx + 1, 0), "ref edge+1 chunk must start unloaded")
+    poi_chunks.push(ChunkPos { x: edge_cx, z: 0 })
+    poi_chunks.push(ChunkPos { x: edge_cx + 1, z: 0 })
+
+    let edge_cmd = "fill {edge_cx * 16 + 14} -60 0 {edge_cx * 16 + 15} -60 2 minecraft:stone"
+    ref_r.server.park_level_light_for_test(0, true)
+    opt_r.server.park_level_light_for_test(0, true)
+    let edge_r = answer(mut ref_r, edge_cmd.copy())
+    let edge_o = answer(mut opt_r, edge_cmd.copy())
+    assert(edge_r == edge_o, "edge cmd '{edge_cmd}' output mismatch: ref={edge_r} opt={edge_o}")
+    assert(edge_r.contains("Successfully filled 6 block(s)"), "edge cmd '{edge_cmd}' must fill 6 blocks: {edge_r}")
+    assert(opt_r.server.chunk_full_for_test(0, edge_cx + 1, 0), "edge fill must load neighbour chunk ({edge_cx + 1},0) via read_now")
+    assert(ref_r.server.chunk_full_for_test(0, edge_cx + 1, 0), "ref edge fill must load neighbour chunk ({edge_cx + 1},0)")
+    let edge_ar = ref_r.server.level_fill_audit_for_test(0, poi_chunks.copy())
+    let edge_ao = opt_r.server.level_fill_audit_for_test(0, poi_chunks.copy())
+    assert(edge_ar == edge_ao, "edge cmd '{edge_cmd}' level audit mismatch:\nref={edge_ar}\nopt={edge_ao}")
+
+    // 9b. Unloaded gap between loaded corners: force-load `(far_cx, 0)` leaving `(edge_cx + 2, 0)`
+    //     unloaded, then run a `strict` fill across the gap (`flags & 16 != 0` skips
+    //     `ensure_neighbour_chunks`) so the placement-loop `read_now` + `row.valid = false` fires.
+    let far_cx = edge_cx + 6
+    let fl_cmd = "forceload add {far_cx * 16} 0"
+    let fl_r = answer(mut ref_r, fl_cmd.copy())
+    let fl_o = answer(mut opt_r, fl_cmd.copy())
+    assert(fl_r == fl_o, "forceload output mismatch: ref={fl_r} opt={fl_o}")
+    ref_r.tick()
+    opt_r.tick()
+    ref_r.settle()
+    opt_r.settle()
+    assert(opt_r.server.chunk_full_for_test(0, far_cx, 0), "far chunk ({far_cx},0) must be loaded")
+    assert(not opt_r.server.chunk_full_for_test(0, edge_cx + 2, 0), "gap chunk ({edge_cx + 2},0) must start unloaded")
+    assert(not ref_r.server.chunk_full_for_test(0, edge_cx + 2, 0), "ref gap chunk ({edge_cx + 2},0) must start unloaded")
+    for cx in edge_cx + 2..far_cx + 1 {
+        poi_chunks.push(ChunkPos { x: cx, z: 0 })
+    }
+
+    let gap_cmd = "fill {edge_cx * 16 + 15} -60 0 {far_cx * 16} -60 0 minecraft:stone strict"
+    ref_r.server.park_level_light_for_test(0, true)
+    opt_r.server.park_level_light_for_test(0, true)
+    let gap_r = answer(mut ref_r, gap_cmd.copy())
+    let gap_o = answer(mut opt_r, gap_cmd.copy())
+    assert(gap_r == gap_o, "gap cmd '{gap_cmd}' output mismatch: ref={gap_r} opt={gap_o}")
+    assert(gap_r.contains("Successfully filled"), "gap cmd '{gap_cmd}' must succeed: {gap_r}")
+    assert(opt_r.server.chunk_full_for_test(0, edge_cx + 2, 0), "gap fill must load ({edge_cx + 2},0) via placement-loop read_now")
+    assert(ref_r.server.chunk_full_for_test(0, edge_cx + 2, 0), "ref gap fill must load ({edge_cx + 2},0)")
+    let gap_ar = ref_r.server.level_fill_audit_for_test(0, poi_chunks.copy())
+    let gap_ao = opt_r.server.level_fill_audit_for_test(0, poi_chunks.copy())
+    assert(gap_ar == gap_ao, "gap cmd '{gap_cmd}' level audit mismatch:\nref={gap_ar}\nopt={gap_ao}")
+
+    // Verify block states across both the main test region and the mid-fill loaded edge/gap span.
     for z in -1..11 {
         for y in -61..-45 {
             for x in -1..11 {
@@ -478,14 +541,14 @@ fn test_fill_modes_and_level_audit_item6(v: Vanilla, rsa: RsaKey) {
         }
     }
     for z in -1..4 {
-        for x in 127..150 {
-            assert(ref_r.server.block_state_for_test(0, x, -60, z) == opt_r.server.block_state_for_test(0, x, -60, z), "far state mismatch at ({x},-60,{z})")
+        for x in edge_cx * 16 + 13..far_cx * 16 + 2 {
+            assert(ref_r.server.block_state_for_test(0, x, -60, z) == opt_r.server.block_state_for_test(0, x, -60, z), "edge/gap state mismatch at ({x},-60,{z})")
         }
     }
 
     stopped(mut ref_r)
     stopped(mut opt_r)
-    println("ok 4 fill modes, block entities, POIs, section Y-boundary, unloaded chunks, full Level audit")
+    println("ok 4 fill modes, block entities, POIs, section Y-boundary, mid-fill edge & gap chunk loads, full Level audit")
 }
 
 fn vanilla_with_hurt_fill(base: Vanilla) -> Vanilla {
@@ -659,7 +722,67 @@ fn test_fill_nav_sphere_edge_and_same_shape_item3(v: Vanilla, rsa: RsaKey) {
 
     stopped(mut ref_r)
     stopped(mut opt_r)
-    println("ok 6 fill nav sphere-edge (+1/-1) and same-shape filter parity (items #2 & #3)")
+    println("ok 6 fill nav sphere-edge (+1/-1) and same-shape filter parity")
+}
+
+fn test_fill_nav_spheres_after_recompute(v: Vanilla, rsa: RsaKey) {
+    let (r_ref, _) = one_player(v, rsa, String("cal1776-recomp-ref"), String("Tester"))
+    let (r_opt, _) = one_player(v, rsa, String("cal1776-recomp-opt"), String("Tester"))
+    var ref_r = r_ref
+    var opt_r = r_opt
+    ref_r.server.set_fill_unoptimized_for_test(true)
+    opt_r.server.set_fill_unoptimized_for_test(false)
+
+    // Flat floor and 2-high wall at x=2 covering z=-8..-1 and z=1..4 with an open doorway at
+    // (2,-60..-59,0) (capped at y=-58) and a detour opening at z>=5.
+    for cmd in [
+        "gamerule spawn_mobs false",
+        "fill -5 -61 -10 10 -61 10 minecraft:stone",
+        "fill -5 -60 -10 10 -57 10 minecraft:air",
+        "fill 2 -60 -8 2 -59 -1 minecraft:stone",
+        "fill 2 -60 1 2 -59 4 minecraft:stone",
+        "setblock 2 -58 0 minecraft:stone",
+        "summon minecraft:zombie 0 -60 0 \{NoAI:1b,PersistenceRequired:1b\}",
+    ] {
+        _ = run_cmd(mut ref_r, cmd)
+        _ = run_cmd(mut opt_r, cmd)
+    }
+
+    let ref_ids = ref_r.server.mob_ids_for_test(0)
+    let opt_ids = opt_r.server.mob_ids_for_test(0)
+    assert(ref_ids.len() == 1 and opt_ids.len() == 1, "expected 1 mob")
+
+    ref_r.server.set_level_game_time_for_test(0, 100)
+    opt_r.server.set_level_game_time_for_test(0, 100)
+    // Initial 4-node straight path (0,-60,0)..(3,-60,0): left=4, r^2=16.0, midpoint (1.75,-60.0,0.25).
+    assert(ref_r.server.setup_mob_nav_for_test(0, ref_ids[0], 4.0, -60.0, 0.0, 0, false), "ref initial path")
+    assert(opt_r.server.setup_mob_nav_for_test(0, opt_ids[0], 4.0, -60.0, 0.0, 0, false), "opt initial path")
+    let init_opt = opt_r.server.nav_audit_for_test(0)
+    assert(init_opt.contains("nodes=(0,-60,0)(1,-60,0)(2,-60,0)(3,-60,0)|"), "unexpected initial path: {init_opt}")
+
+    // Single `keep` fill over z=0..6 places only (2,-60,0), (2,-60,5), and (2,-60,6):
+    // - (2,-60,0) (d^2=0.875 < 16.0) hits the initial sphere, seals the doorway, and recomputes a
+    //   detour path around z=5 (left>=11, r^2>=121.0, last=100, delayed=false).
+    // - (2,-60,5) (d^2=28.375) is strictly outside the old sphere (16.0) and strictly inside the
+    //   recomputed sphere (>=121.0), so hitting it mid-fill requires refreshing `nav_spheres` after
+    //   the recompute. It marks the mob `delayed=true` and empties `nav_spheres`.
+    // - (2,-60,6) (d^2=39.875 < 121.0) is skipped once `nav_spheres` drops the delayed mob.
+    opt_r.server.reset_fill_nav_calls_for_test()
+    let r = run_cmd(mut ref_r, "fill 2 -60 0 2 -60 6 minecraft:stone keep")
+    let o = run_cmd(mut opt_r, "fill 2 -60 0 2 -60 6 minecraft:stone keep")
+    assert(r == o, "post-recompute fill output mismatch: ref={r} opt={o}")
+    assert(r.contains("Successfully filled 3 block(s)"), "expected 3 air blocks filled: {r}")
+
+    let audit_r = ref_r.server.nav_audit_for_test(0)
+    let audit_o = opt_r.server.nav_audit_for_test(0)
+    assert(audit_r == audit_o, "post-recompute nav audit mismatch:\nref={audit_r}\nopt={audit_o}")
+    assert(audit_o.contains("last=100,delayed=true") and audit_o.contains("(2,-60,5)"), "expected recomputed detour around z=5 then delayed=true: {audit_o}")
+    let calls = opt_r.server.get_fill_nav_calls_for_test()
+    assert(calls == 2, "expected exactly 2 mid-fill renavigate_changed calls (initial hit + expanded-sphere hit, skipping z=6 after delayed=true), got {calls}")
+
+    stopped(mut ref_r)
+    stopped(mut opt_r)
+    println("ok 7 fill post-recompute nav_spheres refresh (expanded sphere hit + delayed drop)")
 }
 
 pub fn main() {
@@ -671,5 +794,6 @@ pub fn main() {
     test_fill_modes_and_level_audit_item6(v, rsa)
     test_fill_during_explosion_reward(v, rsa)
     test_fill_nav_sphere_edge_and_same_shape_item3(v, rsa)
+    test_fill_nav_spheres_after_recompute(v, rsa)
     println("ok")
 }
