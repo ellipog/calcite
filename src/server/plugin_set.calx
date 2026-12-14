@@ -1,0 +1,1231 @@
+/// The plugin set, `plugins/` and `plugins-data/` taken together, as `/upgrade` backs it up and
+/// `/update rollback` puts it back (CAL-1732).
+///
+/// **Snapshot.** `snapshot` copies both folders into a new backup folder, reads each copy back
+/// and checks its SHA-256, then writes `plugin-set.txt`, the list of what it holds with each
+/// file's SHA-256 and size, and only then gives the folder its name. A folder without that list
+/// is never used. The folders it copies are only read, so a failure leaves them as they were.
+///
+/// **Install.** `install` takes releases the way a verified selection hands them over, each an ID,
+/// a literal version, the expected SHA-256 and the bytes, and refuses any whose bytes aren't that
+/// SHA-256 or whose plugin.toml says another ID or version, before it changes anything. It takes
+/// a snapshot first and records it as the rollback point, then writes each bundle beside its
+/// place, checks it, and moves it in. A failure part way puts back every file it changed from the
+/// snapshot, and the rollback point from before. A process killed part way leaves the new
+/// rollback point, so `/update rollback` puts the set from before back.
+///
+/// **Rollback.** `mark_restore` only records that the rollback point goes back at the next boot.
+/// `apply_pending` does it at boot, before any plugin loads, on a start no old server can take
+/// back (`restore_at_boot` leaves it waiting on a hot restart's new process): it copies what's there now into `backups/plugins-replaced-<time>/`
+/// and checks that copy, stages both folders from the snapshot beside their places and checks
+/// them, then swaps both in. Plugin data written after the snapshot isn't merged: it's in the
+/// `plugins-replaced` folder. A failure undoes the swaps, and a crash part way is finished or
+/// undone at the next boot from what the pending record says.
+module server.plugin_set
+
+import plugin.bundle.{BUNDLE_EXT, Kind as ArtifactKind, ReadError, discover, may_have_plugins, read_bundle_bytes}
+import plugin.directory_review.{submission}
+import plugin.manifest.{Manifest, id_problem}
+import server.i18n.{
+    Locale, plugin_set_bad_id, plugin_set_bad_name, plugin_set_bundle_unreadable, plugin_set_copy_failed,
+    plugin_set_damaged, plugin_set_exists, plugin_set_from_folder, plugin_set_injected, plugin_set_mismatch,
+    plugin_set_move_failed, plugin_set_remove_failed, plugin_set_twice, plugin_set_wrong_id, plugin_set_wrong_sha256,
+    plugin_set_wrong_version, plugin_set_write_failed,
+}
+import std.bytes.{hex}
+import std.fs.{FsError, Kind, create_new, is_dir, is_file, kind, list, make_dir, make_dir_all, make_link, read, read_link, read_text, remove_dir_all, remove_file, rename_synced, write_parts}
+import std.hash.{sha256}
+import std.path
+import std.thread.{sleep}
+import std.time.{Timestamp}
+
+/// The folder backups go in, as the updater makes them, from the server's folder.
+pub const BACKUPS: str = "backups"
+/// The list a finished snapshot holds.
+pub const RECORD: str = "plugin-set.txt"
+/// The file in `BACKUPS` naming the snapshot `/update rollback` goes back to.
+pub const ROLLBACK_POINT: str = "plugin-rollback-point.txt"
+/// The file in `BACKUPS` saying a rollback goes in at the next boot, and how far it got.
+pub const RESTORE_PENDING: str = "plugin-restore-pending.txt"
+
+const RECORD_HEAD: str = "calcite plugin set 1"
+const PENDING_HEAD: str = "calcite plugin restore 1"
+const PLUGINS: str = "plugins"
+const DATA: str = "plugins-data"
+const ASIDE: str = ".rollback-old"
+const STAGED: str = ".rollback-new"
+
+/// Where a server's plugin set is.
+pub struct PluginPaths {
+    /// `plugins/`, from the server's folder.
+    pub plugins: String
+    /// `plugins-data/`, beside the world's folder.
+    pub data: String
+}
+
+impl PluginPaths {
+    /// The server's: `plugins/` and `plugins-data/` beside `world_dir`, where the saver writes it.
+    pub fn beside(world_dir: String, plugins: String = "plugins") -> PluginPaths {
+        let parent = path.parent_dir(world_dir.copy()) ?? String(".")
+        let base = if parent.is_empty() { String(".") } else { parent }
+        return PluginPaths { plugins: plugins.copy(), data: path.join(base, String(DATA)) }
+    }
+
+    /// Whether `plugins/` holds anything the loader would take for a plugin. Without one the
+    /// updater does as it did before plugins: no check, no plugin backup.
+    pub fn installed(self) -> bool {
+        return may_have_plugins(self.plugins.copy())
+    }
+
+    fn root(self, name: str) -> String {
+        return if name == PLUGINS { self.plugins.copy() } else { self.data.copy() }
+    }
+}
+
+// The step a test makes fail, to check what a failure there leaves: `fault` as a public function
+// takes it, a step's name such as `copy` or `swap-plugins`, and `:N` for the Nth time it runs
+// (the first without it), or empty for none.
+struct Run {
+    // Each step a test fails, and at which time that step is reached.
+    faults: List<(String, usize)> = List<(String, usize)>()
+    seen: List<(String, usize)> = List<(String, usize)>()
+}
+
+impl Run {
+    // `step`, `step:n` for its nth time, or several of those joined by `+`.
+    fn new(fault: String) -> Run {
+        var run = Run {}
+        for part in fault.split("+") {
+            if part.is_empty() {
+                continue
+            }
+            if let colon = part.find(":") {
+                let n = usize.parse(part[colon + 1..].copy()) ?? 1
+                run.faults.push((part[..colon].copy(), n))
+            } else {
+                run.faults.push((part.copy(), 1))
+            }
+        }
+        return run
+    }
+
+    fn hit(mut self, step: str) ! SetProblem {
+        var count: usize = 1
+        var found = false
+        var i: usize = 0
+        while i < self.seen.len() {
+            if self.seen[i].0 == step {
+                count = self.seen[i].1 + 1
+                self.seen[i] = (String(step), count)
+                found = true
+            }
+            i += 1
+        }
+        if not found {
+            self.seen.push((String(step), 1))
+        }
+        for f in self.faults {
+            if f.0 == step and f.1 == count {
+                fail SetProblem.Injected(String(step))
+            }
+        }
+    }
+}
+
+/// What went wrong with a plugin set.
+pub enum SetProblem {
+    /// Copying or reading a file: the path, and the system's words.
+    Copy(String, String)
+    /// A copy that reads back as other bytes than were written: the path.
+    Mismatch(String)
+    /// A backup without its list, or whose files aren't what its list says: the folder, and
+    /// what's wrong.
+    Damaged(String, String)
+    /// Something is already where a new folder goes: the path.
+    Exists(String)
+    /// Writing a file: the path, and the system's words.
+    Write(String, String)
+    /// Moving `from` to `to`: both, and the system's words.
+    Move(String, String, String)
+    /// Removing what a step made: the path, and the system's words.
+    Remove(String, String)
+    /// A name the list can't hold, with a tab or a line break in it: the path.
+    BadName(String)
+    /// A failure a test asked for at this step.
+    Injected(String)
+}
+
+impl SetProblem {
+    /// In `loc`, for the console and the log.
+    pub fn describe(self, loc: Locale) -> String {
+        return match self {
+            SetProblem.Copy(p, why) => plugin_set_copy_failed(loc, p.copy(), why.copy()),
+            SetProblem.Mismatch(p) => plugin_set_mismatch(loc, p.copy()),
+            SetProblem.Damaged(p, why) => plugin_set_damaged(loc, p.copy(), why.copy()),
+            SetProblem.Exists(p) => plugin_set_exists(loc, p.copy()),
+            SetProblem.Write(p, why) => plugin_set_write_failed(loc, p.copy(), why.copy()),
+            SetProblem.Move(a, b, why) => plugin_set_move_failed(loc, a.copy(), b.copy(), why.copy()),
+            SetProblem.Remove(p, why) => plugin_set_remove_failed(loc, p.copy(), why.copy()),
+            SetProblem.BadName(p) => plugin_set_bad_name(loc, p.copy()),
+            SetProblem.Injected(step) => plugin_set_injected(loc, step.copy()),
+        }
+    }
+}
+
+// One thing a snapshot holds: under `plugins` or `plugins-data`, its path inside with `/`
+// between names, and what it is.
+struct Item {
+    root: String
+    rel: String
+    kind: Kind
+    sha256: String = String()
+    size: u64 = 0
+    target: String = String()
+}
+
+// What a snapshot holds, as its list says.
+struct Record {
+    roots: List<String> = List<String>()
+    items: List<Item> = List<Item>()
+}
+
+/// A finished snapshot.
+pub struct Snapshot {
+    /// Its folder.
+    pub dir: String
+    /// How many files it holds, and their bytes.
+    pub files: usize
+    pub bytes: u64
+}
+
+fn now_seconds() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms / 1000
+}
+
+fn fs_words(e: FsError) -> String {
+    return "{e}"
+}
+
+// `rel`, `/` between its names, under `base`.
+fn under(base: String, rel: String) -> String {
+    var out = base.copy()
+    if rel.is_empty() {
+        return out
+    }
+    for part in rel.split("/") {
+        out = path.join(out, part.copy())
+    }
+    return out
+}
+
+fn read_checked(p: String) -> List<u8> ! SetProblem {
+    return match read(p.copy()) {
+        ok(b) => b,
+        err(e) => fail SetProblem.Copy(p.copy(), fs_words(e)),
+    }
+}
+
+// Writes `bytes` to `to` as a new file, synced, then reads it back: a copy is only ever taken as
+// one once its bytes read back the same.
+fn write_verified(to: String, bytes: List<u8>, run: mut Run) ! SetProblem {
+    try run.hit("copy")
+    if let p = path.parent_dir(to.copy()) {
+        if let err(e) = make_dir_all(p.copy()) {
+            fail SetProblem.Write(p.copy(), fs_words(e))
+        }
+    }
+    let file = match create_new(to.copy(), 0o644) {
+        ok(f) => f,
+        err(e) => fail SetProblem.Write(to.copy(), fs_words(e)),
+    }
+    if let err(e) = file.write_parts([(0u64, bytes.copy())], true) {
+        if let err(_) = file.close() {}
+        fail SetProblem.Write(to.copy(), fs_words(e))
+    }
+    if let err(e) = file.close() {
+        fail SetProblem.Write(to.copy(), fs_words(e))
+    }
+    try run.hit("verify")
+    let back = try read_checked(to.copy())
+    if hex(sha256(back)) != hex(sha256(bytes)) {
+        fail SetProblem.Mismatch(to.copy())
+    }
+}
+
+// Lists what's under `base` into `items`, as `root`, never following a link.
+fn gather(base: String, root: str, rel: String, items: mut List<Item>) ! SetProblem {
+    let here = under(base.copy(), rel.copy())
+    let names = match list(here.copy()) {
+        ok(n) => n,
+        err(e) => fail SetProblem.Copy(here.copy(), fs_words(e)),
+    }
+    for name in names {
+        if name.contains("\t") or name.contains("\n") or name.contains("\r") {
+            fail SetProblem.BadName(path.join(here.copy(), name.copy()))
+        }
+        let child_rel = if rel.is_empty() { name.copy() } else { "{rel}/{name}" }
+        let full = path.join(here.copy(), name.copy())
+        let k = match kind(full.copy()) {
+            ok(some(k)) => k,
+            ok(none) => continue,
+            err(e) => fail SetProblem.Copy(full.copy(), fs_words(e)),
+        }
+        match k {
+            Kind.Dir => {
+                items.push(Item { root: String(root), rel: child_rel.copy(), kind: Kind.Dir })
+                try gather(base.copy(), root, child_rel, mut items)
+            },
+            Kind.File => items.push(Item { root: String(root), rel: child_rel, kind: Kind.File }),
+            Kind.Link => {
+                let target = match read_link(full.copy()) {
+                    ok(some(l)) => l.target,
+                    ok(none) => continue,
+                    err(e) => fail SetProblem.Copy(full.copy(), fs_words(e)),
+                }
+                if target.contains("\t") or target.contains("\n") or target.contains("\r") {
+                    fail SetProblem.BadName(full.copy())
+                }
+                items.push(Item { root: String(root), rel: child_rel, kind: Kind.Link, target: target })
+            },
+            Kind.Other => {},
+        }
+    }
+}
+
+fn record_text(r: Record) -> String {
+    var out = "{RECORD_HEAD}\n"
+    for root in r.roots {
+        out = "{out}root\t{root}\n"
+    }
+    for it in r.items {
+        let line = match it.kind {
+            Kind.Dir => "dir\t{it.root}/{it.rel}",
+            Kind.File => "file\t{it.sha256}\t{it.size}\t{it.root}/{it.rel}",
+            Kind.Link => "link\t{it.root}/{it.rel}\t{it.target}",
+            Kind.Other => continue,
+        }
+        out = "{out}{line}\n"
+    }
+    return out
+}
+
+fn split_root(full: String) -> (String, String)? {
+    for root in [PLUGINS, DATA] {
+        let prefix = "{root}/"
+        if full.starts_with(prefix.copy()) and full.len() > prefix.len() {
+            return some((String(root), full[prefix.len()..].copy()))
+        }
+    }
+    return none
+}
+
+fn safe_rel(rel: String) -> bool {
+    for part in rel.split("/") {
+        if part.is_empty() or part == "." or part == ".." or part.contains("\\") or part.contains(":") {
+            return false
+        }
+    }
+    return true
+}
+
+fn parse_record(dir: String, text: String) -> Record ! SetProblem {
+    let lines = text.lines()
+    if lines.is_empty() or lines[0] != RECORD_HEAD {
+        fail SetProblem.Damaged(dir.copy(), String("plugin-set.txt"))
+    }
+    var r = Record {}
+    var i: usize = 1
+    while i < lines.len() {
+        let line = lines[i].copy()
+        i += 1
+        if line.is_empty() {
+            continue
+        }
+        let f = line.split("\t")
+        if f[0] == "root" and f.len() == 2 and (f[1] == PLUGINS or f[1] == DATA) {
+            r.roots.push(f[1].copy())
+            continue
+        }
+        let full = if f[0] == "file" and f.len() == 4 { f[3].copy() } else if (f[0] == "dir" and f.len() == 2) or (f[0] == "link" and f.len() == 3) { f[1].copy() } else { fail SetProblem.Damaged(dir.copy(), line) }
+        let (root, rel) = split_root(full) else fail SetProblem.Damaged(dir.copy(), line)
+        if not safe_rel(rel.copy()) or not r.roots.contains(root.copy()) {
+            fail SetProblem.Damaged(dir.copy(), line)
+        }
+        if f[0] == "file" {
+            let size = u64.parse(f[2].copy()) else fail SetProblem.Damaged(dir.copy(), line)
+            if f[1].len() != 64 {
+                fail SetProblem.Damaged(dir.copy(), line)
+            }
+            r.items.push(Item { root: root, rel: rel, kind: Kind.File, sha256: f[1].copy(), size: size })
+        } else if f[0] == "dir" {
+            r.items.push(Item { root: root, rel: rel, kind: Kind.Dir })
+        } else {
+            r.items.push(Item { root: root, rel: rel, kind: Kind.Link, target: f[2].copy() })
+        }
+    }
+    return r
+}
+
+// Reads `dir`'s list and checks every file it names is there with its SHA-256 and size.
+fn checked_record(dir: String) -> Record ! SetProblem {
+    let list_path = path.join(dir.copy(), String(RECORD))
+    let text = match read_text(list_path.copy()) {
+        ok(some(t)) => t,
+        ok(none) => fail SetProblem.Damaged(dir.copy(), String(RECORD)),
+        err(e) => fail SetProblem.Damaged(dir.copy(), "{RECORD}: {e}"),
+    }
+    let r = try parse_record(dir.copy(), text)
+    for it in r.items {
+        if it.kind != Kind.File {
+            continue
+        }
+        let p = under(path.join(dir.copy(), it.root.copy()), it.rel.copy())
+        let bytes = match read(p.copy()) {
+            ok(b) => b,
+            err(_) => fail SetProblem.Damaged(dir.copy(), "{it.root}/{it.rel}"),
+        }
+        if u64(bytes.len()) != it.size or hex(sha256(bytes)) != it.sha256 {
+            fail SetProblem.Damaged(dir.copy(), "{it.root}/{it.rel}")
+        }
+    }
+    return r
+}
+
+// Makes `items` of `root` under `base` from `src`, the folder they're read from: folders, links,
+// and files whose bytes are checked against `want` (the SHA-256 a list says) where it's given.
+fn build_tree(src: String, base: String, root: str, items: mut List<Item>, check_list: bool, run: mut Run) ! SetProblem {
+    if let err(e) = make_dir_all(base.copy()) {
+        fail SetProblem.Write(base.copy(), fs_words(e))
+    }
+    var i: usize = 0
+    while i < items.len() {
+        if items[i].root != root {
+            i += 1
+            continue
+        }
+        let rel = items[i].rel.copy()
+        let to = under(base.copy(), rel.copy())
+        match items[i].kind {
+            Kind.Dir => {
+                if let err(e) = make_dir_all(to.copy()) {
+                    fail SetProblem.Write(to.copy(), fs_words(e))
+                }
+            },
+            Kind.File => {
+                let from = under(src.copy(), rel.copy())
+                let bytes = try read_checked(from.copy())
+                let digest = hex(sha256(bytes))
+                if check_list and (digest != items[i].sha256 or u64(bytes.len()) != items[i].size) {
+                    fail SetProblem.Damaged(src.copy(), "{root}/{rel}")
+                }
+                try write_verified(to, bytes.copy(), mut run)
+                items[i].sha256 = digest
+                items[i].size = u64(bytes.len())
+            },
+            Kind.Link => {
+                if let p = path.parent_dir(to.copy()) {
+                    if let err(e) = make_dir_all(p.copy()) {
+                        fail SetProblem.Write(p.copy(), fs_words(e))
+                    }
+                }
+                if let err(e) = make_link(items[i].target.copy(), to.copy()) {
+                    fail SetProblem.Write(to.copy(), fs_words(e))
+                }
+            },
+            Kind.Other => {},
+        }
+        i += 1
+    }
+}
+
+fn remove_ours(p: String) ! SetProblem {
+    if not is_dir(p.copy()) and not is_file(p.copy()) {
+        return
+    }
+    if let err(e) = remove_dir_all(p.copy()) {
+        fail SetProblem.Remove(p.copy(), fs_words(e))
+    }
+}
+
+/// Copies `paths`' plugin set into the new folder `dest`, checked, as described above. `dest`
+/// mustn't exist. On a failure nothing at `paths` has changed and no `dest` is left.
+pub fn snapshot(paths: PluginPaths, dest: String, fault: String = String()) -> Snapshot ! SetProblem {
+    var run = Run.new(fault)
+    return try snapshot_run(paths, dest, mut run)
+}
+
+fn snapshot_run(paths: PluginPaths, dest: String, run: mut Run) -> Snapshot ! SetProblem {
+    if is_dir(dest.copy()) or is_file(dest.copy()) {
+        fail SetProblem.Exists(dest.copy())
+    }
+    let part = "{dest}.part"
+    if is_dir(part.copy()) or is_file(part.copy()) {
+        fail SetProblem.Exists(part.copy())
+    }
+    if let p = path.parent_dir(dest.copy()) {
+        if let err(e) = make_dir_all(p.copy()) {
+            fail SetProblem.Write(p.copy(), fs_words(e))
+        }
+    }
+    if let err(e) = make_dir(part.copy()) {
+        fail SetProblem.Write(part.copy(), fs_words(e))
+    }
+    match fill_snapshot(paths, part.copy(), mut run) {
+        ok(r) => {
+            var files: usize = 0
+            var bytes: u64 = 0
+            for it in r.items {
+                if it.kind == Kind.File {
+                    files += 1
+                    bytes += it.size
+                }
+            }
+            if let err(e) = rename_synced(part.copy(), dest.copy()) {
+                if let err(_) = remove_ours(part.copy()) {}
+                fail SetProblem.Move(part.copy(), dest.copy(), fs_words(e))
+            }
+            return Snapshot { dir: dest.copy(), files: files, bytes: bytes }
+        },
+        err(e) => {
+            if let err(_) = remove_ours(part) {}
+            fail e
+        },
+    }
+}
+
+fn fill_snapshot(paths: PluginPaths, part: String, run: mut Run) -> Record ! SetProblem {
+    var r = Record {}
+    for root in [PLUGINS, DATA] {
+        let from = paths.root(root)
+        if not is_dir(from.copy()) {
+            continue
+        }
+        r.roots.push(String(root))
+        try gather(from.copy(), root, String(), mut r.items)
+        try build_tree(from, path.join(part.copy(), String(root)), root, mut r.items, false, mut run)
+    }
+    try run.hit("commit")
+    let text = record_text(r.copy())
+    let list_path = path.join(part, String(RECORD))
+    if let err(e) = write_parts(list_path.copy(), [(0u64, text.to_bytes())], true) {
+        fail SetProblem.Write(list_path.copy(), fs_words(e))
+    }
+    return r
+}
+
+/// Checks the snapshot at `dir` holds what its list says.
+pub fn check_snapshot(dir: String) ! SetProblem {
+    _ = try checked_record(dir)
+}
+
+fn write_small(p: String, text: String, run: mut Run, step: str) ! SetProblem {
+    try run.hit(step)
+    let tmp = "{p}.tmp"
+    if let err(e) = write_parts(tmp.copy(), [(0u64, text.to_bytes())], true) {
+        fail SetProblem.Write(tmp.copy(), fs_words(e))
+    }
+    if let err(e) = rename_synced(tmp.copy(), p.copy()) {
+        if let err(_) = remove_file(tmp.copy()) {}
+        fail SetProblem.Move(tmp.copy(), p.copy(), fs_words(e))
+    }
+}
+
+fn read_small(p: String) -> String? {
+    return match read_text(p) {
+        ok(some(t)) => some(t),
+        _ => none,
+    }
+}
+
+/// The snapshot `/update rollback` would go back to, where there's one.
+pub fn rollback_point(backups: String) -> String? {
+    let text = read_small(path.join(backups, String(ROLLBACK_POINT))) else return none
+    let dir = text.trim().copy()
+    if dir.is_empty() or not is_dir(dir.copy()) {
+        return none
+    }
+    return some(dir)
+}
+
+/// Whether a rollback goes in at the next boot.
+pub fn restore_pending(backups: String) -> bool {
+    return is_file(path.join(backups, String(RESTORE_PENDING)))
+}
+
+/// Records that the rollback point goes back at the next boot, and gives its folder, or none
+/// where there's no rollback point. It checks the snapshot first and changes nothing else.
+pub fn mark_restore(backups: String, fault: String = String()) -> String? ! SetProblem {
+    var run = Run.new(fault)
+    let dir = rollback_point(backups.copy()) else return none
+    try check_snapshot(dir.copy())
+    try write_small(path.join(backups, String(RESTORE_PENDING)), "{PENDING_HEAD}\nfrom\t{dir}\n", mut run, "mark")
+    return some(dir)
+}
+
+/// Takes back `mark_restore`, as when the binary's rollback fails after it.
+pub fn unmark_restore(backups: String) ! SetProblem {
+    let p = path.join(backups, String(RESTORE_PENDING))
+    if is_file(p.copy()) {
+        if let err(e) = remove_file(p.copy()) {
+            fail SetProblem.Remove(p.copy(), fs_words(e))
+        }
+    }
+}
+
+/// A rollback that went in.
+pub struct Restored {
+    /// The snapshot it went back to.
+    pub from: String
+    /// Where what was there before is now, with everything written after the snapshot.
+    pub replaced: String
+}
+
+/// What a rollback at boot came to, when it didn't go in.
+pub enum RestoreProblem {
+    /// It didn't happen, and the plugins and their data are as they were: why. The pending
+    /// record is gone, so the next boot doesn't try again.
+    NotDone(SetProblem)
+    /// It stopped part way and couldn't put everything back: why. The pending record stays, so
+    /// the next boot finishes or undoes it. `replaced` holds what was there.
+    Stuck(SetProblem, String)
+    /// It didn't happen and what it moved is back, but the pending record, which may name the
+    /// copy of what's there, couldn't go: why it stopped, why the record stays, and the copy. No
+    /// plugin may load, since the next boot goes on from that copy.
+    Kept(SetProblem, SetProblem, String)
+    /// A boot stopped with a live folder moved aside: why, the live folder, where it is, and the
+    /// copy of what was there where an earlier boot stopped part way and made one (else empty,
+    /// and nothing else has changed). The pending record stays, so the next boot tries again.
+    Aside(SetProblem, String, String, String)
+    /// This is a hot restart's new process, and the old one can still take the server back and
+    /// run on with `plugins/` and `plugins-data/`, so nothing was done. The pending record stays
+    /// for the next start with no old process. True where an earlier boot stopped part way
+    /// (`restore_started`), so no plugin may load until a cold start finishes or undoes it.
+    Waiting(bool)
+}
+
+/// The rollback at boot: `apply_pending`, except where `handed_over` says this process took the
+/// server from an old one still running, which leaves a pending rollback `Waiting`.
+pub fn restore_at_boot(paths: PluginPaths, backups: String, handed_over: bool, fault: String = String()) -> Restored? ! RestoreProblem {
+    if handed_over {
+        if restore_pending(backups.copy()) {
+            fail RestoreProblem.Waiting(restore_started(paths, backups))
+        }
+        return none
+    }
+    if restore_pending(backups.copy()) {
+        try wait_for_release(paths.copy(), backups.copy(), RELEASE_WAIT_NS)
+    }
+    return try apply_pending(paths, backups, fault)
+}
+
+/// Whether an earlier boot stopped part way through the pending rollback: its record names the
+/// copy of what was there but not both swaps, or a live folder is moved aside. Plugin data
+/// written now could be taken away when a later boot undoes that, so no plugin may load.
+pub fn restore_started(paths: PluginPaths, backups: String) -> bool {
+    match read_pending(path.join(backups, String(RESTORE_PENDING))) {
+        some(p) => {
+            if not p.replaced.is_empty() and not p.swapped {
+                return true
+            }
+        },
+        none => {},
+    }
+    for live in [paths.plugins.copy(), paths.data.copy()] {
+        if exists_at("{live}{ASIDE}") or exists_at(probe_of(live)) {
+            return true
+        }
+    }
+    return false
+}
+
+/// How long a boot with a rollback pending waits for an exiting process to let go of the plugin
+/// folders.
+pub const RELEASE_WAIT_NS: u64 = 20000000000
+const RELEASE_STEP_NS: u64 = 250000000
+
+/// The name a folder `wait_for_release` moves aside has for that moment.
+pub fn probe_of(live: String) -> String {
+    return "{live}.rollback-probe"
+}
+
+// A cold restart starts the new process before the old one has exited, and on Windows a folder
+// holding a library the old one still has open can't be renamed. This moves each live folder
+// aside and back until that works, up to `wait_ns`, so the rollback's own moves don't fail on
+// it. A folder a stop left aside between the two moves comes back first. Where one can't come
+// back, or the live folder is there again beside it, the rollback stops with that folder aside,
+// and the next start tries again.
+fn wait_for_release(paths: PluginPaths, backups: String, wait_ns: u64) ! RestoreProblem {
+    let copy = match read_pending(path.join(backups, String(RESTORE_PENDING))) {
+        some(p) => p.replaced.copy(),
+        none => String(),
+    }
+    for live in [paths.plugins.copy(), paths.data.copy()] {
+        let probe = probe_of(live.copy())
+        if exists_at(probe.copy()) {
+            if exists_at(live.copy()) {
+                fail RestoreProblem.Aside(SetProblem.Exists(live.copy()), live.copy(), probe, copy.copy())
+            }
+            if let err(e) = move_waiting(probe.copy(), live.copy(), wait_ns) {
+                fail RestoreProblem.Aside(e, live.copy(), probe, copy.copy())
+            }
+        }
+        if not is_dir(live.copy()) {
+            continue
+        }
+        if let err(_) = move_waiting(live.copy(), probe.copy(), wait_ns) {
+            continue
+        }
+        if let err(e) = move_waiting(probe.copy(), live.copy(), wait_ns) {
+            fail RestoreProblem.Aside(e, live.copy(), probe, copy.copy())
+        }
+    }
+}
+
+fn move_waiting(from: String, to: String, wait_ns: u64) ! SetProblem {
+    var waited: u64 = 0
+    loop {
+        match rename_synced(from.copy(), to.copy()) {
+            ok => return,
+            err(e) => {
+                if waited >= wait_ns {
+                    fail SetProblem.Move(from.copy(), to.copy(), fs_words(e))
+                }
+                unsafe { sleep(RELEASE_STEP_NS) }
+                waited += RELEASE_STEP_NS
+            },
+        }
+    }
+}
+
+struct Pending {
+    from: String
+    replaced: String = String()
+    swapped: bool = false
+}
+
+fn pending_text(p: Pending) -> String {
+    var out = "{PENDING_HEAD}\nfrom\t{p.from}\n"
+    if not p.replaced.is_empty() {
+        out = "{out}replaced\t{p.replaced}\n"
+    }
+    if p.swapped {
+        out = "{out}swapped\n"
+    }
+    return out
+}
+
+fn read_pending(file: String) -> Pending? {
+    let text = read_small(file) else return none
+    let lines = text.lines()
+    if lines.is_empty() or lines[0] != PENDING_HEAD {
+        return none
+    }
+    var p = Pending { from: String() }
+    for line in lines {
+        let f = line.split("\t")
+        if f[0] == "from" and f.len() == 2 {
+            p.from = f[1].copy()
+        } else if f[0] == "replaced" and f.len() == 2 {
+            p.replaced = f[1].copy()
+        } else if f[0] == "swapped" {
+            p.swapped = true
+        }
+    }
+    if p.from.is_empty() {
+        return none
+    }
+    return some(p)
+}
+
+// A new `<prefix>-<time>` folder name in `backups`, never one that's there.
+fn fresh_dir(backups: String, prefix: str) -> String {
+    return free_path(path.join(backups, "{prefix}-{now_seconds()}"))
+}
+
+/// `base`, or `base-2`, `base-3` and on where it's taken: a snapshot's folder that isn't there,
+/// nor its `.part`.
+pub fn free_path(base: String) -> String {
+    var n: usize = 1
+    loop {
+        let dir = if n == 1 { base.copy() } else { "{base}-{n}" }
+        let part = "{dir}.part"
+        if not exists_at(dir.copy()) and not exists_at(part) {
+            return dir
+        }
+        n += 1
+    }
+}
+
+fn exists_at(p: String) -> bool {
+    return match kind(p) {
+        ok(some(_)) => true,
+        _ => false,
+    }
+}
+
+fn move_dir(from: String, to: String, run: mut Run, step: str) ! SetProblem {
+    try run.hit(step)
+    if let err(e) = rename_synced(from.copy(), to.copy()) {
+        fail SetProblem.Move(from.copy(), to.copy(), fs_words(e))
+    }
+}
+
+// Puts each live folder back from its `.rollback-old` where a swap stopped part way, takes away
+// one a swap made where `had`, the roots there before, doesn't have it, and removes what was
+// staged: the state before any swap.
+fn undo_swaps(paths: PluginPaths, had: List<String>) ! SetProblem {
+    var run = Run.new(String())
+    for root in [PLUGINS, DATA] {
+        let live = paths.root(root)
+        let aside = "{live}{ASIDE}"
+        let staged = "{live}{STAGED}"
+        let made = not exists_at(aside.copy()) and not had.contains(String(root)) and exists_at(live.copy())
+        if exists_at(aside.copy()) or made {
+            if exists_at(live.copy()) {
+                if exists_at(staged.copy()) {
+                    try remove_ours(staged.copy())
+                }
+                try move_dir(live.copy(), staged.copy(), mut run, "undo")
+            }
+            if not made {
+                try move_dir(aside, live, mut run, "undo")
+            }
+        }
+        try remove_ours(staged)
+    }
+}
+
+// The roots the snapshot at `dir` holds, once its files are checked against its list.
+fn roots_of(dir: String) -> List<String> ! SetProblem {
+    let r = try checked_record(dir)
+    return r.roots
+}
+
+fn unread(e: ReadError) -> String {
+    return match e {
+        ReadError.Failed(m) => m.copy(),
+        ReadError.Changed(p) => "{p} changed while it was read",
+        ReadError.TooLarge(p, max) => "{p} is over {max} bytes",
+        ReadError.DuplicateEntry(p, name) => "{p} has `{name}` twice",
+    }
+}
+
+/// Puts the pending rollback in, as described above, or does nothing where none is pending.
+/// Call it at boot, before any plugin loads, while no other process writes `paths`.
+pub fn apply_pending(paths: PluginPaths, backups: String, fault: String = String()) -> Restored? ! RestoreProblem {
+    let file = path.join(backups.copy(), String(RESTORE_PENDING))
+    if not is_file(file.copy()) {
+        return none
+    }
+    var run = Run.new(fault)
+    let found = read_pending(file.copy())
+    let pending = found else {
+        let damaged = SetProblem.Damaged(file.copy(), String(RESTORE_PENDING))
+        if let err(_) = remove_file(file) {}
+        fail RestoreProblem.NotDone(damaged)
+    }
+    var p = pending
+    if p.swapped {
+        if swapped_whole(paths.copy(), p.from.copy()) {
+            // Both were in; only the clean-up was left.
+            return some(try finish(paths, backups, file, p))
+        }
+        // The record says both were in, but an undo after it stopped part way: a staged folder
+        // or a live one missing. Go on as a boot that stopped part way, from the replaced copy.
+        p.swapped = false
+    }
+    var had = List<String>()
+    if p.replaced.is_empty() {
+        if let err(e) = check_snapshot(p.from.copy()) {
+            if let err(_) = remove_file(file) {}
+            fail RestoreProblem.NotDone(e)
+        }
+        let dest = fresh_dir(backups.copy(), "plugins-replaced")
+        match snapshot_run(paths.copy(), dest.copy(), mut run) {
+            ok(_) => {},
+            err(e) => {
+                if let err(_) = remove_file(file) {}
+                fail RestoreProblem.NotDone(e)
+            },
+        }
+        p.replaced = dest
+        had = match roots_of(p.replaced.copy()) {
+            ok(r) => r,
+            err(e) => {
+                if let err(_) = remove_file(file) {}
+                fail RestoreProblem.NotDone(e)
+            },
+        }
+        if let err(e) = write_small(file.copy(), pending_text(p.copy()), mut run, "mark-replaced") {
+            // The record may name the copy even so, where only the sync after its rename failed.
+            fail undone(file, e, p.replaced.copy(), mut run)
+        }
+    } else {
+        // A boot stopped part way: put back what it swapped, then go on from the checked copy
+        // it made of what was there.
+        had = match roots_of(p.replaced.copy()) {
+            ok(r) => r,
+            err(e) => fail RestoreProblem.Stuck(e, p.replaced.copy()),
+        }
+        if let err(e) = undo_swaps(paths.copy(), had.copy()) {
+            fail RestoreProblem.Stuck(e, p.replaced.copy())
+        }
+    }
+    match swap_in(paths.copy(), p.from.copy(), mut run) {
+        ok => {},
+        err(e) => {
+            match undo_swaps(paths.copy(), had.copy()) {
+                ok => fail undone(file, e, p.replaced.copy(), mut run),
+                err(_) => fail RestoreProblem.Stuck(e, p.replaced.copy()),
+            }
+        },
+    }
+    p.swapped = true
+    if let err(e) = write_small(file.copy(), pending_text(p.copy()), mut run, "mark-swapped") {
+        // The pending record still says not swapped, so the next boot would undo a finished
+        // rollback; undo it now instead, so what it says is what's there.
+        match undo_swaps(paths.copy(), had) {
+            ok => fail undone(file, e, p.replaced.copy(), mut run),
+            err(_) => fail RestoreProblem.Stuck(e, p.replaced.copy()),
+        }
+    }
+    return some(try finish(paths, backups, file, p))
+}
+
+// Whether both folders of the snapshot `from` are live, as a finished `swap_in` leaves them:
+// nothing staged, and every root the snapshot has is there.
+fn swapped_whole(paths: PluginPaths, from: String) -> bool {
+    for root in [PLUGINS, DATA] {
+        let live = paths.root(root)
+        if exists_at("{live}{STAGED}") {
+            return false
+        }
+        if is_dir(path.join(from.copy(), String(root))) and not exists_at(live) {
+            return false
+        }
+    }
+    return true
+}
+
+// A rollback undone after the pending record may name the replaced copy: the record goes, and it's
+// `NotDone`. Where the record can't go, the next boot would take the replaced copy for what's
+// there while plugins wrote more since, and its finish would remove that; so it's `Kept`
+// instead, which loads no plugin, and the next boot goes on from a copy that's still right.
+fn undone(file: own String, why: own SetProblem, replaced: own String, run: mut Run) -> RestoreProblem {
+    if let err(e) = run.hit("drop") {
+        return RestoreProblem.Kept(why, e, replaced)
+    }
+    if let err(e) = remove_file(file.copy()) {
+        return RestoreProblem.Kept(why, SetProblem.Remove(file, fs_words(e)), replaced)
+    }
+    return RestoreProblem.NotDone(why)
+}
+
+// Stages both folders from the snapshot `from`, checked, then swaps each in.
+fn swap_in(paths: PluginPaths, from: String, run: mut Run) ! SetProblem {
+    var r = try checked_record(from.copy())
+    for root in [PLUGINS, DATA] {
+        let staged = "{paths.root(root)}{STAGED}"
+        try remove_ours(staged.copy())
+        if r.roots.contains(String(root)) {
+            try run.hit("stage")
+            try build_tree(path.join(from.copy(), String(root)), staged, root, mut r.items, true, mut run)
+        }
+    }
+    for root in [PLUGINS, DATA] {
+        let live = paths.root(root)
+        let aside = "{live}{ASIDE}"
+        let staged = "{live}{STAGED}"
+        if exists_at(aside.copy()) {
+            fail SetProblem.Exists(aside.copy())
+        }
+        if exists_at(live.copy()) {
+            try move_dir(live.copy(), aside, mut run, if root == PLUGINS { "aside-plugins" } else { "aside-data" })
+        }
+        if r.roots.contains(String(root)) {
+            try move_dir(staged, live, mut run, if root == PLUGINS { "swap-plugins" } else { "swap-data" })
+        }
+    }
+}
+
+fn finish(paths: PluginPaths, backups: String, file: String, p: Pending) -> Restored ! RestoreProblem {
+    for root in [PLUGINS, DATA] {
+        let aside = "{paths.root(root)}{ASIDE}"
+        // Its files are in `p.replaced`, checked, before any swap began.
+        if let err(e) = remove_ours(aside) {
+            fail RestoreProblem.Stuck(e, p.replaced.copy())
+        }
+    }
+    if let err(e) = remove_file(file.copy()) {
+        fail RestoreProblem.Stuck(SetProblem.Remove(file.copy(), fs_words(e)), p.replaced.copy())
+    }
+    let point = path.join(backups, String(ROLLBACK_POINT))
+    if is_file(point.copy()) {
+        if let err(_) = remove_file(point) {}
+    }
+    return Restored { from: p.from.copy(), replaced: p.replaced.copy() }
+}
+
+/// A release to install, as a verified selection hands it over.
+pub struct Release {
+    pub id: String
+    /// The literal `version` its plugin.toml must say.
+    pub version: String
+    /// The SHA-256 its bytes must have, lowercase hex.
+    pub sha256: String
+    pub bytes: List<u8>
+}
+
+/// Why `install` refused or stopped.
+pub enum InstallProblem {
+    /// The ID isn't one a plugin can have: it, and why.
+    BadId(String, String)
+    /// The same ID twice in one install.
+    Twice(String)
+    /// The bytes don't have the SHA-256 they came with: the ID.
+    WrongSha256(String)
+    /// The bytes aren't a bundle Calcite reads: the ID, and why.
+    Unreadable(String, String)
+    /// plugin.toml says another ID: the ID asked for, and the one it says.
+    WrongId(String, String)
+    /// plugin.toml says another version: the ID, the version asked for, and the one it says.
+    WrongVersion(String, String, String)
+    /// The installed plugin is a folder or a loose library, which an install doesn't replace:
+    /// the ID, and where it is.
+    FromFolder(String, String)
+    /// Backing up, writing or moving failed, and every change was put back.
+    Set(SetProblem)
+    /// It failed part way and couldn't put everything back: why, and the snapshot that holds
+    /// what was there.
+    Stuck(SetProblem, String)
+}
+
+impl InstallProblem {
+    /// In `loc`, for the console and the log.
+    pub fn describe(self, loc: Locale) -> String {
+        return match self {
+            InstallProblem.BadId(id, why) => plugin_set_bad_id(loc, id.copy(), why.copy()),
+            InstallProblem.Twice(id) => plugin_set_twice(loc, id.copy()),
+            InstallProblem.WrongSha256(id) => plugin_set_wrong_sha256(loc, id.copy()),
+            InstallProblem.Unreadable(id, why) => plugin_set_bundle_unreadable(loc, id.copy(), why.copy()),
+            InstallProblem.WrongId(id, got) => plugin_set_wrong_id(loc, id.copy(), got.copy()),
+            InstallProblem.WrongVersion(id, want, got) => plugin_set_wrong_version(loc, id.copy(), want.copy(), got.copy()),
+            InstallProblem.FromFolder(id, at) => plugin_set_from_folder(loc, id.copy(), at.copy()),
+            InstallProblem.Set(e) => e.describe(loc),
+            InstallProblem.Stuck(e, _) => e.describe(loc),
+        }
+    }
+}
+
+/// What `install` did.
+pub struct Installed {
+    /// The snapshot taken first, now the rollback point.
+    pub snapshot: String
+    /// The IDs installed, in order.
+    pub ids: List<String>
+}
+
+// One release's place: where its bundle goes, and the installed file it replaces, if any.
+struct Placed {
+    id: String
+    to: String
+    old: String? = none
+    old_existed_at_to: bool = false
+    swapped: bool = false
+    removed_old: bool = false
+}
+
+fn check_release(r: Release) ! InstallProblem {
+    if let why = id_problem(r.id.copy()) {
+        fail InstallProblem.BadId(r.id.copy(), why)
+    }
+    if r.sha256.len() != 64 or hex(sha256(r.bytes)) != r.sha256 {
+        fail InstallProblem.WrongSha256(r.id.copy())
+    }
+    let bundle = match read_bundle_bytes("{r.id}{BUNDLE_EXT}", r.bytes.copy()) {
+        ok(b) => b,
+        err(e) => fail InstallProblem.Unreadable(r.id.copy(), unread(e)),
+    }
+    let key = submission(bundle) else fail InstallProblem.Unreadable(r.id.copy(), String("plugin.toml"))
+    if key.id != r.id {
+        fail InstallProblem.WrongId(r.id.copy(), key.id)
+    }
+    if key.version != r.version {
+        fail InstallProblem.WrongVersion(r.id.copy(), r.version.copy(), key.version)
+    }
+}
+
+// Where each installed plugin is, by ID, as the loader finds it.
+fn installed_at(dir: String) -> List<(String, String, bool)> {
+    var out = List<(String, String, bool)>()
+    let (found, _) = discover(dir)
+    for a in found {
+        let text = a.manifest.copy() else continue
+        let r = match submission_id(text) {
+            some(id) => id,
+            none => continue,
+        }
+        out.push((r, a.path.copy(), a.kind == ArtifactKind.Bundle))
+    }
+    return out
+}
+
+fn submission_id(text: String) -> String? {
+    return match Manifest.parse(text) {
+        ok(m) => some(m.id),
+        err(_) => none,
+    }
+}
+
+/// Installs `releases` into `paths.plugins`, as described above. `backups` is where its snapshot
+/// goes. It takes effect at the next restart. On a failure every change is put back, or
+/// `Stuck` says what to copy back by hand.
+pub fn install(paths: PluginPaths, backups: String, releases: List<Release>, fault: String = String()) -> Installed ! InstallProblem {
+    var run = Run.new(fault)
+    var ids = List<String>()
+    for r in releases {
+        if ids.contains(r.id.copy()) {
+            fail InstallProblem.Twice(r.id.copy())
+        }
+        try check_release(r.copy())
+        ids.push(r.id.copy())
+    }
+    var places = List<Placed>()
+    let found = installed_at(paths.plugins.copy())
+    for r in releases {
+        let to = path.join(paths.plugins.copy(), "{r.id}{BUNDLE_EXT}")
+        var place = Placed { id: r.id.copy(), to: to.copy() }
+        for (id, at, is_bundle) in found {
+            if id == r.id {
+                if not is_bundle {
+                    fail InstallProblem.FromFolder(id.copy(), at.copy())
+                }
+                place.old = some(at.copy())
+                place.old_existed_at_to = at == to
+            }
+        }
+        place.old_existed_at_to = place.old_existed_at_to or is_file(to.copy())
+        places.push(place)
+    }
+    let dest = fresh_dir(backups.copy(), "plugins-before-update")
+    let snap = match snapshot_run(paths.copy(), dest, mut run) {
+        ok(s) => s,
+        err(e) => fail InstallProblem.Set(e),
+    }
+    if let err(e) = make_dir_all(paths.plugins.copy()) {
+        fail InstallProblem.Set(SetProblem.Write(paths.plugins.copy(), fs_words(e)))
+    }
+    // The rollback point goes first, so a process killed part way still leaves `/update
+    // rollback` the set from before. Where the files all go back, so does the point before.
+    let point = path.join(backups.copy(), String(ROLLBACK_POINT))
+    let point_before = read_small(point.copy())
+    if let err(e) = write_small(point.copy(), "{snap.dir}\n", mut run, "point") {
+        fail InstallProblem.Set(e)
+    }
+    match put_all(paths.copy(), releases, mut places, mut run) {
+        ok => {},
+        err(e) => {
+            match put_back(paths.copy(), snap.dir.copy(), places) {
+                ok => {
+                    put_point_back(point, point_before)
+                    fail InstallProblem.Set(e)
+                },
+                err(_) => fail InstallProblem.Stuck(e, snap.dir.copy()),
+            }
+        },
+    }
+    return Installed { snapshot: snap.dir, ids: ids }
+}
+
+// Puts the rollback point an install found back, or removes the one it wrote where there was
+// none. Where that fails, the point left names a snapshot of the set as it is again.
+fn put_point_back(point: String, before: String?) {
+    var run = Run.new(String())
+    if let text = before {
+        if let err(_) = write_small(point, text, mut run, "point") {}
+    } else if is_file(point.copy()) {
+        if let err(_) = remove_file(point) {}
+    }
+}
+
+fn part_of(paths: PluginPaths, id: String) -> String {
+    return path.join(paths.plugins.copy(), ".calcite-install-{id}.part")
+}
+
+fn put_all(paths: PluginPaths, releases: List<Release>, places: mut List<Placed>, run: mut Run) ! SetProblem {
+    var i: usize = 0
+    while i < releases.len() {
+        let part = part_of(paths.copy(), releases[i].id.copy())
+        try remove_part(part.copy())
+        try run.hit("write")
+        try write_verified(part.copy(), releases[i].bytes.copy(), mut run)
+        try run.hit("swap")
+        if let err(e) = rename_synced(part.copy(), places[i].to.copy()) {
+            fail SetProblem.Move(part.copy(), places[i].to.copy(), fs_words(e))
+        }
+        places[i].swapped = true
+        if let old = places[i].old.copy() {
+            if old != places[i].to {
+                try run.hit("remove-old")
+                if let err(e) = remove_file(old.copy()) {
+                    fail SetProblem.Remove(old.copy(), fs_words(e))
+                }
+                places[i].removed_old = true
+            }
+        }
+        i += 1
+    }
+}
+
+fn remove_part(part: String) ! SetProblem {
+    if is_file(part.copy()) {
+        if let err(e) = remove_file(part.copy()) {
+            fail SetProblem.Remove(part.copy(), fs_words(e))
+        }
+    }
+}
+
+// Puts back from the snapshot `snap` every file `places` changed, and removes the parts left.
+fn put_back(paths: PluginPaths, snap: String, places: List<Placed>) ! SetProblem {
+    var run = Run.new(String())
+    var i = places.len()
+    while i > 0 {
+        i -= 1
+        let place = places[i].copy()
+        try remove_part(part_of(paths.copy(), place.id.copy()))
+        if place.swapped {
+            if place.old_existed_at_to {
+                try restore_file(paths.copy(), snap.copy(), place.to.copy(), mut run)
+            } else if is_file(place.to.copy()) {
+                if let err(e) = remove_file(place.to.copy()) {
+                    fail SetProblem.Remove(place.to, fs_words(e))
+                }
+            }
+        }
+        if place.removed_old {
+            if let old = place.old {
+                try restore_file(paths.copy(), snap.copy(), old, mut run)
+            }
+        }
+    }
+}
+
+// Writes `live`, a file in `paths.plugins`, back from the snapshot `snap`, checked.
+fn restore_file(paths: PluginPaths, snap: String, live: String, run: mut Run) ! SetProblem {
+    let prefix = paths.plugins.copy()
+    if not live.starts_with(prefix.copy()) {
+        fail SetProblem.Damaged(snap.copy(), live.copy())
+    }
+    var rel = live[prefix.len()..].copy()
+    while rel.starts_with("/") or rel.starts_with("\\") {
+        rel = rel[1..].copy()
+    }
+    let from = path.join(path.join(snap.copy(), String(PLUGINS)), rel.copy())
+    let bytes = try read_checked(from)
+    let tmp = "{live}.restore.part"
+    try remove_part(tmp.copy())
+    try write_verified(tmp.copy(), bytes, mut run)
+    if let err(e) = rename_synced(tmp.copy(), live.copy()) {
+        fail SetProblem.Move(tmp.copy(), live.copy(), fs_words(e))
+    }
+}
