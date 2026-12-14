@@ -422,14 +422,16 @@ fn drain_gated_closed(net: Net, client: Conn, server: Conn, sending: mut Sending
     var events = List<Event>()
     var received = List<u8>()
     var closed = false
-    while not closed {
+    var polls = 0
+    while not closed and polls < 100 {
+        polls += 1
         var ready = sending.take_done()
         while let b = ready.pop() {
             if b.conn == server {
                 sending.arrived(b, mut out, mut problems, link)
             }
         }
-        net.poll(5000, mut events)
+        net.poll(50, mut events)
         for e in events {
             match e {
                 Event.Woken => {
@@ -450,6 +452,7 @@ fn drain_gated_closed(net: Net, client: Conn, server: Conn, sending: mut Sending
             }
         }
     }
+    check("{closed}", "true")
     return received
 }
 
@@ -663,8 +666,16 @@ fn test_gated_fast_paths(net: Net, port: u16, secret: List<u8>) {
     var away_data = List<u8>()
     var events = List<Event>()
     var saw_close = false
-    while not saw_close {
-        net.poll(5000, mut events)
+    var away_polls = 0
+    while not saw_close and away_polls < 100 {
+        away_polls += 1
+        var ready = sending_away.take_done()
+        while let b = ready.pop() {
+            if b.conn == conn_away {
+                sending_away.arrived(b, mut out_away, mut problems, link)
+            }
+        }
+        net.poll(50, mut events)
         for e in events {
             match e {
                 Event.Woken => {
@@ -696,6 +707,7 @@ fn test_gated_fast_paths(net: Net, port: u16, secret: List<u8>) {
             }
         }
     }
+    check("{saw_close}", "true")
     check("{out_away.lingers()} {sending_away.away()} {problems.len()}", "true 0 0")
     check("{away_close_body}", "[1]")
     check("{away_kinds}", "[{DATA}, {DATA}, {PHASE}, {DATA}, {CLOSE}]")
@@ -738,6 +750,88 @@ fn test_gated_fast_paths(net: Net, port: u16, secret: List<u8>) {
     var handed_gc = Outbox.from_handed(enc_hc.handed())!
     handed_gc.set_gated(true)
     check("{handed_gc.push_preframed(f2_64, p2.len(), 64)}", "false")
+
+    // 4f. Mixed steps + push_preframed exact DATA_SPLIT boundary (5 + 59 + 1040 * 252 = 262144)
+    // in both inline dispatch and worker dispatch, matching Enveloped byte-for-byte.
+    let b1_head = packet(40, 58)
+    let b1_mid = packet(41, 250)
+    let b1_mid_f = preframe_plain(b1_mid, -1)!
+    let b1_tail = packet(42, 1)
+    let b1_tail_f = preframe_plain(b1_tail, -1)!
+
+    // Inline dispatch (flush_now, not ending on first dispatch).
+    let (conn_mi, client_mi) = accept_pair(net, port)
+    var sending_mi = Sending.new()
+    var out_mi = Outbox.through_gate()
+    out_mi.packet(b1_head.copy())
+    for _ in 0..1040 {
+        check("{out_mi.push_preframed(b1_mid_f, b1_mid.len(), -1)}", "true")
+    }
+    check("{out_mi.push_preframed(b1_tail_f, b1_tail.len(), -1)}", "true")
+    out_mi.flush_now()
+    sending_mi.dispatch(conn_mi, mut out_mi, mut problems, link)
+    check("{sending_mi.threads()} {sending_mi.away()}", "0 0")
+    out_mi.end()
+    sending_mi.dispatch(conn_mi, mut out_mi, mut problems, link)
+    let wire_mi = drain_gated_closed(net, client_mi, conn_mi, mut sending_mi, mut out_mi, mut problems, link)
+
+    let (conn_mi_ref, client_mi_ref) = accept_pair(net, port)
+    var sending_mi_ref = Sending.new()
+    sending_mi_ref.contain_test = true
+    var out_mi_ref = Outbox.through_gate()
+    out_mi_ref.packet(b1_head.copy())
+    for _ in 0..1040 {
+        out_mi_ref.packet(b1_mid.copy())
+    }
+    out_mi_ref.packet(b1_tail.copy())
+    out_mi_ref.flush_now()
+    sending_mi_ref.dispatch(conn_mi_ref, mut out_mi_ref, mut problems, link)
+    out_mi_ref.end()
+    sending_mi_ref.dispatch(conn_mi_ref, mut out_mi_ref, mut problems, link)
+    let wire_mi_ref = drain_gated_closed(net, client_mi_ref, conn_mi_ref, mut sending_mi_ref, mut out_mi_ref, mut problems, link)
+    check("{wire_mi == wire_mi_ref}", "true")
+    var recs_mi = Records.new()
+    recs_mi.push(wire_mi)
+    let (mik1, mib1) = recs_mi.next()!!
+    let (mik2, mib2) = recs_mi.next()!!
+    let (mik3, mib3) = recs_mi.next()!!
+    check("{mik1 == DATA} {mib1.len()} {mik2 == DATA} {mib2.len()} {mik3 == CLOSE} {mib3}", "true 262139 true 2 true [0]")
+    check("{recs_mi.next()! == none}", "true")
+
+    // Worker dispatch (non-flush_now, offloaded to Codec thread).
+    let (conn_mw, client_mw) = accept_pair(net, port)
+    var sending_mw = Sending.new()
+    var out_mw = Outbox.through_gate()
+    out_mw.packet(b1_head.copy())
+    for _ in 0..1040 {
+        check("{out_mw.push_preframed(b1_mid_f, b1_mid.len(), -1)}", "true")
+    }
+    check("{out_mw.push_preframed(b1_tail_f, b1_tail.len(), -1)}", "true")
+    out_mw.end()
+    sending_mw.dispatch(conn_mw, mut out_mw, mut problems, link)
+    check("{sending_mw.away()}", "1")
+    let wire_mw = drain_gated_closed(net, client_mw, conn_mw, mut sending_mw, mut out_mw, mut problems, link)
+
+    let (conn_mw_ref, client_mw_ref) = accept_pair(net, port)
+    var sending_mw_ref = Sending.new()
+    sending_mw_ref.contain_test = true
+    var out_mw_ref = Outbox.through_gate()
+    out_mw_ref.packet(b1_head.copy())
+    for _ in 0..1040 {
+        out_mw_ref.packet(b1_mid.copy())
+    }
+    out_mw_ref.packet(b1_tail.copy())
+    out_mw_ref.end()
+    sending_mw_ref.dispatch(conn_mw_ref, mut out_mw_ref, mut problems, link)
+    let wire_mw_ref = drain_gated_closed(net, client_mw_ref, conn_mw_ref, mut sending_mw_ref, mut out_mw_ref, mut problems, link)
+    check("{wire_mw == wire_mw_ref}", "true")
+    var recs_mw = Records.new()
+    recs_mw.push(wire_mw)
+    let (mwk1, mwb1) = recs_mw.next()!!
+    let (mwk2, mwb2) = recs_mw.next()!!
+    let (mwk3, mwb3) = recs_mw.next()!!
+    check("{mwk1 == DATA} {mwb1.len()} {mwk2 == DATA} {mwb2.len()} {mwk3 == CLOSE} {mwb3}", "true 262139 true 2 true [0]")
+    check("{recs_mw.next()! == none}", "true")
 }
 
 fn fanout_send(conn: Conn, out: mut Outbox, pkt: List<u8>, framed: List<u8>?, threshold: i32, shared: mut Shared<List<u8>>?, link: mut Link) -> bool {

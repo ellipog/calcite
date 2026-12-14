@@ -83,6 +83,8 @@ enum Step {
     SharedPacket(Shared<List<u8>>)
     /// Bytes that go as they are, such as the answer to the old ping, which isn't framed.
     Raw(List<u8>)
+    /// Pre-framed plain wire frames accumulated in `raw_buf`, preserving frame boundaries for `DATA_SPLIT`.
+    Preframed(List<u8>)
     /// Compression from here on, with this threshold, or none if it's negative.
     Compress(i32)
     /// Encryption from here on, with this secret.
@@ -319,9 +321,6 @@ impl Outbox {
             return false
         }
         self.raw_buf.extend(framed)
-        if self.gated and self.raw_buf.len() + 5 >= DATA_SPLIT {
-            self.flush_raw_to_steps()
-        }
         return true
     }
 
@@ -347,7 +346,7 @@ impl Outbox {
             self.steps = some(Deque<Step>())
         }
         if let q = mut self.steps {
-            q.push_last(Step.Raw(buf))
+            q.push_last(Step.Preframed(buf))
         }
     }
 
@@ -408,7 +407,7 @@ impl Outbox {
     // Whether this batch has neither encryption nor any packet above the compression threshold,
     // so `try_encode_into` frames it with zero allocations inline faster than thread handoff.
     fn plain_inline(self) -> bool {
-        if self.has_special or self.bytes > 8192 or self.largest > INLINE_BYTES {
+        if self.has_special or self.bytes + self.raw_buf.len() > 8192 or self.largest > INLINE_BYTES or self.step_count() > 2048 {
             return false
         }
         if let e = self.encoder {
@@ -558,6 +557,51 @@ fn encode_body_step(encoder: mut Encoder, body: List<u8>, gated: bool, w: mut En
     }
 }
 
+fn next_wire_frame(bytes: List<u8>, pos: usize) -> usize? {
+    var i = pos
+    var len: usize = 0
+    var shift: u32 = 0
+    while i < bytes.len() and shift < 28 {
+        let b = bytes[i]
+        i += 1
+        len = len | (usize(b & 0x7fu8) << shift)
+        if (b & 0x80u8) == 0 {
+            if len > bytes.len() - i {
+                return none
+            }
+            return some(i + len)
+        }
+        shift += 7
+    }
+    return none
+}
+
+fn write_preframed_into(bytes: List<u8>, gated: bool, w: mut Enveloped) {
+    if bytes.is_empty() {
+        return
+    }
+    if not gated {
+        w.frames_slice(bytes)
+        return
+    }
+    let open = w.open_data_bytes()
+    let hdr: usize = if open == 0 { 5 } else { 0 }
+    if open + hdr + bytes.len() < DATA_SPLIT {
+        w.frames_slice(bytes)
+        return
+    }
+    var pos: usize = 0
+    while pos < bytes.len() {
+        if let end = next_wire_frame(bytes, pos) {
+            w.frames_slice(bytes[pos..end])
+            pos = end
+        } else {
+            w.frames_slice(bytes[pos..])
+            break
+        }
+    }
+}
+
 // The steps, taken in order, as the bytes to send through `encoder`. A packet that can't be
 // sent, such as one too big, is left out, with why in `problems`. The shared packets compressed
 // on the way go in `compressed`.
@@ -584,6 +628,10 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
             Step.Raw(bytes) => {
                 flush_encrypted(mut encoder, mut w, mut enc_buf)
                 w.frames(bytes)
+            },
+            Step.Preframed(bytes) => {
+                flush_encrypted(mut encoder, mut w, mut enc_buf)
+                write_preframed_into(bytes, gated, mut w)
             },
             Step.Compress(threshold) => {
                 if gated {
@@ -733,6 +781,31 @@ impl Sending {
         link.write(conn, self.inline_buf)
     }
 
+    fn write_preframed_records(mut self, conn: Conn, payload: List<u8>, link: Link) {
+        if payload.len() + 5 < DATA_SPLIT {
+            self.write_data_record(conn, payload, link)
+            return
+        }
+        var pos: usize = 0
+        while pos < payload.len() {
+            let start = pos
+            var rec_len: usize = 5
+            while pos < payload.len() {
+                if let end = next_wire_frame(payload, pos) {
+                    rec_len += end - pos
+                    pos = end
+                    if rec_len >= DATA_SPLIT {
+                        break
+                    }
+                } else {
+                    pos = payload.len()
+                    break
+                }
+            }
+            self.write_data_record(conn, payload[start..pos], link)
+        }
+    }
+
     /// Encodes what `out` queued for `conn`, and sends it through `link`: here if it's at most
     /// `INLINE_BYTES` of packets, and on a codec thread otherwise. If a codec thread has the
     /// connection's encoder already, it waits for it. Once everything is sent, a connection
@@ -744,7 +817,7 @@ impl Sending {
         if not out.has_steps() and not out.raw_buf.is_empty() {
             if not self.contain_test {
                 if out.gated {
-                    self.write_data_record(conn, out.raw_buf, link)
+                    self.write_preframed_records(conn, out.raw_buf, link)
                 } else {
                     link.write(conn, out.raw_buf)
                 }
@@ -787,6 +860,7 @@ impl Sending {
                                     }
                                 },
                                 Step.Raw(raw) => self.inline_buf.extend(raw),
+                                Step.Preframed(raw) => self.inline_buf.extend(raw),
                                 other => {
                                     q.push_first(other)
                                     fast_ok = false
@@ -818,7 +892,7 @@ impl Sending {
                     }
                 }
             }
-            if not out.now and not out.plain_inline() and (out.bytes > INLINE_BYTES or out.compresses()) and self.can_hand_over(link, out.bytes + out.raw_buf.len()) {
+            if not out.now and not out.plain_inline() and (out.bytes + out.raw_buf.len() > INLINE_BYTES or out.compresses()) and self.can_hand_over(link, out.bytes + out.raw_buf.len()) {
                 let steps = out.take_steps()
                 let encoder = out.encoder.take()!
                 let size = out.bytes
