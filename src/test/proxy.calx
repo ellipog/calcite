@@ -1018,6 +1018,13 @@ fn supervisor_trim_schedule_and_worker() {
     check("{sched.step(t_close + ALLOC_CLOSE_MS, false, false, false, true)}", "{TrimAction.None}", "partial close rate-limited by last_trim")
     check("{sched.step(100 + ALLOC_IDLE_MS * 2, false, false, false, true)}", "{TrimAction.Async}", "partial close dispatches Async once rate limit passes")
 
+    // 3b. Partial close with continued gate activity (no recent burst, no rate limit) triggers
+    //     solely via close_settled: None at ALLOC_CLOSE_MS - 1, Async at ALLOC_CLOSE_MS.
+    let t_active_close = 15000u64
+    check("{sched.step(t_active_close, true, true, false, true)}", "{TrimAction.None}", "active partial close waits")
+    check("{sched.step(t_active_close + ALLOC_CLOSE_MS - 1, true, false, false, true)}", "{TrimAction.None}", "active partial close None at 499 ms")
+    check("{sched.step(t_active_close + ALLOC_CLOSE_MS, true, false, false, true)}", "{TrimAction.Async}", "active partial close Async at 500 ms")
+
     // 4. Recent burst suppresses partial-close trim until ALLOC_IDLE_MS passes.
     let t_both = 20000u64
     check("{sched.step(t_both, true, true, true, true)}", "{TrimAction.None}", "burst + partial close waits")
@@ -1036,19 +1043,43 @@ fn supervisor_trim_schedule_and_worker() {
     check("{sched.step(t_act + ALLOC_IDLE_MS, true, false, false, true)}", "{TrimAction.None}", "still active gate does not trim")
     check("{sched.step(t_act + ALLOC_IDLE_MS * 2, false, false, false, true)}", "{TrimAction.Async}", "idle gate trims after ALLOC_IDLE_MS")
 
-    // 7. TrimDispatcher: idle stop with no requests is a no-op; burst of requests coalesces
-    //    and stop() joins cleanly without hanging.
+    // 7. TrimDispatcher: idle stop is a no-op; a single request runs deterministically; eight
+    //    queued requests coalesce into exactly one trim; and stop() discards pending work cleanly.
     var unused = TrimDispatcher.new()
     check("{unused.stop()}", "0", "unused dispatcher stop returns 0")
-    var disp = TrimDispatcher.new()
+
+    var one_rx = Receiver<u32>()
+    var single = TrimDispatcher.with_sync(one_rx.sender(), none, none)
+    single.request()
+    let first = one_rx.wait() ?? panic("single trim did not execute")
+    check("{first}", "1", "single request runs exactly one trim")
+    check("{single.stop()}", "1", "single dispatcher stop reports 1 executed trim")
+    check("{single.stop()}", "0", "second stop is a no-op")
+
+    var coal_rx = Receiver<u32>()
+    let gate_rx = Receiver<bool>()
+    var gate_tx = gate_rx.sender()
+    var disp = TrimDispatcher.with_sync(coal_rx.sender(), some(gate_rx), none)
     for _ in 0..8 {
         disp.request()
     }
-    let ran = disp.stop()
-    if ran > 8 {
-        panic("unexpected trim count: {ran}")
+    // Release the worker once all 8 requests are queued; the worker drains them into one trim.
+    gate_tx.send(true)
+    let coalesced = coal_rx.wait() ?? panic("coalesced trim did not execute")
+    check("{coalesced}", "1", "8 queued requests coalesce into 1 trim")
+    check("{disp.stop()}", "1", "coalesced dispatcher stop reports 1 executed trim")
+    check("{disp.stop()}", "0", "second stop on coalesced dispatcher is a no-op")
+
+    // Shutdown discards unstarted pending requests once the stop signal is queued ahead of drain.
+    let drop_rx = Receiver<u32>()
+    let drop_gate = Receiver<bool>()
+    let drop_release = drop_gate.sender()
+    var discarding = TrimDispatcher.with_sync(drop_rx.sender(), some(drop_gate), some(drop_release))
+    for _ in 0..3 {
+        discarding.request()
     }
-    check("{disp.stop()}", "0", "second stop is a no-op")
+    check("{discarding.stop()}", "0", "stop discards unstarted pending trims and joins cleanly")
+    check("{discarding.stop()}", "0", "second stop on discarded dispatcher is a no-op")
 }
 
 pub fn main() {

@@ -171,6 +171,8 @@ impl TrimSchedule {
 struct TrimWorker {
     rx: Receiver<bool>
     done: Sender<u32>? = none
+    each: Sender<u32>? = none
+    gate: Receiver<bool>? = none
 }
 
 impl Task for TrimWorker {
@@ -178,8 +180,14 @@ impl Task for TrimWorker {
         thread.set_name("Supervisor trim")
         var rx = self.rx
         var done = self.done
+        var each = self.each
+        var gate = self.gate
         var ran: u32 = 0
         while let req = rx.wait() {
+            if let g = gate.take() {
+                var gr = g
+                _ = gr.wait()
+            }
             var keep = req
             while let more = rx.next() {
                 if not more {
@@ -191,6 +199,11 @@ impl Task for TrimWorker {
             }
             unsafe { cx_alloc_idle() }
             ran += 1
+            if let e = each.take() {
+                var es = e
+                es.send(ran)
+                each = some(es)
+            }
         }
         if let tx = done.take() {
             var s = tx
@@ -204,11 +217,19 @@ pub struct TrimDispatcher {
     tx: Sender<bool>? = none
     thread: Thread? = none
     done_rx: Receiver<u32>? = none
+    each_tx: Sender<u32>? = none
+    gate_rx: Receiver<bool>? = none
+    gate_release: Sender<bool>? = none
 }
 
 impl TrimDispatcher {
     pub fn new() -> TrimDispatcher {
         return TrimDispatcher()
+    }
+
+    /// Creates a dispatcher wired with deterministic completion and start-gate channels for tests.
+    pub fn with_sync(each: own Sender<u32>, gate: own Receiver<bool>?, gate_release: own Sender<bool>?) -> TrimDispatcher {
+        return TrimDispatcher { each_tx: some(each), gate_rx: gate, gate_release: gate_release }
     }
 
     /// Requests one coalesced background `cx_alloc_idle()`, spawning the worker lazily on first use.
@@ -219,7 +240,7 @@ impl TrimDispatcher {
             let done_tx = done.sender()
             self.tx = some(inbox.sender())
             self.done_rx = some(done)
-            self.thread = some(unsafe { Thread.spawn(TrimWorker { rx: inbox, done: some(done_tx) }) })
+            self.thread = some(unsafe { Thread.spawn(TrimWorker { rx: inbox, done: some(done_tx), each: self.each_tx.take(), gate: self.gate_rx.take() }) })
         }
         if let tx = self.tx.take() {
             var s = tx
@@ -233,6 +254,10 @@ impl TrimDispatcher {
         if let tx = self.tx.take() {
             var s = tx
             s.send(false)
+        }
+        if let rel = self.gate_release.take() {
+            var r = rel
+            r.send(true)
         }
         if let worker = self.thread.take() {
             worker.join()
