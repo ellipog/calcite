@@ -31,6 +31,9 @@ tags = ["homes", "teleport"]
 homepage = "https://example.org/homes"
 source = "https://example.org/homes/src"
 issues = "https://example.org/homes/issues"
+license = "MIT"
+notes = "Homes can have names."
+description_file = "assets/description.md"
 
 [[directory.compatibility]]
 mc_version = "26.4"
@@ -43,6 +46,9 @@ players = "no_client_install"
 - `category` (required): one of `admin`, `chat`, `economy`, `gameplay`, `library`, `minigames`, `protection`, `utility`, `world` and `other`.
 - `tags`: at most 5, each 1 to 24 of `a` to `z`, `0` to `9` and `-`, none twice.
 - `homepage`, `source`, `issues`: `https://` links of at most 256 bytes, to a domain name such as `example.org` with an optional path, and no port, user, query or fragment.
+- `license`: the release's license, as an SPDX license expression of at most 256 bytes, such as `MIT` or `Apache-2.0 OR MIT`. A port's upstream license stays in `license_or_permission`.
+- `notes`: what changed in this release, at most 2000 characters. It can run over several lines.
+- `description_file`: a Markdown file in the archive's `assets/` directory, such as `assets/description.md`, that describes the plugin on its directory page. It's UTF-8, at most 20000 characters, and follows the same character rules as the other text, apart from tabs and line breaks. The directory checks it at upload and shows it beside the entry, but it isn't part of the signed entry.
 - `[[directory.compatibility]]` (at least one): a Minecraft version and protocol the release supports, and the Calcite version it runs on. If `plugin.toml` sets `mc_version` or `protocol`, every row must match it. `players` is `no_client_install`, or a `[directory.compatibility.players]` table naming the mod players install: `mod`, `mod_version`, `loader`, `loader_version` and an optional `dependencies` table of mod names and versions. The entry gives each row the hard dependencies from `[dependencies]`.
 
 A mod port adds a `[directory.port]` table with `upstream`, `project_page` (an `https://` page with a path, not a `.jar` or `.zip` download), `authors`, `maintainers` and `license_or_permission`, and every row of a port gives `players`.
