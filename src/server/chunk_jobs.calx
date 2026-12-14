@@ -416,20 +416,6 @@ impl PendingWrites {
         self.recount(now)
     }
 
-    /// How many held may go, and their bytes, found by looking at each, for tests of the counts
-    /// kept as they change.
-    pub fn ready_by_search(self) -> (usize, usize) {
-        var n: usize = 0
-        var b: usize = 0
-        for (pos, bytes) in self.list {
-            if self.may_go(chunk_key(pos.x, pos.z)) {
-                n += 1
-                b += byte_count(bytes)
-            }
-        }
-        return (n, b)
-    }
-
     // `key`, its `size` bytes held, counted among those that may go, from `now`.
     fn mark_ready(mut self, key: i64, size: usize, now: u64) {
         if self.ready.contains(key) {
@@ -2704,7 +2690,8 @@ impl IoState {
     }
 }
 
-/// Read-only view over the IO thread's generator replies (`test.held_writes`).
+/// Read-only view over the IO thread's generator replies (`test.held_writes`); stays in
+/// `server.chunk_jobs` because `GenIn` is module-private.
 pub struct IoGenReader {
     rx: Receiver<GenIn>
 }
@@ -2718,14 +2705,27 @@ impl IoGenReader {
                 Saved.Nothing => some("peek_nothing:{x},{z}"),
                 _ => some("peek_other:{x},{z}"),
             },
-            GenIn.Written(keys, _, _) => some("written:{keys.len()}"),
+            GenIn.Written(keys, failed, _) => if failed.is_empty() {
+                some("written:{keys.len()}")
+            } else {
+                some("written:{keys.len()}:failed:{failed.len()}")
+            },
             _ => some(String("other")),
+        }
+    }
+
+    pub fn next_written(mut self) -> (List<i64>, List<i64>)? {
+        let ev = self.rx.next() else return none
+        return match ev {
+            GenIn.Written(keys, failed, _) => some((keys, failed)),
+            _ => none,
         }
     }
 }
 
 /// Builds an unstarted `IoState` and its channels against caller-supplied `store` and `waker`
-/// (`test.held_writes`).
+/// (`test.held_writes`); stays in `server.chunk_jobs` because `IoState`'s fields and `GenIn` are
+/// module-private.
 pub fn open_io_state(storage: own RecordStore, waker: Waker) -> (IoState, Receiver<Ask>, Sender<Ask>, Receiver<Work>, Receiver<Work>, Receiver<Done>, IoGenReader) {
     let asks = Receiver<Ask>()
     let to_asks = asks.sender()
@@ -3612,6 +3612,7 @@ enum GenIn {
     Make(GenWork)
     PauseTerrain(Sender<bool>)
     ResumeTerrain
+    PeekLines(Sender<List<Entry>>)
     Drop(ChunkPos)
     Locate(LocateAsk)
     /// A map's claim of the start of a structure, by its ID, in the chunk x, z (CAL-449).
@@ -4294,7 +4295,7 @@ impl GenState {
 
 fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
-        GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_) | GenIn.RefsSaved(_) | GenIn.InitOnly(_, _) => false,
+        GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_) | GenIn.RefsSaved(_) | GenIn.InitOnly(_, _) | GenIn.PeekLines(_) => false,
         _ => true,
     }
 }
@@ -4393,7 +4394,7 @@ impl GenOut {
     // Takes in what came to the generator's thread: all but a note of what was written is work.
     fn take_in(mut self, s: mut GenState, m: own GenIn) {
         let work = match m {
-            GenIn.Written(_, _, _) | GenIn.Time(_) => false,
+            GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) => false,
             _ => true,
         }
         if work {
@@ -4401,7 +4402,7 @@ impl GenOut {
         }
         // What its jobs and looks bring back isn't asked of it (CAL-1751).
         let asked = match m {
-            GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
+            GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
             _ => true,
         }
         if asked {
@@ -4707,6 +4708,10 @@ impl GenOut {
                 self.terrain_fence(mut s)
             },
             GenIn.ResumeTerrain => s.paused = false,
+            GenIn.PeekLines(to) => {
+                var reply = to
+                reply.send(s.lines.copy())
+            },
             GenIn.Free => {
                 s.tasks_out -= 1
                 if s.live_terrain { self.terrain_fence(mut s) }
@@ -6561,6 +6566,19 @@ impl ChunkJobs {
         var reply = Receiver<bool>()
         self.to_asks.send(Ask.Flush(reply.sender()))
         _ = reply.wait()
+    }
+
+    /// Returns a copy of the generator's pending log lines without disturbing idle state.
+    pub fn gen_lines(mut self) -> List<Entry> {
+        if self.storage != none {
+            return List<Entry>()
+        }
+        let held = self.to_gen.take() else return List<Entry>()
+        var g = held
+        var reply = Receiver<List<Entry>>()
+        g.send(GenIn.PeekLines(reply.sender()))
+        self.to_gen = some(g)
+        return unsafe { reply.wait_for(5000000000) } ?? List<Entry>()
     }
 
     /// Has the IO thread, started now if it hasn't, write no chunk ahead of the rescue journal, and
