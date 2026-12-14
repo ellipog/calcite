@@ -9,6 +9,9 @@
 /// - **Budgets.** A tick's calls share the plugin's tick budget, 10 ms by default, which
 ///   `new_tick` starts again; a worldgen chunk stage's call gets the worldgen budget, 500 ms by
 ///   default; a load or unload gets `LOAD_BUDGET_MS`. Milliseconds become fuel at `FUEL_PER_MS`.
+///   Calls for what a client sent run on `Budget.Client`, or a raw network hook's on
+///   `Budget.Packet` (CAL-2019), so a client sending as fast as it can never faults a plugin
+///   whose handlers are each quick.
 /// - **Faults.** A panic, running out of fuel, going over the clock, or an `on_call` that returns
 ///   a negative status (D25) is a fault. Each of the first three writes
 ///   `crash-reports/plugin-<time>-<id>.txt` in vanilla's crash report's layout.
@@ -41,6 +44,12 @@ pub const LOAD_BUDGET_MS: i32 = 5000
 pub const DEFAULT_FAULT_LIMIT: i32 = 5
 /// `plugin-fault-window-seconds`'s default.
 pub const DEFAULT_FAULT_WINDOW_SECONDS: i32 = 60
+/// The parts a plugin's budget for clients splits into in a tick: one client's calls get one
+/// part, a quarter, at most.
+pub const CLIENT_SHARES: u64 = 4
+/// The top bit of a client's key on `Budget.Client` where it's an address, a client before it's
+/// a player, which no player's handle has.
+pub const CLIENT_ADDRESS: u64 = 1u64 << 63
 /// Reports retained per settlement, preferring faults over log-only calls.
 pub const MAX_STAGE_REPORTS: usize = 32
 /// Where fault reports go.
@@ -57,6 +66,19 @@ pub enum Budget {
     /// Another plugin's call of one of its services: the tick budget, for each call, apart from
     /// the plugin's own calls in the tick.
     Service
+    /// A handler run for what the client `Guard.client` sent, which it can send as often as it
+    /// likes (CAL-2019): the tick budget for each call, which faults only if it alone runs past
+    /// that. Apart from the plugin's own calls, its calls for clients share one tick budget in a
+    /// tick, and one client's calls get `CLIENT_SHARES`'s part of that, less what they ran past it
+    /// in the ticks before. A call that would start past either is skipped, with no fault, but for
+    /// a player's first in a tick where they owe nothing: however many others flood, that starts.
+    /// An address, `CLIENT_ADDRESS`, gets no such call.
+    Client
+    /// A raw network hook's call for what the client `Guard.client` sent (CAL-2019), which a
+    /// skip would refuse, stall or let through unchecked: it always starts, with the tick budget
+    /// for itself. It spends its client's part, so a flood of them skips that client's own calls
+    /// on `Client`, but not the budget for clients, so it skips no other client's.
+    Packet
 }
 
 /// What went wrong in a call.
@@ -117,6 +139,9 @@ pub struct Outcome {
     /// A service call that stopped on what its caller had left, which the host capped it at,
     /// before its own budget ran out.
     pub outer: bool = false
+    /// Whether it ran, and its whole time on the clock, the calls it made included (CAL-1733).
+    pub ran: bool = false
+    pub wall: u64 = 0
 }
 
 impl Outcome {
@@ -171,6 +196,12 @@ pub struct GuardMetrics {
     pub busy_ns: u64
     pub budget_hits: u64
     pub heap_bytes: usize
+    /// Of those, the worldgen stages the chunk workers ran, their time, budget hits and faults,
+    /// counted as the server thread settled them (CAL-1733).
+    pub stage_calls: u64 = 0
+    pub stage_ns: u64 = 0
+    pub stage_hits: u64 = 0
+    pub stage_faults: u64 = 0
 }
 
 pub struct StageReport {
@@ -373,6 +404,23 @@ impl StageAccount {
     }
 }
 
+/// Worker stage calls a guard has settled: calls, time, budget hits and faults.
+struct StageTally {
+    calls: u64 = 0
+    ns: u64 = 0
+    hits: u64 = 0
+    faults: u64 = 0
+}
+
+impl StageTally {
+    fn add(mut self, calls: u64, ns: u64, hits: u64, faults: u64) {
+        self.calls += calls
+        self.ns += ns
+        self.hits += hits
+        self.faults += faults
+    }
+}
+
 /// One plugin's calls: its heap, budgets, fault window and counters.
 pub struct Guard {
     pub id: String
@@ -385,6 +433,8 @@ pub struct Guard {
     pub busy_micros: u64 = 0
     busy_ns: u64 = 0
     budget_hits: u64 = 0
+    // In a box, as a plugin's call moves its guard with it.
+    stages_ran: Box<StageTally>
     /// Where its fault reports go.
     pub reports: String = REPORTS_DIR
     heap: Heap? = none
@@ -398,6 +448,14 @@ pub struct Guard {
     // Only providers sharing the input log's tick clock use this, for all of their callbacks.
     input_ns: u64? = none
     tick_spent_ns: u64 = 0
+    /// The client the next call on `Budget.Client` or `Budget.Packet` is for: a player's handle,
+    /// or an address's key, as the network gives it.
+    pub client: u64 = 0
+    // The time its calls for clients took in this tick, and each client's: in this tick, and
+    // what it ran past its part in the ticks before, which `owed` carries over.
+    client_spent_ns: u64 = 0
+    clients: Map<u64, u64> = Map<u64, u64>()
+    owed: List<(u64, u64)> = List<(u64, u64)>()
     epoch: Instant
     // What the clock decided of the next call, as a recording had it, which a replay forces
     // in place of its own clock's verdict, and what it decided of the last call (CAL-1568).
@@ -584,6 +642,7 @@ impl Guard {
         self.budget_hits += totals.hits
         self.busy_micros += totals.micros
         self.busy_ns += totals.nanos
+        self.stages_ran.value.add(totals.calls, totals.nanos, totals.hits, totals.faults)
         return some((totals, disable))
     }
 
@@ -679,6 +738,7 @@ impl Guard {
         self.budget_hits += settled.hits
         self.busy_micros += settled.micros
         self.busy_ns += settled.nanos
+        self.stages_ran.value.add(settled.calls, settled.nanos, settled.hits, settled.faults)
         if settled.records != 0 {
             let now = self.input_ns ?? 0
             for _ in 0usize..settled.records {
@@ -727,12 +787,34 @@ impl Guard {
             heap: heap,
             window: FaultWindow.new(limit, seconds),
             epoch: unsafe { Instant.now() },
+            stages_ran: Box(StageTally()),
         })
     }
 
-    /// Starts a new tick, which gives the plugin its whole tick budget again.
+    /// Starts a new tick, which gives the plugin its whole tick budget again, and its budget for
+    /// clients, of which a client that ran past its part owes what it ran past.
     pub fn new_tick(mut self) {
         self.tick_spent_ns = 0
+        self.client_spent_ns = 0
+        if self.clients.is_empty() { return }
+        let part = self.client_part_ns()
+        self.owed.clear()
+        for (client, ns) in self.clients {
+            if ns > part { self.owed.push((client, ns - part)) }
+        }
+        self.clients.clear()
+        for (client, ns) in self.owed { self.clients.insert(client, ns) }
+    }
+
+    /// Whether `client` has spent its part of the budget for clients in this tick, counting what
+    /// it owes from earlier ticks.
+    pub fn client_over(self, client: u64) -> bool {
+        return (self.clients.get(client) ?? 0) >= self.client_part_ns()
+    }
+
+    // One client's part of the budget for clients in a tick, in nanoseconds.
+    fn client_part_ns(self) -> u64 {
+        return u64.wrap(self.budgets.tick_ms) * 1000000 / CLIENT_SHARES
     }
 
     pub fn tick_below_percent(self, percent: u64) -> bool {
@@ -749,6 +831,13 @@ impl Guard {
             Budget.Worldgen => i64(self.budgets.worldgen_ms),
             Budget.Load => i64(LOAD_BUDGET_MS),
             Budget.Service => i64(self.budgets.tick_ms),
+            Budget.Client => {
+                let all = u64.wrap(self.budgets.tick_ms) * 1000000
+                let theirs = self.clients.get(self.client) ?? 0
+                let first = theirs == 0 and self.client & CLIENT_ADDRESS == 0
+                if theirs >= self.client_part_ns() or (self.client_spent_ns >= all and not first) { 0 } else { i64(self.budgets.tick_ms) }
+            },
+            Budget.Packet => i64(self.budgets.tick_ms),
         }
     }
 
@@ -826,6 +915,10 @@ impl Guard {
             busy_ns: self.busy_ns,
             budget_hits: self.budget_hits,
             heap_bytes: self.heap_used(),
+            stage_calls: self.stages_ran.value.calls,
+            stage_ns: self.stages_ran.value.ns,
+            stage_hits: self.stages_ran.value.hits,
+            stage_faults: self.stages_ran.value.faults,
         }
     }
 
@@ -888,13 +981,17 @@ impl Guard {
         self.call_clock.end()
         let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
         if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
-        let ns = own_ns(self.call_clock.since(start), clock, nested)
+        let wall = self.call_clock.since(start)
+        let ns = own_ns(wall, clock, nested)
         pop_context()
         // A service that ran out of what its caller had left, not its own fuel, isn't at fault
         // (CAL-1760).
         if capped {
             if let Stop.OutOfFuel(_) = stop.copy() {
-                return self.stopped_outer(ns)
+                var stopped = self.stopped_outer(ns)
+                stopped.ran = true
+                stopped.wall = wall
+                return stopped
             }
         }
         var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns)
@@ -902,6 +999,8 @@ impl Guard {
             out.effects = effects
             if loading { self.slots = fresh }
         }
+        out.ran = true
+        out.wall = wall
         return out
     }
 
@@ -932,8 +1031,17 @@ impl Guard {
         self.busy_micros += micros
         if budget == Budget.Tick {
             self.tick_spent_ns += ns
+        } else if budget == Budget.Client or budget == Budget.Packet {
+            // A raw hook's call spends only its client's part: a flood of them skips no other
+            // client's calls.
+            if budget == Budget.Client { self.client_spent_ns += ns }
+            // At least a nanosecond, so the client's next call isn't its first.
+            let theirs = self.clients.get(self.client) ?? 0
+            self.clients.insert(self.client, theirs + (if ns == 0 { 1u64 } else { ns }))
         }
-        // Fuel is rounded up to milliseconds. The clock still enforces the exact tick total.
+        // Fuel is rounded up to milliseconds. The clock still enforces the exact tick total. A
+        // call on any other budget, `Budget.Client`'s and `Budget.Packet`'s too, is held to its own
+        // time alone.
         let spent = if budget == Budget.Tick { self.tick_spent_ns } else { ns }
         let limit = if budget == Budget.Tick { i64(self.budgets.tick_ms) } else { ms }
         let over = spent > u64.wrap(limit) * 1000000
