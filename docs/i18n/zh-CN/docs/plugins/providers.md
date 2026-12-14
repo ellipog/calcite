@@ -196,7 +196,7 @@ goal 的选择器通过 `"mob_ai"` 的 op 2 `goal` 调用该函数，以 goal �
 
 - `can_use` 和 `can_continue` 与 `sense` 一样只读取。`block_get`、`blocks_read`、`world_top_y`、`entities_in_box`、`entity_snapshot` 和 `random_u64` 可用。任何会改变内容的函数都返回 `wrong_phase`。
 - `start`、`stop` 和 `tick` 还可以用 `mob_navigate`、`mob_stop`、`mob_look_at`、`entity_set_velocity`、`mob_set_target` 和 `mob_attack` 操控生物。它们与 `act` 的命令一样，在调用返回时生效，每种只有最后一次生效。`entity_damage`、`entity_heal`、`entity_add_effect` 和 `entity_remove_effect` 返回 `wrong_phase`。
-- 只有占用目标控制的 goal 或目标 goal 才能用 `mob_set_target` 和 `mob_attack` 指定生物跟随范围内的任意生物。其他 goal 只能指定该生物的目标、伤害它的生物以及它的类型所猎杀的生物。指定其他生物时，`mob_set_target` 会让它没有目标，`mob_attack` 什么也不做。
+- `mob_set_target` 和 `mob_attack` 可以指定生物跟随范围内的任意生物。除该生物的目标、伤害它的生物以及它的类型所猎杀的生物之外，其他生物与 `entities_in_box` 一样，按本游戏刻任何实体移动之前的状态读取。指定范围外的生物时，`mob_set_target` 会让它没有目标，`mob_attack` 什么也不做。
 - 在所有阶段，方块按调用时的状态读取，包含本游戏刻之前回合所做的修改；而 `entities_in_box` 和其他生物的句柄看到的是本游戏刻任何实体移动之前的生物。`goal_remove`、`goal_move` 和 `goal_add` 返回 `wrong_scope`，修改玩家或发送载荷的函数返回 `wrong_phase`，`service_call` 返回 `denied`。
 
 出错、超时或返回错误的调用，在 `can_use` 和 `can_continue` 中答否，在其他阶段什么也不做。插件无法应答的 `stop`，在 goal 占用移动控制时丢弃生物的路径，在占用目标控制时丢弃它的目标。在游戏刻中途被禁用的插件不再被询问任何内容，直到下一个游戏刻都按答否处理。到那时它的修改会被撤销：被移除的 goal 恢复，被移动的 goal 回到原来的优先级，它自己的 goal 被移除且不调用 `stop`，正在运行其中某个 goal 的生物会像上面那样丢弃路径和目标。AI 被 `"mob_ai"` 声明替换的类型不运行任何 goal，包括插件的 goal。
