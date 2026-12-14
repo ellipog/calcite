@@ -63,9 +63,9 @@ import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_ca
 import plugin.net_hooks.{NetActions, NetPlugins}
 import plugin.source_compiler.{Request, calx_version, compile}
 import nbt.tag.{Accounter, Tag, read_any}
-import plugin.wasm.{WasmCompiler, WasmConfig, WasmError, WasmLimits, WasmModule, WasmPlugin, WasmRuntime}
+import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmModule, WasmPlugin, WasmRuntime, WasmStores}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
-import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_TERRAIN}
+import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
 import plugin.worldgen_selection.{Claimant, Selection}
 import plugin.hooks.{ActiveHooks}
@@ -311,6 +311,8 @@ pub struct Plugin {
     terrain_stops: List<TerrainLease> = []
     terrain_worlds: List<u64> = []
     pool: TerrainPool? = none
+    // A WASM provider's stores on the chunk workers, made with its first terrain plan.
+    wasm_stores: WasmStores? = none
     backend: Backend
     // The cache entry its library came from, kept by `PruneCache`.
     cache_entry: String
@@ -441,10 +443,12 @@ impl TerrainProvider for TerrainChain {
             }
             // GenRun catches host panics without dropping locals. Return the
             // permit before propagating one to the generator's normal retry.
+            // Only a native stage took a scratch heap to give back.
+            let native = choice.slot.value.native()
             let result = match isolate(|| choice.slot.value.run_stage(self.scratch, x, z, states, chunk)) {
                 ok(generated) => generated,
                 err(p) => {
-                    self.scratch.release()
+                    if native { self.scratch.release() }
                     back.send(true)
                     panic(p.message)
                 },
@@ -454,7 +458,7 @@ impl TerrainProvider for TerrainChain {
                 back.send(true)
                 return TerrainResult.Unavailable
             }
-            self.scratch.release()
+            if native { self.scratch.release() }
             back.send(true)
             if not success { return TerrainResult.Vanilla }
             chunk = generated
@@ -692,16 +696,32 @@ impl TerrainOwner {
 
 impl Plugin {
     fn terrain_plan(mut self, settings: Settings, b: own Bindings, info: StageInfo, seed: i64, claim: AbiHandle) -> TerrainSlot? {
-        if self.trusted { return none }
-        let (setter, entry, features, targets) = match self.backend {
-            Backend.Native(lib) => (lib.worker_setter(), lib.call_entry(), lib.features, lib.load_targets()),
+        let (runner, features, targets) = match self.backend {
+            Backend.Native(lib) => {
+                // A trusted library runs outside the sandbox, with no worker table.
+                if self.trusted { return none }
+                let setter = lib.worker_setter()
+                if setter == 0 { return none }
+                let slots = self.guard.registrations() else return none
+                (StageRunner.Native(WorkerScope { slots: slots, setter: setter }, lib.call_entry()), lib.features, lib.load_targets())
+            },
+            // Every plan shares one pool of stores, so the plugin's calls on every dimension
+            // together make no more stores than its terrain pool has permits.
+            Backend.Wasm(wasm, host) => {
+                let stores = match self.wasm_stores {
+                    some(s) => s.copy(),
+                    none => wasm.worker_stores(),
+                }
+                (StageRunner.Wasm(stores), host.features(), host.load_targets())
+            },
             _ => return none,
         }
-        if setter == 0 { return none }
-        let slots = self.guard.registrations() else return none
+        if let StageRunner.Wasm(stores) = runner {
+            if self.wasm_stores == none { self.wasm_stores = some(stores.copy()) }
+        }
         return some(TerrainSlot {
-            account: self.guard.share_stages(), claim: claim, id: self.manifest.id.copy(), scope: WorkerScope { slots: slots, setter: setter }, terrain_inputs: settings.terrain_inputs,
-            entry: entry, features: features, granted: self.granted, budgets: self.guard.budgets,
+            account: self.guard.share_stages(), claim: claim, id: self.manifest.id.copy(), runner: runner, terrain_inputs: settings.terrain_inputs,
+            features: features, granted: self.granted, budgets: self.guard.budgets,
             limit: settings.fault_limit, seconds: settings.fault_window_seconds, reports: self.guard.reports.copy(),
             vanilla: b.vanilla, custom: b.custom, worlds: b.worlds, plugin: b.plugin, info: info, seed: seed, targets: targets,
         })
@@ -729,7 +749,16 @@ impl Plugin {
         if let pool = self.pool { pool.account.close() }
         for lease in mut self.terrain_stops { lease.stop.send(true) }
         self.terrain_stops.clear()
+        // A store a running call has out is dropped when it's given back.
+        if let stores = self.wasm_stores.take() { stores.close() }
     }
+}
+
+// What runs a terrain stage on a chunk worker: a native plugin's worker table, from its scope
+// and the entry its calls go in by, or a WASM plugin's stores.
+enum StageRunner {
+    Native(WorkerScope, u64)
+    Wasm(WasmStores)
 }
 
 /// One pool slot. Move this to its owner before allocating the heap and host boxes.
@@ -740,8 +769,7 @@ pub struct TerrainSlot {
     account: StageAccount
     targets: List<u8>
     id: String
-    scope: WorkerScope
-    entry: u64
+    runner: StageRunner
     features: u64
     granted: u64
     budgets: Budgets
@@ -763,30 +791,47 @@ pub struct TerrainWorker {
     info: StageInfo
     seed: i64
     bindings: Bindings
-    entry: u64
-    setter: u64
+    runner: StageRunner
     guard: Guard
     host: HostBox
     table: List<u64>
 }
 
+// What a stage failed with when its WASM store couldn't be made for want of a heap slot, which
+// it waits out as a native stage does. A plugin's own status never fails a stage, and no other
+// failure is this low.
+const STORE_UNAVAILABLE: i32 = i32.MIN
+
 impl TerrainSlot {
     pub fn start(own self) -> TerrainWorker? {
-        let guard = Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds) else return none
+        let guard = Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: self.native()) else return none
         var worker = self.worker(guard)
         worker.owner = self.owner
         return some(worker)
     }
 
+    // Whether a native library runs it, in a scratch heap, rather than a WASM store.
+    fn native(self) -> bool {
+        return match self.runner {
+            StageRunner.Native(_, _) => true,
+            StageRunner.Wasm(_) => false,
+        }
+    }
+
     fn run_stage(self, scratch: TerrainScratch, x: i32, z: i32, states: BlockStates, chunk: Chunk) -> (bool, Chunk)? {
-        let guard = scratch.acquire(self) else return none
+        // A WASM stage runs in its store's own memory, with no scratch heap.
+        let acquired = if self.native() { scratch.acquire(self) } else { Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: false) }
+        let guard = acquired else return none
         var worker = self.worker(guard)
         worker.guard.stages = some(self.account.copy())
         if self.terrain_inputs { worker.guard.input_time(0) }
         var candidate = chunk.copy()
         let (out, logs) = match worker.run(x, z, states, mut candidate, true) {
             ok(result) => result,
-            err(_) => return some((false, candidate)),
+            err(code) => {
+                if code == STORE_UNAVAILABLE { return none }
+                return some((false, candidate))
+            },
         }
         self.account.publish(out, StageReport { world: self.info.world, x: x, z: z, logs: logs, fault: out.fault.copy() })
         return some((out.fault == none and out.code() >= 0, candidate))
@@ -795,21 +840,40 @@ impl TerrainSlot {
     fn worker(self, given: own Guard) -> TerrainWorker {
         var guard = given
         guard.reports = self.reports.copy()
-        let setter = self.scope.setter
-        guard.use_worker(self.scope.copy())
+        match self.runner {
+            StageRunner.Native(scope, _) => guard.use_worker(scope.copy()),
+            StageRunner.Wasm(_) => guard.as_worker(),
+        }
         var host = HostBox.new(self.id.copy(), self.granted, self.features)
         host.restore_targets(self.targets.copy())
-        let words = native_table(host.addr(), self.features)
+        // Only a native library calls the host through a table.
+        let words = if self.native() { native_table(host.addr(), self.features) } else { List<u64>() }
         var bindings = Bindings.empty(none)
         bindings.vanilla = self.vanilla.copy()
         bindings.custom = self.custom.copy()
         bindings.worlds = self.worlds.copy()
         bindings.plugin = self.plugin
-        return TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, entry: self.entry, setter: setter, guard: guard, host: host, table: words }
+        return TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, runner: self.runner.copy(), guard: guard, host: host, table: words }
     }
 }
 
 impl TerrainWorker {
+    // A WASM plugin's stores, none for a native plugin's stage.
+    fn stores(self) -> WasmStores? {
+        return match self.runner {
+            StageRunner.Wasm(s) => some(s.copy()),
+            StageRunner.Native(_, _) => none,
+        }
+    }
+
+    // A native stage's worker table setter and the entry its call goes in by.
+    fn native_call(self) -> (u64, u64) {
+        return match self.runner {
+            StageRunner.Native(scope, entry) => (scope.setter, entry),
+            StageRunner.Wasm(_) => (0u64, 0u64),
+        }
+    }
+
     fn stopped(mut self) -> bool {
         if let owner = mut self.owner {
             if owner.stop.next() != none { self.guard.disable() }
@@ -834,16 +898,34 @@ impl TerrainWorker {
         let gen = Shared(generation)
         bindings.generation = some(gen.copy())
         let target = self.claim.raw
+        // A WASM stage takes its store before it begins, so a stage that can't have one begins
+        // nothing: it waits out a want of heap slots as a native stage does, and fails as its
+        // plugin's fault any other way.
+        let stores = self.stores()
+        var store: WasmInstance? = none
+        if let s = stores {
+            match s.take() {
+                ok(got) => {
+                    let inst = got else fail STORE_UNAVAILABLE
+                    store = some(inst)
+                },
+                err(e) => return (unmade_store(mut self.guard, e), List<LogLine>()),
+            }
+        }
         let state = self.host.attach(bindings)
         var input = List<u8>()
         put_u32_le(mut input, PROVIDER_WORLDGEN_OP_STAGE)
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, self.account.next_invocation()).raw
-        let entry = self.entry
-        let setter = self.setter
-        let at = unsafe { u64(self.table.as_ptr().addr()) }
-        let out = self.guard.run("worldgen.stage", Budget.Worldgen, true, || {
-            if set_table(setter, at) == 0 { STATUS_STALE_HANDLE } else { run_call(entry, token, CALL_KIND_PROVIDER, target, 4) }
-        }, state)
+        let out = match store {
+            some(inst) => wasm_stage(mut self.guard, self.host.wasm_host(), stores!, inst, state, token, target),
+            none => {
+                let (setter, entry) = self.native_call()
+                let at = unsafe { u64(self.table.as_ptr().addr()) }
+                self.guard.run("worldgen.stage", Budget.Worldgen, true, || {
+                    if set_table(setter, at) == 0 { STATUS_STALE_HANDLE } else { run_call(entry, token, CALL_KIND_PROVIDER, target, 4) }
+                }, state)
+            },
+        }
         self.host.end()
         let logs = self.host.take_logs()
         if out.fault == none and out.code() >= 0 {
@@ -1989,6 +2071,9 @@ impl PluginHost {
             }
             if not loaded and self.settings.wasm != none {
                 runtime = String("wasm")
+                // Every WASM plugin runs metered in a store of its own, so each may provide
+                // terrain on the chunk workers (CAL-1736).
+                if self.settings.live_terrain { features |= 1u64 << FEATURE_WORLDGEN }
                 match self.open_wasm(c.artifact, id, c.granted, budgets) {
                     ok(instance) => {
                         backend = Backend.Wasm(instance, HostBox.new(id.copy(), c.granted, features))
@@ -3864,6 +3949,56 @@ fn invoke_wasm(wasm: mut WasmPlugin, api: mut (dyn HostV1)?, entry: Entry, call:
     }
 }
 
+// How a guard counts a WASM call's fault: running out of fuel or time as running past its
+// budget, anything else as a panic, in English words for the report.
+fn wasm_stop(f: PluginFault) -> Stop {
+    let detail = Panic { message: f.what(Locale.En), location: "wasm", trace: "", thread: "", context: [] }
+    return match f.kind {
+        WasmFault.Fuel(_) | WasmFault.Time(_) => Stop.OutOfFuel(detail),
+        _ => Stop.Panicked(detail),
+    }
+}
+
+// Settles a WASM terrain stage whose store couldn't be made, as its plugin's fault.
+fn unmade_store(guard: mut Guard, e: WasmError) -> Outcome {
+    let ms = guard.call_ms(Budget.Worldgen)
+    if ms <= 0 { return Outcome { status: none, fault: none, micros: 0 } }
+    let stop = match e {
+        WasmError.Fault(f) => wasm_stop(f),
+        _ => Stop.Panicked(Panic { message: e.message(Locale.En), location: "wasm", trace: "", thread: "", context: [] }),
+    }
+    return guard.settle("worldgen.stage", Budget.Worldgen, true, ms, none, some(stop), 0)
+}
+
+// Runs a WASM plugin's terrain stage on a chunk worker in `store`, one of `stores`, and gives it
+// back, as a native stage runs in a scratch heap: what it came to, with what it wrote kept only if
+// it returned a status of 0 or more within its budget, and rejected as a native stage's is.
+fn wasm_stage(guard: mut Guard, api: own dyn HostV1, stores: WasmStores, store: own WasmInstance, state: u64, token: u64, target: u64) -> Outcome {
+    var inst = store
+    let ms = guard.call_ms(Budget.Worldgen)
+    if ms <= 0 {
+        stores.give(inst)
+        return Outcome { status: none, fault: none, micros: 0 }
+    }
+    push_plugin_context(guard.id, "worldgen.stage")
+    let start = unsafe { Instant.now() }
+    var host: (dyn HostV1)? = some(api)
+    var returned: i32? = none
+    var stop: Stop? = none
+    match inst.call_export(mut host, EXPORT_ON_CALL, [token, u64(CALL_KIND_PROVIDER), target, 4], u32.wrap(ms)) {
+        ok(status) => returned = some(status),
+        err(f) => stop = some(wasm_stop(f)),
+    }
+    stores.give(inst)
+    let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
+    if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
+    let ns = unsafe { Instant.now() }.nanos_since(start)
+    pop_context()
+    var out = guard.settle("worldgen.stage", Budget.Worldgen, true, ms, returned, stop, ns)
+    if out.fault == none and out.code() >= 0 { out.effects = effects }
+    return out
+}
+
 fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool = true) -> Outcome {
     let status_faults = entry == Entry.Call and statuses_fault
     // A service's own time leaves out every service it calls; any other call's, only those that
@@ -3932,13 +4067,7 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
             var stop: Stop? = none
             match invoke_wasm(mut wasm, mut api, entry, call) {
                 ok(status) => returned = some(status),
-                err(f) => {
-                    let detail = Panic { message: f.what(Locale.En), location: "wasm", trace: "", thread: "", context: [] }
-                    stop = some(match f.kind {
-                        WasmFault.Fuel(_) | WasmFault.Time(_) => Stop.OutOfFuel(detail),
-                        _ => Stop.Panicked(detail),
-                    })
-                },
+                err(f) => stop = some(wasm_stop(f)),
             }
             let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
             // These limits are this call's only, not a new instance's or reload's after it.
