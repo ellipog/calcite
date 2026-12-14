@@ -196,6 +196,7 @@ pub fn go_home(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool ! AbiErro
 
 - `can_use` と `can_continue` は、`sense` と同じく読み取りだけを行います。`block_get`、`blocks_read`、`world_top_y`、`entities_in_box`、`entity_snapshot`、`random_u64` が使えます。何かを変更する関数は `wrong_phase` を返します。
 - `start`、`stop`、`tick` では、さらに `mob_navigate`、`mob_stop`、`mob_look_at`、`entity_set_velocity`、`mob_set_target`、`mob_attack` でモブを動かせます。これらは `act` の命令と同じく、呼び出しが戻るときに、種類ごとに最後のものだけが適用されます。`entity_damage`、`entity_heal`、`entity_add_effect`、`entity_remove_effect` は `wrong_phase` を返します。
+- `mob_set_target` と `mob_attack` でモブの追跡範囲内のどのモブでも指定できるのは、ターゲットのコントロールを取るゴールか、ターゲットゴールの 1 つからだけです。それ以外のゴールから指定できるのは、モブのターゲット、モブを傷つけたモブ、その種類が狩るモブだけです。ほかのモブを指定すると、`mob_set_target` はターゲットを外し、`mob_attack` は何もしません。
 - どのフェーズでも、ブロックは呼び出し時点の状態で、このティックのそれまでの番による変更を含みます。一方、`entities_in_box` とほかのモブのハンドルからは、このティックでどのエンティティも動く前のモブが見えます。`goal_remove`、`goal_move`、`goal_add` は `wrong_scope` を返し、プレイヤーを変更する関数やペイロードを送る関数は `wrong_phase` を、`service_call` は `denied` を返します。
 
 フォールトした呼び出し、時間切れになった呼び出し、エラーを返した呼び出しは、`can_use` と `can_continue` ではいいえと答え、ほかのフェーズでは何もしません。プラグインが応答できない `stop` では、ゴールが移動のコントロールを持っていればモブの経路を捨て、ターゲットのコントロールを持っていればターゲットを外します。ティックの途中で無効になったプラグインには、それ以上何も問い合わせず、次のティックまでいいえと答えたものとして扱います。次のティックでその変更は元に戻ります。取り除いたゴールは戻り、移したゴールは元の優先度に戻り、プラグイン独自のゴールは `stop` を呼ばずに取り除かれます。そのゴールが動作中だったモブは、上と同じように経路とターゲットを捨てます。`"mob_ai"` の取得で AI が置き換えられている種類は、プラグインのゴールも含めてゴールを動かしません。
