@@ -1690,7 +1690,8 @@ pub struct Level {
     terrain_batches: List<List<Ask>> = []
     terrain_backlog: Deque<Done>? = none
     spawn_failed: bool = false
-    terrain_retried: Instant? = none
+    spawn_terrain_retried: Instant? = none
+    terrain_retried: OpenHashMap<i64, Instant> = OpenHashMap<i64, Instant>()
     // Whether chunks are read, and the threads that read them, which a replay hasn't, and what
     // chunks are made with.
     opened: bool = false
@@ -13357,22 +13358,28 @@ impl Level {
 
     // Leave the holder loading, never writable. Don't keep a batch open or
     // resubmit on every poll if heap allocation still fails below the cap.
+    // Backoff is tracked per key so a newly-arrived stale failure from a
+    // sibling chunk isn't blocked behind an earlier retry.
     fn retry_failed_terrain(mut self) {
         if self.jobs == none or not self.jobs!.terrain_capacity() { return }
         let now = unsafe { Instant.now() }
-        if let last = self.terrain_retried {
-            if now.nanos_since(last) < 250000000 { return }
-        }
-        self.terrain_retried = some(now)
         if self.spawn_failed {
-            self.spawn_failed = false
-            self.asks.push(Ask.Spawn)
+            let due = if let last = self.spawn_terrain_retried { now.nanos_since(last) >= 250000000 } else { true }
+            if due {
+                self.spawn_terrain_retried = some(now)
+                self.spawn_failed = false
+                self.asks.push(Ask.Spawn)
+            }
         }
         var keys = List<i64>()
-        for k in self.reading.failed { keys.push(k) }
-        self.reading.failed.clear()
+        for k in self.reading.failed {
+            let due = if let last = self.terrain_retried.get(k) { now.nanos_since(last) >= 250000000 } else { true }
+            if due { keys.push(k) }
+        }
         keys.sort()
         for k in keys {
+            self.reading.failed.remove(k)
+            self.terrain_retried.insert(k, now)
             if self.finish_asked.contains(k) and self.init_bodies.contains(k) {
                 self.read_again(k)
             } else if self.reading.chunks.contains(k) or self.far.contains(k) {
@@ -13479,6 +13486,8 @@ impl Level {
     pub fn close_chunks(mut self, drains: bool) {
         self.terrain_batches.clear()
         self.spawn_failed = false
+        self.spawn_terrain_retried = none
+        self.terrain_retried.clear()
         self.reading.failed.clear()
         var keys = List<i64>()
         for k in self.unsaved {
@@ -15205,6 +15214,7 @@ impl Level {
         }
         self.dropping.remove(k)
         self.reading.failed.remove(k)
+        _ = self.terrain_retried.remove(k)
         for e in io {
             self.lines.push(e.copy())
         }
@@ -15629,6 +15639,7 @@ impl Level {
                 return true
             } else {
                 self.reading.chunks.remove(k)
+                if not self.far.contains(k) { _ = self.terrain_retried.remove(k) }
                 if self.columns.take(k) != none {
                     self.terrain_revision += 1
                 }
@@ -16084,6 +16095,7 @@ impl Level {
     fn unloaded(mut self, k: i64) {
         self.terrain_revision += 1
         _ = self.encode_failures.remove(k)
+        if not self.far.contains(k) { _ = self.terrain_retried.remove(k) }
         if self.reading.failed.contains(k) {
             if not self.far.contains(k) { self.reading.failed.remove(k) }
             self.reading.chunks.remove(k)
@@ -18977,7 +18989,10 @@ impl Level {
     // Lets the far chunk at `k` go, and its read if it's still being read.
     fn free_far(mut self, k: i64) {
         let f = self.far.remove(k) else return
-        if not self.reading.chunks.contains(k) { self.reading.failed.remove(k) }
+        if not self.reading.chunks.contains(k) {
+            self.reading.failed.remove(k)
+            _ = self.terrain_retried.remove(k)
+        }
         let Far { owner: owner, body: gone } = f
         match gone {
             Body.Loading => self.far_loads.insert(owner, (self.far_loads.get(owner) ?? 1) - 1),
