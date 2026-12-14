@@ -201,7 +201,7 @@ Las llamadas se ejecutan en el hilo del servidor en mitad del turno del mob, y l
 
 Una llamada que falla, se queda sin tiempo o devuelve un error responde que no en `can_use` y `can_continue`, y no hace nada en las demás fases. Un `stop` que su plugin no puede responder suelta la ruta del mob donde la meta tiene el control de movimiento, y su objetivo donde tiene el control de objetivo. A un plugin desactivado durante un tick no se le consulta nada más y responde que no hasta el siguiente tick. Entonces se deshacen sus cambios: las metas quitadas vuelven, las movidas vuelven a sus prioridades, y sus propias metas se retiran sin llamar a `stop`, y un mob en el que una estaba en marcha suelta su ruta y su objetivo como arriba. Un tipo cuya IA reemplaza una reclamación de `"mob_ai"` no ejecuta metas, tampoco las de los plugins.
 
-Un tipo con una meta de plugin solo se ejecuta en el hilo del servidor, nunca en hilos de trabajo, porque sus metas llaman al plugin en mitad del turno de cada mob. Eso le cuesta algo de tiempo de tick a un servidor con muchos de esos mobs. Quitar o mover metas no saca a un tipo de los hilos de trabajo.
+Un tipo con una meta de plugin solo se ejecuta en el hilo del servidor, nunca en hilos de trabajo, porque sus metas llaman al plugin en mitad del turno de cada mob. Una meta de plugin cuesta tiempo de tick: 200 zombis con una que responde al instante, junto a otros 400 mobs, añadieron 3,7 ms por tick en una región y 1,9 ms repartidos en cuatro. Quitar o mover metas no saca a un tipo de los hilos de trabajo.
 
 ## Proveedores {#providers}
 
