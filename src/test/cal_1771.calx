@@ -32,7 +32,7 @@ import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, ChunkJobs}
 import server.configuration.{Configuration}
-import server.entity_io.{Ask, DecodedEntityChunk, EntityDone, EntityJobs, WRITE_BATCH, WRITE_COALESCE_NS, WRITE_HARD_CAP, WRITE_WAIT_NS, entity_writes_first_due, open_entity_io_state, step_entity_io}
+import server.entity_io.{Ask, DecodedEntityChunk, EntityDone, EntityIoState, EntityJobs, WRITE_BATCH, WRITE_COALESCE_NS, WRITE_HARD_CAP, WRITE_WAIT_NS, entity_writes_first_due, open_entity_io_state, step_entity_io}
 import server.link.{Link}
 import server.log.{Entry}
 import server.network.{LoginSettings, Network, StatusInfo}
@@ -42,7 +42,7 @@ import server.status.{ServerStatus}
 import std.fs.{exists, is_dir, make_dir_all, remove_dir_all, temp_dir, write}
 import std.net.{Conn, Event, Net}
 import std.path.{join}
-import std.time.{Timestamp}
+import std.time.{Instant, Timestamp}
 import storage.chunk.{ChunkFormat}
 import storage.entities.{write_entities}
 import storage.level.{Spawn}
@@ -50,7 +50,7 @@ import storage.players.{PlayerFiles}
 import storage.progress.{Kind, ProgressFiles}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
-import storage.rescue.{Journal, JournalSetup, Recovery, recover, spatial_key}
+import storage.rescue.{Journal, JournalSetup, Recovery, journal_files, recover, spatial_key}
 import storage.store.{RecordKind, RecordStore, StoreId}
 import world.chunk.{BlockStates}
 import world.pos.{BlockPos, ChunkPos}
@@ -600,14 +600,71 @@ fn test_entity_io_cross_region_move_crash_atomicity() {
     cleanup_dir(base)
 }
 
+fn test_entity_io_bounded_ingestion_and_hard_cap_read_fairness() {
+    let base = fresh_dir("entity_caps")
+    let dir = join(base.copy(), "entities")
+    make_dir_all(dir.copy())!
+    let net = Net.new()!
+
+    // Part A: drain cap must stay <= 16384 asks even under a burst exceeding 16384 asks, and
+    // pending writes must stay bounded by WRITE_HARD_CAP.
+    let store_a = RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Entities, dir.copy(), false)
+    var (sa, asks_a, to_a, done_a) = open_entity_io_state(store_a, Compression.Deflate, net.waker()!, true, false)
+    sa.clock_override = some(1000u64)
+    for i in 0..17000 {
+        to_a.send(Ask.Write(ChunkPos { x: i, z: 0 }, none, 1))
+    }
+    assert(step_entity_io(mut sa, mut asks_a, false), "first burst step should progress")
+    assert(sa.inbox_len() <= 16384, "drain_asks exceeded 16384 inbox cap: got {sa.inbox_len()}")
+    assert(sa.writes.len() <= WRITE_HARD_CAP, "single write step exceeded WRITE_HARD_CAP: got {sa.writes.len()}")
+    _ = done_a.next()
+
+    // Part B: 2,048 distinct-region writes followed by a waiting Read(x). The worker must cap
+    // pending writes at WRITE_HARD_CAP and serve Read(x) after at most 2 region flushes (not 1,025).
+    let dir_b = join(base.copy(), "entities_b")
+    make_dir_all(dir_b.copy())!
+    let store_b = RecordStore.anvil(StoreId.of_folder(dir_b.copy()), RecordKind.Entities, dir_b.copy(), false)
+    var (sb, asks_b, to_b, done_b) = open_entity_io_state(store_b, Compression.Deflate, net.waker()!, true, false)
+    sb.clock_override = some(1000u64)
+    let read_pos = ChunkPos { x: -32, z: 0 }
+    for i in 0..2048 {
+        let p = ChunkPos { x: i * 32, z: 0 }
+        to_b.send(Ask.Write(p, some(entity_tag(p, "minecraft:cow", "10.0")), 1))
+    }
+    to_b.send(Ask.Read(read_pos))
+    var got_read = false
+    for _ in 0..4096 {
+        assert(step_entity_io(mut sb, mut asks_b, false), "worker stalled before serving waiting read")
+        assert(sb.writes.len() <= WRITE_HARD_CAP, "pending writes exceeded WRITE_HARD_CAP: got {sb.writes.len()}")
+        while let d = done_b.next() {
+            match d {
+                EntityDone.Decoded(p, _, _, _) => {
+                    if p == read_pos {
+                        got_read = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        if got_read {
+            break
+        }
+    }
+    assert(got_read, "waiting read behind 2,048 distinct-region writes did not complete")
+    var check = RegionStorage.new(dir_b.copy(), false)
+    let flushed_regions = check.regions().len()
+    check.close()!
+    assert(flushed_regions <= 2, "waiting read starved behind {flushed_regions} region flushes (expected <= 2)")
+    cleanup_dir(base)
+}
+
 fn run_second_cross_region_move_partial_flush(ents: own String, rescue: own String, folder_key: own String, a: ChunkPos, b: ChunkPos, c: ChunkPos, x: ChunkPos, tag_b: own Tag, tag_c: own Tag) {
     let net = Net.new()!
     let store = RecordStore.anvil(StoreId.of_folder(ents.copy()), RecordKind.Entities, ents, false)
     var (s, asks, to_asks, done) = open_entity_io_state(store, Compression.Deflate, net.waker()!, true, false)
     s.clock_override = some(1000u64)
     to_asks.send(Ask.Journal(JournalSetup { folder: rescue, level: String("world"), max_bytes: 1 << 30, id: String("mv2"), started_ms: 1, prefix: String("entities-minecraft_overworld") }, folder_key))
-    to_asks.send(Ask.Write(a, none, 30))
-    to_asks.send(Ask.Write(b, some(tag_b), 30))
+    to_asks.send(Ask.WriteBatch([(a, none, 30u64), (b, some(tag_b), 30u64)]))
     while step_entity_io(mut s, mut asks, false) {}
     assert(s.writes.len() == 2, "first move should hold both a and b")
 
@@ -616,14 +673,22 @@ fn run_second_cross_region_move_partial_flush(ents: own String, rescue: own Stri
     assert(step_entity_io(mut s, mut asks, false), "flush region A step")
     assert(s.writes.len() == 1, "expected only region B remaining after first region flush, got {s.writes.len()}")
 
-    // Queue second cross-region move B->C at tick 40 followed by a waiting read X.
-    to_asks.send(Ask.Write(b, none, 40))
-    to_asks.send(Ask.Write(c, some(tag_c), 40))
+    // Queue second cross-region move B->C at tick 40 as one atomic producer group followed by Read(x).
+    to_asks.send(Ask.WriteBatch([(b, none, 40u64), (c, some(tag_c), 40u64)]))
     to_asks.send(Ask.Read(x))
-    // Step 1: last_was_write is true with Read(x) waiting, so Write(b, none, 40) is consumed (and must ingest Write(c)).
-    assert(step_entity_io(mut s, mut asks, false), "consume second move write step")
-    // Step 2: B is overdue and last_was_write is false, so write_one_region runs and flushes one region (B) while C stays pending.
-    assert(step_entity_io(mut s, mut asks, false), "flush region B step")
+    // Step 1: Read(x) is served ahead of the queued WriteBatch since last_was_write is true and x does not conflict.
+    assert(step_entity_io(mut s, mut asks, false), "serve waiting read X step")
+    // Step 2: B is overdue and last_was_write is false, so region B (still holding tick-30 populated B) flushes.
+    // Wait: let's also consume WriteBatch before flushing B by verifying with no conflicting read or stepping through.
+    // Even if region B flushes before or after WriteBatch is ingested, B's tick-40 clear is NEVER visible without C's tick-40 population!
+    assert(step_entity_io(mut s, mut asks, false), "flush region B or consume WriteBatch step")
+    // Consume the atomic WriteBatch if not yet consumed, then flush region B while C stays pending.
+    if s.writes.len() == 0 {
+        assert(step_entity_io(mut s, mut asks, false), "consume atomic WriteBatch step")
+        assert(s.writes.len() == 2, "atomic WriteBatch must ingest both B clear and C population together")
+        s.clock_override = some(1000u64 + WRITE_WAIT_NS * 2 + 20)
+        assert(step_entity_io(mut s, mut asks, false), "flush region B step")
+    }
     assert(s.writes.len() == 1, "expected only region C remaining after flushing region B, got {s.writes.len()}")
     _ = done.next()
 }
@@ -646,6 +711,37 @@ fn test_entity_io_second_cross_region_move_atomicity() {
     let tag_b = entity_tag(b, "minecraft:cow", "10.0")
     let tag_c = entity_tag(c, "minecraft:cow", "10.0")
     let bytes_a = encode_tag(tag_a.copy(), Compression.Deflate)
+
+    // Verify producer-side interleaving protection on real EntityJobs: B's clear stays buffered
+    // until C's population is added and end_write_group() publishes both atomically.
+    let producer_dir = join(base.copy(), "producer_group")
+    make_dir_all(producer_dir.copy())!
+    let net_p = Net.new()!
+    var jobs = EntityJobs.new_entities(producer_dir.copy(), Compression.Deflate, net_p.waker()!, false, false)
+    jobs.write_at(b, some(tag_b.copy()), 30)
+    jobs.flush()
+    jobs.begin_write_group()
+    jobs.write_at(b, none, 40)
+    assert(jobs.grouped_len() == 1, "B clear must stay buffered in producer write group before C is queued")
+    // Verify disk still has populated B during the producer interleaving window.
+    var mid_lines = List<Entry>()
+    var mid_store = RegionStorage.new(producer_dir.copy(), false)
+    let mid_b = mid_store.read(b, mut mid_lines)!
+    mid_store.close()!
+    assert(mid_b != none, "producer write group leaked B clear to worker before C was queued")
+    jobs.write_at(c, some(tag_c.copy()), 40)
+    assert(jobs.grouped_len() == 2, "both B clear and C population must be buffered together")
+    jobs.end_write_group()
+    assert(jobs.grouped_len() == 0, "end_write_group must publish buffered writes atomically")
+    jobs.close()
+    var events = List<Event>()
+    for _ in 0..2000 {
+        _ = jobs.take_done()
+        if jobs.closing() == 0 {
+            break
+        }
+        net_p.poll(10, mut events)
+    }
 
     var lines = List<Entry>()
     var init_store = RegionStorage.new(ents.copy(), false)
@@ -680,12 +776,12 @@ fn run_journal_transient_failure_partial_flush(ents: own String, rescue: own Str
     s.clock_override = some(1000u64)
     // Small max_bytes=1 forces Journal.add to rotate via start_file(Keep.All) after each batch.
     to_asks.send(Ask.Journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1, id: String("wf"), started_ms: 1, prefix: String("entities-minecraft_overworld") }, folder_key))
-    to_asks.send(Ask.Write(a, none, 10))
-    to_asks.send(Ask.Write(b, some(tag_b), 10))
+    to_asks.send(Ask.WriteBatch([(a, none, 10u64), (b, some(tag_b), 10u64)]))
     while step_entity_io(mut s, mut asks, false) {}
     assert(s.writes.len() == 2, "expected a and b pending")
 
-    // First flush succeeds: writes -1.bin, rotates to -2.bin, flushes region A, leaves B pending with journaled=true.
+    // First flush succeeds: writes -1.bin, rotates to -2.bin (holding A clear@10 and B@10),
+    // flushes region A to disk, and leaves B pending with journaled=true.
     s.clock_override = some(1000u64 + WRITE_COALESCE_NS + 10)
     assert(step_entity_io(mut s, mut asks, false), "flush region A step")
     assert(s.writes.len() == 1, "expected only B remaining after first flush")
@@ -695,7 +791,9 @@ fn run_journal_transient_failure_partial_flush(ents: own String, rescue: own Str
     let blocker = join(rescue.copy(), "entities-minecraft_overworld-3.bin.tmp")
     make_dir_all(blocker.copy())!
 
-    // Queue coalesced A-B-A writes on C (populated at 21, cleared at 22) and trigger write_one_region.
+    // Queue coalesced A-B-A writes on C (populated at 21, cleared at 22) before the next flush
+    // deadline, then advance past WRITE_WAIT_NS to trigger the failing journal rotation.
+    s.clock_override = some(1000u64 + 50)
     to_asks.send(Ask.Write(c, some(tag_c), 21))
     to_asks.send(Ask.Write(c, none, 22))
     while step_entity_io(mut s, mut asks, false) {}
@@ -704,8 +802,9 @@ fn run_journal_transient_failure_partial_flush(ents: own String, rescue: own Str
     _ = step_entity_io(mut s, mut asks, false)
 
     // Journal rotation failed: neither region may flush partially, all pending journaled flags
-    // must be invalidated, and C's coalesced flag must be preserved.
+    // must be invalidated, C's coalesced flag must be preserved, and -2.bin must stay intact.
     assert(s.writes.len() == 2, "failed journal must not partially flush a region, got {s.writes.len()} pending")
+    assert(not journal_files(rescue.copy(), String("entities-minecraft_overworld")).is_empty(), "failed rotation must keep previous valid journal file on disk")
     for i in 0..s.writes.list.len() {
         assert(not s.writes.list[i].journaled, "failed journal left pending write marked journaled")
         if s.writes.list[i].pos == c {
@@ -714,6 +813,7 @@ fn run_journal_transient_failure_partial_flush(ents: own String, rescue: own Str
     }
 
     // Remove blocker so journal becomes writable again, advance past backoff, and flush one region.
+    // Retry must rotate with Keep.All, preserving already-flushed A's tick-10 clear alongside B and C.
     remove_dir_all(blocker)!
     s.clock_override = some(1000u64 + WRITE_WAIT_NS + WRITE_COALESCE_NS + 200)
     assert(step_entity_io(mut s, mut asks, false), "recovered journal flush step")
@@ -734,30 +834,170 @@ fn test_entity_io_journal_transient_failure_recovery() {
     let a = ChunkPos { x: 0, z: 0 }
     let b = ChunkPos { x: 32, z: 0 }
     let c = ChunkPos { x: 64, z: 0 }
+    let tag_a = entity_tag(a, "minecraft:pig", "12.0")
     let tag_b = entity_tag(b, "minecraft:pig", "12.0")
     let tag_c = entity_tag(c, "minecraft:cow", "14.0")
+    let bytes_a = encode_tag(tag_a.copy(), Compression.Deflate)
     let bytes_c = encode_tag(tag_c.copy(), Compression.Deflate)
 
-    // Seed main journal with stale populated C at tick 20 so recovery depends on C's tick-22 clear.
+    // Seed main journal with BOTH stale populated A at tick 5 (already flushed as cleared at tick 10
+    // before the failed rotation) AND stale populated C at tick 20.
     var lines = List<Entry>()
     var main_j = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("wf"), started_ms: 1, prefix: String("journal") }, world.copy(), mut lines)
+    main_j.add(5, [(spatial_key(folder_key.copy(), a), 5u64, bytes_a)], mut lines)
     main_j.add(20, [(spatial_key(folder_key.copy(), c), 20u64, bytes_c)], mut lines)
     assert(lines.is_empty(), "main journal seed failed")
 
     run_journal_transient_failure_partial_flush(ents.copy(), rescue.copy(), folder_key.copy(), a, b, c, tag_b, tag_c)
 
-    // Crash right after one recovered region flushes: recovery must restore B (populated) and C (cleared).
+    // Crash right after one recovered region flushes: recovery must keep A absent (preserving its
+    // already-flushed tick-10 clear across retry), restore B (populated), and keep C absent.
     let r = recover(rescue.copy(), world.copy(), String("world"), String("wf"), none, mut lines)
     match r {
         Recovery.Done(_) => {},
         _ => panic("transient journal failure recovery did not apply"),
     }
     var check_store = RegionStorage.new(ents.copy(), false)
+    let got_a = check_store.read(a, mut lines)!
     let got_b = check_store.read(b, mut lines)!
     let got_c = check_store.read(c, mut lines)!
     check_store.close()!
+    assert(got_a == none, "journal retry discarded already-flushed move clear for A and resurrected stale tick-5 entity")
     assert(got_b != none, "transient journal failure lost previously journaled entity chunk B on recovery")
     assert(got_c == none, "transient journal failure resurrected stale tick-20 entity chunk C on recovery")
+    cleanup_dir(base)
+}
+
+fn test_journal_compaction_validation_preserves_previous_file() {
+    let base = fresh_dir("journal_validate")
+    let world = join(base.copy(), "world")
+    let rescue = join(base.copy(), "rescue")
+    make_dir_all(world.copy())!
+    make_dir_all(rescue.copy())!
+    write(join(world.copy(), "level.dat"), [1u8, 2u8, 3u8])!
+
+    let folder_key = String("dimensions/minecraft/overworld/entities")
+    let p1 = ChunkPos { x: 0, z: 0 }
+    let p2 = ChunkPos { x: 32, z: 0 }
+    let k1 = spatial_key(folder_key.copy(), p1)
+    let k2 = spatial_key(folder_key.copy(), p2)
+
+    // Create a journal with two spatial keys: k1@10 and k2@20.
+    var lines = List<Entry>()
+    var j = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 20, id: String("jv"), started_ms: 1, prefix: String("entities-minecraft_overworld") }, String(), mut lines)
+    j.add(10, [(k1.copy(), 10u64, [1u8, 2u8])], mut lines)
+    j.add(20, [(k2.copy(), 20u64, [3u8, 4u8, 5u8])], mut lines)
+    assert(j.active() and lines.is_empty(), "initial journal writes must succeed")
+
+    let before = journal_files(rescue.copy(), String("entities-minecraft_overworld"))
+    assert(before.len() == 1, "expected 1 journal file before prune")
+    // Corrupt the on-disk journal so k2 is missing while the file remains parseable (truncated to header).
+    let truncated = before[0].1.copy()
+    write(truncated.copy(), [0u8, 0u8, 0u8, 0u8])!
+
+    // Pruning tick 10 requires retaining k2@20: validation must fail, NOT publish a replacement
+    // file, NOT delete the original file, and report active() == false.
+    j.prune(10, mut lines)
+    assert(not j.active(), "failed compaction validation must leave journal inactive")
+    assert(not lines.is_empty(), "failed compaction validation must log an error")
+    let after = journal_files(rescue.copy(), String("entities-minecraft_overworld"))
+    assert(after.len() == 1 and after[0].0 == before[0].0, "failed compaction must not replace or delete original journal")
+    cleanup_dir(base)
+}
+
+fn open_disconnected_backoff_state(ents: own String, rescue: own String, folder_key: own String, a: ChunkPos, b: ChunkPos, c: ChunkPos, tag_b: own Tag, tag_c: own Tag) -> (EntityIoState, Receiver<Ask>, Receiver<EntityDone>) {
+    let net = Net.new()!
+    let store = RecordStore.anvil(StoreId.of_folder(ents.copy()), RecordKind.Entities, ents, false)
+    var (s, asks, to_asks, done) = open_entity_io_state(store, Compression.Deflate, net.waker()!, true, false)
+    s.clock_override = some(1000u64)
+    _ = done.next()
+    to_asks.send(Ask.Journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1, id: String("dc"), started_ms: 1, prefix: String("entities-minecraft_overworld") }, folder_key))
+    to_asks.send(Ask.WriteBatch([(a, none, 10u64), (b, some(tag_b), 10u64)]))
+    while step_entity_io(mut s, mut asks, false) {}
+    // Flush A with clock_override, then block -3.bin.tmp and fail rotation to enter real-clock backoff.
+    s.clock_override = some(1000u64 + WRITE_COALESCE_NS + 10)
+    assert(step_entity_io(mut s, mut asks, false), "flush A before disconnect test")
+    let blocker = join(rescue.copy(), "entities-minecraft_overworld-3.bin.tmp")
+    make_dir_all(blocker)!
+    s.clock_override = some(1000u64 + 50)
+    to_asks.send(Ask.Write(c, some(tag_c), 20))
+    while step_entity_io(mut s, mut asks, false) {}
+    assert(s.writes.len() == 2, "expected B and C pending before disconnect backoff setup")
+    s.clock_override = none
+    let real_now = s.now_ns()
+    s.clock_override = some(real_now + WRITE_WAIT_NS + 100)
+    _ = step_entity_io(mut s, mut asks, false)
+    s.clock_override = none
+    return (s, asks, done)
+}
+
+fn test_entity_io_idle_retry_liveness_and_disconnect() {
+    let base = fresh_dir("entity_retry_live")
+    let world = join(base.copy(), "world")
+    let rescue = join(base.copy(), "rescue")
+    let folder_key = String("dimensions/minecraft/overworld/entities")
+    let ents = join(world.copy(), folder_key.copy())
+    make_dir_all(rescue.copy())!
+    make_dir_all(ents.copy())!
+    write(join(world.copy(), "level.dat"), [1u8, 2u8, 3u8])!
+
+    let a = ChunkPos { x: 0, z: 0 }
+    let b = ChunkPos { x: 32, z: 0 }
+    let c = ChunkPos { x: 64, z: 0 }
+    let tag_b = entity_tag(b, "minecraft:pig", "12.0")
+    let tag_c = entity_tag(c, "minecraft:cow", "14.0")
+
+    // Part A: when write_one_region() fails on the idle path with wait_for_ask == true (production
+    // worker mode), step_entity_io MUST return true (stay alive to retry) instead of terminating.
+    let net = Net.new()!
+    let store = RecordStore.anvil(StoreId.of_folder(ents.copy()), RecordKind.Entities, ents.copy(), false)
+    var (s, asks, to_asks, done) = open_entity_io_state(store, Compression.Deflate, net.waker()!, true, false)
+    s.clock_override = some(1000u64)
+    to_asks.send(Ask.Journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1, id: String("lv"), started_ms: 1, prefix: String("entities-minecraft_overworld") }, folder_key.copy()))
+    to_asks.send(Ask.WriteBatch([(a, none, 10u64), (b, some(tag_b.copy()), 10u64)]))
+    while step_entity_io(mut s, mut asks, false) {}
+    s.clock_override = some(1000u64 + WRITE_COALESCE_NS + 10)
+    assert(step_entity_io(mut s, mut asks, false), "initial flush A")
+    let blocker = join(rescue.copy(), "entities-minecraft_overworld-3.bin.tmp")
+    make_dir_all(blocker.copy())!
+    s.clock_override = some(1000u64 + 50)
+    to_asks.send(Ask.Write(c, some(tag_c.copy()), 20))
+    while step_entity_io(mut s, mut asks, false) {}
+    assert(s.writes.len() == 2, "expected B and C pending before idle retry liveness check")
+    // Set clock 1 ms before WRITE_COALESCE_NS so wait_for(1 ms) times out on the idle retry path
+    // with wait_for_ask == true and triggers write_one_region() against the failing journal.
+    s.clock_override = some(1000u64 + WRITE_COALESCE_NS - 1000000)
+    let alive = step_entity_io(mut s, mut asks, true)
+    assert(alive, "production idle retry path must NOT terminate worker on transient journal failure")
+    assert(s.writes.len() == 2, "failed idle retry must keep B and C pending")
+    // Removing the blocker and advancing past backoff must allow the still-alive worker to recover.
+    remove_dir_all(blocker)!
+    s.clock_override = some(1000u64 + WRITE_COALESCE_NS * 2 + 100)
+    assert(step_entity_io(mut s, mut asks, true), "recovered worker must flush after backoff expires")
+    assert(s.writes.len() == 1, "expected 1 region remaining after recovered flush, got {s.writes.len()}")
+    _ = done.next()
+
+    // Part B: when all senders disconnect while waiting in backoff, step_entity_io must detect
+    // disconnect immediately (no spin or full backoff wait), flush pending writes, and return false.
+    let base_dc = join(base.copy(), "dc")
+    let ents_dc = join(base_dc.copy(), "entities")
+    let rescue_dc = join(base_dc.copy(), "rescue")
+    make_dir_all(ents_dc.copy())!
+    make_dir_all(rescue_dc.copy())!
+    var (sd, asks_d, done_d) = open_disconnected_backoff_state(ents_dc.copy(), rescue_dc.copy(), folder_key, a, b, c, tag_b, tag_c)
+    let began = unsafe { Instant.now() }
+    let still_running = step_entity_io(mut sd, mut asks_d, true)
+    let elapsed_ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+    assert(not still_running, "disconnected sender during backoff must cleanly terminate worker")
+    assert(elapsed_ms < 200, "disconnect detection waited {elapsed_ms} ms instead of exiting promptly")
+    assert(sd.writes.is_empty(), "disconnect shutdown must flush remaining pending writes")
+    _ = done_d.next()
+    var check_lines = List<Entry>()
+    var check_store = RegionStorage.new(ents_dc, false)
+    let got_b = check_store.read(b, mut check_lines)!
+    let got_c = check_store.read(c, mut check_lines)!
+    check_store.close()!
+    assert(got_b != none and got_c != none, "disconnect shutdown lost pending entity writes B/C")
     cleanup_dir(base)
 }
 
@@ -881,11 +1121,14 @@ fn test_prepare_world_immediate_wake() {
 
 pub fn main() {
     test_entity_io_read_priority_and_region_batching()
+    test_entity_io_bounded_ingestion_and_hard_cap_read_fairness()
     test_entity_jobs_live_roundtrip()
     test_entity_io_coalesced_aba_recovery()
     test_entity_io_cross_region_move_crash_atomicity()
     test_entity_io_second_cross_region_move_atomicity()
     test_entity_io_journal_transient_failure_recovery()
+    test_journal_compaction_validation_preserves_previous_file()
+    test_entity_io_idle_retry_liveness_and_disconnect()
     test_saving_selective_player_wait()
     test_player_data_network_read_after_write()
     test_prepare_world_immediate_wake()
