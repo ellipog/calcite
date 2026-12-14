@@ -6637,6 +6637,9 @@ impl Network {
                 con.rejoin.carried = true
                 con.keep_alive_time = ms
                 con.keep_alive_pending = false
+                // Its client lets its chunks go, so the fake blocks it saw are laid over those
+                // it's sent again (CAL-2074).
+                self.adopt_fakes(mut con, false)
                 con.carried.reconfiguring = true
                 self.send(mut con, ClientboundStartConfiguration {}, State.Play)
                 con.outbound = State.Configuration
@@ -6752,6 +6755,9 @@ impl Network {
         let names = packet_names(State.Play, Bound.Clientbound)
         for (slot, p) in slots {
             var con = self.connections[slot].take() else continue
+            // The fake blocks its client shows still, laid over what it's sent from now, and those
+            // of plugins that didn't load again sent as they really are (CAL-2074).
+            self.adopt_fakes(mut con, true)
             if not p.entities.is_empty() {
                 self.send(mut con, ClientboundRemoveEntities { entity_ids: p.entities.copy() }, State.Play)
             }
@@ -124852,13 +124858,37 @@ impl Network {
         }
     }
 
+    // What `con`, a player a hot restart carried, was shown of the plugins' fake blocks as the old
+    // process let go: each object still kept laid over what it's sent from now, which its client
+    // shows already; and, where `resend`, as its client keeps its chunks, the blocks of objects
+    // whose plugins didn't load again sent as they really are.
+    fn adopt_fakes(mut self, con: mut Connection, resend: bool) {
+        let profile = con.profile.copy() else return
+        let (kept, stale) = if let d = self.driver { d.host.carried_virtuals(profile.id) } else { return }
+        for (id, spec) in kept {
+            _ = con.fakes.set(id, self.world_index(spec.world), spec.blocks)
+        }
+        if not resend or stale.is_empty() { return }
+        var touched = List<FakeSpot>()
+        for spec in stale {
+            let d = self.world_index(spec.world) else continue
+            for b in spec.blocks { touched.push(FakeSpot { dim: d, x: b.x, y: b.y, z: b.z }) }
+        }
+        self.resend_touched(mut con, touched)
+    }
+
+    // The index among the server's worlds of the world named `name`.
+    fn world_index(self, name: String) -> usize? {
+        for d in 0..self.world.dims.len() {
+            if self.world.dims[d].id.to_string() == name { return some(d) }
+        }
+        return none
+    }
+
     // Shows `spec`, object `id`'s fake blocks, to `viewers`, or what it shows now to those who
     // see it.
     fn show_fakes(mut self, id: u64, viewers: List<Uuid>, spec: Spec) {
-        var dim: usize? = none
-        for d in 0..self.world.dims.len() {
-            if self.world.dims[d].id.to_string() == spec.world { dim = some(d) }
-        }
+        let dim = self.world_index(spec.world)
         for slot in 0..self.connections.len() {
             let sees = if let c = self.connections[slot] { viewer_of(c, viewers) } else { false }
             if not sees { continue }
