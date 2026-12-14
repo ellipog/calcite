@@ -84,6 +84,8 @@ A change a service makes to a player, such as a prefix, is the service's plugin'
 
 A plugin can't call its own services, or a plugin already running in the chain of calls, its caller's caller included. A chain of calls goes at most 4 deep.
 
+A [live reload](reloading.md#services) of the service's plugin keeps the handle where its new version exports the service again at a version that meets every requirement its callers looked it up with, so its callers go on calling the new version. Otherwise the handle goes stale.
+
 A `"mob_ai"` provider's calls can't call services: `service_call` from one returns `denied`. In a service's call, the mob orders `mob_navigate`, `mob_stop`, `mob_look_at` and `entity_set_velocity` return `wrong_phase`.
 
 ## Time
@@ -112,7 +114,7 @@ What `service_call` fails with:
 
 | Status | When |
 | --- | --- |
-| `stale_handle` | The service's plugin was disabled or unloaded since the lookup. |
+| `stale_handle` | The service's plugin was disabled or unloaded since the lookup, or a live reload put in a version of it that doesn't export the service at a version every lookup of it takes. |
 | `denied` | The service is the caller's own, its plugin is already running in this chain of calls or runs on another runtime than native or WebAssembly, the chain is 4 calls deep, or the caller is a `"mob_ai"` provider. |
 | `service_failed` | The service panicked, trapped or answered with more than 1 MiB, or its own budget ran out: the caller had more left, and the service was stopped on its budget or ended more than 2 ms past it (18 ms for a WebAssembly service on Windows). Nothing it did stands. Each of these counts a fault against the service, except an answer over 1 MiB, which counts none. |
 | `budget_exceeded` | The caller had nothing left past its 1 ms reserve of time or fuel when the call started, an earlier call in the same outermost call returned `budget_exceeded`, the service was stopped at the cap the caller's time or fuel set or ended past it, a service on its own budget ended up to 2 ms past it, or what the service changed would take the caller's queued changes past their limit. Nothing the service did stands. The service is at fault only when it ended more than 2 ms past its cap (18 ms for a WebAssembly service on Windows). |
