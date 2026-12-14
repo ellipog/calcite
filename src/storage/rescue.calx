@@ -1225,6 +1225,7 @@ pub struct Journal {
     // every batch.
     compact_at: u64 = 0
     last_ok: bool = false
+    next_sync_fails: bool = false
 }
 
 impl Journal {
@@ -1234,9 +1235,14 @@ impl Journal {
     /// that server may yet run on (CAL-909); its first full save removes them.
     pub fn open(setup: own JournalSetup, world: own String, lines: mut List<Entry>) -> Journal {
         let max_b = setup.max_bytes
-        var j = Journal { setup: setup, world: world, file: none, current_path: none, size: 0, seq: 0, meta: Map<String, LatestMeta>(), order: [], compact_at: max_b, last_ok: false }
+        var j = Journal { setup: setup, world: world, file: none, current_path: none, size: 0, seq: 0, meta: Map<String, LatestMeta>(), order: [], compact_at: max_b, last_ok: false, next_sync_fails: false }
         j.last_ok = j.start_file(Keep.Nothing, false, mut lines)
         return j
+    }
+
+    /// Injects a single post-write sync failure on the next `add()` frame (for tests).
+    pub fn fail_next_sync(mut self) {
+        self.next_sync_fails = true
     }
 
     // A new journal file started after the newest of its prefix, with its header and what `keep`
@@ -1282,7 +1288,13 @@ impl Journal {
                     return false
                 },
             }
-            let parsed = read_journal(raw)
+            let synced_len = usize.wrap(self.size)
+            if raw.len() < synced_len {
+                lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, prev)))
+                return false
+            }
+            let synced_raw = if raw.len() == synced_len { raw } else { raw[..synced_len].copy() }
+            let parsed = read_journal(synced_raw)
             if parsed.header == none or parsed.problem != none {
                 lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, prev)))
                 return false
@@ -1388,21 +1400,30 @@ impl Journal {
             }
         }
         var records = List<Record>()
-        var staged = List<(String, LatestMeta, bool)>()
+        var batch_meta = Map<String, LatestMeta>()
+        var batch_new = Set<String>()
+        var batch_new_order = List<String>()
         for i in 0..entries.len() {
             let (key, t, bytes) = entries[i]
             let sum = crc32c(bytes.copy())
             let len = bytes.len()
             let forced = i < force.len() and force[i]
-            var is_new = true
-            if self.meta.contains(key) {
-                is_new = false
-                let prev = self.meta[key]
-                if not forced and prev.sum == sum and prev.len == len {
+            let prev: LatestMeta? = if batch_meta.contains(key) {
+                some(batch_meta[key])
+            } else if self.meta.contains(key) {
+                some(self.meta[key])
+            } else {
+                none
+            }
+            if let p = prev {
+                if not forced and p.sum == sum and p.len == len {
                     continue
                 }
+            } else if not batch_new.contains(key) {
+                batch_new.insert(key.copy())
+                batch_new_order.push(key.copy())
             }
-            staged.push((key.copy(), LatestMeta { tick: t, sum: sum, len: len }, is_new))
+            batch_meta.insert(key.copy(), LatestMeta { tick: t, sum: sum, len: len })
             records.push(Record { kind: KIND_FILE, tick: t, key: key.copy(), payload: bytes.copy() })
         }
         if records.is_empty() {
@@ -1411,11 +1432,13 @@ impl Journal {
         }
         let next_seq = self.seq + 1
         let framed = frame(next_seq, tick, records)
+        let inject_sync_fail = self.next_sync_fails
+        self.next_sync_fails = false
         var failed = true
         if let f = self.file.take() {
             let held = f
-            failed = match held.write_parts([(self.size, framed.copy())], true) {
-                ok => false,
+            failed = match held.write_parts([(self.size, framed.copy())], not inject_sync_fail) {
+                ok => inject_sync_fail,
                 err(_) => true,
             }
             if failed {
@@ -1429,10 +1452,10 @@ impl Journal {
             self.last_ok = false
             return
         }
-        for (key, m, is_new) in staged {
-            if is_new {
-                self.order.push(key.copy())
-            }
+        for key in batch_new_order {
+            self.order.push(key.copy())
+        }
+        for (key, m) in batch_meta {
             self.meta.insert(key.copy(), m)
         }
         self.seq = next_seq

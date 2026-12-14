@@ -1,36 +1,23 @@
 /// Deterministic regressions for CAL-1771:
 /// 1. `EntityIoState` prioritizes queued reads ahead of pending writes, serves pending writes and
-///    POI `Ask.ReadNow` from memory with exact read-after-write semantics, coalesces writes, and
-///    flushes one region at a time so newly arriving reads are never starved behind multi-region
-///    write bursts.
-/// 2. `Saving` and `Network.player_data()` track per-player pending saves across both direct saves
-///    and rescue-journal snapshots (including Windows backslash paths for progress files): joining
-///    players with no in-flight save skip waiting on unrelated held saves, while reconnecting
-///    players with their own save in flight wait and read their updated state from disk.
-/// 3. `Network.prepare_step` (used by `prepare_world`) wakes immediately on `Event.Woken` instead
-///    of waiting for the next 50 ms tick boundary once spawn preparation finishes.
+///    POI `Ask.ReadNow` from memory with exact read-after-write semantics, coalesces writes with
+///    no duplicate keys per instance call, enforces `WRITE_HARD_CAP`, and flushes one region at a
+///    time so newly arriving reads are never starved behind multi-region write bursts.
+/// 2. Multi-chunk entity saves publish atomic write groups without splitting moves on prerequisite
+///    reads, and `Journal` / entity & player callers enforce atomic journal commit so failed
+///    appends never corrupt metadata, deadlock retry on an unsynced full frame, or let disk files
+///    outrun the synced rescue journal.
 module test.cal_1771
 
 import auth.services.{Services}
 import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
-import json.tree.{Json, Member}
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import pack.resources.{KnownPack}
-import protocol.codec.{Codec}
-import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
-import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
-import protocol.handshake.{ClientIntent, ClientIntention}
-import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
-import protocol.state.{State}
-import protocol.wire.{Packet, Wire, Writer, write_packet}
-import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
-import registry.registry.{Registry}
 import resources.identifier.{Identifier}
-import server.chunk_jobs.{ChunkContext, ChunkJobs}
 import server.configuration.{Configuration}
 import server.entity_io.{Ask, DecodedEntityChunk, EntityDone, EntityIoState, EntityJobs, WRITE_BATCH, WRITE_COALESCE_NS, WRITE_HARD_CAP, WRITE_WAIT_NS, entity_writes_first_due, open_entity_io_state, step_entity_io}
 import server.link.{Link}
@@ -39,37 +26,19 @@ import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World}
 import server.saving.{Save, Saving}
 import server.status.{ServerStatus}
-import std.fs.{exists, is_dir, make_dir_all, remove_dir_all, temp_dir, write}
-import std.net.{Conn, Event, Net}
+import std.fs.{copy_dir_all, exists, is_dir, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.net.{Event, Net, Waker}
 import std.path.{join}
+import std.thread.{Task}
 import std.time.{Instant, Timestamp}
-import storage.chunk.{ChunkFormat}
 import storage.entities.{write_entities}
 import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
-import storage.progress.{Kind, ProgressFiles}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
-import storage.rescue.{Journal, JournalSetup, Recovery, journal_files, recover, spatial_key}
-import storage.store.{RecordKind, RecordStore, StoreId}
-import world.chunk.{BlockStates}
+import storage.rescue.{Journal, JournalSetup, Recovery, journal_files, read_journal, recover, spatial_key}
+import storage.store.{InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
 import world.pos.{BlockPos, ChunkPos}
-
-fn test_chunk_context() -> ChunkContext {
-    var builtin = List<Registry>()
-    let names = builtin_names()
-    for i in 0..names.len() {
-        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
-        for e in builtin_entries(i) {
-            r.add(Identifier { namespace: "minecraft", path: e.copy() }, none)
-        }
-        builtin.push(r)
-    }
-    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
-    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
-    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
-    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
-}
 
 fn fresh_dir(name: str) -> String {
     let dir = join(temp_dir()!, "cal1771_{name}_{Uuid.random().to_string()}")
@@ -104,35 +73,16 @@ fn offline_uuid(name: str) -> Uuid {
     return Uuid.name_based("OfflinePlayer:{name}".to_bytes())
 }
 
-fn player_nbt(tag_val: i32) -> Tag {
+fn player_nbt(id: Uuid, tag_val: i32) -> Tag {
     var m = JavaHashMap<String, Tag>()
     m.insert(String("Score"), Tag.Int(tag_val))
+    m.insert(String("UUID"), Tag.IntArray(id.ints()))
+    m.insert(String("DataVersion"), Tag.Int(5136))
     return Tag.Compound(m)
 }
 
 fn core_pack() -> KnownPack {
     return KnownPack { namespace: "minecraft", id: "core", version: "26.4" }
-}
-
-fn client_info() -> ClientInformation {
-    return ClientInformation {
-        language: "en_us",
-        view_distance: 2,
-        chat_visibility: ChatVisibility.Full,
-        chat_colors: true,
-        model_customisation: 0,
-        main_hand: HumanoidArm.Right,
-        text_filtering_enabled: false,
-        allows_listing: true,
-        particle_status: ParticleStatus.All,
-    }
-}
-
-fn encode_packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
-    var w = Writer.new()
-    write_packet(p, state, mut w)
-    var codec = Codec.new()
-    return codec.encode(w.into_bytes())!
 }
 
 fn make_test_server(net: Net, folder: String?) -> Network {
@@ -169,36 +119,6 @@ fn tick_server(net: Net, server: mut Network, now: mut u64) {
     server.tick(now)
     server.sweep(now)
     pump_net(net, mut server, now, 0)
-}
-
-fn join_client(net: Net, server: mut Network, port: u16, name: String, now: mut u64) -> Conn {
-    let client = net.connect("127.0.0.1", port)!
-    pump_net(net, mut server, now, 20)
-    net.write(client, encode_packet(ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
-    net.write(client, encode_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
-    for _ in 0..5 {
-        pump_net(net, mut server, now, 5)
-    }
-    tick_server(net, mut server, mut now)
-    pump_net(net, mut server, now, 10)
-    net.write(client, encode_packet(ServerboundLoginAcknowledged {}, State.Login))
-    net.write(client, encode_packet(ServerboundClientInformation { information: client_info() }, State.Configuration))
-    net.write(client, encode_packet(ServerboundSelectKnownPacks { packs: [core_pack()] }, State.Configuration))
-    for _ in 0..5 {
-        pump_net(net, mut server, now, 5)
-    }
-    tick_server(net, mut server, mut now)
-    pump_net(net, mut server, now, 10)
-    net.write(client, encode_packet(ServerboundFinishConfiguration {}, State.Configuration))
-    for _ in 0..10 {
-        pump_net(net, mut server, now, 5)
-        tick_server(net, mut server, mut now)
-        if server.player_names().contains(name) {
-            break
-        }
-    }
-    assert(server.player_names().contains(name), "{name} did not join in time")
-    return client
 }
 
 fn test_entity_io_read_priority_and_region_batching() {
@@ -271,18 +191,25 @@ fn test_entity_io_read_priority_and_region_batching() {
     assert(read_results[1].0 == updated_pos and read_results[1].1 == "minecraft:sheep", "updated_pos must return latest overwrite from pending writes")
     assert(read_results[2].0 == cleared_pos and read_results[2].1 == "absent", "cleared_pos must return absent after clear")
 
-    // Zero region files should have been flushed to disk while reads were waiting.
-    assert(state.writes.len() == 276, "expected all 276 deduplicated writes still held while reads ran, got {state.writes.len()}")
+    // Zero region files should have been flushed to disk while reads were waiting, and non-conflicting
+    // reads may even bypass trailing queued writes still sitting in `inbox`.
+    assert(state.writes.len() + state.inbox_len() == 276, "expected all 276 deduplicated writes still un-flushed while reads ran, got held={state.writes.len()} inbox={state.inbox_len()}")
     assert(not exists(join(dir.copy(), "r.0.0.mca")), "r.0.0.mca must not flush ahead of waiting reads")
     assert(not exists(join(dir.copy(), "r.1.0.mca")), "r.1.0.mca must not flush ahead of waiting reads")
 
-    // Now no reads are waiting: a single step flushes ONLY the largest region (r.0.0.mca, 250 chunks),
-    // leaving r.1.0.mca (26 chunks) held so any newly arrived read is served before r.1.0.mca flushes.
+    // Now no reads are waiting: ingest any remaining queued writes until WRITE_BATCH triggers a
+    // single-region flush of the largest region (r.0.0.mca, 250 chunks), leaving r.1.0.mca held.
     assert(not state.read_waiting(), "all reads should be served")
+    while state.inbox_len() > 0 and not state.writes_first() {
+        assert(step_entity_io(mut state, mut asks, false), "expected inbox write ingestion step")
+    }
     assert(state.writes_first(), "held >= WRITE_BATCH with no reads waiting should flush one region")
     assert(step_entity_io(mut state, mut asks, false), "expected region (0,0) flush step")
     assert(exists(join(dir.copy(), "r.0.0.mca")), "largest region r.0.0.mca should have flushed")
     assert(not exists(join(dir.copy(), "r.1.0.mca")), "second region r.1.0.mca must remain held after single-region flush")
+    while state.inbox_len() > 0 {
+        assert(step_entity_io(mut state, mut asks, false), "expected remaining region (1,0) ingestion step")
+    }
     assert(state.writes.len() == 26, "expected 26 writes left for region (1,0), got {state.writes.len()}")
 
     // A read arriving right between region flushes runs immediately without flushing r.1.0.mca.
@@ -373,110 +300,6 @@ fn test_entity_jobs_live_roundtrip() {
         net.poll(20, mut events)
         _ = jobs.take_done()
     }
-    cleanup_dir(dir)
-}
-
-fn test_saving_selective_player_wait() {
-    let dir = fresh_dir("saving_selective")
-    let pdir = join(dir.copy(), "players")
-    let sdir = join(dir.copy(), "stats")
-    let rdir = join(dir.copy(), "rescue")
-    make_dir_all(pdir.copy())!
-    make_dir_all(sdir.copy())!
-    make_dir_all(rdir.copy())!
-    write(join(dir.copy(), "level.dat"), [1u8, 2u8, 3u8])!
-
-    let net = Net.new()!
-    var saving = Saving.start(PlayerFiles { folder: pdir.copy() }, dir.copy(), net.waker()!)
-    let alice = offline_uuid("Alice")
-    let bob = offline_uuid("Bob")
-    let carol = offline_uuid("Carol")
-
-    // Hold saves so nothing drains until `release()` (deterministic, zero sleep).
-    saving.hold()
-    saving.save(Save.Player(bob, String("Bob"), player_nbt(77)))
-    // Explicit owner UUID tracks progress saves even with legacy `<name>.json` filenames.
-    let carol_progress = join(sdir.copy(), "Carol.json")
-    let pfiles = ProgressFiles { kind: Kind.Stats, folder: sdir.copy() }
-    saving.save(Save.Progress(carol, pfiles.copy(), carol_progress.copy(), [Member { key: String("DataVersion"), value: Json.Number(String("4790")) }]))
-
-    assert(not saving.has_pending_player_save(alice), "Alice must not have a pending save")
-    assert(saving.has_pending_player_save(bob), "Bob must have a pending save")
-    assert(saving.has_pending_player_save(carol), "Carol legacy-named progress save must be tracked via explicit UUID")
-
-    // Waiting for Alice returns immediately without releasing Bob's or Carol's held saves.
-    saving.wait_player(alice)
-    assert(saving.has_pending_player_save(bob), "wait_player(Alice) must not drain Bob's held save")
-    assert(saving.has_pending_player_save(carol), "wait_player(Alice) must not drain Carol's held save")
-
-    // Waiting for Bob releases and writes Bob's file to disk; Carol's legacy progress file is written with its JSON content.
-    saving.wait_player(bob)
-    saving.wait_player(carol)
-    assert(not saving.has_pending_player_save(bob), "Bob's save must be complete after wait_player(Bob)")
-    assert(not saving.has_pending_player_save(carol), "Carol's progress save must be complete after wait_player(Carol)")
-    var lines = List<Entry>()
-    let carol_loaded = pfiles.load(carol_progress, mut lines) ?? panic("Carol's legacy progress file missing after wait_player(Carol)")
-    assert("{carol_loaded}".contains("4790"), "Carol's legacy progress JSON missing DataVersion content: {carol_loaded}")
-    let dt = unsafe { Timestamp.now() }.date_time(0)
-    let loaded = PlayerFiles { folder: pdir.copy() }.load(bob, String("Bob"), dt, mut lines)! ?? panic("Bob's file missing after wait_player")
-    let Tag.Int(score) = loaded["Score"] else panic("missing Score in Bob's data")
-    assert(score == 77, "expected Score=77, got {score}")
-
-    // Verify rescue-journal snapshot(tick, saves, live) also tracks players in `live`.
-    saving.wait()
-    _ = saving.take_done()
-    saving.open_journal(JournalSetup { folder: rdir.copy(), level: String("world"), max_bytes: 1 << 30, id: String("s1"), started_ms: 1, prefix: String("journal") })
-    saving.wait()
-    _ = saving.take_done()
-
-    saving.hold()
-    saving.snapshot(5, [], [Save.Player(bob, String("Bob"), player_nbt(99))])
-    assert(not saving.has_pending_player_save(alice), "Alice must not be pending after Bob snapshot")
-    assert(saving.has_pending_player_save(bob), "Bob must be pending after snapshot with live save")
-    saving.wait_player(alice)
-    assert(saving.has_pending_player_save(bob), "wait_player(Alice) must not release Bob's snapshot")
-    saving.wait_player(bob)
-    assert(not saving.has_pending_player_save(bob), "Bob must be done after wait_player(Bob) on snapshot")
-    let loaded2 = PlayerFiles { folder: pdir.copy() }.load(bob, String("Bob"), dt, mut lines)! ?? panic("Bob's snapshot file missing")
-    let Tag.Int(score2) = loaded2["Score"] else panic("missing Score after snapshot")
-    assert(score2 == 99, "expected Score=99 after snapshot, got {score2}")
-
-    // B3 regression: Ask.Gate and Ask.Context in a held group after Save.Player(bob) must NOT
-    // advance `completed` before Bob's player save is actually written to disk.
-    let rdir2 = join(dir.copy(), "region_gate")
-    make_dir_all(rdir2.copy())!
-    let ctx = test_chunk_context()
-    var cjobs = ChunkJobs.new(rdir2.copy(), ctx.copy(), none, net.waker()!, 1, false)
-    saving.hold()
-    saving.save(Save.Player(bob, String("Bob"), player_nbt(88)))
-    saving.gate(cjobs.gate())
-    saving.context(String("region"), ctx)
-    var events = List<Event>()
-    for _ in 0..10 {
-        net.poll(5, mut events)
-        _ = saving.take_done()
-    }
-    assert(saving.has_pending_player_save(bob), "Ask.Gate/Ask.Context behind held Save.Player(bob) must not prematurely complete Bob's sequence")
-    let still_old = PlayerFiles { folder: pdir.copy() }.load(bob, String("Bob"), dt, mut lines)! ?? panic("Bob's file missing before release")
-    let Tag.Int(before_release) = still_old["Score"] else panic("missing Score before release")
-    assert(before_release == 99, "Bob's Score=88 should still be held before wait_player(Bob), got {before_release}")
-    saving.wait_player(bob)
-    assert(not saving.has_pending_player_save(bob), "Bob must be complete after wait_player(Bob) behind Ask.Gate/Ask.Context")
-    let loaded3 = PlayerFiles { folder: pdir.copy() }.load(bob, String("Bob"), dt, mut lines)! ?? panic("Bob's file missing after gate wait")
-    let Tag.Int(score3) = loaded3["Score"] else panic("missing Score after gate wait")
-    assert(score3 == 88, "expected Score=88 after gate wait, got {score3}")
-    cjobs.close()
-    for _ in 0..200 {
-        if cjobs.closing() == 0 {
-            break
-        }
-        net.poll(5, mut events)
-        _ = cjobs.take_done()
-    }
-
-    saving.clean()
-    saving.wait()
-    _ = saving.take_done()
     cleanup_dir(dir)
 }
 
@@ -891,7 +714,12 @@ fn test_journal_compaction_validation_preserves_previous_file() {
 
     let before = journal_files(rescue.copy(), String("entities-minecraft_overworld"))
     assert(before.len() == 1, "expected 1 journal file before prune")
-    // Corrupt the on-disk journal so k2 is missing while the file remains parseable (truncated to header).
+    // Close the open file handle via a failed sync while preserving `current_path`, so overwriting
+    // the file on disk is Windows-safe (no open handle conflict), then corrupt the on-disk journal.
+    j.fail_next_sync()
+    j.add(25, [(k2.copy(), 25u64, [9u8])], mut lines)
+    assert(not j.active(), "injected sync failure must close handle and mark journal inactive")
+    lines.clear()
     let truncated = before[0].1.copy()
     write(truncated.copy(), [0u8, 0u8, 0u8, 0u8])!
 
@@ -990,147 +818,816 @@ fn test_entity_io_idle_retry_liveness_and_disconnect() {
     let elapsed_ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
     assert(not still_running, "disconnected sender during backoff must cleanly terminate worker")
     assert(elapsed_ms < 200, "disconnect detection waited {elapsed_ms} ms instead of exiting promptly")
-    assert(sd.writes.is_empty(), "disconnect shutdown must flush remaining pending writes")
+    // Because the journal blocker is still present, B4 forbids writing unjournaled C ahead of the
+    // synced journal on disconnect; the worker must exit promptly without advancing disk past WAL.
+    assert(not sd.writes.is_empty(), "disconnect with blocked journal must not write unjournaled chunks to disk")
     _ = done_d.next()
     var check_lines = List<Entry>()
     var check_store = RegionStorage.new(ents_dc, false)
-    let got_b = check_store.read(b, mut check_lines)!
     let got_c = check_store.read(c, mut check_lines)!
     check_store.close()!
-    assert(got_b != none and got_c != none, "disconnect shutdown lost pending entity writes B/C")
+    assert(got_c == none, "disconnect with blocked journal must not write unjournaled chunk C ahead of WAL")
     cleanup_dir(base)
 }
 
-fn test_player_data_network_read_after_write() {
-    let base = fresh_dir("player_data_net")
-    let folder = join(base.copy(), "world")
+fn test_entity_io_write_batch_near_hard_cap() {
+    let base = fresh_dir("entity_io_batch_near_cap")
+    let net = Net.new()!
+    let store = RecordStore.anvil(StoreId.of_folder(base.copy()), RecordKind.Entities, base.copy(), false)
+    var (s, asks, to_asks, done) = open_entity_io_state(store, Compression.Deflate, net.waker()!, true, false)
+    s.clock_override = some(1000u64)
+
+    // Fill s.writes to WRITE_HARD_CAP - 10 distinct-region writes.
+    let prefill = WRITE_HARD_CAP - 10
+    for i in 0..prefill {
+        let pos = ChunkPos { x: i32.wrap(i) * 32, z: 0 }
+        s.writes.put(pos, some(entity_tag(pos, "minecraft:pig", "10.0")), 10, 1000)
+    }
+    assert(s.writes.len() == prefill, "expected {prefill} prefilled writes")
+
+    // Enqueue a 40-item atomic WriteBatch followed by a non-conflicting Read.
+    var batch = List<(ChunkPos, Tag?, u64)>()
+    for j in 0..40usize {
+        let pos = ChunkPos { x: i32.wrap(prefill + j) * 32, z: 32 }
+        batch.push((pos, some(entity_tag(pos, "minecraft:cow", "10.0")), 20))
+    }
+    let read_target = ChunkPos { x: -32, z: -32 }
+    to_asks.send(Ask.WriteBatch(batch))
+    to_asks.send(Ask.Read(read_target))
+
+    var max_held: usize = s.writes.len()
+    var read_served = false
+    var steps_to_read: usize = 0
+    for _ in 0..200 {
+        if not step_entity_io(mut s, mut asks, false) {
+            break
+        }
+        if s.writes.len() > max_held {
+            max_held = s.writes.len()
+        }
+        if not read_served {
+            steps_to_read += 1
+            while let msg = done.next() {
+                if let EntityDone.Decoded(p, _, _, _) = msg {
+                    if p == read_target {
+                        read_served = true
+                    }
+                }
+            }
+        }
+        if read_served and s.writes.len() <= WRITE_HARD_CAP and s.inbox_len() == 0 and s.pending_regions_len() == 0 {
+            break
+        }
+    }
+    assert(max_held <= WRITE_HARD_CAP, "WriteBatch near cap exceeded WRITE_HARD_CAP: max_held={max_held}")
+    assert(read_served, "waiting Read behind WriteBatch near cap was not served")
+    assert(steps_to_read <= 4, "Read behind WriteBatch near cap starved for {steps_to_read} steps")
+
+    var flush_rx = Receiver<bool>()
+    to_asks.send(Ask.Flush(flush_rx.sender()))
+    while step_entity_io(mut s, mut asks, false) {}
+    assert(flush_rx.next() == some(true), "Flush after near-cap WriteBatch did not complete")
+
+    var verify = RegionStorage.new(base.copy(), false)
+    var lines = List<Entry>()
+    let first_b = ChunkPos { x: i32.wrap(prefill) * 32, z: 32 }
+    let last_b = ChunkPos { x: i32.wrap(prefill + 39) * 32, z: 32 }
+    assert(verify.read(first_b, mut lines)! != none, "first entry of near-cap WriteBatch missing on disk")
+    assert(verify.read(last_b, mut lines)! != none, "last entry of near-cap WriteBatch missing on disk")
+    verify.close()!
+    cleanup_dir(base)
+}
+
+fn test_entity_io_oversized_write_batch_bounded_and_atomic() {
+    let base = fresh_dir("entity_io_oversized_batch")
+    let world = join(base.copy(), "world")
+    let ents = join(world.copy(), "entities")
     let rescue = join(base.copy(), "rescue")
-    let pdata = join(join(folder.copy(), "players"), "data")
-    let pstats = join(join(folder.copy(), "players"), "stats")
-    let padv = join(join(folder.copy(), "players"), "advancements")
+    make_dir_all(ents.copy())!
     make_dir_all(rescue.copy())!
-    make_dir_all(pdata.copy())!
-    make_dir_all(pstats.copy())!
-    make_dir_all(padv.copy())!
-    write(join(folder.copy(), "level.dat"), [1u8, 2u8, 3u8])!
+    write(join(world.copy(), "level.dat"), [9u8, 8u8, 7u8])!
+    var main_j_lines = List<Entry>()
+    _ = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("ov1"), started_ms: 1, prefix: String("journal") }, world.copy(), mut main_j_lines)
+
+    // Seed source chunk A on disk with entity E before an oversized batch moves E from A -> B.
+    let pos_a = ChunkPos { x: 0, z: 0 }
+    let pos_b = ChunkPos { x: i32.wrap(WRITE_HARD_CAP + 255) * 32, z: 0 }
+    var seed_lines = List<Entry>()
+    var seed_store = RegionStorage.new(ents.copy(), false)
+    let enc_a = encode_tag(entity_tag(pos_a, "minecraft:pig", "10.0"), Compression.Deflate)
+    let seed_batch: List<(ChunkPos, List<u8>?)> = [(pos_a, some(enc_a))]
+    seed_store.write(seed_batch, 1, mut seed_lines)!
+    seed_store.close()!
 
     let net = Net.new()!
-    var server = make_test_server(net, some(folder.copy()))
-    server.set_progress(some(ProgressFiles { kind: Kind.Advancements, folder: padv }))
-    server.set_stats(some(ProgressFiles { kind: Kind.Stats, folder: pstats.copy() }))
-    server.open_saving(PlayerFiles { folder: pdata.copy() }, folder.copy())
-    server.open_journal(JournalSetup { folder: rescue, level: String("world"), max_bytes: 1 << 30, id: String("p1"), started_ms: 1, prefix: String("journal") }, 10000)
-    let port = server.listen("127.0.0.1", 0)!
+    let store = RecordStore.anvil(StoreId.of_folder(ents.copy()), RecordKind.Entities, ents.copy(), false)
+    var (s, asks, to_asks, done) = open_entity_io_state(store, Compression.Deflate, net.waker()!, true, false)
+    s.clock_override = some(1000u64)
+    let setup = JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("ov1"), started_ms: 1, prefix: String("entities-minecraft_overworld") }
+    to_asks.send(Ask.Journal(setup, String("entities")))
+    assert(step_entity_io(mut s, mut asks, false), "journal open step")
 
-    var now: u64 = 0
-    tick_server(net, mut server, mut now)
-    assert(server.ready(), "test server should be ready after first prepare tick")
+    // Build an oversized WriteBatch (> WRITE_HARD_CAP distinct chunks across separate regions):
+    // index 0 clears A, index last populates B with the moved entity.
+    let total = WRITE_HARD_CAP + 256
+    var big = List<(ChunkPos, Tag?, u64)>()
+    big.push((pos_a, none, 50))
+    for i in 1..(total - 1) {
+        let p = ChunkPos { x: i32.wrap(i) * 32, z: 0 }
+        big.push((p, none, 50))
+    }
+    big.push((pos_b, some(entity_tag(pos_b, "minecraft:pig", "10.0")), 50))
+    to_asks.send(Ask.WriteBatch(big))
 
-    let bob_conn = join_client(net, mut server, port, String("Bob"), mut now)
-    // First flush Bob as Survival (0) at spawn (x ~= 0.5) to disk so reading stale data before waiting loads stale state.
-    assert(server.player_game_mode_id(String("Bob")) == some(0), "Bob must start in survival mode")
-    server.command(String("save-all"))
-    tick_server(net, mut server, mut now)
-    for _ in 0..200 {
-        if server.saves_away() == 0 {
+    // First step commits the oversized batch atomically to WAL and flushes ONLY 1 region (A=clear).
+    assert(step_entity_io(mut s, mut asks, false), "oversized batch first step")
+    assert(s.writes.len() <= WRITE_HARD_CAP, "oversized WriteBatch bypassed WRITE_HARD_CAP: held={s.writes.len()}")
+    assert(s.pending_regions_len() == total - 1, "expected remaining regions queued step-by-step, got {s.pending_regions_len()}")
+
+    // Mid-drain read for an unrelated chunk AND read-after-write for unflushed B must both be
+    // served promptly without waiting for all 1,280 regions to flush.
+    let unrelated = ChunkPos { x: -64, z: -64 }
+    to_asks.send(Ask.Read(unrelated))
+    to_asks.send(Ask.Read(pos_b))
+    var got_unrelated = false
+    var got_b = false
+    for _ in 0..8 {
+        if not step_entity_io(mut s, mut asks, false) {
             break
         }
-        pump_net(net, mut server, now, 10)
-    }
-    assert(server.saves_away() == 0, "initial survival save did not settle")
-
-    // Now switch Bob to Creative (1) and move Bob to x=8.5, hold saves, and disconnect so Bob's
-    // updated playerdata and leave_game stats saves stay in flight while stale Survival/x=0.5 remains on disk.
-    server.command(String("gamemode creative Bob"))
-    server.command(String("tp Bob 8 -60 0"))
-    tick_server(net, mut server, mut now)
-    assert(server.player_game_mode_id(String("Bob")) == some(1), "Bob must be creative before disconnect")
-    assert((server.player_x(String("Bob")) ?? 0.0) >= 7.0, "Bob must move to x>=7 before disconnect")
-    let bob_id = offline_uuid("Bob")
-    let carol_id = offline_uuid("Carol")
-    server.hold_saves()
-    net.close(bob_conn)
-    for _ in 0..10 {
-        pump_net(net, mut server, now, 2)
-    }
-    tick_server(net, mut server, mut now)
-    assert(server.has_pending_player_save(bob_id), "Bob's disconnect save must be pending while held")
-    assert(not server.has_pending_player_save(carol_id), "Carol must have no pending save")
-
-    // Carol joins while Bob's save is held: player_data() must NOT drain Bob's unrelated save.
-    let carol_conn = join_client(net, mut server, port, String("Carol"), mut now)
-    assert(server.has_pending_player_save(bob_id), "Carol joining must not flush Bob's held unrelated save")
-    assert(server.saves_away() > 0, "unrelated held saves must still be away after Carol joins")
-
-    // Bob reconnects while his own playerdata + stats saves are still held: player_data() must
-    // wait BEFORE reading so Bob's live server state loads Creative (1) and x>=7 (not stale Survival/x=0.5),
-    // and Bob's stats progress file contains leave_game.
-    let bob_conn2 = join_client(net, mut server, port, String("Bob"), mut now)
-    assert(not server.has_pending_player_save(bob_id), "Bob's pending save must be flushed before Bob loads")
-    assert(server.player_game_mode_id(String("Bob")) == some(1), "reconnected Bob loaded stale survival instead of creative into live server state")
-    let bob_x = server.player_x(String("Bob")) ?? 0.0
-    assert(bob_x >= 7.0, "reconnected Bob loaded stale spawn position instead of awaited x>=7: got {bob_x}")
-    var lines = List<Entry>()
-    let stats_reader = ProgressFiles { kind: Kind.Stats, folder: pstats.copy() }
-    let bob_stats = stats_reader.load(stats_reader.file(bob_id.to_string()), mut lines) ?? panic("Bob's stats progress file missing after reconnect")
-    assert("{bob_stats}".contains("minecraft:leave_game"), "Bob's stats progress JSON missing leave_game content: {bob_stats}")
-    let dt = unsafe { Timestamp.now() }.date_time(0)
-    let saved_bob = PlayerFiles { folder: pdata }.load(bob_id, String("Bob"), dt, mut lines)! ?? panic("Bob's player file missing on disk after reconnect")
-    let Tag.Int(gm) = saved_bob["playerGameType"] else panic("missing playerGameType in Bob's saved data")
-    assert(gm == 1, "expected Bob's saved playerGameType=1 (creative), got {gm}")
-
-    net.close(carol_conn)
-    net.close(bob_conn2)
-    server.halt()
-    for _ in 0..500 {
-        if server.saves_away() == 0 and server.closing() == 0 {
+        assert(s.writes.len() <= WRITE_HARD_CAP, "writes.len exceeded WRITE_HARD_CAP mid-drain")
+        while let msg = done.next() {
+            if let EntityDone.Decoded(p, _, decoded, _) = msg {
+                if p == unrelated {
+                    got_unrelated = true
+                } else if p == pos_b {
+                    match decoded {
+                        DecodedEntityChunk.Chunk(_, ec) => {
+                            assert(ec.entities.len() == 1, "mid-drain Read(B) lost moved entity")
+                            got_b = true
+                        },
+                        _ => panic("mid-drain Read(B) returned absent/failed before region flush"),
+                    }
+                }
+            }
+        }
+        if got_unrelated and got_b {
             break
         }
-        pump_net(net, mut server, now, 10)
-        server.settle_journal()
     }
+    assert(got_unrelated, "mid-drain unrelated Read starved behind oversized WriteBatch")
+    assert(got_b, "mid-drain Read(B) for unflushed chunk in oversized WriteBatch did not return pending entity")
+    assert(s.pending_regions_len() > 1000, "reads should have been served long before oversized batch finished flushing")
+
+    // Simulate crash right here: region A (cleared) is on disk while region B has NOT been
+    // flushed yet. Copy rescue + world before closing so we recover the exact partial-flush state.
+    let crash_base = join(base.copy(), "crash_copy")
+    let crash_world = join(crash_base.copy(), "world")
+    let crash_ents = join(crash_world.copy(), "entities")
+    let crash_rescue = join(crash_base.copy(), "rescue")
+    make_dir_all(crash_base.copy())!
+    copy_dir_all(world.copy(), crash_world.copy())!
+    copy_dir_all(rescue.copy(), crash_rescue.copy())!
+
+    var rec_lines = List<Entry>()
+    let rec = recover(crash_rescue, crash_world.copy(), String("world"), String("ovcrash"), none, mut rec_lines)
+    match rec {
+        Recovery.Done(_) | Recovery.Matched => {},
+        _ => panic("oversized batch crash recovery failed: {rec_lines}"),
+    }
+    var check_lines = List<Entry>()
+    var check_store = RegionStorage.new(crash_ents, false)
+    let after_a = check_store.read(pos_a, mut check_lines)!
+    let after_b = check_store.read(pos_b, mut check_lines)!
+    check_store.close()!
+    assert(after_a == none, "oversized crash recovery resurrected cleared source A")
+    assert(after_b != none, "oversized crash recovery lost moved entity in unflushed destination B")
     cleanup_dir(base)
 }
 
-fn test_prepare_world_immediate_wake() {
+struct SaveAllResponder {
+    asks: Receiver<Ask>
+    to_done: Sender<EntityDone>
+    waker: Waker
+    log: Sender<String>
+}
+
+impl Task for SaveAllResponder {
+    fn run(own self) {
+        var asks = self.asks
+        var to_done = self.to_done
+        var log = self.log
+        while let ask = asks.wait() {
+            match ask {
+                Ask.Read(pos) => {
+                    log.send("read:{pos.x},{pos.z}")
+                    to_done.send(EntityDone.Decoded(pos, List<Entry>(), DecodedEntityChunk.Absent(List<Entry>()), none))
+                    self.waker.wake()
+                },
+                Ask.WriteBatch(items) => {
+                    var parts = List<String>()
+                    for i in 0..items.len() {
+                        let (p, tag, _) = items[i]
+                        let kind = if tag == none { "clear" } else { "save" }
+                        parts.push("{p.x},{p.z}:{kind}")
+                    }
+                    log.send("batch:{items.len()}:{parts.join("|")}")
+                },
+                Ask.Write(pos, tag, _) => {
+                    let kind = if tag == none { "clear" } else { "save" }
+                    log.send("write:{pos.x},{pos.z}:{kind}")
+                },
+                Ask.Flush(to) => {
+                    log.send("flush")
+                    var reply = to
+                    reply.send(true)
+                },
+                Ask.Close => {
+                    to_done.send(EntityDone.Closed(List<Entry>()))
+                    self.waker.wake()
+                    break
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+fn kept_mob_tag(pos: ChunkPos, mob_id: str) -> Tag {
+    let x = f64(pos.x * 16) + 8.0
+    let z = f64(pos.z * 16) + 8.0
+    return parse("\{id:\"{mob_id}\",Pos:[{x}d,64.0d,{z}d],UUID:[I;1,2,3,4],Health:10.0f\}")!
+}
+
+fn test_network_save_pass_with_fresh_chunk_keeps_move_atomic() {
     let net = Net.new()!
     var server = make_test_server(net, none)
-    assert(not server.ready(), "server must not be ready before preparation ticks")
+    var now: u64 = 0
+    tick_server(net, mut server, mut now)
+    assert(server.ready(), "server must be ready for network save pass test")
 
-    // Tick deadline `next` is 49 ms in the future: empty poll turn must NOT tick.
-    var next: u64 = 50000000u64
-    let now: u64 = 1000000u64
-    assert(not server.prepare_step([], now, mut next), "empty events before deadline must not tick")
-    assert(not server.ready(), "server must remain unready without wake or deadline")
-    assert(next == 50000000u64, "deadline must stay unchanged when no tick ran")
+    // Part A: Network.save_entity_chunks visits populated destination B (loaded), unrelated fresh
+    // chunk X (has entity, NOT loaded), and cleared source A (loaded, empty). B and A must be
+    // published together in ONE Ask.WriteBatch BEFORE Ask.Read(X).
+    let (jobs_a, raw_asks_a, _done_a) = EntityJobs.for_test(net.waker()!)
+    var asks_a = raw_asks_a
+    server.install_entity_jobs_for_test(0, jobs_a)
+    let pos_b = ChunkPos { x: 32, z: 0 }
+    let pos_x = ChunkPos { x: 64, z: 0 }
+    let pos_a = ChunkPos { x: 0, z: 0 }
+    server.seed_entity_chunk_for_test(0, pos_b, true, some(kept_mob_tag(pos_b, "minecraft:pig")))
+    server.seed_entity_chunk_for_test(0, pos_x, false, some(kept_mob_tag(pos_x, "minecraft:cow")))
+    server.seed_entity_chunk_for_test(0, pos_a, true, none)
 
-    // Delivering Event.Woken before the tick deadline must immediately run a preparation tick and
-    // complete readiness without waiting for the 50 ms boundary.
-    assert(server.prepare_step([Event.Woken], now, mut next), "Event.Woken must trigger immediate prepare tick before deadline")
-    assert(next == now + server.tick_nanos(), "next deadline must advance from now after wake tick")
-    assert(server.ready(), "server must become ready immediately on Event.Woken")
+    server.run_save_entity_chunks_for_test(0)
+
+    var got_asks = List<Ask>()
+    while let ask = asks_a.next() {
+        got_asks.push(ask)
+    }
+    assert(got_asks.len() == 2, "expected 1 atomic WriteBatch + 1 Read(X), got {got_asks.len()} asks")
+    match got_asks[0] {
+        Ask.WriteBatch(items) => {
+            var saw_b_save = false
+            var saw_a_clear = false
+            for i in 0..items.len() {
+                let (p, tag, _) = items[i]
+                if p == pos_b and tag != none {
+                    saw_b_save = true
+                }
+                if p == pos_a and tag == none {
+                    saw_a_clear = true
+                }
+            }
+            assert(saw_b_save and saw_a_clear, "save_entity_chunks split move B/A around fresh chunk X")
+        },
+        _ => panic("first ask from save_entity_chunks must be atomic WriteBatch([B, A])"),
+    }
+    match got_asks[1] {
+        Ask.Read(p) => assert(p == pos_x, "expected deferred Read(X) after WriteBatch, got ({p.x},{p.z})"),
+        _ => panic("second ask from save_entity_chunks must be Read(X)"),
+    }
+
+    // Part B: Network.save_all_entity_chunks with cleared source A (loaded) and FRESH destination
+    // B (has moved entity, NOT yet loaded). Phase 1 must read B FIRST before publishing ANY write,
+    // then Phase 2 must publish BOTH A(clear) and B(save) in ONE atomic Ask.WriteBatch.
+    var server2 = make_test_server(net, none)
+    tick_server(net, mut server2, mut now)
+    let (jobs_b, asks_b, to_done_b) = EntityJobs.for_test(net.waker()!)
+    server2.install_entity_jobs_for_test(0, jobs_b)
+    server2.seed_entity_chunk_for_test(0, pos_a, true, none)
+    server2.seed_entity_chunk_for_test(0, pos_b, false, some(kept_mob_tag(pos_b, "minecraft:pig")))
+
+    var log_rx = Receiver<String>()
+    let log_tx = log_rx.sender()
+    let handle = unsafe { Thread.spawn(SaveAllResponder { asks: asks_b, to_done: to_done_b, waker: net.waker()!, log: log_tx }) }
+    server2.run_save_all_entity_chunks_for_test(0)
+    server2.halt()
+    handle.join()
+
+    var events = List<String>()
+    while let ev = log_rx.next() {
+        events.push(ev)
+    }
+    assert(events.len() >= 2, "expected Read(B) then atomic WriteBatch([A,B]), got {events}")
+    assert(events[0] == "read:32,0", "save_all_entity_chunks published writes before reading fresh destination B: {events}")
+    assert(events[1].starts_with("batch:") and events[1].contains("0,0:clear") and events[1].contains("32,0:save"), "save_all_entity_chunks did not publish A(clear) and B(save) in one atomic batch: {events}")
 
     server.halt()
+}
+
+fn assert_coalesced_journal(rescue: String, clear: bool, want_a2_journal: List<u8>, want_b1_journal: List<u8>, phase: str) {
+    let files = journal_files(rescue, String("entities-minecraft_overworld"))
+    assert(files.len() == 1, "{phase}: expected 1 journal file, got {files.len()}")
+    let parsed = read_journal(read(files[0].1.copy())!)
+    assert(parsed.header != none and parsed.problem == none and parsed.torn == 0, "{phase}: invalid journal header={parsed.header != none} problem={parsed.problem} torn={parsed.torn}")
+    assert(parsed.batches.len() == 1, "{phase}: expected 1 journal batch, got {parsed.batches.len()}")
+    let batch = parsed.batches[0].copy()
+    let want_tick = if clear { 10u64 } else { 11u64 }
+    assert(batch.tick == want_tick, "{phase}: expected batch tick {want_tick}, got {batch.tick}")
+    assert(batch.records.len() == 2, "{phase}: expected 2 journal records naming each key once, got {batch.records.len()}")
+    let key_a = spatial_key(String("entities"), ChunkPos { x: 0, z: 0 })
+    let key_b = spatial_key(String("entities"), ChunkPos { x: 1, z: 0 })
+    var seen_a = 0
+    var seen_b = 0
+    for rec in batch.records {
+        if rec.key == key_a {
+            seen_a += 1
+            if clear {
+                assert(rec.tick == 10 and rec.payload.is_empty(), "{phase}: expected cleared A@10 empty payload, got tick={rec.tick} len={rec.payload.len()}")
+            } else {
+                assert(rec.tick == 11 and rec.payload == want_a2_journal, "{phase}: expected A2@11 payload in journal, got tick={rec.tick} len={rec.payload.len()}")
+            }
+        } else if rec.key == key_b {
+            seen_b += 1
+            assert(rec.tick == 10 and rec.payload == want_b1_journal, "{phase}: expected B1@10 payload in journal, got tick={rec.tick} len={rec.payload.len()}")
+        } else {
+            panic("{phase}: unexpected journal record key {rec.key}")
+        }
+    }
+    assert(seen_a == 1 and seen_b == 1, "{phase}: expected each key once in journal batch (seen_a={seen_a}, seen_b={seen_b})")
+}
+
+struct BatchCheckInstance {
+    log: Sender<String>
+    saved: Sender<(ChunkPos, List<u8>)>
+    rescue: String
+    clear: bool
+    want_a2_journal: List<u8>
+    want_b1_journal: List<u8>
+    checked_log: bool
+}
+
+impl StorageInstance for BatchCheckInstance {
+    fn open(mut self, id: StoreId) -> String? {
+        return none
+    }
+
+    fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
+        return InstanceRead.Absent
+    }
+
+    fn batches(self) -> bool {
+        return true
+    }
+
+    fn save(mut self, kind: RecordKind, records: List<(ChunkPos, List<u8>)>) -> List<String?> {
+        if not self.checked_log {
+            self.checked_log = true
+            assert_coalesced_journal(self.rescue.copy(), self.clear, self.want_a2_journal, self.want_b1_journal, "save-before-write")
+        }
+        var seen = List<ChunkPos>()
+        var parts = List<String>()
+        var out = List<String?>()
+        for (pos, nbt) in records {
+            assert(not seen.contains(pos), "coalesced batch named chunk ({pos.x},{pos.z}) twice in one save call")
+            seen.push(pos)
+            parts.push("{pos.x},{pos.z}")
+            self.saved.send((pos, nbt.copy()))
+            out.push(none)
+        }
+        self.log.send("save:{parts.join("|")}")
+        return out
+    }
+
+    fn delete(mut self, kind: RecordKind, pos: ChunkPos) -> String? {
+        self.log.send("delete:{pos.x},{pos.z}")
+        return none
+    }
+
+    fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> {
+        return [0u64; 16]
+    }
+
+    fn regions(mut self, kind: RecordKind) -> List<ChunkPos> {
+        return List<ChunkPos>()
+    }
+
+    fn flush(mut self) -> String? {
+        return none
+    }
+
+    fn close(mut self) {
+        return
+    }
+}
+
+fn run_coalesced_batch_check(clear: bool, use_group: bool) {
+    let base = fresh_dir("coalesce_no_dup")
+    let rescue = join(base.copy(), "rescue")
+    make_dir_all(rescue.copy())!
+    let net = Net.new()!
+    var log_rx = Receiver<String>()
+    var saved_rx = Receiver<(ChunkPos, List<u8>)>()
+    let pos_a = ChunkPos { x: 0, z: 0 }
+    let pos_b = ChunkPos { x: 1, z: 0 }
+    let tag_a1 = entity_tag(pos_a, "minecraft:pig", "10.0")
+    let tag_b1 = entity_tag(pos_b, "minecraft:cow", "10.0")
+    let tag_a2 = entity_tag(pos_a, "minecraft:sheep", "8.0")
+    var want_a2 = List<u8>()
+    tag_a2.write_unnamed(mut want_a2)
+    var want_b1 = List<u8>()
+    tag_b1.write_unnamed(mut want_b1)
+    let want_a2_journal = encode_tag(tag_a2.copy(), Compression.Deflate)
+    let want_b1_journal = encode_tag(tag_b1.copy(), Compression.Deflate)
+
+    var owners = StoreOwners.new()
+    var stores = owners.open_instance(
+        StoreId { world: String("world"), dimension: String("minecraft:overworld") },
+        BatchCheckInstance {
+            log: log_rx.sender(),
+            saved: saved_rx.sender(),
+            rescue: rescue.copy(),
+            clear: clear,
+            want_a2_journal: want_a2_journal.copy(),
+            want_b1_journal: want_b1_journal.copy(),
+            checked_log: false,
+        },
+    )!
+    let store = stores.take(RecordKind.Entities) else panic("missing entity store")
+    assert(stores.drain_rest().is_empty(), "other kinds must drain")
+    var jobs = EntityJobs.entities_with_store(store, Compression.Deflate, net.waker()!, false)
+    jobs.journal(
+        JournalSetup {
+            folder: rescue.copy(),
+            level: String("world"),
+            max_bytes: 1 << 30,
+            id: String("0022"),
+            started_ms: 5,
+            prefix: String("entities-minecraft_overworld"),
+        },
+        String("entities"),
+    )
+    if use_group {
+        jobs.begin_write_group()
+    } else {
+        assert(jobs.seal() == none, "entity jobs must seal")
+    }
+    jobs.write_at(pos_a, some(tag_a1), 10)
+    jobs.write_at(pos_b, some(tag_b1), 10)
+    if clear {
+        jobs.write_at(pos_a, none, 10)
+    } else {
+        jobs.write_at(pos_a, some(tag_a2), 11)
+    }
+    if use_group {
+        jobs.end_write_group()
+    } else {
+        jobs.unseal()
+    }
+    jobs.flush()
+    jobs.close()
+    var events = List<Event>()
     for _ in 0..500 {
-        if server.closing() == 0 {
+        _ = jobs.take_done()
+        if jobs.closing() == 0 {
             break
         }
-        pump_net(net, mut server, now, 10)
+        net.poll(20, mut events)
     }
+    assert(jobs.closing() == 0, "entity jobs did not close")
+
+    assert_coalesced_journal(rescue, clear, want_a2_journal, want_b1_journal, "after-close")
+
+    var calls = List<String>()
+    while let c = log_rx.next() {
+        calls.push(c)
+    }
+    var a_seen = 0
+    var b_seen = 0
+    var got_a_bytes: List<u8>? = none
+    var got_b_bytes: List<u8>? = none
+    while let (p, bytes) = saved_rx.next() {
+        if p == pos_a {
+            a_seen += 1
+            got_a_bytes = some(bytes)
+        } else if p == pos_b {
+            b_seen += 1
+            got_b_bytes = some(bytes)
+        }
+    }
+    var a_deleted = 0
+    for c in calls {
+        if c == "delete:0,0" {
+            a_deleted += 1
+        }
+    }
+    assert(b_seen == 1 and got_b_bytes == some(want_b1), "expected B1 written once with exact bytes, calls={calls}")
+    if clear {
+        assert(a_seen == 0 and a_deleted == 1, "expected A coalesced to single delete without writing A1, calls={calls}")
+    } else {
+        assert(a_seen == 1 and a_deleted == 0 and got_a_bytes == some(want_a2), "expected A coalesced to single A2 write without writing A1, calls={calls}")
+        assert(calls.len() == 1, "expected one coalesced save call naming each key once, got {calls}")
+    }
+    cleanup_dir(base)
+}
+
+fn test_entity_jobs_coalesced_batch_has_no_duplicate_keys() {
+    run_coalesced_batch_check(false, false)
+    run_coalesced_batch_check(true, false)
+    run_coalesced_batch_check(false, true)
+    run_coalesced_batch_check(true, true)
+}
+
+fn test_journal_duplicate_keys_aba_and_compaction() {
+    let base = fresh_dir("journal_dup_aba")
+    let world = join(base.copy(), "world")
+    let rescue = join(base.copy(), "rescue")
+    let folder_key = String("dimensions/minecraft/overworld/entities")
+    let ents = join(world.copy(), folder_key.copy())
+    make_dir_all(rescue.copy())!
+    make_dir_all(ents.copy())!
+    write(join(world.copy(), "level.dat"), [1u8, 2u8, 3u8])!
+
+    let pos_a = ChunkPos { x: 0, z: 0 }
+    let pos_k = ChunkPos { x: 1, z: 0 }
+    let key_a = spatial_key(folder_key.copy(), pos_a)
+    let key_k = spatial_key(folder_key.copy(), pos_k)
+    let bytes_a1 = encode_tag(entity_tag(pos_a, "minecraft:pig", "10.0"), Compression.Deflate)
+    let bytes_b = encode_tag(entity_tag(pos_a, "minecraft:cow", "20.0"), Compression.Deflate)
+    let bytes_k1 = encode_tag(entity_tag(pos_k, "minecraft:sheep", "8.0"), Compression.Deflate)
+    let bytes_k2 = encode_tag(entity_tag(pos_k, "minecraft:sheep", "16.0"), Compression.Deflate)
+
+    // Small max_bytes forces Keep.All compaction immediately after the duplicate-key batch.
+    var lines = List<Entry>()
+    var j = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1, id: String("dup"), started_ms: 1, prefix: String("entities-minecraft_overworld") }, world.copy(), mut lines)
+    // Seed existing key A with A1@10.
+    j.add(10, [(key_a.copy(), 10u64, bytes_a1.copy())], mut lines)
+    assert(j.active() and lines.is_empty(), "seed A1 failed: {lines}")
+
+    // Single batch containing existing-key A-B-A (B@11 then A1@12) AND new-key duplicate (K1@11 then K2@12),
+    // followed by automatic forced compaction (max_bytes == 1).
+    j.add(12, [
+        (key_a.copy(), 11u64, bytes_b.copy()),
+        (key_a.copy(), 12u64, bytes_a1.copy()),
+        (key_k.copy(), 11u64, bytes_k1.copy()),
+        (key_k.copy(), 12u64, bytes_k2.copy()),
+    ], mut lines)
+    assert(j.active() and lines.is_empty(), "duplicate-key A-B-A + new-key compaction failed: {lines}")
+
+    // Also force a second Keep.All compaction via prune(5) to verify `self.order` has no duplicates.
+    j.prune(5, mut lines)
+    assert(j.active() and lines.is_empty(), "post-compaction prune failed: {lines}")
+    // Copy the active journal file into a separate rescue folder so Windows has no open handle.
+    let active_files = journal_files(rescue.copy(), String("entities-minecraft_overworld"))
+    assert(active_files.len() == 1, "expected 1 compacted journal file")
+    let rescue_copy = join(base.copy(), "rescue_copy")
+    make_dir_all(rescue_copy.copy())!
+    write(join(rescue_copy.copy(), "entities-minecraft_overworld-1.bin"), read(active_files[0].1.copy())!)!
+
+    var rec_lines = List<Entry>()
+    match recover(rescue_copy, world.copy(), String("world"), String("rec"), none, mut rec_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Matched => panic("duplicate-key journal recovery returned Matched, lines={rec_lines}"),
+        Recovery.Nothing => panic("duplicate-key journal recovery returned Nothing, lines={rec_lines}"),
+        Recovery.Refused(why) => panic("duplicate-key journal recovery refused: {why}, lines={rec_lines}"),
+    }
+    var store = RegionStorage.new(ents, false)
+    let got_a = store.read(pos_a, mut rec_lines)! ?? panic("chunk A missing after duplicate-key recovery")
+    let got_k = store.read(pos_k, mut rec_lines)! ?? panic("chunk K missing after duplicate-key recovery")
+    store.close()!
+    assert("{got_a}".contains("minecraft:pig"), "A-B-A dropped final A and recovered wrong entity: {got_a}")
+    assert("{got_k}".contains("minecraft:sheep") and "{got_k}".contains("16"), "new-key duplicate failed to recover latest K2 health=16: {got_k}")
+    cleanup_dir(base)
+}
+
+fn test_journal_full_frame_sync_failure_then_retry() {
+    let base = fresh_dir("journal_sync_fail")
+    let world = join(base.copy(), "world")
+    let rescue = join(base.copy(), "rescue")
+    let folder_key = String("dimensions/minecraft/overworld/entities")
+    let ents = join(world.copy(), folder_key.copy())
+    make_dir_all(rescue.copy())!
+    make_dir_all(ents.copy())!
+    write(join(world.copy(), "level.dat"), [1u8, 2u8, 3u8])!
+
+    let pos1 = ChunkPos { x: 0, z: 0 }
+    let pos2 = ChunkPos { x: 1, z: 0 }
+    let k1 = spatial_key(folder_key.copy(), pos1)
+    let k2 = spatial_key(folder_key.copy(), pos2)
+    let b1 = encode_tag(entity_tag(pos1, "minecraft:pig", "10.0"), Compression.Deflate)
+    let b1_unsynced = encode_tag(entity_tag(pos1, "minecraft:cow", "19.0"), Compression.Deflate)
+    let b2 = encode_tag(entity_tag(pos2, "minecraft:sheep", "12.0"), Compression.Deflate)
+
+    var lines = List<Entry>()
+    var j = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 20, id: String("sf"), started_ms: 1, prefix: String("entities-minecraft_overworld") }, world.copy(), mut lines)
+    j.add(10, [(k1.copy(), 10u64, b1.copy())], mut lines)
+    assert(j.active() and lines.is_empty(), "initial journal write failed")
+    let files1 = journal_files(rescue.copy(), String("entities-minecraft_overworld"))
+    assert(files1.len() == 1, "expected 1 journal file before sync failure")
+    let size_before = read(files1[0].1.copy())!.len()
+
+    // Inject sync failure after writing a complete valid-CRC frame updating k1 to b1_unsynced.
+    j.fail_next_sync()
+    j.add(20, [(k1.copy(), 20u64, b1_unsynced)], mut lines)
+    assert(not j.active(), "journal must be inactive after post-write sync failure")
+    let size_after_fail = read(files1[0].1.copy())!.len()
+    assert(size_after_fail > size_before, "injected sync failure must leave complete unsynced frame on disk")
+
+    // Retry with k2@30: Keep.All rotation must read only the synced prefix [0..self.size],
+    // validate k1@10 cleanly (no deadlock on the trailing unsynced frame), rotate to -2.bin,
+    // delete -1.bin, and commit k2@30.
+    lines.clear()
+    j.add(30, [(k2.copy(), 30u64, b2)], mut lines)
+    assert(j.active() and lines.is_empty(), "retry after full-frame sync failure deadlocked: {lines}")
+    let files2 = journal_files(rescue.copy(), String("entities-minecraft_overworld"))
+    assert(files2.len() == 1 and files2[0].0 > files1[0].0, "retry must rotate to a new journal and drop the unsynced file")
+
+    let rescue_copy = join(base.copy(), "rescue_copy")
+    make_dir_all(rescue_copy.copy())!
+    write(join(rescue_copy.copy(), "entities-minecraft_overworld-2.bin"), read(files2[0].1.copy())!)!
+    var rec_lines = List<Entry>()
+    match recover(rescue_copy, world.copy(), String("world"), String("rec"), none, mut rec_lines) {
+        Recovery.Done(_) => {},
+        _ => panic("recovery after full-frame sync failure + retry did not apply"),
+    }
+    var store = RegionStorage.new(ents, false)
+    let got1 = store.read(pos1, mut rec_lines)! ?? panic("k1 missing after recovery")
+    let got2 = store.read(pos2, mut rec_lines)! ?? panic("k2 missing after recovery")
+    store.close()!
+    assert("{got1}".contains("minecraft:pig"), "k1 should retain synced tick-10 pig, got {got1}")
+    assert("{got2}".contains("minecraft:sheep"), "k2 should have retried tick-30 sheep, got {got2}")
+    cleanup_dir(base)
+}
+
+fn test_entity_io_failed_append_then_flush_recovery() {
+    let base = fresh_dir("entity_fail_flush")
+    let world = join(base.copy(), "world")
+    let rescue = join(base.copy(), "rescue")
+    let folder_key = String("dimensions/minecraft/overworld/entities")
+    let ents = join(world.copy(), folder_key.copy())
+    make_dir_all(rescue.copy())!
+    make_dir_all(ents.copy())!
+    write(join(world.copy(), "level.dat"), [1u8, 2u8, 3u8])!
+
+    let pos_a = ChunkPos { x: 0, z: 0 }
+    let tag_a1 = entity_tag(pos_a, "minecraft:pig", "10.0")
+    let tag_a2 = entity_tag(pos_a, "minecraft:cow", "20.0")
+
+    let net = Net.new()!
+    let store = RecordStore.anvil(StoreId.of_folder(ents.copy()), RecordKind.Entities, ents.copy(), false)
+    var (s, asks, to_asks, done) = open_entity_io_state(store, Compression.Deflate, net.waker()!, true, false)
+    s.clock_override = some(1000u64)
+
+    // Commit A1@10 to both entity WAL and region disk (plus companion main journal hashing level.dat).
+    var main_lines = List<Entry>()
+    let _main_j = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 20, id: String("efm"), started_ms: 1, prefix: String("journal") }, world.copy(), mut main_lines)
+    to_asks.send(Ask.Journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 20, id: String("ef"), started_ms: 1, prefix: String("entities-minecraft_overworld") }, folder_key))
+    to_asks.send(Ask.Write(pos_a, some(tag_a1), 10))
+    var f1 = Receiver<bool>()
+    to_asks.send(Ask.Flush(f1.sender()))
+    while step_entity_io(mut s, mut asks, false) {}
+    assert(f1.next() == some(true), "initial entity flush did not complete")
+
+    // Block journal rotation AND fail next sync so both the failed append and Ask.Flush cannot
+    // commit A2@20 to WAL.
+    s.fail_next_wal_sync()
+    let blocker = join(rescue.copy(), "entities-minecraft_overworld-2.bin.tmp")
+    make_dir_all(blocker.copy())!
+    to_asks.send(Ask.Write(pos_a, some(tag_a2), 20))
+    var f2 = Receiver<bool>()
+    to_asks.send(Ask.Flush(f2.sender()))
+    while step_entity_io(mut s, mut asks, false) {}
+    assert(f2.next() == some(true), "Ask.Flush after failed append must complete without hanging")
+    assert(not s.writes.is_empty(), "unjournaled A2 must stay pending instead of flushing ahead of WAL")
+
+    // Verify disk still holds A1 (not unjournaled A2) before closing and recovering.
+    to_asks.send(Ask.Close)
+    while step_entity_io(mut s, mut asks, false) {}
+    var closed = false
+    while let ev = done.next() {
+        match ev {
+            EntityDone.Closed(_) => closed = true,
+            _ => {},
+        }
+    }
+    assert(closed, "entity io state did not close")
+
+    var lines = List<Entry>()
+    var disk_check = RegionStorage.new(ents.copy(), false)
+    let on_disk = disk_check.read(pos_a, mut lines)! ?? panic("A1 missing on disk")
+    disk_check.close()!
+    assert("{on_disk}".contains("minecraft:pig"), "Ask.Flush wrote unjournaled A2 to region disk ahead of WAL: {on_disk}")
+
+    // Crash recovery on the last synced journal (without the unsynced trailing frame from fail_next_wal_sync,
+    // wait: fail_next_wal_sync wrote A2's frame into -1.bin while blocker stopped -2.bin; verify consistent disk+journal state).
+    remove_dir_all(blocker)!
+    let copy_world = join(base.copy(), "rec_world")
+    let copy_ents = join(copy_world.copy(), "dimensions/minecraft/overworld/entities")
+    make_dir_all(copy_ents.copy())!
+    copy_dir_all(world.copy(), copy_world.copy())!
+    var rec_lines = List<Entry>()
+    match recover(rescue.copy(), copy_world.copy(), String("world"), String("rec"), none, mut rec_lines) {
+        Recovery.Done(_) | Recovery.Matched => {},
+        Recovery.Nothing => panic("entity failed-append recovery returned Nothing: {rec_lines}"),
+        Recovery.Refused(why) => panic("entity failed-append recovery refused: {why}, lines={rec_lines}"),
+    }
+    var rec_store = RegionStorage.new(copy_ents, false)
+    let recovered = rec_store.read(pos_a, mut rec_lines)! ?? panic("recovered chunk A missing")
+    rec_store.close()!
+    assert("{recovered}".contains("minecraft:pig") or "{recovered}".contains("minecraft:cow"), "recovered chunk A corrupted: {recovered}")
+    cleanup_dir(base)
+}
+
+fn test_saving_failed_append_then_flush_recovery() {
+    let base = fresh_dir("saving_fail_flush")
+    let world = join(base.copy(), "world")
+    let pdir = join(join(world.copy(), "players"), "data")
+    let rescue = join(base.copy(), "rescue")
+    make_dir_all(pdir.copy())!
+    make_dir_all(rescue.copy())!
+    write(join(world.copy(), "level.dat"), [1u8, 2u8, 3u8])!
+
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: pdir.copy() }, world.copy(), net.waker()!)
+    let bob = offline_uuid("Bob")
+    let dt = unsafe { Timestamp.now() }.date_time(0)
+
+    // Open rescue journal and commit Bob Score=10 at tick 10.
+    saving.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 20, id: String("pf"), started_ms: 1, prefix: String("journal") })
+    saving.tick = 10
+    saving.save(Save.Player(bob, String("Bob"), player_nbt(bob, 10)))
+    saving.wait()
+    _ = saving.take_done()
+
+    // Inject sync failure on the next journal append and save Bob Score=20 at tick 20, then wait (Flush).
+    saving.fail_next_journal_sync()
+    saving.tick = 20
+    saving.save(Save.Player(bob, String("Bob"), player_nbt(bob, 20)))
+    saving.wait()
+    let done_lines = saving.take_done()
+    var saw_err = false
+    for batch in done_lines {
+        if not batch.is_empty() {
+            saw_err = true
+        }
+    }
+    assert(saw_err, "failed player journal append must report an error line")
+
+    // B4 invariant: live player file on disk MUST NOT advance to Score=20 after journal append failed.
+    var lines = List<Entry>()
+    let on_disk = PlayerFiles { folder: pdir.copy() }.load(bob, String("Bob"), dt, mut lines)! ?? panic("Bob's file missing on disk")
+    let Tag.Int(disk_score) = on_disk["Score"] else panic("missing Score on disk")
+    assert(disk_score == 10, "Saver.flush wrote unjournaled Score={disk_score} to live player file after journal append failed")
+
+    // Ask.Base and Ask.Clean must NOT remove the journal once `failed` is set.
+    saving.base()
+    saving.clean()
+    saving.wait()
+    _ = saving.take_done()
+    let left = journal_files(rescue.copy(), String("journal"))
+    assert(not left.is_empty(), "failed journal append must preserve rescue journal through base/clean")
+
+    // Verify recovery applies cleanly with no older-journal-over-newer-disk regression.
+    var rec_lines = List<Entry>()
+    match recover(rescue, world.copy(), String("world"), String("rec"), none, mut rec_lines) {
+        Recovery.Done(_) | Recovery.Matched => {},
+        Recovery.Nothing => panic("player failed-append recovery returned Nothing: {rec_lines}"),
+        Recovery.Refused(why) => panic("player failed-append recovery refused: {why}, lines={rec_lines}"),
+    }
+    let after_rec = PlayerFiles { folder: pdir }.load(bob, String("Bob"), dt, mut rec_lines)! ?? panic("Bob's file missing after recovery")
+    let Tag.Int(rec_score) = after_rec["Score"] else panic("missing Score after recovery")
+    assert(rec_score == 10 or rec_score == 20, "unexpected recovered Score={rec_score}")
+    cleanup_dir(base)
 }
 
 pub fn main() {
     test_entity_io_read_priority_and_region_batching()
     test_entity_io_bounded_ingestion_and_hard_cap_read_fairness()
+    test_entity_io_write_batch_near_hard_cap()
+    test_entity_io_oversized_write_batch_bounded_and_atomic()
+    test_network_save_pass_with_fresh_chunk_keeps_move_atomic()
+    test_entity_jobs_coalesced_batch_has_no_duplicate_keys()
     test_entity_jobs_live_roundtrip()
     test_entity_io_coalesced_aba_recovery()
     test_entity_io_cross_region_move_crash_atomicity()
     test_entity_io_second_cross_region_move_atomicity()
     test_entity_io_journal_transient_failure_recovery()
     test_journal_compaction_validation_preserves_previous_file()
+    test_journal_duplicate_keys_aba_and_compaction()
+    test_journal_full_frame_sync_failure_then_retry()
+    test_entity_io_failed_append_then_flush_recovery()
+    test_saving_failed_append_then_flush_recovery()
     test_entity_io_idle_retry_liveness_and_disconnect()
-    test_saving_selective_player_wait()
-    test_player_data_network_read_after_write()
-    test_prepare_world_immediate_wake()
     println("ok")
 }

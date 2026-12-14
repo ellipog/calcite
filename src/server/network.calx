@@ -1734,6 +1734,23 @@ struct LevelEntities {
     waypoints: Waypoints = Waypoints()
 }
 
+fn entity_chunk_needs_read(es: LevelEntities, k: i64) -> ChunkPos? {
+    if es.loads.contains(k) {
+        return none
+    }
+    let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+    for id in es.list.in_chunk(pos) {
+        if id < 0 {
+            if es.kept.contains(id) {
+                return some(pos)
+            }
+        } else if es.list.saved_by_itself(id) and not es.list.one_player_rides(id) {
+            return some(pos)
+        }
+    }
+    return none
+}
+
 impl LevelEntities {
     fn track_add(mut self, id: i32, player: bool) {
         let existed = self.tracked.contains(id)
@@ -8600,7 +8617,7 @@ impl Network {
             if let files = self.progress_files {
                 // Each time at the local offset of its own moment (CAL-755).
                 let members = con.player.advancements.to_json(a.value, TimeOffsets.Local)
-                out.push_last(Save.Progress(p.id, files.copy(), files.file(p.id.to_string()), members))
+                out.push_last(Save.Progress(files.copy(), files.file(p.id.to_string()), members))
             }
         }
         return out
@@ -8612,7 +8629,7 @@ impl Network {
         let p = con.profile else return none
         let files = self.stats_files else return none
         let path = if stats.file.is_empty() { files.file(p.id.to_string()) } else { stats.file.copy() }
-        return some(Save.Progress(p.id, files.copy(), path, stats.to_json()))
+        return some(Save.Progress(files.copy(), path, stats.to_json()))
     }
 
     // Saves `level.dat`, as `saveDataTag` does, with the game time and the wall clock's time now,
@@ -9153,49 +9170,6 @@ impl Network {
         var saving = self.saving.take() else return
         saving.wait()
         self.saving = some(saving)
-    }
-
-    fn wait_player_saves(mut self, id: Uuid) {
-        var saving = self.saving.take() else return
-        saving.wait_player(id)
-        self.saving = some(saving)
-    }
-
-    pub fn has_pending_player_save(mut self, id: Uuid) -> bool {
-        var saving = self.saving.take() else return false
-        let pending = saving.has_pending_player_save(id)
-        self.saving = some(saving)
-        return pending
-    }
-
-    pub fn hold_saves(mut self) {
-        var saving = self.saving.take() else return
-        saving.hold()
-        self.saving = some(saving)
-    }
-
-    pub fn release_saves(mut self) {
-        var saving = self.saving.take() else return
-        saving.release()
-        self.saving = some(saving)
-    }
-
-    pub fn prepare_step(mut self, events: List<Event>, now: u64, next: mut u64) -> bool {
-        var woken = false
-        for e in events {
-            match e {
-                Event.Woken => woken = true,
-                _ => {},
-            }
-            _ = self.handle(e, now)
-        }
-        if now >= next or woken {
-            next = now + self.tick_nanos()
-            self.tick(now)
-            self.sweep(now)
-            return true
-        }
-        return false
     }
 
     /// Replays the rest of the log, taking the logs after each input, and says what it found.
@@ -19612,7 +19586,7 @@ impl Network {
         var lines = List<Entry>()
         var found = FileRead.Absent
         if self.players != none {
-            self.wait_player_saves(profile.id)
+            self.wait_saves()
         }
         if let files = self.players {
             let now = self.clock.date_time(unsafe { self.clock.local_offset() })
@@ -59622,11 +59596,26 @@ impl Network {
                 if made {
                     let unloading = es.to_unload.contains(k) and not es.visible.contains(k)
                     if unloading {
+                        var unload_ask = List<ChunkPos>()
                         self.put_entities(d, es)
-                        let did_unload = self.unload_entity_chunk(d, k)
+                        let did_unload = self.unload_entity_chunk_collect(d, k, mut unload_ask)
                         es = self.take_entities(d)
                         if did_unload {
                             es.to_unload.remove(k)
+                        }
+                        for ask_pos in unload_ask {
+                            let ak = ask_pos.pack()
+                            es.loads.insert(ak, false)
+                            self.levels[d].entities_loaded(ak, false)
+                            if es.jobs != none {
+                                to_ask.push(ask_pos)
+                                es.reading += 1
+                            } else if not self.entities_logged {
+                                es.empty.insert(ak)
+                                es.inbox.push(ReadEntities { pos: ask_pos, entities: List<ReadEntity>() })
+                            } else {
+                                es.reading += 1
+                            }
                         }
                     }
                 }
@@ -60289,21 +60278,18 @@ impl Network {
         return (some(ids), none)
     }
 
-    fn store_entity_chunk(mut self, d: usize, k: i64) -> List<i32>? {
+    fn store_entity_chunk_collect(mut self, d: usize, k: i64, to_ask: mut List<ChunkPos>) -> List<i32>? {
         var es = self.take_entities(d)
         let (ids, ask_pos) = self.store_entity_chunk_in(mut es, k)
         self.put_entities(d, es)
         if let pos = ask_pos {
-            self.ask_entities(d, pos)
+            to_ask.push(pos)
         }
         return ids
     }
 
-    // `processChunkUnload` of the chunk at `k` of the level `d`: its entities saved, then its
-    // items gone from the level, `unloadEntity`, and from those who saw them, as their trackers
-    // go, and the kept let go of; `false` if it can't be saved yet.
-    fn unload_entity_chunk(mut self, d: usize, k: i64) -> bool {
-        let ids = self.store_entity_chunk(d, k) else return false
+    fn unload_entity_chunk_collect(mut self, d: usize, k: i64, to_ask: mut List<ChunkPos>) -> bool {
+        let ids = self.store_entity_chunk_collect(d, k, mut to_ask) else return false
         var es = self.take_entities(d)
         for id in ids {
             if id < 0 {
@@ -60359,25 +60345,30 @@ impl Network {
             }
         }
         self.put_entities(d, es)
+        var to_ask = List<ChunkPos>()
         self.begin_entity_write_group(d)
         for k in keys {
             let now = self.take_entities(d)
             let visible = now.visible.contains(k)
             self.put_entities(d, now)
             if visible {
-                _ = self.store_entity_chunk(d, k)
-            } else if self.unload_entity_chunk(d, k) {
+                _ = self.store_entity_chunk_collect(d, k, mut to_ask)
+            } else if self.unload_entity_chunk_collect(d, k, mut to_ask) {
                 var after = self.take_entities(d)
                 after.to_unload.remove(k)
                 self.put_entities(d, after)
             }
         }
         self.end_entity_write_group(d)
+        for pos in to_ask {
+            self.ask_entities(d, pos)
+        }
     }
 
     // `PersistentEntitySectionManager.saveAll()` for `/save-all flush` and management RPC
-    // `minecraft:server/save` with `flush: true` (CAL-1418): loops until all `PENDING`/`FRESH`
-    // entity chunks finish loading and are stored or unloaded before `saved_synced` syncs disk.
+    // `minecraft:server/save` with `flush: true` (CAL-1418): loads every `PENDING`/`FRESH`
+    // entity chunk first, then publishes all stores and unloads in one atomic write group before
+    // `saved_synced` syncs disk.
     fn save_all_entity_chunks(mut self, d: usize) {
         let es = self.take_entities(d)
         var chunks = List<i64>()
@@ -60394,39 +60385,31 @@ impl Network {
             }
         }
         self.put_entities(d, es)
+        // Phase 1: finish all prerequisite reads before publishing any write so a move whose
+        // destination chunk is still fresh cannot publish the source clear alone.
         loop {
             _ = self.take_in_entities(d)
-            var left = List<i64>()
-            self.begin_entity_write_group(d)
+            var to_ask = List<ChunkPos>()
+            var waiting = false
+            let cur = self.take_entities(d)
             for k in chunks {
-                let now = self.take_entities(d)
-                let visible = now.visible.contains(k)
-                self.put_entities(d, now)
-                let done = if visible {
-                    self.store_entity_chunk(d, k) != none
-                } else if self.unload_entity_chunk(d, k) {
-                    var after = self.take_entities(d)
-                    after.to_unload.remove(k)
-                    self.put_entities(d, after)
-                    true
-                } else {
-                    false
-                }
-                if not done {
-                    left.push(k)
+                if cur.loads.contains(k) {
+                    if not cur.loads[k] {
+                        waiting = true
+                    }
+                } else if let pos = entity_chunk_needs_read(cur, k) {
+                    to_ask.push(pos)
+                    waiting = true
                 }
             }
-            self.end_entity_write_group(d)
-            if left.is_empty() {
+            self.put_entities(d, cur)
+            for pos in to_ask {
+                self.ask_entities(d, pos)
+            }
+            if not waiting {
                 break
             }
-            chunks = left
-            var before_wait = self.take_entities(d)
-            if let held = before_wait.jobs.take() {
-                var jobs = held
-                jobs.flush()
-                before_wait.jobs = some(jobs)
-            }
+            let before_wait = self.take_entities(d)
             let inbox_ready = not before_wait.inbox.is_empty()
             let reading_before = before_wait.reading
             self.put_entities(d, before_wait)
@@ -60443,6 +60426,25 @@ impl Network {
             if not progressed {
                 break
             }
+        }
+        // Phase 2: publish all ready stores/unloads as one atomic write group.
+        var late_ask = List<ChunkPos>()
+        self.begin_entity_write_group(d)
+        for k in chunks {
+            let now = self.take_entities(d)
+            let visible = now.visible.contains(k)
+            self.put_entities(d, now)
+            if visible {
+                _ = self.store_entity_chunk_collect(d, k, mut late_ask)
+            } else if self.unload_entity_chunk_collect(d, k, mut late_ask) {
+                var after = self.take_entities(d)
+                after.to_unload.remove(k)
+                self.put_entities(d, after)
+            }
+        }
+        self.end_entity_write_group(d)
+        for pos in late_ask {
+            self.ask_entities(d, pos)
         }
     }
 
@@ -60462,18 +60464,22 @@ impl Network {
         if first {
             self.save_entity_chunks(d)
         } else {
+            var to_ask = List<ChunkPos>()
             self.begin_entity_write_group(d)
             for k in came {
                 let now = self.take_entities(d)
                 let visible = now.visible.contains(k)
                 self.put_entities(d, now)
                 if visible {
-                    _ = self.store_entity_chunk(d, k)
+                    _ = self.store_entity_chunk_collect(d, k, mut to_ask)
                 } else {
-                    _ = self.unload_entity_chunk(d, k)
+                    _ = self.unload_entity_chunk_collect(d, k, mut to_ask)
                 }
             }
             self.end_entity_write_group(d)
+            for pos in to_ask {
+                self.ask_entities(d, pos)
+            }
         }
         var after = self.take_entities(d)
         var away: usize = 0
@@ -87620,40 +87626,42 @@ impl Network {
         return none
     }
 
-    pub fn player_game_mode_id(self, name: String) -> i32? {
-        for slot in 0..self.connections.len() {
-            if not self.playing(slot) {
-                continue
-            }
-            let c = self.connections[slot] else continue
-            if let p = c.profile {
-                if p.name == name {
-                    let id = match c.player.mode {
-                        GameType.Survival => 0,
-                        GameType.Creative => 1,
-                        GameType.Adventure => 2,
-                        GameType.Spectator => 3,
-                    }
-                    return some(id)
-                }
-            }
-        }
-        return none
+    /// Installs a caller-owned `EntityJobs` on level `d` (for deterministic save-pass unit tests).
+    pub fn install_entity_jobs_for_test(mut self, d: usize, jobs: own EntityJobs) {
+        var es = self.take_entities(d)
+        es.jobs = some(jobs)
+        self.put_entities(d, es)
     }
 
-    pub fn player_x(self, name: String) -> f64? {
-        for slot in 0..self.connections.len() {
-            if not self.playing(slot) {
-                continue
-            }
-            let c = self.connections[slot] else continue
-            if let p = c.profile {
-                if p.name == name {
-                    return some(c.player.x)
-                }
-            }
+    /// Seeds a visible entity chunk on level `d` as loaded (`loaded == true`) or fresh
+    /// (`loaded == false`) with an optional kept entity (for deterministic save-pass unit tests).
+    pub fn seed_entity_chunk_for_test(mut self, d: usize, pos: ChunkPos, loaded: bool, entity_tag: own Tag?) {
+        let k = pos.pack()
+        var es = self.take_entities(d)
+        es.visible.insert(k)
+        es.empty.remove(k)
+        if loaded {
+            es.loads.insert(k, true)
+        } else {
+            _ = es.loads.remove(k)
         }
-        return none
+        if let tag = entity_tag {
+            es.last_kept -= 1
+            let id = es.last_kept
+            es.list.place_kept(id, f64(pos.x * 16) + 8.0, 64.0, f64(pos.z * 16) + 8.0)
+            es.kept.insert(id, tag)
+        }
+        self.put_entities(d, es)
+    }
+
+    /// Runs production `save_entity_chunks(d)` (for deterministic save-pass unit tests).
+    pub fn run_save_entity_chunks_for_test(mut self, d: usize) {
+        self.save_entity_chunks(d)
+    }
+
+    /// Runs production `save_all_entity_chunks(d)` (for deterministic save-pass unit tests).
+    pub fn run_save_all_entity_chunks_for_test(mut self, d: usize) {
+        self.save_all_entity_chunks(d)
     }
 
     /// Sets the remaining item-use ticks of the player named `name` (for long-use unit tests).
