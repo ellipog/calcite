@@ -6,7 +6,7 @@
 /// sides. The rig's `duel` session checks the packets against vanilla's.
 module test.waypoints
 
-import server.waypoints.{Beacon, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
+import server.waypoints.{Beacon, DimBounds, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
 
 const TRACK: i32 = 0
 const UNTRACK: i32 = 1
@@ -138,10 +138,11 @@ fn fast_paths_survive_unrelated_non_block_links() {
     // All three fast paths stay active for player 1 despite unrelated CHUNK links in the level.
     check(w.same_block_noop(1, 0, -60, 0, 6.0e7, 6.0e7, false, false), "same_block_noop survives unrelated CHUNK links")
     check(w.seek_noop(1, 0, -60, 0, 6.0e7, 6.0e7, false, false), "seek_noop survives unrelated CHUNK links")
-    let step = w.step_block_fast(1, 1, -60, 0, 6.0e7, 6.0e7, false, false)
+    let step = w.step_block_fast(1, 1, -60, 0, 6.0e7, 6.0e7, false, false, none)
     check(step != none, "step_block_fast survives unrelated CHUNK links")
-    if let (rcvs, body) = step {
+    if let (rcvs, op, body) = step {
         expect(rcvs.len() == 2, "step_block_fast broadcasts to both receivers: {rcvs.len()}")
+        expect(op == UPDATE, "step_block_fast emits UPDATE on Manhattan 1")
         expect(body[36] == 1u8, "step_block_fast emits BLOCK kind")
     }
     check(w.same_block_noop(1, 1, -60, 0, 6.0e7, 6.0e7, false, false), "same_block_noop at new block after step_block_fast")
@@ -176,7 +177,15 @@ fn fast_paths_survive_unrelated_non_block_links() {
     expect(w.non_block_count() == 2, "2<->3 transitioned to AZIMUTH: {w.non_block_count()}")
     check(w.same_block_noop(1, 1, -60, 0, 6.0e7, 6.0e7, false, false), "same_block_noop survives unrelated AZIMUTH links")
     check(w.seek_noop(1, 1, -60, 0, 6.0e7, 6.0e7, false, false), "seek_noop survives unrelated AZIMUTH links")
-    check(w.step_block_fast(1, 2, -60, 0, 6.0e7, 6.0e7, false, false) != none, "step_block_fast survives unrelated AZIMUTH links")
+    check(w.step_block_fast(1, 2, -60, 0, 6.0e7, 6.0e7, false, false, none) != none, "step_block_fast survives unrelated AZIMUTH links")
+}
+
+fn bounds_of(bs: List<Beacon>) -> DimBounds {
+    var b = DimBounds.single(bs[0].x, bs[0].y, bs[0].z, bs[0].center_x, bs[0].center_z, bs[0].view)
+    for i in 1..bs.len() {
+        b.include(bs[i].x, bs[i].y, bs[i].z, bs[i].center_x, bs[i].center_z, bs[i].view, true)
+    }
+    return b
 }
 
 fn run_parity_move(fast: mut Waypoints, reference: mut Waypoints, bs: List<Beacon>, mover_idx: usize, label: str) {
@@ -185,12 +194,18 @@ fn run_parity_move(fast: mut Waypoints, reference: mut Waypoints, bs: List<Beaco
     var ref_out = List<Told>()
     reference.update_moved(m.id, true, true, bs, true, mut ref_out)
 
+    let bounds = bounds_of(bs)
+    let multi_icon: ((i64, i64), String, i32?)? = if bounds.count >= fast.receiver_count() and bounds.all_in_block_range(m.x, m.y, m.z, bx >> 4, bz >> 4) {
+        some((m.uuid, m.style.copy(), m.color))
+    } else {
+        none
+    }
     var fast_out = List<Told>()
     if fast.same_block_noop(m.id, bx, by, bz, m.transmit, m.receive, m.spectator, false) {
         // Guaranteed no-op.
-    } else if let (rcvs, body) = fast.step_block_fast(m.id, bx, by, bz, m.transmit, m.receive, m.spectator, false) {
+    } else if let (rcvs, op, body) = fast.step_block_fast(m.id, bx, by, bz, m.transmit, m.receive, m.spectator, false, multi_icon) {
         for r in rcvs {
-            fast_out.push(Told { receiver: r, operation: UPDATE, body: body.copy() })
+            fast_out.push(Told { receiver: r, operation: op, body: body.copy() })
         }
     } else {
         var batches = List<ToldBatch>()
@@ -478,9 +493,267 @@ fn source_move_preserves_interleaved_receiver_dispatch_order() {
     run_parity_move(mut fast, mut reference, bs, 0, "b2 mixed BLOCK/CHUNK/AZIMUTH order [2,3,4,5,6]")
 }
 
+fn diagonal_and_multi_block_steps_use_step_block_fast() {
+    // 1. All-BLOCK group (non_block_links == 0, mimicking S3-50 / S4-50-flat within 48 blocks):
+    // diagonal (dx=1, dz=1), jump/step-up (dx=1, dy=1), vertical rise (dy=8), and multi-block
+    // steps must stay on `step_block_fast` (emitting TRACK with exact vanilla parity).
+    var fast = Waypoints()
+    var reference = Waypoints()
+    var bs: List<Beacon> = [
+        player(1, 0.5, 0.5, 10),
+        player(2, 12.5, -10.5, 10),
+        player(3, -15.5, 20.5, 10),
+        player(4, 30.5, 25.5, 10),
+        player(5, -28.5, -30.5, 10),
+    ]
+    var init_f = List<Told>()
+    var init_r = List<Told>()
+    for i in 0..bs.len() {
+        var sub = List<Beacon>()
+        for j in 0..(i + 1) {
+            sub.push(bs[j].copy())
+        }
+        fast.add_player(bs[i].id, sub, true, mut init_f)
+        reference.add_player(bs[i].id, sub, true, mut init_r)
+    }
+    assert_exact_told_equal(init_f, init_r, "cal1847 init")
+    expect(fast.non_block_count() == 0, "cal1847 starts all-BLOCK")
+
+    // Helper asserting `step_block_fast` ITSELF handles the move and matches `reference`.
+    // 1a. Diagonal step (dx=1, dz=1, mdist=2).
+    bs[0].x = 1.5
+    bs[0].z = 1.5
+    {
+        let m = bs[0].copy()
+        let bounds = bounds_of(bs)
+        check(bounds.all_in_block_range(m.x, m.y, m.z, 0, 0), "diagonal step stays in DimBounds block range")
+        let step = fast.step_block_fast(m.id, 1, -60, 1, m.transmit, m.receive, false, false, some((m.uuid, m.style.copy(), m.color)))
+        check(step != none, "step_block_fast must handle diagonal step (dx=1, dz=1)")
+        var fast_out = List<Told>()
+        if let (rcvs, op, body) = step {
+            expect(op == TRACK, "diagonal step emits TRACK (0), got {op}")
+            for r in rcvs {
+                fast_out.push(Told { receiver: r, operation: op, body: body.copy() })
+            }
+        }
+        var ref_out = List<Told>()
+        reference.update_moved(m.id, true, true, bs, true, mut ref_out)
+        assert_exact_told_equal(fast_out, ref_out, "diagonal step (dx=1, dz=1)")
+    }
+
+    // 1b. Jump / step-up (dx=1, dy=1, mdist=2).
+    bs[0].x = 2.5
+    bs[0].y = -59.0
+    {
+        let m = bs[0].copy()
+        let bounds = bounds_of(bs)
+        check(bounds.all_in_block_range(m.x, m.y, m.z, 0, 0), "jump step stays in DimBounds block range")
+        let step = fast.step_block_fast(m.id, 2, -59, 1, m.transmit, m.receive, false, false, some((m.uuid, m.style.copy(), m.color)))
+        check(step != none, "step_block_fast must handle jump/step-up (dx=1, dy=1)")
+        var fast_out = List<Told>()
+        if let (rcvs, op, body) = step {
+            expect(op == TRACK, "jump step emits TRACK")
+            for r in rcvs {
+                fast_out.push(Told { receiver: r, operation: op, body: body.copy() })
+            }
+        }
+        var ref_out = List<Told>()
+        reference.update_moved(m.id, true, true, bs, true, mut ref_out)
+        assert_exact_told_equal(fast_out, ref_out, "jump/step-up (dx=1, dy=1)")
+    }
+
+    // 1c. Vertical rise (dy=8, mdist=8) and multi-block sprint/knockback (dx=3, dy=-2, dz=-4).
+    bs[0].y = -51.0
+    {
+        let m = bs[0].copy()
+        let step = fast.step_block_fast(m.id, 2, -51, 1, m.transmit, m.receive, false, false, some((m.uuid, m.style.copy(), m.color)))
+        check(step != none, "step_block_fast must handle vertical rise (dy=8)")
+        var fast_out = List<Told>()
+        if let (rcvs, op, body) = step {
+            expect(op == TRACK, "vertical rise emits TRACK")
+            for r in rcvs {
+                fast_out.push(Told { receiver: r, operation: op, body: body.copy() })
+            }
+        }
+        var ref_out = List<Told>()
+        reference.update_moved(m.id, true, true, bs, true, mut ref_out)
+        assert_exact_told_equal(fast_out, ref_out, "vertical rise (dy=8)")
+    }
+    bs[0].x = 5.5
+    bs[0].y = -53.0
+    bs[0].z = -3.5
+    bs[0].center_z = -1
+    {
+        let m = bs[0].copy()
+        let bounds = bounds_of(bs)
+        check(bounds.all_in_block_range(m.x, m.y, m.z, 0, -1), "multi-block step stays in DimBounds block range")
+        let step = fast.step_block_fast(m.id, 5, -53, -4, m.transmit, m.receive, false, false, some((m.uuid, m.style.copy(), m.color)))
+        check(step != none, "step_block_fast must handle multi-block step (dx=3, dy=-2, dz=-5)")
+        var fast_out = List<Told>()
+        if let (rcvs, op, body) = step {
+            expect(op == TRACK, "multi-block step emits TRACK")
+            for r in rcvs {
+                fast_out.push(Told { receiver: r, operation: op, body: body.copy() })
+            }
+        }
+        var ref_out = List<Told>()
+        reference.update_moved(m.id, true, true, bs, true, mut ref_out)
+        assert_exact_told_equal(fast_out, ref_out, "multi-block step (dx=3, dy=-2, dz=-5)")
+    }
+    check(fast.same_block_noop(1, 5, -53, -4, 6.0e7, 6.0e7, false, false), "same_block_noop holds after multi-block step_block_fast")
+
+    // 2. Icon freshness: mutate source 1's icon without re-tracking.
+    // Single-block step (mdist=1) keeps old link icon (UPDATE); diagonal step (mdist=2) refreshes
+    // to new icon (TRACK); subsequent single-block step keeps the refreshed icon (UPDATE).
+    bs[0].style = String("minecraft:bowtie")
+    bs[0].color = some(0x33aa55)
+    bs[0].x = 6.5
+    run_parity_move(mut fast, mut reference, bs, 0, "icon change + mdist=1 keeps old icon (UPDATE)")
+    bs[0].x = 7.5
+    bs[0].z = -2.5
+    {
+        let m = bs[0].copy()
+        let step = fast.step_block_fast(m.id, 7, -53, -3, m.transmit, m.receive, false, false, some((m.uuid, m.style.copy(), m.color)))
+        check(step != none, "diagonal step after icon change uses step_block_fast")
+        var fast_out = List<Told>()
+        if let (rcvs, op, body) = step {
+            expect(op == TRACK, "diagonal step after icon change emits TRACK")
+            for r in rcvs {
+                fast_out.push(Told { receiver: r, operation: op, body: body.copy() })
+            }
+        }
+        var ref_out = List<Told>()
+        reference.update_moved(m.id, true, true, bs, true, mut ref_out)
+        assert_exact_told_equal(fast_out, ref_out, "diagonal step refreshes changed icon")
+    }
+    bs[0].x = 8.5
+    run_parity_move(mut fast, mut reference, bs, 0, "mdist=1 after diagonal uses refreshed icon")
+
+    // 3. Unrelated non_block_links > 0: player 1 at origin sees 2 (+140) and 3 (-140) within view=12
+    // while 2 <-> 3 are CHUNK (non_block_links == 2 > 0). Player 1's diagonal/jump steps stay on
+    // `step_block_fast`; player 2's diagonal step declines `step_block_fast` and succeeds via
+    // `update_moved_fast`.
+    var ufast = Waypoints()
+    var uref = Waypoints()
+    var ubs: List<Beacon> = [
+        player(1, 0.5, 0.5, 12),
+        player(2, 140.5, 0.5, 12),
+        player(3, -140.5, 0.5, 12),
+    ]
+    var uif = List<Told>()
+    var uir = List<Told>()
+    for i in 0..ubs.len() {
+        var sub = List<Beacon>()
+        for j in 0..(i + 1) {
+            sub.push(ubs[j].copy())
+        }
+        ufast.add_player(ubs[i].id, sub, true, mut uif)
+        uref.add_player(ubs[i].id, sub, true, mut uir)
+    }
+    assert_exact_told_equal(uif, uir, "unrelated nb init")
+    expect(ufast.non_block_count() == 2, "2<->3 are CHUNK links")
+
+    ubs[0].x = 1.5
+    ubs[0].z = 1.5
+    {
+        let m = ubs[0].copy()
+        let bounds = bounds_of(ubs)
+        check(bounds.all_in_block_range(m.x, m.y, m.z, 0, 0), "p1 diagonal stays in DimBounds block range despite 2<->3 CHUNK")
+        let step = ufast.step_block_fast(m.id, 1, -60, 1, m.transmit, m.receive, false, false, some((m.uuid, m.style.copy(), m.color)))
+        check(step != none, "step_block_fast stays active on diagonal step with unrelated CHUNK links")
+        var fast_out = List<Told>()
+        if let (rcvs, op, body) = step {
+            expect(op == TRACK, "p1 diagonal with unrelated CHUNK emits TRACK")
+            for r in rcvs {
+                fast_out.push(Told { receiver: r, operation: op, body: body.copy() })
+            }
+        }
+        var ref_out = List<Told>()
+        uref.update_moved(m.id, true, true, ubs, true, mut ref_out)
+        assert_exact_told_equal(fast_out, ref_out, "p1 diagonal with unrelated non_block_links > 0")
+    }
+    ubs[1].x = 141.5
+    ubs[1].z = 1.5
+    check(ufast.step_block_fast(2, 141, -60, 1, 6.0e7, 6.0e7, false, false, some((ubs[1].uuid, ubs[1].style.copy(), ubs[1].color))) == none, "p2 has CHUNK link so step_block_fast declines")
+    run_parity_move(mut ufast, mut uref, ubs, 1, "p2 diagonal with CHUNK link via update_moved_fast")
+
+    // 4. Asymmetric view + receiver walked away while p1 -> p2 stayed BLOCK (`non_block_links == 0`):
+    // p1's diagonal step breaks p1 -> p2 and MUST transition it to CHUNK (DimBounds rejects).
+    var afast = Waypoints()
+    var aref = Waypoints()
+    var abs: List<Beacon> = [
+        player(1, 0.5, 0.5, 12),
+        player(2, 2.5, 0.5, 2),
+    ]
+    var aif = List<Told>()
+    var air = List<Told>()
+    afast.add_player(1, [abs[0].copy()], true, mut aif)
+    aref.add_player(1, [abs[0].copy()], true, mut air)
+    afast.add_player(2, abs, true, mut aif)
+    aref.add_player(2, abs, true, mut air)
+    assert_exact_told_equal(aif, air, "asym init")
+    abs[1].x = 100.5
+    abs[1].center_x = 6
+    run_parity_move(mut afast, mut aref, abs, 1, "asym p2 walks to x=100.5 (both links still BLOCK)")
+    expect(afast.non_block_count() == 0, "both links still BLOCK before p1 moves")
+    abs[0].x = 1.5
+    abs[0].z = 1.5
+    check(not bounds_of(abs).all_in_block_range(abs[0].x, abs[0].y, abs[0].z, 0, 0), "DimBounds detects p2 view=2 cannot see p1 chunk 0")
+    run_parity_move(mut afast, mut aref, abs, 0, "asym p1 diagonal breaks BLOCK -> CHUNK")
+    expect(afast.non_block_count() == 1, "p1 -> p2 transitioned to CHUNK")
+
+    // 5. Boundary-crossing multi-block steps around REALLY_FAR = 332.0f32 (331.999, 332.0, 332.001).
+    var bfast = Waypoints()
+    var bref = Waypoints()
+    var bbs: List<Beacon> = [
+        player(1, 0.0, 0.0, 24),
+        player(2, 2.0, 0.0, 24),
+    ]
+    var bif = List<Told>()
+    var bir = List<Told>()
+    bfast.add_player(1, [bbs[0].copy()], true, mut bif)
+    bref.add_player(1, [bbs[0].copy()], true, mut bir)
+    bfast.add_player(2, bbs, true, mut bif)
+    bref.add_player(2, bbs, true, mut bir)
+    assert_exact_told_equal(bif, bir, "boundary init")
+
+    bbs[0].x = 333.999
+    bbs[0].center_x = 20
+    run_parity_move(mut bfast, mut bref, bbs, 0, "boundary distance 331.999 -> BLOCK")
+    bbs[0].x = 334.0
+    bbs[0].z = 2.0
+    run_parity_move(mut bfast, mut bref, bbs, 0, "boundary distance ~332.006 -> AZIMUTH")
+    bbs[0].x = 334.0
+    bbs[0].z = 0.0
+    run_parity_move(mut bfast, mut bref, bbs, 0, "boundary exact distance 332.0 -> BLOCK")
+
+    // 6. Mixed receiver link distances (one mdist=1, one mdist=6): step_block_fast declines,
+    // update_moved_fast matches vanilla (TRACK for early, UPDATE for late).
+    var mfast = Waypoints()
+    var mref = Waypoints()
+    var ms = player(1, 0.5, 0.5, 10)
+    let mearly = player(2, 2.5, 0.5, 10)
+    let mlate = player(3, 4.5, 0.5, 10)
+    var mif = List<Told>()
+    var mir = List<Told>()
+    mfast.add_player(1, [ms.copy()], true, mut mif)
+    mref.add_player(1, [ms.copy()], true, mut mir)
+    mfast.add_player(2, [ms.copy(), mearly.copy()], true, mut mif)
+    mref.add_player(2, [ms.copy(), mearly.copy()], true, mut mir)
+    ms.x = 5.5
+    var mbs: List<Beacon> = [ms, mearly, mlate]
+    mfast.add_player(3, mbs, true, mut mif)
+    mref.add_player(3, mbs, true, mut mir)
+    assert_exact_told_equal(mif, mir, "mixed-dist init")
+    mbs[0].x = 6.5
+    check(mfast.step_block_fast(1, 6, -60, 0, 6.0e7, 6.0e7, false, false, some((mbs[0].uuid, mbs[0].style.copy(), mbs[0].color))) == none, "mixed mdist=6/mdist=1 declines step_block_fast")
+    run_parity_move(mut mfast, mut mref, mbs, 0, "mixed mdist=6/mdist=1 parity")
+}
+
 pub fn main() {
     receivers_linked_at_different_blocks()
     fast_paths_survive_unrelated_non_block_links()
+    diagonal_and_multi_block_steps_use_step_block_fast()
     receiver_reconnect_picks_up_updated_source_icon()
     source_move_preserves_interleaved_receiver_dispatch_order()
     incremental_fast_path_parity_all_transitions()
