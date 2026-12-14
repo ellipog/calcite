@@ -63,6 +63,9 @@ import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, MOVE_CAUSE_WALK}
 import plugin.loader.{EventOutcome}
+import plugin.hooks.{ActiveHooks}
+import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
+import plugin.host.{NetCall, NetSubject}
 import plugin.host.{InventoryChange, PLAYER_SLOTS, PlayerItems, player_slot_id}
 import plugin.host.{MobBlocks, MobCall, MobView, mob_handle}
 import plugin.abi_v1.{BlockBox}
@@ -107,7 +110,7 @@ import server.users.{Profiles, UserCache}
 import server.build_info.{BUILD_TAG, short_commit}
 import server.console.{is_stop}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GenDiag, Loaded}
 import server.contain.{Budget, CODEC_MARKER, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
 import server.chunks.{ChunkSender, Spiral, chunks_held, column}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
@@ -421,6 +424,18 @@ pub const READ_TIMEOUT_NS: u64 = 30000000000
 /// How many ticks a login may take before it's closed, as vanilla's `MAX_TICKS_BEFORE_LOGIN`.
 pub const MAX_LOGIN_TICKS: i32 = 600
 
+/// How many `status_ping` events a tick fires at most, and how many `pre_auth` events, so a peer
+/// that opens connection after connection can't have the plugins called for each (D2315). A
+/// ping past it is answered with the server's own status, as with no plugin; a login past it
+/// waits for a later tick's turn, in the order the server accepted the connections, one at a
+/// time from an address (`origin_key`), so a peer flooding from one can't keep others' logins
+/// waiting past `MAX_LOGIN_TICKS`. The count starts again in a tick half a tick's time or more
+/// after it last did, on the clock the ticks are handed, so ticks run early (woken while the
+/// levels are prepared, a sprint's, catching up) add at most one more count in a tick's time,
+/// a tick run a little late or early on its schedule still starts one, and a replay, handed the
+/// same times, starts them at the same ticks.
+pub const NET_EVENTS_PER_TICK: u32 = 16
+
 /// How often a player is sent a keep-alive, in milliseconds, as vanilla's
 /// `LATENCY_CHECK_INTERVAL`. One still unanswered when the next is due ends the connection.
 pub const KEEP_ALIVE_MS: i64 = 15000
@@ -550,6 +565,9 @@ enum LoginState {
     Key
     /// Waiting for the player data a Velocity proxy forwards.
     Forwarding
+    /// Waiting for a tick's turn at the plugins' `pre_auth`, past the tick's
+    /// `NET_EVENTS_PER_TICK`, or where a handler didn't run, its plugin's tick budget spent (D2315).
+    PreAuth
     /// Waiting for Mojang's session server.
     Authenticating
     /// Sent `apply_options(1)` and waiting for client's `options_applied` before enabling encryption.
@@ -566,6 +584,16 @@ enum LoginState {
     ProtocolSwitching
     /// The client is in configuration.
     Accepted
+}
+
+/// What the plugins' `pre_auth` made of a login (D2315).
+enum PreAuthTurn {
+    /// The login goes on.
+    Go
+    /// The login's turned away, and the client told why.
+    Refused
+    /// The login waits for a later tick's turn.
+    Waits
 }
 
 struct LootRoll {
@@ -600,6 +628,8 @@ struct Connection {
     // Whether anything has arrived yet, since only the first read can be an old ping.
     started: bool
     status_requested: bool
+    // The protocol version a status connection's handshake gave, for `status_ping` (D2315).
+    status_protocol: i32 = 0
     // When the connection last sent something, in the caller's nanoseconds.
     last_read: u64
     // How many connections the server accepted before it, as its place in
@@ -639,6 +669,11 @@ struct Connection {
     // The name the client gave, and the profile it's let in with.
     name: String?
     profile: GameProfile?
+    // The profile a Velocity proxy forwarded, while the login waits for its turn at `pre_auth`.
+    forwarded: GameProfile? = none
+    // The address a login asked at `pre_auth` comes from, `origin_key`'s: behind Velocity, the
+    // one the proxy forwards.
+    origin: i64 = 0
     // Why the server ended it, which is logged once it's gone.
     reason: Box<Component>?
     // In configuration: the tasks to come and the one going, and what the client said of itself.
@@ -3965,6 +4000,18 @@ pub struct Network {
     net_hooks: NetHooks = NetHooks()
     net_tick_started: bool = false
     pub driver: Driver? = none
+    // The plugin host's set of events an enabled plugin subscribes to, as it was installed: a
+    // plugin can be disabled since, but none subscribes since (D2315).
+    hooks: ActiveHooks = ActiveHooks()
+    // The `status_ping` and `pre_auth` events fired since the count started, each at most
+    // `NET_EVENTS_PER_TICK`, the time on the tick clock before which it doesn't start again, and
+    // whether a login waits for its turn at `pre_auth` (D2315).
+    net_pings: u32 = 0
+    net_logins: u32 = 0
+    net_count_until: u64 = 0
+    logins_waiting: bool = false
+    // The addresses a login waits from, each `origin_key`'s, at most one login each (D2315).
+    waiting_origins: OpenHashSet<i64> = OpenHashSet<i64>()
     // How many plugin hosts the server has installed, each a new count, as a `mob_ai` claim's
     // handle names a plugin only in its own host (CAL-1799).
     plugin_hosts: u64 = 0
@@ -4277,6 +4324,13 @@ pub struct Network {
     // remove the journal once everything's written (CAL-1040).
     journal_probe_due: u64? = none
     journal_probes: (u64, List<Receiver<bool>>)? = none
+    // Whether the game's time stood at the asked autosave's tick on a tick after they were
+    // asked, as `/tick freeze` holds it, so a write handed after them may be of that tick too
+    // (CAL-1945).
+    journal_probes_stood: bool = false
+    // The tick the entity threads' logs are to let go of the records of, and the saver's reply
+    // to come saying whether its journal let go of its own (CAL-1945).
+    journal_prune_logs: (u64, Receiver<bool>)? = none
     journal_clean_due: bool = false
     // The journal as it was opened, and its batches' ticks while a hot restart has it removed,
     // to open it again where the restart fails (CAL-1054).
@@ -5715,6 +5769,7 @@ impl Network {
             }
             self.journal_sealed = self.journal_every
             self.journal_every = 0
+            self.journal_prune_logs = none
         }
         for d in self.all_levels() {
             for why in self.levels[d].seal_saves() {
@@ -5759,7 +5814,7 @@ impl Network {
             let every = self.journal_sealed
             self.journal_sealed = 0
             if let setup = self.journal_setup.copy() {
-                remove_journals(setup.folder.copy())
+                remove_journals(setup.folder.copy(), setup.locale, mut self.logs)
                 self.open_journal(setup, every)
             }
         }
@@ -8022,6 +8077,20 @@ impl Network {
         return ServerNow { players: "{n} / {self.max_players()}; [{players_shown}]", tick_speed: "{self.world.random_tick_speed}", packs: self.packs_line.copy(), available: available, suppressed: self.suppressed.copy() }
     }
 
+    /// What asks each started dimension's generator what it's working on, by the dimension's
+    /// name, for the watchdog's and the hang guard's reports (CAL-1958). The server thread builds
+    /// it once a second, a handle a dimension, and hands it on only when the number changed; the
+    /// generators are asked off the server thread.
+    pub fn gen_diags(self) -> List<(String, GenDiag)> {
+        var out = List<(String, GenDiag)>()
+        for d in 0..self.levels.len() {
+            if let probe = self.levels[d].gen_diag() {
+                out.push((self.world.dims[d].id.to_string(), probe))
+            }
+        }
+        return out
+    }
+
     // `addEntry`: an error caught at `location` and carried on from, `exception` as Java's
     // `toString` writes it, which a crash report lists; the crash keeper's told at once, so its
     // report has it however soon after the server panics (CAL-1131).
@@ -8930,6 +8999,7 @@ impl Network {
     /// logs what it writes to a journal of its own first. It's called once the world is open.
     pub fn open_journal(mut self, setup: own JournalSetup, every: i32) {
         self.journal_setup = some(setup.copy())
+        self.journal_prune_logs = none
         var saving = self.saving.take() else return
         let entity_setups = self.entity_journal_setups(setup)
         saving.open_journal(setup)
@@ -8994,6 +9064,14 @@ impl Network {
     fn journal_tick(mut self) {
         if self.journal_every <= 0 or self.halted {
             return
+        }
+        self.prune_entity_logs()
+        // A tick after the probes were asked, at the end of theirs, whose game time is still
+        // theirs: what it handed the threads is of their tick but after them (CAL-1945).
+        if let (at, _) = self.journal_probes {
+            if u64.wrap(self.world.game_time) <= at {
+                self.journal_probes_stood = true
+            }
         }
         self.journal_in -= 1
         if self.journal_in > 0 {
@@ -9070,6 +9148,7 @@ impl Network {
                 self.put_entities(d, es)
             }
             self.journal_probes = some((at, probes))
+            self.journal_probes_stood = false
         }
         var saving = self.saving.take() else return
         saving.tick = tick
@@ -9247,8 +9326,17 @@ impl Network {
         // The chunks' records of the full save before let go of, where the chunk and entity
         // threads have said they've written it, and no level is kept from saving (CAL-1040).
         if let held = self.journal_probes.take() {
-            let (at, probes) = held
-            var all = true
+            let (asked, probes) = held
+            // What the threads' answers cover: each write handed them before they were asked, at
+            // the end of the tick `asked`, which is each of that tick and before, as a write is
+            // stamped with the tick it's handed on, unless the game's time stood at that tick on
+            // a tick after, or stands there now, as `/tick freeze` holds it: then a write of that
+            // tick may have come after them, and only those of the ticks before it are let go of,
+            // here and once the saver's said it has (CAL-1945).
+            let still = self.journal_probes_stood or u64.wrap(self.world.game_time) <= asked
+            self.journal_probes_stood = false
+            let at = if still and asked > 0 { asked - 1 } else { asked }
+            var all = not still or asked > 0
             var waiting = probes
             // One that answered it couldn't make them durable, an instance whose flush failed,
             // keeps the journal as one that hasn't answered does (CAL-1877).
@@ -9264,18 +9352,15 @@ impl Network {
                 }
             }
             if all {
-                saving.prune(at)
-                for d in 0..self.entities.len() {
-                    if self.entities[d] == none {
-                        continue
-                    }
-                    var es = self.take_entities(d)
-                    if let j = es.jobs.take() {
-                        var jobs = j
-                        jobs.prune(at)
-                        es.jobs = some(jobs)
-                    }
-                    self.put_entities(d, es)
+                // The saver's journal first, the entity threads' logs only once it says no file
+                // of it holds what it let go of (CAL-1945, D2322): a log's write of a chunk can be
+                // newer than the saver's snapshot of it, which a recovery reading the snapshot
+                // without the write would put back. Till then, from here, each log writes a
+                // repeat of a record of `at` or before again, as it would with that record let
+                // go of, so the repeat's tick is never behind a snapshot taken since.
+                self.tell_entity_logs(at, false)
+                if let reply = saving.prune(at) {
+                    self.journal_prune_logs = some((at, reply))
                 }
             }
         }
@@ -9291,6 +9376,84 @@ impl Network {
         }
     }
 
+    // The entity threads' logs let go of the records of the full save before, once the saver
+    // says it has let go of its own (CAL-1945). Where it couldn't, or ends without saying, the
+    // logs stay as they are, holding only more than they need, as they do where a stop, a hot
+    // restart's seal or the journal opened again drops what's waited for.
+    fn prune_entity_logs(mut self) {
+        let held = self.journal_prune_logs.take() else return
+        let (at, reply) = held
+        var r = reply
+        match r.next() {
+            none => {
+                self.journal_prune_logs = some((at, r))
+                return
+            },
+            some(false) => return,
+            some(true) => {},
+        }
+        self.tell_entity_logs(at, true)
+    }
+
+    // Each entity thread's log told to let go of its records of `at` and before, with `prune`, or
+    // else to write a repeat of one of them again (CAL-1945).
+    fn tell_entity_logs(mut self, at: u64, prune: bool) {
+        for d in 0..self.entities.len() {
+            if self.entities[d] == none {
+                continue
+            }
+            var es = self.take_entities(d)
+            if let j = es.jobs.take() {
+                var jobs = j
+                if prune {
+                    jobs.prune(at)
+                } else {
+                    jobs.repeat_through(at)
+                }
+                es.jobs = some(jobs)
+            }
+            self.put_entities(d, es)
+        }
+    }
+
+    /// The tick whose records the entity threads' logs wait to let go of till the saver says its
+    /// journal has, none where they wait for nothing: for tests (CAL-1945).
+    pub fn journal_logs_waiting(self) -> u64? {
+        if let (at, _) = self.journal_prune_logs {
+            return some(at)
+        }
+        return none
+    }
+
+    /// The tick of the full save whose writes the chunk and entity threads were asked to say
+    /// they've done, and how many haven't said yet: for tests (CAL-1945). Each answer read is put
+    /// back, so the full save that takes them reads the same. None where none were asked since the
+    /// last full save took their answers.
+    pub fn journal_probes_left(mut self) -> (u64, usize)? {
+        let held = self.journal_probes.take() else return none
+        let (at, probes) = held
+        var kept = List<Receiver<bool>>()
+        var n = 0usize
+        var all = probes
+        while let p = all.pop() {
+            var r = p
+            match r.next() {
+                none => {
+                    n += 1
+                    kept.push(r)
+                },
+                some(said) => {
+                    let again = Receiver<bool>()
+                    var to = again.sender()
+                    to.send(said)
+                    kept.push(again)
+                },
+            }
+        }
+        self.journal_probes = some((at, kept))
+        return some((at, n))
+    }
+
     /// Once a stopping server has written all it was handed, its rescue journal removed: the world
     /// is whole (CAL-1040). Called as the loop runs.
     pub fn settle_journal(mut self) {
@@ -9302,6 +9465,7 @@ impl Network {
 
     // A clean stop's saves handed over: the journal's removed once they're written (CAL-1039).
     fn journal_clean(mut self) {
+        self.journal_prune_logs = none
         var saving = self.saving.take() else return
         saving.clean()
         self.saving = some(saving)
@@ -9779,9 +9943,15 @@ impl Network {
             d.host.new_tick()
             d.host.start_service_tick(i64(self.ticks) + 1, self.world.game_time, self.clock.unix_ms)
         }
+        if now >= self.net_count_until {
+            self.net_pings = 0
+            self.net_logins = 0
+            self.net_count_until = now + self.tick_nanos() / 2
+        }
         self.refresh_command_trees()
         self.flush_plugin_posts()
         self.clock_handed(now)
+        if self.logins_waiting { self.pre_auth_waiting(now) }
         self.work_gate.ticked()
         self.ticked(now)
         self.record_starts()
@@ -19111,7 +19281,10 @@ impl Network {
                             return false
                         }
                         con.status_requested = true
-                        let answer = ClientboundStatusResponse { json: self.status_json.copy() }
+                        // Past the tick's `NET_EVENTS_PER_TICK`, the server's own status, as with
+                        // no plugin (D2315).
+                        let json = if self.plugins_listen(EVENT_STATUS_PING) and self.net_pings < NET_EVENTS_PER_TICK { self.pinged(mut con) } else { self.status_json.copy() }
+                        let answer = ClientboundStatusResponse { json: json }
                         self.send(mut con, answer, State.Status)
                         return true
                     },
@@ -19238,6 +19411,7 @@ impl Network {
                     return false
                 }
                 con.phase = Phase.Status
+                con.status_protocol = p.protocol_version
                 return true
             },
             ClientIntent.Login => {
@@ -19320,6 +19494,140 @@ impl Network {
         self.send(mut con, ClientboundLoginDisconnect { reason_json: reason.to_json() }, State.Login)
     }
 
+    // Fires the net-scope event `event` on `con`, in the protocol state `state`, and gives what
+    // its handlers made of it, once what they asked of the connection is done (D2315).
+    fn net_event(mut self, con: mut Connection, state: u32, event: u32, fields: own JavaHashMap<String, Tag>) -> EventOutcome {
+        let input = match frame_event(fields) {
+            ok(bytes) => bytes,
+            err(_) => return EventOutcome(),
+        }
+        let handle = connection_handle(con.conn.slot(), con.accepted).raw
+        var outcome = EventOutcome()
+        if let d = mut self.driver {
+            // As at a handshake: until gameplay starts, profiles expire at the event's time.
+            if not self.net_tick_started {
+                d.host.bindings.net_profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+            }
+            d.host.bindings.net = NetCall { connection: handle, state: state, kind: CALL_KIND_EVENT, target: u64(event) }
+            outcome = d.host.dispatch_fields(event, SCOPE_NET, input)
+            d.host.bindings.net = NetCall()
+            // The receive loop expires what a plugin disabled here had changed.
+            if outcome.disabled { d.disabled_during_dispatch = true }
+        }
+        if outcome.actions.is_empty() { return outcome }
+        con.hooks.handle = handle
+        for (plugin, actions) in outcome.actions {
+            _ = self.net_hooks.apply(mut con.hooks, u32.wrap(plugin), state, actions)
+        }
+        self.flush_hooks(mut con)
+        return outcome
+    }
+
+    // The status a ping is answered with where a plugin handles `status_ping` (D2315): the
+    // server's, with the description, counts and version name its handlers left.
+    fn pinged(mut self, con: mut Connection) -> String {
+        self.net_pings += 1
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("connection"), Tag.Long(i64.wrap(connection_handle(con.conn.slot(), con.accepted).raw)))
+        fields.insert(String("protocol"), Tag.Int(con.status_protocol))
+        fields.insert(String("motd"), self.status.status.description.to_nbt())
+        fields.insert(String("online"), Tag.Int(self.status.status.online))
+        fields.insert(String("max_players"), Tag.Int(self.status.status.max_players))
+        fields.insert(String("version_name"), Tag.Str(self.status.status.version_name.copy()))
+        let outcome = self.net_event(mut con, PROTOCOL_STATE_STATUS, EVENT_STATUS_PING, fields)
+        if outcome.touched.is_empty() { return self.status_json.copy() }
+        var shown = self.status.status.copy()
+        if let tag = outcome.field("motd") {
+            if let ok(c) = Component.from_nbt(tag) { shown.description = c }
+        }
+        if let Tag.Int(n) = outcome.field("online") ?? Tag.End { shown.online = n }
+        if let Tag.Int(n) = outcome.field("max_players") ?? Tag.End { shown.max_players = n }
+        if let Tag.Str(s) = outcome.field("version_name") ?? Tag.End { shown.version_name = s.copy() }
+        return shown.to_json()
+    }
+
+    // `pre_auth` (D2315): whether the plugins let `con`'s login go on, before it's
+    // authenticated. One they refuse is told why, as a refused login is, and logged. Past the
+    // tick's `NET_EVENTS_PER_TICK`, or where a handler didn't run, its plugin's tick budget spent,
+    // the login waits for a later tick's turn, where every handler runs again: it never goes on
+    // unasked.
+    fn pre_auth(mut self, con: mut Connection) -> PreAuthTurn {
+        if self.net_logins >= NET_EVENTS_PER_TICK { return self.pre_auth_later(mut con) }
+        self.net_logins += 1
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("connection"), Tag.Long(i64.wrap(connection_handle(con.conn.slot(), con.accepted).raw)))
+        fields.insert(String("name"), Tag.Str(con.name.copy() ?? String()))
+        fields.insert(String("address"), Tag.Str(con.ip.copy()))
+        let given = Component.translatable("multiplayer.disconnect.generic", [])
+        fields.insert(String("reason"), given.to_nbt())
+        let outcome = self.net_event(mut con, PROTOCOL_STATE_LOGIN, EVENT_PRE_AUTH, fields)
+        if outcome.skipped { return self.pre_auth_later(mut con) }
+        if not outcome.cancelled { return PreAuthTurn.Go }
+        var reason = given
+        if let tag = outcome.field("reason") {
+            if let ok(c) = Component.from_nbt(tag) { reason = c }
+        }
+        self.disconnect(mut con, reason)
+        return PreAuthTurn.Refused
+    }
+
+    // `con`'s login waits for a later tick's turn at `pre_auth` (D2315), unless one from its
+    // address waits already: then it's refused, as `login-throttle` refuses a try too soon, so
+    // however many logins a peer opens, one of its waits at a time, and the others' turns come.
+    fn pre_auth_later(mut self, con: mut Connection) -> PreAuthTurn {
+        if self.waiting_origins.contains(con.origin) {
+            let loc = self.locale
+            self.refuse(mut con, Component.literal(login_throttled(loc)))
+            return PreAuthTurn.Refused
+        }
+        self.waiting_origins.insert(con.origin)
+        con.login = LoginState.PreAuth
+        self.logins_waiting = true
+        return PreAuthTurn.Waits
+    }
+
+    // As the tick starts, the logins that wait for their turn at `pre_auth`, in the order the
+    // server accepted their connections, each asked as its hello or forwarded data would have
+    // been, as many as the tick lets ask (D2315). One no plugin asks of any more goes on as with
+    // none.
+    fn pre_auth_waiting(mut self, now: u64) {
+        self.logins_waiting = false
+        // Those that wait on put their addresses back.
+        self.waiting_origins.clear()
+        for slot in self.by_accepting() {
+            var con = self.connections[slot].take() else continue
+            if con.phase == Phase.Login and con.login == LoginState.PreAuth and not con.closing and not con.gone {
+                let turn = if self.plugins_listen(EVENT_PRE_AUTH) { self.pre_auth(mut con) } else { PreAuthTurn.Go }
+                match turn {
+                    PreAuthTurn.Go => {
+                        if let profile = con.forwarded.take() { self.forwarded_on(mut con, profile) } else { self.hello_on(mut con, now) }
+                    },
+                    PreAuthTurn.Refused => self.close(mut con),
+                    PreAuthTurn.Waits => {},
+                }
+            }
+            self.connections[slot] = some(con)
+            self.expire_network_changes()
+        }
+    }
+
+    // `configuration_start` (D2315), as `con` enters the configuration state.
+    fn configuration_started(mut self, con: mut Connection) {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("connection"), Tag.Long(i64.wrap(connection_handle(con.conn.slot(), con.accepted).raw)))
+        let player = plugin_player(con)
+        fields.insert(String("player"), Tag.Long(i64.wrap(player)))
+        // They aren't online yet, but their handle gives their name and UUID meanwhile.
+        if let profile = con.profile {
+            if let d = mut self.driver {
+                let uuid = PluginUuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
+                d.host.bindings.net_subject = some(NetSubject { player: player, name: profile.name.copy(), uuid: uuid })
+            }
+        }
+        _ = self.net_event(mut con, PROTOCOL_STATE_CONFIGURATION, EVENT_CONFIGURATION_START, fields)
+        if let d = mut self.driver { d.host.bindings.net_subject = none }
+    }
+
     // A login packet, as `ServerLoginPacketListenerImpl`'s handlers. False when it's to close.
     fn login_packet(mut self, con: mut Connection, p: LoginIn, now: u64) -> bool {
         match p {
@@ -19397,6 +19705,22 @@ impl Network {
             self.send(mut con, query, State.Login)
             return true
         }
+        // Plugins may refuse the login before it's authenticated; behind Velocity, once the
+        // proxy has said where the player connects from (D2315).
+        if self.plugins_listen(EVENT_PRE_AUTH) {
+            con.origin = if let peer = con.peer { origin_key(peer.ip) } else { 0 }
+            match self.pre_auth(mut con) {
+                PreAuthTurn.Go => {},
+                PreAuthTurn.Refused => return false,
+                PreAuthTurn.Waits => return true,
+            }
+        }
+        self.hello_on(mut con, now)
+        return true
+    }
+
+    // The login goes on from the client's hello, once the plugins let it.
+    fn hello_on(mut self, con: mut Connection, now: u64) {
         if self.settings.online_mode {
             self.take_xdh_key(now)
             let salt_bytes = self.link.random(8)
@@ -19409,11 +19733,10 @@ impl Network {
             con.login = LoginState.Key
             let key_pkt = ClientboundKey { salt: con.login_salt, server_id: String("server"), server_key: self.xdh_public_der.copy(), should_authenticate: true }
             self.send(mut con, key_pkt, State.Login)
-            return true
+            return
         }
-        con.profile = some(GameProfile.offline(p.name))
+        con.profile = some(GameProfile.offline(con.name.copy() ?? String()))
         con.login = LoginState.Verifying
-        return true
     }
 
     // The client's X25519 public key and integrity HMAC signature, as `handleKey`. Encryption is
@@ -19469,11 +19792,20 @@ impl Network {
                 if self.settings.log_ips {
                     con.address = socket_text(f.address, port)
                 }
-                self.logs.push(Entry.info("UUID of player {f.profile.name} is {f.profile.id.to_string()}").calcite(Look.Quiet))
-                self.rpc_activity()
+                // The player is the one the proxy forwards, to plugins too.
                 con.name = some(f.profile.name.copy())
-                con.profile = some(f.profile)
-                con.login = LoginState.Verifying
+                if self.plugins_listen(EVENT_PRE_AUTH) {
+                    con.origin = origin_key(f.address)
+                    match self.pre_auth(mut con) {
+                        PreAuthTurn.Go => {},
+                        PreAuthTurn.Refused => return false,
+                        PreAuthTurn.Waits => {
+                            con.forwarded = some(f.profile)
+                            return true
+                        },
+                    }
+                }
+                self.forwarded_on(mut con, f.profile)
                 return true
             },
             err(problem) => {
@@ -19482,6 +19814,14 @@ impl Network {
                 return false
             },
         }
+    }
+
+    // The login goes on with the profile the proxy forwarded, once the plugins let it.
+    fn forwarded_on(mut self, con: mut Connection, profile: own GameProfile) {
+        self.logs.push(Entry.info("UUID of player {profile.name} is {profile.id.to_string()}").calcite(Look.Quiet))
+        self.rpc_activity()
+        con.profile = some(profile)
+        con.login = LoginState.Verifying
     }
 
     // The server's X25519 key pair, rotated every `key_rotation_period_seconds` (0 = every login),
@@ -19715,6 +20055,9 @@ impl Network {
             if self.net_hooks.has_tasks() {
                 con.tasks.push(Task.Plugins)
             }
+        }
+        if self.plugins_listen(EVENT_CONFIGURATION_START) {
+            self.configuration_started(mut con)
         }
         if not self.configuration.codes.is_empty() {
             con.tasks.push(Task.CodeOfConduct)
@@ -20238,6 +20581,7 @@ impl Network {
     }
 
     pub fn install_plugins(mut self, host: own PluginHost) {
+        self.hooks = host.hooks
         if self.plugin_commands != none {
             self.permission_restore = self.connections.len()
             self.plugin_commands = none
@@ -20260,7 +20604,7 @@ impl Network {
         self.driver = some(Driver { host: next })
         self.plugin_hosts += 1
         // A handshake can run before the first gameplay tick, even on reload.
-        if self.net_hooks.active() {
+        if self.net_callbacks() {
             var joined = List<usize>()
             let slots = self.by_joining()
             let (online, _) = self.player_directory(slots, false, mut joined)
@@ -20479,7 +20823,7 @@ impl Network {
     }
 
     fn player_callbacks(mut self, phase: PluginPhase) {
-        let net = phase == PluginPhase.Packet and self.net_hooks.active()
+        let net = phase == PluginPhase.Packet and self.net_callbacks()
         let services = self.has_plugin_services()
         var regional = false
         let joins = if let driver = self.driver {
@@ -21024,9 +21368,18 @@ impl Network {
         self.expire_player_changes(slots)
     }
 
+    // Whether an enabled plugin subscribes to `event`. Where none ever did, as with no plugins,
+    // that's one test of a bit; the host is asked only where one did, as it may be disabled now.
     fn plugins_listen(self, event: u32) -> bool {
+        if not self.hooks.has(event) { return false }
         let d = self.driver else return false
         return d.host.listens(event)
+    }
+
+    // Whether net calls run: a plugin hooks the network or handles a net event. They read the
+    // tick's directory then.
+    fn net_callbacks(self) -> bool {
+        return self.net_hooks.active() or self.plugins_listen(EVENT_STATUS_PING) or self.plugins_listen(EVENT_PRE_AUTH) or self.plugins_listen(EVENT_CONFIGURATION_START)
     }
 
     // A scoreboard send can close a connection without aborting placement.
@@ -126231,6 +126584,27 @@ fn ip_text(ip: Ip) -> String {
 fn addr_string(a: Address?) -> String {
     let addr = a else return String("<unknown>")
     return ip_addr_string(addr.ip)
+}
+
+/// The address a login counts against while it waits at `pre_auth` (D2315): an IPv4 address, as
+/// such or mapped into IPv6 by a dual-stack socket, or an IPv6 address's first 48 bits, the most
+/// a site is commonly given, so the addresses one site holds count once.
+pub fn origin_key(ip: Ip) -> i64 {
+    match ip {
+        Ip.V4(b) => return (i64(b[0]) << 24) | (i64(b[1]) << 16) | (i64(b[2]) << 8) | i64(b[3]),
+        Ip.V6(b, _) => {
+            var v4 = b[10] == 0xff and b[11] == 0xff
+            for i in 0usize..10 {
+                if b[i] != 0 { v4 = false }
+            }
+            if v4 { return (i64(b[12]) << 24) | (i64(b[13]) << 16) | (i64(b[14]) << 8) | i64(b[15]) }
+            var key: i64 = 1
+            for i in 0usize..6 {
+                key = (key << 8) | i64(b[i])
+            }
+            return key
+        },
+    }
 }
 
 // The IP as Guava's `InetAddresses.toAddrString` writes it: an IPv4 address dotted; an IPv6 one
