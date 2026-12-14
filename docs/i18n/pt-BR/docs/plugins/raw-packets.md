@@ -109,7 +109,7 @@ Cada handshake vai para toda interceptação como uma chamada `CALL_KIND_PACKET`
 
 ## Enviar pacotes {#sending-packets}
 
-`packet_send(connection, state, packet, data)` envia ao cliente um pacote que o plugin montou. `packet` é o ID dele em `state` nesta versão do protocolo, e `data` é o corpo dele, sem o comprimento e o ID. O Calcite não lê o corpo, então um corpo que o cliente não consegue ler desconecta esse cliente, como qualquer pacote inválido. Ele sai do mesmo jeito que os pacotes do próprio Calcite, comprimido e criptografado com eles, e o remapeamento de registros da conexão também se aplica a ele.
+`packet_send(connection, state, packet, data)` envia ao cliente um pacote que o plugin montou. `packet` é o ID dele em `state` nesta versão do protocolo, e `data` é o corpo dele, sem o comprimento e o ID. O Calcite não lê o corpo, então um corpo que o cliente não consegue ler desconecta esse cliente, como qualquer pacote inválido. Ele sai do mesmo jeito que os pacotes do próprio Calcite, comprimido e criptografado com eles, e o remapeamento de registros da conexão também se aplica a ele. Três partes chegam ao cliente como foram escritas: as partículas e o som de `explode`, o estado de bloco no `add_entity` de um bloco caindo e os valores de `container_set_data`.
 
 Em uma chamada net, ele vai para a própria conexão da chamada, no estado atual da conexão, quando a chamada retorna, na ordem com os payloads personalizados da chamada. Em uma região ou na instância global, ele vai para uma conexão no jogo, pelo handle ativo que `player_connection` fornece. Sucesso significa que ele entrou na fila: a rede o envia no início do próximo tick, ou o descarta se até lá a conexão não existir mais ou tiver saído do jogo.
 
@@ -118,7 +118,7 @@ Em uma chamada net, ele vai para a própria conexão da chamada, no estado atual
 | `unsupported` | `state` é login. |
 | `bad_argument` | `state` não tem pacote para o cliente com esse ID (aqui o handshake e o status não têm nenhum), ou o corpo passa de 1 MiB. |
 | `denied` | O pacote é `bundle_delimiter` ou `start_configuration` do jogo, ou `finish_configuration` da configuração. Eles mudam como o cliente lê o que vem depois, então só o Calcite os envia. |
-| `wrong_phase` | Em uma chamada net, `state` não é o estado da conexão. Em uma região ou na instância global, `state` não é o jogo. |
+| `wrong_phase` | Em uma chamada net, `state` não é o estado da conexão. Em uma região ou na instância global, `state` não é o jogo. Em uma chamada de um provedor de IA de mobs. |
 | `stale_handle` | Em uma chamada net, outra conexão. Em uma região ou na instância global, o handle da conexão atual, ou um jogador que saiu ou está saindo. |
 | `bad_handle` | `connection` não é um handle de conexão. |
 | `budget_exceeded` | As alterações na fila da chamada passam de 8 MiB. |

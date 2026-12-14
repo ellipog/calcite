@@ -48,7 +48,7 @@ import world.chunk.{BlockStates, Chunk}
 import plugin.abi_v1.{CAP_WORLD_WRITE, FN_PLAYER_TELEPORT}
 import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
 import world.modes.{GameType}
-import plugin.host.{Bindings, EFFECT_BYTES, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
+import plugin.host.{Bindings, EFFECT_BYTES, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, MobCall, MobView, NetCall, NetSubject, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
 import plugin.text.{component_bytes}
 import chat.component.{Component}
 import plugin.net_hooks.{CLIENTBOUND_PLAY_PACKETS, Declarations, MAX_PAYLOAD, packet_bytes}
@@ -1348,6 +1348,35 @@ fn raw_packet_sends() {
     let sends = effects.actions.sends
     check(effects.posts.is_empty() and sends.len() == 2 and sends[0].packet and sends[0].payload == packet_bytes(0, body), "net sends go with the call")
     h.end()
+    // The net event's own player has a connection before they're online. Sends share the call's
+    // effect budget, and one refused for its state reserves none of it.
+    let ann = AbiHandle.make(HANDLE_PLAYER, 3, 1)
+    bindings.net_subject = some(NetSubject { player: ann.raw, name: String("Ann"), uuid: Uuid { most: 1, least: 2 } })
+    let joining = h.attach(bindings)
+    let net = h.begin(SCOPE_NET, false, [])
+    var host = h.wasm_host()
+    var found = AbiHandle { raw: 0 }
+    check(host.player_connection(net, ann, mut found) == STATUS_OK and found.raw == AbiHandle.make(HANDLE_CONNECTION, 3, 1).raw, "the net event's own player")
+    var full = List<u8>()
+    for _ in 0usize..MAX_PAYLOAD { full.push(0) }
+    let whole = bytes_at(full)
+    check(h.dispatch(FN_PACKET_SEND, net, [conn, play, team, whole, u64(MAX_PAYLOAD)]) == STATUS_WRONG_PHASE, "a full play body while it configures")
+    for _ in 1usize..(EFFECT_BYTES / MAX_PAYLOAD) {
+        check(h.dispatch(FN_PACKET_SEND, net, [conn, config, 0, whole, u64(MAX_PAYLOAD)]) == STATUS_OK, "a full body")
+    }
+    check(h.dispatch(FN_PACKET_SEND, net, [conn, config, 0, whole, u64(MAX_PAYLOAD)]) == STATUS_BUDGET_EXCEEDED, "past the effect budget")
+    check(h.dispatch(FN_PACKET_SEND, net, [conn, config, 0, ptr, 3]) == STATUS_OK, "a smaller body still fits")
+    check(collect_effects(joining, true).actions.sends.len() == EFFECT_BYTES / MAX_PAYLOAD, "only the sent bodies are queued")
+    h.end()
+    bindings.net_subject = none
+    // A mob AI call changes nothing but its mob.
+    bindings.mob = some(MobCall { entity: 1, acting: true, seed: 0, mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()) })
+    let acting = h.attach(bindings)
+    let mob = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PACKET_SEND, mob, [conn, play, team, ptr, 3]) == STATUS_WRONG_PHASE, "a send from a mob AI call")
+    check(collect_effects(acting, true).posts.is_empty(), "a mob AI call queues no packet")
+    h.end()
+    bindings.mob = none
     var mute = HostBox.new(String("mute"), 0, FEATURES_ALL)
     _ = mute.attach(bindings)
     let silent = mute.begin(SCOPE_REGION, false, [])

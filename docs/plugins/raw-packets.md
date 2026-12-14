@@ -109,7 +109,7 @@ Each handshake goes to every interception as a `CALL_KIND_PACKET` call in the ne
 
 ## Sending packets
 
-`packet_send(connection, state, packet, data)` sends the client a packet the plugin built. `packet` is its ID in `state` in this protocol version, and `data` is its body, without its length and ID. Calcite doesn't read the body, so a body the client can't read disconnects that client, as any bad packet does. It goes out the way Calcite's own packets do, compressed and encrypted with them, and a connection's registry remapping applies to it too.
+`packet_send(connection, state, packet, data)` sends the client a packet the plugin built. `packet` is its ID in `state` in this protocol version, and `data` is its body, without its length and ID. Calcite doesn't read the body, so a body the client can't read disconnects that client, as any bad packet does. It goes out the way Calcite's own packets do, compressed and encrypted with them, and a connection's registry remapping applies to it too. Three parts reach the client as written: the particles and sound in `explode`, the block state in a falling block's `add_entity`, and `container_set_data` values.
 
 From a net call, it goes to the call's own connection, in the connection's current state, once the call returns, in order with the call's custom payloads. From a region or the global instance, it goes to a connection in play, through the live handle that `player_connection` gives. Success means it's queued: the network sends it as the next tick starts, or drops it if by then the connection is gone or has left play.
 
@@ -118,7 +118,7 @@ From a net call, it goes to the call's own connection, in the connection's curre
 | `unsupported` | `state` is login. |
 | `bad_argument` | `state` has no clientbound packet with that ID (handshake and status have none here), or the body is over 1 MiB. |
 | `denied` | The packet is play's `bundle_delimiter` or `start_configuration`, or configuration's `finish_configuration`. They change how the client reads what follows, so only Calcite sends them. |
-| `wrong_phase` | In a net call, `state` isn't the connection's state. From a region or the global instance, `state` isn't play. |
+| `wrong_phase` | In a net call, `state` isn't the connection's state. From a region or the global instance, `state` isn't play. In a mob AI provider's call. |
 | `stale_handle` | In a net call, another connection. From a region or the global instance, the current-connection handle, or a player who has left or is leaving. |
 | `bad_handle` | `connection` isn't a connection handle. |
 | `budget_exceeded` | The call's queued changes pass 8 MiB. |

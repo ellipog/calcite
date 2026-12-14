@@ -109,7 +109,7 @@ protocol = [778]
 
 ## 发送数据包 {#sending-packets}
 
-`packet_send(connection, state, packet, data)` 向客户端发送插件构建的数据包。`packet` 是它在本协议版本的 `state` 中的 ID，`data` 是它的正文，不含长度和 ID。Calcite 不读取正文，所以客户端读不了的正文会让该客户端断开连接，与任何错误的数据包一样。它与 Calcite 自己的数据包以相同方式发出，与它们一起压缩和加密，连接的注册表重映射也同样作用于它。
+`packet_send(connection, state, packet, data)` 向客户端发送插件构建的数据包。`packet` 是它在本协议版本的 `state` 中的 ID，`data` 是它的正文，不含长度和 ID。Calcite 不读取正文，所以客户端读不了的正文会让该客户端断开连接，与任何错误的数据包一样。它与 Calcite 自己的数据包以相同方式发出，与它们一起压缩和加密，连接的注册表重映射也同样作用于它。有三处按原样到达客户端：`explode` 中的粒子和声音、掉落方块的 `add_entity` 中的方块状态，以及 `container_set_data` 的值。
 
 在 net 调用中，它发往调用自己的连接，使用连接的当前状态，在调用返回后发出，与调用的自定义负载保持先后顺序。在区域或全局实例中，它发往处于游戏状态的连接，通过 `player_connection` 给出的有效句柄。成功表示它已排入队列：网络会在下一个游戏刻开始时发送它；如果到那时连接已断开或已离开游戏状态，则会丢弃它。
 
@@ -118,7 +118,7 @@ protocol = [778]
 | `unsupported` | `state` 是登录。 |
 | `bad_argument` | `state` 中没有该 ID 的客户端数据包（这里握手和状态都没有），或正文超过 1 MiB。 |
 | `denied` | 数据包是游戏状态的 `bundle_delimiter` 或 `start_configuration`，或配置状态的 `finish_configuration`。它们会改变客户端读取后续内容的方式，所以只由 Calcite 发送。 |
-| `wrong_phase` | 在 net 调用中，`state` 不是连接的状态。在区域或全局实例中，`state` 不是游戏状态。 |
+| `wrong_phase` | 在 net 调用中，`state` 不是连接的状态。在区域或全局实例中，`state` 不是游戏状态。在生物 AI 提供者的调用中。 |
 | `stale_handle` | 在 net 调用中，其他连接。在区域或全局实例中，当前连接句柄，或已离开或正在离开的玩家。 |
 | `bad_handle` | `connection` 不是连接句柄。 |
 | `budget_exceeded` | 调用排队的更改超过 8 MiB。 |
