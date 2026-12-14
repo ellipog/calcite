@@ -7,6 +7,7 @@ import plugin.carry.{Carried}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import server.i18n.{Locale}
+import server.link.{Link}
 import server.log.{Entry}
 import std.crypto.{RsaKey}
 import std.env.{variable}
@@ -14,7 +15,7 @@ import std.fs.{copy_dir_all, current_dir, is_file, make_dir_all, metadata, remov
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
-import test.support.hostile.{Rig, load_vanilla_data, open_server}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server, open_server_on}
 
 /// Builds the plugin `id` from `code` against the SDK into `dir`'s `plugins` folder, with
 /// `capabilities`. False where there's no `calx` to build it with, as on the release workers.
@@ -83,11 +84,26 @@ pub fn published(dir: String, publish: str, id: str) -> bool {
 }
 
 /// Runs the test `name` again in a child process that sees `dir` in the variable `key`, as Windows keeps
-/// a native plugin's library mapped till the process that loaded it exits, then removes `dir`.
-pub fn run_child(name: str, key: str, dir: String) {
+/// a native plugin's library mapped till the process that loaded it exits, then removes `dir`
+/// unless it's to `keep` it for another.
+pub fn run_child(name: str, key: str, dir: String, keep: bool = false) {
     let child = Command.new(current_exe()).arg(name).env(key, dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
-    remove_dir_all(dir)!
+    if not keep { remove_dir_all(dir)! }
+}
+
+/// `run_child` with `threads` workers in the child, which `case_workers` reads there: a native
+/// plugin binds once in a process, so each worker count needs a child of its own.
+pub fn run_child_on(name: str, key: str, dir: String, threads: usize, keep: bool = false) {
+    let child = Command.new(current_exe()).arg(name).env(key, dir.copy()).env("CALCITE_CASE_WORKERS", "{threads}").output()!
+    assert(child.status.success(), "{threads} workers: {child.text()}{child.error_text()}")
+    if not keep { remove_dir_all(dir)! }
+}
+
+/// The worker count `run_child_on` gave this process, or 1.
+pub fn case_workers() -> usize {
+    let text = variable("CALCITE_CASE_WORKERS") else return 1
+    return usize.parse(text) ?? panic("a bad worker count: {text}")
 }
 
 /// A server on a flat world in `dir` with the plugins built there loaded, `trusted` among them,
@@ -97,17 +113,37 @@ pub fn live_server(dir: String, trusted: own List<String>, fault_limit: i32 = 5)
 }
 
 pub fn carried_server(dir: String, trusted: own List<String>, carried: own Carried?, fault_limit: i32 = 5, wipe: bool = true) -> Rig {
-    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: trusted, fault_limit: fault_limit, carried: carried }
-    settings.budgets.tick_ms = 5000
-    var host = PluginHost.start(settings, [])
-    for n in host.take_notices() {
-        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
-    }
+    let host = start_host(dir, trusted, fault_limit, false, carried)
     let net = Net.new()!
     var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, "world"), wipe)
     server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
     return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+/// `live_server` on the world `v` makes, kept in `world`, recording what it's handed.
+pub fn recorded_server(dir: String, trusted: own List<String>, v: Vanilla, world: String) -> Rig {
+    let host = plugin_host(dir, trusted, 5)
+    let net = Net.new()!
+    var server = open_server_on(v, Link.record(net), world, true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+/// The plugins built in `dir`, `trusted` among them, started, for a replay where it `replays`.
+pub fn plugin_host(dir: String, trusted: own List<String>, fault_limit: i32 = 5, replays: bool = false) -> PluginHost {
+    return start_host(dir, trusted, fault_limit, replays, none)
+}
+
+fn start_host(dir: String, trusted: own List<String>, fault_limit: i32, replays: bool, carried: own Carried?) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: trusted, fault_limit: fault_limit, replays: replays, carried: carried }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
 }
 
 /// The system chat messages the server sent everyone, as it logged them, oldest first.

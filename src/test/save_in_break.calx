@@ -1,0 +1,126 @@
+/// A `save-all` a reward function runs inside a break, after the tool's wear and before the
+/// block's drops are rolled, leaves the random sequences in the level the break draws them from
+/// (CAL-1685): the drops, the sequences each stop saves, and the drops after a restart that reads
+/// them back, are a server's whose function saves nothing.
+module test.save_in_break
+
+import nbt.snbt.{parse}
+import nbt.tag.{Accounter}
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import server.link.{Link}
+import server.log.{Entry}
+import std.fs.{is_dir, make_dir_all, read, remove_dir_all}
+import std.net.{Net}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.world.{read_gzipped}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, open_server_with, packet, stopped, with_registries}
+import world.advancements.{Advancement, Advancements}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+import world.random_sequences.{RandomSequences}
+
+// Stone dropping 1 to 64 coal, drawn from its table's random sequence, and a diamond pickaxe's wear
+// rewarding `test:worn`, which saves the world where `save`, and else only reads the time.
+fn stone_tables(save: bool) -> Vanilla {
+    let base = load_vanilla_data()
+    var regs = base.registries.value.copy()
+    let tables = regs.find_reloadable("loot_table")!
+    let id = regs.reloadable[tables].id_named("minecraft:blocks/stone")!
+    var bytes = List<u8>()
+    parse(#"{pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:coal",modifier:{type:"minecraft:set_count",count:{type:"minecraft:uniform",min:1.0f,max:64.0f}}}]}],random_sequence:"minecraft:blocks/stone"}"#)!.write_any(mut bytes)!
+    regs.reloadable[tables].contents[usize.wrap(id)] = bytes
+    var all = base.advancements.value.all.copy()
+    all.push(Advancement.of("test:worn", parse(#"{criteria:{wear:{trigger:"minecraft:item_durability_changed",conditions:{item:{items:"minecraft:diamond_pickaxe"}}}},requirements:[["wear"]],rewards:{function:"test:worn"}}"#)!))
+    var v = with_registries(base, regs)
+    var lines = List<Entry>()
+    v.advancements = Shared(Advancements.made(all, mut lines))
+    v.world.advancements = some(v.advancements.copy())
+    v.world.functions.files.push((Identifier.parse("test:worn")!, String(if save { "save-all" } else { "time query gametime" })))
+    return v
+}
+
+// The random sequences saved in `folder`, as the server reads them as it's made.
+fn saved(folder: String) -> RandomSequences {
+    var acc = Accounter.unlimited()
+    let root = read_gzipped(read("{folder}/data/minecraft/random_sequences.dat")!, mut acc)!
+    var lines = List<Entry>()
+    let sequences = RandomSequences.load(root, mut lines)
+    assert(lines.is_empty(), "{folder}: reading the saved sequences logged {lines.len()} lines")
+    return sequences
+}
+
+// A saving server on the world in `folder`, functions read at level 4 for `save-all`: a new world
+// or, where `resumed`, the one saved there, with the sequences it saved. Its new entities' seeds
+// start at a random place, as the server's start has them, so the restart doesn't give a new
+// entity the UUID of one the first run saved (CAL-917).
+fn server(v: Vanilla, folder: String, resumed: bool) -> Rig {
+    if not resumed and is_dir(folder.copy()) { remove_dir_all(folder.copy())! }
+    let files = PlayerFiles { folder: "{folder}/players/data" }
+    make_dir_all(files.folder)!
+    let sequences: RandomSequences? = if resumed { some(saved(folder)) } else { none }
+    let net = Net.new()!
+    var s = open_server_with(v, Link.live(net), folder.copy(), false, true, sequences)
+    s.set_function_level(4)
+    s.seed_entities_at_random()
+    s.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    s.open_saving(files.copy(), folder.copy())
+    let port = s.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: s, port: port, clients: [], now: 0, loud: false }
+}
+
+// Steve breaks stone at `x` -60 2 at once: what it dropped.
+fn broken(rig: mut Rig, c: usize, x: i32, sequence: i32) -> String {
+    rig.console("setblock {x} -60 2 minecraft:stone")
+    rig.tick()
+    rig.send(c, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: x, y: -60, z: 2 }, direction: 2u8, sequence: sequence }, State.Play))
+    rig.tick()
+    let dropped = answer(mut rig, "execute as @e[type=minecraft:item] run data get entity @s Item")
+    if not dropped.contains("minecraft:coal") {
+        var why = answer(mut rig, "execute if block {x} -60 2 minecraft:air")
+        why.push_str(answer(mut rig, "data get entity Steve SelectedItem"))
+        for e in rig.server.take_logs() { why.push_str("\n{e.message}") }
+        panic("the stone at {x} -60 2 dropped nothing: {dropped}, {why}")
+    }
+    rig.console("kill @e[type=minecraft:item]")
+    rig.tick()
+    return dropped
+}
+
+// Two breaks, the first's wear rewarding `test:worn`, then the server stopped and made again
+// from its save for two more: their drops and the sequences each stop saved.
+fn run(save: bool) -> String {
+    let v = stone_tables(save)
+    let folder = "build/test_save_in_break_{save}"
+    var out = String()
+    for resumed in [false, true] {
+        var rig = server(v, folder, resumed)
+        // On a set tick, as the level's random ticks draw on every tick.
+        let at = rig.game_time() + 40
+        let c = rig.join("Steve", some(at))
+        rig.console("gamemode survival Steve")
+        rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe")
+        rig.tick()
+        for x in 0..2 {
+            out.push_str("resumed {resumed}, break {x}: {broken(mut rig, c, x, x + 1)}\n")
+        }
+        let worn = answer(mut rig, "execute if entity @a[name=Steve,advancements=\{test:worn=true\}]")
+        assert(worn.contains("Test passed"), "the wear wasn't rewarded: {worn}")
+        out.push_str("worn {worn}\n")
+        stopped(mut rig)
+        let sequences = saved(folder).pack().to_snbt()
+        assert(sequences.contains("minecraft:blocks/stone"), "{folder}: no stone sequence saved: {sequences}")
+        out.push_str("saved {sequences}\n")
+    }
+    return out
+}
+
+pub fn main() {
+    let plain = run(false)
+    let saving = run(true)
+    assert(saving == plain, "a save inside the break changed the drops or the saved sequences:\n{saving}\nwithout it:\n{plain}")
+    println("ok")
+}
