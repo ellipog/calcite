@@ -8,16 +8,14 @@
 /// same references, blocks, block entities and entities. A read back before the decoration, or
 /// once it's done, gives the references of the finished chunk vanilla's order; one while it's out
 /// or once the finishing's out leaves them as made, as finishing one with none read back does.
-/// Neighbour speculative/direct retention and B11/B12 dropped/parked replay cases live in
-/// `refs_saved_neighbour` and `refs_saved_dropped` (CAL-1739).
+/// Neighbour speculative/direct retention, eager decoration, and B11/B12 dropped/parked replay
+/// cases live in `refs_saved_neighbour`, `refs_saved_eager`, `refs_saved_dropped`, and
+/// `refs_saved_parked`.
 module test.refs_saved_staged
 
-import pack.data.{Data}
 import storage.chunk.{ChunkRest}
-import test.support.refs_saved.{blocks_hash, check, chunk_job, decorated_text as shared_decorated_text, load_overworld, references_text as shared_references_text, same_output}
-import worldgen.generator.{GenSetup, Worker, decorated_chunk}
+import test.support.refs_saved.{check, decorated_text as shared_decorated_text, load_overworld, references_text as shared_references_text, staged_chunks, staged_finished}
 import worldgen.references.{chunk_key}
-import worldgen.scheduler.{Generator, Saved, scheduler_for}
 
 pub fn decorated_text(r: ChunkRest) -> String {
     return shared_decorated_text(r)
@@ -27,114 +25,12 @@ pub fn references_text(r: ChunkRest) -> String {
     return shared_references_text(r)
 }
 
-// Each chunk, and how far its decoration and finishing are as its references are read back.
-fn chunks() -> List<(i32, i32, u8)> {
-    return [(3, -3, 0u8), (3, -2, 1u8), (4, -3, 2u8), (4, -2, 3u8)]
-}
-
-// Whether the chunk at `x`, `z` is one of `chunks`' read back at `stage`.
-fn due_at(x: i32, z: i32, stage: u8) -> bool {
-    for (cx, cz, s) in chunks() {
-        if cx == x and cz == z and s == stage {
-            return true
-        }
-    }
-    return false
-}
-
-// The chunks finished, each its references and what its decoration left in it, and its blocks:
-// `how` 0 reading none back, 1 as a running server's generator reads each back at its stage, 2
-// as a replay's, told them all first.
-fn finished(zip: Data, setup: GenSetup, how: u8) -> (Map<i64, (String, String, u64)>, List<(i32, i32)>) {
-    var w = Worker.new(zip.copy(), setup.copy())!
-    var s = scheduler_for(zip.copy(), setup.copy())!
-    for (x, z, stage) in chunks() {
-        if how == 2 {
-            s.refs_saved_at(x, z, stage)
-        } else if how == 1 and stage == 0 {
-            check("{s.refs_saved_staged(x, z)}", String("0"), "the stage of chunk {x}, {z}'s read back")
-        }
-    }
-    for (x, z, _) in chunks() {
-        s.want(x, z)
-    }
-    var out = Map<i64, (String, String, u64)>()
-    var order = List<(i32, i32)>()
-    while out.len() < chunks().len() {
-        if let spot = s.next_peek() {
-            let (px, pz) = spot
-            s.peeked_with(px, pz, Saved.Nothing, none)
-            continue
-        }
-        let job = s.next() else panic("nothing to do, with {out.len()} of the chunks finished")
-        let at = chunk_job(job)
-        // Read back while its decoration or its finishing is out.
-        if how == 1 {
-            if let (kind, x, z) = at {
-                if kind == 1 { order.push((x, z)) }
-                if due_at(x, z, kind) {
-                    check("{s.refs_saved_staged(x, z)}", "{kind}", "the stage of chunk {x}, {z}'s read back")
-                }
-            }
-        }
-        s.take(w.run(job))
-        // Or once its decoration's done.
-        if how == 1 {
-            if let (kind, x, z) = at {
-                if kind == 1 and due_at(x, z, 2) {
-                    check("{s.refs_saved_staged(x, z)}", String("2"), "the stage of chunk {x}, {z}'s read back")
-                }
-            }
-        }
-        while let (fx, fz, chunk, rest) = s.take_finished() {
-            for (x, z, _) in chunks() {
-                if x == fx and z == fz {
-                    out.insert(chunk_key(fx, fz), (references_text(rest), decorated_text(rest), blocks_hash(chunk)))
-                }
-            }
-        }
-    }
-    return (out, order)
-}
-
-// A taped decoration runs before the level asks for a snapshot or a finished chunk.
-// A save while the job is out must not reorder the references it brings back.
-fn eager_decoration(zip: Data, setup: GenSetup, running: Map<i64, (String, String, u64)>, order: List<(i32, i32)>) {
-    var scripted = Generator.new(zip.copy(), setup)!
-    var eager = Generator.new(zip.copy(), setup)!
-    let table = scripted.table()
-    for (x, z, stage) in chunks() {
-        scripted.refs_saved_at(x, z, stage)
-        // Also save the stage-2 neighbour while its job is out, then read it again below.
-        eager.refs_saved_at(x, z, if stage == 2 { 1u8 } else { stage })
-    }
-    for (x, z) in order {
-        scripted.script(x, z)
-        eager.replay_decoration(x, z)!
-        if due_at(x, z, 2) { eager.refs_saved_at(x, z, 2) }
-        if due_at(x, z, 1) or due_at(x, z, 2) {
-            let snapshot = decorated_chunk(table, scripted.decorated(x, z)!)
-            check(references_text(snapshot.1), running[chunk_key(x, z)].0, "scripted snapshot against recording")
-            same_output(decorated_chunk(table, eager.decorated(x, z)!), snapshot, "eager snapshot")
-        }
-    }
-    for (x, z, stage) in chunks() {
-        let (refs, entities, blocks) = running[chunk_key(x, z)].copy()
-        let full = scripted.full(x, z)!
-        check(references_text(full.1), refs, "scripted finish against recording at stage {stage}")
-        check(decorated_text(full.1), entities, "scripted entities against recording at stage {stage}")
-        check("{blocks_hash(full.0)}", "{blocks}", "scripted blocks against recording at stage {stage}")
-        same_output(eager.full(x, z)!, full, "eager finish")
-    }
-}
-
 pub fn main() {
     let env = load_overworld()
-    let (made, _) = finished(env.zip.copy(), env.setup.copy(), 0)
-    let (running, order) = finished(env.zip.copy(), env.setup.copy(), 1)
-    eager_decoration(env.zip, env.setup, running, order)
-    let (replay, _) = finished(env.zip.copy(), env.setup.copy(), 2)
-    for (x, z, stage) in chunks() {
+    let (made, _) = staged_finished(env.zip.copy(), env.setup.copy(), 0)
+    let (running, _) = staged_finished(env.zip.copy(), env.setup.copy(), 1)
+    let (replay, _) = staged_finished(env.zip, env.setup, 2)
+    for (x, z, stage) in staged_chunks() {
         let key = chunk_key(x, z)
         let (refs, decorated, blocks) = running[key].copy()
         let (replay_refs, replay_decorated, replay_blocks) = replay[key].copy()

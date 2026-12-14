@@ -181,9 +181,13 @@ Si vuelves a activar el reinicio en caliente fuera de la imagen y subes un `calc
 
 ### Límites de CPU {#cpu-limits}
 
-En las compilaciones actuales, Calcite dimensiona sus grupos de hilos según los procesadores del host, no según el límite de CPU del contenedor. En un host de 32 hilos, Calcite puede usar hasta 31 workers de generación incluso con un límite de cuatro CPU (`--cpus 4`, o 400 % en un panel), y el kernel frena entonces todo el proceso, incluido el hilo de ticks, así que baja el TPS.
+Calcite dimensiona sus grupos de hilos según los procesadores que puede usar: los del host, o menos con un límite de CPU del contenedor (`--cpus 4`, o 400 % en un panel) o con CPU pinning (`--cpuset-cpus 0-3`). Un límite no entero se redondea hacia arriba: `--cpus 2.5` cuenta como 3. El límite se lee una sola vez al arrancar, así que cambiar el límite de CPU de un contenedor en marcha requiere reiniciar el servidor para que surta efecto. Con un límite de cuatro CPU, Calcite usa 3 workers de generación, hasta 3 hilos de lectura y 3 de guardado de chunks por dimensión, y hasta 3 hilos de codificación de paquetes en total (1 para lotes pequeños y hasta 2 para los grandes; con un límite de 1 o 2 CPU, 1 hilo compartido). Al arrancar registra lo que eligió:
 
-Pon `chunk-workers` a uno menos que tu límite de CPU, con un mínimo de 1: `CALCITE_PROPERTY_CHUNK_WORKERS=3` para 4 CPU, o `chunk-workers=3` en `calcite.properties` en un panel. Los otros grupos de Calcite siguen el número de procesadores. Limitar los procesadores con `--cpuset-cpus 0-3` (el CPU pinning de un panel) también funciona, porque Calcite sí los cuenta.
+```
+Hilos para 4 procesadores: por dimensión, 3 de generación de mundo y hasta 3 de lectura y 3 de guardado de chunks; hasta 3 de codificación de paquetes; 4 para trabajo en paralelo
+```
+
+`chunk-workers` sigue fijando los workers de generación, y los hilos de lectura y guardado lo siguen hasta 10. Las compilaciones anteriores dimensionaban sus grupos según los procesadores del host y no registran esa línea. En ellas, pon `chunk-workers` a uno menos que el límite de CPU: `CALCITE_PROPERTY_CHUNK_WORKERS=3` para 4 CPU, o `chunk-workers=3` en `calcite.properties` en un panel.
 
 ### Tu propia imagen {#your-own-image}
 
