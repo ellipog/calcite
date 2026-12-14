@@ -64,7 +64,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 
 在新进程加载世界期间，旧进程仍持有其内存中的世界数据，因此在这几秒内系统需要同时容纳两个服务端的内存开销。在设置了内存上限的容器中，请为两者留出足够余量，否则内核的 OOM killer 可能会终止其中一个进程：若被终止的是新进程，旧进程会带着玩家继续运行；若先被终止的是旧进程，玩家就会掉线。
 
-### 配置项 {#settings}
+### 热重启配置项 {#hot-restart-settings}
 
 在 `calcite.properties` 中：
 
@@ -452,7 +452,7 @@ calcite --check-world <folder>
 
 有玩家在线时，若服务端连续 `crash-hang-seconds` 秒（默认 25 秒）未推进游戏刻，守护进程会先发送 SIGQUIT 让系统有机会保留核心转储，2 秒后再发送 SIGKILL 强制终止。崩溃报告记为 `"Watching Server"`（与原版看门狗一致），随后按常规崩溃流程重启。客户端在无响应 30 秒后会断开连接。热重启期间旧服务端会告知守护进程本次操作最多可能需要 150 秒，以免缓慢存盘被误判为卡死。无人在线或 `crash-hang-seconds=0` 时，卡死交由原版的 `max-tick-time` 处理。在控制台输入 `stop` 或 `/stop` 后，即使无人在线，卡死也会让守护进程直接退出而不再重启：见[服务端崩溃时](#when-the-server-crashes)。
 
-### 配置项 {#settings}
+### 崩溃处理配置项 {#crash-settings}
 
 以下配置位于 `calcite.properties`，在服务端启动时以及每次崩溃重启前都会重新读取：
 
