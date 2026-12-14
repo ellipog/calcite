@@ -5,7 +5,7 @@ description: Putting a plugin's new version in place on a running server with /c
 
 # Reloading
 
-`/calcite plugin reload <id>` puts the new version of a running plugin, as its file in `plugins/` is now, in place of the version running, with players online. `/calcite plugin reload all` does it for every running plugin, in load order. Server owners (permission level 4) and the console can run it.
+`/calcite plugin reload <id>` puts the new version of a running plugin, as its file in `plugins/` is now, in place of the version running, with players online. `/calcite plugin reload <id> --cascade` reloads the plugins that depend on it after it, as [services](#services) describes. `/calcite plugin reload all` does it for every running plugin, in load order. Server owners (permission level 4) and the console can run it.
 
 ## What happens
 
@@ -25,6 +25,7 @@ If the new version fails to get ready, or its `on_load` fails or faults, the old
 | Its random streams. | Async I/O the old version started, which is cancelled as an unload cancels it. |
 | Its place in the load order, and the mob types it claims again in `on_load`. | Events it subscribed to. The new version subscribes in `on_load`. |
 | The goals it adds again in `on_load` as the old version added them, with the same priority and controls and in the same order. They keep their places in mobs, running or not, and the new version answers their calls. | Goal edits. The new version makes its own in `on_load`. A goal it no longer adds, or adds another way, is taken out of its mobs at the next tick without a `stop` call. |
+| Other plugins' handles to the services it exports again, at a version they asked for. | Its own lookups of other plugins' services. The new version looks them up again. |
 
 The config is read again before the new version's `on_load`, so `Config.get` returns what the file holds now.
 
@@ -41,6 +42,14 @@ pub fn reloaded(ctx: GlobalCtx, previous: String) ! AbiError {
 
 The function's struct, named after it in `CamelCase` (`Reloaded` here), goes in the `@plugin` struct with the plugin's other parts.
 
+## Services
+
+A plugin that exports [services](services.md) reloads with its callers running. The host keeps the version requirement each plugin looked a service up with. A plugin that looks one service up with more than 16 different requirements takes only the exact version it found. A service the new version exports again under the same name, at a version that meets every caller's requirement, keeps its handle: callers go on calling it with the handle they have, and their calls reach the old version up to the swap and the new one from the tick after.
+
+A new version that doesn't export a service again, or exports it at a version a caller's requirement doesn't take, breaks that caller: its handle would go stale, and its calls would get `stale_handle`. The reload is refused, and the refusal names the caller and the service, unless the caller is reloaded after it in the same reload, so its new version looks the service up again in `on_load`. A caller whose new version will be refused for a reason of its own, such as changed capabilities, doesn't count.
+
+`--cascade` reloads, after the plugin, each running plugin that depends on it in `[dependencies]` or looked up one of its services, then the plugins that depend on those, all of them in load order. Each is put in place in turn, as a reload of its own. A dependent reloaded this way is checked against its new version's `[dependencies]`, so a plugin and the plugins that need it can move to a new major version together. A dependent whose new version fails to load runs on as it was, and its calls to a service the new version broke get `stale_handle`. `/calcite plugin reload all` reloads every plugin anyway, so a caller later in the load order doesn't stop it.
+
 ## When it's refused
 
 The server refuses a reload, and the old version runs on, where:
@@ -50,14 +59,15 @@ The server refuses a reload, and the old version runs on, where:
 - another reload is being made ready;
 - the plugin isn't running, its file is gone, or two files have its ID;
 - the new version fails the checks a start makes: its API or protocol version, its trust, or its build;
-- the plugin generates terrain, exports services, or registers content or network hooks that clients get when they join;
+- the plugin generates terrain, or registers content or network hooks that clients get when they join;
 - the new version is granted other capabilities or is trusted differently, or ships other data or resource packs;
-- a plugin that depends on it needs a version the new one isn't, or the new one needs a plugin that isn't running at the version it asks for;
+- a plugin that depends on it needs a version the new one isn't, and isn't reloaded after it with a new version that takes it, or the new one needs a plugin that isn't running at the version it asks for;
+- the new version breaks a plugin that calls one of its services, and that plugin isn't reloaded after it;
 - its config file can't be read.
 
-Each refusal that needs a restart says to use `/restart`.
+Each refusal that needs a restart says to use `/restart`, and each that `--cascade` would let through says so.
 
-Most refusals come before anything of the old version is touched. Content or network hooks the new version registers, and services it exports, show only once its `on_load` has run, so the old version's `on_unload` has run by then, as when its `on_load` fails.
+Most refusals come before anything of the old version is touched. Content or network hooks the new version registers, and the services it exports, show only once its `on_load` has run, so the old version's `on_unload` has run by then, as when its `on_load` fails. A version that breaks a caller is refused at that point, and the old version runs on with its services and their handles.
 
 ## Native libraries
 
