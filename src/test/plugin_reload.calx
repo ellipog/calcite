@@ -25,6 +25,7 @@ import std.fs.{copy, copy_dir_all, exists, is_dir, list, make_dir_all, read, rea
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
+import std.thread.{sleep}
 import std.time.{Instant}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, plugin_host, recorded_server}
@@ -55,10 +56,20 @@ pub struct Keeper {
     last: @LAST@
 }
 
-// Nothing more, in a good version.
+// Nothing more, in the first version.
 pub struct Done {}
 
 impl Part for Done {}
+
+// In the second, starts writing the file `kept.txt`, which shows a version that takes over has
+// its writes go out.
+pub struct Wrote {}
+
+impl Part for Wrote {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.async_file(FILE_OP_WRITE, String("kept.txt"), [1u8], 1)
+    }
+}
 
 // Changes the count and the session the host keeps, and starts writing the file `name`.
 fn spoil(ctx: GlobalCtx, name: str) ! AbiError {
@@ -165,7 +176,7 @@ fn build_stages(work: String, fixtures: String, runtime: str) {
     let from = join(fixtures.copy(), String(runtime))
     let builds = [
         ("v1", source("v1", "1.0.0", "1", "Done"), "1.0.0"),
-        ("v2", source("v2", "2.0.0", "2", "Done"), "2.0.0"),
+        ("v2", source("v2", "2.0.0", "2", "Wrote"), "2.0.0"),
         ("broken", source("broken", "1.5.0", "1", "Spoil"), "1.5.0"),
         ("grown", source("grown", "1.6.0", "1", "Grow"), "1.6.0"),
     ]
@@ -266,6 +277,11 @@ fn settled(rig: mut Rig) -> List<Notice> {
         rig.wait_step()
     }
     rig.tick()
+    return reload_notices(mut rig)
+}
+
+// The host's notices of reloads, done or refused, since it was last asked.
+fn reload_notices(rig: mut Rig) -> List<Notice> {
     var out = List<Notice>()
     if let d = mut rig.server.driver {
         for notice in d.host.take_notices() {
@@ -368,8 +384,22 @@ fn live(dir: String, fixtures: String, runtime: str) {
     let unknown = answer(mut rig, "calcite plugin reload nobody")
     assert(unknown.contains("nobody"), unknown)
 
-    // Each native version mapped had a copy of its own, the one refused before it was mapped has
-    // none left, and no part file is left.
+    // A version made ready while the server stops is refused, and the one running stays.
+    if let d = mut rig.server.driver {
+        let ReloadAsked.Readying(_) = d.host.ask_reload(some([String(ID)])) else panic("not readying")
+    }
+    let asked = unsafe { Instant.now() }
+    while rig.server.driver!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(asked) < 60.0, "the reload was never made ready")
+        unsafe { sleep(5000000) }
+        if let d = mut rig.server.driver { d.host.refuse_reloads() }
+    }
+    let refused = reload_notices(mut rig)
+    assert(refused == [Notice.NotReloaded(String(ID), String("2.0.0"), Problem.ReloadBusy)], "{refused}")
+    assert("{rig.server.driver!.host.plugins[0].manifest.version}" == "2.0.0")
+
+    // Each native version mapped had a copy of its own, the ones refused before they were mapped
+    // have none left, and no part file is left.
     if runtime == "native" {
         let run = rig.server.driver!.host.reload_run()
         let names = list(join(join(join(home.copy(), "cache"), FOLDER), run))!
@@ -380,6 +410,15 @@ fn live(dir: String, fixtures: String, runtime: str) {
         }
         assert(libraries == 4, "{names}")
         println("native copies: {names}")
+    }
+    // The second version's own write goes out, so a refused version's write, had it been let
+    // through, would be there by now.
+    let kept = join(files.copy(), "kept.txt")
+    let start = unsafe { Instant.now() }
+    while not exists(kept.copy()) {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the second version's file write never went out")
+        rig.tick()
+        rig.wait_step()
     }
     for name in ["spoiled.txt", "grown.txt"] {
         assert(not exists(join(files.copy(), name)), "{name}: a refused version's file write went out")

@@ -3317,93 +3317,109 @@ fn ready_versions(s: Settings, ids: List<String>, run: String, serial: u32, comp
     var calx_text: String? = none
     var n = serial
     for id in ids {
-        let began = unsafe { Instant.now() }
-        var r = Readied { id: id.copy() }
-        var paths = List<String>()
-        var chosen: Candidate? = none
-        for a in found {
-            let m = match a.manifest.copy() {
-                some(text) => match Manifest.parse(text) {
-                    ok(m) => m,
-                    err(_) => continue,
-                },
-                none => made_manifest(a.copy()),
-            }
-            if m.id != id {
-                continue
-            }
-            paths.push(a.path.copy())
-            if chosen == none {
-                let trusted = policy.is_trusted(id.copy())
-                chosen = some(Candidate { manifest: m, artifact: a.copy(), trusted: trusted, granted: 0 })
-            }
+        n += 1
+        let asked = calx_text.copy()
+        // A panic ends only this plugin's reload. What it held then stays held: a module it
+        // compiled until the server stops, a library it copied until the next start.
+        match isolate(|| ready_one(s, id.copy(), found, policy, run, compiler, asked, n)) {
+            ok(made) => {
+                let (r, text) = made
+                calx_text = text
+                out.push(r)
+            },
+            err(p) => out.push(Readied { id: id.copy(), problem: some(Problem.LoadFailed(p.message.copy())) }),
         }
-        if paths.len() != 1 {
-            r.problem = some(if paths.is_empty() { Problem.Gone } else { Problem.Ambiguous(paths) })
-            out.push(r)
+    }
+    return out
+}
+
+// Makes plugin `id`'s new version ready for `ready_versions`, numbering its native library's copy
+// `n`. Gives back the calx version text as well, asked for here when a build needs it and
+// `known` is none.
+fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run: String, compiler: WasmCompiler?, known: String?, n: u32) -> (Readied, String?) {
+    var calx_text = known.copy()
+    let began = unsafe { Instant.now() }
+    var r = Readied { id: id.copy() }
+    var paths = List<String>()
+    var chosen: Candidate? = none
+    for a in found {
+        let m = match a.manifest.copy() {
+            some(text) => match Manifest.parse(text) {
+                ok(m) => m,
+                err(_) => continue,
+            },
+            none => made_manifest(a.copy()),
+        }
+        if m.id != id {
             continue
         }
-        var c = chosen!
-        if not c.trusted and (c.artifact.kind == Kind.Native or not c.artifact.native_entry.is_empty()) {
-            r.problem = some(Problem.UntrustedBinary)
-            out.push(r)
-            continue
+        paths.push(a.path.copy())
+        if chosen == none {
+            let trusted = policy.is_trusted(id.copy())
+            chosen = some(Candidate { manifest: m, artifact: a.copy(), trusted: trusted, granted: 0 })
         }
-        c.foreign = s.wasm != none and (c.artifact.kind == Kind.Wasm or c.artifact.wasm)
-        if builds(mut c, s) and calx_text == none {
-            calx_text = some(calx_version(s.calx.copy()) ?? String())
+    }
+    if paths.len() != 1 {
+        r.problem = some(if paths.is_empty() { Problem.Gone } else { Problem.Ambiguous(paths) })
+        return (r, calx_text)
+    }
+    var c = chosen!
+    if not c.trusted and (c.artifact.kind == Kind.Native or not c.artifact.native_entry.is_empty()) {
+        r.problem = some(Problem.UntrustedBinary)
+        return (r, calx_text)
+    }
+    c.foreign = s.wasm != none and (c.artifact.kind == Kind.Wasm or c.artifact.wasm)
+    if builds(mut c, s) and calx_text == none {
+        calx_text = some(calx_version(s.calx.copy()) ?? String())
+    }
+    var input: NativeInput? = none
+    if c.problem == none {
+        input = ready_input(mut c, s, calx_text.copy() ?? String())
+    }
+    if let built = input {
+        let from = match built {
+            NativeInput.Prebuilt(path) => path.copy(),
+            NativeInput.Local(b) => b.library_path(),
         }
-        var input: NativeInput? = none
-        if c.problem == none {
-            input = ready_input(mut c, s, calx_text.copy() ?? String())
-        }
-        if let built = input {
-            n += 1
-            let from = match built {
-                NativeInput.Prebuilt(path) => path.copy(),
-                NativeInput.Local(b) => b.library_path(),
-            }
-            match copy_library(s.cache.copy(), run.copy(), id.copy(), n, from) {
-                ok(to) => {
-                    r.input = some(match built {
-                        NativeInput.Prebuilt(_) => NativeInput.Prebuilt(to.copy()),
-                        NativeInput.Local(b) => NativeInput.Local(b.copied_to(to.copy())),
-                    })
-                    // A loose library without a manifest says its version itself.
-                    if c.artifact.kind == Kind.Native and c.artifact.manifest == none {
-                        if let ok(some(d)) = peek(to, id.copy(), c.trusted) {
-                            if let ok(v) = Version.parse(d.version.copy()) {
-                                c.manifest.version = v
-                            }
+        match copy_library(s.cache.copy(), run.copy(), id.copy(), n, from) {
+            ok(to) => {
+                r.input = some(match built {
+                    NativeInput.Prebuilt(_) => NativeInput.Prebuilt(to.copy()),
+                    NativeInput.Local(b) => NativeInput.Local(b.copied_to(to.copy())),
+                })
+                // A loose library without a manifest says its version itself.
+                if c.artifact.kind == Kind.Native and c.artifact.manifest == none {
+                    if let ok(some(d)) = peek(to, id.copy(), c.trusted) {
+                        if let ok(v) = Version.parse(d.version.copy()) {
+                            c.manifest.version = v
                         }
                     }
+                }
+            },
+            err(e) => c.problem = some(Problem.LoadFailed(e)),
+        }
+    } else if c.problem == none and c.foreign {
+        if let w = compiler {
+            match wasm_bytes(c.artifact) {
+                ok(bytes) => match w.compile(bytes) {
+                    ok(m) => r.precompiled = some(m),
+                    err(why) => c.problem = some(Problem.LoadFailed(WasmError.Invalid(id.copy(), why).message(s.locale))),
                 },
                 err(e) => c.problem = some(Problem.LoadFailed(e)),
             }
-        } else if c.problem == none and c.foreign {
-            if let w = compiler {
-                match wasm_bytes(c.artifact) {
-                    ok(bytes) => match w.compile(bytes) {
-                        ok(m) => r.precompiled = some(m),
-                        err(why) => c.problem = some(Problem.LoadFailed(WasmError.Invalid(id.copy(), why).message(s.locale))),
-                    },
-                    err(e) => c.problem = some(Problem.LoadFailed(e)),
-                }
-            }
         }
-        let d = policy.decide(id.copy(), c.manifest.capabilities.copy())
-        r.granted = d.granted
-        r.trusted = c.trusted
-        r.budgets = policy.budgets(id.copy())
-        r.foreign = c.foreign
-        r.cache_entry = c.cache_entry.copy()
-        r.problem = c.problem.copy()
-        r.manifest = some(c.manifest.copy())
-        r.artifact = some(c.artifact.copy())
-        r.micros = unsafe { Instant.now() }.nanos_since(began) / 1000
-        out.push(r)
     }
-    return out
+    let d = policy.decide(id.copy(), c.manifest.capabilities.copy())
+    r.granted = d.granted
+    r.trusted = c.trusted
+    r.budgets = policy.budgets(id.copy())
+    r.foreign = c.foreign
+    r.cache_entry = c.cache_entry.copy()
+    r.problem = c.problem.copy()
+    r.manifest = some(c.manifest.copy())
+    r.artifact = some(c.artifact.copy())
+    r.micros = unsafe { Instant.now() }.nanos_since(began) / 1000
+    return (r, calx_text)
 }
 
 impl PluginHost {
@@ -3509,8 +3525,10 @@ impl PluginHost {
         return swapped
     }
 
-    // Says why `r` wasn't put in place, which it was refused before its library was mapped, and
-    // removes the copy made for mapping it. One that can't be removed now goes at the next start.
+    // Says why `r` wasn't put in place and removes the copy made for mapping it. The copy may be
+    // mapped already, by the version check of a loose library or by a `MappedLib.open` that
+    // failed part way: removing it leaves that mapping as it is on Linux, and fails on Windows,
+    // where the copy then goes at the next start.
     fn refused(mut self, r: own Readied, from: String, why: Problem) -> bool {
         if let input = r.input {
             let copied = match input {
