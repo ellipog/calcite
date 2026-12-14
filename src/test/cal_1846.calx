@@ -24,16 +24,19 @@ pub fn main() {
     test_piston_shove_cart_across_yields(v, rsa)
     test_beehive_release_with_hoppers_and_carts(v, rsa)
     test_b1_hopper_back_preserves_dismount_place_dirty(v, rsa)
-    test_b2_vault_nested_map_release_flushes_structure_reads(v, rsa)
+    let v_struct = flat_structure_map_vanilla(v)
+    test_b2_vault_nested_map_release_flushes_structure_reads(v_struct, rsa)
     test_b3_initial_set_accessible_false_bumps_hopper_gen()
+    test_b4_piston_breaks_map_frame_removes_marker(v_struct, rsa)
+    test_b5_piston_shown_destroyed_preserves_outer_map_loan(v_struct, rsa)
     test_relend_world_invalidates_scoreboard_storage_and_clocks(v, rsa)
     println("ok")
 }
 
 // Verifies that when permanent cats and minecarts exist alongside hoppers and 20 yielding block
-// entities (10 mob spawners + 10 vaults, plus 10 idle trial spawners) placed between two hoppers,
-// idle yields (~20 yields/tick) do NOT rebuild `place_snapshot` or `HopperWorld` on every yield.
-// Reverting either fix fails this test.
+// entities (10 trial spawners + 10 vaults, plus 10 mob spawners outside the 16-block player range)
+// placed between two hoppers, idle yields (~20 yields/tick) do NOT rebuild `place_snapshot` or
+// `HopperWorld` on every yield. Reverting either fix fails this test.
 fn test_idle_yields_skip_rebuilds(v: Vanilla, rsa: RsaKey) {
     let (made, c) = one_player(v, rsa, String("cal1846-idle"), String("Tester"))
     var rig = made
@@ -45,7 +48,7 @@ fn test_idle_yields_skip_rebuilds(v: Vanilla, rsa: RsaKey) {
 
     // First hopper before yielding block entities.
     rig.console(String("setblock 0 -60 0 minecraft:hopper"))
-    // 10 mob spawners + 10 vaults (~20 yields/tick) alongside 10 idle trial spawners.
+    // 10 trial spawners + 10 vaults (~20 yields/tick) alongside 10 out-of-range mob spawners.
     for i in 0..10 {
         rig.console("setblock {i} -60 2 minecraft:spawner\{Delay:400s,SpawnData:\{entity:\{id:\"minecraft:pig\"\}\}\}")
         rig.console("setblock {i} -60 4 minecraft:trial_spawner")
@@ -315,13 +318,9 @@ fn test_b1_hopper_back_preserves_dismount_place_dirty(v: Vanilla, rsa: RsaKey) {
     stopped(mut rig)
 }
 
-// B2 regression: nested `maps_release` inside `vault_cycle_display` must flush `structure_reads`
-// immediately (before the next block entity in `resume_block_entities` runs), even while the outer
-// block-entity `maps_to` loan remains held.
-fn test_b2_vault_nested_map_release_flushes_structure_reads(v: Vanilla, rsa: RsaKey) {
-    // Build a flat-world `Vanilla` with `generate_structures = true` (villages enabled) and a
-    // custom vault loot table rolling a village `exploration_map` so `Level.explore` records real
-    // `structure_reads`.
+// Builds a flat-world `Vanilla` with `generate_structures = true` (villages enabled) and custom
+// loot table `test:vault_village_map` rolling a `minecraft:village_plains` `exploration_map`.
+fn flat_structure_map_vanilla(v: Vanilla) -> Vanilla {
     var regs = v.registries.value.copy()
     let lt_reg = regs.find_reloadable(String("loot_table")) ?? panic("no loot_table registry")
     let map_snbt = "\{pools:[\{rolls:1,entries:[\{type:\"minecraft:item\",name:\"minecraft:filled_map\",modifier:\{type:\"minecraft:exploration_map\",destination:\"minecraft:village_plains\",decoration:\"minecraft:village_plains\",zoom:2,search_radius:50,skip_existing_chunks:1b\}\}]\}]\}"
@@ -346,7 +345,7 @@ fn test_b2_vault_nested_map_release_flushes_structure_reads(v: Vanilla, rsa: Rsa
     world.generate_flat(true)
     world.advancements = some(v_reg.advancements.copy())
     world.recipes = some(v_reg.recipes.copy())
-    let v_struct = Vanilla {
+    return Vanilla {
         registries: v_reg.registries.copy(),
         lang: v_reg.lang.copy(),
         resources: v_reg.resources.copy(),
@@ -356,7 +355,12 @@ fn test_b2_vault_nested_map_release_flushes_structure_reads(v: Vanilla, rsa: Rsa
         configuration: v_reg.configuration.copy(),
         world: world,
     }
+}
 
+// B2 regression: nested `maps_release` inside `vault_cycle_display` must flush `structure_reads`
+// immediately (before the next block entity in `resume_block_entities` runs), even while the outer
+// block-entity `maps_to` loan remains held.
+fn test_b2_vault_nested_map_release_flushes_structure_reads(v_struct: Vanilla, rsa: RsaKey) {
     let (made, c) = one_player(v_struct, rsa, String("cal1846-b2"), String("Tester"))
     var rig = made
     rig.console(String("gamerule spawn_mobs false"))
@@ -397,6 +401,93 @@ fn test_b3_initial_set_accessible_false_bumps_hopper_gen() {
     assert(es.hopper_gen == g1, "B3: redundant set_accessible(k, false) must not bump hopper_gen")
     es.set_accessible(k, true)
     assert(es.hopper_gen == g1 + 1, "B3: set_accessible(k, true) must bump hopper_gen")
+}
+
+// B4 regression: a moving piston breaking an item frame holding a loaded, tracked filled map
+// during `resume_block_entities` (`stopped_for_push` -> `push_lids` -> `Shown.PushBroken` ->
+// `moved_hanging` -> `unframe_map`) must still remove the frame's map marker (D994).
+fn test_b4_piston_breaks_map_frame_removes_marker(v_struct: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v_struct, rsa, String("cal1846-b4"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("tp Tester 2.5 -60 4.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // Roll map 0 via `test:vault_village_map` into Tester's inventory so map 0 is loaded in
+    // `world.maps` and carried by Tester.
+    rig.console(String("loot give Tester loot test:vault_village_map"))
+    rig.tick_n(2)
+    let inv = answer(mut rig, String("data get entity Tester Inventory"))
+    assert(inv.contains("minecraft:map_id") and inv.contains("minecraft:filled_map"), "B4 setup: expected Tester to hold filled map 0: {inv}")
+
+    // Place a wall at (2, -60, 0) and an item_frame on its south face at (2, -60, 1) holding map 0.
+    rig.console(String("setblock 2 -60 0 minecraft:stone"))
+    rig.console(String("summon minecraft:item_frame 2.5 -59.5 1.5 \{Facing:3b,Item:\{id:\"minecraft:filled_map\",count:1,components:\{\"minecraft:map_id\":0\}\}\}"))
+    rig.tick_n(3)
+    let markers_before = rig.server.map_frame_marker_count(0)
+    assert(markers_before == 1, "B4 setup: expected map 0 to track 1 item-frame marker before piston push, got {markers_before}")
+
+    // Piston at (0, -60, 1) facing east pushes stone at (1, -60, 1) into (2, -60, 1), breaking the
+    // item_frame during `push_lids` inside `resume_block_entities`.
+    rig.console(String("setblock 0 -60 1 minecraft:piston[facing=east]"))
+    rig.console(String("setblock 1 -60 1 minecraft:stone"))
+    rig.console(String("setblock 0 -60 2 minecraft:redstone_block"))
+    rig.tick_n(4)
+
+    let frame_left = answer(mut rig, String("execute if entity @e[type=minecraft:item_frame]"))
+    assert(not frame_left.contains("Test passed"), "B4 setup: expected piston push to break item_frame: {frame_left}")
+    let markers_after = rig.server.map_frame_marker_count(0)
+    assert(markers_after == 0, "B4 regression: expected map 0 frame marker to be removed when piston breaks item_frame, got {markers_after}")
+    stopped(mut rig)
+}
+
+// B5 regression: `push_lids` -> `Shown.Destroyed` -> `shown_destroyed` (piston pushing a boat into
+// a lily pad) must NOT strip the outer block-entity map loan, so a subsequent hopper unpacking an
+// exploration-map chest in the SAME `resume_block_entities` pass still resolves the map.
+fn test_b5_piston_shown_destroyed_preserves_outer_map_loan(v_struct: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v_struct, rsa, String("cal1846-b5"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("tp Tester 2.5 -58 6.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // Water channel at y=-60 with a lily pad at (4, -59, 0), oak boat (half-width 0.6875) at
+    // x=3.25 ([2.5625, 3.9375]), and piston at (0, -59, 0) pushing stone at (1, -59, 0) into
+    // (2, -59, 0). On tick T (progress 0.5, stone reaches x=2.5), the boat is untouched and the
+    // lily pad stays intact; on tick T+1 (progress 1.0, stone reaches x=3.0), the boat is shoved
+    // into (4, -59, 0) and breaks the lily pad via `Shown.Destroyed` -> `shown_destroyed`.
+    rig.console(String("setblock 2 -60 0 minecraft:water"))
+    rig.console(String("setblock 3 -60 0 minecraft:water"))
+    rig.console(String("setblock 4 -60 0 minecraft:water"))
+    rig.console(String("setblock 4 -59 0 minecraft:lily_pad"))
+    rig.console(String("summon minecraft:oak_boat 3.25 -59.5 0.5"))
+    rig.console(String("setblock 0 -59 0 minecraft:piston[facing=east]"))
+    rig.console(String("setblock 1 -59 0 minecraft:stone"))
+    rig.tick_n(2)
+
+    // Trigger piston extension on tick T so `moving_piston` ticker is registered first.
+    rig.console(String("setblock 0 -59 1 minecraft:redstone_block"))
+    rig.tick()
+    let lily_still_there = answer(mut rig, String("execute if block 4 -59 0 minecraft:lily_pad"))
+    assert(lily_still_there.contains("Test passed"), "B5 setup: expected lily_pad to still exist after progress=0.5 tick: {lily_still_there}")
+
+    // Register a hopper AFTER `moving_piston` in the ticker list (`TransferCooldown:1` fires on
+    // the very next tick) pulling from a loot chest rolling `test:vault_village_map`. On tick T+1,
+    // `moving_piston` pushes the boat into the lily pad (`shown_destroyed`) and the hopper runs
+    // afterwards in the SAME `resume_block_entities` pass.
+    rig.console(String("setblock 6 -59 0 minecraft:chest\{LootTable:\"test:vault_village_map\",LootTableSeed:77L\}"))
+    rig.console(String("setblock 6 -60 0 minecraft:hopper[facing=down]\{TransferCooldown:1\}"))
+    rig.tick()
+
+    let lily_gone = answer(mut rig, String("execute if block 4 -59 0 minecraft:lily_pad"))
+    assert(not lily_gone.contains("Test passed"), "B5 setup: expected piston-pushed boat to break lily_pad via shown_destroyed: {lily_gone}")
+    let hopper_items = answer(mut rig, String("data get block 6 -60 0 Items"))
+    assert(hopper_items.contains("minecraft:filled_map") and hopper_items.contains("minecraft:map_id"), "B5 regression: expected hopper after shown_destroyed in same pass to resolve exploration map with map_id, got: {hopper_items}")
+    stopped(mut rig)
 }
 
 // Verifies `relend_world()` refreshes `loot_loan.world` on scoreboard and command-storage mutations
