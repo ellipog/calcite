@@ -495,7 +495,8 @@ fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
 // tick, band 1's after naming itself as its attacker. Bands 6 to 8, a horse, a donkey and a llama,
 // attack theirs, kill themselves, then target it. Band 9's horses target the player they find
 // further off, band 10's slime attacks its other, and band 11's wild wolf attacks its other, the
-// tame wolf east of it, which gives no orders.
+// tame wolf east of it, which gives no orders. Band 12's horse targets the player it finds within
+// 3 blocks, so its look stays in its own chunk.
 const PETS: str = #"
 import calcite.abi
 import calcite.{BlockBox, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, REGISTRY_DAMAGE_TYPE, STATUS_OK}
@@ -545,6 +546,11 @@ fn act(ctx: u64, me: EntitySnapshot, generic: u64) -> i32 {
     if band == 11 {
         if me.x > 3.0 { return STATUS_OK }
         return abi.log(ctx, LOG_LEVEL_INFO, "11 {abi.mob_attack(ctx, me.entity, me.entity + 1)}")
+    }
+    if band == 12 {
+        let found = player_near(ctx, me, 3)
+        if found == 0 { return -5 }
+        return abi.log(ctx, LOG_LEVEL_INFO, "12 {abi.mob_set_target(ctx, me.entity, found)}")
     }
     let other = me.entity + 1
     if band == 1 {
@@ -1538,14 +1544,14 @@ fn pets(v: Vanilla, dir: String, plugins: String) {
     }
     let stat = answer(mut rig, String("execute if score Fighter kills matches 1.."))
     let trigger = answer(mut rig, String(#"execute if entity @a[name=Fighter,advancements={test:kill=true}]"#))
-    // Only the horses a plugin claims look up their owners.
-    let lookups = rig.server.horse_owner_lookups(0)
+    // A horse a plugin claims looks up its owner.
+    let found = rig.server.mob_owner_found(0, id_of(ids, "n9"))
     stopped(mut rig)
     let faults = faults_of(notices, "pets")
     assert(faults.is_empty(), "the pets plugin faulted: {faults}")
     died.sort()
     if died != [String("h6"), String("h7"), String("h8"), String("p3"), String("p4"), String("p5"), String("w11")] { note(mut problems, "dead:", "{died}") }
-    if lookups == 0 { note(mut problems, "horses:", "no claimed horse looked up its owner") }
+    if found == none { note(mut problems, "n9", "found no owner") }
     if not orbs.is_empty() { note(mut problems, "orbs:", "{orbs}") }
     if stat.contains("Test passed") { note(mut problems, "Fighter's", "mob kill statistic is set") }
     if trigger.contains("Test passed") { note(mut problems, "trigger:", "Fighter's kill trigger fired") }
@@ -1581,9 +1587,11 @@ fn note(problems: mut List<String>, who: str, what: String) {
 }
 
 // A claim that ends as its type passes to another plugin takes the target it gave along (CAL-1799):
-// the keeper's zombie targets a pig till the keeper fails an `act`, is disabled at the fault limit
-// of 1 and hands the zombie to the rival, and from then on it has none. The plugins come after the
-// zombie, so their claim begins on a zombie that's already there.
+// the keeper's zombies, one in the overworld and one in the nether, target a pig each till the
+// keeper fails an `act`, is disabled at the fault limit of 1 and hands them to the rival, and from
+// the next tick on they have none. The level that ticks after the failed `act` keeps the keeper's
+// claim, with no orders, to the end of that tick, so the rival is called from the next tick only.
+// The plugins come after the zombies, so their claim begins on zombies that are already there.
 fn handed(v: Vanilla, dir: String, plugins: String) {
     let net = Net.new()!
     let server = mob_server(v, Link.live(net), join(dir.copy(), "world-keepers"))
@@ -1593,7 +1601,11 @@ fn handed(v: Vanilla, dir: String, plugins: String) {
         if let Notice.Refused(id, problem) = n { panic("keepers: {id}: {why(problem, Locale.En)}") }
     }
     var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
-    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31"] {
+    let commands = [
+        "gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31",
+        "execute in minecraft:the_nether run forceload add 0 0",
+    ]
+    for c in commands {
         rig.console(String(c))
     }
     for _ in 0..20 {
@@ -1601,47 +1613,136 @@ fn handed(v: Vanilla, dir: String, plugins: String) {
     }
     rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
     rig.console(String(#"summon pig 4.5 -60 2.5 {NoAI:1b,Tags:["pig"]}"#))
-    var zombie = -1
-    var pig = -1
-    for (p, _, _, _, _) in rig.server.entity_turns(0) {
-        if p.tags.is_empty() { continue }
-        if p.tags[0] == "zombie" { zombie = p.id }
-        if p.tags[0] == "pig" { pig = p.id }
+    rig.console(String(#"execute in minecraft:the_nether run summon zombie 2.5 128 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
+    rig.console(String(#"execute in minecraft:the_nether run summon pig 4.5 128 2.5 {NoAI:1b,Tags:["pig"]}"#))
+    var zombies = [-1, -1]
+    var pigs = [-1, -1]
+    for d in 0usize..2 {
+        for (p, _, _, _, _) in rig.server.entity_turns(d) {
+            if p.tags.is_empty() { continue }
+            if p.tags[0] == "zombie" { zombies[d] = p.id }
+            if p.tags[0] == "pig" { pigs[d] = p.id }
+        }
+        assert(zombies[d] >= 0 and pigs[d] == zombies[d] + 1, "level {d}'s zombie is {zombies[d]} and its pig {pigs[d]}, not the next")
     }
-    assert(zombie >= 0 and pig == zombie + 1, "the zombie is {zombie} and the pig {pig}, not the next")
     rig.tick()
     rig.server.install_plugins(host)
     var kept = 0
     var handed_at: i32? = none
+    // The rival's calls, its `on_load` among them, by the end of the tick before.
+    var rival_calls = 0u64
+    var early = 0u64
+    var handed_calls = 0u64
     for tick in 1..41 {
         rig.tick()
-        let target = rig.server.mob_target(0, zombie)
+        let target = rig.server.mob_target(0, zombies[0])
+        let below = rig.server.mob_target(1, zombies[1])
         if let at = handed_at {
-            assert(target == none, "the zombie kept {target} as its target at tick {tick}, its type handed over at {at}")
-        } else if target == some(pig) {
+            assert(target == none and below == none, "the zombies kept {target} and {below} as their targets at tick {tick}, their type handed over at {at}")
+        } else if target == some(pigs[0]) and below == some(pigs[1]) {
             kept += 1
         }
         let d = mut rig.server.driver else panic("no plugins")
+        var calls = rival_calls
+        for p in d.host.plugins {
+            if p.manifest.id == "rival" { calls = p.guard.calls }
+        }
         let taken = d.host.take_notices()
         for n in taken {
             if let Notice.Faulted(f) = n {
-                if f.plugin == "keeper" and f.disabled { handed_at = some(tick) }
+                if f.plugin == "keeper" and f.disabled {
+                    handed_at = some(tick)
+                    early = calls - rival_calls
+                    handed_calls = calls
+                }
             }
         }
+        rival_calls = calls
         notices.extend(taken)
     }
     stopped(mut rig)
-    assert(kept >= 5 and handed_at != none, "the zombie targeted the pig for {kept} ticks, its type handed over at {handed_at}")
+    assert(kept >= 4 and handed_at != none, "the zombies targeted their pigs for {kept} ticks, their type handed over at {handed_at}")
+    assert(rival_calls > handed_calls, "the rival was never called after the handover, {rival_calls} calls in all")
+    assert(early == 0, "the rival was called {early} times in the tick the keeper was disabled, {handed_at}")
     let faults = faults_of(notices, "keeper")
     assert(faults == [String("mob_ai.act returned -1 (bad_argument)")], "the keeper's faults: {faults}")
     let others = faults_of(notices, "rival")
     assert(others.is_empty(), "the rival faulted: {others}")
 }
 
+// A claim that begins on a split level reaches its horses' owners in other dimensions from its
+// first tick (CAL-1799): with the overworld's chunks far apart, so its entities tick in regions of
+// their own, the pets plugin comes after a horse whose owner is a pig in the nether, and from the
+// first tick on the horse takes Fighter, beside it, as its target, as its owner may harm them.
+fn far_owner(v: Vanilla, dir: String, plugins: String) {
+    let net = Net.new()!
+    let server = mob_server(v, Link.live(net), join(dir.copy(), "world-far-owner"))
+    let port = server.listen("127.0.0.1", 0)!
+    var host = mob_host(dir, join(plugins, "pets"), "far-owner", 5000, 1000, false, false)
+    var notices = host.take_notices()
+    for n in notices {
+        if let Notice.Refused(id, problem) = n { panic("far owner: {id}: {why(problem, Locale.En)}") }
+    }
+    host.bind_registries(v.registries.copy())
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let commands = [
+        "gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "difficulty normal",
+        "forceload add 0 96 15 111", "forceload add 4096 4096", "execute in minecraft:the_nether run forceload add 0 0",
+    ]
+    for c in commands {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    let c = rig.join(String("Fighter"))
+    let fighter = rig.clients[c].id
+    rig.console(String("gamemode survival Fighter"))
+    rig.console(String("tp Fighter 8.5 -60 102.5"))
+    let summons = [
+        #"execute in minecraft:the_nether run summon pig 4.5 128 2.5 {NoAI:1b,UUID:[I;5,6,7,8],Tags:["owner"]}"#,
+        #"summon horse 8.5 -60 100.5 {Tame:1b,Owner:[I;5,6,7,8],Tags:["horse"]}"#,
+        #"summon pig 4096.5 -60 4096.5 {NoAI:1b,Tags:["far"]}"#,
+    ]
+    for s in summons {
+        rig.console(String(s))
+    }
+    var horse = -1
+    var far = -1
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.is_empty() { continue }
+        if p.tags[0] == "horse" { horse = p.id }
+        if p.tags[0] == "far" { far = p.id }
+    }
+    assert(horse >= 0 and far >= 0, "the horse is {horse} and the far pig {far}")
+    rig.tick()
+    let near = rig.server.entity_region(0, horse)
+    let away = rig.server.entity_region(0, far)
+    assert(near != none and away != none and near != away, "the overworld isn't split: the horse is in {near} and the far pig in {away}")
+    rig.server.install_plugins(host)
+    var lines = List<(i32, String)>()
+    var problems = List<String>()
+    for tick in 1..21 {
+        rig.tick()
+        heard(mut rig, "pets", tick, mut lines, mut notices)
+        let target = rig.server.mob_target(0, horse)
+        if target != some(fighter) { note(mut problems, "the horse", "had {target} as its target at tick {tick}, not Fighter, {fighter}") }
+    }
+    stopped(mut rig)
+    let faults = faults_of(notices, "pets")
+    assert(faults.is_empty(), "the pets plugin faulted: {faults}")
+    let got = band_lines(lines, "12")
+    if got.len() != 20 { note(mut problems, "band 12", "acted {got.len()} times") }
+    for line in got {
+        if not line.ends_with(" 0") { note(mut problems, "band 12", "ordered {line}") }
+    }
+    assert(problems.is_empty(), "the far owner: {problems}")
+}
+
 // A tame wolf whose type no plugin claims answers to its owner for its kills, as on a server with
 // none (CAL-1799): with only the zombie and husk claimed, Fighter's wolf, hurt by a pig with 1
 // health, kills it, which drops experience orbs and gives Fighter a mob kill and the kill trigger.
-// Fighter's horse, which no plugin claims either, never looks up its owner.
+// A horse no plugin claims either, whose owner is a pig beside it, never looks its owner up.
 fn loyal(v: Vanilla, dir: String, plugins: String) {
     let checked = with_criteria(v, [("kill", #"{criteria:{kill:{trigger:"minecraft:player_killed_entity"}},requirements:[["kill"]]}"#)])
     let net = Net.new()!
@@ -1675,18 +1776,21 @@ fn loyal(v: Vanilla, dir: String, plugins: String) {
     // Under the 10 blocks from its wolf at which it follows them, and more than 8 from the pig.
     rig.console(String("tp Fighter 0.5 -60 2.5"))
     let owner = player_owner("Fighter")
-    rig.console(String(#"summon wolf 2.5 -60 10.5 {Owner:@OWNER@,Tags:["wolf"]}"#).replace("@OWNER@", owner.copy()))
+    rig.console(String(#"summon wolf 2.5 -60 10.5 {Owner:@OWNER@,Tags:["wolf"]}"#).replace("@OWNER@", owner))
     rig.console(String(#"summon pig 3.75 -60 10.5 {NoAI:1b,Health:1.0f,Tags:["pig"]}"#))
-    // A horse no plugin claims, with its owner online, looks up no owner.
-    rig.console(String(#"summon horse 10.5 -60 24.5 {Tame:1b,Owner:@OWNER@,Tags:["horse"]}"#).replace("@OWNER@", owner))
+    // A horse no plugin claims, whose owner is a pig beside it, which it would find if it looked.
+    rig.console(String(#"summon pig 14.5 -60 24.5 {NoAI:1b,UUID:[I;9,10,11,12],Tags:["owner"]}"#))
+    rig.console(String(#"summon horse 10.5 -60 24.5 {Tame:1b,Owner:[I;9,10,11,12],Tags:["horse"]}"#))
     var wolf = -1
     var pig = -1
+    var horse = -1
     for (p, _, _, _, _) in rig.server.entity_turns(0) {
         if p.tags.is_empty() { continue }
         if p.tags[0] == "wolf" { wolf = p.id }
         if p.tags[0] == "pig" { pig = p.id }
+        if p.tags[0] == "horse" { horse = p.id }
     }
-    assert(wolf >= 0 and pig >= 0, "the wolf is {wolf} and the pig {pig}")
+    assert(wolf >= 0 and pig >= 0 and horse >= 0, "the wolf is {wolf}, the pig {pig} and the horse {horse}")
     // What it takes up as it's hurt, `HurtByTargetGoal`, which takes no hurt at its tick count of 0,
     // the goal's first timestamp, so not before it has ticked.
     for _ in 0..2 {
@@ -1696,8 +1800,12 @@ fn loyal(v: Vanilla, dir: String, plugins: String) {
     var died: i32? = none
     var took: i32? = none
     var orbs = 0
+    var looked: (i32, i32)? = none
     for tick in 1..61 {
         rig.tick()
+        if looked == none {
+            if let found = rig.server.mob_owner_found(0, horse) { looked = some((tick, found)) }
+        }
         if took == none and rig.server.mob_target(0, wolf) == some(pig) { took = some(tick) }
         if died == none {
             let dying = if let (_, health, _, _) = rig.server.living_turn(0, pig) { health <= 0.0f32 } else { true }
@@ -1709,10 +1817,9 @@ fn loyal(v: Vanilla, dir: String, plugins: String) {
     }
     let stat = answer(mut rig, String("execute if score Fighter kills matches 1.."))
     let trigger = answer(mut rig, String(#"execute if entity @a[name=Fighter,advancements={test:kill=true}]"#))
-    let lookups = rig.server.horse_owner_lookups(0)
     stopped(mut rig)
     var problems = List<String>()
-    if lookups != 0 { problems.push("the unclaimed horse looked up its owner {lookups} times") }
+    if let (tick, found) = looked { problems.push("the unclaimed horse looked up its owner, {found}, at tick {tick}") }
     if died == none { problems.push("the pig never died, the wolf took it as its target at tick {took}, the damage command said {replied}") }
     if orbs == 0 { problems.push(String("no experience orb dropped")) }
     if not stat.contains("Test passed") { problems.push(String("Fighter has no mob kill")) }
@@ -1804,6 +1911,7 @@ fn exercise(root: String) {
     pets(v, dir.copy(), plugins.copy())
     loyal(v, dir.copy(), plugins.copy())
     handed(v, dir.copy(), plugins.copy())
+    far_owner(v, dir.copy(), plugins.copy())
     // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so
     // the parent removes `dir` with the rest.
     clocks(v, dir, plugins)

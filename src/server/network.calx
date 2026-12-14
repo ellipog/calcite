@@ -10986,6 +10986,9 @@ impl WholeTick for Network {
     fn world_phase(mut self, now: u64) {
         self.player_callbacks(PluginPhase.World)
         self.observe_hands()
+        // The types plugins' `mob_ai` claims this tick, set for every level before any ticks
+        // (CAL-1799).
+        self.set_mob_claims()
         for d in self.all_levels() {
             // The thread's panic context names the level, as `tickChildren` fills a crash
             // report's `Affected level` (CAL-1044).
@@ -18037,12 +18040,15 @@ impl Network {
         return es.list.mob(id).target_unchecked()
     }
 
-    /// For tests: how many times a horse of the level `d` looked up its owner for its plugin's
-    /// orders, `Entities.horse_owner_lookups` (CAL-1799).
-    pub fn horse_owner_lookups(self, d: usize) -> usize {
-        if d >= self.entities.len() { return 0 }
-        let es = self.entities[d] else return 0
-        return es.list.horse_owner_lookups
+    /// For tests: the ID of the owner the mob `id` of the level `d` found as its last turn began,
+    /// where it looked one up and isn't with them among the level's players, `Mob.owner_found`
+    /// (CAL-1799).
+    pub fn mob_owner_found(self, d: usize, id: i32) -> i32? {
+        if d >= self.entities.len() { return none }
+        let es = self.entities[d] else return none
+        if not es.list.is_mob(id) { return none }
+        let found = es.list.mob(id).owner_found else return none
+        return some(found.value.id)
     }
 
     /// For tests: whether the mob `id` of the level `d` has the effect `name`, as `effect_id`
@@ -19908,36 +19914,50 @@ impl Network {
         return result
     }
 
+    // Tells every level's entities which types plugins' `mob_ai` claims from now, each with its
+    // claim's handle, before any level ticks (CAL-1568, CAL-1799). So a claim begins, ends or
+    // passes to another plugin only between ticks, and all a level reads of its mobs in a tick,
+    // its split regions' cut, the owners its horses have in other dimensions and what its mobs
+    // sense, sees the same claims. A mob whose type's claim ended lets go of the target its plugin
+    // gave it. With no claim, it only clears what an earlier tick claimed.
+    fn set_mob_claims(mut self) {
+        var claimed = List<(i32, u64)>()
+        if let driver = self.driver {
+            if driver.host.has_mob_ai() {
+                for (target, _, handle) in driver.host.mob_ai_claims() {
+                    let s = species_named(target) else continue
+                    claimed.push((s, handle.raw))
+                }
+            }
+        }
+        for d in 0..self.entities.len() {
+            if self.entities[d] == none { continue }
+            if claimed.is_empty() and self.entities[d]!.list.mob_claims.is_empty() { continue }
+            var es = self.take_entities(d)
+            es.list.claim_mobs(claimed.copy())
+            self.put_entities(d, es)
+        }
+    }
+
     // Runs `sense` for each mob of the level `d` a plugin's `mob_ai` claims, in tick order, before
-    // anything there moves, and tells its entities which types are claimed this tick (CAL-1568).
-    // With no claim, it only clears what an earlier tick claimed. A mob whose type's claim ended
-    // lets go of the target its plugin gave it (CAL-1799).
+    // anything there moves (CAL-1568), by the claims the level holds this tick, `set_mob_claims`:
+    // one whose plugin was disabled since keeps it, with no orders, and one that began or passed
+    // on since waits for the next tick (CAL-1799).
     fn sense_mobs(mut self, d: usize) {
         if d >= self.entities.len() or self.entities[d] == none { return }
+        if self.entities[d]!.list.mob_claims.is_empty() { return }
         var claims = List<(String, usize, AbiHandle)>()
         if let driver = self.driver {
             if driver.host.has_mob_ai() { claims = driver.host.mob_ai_claims() }
         }
-        if claims.is_empty() {
-            if not self.entities[d]!.list.mob_claims.is_empty() {
-                var cleared = self.take_entities(d)
-                cleared.list.claim_mobs(List<(i32, u64)>())
-                self.put_entities(d, cleared)
-            }
-            return
-        }
         var species = Map<i32, (usize, u64)>()
-        var claimed = List<(i32, u64)>()
         for (target, i, handle) in claims {
             let s = species_named(target) else continue
-            species.insert(s, (i, handle.raw))
-            claimed.push((s, handle.raw))
+            if self.entities[d]!.list.holds_claim(s, handle.raw) { species.insert(s, (i, handle.raw)) }
         }
-        var es = self.take_entities(d)
-        es.list.claim_mobs(claimed)
-        let sights = es.list.mob_sights()
-        let frozen = es.list.frozen
-        self.put_entities(d, es)
+        if species.is_empty() { return }
+        let sights = self.entities[d]!.list.mob_sights()
+        let frozen = self.entities[d]!.list.frozen
         // The mobs a claim covers that think this tick. With none, there's no call to bind, so no
         // services to publish, directory to build or profiles to copy.
         var sensing = List<usize>()

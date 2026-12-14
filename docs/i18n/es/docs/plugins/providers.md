@@ -105,7 +105,7 @@ En cada tick el proveedor recibe dos llamadas por cada mob que reclama:
 - `sense`, op 0, antes de que se mueva ninguna entidad, con el `EntitySnapshot` del mob. Solo lee: los mobs que ve están como estaban cuando empezaron las llamadas `sense` del tick, y las funciones que cambian algo devuelven `wrong_phase`. Lo que devuelve, hasta 4 KiB, se pasa a `act`.
 - `act`, op 1, al comienzo del turno del propio mob, con su snapshot tal como está entonces, seguido de lo que devolvió `sense`. Sus órdenes, abajo, solo se aplican si la llamada tiene éxito, y solo cuenta la última de cada tipo, así que un `mob_stop` seguido de un `mob_navigate` en un mismo `act` cuenta como el `mob_navigate`.
 
-Un mob cuyo `sense` falla, se omite o devuelve más de 4 KiB, o que muere después, no recibe `act` en ese tick. En ambas llamadas `entity_snapshot` y `entities_in_box` leen mobs, y `random_u64` saca valores de un flujo propio del plugin, aparte de los aleatorios de vanilla, así que una grabación se reproduce igual. `[mob_ai]` en `plugins/overrides.toml` fija un tipo a un plugin, como `"minecraft:zombie" = "homing"`. Cuando se desactiva el plugin en uso, la siguiente reclamación se queda con el tipo, o sus mobs vuelven a sus metas.
+Un mob cuyo `sense` falla, se omite o devuelve más de 4 KiB, o que muere después, no recibe `act` en ese tick. En ambas llamadas `entity_snapshot` y `entities_in_box` leen mobs, y `random_u64` saca valores de un flujo propio del plugin, aparte de los aleatorios de vanilla, así que una grabación se reproduce igual. `[mob_ai]` en `plugins/overrides.toml` fija un tipo a un plugin, como `"minecraft:zombie" = "homing"`. Las reclamaciones solo cambian entre ticks: cuando se desactiva el plugin en uso, sus mobs siguen reclamados por él, sin órdenes, hasta el siguiente tick, y entonces la siguiente reclamación se queda con el tipo, o vuelven a sus metas.
 
 Las órdenes, todas sobre el propio mob:
 
@@ -122,7 +122,7 @@ Las órdenes, todas sobre el propio mob:
 
 Las órdenes que se aplican al volver la llamada van en el orden de sus últimas llamadas, y cuando una mata al mob, ninguna de sus otras órdenes se aplica. Un objetivo o atacante es un mob o jugador de la región: uno de otra región da `out_of_region`, uno que ya no está da `stale_handle`, y el propio mob como objetivo da `bad_argument`. A ningún jugador se le atribuye el daño de un plugin ni un golpe que ordene: un atacante que sea un jugador, o un animal domesticado o caballo con dueño, da `bad_argument`, y un lobo domesticado cuyo tipo reclama un plugin no le da nada a su dueño por lo que cause. Un mob al que un jugador hirió en los últimos 100 ticks sigue contando como muerte de ese jugador, como con `/damage` en vanilla.
 
-Cuando ningún plugin reclama ya un tipo, u otro plugin se queda con él, sus mobs sueltan el objetivo que el plugin les dio. Los efectos que dio un plugin persisten, como los deja `/effect give`.
+Cuando ningún plugin reclama ya un tipo, u otro plugin se queda con él, sus mobs sueltan el objetivo que el plugin les dio al empezar el siguiente tick; hasta entonces, un plugin desactivado durante el tick conserva su reclamación, sin órdenes. Los efectos que dio un plugin persisten, como los deja `/effect give`.
 
 ## Proveedores {#providers}
 

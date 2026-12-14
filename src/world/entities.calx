@@ -847,9 +847,6 @@ pub struct Entities {
     pub sole_turn: bool = false
     pub commanding: bool = false
     pub dependency_rows: usize = 0
-    /// How many times a horse here looked up its owner for its plugin's orders, which only a horse
-    /// whose type a plugin's `mob_ai` claims does (CAL-1799), for tests.
-    pub horse_owner_lookups: usize = 0
     // Projectile callbacks run after close_cut. Keep just their remote cause
     // frozen for nested damage, loot and game-event queries.
     shot_cause: usize? = none
@@ -974,10 +971,9 @@ pub struct Entities {
     pub frozen: bool = false
     /// The species whose AI a plugin's `mob_ai` replaces this tick, none mostly. Their mobs tick
     /// on the server's thread, where its `act` runs as each turn begins, and follow its orders in
-    /// place of their goals. Set by the server before each tick (CAL-1568). With each, the handle
-    /// of the claim, which another plugin taking the type over changes (CAL-1799).
-    pub mob_claims: List<i32> = List<i32>()
-    claim_handles: List<u64> = List<u64>()
+    /// place of their goals. Set by the server before each tick (CAL-1568). Each with the handle
+    /// of its claim, which another plugin taking the type over changes (CAL-1799).
+    pub mob_claims: Map<i32, u64> = Map<i32, u64>()
     /// With `--crash-test entity=NAME`, the custom name of an entity that panics as its tick
     /// begins, for the crash rig (CAL-1045).
     pub crash_test: String? = none
@@ -3810,32 +3806,32 @@ impl Entities {
         self.stores[self.home[i]].rows[self.offset[i]] = some(taken)
     }
 
-    /// Sets the species plugins' `mob_ai` claim this tick, `claims`, each with its claim's handle.
-    /// Each mob of a species claimed before and not now, or now by another claim, lets go of the
-    /// target its plugin gave it (CAL-1799). Each mob of a species whose claim began or ended is
-    /// marked claimed or not, `ai_claimed`, so it's right from now, before the mob's next turn.
+    /// Sets the species plugins' `mob_ai` claim from now, `claims`, each with its claim's handle,
+    /// between ticks (CAL-1799). Each mob of a species claimed before and not now, or now by
+    /// another claim, lets go of the target its plugin gave it. Each mob of a species whose claim
+    /// began, ended or passed on is marked claimed or not, `ai_claimed`, so it's right before the
+    /// tick reads anything of it.
     pub fn claim_mobs(mut self, claims: List<(i32, u64)>) {
-        var ended = List<i32>()
-        var changed = List<i32>()
-        for k in 0..self.mob_claims.len() {
-            let kept = claims.contains((self.mob_claims[k], self.claim_handles[k]))
-            if not kept {
-                ended.push(self.mob_claims[k])
-                changed.push(self.mob_claims[k])
-            }
-        }
-        for (s, _) in claims {
-            if not self.mob_claims.contains(s) { changed.push(s) }
-        }
-        self.mob_claims.clear()
-        self.claim_handles.clear()
+        var same = claims.len() == self.mob_claims.len()
         for (s, handle) in claims {
-            self.mob_claims.push(s)
-            self.claim_handles.push(handle)
+            if self.mob_claims.get(s) != some(handle) { same = false }
         }
-        if changed.is_empty() {
+        if same {
             return
         }
+        var next = Map<i32, u64>()
+        for (s, handle) in claims {
+            next.insert(s, handle)
+        }
+        // Each species whose claim changed, and whether its claim ended or passed on.
+        var changed = Map<i32, bool>()
+        for (s, handle) in self.mob_claims {
+            if next.get(s) != some(handle) { changed.insert(s, true) }
+        }
+        for (s, _) in next {
+            if not self.mob_claims.contains(s) { changed.insert(s, false) }
+        }
+        self.mob_claims = next
         var ids = List<i32>()
         for row in 0..self.home.len() {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
@@ -3845,13 +3841,19 @@ impl Entities {
         for id in ids {
             if let lent = self.lend_mob(id) {
                 var m = lent
-                if ended.contains(m.species) {
+                if changed.get(m.species) == some(true) {
                     m.unclaim()
                 }
                 m.ai_claimed = self.mob_claims.contains(m.species)
                 self.give_back_mob(m)
             }
         }
+    }
+
+    /// Whether the claim of `handle` on the species `s` is the one the level holds this tick
+    /// (CAL-1799).
+    pub fn holds_claim(self, s: i32, handle: u64) -> bool {
+        return self.mob_claims.get(s) == some(handle)
     }
 
     /// Whether `id` is a mob of a species a plugin's `mob_ai` claims this tick (CAL-1568).
@@ -17388,13 +17390,10 @@ impl Entities {
     // goals and its sitting read of them; else the player or living entity of it in another
     // level, `away`. A horse's the same way, `OwnableEntity.getOwner`, where a plugin's `mob_ai`
     // claims its type, whose orders ask what it wants (CAL-1799); nothing else reads it, so a
-    // horse no plugin claims looks up no one, and only the others count in `horse_owner_lookups`.
-    fn owner_found_for(mut self, a: Mob, players: List<Follower>) -> Follower? {
-        if a.equine() {
-            if not a.ai_claimed {
-                return none
-            }
-            self.horse_owner_lookups += 1
+    // horse no plugin claims reads its flag and looks up no one.
+    fn owner_found_for(self, a: Mob, players: List<Follower>) -> Follower? {
+        if a.equine() and not a.ai_claimed {
+            return none
         }
         let u = a.pet_owner() else return none
         for p in players {
