@@ -95,7 +95,7 @@ OS やハードウェア情報、プレイヤー数・名前、ワールド名�
 Calcite では同一 Minecraft バージョン内の更新と、新しい Minecraft バージョンへのアップグレードを明確に分けています。
 
 - `update` は現在の Minecraft バージョン向け最新ビルドを取得し、`https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` で SHA-256 チェックサムを直接検証したうえで、現行バイナリとその隣の Wasmtime ライブラリを `calcite.prev` と `libwasmtime.so.prev`（`wasmtime.dll.prev`、`libwasmtime.dylib.prev`）として退避し、新しいものへ一緒に差し替えてプレイヤーを切断せずにホットリスタートします（Linux / macOS 対応。Windows は実行中の `.exe` をリネームしてクリーン再起動します）。26.3 のビルドのように Wasmtime ライブラリを含まないビルドでは、サーバーの隣のライブラリはそのままです。確認のみは `update check`、タグ指定は `update <tag>`、以前のバイナリとライブラリに戻すには `update rollback` を使います。直近のプラグイン更新がロールバックポイントを残している場合、`update rollback` は再起動時に `plugins/` と `plugins-data/` も元に戻します（[アップグレードとロールバックでのプラグイン](../hosting.md#plugins-across-upgrades-and-rollbacks) を参照）。`update --plugins` はまだ利用できず、Calcite 本体だけを更新してその旨を表示します。
-- `upgrade`（または `upgrade <version>`）はより新しい Minecraft バージョンへアップグレードします（ダウングレードは拒否されます）。バックアップやダウンロードの前に、`plugins/` 内の各プラグインを対象バージョンと照合します。照合するのは `api_version` のプラグイン API メジャーバージョン、固定された `mc_version`、固定された `protocol` 番号です。対応しないプラグインとその理由を一覧し、対象のプラグイン API バージョンやプロトコルが不明で確認できないプラグインは別の行に出して、中止します。`releases.json` はまだプロトコルを提供しないため、`protocol` を固定したプラグインがあると必ず中止されます。`upgrade <version> --force` で強制的に続行できます。`--no-plugins` では確認は省略されません。既定でワールドフォルダを `backups/pre-upgrade-<from>-<timestamp>/` へ、プラグインがある場合は `plugins/` と `plugins-data/` を `backups/pre-upgrade-<from>-<timestamp>-plugins/` へバックアップし（`--no-backup` で両方を省略）、プレイヤーに新バージョン案内を出して切断したあと、新バイナリを起動します。プラグインの更新はまだアップグレードに含まれません。利用可能な新バージョン一覧は `upgrade check` で確認できます。
+- `upgrade`（または `upgrade <version>`）はより新しい Minecraft バージョンへアップグレードします（ダウングレードは拒否されます）。バックアップやダウンロードの前に、`plugins/` 内の各プラグインを対象バージョンと照合します。照合するのは `api_version` のプラグイン API メジャーバージョン、固定された `mc_version`、固定された `protocol` 番号です。対応しないプラグインとその理由を一覧し、対象のプラグイン API バージョンやプロトコルが不明で確認できないプラグインは別の行に出して、中止します。`releases.json` がプロトコルを提供する前のリリースにはプロトコルがないため、そのようなリリースへは `protocol` を固定したプラグインがあると必ず中止されます。`upgrade <version> --force` で強制的に続行できます。`--no-plugins` では確認は省略されません。既定でワールドフォルダを `backups/pre-upgrade-<from>-<timestamp>/` へ、プラグインがある場合は `plugins/` と `plugins-data/` を `backups/pre-upgrade-<from>-<timestamp>-plugins/` へバックアップし（`--no-backup` で両方を省略）、プレイヤーに新バージョン案内を出して切断したあと、新バイナリを起動します。プラグインの更新はまだアップグレードに含まれません。利用可能な新バージョン一覧は `upgrade check` で確認できます。
 
 リリース一覧の取得には `https://calcitemc.com/api/releases.json` を使うため共有ホスティングの IP でも GitHub API のレート制限を避けられ、アーカイブとチェックサム本体は GitHub Releases から直接取得します。`calcite.properties` で `auto-update=off|check|apply`（既定 `check`）、`auto-update-when=anytime|empty`、`auto-upgrade=false` を設定できます。
 
@@ -129,6 +129,8 @@ deny = ["files"]
 tick-budget-ms = 20
 heap-mb = 512
 ```
+
+サービスをエクスポートするプラグインはほかのプラグインの呼び出しの中で実行され、どのプラグインからも呼び出せます。サービスへの各呼び出しは、サービスのティック予算と、呼び出し元の残りから 1 ms を引いたもののうち小さいほうの上限で止められ、呼び出し元が払うのは最大でもその分です。上限を 2 ms (Windows の WebAssembly のサービスでは 18 ms) より多く過ぎて終わったサービスは、呼び出し元ではなくサービスの障害になります。ただしティックはサービスが止まるまで待ちます。WebAssembly のサービスは上限を過ぎておよそ 1 ms 以内、システムのタイマーが 15.6 ms 刻みで進む Windows では 16 ms 以内に止められ、ネイティブのサービスは燃料が尽きたときに止められるため、燃料に対してコードの実行が遅いほど遅れて止まります。スリープするネイティブのサービスのように、上限をさらに過ぎて障害を起こすサービスは、そのたびにティックをより長く止めます。これはサービスの障害でそのプラグインが無効になるまで続き、既定値では 1 分に 5 回で無効になります。
 
 ビルド済みのネイティブライブラリは、開くだけで Calcite が検査する前にコードが実行されることがあります。単体でも `.calcite` バンドル内でも、バイナリを信頼できる場合に限り、プラグイン ID を `trusted-plugins` に追加してください。マニフェストの ID を使います。マニフェストのない単体ライブラリでは、読み込み拒否のメッセージに表示される ID を使います。信頼したプラグインには、要求した権限のうち `session_op` 以外がすべて付与されます。`session_op` は `plugins/capabilities.toml` で明示的に付与する必要があります。
 

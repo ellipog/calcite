@@ -1,0 +1,203 @@
+/// Who owns a plugin ID in the directory, and the signed records that hand an ID to another
+/// publisher (CAL-1870).
+///
+/// A publisher is a sign-in account: its provider and its numeric account ID there, never a
+/// login, which can be renamed and reused. An ID's first approval makes the account that
+/// uploaded it the owner. After that the owner changes only by a hand-over record, a document
+/// the online key signs as the `handover` type:
+///
+///     {"schema_version": 1, "id": "homes", "sequence": 1,
+///      "from": {"provider": "github", "account": "583231"},
+///      "to": {"provider": "github", "account": "9919"},
+///      "at": 1765000000, "signature": {...}}
+///
+/// `sequence` counts the ID's hand-overs from 1, so the records verify in order from the first
+/// owner, and `at` is when the store recorded it, in Unix seconds. A hand-over an admin makes
+/// without the owner, for a lost or taken-over account or an ID taken in bad faith, also has a
+/// `forced` member naming why: `account_lost`, `account_compromised` or `bad_faith`.
+module plugin.directory_handover
+
+import plugin.directory_canonical.{SAFE_INTEGER}
+import plugin.directory_sign.{Context, DocType, KeySet, check_signature}
+import plugin.manifest.{id_problem}
+import std.json.{Json}
+
+/// The one sign-in provider in 1.0.
+pub const GITHUB: str = "github"
+
+/// The most digits an account ID has.
+pub const ACCOUNT_MAX: usize = 20
+
+/// A publisher: the sign-in provider and the account's numeric ID there, in decimal.
+pub struct Owner {
+    pub provider: String
+    pub account: String
+}
+
+impl Owner {
+    /// Why it can't name a publisher, or none: the provider is `github` and the account is 1 to
+    /// `ACCOUNT_MAX` ASCII digits without a leading zero.
+    pub fn problem(self) -> String? {
+        if self.provider != GITHUB {
+            return some(String("an owner's provider isn't `github`"))
+        }
+        let b = self.account.to_bytes()
+        if b.is_empty() or b.len() > ACCOUNT_MAX or b[0] == 0x30 {
+            return some(String("an owner's account isn't 1 to 20 digits without a leading zero"))
+        }
+        for c in b {
+            if c < 0x30 or c > 0x39 {
+                return some(String("an owner's account isn't 1 to 20 digits without a leading zero"))
+            }
+        }
+        return none
+    }
+}
+
+/// Why an admin moved an ID without its owner.
+pub enum ForcedReason {
+    /// The owner's account was deleted or can't sign in.
+    AccountLost
+    /// Someone else took over the owner's account.
+    AccountCompromised
+    /// The ID was taken in bad faith, such as another project's name.
+    BadFaith
+}
+
+impl ForcedReason {
+    /// Its `forced` member.
+    pub fn name(self) -> str {
+        return match self {
+            ForcedReason.AccountLost => "account_lost",
+            ForcedReason.AccountCompromised => "account_compromised",
+            ForcedReason.BadFaith => "bad_faith",
+        }
+    }
+}
+
+/// The reason a `forced` member names, or none.
+pub fn forced_reason(name: String) -> ForcedReason? {
+    return match name {
+        "account_lost" => some(ForcedReason.AccountLost),
+        "account_compromised" => some(ForcedReason.AccountCompromised),
+        "bad_faith" => some(ForcedReason.BadFaith),
+        _ => none,
+    }
+}
+
+/// One hand-over of a plugin ID.
+pub struct Handover {
+    pub id: String
+    /// 1 for the ID's first hand-over, then one more each time.
+    pub sequence: i64
+    pub from: Owner
+    pub to: Owner
+    /// When the store recorded it, in Unix seconds.
+    pub at: i64
+    /// Why an admin made it, or none for one the owner made.
+    pub forced: ForcedReason? = none
+}
+
+/// `h` as an unsigned hand-over document, for `sign` with `DocType.Handover`. Fails when it
+/// couldn't be read back: a bad ID, owner, sequence or time, or the same owner on both sides.
+pub fn handover_document(h: Handover) -> Json ! String {
+    try well_formed(h)
+    var doc = LinkedMap<String, Json>()
+    doc.insert(String("schema_version"), Json.Int(1))
+    doc.insert(String("id"), Json.Str(h.id.copy()))
+    doc.insert(String("sequence"), Json.Int(h.sequence))
+    doc.insert(String("from"), owner_json(h.from))
+    doc.insert(String("to"), owner_json(h.to))
+    doc.insert(String("at"), Json.Int(h.at))
+    if let reason = h.forced {
+        doc.insert(String("forced"), Json.Str(String(reason.name())))
+    }
+    return Json.Object(doc)
+}
+
+/// The hand-over `doc` records, once its signature holds for the `handover` type and
+/// `directory` under `keys` at `now`, and it has exactly the members the module names.
+pub fn read_handover(doc: Json, keys: KeySet, directory: String, now: i64) -> Handover ! String {
+    if let err(p) = check_signature(doc, keys, Context { doc: DocType.Handover, directory: directory.copy() }, now) {
+        fail "the hand-over record's signature isn't trusted: {p.describe()}"
+    }
+    let Json.Object(members) = doc else fail "a hand-over record is an object"
+    var expected: usize = 7
+    for name in ["schema_version", "id", "sequence", "from", "to", "at", "signature"] {
+        if not members.contains(name) {
+            fail "the hand-over record has no `{name}`"
+        }
+    }
+    var forced: ForcedReason? = none
+    if let value = members.find("forced") {
+        expected += 1
+        let Json.Str(name) = value else fail "the hand-over record's `forced` isn't a string"
+        let reason = forced_reason(name.copy()) else {
+            fail "the hand-over record's `forced` isn't account_lost, account_compromised or bad_faith"
+        }
+        forced = some(reason)
+    }
+    if members.len() != expected {
+        fail "the hand-over record has members other than schema_version, id, sequence, from, to, at, forced and signature"
+    }
+    if members["schema_version"] != Json.Int(1) {
+        fail "the hand-over record isn't schema version 1"
+    }
+    let Json.Str(id) = members["id"] else fail "the hand-over record's `id` isn't a string"
+    let sequence = integer(members["sequence"]) else fail "the hand-over record's `sequence` isn't a positive integer"
+    let at = integer(members["at"]) else fail "the hand-over record's `at` isn't a positive integer"
+    let from = try owner_of(members["from"], "from")
+    let to = try owner_of(members["to"], "to")
+    let h = Handover { id: id.copy(), sequence: sequence, from: from, to: to, at: at, forced: forced }
+    try well_formed(h)
+    return h
+}
+
+fn well_formed(h: Handover) ! String {
+    if let p = id_problem(h.id.copy()) {
+        fail "the hand-over's ID: {p}"
+    }
+    if h.sequence < 1 or h.sequence > SAFE_INTEGER {
+        fail "the hand-over's sequence isn't 1 to 2^53 - 1"
+    }
+    if h.at < 1 or h.at > SAFE_INTEGER {
+        fail "the hand-over's time isn't 1 to 2^53 - 1"
+    }
+    if let p = h.from.problem() {
+        fail "the hand-over's from: {p}"
+    }
+    if let p = h.to.problem() {
+        fail "the hand-over's to: {p}"
+    }
+    if h.from == h.to {
+        fail "the hand-over's from and to are the same account"
+    }
+}
+
+fn owner_json(o: Owner) -> Json {
+    var m = LinkedMap<String, Json>()
+    m.insert(String("provider"), Json.Str(o.provider.copy()))
+    m.insert(String("account"), Json.Str(o.account.copy()))
+    return Json.Object(m)
+}
+
+fn owner_of(value: Json, name: str) -> Owner ! String {
+    let Json.Object(m) = value else fail "the hand-over record's `{name}` isn't an object"
+    if m.len() != 2 {
+        fail "the hand-over record's `{name}` has members other than provider and account"
+    }
+    let provider = m.find("provider") else fail "the hand-over record's `{name}` has no provider"
+    let account = m.find("account") else fail "the hand-over record's `{name}` has no account"
+    let Json.Str(p) = provider else fail "the hand-over record's `{name}.provider` isn't a string"
+    let Json.Str(a) = account else fail "the hand-over record's `{name}.account` isn't a string"
+    return Owner { provider: p.copy(), account: a.copy() }
+}
+
+// A JSON integer from 1 up to 2^53 - 1.
+fn integer(value: Json) -> i64? {
+    let Json.Int(n) = value else return none
+    if n < 1 or n > SAFE_INTEGER {
+        return none
+    }
+    return some(n)
+}

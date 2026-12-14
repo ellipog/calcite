@@ -17,10 +17,10 @@ module plugin.directory_index
 import plugin.bundle.{Artifact, BUNDLE_MAX, read_bundle_bytes}
 import plugin.directory_canonical.{canonical, parse_strict}
 import plugin.directory_listing.{text_problem}
-import plugin.directory_review.{Review, submission}
+import plugin.directory_review.{Review, release_version, submission}
 import plugin.directory_sign.{Context, DocType, KeySet, SignatureProblem, TrustedKey, check_signature, key_id_ok, lower_hex, signer}
 import plugin.directory_store.{ReleasePin}
-import plugin.manifest.{Version, id_problem}
+import plugin.manifest.{id_problem}
 import std.bytes.{hex}
 import std.hash.{sha256}
 import std.json.{Json}
@@ -99,7 +99,7 @@ pub struct Release {
     /// Its place in publication order, unique across the index's releases and withdrawals.
     pub order: i64
     pub id: String
-    /// The literal `version` from its plugin.toml.
+    /// The release version: its plugin.toml version without build metadata.
     pub version: String
     pub sha256: String
     /// The bundle's length in bytes.
@@ -183,8 +183,8 @@ impl Index {
 fn allows(pin: ReleasePin, r: Release) -> bool {
     return match pin {
         ReleasePin.Latest => true,
-        ReleasePin.Version(v) => r.version == v,
-        ReleasePin.Exact(v, h) => r.version == v and r.sha256 == h,
+        ReleasePin.Version(v) => r.version == v.text(),
+        ReleasePin.Exact(v, h) => r.version == v.text() and r.sha256 == h,
     }
 }
 
@@ -224,7 +224,7 @@ impl VerifiedBlob {
 }
 
 /// `bytes` as `release`, once they have its signed size, then its signed SHA-256, then a
-/// plugin.toml giving the same ID and literal version, or why not. Nothing reads the archive
+/// plugin.toml giving the same ID and release version, or why not. Nothing reads the archive
 /// before the length and digest match. Install only the bytes this gives back. While it reads
 /// the archive it holds a second copy of the bytes.
 pub fn verified_blob(release: own Release, bytes: own List<u8>) -> VerifiedBlob ! String {
@@ -239,7 +239,7 @@ pub fn verified_blob(release: own Release, bytes: own List<u8>) -> VerifiedBlob 
         ok(b) => b,
         err(e) => fail "bundle: {e}",
     }
-    let key = submission(bundle.copy()) else fail "bundle: plugin.toml has no text version"
+    let key = submission(bundle.copy()) else fail "bundle: plugin.toml has no semver version"
     if key.sha256 != release.sha256 or key.id != release.id or key.version != release.version {
         fail "bundle: plugin.toml says {key.id} {key.version}, and the release is {release.id} {release.version}"
     }
@@ -303,6 +303,9 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
 
     var orders = Set<i64>()
     var digests = Set<String>()
+    // One ID and release version, published or withdrawn, is one set of bytes: a replacement takes
+    // a higher version (CAL-1870).
+    var releases_of = Set<String>()
     var releases: List<Release> = []
     let listed = i.get(String("releases")) else fail malformed("index.json has no releases")
     let Json.Array(items) = listed else fail malformed("index.json's releases aren't a list")
@@ -320,6 +323,7 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
         }
         orders.insert(order)
         digests.insert(sha.copy())
+        try once(mut releases_of, id.copy(), version.copy(), place.copy())
         releases.push(Release { order: order, id: id, version: version, sha256: sha, size: size, entry: entry })
     }
     var withdrawn: List<Withdrawn> = []
@@ -337,6 +341,7 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
         }
         orders.insert(order)
         digests.insert(sha.copy())
+        try once(mut releases_of, id.copy(), version.copy(), place.copy())
         withdrawn.push(Withdrawn { order: order, id: id, version: version, sha256: sha })
     }
     let now_seen = Seen { keys: keys_sequence, keys_sha256: list.sha256.copy(), index: sequence, index_sha256: index_sha, index_key: index_key }
@@ -507,6 +512,16 @@ fn positive(doc: Json, name: str) -> i64? {
     return some(n)
 }
 
+// Fails when `seen` already holds the release `id` `version`, then adds it. Both were checked
+// already, so they show as they are.
+fn once(seen: mut Set<String>, id: String, version: String, place: String) ! IndexProblem {
+    let key = "{id} {version}"
+    if seen.contains(key.copy()) {
+        fail malformed("{place} repeats {id} {version}, and one release version is one set of bytes")
+    }
+    seen.insert(key)
+}
+
 fn listed_keys(keys: Json, roots: List<TrustedKey>) -> List<TrustedKey> ! IndexProblem {
     let listed = keys.get(String("keys")) else fail malformed("keys.json has no keys")
     let Json.Array(items) = listed else fail malformed("keys.json's keys aren't a list")
@@ -574,63 +589,11 @@ fn identity(block: Json, place: String) -> (String, String, String) ! IndexProbl
     return (id, version, sha)
 }
 
-// Whether `text` is a version as entry-v1 writes one, which the manifest's parser reads too:
-// MAJOR[.MINOR[.PATCH]] in ASCII digits, then an optional `-pre` and `+build`, each dot-separated
-// runs of ASCII letters, digits and `-`, in at most 128 bytes.
+// Whether `text` is a release version as entry-v1 writes one: a semver version of at most 128
+// bytes without build metadata. The SHA-256 names the exact bytes, so `1.0.0+a` and `1.0.0+b`
+// are one release (CAL-1870).
 fn version_ok(text: String) -> bool {
-    if text.is_empty() or text.len() > 128 {
-        return false
-    }
-    var core = text.copy()
-    if let plus = core.find("+") {
-        if not dotted(core[plus + 1..].copy()) {
-            return false
-        }
-        core = core[..plus].copy()
-    }
-    if let dash = core.find("-") {
-        if not dotted(core[dash + 1..].copy()) {
-            return false
-        }
-        core = core[..dash].copy()
-    }
-    let parts = core.split(".")
-    if parts.len() > 3 {
-        return false
-    }
-    for p in parts {
-        if p.is_empty() {
-            return false
-        }
-        for b in p.to_bytes() {
-            if b < 0x30 or b > 0x39 {
-                return false
-            }
-        }
-    }
-    return match Version.parse(text) {
-        ok(_) => true,
-        err(_) => false,
-    }
-}
-
-// Dot-separated runs of ASCII letters, digits and `-`, none empty.
-fn dotted(text: String) -> bool {
-    if text.is_empty() {
-        return false
-    }
-    for part in text.split(".") {
-        if part.is_empty() {
-            return false
-        }
-        for b in part.to_bytes() {
-            let allowed = (b >= 0x30 and b <= 0x39) or (b >= 0x41 and b <= 0x5A) or (b >= 0x61 and b <= 0x7A) or b == 0x2D
-            if not allowed {
-                return false
-            }
-        }
-    }
-    return true
+    return release_version(text.copy()) == some(text.copy())
 }
 
 /// A v1 key list naming `keys`, with no index below `index_floor`, unsigned. Every key needs

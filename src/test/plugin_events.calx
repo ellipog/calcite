@@ -1,17 +1,34 @@
 /// Exercise the same SDK and plain v1 subscriptions through both loader backends.
 module test.plugin_events
 
+import java.uuid.{Uuid}
 import nbt.tag.{Tag}
-import plugin.abi_v1.{EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, SCOPE_GLOBAL, SCOPE_REGION}
+import plugin.abi_v1.{EVENT_COUNT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, SCOPE_GLOBAL, SCOPE_REGION}
 import plugin.bundle.{native_ext}
+import plugin.hooks.{ActiveHooks, HOOK_WORDS, HookSet}
+import plugin.isolation.{Clocked}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
+import protocol.frame.{FrameReader, frame}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.login.{ServerboundCustomQueryAnswer, ServerboundHello}
+import protocol.state.{State}
+import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import server.i18n.{Locale}
+import server.link.{Link}
+import server.network.{NET_EVENTS_PER_TICK, Network, origin_key}
 import std.env.{variable}
-import std.fs.{copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.hash.{hmac_sha256}
+import std.net.{Event, Ip, Net}
 import std.path.{join}
+import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
+import test.support.hostile.{Rig, check_before, load_vanilla_data, open_server_on, stopped}
+import test.support.plugin_fixture.{case_workers, run_child, run_child_on, system_chats}
 
 const MIXED: str = #"
 import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
@@ -119,12 +136,14 @@ pub fn quit_watch(ctx: RegionCtx, e: Event) ! AbiError {
 
 const LEGACY: str = #"
 import calcite.abi
-import calcite.{CALL_KIND_EVENT, EVENT_PLAYER_MOVE_BLOCK, LOG_LEVEL_INFO, PRIORITY_NORMAL}
+import calcite.{CALL_KIND_EVENT, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE_BLOCK, LOG_LEVEL_INFO, PRIORITY_NORMAL}
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
     var handle = 0u64
-    return abi.event_subscribe(ctx, EVENT_PLAYER_MOVE_BLOCK, PRIORITY_NORMAL, mut handle)
+    let moved = abi.event_subscribe(ctx, EVENT_PLAYER_MOVE_BLOCK, PRIORITY_NORMAL, mut handle)
+    if moved != 0 { return moved }
+    return abi.event_subscribe(ctx, EVENT_PLAYER_KICK, PRIORITY_NORMAL, mut handle)
 }
 
 @export_c("calcite_v1_on_call")
@@ -135,6 +154,138 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
         return -1
     }
     return abi.log(ctx, LOG_LEVEL_INFO, "legacy {abi.event_cancelled(ctx)}")
+}
+"#
+
+// The net events' first handlers, native on the live server. The porter hooks nothing else, yet
+// its net calls read the directory.
+const PORTER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx, Player, STATUS_DENIED}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "porter")
+pub struct Porter {
+    ping: Ping
+    pardon: Pardon
+    watch: Watch
+    configured: Configured
+}
+
+fn text(e: Event, name: str) -> String {
+    let t = e.fields.find(String(name)) else return String("-")
+    return match t {
+        Tag.String(s) => s.copy(),
+        _ => String("?"),
+    }
+}
+
+@on("status_ping")
+pub fn ping(ctx: NetCtx, e: Event) ! AbiError {
+    let protocol: u32? = e.get("protocol")
+    let online: i32? = e.get("online")
+    let version = protocol ?? 0
+    let players = match ctx.server_players() {
+        ok(list) => "{list.len()}",
+        err(f) => "error {f.code}",
+    }
+    try ctx.log(LOG_LEVEL_INFO, "porter ping {version} {online ?? -1} {players}")
+    try ctx.event_set_field("online", to_bytes(Tag.Int(7)))
+    try ctx.event_set_field("version_name", to_bytes(Tag.String("Porter {version}")))
+}
+
+// Bob's let in after all.
+@on("pre_auth")
+pub fn pardon(ctx: NetCtx, e: Event) ! AbiError {
+    let name = text(e, "name")
+    try ctx.log(LOG_LEVEL_INFO, "porter pre_auth {name} {try ctx.event_cancelled()}")
+    if name == "Bob" { try Event.cancel(ctx, false) }
+}
+
+@on("pre_auth", priority: Priority.Observe)
+pub fn watch(ctx: NetCtx, e: Event) ! AbiError {
+    let denied = match Event.cancel(ctx, false) {
+        ok => false,
+        err(f) => f.code == STATUS_DENIED,
+    }
+    try ctx.log(LOG_LEVEL_INFO, "observe {text(e, "name")} {text(e, "address")} {try ctx.event_cancelled()} {denied}")
+}
+
+// The player isn't online yet, but has a name.
+@on("configuration_start")
+pub fn configured(ctx: NetCtx, e: Event) ! AbiError {
+    let connection: u64? = e.get("connection")
+    let raw: u64? = e.get("player")
+    let player = Player { raw: raw ?? 0 }
+    let name = match ctx.player_name(player) {
+        ok(n) => n,
+        err(f) => "error {f.code}",
+    }
+    let online = match ctx.player_online(player) {
+        ok(b) => "{b}",
+        err(f) => "error {f.code}",
+    }
+    try ctx.log(LOG_LEVEL_INFO, "porter configuration {connection != none} {name} {online}")
+}
+"#
+
+// The net events' other handlers, on Wasmtime where it runs, from a plugin that depends on the
+// porter, so it goes after it though its ID comes first. Its first join's handler fails it.
+const KEEPER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx, Player, RegionCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "keeper")
+pub struct Keeper {
+    shown: Shown
+    refuse: Refuse
+    configured: Configured
+    joined: Joined
+}
+
+fn text(e: Event, name: str) -> String {
+    let t = e.fields.find(String(name)) else return String("-")
+    return match t {
+        Tag.String(s) => s.copy(),
+        _ => String("?"),
+    }
+}
+
+@on("status_ping", priority: Priority.Late)
+pub fn shown(ctx: NetCtx, e: Event) ! AbiError {
+    let online: i32? = e.get("online")
+    try ctx.log(LOG_LEVEL_INFO, "keeper ping {online ?? -1}")
+    try ctx.event_set_field("motd", try Text.plain("Keeper").component(ctx))
+    try ctx.event_set_field("max_players", to_bytes(Tag.Int(99)))
+}
+
+@on("pre_auth", priority: Priority.Early)
+pub fn refuse(ctx: NetCtx, e: Event) ! AbiError {
+    let name = text(e, "name")
+    try ctx.log(LOG_LEVEL_INFO, "keeper pre_auth {name} {try ctx.event_cancelled()}")
+    if name == "Mallory" or name == "Bob" {
+        try Event.cancel(ctx, true)
+        try ctx.event_set_field("reason", try Text.plain("No {name}").component(ctx))
+    }
+}
+
+@on("configuration_start")
+pub fn configured(ctx: NetCtx, e: Event) ! AbiError {
+    let connection: u64? = e.get("connection")
+    let raw: u64? = e.get("player")
+    let uuid = match ctx.player_uuid(Player { raw: raw ?? 0 }) {
+        ok(u) => "{u.most != 0 or u.least != 0}",
+        err(f) => "error {f.code}",
+    }
+    try ctx.log(LOG_LEVEL_INFO, "keeper configuration {connection != none} {uuid}")
+}
+
+@on("player_join")
+pub fn joined(_ctx: RegionCtx, _e: Event) ! AbiError {
+    fail AbiError { code: -1 }
 }
 "#
 
@@ -209,10 +360,467 @@ fn exercise(dir: String) {
         assert(lines.join(", ") == "early false, first true, second false, {middle}late false, observe true", "event order: {lines}")
         assert(if fault { faults == [String("alpha")] } else { faults.is_empty() }, "faults: {faults}")
     }
+    // Faults disable alpha. An event only it subscribes to then goes as if no plugin were
+    // loaded, and the rest still run (D2315).
+    let alpha = host.find(String("alpha"))!
+    assert(host.listens(EVENT_PLAYER_KICK), "alpha subscribes to kicks")
+    for _ in 0..20 {
+        if not host.plugins[alpha].enabled { break }
+        host.new_tick()
+        _ = host.dispatch_event(EVENT_PLAYER_MOVE_BLOCK, SCOPE_REGION, [10, 1, 0, 1, 120, 1, 0])
+        _ = host.take_notices()
+    }
+    assert(not host.plugins[alpha].enabled, "alpha's faults disable it")
+    assert(not host.listens(EVENT_PLAYER_KICK), "a disabled plugin's subscription is dropped")
+    assert(host.listens(EVENT_PLAYER_MOVE_BLOCK), "zeta still subscribes to moves")
     quit_fields(mut host, false)
     quit_fields(mut host, true)
     host.shutdown()
     assert(not host.dispatch_event(EVENT_PLAYER_MOVE_BLOCK, SCOPE_REGION, input), "unloaded")
+    assert(not host.listens(EVENT_PLAYER_MOVE_BLOCK) and host.hooks.is_empty(), "unloaded hooks")
+}
+
+// The active-hook set: room for every built-in event at the server's width, and a set wider than
+// 256 events works as one of 256 does, so widening it is a change of `HOOK_WORDS` alone.
+fn hook_sets() {
+    assert(ActiveHooks.width() == HOOK_WORDS * 64 and ActiveHooks.width() >= 256, "width {ActiveHooks.width()}")
+    assert(usize(EVENT_COUNT) <= ActiveHooks.width(), "{EVENT_COUNT} events")
+    var wide = HookSet<8>()
+    assert(HookSet<8>.width() == 512 and wide.is_empty())
+    for e in [0u32, 63, 64, 255, 256, 300, 511] {
+        assert(wide.add(e) and wide.has(e), "add {e}")
+    }
+    for e in [1u32, 62, 65, 254, 257, 510] {
+        assert(not wide.has(e), "never added {e}")
+    }
+    assert(not wide.add(512) and not wide.has(512) and not wide.has(u32.MAX), "past the width")
+    var narrow = ActiveHooks()
+    assert(not narrow.add(u32.wrap(ActiveHooks.width())) and narrow.is_empty(), "past the server's width")
+    // With no plugins, no event is handled.
+    let dir = temp_dir()!
+    make_dir_all(join(dir.copy(), "plugins"))!
+    var host = PluginHost.start(Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }, [])
+    assert(host.hooks.is_empty() and not host.listens(EVENT_PLAYER_JOIN), "no plugins")
+    host.shutdown()
+    remove_dir_all(dir)!
+}
+
+// The addresses a waiting login counts against: an IPv4 address, the same mapped into IPv6, and
+// an IPv6 address's first 48 bits.
+fn origins() {
+    let v4 = origin_key(Ip.V4([203, 0, 113, 7]))
+    assert(v4 == 0xcb007107, "203.0.113.7: {v4}")
+    assert(origin_key(Ip.V4([203, 0, 113, 8])) != v4, "two IPv4 addresses count apart")
+    let mapped_in = origin_key(Ip.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 203, 0, 113, 7], 0))
+    assert(mapped_in == v4, "::ffff:203.0.113.7: {mapped_in}")
+    let site = origin_key(Ip.V6([0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0))
+    let same_site = origin_key(Ip.V6([0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01, 0xff, 0xff, 1, 2, 3, 4, 5, 6, 7, 8], 3))
+    let next_site = origin_key(Ip.V6([0x20, 0x01, 0x0d, 0xb8, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0))
+    assert(site == same_site and site != next_site and site != v4, "IPv6 sites: {site} {same_site} {next_site}")
+    let low = origin_key(Ip.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 203, 0, 113, 7], 0))
+    assert(low != v4, "::203.0.113.7 isn't mapped IPv4: {low}")
+}
+
+// The live run's plugins started: the porter, and the keeper, which may be native, trusted too
+// where it is; a fault disables either.
+fn gate_host(dir: String, replays: bool) -> PluginHost {
+    let plugins = join(dir.copy(), "plugins")
+    var trusted: List<String> = ["porter"]
+    if is_file(join(plugins.copy(), "keeper.{native_ext()}")) { trusted.push("keeper") }
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: trusted, fault_limit: 1, replays: replays, wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order == [String("porter"), String("keeper")], "dependency order: {host.load_order}")
+    return host
+}
+
+// What the plugins logged since it was last asked, and which of them faulted.
+fn logged(rig: mut Rig) -> String {
+    var lines = List<String>()
+    if let d = mut rig.server.driver {
+        for n in d.host.take_notices() {
+            if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+            if let Notice.Faulted(f) = n { lines.push("faulted {f.plugin}") }
+        }
+    }
+    return lines.join(", ")
+}
+
+fn framed<T: Wire + Packet>(p: T, state: State, out: mut List<u8>) {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    for b in frame(w.into_bytes())! {
+        out.push(b)
+    }
+}
+
+// The status the server answers a ping with, on a connection of its own, which the pong ends.
+fn ping(rig: mut Rig) -> String {
+    var send = List<u8>()
+    framed(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Status }, State.Handshake, mut send)
+    framed(ServerboundStatusRequest {}, State.Status, mut send)
+    framed(ServerboundPingRequest { time: 1 }, State.Status, mut send)
+    _ = rig.net.connect("127.0.0.1", rig.port)!
+    var got = List<u8>()
+    var events = List<Event>()
+    var done = false
+    var polls = 0
+    while not done {
+        rig.net.poll(1000, mut events)
+        polls += 1
+        assert(polls < 30, "the server never closed the status connection")
+        for e in events {
+            if rig.server.handle(e, rig.now) { continue }
+            match e {
+                Event.Connected(c) => rig.net.write(c, send),
+                Event.Received(c) => {
+                    _ = rig.net.read(c, mut got)
+                },
+                Event.Closed(_) => {
+                    done = true
+                },
+                _ => {},
+            }
+        }
+    }
+    var frames = FrameReader.new()
+    frames.push(got)
+    let body = frames.next()!!
+    var r = Reader.new(body)
+    assert(r.varint()! == 0, "not a status response")
+    return r.string(262144)!
+}
+
+// A peer that floods the server can't have the plugins called for each connection it opens. Of
+// pings in one tick, `NET_EVENTS_PER_TICK` reach the plugins and the rest get the server's own
+// status. Of as many logins, as many ask `pre_auth`; the next waits for the next tick's turn and
+// isn't let on unasked, and as one from its address waits, the one after is refused.
+fn flood(rig: mut Rig) {
+    rig.tick()
+    _ = logged(mut rig)
+    let cap = usize(NET_EVENTS_PER_TICK)
+    var answered = List<String>()
+    var servers = List<String>()
+    for i in 0..cap + 4 {
+        let status = ping(mut rig)
+        if i < cap { answered.push("porter ping {PROTOCOL_VERSION} 0 0, keeper ping 7") } else { servers.push(status) }
+    }
+    let pinged = logged(mut rig)
+    assert(pinged == answered.join(", "), "pinged in a flood: {pinged}")
+    // A tick run early, as one woken while the levels are prepared, gives the plugins no turns.
+    rig.server.tick(rig.now)
+    rig.settle()
+    servers.push(ping(mut rig))
+    let early = logged(mut rig)
+    assert(early == "", "a tick run early gave the plugins pings: {early}")
+    for status in servers {
+        assert(not status.contains("Porter") and not status.contains("Keeper") and not status.contains("\"max\":99"), "a ping past the plugins' turns: {status}")
+    }
+    var asked = List<String>()
+    var logins = List<usize>()
+    for i in 0..cap + 2 {
+        let name = "Flood{i}"
+        if i < cap { asked.push("keeper pre_auth {name} false, porter pre_auth {name} false, observe {name} 127.0.0.1 false true") }
+        logins.push(rig.hello(name))
+    }
+    let first = logged(mut rig)
+    assert(first == asked.join(", "), "a flood's logins: {first}")
+    // One login from an address waits; the next is refused at once, unasked.
+    let second = logins.pop()!
+    rig.server.tick(rig.now)
+    rig.settle()
+    let asked_early = logged(mut rig)
+    assert(asked_early == "", "a tick run early asked the waiting logins: {asked_early}")
+    rig.tick()
+    let later = logged(mut rig)
+    assert(later == "keeper pre_auth Flood{cap} false, porter pre_auth Flood{cap} false, observe Flood{cap} 127.0.0.1 false true", "the login that waited: {later}")
+    assert(rig.clients[second].closed and not rig.clients[second].finished, "a second login from one address waited")
+    for at in logins {
+        rig.until_finished(at)
+        assert(rig.clients[at].finished and not rig.clients[at].closed, "{rig.clients[at].name} wasn't let on")
+        let conn = rig.clients[at].conn
+        rig.net.close(conn)
+        rig.clients[at].closed = true
+    }
+    rig.settle()
+    rig.tick()
+    _ = rig.server.take_logs()
+    // A tick a little early on its schedule, half a tick's time on, still starts a count.
+    for _ in 0..cap {
+        _ = ping(mut rig)
+    }
+    _ = logged(mut rig)
+    rig.server.tick(rig.now + 30000000)
+    rig.settle()
+    _ = ping(mut rig)
+    let early_on_time = logged(mut rig)
+    assert(early_on_time == "porter ping {PROTOCOL_VERSION} 0 0, keeper ping 7", "a tick a little early started no count: {early_on_time}")
+}
+
+// The net events on a live server, a native plugin's handlers and one's on Wasmtime run in
+// priority order, then dependency order, recorded in `net.log` for `replayed`.
+fn live(dir: String) {
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world"), true)
+    server.install_plugins(gate_host(dir.copy(), false))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    // The porter changes the counts and version, then the keeper, later, the rest.
+    let first = ping(mut rig)
+    assert(first.contains("\"max\":99,\"online\":7") and first.contains("\"name\":\"Porter {PROTOCOL_VERSION}\"") and first.contains("Keeper"), first)
+    let pinged = logged(mut rig)
+    assert(pinged == "porter ping {PROTOCOL_VERSION} 0 0, keeper ping 7", "ping: {pinged}")
+    // The keeper refuses Mallory before she's authenticated, and the porter lets it stand.
+    let mallory = rig.configure("Mallory")
+    assert(rig.clients[mallory].closed, "Mallory got in")
+    let refused = logged(mut rig)
+    assert(refused == "keeper pre_auth Mallory false, porter pre_auth Mallory true, observe Mallory 127.0.0.1 true true", "Mallory: {refused}")
+    var told = false
+    for e in rig.server.take_logs() {
+        if e.message.starts_with("Disconnecting Mallory") and e.message.contains("No Mallory") { told = true }
+    }
+    assert(told, "Mallory's refusal isn't logged")
+    flood(mut rig)
+    // It refuses Bob too, but the porter lets him in. Both see him start configuring, the porter
+    // first, as the keeper depends on it. His join fails the keeper.
+    let bob = rig.join("Bob")
+    let bobs = logged(mut rig)
+    assert(bobs == "keeper pre_auth Bob false, porter pre_auth Bob true, observe Bob 127.0.0.1 false true, porter configuration true Bob false, keeper configuration true true, faulted keeper", "Bob: {bobs}")
+    let keeper = rig.server.driver!.host.find(String("keeper"))!
+    assert(not rig.server.driver!.host.plugins[keeper].enabled, "the keeper's still enabled")
+    // No enabled plugin handles joins now, so Ann's is said as with none: before she's in the
+    // tab list.
+    _ = rig.server.take_logs()
+    let ann = rig.configure("Ann")
+    rig.clients[bob].heard = List<String>()
+    rig.clients[bob].listening = true
+    rig.finish_join(ann)
+    rig.clients[bob].listening = false
+    check_before(rig.clients[bob].heard, "system_chat", "player_info_update")
+    let joins = system_chats(rig.server.take_logs())
+    assert(joins == [String("Ann joined the game")], "Ann's join: {joins}")
+    let anns = logged(mut rig)
+    assert(anns == "porter pre_auth Ann false, observe Ann 127.0.0.1 false true, porter configuration true Ann false", "Ann: {anns}")
+    // The keeper's changes to the status are gone with it.
+    let last = ping(mut rig)
+    assert(last.contains("\"online\":7") and last.contains("\"name\":\"Porter {PROTOCOL_VERSION}\"") and not last.contains("Keeper") and not last.contains("\"max\":99"), last)
+    let pings = logged(mut rig)
+    assert(pings == "porter ping {PROTOCOL_VERSION} 2 2", "ping: {pings}")
+    // The tick lets the ping's closed connection go.
+    rig.tick()
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir.copy(), "net.log"), rig.server.take_log())!
+    if let d = mut rig.server.driver { d.host.shutdown() }
+}
+
+// The recording `live` made, replayed on `case_workers()` workers: the plugins decide the same.
+fn replayed(dir: String) {
+    let threads = case_workers()
+    let prior = unsafe { workers() }
+    set_workers(threads)
+    let log = read(join(dir.copy(), "net.log"))!
+    var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(dir.copy(), "replay-{threads}"), true, false)
+    server.install_plugins(gate_host(dir.copy(), true))
+    let report = server.replay_all()
+    assert(report.same(), "{threads} workers: {report.to_string()}")
+    if let d = mut server.driver { d.host.shutdown() }
+    set_workers(prior)
+}
+
+// Player data as a Velocity proxy with the secret `secret` forwards it: `name`, from `address`.
+fn forwarding(secret: String, name: String, address: String) -> List<u8> {
+    var w = Writer.new()
+    w.varint(4)
+    w.string(address, 32767)
+    w.uuid(Uuid.new(7, 7))
+    w.string(name, 16)
+    w.varint(0)
+    let data = w.into_bytes()
+    var out: List<u8> = [1]
+    for b in hmac_sha256(secret.to_bytes(), data) {
+        out.push(b)
+    }
+    for b in data {
+        out.push(b)
+    }
+    return out
+}
+
+// One login behind Velocity, on a connection of its own: the proxy says hello as Steve, then
+// forwards `name` from `address`. Polls till the server closes the connection, or has read the
+// forwarded data and sends nothing more: the packet IDs the proxy got, and why the server closed
+// it, if it did. What earlier logins' connections still get is dropped.
+fn login_behind(net: Net, server: mut Network, port: u16, secret: String, name: str, address: str) -> (List<i32>, String?) {
+    var send = List<u8>()
+    framed(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake, mut send)
+    framed(ServerboundHello { name: "Steve", profile_id: Uuid.new(0, 0) }, State.Login, mut send)
+    let mine = net.connect("127.0.0.1", port)!
+    var frames = FrameReader.new()
+    var ids = List<i32>()
+    var reason = String()
+    var closed = false
+    var answered = false
+    var taken = false
+    var events = List<Event>()
+    var polls = 0
+    while not closed {
+        net.poll(if taken { 50 } else { 1000 }, mut events)
+        if taken and events.is_empty() { break }
+        polls += 1
+        assert(polls < 30, "the server never read {name}'s forwarded data")
+        for e in events {
+            if server.handle(e, 0) {
+                if answered {
+                    if let Event.Received(_) = e { taken = true }
+                }
+                continue
+            }
+            match e {
+                Event.Connected(c) => net.write(c, send),
+                Event.Received(c) => {
+                    var got = List<u8>()
+                    _ = net.read(c, mut got)
+                    if c != mine { continue }
+                    frames.push(got)
+                    loop {
+                        let body = frames.next()! else break
+                        var r = Reader.new(body)
+                        let id = r.varint()!
+                        ids.push(id)
+                        // The proxy's query, which it answers with the player it forwards.
+                        if id == 4 {
+                            var answer = List<u8>()
+                            framed(ServerboundCustomQueryAnswer { transaction_id: r.varint()!, payload: forwarding(secret.copy(), String(name), String(address)) }, State.Login, mut answer)
+                            net.write(c, answer)
+                            answered = true
+                        }
+                        if id == 0 { reason = r.string(262144)! }
+                    }
+                },
+                Event.Closed(c) => {
+                    if c == mine { closed = true }
+                },
+                _ => {},
+            }
+        }
+    }
+    return (ids, if closed { some(reason) } else { none })
+}
+
+// What the plugins logged since it was last asked.
+fn plugin_lines(server: mut Network) -> String {
+    var lines = List<String>()
+    if let d = mut server.driver {
+        for n in d.host.take_notices() {
+            if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+        }
+    }
+    return lines.join(", ")
+}
+
+// Whether the server logged the UUID of the player `name` a proxy forwarded, as it lets them on.
+fn forwarded_logged(server: mut Network, name: str) -> bool {
+    var found = false
+    for e in server.take_logs() {
+        if e.message.starts_with("UUID of player {name} is") { found = true }
+    }
+    return found
+}
+
+// Behind Velocity, `pre_auth` runs once the proxy has forwarded the player, with the name and
+// address it forwards: the keeper refuses Mallory, who said hello as Steve. Where the keeper's
+// tick budget is spent, Carol's login waits for the next tick, where every handler runs again and
+// she goes on with the profile the proxy forwarded. Dave, from Carol's address, is refused while
+// she waits; Mallory, from another, waits too, and is refused at her turn. Carol's wait over, Erin,
+// from her address, may wait again.
+fn velocity(dir: String) {
+    let net = Net.new()!
+    let secret = String("hunter2")
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir.copy(), "velocity"), true, true, some(secret.copy()))
+    server.install_plugins(gate_host(dir.copy(), false))
+    let port = server.listen("127.0.0.1", 0)!
+    let (ids, reason) = login_behind(net, mut server, port, secret.copy(), "Mallory", "203.0.113.7")
+    let told = reason ?? String("(open)")
+    assert(ids == [4, 0] and told.contains("No Mallory"), "the proxy got {ids}: {told}")
+    let said = plugin_lines(mut server)
+    assert(said == "keeper pre_auth Mallory false, porter pre_auth Mallory true, observe Mallory 203.0.113.7 true true", "behind Velocity: {said}")
+    let keeper = server.driver!.host.find(String("keeper"))!
+    if let d = mut server.driver { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
+    let (carol, closed) = login_behind(net, mut server, port, secret.copy(), "Carol", "203.0.113.7")
+    assert(carol == [4] and closed == none, "Carol, the keeper skipped: {carol} {closed ?? String()}")
+    let skipped = plugin_lines(mut server)
+    assert(skipped == "porter pre_auth Carol false, observe Carol 203.0.113.7 false true", "Carol, the keeper skipped: {skipped}")
+    assert(not forwarded_logged(mut server, "Carol"), "Carol went on unasked")
+    if let d = mut server.driver { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
+    let (dave, throttled) = login_behind(net, mut server, port, secret.copy(), "Dave", "203.0.113.7")
+    let dave_told = throttled ?? String("(open)")
+    assert(dave == [4, 0] and dave_told.contains("too soon"), "Dave, from Carol's address: {dave} {dave_told}")
+    let daves = plugin_lines(mut server)
+    assert(daves == "porter pre_auth Dave false, observe Dave 203.0.113.7 false true", "Dave, the keeper skipped: {daves}")
+    if let d = mut server.driver { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
+    let (mallory, refused) = login_behind(net, mut server, port, secret.copy(), "Mallory", "203.0.113.8")
+    assert(mallory == [4] and refused == none, "Mallory, from another address: {mallory} {refused ?? String()}")
+    let mallorys = plugin_lines(mut server)
+    assert(mallorys == "porter pre_auth Mallory false, observe Mallory 203.0.113.8 false true", "Mallory, the keeper skipped: {mallorys}")
+    server.tick(50000000)
+    let asked = plugin_lines(mut server)
+    assert(asked == "keeper pre_auth Carol false, porter pre_auth Carol false, observe Carol 203.0.113.7 false true, keeper pre_auth Mallory false, porter pre_auth Mallory true, observe Mallory 203.0.113.8 true true", "asked again: {asked}")
+    var carol_on = false
+    var mallory_told = false
+    for e in server.take_logs() {
+        if e.message.starts_with("UUID of player Carol is") { carol_on = true }
+        if e.message.starts_with("UUID of player Mallory is") { panic("Mallory went on") }
+        if e.message.starts_with("Disconnecting Mallory") and e.message.contains("No Mallory") { mallory_told = true }
+    }
+    assert(carol_on, "Carol didn't go on with the forwarded profile")
+    assert(mallory_told, "Mallory's refusal after her wait isn't logged")
+    // Carol's wait over, a login from her address may wait again.
+    if let d = mut server.driver { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
+    let (erin, ended) = login_behind(net, mut server, port, secret.copy(), "Erin", "203.0.113.7")
+    assert(erin == [4] and ended == none, "Erin, after Carol's wait: {erin} {ended ?? String()}")
+    let erins = plugin_lines(mut server)
+    assert(erins == "porter pre_auth Erin false, observe Erin 203.0.113.7 false true", "Erin, the keeper skipped: {erins}")
+    server.tick(100000000)
+    let erin_asked = plugin_lines(mut server)
+    assert(erin_asked == "keeper pre_auth Erin false, porter pre_auth Erin false, observe Erin 203.0.113.7 false true", "Erin, asked again: {erin_asked}")
+    assert(forwarded_logged(mut server, "Erin"), "Erin didn't go on with the forwarded profile")
+    if let d = mut server.driver { d.host.shutdown() }
+}
+
+// The live run's plugins in a folder of their own: the porter native, the keeper on Wasmtime
+// where it runs here, else native. Recorded once, then replayed on one worker and on four, and
+// a login behind Velocity.
+fn gates(prebuilt: String?, publish: String?) {
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = prebuilt {
+        copy_dir_all(join(root.copy(), "gate"), plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
+        make_dir_all(plugins.copy())!
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        // As the WASM event checks decide, so the workers have Wasmtime where it's WASM.
+        let wasm = which("wasm-ld") != none and (variable("CALCITE_WASMTIME") != none or variable("CI") != none)
+        if not wasm { println("the net events' keeper runs native: need wasm-ld and Wasmtime") }
+        build(dir.copy(), calx.copy(), "porter", PORTER, "", false)
+        build(dir.copy(), calx, "keeper", KEEPER, "[dependencies]\nporter = \"*\"", wasm)
+    }
+    if let root = publish {
+        copy_dir_all(plugins, join(root.copy(), "gate"))!
+        remove_dir_all(dir)!
+        return
+    }
+    run_child("plugin_events", "CALCITE_EVENT_LIVE_DIR", dir.copy(), true)
+    run_child("plugin_events", "CALCITE_EVENT_VELOCITY_DIR", dir.copy(), true)
+    for threads in [1usize, 4] {
+        run_child_on("plugin_events", "CALCITE_EVENT_REPLAY_DIR", dir.copy(), threads, true)
+    }
+    remove_dir_all(dir)!
+    println("net events ok")
 }
 
 pub fn main() {
@@ -220,6 +828,20 @@ pub fn main() {
         exercise(dir)
         return
     }
+    if let dir = variable("CALCITE_EVENT_LIVE_DIR") {
+        live(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_REPLAY_DIR") {
+        replayed(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_VELOCITY_DIR") {
+        velocity(dir)
+        return
+    }
+    hook_sets()
+    origins()
     // Release workers receive the suite and its fixtures, not the compiler.
     let prebuilt = variable("CALCITE_EVENT_FIXTURES")
     let publish = variable("CALCITE_BUILD_EVENT_FIXTURES")
@@ -260,5 +882,6 @@ pub fn main() {
         remove_dir_all(dir)!
         println(if wasm { "WASM events ok" } else { "native events ok" })
     }
+    gates(prebuilt.copy(), publish.copy())
     println("ok")
 }
