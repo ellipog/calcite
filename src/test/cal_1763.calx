@@ -12,6 +12,7 @@
 module test.cal_1763
 
 import registry.registries.{Registries}
+import server.network.{MobMaking}
 import std.crypto.{RsaKey}
 import test.support.hostile.{Vanilla, answer, answer_fast, load_vanilla_data, one_player, stopped}
 import world.boat.{Boat}
@@ -19,7 +20,8 @@ import world.chunk.{BlockStates}
 import world.collision.{Aabb}
 import world.entities.{Entities, FreeChicken}
 import world.living.{LivingFacts}
-import world.mob.{CAT, CHICKEN, COW, CREEPER, DROWNED, FROSTBITE, HAPPY_GHAST, HUSK, IRON_GOLEM, Mob, PHANTOM, PIG, PILLAGER, SHEEP, SHULKER, SKELETON, SLIME, SPIDER, STRIDER, VILLAGER, WARDEN, ZOMBIE, ZOMBIE_HORSE, ZOMBIE_VILLAGER, ZOMBIFIED_PIGLIN, finalize_reads_chickens}
+import world.mob.{CAT, CHICKEN, COW, CREEPER, DROWNED, FROSTBITE, HAPPY_GHAST, HUSK, IRON_GOLEM, Mob, PHANTOM, PIG, PILLAGER, SHEEP, SHULKER, SKELETON, SLIME, SPIDER, STRIDER, VILLAGER, WARDEN, ZOMBIE, ZOMBIE_HORSE, ZOMBIE_VILLAGER, ZOMBIFIED_PIGLIN, board, finalize_reads_chickens}
+import world.pos.{ChunkPos}
 import world.variants.{MobFacts}
 import worldgen.facts.{Facts}
 
@@ -28,6 +30,8 @@ pub fn main() {
     let rsa = RsaKey.generate(1024)
     predicate_matches_vanilla_finalize_spawn()
     entities_spatial_and_indexed_parity(v)
+    section_accessibility_parity(v)
+    same_pass_mob_making_transitions(v)
     live_summon_jockeys_riders_and_collisions(v, rsa)
     println("ok")
 }
@@ -188,6 +192,276 @@ fn entities_spatial_and_indexed_parity(v: Vanilla) {
     assert(first_chicken(after_remove, search) == some(101), "after removing 100, earliest nearby chicken must be 101")
 
     println("ok 2 Entities spatial and indexed parity")
+}
+
+fn section_accessibility_parity(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+
+    var es = Entities.new()
+    es.begin_tick()
+
+    let k0 = ChunkPos { x: 0, z: 0 }.pack()
+    let k1 = ChunkPos { x: 1, z: 0 }.pack()
+    let k5 = ChunkPos { x: 5, z: 5 }.pack()
+
+    let cow = Mob.made(lf, mf, COW, 1, 10, 1, 4.5, 0.0, 4.5)
+    let cow_box = cow.living.body.bounding_box()
+    let boat = Boat.placed(11, 2, 6.5, 0.0, 6.5, 0.0f32, String("minecraft:oak_boat"))
+    let boat_box = boat.body.bounding_box()
+    let shulker = Mob.made(lf, mf, SHULKER, 2, 12, 3, 8.5, 0.0, 8.5)
+    let shulker_box = shulker.living.body.bounding_box()
+    let c0 = Mob.made(lf, mf, CHICKEN, 4, 13, 4, 15.5, 0.0, 4.5)
+    let c1 = Mob.made(lf, mf, CHICKEN, 4, 14, 5, 16.5, 0.0, 4.5)
+    es.add_mob(cow)
+    es.add_boat(boat)
+    es.add_mob(shulker)
+    es.add_mob(c0)
+    es.add_mob(c1)
+
+    es.set_accessible(k0, true)
+    es.set_accessible(k1, true)
+    es.set_accessible(k5, true)
+
+    let search = Aabb { min_x: 11.0, min_y: -3.0, min_z: 0.0, max_x: 22.0, max_y: 4.0, max_z: 9.0 }
+
+    // Before `set_accessible(k0, false)`: all chunk-0 entities are visible across every path.
+    assert(not es.unobstructed_in(cow_box), "accessible chunk-0 cow must obstruct")
+    assert(not es.no_hard_box_in(boat_box), "accessible chunk-0 boat must hard-collide")
+    assert(not es.no_hard_box_in(shulker_box), "accessible chunk-0 shulker must hard-collide")
+    assert(es.hard_boxes().len() == 2, "accessible chunk-0 hard_boxes must see boat and shulker")
+    let fast_before = es.free_chickens_in(search)
+    assert(fast_before.len() == 2, "fast path (<= 64) before hiding k0 must return 2 chickens, got {fast_before.len()}")
+    assert(first_chicken(fast_before, search) == some(13), "fast path before hiding k0 must pick chunk-0 chicken 13 first")
+
+    // After `set_accessible(k0, false)`: chunk-0 cow, hard colliders, and chicken are invisible on
+    // `unobstructed_in`, `no_hard_box_in`, `hard_boxes`, `free_chickens`, and `free_chickens_in`
+    // (`<= 64` fast path).
+    es.set_accessible(k0, false)
+    assert(es.unobstructed_in(cow_box), "inaccessible chunk-0 cow must not obstruct")
+    assert(es.no_hard_box_in(boat_box), "inaccessible chunk-0 boat must not hard-collide")
+    assert(es.no_hard_box_in(shulker_box), "inaccessible chunk-0 shulker must not hard-collide")
+    assert(es.hard_boxes().is_empty(), "inaccessible chunk-0 hard colliders must not appear in hard_boxes")
+    let fast_hidden = es.free_chickens_in(search)
+    assert(fast_hidden.len() == 1, "fast path (<= 64) after hiding k0 must return only chunk-1 chicken, got {fast_hidden.len()}")
+    assert(first_chicken(fast_hidden, search) == some(14), "fast path after hiding k0 must pick chunk-1 chicken 14")
+    assert(es.free_chickens().len() == 1, "free_chickens after hiding k0 must return only chunk-1 chicken")
+
+    // Push chicken count past 64 in accessible chunk (5, 5) to exercise the `> 64` spatial path.
+    for i in 0..70 {
+        let ch = Mob.made(lf, mf, CHICKEN, 4, 200 + i, i64(200 + i), 80.5 + f64(i % 10), 0.0, 80.5 + f64(i / 10))
+        es.add_mob(ch)
+    }
+    let spatial_hidden = es.free_chickens_in(search)
+    assert(spatial_hidden.len() == 1, "spatial path (> 64) with k0 inaccessible must return only chunk-1 chicken, got {spatial_hidden.len()}")
+    assert(first_chicken(spatial_hidden, search) == some(14), "spatial path (> 64) with k0 inaccessible must pick chunk-1 chicken 14")
+
+    // Re-open k0: chunk-0 chicken, hard colliders, and cow become visible again on `> 64` path too.
+    es.set_accessible(k0, true)
+    assert(not es.unobstructed_in(cow_box), "re-opened chunk-0 cow must obstruct again")
+    assert(not es.no_hard_box_in(boat_box), "re-opened chunk-0 boat must hard-collide again")
+    assert(not es.no_hard_box_in(shulker_box), "re-opened chunk-0 shulker must hard-collide again")
+    assert(es.hard_boxes().len() == 2, "re-opened chunk-0 hard_boxes must return 2 again")
+    let spatial_reopened = es.free_chickens_in(search)
+    assert(spatial_reopened.len() == 2, "spatial path (> 64) after re-opening k0 must return 2 chickens, got {spatial_reopened.len()}")
+    assert(first_chicken(spatial_reopened, search) == some(13), "spatial path (> 64) after re-opening k0 must pick chunk-0 chicken 13 first")
+
+    println("ok 3 section accessibility parity")
+}
+
+fn same_pass_mob_making_transitions(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+
+    // 4a. First spawn blocks a second attempt sharing the same MobMaking before commit.
+    {
+        var es = Entities.new()
+        es.begin_tick()
+        var maker = MobMaking.new_for_test(lf, mf, es)
+        let cow1 = Mob.made(lf, mf, COW, 1, 100, 1, 4.5, 0.0, 4.5)
+        let cow1_box = cow1.living.body.bounding_box()
+        assert(maker.unobstructed(cow1_box), "first spawn position must be unobstructed")
+        maker.add(cow1)
+        let cow2_box = Mob.made(lf, mf, COW, 1, 101, 2, 4.7, 0.0, 4.5).living.body.bounding_box()
+        let cow3_box = Mob.made(lf, mf, COW, 1, 102, 3, 9.5, 0.0, 4.5).living.body.bounding_box()
+        assert(not maker.unobstructed(cow2_box), "second overlapping spawn in same pass must be blocked by first pending mob")
+        assert(maker.unobstructed(cow3_box), "non-overlapping spawn in same pass must stay unobstructed")
+    }
+
+    // 4b. Two jockeys competing for one existing level chicken in the same pass.
+    {
+        var es = Entities.new()
+        es.begin_tick()
+        es.add_mob(Mob.made(lf, mf, CHICKEN, 4, 200, 10, 4.5, 0.0, 4.5))
+        var maker = MobMaking.new_for_test(lf, mf, es)
+        var z1 = Mob.made(lf, mf, ZOMBIE, 5, 201, 11, 5.0, 0.0, 4.5)
+        var z2 = Mob.made(lf, mf, ZOMBIE, 5, 202, 12, 5.0, 0.0, 4.5)
+        let near = z1.living.body.bounding_box().inflate(5.0, 3.0, 5.0)
+        assert(maker.ride_chicken_near(mut z1, near), "first jockey must mount the existing free chicken")
+        assert(z1.living.body.vehicle == some(200), "first jockey must ride chicken 200")
+        assert(not maker.ride_chicken_near(mut z2, near), "second jockey in same pass must not steal reserved chicken 200")
+        assert(z2.living.body.vehicle == none, "second jockey must remain unmounted")
+        maker.add(z1)
+        maker.add(z2)
+        var committed = maker.finish_for_test()
+        let ch = committed.lend_mob(200) ?? panic("chicken 200 missing after commit")
+        assert(ch.jockey, "committed chicken 200 must have jockey=true")
+        assert(ch.living.body.passengers.len() == 1 and ch.living.body.passengers[0] == 201, "chicken 200 must carry only jockey 201")
+        committed.give_back_mob(ch)
+    }
+
+    // 4c. Existing level chicken becomes free again after dismount in the same pass.
+    {
+        var es = Entities.new()
+        es.begin_tick()
+        es.add_mob(Mob.made(lf, mf, CHICKEN, 4, 250, 20, 4.5, 0.0, 4.5))
+        var maker = MobMaking.new_for_test(lf, mf, es)
+        var husk = Mob.made(lf, mf, HUSK, 6, 251, 21, 5.0, 0.0, 4.5)
+        var z2 = Mob.made(lf, mf, ZOMBIE, 5, 252, 22, 5.0, 0.0, 4.5)
+        var z3 = Mob.made(lf, mf, ZOMBIE, 5, 253, 23, 5.0, 0.0, 4.5)
+        let near = husk.living.body.bounding_box().inflate(5.0, 3.0, 5.0)
+        assert(maker.ride_chicken_near(mut husk, near), "husk must mount existing chicken 250")
+        let dismounted_at = maker.dismount_made(251, 250)
+        assert(dismounted_at != none, "dismount_made must report existing chicken position")
+        husk.living.body.vehicle = none
+        husk.living.body.riding_with.clear()
+        assert(maker.ride_chicken_near(mut z2, near), "later baby zombie in same pass must mount chicken 250 freed by dismount")
+        assert(z2.living.body.vehicle == some(250), "later baby zombie must ride chicken 250")
+        assert(not maker.ride_chicken_near(mut z3, near), "third jockey must not double-board chicken 250")
+        maker.add(husk)
+        maker.add(z2)
+        maker.add(z3)
+        var committed = maker.finish_for_test()
+        let ch = committed.lend_mob(250) ?? panic("chicken 250 missing after commit")
+        assert(ch.jockey, "committed chicken 250 must keep jockey=true")
+        assert(ch.living.body.passengers.len() == 1 and ch.living.body.passengers[0] == 252, "chicken 250 must carry only zombie 252")
+        committed.give_back_mob(ch)
+    }
+
+    // 4d. Pending chicken created in `maker.made` and freed by dismount (camel husk / zombie horse
+    // rider) must be selectable by a later jockey in the same pass, reject a second competitor,
+    // record passenger changes on the pending mob, and honor section & insertion order.
+    {
+        var es = Entities.new()
+        es.begin_tick()
+        var maker = MobMaking.new_for_test(lf, mf, es)
+        var husk = Mob.made(lf, mf, HUSK, 6, 301, 31, 4.5, 0.0, 4.5)
+        var new_ch = Mob.made(lf, mf, CHICKEN, 4, 302, 32, 4.5, 0.0, 4.5)
+        new_ch.jockey = true
+        board(mut husk, mut new_ch)
+        maker.add_mount(new_ch, husk)
+        // Husk dismounts its newly created chicken to board a camel husk.
+        let dismounted_at = maker.dismount_made(301, 302)
+        assert(dismounted_at != none, "dismount_made must locate pending chicken 302 in maker.made")
+        husk.living.body.vehicle = none
+        husk.living.body.riding_with.clear()
+        maker.add(husk)
+
+        var z2 = Mob.made(lf, mf, ZOMBIE, 5, 303, 33, 5.0, 0.0, 4.5)
+        var z3 = Mob.made(lf, mf, ZOMBIE, 5, 304, 34, 5.0, 0.0, 4.5)
+        let near = z2.living.body.bounding_box().inflate(5.0, 3.0, 5.0)
+        assert(maker.ride_chicken_near(mut z2, near), "later jockey in same pass must select newly freed pending chicken 302")
+        assert(z2.living.body.vehicle == some(302), "later jockey must ride pending chicken 302")
+        let pending = maker.pending_mob(302) ?? panic("pending chicken 302 missing from maker.made")
+        assert(pending.jockey, "pending chicken 302 must have jockey=true")
+        assert(pending.living.body.passengers.len() == 1 and pending.living.body.passengers[0] == 303, "pending chicken 302 must record passenger 303 directly")
+        assert(not maker.ride_chicken_near(mut z3, near), "second competing jockey must not mount already-boarded pending chicken 302")
+        maker.add(z2)
+        maker.add(z3)
+
+        var committed = maker.finish_for_test()
+        let ch = committed.lend_mob(302) ?? panic("chicken 302 missing after commit")
+        assert(ch.jockey, "committed chicken 302 must have jockey=true")
+        assert(ch.living.body.passengers.len() == 1 and ch.living.body.passengers[0] == 303, "committed chicken 302 must carry passenger 303")
+        committed.give_back_mob(ch)
+    }
+
+    // 4e. Section and insertion ordering between existing and pending chickens, plus WorldGenRegion
+    // (`region == true`) and inaccessible-chunk filtering on pending chickens.
+    {
+        // Same section: existing chicken beats pending chicken, and earlier pending beats later pending.
+        var es = Entities.new()
+        es.begin_tick()
+        es.add_mob(Mob.made(lf, mf, CHICKEN, 4, 400, 40, 4.5, 0.0, 4.5))
+        var maker = MobMaking.new_for_test(lf, mf, es)
+        maker.add_made(Mob.made(lf, mf, CHICKEN, 4, 401, 41, 4.5, 0.0, 4.5))
+        maker.add_made(Mob.made(lf, mf, CHICKEN, 4, 402, 42, 4.5, 0.0, 4.5))
+        let near = Aabb { min_x: 0.0, min_y: -3.0, min_z: 0.0, max_x: 10.0, max_y: 4.0, max_z: 10.0 }
+        var za = Mob.made(lf, mf, ZOMBIE, 5, 403, 43, 4.5, 0.0, 4.5)
+        var zb = Mob.made(lf, mf, ZOMBIE, 5, 404, 44, 4.5, 0.0, 4.5)
+        var zc = Mob.made(lf, mf, ZOMBIE, 5, 405, 45, 4.5, 0.0, 4.5)
+        assert(maker.ride_chicken_near(mut za, near) and za.living.body.vehicle == some(400), "existing chicken 400 in same section must win over pending")
+        assert(maker.ride_chicken_near(mut zb, near) and zb.living.body.vehicle == some(401), "earlier pending chicken 401 must win over 402")
+        assert(maker.ride_chicken_near(mut zc, near) and zc.living.body.vehicle == some(402), "later pending chicken 402 must be picked third")
+    }
+    {
+        // Earlier section (sx = -1) pending chicken beats later section (sx = 0) existing chicken.
+        var es = Entities.new()
+        es.begin_tick()
+        es.add_mob(Mob.made(lf, mf, CHICKEN, 4, 410, 50, 0.5, 0.0, 4.5))
+        var maker = MobMaking.new_for_test(lf, mf, es)
+        maker.add_made(Mob.made(lf, mf, CHICKEN, 4, 411, 51, -0.5, 0.0, 4.5))
+        let near = Aabb { min_x: -4.0, min_y: -3.0, min_z: 0.0, max_x: 4.0, max_y: 4.0, max_z: 9.0 }
+        var za = Mob.made(lf, mf, ZOMBIE, 5, 412, 52, 0.0, 0.0, 4.5)
+        assert(maker.ride_chicken_near(mut za, near) and za.living.body.vehicle == some(411), "pending chicken in earlier section sx=-1 must win over existing in sx=0")
+
+        // WorldGenRegion (`region == true`) must never pick pending or existing chickens.
+        maker.set_region_for_test(true)
+        var zr = Mob.made(lf, mf, ZOMBIE, 5, 413, 53, 0.0, 0.0, 4.5)
+        assert(not maker.ride_chicken_near(mut zr, near), "WorldGenRegion maker must not pick any chicken")
+    }
+    {
+        // Pending chicken in an inaccessible chunk must be skipped, just like existing chickens.
+        var es = Entities.new()
+        es.begin_tick()
+        let km1 = ChunkPos { x: -1, z: 0 }.pack()
+        let k0 = ChunkPos { x: 0, z: 0 }.pack()
+        es.set_accessible(km1, false)
+        es.set_accessible(k0, true)
+        var maker = MobMaking.new_for_test(lf, mf, es)
+        maker.add_made(Mob.made(lf, mf, CHICKEN, 4, 415, 55, -0.5, 0.0, 4.5))
+        let near = Aabb { min_x: -4.0, min_y: -3.0, min_z: 0.0, max_x: 4.0, max_y: 4.0, max_z: 9.0 }
+        var zi = Mob.made(lf, mf, ZOMBIE, 5, 416, 56, 0.0, 0.0, 4.5)
+        assert(not maker.ride_chicken_near(mut zi, near), "pending chicken in inaccessible chunk (-1, 0) must not be selected")
+    }
+
+    // 4f. Cross-chunk attempt in the same level pass (one MobMaking reused from chunk 0 to chunk 1).
+    {
+        var es = Entities.new()
+        es.begin_tick()
+        let k0 = ChunkPos { x: 0, z: 0 }.pack()
+        let k1 = ChunkPos { x: 1, z: 0 }.pack()
+        es.set_accessible(k0, true)
+        es.set_accessible(k1, true)
+        var maker = MobMaking.new_for_test(lf, mf, es)
+
+        // Chunk (0, 0): spawn a cow straddling x=16.0 and a free chicken near the east edge.
+        maker.add(Mob.made(lf, mf, COW, 1, 500, 60, 15.8, 0.0, 4.5))
+        maker.add(Mob.made(lf, mf, CHICKEN, 4, 501, 61, 15.5, 0.0, 4.5))
+        maker.commit_chunk_for_test()
+
+        // Chunk (1, 0) on the SAME MobMaking: cow committed from chunk 0 must block x=16.1, and
+        // a chunk-1 baby zombie must see and exclusively reserve chicken 501 from chunk 0.
+        let ch1_blocked = Mob.made(lf, mf, COW, 1, 502, 62, 16.1, 0.0, 4.5).living.body.bounding_box()
+        assert(not maker.unobstructed(ch1_blocked), "cow committed in chunk 0 must obstruct chunk-1 spawn in same level pass")
+        var z_ch1 = Mob.made(lf, mf, ZOMBIE, 5, 503, 63, 17.5, 0.0, 4.5)
+        var z_ch1_b = Mob.made(lf, mf, ZOMBIE, 5, 504, 64, 17.5, 0.0, 4.5)
+        let near = z_ch1.living.body.bounding_box().inflate(5.0, 3.0, 5.0)
+        assert(maker.ride_chicken_near(mut z_ch1, near), "chunk-1 jockey must see chicken 501 committed in chunk 0")
+        assert(z_ch1.living.body.vehicle == some(501), "chunk-1 jockey must ride chunk-0 chicken 501")
+        assert(not maker.ride_chicken_near(mut z_ch1_b, near), "second chunk-1 jockey must not double-board chicken 501")
+        maker.add(z_ch1)
+        maker.add(z_ch1_b)
+        var committed = maker.finish_for_test()
+        let ch = committed.lend_mob(501) ?? panic("chicken 501 missing after chunk-1 commit")
+        assert(ch.jockey, "chunk-0 chicken 501 must have jockey=true after chunk-1 commit")
+        assert(ch.living.body.passengers.len() == 1 and ch.living.body.passengers[0] == 503, "chunk-0 chicken 501 must carry chunk-1 jockey 503")
+        committed.give_back_mob(ch)
+    }
+
+    println("ok 4 same-pass MobMaking transitions")
 }
 
 fn live_summon_jockeys_riders_and_collisions(v: Vanilla, rsa: RsaKey) {
