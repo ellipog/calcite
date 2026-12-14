@@ -36,9 +36,20 @@ Quando o processo pré-aquecido não pode ser usado:
 
 - Se o filho em aquecimento não avisar que está aquecido em até `restart-timeout` segundos, o servidor antigo o cancela e o mata, registra o motivo em uma linha que começa com `**** RESTART FAILED` e continua rodando com seus jogadores sem nunca ter congelado. Com `restart-messages` ligado, os jogadores veem "Restart failed, the server runs on".
 - Se o filho em aquecimento sair antes ou responder algo diferente de aquecido (por exemplo, uma build antiga sem `--prewarm`), ou se um jogador entrar durante o aquecimento (mesmo em um número de socket usado antes por um jogador que saiu), o servidor antigo o cancela e o mata, e executa o reinício sem pré-aquecimento: congela, salva e inicia o novo programa do zero depois do congelamento.
+- Se o novo programa nem puder ser iniciado para o aquecimento, o servidor antigo registra um aviso com o motivo dado pelo sistema e executa o reinício sem pré-aquecimento, que tenta iniciá-lo de novo depois do congelamento.
 - Se um jogador entrar durante o congelamento, ou se algum dos arquivos verificados (`server.properties`, `calcite.properties`, `ops.json`, `whitelist.json`, `banned-players.json`, `banned-ips.json` ou `usercache.json`) mudar durante o aquecimento ou o congelamento, o servidor antigo cancela e mata o filho aquecido, inicia o novo programa de novo e entrega a ele o servidor já congelado.
 
 Se, depois do congelamento, o filho disser que não pode assumir, não avisar que está pronto a tempo, sair antes ou não puder ser iniciado (ou se o salvamento não terminar em 30 segundos), o servidor antigo o mata, retoma o bloqueio do mundo e continua rodando com todos os jogadores ainda conectados. O console diz o motivo em uma linha que começa com `**** RESTART FAILED`, e com `restart-messages` ligado os jogadores veem "Restart failed, the server runs on". "A tempo" significa dentro de `restart-timeout` segundos depois que a entrega é enviada após o salvamento terminar, e nunca mais de 27 segundos depois da última vez que os clientes receberam a hora, para que eles não deem timeout.
+
+Um programa enviado sem permissão de execução a recebe de volta antes que o reinício o inicie. Se mesmo assim o sistema não iniciar o novo programa, a linha `**** RESTART FAILED` diz o nome do erro do sistema e o que fazer:
+
+| Erro | Causa comum |
+|---|---|
+| `EACCES` | O arquivo não tem uma permissão de execução que o servidor consiga dar, o usuário do servidor não consegue abrir alguma pasta do caminho, ou a unidade está montada com `noexec` |
+| `ENOEXEC` | Não é um programa que este sistema execute: uma build para outro sistema ou CPU, um script sem a linha `#!`, ou um envio que não terminou |
+| `ENOENT` | O arquivo está lá, mas falta algo de que ele precisa para rodar: o interpretador da linha `#!` de um script, ou o carregador ou a biblioteca C de que uma build para outro sistema precisa |
+| `EPERM` | Uma política de segurança como SELinux, AppArmor ou o perfil seccomp de um contêiner, ou os atributos do arquivo, impedem executá-lo |
+| `ETXTBSY` | O arquivo ainda está aberto para escrita, como durante um envio |
 
 Se o filho terminar, ou não avisar que está rodando em até 60 segundos depois de receber a ordem de assumir, o servidor antigo retoma o servidor: mata o filho, retoma o bloqueio do mundo, volta a escutar e inicia o RCON e o listener de query de novo. O servidor de gerenciamento fica desligado até o próximo reinício. As conexões dos jogadores já tinham passado para o filho, e o servidor antigo não consegue continuar a partir daí, então elas são fechadas e os jogadores podem entrar de novo na hora. Com o supervisor segurando as conexões ([Jogadores durante um crash](#players-through-a-crash)), elas não são fechadas: ele segura os jogadores como num crash, e o servidor antigo os configura de novo e faz o login deles. O console diz o motivo em uma linha que começa com `**** RESTART FAILED after the new process took over`.
 
