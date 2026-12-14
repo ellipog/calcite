@@ -145,7 +145,8 @@ fn prepare(db: Database) ! StoreError {
     }
     // `release` is the release version, and `provider` and `account` the uploader. An approved
     // review stays approved when it's revoked, so one_approved_release keeps one digest per ID
-    // and release version for good. `handovers` counts the ID's hand-over records.
+    // and release version for good. `first_provider` and `first_account` are the owner the ID's
+    // first approval made, where its hand-over records start, and `handovers` counts them.
     try db.execute_script(#"
         BEGIN;
         CREATE TABLE reviews (
@@ -163,6 +164,8 @@ fn prepare(db: Database) ! StoreError {
             id TEXT PRIMARY KEY NOT NULL,
             provider TEXT NOT NULL,
             account TEXT NOT NULL,
+            first_provider TEXT NOT NULL,
+            first_account TEXT NOT NULL,
             handovers INTEGER NOT NULL DEFAULT 0 CHECK(handovers >= 0)
         );
         CREATE TABLE handovers (
@@ -260,7 +263,8 @@ impl DirectoryStore {
 
     /// Stages `bytes`, uploaded by `uploader`, for review. Refused when they aren't a bundle with
     /// a semver version, when another publisher owns the plugin ID or uploaded these bytes, or
-    /// when another digest of the ID and release version is approved, revoked since or not.
+    /// when another digest of the ID and release version is approved, revoked since or not. The
+    /// ID's owner may restage bytes another account left pending, and the review becomes theirs.
     /// Restaging identical bytes repairs staging without resetting a decision.
     pub fn stage(self, bytes: own List<u8>, uploader: Owner) -> Staged ! StoreError {
         if let p = uploader.problem() {
@@ -282,7 +286,7 @@ impl DirectoryStore {
             return Staged.Refused([w])
         }
         try self.keep(key.sha256.copy())
-        _ = try self.db.execute("INSERT INTO reviews(sha256,id,release,provider,account) VALUES(?,?,?,?,?) ON CONFLICT(sha256) DO NOTHING",
+        _ = try self.db.execute("INSERT INTO reviews(sha256,id,release,provider,account) VALUES(?,?,?,?,?) ON CONFLICT(sha256) DO UPDATE SET provider=excluded.provider,account=excluded.account WHERE decision='pending'",
             [Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy()),
                 Value.Text(uploader.provider.copy()), Value.Text(uploader.account.copy())])
         let saved = try self.review(key.sha256) else fail StoreError.InvalidRecord
@@ -316,15 +320,19 @@ impl DirectoryStore {
 
     // Why `uploader` can't stage `key`, or none.
     fn refusal(self, key: Review, uploader: Owner) -> String? ! StoreError {
-        if let owner = try self.owner(key.id.copy()) {
-            if owner != uploader {
+        let owner = try self.owner(key.id.copy())
+        if let o = owner {
+            if o != uploader {
                 return some("the plugin ID `{key.id}` belongs to another publisher")
             }
         }
-        let found = try self.db.query_one("SELECT provider,account FROM reviews WHERE sha256=?", [Value.Text(key.sha256.copy())])
+        let found = try self.db.query_one("SELECT provider,account,decision FROM reviews WHERE sha256=?", [Value.Text(key.sha256.copy())])
         if let row = found {
             let earlier = owner_at(row, 0) else fail StoreError.InvalidRecord
-            if earlier != uploader {
+            // The owner takes over a pending review of these bytes that no one else could have
+            // approved: one uploaded before the ID had an owner, or by an owner it moved from.
+            let takeover = owner != none and row[2].as_text() == some(String("pending"))
+            if earlier != uploader and not takeover {
                 return some(String("another publisher uploaded these bytes"))
             }
             return none
@@ -427,8 +435,9 @@ impl DirectoryStore {
         if let owner = try self.owner(key.id.copy()) {
             if owner != uploader { return false }
         } else {
-            _ = try self.db.execute("INSERT INTO owners(id,provider,account) VALUES(?,?,?)",
-                [Value.Text(key.id.copy()), Value.Text(uploader.provider.copy()), Value.Text(uploader.account.copy())])
+            _ = try self.db.execute("INSERT INTO owners(id,provider,account,first_provider,first_account) VALUES(?,?,?,?,?)",
+                [Value.Text(key.id.copy()), Value.Text(uploader.provider.copy()), Value.Text(uploader.account.copy()),
+                    Value.Text(uploader.provider.copy()), Value.Text(uploader.account.copy())])
         }
         // one_approved_release is the only check on a second digest of an ID and release
         // version, so two approvals can't both pass it.
@@ -443,12 +452,17 @@ impl DirectoryStore {
 
     /// Records `doc`, a signed hand-over record, and makes its `to` the plugin ID's owner, in one
     /// transaction. Changes nothing unless it verifies under `keys` for `directory` at `now`, its
-    /// `from` is the owner and it's the ID's next hand-over. The old owner's pending reviews of
-    /// the ID can't be approved after it.
+    /// `at` isn't after `now`, its `from` is the owner and it's the ID's next hand-over. The old
+    /// owner's pending reviews of the ID can't be approved after it.
     pub fn record_handover(self, doc: Json, keys: KeySet, directory: String, now: i64) -> bool ! StoreError {
         let h = match read_handover(doc, keys, directory, now) {
             ok(read) => read,
             err(_) => return false,
+        }
+        // `handovers` verifies each record at its own `at`. A key only has an end, so a record
+        // that verifies now verifies at any time before now, but not always after it.
+        if h.at > now {
+            return false
         }
         let text = match canonical(doc) {
             ok(t) => t,
@@ -490,13 +504,14 @@ impl DirectoryStore {
 
     /// The plugin ID's hand-overs in order, each verified under `keys` for `directory` at the
     /// time it records. None when one doesn't verify, they don't follow on from each other from
-    /// sequence 1, or they don't end at the owner the catalog holds.
+    /// the ID's first owner at sequence 1, or they don't end at the owner the catalog holds.
     pub fn handovers(self, id: String, keys: KeySet, directory: String) -> List<Handover>? ! StoreError {
-        let owned = try self.db.query_one("SELECT provider,account,handovers FROM owners WHERE id=?", [Value.Text(id.copy())]) else return some([])
+        let owned = try self.db.query_one("SELECT provider,account,handovers,first_provider,first_account FROM owners WHERE id=?",
+            [Value.Text(id.copy())]) else return some([])
         let owner = owner_at(owned, 0) else fail StoreError.InvalidRecord
         let count = owned[2].as_int() else fail StoreError.InvalidRecord
+        var previous = owner_at(owned, 3) else fail StoreError.InvalidRecord
         var out: List<Handover> = []
-        var previous: Owner? = none
         var next: i64 = 1
         for row in try self.db.query("SELECT sequence,document FROM handovers WHERE id=? ORDER BY sequence", [Value.Text(id.copy())]) {
             let text = row[1].as_text() else fail StoreError.InvalidRecord
@@ -513,18 +528,15 @@ impl DirectoryStore {
             if h.id != id or h.sequence != next or row[0].as_int() != some(next) {
                 return none
             }
-            if let p = previous {
-                if p != h.from { return none }
+            if previous != h.from {
+                return none
             }
-            previous = some(h.to.copy())
+            previous = h.to.copy()
             next += 1
             out.push(h)
         }
-        if next - 1 != count {
+        if next - 1 != count or previous != owner {
             return none
-        }
-        if let p = previous {
-            if p != owner { return none }
         }
         return some(out)
     }
