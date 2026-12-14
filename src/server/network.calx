@@ -143,7 +143,7 @@ import server.play.{environment_with, World, WorldState, component_of as text_of
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
 import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
-import server.i18n.{StoreEvent, plugin_pack_source}
+import server.i18n.{StoreEvent, journal_kept_unflushed, plugin_pack_source, restart_stores}
 import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
@@ -4577,6 +4577,9 @@ pub struct Network {
     // to come saying whether its journal let go of its own (CAL-1945).
     journal_prune_logs: (u64, Receiver<bool>)? = none
     journal_clean_due: bool = false
+    // The stores whose last flush failed as the server stopped, by their folder and dimension,
+    // which lost what they were handed: the stop keeps the journal for them (CAL-1882).
+    journal_unflushed: List<(String, String)> = List<(String, String)>()
     // The journal as it was opened, and its batches' ticks while a hot restart has it removed,
     // to open it again where the restart fails (CAL-1054).
     journal_setup: JournalSetup? = none
@@ -6103,7 +6106,7 @@ impl Network {
             }
             // Those no thread took as well, so an instance the dimension's kinds share is flushed
             // and closed before the new process has the world (CAL-1716).
-            self.drain_untaken(d)
+            self.drain_untaken(d, false)
         }
     }
 
@@ -8788,6 +8791,8 @@ impl Network {
         // `saveAllChunks`, which the management server's clients hear of as it starts and ends
         // (CAL-509).
         self.rpc_notify("server/saving", none)
+        // Each store whose last flush fails from here keeps the journal (CAL-1882).
+        self.journal_unflushed = List<(String, String)>()
         for d in self.all_levels() {
             let id = self.world.dims[d].id.to_string()
             self.logs.push(Entry.info("Saving chunks for level 'ServerLevel[{self.level_name}]'/{id}").calcite(Look.Quiet))
@@ -8804,7 +8809,7 @@ impl Network {
             self.put_entities(d, es)
             self.stop_entities(d)
             // And the stores no thread took, which the threads' closes don't reach (CAL-1716).
-            self.drain_untaken(d)
+            self.drain_untaken(d, true)
         }
         self.save_level()
         if self.journal_every > 0 {
@@ -9786,11 +9791,25 @@ impl Network {
     }
 
     // A clean stop's saves handed over: the journal's removed once they're written (CAL-1039).
+    // Where a store's last flush failed, what it was handed is lost, and the journal's kept with
+    // a warning naming it, for the next start to recover (CAL-1882).
     fn journal_clean(mut self) {
         self.journal_prune_logs = none
+        if not self.journal_unflushed.is_empty() {
+            let en = restart_stores(Locale.En, self.journal_unflushed.copy())
+            let words = journal_kept_unflushed(self.locale, restart_stores(self.locale, self.journal_unflushed.copy()))
+            self.logs.push(Entry.warn("The rescue journal is kept, as these stores couldn't make the world's last saves durable; the next start recovers them from it: {en}").calcite(Look.Words(words)))
+            return
+        }
         var saving = self.saving.take() else return
         saving.clean()
         self.saving = some(saving)
+    }
+
+    // That the store of `kind`, `region`, `poi` or `entities`, in dimension `d` failed its last
+    // flush as the server stopped, so the stop keeps the journal (CAL-1882).
+    fn unflushed(mut self, kind: str, d: usize) {
+        self.journal_unflushed.push((String(kind), self.world.dims[d].id.to_string()))
     }
 
     // Takes in what the saver's saves logged, recording it as the server's loop hands it over.
@@ -59151,13 +59170,17 @@ impl Network {
 
     // Drains dimension `d`'s stores that `use_stores` gave and no thread took, as a seal or a stop
     // has the threads drain theirs, so an instance the dimension's kinds share is flushed and
-    // closed with them (CAL-1716).
-    fn drain_untaken(mut self, d: usize) {
+    // closed with them (CAL-1716). With `stopping`, an instance's that failed keeps the journal
+    // (CAL-1882).
+    fn drain_untaken(mut self, d: usize, stopping: bool) {
         if d >= self.stores.len() {
             return
         }
         let id = StoreId { world: self.level_name.copy(), dimension: self.world.dims[d].id.to_string() }
-        for (kind, why) in self.stores[d].drain_rest() {
+        for (kind, why, anvil) in self.stores[d].drain_rest() {
+            if stopping and not anvil {
+                self.unflushed(kind.folder(), d)
+            }
             self.logs.push(store_error(store_line(StoreEvent.CloseFailed(why.copy()), kind, id)))
         }
     }
@@ -59283,7 +59306,10 @@ impl Network {
                             self.warn_low_disk()
                         }
                     },
-                    EntityDone.Closed(lines) => {
+                    EntityDone.Closed(lines, flushed) => {
+                        if not flushed {
+                            self.unflushed("poi", d)
+                        }
                         for e in lines {
                             self.logs.push(e.copy())
                         }
@@ -59340,8 +59366,11 @@ impl Network {
                             self.warn_low_disk()
                         }
                     },
-                    EntityDone.Closed(lines) => {
+                    EntityDone.Closed(lines, flushed) => {
                         // As the server stops, after the last read taken in.
+                        if not flushed {
+                            self.unflushed("entities", d)
+                        }
                         for e in lines {
                             self.logs.push(e.copy())
                         }
@@ -90538,7 +90567,7 @@ impl Network {
             // Calcite's own: a plugin's new version made ready off the tick and put in place of
             // the one running at a barrier (CAL-1734). A recording can't hold the new code, so
             // it's refused while inputs are recorded, and the same in their replay.
-            Parsed.PluginReload(asked) => {
+            Parsed.PluginReload(asked, cascade) => {
                 let loc = self.source_locale(source)
                 if self.link.recording() or self.link.replaying() {
                     done = some(Failure.alone(Component.literal(cmd_plugin_reload_recording(loc))))
@@ -90546,7 +90575,7 @@ impl Network {
                     done = some(Failure.alone(Component.literal(cmd_plugin_reload_stopping(loc))))
                 } else {
                     let ids: List<String>? = if let id = asked { some([id.copy()]) } else { none }
-                    let answer = if let d = mut self.driver { d.host.ask_reload(ids) } else { ReloadAsked.Nothing }
+                    let answer = if let d = mut self.driver { d.host.ask_reload(ids, cascade) } else { ReloadAsked.Nothing }
                     match answer {
                         ReloadAsked.Readying(names) => {
                             self.success(source, Component.literal(cmd_plugin_reload_readying(loc, names.join(", "))), true)
@@ -124136,8 +124165,11 @@ impl Network {
                     self.link.spawn_found(pos)
                     self.found_spawn(pos)
                 },
-                Done.Closed(lines) => {
+                Done.Closed(lines, flushed) => {
                     // As the server stops, after the last chunk taken in: nothing reads after it.
+                    if not flushed {
+                        self.unflushed("region", dim)
+                    }
                     for e in lines {
                         self.logs.push(e.copy())
                     }
@@ -131644,6 +131676,8 @@ impl Network {
             self.levels[d].deactivate_tickets_on_closing()
         }
         self.rpc_notify("server/saving", none)
+        // Each store whose last flush fails from here keeps the journal (CAL-1882).
+        self.journal_unflushed = List<(String, String)>()
         for d in self.all_levels() {
             let id = self.world.dims[d].id.to_string()
             self.logs.push(Entry.info("Saving chunks for level 'ServerLevel[{self.level_name}]'/{id}").calcite(Look.Quiet))
@@ -131658,7 +131692,7 @@ impl Network {
             self.put_entities(d, es)
             self.stop_entities(d)
             // And the stores no thread took, which the threads' closes don't reach (CAL-1716).
-            self.drain_untaken(d)
+            self.drain_untaken(d, true)
         }
         self.save_level()
         if self.journal_every > 0 {

@@ -84,6 +84,8 @@ Un cambio que un servicio hace a un jugador, como un prefijo, es del plugin del 
 
 Un plugin no puede llamar a sus propios servicios, ni a un plugin que ya se está ejecutando en la cadena de llamadas, incluido quien llamó a quien lo llama. Una cadena de llamadas llega como mucho a 4 de profundidad.
 
+Una [recarga en vivo](reloading.md#services) del plugin del servicio mantiene el handle cuando su nueva versión vuelve a exportar el servicio en una versión que cumple cada requisito con el que quienes lo llaman lo buscaron, así que quienes lo llaman siguen llamando a la nueva versión. Si no, el handle queda obsoleto.
+
 Las llamadas de un proveedor `"mob_ai"` no pueden llamar a servicios: `service_call` desde una devuelve `denied`. En la llamada de un servicio, las órdenes de mob `mob_navigate`, `mob_stop`, `mob_look_at` y `entity_set_velocity` devuelven `wrong_phase`.
 
 ## Tiempo {#time}
@@ -112,7 +114,7 @@ Con qué falla `service_call`:
 
 | Estado | Cuándo |
 | --- | --- |
-| `stale_handle` | El plugin del servicio se desactivó o se descargó después de la búsqueda. |
+| `stale_handle` | El plugin del servicio se desactivó o se descargó después de la búsqueda, o una recarga en vivo puso una versión suya que no exporta el servicio en una versión que acepten todas las búsquedas de él. |
 | `denied` | El servicio es de quien llama, su plugin ya se está ejecutando en esta cadena de llamadas o funciona en un runtime distinto de nativo o WebAssembly, la cadena tiene 4 llamadas de profundidad, o quien llama es un proveedor `"mob_ai"`. |
 | `service_failed` | El servicio entró en pánico, provocó un trap o respondió con más de 1 MiB, o se agotó su propio presupuesto: a quien llama le quedaba más, y el servicio se detuvo en su presupuesto o terminó más de 2 ms después de él (18 ms para un servicio WebAssembly en Windows). No se mantiene nada de lo que hizo. Cada uno de estos casos cuenta un fallo grave para el servicio, salvo una respuesta de más de 1 MiB, que no cuenta ninguno. |
 | `budget_exceeded` | A quien llama no le quedaba nada más allá de su reserva de 1 ms de tiempo o de combustible cuando empezó la llamada, una llamada anterior dentro de la misma llamada más externa devolvió `budget_exceeded`, el servicio se detuvo en el tope que fijó el tiempo o el combustible de quien llama o terminó después de él, un servicio con su propio presupuesto terminó hasta 2 ms después de él, o lo que cambió el servicio llevaría los cambios en cola de quien llama más allá de su límite. No se mantiene nada de lo que hizo el servicio. El servicio solo tiene la culpa cuando terminó más de 2 ms después de su tope (18 ms para un servicio WebAssembly en Windows). |
