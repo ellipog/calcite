@@ -1,0 +1,515 @@
+/// Unit tests for CAL-1773:
+/// 1. `Natural.nether_bricks` cache matches `facts.block_named("minecraft:nether_bricks")` and
+///    holding `Level`'s `TapedRandom` across iterations matches per-chunk lend/return.
+/// 2. Production `Network.tick_chunks` multi-chunk parity (hoisted fast path vs unhoisted
+///    `tick_spawning_chunk`):
+///    - Existing blocking mob (`cow`) and hard collider (`oak_boat`) prevent a natural spawn at
+///      the exact target coordinate via lent `maker.entities`.
+///    - Newly spawned chicken in one chunk is mounted by a baby zombie spawned in a later chunk
+///      within the same `tick_chunks` pass.
+///    - `SpawnState` global counts, local cap counts, and `PotentialCalculator` charges update
+///      identically and throttle subsequent spawns.
+///    - Forced thunder strike during a spawning pass returns/re-lends shared state cleanly.
+///    - Pass with no eligible category (`spawn_mobs false` and caps-full empty categories) still
+///      advances inhabited time, executes thunder draws, and preserves final random state.
+///    - Split-region pass (`masks` path with two far-apart players) reads `mk_idx` from lent
+///      `maker.entities.regions` across thunder strikes and spawns with exact parity.
+module test.cal_1773
+
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.level.{Level}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import std.crypto.{RsaKey}
+import storage.world_gen.{WorldGenSettings}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, one_player, stopped}
+import world.chunk.{BlockStates}
+import world.entity_facts.{CREATURE, MONSTER}
+import world.mob.{CHICKEN, ZOMBIE}
+import world.natural.{MobSettings, Natural, SpawnCost, Spawner}
+import worldgen.facts.{Facts}
+import worldgen.providers.{IntProvider}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn load_spawning_vanilla() -> Vanilla {
+    let base = load_vanilla_data()
+    let zip = vanilla_jar(String("oracle/jars/server-26.4.jar"))!
+    let data = Shared(Data.of_zip(zip))
+    var props = ServerProperties.defaults()
+    props.level_type = String("minecraft:flat")
+    props.spawn_protection = 0
+    props.view_distance = 4
+    props.simulation_distance = 4
+    let seed = 20261207i64
+    let gen = WorldGenSettings.new_world(seed, false, String("minecraft:flat"))
+    var world = World.load(props, seed, base.registries.copy(), base.chat_types.copy(), gen.dimensions, some(data.copy()), base.lang.copy())!
+    world.set_data(data)
+    world.advancements = some(base.advancements.copy())
+    world.recipes = some(base.recipes.copy())
+    return Vanilla {
+        registries: base.registries,
+        lang: base.lang,
+        resources: base.resources,
+        chat_types: base.chat_types,
+        advancements: base.advancements,
+        recipes: base.recipes,
+        configuration: base.configuration,
+        world: world,
+    }
+}
+
+fn make_settings(monster: own List<Spawner>?, creature: own List<Spawner>?, costs: own List<SpawnCost>) -> MobSettings {
+    var s = MobSettings.empty()
+    s.lists[usize.wrap(MONSTER)] = monster
+    s.lists[usize.wrap(CREATURE)] = creature
+    s.costs = costs
+    return s
+}
+
+fn enable_spawning(rig: mut Rig) {
+    rig.console(String("gamerule spawn_mobs true"))
+    rig.console(String("gamerule spawn_monsters false"))
+    rig.console(String("gamerule spawn_monsters true"))
+}
+
+fn prepare_rig(v: Vanilla, rsa: RsaKey, folder: String, unhoisted: bool, night: bool) -> Rig {
+    let (r, _) = one_player(v, rsa, folder, String("tester"), true)
+    var rig = r
+    rig.server.set_force_unhoisted_spawning_for_test(unhoisted)
+    rig.server.set_record_spawn_state_for_test(true)
+    rig.console(String("difficulty hard"))
+    rig.console(String("gamerule spawn_monsters true"))
+    rig.console(String("gamerule advance_time false"))
+    rig.console(String("gamerule advance_weather false"))
+    if night {
+        rig.console(String("time set 18000"))
+    } else {
+        rig.console(String("time set 6000"))
+    }
+    rig.console(String("weather clear"))
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+    return rig
+}
+
+fn assert_pass_parity(a: mut Rig, b: mut Rig, label: str) {
+    let mobs_a = a.server.mob_snapshot_for_test(0)
+    let mobs_b = b.server.mob_snapshot_for_test(0)
+    assert(mobs_a == mobs_b, "{label}: mob snapshot mismatch:\n  hoisted={mobs_a}\n  unhoisted={mobs_b}")
+    let bolts_a = a.server.bolt_count_for_test(0)
+    let bolts_b = b.server.bolt_count_for_test(0)
+    assert(bolts_a == bolts_b, "{label}: bolt count mismatch: {bolts_a} vs {bolts_b}")
+    let inh_a = a.server.inhabited_total_for_test(0, 4)
+    let inh_b = b.server.inhabited_total_for_test(0, 4)
+    assert(inh_a == inh_b, "{label}: inhabited total mismatch: {inh_a} vs {inh_b}")
+    let rng_a = a.server.peek_level_random_for_test(0)
+    let rng_b = b.server.peek_level_random_for_test(0)
+    assert(rng_a == rng_b, "{label}: final RNG mismatch: {rng_a} vs {rng_b}")
+    let st_a = a.server.last_spawn_state_for_test()
+    let st_b = b.server.last_spawn_state_for_test()
+    match (st_a, st_b) {
+        (some(sa), some(sb)) => {
+            assert(sa.counts == sb.counts, "{label}: SpawnState.counts mismatch: {sa.counts} vs {sb.counts}")
+            assert(sa.local_counts_for_test() == sb.local_counts_for_test(), "{label}: SpawnState.local mismatch")
+            assert(sa.charges_snapshot_for_test() == sb.charges_snapshot_for_test(), "{label}: SpawnState.charges mismatch")
+        },
+        (none, none) => {},
+        _ => panic("{label}: SpawnState presence mismatch"),
+    }
+}
+
+fn test_natural_nether_bricks_and_hoisted_rng_parity() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let names = builtin_names()
+    var block_reg = Registry.new(Identifier { namespace: "minecraft", path: "block" }, false)
+    var fluid_reg = Registry.new(Identifier { namespace: "minecraft", path: "fluid" }, false)
+    for i in 0..names.len() {
+        if names[i] == "block" {
+            for e in builtin_entries(i) {
+                block_reg.add(full_id(e), none)
+            }
+        } else if names[i] == "fluid" {
+            for e in builtin_entries(i) {
+                fluid_reg.add(full_id(e), none)
+            }
+        }
+    }
+    let facts = Facts.new(block_reg, fluid_reg, table)!
+    let expected_bricks = facts.block_named(String("minecraft:nether_bricks"))
+    assert(expected_bricks != none, "expected minecraft:nether_bricks in builtin block registry")
+    let natural = Natural.new(facts.copy())!
+    assert(natural.cached_nether_bricks() == expected_bricks, "Natural cached nether_bricks mismatch")
+
+    var per_chunk = Level.new(2, 2)
+    var hoisted = Level.new(2, 2)
+    var hr = hoisted.lend_random()
+    for _ in 0..512 {
+        var lent = per_chunk.lend_random()
+        let a = lent.next_int_below(100000)
+        per_chunk.give_back_random(lent)
+        let b = hr.next_int_below(100000)
+        assert(a == b, "hoisted random draw mismatch: {a} vs {b}")
+    }
+    hoisted.give_back_random(hr)
+    assert(per_chunk.next_int_below(100000) == hoisted.next_int_below(100000), "post-loop random draw mismatch")
+    println("ok 1 nether_bricks cache and rng lend/return")
+}
+
+fn has_zombie_at(rows: List<(i32, i32, f64, f64, f64, i32?, bool)>, tx: f64, ty: f64, tz: f64) -> bool {
+    for (_, sp, x, y, z, _, _) in rows {
+        if sp == ZOMBIE and (x - tx).abs() < 0.01 and (y - ty).abs() < 0.01 and (z - tz).abs() < 0.01 {
+            return true
+        }
+    }
+    return false
+}
+
+fn test_blocking_entity_local_cap_charge_and_rng(v: Vanilla, rsa: RsaKey) {
+    let seed = 177301i64
+    // Probe pass to locate the first naturally spawned zombie on this deterministic seed.
+    var probe = prepare_rig(v, rsa, String("cal_1773_probe"), true, true)
+    let zombie = probe.server.entity_type_for_test("minecraft:zombie")
+    let settings = make_settings(some([Spawner { type_id: zombie, count: IntProvider.Constant(4), weight: 10 }]), none, [SpawnCost { type_id: zombie, budget: 0.7, charge: 1.0 }])
+    probe.server.set_mobs_for_test(0, settings.copy())
+    enable_spawning(mut probe)
+    probe.server.set_game_time_for_test(0, 1)
+    probe.server.set_level_random_for_test(0, seed)
+    probe.server.tick_chunks_for_test(0)
+    let probe_rows = probe.server.mob_rows_for_test(0)
+    assert(probe_rows.len() >= 2, "probe must spawn at least 2 zombies, got {probe_rows.len()}")
+    let (_, _, tx, ty, tz, _, _) = probe_rows[0]
+    let probe_state = probe.server.last_spawn_state_for_test()!
+    assert(probe_state.counts[usize.wrap(MONSTER)] >= 2, "probe SpawnState must count monsters")
+    assert(probe_state.charges_snapshot_for_test().len() >= 2, "probe SpawnState must record charges")
+    let probe_local = probe_state.local_counts_for_test()
+    assert(probe_local[usize.wrap(MONSTER)] >= 2, "probe SpawnState must update local monster count")
+    stopped(mut probe)
+
+    // 2a. Existing NoAI cow at (tx, ty, tz) blocks the natural zombie spawn via lent maker.entities.
+    var h_cow = prepare_rig(v, rsa, String("cal_1773_h_cow"), false, true)
+    var r_cow = prepare_rig(v, rsa, String("cal_1773_r_cow"), true, true)
+    h_cow.server.set_mobs_for_test(0, settings.copy())
+    r_cow.server.set_mobs_for_test(0, settings.copy())
+    let summon_cow = "summon minecraft:cow {tx} {ty} {tz} \{NoAI:1b\}"
+    h_cow.console(summon_cow.copy())
+    r_cow.console(summon_cow)
+    enable_spawning(mut h_cow)
+    enable_spawning(mut r_cow)
+    h_cow.server.set_game_time_for_test(0, 1)
+    r_cow.server.set_game_time_for_test(0, 1)
+    h_cow.server.set_level_random_for_test(0, seed)
+    r_cow.server.set_level_random_for_test(0, seed)
+    h_cow.server.tick_chunks_for_test(0)
+    r_cow.server.tick_chunks_for_test(0)
+    assert(not has_zombie_at(h_cow.server.mob_rows_for_test(0), tx, ty, tz), "existing cow must block zombie spawn at ({tx}, {ty}, {tz})")
+    assert_pass_parity(mut h_cow, mut r_cow, "cow blocking + local cap + charge")
+    stopped(mut h_cow)
+    stopped(mut r_cow)
+
+    // 2b. Existing hard-collider oak_boat at (tx, ty, tz) blocks via no_entity_collision.
+    var h_boat = prepare_rig(v, rsa, String("cal_1773_h_boat"), false, true)
+    var r_boat = prepare_rig(v, rsa, String("cal_1773_r_boat"), true, true)
+    h_boat.server.set_mobs_for_test(0, settings.copy())
+    r_boat.server.set_mobs_for_test(0, settings.copy())
+    let summon_boat = "summon minecraft:oak_boat {tx} {ty} {tz}"
+    h_boat.console(summon_boat.copy())
+    r_boat.console(summon_boat)
+    enable_spawning(mut h_boat)
+    enable_spawning(mut r_boat)
+    h_boat.server.set_game_time_for_test(0, 1)
+    r_boat.server.set_game_time_for_test(0, 1)
+    h_boat.server.set_level_random_for_test(0, seed)
+    r_boat.server.set_level_random_for_test(0, seed)
+    h_boat.server.tick_chunks_for_test(0)
+    r_boat.server.tick_chunks_for_test(0)
+    assert(not has_zombie_at(h_boat.server.mob_rows_for_test(0), tx, ty, tz), "existing boat must block zombie spawn at ({tx}, {ty}, {tz})")
+    assert_pass_parity(mut h_boat, mut r_boat, "boat hard-collider blocking")
+    stopped(mut h_boat)
+    stopped(mut r_boat)
+    println("ok 2 blocking entity, hard collider, local cap, charge, and RNG parity")
+}
+
+fn build_jockey_arena(rig: mut Rig) {
+    // Strip grass across all entity-ticking chunks (-4..=4 => x,z in -64..79), then restore grass
+    // only on five sunlit checkerboard chunks: (3, 0), (2, -1), (2, 1), (4, -1), (4, 1). Place
+    // four sealed dark stone halls in the interleaving chunks (2, 0), (3, -1), (3, 1), and (4, 0)
+    // so every dark-hall chunk borders sunlit grass on multiple chunk edges.
+    rig.console(String("fill -64 -61 -64 47 -61 7 minecraft:stone"))
+    rig.console(String("fill -64 -61 8 47 -61 79 minecraft:stone"))
+    rig.console(String("fill 48 -61 -64 79 -61 7 minecraft:stone"))
+    rig.console(String("fill 48 -61 8 79 -61 79 minecraft:stone"))
+    // Restore sunlit grass on the 5 checkerboard grass chunks
+    rig.console(String("fill 48 -61 0 63 -61 15 minecraft:grass_block"))
+    rig.console(String("fill 32 -61 -16 47 -61 -1 minecraft:grass_block"))
+    rig.console(String("fill 32 -61 16 47 -61 31 minecraft:grass_block"))
+    rig.console(String("fill 64 -61 -16 79 -61 -1 minecraft:grass_block"))
+    rig.console(String("fill 64 -61 16 79 -61 31 minecraft:grass_block"))
+    // Dark hall in chunk (2, 0): x=32..47, z=0..15
+    rig.console(String("fill 32 -58 0 47 -58 15 minecraft:stone"))
+    rig.console(String("fill 32 -60 0 32 -59 15 minecraft:stone"))
+    rig.console(String("fill 47 -60 0 47 -59 15 minecraft:stone"))
+    rig.console(String("fill 32 -60 0 47 -59 0 minecraft:stone"))
+    rig.console(String("fill 32 -60 15 47 -59 15 minecraft:stone"))
+    // Dark hall in chunk (3, -1): x=48..63, z=-16..-1
+    rig.console(String("fill 48 -58 -16 63 -58 -1 minecraft:stone"))
+    rig.console(String("fill 48 -60 -16 48 -59 -1 minecraft:stone"))
+    rig.console(String("fill 63 -60 -16 63 -59 -1 minecraft:stone"))
+    rig.console(String("fill 48 -60 -16 63 -59 -16 minecraft:stone"))
+    rig.console(String("fill 48 -60 -1 63 -59 -1 minecraft:stone"))
+    // Dark hall in chunk (3, 1): x=48..63, z=16..31
+    rig.console(String("fill 48 -58 16 63 -58 31 minecraft:stone"))
+    rig.console(String("fill 48 -60 16 48 -59 31 minecraft:stone"))
+    rig.console(String("fill 63 -60 16 63 -59 31 minecraft:stone"))
+    rig.console(String("fill 48 -60 16 63 -59 16 minecraft:stone"))
+    rig.console(String("fill 48 -60 31 63 -59 31 minecraft:stone"))
+    // Dark hall in chunk (4, 0): x=64..79, z=0..15
+    rig.console(String("fill 64 -58 0 79 -58 15 minecraft:stone"))
+    rig.console(String("fill 64 -60 0 64 -59 15 minecraft:stone"))
+    rig.console(String("fill 79 -60 0 79 -59 15 minecraft:stone"))
+    rig.console(String("fill 64 -60 0 79 -59 0 minecraft:stone"))
+    rig.console(String("fill 64 -60 15 79 -59 15 minecraft:stone"))
+    rig.tick()
+}
+
+fn in_sunlit_grass_chunk(x: f64, z: f64) -> bool {
+    let cx = i32.saturate(x.floor()) >> 4
+    let cz = i32.saturate(z.floor()) >> 4
+    return (cx == 3 and cz == 0) or (cx == 2 and (cz == -1 or cz == 1)) or (cx == 4 and (cz == -1 or cz == 1))
+}
+
+fn has_cross_chunk_jockey(rows: List<(i32, i32, f64, f64, f64, i32?, bool)>) -> bool {
+    // A zombie riding a chicken located in one of the five sunlit grass chunks proves the chicken
+    // spawned there and a baby zombie spawned later in the same pass inside an adjacent dark-hall
+    // chunk mounted it via lent maker.entities.
+    for (_, sp, _, _, _, veh, _) in rows {
+        if sp != ZOMBIE {
+            continue
+        }
+        let cid = veh else continue
+        for (id, csp, cx, _, cz, _, jockey) in rows {
+            if id == cid and csp == CHICKEN and jockey and in_sunlit_grass_chunk(cx, cz) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn test_newly_spawned_chicken_seen_by_later_chunk(v: Vanilla, rsa: RsaKey) {
+    // Deterministic seed 7791 spawns chickens in a sunlit grass chunk and then a baby zombie in an
+    // adjacent dark-hall chunk within the same tick_chunks pass that mounts one of those newly
+    // spawned chickens across the chunk border via lent maker.entities.
+    let seed = 7791i64
+    var h = prepare_rig(v, rsa, String("cal_1773_h_jockey"), false, false)
+    var r = prepare_rig(v, rsa, String("cal_1773_r_jockey"), true, false)
+    build_jockey_arena(mut h)
+    build_jockey_arena(mut r)
+    let zombie = h.server.entity_type_for_test("minecraft:zombie")
+    let chicken = h.server.entity_type_for_test("minecraft:chicken")
+    let settings = make_settings(
+        some([Spawner { type_id: zombie, count: IntProvider.Constant(4), weight: 10 }]),
+        some([Spawner { type_id: chicken, count: IntProvider.Constant(4), weight: 10 }]),
+        List<SpawnCost>(),
+    )
+    h.server.set_mobs_for_test(0, settings.copy())
+    r.server.set_mobs_for_test(0, settings)
+    enable_spawning(mut h)
+    enable_spawning(mut r)
+    h.server.set_game_time_for_test(0, 400)
+    r.server.set_game_time_for_test(0, 400)
+    h.server.set_level_random_for_test(0, seed)
+    r.server.set_level_random_for_test(0, seed)
+    h.server.tick_chunks_for_test(0)
+    r.server.tick_chunks_for_test(0)
+    assert(has_cross_chunk_jockey(h.server.mob_rows_for_test(0)), "hoisted pass must mount newly spawned cross-chunk chicken")
+    assert_pass_parity(mut h, mut r, "cross-chunk newly spawned chicken")
+    stopped(mut h)
+    stopped(mut r)
+    println("ok 3 newly spawned chicken seen by later chunk")
+}
+
+fn summon_many(rig: mut Rig, entity: str, count: i32) {
+    let cmd = "summon {entity} 0 -60 0 \{NoAI:1b\}"
+    for _ in 0..count {
+        rig.console_fast(cmd.copy())
+    }
+    rig.settle()
+}
+
+fn test_forced_thunder_and_no_eligible_category(v: Vanilla, rsa: RsaKey) {
+    // Deterministic seeds: 322 triggers a thunder strike during an active spawning pass; 695
+    // triggers a thunder strike on a pass with no eligible categories (zero spawning RNG draws).
+    let tseed = 322i64
+    let tseed_empty = 695i64
+
+    // 4a. Forced thunder strike during an active hoisted spawning pass.
+    var h_th = prepare_rig(v, rsa, String("cal_1773_h_thunder"), false, true)
+    var r_th = prepare_rig(v, rsa, String("cal_1773_r_thunder"), true, true)
+    let zombie = h_th.server.entity_type_for_test("minecraft:zombie")
+    let settings = make_settings(some([Spawner { type_id: zombie, count: IntProvider.Constant(2), weight: 10 }]), none, List<SpawnCost>())
+    h_th.server.set_mobs_for_test(0, settings.copy())
+    r_th.server.set_mobs_for_test(0, settings)
+    h_th.console(String("weather thunder 6000"))
+    r_th.console(String("weather thunder 6000"))
+    h_th.server.force_thunder_for_test(0)
+    r_th.server.force_thunder_for_test(0)
+    h_th.tick()
+    r_th.tick()
+    enable_spawning(mut h_th)
+    enable_spawning(mut r_th)
+    h_th.server.set_game_time_for_test(0, 1)
+    r_th.server.set_game_time_for_test(0, 1)
+    h_th.server.set_level_random_for_test(0, tseed)
+    r_th.server.set_level_random_for_test(0, tseed)
+    h_th.server.tick_chunks_for_test(0)
+    r_th.server.tick_chunks_for_test(0)
+    assert(h_th.server.bolt_count_for_test(0) >= 1, "expected forced thunder strike during spawning pass")
+    assert(h_th.server.mob_rows_for_test(0).len() >= 1, "expected mobs to spawn alongside thunder strike")
+    assert_pass_parity(mut h_th, mut r_th, "forced thunder during spawning pass")
+    stopped(mut h_th)
+    stopped(mut r_th)
+
+    // 4b. Pass with no eligible category (`spawn_mobs false`): inhabited time and thunder still run.
+    var h_em = prepare_rig(v, rsa, String("cal_1773_h_empty"), false, true)
+    var r_em = prepare_rig(v, rsa, String("cal_1773_r_empty"), true, true)
+    h_em.console(String("weather thunder 6000"))
+    r_em.console(String("weather thunder 6000"))
+    h_em.server.force_thunder_for_test(0)
+    r_em.server.force_thunder_for_test(0)
+    h_em.console(String("gamerule spawn_mobs false"))
+    r_em.console(String("gamerule spawn_mobs false"))
+    h_em.tick()
+    r_em.tick()
+    let inh_before = h_em.server.inhabited_total_for_test(0, 4)
+    h_em.server.set_level_random_for_test(0, tseed_empty)
+    r_em.server.set_level_random_for_test(0, tseed_empty)
+    h_em.server.tick_chunks_for_test(0)
+    r_em.server.tick_chunks_for_test(0)
+    let inh_after = h_em.server.inhabited_total_for_test(0, 4)
+    assert(inh_after > inh_before, "inhabited time must advance even with no eligible categories")
+    assert(h_em.server.bolt_count_for_test(0) >= 1, "thunder must still strike with no eligible categories")
+    assert(h_em.server.mob_rows_for_test(0).is_empty(), "no mobs should spawn when spawn_mobs is false")
+    assert_pass_parity(mut h_em, mut r_em, "no eligible category pass (spawn_mobs false)")
+    stopped(mut h_em)
+    stopped(mut r_em)
+
+    // 4c. Pass with `spawn_mobs true`, Peaceful (no MONSTER), game_time=1 (no CREATURE), and all
+    // remaining non-persistent categories at global cap so `spawning_categories` returns empty.
+    var h_p = prepare_rig(v, rsa, String("cal_1773_h_capped"), false, true)
+    var r_p = prepare_rig(v, rsa, String("cal_1773_r_capped"), true, true)
+    h_p.console(String("difficulty peaceful"))
+    r_p.console(String("difficulty peaceful"))
+    h_p.console(String("weather thunder 6000"))
+    r_p.console(String("weather thunder 6000"))
+    h_p.server.force_thunder_for_test(0)
+    r_p.server.force_thunder_for_test(0)
+    h_p.tick()
+    r_p.tick()
+    summon_many(mut h_p, "minecraft:bat", 15)
+    summon_many(mut r_p, "minecraft:bat", 15)
+    summon_many(mut h_p, "minecraft:axolotl", 5)
+    summon_many(mut r_p, "minecraft:axolotl", 5)
+    summon_many(mut h_p, "minecraft:glow_squid", 5)
+    summon_many(mut r_p, "minecraft:glow_squid", 5)
+    summon_many(mut h_p, "minecraft:squid", 5)
+    summon_many(mut r_p, "minecraft:squid", 5)
+    summon_many(mut h_p, "minecraft:cod", 20)
+    summon_many(mut r_p, "minecraft:cod", 20)
+    h_p.console(String("gamerule spawn_mobs true"))
+    r_p.console(String("gamerule spawn_mobs true"))
+    let inh_p0 = h_p.server.inhabited_total_for_test(0, 4)
+    let mobs_p0 = h_p.server.mob_rows_for_test(0).len()
+    h_p.server.set_game_time_for_test(0, 1)
+    r_p.server.set_game_time_for_test(0, 1)
+    h_p.server.set_level_random_for_test(0, tseed_empty)
+    r_p.server.set_level_random_for_test(0, tseed_empty)
+    h_p.server.tick_chunks_for_test(0)
+    r_p.server.tick_chunks_for_test(0)
+    let inh_p1 = h_p.server.inhabited_total_for_test(0, 4)
+    assert(inh_p1 > inh_p0, "inhabited time must advance when spawning_categories is empty")
+    assert(h_p.server.bolt_count_for_test(0) >= 1, "thunder must still strike when spawning_categories is empty")
+    assert(h_p.server.mob_rows_for_test(0).len() == mobs_p0, "no mobs should spawn when all categories are capped")
+    assert_pass_parity(mut h_p, mut r_p, "no eligible category pass (spawn_mobs true, all caps full)")
+    stopped(mut h_p)
+    stopped(mut r_p)
+    println("ok 4 forced thunder strike and empty-category passes")
+}
+
+fn prepare_split_region_rig(v: Vanilla, rsa: RsaKey, folder: String, unhoisted: bool) -> Rig {
+    var rig = prepare_rig(v, rsa, folder, unhoisted, true)
+    let c2 = rig.join(String("tester2"))
+    rig.console(String("tp tester2 320 -60 0"))
+    rig.accept_pending(c2)
+    for _ in 0..8 {
+        rig.tick()
+    }
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+    return rig
+}
+
+fn test_split_region_masks_and_thunder_parity(v: Vanilla, rsa: RsaKey) {
+    // Two players 320 blocks apart (20 chunks, simulation_distance=4) split the overworld into two
+    // entity regions so `tick_chunks` runs the non-empty `masks` path and reads `mk_idx` from lent
+    // `maker.entities.regions` before and after thunder strikes and mob spawns.
+    var h = prepare_split_region_rig(v, rsa, String("cal_1773_h_split"), false)
+    var r = prepare_split_region_rig(v, rsa, String("cal_1773_r_split"), true)
+    let zombie = h.server.entity_type_for_test("minecraft:zombie")
+    let settings = make_settings(some([Spawner { type_id: zombie, count: IntProvider.Constant(2), weight: 10 }]), none, List<SpawnCost>())
+    h.server.set_mobs_for_test(0, settings.copy())
+    r.server.set_mobs_for_test(0, settings)
+    h.console(String("weather thunder 6000"))
+    r.console(String("weather thunder 6000"))
+    h.server.force_thunder_for_test(0)
+    r.server.force_thunder_for_test(0)
+    h.tick()
+    r.tick()
+    enable_spawning(mut h)
+    enable_spawning(mut r)
+    h.server.set_game_time_for_test(0, 1)
+    r.server.set_game_time_for_test(0, 1)
+    // Deterministic seed 28270 triggers thunder on chunk 0 and then spawns across both split regions.
+    let split_seed = 28270i64
+    h.server.set_level_random_for_test(0, split_seed)
+    r.server.set_level_random_for_test(0, split_seed)
+    h.server.tick_chunks_for_test(0)
+    r.server.tick_chunks_for_test(0)
+    assert(h.server.entity_region_count_for_test(0) >= 2, "expected split regions (>=2), got {h.server.entity_region_count_for_test(0)}")
+    assert(r.server.entity_region_count_for_test(0) >= 2, "expected unhoisted split regions (>=2), got {r.server.entity_region_count_for_test(0)}")
+    assert(h.server.bolt_count_for_test(0) >= 1, "expected thunder strike in split-region spawning pass")
+    var near_zero = 0
+    var near_far = 0
+    for (_, _, x, _, _, _, _) in h.server.mob_rows_for_test(0) {
+        if x < 160.0 {
+            near_zero += 1
+        } else {
+            near_far += 1
+        }
+    }
+    assert(near_zero >= 1 and near_far >= 1, "expected mobs in both split regions, got near_zero={near_zero} near_far={near_far}")
+    assert_pass_parity(mut h, mut r, "split-region masks + thunder spawning pass")
+    stopped(mut h)
+    stopped(mut r)
+    println("ok 5 split-region masks path and thunder parity")
+}
+
+pub fn main() {
+    test_natural_nether_bricks_and_hoisted_rng_parity()
+    let v = load_spawning_vanilla()
+    let rsa = RsaKey.generate(1024)
+    test_blocking_entity_local_cap_charge_and_rng(v, rsa)
+    test_newly_spawned_chicken_seen_by_later_chunk(v, rsa)
+    test_forced_thunder_and_no_eligible_category(v, rsa)
+    test_split_region_masks_and_thunder_parity(v, rsa)
+    println("ok")
+}
