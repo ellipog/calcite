@@ -70,7 +70,7 @@ docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=tr
 | `SERVER_PROPERTY_ENABLE_QUERY=true` | `server.properties` 中的 `enable-query=true` |
 | `SERVER_PROPERTY_QUERY__PORT=25565` | `server.properties` 中的 `query.port=25565` |
 | `CALCITE_PROPERTY_CHUNK_WORKERS=4` | `calcite.properties` 中的 `chunk-workers=4` |
-| `CALCITE_PROPERTY_HOT_RESTART=true` | `calcite.properties` 中的 `hot-restart=true` |
+| `CALCITE_PROPERTY_HOT_RESTART=false` | `calcite.properties` 中的 `hot-restart=false` |
 
 没有被任何变量设置的键保留文件中的值，因此也可以直接在卷里编辑。[配置](configuration.md)列出了所有键。
 
@@ -153,31 +153,49 @@ docker compose down
 
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
-| `CALCITE_BUILD` | `latest` | `latest` 安装 `main` 上最新的每夜构建。填写版本标签（如 `nightly-2026-12-13`）则安装该版本 |
+| `MINECRAFT_VERSION` | `latest` | `latest` 安装 `main` 上最新的每夜构建。填写 Calcite 有构建的 Minecraft 版本（如 `26.3`）则安装该版本最新的构建。填写没有构建的版本时，安装会失败并列出现有的版本 |
+| `CALCITE_BUILD` | `latest` | 填写版本标签（如 `nightly-2026-12-13` 或 `nightly-26.3`）则安装该版本，不论 `MINECRAFT_VERSION` 是什么。`latest` 表示由 `MINECRAFT_VERSION` 决定 |
 
 每次启动时，egg 会把 `server.properties` 中的 `server-ip` 设为 `0.0.0.0`，并把 `server-port` 和 `query.port` 设为分配给服务器的端口。
 
-更新时，如需指定版本就设置 `CALCITE_BUILD`，然后在服务器设置中重新安装。重新安装会替换服务端程序，保留世界和配置文件。重新安装失败时，服务器会保留原来的 Calcite。
+更新时，在服务器设置中重新安装。重新安装会安装 `CALCITE_BUILD` 指定的版本，否则安装 `MINECRAFT_VERSION` 最新的构建。它会替换服务端程序，保留世界和配置文件。重新安装失败时，服务器会保留原来的 Calcite。修改 `MINECRAFT_VERSION` 前请先备份世界：Minecraft 不支持用比上次保存该世界时更旧的版本打开它。26.3 的构建没有 WASM 插件所需的 `libwasmtime.so`，因此重新安装为 26.3 时会把它移除。
 
 首次启动时，面板会询问是否接受 EULA。首次安装时，如果没有 `calcite.properties`，会写入如下内容：
 
 ```properties
 console-style=vanilla
-heartbeat=false
-profile-upload=false
 auto-update=off
-hot-restart=false
 ```
 
-可在面板的文件管理器中修改。重新安装会保留这些值。
+可在面板的文件管理器中修改。重新安装会保留这些值。[热重启](../hosting.md#hot-restarts)、心跳和性能分析上传保持 Calcite 的默认值（开启）。
+
+用旧版 egg 安装的服务器，`calcite.properties` 中有 `heartbeat=false`、`profile-upload=false` 和 `hot-restart=false`，重新安装会保留它们。安装日志会列出存在的那几行。要开启这些功能，删除这几行并重启服务器。
+
+### 面板上的热重启 {#hot-restarts-on-a-panel}
+
+在控制台输入 `restart` 会热重启服务器：容器保持运行，玩家保持连接，控制台和面板的停止按钮会作用于新进程。要运行新构建，先用另一个文件名上传，再在文件管理器中重命名为 `calcite`，然后执行 `restart`。直接覆盖正在运行的 `calcite` 会报 "Text file busy"。如果上传后文件丢失了可执行权限，重启会把它加回来。较旧的构建会在这次重启时失败并继续运行。
+
+### 面板上的自动更新 {#auto-update-on-a-panel}
+
+面板上的自动更新默认关闭，因为 egg 通过重新安装来更新。要开启它，在 `calcite.properties` 中设置 `auto-update=apply` 并重启服务器。之后 Calcite 会下载其 Minecraft 版本最新的构建，校验 SHA-256，把旧程序保存为 `calcite.prev`，并热重启到新程序。`auto-update=check` 只会在控制台提示有新构建。
+
+- 在控制台输入 `update check` 可查看正在运行的构建。`.calcite-build` 保留安装时写入的标签，因此更新后它记录的是较旧的构建。
+- 更新只替换 `calcite`。重新安装还会替换 `libwasmtime.so` 和声明文件。
+- 重新安装会安装 `MINECRAFT_VERSION` 和 `CALCITE_BUILD` 选定的版本。请让 `CALCITE_BUILD` 保持为 `latest`，否则重新安装会回到它指定的版本。
 
 ## 限制 {#limits}
 
 ### 热重启与自动更新 {#hot-restart-and-auto-update}
 
-镜像和 egg 关闭了[热重启](../hosting.md#hot-restarts)和自动更新：版本由镜像标签或 `CALCITE_BUILD` 决定。在镜像中，Calcite 位于 `/opt/calcite`，归 root 所有，服务端无法替换它。 只有当 `calcite.properties` 中没有设置时，镜像才会写入 `auto-update=off` 和 `hot-restart=false`，因此你在那里设置的值会保留。
+镜像和 egg 中[热重启](../hosting.md#hot-restarts)是开启的。在镜像中，Calcite 位于 `/opt/calcite`，归 root 所有，服务端无法替换它：`restart` 或 `docker kill --signal USR2 calcite` 会再次启动同一个程序。若想不换容器就重启到新构建，把它放到卷上并设置 `CALCITE_PROPERTY_RESTART_BINARY=/data/calcite`。
 
-如果在镜像之外重新开启热重启，并上传新的 `calcite`（通过面板的文件管理器、SFTP 或复制到卷中），文件可能会丢失可执行权限，热重启随之失败。每次上传后请运行 `chmod +x calcite`。
+镜像和 egg 中自动更新是关闭的：版本由镜像标签或 egg 的变量决定。只有当 `calcite.properties` 中没有设置时，镜像才会写入 `auto-update=off`，因此你在那里设置的值会保留。在镜像中，只设置 `auto-update=apply` 会失败，并报 "binary folder /opt/calcite isn't writable"。要让它自行更新，先把程序复制到卷上一次，再让重启指向它：
+
+```sh
+docker exec calcite cp /opt/calcite/calcite /opt/calcite/libwasmtime.so /data/
+```
+
+然后用 `-e CALCITE_PROPERTY_RESTART_BINARY=/data/calcite -e CALCITE_PROPERTY_AUTO_UPDATE=apply` 启动容器。每次容器启动时，先运行的是镜像自带的程序。有更新的构建时，它会把该构建下载到 `/data/calcite` 并热重启到它。之后的重启都启动 `/data/calcite`，因此新的镜像标签只改变最先启动的那个程序。面板上的做法见[面板上的自动更新](#auto-update-on-a-panel)。
 
 ### CPU 限制 {#cpu-limits}
 

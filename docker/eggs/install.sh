@@ -3,8 +3,11 @@
 # installer container with the server's files at /mnt/server. It replaces the program, its
 # library and its notices, and nothing else: the world, the settings and the plugins stay.
 #
-# CALCITE_BUILD: `latest` (the newest nightly from main) or a release tag such as
-# nightly-2026-12-13.
+# MINECRAFT_VERSION: `latest` (the newest nightly from main) or a Minecraft version Calcite has
+# builds for, such as 26.3, which installs the newest build for that version. The versions come
+# from the release list on calcitemc.com, so a new one needs no egg change.
+# CALCITE_BUILD: `latest`, or a release tag such as nightly-2026-12-13, which is installed in
+# place of what MINECRAFT_VERSION picks.
 #
 # Both eggs embed this file as their install script. After editing it, update them with
 #   jq --indent 4 --rawfile s docker/eggs/install.sh '.scripts.installation.script = $s' <egg>
@@ -12,18 +15,27 @@
 set -euo pipefail
 
 REPO=https://github.com/ellipog/calcite
+RELEASES=https://calcitemc.com/api/releases.json
+DOCS=https://calcitemc.com/docs/docker
 SERVER=/mnt/server
 BUILD="${CALCITE_BUILD:-latest}"
+VERSION="${MINECRAFT_VERSION:-latest}"
+FEED=""     # the release feed on GitHub, once read
+LINES=""    # what version_lines found
 
-# What a release's calcite/ folder holds, every one required. A release with anything else, or
-# without one of these, fails the install and leaves the server as it was: a file this script
+# What a release's calcite/ folder may hold: the required files, and the optional ones that
+# builds of maintenance branches such as 26.3 don't have. A release with anything else, or
+# without a required file, fails the install and leaves the server as it was: a file this script
 # doesn't know may be one Calcite needs, so a release that adds one comes with an egg update.
-FILES=(calcite libwasmtime.so LICENSE NOTICE README.txt THIRD_PARTY.txt)
+REQUIRED=(calcite LICENSE NOTICE README.txt)
+OPTIONAL=(libwasmtime.so THIRD_PARTY.txt)
+FILES=("${REQUIRED[@]}" "${OPTIONAL[@]}")
 
 WORK=""     # downloads, outside the server's folder
 STAGE=""    # the new files, in the server's folder
 BACKUP=""   # the files they replace, in the server's folder
 SWITCH=()   # the names the install puts in the server's folder
+DROP=()     # optional files the release doesn't have, which the install takes out of it
 SWITCHING=false
 
 # Puts the previous install back if the install stopped between moving the first of the old
@@ -38,6 +50,11 @@ restore() {
         elif [ ! -e "$STAGE/$f" ] && [ ! -L "$STAGE/$f" ]; then
             # Moved in, where there was nothing before.
             rm -f -- "$SERVER/$f" || ok=false
+        fi
+    done
+    for f in "${DROP[@]}"; do
+        if [ -e "$BACKUP/$f" ] || [ -L "$BACKUP/$f" ]; then
+            mv -fT "$BACKUP/$f" "$SERVER/$f" || ok=false
         fi
     done
     $ok
@@ -71,25 +88,98 @@ nightly_tag() {
     [[ "$1" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?$ ]]
 }
 
+# A Minecraft version as Calcite's releases name one, such as 26.3 or 1.21.11.
+valid_version() {
+    [[ "$1" =~ ^[0-9]{1,4}(\.[0-9]{1,4}){1,2}$ ]]
+}
+
+# The Minecraft version a release is for, from its nightly.json, or nothing.
+release_version() {
+    local v
+    v=$(curl -fsSL --retry 3 --max-time 30 "$REPO/releases/download/$1/nightly.json" |
+        jq -r '.minecraft | select(type == "string")' 2> /dev/null || true)
+    if valid_version "$v"; then printf '%s\n' "$v"; fi
+}
+
+# The newest nightly from main in the release feed on GitHub, or nothing.
+newest_in_feed() {
+    printf '%s\n' "$FEED" |
+        grep -oE "href=\"$REPO/releases/tag/nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?\"" |
+        head -n 1 | sed -e 's|.*/releases/tag/||' -e 's|"$||' || true
+}
+
+# Each Minecraft version Calcite has builds for, as "<version> <tag of its newest build>", one a
+# line, newest version first: from the release list on calcitemc.com, else from GitHub, where the
+# newest nightly's nightly.json names main's version and each maintenance branch's builds are
+# the release nightly-<version>.
+version_lines() {
+    local lines v t
+    lines=$(curl -fsSL --retry 3 --max-time 30 "$RELEASES" |
+        jq -r '.lines[]? | select((.version | type) == "string" and (.tag | type) == "string") | "\(.version) \(.tag)"' 2> /dev/null || true)
+    LINES=""
+    while read -r v t; do
+        if valid_version "$v" && valid_tag "$t"; then LINES+="$v $t"$'\n'; fi
+    done <<< "$lines"
+    if [ -n "$LINES" ]; then return; fi
+    echo "calcitemc.com did not list Calcite's Minecraft versions, reading the releases on GitHub instead."
+    FEED=$(curl -fsSL --retry 3 --max-time 30 "$REPO/releases.atom" || true)
+    t=$(newest_in_feed)
+    if nightly_tag "$t"; then
+        v=$(release_version "$t")
+        if [ -n "$v" ]; then LINES+="$v $t"$'\n'; fi
+    fi
+    for t in $(printf '%s\n' "$FEED" | grep -oE "href=\"$REPO/releases/tag/nightly-[0-9]{1,4}(\.[0-9]{1,4}){1,2}\"" |
+        sed -e 's|.*/releases/tag/||' -e 's|"$||' | sort -ruV || true); do
+        if ! has_version "${t#nightly-}"; then LINES+="${t#nightly-} $t"$'\n'; fi
+    done
+    # A maintenance branch whose release has dropped out of the feed.
+    if valid_version "$VERSION" && ! has_version "$VERSION" &&
+        [ "$(release_version "nightly-$VERSION")" = "$VERSION" ]; then
+        LINES+="$VERSION nightly-$VERSION"$'\n'
+    fi
+}
+
+# Whether LINES has the Minecraft version $1.
+has_version() {
+    awk -v v="$1" '$1 == v { found = 1 } END { exit !found }' <<< "$LINES"
+}
+
 case "$(uname -m)" in
     x86_64 | amd64) ASSET=calcite-linux-x64.tar.gz ;;
     aarch64 | arm64) ASSET=calcite-linux-arm64.tar.gz ;;
     *) fail "Calcite has no Linux build for $(uname -m)." ;;
 esac
 
-if [ "$BUILD" = latest ]; then
-    TAG=$(curl -fsSL --retry 3 --max-time 30 https://calcitemc.com/api/releases.json |
+if [ "$BUILD" != latest ]; then
+    TAG="$BUILD"
+    valid_tag "$TAG" || fail "CALCITE_BUILD is \"$TAG\", which is not a release tag. Use latest or a tag from $REPO/releases, such as nightly-2026-12-13."
+    if [ "$VERSION" != latest ]; then
+        echo "CALCITE_BUILD is $TAG, so it is installed and the Minecraft version ($VERSION) is not used."
+    fi
+elif [ "$VERSION" = latest ]; then
+    TAG=$(curl -fsSL --retry 3 --max-time 30 "$RELEASES" |
         jq -r '.lines[0].tag | select(type == "string")' 2> /dev/null || true)
     if ! nightly_tag "$TAG"; then
         echo "calcitemc.com did not name the newest nightly, reading the release feed on GitHub instead."
-        TAG=$(curl -fsSL --retry 3 --max-time 30 "$REPO/releases.atom" |
-            grep -oE "href=\"$REPO/releases/tag/nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?\"" |
-            head -n 1 | sed -e 's|.*/releases/tag/||' -e 's|"$||' || true)
+        FEED=$(curl -fsSL --retry 3 --max-time 30 "$REPO/releases.atom" || true)
+        TAG=$(newest_in_feed)
     fi
     nightly_tag "$TAG" || fail "could not find the newest Calcite release."
 else
-    TAG="$BUILD"
-    valid_tag "$TAG" || fail "CALCITE_BUILD is \"$TAG\", which is not a release tag. Use latest or a tag from $REPO/releases, such as nightly-2026-12-13."
+    version_lines
+    [ -n "$LINES" ] || fail "could not find which Minecraft versions Calcite has builds for."
+    known=$(printf '%s' "$LINES" | cut -d ' ' -f 1 | paste -sd ' ' - | sed 's/ /, /g')
+    TAG=""
+    if valid_version "$VERSION"; then
+        TAG=$(printf '%s' "$LINES" | awk -v v="$VERSION" '$1 == v { print $2; exit }')
+    fi
+    [ -n "$TAG" ] || fail "Calcite has no build for Minecraft \"$VERSION\". Use latest or one of: $known."
+    # The release says which version it's for. One that says another is refused.
+    built_for=$(release_version "$TAG")
+    if [ -n "$built_for" ] && [ "$built_for" != "$VERSION" ]; then
+        fail "$TAG is a build for Minecraft $built_for, not $VERSION."
+    fi
+    echo "Minecraft $VERSION: the newest build is $TAG"
 fi
 
 echo "Installing Calcite $TAG ($ASSET)"
@@ -111,11 +201,9 @@ grep -E "^[0-9a-f]{64}  $ASSET\$" "$WORK/SHA256SUMS" > "$WORK/sum" ||
 (cd "$WORK" && sha256sum --check --strict --quiet sum) ||
     fail "$ASSET does not match its SHA256 sum."
 
-# The archive is read before anything is unpacked. It must hold the folder calcite/ and the
-# known files in it, each a plain file, and nothing else: no other name, no link of either kind,
-# no device or fifo, no absolute name and no `..`.
-members=("${FILES[@]/#/calcite/}")
-expected=$(printf '%s\n' calcite/ "${members[@]}" | sort)
+# The archive is read before anything is unpacked. It must hold the folder calcite/, the
+# required files in it and any of the optional ones, each a plain file, and nothing else: no
+# other name, no link of either kind, no device or fifo, no absolute name and no `..`.
 kinds=$(tar -tvzPf "$WORK/$ASSET" | cut -c 1) || fail "could not read $ASSET."
 names=$(tar -tzPf "$WORK/$ASSET") || fail "could not read $ASSET."
 [ "$(printf '%s\n' "$kinds" | wc -l)" = "$(printf '%s\n' "$names" | wc -l)" ] ||
@@ -132,11 +220,22 @@ while IFS= read -r entry; do
         *) fail "$name in $ASSET is not a plain file (tar lists it as type $kind)." ;;
     esac
 done < <(paste -d ' ' <(printf '%s\n' "$kinds") <(printf '%s\n' "$names"))
-if [ "$(printf '%s\n' "$names" | sort)" != "$expected" ]; then
-    echo "Expected in $ASSET:" >&2
-    printf '%s\n' "$expected" >&2
+members=()
+for f in "${FILES[@]}"; do
+    if grep -qxF "calcite/$f" <<< "$names"; then members+=("calcite/$f"); fi
+done
+present=$(printf '%s\n' calcite/ "${members[@]}" | sort)
+missing=()
+for f in "${REQUIRED[@]}"; do
+    if ! grep -qxF "calcite/$f" <<< "$names"; then missing+=("calcite/$f"); fi
+done
+if [ "$(printf '%s\n' "$names" | sort)" != "$present" ] || [ "${#missing[@]}" -gt 0 ]; then
+    echo "Expected in $ASSET: calcite/ and" >&2
+    printf '  %s\n' "${REQUIRED[@]/#/calcite/}" >&2
+    echo "and optionally" >&2
+    printf '  %s\n' "${OPTIONAL[@]/#/calcite/}" >&2
     echo "Found:" >&2
-    printf '%s\n' "$names" >&2
+    while IFS= read -r m; do printf '  %s\n' "$m"; done <<< "$names" >&2
     fail "$TAG is laid out differently from what this egg installs. Update the egg from $REPO/tree/main/docker/eggs."
 fi
 
@@ -152,34 +251,46 @@ done
 STAGE=$(mktemp -d "$SERVER/.calcite-install.XXXXXXXX")
 tar -xzf "$WORK/$ASSET" -C "$STAGE" --strip-components=1 --no-same-owner --no-same-permissions \
     "${members[@]}" || fail "could not unpack $ASSET."
-for f in "${FILES[@]}"; do
+for m in "${members[@]}"; do
+    f=${m#calcite/}
     if [ ! -f "$STAGE/$f" ] || [ -L "$STAGE/$f" ]; then
-        fail "calcite/$f in $ASSET did not unpack as a plain file."
+        fail "$m in $ASSET did not unpack as a plain file."
     fi
+    SWITCH+=("$f")
+done
+for f in "${OPTIONAL[@]}"; do
+    if [ ! -e "$STAGE/$f" ] && [ ! -L "$STAGE/$f" ]; then DROP+=("$f"); fi
 done
 chmod 0755 "$STAGE/calcite"
 printf '%s\n' "$TAG" > "$STAGE/.calcite-build"
-SWITCH=("${FILES[@]}" .calcite-build)
+SWITCH+=(.calcite-build)
 
-# The panel's process is the server, and a reinstall is how it updates, so hot restart and
-# auto-update are off. Written only on the first install, so later changes are kept.
+# Written only on the first install, so later changes are kept. A reinstall is how the egg
+# updates, so auto-update starts off; a host can turn it on. Hot restarts, the heartbeat and
+# profile upload keep Calcite's defaults (on). Under a panel Calcite already writes vanilla's log
+# lines, which the panel reads for the done line; console-style=vanilla keeps them so.
 if [ ! -e "$SERVER/calcite.properties" ] && [ ! -L "$SERVER/calcite.properties" ]; then
     cat > "$STAGE/calcite.properties" << 'EOF'
 console-style=vanilla
-heartbeat=false
-profile-upload=false
 auto-update=off
-hot-restart=false
 EOF
     SWITCH+=(calcite.properties)
+elif [ -f "$SERVER/calcite.properties" ] && [ ! -L "$SERVER/calcite.properties" ]; then
+    # Earlier versions of the egg turned these off on the first install.
+    off=$(grep -xoE '(hot-restart|heartbeat|profile-upload)=false' "$SERVER/calcite.properties" |
+        cut -d = -f 1 | paste -sd ' ' - || true)
+    if [ -n "$off" ]; then
+        echo "calcite.properties turns off: $off. To turn them on, remove those lines: $DOCS#pterodactyl-and-pelican"
+    fi
 fi
 
-# Nothing in the server's folder has changed until here, and only the names in SWITCH change
-# below. The old files are moved aside into a new folder, then the new ones are moved in. If the
-# install stops between the first move and the last, cleanup puts the old files back (restore).
+# Nothing in the server's folder has changed until here, and only the names in SWITCH and DROP
+# change below. The old files are moved aside into a new folder, then the new ones are moved in.
+# If the install stops between the first move and the last, cleanup puts the old files back
+# (restore).
 BACKUP=$(mktemp -d "$SERVER/.calcite-previous.XXXXXXXX")
 SWITCHING=true
-for f in "${SWITCH[@]}"; do
+for f in "${SWITCH[@]}" "${DROP[@]}"; do
     if [ -e "$SERVER/$f" ] || [ -L "$SERVER/$f" ]; then
         mv -T "$SERVER/$f" "$BACKUP/$f" || fail "could not move $SERVER/$f aside."
     fi

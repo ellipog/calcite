@@ -85,7 +85,7 @@ The `restart` command's own reply, "Restarting the server", is command feedback,
 
 ### Upgrading
 
-Put the new build at the path the server was started from, or wherever `restart-binary` names, then `restart`. Linux won't let you write over a program that's running ("Text file busy"), so copy the new build next to it and rename it into place: `cp calcite-new /srv/mc/calcite.tmp && mv /srv/mc/calcite.tmp /srv/mc/calcite`. The running process keeps the old file open, and the restart starts the new one. A restart starts the path itself, not the file a link pointed to when the server started, so moving a link to the new build works too. To try a build without replacing anything, use `restart into /path/to/calcite`. If it fails to start, the old server runs on.
+Put the new build at the path the server was started from, or wherever `restart-binary` names, then `restart`. Linux won't let you write over a program that's running ("Text file busy"), so copy the new build next to it and rename it into place: `cp calcite-new /srv/mc/calcite.tmp && mv /srv/mc/calcite.tmp /srv/mc/calcite`. If the new file has no execute bit, as after an upload over SFTP or through a panel's file manager, the restart gives its owner one. The running process keeps the old file open, and the restart starts the new one. A restart starts the path itself, not the file a link pointed to when the server started, so moving a link to the new build works too. To try a build without replacing anything, use `restart into /path/to/calcite`. If it fails to start, the old server runs on.
 
 A build that would have to upgrade the world's files on disk can't take over while the old server has them open, so the old server runs on and says so: stop the server and start the new build instead.
 

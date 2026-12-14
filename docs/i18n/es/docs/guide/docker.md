@@ -70,7 +70,7 @@ Cualquier otra clave se define con `SERVER_PROPERTY_<CLAVE>` para `server.proper
 | `SERVER_PROPERTY_ENABLE_QUERY=true` | `enable-query=true` en `server.properties` |
 | `SERVER_PROPERTY_QUERY__PORT=25565` | `query.port=25565` en `server.properties` |
 | `CALCITE_PROPERTY_CHUNK_WORKERS=4` | `chunk-workers=4` en `calcite.properties` |
-| `CALCITE_PROPERTY_HOT_RESTART=true` | `hot-restart=true` en `calcite.properties` |
+| `CALCITE_PROPERTY_HOT_RESTART=false` | `hot-restart=false` en `calcite.properties` |
 
 Las claves que ninguna variable define conservan lo que hay en los archivos, así que también puedes editarlas en el volumen. [Configuración](configuration.md) las enumera.
 
@@ -153,31 +153,49 @@ Impórtalo en el área de administración del panel (Pterodactyl: Nests, Import 
 
 | Variable | Por defecto | Qué hace |
 | --- | --- | --- |
-| `CALCITE_BUILD` | `latest` | `latest` instala la nightly más reciente de `main`. Una etiqueta de versión, como `nightly-2026-12-13`, instala esa versión |
+| `MINECRAFT_VERSION` | `latest` | `latest` instala la nightly más reciente de `main`. Una versión de Minecraft para la que Calcite tiene compilaciones, como `26.3`, instala la compilación más reciente de esa versión. Con una versión sin compilaciones, la instalación falla y lista las versiones que hay |
+| `CALCITE_BUILD` | `latest` | Una etiqueta de versión, como `nightly-2026-12-13` o `nightly-26.3`, instala esa versión, diga lo que diga `MINECRAFT_VERSION`. `latest` deja la elección a `MINECRAFT_VERSION` |
 
 En cada arranque, el egg pone en `server.properties` `server-ip` a `0.0.0.0`, y `server-port` y `query.port` al puerto asignado al servidor.
 
-Para actualizar, define `CALCITE_BUILD` si quieres una versión concreta y reinstala el servidor desde sus ajustes. La reinstalación reemplaza el programa del servidor y conserva el mundo y los archivos de configuración. Si una reinstalación falla, el servidor conserva el Calcite que tenía.
+Para actualizar, reinstala el servidor desde sus ajustes. La reinstalación instala la versión que indica `CALCITE_BUILD` o, si no, la compilación más reciente de `MINECRAFT_VERSION`. Reemplaza el programa del servidor y conserva el mundo y los archivos de configuración. Si una reinstalación falla, el servidor conserva el Calcite que tenía. Haz una copia de seguridad del mundo antes de cambiar `MINECRAFT_VERSION`: Minecraft no admite abrir un mundo en una versión más antigua que la que lo guardó por última vez. Las compilaciones de 26.3 no tienen `libwasmtime.so`, que necesitan los plugins WASM, así que una reinstalación a 26.3 lo quita.
 
 En el primer arranque, el panel te pide aceptar el EULA. La primera instalación escribe `calcite.properties`, si no existe, con:
 
 ```properties
 console-style=vanilla
-heartbeat=false
-profile-upload=false
 auto-update=off
-hot-restart=false
 ```
 
-Puedes cambiarlos en el gestor de archivos del panel. Una reinstalación los conserva.
+Puedes cambiarlos en el gestor de archivos del panel. Una reinstalación los conserva. Los [reinicios en caliente](../hosting.md#hot-restarts), el heartbeat y la subida de perfiles mantienen los valores por defecto de Calcite (activados).
+
+Los servidores instalados con una versión anterior del egg tienen `heartbeat=false`, `profile-upload=false` y `hot-restart=false` en `calcite.properties`, y una reinstalación los conserva. El registro de la instalación nombra los que hay. Para activarlos, quita esas líneas y reinicia el servidor.
+
+### Reinicios en caliente en un panel {#hot-restarts-on-a-panel}
+
+`restart` en la consola reinicia el servidor en caliente: el contenedor sigue en marcha, los jugadores siguen conectados, y la consola y el botón de parar del panel llegan al proceso nuevo. Para usar una compilación nueva, súbela con otro nombre, renómbrala a `calcite` en el gestor de archivos y ejecuta `restart`. Sobrescribir el `calcite` en ejecución falla con "Text file busy". Si la subida le quitó al archivo el permiso de ejecución, el reinicio se lo devuelve. Las compilaciones anteriores fallan en ese reinicio y siguen funcionando.
+
+### Actualización automática en un panel {#auto-update-on-a-panel}
+
+La actualización automática empieza desactivada en un panel, porque el egg se actualiza reinstalando. Para activarla, pon `auto-update=apply` en `calcite.properties` y reinicia el servidor. Calcite descarga entonces la compilación más reciente de su versión de Minecraft, comprueba su SHA-256, guarda el programa anterior como `calcite.prev` y se reinicia en caliente con el nuevo. `auto-update=check` solo avisa en la consola de que hay una compilación nueva.
+
+- `update check` en la consola muestra la compilación que está en marcha. `.calcite-build` conserva la etiqueta que escribió la instalación, así que tras una actualización nombra una compilación anterior.
+- Una actualización reemplaza solo `calcite`. Una reinstalación reemplaza también `libwasmtime.so` y los avisos.
+- Una reinstalación instala lo que eligen `MINECRAFT_VERSION` y `CALCITE_BUILD`. Deja `CALCITE_BUILD` en `latest`, o una reinstalación vuelve a la versión que indica.
 
 ## Límites {#limits}
 
 ### Reinicio en caliente y actualización automática {#hot-restart-and-auto-update}
 
-La imagen y los eggs desactivan los [reinicios en caliente](../hosting.md#hot-restarts) y la actualización automática: la versión es la etiqueta de la imagen o `CALCITE_BUILD`. En la imagen, Calcite está en `/opt/calcite` y pertenece a root, así que el servidor no puede reemplazarlo. La imagen escribe `auto-update=off` y `hot-restart=false` solo donde `calcite.properties` no los define, así que un valor que pongas ahí se mantiene.
+Los [reinicios en caliente](../hosting.md#hot-restarts) están activados en la imagen y en los eggs. En la imagen, Calcite está en `/opt/calcite` y pertenece a root, así que el servidor no puede reemplazarlo: `restart`, o `docker kill --signal USR2 calcite`, arranca el mismo programa otra vez. Para reiniciar con una compilación nueva sin un contenedor nuevo, ponla en el volumen y define `CALCITE_PROPERTY_RESTART_BINARY=/data/calcite`.
 
-Si vuelves a activar el reinicio en caliente fuera de la imagen y subes un `calcite` nuevo (con el gestor de archivos de un panel, por SFTP o copiándolo a un volumen), el archivo puede perder el permiso de ejecución y entonces el reinicio falla. Ejecuta `chmod +x calcite` después de cada subida.
+La actualización automática está desactivada en la imagen y en los eggs: la versión la eligen la etiqueta de la imagen o las variables del egg. La imagen escribe `auto-update=off` solo donde `calcite.properties` no lo define, así que un valor que pongas ahí se mantiene. En la imagen, `auto-update=apply` por sí solo falla con "binary folder /opt/calcite isn't writable". Para que se actualice solo, copia el programa al volumen una vez y apunta los reinicios a él:
+
+```sh
+docker exec calcite cp /opt/calcite/calcite /opt/calcite/libwasmtime.so /data/
+```
+
+Luego arranca el contenedor con `-e CALCITE_PROPERTY_RESTART_BINARY=/data/calcite -e CALCITE_PROPERTY_AUTO_UPDATE=apply`. Cada arranque del contenedor ejecuta primero el programa de la imagen. Cuando hay una compilación más nueva, la descarga en `/data/calcite` y se reinicia en caliente con ella. Los reinicios siguientes arrancan `/data/calcite`, así que una etiqueta de imagen nueva solo cambia el programa que arranca primero. En un panel, consulta [Actualización automática en un panel](#auto-update-on-a-panel).
 
 ### Límites de CPU {#cpu-limits}
 

@@ -272,13 +272,30 @@ jobs:
           docker exec calcite-test calcite-healthcheck
           # Settings from the environment reached the files.
           docker exec calcite-test cat server.properties calcite.properties eula.txt > settings.txt
-          for line in 'eula=true' 'motd=Calcite \\ CI' 'max-players=7' 'query.port=25566' 'chunk-workers=2' 'auto-update=off' 'hot-restart=false'; do
+          for line in 'eula=true' 'motd=Calcite \\ CI' 'max-players=7' 'query.port=25566' 'chunk-workers=2' 'auto-update=off'; do
             grep -qxF "$line" settings.txt || { cat settings.txt; echo "::error::No '$line' in the settings"; exit 1; }
           done
+          # Hot restarts keep Calcite's default (on), so the image writes no hot-restart line.
+          if grep -q 'hot-restart' settings.txt; then cat settings.txt; echo "::error::The image set hot-restart"; exit 1; fi
           [ "$(docker exec calcite-test id -u)" = 1000 ]
+          # Two hot restarts: each new process takes over while the container and its PID 1 stay.
+          for want in 1 2; do
+            docker kill --signal USR2 calcite-test > /dev/null
+            for _ in $(seq 1 120); do
+              if [ "$(docker logs calcite-test 2>&1 | grep -c 'is running, so this one.*lets go')" -ge "$want" ]; then break; fi
+              sleep 1
+            done
+            if [ "$(docker logs calcite-test 2>&1 | grep -c 'is running, so this one.*lets go')" -lt "$want" ]; then
+              docker logs calcite-test
+              echo "::error::Hot restart $want didn't hand over"
+              exit 1
+            fi
+            [ "$(docker inspect -f '{{.State.Running}}' calcite-test)" = true ]
+            docker exec calcite-test calcite-healthcheck
+          done
           stop_clean
           docker start calcite-test > /dev/null
-          wait_ready 2
+          wait_ready "$(( $(grep -c ')! For help, type "help"' server.log) + 1 ))"
           stop_clean
           docker rm calcite-test > /dev/null
           docker volume rm calcite-test-data > /dev/null
@@ -286,8 +303,8 @@ jobs:
         run: |
           set -euo pipefail
           docker volume create calcite-edge-data > /dev/null
-          # A calcite.properties that already sets auto-update and hot-restart keeps them, whether
-          # the key ends at `:` or at white space, as java.util.Properties reads it.
+          # A calcite.properties that already sets auto-update keeps it, whether the key ends at `:`
+          # or at white space, as java.util.Properties reads it, and the hot-restart line is kept.
           docker run --rm -v calcite-edge-data:/data --entrypoint sh "$TEST_IMAGE" \
             -c 'printf "auto-update: check\n  hot-restart true\n" > /data/calcite.properties'
           # A line break in a value can't pass for another variable; SERVER_PROPERTY_SERVER_PORT
