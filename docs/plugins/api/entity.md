@@ -87,7 +87,7 @@ Returns 0 on success.
 
 ## entity_set_velocity
 
-Sets an entity's velocity. Served in `mob_ai`'s `act` for the acting mob, applied with its other orders before it moves. Elsewhere it returns `unsupported`.
+Sets an entity's velocity. Served in `mob_ai`'s `act` for the acting mob, applied with its other orders before it moves. Returns `wrong_phase` in `sense`, `denied` for another entity and `unsupported` elsewhere.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ Returns 0 on success.
 
 ## entity_damage
 
-Damages an entity, running vanilla's damage rules and any combat provider.
+Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/damage` deals it. No player is credited with the damage, so an attacker that is a player, or a tame animal or horse with an owner, returns `bad_argument`. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in `sense`, `denied` for another entity and `unsupported` elsewhere.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -119,15 +119,15 @@ int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, ui
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `amount` | `f32` | The damage, before armor. |
+| `amount` | `f32` | The damage, before armor: finite and at least 0. |
 | `source` | [`handle:registry_entry`](README.md#handles) | The damage type. |
-| `attacker` | [`handle:entity`](README.md#handles) | The attacking entity, or null. May be the null handle. |
+| `attacker` | [`handle:entity`](README.md#handles) | The attacking mob, in this region, or null: not a player, nor a tame animal or horse with an owner. May be the null handle. |
 
 Returns 0 on success.
 
 ## entity_heal
 
-Heals a living entity, capped at its maximum health.
+Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense`, `denied` for another entity and `unsupported` elsewhere.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -140,13 +140,13 @@ int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `amount` | `f32` | Health points. |
+| `amount` | `f32` | Health points, finite and at least 0. |
 
 Returns 0 on success.
 
 ## entity_add_effect
 
-Gives a living entity a mob effect.
+Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense`, `denied` for another entity and `unsupported` elsewhere.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -160,9 +160,9 @@ int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t eff
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
 | `effect` | [`handle:registry_entry`](README.md#handles) | The mob effect. |
-| `duration` | `i32` | Ticks, or -1 for infinite. |
-| `amplifier` | `i32` | The level minus one. |
-| `flags` | `u32` | Bits: 1 ambient, 2 show particles, 4 show icon. |
+| `duration` | `i32` | Ticks, at least 1, or -1 for infinite. |
+| `amplifier` | `i32` | The level minus one, from 0 to 255. |
+| `flags` | `u32` | Bits: 1 ambient, 2 show particles, 4 show icon. No other bits. |
 
 Returns 0 on success.
 
@@ -276,5 +276,62 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
 | `at` | [`layout:Vec3`](types.md#vec3) | The point: finite, within 30,000,000 blocks across and 20,000,000 up or down. |
+
+Returns 0 on success.
+
+## mob_set_target
+
+Orders the acting mob in `mob_ai`'s `act` to take up a target, as a target goal does, or to drop the one it has. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is offline. A target it may not take still returns `ok`, and leaves it with no target. A creeper ordered to take a goat keeps the target it had, as in vanilla. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 150 | 1.0 | region | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the acting mob, or null for none. May be the null handle. |
+
+Returns 0 on success.
+
+## mob_attack
+
+Orders the acting mob in `mob_ai`'s `act` to hit an entity, as a melee goal does: when it thinks, if the entity is within its reach and in its sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such as a dead one or a player in creative mode, isn't hit, nor is one out of reach or sight, and the call still returns `ok`. Nothing paces the hits, so the plugin sets the cooldown. A mob with an owner hits only what `mob_set_target` would let it take up, and a tame wolf whose type a plugin claims gives its owner nothing for what it deals. A mob with an attack damage but no melee attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and deals nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or a horse, and for a tiny slime, which hurts nothing, `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 151 | 1.0 | region | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the acting mob. |
+
+Returns 0 on success.
+
+## entity_remove_effect
+
+Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense`, `denied` for another entity and `unsupported` elsewhere.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 152 | 1.0 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | The mob effect. |
 
 Returns 0 on success.
