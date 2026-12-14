@@ -85,7 +85,7 @@ import world.entity_data.{GLOWING_FLAG}
 import plugin.text.{markup as rank_text}
 import plugin.commands.{Call as PluginCall, Merged, PlayerFinder, Resync, Source as CommandSender, read_suggestions}
 import plugin.abi_v1.{CALL_KIND_COMMAND}
-import plugin.isolation.{Budget as PluginBudget}
+import plugin.isolation.{Budget as PluginBudget, CLIENT_ADDRESS}
 import plugin.value_codec.{Codec, ComponentDef}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
@@ -572,7 +572,8 @@ enum LoginState {
     /// Waiting for the player data a Velocity proxy forwards.
     Forwarding
     /// Waiting for a tick's turn at the plugins' `pre_auth`, past the tick's
-    /// `NET_EVENTS_PER_TICK`, or where a handler didn't run, its plugin's tick budget spent (D2315).
+    /// `NET_EVENTS_PER_TICK`, or where a handler didn't run, its plugin's budget for clients or the
+    /// address's part of it spent (D2315, CAL-2019).
     PreAuth
     /// Waiting for Mojang's session server.
     Authenticating
@@ -883,6 +884,17 @@ enum PluginPhase {
 fn plugin_player(con: Connection) -> u64 {
     let h = connection_handle(con.conn.slot(), con.accepted)
     return AbiHandle.make(HANDLE_PLAYER, h.index(), h.generation()).raw
+}
+
+// The client the plugins' calls for what `con` sent in `state` are for, whose part of their
+// budget for clients those spend (CAL-2019): in configuration and play, the player's own handle,
+// so players behind one address don't share it; before, the address it comes from,
+// `origin_key`'s, under `CLIENT_ADDRESS`, so a peer that opens connection after connection is one
+// client.
+fn plugin_client(con: Connection, state: u32) -> u64 {
+    if state == PROTOCOL_STATE_PLAY or state == PROTOCOL_STATE_CONFIGURATION { return plugin_player(con) }
+    let origin = if con.origin != 0 { con.origin } else if let peer = con.peer { origin_key(peer.ip) } else { 0 }
+    return CLIENT_ADDRESS | u64.wrap(origin)
 }
 
 struct BreakTarget {
@@ -20169,13 +20181,14 @@ impl Network {
 
     // Reads the packets that have come on the connection, each handled as it's read or held for
     // the next tick, up to one that ends configuration, after which nothing's read until it's
-    // run (CAL-150). False when it's to close. A frame or packet that can't be read closes the
-    // connection. In the handshake and status vanilla can't send the reason, since neither state
-    // has a disconnect packet, and logs it only at debug level, so it's dropped there. Later the
-    // client is told.
+    // run (CAL-150), or until its client's raw hook calls pass its part of a plugin's budget for
+    // clients, after which the rest wait, in order, for a later tick (CAL-2019). False when it's
+    // to close. A frame or packet that can't be read closes the connection. In the handshake and
+    // status vanilla can't send the reason, since neither state has a disconnect packet, and logs
+    // it only at debug level, so it's dropped there. Later the client is told.
     fn decode(mut self, con: mut Connection, now: u64) -> bool {
         loop {
-            if con.held {
+            if con.held or self.deferred(con) {
                 return true
             }
             let body = match con.codec.next() {
@@ -20217,7 +20230,9 @@ impl Network {
                         }
                     }
                     con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+                    self.plugins_client(plugin_client(con, 0))
                     let changed = self.net_hooks.handshake_with(mut self.driver, mut con.hooks, intention)
+                    self.plugins_client(0)
                     return self.intention(mut con, changed, now)
                 }
                 return self.intention(mut con, intention, now)
@@ -20464,7 +20479,9 @@ impl Network {
                 d.host.bindings.net_profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             }
             d.host.bindings.net = NetCall { connection: handle, state: state, kind: CALL_KIND_EVENT, target: u64(event) }
+            d.host.client = plugin_client(con, state)
             outcome = d.host.dispatch_from(event, SCOPE_NET, input, cancelled)
+            d.host.client = 0
             d.host.bindings.net = NetCall()
             // The receive loop expires what a plugin disabled here had changed.
             if outcome.disabled { d.disabled_during_dispatch = true }
@@ -20503,9 +20520,9 @@ impl Network {
 
     // `pre_auth` (D2315): whether the plugins let `con`'s login go on, before it's
     // authenticated. One they refuse is told why, as a refused login is, and logged. Past the
-    // tick's `NET_EVENTS_PER_TICK`, or where a handler didn't run, its plugin's tick budget spent,
-    // the login waits for a later tick's turn, where every handler runs again: it never goes on
-    // unasked.
+    // tick's `NET_EVENTS_PER_TICK`, or where a handler didn't run, its plugin's budget for clients
+    // or the address's part of it spent (CAL-2019), the login waits for a later tick's turn,
+    // where every handler runs again: it never goes on unasked.
     fn pre_auth(mut self, con: mut Connection) -> PreAuthTurn {
         if self.net_logins >= NET_EVENTS_PER_TICK { return self.pre_auth_later(mut con) }
         self.net_logins += 1
@@ -20569,8 +20586,9 @@ impl Network {
     // `player_login` (D2336): whether the plugins let `con` in once the server checked its ban,
     // the whitelist and room for it, `told` the server's reason where it refuses it. The event
     // starts cancelled with that reason. Past the tick's `NET_EVENTS_PER_TICK`, or where a
-    // handler didn't run, its plugin's tick budget spent, the login waits for a later tick's
-    // turn as `pre_auth`'s does, where every handler runs again: it never goes on unasked.
+    // handler didn't run, its plugin's budget for clients or the address's part of it spent
+    // (CAL-2019), the login waits for a later tick's turn as `pre_auth`'s does, where every handler
+    // runs again: it never goes on unasked.
     fn player_login(mut self, con: mut Connection, told: Component?) -> LoginTurn {
         if self.net_admits >= NET_EVENTS_PER_TICK { return self.player_login_later(mut con) }
         self.net_admits += 1
@@ -21126,7 +21144,9 @@ impl Network {
             },
             Task.Plugins => {
                 let now_ms = millis(self.handed_at)
+                self.plugins_client(plugin_client(con, PROTOCOL_STATE_CONFIGURATION))
                 let step = self.net_hooks.next_task_with(mut self.driver, mut con.hooks, now_ms)
+                self.plugins_client(0)
                 self.expire_network_changes()
                 self.plugin_step(mut con, step)
             },
@@ -21985,7 +22005,13 @@ impl Network {
             d.host.bindings.region_world = world
             d.host.bindings.region_player = session
             let scope = if call.global { SCOPE_GLOBAL } else { SCOPE_REGION }
-            let out = d.host.call(owner, if suggesting { "command.suggest" } else { "command" }, scope, PluginBudget.Tick, CALL_KIND_COMMAND, call.handle, call.input, slot: if suggesting { SLOT_SUGGEST } else { SLOT_COMMAND })
+            // A player's command runs on the plugins' budget for clients (CAL-2019). Its sender is
+            // whom its output goes to, `command_sender`'s, so one the console runs `as` a player
+            // is the console's, on the tick budget.
+            d.host.client = call.sender_player ?? 0
+            let budget = if d.host.client != 0 { PluginBudget.Client } else { PluginBudget.Tick }
+            let out = d.host.call(owner, if suggesting { "command.suggest" } else { "command" }, scope, budget, CALL_KIND_COMMAND, call.handle, call.input, slot: if suggesting { SLOT_SUGGEST } else { SLOT_COMMAND })
+            d.host.client = 0
             if out.fault == none and out.status != none and out.code() >= 0 {
                 result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] } })
             }
@@ -22515,6 +22541,21 @@ impl Network {
         return d.host.listens(event)
     }
 
+    // Says whose packet the plugins' net calls that follow are for, `plugin_client`'s, which they
+    // run on the budget for clients for; 0 for the server's own (CAL-2019).
+    fn plugins_client(mut self, client: u64) {
+        if let d = mut self.driver { d.host.client = client }
+    }
+
+    // Whether what's left of what `con` sent waits for the next tick, as the host defers its
+    // client's packets: with no plugin, one test.
+    fn deferred(self, con: Connection) -> bool {
+        let d = self.driver else return false
+        if d.host.waiting_clients.is_empty() { return false }
+        let state = if con.phase == Phase.Play { PROTOCOL_STATE_PLAY } else if con.phase == Phase.Configuration { PROTOCOL_STATE_CONFIGURATION } else { PROTOCOL_STATE_LOGIN }
+        return d.host.defers(plugin_client(con, state))
+    }
+
     // Whether net calls run: a plugin hooks the network or handles a net event. They read the
     // tick's directory then.
     fn net_callbacks(self) -> bool {
@@ -22601,8 +22642,9 @@ impl Network {
 
     // Fires the region event `event` for the player in `slot`, in their slot, which their region
     // owns, with the directory as it is now; then what its handlers changed of the players is
-    // done (D2336).
-    fn slot_event(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>) -> EventOutcome {
+    // done (D2336). Where the player's client `sent` what it's for, it runs on the plugins'
+    // budget for clients (CAL-2019).
+    fn slot_event(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool = false) -> EventOutcome {
         let raw = match self.connections[slot] {
             some(c) => plugin_player(c),
             none => return EventOutcome(),
@@ -22628,6 +22670,7 @@ impl Network {
                 d.host.bindings.region_player = p.info.player
                 d.host.bindings.region = p.region
                 d.host.bindings.region_world = p.info.world
+                if sent { d.host.client = p.info.player }
                 outcome = d.host.dispatch_fields(event, SCOPE_REGION, input)
                 d.host.clear_region()
                 d.host.bindings.online = none
@@ -22701,6 +22744,7 @@ impl Network {
                 d.host.bindings.region_player = p.info.player
                 d.host.bindings.region = p.region
                 d.host.bindings.region_world = p.info.world
+                d.host.client = p.info.player
                 outcome = d.host.dispatch_break(fields, cancellable, fixed.copy())
                 d.host.clear_region()
                 d.host.bindings.online = none
@@ -23341,7 +23385,9 @@ impl Network {
 
     // A custom payload `con`'s client sent in `state`, for the plugins (CAL-1565).
     fn plugin_payload(mut self, con: mut Connection, state: u32, c: ServerboundCustomPayload, now_ms: i64) {
+        self.plugins_client(plugin_client(con, state))
         let result = self.net_hooks.payload_with(mut self.driver, mut con.hooks, state, c.channel, c.payload, now_ms)
+        self.plugins_client(0)
         // Decoding continues on this player before the receive loop restores its slot.
         if state == PROTOCOL_STATE_PLAY { self.expire_player_change(mut con) }
         if let step = result {
@@ -23355,7 +23401,10 @@ impl Network {
     // asked. Its payload is there when its first byte says so (CAL-1565).
     fn plugin_query_answer(mut self, con: mut Connection, a: ServerboundCustomQueryAnswer) -> bool {
         let payload: List<u8>? = if not a.payload.is_empty() and a.payload[0] != 0 { some(a.payload[1..]) } else { none }
-        if not self.net_hooks.login_answer_with(mut self.driver, mut con.hooks, a.transaction_id, payload) {
+        self.plugins_client(plugin_client(con, PROTOCOL_STATE_LOGIN))
+        let answered = self.net_hooks.login_answer_with(mut self.driver, mut con.hooks, a.transaction_id, payload)
+        self.plugins_client(0)
+        if not answered {
             return false
         }
         self.flush_hooks(mut con)
@@ -90189,7 +90238,7 @@ impl Network {
         fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
         fields.insert(String("command"), Tag.Str(command.trim_prefix("/")))
         fields.insert(String("suggestions"), Tag.List(texts))
-        let outcome = self.slot_event(slot, EVENT_TAB_COMPLETE, fields)
+        let outcome = self.slot_event(slot, EVENT_TAB_COMPLETE, fields, true)
         if not outcome.changed("suggestions") { return found }
         let Tag.List(items) = outcome.field("suggestions") ?? Tag.End else return found
         var at = Map<String, usize>()
@@ -109981,7 +110030,8 @@ impl Network {
     // Ask the listeners about a move the server took to `to`, `before` the player as it began:
     // they see them there, and its region owns the events. First `player_move`, where `turn`
     // gives the yaw and pitch it ends at (D2336), then, unless that's cancelled, a walk's
-    // `player_move_block`, where `crossed`. The event that cancelled it, if one did.
+    // `player_move_block`, where `crossed`. The event that cancelled it, if one did, as one does
+    // whose handler that could cancel it didn't run, its budget for clients spent (CAL-2019).
     fn cancel_walk(mut self, con: mut Connection, before: own Connection, to: (f64, f64, f64), turn: (f32, f32)?, crossed: bool) -> u32? {
         let slot = before.conn.slot()
         if self.connections[slot] != none { return none }
@@ -110025,6 +110075,7 @@ impl Network {
                 d.host.bindings.region = player.region
                 d.host.bindings.region_world = player.info.world
                 d.host.bindings.region_player = raw
+                d.host.client = raw
                 if let input = moved {
                     if d.host.dispatch_event(EVENT_PLAYER_MOVE, SCOPE_REGION, input) { by = some(EVENT_PLAYER_MOVE) }
                 }
