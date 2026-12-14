@@ -9,7 +9,35 @@ Um plugin adiciona entradas aos registros do jogo enquanto carrega, antes de o m
 
 ## Exemplo {#example}
 
-Um bloco de lâmpada que se comporta como uma lâmpada de redstone e brilha no nível 12 quando acesa, e o item que o coloca.
+Um bloco de lâmpada que se comporta como uma lâmpada de redstone, com uma propriedade `lit`, e o item que o coloca.
+
+```calx
+import calcite.attrs.{block, item, plugin}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    lamp: Lamp
+    lamp_item: LampItem
+}
+
+@block("lamps:lamp", template: "minecraft:redstone_lamp")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+@item("lamps:lamp")
+pub struct LampItem {
+    pub block: String = "lamps:lamp"
+}
+```
+
+| Atributo | Registra |
+| --- | --- |
+| `@block(id, template:)` | Um bloco que se comporta como `template` (padrão `minecraft:stone`). Cada campo é uma das suas propriedades: um `bool` tem os valores `false` e `true`, um inteiro os de `@range(min, max)`, que cabem no seu tipo, e uma `String` os de `@values("a", "b")`, escritos com letras minúsculas, dígitos e `_`. O valor padrão de cada campo é um literal, e esses valores formam o seu estado padrão. Um bloco tem no máximo 65.536 estados. |
+| `@item(id)` | Um item cujas chaves de definição são os seus campos com os valores padrão: `max_stack` (`i32`), `components` (uma `String` com o SNBT de um compound, como `#"{'minecraft:rarity': 'rare'}"#`) e `block` (`String`). Um campo com outro nome ou outro tipo faz o build falhar. |
+| `@entity(id)` | Um tipo de entidade, do mesmo jeito, com `width`, `height` e `eye_height` (`f32`), `category` (`String`), `tracking_range` e `update_interval` (`i32`), `fire_immune` e `summonable` (`bool`), `data` (uma `String` com o SNBT de uma lista de compounds de slots) e `callbacks` (`List<String>`). |
+
+As chaves que um campo não consegue dar, como a `hardness` de um bloco ou a luz dele em alguns estados, são registradas com `registry_register` e `block_states_register` numa parte própria. A mesma lâmpada, brilhando no nível 12 quando acesa:
 
 ```calx
 import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT}
