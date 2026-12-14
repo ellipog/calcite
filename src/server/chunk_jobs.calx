@@ -1807,7 +1807,10 @@ pub struct IoState {
     // The flushes waiting for the chunks being encoded (CAL-909), each with whether it syncs the
     // files after (CAL-1130).
     flushes: List<(Sender<bool>, bool)> = List<(Sender<bool>, bool)>()
-    write_failed: bool = false
+    // Chunk keys whose latest encode or region write failed (cleared per-key only when a
+    // subsequent write succeeds), plus whether the last region sync failed (CAL-1761).
+    failed_writes: Set<i64> = Set<i64>()
+    sync_failed: bool = false
     // The chunks never written while the server runs, `Ask.Hold` (CAL-1046).
     kept: Set<i64> = Set<i64>()
     // Whether the files are sealed, for a hot restart's new process, and what's been asked
@@ -2005,7 +2008,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             // One older than a save of the chunk written already isn't written over it.
             let encode_failed = bytes == none
             if encode_failed {
-                s.write_failed = true
+                s.failed_writes.insert(key)
             }
             if (s.written.get(key) ?? 0) < n {
                 if let b = bytes {
@@ -2326,18 +2329,16 @@ impl IoState {
     fn hold(mut self, pos: ChunkPos) {
         let key = chunk_key(pos.x, pos.z)
         self.kept.insert(key)
+        self.failed_writes.remove(key)
         self.writes.remove(key, self.now_ns())
     }
 
     // Writes what's held, then, where a flush waiting syncs, forces each region file open to the
     // disk, `RegionFileStorage.flush`, logging vanilla's warning where that fails (CAL-1130), then
-    // tells each flush waiting that it's done (CAL-909).
+    // tells each flush waiting whether all writes and syncs are clean (CAL-909, CAL-1761).
     fn flushed(mut self) {
-        var good = not self.write_failed
         if not self.writes.is_empty() {
-            if not self.write_out() {
-                good = false
-            }
+            _ = self.write_out()
         }
         var syncs = false
         for (_, sync) in self.flushes {
@@ -2346,14 +2347,17 @@ impl IoState {
             }
         }
         if syncs {
-            if let e = self.storage.sync() {
-                good = false
-                var lines = List<Entry>()
-                on([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], io_thread(), mut lines)
-                self.gen.send(GenIn.Written(List<i64>(), List<i64>(), lines))
+            match self.storage.sync() {
+                none => self.sync_failed = false,
+                some(e) => {
+                    self.sync_failed = true
+                    var lines = List<Entry>()
+                    on([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], io_thread(), mut lines)
+                    self.gen.send(GenIn.Written(List<i64>(), List<i64>(), lines))
+                },
             }
         }
-        self.write_failed = false
+        let good = self.failed_writes.is_empty() and not self.sync_failed
         while let (to, _) = self.flushes.pop() {
             var reply = to
             reply.send(good)
@@ -2396,11 +2400,7 @@ impl IoState {
                 self.parking.remove(key)
             }
         }
-        let good = write_out(mut self.storage, mut batch, mut self.gen, self.report)
-        if not good {
-            self.write_failed = true
-        }
-        return good
+        return write_out(mut self.storage, mut batch, mut self.gen, self.report, mut self.failed_writes)
     }
 
     fn read_starts_tag(mut self, pos: ChunkPos, logged: mut List<Entry>) -> Tag? ! ReadError {
@@ -2768,7 +2768,7 @@ fn byte_count(bytes: List<u8>?) -> usize {
 // failed: not those whose write failed, when each logs vanilla's `IOWorker` line, and they're
 // kept to hand back. Anvil's write fails every chunk of it at once, as a region file's write does.
 // Returns `true` when every write succeeded.
-fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gen: mut Sender<GenIn>, report: IoReport?) -> bool {
+fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Set<i64>) -> bool {
     var logged = List<Entry>()
     var keys = List<i64>()
     let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
@@ -2778,6 +2778,7 @@ fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, 
     for (pos, e) in result.failed {
         let key = chunk_key(pos.x, pos.z)
         failed_set.insert(key)
+        failed_writes.insert(key)
         failed.push(key)
         logged.push(Entry.error("Failed to store chunk {at(pos)}: {e}"))
         // `reportChunkSaveFailure` (CAL-507).
@@ -2787,6 +2788,7 @@ fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, 
     for w in writes {
         let key = chunk_key(w.0.x, w.0.z)
         if not failed_set.contains(key) {
+            failed_writes.remove(key)
             keys.push(key)
         }
     }
@@ -6742,8 +6744,9 @@ pub fn check_partial_batch_park_read(region_dir: String, context: ChunkContext, 
     s.parking.insert(key_a, true)
     s.parking.insert(key_b, true)
     var writes: List<(ChunkPos, List<u8>?)> = [(pos_a, some(bytes_a)), (pos_b, some(bytes_b))]
-    let wrote_ok = write_out(mut storage, mut writes, mut to_gen, none)
-    assert(not wrote_ok, "write_out should report failure when storage write fails")
+    var failed_writes = Set<i64>()
+    let wrote_ok = write_out(mut storage, mut writes, mut to_gen, none, mut failed_writes)
+    assert(not wrote_ok and failed_writes.contains(key_a) and failed_writes.contains(key_b), "write_out should report failure and record failed keys when storage write fails")
     let msg = gen_rx.next() else panic("write_out did not send GenIn.Written")
     out.take_in(mut s, msg)
     assert(not s.idle_renewed and not s.settled, "failed parking write did not rearm idle settlement")

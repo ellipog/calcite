@@ -50,6 +50,9 @@ enum Ask {
     Gate
     /// The saver's atomic rescue-journal batches up to sequence `seq` are durable on disk.
     Durable(u64)
+    /// The saver's atomic rescue-journal batch `seq` failed to write or sync; do not advance
+    /// `durable`, and resolve any waiting `FlushAt` probes <= `seq` with `false` (CAL-1761).
+    Failed(u64)
     /// The rescue journal's writes of the tick given and before let go of: they're on the disk.
     Prune(u64)
     /// What it holds to write written, then whether all writes succeeded sent back (CAL-909).
@@ -147,7 +150,10 @@ impl Task for EntityIoThread {
         var needs = List<u64>()
         var gated = false
         var durable: u64 = 0
-        var write_failed = false
+        var failed_seq: u64 = 0
+        var failed_writes = Set<i64>()
+        var sync_failed = false
+        var wal_failed = false
         var waiting_flushes = List<(u64, Sender<bool>)>()
         // Whether the files are sealed, for a hot restart's new process, and what's been asked
         // since, which waits, in order, till they aren't (CAL-1054).
@@ -164,7 +170,7 @@ impl Task for EntityIoThread {
             }
             if got == none {
                 if not sealed and ready(writes, needs, gated, durable) {
-                    write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut write_failed)
+                    write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                     dirty_mem = true
                     continue
                 }
@@ -221,16 +227,13 @@ impl Task for EntityIoThread {
             }
             match ask {
                 Ask.Seal(to) => {
-                    var good = not write_failed
-                    if not writes.is_empty() {
-                        if not write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs) {
-                            good = false
-                        }
+                    if ready(writes, needs, gated, durable) {
+                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                     }
-                    write_failed = false
-                    while let (_, wto) = waiting_flushes.pop() {
+                    let good = failed_writes.is_empty() and not sync_failed and not wal_failed
+                    while let (need, wto) = waiting_flushes.pop() {
                         var wreply = wto
-                        wreply.send(good)
+                        wreply.send(good and (not gated or need <= durable))
                     }
                     var logged = List<Entry>()
                     if let e = storage.drain() {
@@ -244,7 +247,7 @@ impl Task for EntityIoThread {
                     }
                     sealed = true
                     var reply = to
-                    reply.send(true)
+                    reply.send(good)
                 },
                 Ask.Unseal => {},
                 Ask.Read(pos) => {
@@ -258,56 +261,44 @@ impl Task for EntityIoThread {
                     self.waker.wake()
                 },
                 Ask.Recorded(to) => {
-                    if not writes.is_empty() {
-                        if not write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs) {
-                            write_failed = true
-                        }
+                    if ready(writes, needs, gated, durable) {
+                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                     }
                     var reply = to
                     reply.send(recorded(mut storage))
                 },
                 Ask.ReadNow(chunks, to) => {
-                    if not writes.is_empty() {
-                        if not write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs) {
-                            write_failed = true
-                        }
+                    if ready(writes, needs, gated, durable) {
+                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                     }
                     var reply = to
                     reply.send(recorded_of(mut storage, chunks))
                 },
                 Ask.Flush(to) => {
-                    var good = not write_failed
                     if not writes.is_empty() {
-                        if not write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs) {
-                            good = false
-                        }
+                        _ = write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, mut failed_writes, mut wal_failed)
                     }
-                    write_failed = false
+                    let good = failed_writes.is_empty() and not sync_failed and not wal_failed
                     var reply = to
                     reply.send(good)
                 },
                 Ask.FlushReady(to) => {
-                    var good = not write_failed
                     if ready(writes, needs, gated, durable) {
-                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut write_failed)
-                        if write_failed {
-                            good = false
-                        }
+                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                     }
-                    write_failed = false
+                    let good = failed_writes.is_empty() and not sync_failed and not wal_failed
                     var reply = to
                     reply.send(good)
                 },
                 Ask.FlushAt(seq, to) => {
-                    if not gated or durable >= seq {
-                        var good = not write_failed
+                    if gated and seq > durable and seq <= failed_seq {
+                        var reply = to
+                        reply.send(false)
+                    } else if not gated or durable >= seq {
                         if ready(writes, needs, gated, durable) {
-                            write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut write_failed)
-                            if write_failed {
-                                good = false
-                            }
+                            write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                         }
-                        write_failed = false
+                        let good = failed_writes.is_empty() and not sync_failed and not wal_failed
                         var reply = to
                         reply.send(good)
                     } else {
@@ -315,20 +306,20 @@ impl Task for EntityIoThread {
                     }
                 },
                 Ask.Sync(to) => {
-                    var good = not write_failed
-                    if not writes.is_empty() {
-                        if not write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs) {
-                            good = false
-                        }
+                    if ready(writes, needs, gated, durable) {
+                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                     }
-                    if let e = storage.sync() {
-                        good = false
-                        var lines = List<Entry>()
-                        on_io([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], mut lines)
-                        done.send(EntityDone.Wrote(lines))
-                        self.waker.wake()
+                    match storage.sync() {
+                        none => sync_failed = false,
+                        some(e) => {
+                            sync_failed = true
+                            var lines = List<Entry>()
+                            on_io([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], mut lines)
+                            done.send(EntityDone.Wrote(lines))
+                            self.waker.wake()
+                        },
                     }
-                    write_failed = false
+                    let good = failed_writes.is_empty() and not sync_failed and not wal_failed
                     var reply = to
                     reply.send(good)
                 },
@@ -359,7 +350,7 @@ impl Task for EntityIoThread {
                             needs.push(need_seq)
                         }
                         if writes.len() >= WRITE_BATCH and ready(writes, needs, gated, durable) {
-                            write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut write_failed)
+                            write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                         }
                     }
                 },
@@ -375,6 +366,7 @@ impl Task for EntityIoThread {
                 Ask.Gate => {
                     gated = true
                     durable = 0
+                    failed_seq = 0
                 },
                 Ask.Durable(seq) => {
                     if seq > durable {
@@ -390,9 +382,9 @@ impl Task for EntityIoThread {
                         }
                         if any_ready {
                             if ready(writes, needs, gated, durable) {
-                                write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut write_failed)
+                                write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                             }
-                            let good = not write_failed
+                            let good = failed_writes.is_empty() and not sync_failed and not wal_failed
                             var still = List<(u64, Sender<bool>)>()
                             while let (need, to) = waiting_flushes.pop() {
                                 if need <= durable {
@@ -404,12 +396,27 @@ impl Task for EntityIoThread {
                             }
                             still.reverse()
                             waiting_flushes = still
-                            if waiting_flushes.is_empty() {
-                                write_failed = false
-                            }
                         }
                     } else if writes.len() >= WRITE_BATCH and ready(writes, needs, gated, durable) {
-                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut write_failed)
+                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
+                    }
+                },
+                Ask.Failed(seq) => {
+                    if seq > failed_seq {
+                        failed_seq = seq
+                    }
+                    if not waiting_flushes.is_empty() {
+                        var still = List<(u64, Sender<bool>)>()
+                        while let (need, to) = waiting_flushes.pop() {
+                            if need <= failed_seq and need > durable {
+                                var reply = to
+                                reply.send(false)
+                            } else {
+                                still.push((need, to))
+                            }
+                        }
+                        still.reverse()
+                        waiting_flushes = still
                     }
                 },
                 Ask.Prune(tick) => {
@@ -425,16 +432,13 @@ impl Task for EntityIoThread {
                     }
                 },
                 Ask.Close => {
-                    var good = not write_failed
-                    if not writes.is_empty() {
-                        if not write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs) {
-                            good = false
-                        }
+                    if ready(writes, needs, gated, durable) {
+                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                     }
-                    write_failed = false
-                    while let (_, wto) = waiting_flushes.pop() {
+                    let good = failed_writes.is_empty() and not sync_failed and not wal_failed
+                    while let (need, wto) = waiting_flushes.pop() {
                         var wreply = wto
-                        wreply.send(good)
+                        wreply.send(good and (not gated or need <= durable))
                     }
                     var logged = List<Entry>()
                     if let e = storage.drain() {
@@ -539,11 +543,9 @@ fn ready(writes: List<(ChunkPos, List<u8>?)>, needs: List<u64>, gated: bool, dur
 // Writes only the held entries whose atomic rescue-journal batch sequence is already durable,
 // keeping newer entries in memory so entity unloads cannot overtake an in-progress chunk staging
 // recovery point (CAL-1761).
-fn write_ready(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, pending: mut Set<i64>, done: mut Sender<EntityDone>, waker: Waker, wal: mut Journal?, folder_key: String, ticks: mut List<u64>, needs: mut List<u64>, gated: bool, durable: u64, write_failed: mut bool) {
+fn write_ready(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, pending: mut Set<i64>, done: mut Sender<EntityDone>, waker: Waker, wal: mut Journal?, folder_key: String, ticks: mut List<u64>, needs: mut List<u64>, gated: bool, durable: u64, failed_writes: mut Set<i64>, wal_failed: mut bool) {
     if not gated {
-        if not write_out(mut storage, mut writes, mut pending, mut done, waker, mut wal, folder_key, mut ticks, mut needs) {
-            write_failed = true
-        }
+        _ = write_out(mut storage, mut writes, mut pending, mut done, waker, mut wal, folder_key, mut ticks, mut needs, mut failed_writes, mut wal_failed)
         return
     }
     var go = List<(ChunkPos, List<u8>?)>()
@@ -580,9 +582,7 @@ fn write_ready(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>
     writes = go
     ticks = go_ticks
     needs = go_needs
-    if not write_out(mut storage, mut writes, mut pending, mut done, waker, mut wal, folder_key, mut ticks, mut needs) {
-        write_failed = true
-    }
+    _ = write_out(mut storage, mut writes, mut pending, mut done, waker, mut wal, folder_key, mut ticks, mut needs, mut failed_writes, mut wal_failed)
     for (pos, _) in wait {
         pending.insert(chunk_key(pos.x, pos.z))
     }
@@ -593,7 +593,7 @@ fn write_ready(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>
 
 // Writes the chunks held, each that fails logging vanilla's `Failed to store entity chunk` line.
 // Returns `true` when every write succeeded.
-fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, pending: mut Set<i64>, done: mut Sender<EntityDone>, waker: Waker, wal: mut Journal?, folder_key: String, ticks: mut List<u64>, needs: mut List<u64>) -> bool {
+fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, pending: mut Set<i64>, done: mut Sender<EntityDone>, waker: Waker, wal: mut Journal?, folder_key: String, ticks: mut List<u64>, needs: mut List<u64>, failed_writes: mut Set<i64>, wal_failed: mut bool) -> bool {
     var logged = List<Entry>()
     // The rescue journal's log first, synced, so it's never older than the files (CAL-1040).
     if let j = wal.take() {
@@ -607,7 +607,7 @@ fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, 
             }
             entries.push((spatial_key(folder_key, writes[i].0), t, writes[i].1.copy() ?? List<u8>()))
         }
-        journal.add(most, entries, mut logged)
+        wal_failed = not journal.add(most, entries, mut logged)
         wal = some(journal)
     }
     ticks.clear()
@@ -616,11 +616,21 @@ fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, 
     // Each that failed then reported, `reportChunkSaveFailure` (CAL-505): Anvil's write fails
     // every chunk of it at once, as a region file's write does.
     let result = storage.write(writes, now, mut logged)
-    let good = result.failed.is_empty()
+    var failed_set = Set<i64>()
     for (pos, e) in result.failed {
+        let key = chunk_key(pos.x, pos.z)
+        failed_set.insert(key)
+        failed_writes.insert(key)
         logged.push(Entry.error("Failed to store entity chunk [{pos.x}, {pos.z}]: {e}"))
         logged.push(Entry.error("Failed to save chunk {pos.x},{pos.z}").with_thrown("java.io.IOException: {e}"))
     }
+    for (pos, _) in writes {
+        let key = chunk_key(pos.x, pos.z)
+        if not failed_set.contains(key) {
+            failed_writes.remove(key)
+        }
+    }
+    let good = result.failed.is_empty() and not wal_failed
     writes.clear()
     pending.clear()
     if not logged.is_empty() {
@@ -682,10 +692,12 @@ pub struct EntityFlush {
 }
 
 impl EntityFlush {
-    /// Asks the thread to say once what it was handed is written: where it says so.
+    /// Asks the thread to flush all writes that are already durable-ready under any rescue-journal
+    /// gate (or all writes when ungated), without allowing gated entity unloads to overtake an
+    /// uncommitted atomic journal batch during a panic (CAL-1044, CAL-1761).
     pub fn ask(mut self) -> Receiver<bool> {
         let reply = Receiver<bool>()
-        self.to.send(Ask.Flush(reply.sender()))
+        self.to.send(Ask.FlushReady(reply.sender()))
         return reply
     }
 }
@@ -700,6 +712,12 @@ impl EntityGate {
     /// The saver's atomic rescue-journal batches up to `seq` are durable on disk.
     pub fn durable(mut self, seq: u64) {
         self.to.send(Ask.Durable(seq))
+    }
+
+    /// The saver's atomic rescue-journal batch `seq` failed to write or sync; do not advance
+    /// `durable` and fail any `FlushAt` probes waiting on `<= seq`.
+    pub fn failed(mut self, seq: u64) {
+        self.to.send(Ask.Failed(seq))
     }
 }
 

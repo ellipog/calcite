@@ -219,7 +219,7 @@ impl Saver {
                     }
                 },
                 Ask.Open(setup) => {
-                    self.flush(tick, entity_seq, entries, held)
+                    _ = self.flush(tick, entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
                     entity_seq = 0
@@ -237,7 +237,7 @@ impl Saver {
                     self.reply(lines)
                 },
                 Ask.Base => {
-                    self.flush(tick, entity_seq, entries, held)
+                    _ = self.flush(tick, entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
                     entity_seq = 0
@@ -252,12 +252,12 @@ impl Saver {
                     self.reply(lines)
                 },
                 Ask.Barrier(to) => {
-                    self.flush(tick, entity_seq, entries, held)
+                    let flushed_ok = self.flush(tick, entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
                     entity_seq = 0
                     var reply = to
-                    reply.send(true)
+                    reply.send(flushed_ok and not self.failed)
                 },
                 Ask.Gate(g) => {
                     self.gates.push(g)
@@ -272,7 +272,7 @@ impl Saver {
                     self.reply([])
                 },
                 Ask.Prune(t) => {
-                    self.flush(tick, entity_seq, entries, held)
+                    _ = self.flush(tick, entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
                     entity_seq = 0
@@ -286,7 +286,7 @@ impl Saver {
                 },
                 Ask.Hold | Ask.Release => {},
                 Ask.Clean => {
-                    self.flush(tick, entity_seq, entries, held)
+                    _ = self.flush(tick, entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
                     entity_seq = 0
@@ -307,9 +307,10 @@ impl Saver {
                 },
             }
         }
-        self.flush(tick, entity_seq, entries, held)
-        self.tell_gates(tick)
-        self.tell_entity_gates(entity_seq)
+        if self.flush(tick, entity_seq, entries, held) {
+            self.tell_gates(tick)
+            self.tell_entity_gates(entity_seq)
+        }
     }
 
     // Tells each level's chunk IO thread the journal's batches are on the disk up to `tick`, once
@@ -334,21 +335,34 @@ impl Saver {
         }
     }
 
+    fn fail_entity_gates(mut self, seq: u64) {
+        if seq == 0 {
+            return
+        }
+        for i in 0..self.entity_gates.len() {
+            self.entity_gates[i].failed(seq)
+        }
+    }
+
     // The batch written to the journal, synced, then each save held for it written to its file.
     // The files are written side by side, each on a lane of its own, as each is written
     // crash-safely, by itself, and what's saved twice to one file stays in the order it was
     // handed over; what each logged goes back in that order (CAL-909). Once the files are written
     // and every writer thread has joined, the levels' chunk IO threads are told how far the
     // journal is on disk, so chunk syncs never race with writer threads or outrun a failed save.
-    fn flush(mut self, tick: u64, entity_seq: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool)>) {
+    fn flush(mut self, tick: u64, entity_seq: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool)>) -> bool {
         var journal_lines = List<Entry>()
         let entry_count = entries.len()
+        var journal_ok = true
         if not entries.is_empty() {
             if let j = self.journal.take() {
                 var journal = j
-                journal.add(tick, entries, mut journal_lines)
+                journal_ok = journal.add(tick, entries, mut journal_lines)
                 self.journal = some(journal)
             }
+        }
+        if not journal_ok {
+            self.failed = true
         }
         if entry_count >= 32usize {
             unsafe { cx_alloc_idle() }
@@ -369,8 +383,12 @@ impl Saver {
         }
         write_all(self.players, self.world, self.locale, saves, mut logged)
         if entry_count > 0 {
-            self.tell_gates(tick)
-            self.tell_entity_gates(entity_seq)
+            if journal_ok {
+                self.tell_gates(tick)
+                self.tell_entity_gates(entity_seq)
+            } else {
+                self.fail_entity_gates(entity_seq)
+            }
         }
         for i in 0..journaled.len() {
             var lines = List<Entry>()
@@ -390,6 +408,7 @@ impl Saver {
         if not journal_lines.is_empty() {
             self.reply(journal_lines)
         }
+        return journal_ok
     }
 
     fn reply(mut self, lines: own List<Entry>) {

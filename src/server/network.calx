@@ -4174,6 +4174,7 @@ pub struct Network {
     // to open it again where the restart fails (CAL-1054).
     journal_setup: JournalSetup? = none
     journal_sealed: i32 = 0
+    restart_io_failed: bool = false
     // The tick rate, `ServerTickRateManager` (CAL-360); the last 100 ticks' times in nanoseconds
     // by the tick's count, `tickTimesNanos`, and their sum, `aggregatedTickTimesNanos`; and
     // whether this tick ran far enough to be counted.
@@ -5468,7 +5469,9 @@ impl Network {
             }
         } else {
             for d in self.all_levels() {
-                if not ok_dims.contains(d) {
+                if ok_dims.contains(d) {
+                    self.levels[d].confirm_preflushed()
+                } else {
                     self.levels[d].clear_preflushed()
                 }
             }
@@ -5528,6 +5531,7 @@ impl Network {
     /// the players, each level's chunks, the generator's too, with their entities and points of
     /// interest, then the world's data and `level.dat`, with vanilla's lines.
     pub fn freeze_for_restart(mut self, now: u64) {
+        self.restart_io_failed = false
         self.preflush_clear()
         // What the players sent since the last tick that waits for the next, as vanilla runs it
         // as a tick starts, `processQueuedPackets`, runs first, at `now`, as that tick would have:
@@ -5585,6 +5589,9 @@ impl Network {
             self.save_entity_chunks(d)
         }
         self.save_level()
+        if self.journal_every > 0 {
+            self.journal_now()
+        }
         if let held = self.saving.take() {
             var saving = held
             saving.release()
@@ -5592,6 +5599,13 @@ impl Network {
         }
         self.rpc_notify("server/saved", none)
         self.flush()
+    }
+
+    /// Whether `restart_settled` observed a chunk, entity, or saver IO failure during hot-restart
+    /// settle so the caller aborts the restart cleanly without sealing or cleaning the rescue
+    /// journal (CAL-1761).
+    pub fn restart_failed(self) -> bool {
+        return self.restart_io_failed
     }
 
     /// Whether what `freeze_for_restart` saved is all on the disk and what the players were sent
@@ -5628,24 +5642,40 @@ impl Network {
         }
         // Every level's IO threads asked at once, then waited on, as each writes by itself.
         var asked = List<Receiver<bool>>()
+        if let s = self.saving {
+            var flusher = s.flusher()
+            asked.push(flusher.ask())
+        }
         for d in self.all_levels() {
-            var mine = self.levels[d].flush_saves_asked()
+            var mine = if self.journal_every > 0 { self.levels[d].flush_saves_synced() } else { self.levels[d].flush_saves_asked() }
             while let r = mine.pop() {
                 asked.push(r)
             }
             var es = self.take_entities(d)
             if let held = es.jobs.take() {
                 var jobs = held
-                if let r = jobs.flush_probe() {
+                let probe = if self.journal_every > 0 { jobs.flush_probe_at(self.journal_batches) } else { jobs.flush_probe() }
+                if let r = probe {
                     asked.push(r)
                 }
                 es.jobs = some(jobs)
             }
             self.put_entities(d, es)
         }
+        var all_ok = true
         while let r = asked.pop() {
             var reply = r
-            _ = reply.wait()
+            let ok_reply = reply.wait() ?? false
+            if not ok_reply {
+                all_ok = false
+            }
+        }
+        if not all_ok {
+            self.restart_io_failed = true
+            for d in self.all_levels() {
+                self.levels[d].clear_preflushed()
+            }
+            return false
         }
         return true
     }
@@ -5661,7 +5691,7 @@ impl Network {
     /// freeze saved, and this one's, behind them, would put a chunk changed since its last batch
     /// back to that batch if the new one crashed before its first full save (CAL-1054).
     pub fn seal_world(mut self) {
-        if self.journal_every > 0 {
+        if self.journal_every > 0 and not self.restart_io_failed {
             if let held = self.saving.take() {
                 var saving = held
                 saving.clean()
@@ -5673,6 +5703,9 @@ impl Network {
             self.clear_staged_journal_chunks()
         }
         for d in self.all_levels() {
+            if not self.restart_io_failed {
+                self.levels[d].confirm_preflushed()
+            }
             for why in self.levels[d].seal_saves() {
                 self.logs.push(Entry.error(why.copy()))
             }
@@ -8298,6 +8331,10 @@ impl Network {
         // `saveAllChunks`, which the management server's clients hear of as it starts and ends
         // (CAL-509).
         self.rpc_notify("server/saving", none)
+        if self.journal_every > 0 {
+            self.journal_now()
+            self.wait_saves()
+        }
         for d in self.all_levels() {
             let id = self.world.dims[d].id.to_string()
             self.logs.push(Entry.info("Saving chunks for level 'ServerLevel[{self.level_name}]'/{id}").calcite(Look.Quiet))
@@ -8440,6 +8477,9 @@ impl Network {
             }
         }
         self.save_level()
+        if flush and self.journal_every > 0 {
+            self.journal_now()
+        }
         self.journal_base()
         if flush {
             self.saved_synced()
@@ -9235,10 +9275,12 @@ impl Network {
         }
         es.journal_reloaded.clear()
         es.list.append_chunk_keys_in_slots(from_slot, to_slot, shares, journal_entity_share, mut seen, mut wanted)
+        var emitted = Set<i64>()
         for k in wanted {
             if not es.loads.contains(k) or not es.loads[k] {
                 continue
             }
+            emitted.insert(k)
             let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
             var tags = List<Tag>()
             for id in es.list.in_chunk(pos) {
@@ -9260,7 +9302,7 @@ impl Network {
         }
         for k in unloaded_keys {
             if let (pos, tag) = es.journal_unloaded.remove(k) {
-                if not seen.contains(k) {
+                if not emitted.contains(k) {
                     out.push(Save.Entities(folder.copy(), pos, tag))
                 }
             }
@@ -60015,17 +60057,19 @@ impl Network {
                 }
             }
         }
-        let need_seq = if self.journal_every > 0 { self.journal_batches + 1 } else { 0u64 }
+        let need_seq = if self.journal_every > 0 { if self.halted { self.journal_batches } else { self.journal_batches + 1 } } else { 0u64 }
         if counted == 0 {
-            if not fresh and not es.empty.contains(k) {
-                es.empty.insert(k)
+            if not fresh {
                 if unloading and self.journal_every > 0 {
                     es.journal_unloaded.insert(k, (pos, none))
                 }
-                if let held = es.jobs.take() {
-                    var jobs = held
-                    jobs.write_gated(pos, none, u64.wrap(self.world.game_time), need_seq)
-                    es.jobs = some(jobs)
+                if not es.empty.contains(k) {
+                    es.empty.insert(k)
+                    if let held = es.jobs.take() {
+                        var jobs = held
+                        jobs.write_gated(pos, none, u64.wrap(self.world.game_time), need_seq)
+                        es.jobs = some(jobs)
+                    }
                 }
             }
             return (some(ids), none)

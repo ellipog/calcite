@@ -1867,6 +1867,7 @@ pub struct Level {
     light_save_done: u64 = 0
     preflush_light_target: u64 = 0
     preflushed: OpenHashSet<i64> = OpenHashSet<i64>()
+    preflush_unloaded: Map<i64, Whole> = Map<i64, Whole>()
     parked: List<i64> = List<i64>()
     // The holders whose chunks are to tick their entities once the 5×5 around them is loaded,
     // each with its place on the level's `clock` as it came to wait; and those that may have
@@ -12924,6 +12925,17 @@ impl Level {
         for k in keys {
             self.close_chunk(k)
         }
+        var unloaded_keys = List<i64>()
+        for (k, _) in self.preflush_unloaded {
+            unloaded_keys.push(k)
+        }
+        for k in unloaded_keys {
+            if let whole = self.preflush_unloaded.remove(k) {
+                if not self.saves_whole(k) {
+                    self.save_now(k, whole, none, false)
+                }
+            }
+        }
         // A chunk waiting for its light to be post-processed isn't post-processed as light comes
         // now: its neighbours may be handed over already, and nothing would save what it changed.
         // Its marks stay in its rest, as one's do that stops being full (D329) (CAL-576).
@@ -13043,9 +13055,24 @@ impl Level {
         return self.light_save_done >= self.preflush_light_target
     }
 
-    /// Clears tracked pre-flushed keys and light target on freeze, cancel, or timeout (CAL-1553).
+    /// Restores still-loaded pre-flushed chunks back to `unsaved` and clears tracked pre-flushed
+    /// keys and light target on failure, freeze, cancel, or timeout so freeze/stop retries any
+    /// unconfirmed region writes (CAL-1553, CAL-1761).
     pub fn clear_preflushed(mut self) {
+        for k in self.preflushed {
+            if self.saves_whole(k) {
+                self.unsaved.insert(k)
+            }
+        }
         self.preflushed.clear()
+        self.preflush_light_target = 0
+    }
+
+    /// Confirms pre-flushed chunks reached disk when journaling is off, dropping tracked pre-flush
+    /// state without re-marking them unsaved (CAL-1761).
+    pub fn confirm_preflushed(mut self) {
+        self.preflushed.clear()
+        self.preflush_unloaded.clear()
         self.preflush_light_target = 0
     }
 
@@ -13064,7 +13091,23 @@ impl Level {
                 self.unsaved.remove(k)
                 self.eager.remove(k)
                 _ = self.next_save.remove(k)
+                self.preflushed.insert(k)
                 self.save_lit(k, whole, false)
+            }
+            var unloaded_keys = List<i64>()
+            for (k, _) in self.preflush_unloaded {
+                unloaded_keys.push(k)
+            }
+            for k in unloaded_keys {
+                if not self.saves_whole(k) {
+                    var snap: Whole? = none
+                    if let whole = self.preflush_unloaded.find(k) {
+                        snap = some(whole.copy())
+                    }
+                    if let whole = snap {
+                        self.save_now(k, whole, none, false)
+                    }
+                }
             }
         }
         self.save_pois()
@@ -15570,6 +15613,7 @@ impl Level {
         // place, after `setLoaded(false)`, so nothing's registered (CAL-913).
         let unsaved = self.unsaved.contains(k)
         let keep_for_journal = self.journaling and self.journal_dirty.contains(k)
+        let keep_for_preflush = self.preflushed.contains(k)
         if self.opened and unsaved {
             self.promote_for_save(k, false)
         }
@@ -15583,22 +15627,37 @@ impl Level {
                 let save = if unsaved {
                     self.to_save(k, gone, ticks)
                 } else {
-                    if keep_for_journal {
+                    if keep_for_journal or keep_for_preflush {
                         if let w = self.body_to_whole(k, gone, ticks) {
-                            self.journal_unloaded.insert(k, w)
+                            if keep_for_journal {
+                                self.journal_unloaded.insert(k, w.copy())
+                            }
+                            if keep_for_preflush {
+                                self.preflush_unloaded.insert(k, w)
+                            }
                         }
                     }
                     none
                 }
-                if keep_for_journal {
+                if keep_for_journal or keep_for_preflush {
                     if let w = save {
-                        self.journal_unloaded.insert(k, w.copy())
+                        if keep_for_journal {
+                            self.journal_unloaded.insert(k, w.copy())
+                        }
+                        if keep_for_preflush {
+                            self.preflush_unloaded.insert(k, w.copy())
+                        }
                     }
                 }
                 self.forget_light(k, save)
-            } else if keep_for_journal {
+            } else if keep_for_journal or keep_for_preflush {
                 if let w = self.body_to_whole(k, gone, ticks) {
-                    self.journal_unloaded.insert(k, w)
+                    if keep_for_journal {
+                        self.journal_unloaded.insert(k, w.copy())
+                    }
+                    if keep_for_preflush {
+                        self.preflush_unloaded.insert(k, w)
+                    }
                 }
             }
             for (kind, pos, state) in removed {
@@ -16079,6 +16138,7 @@ impl Level {
         if not self.preflushed.is_empty() {
             self.preflushed.remove(k)
         }
+        _ = self.preflush_unloaded.remove(k)
         self.save_soon(k)
         if self.journaling {
             _ = self.journal_unloaded.remove(k)
@@ -16320,6 +16380,7 @@ impl Level {
         var cleared = List<ChunkPos>()
         if not self.journaling or self.journal_order.is_empty() or self.preflushed.is_empty() {
             self.preflushed.clear()
+            self.preflush_unloaded.clear()
             return cleared
         }
         var still = Deque<i64>()
@@ -16337,6 +16398,7 @@ impl Level {
         }
         self.journal_order = still
         self.preflushed.clear()
+        self.preflush_unloaded.clear()
         return cleared
     }
 
