@@ -211,8 +211,9 @@ pub enum Problem {
     Ambiguous(List<String>)
     /// A live reload's: it generates terrain, which only a restart swaps.
     ReloadWorldgen
-    /// A live reload's: it exports services other plugins call, which only a restart swaps.
-    ReloadServices
+    /// A live reload's (CAL-2045): a plugin, by ID, looked up its service, by name, which the
+    /// new version doesn't export at a version that plugin asked for, and isn't reloaded after it.
+    ReloadBreaks(String, String)
     /// A live reload's: it added registry entries, channels, configuration tasks or a handshake
     /// interception, which clients were set up with, or its new version asks to.
     ReloadRegistries
@@ -4453,9 +4454,10 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
 
 impl PluginHost {
     /// Starts making the new versions of plugins `ids` ready off the tick, each one loaded and
-    /// running where none (`/calcite plugin reload`, CAL-1734). `finish_reloads` puts them in
-    /// place at a barrier.
-    pub fn ask_reload(mut self, ids: List<String>?) -> ReloadAsked {
+    /// running where none (`/calcite plugin reload`, CAL-1734). With `cascade`, the plugins that
+    /// depend on them or looked up their services are made ready too, after them (CAL-2045).
+    /// `finish_reloads` puts them in place at a barrier, in this order.
+    pub fn ask_reload(mut self, ids: List<String>?, cascade: bool) -> ReloadAsked {
         if self.reloads.ready != none {
             return ReloadAsked.Busy
         }
@@ -4471,6 +4473,7 @@ impl PluginHost {
                         chosen.push(id.copy())
                     }
                 }
+                if cascade { self.add_dependents(mut chosen) }
             },
             none => {
                 for id in self.load_order {
@@ -4493,6 +4496,34 @@ impl PluginHost {
         _ = unsafe { Thread.spawn(job) }
         self.reloads.ready = some(queue)
         return ReloadAsked.Readying(chosen)
+    }
+
+    // Adds to `chosen`, after them, each running plugin that depends on one of them or looked up
+    // one of its services, and so on for the ones it adds, all of these in load order, so each
+    // goes in after the plugins it depends on.
+    fn add_dependents(self, chosen: mut List<String>) {
+        var found = chosen.copy()
+        var k = 0usize
+        while k < found.len() {
+            let id = found[k].copy()
+            let callers = if let s = self.services { s.value.callers_of(id.copy()) } else { List<String>() }
+            for q in self.plugins {
+                if not q.enabled or found.contains(q.manifest.id.copy()) {
+                    continue
+                }
+                var depends = callers.contains(q.manifest.id.copy())
+                for d in q.manifest.depends {
+                    if not d.soft and d.id == id { depends = true }
+                }
+                if depends { found.push(q.manifest.id.copy()) }
+            }
+            k += 1
+        }
+        for id in self.load_order {
+            if found.contains(id.copy()) and not chosen.contains(id.copy()) {
+                chosen.push(id.copy())
+            }
+        }
     }
 
     /// Whether a live reload is being made ready.
@@ -4540,7 +4571,7 @@ impl PluginHost {
         while not readied.is_empty() {
             var r = readied.remove(0)
             let precompiled = r.precompiled.take()
-            if self.swap_in(r, precompiled) {
+            if self.swap_in(r, precompiled, readied) {
                 swapped = true
             }
         }
@@ -4565,8 +4596,9 @@ impl PluginHost {
     // Puts the new version `r` in place of plugin `r.id`'s, at its place in the load order, or
     // leaves the version running as it was and says why. Nothing of the version running is
     // touched until the new one is mapped and has a guard; from its `on_unload` on, what the host
-    // keeps of it is set aside, and set back if the new version's `on_load` fails.
-    fn swap_in(mut self, r: own Readied, precompiled: own WasmModule?) -> bool {
+    // keeps of it is set aside, and set back if the new version's `on_load` fails. `later` are
+    // the new versions this reload puts in place after it.
+    fn swap_in(mut self, r: own Readied, precompiled: own WasmModule?, later: List<Readied>) -> bool {
         let began = unsafe { Instant.now() }
         let id = r.id.copy()
         let at = self.find(id.copy())
@@ -4581,7 +4613,7 @@ impl PluginHost {
         if let p = r.problem.copy() {
             return self.refused(r, from, p)
         }
-        if let p = self.reload_problem(i, r) {
+        if let p = self.reload_problem(i, r, later) {
             return self.refused(r, from, p)
         }
         let m = r.manifest.copy()!
@@ -4682,9 +4714,15 @@ impl PluginHost {
                 }
             }
         }
+        // A caller of a service the new version breaks must be put in place after it, to look
+        // the service up again (CAL-2045).
         if problem == none {
             if let s = self.services {
-                if s.value.exports(id.copy()) { problem = some(Problem.ReloadServices) }
+                for b in s.value.broken(id.copy()) {
+                    if problem == none and self.swapped_later(later, b.caller.copy()) == none {
+                        problem = some(Problem.ReloadBreaks(b.caller.copy(), b.service.copy()))
+                    }
+                }
             }
         }
 
@@ -4752,14 +4790,52 @@ impl PluginHost {
         return true
     }
 
-    // Why the new version `r` can't take plugin `i`'s place live, or none.
-    fn reload_problem(self, i: usize, r: Readied) -> Problem? {
+    // Why the new version `r` can't take plugin `i`'s place live, or none. A plugin that depends
+    // on it and is put in place `later` in the same reload is judged by its new version's needs.
+    fn reload_problem(self, i: usize, r: Readied, later: List<Readied>) -> Problem? {
         if self.unload_prepared {
             return some(Problem.ReloadBusy)
         }
         if let s = self.services {
             if s.value.holds_io() { return some(Problem.ReloadBusy) }
         }
+        if let p = self.own_problem(i, r) {
+            return some(p)
+        }
+        let m = r.manifest.copy() else return some(Problem.Gone)
+        let id = self.plugins[i].manifest.id.copy()
+        for d in m.depends {
+            if d.soft {
+                continue
+            }
+            let j = self.find(d.id.copy()) else return some(Problem.Missing(d.id.copy(), d.req.text.copy()))
+            if not self.plugins[j].enabled {
+                return some(Problem.Missing(d.id.copy(), d.req.text.copy()))
+            }
+            if not d.req.matches(self.plugins[j].manifest.version.copy()) {
+                return some(Problem.Version(d.id.copy(), d.req.text.copy(), "{self.plugins[j].manifest.version}"))
+            }
+        }
+        for q in self.plugins {
+            if not q.enabled or q.manifest.id == id {
+                continue
+            }
+            var needs = q.manifest.depends.copy()
+            if let next = self.swapped_later(later, q.manifest.id.copy()) {
+                needs = next.depends.copy()
+            }
+            for d in needs {
+                if not d.soft and d.id == id and not d.req.matches(m.version.copy()) {
+                    return some(Problem.ReloadDependent(q.manifest.id.copy(), d.req.text.copy(), "{m.version}"))
+                }
+            }
+        }
+        return none
+    }
+
+    // Why the new version `r` can't take plugin `i`'s place live whatever versions the other
+    // plugins run, or none: all of `reload_problem` but the dependencies.
+    fn own_problem(self, i: usize, r: Readied) -> Problem? {
         let m = r.manifest.copy() else return some(Problem.Gone)
         let a = r.artifact.copy() else return some(Problem.Gone)
         let id = self.plugins[i].manifest.id.copy()
@@ -4778,9 +4854,6 @@ impl PluginHost {
         if self.plugins[i].worldgen or self.plugins[i].pool != none {
             return some(Problem.ReloadWorldgen)
         }
-        if let s = self.services {
-            if s.value.exports(id.copy()) { return some(Problem.ReloadServices) }
-        }
         if self.bindings.custom.value.owns(u32.wrap(i)) or self.bindings.hooks.value.owns(u32.wrap(i)) {
             return some(Problem.ReloadRegistries)
         }
@@ -4793,30 +4866,25 @@ impl PluginHost {
         if r.input != none and (self.reloads.mapped.get(id.copy()) ?? 0u32) >= MOST_NATIVE_RELOADS {
             return some(Problem.ReloadLimit(MOST_NATIVE_RELOADS))
         }
-        for d in m.depends {
-            if d.soft {
-                continue
-            }
-            let j = self.find(d.id.copy()) else return some(Problem.Missing(d.id.copy(), d.req.text.copy()))
-            if not self.plugins[j].enabled {
-                return some(Problem.Missing(d.id.copy(), d.req.text.copy()))
-            }
-            if not d.req.matches(self.plugins[j].manifest.version.copy()) {
-                return some(Problem.Version(d.id.copy(), d.req.text.copy(), "{self.plugins[j].manifest.version}"))
-            }
-        }
-        for q in self.plugins {
-            if not q.enabled or q.manifest.id == id {
-                continue
-            }
-            for d in q.manifest.depends {
-                if not d.soft and d.id == id and not d.req.matches(m.version.copy()) {
-                    return some(Problem.ReloadDependent(q.manifest.id.copy(), d.req.text.copy(), "{m.version}"))
-                }
-            }
-        }
         if let s = self.services {
             if let problem = s.value.config_problem(id) { return some(Problem.ReloadConfig(problem)) }
+        }
+        return none
+    }
+
+    // The manifest of plugin `id`'s new version among `later`, the versions this reload puts in
+    // place after the one going in now, where only the other plugins' versions could still refuse
+    // it: none where its plugin isn't running, it was refused as it was made ready, or
+    // `own_problem` refuses it, as those refuse it whatever goes in before it.
+    fn swapped_later(self, later: List<Readied>, id: String) -> Manifest? {
+        let j = self.find(id.copy()) else return none
+        if not self.plugins[j].enabled {
+            return none
+        }
+        for n in later {
+            if n.id == id and n.problem == none and self.own_problem(j, n) == none {
+                return n.manifest.copy()
+            }
         }
         return none
     }
