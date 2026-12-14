@@ -50,6 +50,8 @@ fn announce(ctx: RegionCtx, e: Event, what: str) ! AbiError {
 
 `@on` 接受一个优先级：`Priority.Early`、`Priority.Normal`（默认）、`Priority.Late` 或 `Priority.Observe`。处理函数按此顺序运行。同一优先级内，插件按依赖顺序运行，然后按 ID 排序。已取消的事件仍会传给后面的处理函数，它们可以撤销取消。`Observe` 处理函数能看到结果，但无法更改。
 
+处理函数所做的事（例如传送或物品栏更改）会在它返回时提交，即使后面的处理函数取消了该事件。只应针对实际发生之事行动的插件，应在能看到结果的 `Observe` 处理函数中进行。
+
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx}
 import calcite.attrs.{Priority, on, plugin}
@@ -79,9 +81,9 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
 | `event_subscribe` | 在加载时以某个优先级订阅事件。`@on` 会调用它。 | 在同一优先级第二次订阅时返回 `conflict`，加载之后调用返回 `wrong_phase`。 |
-| `event_cancel` | 取消或撤销取消当前事件。 | 在 `Observe` 处理函数中返回 `denied`，在事件处理函数之外返回 `wrong_phase`。 |
+| `event_cancel` | 取消或撤销取消当前事件。 | 在 `Observe` 处理函数中或事件无法取消时返回 `denied`，在事件处理函数之外返回 `wrong_phase`。 |
 | `event_cancelled` | 当前事件到目前为止是否已被取消。 | 在事件处理函数之外返回 `wrong_phase`。 |
-| `event_set_field` | 以 NBT 形式修改当前事件的一个可变字段。传入空字节会省略可选字段。 | 事件没有该字段时返回 `not_found`，字段不可变或在 `Observe` 处理函数中返回 `denied`，值的类型错误时返回 `bad_argument`。 |
+| `event_set_field` | 以 NBT 形式修改当前事件的一个可变字段。传入空字节会省略可选字段。 | 事件没有该字段时返回 `not_found`，字段不可变或已无法更改，或在 `Observe` 处理函数中返回 `denied`，值的类型错误时返回 `bad_argument`。 |
 | `event_define` | 在加载时根据 `@event` 结构体定义插件自己的事件。 | |
 | `event_fire` | 触发插件自己的某个事件，在当前作用域中运行其订阅者。 | |
 
@@ -133,6 +135,8 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 | `"container_close"` | 否 | `player`、`inventory` |
 | `"craft_item"` | 是 | `player`、`recipe`、`result`* |
 
+如果 `"block_break"` 引发的进度奖励执行了服务器无法撤销的操作，例如插件命令或对其他玩家的更改，它就无法被取消：此时方块已经消失，奖励也已运行，因此 `Event.cancel` 返回 `denied`。它的 `drops` 和 `xp` 仍可更改，但已有一部分生成的那一类除外，例如箱子里的物品或熔炉的经验。
+
 ### 实体 {#entities}
 
 | 事件 | 可取消 | 字段 |
@@ -176,4 +180,4 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 
 `"tick_start"` 和 `"tick_end"` 为每个区域和全局实例分别定义。其余事件在全局实例中运行。
 
-当前已触发：`"player_join"`、`"player_move_block"`、`"player_quit"`、`"tick_start"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
+当前已触发：`"block_break"`、`"player_join"`、`"player_move_block"`、`"player_quit"`、`"tick_start"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
