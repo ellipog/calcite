@@ -1,0 +1,315 @@
+/// The directory service's routes (CAL-1990): which request is which, who may send it, and the
+/// answers every route shares. Nothing here touches the store, the network or the clock.
+///
+/// The signed documents and blobs are public and cached: `GET /keys.json` and `GET /index.json`
+/// for a minute, `GET /blobs/<sha256>.calcite` for a year, since a blob never changes. Everything
+/// under `/api/v1/` is a JSON object, never a bare array, and is never cached. A refused request
+/// gets `{"error": CODE, "message": TEXT}`, with `TEXT` in the language its `Accept-Language`
+/// asks for, of the five Calcite speaks.
+///
+/// A request that changes something with a session must come from the directory's own pages:
+/// its `Origin`, when it has one, is the public URL's, its `Sec-Fetch-Site`, when it has one, is
+/// `same-origin`, and its `X-Form-Token` is the session's form token. CI uploads carry a token of
+/// their own instead of a session.
+module directory.routes
+
+import directory.blobs.{canonical_digest}
+import directory.limits.{Over}
+import plugin.manifest.{id_problem}
+import server.i18n.{Locale, directory_account_busy, directory_busy, directory_daily, directory_hourly, directory_storage, directory_too_large}
+import std.http.server.{Response}
+import std.json.{Json}
+
+/// How long, in seconds, a cache may keep keys.json and index.json.
+pub const DOCUMENT_MAX_AGE: i64 = 60
+/// The header that carries a session's form token.
+pub const FORM_TOKEN_HEADER: str = "X-Form-Token"
+/// The cookies a browser keeps: the session, and a sign-in on its way.
+pub const SESSION_COOKIE: str = "calcite_directory_session"
+pub const SIGN_IN_COOKIE: str = "calcite_directory_sign_in"
+
+/// A request the service answers.
+pub enum Route {
+    /// `GET /keys.json`, `GET /index.json`.
+    Keys
+    IndexDoc
+    /// `GET /blobs/<sha256>.calcite`.
+    Blob(String)
+    /// `GET /api/v1/listings`, `GET /api/v1/listings/<id>`.
+    Listings
+    Listing(String)
+    /// `GET /api/v1/session`: who is signed in, and the form token.
+    Session
+    /// `GET /api/v1/sign-in`, the sign-in callback, `POST /api/v1/sign-out`.
+    SignIn
+    Callback
+    SignOut
+    /// `POST /api/v1/uploads`, the body being the bundle; `GET /api/v1/uploads/<sha256>`.
+    Upload
+    UploadState(String)
+    /// `POST /api/v1/ci/uploads`, with the CI token as a bearer token.
+    CiUpload
+    /// `POST /api/v1/ids/<id>/handover`, `.../handover/accept`, `PUT .../ci-repositories`.
+    Handover(String)
+    HandoverAccept(String)
+    CiRepositories(String)
+    /// `GET /api/v1/admin/pending`, `POST /api/v1/admin/reviews/<sha256>`,
+    /// `.../publish/<sha256>`, `.../revoke/<sha256>`, `.../ids/<id>/force-handover`.
+    Pending
+    Decide(String)
+    Publish(String)
+    Revoke(String)
+    ForceHandover(String)
+    /// A known address asked with another method: the methods it takes, for `Allow`.
+    WrongMethod(str)
+    /// Nothing is served there.
+    Unknown
+}
+
+impl Route {
+    /// Whether it changes something on a session's say, so it needs the session's form token
+    /// and must come from the directory's own pages.
+    pub fn writes(self) -> bool {
+        return match self {
+            Route.SignOut => true,
+            Route.Upload => true,
+            Route.Handover(_) => true,
+            Route.HandoverAccept(_) => true,
+            Route.CiRepositories(_) => true,
+            Route.Decide(_) => true,
+            Route.Publish(_) => true,
+            Route.Revoke(_) => true,
+            Route.ForceHandover(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether only an admin may send it.
+    pub fn admins_only(self) -> bool {
+        return match self {
+            Route.Pending => true,
+            Route.Decide(_) => true,
+            Route.Publish(_) => true,
+            Route.Revoke(_) => true,
+            Route.ForceHandover(_) => true,
+            _ => false,
+        }
+    }
+}
+
+/// The route `method` and `path` ask for. `path` is decoded, without the query, and `callback`
+/// is the path of the sign-in's redirect URL.
+pub fn route(method: String, path: String, callback: String) -> Route {
+    let (r, takes) = target(path, callback) else return Route.Unknown
+    let fits = if takes == "GET, HEAD" { method == "GET" or method == "HEAD" } else { method == takes }
+    if not fits {
+        return Route.WrongMethod(takes)
+    }
+    return r
+}
+
+// The route at `path`, and the methods it takes. Only the documents and blobs, which change
+// nothing, take HEAD: a GET that starts or ends a sign-in doesn't.
+fn target(path: String, callback: String) -> (Route, str)? {
+    if path == callback {
+        return some((Route.Callback, "GET"))
+    }
+    if path == "/keys.json" {
+        return some((Route.Keys, "GET, HEAD"))
+    }
+    if path == "/index.json" {
+        return some((Route.IndexDoc, "GET, HEAD"))
+    }
+    if path.starts_with("/blobs/") and path.ends_with(".calcite") {
+        let digest = path[7..path.len() - 8].copy()
+        return if canonical_digest(digest.copy()) { some((Route.Blob(digest), "GET, HEAD")) } else { none }
+    }
+    if not path.starts_with("/api/v1/") {
+        return none
+    }
+    let parts = path[8..].split("/")
+    let n = parts.len()
+    let p0 = parts[0].copy()
+    if n == 1 {
+        return match p0.copy() {
+            "listings" => some((Route.Listings, "GET")),
+            "session" => some((Route.Session, "GET")),
+            "sign-in" => some((Route.SignIn, "GET")),
+            "sign-out" => some((Route.SignOut, "POST")),
+            "uploads" => some((Route.Upload, "POST")),
+            _ => none,
+        }
+    }
+    let p1 = parts[1].copy()
+    if n == 2 and p0 == "listings" and id_problem(p1.copy()) == none {
+        return some((Route.Listing(p1), "GET"))
+    }
+    if n == 2 and p0 == "uploads" and canonical_digest(p1.copy()) {
+        return some((Route.UploadState(p1), "GET"))
+    }
+    if n == 2 and p0 == "ci" and p1 == "uploads" {
+        return some((Route.CiUpload, "POST"))
+    }
+    if p0 == "ids" and n >= 3 and id_problem(p1.copy()) == none {
+        let rest = parts[2..].join("/")
+        return match rest {
+            "handover" => some((Route.Handover(p1), "POST")),
+            "handover/accept" => some((Route.HandoverAccept(p1), "POST")),
+            "ci-repositories" => some((Route.CiRepositories(p1), "PUT")),
+            _ => none,
+        }
+    }
+    if p0 != "admin" {
+        return none
+    }
+    if n == 2 and p1 == "pending" {
+        return some((Route.Pending, "GET"))
+    }
+    if n == 3 and canonical_digest(parts[2].copy()) {
+        let digest = parts[2].copy()
+        return match p1.copy() {
+            "reviews" => some((Route.Decide(digest), "POST")),
+            "publish" => some((Route.Publish(digest), "POST")),
+            "revoke" => some((Route.Revoke(digest), "POST")),
+            _ => none,
+        }
+    }
+    if n == 4 and p1 == "ids" and parts[3] == "force-handover" and id_problem(parts[2].copy()) == none {
+        return some((Route.ForceHandover(parts[2].copy()), "POST"))
+    }
+    return none
+}
+
+/// The path of `url`, from the `/` after its host, without a query: `/` for none.
+pub fn path_of(url: String) -> String {
+    let scheme = url.find("://") else return String("/")
+    let rest = url[scheme + 3..].copy()
+    let slash = rest.find("/") else return String("/")
+    let path = rest[slash..].copy()
+    let query = path.find("?") ?? path.len()
+    return path[..query].copy()
+}
+
+/// The origin of `url`, as a browser sends it in `Origin`: its scheme and host, and its port when
+/// it has one, in lowercase.
+pub fn origin_of(url: String) -> String {
+    let scheme = url.find("://") else return url.to_lower_root()
+    let rest = url[scheme + 3..].copy()
+    let end = rest.find("/") ?? rest.len()
+    return "{url[..scheme].to_lower_root()}://{rest[..end].to_lower_root()}"
+}
+
+/// Whether a request that changes something came from the directory's own pages, as far as its
+/// headers say: an `Origin` of the public URL's, and a `Sec-Fetch-Site` of `same-origin`, each
+/// when it has one. The form token is checked beside this.
+pub fn same_site(origin: String?, fetch_site: String?, public_url: String) -> bool {
+    if let o = origin {
+        if o.to_lower_root() != origin_of(public_url) {
+            return false
+        }
+    }
+    if let s = fetch_site {
+        if s != "same-origin" {
+            return false
+        }
+    }
+    return true
+}
+
+/// The language an `Accept-Language` header asks for first, of the five Calcite speaks, or
+/// English. Tags are taken by their `q`, highest first, and in their order between equals; one
+/// with `q=0` isn't wanted.
+pub fn locale_of(accept: String?) -> Locale {
+    let header = accept else return Locale.En
+    var best = Locale.En
+    var best_q: i64 = 0
+    for item in header.split(",") {
+        let parts = item.split(";")
+        let tag = parts[0].trim().copy()
+        var q: i64 = 1000
+        for p in parts[1..] {
+            let kv = p.trim().copy()
+            if kv.starts_with("q=") {
+                q = weight(kv[2..].copy())
+            }
+        }
+        if q > best_q {
+            if let loc = Locale.parse(tag) {
+                best = loc
+                best_q = q
+            }
+        }
+    }
+    return best
+}
+
+// A `q` value, in thousandths: 0 for one that isn't 0 to 1 with up to three decimals.
+fn weight(text: String) -> i64 {
+    if text == "1" or text == "1." or text == "1.0" or text == "1.00" or text == "1.000" {
+        return 1000
+    }
+    if not text.starts_with("0") {
+        return 0
+    }
+    if text == "0" {
+        return 0
+    }
+    if not text.starts_with("0.") or text.len() > 5 {
+        return 0
+    }
+    var digits = text[2..].copy()
+    while digits.len() < 3 {
+        digits = "{digits}0"
+    }
+    return i64.parse(digits) ?? 0
+}
+
+/// The token in an `Authorization: Bearer <token>` header, or none.
+pub fn bearer(header: String?) -> String? {
+    let h = header else return none
+    // Sliced only at the space `find` gives: a request's header can have any character, and a
+    // slice inside one would stop the service.
+    let space = h.find(" ") else return none
+    if space != 6 or h[..6].to_lower_root() != "bearer" {
+        return none
+    }
+    let token = h[7..].trim().copy()
+    return if token.is_empty() { none } else { some(token) }
+}
+
+/// An API answer: `body`, never cached.
+pub fn answer(status: u16, body: Json) -> Response {
+    return Response.json("{body}", status).with_header(String("Cache-Control"), String("no-store")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+}
+
+/// A refused API request: `{"error": code, "message": message}`.
+pub fn refusal(status: u16, code: str, message: own String) -> Response {
+    var body = LinkedMap<String, Json>()
+    body.insert(String("error"), Json.Str(String(code)))
+    body.insert(String("message"), Json.Str(message))
+    return answer(status, Json.Object(body))
+}
+
+/// The answer to an upload over `over`, in `loc`, with `Retry-After` when waiting helps.
+pub fn over_limit(over: Over, loc: Locale) -> Response {
+    let r = match over {
+        Over.TooLarge(max) => refusal(413, "too_large", directory_too_large(loc, max)),
+        Over.Hourly(max) => refusal(429, "hourly", directory_hourly(loc, max)),
+        Over.Daily(max) => refusal(429, "daily", directory_daily(loc, max)),
+        Over.Storage(max) => refusal(403, "storage", directory_storage(loc, max)),
+        Over.Busy(_) => refusal(503, "busy", directory_busy(loc)),
+        Over.AccountBusy(_) => refusal(429, "account_busy", directory_account_busy(loc)),
+    }
+    let wait = over.retry_after() else return r
+    return r.with_header(String("Retry-After"), "{wait}")
+}
+
+/// keys.json or index.json, as signed, for caches to keep `DOCUMENT_MAX_AGE` seconds.
+pub fn document(bytes: own List<u8>) -> Response {
+    return Response.new(200, String("application/json"), bytes).with_header(String("Cache-Control"), "public, max-age={DOCUMENT_MAX_AGE}").with_header(String("X-Content-Type-Options"), String("nosniff"))
+}
+
+/// A published blob, which never changes, for caches to keep a year.
+pub fn blob(bytes: own List<u8>) -> Response {
+    return Response.new(200, String("application/octet-stream"), bytes).with_header(String("Cache-Control"), String("public, max-age=31536000, immutable")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+}
