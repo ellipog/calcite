@@ -19,10 +19,10 @@ import worldgen.biome_manager.{BlockBiomes, SourceBiomes}
 import worldgen.codec.{field, float_field, float_range_field, int_range_field, map_of, no_key, optional_bool_field, type_of}
 import worldgen.density.{Functions, data_json}
 import worldgen.interval.{Thrown}
-import worldgen.material.{CarvingData, Materials, NONE, Rules, block_at, build_surface_fused, fill_over, mark, place, top_material}
+import worldgen.material.{CarvingData, Materials, NONE, Rules, block_at, build_surface_fused_program, fill_over, mark, place, precompile_materials, precompile_rules, top_material}
 import worldgen.providers.{FloatProvider, GenContext, HeightProvider, IntProvider, float_provider_field, height_field, int_provider_field, read_float}
-import worldgen.sampler.{Context}
-import worldgen.terrain.{Aquifer, Filled, Shape, SurfaceLevels, UPGRADE_HEIGHT, UPGRADE_MIN_Y, clamped, fill_noise}
+import worldgen.sampler.{Context, Program}
+import worldgen.terrain.{Aquifer, Filled, Shape, SurfaceLevels, UPGRADE_HEIGHT, UPGRADE_MIN_Y, clamped, fill_noise_with_program, precompile_shape}
 
 // Resolves a `#tag` under `tags/worldgen/carver/` across pack layers with `replace`, `required`,
 // nested `#tag`, and cycle checks (CAL-1441).
@@ -519,7 +519,18 @@ fn carve_place(x: i32, z: i32) -> usize {
 /// `UPGRADE_HEIGHT_ACCESSOR` (-64..-1), carving mask generated with `randomState.verticalAnchors()`
 /// clamped to `UPGRADE_HEIGHT_ACCESSOR` with 0 protected blocks on top, then fused `ChunkTerrainBuilder`.
 pub fn retrogen_terrain<B: BlockBiomes>(f: mut Filled, functions: mut Functions, shape: Shape, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, zoom: mut B, biomes: mut SourceBiomes, corners: mut Corners, carvers: Carvers, carve: bool, seed: i64, cx: i32, cz: i32) ! Thrown {
-    let (noise, noise_aquifer) = try fill_noise(mut functions, shape, states, mut ctx, cx, cz, UPGRADE_MIN_Y, UPGRADE_HEIGHT, SurfaceLevels.new())
+    var sc = shape.copy()
+    var mc = mat.copy()
+    var rc = rules.copy()
+    precompile_shape(mut functions, mut sc)
+    precompile_materials(mut functions, mut mc)
+    precompile_rules(mut functions, mut rc)
+    try retrogen_terrain_program(mut f, functions.program, sc, mc, rc, states, mut ctx, mut zoom, mut biomes, mut corners, carvers, carve, seed, cx, cz)
+}
+
+/// Read-only `retrogen_terrain` using precompiled `Shape`/`Materials`/`Rules` and immutable `Program`.
+pub fn retrogen_terrain_program<B: BlockBiomes>(f: mut Filled, p: Program, shape: Shape, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, zoom: mut B, biomes: mut SourceBiomes, corners: mut Corners, carvers: Carvers, carve: bool, seed: i64, cx: i32, cz: i32) ! Thrown {
+    let (noise, noise_aquifer) = try fill_noise_with_program(p, shape, states, mut ctx, cx, cz, UPGRADE_MIN_Y, UPGRADE_HEIGHT, SurfaceLevels.new(), none)
     fill_over(mut f, states, noise)
     var aquifer = noise_aquifer
     let (_, noise_height) = clamped(shape, UPGRADE_MIN_Y, UPGRADE_HEIGHT)
@@ -528,13 +539,13 @@ pub fn retrogen_terrain<B: BlockBiomes>(f: mut Filled, functions: mut Functions,
     }
     var mask_opt: CarvingData? = none
     if carve {
-        let cd = try generate_carving_mask(functions, mat, ctx, mut biomes, mut corners, carvers, seed, cx, cz, UPGRADE_MIN_Y, UPGRADE_HEIGHT, true)
+        let cd = try generate_carving_mask_program(p, mat, ctx, mut biomes, mut corners, carvers, seed, cx, cz, UPGRADE_MIN_Y, UPGRADE_HEIGHT, true)
         mask_opt = some(cd)
     }
     f.write_low = UPGRADE_MIN_Y
     f.write_high = UPGRADE_MIN_Y + UPGRADE_HEIGHT - 1
     var thrown: Thrown? = none
-    match build_surface_fused(mut f, mut functions, shape, mat, rules, states, mut ctx, mut zoom, mut aquifer, mask_opt, cx, cz) {
+    match build_surface_fused_program(mut f, p, shape, mat, rules, states, mut ctx, mut zoom, mut aquifer, mask_opt, cx, cz) {
         ok => {},
         err(t) => thrown = some(t),
     }
@@ -551,6 +562,11 @@ pub fn retrogen_terrain<B: BlockBiomes>(f: mut Filled, functions: mut Functions,
 /// Vanilla 26.4 `NoiseBasedChunkGenerator.generateCarvingMask`: generates the chunk's carving mask
 /// before `ChunkTerrainBuilder.fillChunk`, applying `blender.getCarvingFilter()` directly onto the mask.
 pub fn generate_carving_mask(functions: Functions, mat: Materials, ctx: Context, biomes: mut SourceBiomes, corners: mut Corners, carvers: Carvers, seed: i64, cx: i32, cz: i32, level_min: i32, level_height: i32, upgrading: bool) -> CarvingData ! Thrown {
+    return try generate_carving_mask_program(functions.program, mat, ctx, mut biomes, mut corners, carvers, seed, cx, cz, level_min, level_height, upgrading)
+}
+
+/// Read-only `generate_carving_mask` taking an immutable `Program` directly.
+pub fn generate_carving_mask_program(prog: Program, mat: Materials, ctx: Context, biomes: mut SourceBiomes, corners: mut Corners, carvers: Carvers, seed: i64, cx: i32, cz: i32, level_min: i32, level_height: i32, upgrading: bool) -> CarvingData ! Thrown {
     let gen = mat.gen
     let min_y = gen.min_y.max(level_min) + 1
     let max_y = (gen.min_y + gen.depth - 1).min(level_min + level_height - 1) - (if upgrading { 0 } else { PROTECTED_ON_TOP })
@@ -601,7 +617,7 @@ pub fn generate_carving_mask(functions: Functions, mat: Materials, ctx: Context,
                     if let known = corners.get(sx, sz, key) {
                         biome = known
                     } else {
-                        biome = try biomes.at(functions.program, (sx << 4) >> 2, 0, (sz << 4) >> 2)
+                        biome = try biomes.at(prog, (sx << 4) >> 2, 0, (sz << 4) >> 2)
                         corners.put(sx, sz, key, biome)
                     }
                     corners.carve_slots[slot_idx].min_cx = i32.MAX

@@ -11,7 +11,7 @@ import world.block_flags.{FLUID}
 import world.chunk.{AIR_STATE, BlockStates, OCEAN_FLOOR, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG, heightmap_mask}
 import world.states.{StateCodec}
 import worldgen.beardifier.{Beardifier}
-import worldgen.density.{Functions}
+import worldgen.density.{CompiledSampler, Functions, compiled_sampler}
 import worldgen.interval.{Thrown}
 import worldgen.noise.{Volume}
 import worldgen.providers.{GenContext}
@@ -44,6 +44,12 @@ struct AquiferFunctions {
     lava: usize
     exclusion: usize
     surface: usize
+    barrier_compiled: CompiledSampler? = none
+    floodedness_compiled: CompiledSampler? = none
+    spread_compiled: CompiledSampler? = none
+    lava_compiled: CompiledSampler? = none
+    exclusion_compiled: CompiledSampler? = none
+    surface_compiled: CompiledSampler? = none
 }
 
 /// The compiled samplers of `AquiferFunctions`.
@@ -66,6 +72,7 @@ pub struct Shape {
     pub sea_level: i32
     /// The router's `final_density`, as read.
     final_density: usize
+    final_density_compiled: CompiledSampler? = none
     aquifers: AquiferFunctions?
     /// `getOrCreateRandomFactory("minecraft:aquifer")`.
     random: AnyPositional
@@ -74,6 +81,25 @@ pub struct Shape {
     fluid_lava: bool
     fluid_water: bool
     fluid_air: bool
+}
+
+/// Precompiles all density samplers referenced by `s` so terrain/column calls can run read-only against `Program`.
+pub fn precompile_shape(functions: mut Functions, s: mut Shape) {
+    if s.final_density_compiled == none {
+        s.final_density_compiled = some(functions.compile_sampler(s.final_density))
+    }
+    if let aq = s.aquifers.take() {
+        var f = aq
+        if f.barrier_compiled == none {
+            f.barrier_compiled = some(functions.compile_sampler(f.barrier))
+            f.floodedness_compiled = some(functions.compile_sampler(f.floodedness))
+            f.spread_compiled = some(functions.compile_sampler(f.spread))
+            f.lava_compiled = some(functions.compile_sampler(f.lava))
+            f.exclusion_compiled = some(functions.compile_sampler(f.exclusion))
+            f.surface_compiled = some(functions.compile_sampler(f.surface))
+        }
+        s.aquifers = some(f)
+    }
 }
 
 impl Shape {
@@ -353,6 +379,14 @@ pub fn fill_bearded(functions: mut Functions, s: Shape, states: BlockStates, bea
     return try fill_in(mut functions, s, states, mut ctx, cx, cz, level_min, level_height)
 }
 
+/// Read-only `fill_bearded` using a precompiled `Shape` and an immutable `Program`.
+pub fn fill_bearded_program(p: Program, s: Shape, states: BlockStates, beard: own Beardifier?, cx: i32, cz: i32, level_min: i32, level_height: i32) -> Filled ! Thrown {
+    var ctx = Context.new(true)
+    ctx.beard = beard
+    let (filled, _) = try fill_noise_with_program(p, s, states, mut ctx, cx, cz, level_min, level_height, SurfaceLevels.new(), none)
+    return filled
+}
+
 /// `fill_chunk` through `ctx`, the `NoiseChunk`'s caching samplers, which the chunk's surface
 /// samples through after it (`worldgen.material`).
 pub fn fill_in(functions: mut Functions, s: Shape, states: BlockStates, ctx: mut Context, cx: i32, cz: i32, level_min: i32, level_height: i32) -> Filled ! Thrown {
@@ -425,13 +459,27 @@ pub fn fill_noise(functions: mut Functions, s: Shape, states: BlockStates, ctx: 
 
 /// Surface and carving still need an aquifer when a provider replaces density filling.
 pub fn replacement_aquifer(functions: mut Functions, s: Shape, ctx: mut Context, cx: i32, cz: i32, level_min: i32, level_height: i32, levels: own SurfaceLevels) -> Aquifer ! Thrown {
+    var sc = s.copy()
+    precompile_shape(mut functions, mut sc)
+    return try replacement_aquifer_program(functions.program, sc, mut ctx, cx, cz, level_min, level_height, levels)
+}
+
+/// Read-only `replacement_aquifer` using a precompiled `Shape` and immutable `Program`.
+pub fn replacement_aquifer_program(p: Program, s: Shape, ctx: mut Context, cx: i32, cz: i32, level_min: i32, level_height: i32, levels: own SurfaceLevels) -> Aquifer ! Thrown {
     let (low, height) = clamped(s, level_min, level_height)
     if height <= 0 { return Aquifer.disabled(s, levels) }
     let v = try volume(16, height, 16, cx << 4, low, cz << 4, 1, 1, 1)
-    return try Aquifer.new(mut functions, s, mut ctx, v, levels)
+    return try Aquifer.new_program(p, s, mut ctx, v, levels)
 }
 
 pub fn fill_noise_with(functions: mut Functions, s: Shape, states: BlockStates, ctx: mut Context, cx: i32, cz: i32, level_min: i32, level_height: i32, levels: own SurfaceLevels, states_pool: own List<u16>?) -> (Filled, Aquifer) ! Thrown {
+    var sc = s.copy()
+    precompile_shape(mut functions, mut sc)
+    return try fill_noise_with_program(functions.program, sc, states, mut ctx, cx, cz, level_min, level_height, levels, states_pool)
+}
+
+/// Read-only `fill_noise_with` using a precompiled `Shape` and immutable `Program`.
+pub fn fill_noise_with_program(p: Program, s: Shape, states: BlockStates, ctx: mut Context, cx: i32, cz: i32, level_min: i32, level_height: i32, levels: own SurfaceLevels, states_pool: own List<u16>?) -> (Filled, Aquifer) ! Thrown {
     var out = air_filled_from(level_min, level_height, states_pool)
     let (low, height) = clamped(s, level_min, level_height)
     out.noise_low = low
@@ -441,22 +489,22 @@ pub fn fill_noise_with(functions: mut Functions, s: Shape, states: BlockStates, 
         return (out, Aquifer.disabled(s, levels))
     }
     let v = try volume(16, height, 16, cx << 4, low, cz << 4, 1, 1, 1)
-    var aquifer = try Aquifer.new(mut functions, s, mut ctx, v, levels)
-    let fd = try functions.sampler(s.final_density)
+    var aquifer = try Aquifer.new_program(p, s, mut ctx, v, levels)
+    let fd = try compiled_sampler(s.final_density_compiled)
     // The density is filled a column of cells at a time, small enough for what each step of it
     // works out to stay near at hand, with each interpolated function's corners worked out once
     // for the chunk; a point's density is the same whatever part it's filled with.
     // Vanilla fills the density over the chunk's volume, `sampleVolume(noiseChunk.volume())`, which
     // the caches under it hold, where Calcite fills tiles of it and proves some of it filled with
     // none (CAL-1080).
-    filled_whole_elsewhere(functions.program, mut ctx, fd, v)
+    filled_whole_elsewhere(p, mut ctx, fd, v)
     let prev_zero_sign = ctx.exact_zero_sign
     ctx.exact_zero_sign = false
     let tile = TILE
     let across = 16 / tile
     // The layers of cells up a tile, each from a multiple of `g` or the bottom of the volume, so
     // a part of the tile from a layer is filled as the whole tile would be.
-    let g = cells_of(functions.program)
+    let g = cells_of(p)
     let base = low.floor_div(g) * g
     let layers = (low + height - base + g - 1) / g
     var cells = Cells {
@@ -479,7 +527,7 @@ pub fn fill_noise_with(functions: mut Functions, s: Shape, states: BlockStates, 
         }
     }
     if sky_from < layers {
-        let top_j = try pre_sky_top(functions.program, mut ctx, fd, cx << 4, cz << 4, base, g, low, height, sky_from, layers, PROOF_MARGIN)
+        let top_j = try pre_sky_top(p, mut ctx, fd, cx << 4, cz << 4, base, g, low, height, sky_from, layers, PROOF_MARGIN)
         if top_j < layers - 1 {
             active_layers = top_j + 1
             for t in 0..across * across {
@@ -509,7 +557,7 @@ pub fn fill_noise_with(functions: mut Functions, s: Shape, states: BlockStates, 
             if tile_index == 1 and active_layers > 0 {
                 // The first tile kept the corners of the interpolated samplers it filled, which
                 // bound the density over every other tile's unproven cells.
-                try prove(mut cells, functions.program, mut ctx, fd, mut aquifer, s, cx, cz, tile, across, low, height, active_layers)
+                try prove(mut cells, p, mut ctx, fd, mut aquifer, s, cx, cz, tile, across, low, height, active_layers)
             }
             // Only the layers from the lowest to the highest not proven are filled.
             var first = -1
@@ -550,7 +598,7 @@ pub fn fill_noise_with(functions: mut Functions, s: Shape, states: BlockStates, 
                         end += 1
                     }
                     if j == first and end == last {
-                        try fill_part(functions.program, mut ctx, fd, mut density, tv, v)
+                        try fill_part(p, mut ctx, fd, mut density, tv, v)
                     } else {
                         let run_bottom = low.max(base + j * g)
                         let run_top = (low + height).min(base + (end + 1) * g)
@@ -564,7 +612,7 @@ pub fn fill_noise_with(functions: mut Functions, s: Shape, states: BlockStates, 
                         } else {
                             part.truncate(rn)
                         }
-                        try fill_part(functions.program, mut ctx, fd, mut part, rv, v)
+                        try fill_part(p, mut ctx, fd, mut part, rv, v)
                         let r_ny = usize.wrap(rv.size_y)
                         let y_off_tv = run_bottom - tv.min_y
                         unsafe {
@@ -655,7 +703,7 @@ pub fn fill_noise_with(functions: mut Functions, s: Shape, states: BlockStates, 
                             }
                         }
                     } else if aquifer.pure_samplers and non_solid >= 6 {
-                        let (bk, blv, bfl) = try aquifer.box_uniform_or_max(functions.program, mut ctx, s, tv.min_x, bottom, tv.min_z, tv.min_x + tile - 1, top - 1, tv.min_z + tile - 1)
+                        let (bk, blv, bfl) = try aquifer.box_uniform_or_max(p, mut ctx, s, tv.min_x, bottom, tv.min_z, tv.min_x + tile - 1, top - 1, tv.min_z + tile - 1)
                         if bk == 2u8 {
                             for by in bottom..top {
                                 let ri = usize.wrap(by - low)
@@ -812,7 +860,7 @@ pub fn fill_noise_with(functions: mut Functions, s: Shape, states: BlockStates, 
                 for lx in 0..tile {
                     let x = tile_x0 + lx
                     let z = tile_z0 + lz
-                    try fill_column(mut out, mut aquifer, mut marks, functions.program, mut ctx, s, states, density, tv, rows, row_fluids, skip_to, skip_clear, highest, tile == 4, lx, lz, x, z, cx, cz, low, height, level_min)
+                    try fill_column(mut out, mut aquifer, mut marks, p, mut ctx, s, states, density, tv, rows, row_fluids, skip_to, skip_clear, highest, tile == 4, lx, lz, x, z, cx, cz, low, height, level_min)
                 }
             }
         }
@@ -1279,21 +1327,28 @@ pub fn update(heights: mut List<i32>, filled: List<u16>, states: BlockStates, ki
 
 /// `getBaseColumn`: the column's blocks before the surface (empty `NoiseColumn` where noise height <= 0).
 pub fn base_column(functions: mut Functions, s: Shape, x: i32, z: i32, level_min: i32, level_height: i32) -> Column? ! Thrown {
+    var sc = s.copy()
+    precompile_shape(mut functions, mut sc)
+    return try base_column_program(functions.program, sc, x, z, level_min, level_height)
+}
+
+/// Read-only `base_column` using a precompiled `Shape` and immutable `Program`.
+pub fn base_column_program(p: Program, s: Shape, x: i32, z: i32, level_min: i32, level_height: i32) -> Column? ! Thrown {
     let (low, height) = clamped(s, level_min, level_height)
     if height <= 0 {
         return some(Column { min_y: low, states: List<u32>() })
     }
     let v = try volume(1, height, 1, x, low, z, 1, 1, 1)
     var ctx = Context.new(true)
-    var aquifer = try Aquifer.new(mut functions, s, mut ctx, v, SurfaceLevels.new())
-    let fd = try functions.sampler(s.final_density)
+    var aquifer = try Aquifer.new_program(p, s, mut ctx, v, SurfaceLevels.new())
+    let fd = try compiled_sampler(s.final_density_compiled)
     var density = try zeros(v.size())
-    try fill(functions.program, mut ctx, fd, mut density, v)
+    try fill(p, mut ctx, fd, mut density, v)
     var column: List<u32> = [AIR_STATE; usize.wrap(height)]
     var y = height - 1
     while y >= 0 {
         let d = f64(density[usize.wrap(y)])
-        var state = try aquifer.substance(functions.program, mut ctx, s, x, low + y, z, d)
+        var state = try aquifer.substance(p, mut ctx, s, x, low + y, z, d)
         if state == SOLID {
             state = s.default_block
         }
@@ -1507,19 +1562,19 @@ impl Aquifer {
     }
 
     /// `NoiseChunk`'s aquifer for the volume: `Aquifer.Config.create`, or `createDisabled`.
-    fn new(functions: mut Functions, s: Shape, ctx: mut Context, v: Volume, levels: own SurfaceLevels) -> Aquifer ! Thrown {
+    fn new_program(p: Program, s: Shape, ctx: mut Context, v: Volume, levels: own SurfaceLevels) -> Aquifer ! Thrown {
         var a = Aquifer.disabled(s, levels)
         let f = s.aquifers else return a
         a.enabled = true
         a.samplers = AquiferSamplers {
-            barrier: try functions.sampler(f.barrier),
-            floodedness: try functions.sampler(f.floodedness),
-            spread: try functions.sampler(f.spread),
-            lava: try functions.sampler(f.lava),
-            exclusion: try functions.sampler(f.exclusion),
-            surface: try functions.sampler(f.surface),
+            barrier: try compiled_sampler(f.barrier_compiled),
+            floodedness: try compiled_sampler(f.floodedness_compiled),
+            spread: try compiled_sampler(f.spread_compiled),
+            lava: try compiled_sampler(f.lava_compiled),
+            exclusion: try compiled_sampler(f.exclusion_compiled),
+            surface: try compiled_sampler(f.surface_compiled),
         }
-        a.pure_samplers = is_pure_sampler(functions.program, a.samplers.barrier) and is_pure_sampler(functions.program, a.samplers.floodedness) and is_pure_sampler(functions.program, a.samplers.spread) and is_pure_sampler(functions.program, a.samplers.lava) and is_pure_sampler(functions.program, a.samplers.exclusion) and is_pure_sampler(functions.program, a.samplers.surface)
+        a.pure_samplers = is_pure_sampler(p, a.samplers.barrier) and is_pure_sampler(p, a.samplers.floodedness) and is_pure_sampler(p, a.samplers.spread) and is_pure_sampler(p, a.samplers.lava) and is_pure_sampler(p, a.samplers.exclusion) and is_pure_sampler(p, a.samplers.surface)
         a.min_gx = (v.min_x + -5) >> 4
         let max_gx = ((v.max_block_x() + -5) >> 4) + 1
         a.size_x = max_gx - a.min_gx + 1
@@ -1548,7 +1603,7 @@ impl Aquifer {
         }
         let min_x = a.min_gx << 4
         let min_z = a.min_gz << 4
-        let max_surface = try a.max_surface_level(functions.program, mut ctx, min_x, min_z, (max_gx << 4) + 9, (max_gz << 4) + 9)
+        let max_surface = try a.max_surface_level(p, mut ctx, min_x, min_z, (max_gx << 4) + 9, (max_gz << 4) + 9)
         let skip_grid_y = (max_surface + 8 + 12).floor_div(12) - -1
         a.skip_above = skip_grid_y * 12 + 11 - 1
         return a

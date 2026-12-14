@@ -19,7 +19,7 @@ import world.states.{StateCodec}
 import worldgen.biome_manager.{BlockBiomes}
 import worldgen.biome_source.{holder_set}
 import worldgen.codec.{bool_field, bool_of, double_field, field, float_range, identifier_field, int_field, no_key, type_of}
-import worldgen.density.{Functions, data_json}
+import worldgen.density.{CompiledSampler, Functions, compiled_sampler, data_json}
 import worldgen.interval.{Thrown}
 import worldgen.noise.{Layer, Stack, Volume}
 import worldgen.normal.{NormalNoise, read_parameters}
@@ -122,6 +122,20 @@ struct OreRule {
     density: usize
     richness: usize
     gap: usize
+    density_compiled: CompiledSampler? = none
+    richness_compiled: CompiledSampler? = none
+    gap_compiled: CompiledSampler? = none
+}
+
+/// Precompiles all ore-vein density samplers in `rules` so surface building can run read-only against `Program`.
+pub fn precompile_rules(functions: mut Functions, rules: mut Rules) {
+    for k in 0..rules.ores.len() {
+        if rules.ores[k].density_compiled == none {
+            rules.ores[k].density_compiled = some(functions.compile_sampler(rules.ores[k].density))
+            rules.ores[k].richness_compiled = some(functions.compile_sampler(rules.ores[k].richness))
+            rules.ores[k].gap_compiled = some(functions.compile_sampler(rules.ores[k].gap))
+        }
+    }
 }
 
 /// A material rule, read: its rules and conditions, the noises its conditions name, and the
@@ -404,6 +418,7 @@ pub struct Materials {
     low: i32
     /// The router's `chunk_surface_level`, as read.
     preliminary: usize
+    preliminary_compiled: CompiledSampler? = none
     /// The `RandomState`'s positional random.
     noise_random: AnyPositional
     bands: List<u32>
@@ -426,6 +441,13 @@ pub struct Materials {
     eroded_badlands: i32
     frozen_ocean: i32
     deep_frozen_ocean: i32
+}
+
+/// Precompiles `mat`'s preliminary-surface sampler so surface building can run read-only against `Program`.
+pub fn precompile_materials(functions: mut Functions, mat: mut Materials) {
+    if mat.preliminary_compiled == none {
+        mat.preliminary_compiled = some(functions.compile_sampler(mat.preliminary))
+    }
 }
 
 /// The material system of the noise settings `members`, with `shape` read from them, for a
@@ -592,7 +614,7 @@ struct Compiled {
 }
 
 /// `compile` of the rule `i` and what it holds, each once, in vanilla's order.
-fn compile_rule(functions: mut Functions, rules: Rules, ctx: mut Context, c: mut Compiled, seen: mut List<bool>, seen_conditions: mut List<bool>, i: usize) ! Thrown {
+fn compile_rule(p: Program, rules: Rules, ctx: mut Context, c: mut Compiled, seen: mut List<bool>, seen_conditions: mut List<bool>, i: usize) ! Thrown {
     if seen[i] {
         return
     }
@@ -600,12 +622,12 @@ fn compile_rule(functions: mut Functions, rules: Rules, ctx: mut Context, c: mut
     match rules.rules[i] {
         Rule.Sequence(list) => {
             for r in list {
-                try compile_rule(mut functions, rules, mut ctx, mut c, mut seen, mut seen_conditions, r)
+                try compile_rule(p, rules, mut ctx, mut c, mut seen, mut seen_conditions, r)
             }
         },
         Rule.If { condition, then_run } => {
             try compile_condition(rules, mut seen_conditions, condition)
-            try compile_rule(mut functions, rules, mut ctx, mut c, mut seen, mut seen_conditions, then_run)
+            try compile_rule(p, rules, mut ctx, mut c, mut seen, mut seen_conditions, then_run)
         },
         Rule.Ore(k) => {
             // `getDensitiesInChunk`: the density prefilled, the gap not. Vanilla prefills the
@@ -613,16 +635,16 @@ fn compile_rule(functions: mut Functions, rules: Rules, ctx: mut Context, c: mut
             // about 70 blocks a chunk of the 32,768 the volume holds, so it's worked out where
             // it's read, the same value (D237). Its first point is worked out here, so what the
             // prefill throws is thrown where vanilla throws it.
-            let ds = try functions.sampler(rules.ores[k].density)
+            let ds = try compiled_sampler(rules.ores[k].density_compiled)
             var any_pos = false
             var dv = List<f32>()
-            if try ore_may_be_positive(functions.program, mut ctx, ds, c.narrowed) {
+            if try ore_may_be_positive(p, mut ctx, ds, c.narrowed) {
                 let sz = c.narrowed.size()
                 if sz < 0 {
                     fail Thrown { exception: "NegativeArraySizeException", message: "{sz}" }
                 }
                 dv = ctx.take_f32(usize.wrap(sz))
-                try fill(functions.program, mut ctx, ds, mut dv, c.narrowed)
+                try fill(p, mut ctx, ds, mut dv, c.narrowed)
                 let dlen = dv.len()
                 unsafe {
                     let dp = dv.as_ptr()
@@ -662,11 +684,11 @@ fn compile_rule(functions: mut Functions, rules: Rules, ctx: mut Context, c: mut
                     dv = List<f32>()
                 }
             }
-            let rs = try functions.sampler(rules.ores[k].richness)
+            let rs = try compiled_sampler(rules.ores[k].richness_compiled)
             if c.narrowed.size() > 0 {
-                _ = try sample(functions.program, mut ctx, rs, c.narrowed.block_x(0), c.narrowed.block_y(0), c.narrowed.block_z(0))
+                _ = try sample(p, mut ctx, rs, c.narrowed.block_x(0), c.narrowed.block_y(0), c.narrowed.block_z(0))
             }
-            let gs = try functions.sampler(rules.ores[k].gap)
+            let gs = try compiled_sampler(rules.ores[k].gap_compiled)
             c.ores[k] = OreBuffers { density: ds, richness: rs, gap: gs, density_values: dv, any_positive: any_pos }
         },
         _ => {},
@@ -1827,18 +1849,31 @@ fn density_at(v: Volume, values: List<f32>, s: usize, p: Program, ctx: mut Conte
 
 /// `MaterialSystem.buildSurface` without carvers (delegates to `build_surface_fused`).
 pub fn build_surface<B: BlockBiomes>(f: mut Filled, functions: mut Functions, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, biomes: mut B, cx: i32, cz: i32) ! Thrown {
+    var mc = mat.copy()
+    var rc = rules.copy()
+    precompile_materials(mut functions, mut mc)
+    precompile_rules(mut functions, mut rc)
     var no_aquifer = Aquifer.empty()
-    try build_surface_core(mut f, mut functions, none, mat, rules, states, mut ctx, mut biomes, mut no_aquifer, false, none, cx, cz)
+    try build_surface_core(mut f, functions.program, none, mc, rc, states, mut ctx, mut biomes, mut no_aquifer, false, none, cx, cz)
 }
 
 /// Vanilla 26.4 `ChunkTerrainBuilder.fillChunk`: fused terrain fill + eroded badlands + material
 /// rules + carving mask + carved top-block dirt re-evaluation + frozen ocean icebergs + final
 /// heightmap priming (`WORLD_SURFACE` -> `WORLD_SURFACE_WG`, `OCEAN_FLOOR` -> `OCEAN_FLOOR_WG`).
 pub fn build_surface_fused<B: BlockBiomes>(f: mut Filled, functions: mut Functions, shape: Shape, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, biomes: mut B, aquifer: mut Aquifer, carving: CarvingData?, cx: i32, cz: i32) ! Thrown {
-    try build_surface_core(mut f, mut functions, some(shape), mat, rules, states, mut ctx, mut biomes, mut aquifer, true, carving, cx, cz)
+    var mc = mat.copy()
+    var rc = rules.copy()
+    precompile_materials(mut functions, mut mc)
+    precompile_rules(mut functions, mut rc)
+    try build_surface_core(mut f, functions.program, some(shape.copy()), mc, rc, states, mut ctx, mut biomes, mut aquifer, true, carving, cx, cz)
 }
 
-fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, shape_opt: Shape?, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, biomes: mut B, aquifer: mut Aquifer, has_aquifer: bool, carving: CarvingData?, cx: i32, cz: i32) ! Thrown {
+/// Read-only `build_surface_fused` using precompiled `Materials`/`Rules` and an immutable `Program`.
+pub fn build_surface_fused_program<B: BlockBiomes>(f: mut Filled, p: Program, shape: Shape, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, biomes: mut B, aquifer: mut Aquifer, carving: CarvingData?, cx: i32, cz: i32) ! Thrown {
+    try build_surface_core(mut f, p, some(shape.copy()), mat, rules, states, mut ctx, mut biomes, mut aquifer, true, carving, cx, cz)
+}
+
+fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shape?, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, biomes: mut B, aquifer: mut Aquifer, has_aquifer: bool, carving: CarvingData?, cx: i32, cz: i32) ! Thrown {
     let level_min = f.min_y
     let noise_low = if f.provider_materials { level_min } else if f.col_max_y.is_empty() { mat.low } else { f.noise_low }
     let noise_height = if f.col_max_y.is_empty() { f.height } else { f.noise_height }
@@ -1869,7 +1904,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
     let max_block_y = noise_low + max_col
     let narrowed = try volume(16, (max_block_y - noise_low + 1).max(1), 16, cx << 4, noise_low, cz << 4, 1, 1, 1)
     let preliminary = try volume(16, 1, 16, cx << 4, 0, cz << 4, 1, 1, 1)
-    let c = try compile(mut functions, mat, rules, mut ctx, narrowed, preliminary)
+    let c = try compile(p, mat, rules, mut ctx, narrowed, preliminary)
     var cur = cursor(rules)
     cur.in_chunk = true
     cur.chunk_x = cx << 4
@@ -1908,7 +1943,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
             let initial_height = noise_low + top_idx + 1
             let gx = col_max_y[usize.wrap((x + 1).min(15) + z * 16)] - col_max_y[usize.wrap((x - 1).max(0) + z * 16)]
             let gz = col_max_y[usize.wrap(x + (z + 1).min(15) * 16)] - col_max_y[usize.wrap(x + (z - 1).max(0) * 16)]
-            let surface_biome = try biomes.biome(functions.program, bx, initial_height, bz)
+            let surface_biome = try biomes.biome(p, bx, initial_height, bz)
             if surface_biome == mat.eroded_badlands {
                 eroded_badlands_264(mut f, mat, states, bx, bz, x, z, initial_height, noise_low, noise_max_y, mut top_idx)
             }
@@ -2014,7 +2049,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
             }
             if root != NOTHING and not col.top.is_empty() {
                 var all = col.spans()
-                try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, root, mut all)
+                try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut col, mut ctx, root, mut all)
                 col.put_spans(all)
             }
             // Density normally supplies only solid runs. A provider can also
@@ -2145,7 +2180,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
                             if carved and (block == NONE or not u32_in(cd.uncarvable, states.block_of(block))) {
                                 if let shape = shape_opt {
                                     if has_aquifer {
-                                        let sub = try aquifer.carved(functions.program, mut ctx, shape, bx, by, bz)
+                                        let sub = try aquifer.carved(p, mut ctx, shape, bx, by, bz)
                                         let sched = aquifer.schedules()
                                         if let aq_block = sub {
                                             carved_top = carved_top or (solid_above == 1)
@@ -2167,7 +2202,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
                                         var one_col = Runs.new(by, 1)
                                         one_col.add_with_ceiling(by, by, ceil_bot, 1, fluid_height)
                                         var one_spans = one_col.spans()
-                                        try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut one_col, mut ctx, root, mut one_spans)
+                                        try apply_spans(rules, tree, c, mat, p, mut biomes, mut cur, mut one_col, mut ctx, root, mut one_spans)
                                         block = one_col.made[0]
                                     }
                                     carved_top = false
@@ -2194,7 +2229,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
                 }
             }
             if surface_biome == mat.frozen_ocean or surface_biome == mat.deep_frozen_ocean {
-                let level = try min_surface(c, functions.program, mut cur, mut ctx)
+                let level = try min_surface(c, p, mut cur, mut ctx)
                 frozen_ocean_264(mut f, mat, states, level, surface_biome, bx, bz, x, z, initial_height, w_low, w_high, carving)
             }
         }
@@ -2224,7 +2259,7 @@ fn u32_in(list: List<u32>, value: u32) -> bool {
 
 /// The rule compiled over `narrowed`, the volume its ore veins prefill, with the preliminary
 /// surface over `preliminary`: `ruleSource.compile` in a new `MaterialRuleContext`.
-fn compile(functions: mut Functions, mat: Materials, rules: Rules, ctx: mut Context, narrowed: Volume, preliminary: Volume) -> Compiled ! Thrown {
+fn compile(p: Program, mat: Materials, rules: Rules, ctx: mut Context, narrowed: Volume, preliminary: Volume) -> Compiled ! Thrown {
     var c = Compiled { narrowed: narrowed, preliminary_volume: preliminary, preliminary: 0, preliminary_thrown: none, ores: [] }
     for _ in 0..rules.ores.len() {
         c.ores.push(OreBuffers { density: 0, richness: 0, gap: 0, density_values: [] })
@@ -2238,7 +2273,7 @@ fn compile(functions: mut Functions, mat: Materials, rules: Rules, ctx: mut Cont
         ctx.exact_zero_sign = false
     }
     var err_out: Thrown? = none
-    match compile_rule(mut functions, rules, mut ctx, mut c, mut seen, mut seen_conditions, rules.root) {
+    match compile_rule(p, rules, mut ctx, mut c, mut seen, mut seen_conditions, rules.root) {
         ok => {},
         err(t) => err_out = some(t),
     }
@@ -2247,7 +2282,7 @@ fn compile(functions: mut Functions, mat: Materials, rules: Rules, ctx: mut Cont
     if let t = err_out {
         fail t
     }
-    match functions.sampler(mat.preliminary) {
+    match compiled_sampler(mat.preliminary_compiled) {
         ok(s) => c.preliminary = s,
         err(thrown) => c.preliminary_thrown = some(thrown),
     }
@@ -2275,19 +2310,23 @@ fn cursor(rules: Rules) -> Cursor {
 /// gradients from `f`'s world-surface heightmap, one block of stone above and below, and the
 /// water just above if it's under a fluid. `NONE` where the rule gives nothing.
 pub fn top_material<B: BlockBiomes>(f: Filled, functions: mut Functions, mat: Materials, rules: Rules, ctx: mut Context, biomes: mut B, x: i32, y: i32, z: i32, under_fluid: bool) -> u32 ! Thrown {
+    var mc = mat.copy()
+    var rc = rules.copy()
+    precompile_materials(mut functions, mut mc)
+    precompile_rules(mut functions, mut rc)
     let narrowed = try volume(1, 1, 1, x, y, z, 1, 1, 1)
     let preliminary = try volume(1, 1, 1, x, 0, z, 1, 1, 1)
-    let c = try compile(mut functions, mat, rules, mut ctx, narrowed, preliminary)
-    var cur = cursor(rules)
+    let c = try compile(functions.program, mc, rc, mut ctx, narrowed, preliminary)
+    var cur = cursor(rc)
     let lx = x & 15
     let lz = z & 15
     let gx = f.world_surface[usize.wrap((lx + 1).min(15) + lz * 16)] - f.world_surface[usize.wrap((lx - 1).max(0) + lz * 16)]
     let gz = f.world_surface[usize.wrap(lx + (lz + 1).min(15) * 16)] - f.world_surface[usize.wrap(lx + (lz - 1).max(0) * 16)]
-    cur.update_xz(mat, x, z, gx, gz)
+    cur.update_xz(mc, x, z, gx, gz)
     var col = Runs.new(y, 1)
     col.add(y, y, 1, if under_fluid { y + 1 } else { i32.MIN })
     var all = col.spans()
-    try apply_spans(rules, rules.rules, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, rules.root, mut all)
+    try apply_spans(rc, rc.rules, c, mc, functions.program, mut biomes, mut cur, mut col, mut ctx, rc.root, mut all)
     return col.made[0]
 }
 
