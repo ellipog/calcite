@@ -8,7 +8,7 @@ import plugin.bundle.{native_ext}
 import plugin.capabilities.{Budgets}
 import plugin.clocks.{ClockTape}
 import plugin.hooks.{ActiveHooks, HOOK_WORDS, HookSet}
-import plugin.isolation.{Budget, Clocked, FaultKind, Guard, Outcome}
+import plugin.isolation.{Budget, CLIENT_ADDRESS, Clocked, FaultKind, Guard, Outcome}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
@@ -427,7 +427,7 @@ pub fn completed(ctx: RegionCtx, e: Event) ! AbiError {
 
 // The warden, native, with a handler for each event a client fires as often as it likes. Each
 // calls the server `ROUNDS` times, a few milliseconds natively, and logs whom it ran for; the
-// completion of `msg slow` calls it 32 times as often, slow on every call.
+// completion of `msg slow` calls it 128 times as often, slow on every call.
 const WARDEN: str = #"
 import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx, Player, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -512,7 +512,7 @@ pub fn walked(ctx: RegionCtx, e: Event) ! AbiError {
 @on("tab_complete")
 pub fn completed(ctx: RegionCtx, e: Event) ! AbiError {
     let command = text(e, "command")
-    try spins(ctx, if command == "msg slow" { 32 } else { 1 })
+    try spins(ctx, if command == "msg slow" { 128 } else { 1 })
     try ctx.log(LOG_LEVEL_INFO, "complete {try ctx.player_name(player_of(e))} {command}")
 }
 
@@ -666,8 +666,10 @@ fn flood_calls(g: mut Guard, client: u64, calls: usize, ns: u64) -> usize {
 // tick budget of 40 ms: one client's calls stop at its 10 ms quarter, skipped with no fault, as
 // another client's go on and the plugin's own calls keep their budget; a client that ran past
 // its quarter owes the next tick what it ran past; the budget for clients ends at 40 ms for them
-// all, but for each one's first call in a tick; and a call that alone runs past 40 ms is a fault,
-// so a handler slow on every call is still disabled (CAL-2019).
+// all, but for each player's first call in a tick, though not an address's; a raw hook's call
+// always starts, and spends its client's quarter but not the budget for clients; and a call
+// that alone runs past 40 ms is a fault, so a handler slow on every call is still disabled
+// (CAL-2019).
 fn client_budget() {
     let reports = temp_dir()!
     let ms = 1000000u64
@@ -683,11 +685,25 @@ fn client_budget() {
     assert(flood_calls(mut g, 5, 100, 1 * ms) == 1, "the call that ends the budget for clients")
     // Past it, a client's first call in the tick still starts, and only that.
     assert(flood_calls(mut g, 6, 100, ms) == 1, "a client's calls past the budget for clients")
+    assert(flood_calls(mut g, CLIENT_ADDRESS | 6, 1, ms) == 0, "an address's first call past the budget for clients")
     assert(g.faults == 0 and g.budget_ms(Budget.Tick) == 40, "floods faulted {g.faults}, or spent the plugin's own budget")
     // The first client owes 2 ms, so three calls start before its quarter; the second owes nothing.
     g.new_tick()
     assert(flood_calls(mut g, 1, 100, 3 * ms) == 3, "a client that owed")
     assert(flood_calls(mut g, 2, 100, 3 * ms) == 4, "a client that owed nothing")
+    // Four raw hook calls of 4 ms start, the last past the client's quarter, after which none of
+    // its other calls do.
+    for n in 1..=4 {
+        g.client = 9
+        let given = g.call_ms(Budget.Packet)
+        assert(given == 40, "raw hook call {n}: {given} ms")
+        let out = g.settle(String("net"), Budget.Packet, true, given, some(0), none, 4 * ms)
+        assert(out.fault == none, "raw hook call {n} faulted")
+    }
+    assert(flood_calls(mut g, 9, 1, ms) == 0, "a client whose raw hook calls spent its quarter")
+    // They spent none of the budget for clients: 21 ms of it is spent, so another client's four
+    // calls start, where with those 16 ms one would.
+    assert(flood_calls(mut g, 10, 100, 3 * ms) == 4, "another client after a flood of raw hook calls")
     // A call of 41 ms is a fault, and its client owes 31 ms the next tick: none of its calls start
     // for three ticks, while another's do. Five such calls disable the plugin.
     for n in 1..=5 {
@@ -1490,6 +1506,27 @@ fn call_ns(rig: mut Rig, c: usize) -> u64 {
     return took[2]
 }
 
+// The time a call of the warden's for a ping takes here, by its guard: the middle of five, a tick
+// apart.
+fn ping_ns(rig: mut Rig) -> u64 {
+    var took = List<u64>()
+    for _ in 0..5 {
+        let (calls, busy) = warden_spent(rig)
+        _ = ping(mut rig)
+        let (after, busy_after) = warden_spent(rig)
+        assert(after > calls, "a ping wasn't heard")
+        took.push((busy_after - busy) / (after - calls))
+        rig.tick()
+    }
+    took.sort()
+    return took[2]
+}
+
+// The tick budget, in whole milliseconds, of 32 calls that take `ns` each.
+fn budget_of(ns: u64) -> i32 {
+    return i32.wrap((32 * ns + 999999) / 1000000)
+}
+
 // `times` turns of the client at `c`, sent at once, for the next tick.
 fn turns(rig: mut Rig, c: usize, times: usize) {
     let net = rig.net
@@ -1527,12 +1564,13 @@ fn breaks(rig: mut Rig, c: usize, pos: BlockPos, sequence: i32) {
 }
 
 // Each event a client fires as often as it likes, flooded at the warden on a live server, which
-// is given a tick budget of 32 of its calls here. One client's calls past a quarter of that are
-// skipped, with no fault, and what they're for goes on as with no handler: a ping gets the
-// server's own status, a login waits for a later tick's turn or is refused, a move or a break
-// goes on. Another player's handlers run in the tick, the flooder's again in a later one, and the
-// warden's own budget is untouched. A handler slow on every call, past the whole budget, is still
-// disabled after five. Recorded in `warden.log` for `warden_replayed` (CAL-2019).
+// is given a tick budget of 32 of its calls here, a ping's for net events and a turn's for region
+// events. One client's calls past a quarter of that are skipped, with no fault: a ping gets the
+// server's own status, a login waits for a later tick's turn or is refused, and a move or a break
+// is refused as if cancelled, so none goes on unchecked. Another player's handlers run in the
+// tick, the flooder's again in a later one, and the warden's own budget is untouched. A handler
+// slow on every call, past the whole budget, is still disabled after five. Recorded in
+// `warden.log` for `warden_replayed` (CAL-2019).
 fn flooded(dir: String) {
     let net = Net.new()!
     var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world"), true)
@@ -1551,7 +1589,8 @@ fn flooded(dir: String) {
         assert(joined.contains(String(what)), "the joins: {joined}")
     }
     let one = call_ns(mut rig, steve)
-    warden_budget(mut rig, i32.wrap((32 * one + 999999) / 1000000))
+    let pinging = ping_ns(mut rig)
+    warden_budget(mut rig, budget_of(pinging))
     rig.tick()
     _ = warden_lines(mut rig)
     let cap = usize(NET_EVENTS_PER_TICK)
@@ -1570,7 +1609,8 @@ fn flooded(dir: String) {
     }
     unharmed(rig, "a login after a flood of pings")
     // Logins: of a tick's 16, those past the address's quarter wait, one at a time, and the rest
-    // are refused. Those let on are asked at `player_login`, and start configuring together.
+    // are refused. Those let on are asked at `player_login`, and start configuring together, each
+    // a client of its own by then, so each is heard.
     rig.tick()
     _ = warden_lines(mut rig)
     var crowd = List<usize>()
@@ -1597,7 +1637,7 @@ fn flooded(dir: String) {
     }
     rig.settle()
     let configured = counted(warden_lines(mut rig), "configuration Crowd")
-    assert(configured >= 1 and configured <= configuring, "{configured} of {configuring} configurations were heard")
+    assert(configuring >= 1 and configured == configuring, "{configured} of {configuring} configurations were heard")
     unharmed(rig, "a flood of configurations")
     for k in 0..crowd.len() {
         let at = crowd[k]
@@ -1616,9 +1656,13 @@ fn flooded(dir: String) {
         assert(rose.contains(String(what)), "a login after a flood of logins: {rose}")
     }
     unharmed(rig, "a login after a flood of logins")
-    // Turns: Steve's past his quarter go on unheard, as Ann's is heard; a tick on, his are again.
+    // Turns: the first of Steve's past his quarter is refused, as if cancelled, which sends him
+    // back, and the server reads none of his moves until he accepts that, as Ann's is heard; a
+    // tick on, his are again.
+    warden_budget(mut rig, budget_of(one))
     rig.tick()
     _ = warden_lines(mut rig)
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
     turns(mut rig, steve, 100)
     turns(mut rig, ann, 1)
     rig.tick()
@@ -1626,19 +1670,24 @@ fn flooded(dir: String) {
     let steve_turns = counted(turned, "move Steve")
     assert(steve_turns >= 1 and steve_turns < 100 and counted(turned, "move Ann") == 1, "a flood of turns, {steve_turns} of Steve's heard: {turned}")
     unharmed(rig, "a flood of turns")
+    _ = accept_sent(mut rig, steve)
     rig.tick()
     turns(mut rig, steve, 1)
     rig.tick()
     let again = warden_lines(mut rig)
     assert(counted(again, "move Steve") == 1, "Steve's turn after his flood: {again}")
-    // Steps into the next block: each fires `player_move`, then `player_move_block`.
+    // Steps into the next block: each fires `player_move`, then `player_move_block`. Steve's past
+    // his quarter are refused as his turns were.
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
     steps(mut rig, steve, 0.5, 100)
     steps(mut rig, ann, 4.5, 1)
     rig.tick()
     let walked = warden_lines(mut rig)
     let crossed = counted(walked, "block Steve")
-    assert(crossed < 100 and counted(walked, "move Ann") == 1 and counted(walked, "block Ann") == 1, "a flood of steps, {crossed} of Steve's heard: {walked}")
+    assert(crossed >= 1 and crossed < 100 and counted(walked, "move Ann") == 1 and counted(walked, "block Ann") == 1, "a flood of steps, {crossed} of Steve's heard: {walked}")
     unharmed(rig, "a flood of steps")
+    _ = accept_sent(mut rig, steve)
+    rig.clients[steve].play_bytes = none
     // Requests for suggestions: one a tick is answered, as vanilla answers them.
     rig.tick()
     _ = warden_lines(mut rig)
@@ -1649,7 +1698,8 @@ fn flooded(dir: String) {
     let steve_completions = counted(completed, "complete Steve")
     assert(steve_completions >= 1 and steve_completions < 20 and counted(completed, "complete Ann") == 1, "a flood of requests: {completed}")
     unharmed(rig, "a flood of requests")
-    // Breaks, in creative: Steve's past his quarter go on unheard, as Ann's is heard.
+    // Breaks, in creative: Steve's past his quarter are refused, as if cancelled, so the blocks
+    // he broke are those the warden heard, as Ann's is heard.
     rig.console("gamemode creative Steve")
     rig.console("gamemode creative Ann")
     rig.console("tp Steve 0.5 -60 0.5")
@@ -1675,10 +1725,21 @@ fn flooded(dir: String) {
     let steve_breaks = counted(broken, "break Steve")
     assert(steve_breaks >= 1 and steve_breaks < 20 and counted(broken, "break Ann") == 1, "a flood of breaks, {steve_breaks} of Steve's heard: {broken}")
     unharmed(rig, "a flood of breaks")
-    let last = replied(mut rig, "execute if block 1 -56 2 minecraft:air")
-    assert(last.contains("passed"), "the last of Steve's breaks: {last}")
-    // A completion slow on every call: each that runs is a fault, and the fifth disables the
-    // warden. Steve owes what each ran past his quarter, so his next waits some ticks.
+    var gone = 0usize
+    for x in -2..2 {
+        for y in -60..-55 {
+            rig.server.rcon("execute if block {x} {y} 2 minecraft:air")
+            let said = rig.server.rcon_reply()
+            rig.settle()
+            if said.contains("passed") { gone += 1 }
+        }
+    }
+    assert(gone == steve_breaks, "{gone} of Steve's blocks broken, {steve_breaks} of his breaks heard")
+    let anns = replied(mut rig, "execute if block 0 -60 6 minecraft:air")
+    assert(anns.contains("passed"), "Ann's break: {anns}")
+    // A completion slow on every call, four times the budget: each that runs is a fault, and the
+    // fifth disables the warden. Steve owes what each ran past his quarter, so his next waits
+    // some ticks.
     var faults = 0u64
     var tries = 0
     var request = 200

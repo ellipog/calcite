@@ -9,8 +9,9 @@
 /// - **Budgets.** A tick's calls share the plugin's tick budget, 10 ms by default, which
 ///   `new_tick` starts again; a worldgen chunk stage's call gets the worldgen budget, 500 ms by
 ///   default; a load or unload gets `LOAD_BUDGET_MS`. Milliseconds become fuel at `FUEL_PER_MS`.
-///   Calls for what a client sent run on `Budget.Client` (CAL-2019), so a client sending as fast
-///   as it can never faults a plugin whose handlers are each quick.
+///   Calls for what a client sent run on `Budget.Client`, or a raw network hook's on
+///   `Budget.Packet` (CAL-2019), so a client sending as fast as it can never faults a plugin
+///   whose handlers are each quick.
 /// - **Faults.** A panic, running out of fuel, going over the clock, or an `on_call` that returns
 ///   a negative status (D25) is a fault. Each of the first three writes
 ///   `crash-reports/plugin-<time>-<id>.txt` in vanilla's crash report's layout.
@@ -46,6 +47,9 @@ pub const DEFAULT_FAULT_WINDOW_SECONDS: i32 = 60
 /// The parts a plugin's budget for clients splits into in a tick: one client's calls get one
 /// part, a quarter, at most.
 pub const CLIENT_SHARES: u64 = 4
+/// The top bit of a client's key on `Budget.Client` where it's an address, a client before it's
+/// a player, which no player's handle has.
+pub const CLIENT_ADDRESS: u64 = 1u64 << 63
 /// Reports retained per settlement, preferring faults over log-only calls.
 pub const MAX_STAGE_REPORTS: usize = 32
 /// Where fault reports go.
@@ -67,8 +71,14 @@ pub enum Budget {
     /// that. Apart from the plugin's own calls, its calls for clients share one tick budget in a
     /// tick, and one client's calls get `CLIENT_SHARES`'s part of that, less what they ran past it
     /// in the ticks before. A call that would start past either is skipped, with no fault, but for
-    /// a client's first in a tick where it owes nothing: however many others flood, that starts.
+    /// a player's first in a tick where they owe nothing: however many others flood, that starts.
+    /// An address, `CLIENT_ADDRESS`, gets no such call.
     Client
+    /// A raw network hook's call for what the client `Guard.client` sent (CAL-2019), which a
+    /// skip would refuse, stall or let through unchecked: it always starts, with the tick budget
+    /// for itself. It spends its client's part, so a flood of them skips that client's own calls
+    /// on `Client`, but not the budget for clients, so it skips no other client's.
+    Packet
 }
 
 /// What went wrong in a call.
@@ -410,8 +420,8 @@ pub struct Guard {
     // Only providers sharing the input log's tick clock use this, for all of their callbacks.
     input_ns: u64? = none
     tick_spent_ns: u64 = 0
-    /// The client the next call on `Budget.Client` is for: a player's handle, or an address's
-    /// key, as the network gives it.
+    /// The client the next call on `Budget.Client` or `Budget.Packet` is for: a player's handle,
+    /// or an address's key, as the network gives it.
     pub client: u64 = 0
     // The time its calls for clients took in this tick, and each client's: in this tick, and
     // what it ran past its part in the ticks before, which `owed` carries over.
@@ -726,9 +736,10 @@ impl Guard {
             Budget.Client => {
                 let all = u64.wrap(self.budgets.tick_ms) * 1000000
                 let theirs = self.clients.get(self.client) ?? 0
-                let first = theirs == 0
+                let first = theirs == 0 and self.client & CLIENT_ADDRESS == 0
                 if theirs >= self.client_part_ns() or (self.client_spent_ns >= all and not first) { 0 } else { i64(self.budgets.tick_ms) }
             },
+            Budget.Packet => i64(self.budgets.tick_ms),
         }
     }
 
@@ -911,14 +922,17 @@ impl Guard {
         self.busy_micros += micros
         if budget == Budget.Tick {
             self.tick_spent_ns += ns
-        } else if budget == Budget.Client {
-            self.client_spent_ns += ns
+        } else if budget == Budget.Client or budget == Budget.Packet {
+            // A raw hook's call spends only its client's part: a flood of them skips no other
+            // client's calls.
+            if budget == Budget.Client { self.client_spent_ns += ns }
             // At least a nanosecond, so the client's next call isn't its first.
             let theirs = self.clients.get(self.client) ?? 0
             self.clients.insert(self.client, theirs + (if ns == 0 { 1u64 } else { ns }))
         }
         // Fuel is rounded up to milliseconds. The clock still enforces the exact tick total. A
-        // call on any other budget, `Budget.Client`'s too, is held to its own time alone.
+        // call on any other budget, `Budget.Client`'s and `Budget.Packet`'s too, is held to its own
+        // time alone.
         let spent = if budget == Budget.Tick { self.tick_spent_ns } else { ns }
         let limit = if budget == Budget.Tick { i64(self.budgets.tick_ms) } else { ms }
         let over = spent > u64.wrap(limit) * 1000000

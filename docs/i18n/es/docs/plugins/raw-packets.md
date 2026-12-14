@@ -70,6 +70,8 @@ En una llamada net, el handle `Connection { raw: 0x0900000000000000 }` indica la
 
 Los reemplazos, los envíos, las tareas terminadas y las reasignaciones se reúnen durante la llamada y se aplican a la conexión cuando termina. Si la llamada devuelve un estado negativo o falla de forma inesperada, no se aplica ninguno, y se rechaza al cliente de una tarea de configuración.
 
+Una llamada net se ejecuta envíe lo que envíe su cliente. Usa el presupuesto para clientes del plugin en lugar de su presupuesto del tick, y solo es un fallo si ella sola se pasa del presupuesto del tick. Su tiempo cuenta para lo que pueden tardar en el tick los manejadores de eventos de ese cliente: consulta [Avalanchas](events.md#floods).
+
 ## Capacidades y características {#capabilities-and-features}
 
 | Llamadas | Capacidad | Característica |

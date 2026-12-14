@@ -70,6 +70,8 @@ In a net call, the handle `Connection { raw: 0x0900000000000000 }` names the con
 
 Replacements, sends, finished tasks and remappings are gathered during the call and applied to the connection when it returns. If the call returns a negative status or faults, none of them apply, and a configuration task's client is refused.
 
+A net call runs however much its client sends. It runs on the plugin's budget for clients rather than its tick budget, and is a fault only if it alone runs past the tick budget. Its time counts toward what that client's event handlers may take in the tick: see [Floods](events.md#floods).
+
 ## Capabilities and features
 
 | Calls | Capability | Feature |
