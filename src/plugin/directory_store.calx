@@ -21,6 +21,7 @@ import plugin.directory_canonical.{SAFE_INTEGER, canonical, parse_strict}
 import plugin.directory_entry.{entry_problems}
 import plugin.directory_handover.{ForcedReason, Handover, Owner, handover_document, read_handover}
 import plugin.directory_inspect.{Draft, Inspection, Route, finish_entry}
+import plugin.directory_members.{entry_head, entry_members}
 import plugin.directory_review.{Decision, ReleaseVersion, Review, submission}
 import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, INDEX_RELEASES_MAX, INDEX_TEXT_MAX, KEYS_TEXT_MAX, KeySet, TrustedKey, check_signature, lower_hex}
 import plugin.escape.{clipped, escaped}
@@ -45,6 +46,10 @@ pub const HANDOVER_OFFER_MAX: i64 = 1209600
 
 /// The most repositories an owner lists for CI uploads of one plugin ID.
 pub const CI_REPOSITORIES_MAX: usize = 100
+
+/// How far ahead of `now`, in seconds, the last index's issue time may be and still be taken
+/// for the next index: one hour. Further ahead, the clock ran ahead when it was signed.
+pub const INDEX_ISSUED_AHEAD_MAX: i64 = 3600
 
 // SQLITE_CONSTRAINT_UNIQUE: an insert or update another row's unique key already has.
 const UNIQUE_FAILED: i32 = 2067
@@ -380,9 +385,10 @@ fn ci_text(c: CiSource) -> String ! StoreError {
     }
 }
 
-// Fails unless `signer` signs at `now`, a time a signed document can hold.
+// Fails unless `signer` signs at `now`, a time a signed document can hold: from 1, as clients
+// take an index's issue time, so the clock going back to 0 can't sign an index they refuse.
 fn signs(signer: OnlineKey, now: i64) ! StoreError {
-    if now < 0 or now > SAFE_INTEGER - INDEX_LIFETIME_MAX {
+    if now < 1 or now > SAFE_INTEGER - INDEX_LIFETIME_MAX {
         fail StoreError.Signing("{now} isn't a time a signed document holds")
     }
     if not signer.signs_at(now) {
@@ -399,6 +405,16 @@ fn signs(signer: OnlineKey, now: i64) ! StoreError {
         if now > expires {
             fail StoreError.Signing("the key list the online key was loaded with expired at {expires}; load the online key again with the new one")
         }
+    }
+}
+
+// Fails unless `signer` signs at `now` and was loaded with its key list, which every hand-over
+// record it signs is kept with: a record with no list is never trusted, so the ID's chain would
+// break for good (CAL-2027).
+fn signs_handovers(signer: OnlineKey, now: i64) ! StoreError {
+    try signs(signer, now)
+    if signer.key_list() == none {
+        fail StoreError.Signing("the online key `{signer.key_id()}` has no key list, so no client would trust a hand-over it signs; load it with its key list")
     }
 }
 
@@ -464,7 +480,8 @@ impl DirectoryStore {
     /// when the owner listed its repository, and refused otherwise. A CI upload that passes the
     /// account and trigger checks uses up its token even when it's refused after that.
     ///
-    /// The ID's owner may restage bytes another account left pending, and the review becomes
+    /// The ID's owner may restage bytes another account left pending, or bytes approved for an
+    /// owner the ID moved from whose entry isn't signed or revoked yet, and the review becomes
     /// theirs. Restaging identical bytes repairs staging without resetting a decision.
     pub fn stage(self, inspected: Inspection, bytes: own List<u8>, uploader: Owner, ci: CiSource?, now: i64, loc: Locale) -> Staged ! StoreError {
         if uploader.problem() != none {
@@ -532,7 +549,9 @@ impl DirectoryStore {
         _ = try self.db.execute(#"
             INSERT INTO reviews(sha256,id,release,provider,account,size,route,ci,draft,staged_at) VALUES(?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(sha256) DO UPDATE SET provider=excluded.provider,account=excluded.account,route=excluded.route,
-                ci=excluded.ci,staged_at=excluded.staged_at WHERE decision='pending'
+                ci=excluded.ci,staged_at=excluded.staged_at
+            WHERE decision='pending' OR (decision='approved' AND entry IS NULL AND revoked_at IS NULL
+                AND (provider<>excluded.provider OR account<>excluded.account))
             "#,
             [Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy()),
                 Value.Text(publisher.provider.copy()), Value.Text(publisher.account.copy()), Value.Int(i64.wrap(size)),
@@ -576,12 +595,17 @@ impl DirectoryStore {
         } else if ci != none {
             return Admit.Refused(directory_upload_ci_first(loc, key.id.copy()))
         }
-        let found = try self.db.query_one("SELECT provider,account,decision FROM reviews WHERE sha256=?", [Value.Text(key.sha256.copy())])
+        let found = try self.db.query_one("SELECT provider,account,decision,entry IS NULL AND revoked_at IS NULL FROM reviews WHERE sha256=?",
+            [Value.Text(key.sha256.copy())])
         if let row = found {
             let earlier = owner_at(row, 0) else fail StoreError.InvalidRecord
             // The owner takes over a pending review of these bytes that no one else could have
-            // approved: one uploaded before the ID had an owner, or by an owner it moved from.
-            let takeover = owner != none and row[2].as_text() == some(String("pending"))
+            // approved: one uploaded before the ID had an owner, or by an owner it moved from. It
+            // takes over an approved one an owner it moved from was given too, while its entry
+            // isn't signed or revoked, which `publish` holds back until then (CAL-2024).
+            let decision = row[2].as_text() ?? String()
+            let unsigned = row[3].as_int() == some(1)
+            let takeover = owner != none and (decision == "pending" or (decision == "approved" and unsigned))
             if earlier != publisher and not takeover {
                 return Admit.Refused(directory_upload_taken(loc))
             }
@@ -736,13 +760,19 @@ impl DirectoryStore {
     /// Publishes the approved, unrevoked release `digest`, signing its entry with `signer` at
     /// `now`. The entry is made and signed once, at the first publish, from the draft the upload
     /// was staged with, the approval, the route and the port status, after `entry_problems`
-    /// finds nothing between it and the staged bytes. Its place in publication order is taken
-    /// with it, before the blob moves, so a delayed retry can't displace a newer release; only
-    /// the commit after the synced move makes it public. A retry publishes the same entry.
+    /// finds nothing between it and the staged bytes and its members hold to entry-v1's rules,
+    /// as clients check them (CAL-2025). Its place in publication order is taken with it, before
+    /// the blob moves, so a delayed retry can't displace a newer release; only the commit after
+    /// the synced move makes it public. A retry publishes the same entry.
+    ///
+    /// False, with nothing changed, when the release isn't approved, is revoked, or its bytes
+    /// aren't on file, and while its entry isn't signed yet and the ID's owner isn't the account
+    /// it's staged for: a release approved before a hand-over waits until the new owner uploads
+    /// its bytes again and takes it over (CAL-2024).
     pub fn publish(self, digest: String, signer: OnlineKey, now: i64) -> bool ! StoreError {
         try signs(signer, now)
         if not digest_ok(digest.copy()) { return false }
-        let row = try self.db.query_one("SELECT id,release,size,route,draft,official,decision,revoked_at,entry FROM reviews WHERE sha256=?",
+        let row = try self.db.query_one("SELECT id,release,size,route,draft,official,decision,revoked_at,entry,provider,account FROM reviews WHERE sha256=?",
             [Value.Text(digest.copy())]) else return false
         if row[6].as_text() != some(String("approved")) or row[7].as_int() != none { return false }
         let id = row[0].as_text() else fail StoreError.InvalidRecord
@@ -765,6 +795,9 @@ impl DirectoryStore {
         }
         if i64.wrap(u64(bytes.len())) != size or hex(sha256(bytes)) != digest { return false }
         if row[8].as_text() == none {
+            let publisher = owner_at(row, 9) else fail StoreError.InvalidRecord
+            let owner = try self.owner(id.copy()) else return false
+            if owner != publisher { return false }
             let key = Review { id: id, version: version, sha256: digest.copy(), decision: Decision.ManuallyApproved }
             let text = row[4].as_text() else fail StoreError.InvalidRecord
             let draft = match parse_strict(text) {
@@ -778,6 +811,14 @@ impl DirectoryStore {
             }
             if not entry_problems(unsigned, bytes, [key]).is_empty() {
                 fail StoreError.InvalidRecord
+            }
+            match entry_head(unsigned, String("the entry")) {
+                err(_) => fail StoreError.InvalidRecord,
+                _ => {},
+            }
+            match entry_members(unsigned, String("the entry")) {
+                err(_) => fail StoreError.InvalidRecord,
+                _ => {},
             }
             let signed = match signer.sign(unsigned, DocType.Entry) {
                 ok(s) => s,
@@ -863,10 +904,12 @@ impl DirectoryStore {
     /// published release not revoked, by publication order, with its signed entry, and every
     /// published release revoked since as withdrawn. Its sequence is one above the last index
     /// this store signed, or the key list's index floor if that's higher; it's issued at `now`,
-    /// or at the last index's issue time if the clock went back; and it expires `lifetime`
-    /// seconds later, at most `INDEX_LIFETIME_MAX`, or at the online key's `not_after` if that's
-    /// sooner. Refused when an entry is signed by another key than `signer` (call `resign`
-    /// first), or the index would be over a limit. The sequence is taken only when it's signed.
+    /// or at the last index's issue time if the clock went back by at most
+    /// `INDEX_ISSUED_AHEAD_MAX`, so one index signed while the clock ran far ahead doesn't hold
+    /// every later one there (CAL-2026); and it expires `lifetime` seconds later, at most
+    /// `INDEX_LIFETIME_MAX`, or at the online key's `not_after` if that's sooner. Refused when an
+    /// entry is signed by another key than `signer` (call `resign` first), or the index would be
+    /// over a limit. The sequence is taken only when it's signed.
     pub fn sign_index(self, signer: OnlineKey, now: i64, lifetime: i64) -> String ! StoreError {
         try signs(signer, now)
         if lifetime < 1 or lifetime > INDEX_LIFETIME_MAX {
@@ -878,7 +921,9 @@ impl DirectoryStore {
             let was = state[0].as_int() else fail StoreError.InvalidRecord
             let then = state[1].as_int() else fail StoreError.InvalidRecord
             last = was
-            issued = issued.max(then)
+            if then > now and then - now <= INDEX_ISSUED_AHEAD_MAX {
+                issued = then
+            }
         }
         var expires = issued + lifetime
         if let end = signer.not_after() {
@@ -988,9 +1033,9 @@ impl DirectoryStore {
     /// `to` takes the plugin ID it was offered, at `now`: the hand-over record is signed with
     /// `signer` and kept, and `to` owns the ID, in one transaction. False when there's no such
     /// offer from the current owner, it's older than `HANDOVER_OFFER_MAX`, or `now` is before the
-    /// ID's last hand-over.
+    /// ID's last hand-over. Refused when `signer` has no key list.
     pub fn accept_handover(self, id: String, to: Owner, signer: OnlineKey, now: i64) -> bool ! StoreError {
-        try signs(signer, now)
+        try signs_handovers(signer, now)
         let offer = try self.db.query_one("SELECT from_provider,from_account,to_provider,to_account,offered_at FROM handover_offers WHERE id=?",
             [Value.Text(id.copy())]) else return false
         let from = owner_at(offer, 0) else fail StoreError.InvalidRecord
@@ -1005,9 +1050,10 @@ impl DirectoryStore {
     /// `admin` moves the plugin ID to `to` without its owner, for `reason`, at `now`: the record,
     /// which names the reason, is signed with `signer` and kept, and `to` owns the ID, in one
     /// transaction. Trusted input only: the caller checked `admin` is an admin. False when the
-    /// ID has no owner, `to` owns it already, or `now` is before its last hand-over.
+    /// ID has no owner, `to` owns it already, or `now` is before its last hand-over. Refused when
+    /// `signer` has no key list.
     pub fn force_handover(self, id: String, to: Owner, reason: ForcedReason, admin: Owner, signer: OnlineKey, now: i64) -> bool ! StoreError {
-        try signs(signer, now)
+        try signs_handovers(signer, now)
         if admin.problem() != none or to.problem() != none {
             return false
         }
@@ -1095,10 +1141,10 @@ impl DirectoryStore {
     /// - the record is a hand-over for `directory` signed by that key.
     ///
     /// They must follow on from each other from the ID's first owner at sequence 1 and end at the
-    /// owner the catalog holds. A record signed by a key from `OnlineKey.of` has no key list and
-    /// is never trusted. The first owner is the catalog's own record, not a signed one: this
-    /// finds an owner changed without a hand-over, or records signed with a key no root listed,
-    /// not a catalog whose first owner was rewritten.
+    /// owner the catalog holds. A record kept with no key list is never trusted, and the
+    /// hand-over calls refuse a key with none (CAL-2027). The first owner is the catalog's own
+    /// record, not a signed one: this finds an owner changed without a hand-over, or records
+    /// signed with a key no root listed, not a catalog whose first owner was rewritten.
     pub fn handovers(self, id: String, directory: String, roots: List<TrustedKey>) -> List<Handover>? ! StoreError {
         let owned = try self.db.query_one("SELECT provider,account,handovers,first_provider,first_account FROM owners WHERE id=?",
             [Value.Text(id.copy())]) else return some([])

@@ -820,8 +820,9 @@ pub enum Done {
     /// No chunk was made. Retry after the provider can allocate a heap.
     Unavailable(ChunkPos, List<Entry>, List<Entry>)
     /// The IO thread has written every chunk it was handed and closed the region files, as the
-    /// server stops, and what it logged doing it.
-    Closed(List<Entry>)
+    /// server stops, and what it logged doing it, and whether what it wrote is durable: false only
+    /// where an instance's store failed its last flush (CAL-1882).
+    Closed(List<Entry>, bool)
     /// What the generator found saved of the chunk the first time it looked, as the server
     /// records it for a replay's generator to find (CAL-114): what it read, or `none` where it
     /// found it full, not yet written. A first look that found nothing isn't handed back. With
@@ -2925,15 +2926,19 @@ impl IoState {
             self.write_out()
         }
         var logged = List<Entry>()
+        // An instance's last flush failing loses what it was handed; Anvil's writes are the
+        // system's once written (CAL-1882).
+        var flushed = true
         if let e = self.storage.drain() {
             logged.push(Entry.error("Failed to close the region files: {e}"))
+            flushed = self.storage.is_anvil()
         }
         var lines = List<Entry>()
         on(logged, io_thread(), mut lines)
         self.latest_park.clear()
         self.closed = true
         self.close_asked = false
-        self.done.send(Done.Closed(lines))
+        self.done.send(Done.Closed(lines, flushed))
         self.waker.wake()
     }
 }
@@ -7469,7 +7474,7 @@ impl ChunkJobs {
                 Done.Chunk(_, _, _, _, _) => self.chunks_away -= 1,
                 Done.Withdrawn(_, _, _) | Done.Unavailable(_, _, _) => self.chunks_away -= 1,
                 Done.Spawn(_, _) | Done.SpawnUnavailable => self.spawn_away -= 1,
-                Done.Closed(_) => self.closing_away -= 1,
+                Done.Closed(_, _) => self.closing_away -= 1,
                 Done.Look(_, _, _) => {},
                 Done.Decorated(_, _, _, _, _) => {},
                 Done.Redecorated(_, _) => {},
@@ -7524,7 +7529,7 @@ impl ChunkJobs {
                 // Told as the IO thread tells its close, so the stop waits for it and logs it.
                 self.closing_away += 1
                 let lines: List<Entry> = [Entry.error("Failed to close the region files: {why}").on(io_thread())]
-                self.to_done.send(Done.Closed(lines))
+                self.to_done.send(Done.Closed(lines, self.unstarted_anvil()))
                 self.waker.wake()
             }
             return
@@ -7677,6 +7682,16 @@ impl ChunkJobs {
         let why = store.drain()
         self.storage = some(store)
         return why
+    }
+
+    // Whether the store the IO thread would have had is Anvil's, or there's none: a close of
+    // Anvil's that failed lost nothing written, as its writes are the system's once written
+    // (CAL-1882).
+    fn unstarted_anvil(self) -> bool {
+        if let s = self.storage {
+            return s.is_anvil()
+        }
+        return true
     }
 
     /// Has the IO thread read and write again, what was asked since `seal` first, each region
@@ -8050,7 +8065,7 @@ pub fn check_failed_park_encode_retried_on_stop(region_dir: String, context: Chu
     assert(io.closed, "IoState did not close after Ask.Close")
     let closed_msg = done_rx.next() else panic("Ask.Close did not emit Done.Closed")
     match closed_msg {
-        Done.Closed(_) => {},
+        Done.Closed(_, _) => {},
         _ => panic("expected Done.Closed"),
     }
 
