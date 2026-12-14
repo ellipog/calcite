@@ -7,7 +7,7 @@ description: Phase 7 requirements for plugin world storage providers (P7.13f): p
 
 Status: design only (`D2280`, `D2281`, CAL-1715, CAL-1723). Nothing on this page is implemented, and no part of it is a passed gate. It splits world storage out of the worldgen and dynamic worlds provider (`P7.13c`, CAL-1567) in the [plugin host design](DESIGN.md) (`D2274`).
 
-| Level | Card | Needed for |
+| Level | Task | Needed for |
 | --- | --- | --- |
 | P0: pinned providers and crash recovery | CAL-1716 | Phase 7, gate G7.9 |
 | P1: lossless section deltas and bounded I/O | CAL-1717 | Phase 7, gate G7.9 |
@@ -29,7 +29,7 @@ The 1.0 ops cannot tell two worlds with the same coordinates apart, carry no ent
 - The 1.0 ops keep their meaning, and none gains a required argument. A backend that implements only whole-NBT `load`, `save` and `flush` stays valid.
 - Everything below is added under D35: appended functions, ops, statuses and features with a later `since`, which a provider opts into and the host offers. The host never assumes an extension the provider did not accept.
 - Anvil stays the default and is unchanged. A world without a storage provider is written byte for byte as it is now.
-- No runtime or ABI change comes with this page. Each extension's schema entries land with the card that implements it, through `calx tools/gen_plugin_abi.calx`.
+- No runtime or ABI change comes with this page. Each extension's schema entries land with the task that implements it, through `calx tools/gen_plugin_abi.calx`.
 
 ## 3. P0: pinned providers and crash recovery (CAL-1716)
 

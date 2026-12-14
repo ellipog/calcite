@@ -46,7 +46,7 @@ When many players share one region (a crowded spawn hub or `simulation-distance=
 
 ## 3. Calx compiler and runtime prerequisites (Milestone 1)
 
-Tracked on `aaen-studios/clx`. Quarry (CLX-75, package registry for stones) stays in Phase 9: Calx's existing `calx.toml` + `calx.lock` `path` and pinned `git` dependencies cover the SDK and third-party plugins through Phase 7.
+Tracked as Calx tasks (`CLX-n`). Quarry (CLX-75, package registry for stones) stays in Phase 9: Calx's existing `calx.toml` + `calx.lock` `path` and pinned `git` dependencies cover the SDK and third-party plugins through Phase 7.
 
 1. **Stable C-ABI shared library / `--plugin` build mode (CLX-390, CLX-620):**
    - Unlike `calx build --lib` (D123, which shares the host's internal runtime table and rejects plugins built with a different `calx` version), `calx build --plugin` (built on `--cdylib`) emits a standalone shared library exporting C-ABI symbols against the versioned `calcite_v1` host table.
@@ -337,7 +337,7 @@ When plugins are present, the child waits for the handoff before loading them. T
 - While an adopted connection is configuring, extracted firings wait and one-shots stay scheduled. Repeats skip each missed period without accumulating callbacks. When that connection returns to play, extracted firings run first, overdue one-shots run once, and repeats fire on their next scheduled tick. Disconnecting discards the player's work, even if the same player reconnects.
 - Each loaded plugin's gameplay streams resume at the next draw from their four saved generator words, by plugin and place. Load-time draws are separate, as on cold start. New streams use the world seed. The input log records the starting plugin state, player staging and adoption outcomes, and the release cut. Adopted connections replay from decrypted frame bytes, without inherited sockets or cipher keys.
 
-## 9. Parallel execution waves and card map
+## 9. Parallel execution waves and task map
 
 - **Wave 1 (3 parallel tracks):**
   - `calcite`: CAL-101 + CAL-898 (parallel lockstep regions + sim-distance merge)

@@ -2,7 +2,7 @@
 
 What Calcite lacks against vanilla 26.3, area by area, checked against vanilla's source and Calcite's code on 2026-11-30 ([D1152](../decisions.md)). Phase 6 is done when nothing here is left (G6.3), a second audit finds nothing more (G6.4, CAL-520), and some rig session runs each area's behaviour (G6.5, CAL-521) ([D1161](../decisions.md)). A row goes once the change that does it lands.
 
-| Area | File | Cards |
+| Area | File | Tasks |
 |---|---|---|
 | Entities | [entities.md](entities.md) | CAL-481 to CAL-492 |
 | Items, combat, loot, advancements, menus | [items.md](items.md) | CAL-493 to CAL-497 |
@@ -13,4 +13,4 @@ What Calcite lacks against vanilla 26.3, area by area, checked against vanilla's
 
 Which of each area's behaviour a rig session runs, and what none does yet, by risk: [coverage.md](coverage.md) (G6.5). Every entry of vanilla's own registries, data and mob AI against the sessions: [checklist.md](checklist.md), written by `rig/runner/checklist.calx`.
 
-Known differences the rig shows, apart from these, are on the board under Phase 6 with the `sim` or `Bug` label: CAL-526, CAL-527, CAL-542, CAL-544, CAL-548, CAL-550, CAL-568, CAL-606, CAL-607, CAL-608, CAL-613, CAL-615.
+Known differences the rig shows, apart from these, are Phase 6 tasks: CAL-526, CAL-527, CAL-542, CAL-544, CAL-548, CAL-550, CAL-568, CAL-606, CAL-607, CAL-608, CAL-613, CAL-615.

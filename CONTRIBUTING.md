@@ -40,7 +40,7 @@ The `media` branch is organized by asset type and subsystem so the root stays cl
 - `screenshots/<surface>/<slug>/<file>.png` where `<surface>` is one of `console`, `site`, or `game`
 - `posts/<slug>/<file>` for social and release graphics from `site/scripts/post.tsx`
 
-Use a short lowercase kebab-case `<slug>` (2-4 words, prefixed with the Acta card ID when one exists, for example `cal-72-chunk-io`). Publish files directly to `media` without switching branches or creating worktrees, and print the ready-to-paste `<picture>` block, with:
+Use a short lowercase kebab-case `<slug>` (2-4 words, prefixed with the task ID when one exists, for example `cal-72-chunk-io`). Publish files directly to `media` without switching branches or creating worktrees, and print the ready-to-paste `<picture>` block, with:
 
 ```sh
 calx tools/publish_media.calx --area tick --slug cal-1556-tick-mspt tick-mspt.png tick-mspt-dark.png
