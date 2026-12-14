@@ -1,0 +1,207 @@
+module directory.keys
+
+// Ed25519 keys for the plugin directory (CAL-1574): making a key, reading its public half,
+// and signing a key list with a root key. `dev` makes a throwaway root key, online key and
+// signed key list for a local directory under build/, which git ignores. Never commit a key.
+//
+//     calx src/directory/keys.calx new KEY.pem
+//     calx src/directory/keys.calx public KEY.pem
+//     calx src/directory/keys.calx sign-keys --root ROOT.pem --root-id ID --directory ID \
+//         --sequence N [--previous OLD_KEYS.json] --days DAYS \
+//         --key ID=PUBLIC_HEX@NOT_AFTER --out keys.json
+//     calx src/directory/keys.calx dev [--dir DIR]
+
+import directory.key_lists.{Previous, sign_keys, signed_list}
+import plugin.directory_sign.{TrustedKey, lower_hex}
+import std.bytes.{base64, hex}
+import std.cli.{cli}
+import std.crypto.{Ed25519Key}
+import std.fs.{create_new, exists, make_dir_all, read_text}
+import std.time.{Timestamp}
+import std.process.{exit}
+
+// RFC 8410's PKCS#8 PrivateKeyInfo for Ed25519, version 0, up to the 32-byte seed.
+const PKCS8_HEAD: str = "302e020100300506032b657004220420"
+
+/// Makes a new key, writes it as a PKCS#8 PEM file only its owner can read, and prints its
+/// public key.
+@cli
+struct NewArgs {
+    /// Where to write the key. Nothing may be there yet.
+    @positional
+    file: String
+}
+
+/// Prints a key's public key as hex.
+@cli
+struct PublicArgs {
+    /// A PKCS#8 PEM Ed25519 key.
+    @positional
+    file: String
+}
+
+/// Signs a key list with a root key.
+@cli
+struct SignArgs {
+    /// The root key, a PKCS#8 PEM Ed25519 key.
+    root: String
+    /// The ID Calcite pins the root key under.
+    root_id: String
+    /// The directory's ID, which the signature names.
+    directory: String
+    /// 1 for the first list, otherwise one above the previous list's.
+    sequence: i64
+    /// The last key list published. Without it the sequence must be 1.
+    previous: String? = none
+    /// How many days the list is good for.
+    days: i64
+    /// ID=PUBLIC_HEX@NOT_AFTER, once for each online key, NOT_AFTER in Unix seconds.
+    key: List<String>
+    /// Where to write the signed list.
+    out: String
+}
+
+/// Makes a root key, an online key and a key list for a local directory.
+@cli
+struct DevArgs {
+    /// Where to put them.
+    dir: String = "build/directory-dev"
+}
+
+@cli
+enum Command {
+    New(NewArgs)
+    Public(PublicArgs)
+    SignKeys(SignArgs)
+    Dev(DevArgs)
+}
+
+/// Plugin directory keys.
+@cli(name: "directory_keys")
+struct Args {
+    @command
+    command: Command
+}
+
+fn pem(key: Ed25519Key) -> String {
+    var der = lower_hex(String(PKCS8_HEAD), 16) ?? die(String("bad PKCS#8 head"))
+    der.extend(key.seed())
+    let body = base64(der)
+    var out = String("-----BEGIN PRIVATE KEY-----\n")
+    var i: usize = 0
+    while i < body.len() {
+        let end = (i + 64).min(body.len())
+        out.push_str(body[i..end].copy())
+        out.push_str("\n")
+        i = end
+    }
+    out.push_str("-----END PRIVATE KEY-----\n")
+    return out
+}
+
+fn write_key(file: String) -> Ed25519Key {
+    let key = Ed25519Key.generate()
+    let text = pem(key)
+    if Ed25519Key.from_pem(text.copy()) == none {
+        die(String("the key written doesn't read back"))
+    }
+    var out = match create_new(file.copy(), 0o600) {
+        ok(f) => f,
+        err(e) => die("{file}: {e}"),
+    }
+    if let err(e) = out.write(text.to_bytes()) {
+        die("{file}: {e}")
+    }
+    if let err(e) = out.close() {
+        die("{file}: {e}")
+    }
+    return key
+}
+
+fn read_key(file: String) -> Ed25519Key {
+    return Ed25519Key.from_pem(read_file(file.copy())) ?? die("{file} isn't an unencrypted PKCS#8 Ed25519 key")
+}
+
+fn read_file(file: String) -> String {
+    return match read_text(file.copy()) {
+        ok(t) => t ?? die("{file} isn't UTF-8"),
+        err(e) => die("{file}: {e}"),
+    }
+}
+
+// The key in `file` when a stopped run left one there, or a new one written there.
+fn existing_or_new(file: String) -> Ed25519Key {
+    if exists(file.copy()) {
+        return read_key(file)
+    }
+    return write_key(file)
+}
+
+fn write_new(file: String, text: String) {
+    var out = match create_new(file.copy(), 0o644) {
+        ok(f) => f,
+        err(e) => die("{file}: {e}"),
+    }
+    if let err(e) = out.write(text.to_bytes()) {
+        die("{file}: {e}")
+    }
+    if let err(e) = out.close() {
+        die("{file}: {e}")
+    }
+}
+
+fn unix_now() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms / 1000
+}
+
+pub fn main() {
+    match Args.parse().command {
+        Command.New(a) => {
+            let key = write_key(a.file.copy())
+            println(hex(key.public_key().bytes()))
+        },
+        Command.Public(a) => println(hex(read_key(a.file.copy()).public_key().bytes())),
+        Command.SignKeys(a) => {
+            let root = read_key(a.root.copy())
+            var previous: Previous? = none
+            if let file = a.previous {
+                previous = some(Previous { file: file.copy(), text: read_file(file.copy()) })
+            }
+            let text = match sign_keys(root, a.root_id.copy(), a.directory.copy(), a.sequence, previous, a.days, a.key.copy(), unix_now()) {
+                ok(t) => t,
+                err(e) => die(e),
+            }
+            write_new(a.out.copy(), text)
+            println("wrote {a.out}")
+        },
+        Command.Dev(a) => {
+            let dir = a.dir.copy()
+            if exists("{dir}/keys.json") {
+                die("{dir} already has development keys; remove them to make new ones")
+            }
+            if let err(e) = make_dir_all(dir.copy()) {
+                die("{dir}: {e}")
+            }
+            // keys.json comes last, so a run that stopped before it is finished by running again.
+            let root = existing_or_new("{dir}/root.pem")
+            let online = existing_or_new("{dir}/online.pem")
+            let t = unix_now()
+            let until = t + 90 * 86400
+            let listed = TrustedKey { key_id: String("dev-online"), public: online.public_key().bytes(), not_after: some(until) }
+            let text = match signed_list(root, String("dev-root"), String("dev"), 1, t, 365, [listed]) {
+                ok(s) => s,
+                err(e) => die(e),
+            }
+            write_new("{dir}/keys.json", text)
+            println("development keys in {dir}, never for production")
+            println("directory: dev")
+            println("root key: dev-root {hex(root.public_key().bytes())}")
+            println("online key: dev-online, signing until {until}")
+        },
+    }
+}
+
+fn die(message: String) -> never {
+    eprintln("directory keys: {message}")
+    exit(1)
+}

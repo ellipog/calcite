@@ -28,7 +28,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-現在ホストが見つけられるのはプレイヤーのエンティティだけで、`player_entity` を通じて取得します。ほかに実装されているエンティティの呼び出しは `entity_snapshot` だけで、残りはすべて `unsupported` を返します。
+ホストはプレイヤーのエンティティを `player_entity` を通じて見つけ、モブは [モブ AI プロバイダー](providers.md#mob-ai)の呼び出しの中でだけ見つけます。その呼び出しでは `entity_snapshot` のほかに `entities_in_box` が使え、`act` では自分のモブに対して `entity_set_velocity` も使えます。残りはすべて `unsupported` を返します。
 
 ## スナップショット {#snapshots}
 
@@ -45,24 +45,24 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | `health` | 体力。生物でないエンティティでは 0。 |
 | `flags` | 1 接地、2 スニーク中、4 ダッシュ中、8 炎上中、16 透明、32 発光、64 生物、128 プレイヤー。 |
 
-見つからないエンティティに対しては `stale_handle`、ほかのリージョンのエンティティに対しては `out_of_region` で失敗します。
+見つからないエンティティに対しては `stale_handle`、ほかのリージョンのエンティティに対しては `out_of_region` で失敗します。モブ AI の呼び出しの外でモブのハンドルを渡すと `unsupported` を返します。
 
 ## 呼び出し {#calls}
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 上記のとおりエンティティを読み取ります。 | `stale_handle`、`out_of_region`。 |
-| `entities_in_box(world, box)` | 位置が `BlockBox` 内にあるすべてのエンティティのスナップショット。順序は固定です。 | `unsupported`。 |
+| `entities_in_box(world, box)` | 位置が `BlockBox` 内にあるすべてのエンティティのスナップショット。順序は固定で、プレイヤー、続いてそのティックの `sense` 呼び出しが始まった時点のモブです。モブ AI の呼び出しの中でだけ使えます。 | それ以外では `unsupported`。 |
 | `entity_spawn(world, kind, at, nbt)` | `/summon` と同じようにエンティティをスポーンさせ、それを返します。`nbt` は追加のエンティティ NBT、または空です。`world_write` が必要です。 | `unsupported`。 |
 | `entity_remove(entity)` | エンティティを倒さずに削除します。そのため何もドロップしません。`world_write` が必要です。 | `unsupported`。 |
 | `entity_teleport(entity, to)` | エンティティを `Location` に移動します。移動先がほかのリージョンにあれば、そのリージョンに引き渡します。`world_write` が必要です。 | `unsupported`。 |
-| `entity_set_velocity(entity, velocity)` | 動きを 1 ティックあたりのブロック数で設定します。`world_write` が必要です。 | `unsupported`。 |
+| `entity_set_velocity(entity, velocity)` | 動きを 1 ティックあたりのブロック数で設定します。`world_write` が必要です。モブ AI プロバイダーの `act` で、行動中のモブに対してだけ使え、そのモブのほかの命令と一緒に適用されます。 | それ以外では `unsupported`。 |
 | `entity_damage(entity, amount, source, attacker)` | バニラのルールと戦闘プロバイダーに従って、エンティティにダメージを与えます。`source` はダメージタイプ、`attacker` はエンティティまたはなしです。`world_write` が必要です。 | `unsupported`。 |
 | `entity_heal(entity, amount)` | 生物のエンティティを、最大体力を上限として回復します。`world_write` が必要です。 | `unsupported`。 |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | 生物のエンティティに `duration` ティック（無期限は -1）のステータス効果を与えます。`flags`：1 アンビエント、2 パーティクルを表示、4 アイコンを表示。`world_write` が必要です。 | `unsupported`。 |
 | `entity_nbt_read(entity)` | `/data get entity` で表示されるエンティティの NBT。 | `unsupported`。 |
 | `entity_nbt_merge(entity, nbt)` | `/data merge entity` と同じように、NBT をエンティティにマージします。`world_write` が必要です。 | `unsupported`。 |
 
-まだホストにないもの：`entities_in_box`、`entity_spawn`、`entity_remove`、`entity_teleport`、`entity_set_velocity`、`entity_damage`、`entity_heal`、`entity_add_effect`、`entity_nbt_read`、`entity_nbt_merge`。これらは `unsupported` を返します。
+まだホストにないもの：`entity_spawn`、`entity_remove`、`entity_teleport`、`entity_damage`、`entity_heal`、`entity_add_effect`、`entity_nbt_read`、`entity_nbt_merge`。これらは `unsupported` を返します。
 
 リファレンス（英語）：[エンティティ](../../../../../docs/plugins/api/entity.md)。
