@@ -5,6 +5,7 @@ module test.plugin_directory_index
 // type and directory, the trust chain from pinned root keys to each release, and updates that
 // only move forward. Every refusal is checked by its reason.
 
+import directory.key_lists.{Previous, sign_keys}
 import plugin.bundle.{BUNDLE_MAX}
 import plugin.directory_canonical.{DEPTH_MAX, canonical, parse_strict}
 import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, KEYS_MAX, RELEASES_MAX, Release, Seen, Withdrawn, download_limit, index_document, key_list, official_directory, published_keys_sequence, verified_blob, verify_text}
@@ -437,6 +438,7 @@ fn trust_chain() {
     let idx = trusted_index(c, keys.copy(), good.copy(), Seen {})
     check(idx.sequence == 10 and idx.keys_sequence == 3 and idx.releases.len() == 3 and idx.withdrawn.len() == 1, "the index as signed")
     check(idx.seen.keys == 3 and idx.seen.keys_sha256 == digest_of(keys.copy()) and idx.seen.index == 10 and idx.seen.index_sha256 == digest_of(good.copy()), "what to remember")
+    check(idx.seen.index_key == hex(key(2).public_key().bytes()), "the key that signed the index: {idx.seen.index_key}")
     check(trusted_index(c, keys.copy(), good.copy(), idx.seen.copy()).sequence == 10, "the same documents again")
 
     // Calcite pins no official root key yet, so the official directory is refused, as is any
@@ -448,6 +450,8 @@ fn trust_chain() {
 
     key_lists(c, keys.copy(), good.copy(), idx.seen.copy())
     indexes(c, keys.copy(), good.copy(), idx.seen.copy())
+    stolen_key(c, keys.copy())
+    key_tool(c, keys.copy())
     entries(c, keys.copy())
     bounds(c, keys.copy(), good.copy())
     schemas(keys, good)
@@ -489,6 +493,8 @@ fn key_lists(c: Chain, keys: Json, good: Json, seen: Seen) {
     check(renumbered.contains("doesn't match its contents"), "a list changed after signing: {renumbered}")
     let twice = published_text(trusting(c), published.replace("\"sequence\":3", "\"sequence\":3,\"sequence\":3"))
     check(twice.contains("names a member twice"), "a list naming a member twice: {twice}")
+    let forged = published_text(trusting(c), "{signed(listed.copy(), key(9), "root-1", as_keys.copy())}")
+    check(forged.contains("its signature by `root-1` doesn't match its contents"), "a list another key signed under the root's ID: {forged}")
     let older = refusal(c, keys.copy(), good.copy(), Seen { keys: 4 }, "keys.json has sequence 3, below 4 seen before", "an older key list")
     check(older == IndexProblem.Rollback(String("keys.json"), 3, 4), "key list rollback")
     let forked = refusal(c, keys_doc(c, 3, NOW - DAY, NOW + 300 * DAY), good.copy(), seen.copy(), "keys.json has sequence 3, as one seen before with other contents", "another key list under a seen sequence")
@@ -572,6 +578,103 @@ fn indexes(c: Chain, keys: Json, good: Json, seen: Seen) {
     let open = String("[").repeat(DEPTH_MAX)
     let close = String("]").repeat(DEPTH_MAX)
     refuses_text(c, "{keys}", text.replace("\"withdrawn\":[", "\"spare\":{open}{close},\"withdrawn\":["), Seen {}, "index.json: it nests more than {DEPTH_MAX} deep", "deep nesting")
+}
+
+// The chain's releases, their entries signed by `k` under `id`.
+fn resigned(c: Chain, k: Ed25519Key, id: str) -> List<Release> {
+    var out = c.releases.copy()
+    for i in 0..out.len() {
+        out[i].entry = signed(out[i].entry.copy(), k, id, ctx(DocType.Entry, DIR))
+    }
+    return out
+}
+
+// An index at `sequence` of the chain's releases, it and its entries signed by `k` under `id`.
+fn index_by(c: Chain, k: Ed25519Key, id: str, sequence: i64, expires: i64) -> Json {
+    let doc = index_document(sequence, NOW - DAY, expires, resigned(c, k, id), List<Withdrawn>())
+    return signed(doc, k, id, ctx(DocType.Index, DIR))
+}
+
+// A stolen online key can sign an index far ahead, which clients accept and remember. They take
+// the directory's own indexes again once a newer key list no longer lists that key, and not
+// before.
+fn stolen_key(c: Chain, keys: Json) {
+    let top: i64 = 9007199254740991
+    let stolen = trusted("online-1", key(2), some(NOW + 30 * DAY))
+    let fresh = trusted("online-2", key(3), some(NOW + 30 * DAY))
+    let forged = index_by(c, key(2), "online-1", top, NOW + DAY)
+    let locked = trusted_index(c, keys.copy(), forged.copy(), Seen {})
+    check(locked.seen.index == top and locked.seen.index_key == hex(key(2).public_key().bytes()), "the forged index is remembered")
+
+    let real = index_by(c, key(3), "online-2", 11, NOW + DAY)
+    let below = "index.json has sequence 11, below {top} seen before"
+    let both = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, [stolen.copy(), fresh.copy()]))
+    let held = refusal(c, both.copy(), real.copy(), locked.seen.copy(), below.copy(), "a newer key list that still lists the stolen key")
+    check(held == IndexProblem.Rollback(String("index.json"), 11, top), "no recovery while the key is listed")
+
+    let wide = root_signed(c, key_list(3, NOW - DAY, NOW + DAY, [stolen.copy(), trusted("online-3", key(5), some(NOW + 30 * DAY))]))
+    let locked_wide = trusted_index(c, wide, forged.copy(), Seen {})
+    refuses(c, both.copy(), real.copy(), locked_wide.seen.copy(), below.copy(), "a newer key list that drops another key")
+
+    let rotated = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, [fresh.copy()]))
+    var same_list = locked.seen.copy()
+    same_list.keys = 4
+    same_list.keys_sha256 = digest_of(rotated.copy())
+    refuses(c, rotated.copy(), real.copy(), same_list, below.copy(), "the key list that dropped the key, seen before")
+    refuses(c, rotated.copy(), forged.copy(), locked.seen.copy(), "index.json: it's signed by `online-1`, which isn't a trusted key", "the forged index under the list that dropped its key")
+
+    let recovered = trusted_index(c, rotated.copy(), real.copy(), locked.seen.copy())
+    check(recovered.sequence == 11 and recovered.seen.keys == 4 and recovered.seen.index == 11, "recovered once the key list drops the stolen key")
+    check(recovered.seen.index_key == hex(key(3).public_key().bytes()), "the new key is remembered")
+    let older = refusal(c, rotated.copy(), index_by(c, key(3), "online-2", 10, NOW + DAY), recovered.seen.copy(), "index.json has sequence 10, below 11 seen before", "an older index after recovery")
+    check(older == IndexProblem.Rollback(String("index.json"), 10, 11), "rollback after recovery")
+    let forked = refusal(c, rotated.copy(), index_by(c, key(3), "online-2", 11, NOW + 2 * DAY), recovered.seen.copy(), "index.json has sequence 11, as one seen before with other contents", "another index under the recovered sequence")
+    check(forked == IndexProblem.Changed(String("index.json"), 11), "fork after recovery")
+
+    // A key is its public key: a list that gives the stolen key's ID to another key drops it.
+    let renamed = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, [trusted("online-1", key(3), some(NOW + 30 * DAY))]))
+    check(trusted_index(c, renamed, index_by(c, key(3), "online-1", 11, NOW + DAY), locked.seen.copy()).seen.index == 11, "recovered when the stolen key's ID names a new key")
+}
+
+// `count` online key specs for the key tool, each unexpired at NOW.
+fn specs(count: usize) -> List<String> {
+    var out: List<String> = []
+    for i in 0..count {
+        out.push("k{i}={hex(key(u8.wrap(100 + i)).public_key().bytes())}@{NOW + DAY}")
+    }
+    return out
+}
+
+// What the key tool writes for these, or why it won't.
+fn tool(sequence: i64, previous: Previous?, keys: List<String>) -> String {
+    return match sign_keys(key(1), String("root-1"), String(DIR), sequence, previous, 30, keys, NOW) {
+        ok(text) => text,
+        err(e) => "refused: {e}",
+    }
+}
+
+// The key tool's checks: at most KEYS_MAX keys, and each list numbered above the last one the
+// root published, which Calcite would take but for its expiry.
+fn key_tool(c: Chain, keys: Json) {
+    let first = tool(1, none, specs(KEYS_MAX))
+    check(published_text(trusting(c), first.copy()) == "sequence 1", "the first list, of {KEYS_MAX} keys: {first}")
+    says(tool(1, none, specs(KEYS_MAX + 1)), "refused: --key is given {KEYS_MAX + 1} times, and a key list holds at most {KEYS_MAX}", "one key too many")
+    says(tool(2, none, specs(1)), String("refused: --sequence is 1 for the first key list"), "a later list without the last one")
+
+    let last = Previous { file: String("keys.json"), text: "{keys}" }
+    let next = tool(4, some(last.copy()), specs(1))
+    check(published_text(trusting(c), next.copy()) == "sequence 4", "the next list: {next}")
+    for sequence in [3i64, 2i64, 1i64] {
+        says(tool(sequence, some(last.copy()), specs(1)), "refused: --sequence {sequence} isn't above keys.json's 3", "sequence {sequence} after 3")
+    }
+    let lapsed = Previous { file: String("keys.json"), text: "{keys_doc(c, 3, NOW - 9 * DAY, NOW - DAY)}" }
+    check(published_text(trusting(c), tool(4, some(lapsed), specs(1))) == "sequence 4", "numbered from an expired list")
+    let renumbered = Previous { file: String("keys.json"), text: "{keys}".replace("\"sequence\":3", "\"sequence\":30") }
+    says(tool(31, some(renumbered), specs(1)), String("refused: --previous keys.json: keys.json: its signature by `root-1` doesn't match its contents"), "a last list changed after signing")
+    let foreign = Previous { file: String("keys.json"), text: "{keys_doc(chain("staging"), 3, NOW - DAY, NOW + DAY)}" }
+    says(tool(4, some(foreign), specs(1)), String("refused: --previous keys.json: keys.json: it isn't signed for the directory `test`"), "a last list for another directory")
+    let other_root = Previous { file: String("keys.json"), text: "{signed(key_list(3, NOW - DAY, NOW + DAY, c.online_keys.copy()), key(9), "root-1", ctx(DocType.Keys, DIR))}" }
+    says(tool(4, some(other_root), specs(1)), String("refused: --previous keys.json: keys.json: its signature by `root-1` doesn't match its contents"), "a last list another root signed")
 }
 
 fn entries(c: Chain, keys: Json) {
@@ -669,6 +772,9 @@ fn bounds(c: Chain, keys: Json, good: Json) {
     let fits = String(" ").repeat(KEYS_BYTES_MAX - text.len())
     check(trusted_text(c, "{text}{fits}", "{good}", Seen {}).sequence == 10, "a key list at the limit")
     refuses_text(c, "{text}{fits} ", "{good}", Seen {}, "keys.json is over {KEYS_BYTES_MAX} bytes", "a key list over the limit")
+    check(published_text(trusting(c), "{text}{fits}") == "sequence 3", "the key tool reads a key list at the limit")
+    let over = published_text(trusting(c), "{text}{fits} ")
+    check(over.contains("keys.json is over {KEYS_BYTES_MAX} bytes"), "the key tool refuses a key list over the limit: {over}")
     let big = String(" ").repeat(INDEX_BYTES_MAX)
     refuses_text(c, text.copy(), "{good}{big}", Seen {}, "index.json is over {INDEX_BYTES_MAX} bytes", "an index over the limit")
 

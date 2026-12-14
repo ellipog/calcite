@@ -1,0 +1,96 @@
+module directory.key_lists
+
+// The key tool's checks and signing for key lists (CAL-1574), apart from its files and clock, so
+// tests reach every refusal. `directory.keys` reads the keys and files and writes the result.
+
+import plugin.directory_canonical.{SAFE_INTEGER}
+import plugin.directory_index.{Directory, KEYS_MAX, key_list, published_keys_sequence}
+import plugin.directory_sign.{Context, DocType, KeySet, TrustedKey, key_id_ok, lower_hex, sign}
+import std.crypto.{Ed25519Key}
+import std.json.{pretty}
+
+/// The last key list published: the file it was read from, for messages, and its text.
+pub struct Previous {
+    pub file: String
+    pub text: String
+}
+
+/// The key list `root` signs under `root_id` for `directory` at `issued`, as `sign-keys` writes
+/// it, or why not. It names an online key for each of `specs`, `ID=PUBLIC_HEX@NOT_AFTER`, at most
+/// `KEYS_MAX`. Without `previous` its sequence must be 1. With it, `previous` must be a list
+/// Calcite takes from `root` for `directory` but for its expiry, and `sequence` above its own.
+pub fn sign_keys(root: Ed25519Key, root_id: String, directory: String, sequence: i64, previous: Previous?, days: i64, specs: List<String>, issued: i64) -> String ! String {
+    if not key_id_ok(root_id.copy()) {
+        fail "`{root_id}` can't name a key"
+    }
+    if not key_id_ok(directory.copy()) {
+        fail "`{directory}` can't name a directory"
+    }
+    if specs.len() > KEYS_MAX {
+        fail "--key is given {specs.len()} times, and a key list holds at most {KEYS_MAX}"
+    }
+    if let p = previous {
+        let pinned = TrustedKey { key_id: root_id.copy(), public: root.public_key().bytes(), not_after: none }
+        let before = match published_keys_sequence(Directory { id: directory.copy(), roots: [pinned] }, p.text.copy(), issued) {
+            ok(n) => n,
+            err(e) => fail "--previous {p.file}: {e.describe()}",
+        }
+        if sequence <= before {
+            fail "--sequence {sequence} isn't above {p.file}'s {before}"
+        }
+    } else if sequence != 1 {
+        fail "--sequence is 1 for the first key list; pass --previous with the last one published"
+    }
+    var keys: List<TrustedKey> = []
+    for spec in specs {
+        keys.push(try parse_key(spec.copy(), issued))
+    }
+    return try signed_list(root, root_id, directory, sequence, issued, days, keys)
+}
+
+/// `keys` as a key list from `sequence` at `issued` for `days`, signed by `root` under `root_id`
+/// for `directory`, as pretty JSON with a closing newline, or why not.
+pub fn signed_list(root: Ed25519Key, root_id: String, directory: String, sequence: i64, issued: i64, days: i64, keys: List<TrustedKey>) -> String ! String {
+    if sequence < 1 or sequence > SAFE_INTEGER or days < 1 or keys.is_empty() {
+        fail "a key list needs a sequence and days of at least 1, and at least one key"
+    }
+    if keys.len() > KEYS_MAX {
+        fail "--key is given {keys.len()} times, and a key list holds at most {KEYS_MAX}"
+    }
+    let span = days.checked_mul(86400) else fail "--days {days} is too many"
+    let expires = issued.checked_add(span) else fail "--days {days} is too many"
+    if expires > SAFE_INTEGER {
+        fail "--days {days} is too many"
+    }
+    if let err(e) = KeySet.of(keys.copy()) {
+        fail "--key: {e}"
+    }
+    let root_public = root.public_key().bytes()
+    for k in keys {
+        if k.key_id == root_id or k.public == root_public {
+            fail "--key {k.key_id}: the root key can't be an online key"
+        }
+    }
+    let doc = key_list(sequence, issued, expires, keys)
+    let signed = try sign(doc, root, root_id, Context { doc: DocType.Keys, directory: directory.copy() })
+    var text = pretty(signed, 2)
+    text.push_str("\n")
+    return text
+}
+
+// The online key `spec`, `ID=PUBLIC_HEX@NOT_AFTER`, names, or why not.
+fn parse_key(spec: String, issued: i64) -> TrustedKey ! String {
+    let at = spec.find("=") else fail "--key {spec}: expected ID=PUBLIC_HEX@NOT_AFTER"
+    let rest = spec[at + 1..].copy()
+    let sep = rest.find("@") else fail "--key {spec}: expected ID=PUBLIC_HEX@NOT_AFTER"
+    let id = spec[..at].copy()
+    if not key_id_ok(id.copy()) {
+        fail "--key {spec}: `{id}` can't name a key"
+    }
+    let public = lower_hex(rest[..sep].copy(), 32) else fail "--key {spec}: the public key isn't 64 lowercase hex digits"
+    let end = i64.parse(rest[sep + 1..].copy()) else fail "--key {spec}: NOT_AFTER isn't a number"
+    if end <= issued or end > SAFE_INTEGER {
+        fail "--key {spec}: NOT_AFTER must be after now, {issued}, and at most {SAFE_INTEGER}"
+    }
+    return TrustedKey { key_id: id, public: public, not_after: some(end) }
+}
