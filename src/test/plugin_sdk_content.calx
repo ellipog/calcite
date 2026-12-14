@@ -1,27 +1,30 @@
 /// Checks the SDK's `@block`, `@item` and `@entity` (CAL-1759) against the real loader: a native
 /// plugin built with them loads through `PluginHost`, and the host reads what they register as
 /// the struct says: a block's template, its properties' values and its default state from the
-/// fields' defaults, and an item's and an entity type's definition keys from their fields.
+/// fields' defaults, at the limits of each integer type too, and every key of an item's and an
+/// entity type's definition from their fields. The keys the SDK takes are the keys the host reads.
 module test.plugin_sdk_content
 
+import nbt.tag.{Tag}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM}
-import plugin.registries.{Def}
+import plugin.registries.{Def, ENTITY_HURT, ENTITY_KEYS, ENTITY_TICK, ITEM_KEYS}
 import registry.registries.{Registries, builtin_registries}
 import server.i18n.{Locale}
 import std.env.{variable}
-import std.fs.{remove_dir_all, temp_dir}
+import std.fs.{current_dir, read_text, remove_dir_all, temp_dir}
 import std.path.{join}
 import test.support.plugin_fixture.{build_plugin, run_child}
 
-const CONTENT: str = #"
+const CONTENT: str = ##"
 import calcite.attrs.{block, entity, item, plugin}
 
 @plugin(id: "content", name: "Content", version: "1.0.0")
 pub struct Content {
     lamp: Lamp
     plain: Plain
+    edges: Edges
     lamp_item: LampItem
     wisp: Wisp
 }
@@ -38,9 +41,24 @@ pub struct Lamp {
 @block("content:plain")
 pub struct Plain {}
 
+@block("content:edges")
+pub struct Edges {
+    @range(-128, -127)
+    pub low: i8 = -128
+    @range(254, 255)
+    pub high: u8 = 255
+    @range(-9223372036854775808, -9223372036854775807)
+    pub bottom: i64 = -9223372036854775807
+    @range(9223372036854775806, 9223372036854775807)
+    pub wide: i64 = 9223372036854775806
+    @range(18446744073709551614, 18446744073709551615)
+    pub top: u64 = 18446744073709551615
+}
+
 @item("content:lamp")
 pub struct LampItem {
     pub max_stack: i32 = 16
+    pub components: String? = some("\{'minecraft:rarity': 'rare'\}")
     pub block: String = "content:lamp"
 }
 
@@ -48,10 +66,66 @@ pub struct LampItem {
 pub struct Wisp {
     pub width: f32 = 0.25f32
     pub height: f32 = 0.5f32
+    pub eye_height: f32 = 0.375f32
     pub category: String = "ambient"
+    pub tracking_range: i32 = 8
+    pub update_interval: i32 = 2
     pub fire_immune: bool = true
+    pub summonable: bool = false
+    pub data: String = #"[{name: 'glow', index: 8, serializer: 1, codec: 'varint', default: 3}]"#
+    pub callbacks: List<String> = ["tick", "hurt"]
 }
-"#
+"##
+
+fn strings(xs: List<str>) -> List<String> {
+    var out = List<String>()
+    for x in xs {
+        out.push(String(x))
+    }
+    return out
+}
+
+// The keys the SDK's key table `name` in plugins/sdk/attrs.calx lists, one per line.
+fn sdk_keys(attrs: String, name: str) -> List<String> {
+    var out = List<String>()
+    var inside = false
+    for line in attrs.split("\n") {
+        let t = line.trim()
+        if t.starts_with("fn {name}()") {
+            inside = true
+        } else if inside and t == "]" {
+            return out
+        } else if inside and t.starts_with("(\"") {
+            let rest = t[2..].copy()
+            let end = rest.find("\"") ?? panic("a key in {name} without its closing quote: {t}")
+            out.push(rest[..end].copy())
+        }
+    }
+    panic("no table {name} in plugins/sdk/attrs.calx")
+}
+
+// The SDK's tables of item and entity keys are the host's.
+fn same_keys() {
+    let attrs = read_text(join(current_dir()!, "plugins/sdk/attrs.calx"))! ?? panic("no plugins/sdk/attrs.calx")
+    var host_items = List<String>()
+    for k in ITEM_KEYS {
+        host_items.push(String(k))
+    }
+    var host_entities = List<String>()
+    for k in ENTITY_KEYS {
+        host_entities.push(String(k))
+    }
+    let items = sdk_keys(attrs, "item_keys")
+    let entities = sdk_keys(attrs, "entity_keys")
+    assert(items == host_items, "@item's keys {items} are the host's {host_items}")
+    assert(entities == host_entities, "@entity's keys {entities} are the host's {host_entities}")
+}
+
+// The property `at` of `b` is `name` with `values`.
+fn property(props: List<(String, List<String>)>, at: usize, name: str, values: List<str>) {
+    let (got, have) = props[at].copy()
+    assert(got == name and have == strings(values), "property {at}: {got} {have}, not {name} {values}")
+}
 
 fn exercise(dir: String) {
     let settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["content"] }
@@ -65,14 +139,11 @@ fn exercise(dir: String) {
     let lamp = custom.named(REGISTRY_BLOCK, "content:lamp") ?? panic("no content:lamp block")
     let Def.Block(b) = lamp.def else panic("content:lamp isn't a block")
     assert(b.template == "minecraft:redstone_lamp", "the block's template: {b.template}")
-    // In name order, each with its values: facing, lit, power.
+    // In name order, each with its values.
     assert(b.properties.len() == 3, "three properties: {b.properties.len()}")
-    let (facing, facings) = b.properties[0].copy()
-    let (lit, lits) = b.properties[1].copy()
-    let (power, powers) = b.properties[2].copy()
-    assert(facing == "facing" and facings == [String("north"), String("south"), String("east"), String("west")], "facing: {facings}")
-    assert(lit == "lit" and lits == [String("false"), String("true")], "lit: {lits}")
-    assert(power == "power" and powers == [String("0"), String("1"), String("2"), String("3")], "power: {powers}")
+    property(b.properties, 0, "facing", ["north", "south", "east", "west"])
+    property(b.properties, 1, "lit", ["false", "true"])
+    property(b.properties, 2, "power", ["0", "1", "2", "3"])
     assert(b.states.len() == 32 and b.numbered, "4 * 2 * 4 states, numbered: {b.states.len()}")
     // facing=east (2), lit=false (0), power=2 (2), the last changing fastest.
     assert(b.default_offset == 2 * 8 + 0 * 4 + 2, "the default state is the fields' defaults: {b.default_offset}")
@@ -81,14 +152,30 @@ fn exercise(dir: String) {
     let Def.Block(p) = plain.def else panic("content:plain isn't a block")
     assert(p.template == "minecraft:stone" and p.properties.is_empty() and p.states.len() == 1, "a block with no fields has one state, as stone")
 
+    let edges = custom.named(REGISTRY_BLOCK, "content:edges") ?? panic("no content:edges block")
+    let Def.Block(e) = edges.def else panic("content:edges isn't a block")
+    property(e.properties, 0, "bottom", ["-9223372036854775808", "-9223372036854775807"])
+    property(e.properties, 1, "high", ["254", "255"])
+    property(e.properties, 2, "low", ["-128", "-127"])
+    property(e.properties, 3, "top", ["18446744073709551614", "18446744073709551615"])
+    property(e.properties, 4, "wide", ["9223372036854775806", "9223372036854775807"])
+    // bottom=1, high=1, low=0, top=1, wide=0.
+    assert(e.states.len() == 32 and e.default_offset == 16 + 8 + 2, "the ranges at each type's limits: {e.default_offset}")
+
     let item = custom.named(REGISTRY_ITEM, "content:lamp") ?? panic("no content:lamp item")
     let Def.Item(i) = item.def else panic("content:lamp isn't an item")
-    assert(i.max_stack == 16 and i.block == some(String("content:lamp")), "the item's keys: {i.max_stack}")
+    assert(i.max_stack == 16 and i.block == some(String("content:lamp")), "the item's max_stack and block: {i.max_stack}")
+    let components = i.components.copy() ?? panic("the item's components")
+    let Tag.Compound(cm) = components else panic("the item's components aren't a compound")
+    assert(cm.contains("minecraft:rarity"), "the item's components")
 
     let wisp = custom.named(REGISTRY_ENTITY_TYPE, "content:wisp") ?? panic("no content:wisp entity type")
-    let Def.Entity(e) = wisp.def else panic("content:wisp isn't an entity type")
-    assert(e.width == 0.25f32 and e.height == 0.5f32 and e.category == "ambient" and e.fire_immune, "the entity type's keys: {e.width} {e.height} {e.category}")
-    assert(e.eye_height == 0.5f32 * 0.85f32 and e.summonable, "keys it leaves out keep their defaults")
+    let Def.Entity(w) = wisp.def else panic("content:wisp isn't an entity type")
+    assert(w.width == 0.25f32 and w.height == 0.5f32 and w.eye_height == 0.375f32, "the entity type's size: {w.width} {w.height} {w.eye_height}")
+    assert(w.category == "ambient" and w.tracking_range == 8 and w.update_interval == 2, "its category and tracking: {w.category} {w.tracking_range} {w.update_interval}")
+    assert(w.fire_immune and not w.summonable, "its fire_immune and summonable")
+    assert(w.data.len() == 1 and w.data[0].name == "glow" and w.data[0].index == 8 and w.data[0].serializer == 1, "its synced data: {w.data.len()}")
+    assert(w.callbacks == ENTITY_TICK | ENTITY_HURT, "its callbacks: {w.callbacks}")
 }
 
 pub fn main() {
@@ -96,6 +183,7 @@ pub fn main() {
         exercise(dir)
         return
     }
+    same_keys()
     let dir = temp_dir()!
     if not build_plugin(dir.copy(), "content", CONTENT, "\"registries\"") {
         remove_dir_all(dir)!

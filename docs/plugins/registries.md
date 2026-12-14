@@ -33,9 +33,9 @@ pub struct LampItem {
 
 | Attribute | Registers |
 | --- | --- |
-| `@block(id, template:)` | A block that behaves as `template` (default `minecraft:stone`). Each field is one of its properties: a `bool` has the values `false` and `true`, an integer takes its values from `@range(min, max)` and a `String` from `@values("a", "b")`. The fields' defaults are its default state. |
-| `@item(id)` | An item whose definition keys are its fields at their defaults, such as `max_stack` and `block`. |
-| `@entity(id)` | An entity type whose definition keys are its fields at their defaults, such as `width`, `height` and `category`. |
+| `@block(id, template:)` | A block that behaves as `template` (default `minecraft:stone`). Each field is one of its properties: a `bool` has the values `false` and `true`, an integer the values of `@range(min, max)`, which fit in its type, and a `String` those of `@values("a", "b")`, written in lowercase letters, digits and `_`. Each field's default is a literal, and the defaults are its default state. A block has at most 65,536 states. |
+| `@item(id)` | An item whose definition keys are its fields at their defaults: `max_stack` (`i32`), `components` (a `String` of SNBT for a compound, such as `#"{'minecraft:rarity': 'rare'}"#`) and `block` (`String`). A field with another name or type fails the build. |
+| `@entity(id)` | An entity type, in the same way, with `width`, `height` and `eye_height` (`f32`), `category` (`String`), `tracking_range` and `update_interval` (`i32`), `fire_immune` and `summonable` (`bool`), `data` (a `String` of SNBT for a list of slot compounds) and `callbacks` (`List<String>`). |
 
 Keys a field can't give, such as a block's `hardness` or its light in some states, go through `registry_register` and `block_states_register` in a part of their own. The same lamp, glowing at level 12 when lit:
 

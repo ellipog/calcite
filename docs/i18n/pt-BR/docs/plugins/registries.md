@@ -33,9 +33,9 @@ pub struct LampItem {
 
 | Atributo | Registra |
 | --- | --- |
-| `@block(id, template:)` | Um bloco que se comporta como `template` (padrão `minecraft:stone`). Cada campo é uma das suas propriedades: um `bool` tem os valores `false` e `true`, um inteiro pega seus valores de `@range(min, max)` e uma `String` de `@values("a", "b")`. Os valores padrão dos campos formam o seu estado padrão. |
-| `@item(id)` | Um item cujas chaves de definição são os seus campos com os valores padrão, como `max_stack` e `block`. |
-| `@entity(id)` | Um tipo de entidade cujas chaves de definição são os seus campos com os valores padrão, como `width`, `height` e `category`. |
+| `@block(id, template:)` | Um bloco que se comporta como `template` (padrão `minecraft:stone`). Cada campo é uma das suas propriedades: um `bool` tem os valores `false` e `true`, um inteiro os de `@range(min, max)`, que cabem no seu tipo, e uma `String` os de `@values("a", "b")`, escritos com letras minúsculas, dígitos e `_`. O valor padrão de cada campo é um literal, e esses valores formam o seu estado padrão. Um bloco tem no máximo 65.536 estados. |
+| `@item(id)` | Um item cujas chaves de definição são os seus campos com os valores padrão: `max_stack` (`i32`), `components` (uma `String` com o SNBT de um compound, como `#"{'minecraft:rarity': 'rare'}"#`) e `block` (`String`). Um campo com outro nome ou outro tipo faz o build falhar. |
+| `@entity(id)` | Um tipo de entidade, do mesmo jeito, com `width`, `height` e `eye_height` (`f32`), `category` (`String`), `tracking_range` e `update_interval` (`i32`), `fire_immune` e `summonable` (`bool`), `data` (uma `String` com o SNBT de uma lista de compounds de slots) e `callbacks` (`List<String>`). |
 
 As chaves que um campo não consegue dar, como a `hardness` de um bloco ou a luz dele em alguns estados, são registradas com `registry_register` e `block_states_register` numa parte própria. A mesma lâmpada, brilhando no nível 12 quando acesa:
 

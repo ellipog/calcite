@@ -33,9 +33,9 @@ pub struct LampItem {
 
 | 属性 | 注册的内容 |
 | --- | --- |
-| `@block(id, template:)` | 一个行为与 `template`（默认 `minecraft:stone`）相同的方块。每个字段是它的一个属性：`bool` 的取值是 `false` 和 `true`，整数的取值来自 `@range(min, max)`，`String` 的取值来自 `@values("a", "b")`。各字段的默认值构成它的默认状态。 |
-| `@item(id)` | 一个物品，其定义的键就是各字段及其默认值，例如 `max_stack` 和 `block`。 |
-| `@entity(id)` | 一个实体类型，其定义的键就是各字段及其默认值，例如 `width`、`height` 和 `category`。 |
+| `@block(id, template:)` | 一个行为与 `template`（默认 `minecraft:stone`）相同的方块。每个字段是它的一个属性：`bool` 的取值是 `false` 和 `true`，整数的取值来自 `@range(min, max)`，且须在其类型范围内，`String` 的取值来自 `@values("a", "b")`，只用小写字母、数字和 `_`。每个字段的默认值都是字面量，这些默认值构成它的默认状态。一个方块最多有 65,536 个状态。 |
+| `@item(id)` | 一个物品，其定义的键就是各字段及其默认值：`max_stack`（`i32`）、`components`（复合标签的 SNBT 文本，`String`，例如 `#"{'minecraft:rarity': 'rare'}"#`）和 `block`（`String`）。其他名称或类型的字段会使构建失败。 |
+| `@entity(id)` | 一个实体类型，方式相同，键为 `width`、`height` 和 `eye_height`（`f32`），`category`（`String`），`tracking_range` 和 `update_interval`（`i32`），`fire_immune` 和 `summonable`（`bool`），`data`（数据槽复合标签列表的 SNBT 文本，`String`）以及 `callbacks`（`List<String>`）。 |
 
 字段无法给出的键，例如方块的 `hardness` 或它在某些状态下的光照，要在单独的部件中通过 `registry_register` 和 `block_states_register` 注册。下面是同一盏灯，点亮时发出 12 级光：
 
