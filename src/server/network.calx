@@ -367,10 +367,13 @@ pub const MAX_LOGIN_TICKS: i32 = 600
 /// How many `status_ping` events a tick fires at most, and how many `pre_auth` events, so a peer
 /// that opens connection after connection can't have the plugins called for each (D2315). A
 /// ping past it is answered with the server's own status, as with no plugin; a login past it
-/// waits for a later tick's turn, in the order the server accepted the connections. The count
-/// starts again once a tick's time has passed on the clock the ticks are handed, so a tick run
-/// early (one woken while the levels are prepared, a sprint's, one catching up) adds no turns,
-/// and a replay, handed the same times, starts it at the same ticks.
+/// waits for a later tick's turn, in the order the server accepted the connections, one at a
+/// time from an address (`origin_key`), so a peer flooding from one can't keep others' logins
+/// waiting past `MAX_LOGIN_TICKS`. The count starts again in a tick half a tick's time or more
+/// after it last did, on the clock the ticks are handed, so ticks run early (woken while the
+/// levels are prepared, a sprint's, catching up) add at most one more count in a tick's time,
+/// a tick run a little late or early on its schedule still starts one, and a replay, handed the
+/// same times, starts them at the same ticks.
 pub const NET_EVENTS_PER_TICK: u32 = 16
 
 /// How often a player is sent a keep-alive, in milliseconds, as vanilla's
@@ -608,6 +611,9 @@ struct Connection {
     profile: GameProfile?
     // The profile a Velocity proxy forwarded, while the login waits for its turn at `pre_auth`.
     forwarded: GameProfile? = none
+    // The address a login asked at `pre_auth` comes from, `origin_key`'s: behind Velocity, the
+    // one the proxy forwards.
+    origin: i64 = 0
     // Why the server ended it, which is logged once it's gone.
     reason: Box<Component>?
     // In configuration: the tasks to come and the one going, and what the client said of itself.
@@ -3898,6 +3904,8 @@ pub struct Network {
     net_logins: u32 = 0
     net_count_until: u64 = 0
     logins_waiting: bool = false
+    // The addresses a login waits from, each `origin_key`'s, at most one login each (D2315).
+    waiting_origins: OpenHashSet<i64> = OpenHashSet<i64>()
     // How many plugin hosts the server has installed, each a new count, as a `mob_ai` claim's
     // handle names a plugin only in its own host (CAL-1799).
     plugin_hosts: u64 = 0
@@ -9661,7 +9669,7 @@ impl Network {
         if now >= self.net_count_until {
             self.net_pings = 0
             self.net_logins = 0
-            self.net_count_until = now + self.tick_nanos()
+            self.net_count_until = now + self.tick_nanos() / 2
         }
         self.refresh_command_trees()
         self.flush_plugin_posts()
@@ -19188,8 +19196,16 @@ impl Network {
         return PreAuthTurn.Refused
     }
 
-    // `con`'s login waits for a later tick's turn at `pre_auth` (D2315).
+    // `con`'s login waits for a later tick's turn at `pre_auth` (D2315), unless one from its
+    // address waits already: then it's refused, as `login-throttle` refuses a try too soon, so
+    // however many logins a peer opens, one of its waits at a time, and the others' turns come.
     fn pre_auth_later(mut self, con: mut Connection) -> PreAuthTurn {
+        if self.waiting_origins.contains(con.origin) {
+            let loc = self.locale
+            self.refuse(mut con, Component.literal(login_throttled(loc)))
+            return PreAuthTurn.Refused
+        }
+        self.waiting_origins.insert(con.origin)
         con.login = LoginState.PreAuth
         self.logins_waiting = true
         return PreAuthTurn.Waits
@@ -19201,6 +19217,8 @@ impl Network {
     // none.
     fn pre_auth_waiting(mut self, now: u64) {
         self.logins_waiting = false
+        // Those that wait on put their addresses back.
+        self.waiting_origins.clear()
         for slot in self.by_accepting() {
             var con = self.connections[slot].take() else continue
             if con.phase == Phase.Login and con.login == LoginState.PreAuth and not con.closing and not con.gone {
@@ -19315,6 +19333,7 @@ impl Network {
         // Plugins may refuse the login before it's authenticated; behind Velocity, once the
         // proxy has said where the player connects from (D2315).
         if self.plugins_listen(EVENT_PRE_AUTH) {
+            con.origin = if let peer = con.peer { origin_key(peer.ip) } else { 0 }
             match self.pre_auth(mut con) {
                 PreAuthTurn.Go => {},
                 PreAuthTurn.Refused => return false,
@@ -19401,6 +19420,7 @@ impl Network {
                 // The player is the one the proxy forwards, to plugins too.
                 con.name = some(f.profile.name.copy())
                 if self.plugins_listen(EVENT_PRE_AUTH) {
+                    con.origin = origin_key(f.address)
                     match self.pre_auth(mut con) {
                         PreAuthTurn.Go => {},
                         PreAuthTurn.Refused => return false,
@@ -126143,6 +126163,27 @@ fn ip_text(ip: Ip) -> String {
 fn addr_string(a: Address?) -> String {
     let addr = a else return String("<unknown>")
     return ip_addr_string(addr.ip)
+}
+
+/// The address a login counts against while it waits at `pre_auth` (D2315): an IPv4 address, as
+/// such or mapped into IPv6 by a dual-stack socket, or an IPv6 address's first 48 bits, the most
+/// a site is commonly given, so the addresses one site holds count once.
+pub fn origin_key(ip: Ip) -> i64 {
+    match ip {
+        Ip.V4(b) => return (i64(b[0]) << 24) | (i64(b[1]) << 16) | (i64(b[2]) << 8) | i64(b[3]),
+        Ip.V6(b, _) => {
+            var v4 = b[10] == 0xff and b[11] == 0xff
+            for i in 0usize..10 {
+                if b[i] != 0 { v4 = false }
+            }
+            if v4 { return (i64(b[12]) << 24) | (i64(b[13]) << 16) | (i64(b[14]) << 8) | i64(b[15]) }
+            var key: i64 = 1
+            for i in 0usize..6 {
+                key = (key << 8) | i64(b[i])
+            }
+            return key
+        },
+    }
 }
 
 // The IP as Guava's `InetAddresses.toAddrString` writes it: an IPv4 address dotted; an IPv6 one
