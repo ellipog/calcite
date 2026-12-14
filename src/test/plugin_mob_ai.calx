@@ -582,21 +582,28 @@ fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
 "#
 
 // Claims the zombie's AI at priority 5 (CAL-1799), has the zombie target the mob summoned next, its
-// entity handle one more, in its first 10 `act`s, and fails each one after.
+// entity handle one more, in its first 10 `act`s, and fails each one after. With @STARTS@ true, it
+// fails the start of each tick after those 10 too, before its `act`s are due.
 const KEEPER: str = #"
 import calcite.abi
-import calcite.{ENTITY_SNAPSHOT_SIZE, EntitySnapshot, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_OK}
+import calcite.{CALL_KIND_EVENT, ENTITY_SNAPSHOT_SIZE, EVENT_TICK_START, EntitySnapshot, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_OK}
 import calcite.kit.{recall, remember}
 import std.bytes.{u32_le}
+
+const STARTS: bool = @STARTS@
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
     var h = 0u64
+    if STARTS and abi.event_subscribe(ctx, EVENT_TICK_START, 1, mut h) != STATUS_OK { return -8 }
     return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 5, mut h)
 }
 
 @export_c("calcite_v1_on_call")
-fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
+fn call(ctx: u64, kind: u32, _target: u64, len: u32) -> i32 {
+    if kind == CALL_KIND_EVENT {
+        return if (recall(ctx, String("acts")) ?? 0) >= 10 { -1 } else { 0 }
+    }
     var input = List<u8>()
     if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -2 }
     let me = EntitySnapshot.read(input, 4)
@@ -627,9 +634,9 @@ fn source(code: str, pairs: List<(str, str)>) -> String {
     return out
 }
 
-// Builds `code` as the plugin `id` into `dest`, from the folder `folder` of `dir`, with
-// `capabilities`.
-fn build(dir: String, calx: String, folder: str, id: str, code: String, dest: String) {
+// Builds `code` as the plugin `id` into `dest`, from the folder `folder` of `dir`, with `events`
+// among its capabilities if it subscribes to any.
+fn build(dir: String, calx: String, folder: str, id: str, code: String, dest: String, events: bool = false) {
     let src = join(dir.copy(), String(folder))
     make_dir_all(src.copy())!
     make_dir_all(dest.copy())!
@@ -638,7 +645,8 @@ fn build(dir: String, calx: String, folder: str, id: str, code: String, dest: St
     let args: List<String> = ["build", String("--plugin"), "{id}.calx", String("-o"), join(dest.copy(), "{id}.{native_ext()}")]
     let result = Command.new(calx).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
-    write_text(join(dest, "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"world_write\", \"persistence\"]\n")!
+    let more = if events { ", \"events\"" } else { "" }
+    write_text(join(dest, "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"world_write\", \"persistence\"{more}]\n")!
 }
 
 // The fixtures' folders under `plugins`, each a server's plugins.
@@ -659,12 +667,19 @@ fn build_all(dir: String, calx: String, plugins: String) {
     build(dir.copy(), calx.copy(), "brawler", "brawler", String(BRAWLER), join(plugins.copy(), "brawler"))
     build(dir.copy(), calx.copy(), "reacher", "reacher", String(REACHER), join(plugins.copy(), "reacher"))
     build(dir.copy(), calx.copy(), "pets", "pets", String(PETS), join(plugins.copy(), "pets"))
-    // The keeper beside the rival that gives no orders.
+    // The keeper beside the rival that gives no orders, the keeper that fails a tick's start
+    // beside it, and the rival alone.
     let keepers = join(plugins.copy(), "keepers")
-    build(dir, calx, "keeper", "keeper", String(KEEPER), keepers.copy())
+    build(dir.copy(), calx.copy(), "keeper", "keeper", source(KEEPER, [("@STARTS@", "false")]), keepers.copy())
+    let starters = join(plugins.copy(), "starters")
+    build(dir, calx, "starter", "keeper", source(KEEPER, [("@STARTS@", "true")]), starters.copy(), true)
+    let alone = join(plugins.copy(), "alone")
+    make_dir_all(alone.copy())!
     let rival = join(plugins, "rivals")
-    for file in ["rival.{native_ext()}", String("rival.toml")] {
-        copy(join(rival.copy(), file.copy()), join(keepers.copy(), file))!
+    for folder in [keepers, starters, alone] {
+        for file in ["rival.{native_ext()}", String("rival.toml")] {
+            copy(join(rival.copy(), file.copy()), join(folder.copy(), file))!
+        }
     }
 }
 
@@ -1440,10 +1455,11 @@ fn id_of(ids: Map<String, i32>, tag: str) -> i32 {
 // and once one kills itself it takes up no target as it dies. Of those, the donkey thinks on as it
 // dies; the llama stops (`Llama.isImmobile`), and the horse does while it rears from the blow, as
 // it may one time in three. Band 9's horses, one whose owner Rover is online in the nether and one
-// whose owner is a pig there, take up Fighter, as their owners may harm them. Band 10's tiny slime
-// has no attack. Band 11's wild wolf, with 1 health, bites Fighter's tame wolf, in armor with
-// Thorns X, in its first tick, before the tame wolf's first turn: the thorns kill it, and give
-// Fighter nothing for it.
+// whose owner is a pig there, take up Fighter, as their owners may harm them; with `pvp` off then,
+// Rover may not, so only the pig's horse does, as only an owner that's a player is asked. Band
+// 10's tiny slime has no attack. Band 11's wild wolf, with 1 health, bites Fighter's tame wolf, in
+// armor with Thorns X, in its first tick, before the tame wolf's first turn: the thorns kill it,
+// and give Fighter nothing for it.
 fn pets(v: Vanilla, dir: String, plugins: String) {
     let checked = with_criteria(v, [("kill", #"{criteria:{kill:{trigger:"minecraft:player_killed_entity"}},requirements:[["kill"]]}"#)])
     let net = Net.new()!
@@ -1546,6 +1562,16 @@ fn pets(v: Vanilla, dir: String, plugins: String) {
     let trigger = answer(mut rig, String(#"execute if entity @a[name=Fighter,advancements={test:kill=true}]"#))
     // A horse a plugin claims looks up its owner.
     let found = rig.server.mob_owner_found(0, id_of(ids, "n9"))
+    rig.console(String("gamerule pvp false"))
+    var later = List<(i32, String)>()
+    for tick in 61..66 {
+        rig.tick()
+        heard(mut rig, "pets", tick, mut later, mut notices)
+        let rovers = rig.server.mob_target(0, id_of(ids, "h9"))
+        if rovers != none { note(mut problems, "h9", "had {rovers} as its target at tick {tick}, with pvp off") }
+        let pigs = rig.server.mob_target(0, id_of(ids, "n9"))
+        if pigs != some(fighter) { note(mut problems, "n9", "had {pigs} as its target at tick {tick}, with pvp off, not Fighter, {fighter}") }
+    }
     stopped(mut rig)
     let faults = faults_of(notices, "pets")
     assert(faults.is_empty(), "the pets plugin faulted: {faults}")
@@ -1575,6 +1601,12 @@ fn pets(v: Vanilla, dir: String, plugins: String) {
         let got = band_lines(lines, band)
         if got.len() != 1 or not got[0].ends_with(" -4 0 0") { note(mut problems, who, "ordered {got}") }
     }
+    // Both horses, with `pvp` off, each tick.
+    let peaceful = band_lines(later, "9")
+    if peaceful.len() != 10 { note(mut problems, "band 9", "acted {peaceful.len()} times with pvp off") }
+    for line in peaceful {
+        if not line.ends_with(" 0") { note(mut problems, "band 9", "ordered {line} with pvp off") }
+    }
     assert(problems.is_empty(), "the pets: {problems}")
 }
 
@@ -1588,17 +1620,20 @@ fn note(problems: mut List<String>, who: str, what: String) {
 
 // A claim that ends as its type passes to another plugin takes the target it gave along (CAL-1799):
 // the keeper's zombies, one in the overworld and one in the nether, target a pig each till the
-// keeper fails an `act`, is disabled at the fault limit of 1 and hands them to the rival, and from
-// the next tick on they have none. The level that ticks after the failed `act` keeps the keeper's
-// claim, with no orders, to the end of that tick, so the rival is called from the next tick only.
-// The plugins come after the zombies, so their claim begins on zombies that are already there.
-fn handed(v: Vanilla, dir: String, plugins: String) {
+// keeper fails a call, `fault`, is disabled at the fault limit of 1 and hands them to the rival,
+// and from the next tick on they have none. With the plugins of `folder` "keepers", the keeper
+// fails an `act`, and the level that ticks after it keeps the keeper's claim, with no orders, to
+// the end of that tick; with "starters", it fails the tick's start, before any level ticks, and
+// both levels keep it to the end of that tick. Either way, the rival is called from the next tick
+// only. The plugins come after the zombies, so their claim begins on zombies that are already
+// there.
+fn handed(v: Vanilla, dir: String, plugins: String, folder: str, fault: str) {
     let net = Net.new()!
-    let server = mob_server(v, Link.live(net), join(dir.copy(), "world-keepers"))
-    var host = mob_host(dir, join(plugins, "keepers"), "keepers", 5000, 1, false, false)
+    let server = mob_server(v, Link.live(net), join(dir.copy(), "world-{folder}"))
+    var host = mob_host(dir, join(plugins, folder), folder, 5000, 1, false, false)
     var notices = host.take_notices()
     for n in notices {
-        if let Notice.Refused(id, problem) = n { panic("keepers: {id}: {why(problem, Locale.En)}") }
+        if let Notice.Refused(id, problem) = n { panic("{folder}: {id}: {why(problem, Locale.En)}") }
     }
     var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
     let commands = [
@@ -1661,13 +1696,79 @@ fn handed(v: Vanilla, dir: String, plugins: String) {
         notices.extend(taken)
     }
     stopped(mut rig)
-    assert(kept >= 4 and handed_at != none, "the zombies targeted their pigs for {kept} ticks, their type handed over at {handed_at}")
-    assert(rival_calls > handed_calls, "the rival was never called after the handover, {rival_calls} calls in all")
-    assert(early == 0, "the rival was called {early} times in the tick the keeper was disabled, {handed_at}")
+    assert(kept >= 4 and handed_at != none, "{folder}: the zombies targeted their pigs for {kept} ticks, their type handed over at {handed_at}")
+    assert(rival_calls > handed_calls, "{folder}: the rival was never called after the handover, {rival_calls} calls in all")
+    assert(early == 0, "{folder}: the rival was called {early} times in the tick the keeper was disabled, {handed_at}")
     let faults = faults_of(notices, "keeper")
-    assert(faults == [String("mob_ai.act returned -1 (bad_argument)")], "the keeper's faults: {faults}")
+    assert(faults == [String(fault)], "{folder}: the keeper's faults: {faults}")
     let others = faults_of(notices, "rival")
     assert(others.is_empty(), "the rival faulted: {others}")
+}
+
+// A new plugin host's claims are its own (CAL-1799): with the keeper's zombie targeting its pig, the
+// server's host is replaced by one with only the rival, which gives no orders. The rival's claim
+// has the handle the keeper's had, the first claim of the host's first plugin, but a claim passes
+// on with its host, so from the new host's first tick the zombie has no target.
+fn rehosted(v: Vanilla, dir: String, plugins: String) {
+    let net = Net.new()!
+    let server = mob_server(v, Link.live(net), join(dir.copy(), "world-rehosted"))
+    var host = mob_host(dir.copy(), join(plugins.copy(), "keepers"), "rehosted", 5000, 1, false, false)
+    var alone = mob_host(dir, join(plugins, "alone"), "alone", 5000, 1, false, false)
+    var notices = host.take_notices()
+    notices.extend(alone.take_notices())
+    for n in notices {
+        if let Notice.Refused(id, problem) = n { panic("rehosted: {id}: {why(problem, Locale.En)}") }
+    }
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
+    rig.console(String(#"summon pig 4.5 -60 2.5 {NoAI:1b,Tags:["pig"]}"#))
+    var zombie = -1
+    var pig = -1
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.is_empty() { continue }
+        if p.tags[0] == "zombie" { zombie = p.id }
+        if p.tags[0] == "pig" { pig = p.id }
+    }
+    assert(zombie >= 0 and pig == zombie + 1, "the zombie is {zombie} and its pig {pig}, not the next")
+    rig.server.install_plugins(host)
+    for _ in 0..3 {
+        rig.tick()
+    }
+    let kept = rig.server.mob_target(0, zombie)
+    var handles = List<u64>()
+    if let d = mut rig.server.driver {
+        for (target, _, handle) in d.host.mob_ai_claims() {
+            if target == "minecraft:zombie" { handles.push(handle.raw) }
+        }
+        notices.extend(d.host.take_notices())
+        d.host.shutdown()
+    }
+    rig.server.install_plugins(alone)
+    rig.tick()
+    let after = rig.server.mob_target(0, zombie)
+    var calls = 0u64
+    if let d = mut rig.server.driver {
+        for (target, _, handle) in d.host.mob_ai_claims() {
+            if target == "minecraft:zombie" { handles.push(handle.raw) }
+        }
+        for p in d.host.plugins {
+            if p.manifest.id == "rival" { calls = p.guard.calls }
+        }
+        notices.extend(d.host.take_notices())
+    }
+    stopped(mut rig)
+    assert(handles.len() == 2 and handles[0] == handles[1], "the keeper's and the rival's claims on the zombie: {handles}")
+    assert(kept == some(pig), "the keeper's zombie had {kept} as its target, not its pig {pig}")
+    assert(after == none and calls > 1, "the zombie kept {after} as its target under the new host, whose rival was called {calls} times")
+    var faults = faults_of(notices, "keeper")
+    faults.extend(faults_of(notices, "rival"))
+    assert(faults.is_empty(), "rehosted: faults: {faults}")
 }
 
 // A claim that begins on a split level reaches its horses' owners in other dimensions from its
@@ -1910,7 +2011,9 @@ fn exercise(root: String) {
     reach(v, dir.copy(), plugins.copy())
     pets(v, dir.copy(), plugins.copy())
     loyal(v, dir.copy(), plugins.copy())
-    handed(v, dir.copy(), plugins.copy())
+    handed(v, dir.copy(), plugins.copy(), "keepers", "mob_ai.act returned -1 (bad_argument)")
+    handed(v, dir.copy(), plugins.copy(), "starters", "tick_start returned -1 (bad_argument)")
+    rehosted(v, dir.copy(), plugins.copy())
     far_owner(v, dir.copy(), plugins.copy())
     // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so
     // the parent removes `dir` with the rest.

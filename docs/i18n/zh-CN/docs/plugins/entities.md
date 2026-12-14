@@ -56,11 +56,11 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | `entity_spawn(world, kind, at, nbt)` | 生成一个实体，与 `/summon` 相同，并返回该实体。`nbt` 是额外的实体 NBT，或为空。需要 `world_write`。 | `unsupported`。 |
 | `entity_remove(entity)` | 移除实体但不杀死它，因此它不会掉落任何东西。需要 `world_write`。 | `unsupported`。 |
 | `entity_teleport(entity, to)` | 将实体移动到某个 `Location`，如果目标位于另一个区域，则将实体移交给该区域。需要 `world_write`。 | `unsupported`。 |
-| `entity_set_velocity(entity, velocity)` | 设置运动，单位为格每游戏刻。需要 `world_write`。只能在生物 AI 提供者的 `act` 中对正在行动的生物使用，与它的其他命令一起生效。 | 其他情况下返回 `unsupported`。 |
-| `entity_damage(entity, amount, source, attacker)` | 按原版规则和任何战斗提供者对实体造成伤害，与 `/damage` 相同。`source` 是伤害类型，`attacker` 是生物或无。需要 `world_write`。只能在生物 AI 提供者的 `act` 中对正在行动的生物使用，在调用返回时生效，`attacker` 须是它所在区域的生物，或该生物自身。 | 数量小于 0 或不是有限数、`source` 不是伤害类型，或攻击者是玩家或有主人的被驯服动物或马时，返回 `bad_argument`；攻击者返回 `stale_handle` 或 `out_of_region`；其他情况下返回 `unsupported`。 |
-| `entity_heal(entity, amount)` | 治疗生物实体，最多恢复到其最大生命值。需要 `world_write`。只能在生物 AI 提供者的 `act` 中对正在行动的生物使用，在调用返回时生效。 | 数量小于 0 或不是有限数时返回 `bad_argument`；其他情况下返回 `unsupported`。 |
-| `entity_add_effect(entity, effect, duration, amplifier, flags)` | 给生物实体添加一个状态效果，持续 `duration` 游戏刻（-1 表示永久），与 `/effect give` 相同。`flags`：1 环境效果，2 显示粒子，4 显示图标。需要 `world_write`。只能在生物 AI 提供者的 `act` 中对正在行动的生物使用，在调用返回时生效。 | `effect` 不是状态效果、`duration` 为 0 或小于 -1、`amplifier` 不在 0 到 255 之间或 `flags` 含其他位时返回 `bad_argument`；其他情况下返回 `unsupported`。 |
-| `entity_remove_effect(entity, effect)` | 移除生物实体的一个状态效果。需要 `world_write`。只能在生物 AI 提供者的 `act` 中对正在行动的生物使用，在调用返回时生效。 | `effect` 不是状态效果时返回 `bad_argument`；其他情况下返回 `unsupported`。 |
+| `entity_set_velocity(entity, velocity)` | 设置运动，单位为格每游戏刻。需要 `world_write`。只能在生物 AI 提供者的 `act` 中对正在行动的生物使用，与它的其他命令一起生效。 | 在 `sense` 中返回 `wrong_phase`，对其他实体返回 `denied`，在生物 AI 调用之外返回 `unsupported`。 |
+| `entity_damage(entity, amount, source, attacker)` | 按原版规则和任何战斗提供者对实体造成伤害，与 `/damage` 相同。`source` 是伤害类型，`attacker` 是生物或无。需要 `world_write`。只能在生物 AI 提供者的 `act` 中对正在行动的生物使用，在调用返回时生效，`attacker` 须是它所在区域的生物，或该生物自身。 | 数量小于 0 或不是有限数、`source` 不是伤害类型，或攻击者是玩家或有主人的被驯服动物或马时，返回 `bad_argument`；攻击者返回 `stale_handle` 或 `out_of_region`；在 `sense` 中返回 `wrong_phase`，对其他实体返回 `denied`，在生物 AI 调用之外返回 `unsupported`。 |
+| `entity_heal(entity, amount)` | 治疗生物实体，最多恢复到其最大生命值。需要 `world_write`。只能在生物 AI 提供者的 `act` 中对正在行动的生物使用，在调用返回时生效。 | 数量小于 0 或不是有限数时返回 `bad_argument`；在 `sense` 中返回 `wrong_phase`，对其他实体返回 `denied`，在生物 AI 调用之外返回 `unsupported`。 |
+| `entity_add_effect(entity, effect, duration, amplifier, flags)` | 给生物实体添加一个状态效果，持续 `duration` 游戏刻（-1 表示永久），与 `/effect give` 相同。`flags`：1 环境效果，2 显示粒子，4 显示图标。需要 `world_write`。只能在生物 AI 提供者的 `act` 中对正在行动的生物使用，在调用返回时生效。 | `effect` 不是状态效果、`duration` 为 0 或小于 -1、`amplifier` 不在 0 到 255 之间或 `flags` 含其他位时返回 `bad_argument`；在 `sense` 中返回 `wrong_phase`，对其他实体返回 `denied`，在生物 AI 调用之外返回 `unsupported`。 |
+| `entity_remove_effect(entity, effect)` | 移除生物实体的一个状态效果。需要 `world_write`。只能在生物 AI 提供者的 `act` 中对正在行动的生物使用，在调用返回时生效。 | `effect` 不是状态效果时返回 `bad_argument`；在 `sense` 中返回 `wrong_phase`，对其他实体返回 `denied`，在生物 AI 调用之外返回 `unsupported`。 |
 | `entity_nbt_read(entity)` | 实体的 NBT，与 `/data get entity` 显示的相同。 | `unsupported`。 |
 | `entity_nbt_merge(entity, nbt)` | 将 NBT 合并到实体中，与 `/data merge entity` 相同。需要 `world_write`。 | `unsupported`。 |
 
