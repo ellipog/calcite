@@ -29,7 +29,7 @@ These [measurements](bench/README.md) are from an i9-13900K. The world generatio
 - **Memory:** the server holds 176 MiB idle, 791 MiB with one still view-32 player, and at most 1,365 MiB while that player flies at 25×.
 - **Light** is 1.4 to 1.6 times as fast as vanilla's engine on the rig's terrain workloads, with the same light to the nibble.
 
-Acta board: aaen-studios/calcite ([open](https://acta.aaenz.no/aaen-studios/calcite)). Calx has its own board, aaen-studios/clx ([open](https://acta.aaenz.no/aaen-studios/clx)). The phase gates live here.
+Task numbers in the docs and commits, such as CAL-163 for Calcite and CLX-580 for Calx, are internal. Report bugs and requests in [GitHub issues](https://github.com/ellipog/calcite/issues). The phase gates are in the [build plan](docs/PLAN.md).
 
 ## Download
 

@@ -43,7 +43,7 @@ Calcite 与原版存在差异的命令：
 
 - **`locate`**：在拥有目标的维度内全局查找距离最近的结构、生物群系或兴趣点（POI），而原版会在找到第一个结果时即停止（见 [locate structure](../../rig/differences/locate-nearest.md)、[locate biome](../../rig/differences/locate-biome-nearest.md)、[locate poi](../../rig/differences/locate-poi-anywhere.md)）。耗时较长的搜索会在完成后返回结果，不会卡住游戏刻。
 - **`jfr`**：由于 Calcite 不运行在 JVM 上，表现与未启用 Flight Recorder 的 JVM 一致，执行会报错（见 [jfr](../../rig/differences/no-flight-recorder.md)）。`perf` 与 `debug` 会记录 Calcite 自身支持的数据。
-- **`test`**：支持运行函数测试；基于方块的测试目前尚不支持，会按未实现的测试类型返回失败（见 [CAL-376](https://acta.aaenz.no/aaen-studios/calcite#CAL-376)）。
+- **`test`**：支持运行函数测试；基于方块的测试目前尚不支持，会按未实现的测试类型返回失败（见 CAL-376）。
 
 Calcite 额外提供的专用命令如下：
 
