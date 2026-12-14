@@ -310,6 +310,7 @@ pub struct EntityIoState {
     pub deferred_reads: usize = 0
     dirty_mem: bool = false
     last_was_write: bool = false
+    wal_failed_at: u64? = none
     began: Instant
     pub clock_override: u64? = none
 }
@@ -320,6 +321,52 @@ impl EntityIoState {
             return fixed
         }
         return unsafe { Instant.now() }.nanos_since(self.began)
+    }
+
+    fn wal_backoff(self) -> bool {
+        let failed_at = self.wal_failed_at else return false
+        if self.writes.len() >= WRITE_HARD_CAP {
+            return false
+        }
+        return self.now_ns() < failed_at + WRITE_COALESCE_NS
+    }
+
+    fn invalidate_journaled(mut self) {
+        for i in 0..self.writes.list.len() {
+            self.writes.list[i].journaled = false
+        }
+    }
+
+    // Consumes any contiguous leading `Ask.Write` items in FIFO order without crossing non-write
+    // ordering barriers (`Read`, `ReadBatch`, `ReadNow`, `Flush`, `Sync`, `Seal`, `Journal`,
+    // `Prune`, `Close`), so a multi-chunk entity move queued in one tick is never split across
+    // journal commits or region flushes.
+    fn ingest_queued_writes(mut self, asks: mut Receiver<Ask>) {
+        if self.closed {
+            return
+        }
+        while let front = self.deferred.pop_first() {
+            match front {
+                Ask.Write(pos, tag, tick) => self.writes.put(pos, tag, tick, self.now_ns()),
+                other => {
+                    self.deferred.push_first(other)
+                    return
+                },
+            }
+        }
+        loop {
+            if self.inbox.is_empty() {
+                self.drain_asks(mut asks)
+            }
+            let front = self.inbox.pop_first() else return
+            match front {
+                Ask.Write(pos, tag, tick) => self.writes.put(pos, tag, tick, self.now_ns()),
+                other => {
+                    self.inbox.push_first(other)
+                    return
+                },
+            }
+        }
     }
 
     pub fn drain_asks(mut self, asks: mut Receiver<Ask>) {
@@ -354,7 +401,7 @@ impl EntityIoState {
 
     pub fn writes_first(self) -> bool {
         let held = self.writes.len()
-        if held == 0 {
+        if held == 0 or self.wal_backoff() {
             return false
         }
         return entity_writes_first_due(self.read_waiting(), held, self.writes.waited(self.now_ns()))
@@ -362,10 +409,15 @@ impl EntityIoState {
 
     // Journals every unjournaled pending write across all regions as one atomic rescue-journal
     // batch before any region file is written, so an entity move split across regions recovers
-    // atomically and coalesced A-B-A overwrites preserve their latest logical tick.
-    fn journal_pending(mut self) {
-        let j = self.wal.take() else return
+    // atomically and coalesced A-B-A overwrites preserve their latest logical tick. Returns
+    // `false` if a configured rescue journal failed to commit (in which case all pending writes
+    // are invalidated for re-journaling while preserving coalescing metadata).
+    fn journal_pending(mut self) -> bool {
+        let j = self.wal.take() else return true
         var journal = j
+        if not journal.active() {
+            self.invalidate_journaled()
+        }
         var entries = List<(String, u64, List<u8>)>()
         var force = List<bool>()
         var most: u64 = 0
@@ -385,12 +437,20 @@ impl EntityIoState {
             entries.push((spatial_key(self.folder_key, pos), t, bytes))
             force.push(self.writes.list[i].coalesced)
         }
+        var durable = journal.active()
         if not entries.is_empty() {
             var logged = List<Entry>()
             journal.add(most, entries, mut logged, force)
-            for i in 0..self.writes.list.len() {
-                self.writes.list[i].journaled = true
-                self.writes.list[i].coalesced = false
+            durable = journal.active()
+            if durable {
+                for i in 0..self.writes.list.len() {
+                    self.writes.list[i].journaled = true
+                    self.writes.list[i].coalesced = false
+                }
+                self.wal_failed_at = none
+            } else {
+                self.invalidate_journaled()
+                self.wal_failed_at = some(self.now_ns())
             }
             if not logged.is_empty() {
                 var lines = List<Entry>()
@@ -400,10 +460,21 @@ impl EntityIoState {
             }
         }
         self.wal = some(journal)
+        return durable
     }
 
-    fn write_one_region(mut self) {
-        self.journal_pending()
+    fn write_one_region(mut self, asks: mut Receiver<Ask>) -> bool {
+        self.ingest_queued_writes(mut asks)
+        if not self.journal_pending() {
+            if self.writes.len() >= WRITE_HARD_CAP {
+                let batch = self.writes.take_all()
+                if not batch.is_empty() {
+                    self.flush_batch(batch)
+                }
+                return true
+            }
+            return false
+        }
         let overdue = match self.writes.waited(self.now_ns()) {
             some(w) => w >= WRITE_WAIT_NS,
             none => false,
@@ -412,10 +483,11 @@ impl EntityIoState {
         if not batch.is_empty() {
             self.flush_batch(batch)
         }
+        return true
     }
 
     fn write_all(mut self) {
-        self.journal_pending()
+        _ = self.journal_pending()
         let batch = self.writes.take_all()
         if not batch.is_empty() {
             self.flush_batch(batch)
@@ -527,10 +599,12 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
     if not s.sealed {
         s.drain_asks(mut asks)
         if s.writes_first() and (not s.read_waiting() or not s.last_was_write or s.writes.len() >= WRITE_HARD_CAP) {
-            s.write_one_region()
+            let flushed = s.write_one_region(mut asks)
             s.last_was_write = true
             s.dirty_mem = true
-            return true
+            if flushed {
+                return true
+            }
         }
     }
     var got: Ask? = none
@@ -545,23 +619,40 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
     }
     if got == none {
         if not s.sealed and not s.writes.is_empty() {
-            let waited = s.writes.waited(s.now_ns()) ?? 0
-            if s.writes.len() >= WRITE_BATCH or waited >= WRITE_COALESCE_NS {
-                s.write_one_region()
-                s.last_was_write = true
-                s.dirty_mem = true
-                return true
+            if let failed_at = s.wal_failed_at {
+                if s.writes.len() < WRITE_HARD_CAP and s.now_ns() < failed_at + WRITE_COALESCE_NS {
+                    if not wait_for_ask {
+                        return false
+                    }
+                    let rem = (failed_at + WRITE_COALESCE_NS) - s.now_ns()
+                    got = unsafe { asks.wait_for(rem) }
+                    if got == none {
+                        _ = s.write_one_region(mut asks)
+                        s.last_was_write = true
+                        s.dirty_mem = true
+                        return true
+                    }
+                }
             }
-            if not wait_for_ask {
-                return false
-            }
-            let rem = WRITE_COALESCE_NS - waited
-            got = unsafe { asks.wait_for(rem) }
             if got == none {
-                s.write_one_region()
-                s.last_was_write = true
-                s.dirty_mem = true
-                return true
+                let waited = s.writes.waited(s.now_ns()) ?? 0
+                if s.writes.len() >= WRITE_BATCH or waited >= WRITE_COALESCE_NS {
+                    let flushed = s.write_one_region(mut asks)
+                    s.last_was_write = true
+                    s.dirty_mem = true
+                    return flushed
+                }
+                if not wait_for_ask {
+                    return false
+                }
+                let rem = WRITE_COALESCE_NS - waited
+                got = unsafe { asks.wait_for(rem) }
+                if got == none {
+                    _ = s.write_one_region(mut asks)
+                    s.last_was_write = true
+                    s.dirty_mem = true
+                    return true
+                }
             }
         } else {
             if not wait_for_ask {
@@ -642,15 +733,15 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
         Ask.Write(pos, tag, tick) => {
             if not s.closed {
                 s.writes.put(pos, tag, tick, s.now_ns())
+                s.ingest_queued_writes(mut asks)
             }
         },
         Ask.Journal(setup, key) => {
             var logged = List<Entry>()
             s.wal = some(Journal.open(setup, String(), mut logged))
             s.folder_key = key
-            for i in 0..s.writes.list.len() {
-                s.writes.list[i].journaled = false
-            }
+            s.wal_failed_at = none
+            s.invalidate_journaled()
             if not logged.is_empty() {
                 s.done.send(EntityDone.Wrote(logged))
                 s.waker.wake()
@@ -661,6 +752,9 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 var journal = j
                 var logged = List<Entry>()
                 journal.prune(tick, mut logged)
+                if not journal.active() {
+                    s.invalidate_journaled()
+                }
                 s.wal = some(journal)
                 if not logged.is_empty() {
                     s.done.send(EntityDone.Wrote(logged))
