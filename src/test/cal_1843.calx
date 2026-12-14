@@ -19,6 +19,12 @@
 ///    - Asymmetric split-region pass (Player A locally capped at 70/70, Player B uncapped at 0/70):
 ///      skips spawning attempts near Player A without skipping eligible chunks near Player B,
 ///      preserving `inhabit(pos)`, thunder draws, and exact `SpawnState` / RNG parity.
+/// 5. Cross-category swamp surface slime regression (B1): when `MONSTER` is globally eligible yet
+///    locally capped (dropped from `active_spawning`) while `minecraft:slime` spawns via `AMBIENT`
+///    in a swamp, `SpawnPlace.slime_chances` must still be populated from original `spawning` so
+///    swamp surface slime spawning and RNG match the unhoisted path.
+/// 6. Independent differential verification (N3): compares `SpawnState` cap-mask queries against
+///    an independent per-player local mob count table across 400+ spawns over all 7 categories.
 module test.cal_1843
 
 import nbt.tag.{Tag}
@@ -29,8 +35,8 @@ import server.properties.{ServerProperties}
 import std.crypto.{RsaKey}
 import storage.world_gen.{WorldGenSettings}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, one_player, stopped}
-import world.entity_facts.{AMBIENT, CREATURE, MONSTER}
-import world.natural.{MobSettings, Mobs, SpawnCost, SpawnLevel, SpawnState, Spawner, StartAt, category_mask, filter_categories_by_mask}
+import world.entity_facts.{AMBIENT, AXOLOTLS, CREATURE, MONSTER, UNDERGROUND_WATER_CREATURE, WATER_AMBIENT, WATER_CREATURE}
+import world.natural.{MobSettings, Mobs, SpawnCost, SpawnLevel, SpawnState, Spawner, StartAt, category_mask, filter_categories_by_mask, max_per_chunk}
 import world.spawners.{SpawnerPlayer}
 import worldgen.providers.{IntProvider}
 
@@ -538,13 +544,216 @@ fn test_asymmetric_split_region_local_caps(v: Vanilla, rsa: RsaKey) {
     println("ok 5 asymmetric split-region local-cap filtering ({attempted}/{total} attempted, near_b={near_b_after})")
 }
 
+fn test_cross_category_swamp_slime_when_monster_locally_capped(v: Vanilla, rsa: RsaKey) {
+    // Regression test for B1: when MONSTER is globally eligible (in original `spawning`) yet
+    // locally capped across all players (filtered out of `active_spawning`), a datapack that
+    // places `minecraft:slime` in another still-eligible category (AMBIENT) in a swamp must still
+    // receive populated `SpawnPlace.slime_chances` and match the unhoisted path exactly.
+    var h = prepare_rig(v, rsa, String("cal_1843_h_slime"), false)
+    var r = prepare_rig(v, rsa, String("cal_1843_r_slime"), true)
+    let c2h = h.join(String("tester2"))
+    h.console(String("tp tester2 64 -60 0"))
+    h.accept_pending(c2h)
+    let c2r = r.join(String("tester2"))
+    r.console(String("tp tester2 64 -60 0"))
+    r.accept_pending(c2r)
+    for _ in 0..8 {
+        h.tick()
+        r.tick()
+    }
+    h.console(String("kill @e[type=!minecraft:player]"))
+    r.console(String("kill @e[type=!minecraft:player]"))
+    h.tick()
+    r.tick()
+    // Build stone spawn platforms at y=51,55,59,63,67 (air at y=52,56,60,64,68, all inside 51..69)
+    // and set those swamp quart layers to `minecraft:swamp`.
+    for y in [51, 55, 59, 63, 67] {
+        let fill_cmd = "fill -48 {y} -48 111 {y} 47 minecraft:stone"
+        let biome_cmd = "fillbiome -48 {y + 1} -48 111 {y + 1} 47 minecraft:swamp"
+        h.console(fill_cmd.copy())
+        r.console(fill_cmd)
+        h.console(biome_cmd.copy())
+        r.console(biome_cmd)
+    }
+    h.console(String("setblock 32 71 0 minecraft:stone"))
+    r.console(String("setblock 32 71 0 minecraft:stone"))
+    h.console(String("tp tester 0 68 0"))
+    r.console(String("tp tester 0 68 0"))
+    h.console(String("tp tester2 64 68 0"))
+    r.console(String("tp tester2 64 68 0"))
+    h.tick()
+    r.tick()
+    let zombie = h.server.entity_type_for_test("minecraft:zombie")
+    let slime = h.server.entity_type_for_test("minecraft:slime")
+    var settings = make_settings(some([Spawner { type_id: zombie, count: IntProvider.Constant(2), weight: 10 }]), none, List<SpawnCost>())
+    settings.lists[usize.wrap(AMBIENT)] = some([Spawner { type_id: slime, count: IntProvider.Constant(4), weight: 10 }])
+    h.server.set_mobs_for_test(0, settings.copy())
+    r.server.set_mobs_for_test(0, settings)
+    // Cap all water categories, leave AMBIENT uncapped (0/15), and locally cap MONSTER (70/70)
+    // for both overlapping players while keeping MONSTER globally eligible (chunks > 289).
+    summon_many_at(mut h, "minecraft:axolotl", 32, -60, 0, 10)
+    summon_many_at(mut r, "minecraft:axolotl", 32, -60, 0, 10)
+    summon_many_at(mut h, "minecraft:glow_squid", 32, -60, 0, 10)
+    summon_many_at(mut r, "minecraft:glow_squid", 32, -60, 0, 10)
+    summon_many_at(mut h, "minecraft:squid", 32, -60, 0, 10)
+    summon_many_at(mut r, "minecraft:squid", 32, -60, 0, 10)
+    summon_many_at(mut h, "minecraft:cod", 32, -60, 0, 40)
+    summon_many_at(mut r, "minecraft:cod", 32, -60, 0, 40)
+    summon_many_at(mut h, "minecraft:zombie", 32, 72, 0, 70)
+    summon_many_at(mut r, "minecraft:zombie", 32, 72, 0, 70)
+    enable_spawning(mut h)
+    enable_spawning(mut r)
+    var swamp_slimes = 0usize
+    for pass in 0..8 {
+        let seed = 184360i64 + i64(pass) * 97i64
+        h.server.set_game_time_for_test(0, 1)
+        r.server.set_game_time_for_test(0, 1)
+        h.server.set_level_random_for_test(0, seed)
+        r.server.set_level_random_for_test(0, seed)
+        h.server.tick_chunks_for_test(0)
+        r.server.tick_chunks_for_test(0)
+        let st = h.server.last_spawn_state_for_test()!
+        assert(st.can_spawn_global(MONSTER), "pass {pass}: MONSTER must remain globally eligible")
+        assert(not st.can_spawn_any_local(MONSTER), "pass {pass}: MONSTER must be locally capped across both players")
+        assert_pass_parity(mut h, mut r, 10, "cross-category swamp slime")
+        swamp_slimes = 0usize
+        for (_, _, _, y, _, _, _) in h.server.mob_rows_for_test(0) {
+            if y > 50.0 and y < 70.0 {
+                swamp_slimes += 1
+            }
+        }
+        if swamp_slimes > 0usize {
+            break
+        }
+    }
+    assert(swamp_slimes > 0usize, "expected >=1 swamp surface slime in 51..69 when MONSTER is locally capped and AMBIENT spawns slimes")
+    stopped(mut h)
+    stopped(mut r)
+    println("ok 6 cross-category swamp slime with locally capped MONSTER (swamp_slimes={swamp_slimes})")
+}
+
+fn direct_near(players: List<SpawnerPlayer>, far: i32, p: usize, cx: i32, cz: i32) -> bool {
+    if players[p].spectator or cx >= far or cz >= far {
+        return false
+    }
+    let dx = f64(cx * 16 + 8) - players[p].x
+    let dz = f64(cz * 16 + 8) - players[p].z
+    return dx * dx + dz * dz < 16384.0
+}
+
+fn test_differential_cap_masks_vs_direct_local_counts() {
+    // Independent differential oracle (N3): maintains direct per-player local mob counts without
+    // sharing any `SpawnState` cap-mask state and checks every mask, span, and category query
+    // across 7 spawning categories, overlapping/disjoint players, spectators, and boundary chunks.
+    let cats: List<i32> = [MONSTER, CREATURE, AMBIENT, AXOLOTLS, UNDERGROUND_WATER_CREATURE, WATER_CREATURE, WATER_AMBIENT]
+    let far = 14
+    var level = MockLevel { far: far }
+    let mobs = empty_mobs()
+    let players: List<SpawnerPlayer> = [
+        mock_player(8.0, 8.0, false),
+        mock_player(136.0, 8.0, false),
+        mock_player(8.0, 136.0, false),
+        mock_player(8.0, 8.0, true),
+        mock_player(264.0, 264.0, false),
+    ]
+    let np = players.len()
+    let nc = 8usize
+    var direct = List<i32>()
+    for _ in 0..np * nc {
+        direct.push(0)
+    }
+    var state = SpawnState.new(1156, players.copy())
+
+    let probe_chunks: List<(i32, i32)> = [
+        (-8, 0),
+        (-7, 0),
+        (0, 0),
+        (4, 0),
+        (4, 4),
+        (0, 8),
+        (8, 0),
+        (8, 8),
+        (13, 13),
+        (14, 0),
+        (16, 16),
+    ]
+
+    var rng = 184399u64
+    for step in 0..420 {
+        rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+        let cat = cats[usize.wrap((rng >> 32) % u64(cats.len()))]
+        rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+        let (cx, cz) = probe_chunks[usize.wrap((rng >> 32) % u64(probe_chunks.len()))]
+        let x = f64(cx * 16 + 3)
+        let z = f64(cz * 16 + 11)
+
+        if step % 3 == 0 {
+            state.count(mut level, mobs, cat, 1, x, 64.0, z)
+        } else {
+            state.after_spawn(mut level, mobs, cat, 1, x, 64.0, z)
+        }
+        for p in 0..np {
+            if direct_near(players, far, p, cx, cz) {
+                let slot = p * nc + usize.wrap(cat)
+                direct[slot] = direct[slot] + 1
+            }
+        }
+
+        // Compare global-local mask and filter_categories_by_mask against direct counts.
+        let got_mask = state.local_eligible_mask()
+        var want_cats = List<i32>()
+        for c in cats {
+            let cap = max_per_chunk(c)
+            var any_under = false
+            for p in 0..np {
+                if not players[p].spectator and direct[p * nc + usize.wrap(c)] < cap {
+                    any_under = true
+                    break
+                }
+            }
+            let bit = 1u32 << u32.wrap(c)
+            assert(state.can_spawn_any_local(c) == any_under, "step {step} cat {c}: can_spawn_any_local mismatch")
+            assert(((got_mask & bit) != 0u32) == any_under, "step {step} cat {c}: local_eligible_mask bit mismatch")
+            if any_under {
+                want_cats.push(c)
+            }
+        }
+        assert(filter_categories_by_mask(cats, got_mask) == want_cats, "step {step}: filter_categories_by_mask mismatch")
+
+        // Compare per-chunk span mask and can_spawn_local across every probe chunk.
+        if step % 7 == 0 or step == 419 {
+            for (qx, qz) in probe_chunks {
+                let (s, e) = state.local_span_for_chunk(mut level, qx, qz)
+                let span_mask = state.local_eligible_mask_for_span(s, e)
+                for c in cats {
+                    let cap = max_per_chunk(c)
+                    var chunk_under = false
+                    for p in 0..np {
+                        if direct_near(players, far, p, qx, qz) and direct[p * nc + usize.wrap(c)] < cap {
+                            chunk_under = true
+                            break
+                        }
+                    }
+                    let bit = 1u32 << u32.wrap(c)
+                    assert(((span_mask & bit) != 0u32) == chunk_under, "step {step} chunk ({qx},{qz}) cat {c}: span mask mismatch")
+                    assert(state.can_spawn_local(mut level, c, qx, qz) == chunk_under, "step {step} chunk ({qx},{qz}) cat {c}: can_spawn_local mismatch")
+                }
+            }
+        }
+    }
+    assert(state.local_counts_for_test() == direct, "direct per-player local counts must match SpawnState.local exactly")
+    println("ok 7 independent differential cap-mask oracle vs direct per-player counts (420 steps, 7 categories)")
+}
+
 pub fn main() {
     test_spawn_state_local_cap_masks()
+    test_differential_cap_masks_vs_direct_local_counts()
     test_non_entity_ticking_chunks_preserve_inhabit_and_thunder(RsaKey.generate(1024))
     let v = load_spawning_vanilla(4, 4)
     let rsa = RsaKey.generate(1024)
     test_world_border_filtering_preserves_inhabit_and_thunder(v, rsa)
     test_local_cap_exhaustion_mid_pass_and_pre_loop(v, rsa)
     test_asymmetric_split_region_local_caps(v, rsa)
+    test_cross_category_swamp_slime_when_monster_locally_capped(v, rsa)
     println("ok")
 }
