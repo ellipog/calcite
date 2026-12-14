@@ -4,10 +4,22 @@
 /// it's flushed.
 ///
 /// - `light_held`: a server whose light holds a chunk changed in play across a full save and the
-///   journal's batches after it, then hands it on; at a second full save the journal lets go of
-///   the chunk's record, and the process ends there, as a crash would end it. Recovery through
-///   the store finds the chunk with its change: the journal asked the chunk thread only once it
-///   had the chunk, so the instance had flushed it.
+///   journal's batches after it, then hands it on; once the threads have answered about the full
+///   save, a second lets go of the chunk's record, and the process ends there, as a crash would
+///   end it. Recovery through the store finds the chunk with its change: the journal asked the
+///   chunk thread only once it had the chunk, so the instance had flushed it.
+/// - `kept_across`: a server whose Overworld chunk thread stalls, as one on a disk that's stopped
+///   answering, across a full save, the batch that asks the threads about it, a second full save,
+///   which finds their answers not in and keeps them, and the batches after it, which ask nothing
+///   more. The thread let go on, the answers come in, and a third full save, with no tick
+///   between, lets go of the chunk's record on them; the process ends there. Recovery through
+///   the store finds the chunk (CAL-2100).
+/// - `stood`: the same stall across a full save and the batch that asks about it, then the game
+///   frozen with its time at that save's tick, as a game frozen in the tick of an autosave whose
+///   batch asked stands. A second full save drops the answers, which wait for a tick it doesn't
+///   reach, lets go of nothing, and has this save's asked; the thread let go on, those come in,
+///   and a third full save lets go of the chunk's record; the process ends there. Recovery
+///   through the store finds the chunk (CAL-2100).
 module test.cal_1975
 
 import server.log.{Entry}
@@ -24,9 +36,6 @@ import test.support.hostile.{Rig}
 // The seconds a wait on another thread may take before the test names what it waited for and
 // fails, so a loaded machine fails with that line rather than a wrong answer.
 const WAIT_SECS: f64 = 120.0
-
-// The full saves the child tries before it gives up on the journal letting go of the chunk.
-const SAVES: i32 = 3
 
 // The block placed last, which the full save with light held saves.
 const LAST: str = "minecraft:emerald_block"
@@ -97,12 +106,46 @@ fn tick_till_handed(rig: mut Rig, case: String, than: usize, what: str) {
     }
 }
 
-// A tick while light's held: `Rig.tick` waits for light's steps to be taken in, which they
-// aren't till it's let go.
-fn tick_held(rig: mut Rig) {
+// A tick that waits on no other thread, for while light or a chunk thread is held: `Rig.tick`
+// waits for light's steps to be taken in, which they aren't till light's let go.
+fn tick_unwaited(rig: mut Rig) {
     rig.now += 50000000
     rig.server.tick(rig.now)
     rig.wait_step()
+}
+
+// The threads' answers about the full save the journal's batches last asked about, with that
+// save's tick, and how many aren't in: none where none wait.
+fn unanswered(rig: mut Rig) -> (u64, usize)? {
+    return rig.server.journal_probes_left()
+}
+
+// Ticks, waiting on no other thread, till a batch has asked the threads about a full save: that
+// save's tick, and how many haven't answered.
+fn tick_till_asked(rig: mut Rig) -> (u64, usize) {
+    let start = unsafe { Instant.now() }
+    loop {
+        if let (at, left) = unanswered(mut rig) {
+            return (at, left)
+        }
+        check(secs_since(start) < WAIT_SECS, "no batch asked the threads about the full save within {WAIT_SECS} s")
+        tick_unwaited(mut rig)
+    }
+}
+
+// Waits, without a tick, till the threads have answered about the full save of tick `asked`, the
+// answers still waiting for a full save to take them.
+fn answers_in(rig: mut Rig, asked: u64, what: str) {
+    let start = unsafe { Instant.now() }
+    loop {
+        let (at, left) = unanswered(mut rig) ?? panic("cal_1975: the answers about tick {asked} went before a full save took them {what}")
+        check(at == asked, "the answers about tick {asked} were put over by those about tick {at} {what}")
+        if left == 0 {
+            return
+        }
+        check(secs_since(start) < WAIT_SECS, "the threads didn't answer about tick {asked} within {WAIT_SECS} s {what}: {left} not in")
+        rig.wait_step()
+    }
 }
 
 // Whether `bytes` hold `text`'s bytes in a run.
@@ -136,7 +179,7 @@ fn journal_chunk_holds(rescue: String, text: str) -> bool {
 }
 
 // The server of `light_held`, in the child.
-fn serve_child(case: String) {
+fn serve_light_held(case: String) {
     let (started, owners) = journaled_server(case.copy(), false)
     var rig = started
     let rescue = "{case}/rescue"
@@ -164,7 +207,7 @@ fn serve_child(case: String) {
     rig.server.stall_light_for_test(true)
     rig.server.save_everything()
     for _ in 0..12 {
-        tick_held(mut rig)
+        tick_unwaited(mut rig)
     }
     check(handed(case.copy()) == before, "the instance was handed the chunk while light held it: it was told {calls_in(case.copy())}")
     rig.server.stall_light_for_test(false)
@@ -178,23 +221,95 @@ fn serve_child(case: String) {
         rig.wait_step()
     }
     rig.tick_n(2)
-    // A full save lets go of the chunk's record where the chunk thread answered it had written
-    // the save before, on the saver's thread. No tick: a batch would ask about this save, and the
-    // flush would hide a chunk the instance was handed after the answer.
-    var let_go = false
-    for _ in 0..SAVES {
-        rig.server.save_everything()
-        let saved = unsafe { Instant.now() }
-        while journal_holds(rescue.copy(), key.copy()) and secs_since(saved) < WAIT_SECS {
-            rig.wait_step()
-        }
-        if not journal_holds(rescue.copy(), key.copy()) {
-            let_go = true
-            break
-        }
-        rig.tick_n(12)
+    // A full save lets go of the chunk's record where the threads answered they had written the
+    // save before, on the saver's thread, once nothing's away. Their answers waited for first, as
+    // one that comes before they're in keeps them for the next (CAL-2100). No tick: a batch would
+    // ask about this save, and the flush would hide a chunk the instance was handed after the
+    // answer.
+    let (asked, _) = tick_till_asked(mut rig)
+    answers_in(mut rig, asked, "after light went on")
+    rig.server.save_everything()
+    saves_taken(mut rig)
+    check(not journal_holds(rescue.copy(), key.copy()), "the full save after the answers about tick {asked} were in didn't let go of the chunk: the journal holds {journal_keys(rescue.copy())}")
+    _ = owners
+    exit(KILLED)
+}
+
+// The server of `kept_across`, in the child.
+fn serve_kept(case: String) {
+    let (started, owners) = journaled_server(case.copy(), false)
+    var rig = started
+    let rescue = "{case}/rescue"
+    let key = spatial_key(String(REGION), origin())
+    // The Overworld's chunk thread stalled across a full save and the batches till one asks about
+    // it: the chunk thread can't answer, as its answer waits on that thread.
+    let stall = rig.server.stall_chunk_io_for_test(0) ?? panic("cal_1975: the Overworld's chunk thread can't be stalled")
+    rig.server.save_everything()
+    let (asked, stalled) = tick_till_asked(mut rig)
+    check(stalled > 0, "the threads answered about the full save of tick {asked} with the Overworld's chunk thread stalled")
+    // A full save before the answers are in keeps them, no tick after the batch that asked, and
+    // the batches after it ask nothing more till a full save's taken them.
+    rig.server.save_everything()
+    match unanswered(mut rig) {
+        some((at, left)) => check(at == asked and left > 0, "the full save before the answers about tick {asked} were in kept those about tick {at}, {left} not in"),
+        none => panic("cal_1975: the full save before the answers about tick {asked} were in dropped them"),
     }
-    check(let_go, "the journal held the chunk through {SAVES} full saves, {WAIT_SECS} s each: it holds {journal_keys(rescue.copy())}")
+    for _ in 0..12 {
+        tick_unwaited(mut rig)
+    }
+    match unanswered(mut rig) {
+        some((at, left)) => check(at == asked and left > 0, "the batches after the full save that kept the answers about tick {asked} put those about tick {at} over them, {left} not in"),
+        none => panic("cal_1975: the batches after the full save that kept the answers about tick {asked} dropped them"),
+    }
+    // The chunk thread let go on, and its answers in, waited for with no tick.
+    var release = stall
+    release.send(true)
+    answers_in(mut rig, asked, "after the chunk thread went on")
+    // The next full save lets go of the chunk's record on them, once nothing's away.
+    rig.server.save_everything()
+    saves_taken(mut rig)
+    check(not journal_holds(rescue.copy(), key.copy()), "the full save after the answers about tick {asked} were in didn't let go of the chunk: the journal holds {journal_keys(rescue.copy())}")
+    check(unanswered(mut rig) == none, "the full save that let go of the chunk left the answers about tick {asked} waiting")
+    _ = owners
+    exit(KILLED)
+}
+
+// The server of `stood`, in the child.
+fn serve_stood(case: String) {
+    let (started, owners) = journaled_server(case.copy(), false)
+    var rig = started
+    let rescue = "{case}/rescue"
+    let key = spatial_key(String(REGION), origin())
+    // Two ticks first, so the chunk's record in the journal is of a tick before the full save's,
+    // which a full save with the game's time standing at its tick lets go of.
+    rig.tick_n(2)
+    let stall = rig.server.stall_chunk_io_for_test(0) ?? panic("cal_1975: the Overworld's chunk thread can't be stalled")
+    rig.server.save_everything()
+    let (asked, stalled) = tick_till_asked(mut rig)
+    check(stalled > 0, "stood: the threads answered about the full save of tick {asked} with the Overworld's chunk thread stalled")
+    // The game frozen, its time at the full save's tick, as a game frozen in the tick of an
+    // autosave whose batch asked the threads about it stands: what the chunk thread was asked to
+    // wait for is past any tick the game reaches.
+    rig.console(String("tick freeze"))
+    for d in 0usize..3 {
+        rig.server.set_game_time_for_test(d, i64.wrap(asked))
+    }
+    // A full save then drops the answers, as what it hands the threads is of that tick but after
+    // them, and has its own asked.
+    rig.server.save_everything()
+    check(unanswered(mut rig) == none, "the full save with the game's time standing at tick {asked} kept the answers about it, which wait for a tick it doesn't reach")
+    // And lets go of nothing, with them not in: the chunk's record stays, once nothing's away.
+    saves_taken(mut rig)
+    check(journal_holds(rescue.copy(), key.copy()), "the full save with the game's time standing at tick {asked} let go of the chunk with the answers about it not in: the journal holds {journal_keys(rescue.copy())}")
+    var release = stall
+    release.send(true)
+    let (again, _) = tick_till_asked(mut rig)
+    check(again == asked, "the batches after the full save of tick {asked}, the game frozen there, asked about tick {again}")
+    answers_in(mut rig, asked, "with the game frozen")
+    // The next full save lets go of the chunk's record on them, the game still frozen.
+    rig.server.save_everything()
+    saves_taken(mut rig)
+    check(not journal_holds(rescue.copy(), key.copy()), "the full save after the answers about tick {asked} were in, the game frozen there, didn't let go of the chunk: the journal holds {journal_keys(rescue.copy())}")
     _ = owners
     exit(KILLED)
 }
@@ -210,13 +325,43 @@ fn light_held(dir: String) {
     check(holds_text(read(file)!, LAST), "the chunk in the store is from before its last block was placed: the instance was told {calls_in(case.copy())}")
 }
 
+fn kept_across(dir: String) {
+    let case = "{dir}/kept-across"
+    make_dir_all(case.copy())!
+    let out = Command.new(current_exe()).arg("cal_1975").env("CAL_1975_CHILD", case.copy()).output()!
+    check(out.status.code == some(i32(KILLED)), "kept across: the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
+    recover_case(case.copy(), String("cal_1975: kept across"))
+    let file = file_in("{case}/store", RecordKind.Chunk, origin())
+    check(is_file(file.copy()), "kept across: the chunk the journal let go of is lost: the instance was told {calls_in(case.copy())}")
+    check(holds_text(read(file)!, "minecraft:gold_block"), "kept across: the chunk in the store is from before its block was placed: the instance was told {calls_in(case.copy())}")
+}
+
+fn stood(dir: String) {
+    let case = "{dir}/stood"
+    make_dir_all(case.copy())!
+    let out = Command.new(current_exe()).arg("cal_1975").env("CAL_1975_CHILD", case.copy()).output()!
+    check(out.status.code == some(i32(KILLED)), "stood: the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
+    recover_case(case.copy(), String("cal_1975: stood"))
+    let file = file_in("{case}/store", RecordKind.Chunk, origin())
+    check(is_file(file.copy()), "stood: the chunk the journal let go of is lost: the instance was told {calls_in(case.copy())}")
+    check(holds_text(read(file)!, "minecraft:gold_block"), "stood: the chunk in the store is from before its block was placed: the instance was told {calls_in(case.copy())}")
+}
+
 pub fn main() {
     if let case = variable("CAL_1975_CHILD") {
-        serve_child(case)
+        if case.ends_with("/kept-across") {
+            serve_kept(case)
+        } else if case.ends_with("/stood") {
+            serve_stood(case)
+        } else {
+            serve_light_held(case)
+        }
         return
     }
     let dir = temp_dir()!
     light_held(dir.copy())
+    kept_across(dir.copy())
+    stood(dir.copy())
     remove_dir_all(dir)!
     println("ok")
 }

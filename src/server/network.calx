@@ -9975,6 +9975,11 @@ impl Network {
         if self.journal_probe_due == none {
             return none
         }
+        // Answers a full save kept, not all in when it came, are taken by the next before this
+        // save's are asked: one set waits at a time (CAL-2100).
+        if let (_, _) = self.journal_probes {
+            return none
+        }
         for d in self.all_levels() {
             if not self.levels[d].journal_saves_lit() {
                 return none
@@ -10164,7 +10169,46 @@ impl Network {
         // The chunks' records of the full save before let go of, where the chunk and entity
         // threads have said they've written it, and no level is kept from saving (CAL-1040).
         if let held = self.journal_probes.take() {
-            let (asked, probes) = held
+            let (asked, waiting) = held
+            // Each answer read, and put back to be read again where they're kept.
+            var probes = List<Receiver<bool>>()
+            var missing = false
+            var refused = false
+            var unread = waiting
+            while let p = unread.pop() {
+                var r = p
+                match r.next() {
+                    none => {
+                        missing = true
+                        probes.push(r)
+                    },
+                    some(said) => {
+                        if not said {
+                            refused = true
+                        }
+                        let again = Receiver<bool>()
+                        var to = again.sender()
+                        to.send(said)
+                        probes.push(again)
+                    },
+                }
+            }
+            // Answers not all in yet, and none that it couldn't, are kept for the next full save,
+            // which lets go of what they cover, rather than dropped for this save's to be asked:
+            // each answers only once the batch it was asked at is on the disk (CAL-1761), and
+            // full saves closer together than that would each drop the last's, and the journal
+            // would hold its chunks' records for as long as they came so (CAL-2100). Only once
+            // the game's time has gone on past `asked`: at a save while it stands there, what
+            // this save hands the threads is of that tick but after them, which the full save
+            // that took them would let go of, and one asked at that tick waits for the next,
+            // which a frozen game doesn't reach. Those are dropped and this save's asked, as
+            // before.
+            if missing and not refused and u64.wrap(self.world.game_time) > asked {
+                self.journal_probes = some((asked, probes))
+                self.saving = some(saving)
+                self.journal_probe_due_at_save()
+                return
+            }
             // What the threads' answers cover: each write handed them before they were asked, at
             // the end of the tick `asked`, which is each of that tick and before, as a write is
             // stamped with the tick it's handed on, unless the game's time stood at that tick on
@@ -10174,16 +10218,9 @@ impl Network {
             let still = self.journal_probes_stood or u64.wrap(self.world.game_time) <= asked
             self.journal_probes_stood = false
             let at = if still and asked > 0 { asked - 1 } else { asked }
-            var all = not still or asked > 0
-            var waiting = probes
-            // One that answered it couldn't make them durable, an instance whose flush failed,
-            // keeps the journal as one that hasn't answered does (CAL-1877).
-            while let p = waiting.pop() {
-                var r = p
-                if r.next() != some(true) {
-                    all = false
-                }
-            }
+            // One that answered it couldn't make them durable, an instance whose flush failed, or
+            // hasn't answered, keeps the journal, and this save's are asked about (CAL-1877).
+            var all = (not still or asked > 0) and not refused and not missing
             for d in self.all_levels() {
                 if self.levels[d].no_save {
                     all = false
@@ -10203,9 +10240,13 @@ impl Network {
             }
         }
         self.saving = some(saving)
-        // This save's chunks asked about once light's handed them on, `journal_probe_ready`; one
-        // before it whose light hasn't yet keeps its place, so each is asked about in turn however
-        // far behind light runs (CAL-1975).
+        self.journal_probe_due_at_save()
+    }
+
+    // This save's chunks asked about once light's handed them on, `journal_probe_ready`, and once
+    // no answers kept from before wait; one before it whose light hasn't yet keeps its place, so
+    // each is asked about in turn however far behind light runs (CAL-1975).
+    fn journal_probe_due_at_save(mut self) {
         if self.journal_probe_due == none {
             self.journal_probe_due = some(u64.wrap(self.world.game_time))
             for d in self.all_levels() {
@@ -91328,10 +91369,14 @@ impl Network {
                 }
             },
             Parsed.Clone(from_dim, begin, end, to_dim, destination, strict, taking, how) => {
+                // Each command that sets blocks lends the random sequences to the level it sets
+                // them in, and they go back where they were after it (CAL-2099).
+                let previous = self.sequences_at
                 match self.clone_command(source, from_dim, begin, end, to_dim, destination, strict, taking, how) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.FillBiome(from, to, biome, filter) => {
                 match self.fillbiome_command(source, from, to, biome, filter) {
@@ -91447,28 +91492,36 @@ impl Network {
                 }
             },
             Parsed.PlaceTemplate(id, at, rotation, mirror, integrity, seed, strict) => {
+                let previous = self.sequences_at
                 match self.place_template_command(source, id, at, rotation, mirror, integrity, seed, strict) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.PlaceJigsaw(pool, target, depth, at) => {
+                let previous = self.sequences_at
                 match self.place_jigsaw_command(source, pool, target, depth, at) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.PlaceStructure(structure, at) => {
+                let previous = self.sequences_at
                 match self.place_structure_command(source, structure, at) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.PlaceFeature(feature, at) => {
+                let previous = self.sequences_at
                 match self.place_feature_command(source, feature, at) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.SetBlock(at, block, mode) => {
                 let previous = self.sequences_at
@@ -91476,9 +91529,7 @@ impl Network {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
-                if mode == "destroy" {
-                    self.restore_sequences(previous)
-                }
+                self.restore_sequences(previous)
             },
             Parsed.Fill(from, to, block, mode, filter) => {
                 let previous = self.sequences_at
@@ -91486,9 +91537,7 @@ impl Network {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
-                if mode == "destroy" {
-                    self.restore_sequences(previous)
-                }
+                self.restore_sequences(previous)
             },
             Parsed.Give(targets, item, count) => {
                 match self.give_command(source, targets, item, count) {
@@ -98184,6 +98233,9 @@ impl Network {
         }
         let flags = if strict { 2 | 816 } else { 2 }
         if how == CLONE_MOVE {
+            // The random sequences in each level as its blocks are set, for what a cleared or
+            // replaced block leaves without support to drop (CAL-2099).
+            self.sequences_to(fd)
             let lent_src = self.maps_acquire(fd)
             for (x, y, z) in clear {
                 _ = self.levels[fd].set_block_limited(x, y, z, barrier, flags | 816, UPDATE_LIMIT)
@@ -98199,6 +98251,11 @@ impl Network {
                 self.renavigate(fd)
             }
             self.maps_release(fd, lent_src)
+            // Into another level: what the cleared blocks dropped there is in the world now, as
+            // vanilla adds it, not once the destination's block updates send their own (CAL-2099).
+            if fd != td {
+                self.heard_now(fd)
+            }
         }
         var all = solid
         for b in with_entities {
@@ -98207,6 +98264,7 @@ impl Network {
         for b in others {
             all.push(b.copy())
         }
+        self.sequences_to(td)
         let lent_dst = self.maps_acquire(td)
         var i = all.len()
         while i > 0 {
@@ -105906,6 +105964,8 @@ impl Network {
         var lines = List<Entry>()
         var placed = false
         var unread: String? = none
+        // The random sequences, for what the placed blocks leave without support to drop (CAL-2099).
+        self.sequences_to(d)
         match self.levels[d].place_feature(json, x, y, z, mut lines) {
             ok(p) => placed = p,
             err(why) => unread = some(typed_maps(why, feature)),
@@ -105982,6 +106042,8 @@ impl Network {
         if not self.read_area_now(d, bounds.min_x, bounds.min_z, bounds.max_x, bounds.max_z) {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
         }
+        // The random sequences, for what the placed blocks leave without support to drop (CAL-2099).
+        self.sequences_to(d)
         let placed = self.levels[d].place_template(tp, x, y, z, bounds, mut lines)
         for e in lines {
             self.logs.push(e.copy())
@@ -106026,6 +106088,8 @@ impl Network {
         var jp = JigsawPlacement { pool: pool.to_string(), target: target.to_string(), max_depth: depth }
         var lines = List<Entry>()
         self.ready_placing(d)
+        // The random sequences, for what the placed blocks leave without support to drop (CAL-2099).
+        self.sequences_to(d)
         let made = self.levels[d].placed(GenPlacement.Jigsaw(jp.copy()), x, y, z, x >> 4, z >> 4, 1, mut lines)
         // A pool that isn't there, then the place given, are the arguments', so they fail before
         // anything generating logged (CAL-874).
@@ -106143,6 +106207,8 @@ impl Network {
         var sp = StructurePlacement { id: id.to_string() }
         var lines = List<Entry>()
         self.ready_placing(d)
+        // The random sequences, for what the placed blocks leave without support to drop (CAL-2099).
+        self.sequences_to(d)
         let made = self.levels[d].placed(GenPlacement.Structure(sp.copy()), x, y, z, x >> 4, z >> 4, 1, mut lines)
         // A structure that isn't there, then the place given, are the arguments', so they fail
         // before anything generating logged (CAL-874).
@@ -106212,8 +106278,11 @@ impl Network {
         var needed = true
         self.refresh_entity_place(d)
         let lent_maps = self.maps_acquire(d)
+        // The random sequences, which what breaks draws its drops from: the block there broken
+        // with `destroy`, and in every mode a neighbour that the new block's shape or neighbour
+        // updates leave without support, as a wall lever whose block is replaced (CAL-2099).
+        self.sequences_to(d)
         if mode == "destroy" {
-            self.sequences_to(d)
             // A block there broken, `destroyBlock`, whose `setBlock` updates its neighbours,
             // their chunks loaded (CAL-750).
             if not f.is_air(here) {
@@ -107220,14 +107289,14 @@ impl Network {
         let Env { facts: f, .. } = shared.value
         let strict = mode == "strict"
         let flags = if strict { 2 | 816 } else { 2 | 256 }
+        // The random sequences, which what breaks draws its drops from: each block broken with
+        // `destroy`, and in every mode a neighbour the new blocks leave without support (CAL-2099).
+        self.sequences_to(d)
         if self.fill_unoptimized_for_test or self.levels[d].exp_cache_active() {
             let core = BlockInput { state: f.ids.air_state, given: [], nbt: none }
             var count = 0
             var updates = List<(i32, i32, i32, u32)>()
             let lent_maps = self.maps_acquire(d)
-            if mode == "destroy" {
-                self.sequences_to(d)
-            }
             for z in min_z..max_z + 1 {
                 for y in min_y..max_y + 1 {
                     for x in min_x..max_x + 1 {
@@ -107304,9 +107373,6 @@ impl Network {
         var count = 0
         var updates = List<(i32, i32, i32, u32)>()
         let lent_maps = self.maps_acquire(d)
-        if is_destroy {
-            self.sequences_to(d)
-        }
         var known_full = OpenHashSet<i64>()
         var row = FillRow {}
         var nav_spheres = self.nav_spheres(d)
