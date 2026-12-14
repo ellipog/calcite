@@ -23814,6 +23814,25 @@ impl CollisionBlocks for Level {
         return not self.motions.is_empty()
     }
 
+    // Every read `swept_state` and `swept_edge` make of the box asks the one chunk's cache
+    // entry, which asking again leaves as it is, then reads air.
+    fn swept_air(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        if not self.box_air(x0, y0, z0, x1, y1, z1) {
+            return false
+        }
+        return self.peek_block_chunk(x0, z0)
+    }
+
+    // Every read `collision_state` makes of the box asks the one chunk's cache entry, which
+    // asking again leaves as it is, then reads air.
+    fn read_air(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        if not self.box_air(x0, y0, z0, x1, y1, z1) {
+            return false
+        }
+        self.read_block_chunk(x0, y0, z0)
+        return true
+    }
+
     // The world border as its tick has it, `getWorldBorder`.
     fn collision_border(self) -> (f64, f64, f64, f64)? {
         return some((self.place.border_min_x, self.place.border_min_z, self.place.border_max_x, self.place.border_max_z))
@@ -23974,6 +23993,26 @@ impl Level {
         }
     }
 
+    // Whether the blocks from x0, y0, z0 to x1, y1, z1 are all air in one chunk loaded full,
+    // in the world's height, read as `state_here` reads them.
+    fn box_air(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        if self.region != none or self.post_center != none or self.terrain != none {
+            return false
+        }
+        if (x0 >> 4) != (x1 >> 4) or (z0 >> 4) != (z1 >> 4) {
+            return false
+        }
+        let world_min_y = self.min_section * 16
+        if y0 < world_min_y or y1 >= world_min_y + self.sections * 16 {
+            return false
+        }
+        let pos = ChunkPos { x: x0 >> 4, z: z0 >> 4 }
+        if not self.full(pos) or not self.columns.air_rows(pos.pack(), y0 - world_min_y, y1 - world_min_y) {
+            return false
+        }
+        return true
+    }
+
     /// The block at x, y, z where its chunk is full, or in the region a placement reads, as the
     /// chunk holds it, with nothing asked of the chunk cache (CAL-525).
     pub fn state_here(self, x: i32, y: i32, z: i32) -> u32? {
@@ -24074,6 +24113,18 @@ impl Level {
     }
 }
 
+fn chunk_air_rows(chunk: Chunk, y0: i32, y1: i32) -> bool {
+    for sec in (y0 >> 4)..=(y1 >> 4) {
+        let lo = if (y0 >> 4) == sec { y0 & 15 } else { 0 }
+        let hi = if (y1 >> 4) == sec { y1 & 15 } else { 15 }
+        let want = ((1u32 << u32.wrap(hi - lo + 1)) - 1u32) << u32.wrap(lo)
+        if (u32(chunk.section_y_mask(usize.wrap(sec))) & want) != 0u32 {
+            return false
+        }
+    }
+    return true
+}
+
 // Pushes the blocks from `x0` to `x1` of the row at `y`, `z` of `chunk`, each a little-endian
 // `u32` (CAL-1832).
 fn push_chunk_row(chunk: Chunk, x0: i32, x1: i32, y: i32, z: i32, out: mut List<u8>) {
@@ -24108,6 +24159,28 @@ fn flat_terrain(columns: TerrainColumns, pos: ChunkPos) -> bool {
 }
 
 impl Columns {
+    // Whether the rows from `y0` to `y1`, from the bottom of the world, of the chunk at `k` are
+    // all air, as its sections' masks of rows that may hold a block tell; false where its
+    // blocks aren't here.
+    fn air_rows(self, k: i64, y0: i32, y1: i32) -> bool {
+        if not self.live_chunks.is_empty() {
+            if let idx = self.live_idx.get(k) {
+                return chunk_air_rows(self.live_chunks[idx], y0, y1)
+            }
+        }
+        let slot_body = self.slots.find(k) else return false
+        match slot_body {
+            Body.Saved(s) => return chunk_air_rows(s.chunk.value, y0, y1),
+            Body.Flat => {
+                if let f = self.flat {
+                    return chunk_air_rows(f.chunk, y0, y1)
+                }
+            },
+            Body.Loading => {},
+        }
+        return false
+    }
+
     // As `state`, for the blocks from `x0` to `x1` of the row at `y`, `z` of the chunk at `k`,
     // found once, each pushed as a little-endian `u32`: false, pushing none, where its blocks
     // aren't here (CAL-1832). It skips `state`'s random tick cache, which reads the same chunk's
@@ -26179,7 +26252,7 @@ impl Level {
         if all_air {
             pending.place_count = self.exp_cache.unique_count
             if pending.place_count > 0 {
-                let cmask = self.exp_cache.l1_full_cmask
+                let cmask = self.exp_cache.l1_full_cmask & self.exp_air_place_cmask()
                 var ck_n: usize = 0
                 for lci in 0usize..4 {
                     if (cmask & (1u32 << u32.wrap(lci))) != 0u32 {
@@ -26225,6 +26298,94 @@ impl Level {
         return pending
     }
 
+    // Which of the L1 cube's chunks, by `lci`, hold a place of the all-air explosion just
+    // traced: from its cells, or from its bits where it kept no cells.
+    fn exp_air_place_cmask(self) -> u32 {
+        let min_x = self.exp_cache.l1_min_x
+        let min_z = self.exp_cache.l1_min_z
+        let cx0 = self.exp_cache.l1_cx0
+        let cz0 = self.exp_cache.l1_cz0
+        var mask: u32 = 0u32
+        if self.exp_cache.air_replay_seed != none {
+            var x_lo: u64 = 0u64
+            for lx in 0..16 {
+                if ((min_x + lx) >> 4) == cx0 {
+                    x_lo = x_lo | (1u64 << u64.wrap(lx))
+                }
+            }
+            let x_hi = 0xFFFFu64 & ~x_lo
+            unsafe {
+                let ab_p = self.exp_cache.air_bits.as_ptr()
+                for wi in 0usize..64 {
+                    let w = ab_p.add(wi).read()
+                    if w == 0u64 {
+                        continue
+                    }
+                    for q in 0usize..4 {
+                        let row = (w >> u64(q << 4)) & 0xFFFFu64
+                        if row == 0u64 {
+                            continue
+                        }
+                        let lz = ((wi & 3) << 2) | q
+                        let base = u32.wrap(((min_z + i32.wrap(lz)) >> 4) - cz0) << 1
+                        if (row & x_lo) != 0u64 {
+                            mask = mask | (1u32 << base)
+                        }
+                        if (row & x_hi) != 0u64 {
+                            mask = mask | (1u32 << (base + 1u32))
+                        }
+                    }
+                }
+            }
+        } else {
+            unsafe {
+                let bc_p = self.exp_cache.blown_cells.as_ptr()
+                for i in 0usize..self.exp_cache.blown_len {
+                    let cell = usize(bc_p.add(i).read())
+                    let dx = ((min_x + i32.wrap(cell & 15)) >> 4) - cx0
+                    let dz = ((min_z + i32.wrap((cell >> 4) & 15)) >> 4) - cz0
+                    mask = mask | (1u32 << u32.wrap((dz << 1) | dx))
+                }
+            }
+        }
+        return mask
+    }
+
+    // The one chunk an all-air explosion's places are in that isn't among the 4 asked for as it
+    // blows, where only one isn't: its reads then miss only that chunk, whatever order they go
+    // in, as each chunk they read stays among the 4 once it's asked for.
+    pub fn exp_pending_lone_miss(self, pending: ExpPending) -> i64? {
+        if pending.chunk_count == 0 {
+            return none
+        }
+        var missing: i64? = none
+        for i in 0usize..pending.chunk_count {
+            let k = if i == 0 { pending.chunk_key0 } else if i == 1 { pending.chunk_key1 } else if i == 2 { pending.chunk_key2 } else { pending.chunk_key3 }
+            if not self.asked_chunks.hit(k, READ_FULL, true) {
+                if missing != none {
+                    return none
+                }
+                missing = some(k)
+            }
+        }
+        let lone = missing else return none
+        if not self.full_k(lone) {
+            return none
+        }
+        // Its miss pushes the oldest slot out, which mustn't be one the others are found in.
+        for i in 0usize..pending.chunk_count {
+            let k = if i == 0 { pending.chunk_key0 } else if i == 1 { pending.chunk_key1 } else if i == 2 { pending.chunk_key2 } else { pending.chunk_key3 }
+            if k != lone and not self.asked_chunks.hit_kept(k, READ_FULL, true) {
+                return none
+            }
+        }
+        return some(lone)
+    }
+
+    pub fn exp_touch_chunk(self, k: i64) {
+        self.touch_full_chunk(k)
+    }
+
     pub fn exp_pending_chunks_resident(self, pending: ExpPending) -> bool {
         if pending.place_count == 0 or self.sections == 0 or self.region != none or self.peeking or self.asked_chunks.aside() {
             return true
@@ -26255,7 +26416,13 @@ impl Level {
         if let seed0 = pending.air_replay_seed {
             self.exp_cache.ensure_init()
             var seed = seed0
+            var bits = List<u64>()
+            bits.reserve(64)
+            for _ in 0..64 {
+                bits.push(0u64)
+            }
             unsafe {
+                let bits_p = bits.as_mut_ptr()
                 let sx_p = self.exp_cache.ray_sx.as_ptr()
                 let sy_p = self.exp_cache.ray_sy.as_ptr()
                 let sz_p = self.exp_cache.ray_sz.as_ptr()
@@ -26270,11 +26437,23 @@ impl Level {
                     let rsy = sy_p.add(ri).read()
                     let rsz = sz_p.add(ri).read()
                     while power > 0.0f32 {
-                        seen.insert(BlockPos {
-                            x: mth_floor(xp),
-                            y: mth_floor(yp),
-                            z: mth_floor(zp),
-                        })
+                        let px = mth_floor(xp)
+                        let py = mth_floor(yp)
+                        let pz = mth_floor(zp)
+                        let lx = px - pending.min_x
+                        let ly = py - pending.min_y
+                        let lz = pz - pending.min_z
+                        if lx >= 0 and lx < 16 and ly >= 0 and ly < 16 and lz >= 0 and lz < 16 {
+                            let idx = (usize.wrap(ly) << 8) | (usize.wrap(lz) << 4) | usize.wrap(lx)
+                            let bit = 1u64 << u64(idx & 63)
+                            let w = bits_p.add(idx >> 6).read()
+                            if (w & bit) == 0u64 {
+                                bits_p.add(idx >> 6).write(w | bit)
+                                seen.insert(BlockPos { x: px, y: py, z: pz })
+                            }
+                        } else {
+                            seen.insert(BlockPos { x: px, y: py, z: pz })
+                        }
                         xp += rsx
                         yp += rsy
                         zp += rsz
