@@ -6,13 +6,13 @@ module tools.nightly_changelog
 //     calx tools/nightly_changelog.calx [--base SHA] [--base-tag TAG] [--head SHA]
 //         [--prev-calx SHA] [--calx SHA] [--calx-version VER]
 //         [--repo OWNER/NAME] [--dir PATH] [--max-commits N]
-//         [--json-out PATH] [--markdown-out PATH]
+//         [--json-out PATH] [--markdown-out PATH] [--offline]
 
 import std.cli.{cli}
-import std.fs.{make_dir_all, write_text}
-import std.json.{Json}
+import std.fs.{make_dir_all, read_text, write_text}
+import std.json.{Json, parse}
 import std.path
-import std.process.{Command}
+import std.process.{Command, Output, output_all}
 import std.regex.{Regex}
 import tools.pyjson.{compact}
 import tools.repo.{die, root}
@@ -213,6 +213,271 @@ fn short_sha(sha: String) -> String {
     return sha[..7].copy()
 }
 
+// --- SDK attributes in titles (CAL-1905) ---------------------------------------------------------
+
+// The attributes plugin authors write with the Calcite SDK (plugins/sdk/attrs.calx): those on
+// declarations, then those on fields. A title's `@block` is wrapped in backticks, so the code host
+// doesn't read it as a mention of the account `block`.
+fn sdk_attributes() -> List<str> {
+    return [
+        "block",
+        "command",
+        "config",
+        "entity",
+        "event",
+        "every",
+        "export_service",
+        "io",
+        "item",
+        "message",
+        "migrate",
+        "nbt",
+        "on",
+        "override",
+        "permission",
+        "plugin",
+        "save",
+        "session",
+        "task",
+        "derived",
+        "range",
+        "values",
+        "was",
+    ]
+}
+
+// ASCII letters, digits, `_`, and any byte of a non-ASCII character: what continues a name.
+fn is_name_byte(b: u8) -> bool {
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b >= 128
+}
+
+// Whether a byte stops the scan: a backtick, `\`, `]`, `<` or `@`.
+fn is_markup_byte(b: u8) -> bool {
+    return b == 96 or b == 92 or b == 93 or b == 60 or b == 64
+}
+
+fn is_ascii_punct(b: u8) -> bool {
+    return (b >= 33 and b <= 47) or (b >= 58 and b <= 64) or (b >= 91 and b <= 96) or (b >= 123 and b <= 126)
+}
+
+fn lower_ascii(b: u8) -> u8 {
+    return if b >= 65 and b <= 90 { b + 32 } else { b }
+}
+
+// Whether `s` has `lit` at byte `at`, ignoring ASCII case.
+fn has_at_ci(s: String, at: usize, lit: str) -> bool {
+    if at + lit.len() > s.len() {
+        return false
+    }
+    var k: usize = 0
+    while k < lit.len() {
+        if lower_ascii(s.byte_at(at + k)) != lower_ascii(lit.byte_at(k)) {
+            return false
+        }
+        k += 1
+    }
+    return true
+}
+
+// The length of the run of backticks at `at`.
+fn backtick_run(s: String, at: usize) -> usize {
+    var k = at
+    while k < s.len() and s.byte_at(k) == 96 {
+        k += 1
+    }
+    return k - at
+}
+
+// The byte past the run of exactly `n` backticks that closes a code span whose text starts at
+// `from`, as CommonMark matches them, or none when no run closes it.
+fn code_span_end(s: String, from: usize, n: usize) -> usize? {
+    var k = from
+    while k < s.len() {
+        if s.byte_at(k) == 96 {
+            let run = backtick_run(s, k)
+            if run == n {
+                return some(k + run)
+            }
+            k += run
+        } else {
+            k += 1
+        }
+    }
+    return none
+}
+
+// The byte past the `)` that closes the `(` at `open`, counting nested ones, or none.
+fn paren_end(s: String, open: usize) -> usize? {
+    var depth: i64 = 0
+    var k = open
+    while k < s.len() {
+        let b = s.byte_at(k)
+        if b == 92 and k + 1 < s.len() {
+            k += 2
+            continue
+        }
+        if b == 40 {
+            depth += 1
+        } else if b == 41 {
+            depth -= 1
+            if depth == 0 {
+                return some(k + 1)
+            }
+        }
+        k += 1
+    }
+    return none
+}
+
+// The byte past the first `lit` at or after `from`, ignoring ASCII case, or none.
+fn find_ci_end(s: String, from: usize, lit: str) -> usize? {
+    var k = from
+    while k + lit.len() <= s.len() {
+        if has_at_ci(s, k, lit) {
+            return some(k + lit.len())
+        }
+        k += 1
+    }
+    return none
+}
+
+// Where the HTML element or autolink opening at `at` ends, for text a mention can't be in:
+// `<code>...</code>`, or `<scheme:...>` with no space in it.
+fn angle_end(s: String, at: usize) -> usize? {
+    if has_at_ci(s, at, "<code>") or has_at_ci(s, at, "<code ") {
+        return find_ci_end(s, at + 5, "</code>")
+    }
+    var k = at + 1
+    var colon = false
+    while k < s.len() {
+        let b = s.byte_at(k)
+        if b == 62 {
+            return if colon and k > at + 1 { some(k + 1) } else { none }
+        }
+        if b == 32 or b == 9 or b == 60 or b == 10 {
+            return none
+        }
+        if b == 58 {
+            colon = true
+        }
+        k += 1
+    }
+    return none
+}
+
+// If an SDK attribute token starts at the `@` at `at`, the byte past it, with its argument list
+// when one follows without a space; else none. The token stands alone: no name, `.`, `-`, `+`,
+// `/`, `@` or `\` just before it, and no name, `-` or `@` just after it, nor a `.` or `/` that
+// goes on into a name, so `@items`, `user@item.example` and `@item/x` aren't it.
+fn attribute_end(s: String, at: usize, attrs: List<str>) -> usize? {
+    if at > 0 {
+        let p = s.byte_at(at - 1)
+        if is_name_byte(p) or p == 46 or p == 45 or p == 43 or p == 47 or p == 64 or p == 92 {
+            return none
+        }
+    }
+    var j = at + 1
+    while j < s.len() and is_name_byte(s.byte_at(j)) {
+        j += 1
+    }
+    if j == at + 1 {
+        return none
+    }
+    let name = s[at + 1..j].copy()
+    var known = false
+    for a in attrs {
+        if name == a {
+            known = true
+        }
+    }
+    if not known {
+        return none
+    }
+    if j < s.len() {
+        let nb = s.byte_at(j)
+        if nb == 45 or nb == 64 {
+            return none
+        }
+        if (nb == 46 or nb == 47) and j + 1 < s.len() and is_name_byte(s.byte_at(j + 1)) {
+            return none
+        }
+        if nb == 40 {
+            if let pe = paren_end(s, j) {
+                let inner = s[j..pe].copy()
+                if not inner.contains("`") and not inner.contains("\n") {
+                    return some(pe)
+                }
+            }
+        }
+    }
+    return some(j)
+}
+
+/// `text` with each SDK attribute token in backticks, as Markdown: `@block` becomes `` `@block` ``
+/// and `@range(0, 15)` becomes `` `@range(0, 15)` ``. Code spans, backslash escapes, link targets,
+/// `<code>` elements and autolinks are copied as they are.
+pub fn wrap_sdk_attributes(text: String) -> String {
+    let attrs = sdk_attributes()
+    let n = text.len()
+    var out = String("")
+    var unmatched = false
+    var i: usize = 0
+    while i < n {
+        let b = text.byte_at(i)
+        if b == 96 {
+            let run = backtick_run(text, i)
+            var end = i + run
+            if let close = code_span_end(text, i + run, run) {
+                end = close
+            } else {
+                unmatched = true
+            }
+            out.push_str(text[i..end])
+            i = end
+            continue
+        }
+        if b == 92 and i + 1 < n and is_ascii_punct(text.byte_at(i + 1)) {
+            out.push_str(text[i..i + 2])
+            i += 2
+            continue
+        }
+        if b == 93 and i + 1 < n and text.byte_at(i + 1) == 40 {
+            if let end = paren_end(text, i + 1) {
+                out.push_str(text[i..end])
+                i = end
+                continue
+            }
+        }
+        if b == 60 {
+            if let end = angle_end(text, i) {
+                out.push_str(text[i..end])
+                i = end
+                continue
+            }
+        }
+        if b == 64 {
+            if let end = attribute_end(text, i, attrs.copy()) {
+                // A backtick beside it would join the span's own into a longer run, and an
+                // unmatched run before it could close on the span's opening one, so there it's a
+                // `<code>` element.
+                let beside = unmatched or (not out.is_empty() and out.byte_at(out.len() - 1) == 96) or (end < n and text.byte_at(end) == 96)
+                out.push_str(if beside { "<code>" } else { "`" })
+                out.push_str(text[i..end])
+                out.push_str(if beside { "</code>" } else { "`" })
+                i = end
+                continue
+            }
+        }
+        var k = i + 1
+        while k < n and not is_markup_byte(text.byte_at(k)) {
+            k += 1
+        }
+        out.push_str(text[i..k])
+        i = k
+    }
+    return out
+}
+
 fn format_bullet(e: CommitEntry, repo: String) -> String {
     let sh = short_sha(e.sha.copy())
     var refs: List<String> = []
@@ -220,7 +485,487 @@ fn format_bullet(e: CommitEntry, repo: String) -> String {
         refs.push("[#{pr}](https://github.com/{repo}/pull/{pr})")
     }
     refs.push("[`{sh}`](https://github.com/{repo}/commit/{e.sha})")
-    return "- {e.title} ({refs.join(", ")})"
+    return "- {wrap_sdk_attributes(e.title.copy())} ({refs.join(", ")})"
+}
+
+// --- Contributors (CAL-1905) ---------------------------------------------------------------------
+
+/// Someone named on a change: a PR's author, a commit's author, or a `Co-authored-by` trailer.
+/// `login` is the code host account, or empty when it isn't known; `bot` is the host's account
+/// type.
+struct Identity {
+    login: String
+    bot: bool
+    name: String
+    email: String
+}
+
+/// A person in the notes' contributor list, and how many of the nightly's changes they're on.
+struct Contributor {
+    name: String
+    login: bool
+    changes: i64
+}
+
+fn identity(login: own String, name: own String, email: own String) -> Identity {
+    return Identity { login: login, bot: false, name: name, email: email }
+}
+
+// The login in a code host no-reply address, `123+login@users.noreply.github.com` or the older
+// `login@users.noreply.github.com`, or empty.
+fn noreply_login(email: String) -> String {
+    let suffix = "@users.noreply.github.com"
+    let low = email.to_lower_root()
+    if low.len() != email.len() or not low.ends_with(suffix) {
+        return String("")
+    }
+    let local = email[..email.len() - suffix.len()].copy()
+    if let plus = local.find("+") {
+        return local[plus + 1..].copy()
+    }
+    return local
+}
+
+// Accounts and names of automation and AI assistants, lowercased, matched whole.
+fn automation_names() -> List<str> {
+    return [
+        "github-actions",
+        "github actions",
+        "github",
+        "web-flow",
+        "dependabot",
+        "dependabot-preview",
+        "renovate",
+        "renovate-bot",
+        "copilot",
+        "github copilot",
+        "copilot-swe-agent",
+        "claude",
+        "claude code",
+        "claude-code",
+        "anthropic",
+        "chatgpt",
+        "openai",
+        "openai codex",
+        "codex",
+        "gemini",
+        "gemini code assist",
+        "devin ai",
+        "devin-ai",
+        "devin-ai-integration",
+        "cursor agent",
+        "cursoragent",
+        "cursor",
+        "aider",
+        "coderabbit",
+        "coderabbitai",
+        "sweep ai",
+        "google jules",
+        "amazon q",
+    ]
+}
+
+// Name prefixes of AI assistants' commit identities, lowercased: `Claude Opus 5.5`, `GPT-6.3 Astra`.
+fn automation_prefixes() -> List<str> {
+    return [
+        "claude opus",
+        "claude sonnet",
+        "claude haiku",
+        "claude fable",
+        "claude code",
+        "claude 3",
+        "claude 4",
+        "claude 5",
+        "gpt-",
+        "gpt ",
+        "chatgpt",
+        "openai ",
+        "codex ",
+        "copilot ",
+    ]
+}
+
+// Mail domains of AI vendors, whose no-reply and agent addresses aren't people.
+fn ai_vendor_domains() -> List<str> {
+    return ["anthropic.com", "openai.com", "cursor.com", "cursor.sh", "cognition.ai", "cognition-labs.com", "devin.ai"]
+}
+
+fn is_automation_name(raw: String) -> bool {
+    let low = raw.trim().to_lower_root()
+    if low.is_empty() {
+        return false
+    }
+    if low.ends_with("[bot]") or low.ends_with("-bot") or low.ends_with(" bot") {
+        return true
+    }
+    for a in automation_names() {
+        if low == a {
+            return true
+        }
+    }
+    for p in automation_prefixes() {
+        if low.starts_with(p) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether an identity is a bot, CI, or an AI assistant rather than a person.
+fn is_automation(id: Identity) -> bool {
+    if id.bot {
+        return true
+    }
+    if is_automation_name(id.login.copy()) or is_automation_name(id.name.copy()) {
+        return true
+    }
+    if is_automation_name(noreply_login(id.email.copy())) {
+        return true
+    }
+    let email = id.email.trim().to_lower_root()
+    if email == "noreply@github.com" or (email.ends_with("@github.com") and email.starts_with("action")) {
+        return true
+    }
+    if let at = email.find_last("@") {
+        let local = email[..at].copy()
+        let domain = email[at + 1..].copy()
+        for d in ai_vendor_domains() {
+            if domain == d or domain.ends_with(".{d}") {
+                if local.contains("noreply") or local.contains("no-reply") or local.contains("bot") or local.contains("agent") or is_automation_name(local.copy()) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+// The login for an identity: its own, the one in a no-reply address, or one `known` has for its
+// address; else empty.
+fn resolve_login(id: Identity, known: Map<String, String>) -> String {
+    if not id.login.is_empty() {
+        return id.login.copy()
+    }
+    let nr = noreply_login(id.email.copy())
+    if not nr.is_empty() {
+        return nr
+    }
+    let email = id.email.trim().to_lower_root()
+    if let l = known.find(email) {
+        return l.copy()
+    }
+    return String("")
+}
+
+// Address to login, from each identity that has both.
+fn known_logins(changes: List<List<Identity>>) -> Map<String, String> {
+    var known = Map<String, String>()
+    for ids in changes {
+        for id in ids {
+            let email = id.email.trim().to_lower_root()
+            if not id.login.is_empty() and not email.is_empty() and not known.contains(email.copy()) {
+                known.insert(email, id.login.copy())
+            }
+        }
+    }
+    return known
+}
+
+/// The people on `changes`, one list of identities per change: bots and AI assistants left out,
+/// each person once, by login where one is known, else by address, else by name; ordered by the
+/// number of changes they're on, most first, then by name.
+fn contributors(changes: List<List<Identity>>) -> List<Contributor> {
+    let known = known_logins(changes.copy())
+    var people: List<Contributor> = []
+    var index = Map<String, usize>()
+    for ids in changes {
+        var seen = Set<String>()
+        for id in ids {
+            if is_automation(id.copy()) {
+                continue
+            }
+            let login = resolve_login(id.copy(), known.copy())
+            let email = id.email.trim().to_lower_root()
+            let name = id.name.trim()
+            if login.is_empty() and email.is_empty() and name.is_empty() {
+                continue
+            }
+            let key = if not login.is_empty() { "login:{login.to_lower_root()}" } else if not email.is_empty() { "email:{email}" } else { "name:{name.to_lower_root()}" }
+            if seen.contains(key.copy()) {
+                continue
+            }
+            seen.insert(key.copy())
+            if let at = index.get(key.copy()) {
+                people[at].changes += 1
+            } else {
+                index.insert(key, people.len())
+                let shown = if not login.is_empty() { login.copy() } else if not name.is_empty() { name.copy() } else { email.copy() }
+                people.push(Contributor { name: shown, login: not login.is_empty(), changes: 1 })
+            }
+        }
+    }
+    people.sort_by(|a, b| {
+        let la = a.name.to_lower_root()
+        let lb = b.name.to_lower_root()
+        if a.changes != b.changes { b.changes.cmp(a.changes) } else if la != lb { la.cmp(lb) } else { a.name.cmp(b.name) }
+    })
+    return people
+}
+
+// A commit name as Markdown text: characters that would format it, link it or mention someone
+// escaped.
+fn escape_markdown(text: String) -> String {
+    var out = String("")
+    for b in text.to_bytes() {
+        if b == 92 or b == 96 or b == 42 or b == 95 or b == 91 or b == 93 or b == 60 or b == 62 or b == 64 or b == 35 or b == 124 or b == 33 or b == 40 or b == 41 {
+            out.push_str("\\")
+        }
+        let one: List<u8> = [b]
+        out.push_str(String.from_utf8(one) ?? String(""))
+    }
+    return out
+}
+
+fn render_contributors(people: List<Contributor>) -> List<String> {
+    var lines: List<String> = []
+    if people.is_empty() {
+        return lines
+    }
+    lines.push(String("### Contributors"))
+    lines.push(String(""))
+    for p in people {
+        if p.login {
+            lines.push("- @{p.name}")
+        } else {
+            lines.push("- {escape_markdown(p.name.copy())}")
+        }
+    }
+    lines.push(String(""))
+    return lines
+}
+
+// `Co-authored-by: Name <address>` trailers in a commit message.
+fn co_authors(message: String) -> List<Identity> {
+    var out: List<Identity> = []
+    var re = regex(#"^\s*[Cc][Oo]-[Aa][Uu][Tt][Hh][Oo][Rr][Ee][Dd]-[Bb][Yy]:\s*(.*?)\s*<([^<>]*)>\s*$"#)
+    for line in message.lines() {
+        if let m = re.captures(line.copy()) {
+            let name = m.get(1) ?? String("")
+            let email = m.get(2) ?? String("")
+            out.push(identity(String(""), name.trim(), email.trim()))
+        }
+    }
+    return out
+}
+
+// Each commit's author and co-authors in `git log` output written with `commit_people_format`.
+fn parse_commit_people(raw: String) -> Map<String, List<Identity>> {
+    var out = Map<String, List<Identity>>()
+    let marker = "@@CALCITE_PEOPLE@@"
+    var sha = String("")
+    var ids: List<Identity> = []
+    var body: List<String> = []
+    for line in raw.lines() {
+        if line.starts_with(marker) {
+            if not sha.is_empty() {
+                for c in co_authors(body.join("\n")) {
+                    ids.push(c.copy())
+                }
+                out.insert(sha.copy(), ids.copy())
+            }
+            let parts = line[marker.len()..].split("\t")
+            sha = if parts.len() > 0 { parts[0].trim() } else { String("") }
+            let name = if parts.len() > 1 { parts[1].trim() } else { String("") }
+            let email = if parts.len() > 2 { parts[2].trim() } else { String("") }
+            ids = [identity(String(""), name, email)]
+            body = []
+        } else if not sha.is_empty() {
+            body.push(line.copy())
+        }
+    }
+    if not sha.is_empty() {
+        for c in co_authors(body.join("\n")) {
+            ids.push(c.copy())
+        }
+        out.insert(sha, ids)
+    }
+    return out
+}
+
+fn commit_people(dir: String, entries: List<CommitEntry>) -> Map<String, List<Identity>> {
+    var args: List<String> = [String("show"), String("--no-patch"), String("--format=@@CALCITE_PEOPLE@@%H%x09%an%x09%ae%n%B")]
+    for e in entries {
+        args.push(e.sha.copy())
+    }
+    let (code, text) = run_git(dir, args)
+    if code != 0 {
+        return Map<String, List<Identity>>()
+    }
+    return parse_commit_people(text)
+}
+
+fn gh_command(args: List<String>) -> Command {
+    return Command.new("gh").args(args)
+}
+
+fn member_text(j: Json, key: str) -> String {
+    return match j.get(String(key)) {
+        some(Json.Str(s)) => s,
+        _ => String(""),
+    }
+}
+
+// A PR's author and its commits' authors and co-authors, from `gh api` output: the author's
+// login and account type on the first line, then a JSON object for each commit.
+fn parse_pr_people(author: String, commits: String) -> List<Identity> {
+    var ids: List<Identity> = []
+    let head = author.trim()
+    if not head.is_empty() {
+        let parts = head.split("\t")
+        let login = parts[0].trim()
+        let bot = parts.len() > 1 and parts[1].trim() == "Bot"
+        ids.push(Identity { login: login, bot: bot, name: String(""), email: String("") })
+    }
+    for line in commits.lines() {
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        let j = match parse(t) {
+            ok(v) => v,
+            err(_) => continue,
+        }
+        ids.push(Identity {
+            login: member_text(j.copy(), "l"),
+            bot: member_text(j.copy(), "t") == "Bot",
+            name: member_text(j.copy(), "n"),
+            email: member_text(j.copy(), "e"),
+        })
+        for c in co_authors(member_text(j, "m")) {
+            ids.push(c.copy())
+        }
+    }
+    return ids
+}
+
+fn output_text(o: Output) -> String? {
+    if (o.status.code ?? -1) != 0 {
+        return none
+    }
+    return String.from_utf8(o.stdout.copy())
+}
+
+/// The people on each change, one list per entry: the commit's author and co-authors from git,
+/// and with `api`, each PR's author and its commits' people from the code host, with addresses
+/// the host knows resolved to logins.
+fn gather_people(dir: String, repo: String, entries: List<CommitEntry>, api: bool) -> List<List<Identity>> {
+    let local = commit_people(dir, entries.copy())
+    var changes: List<List<Identity>> = []
+    for e in entries {
+        var ids: List<Identity> = []
+        if let found = local.find(e.sha.copy()) {
+            for id in found {
+                ids.push(id.copy())
+            }
+        }
+        changes.push(ids)
+    }
+    if not api {
+        return changes
+    }
+
+    var cmds: List<Command> = []
+    var slots: List<usize> = []
+    var at: usize = 0
+    for e in entries {
+        if let pr = e.pr {
+            cmds.push(gh_command([String("api"), "repos/{repo}/pulls/{pr}", String("--jq"), String(#"[.user.login, .user.type] | @tsv"#)]))
+            cmds.push(gh_command([
+                String("api"),
+                String("--paginate"),
+                "repos/{repo}/pulls/{pr}/commits?per_page=100",
+                String("--jq"),
+                String(#".[] | {l: (.author.login // ""), t: (.author.type // ""), n: (.commit.author.name // ""), e: (.commit.author.email // ""), m: (.commit.message // "")}"#),
+            ]))
+            slots.push(at)
+        }
+        at += 1
+    }
+    if not cmds.is_empty() {
+        let outs = match output_all(cmds, 8) {
+            ok(o) => o,
+            err(e) => {
+                eprintln("nightly_changelog: gh: {e}; contributors from git only")
+                return changes
+            },
+        }
+        var k: usize = 0
+        for slot in slots {
+            let author = output_text(outs[2 * k].copy())
+            let commits = output_text(outs[2 * k + 1].copy())
+            if author == none or commits == none {
+                eprintln("nightly_changelog: gh api failed for change {slot}; using git's people for it")
+            } else {
+                for id in parse_pr_people(author ?? String(""), commits ?? String("")) {
+                    changes[slot].push(id.copy())
+                }
+            }
+            k += 1
+        }
+    }
+
+    // Addresses no identity in the range has a login for: ask the host whose commits they author.
+    let known = known_logins(changes.copy())
+    var asked = Set<String>()
+    var emails: List<String> = []
+    var lookups: List<Command> = []
+    for ids in changes {
+        for id in ids {
+            let email = id.email.trim().to_lower_root()
+            if email.is_empty() or not id.login.is_empty() or asked.contains(email.copy()) or is_automation(id.copy()) {
+                continue
+            }
+            if not resolve_login(id.copy(), known.copy()).is_empty() {
+                continue
+            }
+            asked.insert(email.copy())
+            lookups.push(gh_command([String("api"), "repos/{repo}/commits?author={email}&per_page=1", String("--jq"), String(#".[0].author.login // """#)]))
+            emails.push(email)
+        }
+    }
+    if lookups.is_empty() {
+        return changes
+    }
+    let outs = match output_all(lookups, 8) {
+        ok(o) => o,
+        err(_) => return changes,
+    }
+    var resolved = Map<String, String>()
+    var k: usize = 0
+    for email in emails {
+        if let text = output_text(outs[k].copy()) {
+            let login = text.trim()
+            if not login.is_empty() {
+                resolved.insert(email.copy(), login)
+            }
+        }
+        k += 1
+    }
+    var out: List<List<Identity>> = []
+    for ids in changes {
+        var next: List<Identity> = []
+        for id in ids {
+            var c = id.copy()
+            if c.login.is_empty() {
+                if let l = resolved.find(c.email.trim().to_lower_root()) {
+                    c.login = l.copy()
+                }
+            }
+            next.push(c)
+        }
+        out.push(next)
+    }
+    return out
 }
 
 fn render_markdown(
@@ -233,6 +978,7 @@ fn render_markdown(
     prev_calx: String,
     calx: String,
     calx_version: String,
+    people: List<Contributor>,
 ) -> String {
     var lines: List<String> = []
 
@@ -334,6 +1080,10 @@ fn render_markdown(
         }
     }
 
+    for l in render_contributors(people) {
+        lines.push(l.copy())
+    }
+
     return "{lines.join("\n").trim()}\n"
 }
 
@@ -389,6 +1139,8 @@ struct Args {
     json_out: String?
     /// Write Markdown release notes section to this path.
     markdown_out: String?
+    /// List contributors from git alone, without asking the code host (`gh api`) for logins.
+    offline: bool = false
 }
 
 pub fn main() {
@@ -396,7 +1148,8 @@ pub fn main() {
     let dir = if args.dir.is_empty() { root() } else { args.dir.copy() }
     let head = resolve_sha(dir.copy(), args.head.copy())
     let base = if args.base.is_empty() { String("") } else { resolve_sha(dir.copy(), args.base.copy()) }
-    let (entries, has_base) = collect_commits(dir, base.copy(), head.copy(), args.max_commits)
+    let (entries, has_base) = collect_commits(dir.copy(), base.copy(), head.copy(), args.max_commits)
+    let people = if entries.is_empty() { List<Contributor>() } else { contributors(gather_people(dir, args.repo.copy(), entries.copy(), not args.offline)) }
     let md = render_markdown(
         entries.copy(),
         args.repo,
@@ -407,6 +1160,7 @@ pub fn main() {
         args.prev_calx,
         args.calx,
         args.calx_version,
+        people,
     )
     let json_text = "{compact(entries_to_json(entries))}\n"
 
@@ -466,8 +1220,244 @@ fn parses_log_and_renders_markdown() {
         String("aaaaaaa1111111"),
         String("bbbbbbb2222222"),
         String("0.1.0"),
+        [Contributor { name: String("ellipog"), login: true, changes: 2 }, Contributor { name: String("Ann @x_y"), login: false, changes: 1 }],
     )
     assert(md.contains("#### Performance"), md)
     assert(md.contains("<summary>Tests, tooling & docs (1)</summary>"), md)
     assert(md.contains("Calx 0.1.0"), md)
+    assert(md.contains("### Contributors\n\n- @ellipog\n- Ann \\@x\\_y\n"), md)
+    assert(md.ends_with("- Ann \\@x\\_y\n"), md)
+
+    let empty = render_markdown([], String("ellipog/calcite"), String("a"), String("t"), String("a"), true, String(""), String(""), String(""), [])
+    assert(empty == "### Changes since [`t`](https://github.com/ellipog/calcite/releases/tag/t)\n\nNo repository commits since the previous build (rebuilt with updated toolchain or manual trigger).\n", empty)
+}
+
+fn wraps(input: str, want: str) {
+    let got = wrap_sdk_attributes(String(input))
+    assert(got == want, "{input} -> {got}, want {want}")
+}
+
+@test
+fn wraps_the_three_attributes() {
+    wraps("Make @block, @item and @entity write the definition keys the host reads", "Make `@block`, `@item` and `@entity` write the definition keys the host reads")
+    wraps("@item", "`@item`")
+    wraps("(@entity)", "(`@entity`)")
+    wraps("@block.", "`@block`.")
+    wraps("@item's slots", "`@item`'s slots")
+    wraps("Fix @item: stack size", "Fix `@item`: stack size")
+    wraps("[@item docs](https://example.com/@item)", "[`@item` docs](https://example.com/@item)")
+    wraps("café @item", "café `@item`")
+}
+
+@test
+fn wraps_other_sdk_attributes_with_arguments() {
+    wraps("@on and @every run on the tick", "`@on` and `@every` run on the tick")
+    wraps("@range(0, 15) and @values(\"a\", \"b\")", "`@range(0, 15)` and `@values(\"a\", \"b\")`")
+    wraps("@was(\"old\") reads @save fields", "`@was(\"old\")` reads `@save` fields")
+    wraps("@export_service, @migrate, @permission, @plugin", "`@export_service`, `@migrate`, `@permission`, `@plugin`")
+    wraps("@range(0, (15)", "`@range`(0, (15)")
+}
+
+@test
+fn leaves_code_and_links_alone() {
+    wraps("Make `@block` and `@item` work", "Make `@block` and `@item` work")
+    wraps("Use ``@item `x` `` here", "Use ``@item `x` `` here")
+    wraps("Use `x @item` here", "Use `x @item` here")
+    wraps("<code>@item</code> and <CODE class=\"x\">@block</CODE>", "<code>@item</code> and <CODE class=\"x\">@block</CODE>")
+    wraps("See <https://example.com/@item>", "See <https://example.com/@item>")
+    wraps("[x](https://example.com/a(@item)b) @item", "[x](https://example.com/a(@item)b) `@item`")
+    wraps("Escaped \\@item and \\`@block\\`", "Escaped \\@item and \\`<code>@block</code>\\`")
+    wraps("Unmatched ``@item and @block` here", "Unmatched ``<code>@item</code> and <code>@block</code>` here")
+    wraps("Unclosed [a](b @item", "Unclosed [a](b `@item`")
+    wraps("Unclosed ` then @item", "Unclosed ` then <code>@item</code>")
+    wraps("@item then unclosed `", "`@item` then unclosed `")
+}
+
+@test
+fn leaves_near_misses_alone() {
+    for s in [
+        "@items",
+        "@blocks",
+        "@Item",
+        "@item_x",
+        "@item-like",
+        "@item2",
+        "@itemé",
+        "user@item.example",
+        "mail@item",
+        "@item.example",
+        "@item/team",
+        "x.@item",
+        "a-@item",
+        "/@item",
+        "@@item",
+        "@item@x",
+        "@ellipog and @TrygveDev",
+        "@",
+        "@ item",
+        "email@example.com",
+    ] {
+        wraps(s, s)
+    }
+}
+
+@test
+fn attribute_list_matches_the_sdk() {
+    let src = match read_text(path.join(root(), "plugins/sdk/attrs.calx")) {
+        ok(t) => t ?? die("plugins/sdk/attrs.calx isn't UTF-8"),
+        err(e) => die("reading plugins/sdk/attrs.calx: {e}"),
+    }
+    var want = Set<String>()
+    var after_attribute = false
+    var fn_re = regex(#"^pub fn ([a-z_]+)"#)
+    for line in src.lines() {
+        let t = line.trim()
+        if t.starts_with("@attribute") {
+            after_attribute = true
+            let parts = t.split("\"")
+            var q: usize = 1
+            while q < parts.len() {
+                want.insert(parts[q].copy())
+                q += 2
+            }
+            continue
+        }
+        if after_attribute {
+            if let m = fn_re.captures(t.copy()) {
+                if let name = m.get(1) {
+                    want.insert(name)
+                }
+            }
+            if not t.starts_with("//") {
+                after_attribute = false
+            }
+        }
+    }
+    var have = Set<String>()
+    for a in sdk_attributes() {
+        have.insert(String(a))
+        assert(want.contains(String(a)), "sdk_attributes() has @{a}, which plugins/sdk/attrs.calx doesn't define")
+    }
+    assert(want.len() == have.len(), "plugins/sdk/attrs.calx defines {want.len()} attributes, sdk_attributes() lists {have.len()}")
+}
+
+fn person(login: str, name: str, email: str) -> Identity {
+    return identity(String(login), String(name), String(email))
+}
+
+fn listed(people: List<Contributor>) -> String {
+    var parts: List<String> = []
+    for p in people {
+        parts.push("{p.name}:{p.changes}:{p.login}")
+    }
+    return parts.join(", ")
+}
+
+@test
+fn reads_trailers_and_commit_people() {
+    let raw = "@@CALCITE_PEOPLE@@aaa\tElliot\t45790498+ellipog@users.noreply.github.com\nTitle (#1)\n\nCo-authored-by: Trygve <57544728+TrygveDev@users.noreply.github.com>\nco-authored-by:   Ann Lee   <ann@example.com>  \nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n@@CALCITE_PEOPLE@@bbb\tBo\tbo@example.com\n\nNot a trailer: Co-authored-by: X <x@example.com>\n"
+    let m = parse_commit_people(String(raw))
+    if let a = m.find("aaa") {
+        assert(a.len() == 4, "aaa has {a.len()}")
+        assert(a[1].name == "Trygve" and a[1].email == "57544728+TrygveDev@users.noreply.github.com", a[1].email)
+        assert(a[2].name == "Ann Lee" and a[2].email == "ann@example.com", a[2].name)
+    } else {
+        panic("no aaa")
+    }
+    if let b = m.find("bbb") {
+        assert(b.len() == 1, "bbb has {b.len()}")
+    } else {
+        panic("no bbb")
+    }
+    assert(noreply_login(String("45790498+ellipog@users.noreply.github.com")) == "ellipog", "noreply")
+    assert(noreply_login(String("oldstyle@users.noreply.github.com")) == "oldstyle", "old noreply")
+    assert(noreply_login(String("ann@example.com")) == "", "plain address")
+
+    let c1 = #"{"l":"","t":"","n":"Elliot","e":"elliotsaaen@hotmail.com","m":"x\n\nCo-authored-by: Mo <mo@example.com>"}"#
+    let c2 = #"{"l":"dependabot[bot]","t":"Bot","n":"dependabot[bot]","e":"49699333+dependabot[bot]@users.noreply.github.com","m":"Bump"}"#
+    let pr = parse_pr_people(String("ellipog\tUser\n"), "{c1}\n{c2}\nnot json\n")
+    assert(pr.len() == 4, "pr people {pr.len()}")
+    assert(pr[0].login == "ellipog" and not pr[0].bot, "pr author")
+    assert(pr[2].name == "Mo", pr[2].name)
+    assert(pr[3].bot, "bot type")
+}
+
+@test
+fn filters_bots_and_ai() {
+    let bots = [
+        person("github-actions[bot]", "github-actions[bot]", "41898282+github-actions[bot]@users.noreply.github.com"),
+        person("", "github-actions", "github-actions@github.com"),
+        person("", "GitHub Action", "action@github.com"),
+        person("dependabot[bot]", "", ""),
+        person("", "dependabot", "support@dependabot.com"),
+        person("", "renovate[bot]", "29139614+renovate[bot]@users.noreply.github.com"),
+        person("Copilot", "", ""),
+        person("", "Copilot", "198982749+Copilot@users.noreply.github.com"),
+        person("", "Claude", "noreply@anthropic.com"),
+        person("", "Claude Opus 5.5", "noreply@anthropic.com"),
+        person("", "claude sonnet 4", "x@example.com"),
+        person("", "Someone", "noreply@anthropic.com"),
+        person("", "Codex", "codex@openai.com"),
+        person("", "ChatGPT", "x@example.com"),
+        person("", "GPT-6.3 Astra", "x@example.com"),
+        person("", "Gemini Code Assist", "x@example.com"),
+        person("", "devin-ai-integration[bot]", "158243242+devin-ai-integration[bot]@users.noreply.github.com"),
+        person("", "Cursor Agent", "cursoragent@cursor.com"),
+        person("", "Web Flow", "noreply@github.com"),
+        person("coderabbitai", "", ""),
+        person("", "Ann", "ann-agent@cursor.sh"),
+    ]
+    for b in bots {
+        assert(is_automation(b.copy()), "{b.login} {b.name} {b.email} should be left out")
+    }
+    var typed = person("someone", "", "")
+    typed.bot = true
+    assert(is_automation(typed), "Bot account type")
+
+    let people = [
+        person("ellipog", "Elliot", ""),
+        person("", "Claude Dupont", "claude@example.com"),
+        person("", "Devin Smith", "devin@example.com"),
+        person("", "Ann", "ann@anthropic.com"),
+        person("TrygveDev", "", ""),
+        person("botanist", "", ""),
+        person("", "Gemini Liu", "gl@example.com"),
+        person("", "Robot Wars", "rw@example.com"),
+    ]
+    for p in people {
+        assert(not is_automation(p.copy()), "{p.login} {p.name} {p.email} is a person")
+    }
+}
+
+@test
+fn lists_each_person_once_in_order() {
+    let changes: List<List<Identity>> = [
+        // A PR by ellipog with a Trygve co-author, its squash commit carrying both again.
+        [
+            person("", "Elliot", "45790498+ellipog@users.noreply.github.com"),
+            person("", "Trygve", "57544728+TrygveDev@users.noreply.github.com"),
+            person("ellipog", "", ""),
+            person("ellipog", "Elliot", "elliotsaaen@hotmail.com"),
+            person("", "Claude Opus 5.5", "noreply@anthropic.com"),
+        ],
+        // A co-author known only by an address another change links to a login.
+        [
+            person("", "MSedge", "151820093+MSedgeMC@users.noreply.github.com"),
+            person("", "Elliot", "ElliotSaaen@hotmail.com"),
+            person("github-actions[bot]", "github-actions[bot]", ""),
+        ],
+        // Unresolved people: by address, else by name; the same address under two names is one.
+        [
+            person("", "Zed", "zed@example.com"),
+            person("", "Zed Z", "zed@example.com"),
+            person("", "ann", ""),
+            person("", "Bo", "bo@example.com"),
+            person("", "", ""),
+        ],
+        [person("trygvedev", "", ""), person("", "Bo", "BO@example.com")],
+    ]
+    let people = contributors(changes)
+    assert(listed(people) == "Bo:2:false, ellipog:2:true, TrygveDev:2:true, ann:1:false, MSedgeMC:1:true, Zed:1:false", listed(people))
+    assert(contributors([]).is_empty(), "no changes")
+    assert(contributors([[person("dependabot[bot]", "", "")]]).is_empty(), "bots only")
 }
