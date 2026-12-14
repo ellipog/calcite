@@ -3,7 +3,11 @@
 /// entity thread's log each hold two entity chunks at different ticks, one newest in each.
 /// Recovery, on a world's own region files and through a store, applied, matched and refused,
 /// is cut off by the process ending at each point it lets a journal go, and the next start must
-/// leave the world as one recovery that isn't cut off does, with no journal left to replay.
+/// leave the world as one recovery that isn't cut off does, with no journal left to replay. The
+/// next start is cut off at each of its own points too, and the one after it must do the same.
+/// A record of journals being let go of that a start finds is checked each way it or its journals
+/// can be: unreadable, another level's, a journal changed since, one gone already, one that can't
+/// be moved, and one that can be neither moved nor removed.
 module test.cal_1938
 
 import java.uuid.{Uuid}
@@ -11,12 +15,14 @@ import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale}
 import server.log.{Entry}
+import std.bytes.{hex}
 import std.env.{variable}
-import std.fs.{is_dir, is_file, list, make_dir_all, read, remove_dir_all, remove_file, rename, temp_dir, write}
+import std.fs.{is_dir, is_file, list, make_dir_all, metadata, read, remove_dir_all, remove_file, rename, temp_dir, write}
+import std.hash.{sha256}
 import std.process.{Command, current_exe, exit}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
-import storage.rescue.{Journal, JournalSetup, Recovery, RecoveryStores, StoreFor, recover_through, spatial_key}
+import storage.rescue.{Journal, JournalSetup, RETIRING, RETIRING_MAGIC, Recovery, RecoveryStores, Retiring, StoreFor, recover_through, spatial_key}
 import storage.store.{DimensionStores, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
 import storage.world.{gzipped}
 import world.pos.{ChunkPos}
@@ -351,6 +357,214 @@ fn run_child(tag: String, case: String, die_at: u32, what: String) -> String? {
     return none
 }
 
+// A child recovering `case` as `tag` says, cut off before its `die_at`th step: true where it was,
+// false where it finished before it; why neither, where it ended some other way.
+fn cut_or_done(tag: String, case: String, die_at: u32) -> bool ! String {
+    let out = Command.new(current_exe()).arg("cal_1938").env("CAL_1938_CHILD", tag).env("CAL_1938_CASE", case).env("CAL_1938_DIE", "{die_at}").output()!
+    if out.status.code == some(i32(KILLED)) {
+        return true
+    }
+    if out.status.code == some(0) {
+        return false
+    }
+    fail "{out.status}: {out.text()}{out.error_text()}"
+}
+
+// `c` cut off before step `k`, then the next start cut off before each of its own steps in turn,
+// each then started again, each failure added to `fails`; the next start that finishes leaves
+// what one that isn't cut off does.
+fn cut_twice(dir: String, c: Case, k: u32, fails: mut List<String>) {
+    var j: u32 = 1
+    loop {
+        let case = "{dir}/{c.tag}-{k}-{j}"
+        let what = "{c.tag}: cut off before step {k}, then again before step {j}"
+        set_up(case.copy(), c.copy())
+        if let wrong = run_child(c.tag.copy(), case.copy(), k, what.copy()) {
+            fails.push(wrong)
+            remove_dir_all(case)!
+            return
+        }
+        let second = match cut_or_done(c.tag.copy(), case.copy(), j) {
+            ok(cut) => cut,
+            err(why) => {
+                fails.push("{what}: the second start {why}")
+                remove_dir_all(case)!
+                return
+            },
+        }
+        if not second {
+            // The second start finished before its `j`th step: it was cut off at each one before.
+            if let wrong = left_wrong(case.copy(), c.copy(), "{c.tag}: cut off before step {k}, then started again whole") {
+                fails.push(wrong)
+            }
+            remove_dir_all(case)!
+            return
+        }
+        var again = cut_stores(case.copy(), c.through_store, 0)
+        var next = List<Entry>()
+        let r = recover_case(case.copy(), mut again, "2026-12-14_15-00-02", mut next)
+        again.let_go()
+        let got = outcome(r)
+        if got.starts_with("retry") {
+            fails.push("{what}, then started again: {got}: {next}")
+        } else if let wrong = left_wrong(case.copy(), c.copy(), "{what}, then started again") {
+            fails.push(wrong)
+        }
+        remove_dir_all(case)!
+        j += 1
+        if j > 64 {
+            fails.push("{what}: the second start never finished")
+            return
+        }
+    }
+}
+
+// Where a record a start finds sends its journals.
+const SET_ASIDE: str = "applied-2026-12-14_14-59-59"
+
+// A way a record of journals being let go of, or one of its journals, can be when a start finds it.
+enum Odd {
+    // Not a record at all.
+    Unreadable
+    // Another level's.
+    OtherLevel
+    // The saver's journal changed since the record was written.
+    Changed
+    // The entity log moved already.
+    Absent
+    // The entity log can't be moved, as something's in its way, so it's removed.
+    Unmovable
+    // The entity log can be neither moved nor removed: a folder, with a folder in its way.
+    Stuck
+}
+
+fn odd_tag(odd: Odd) -> String {
+    return match odd {
+        Odd.Unreadable => String("unreadable"),
+        Odd.OtherLevel => String("other-level"),
+        Odd.Changed => String("changed"),
+        Odd.Absent => String("absent"),
+        Odd.Unmovable => String("unmovable"),
+        Odd.Stuck => String("stuck"),
+    }
+}
+
+// A journal's length and SHA-256 in hex, as a record has it; a folder's length and `-`.
+fn identity_of(file: String) -> (u64, String) {
+    if is_dir(file.copy()) {
+        return (metadata(file)!.size, String("-"))
+    }
+    let bytes = read(file)!
+    return (u64(bytes.len()), hex(sha256(bytes)))
+}
+
+// A start that finds a record that a start before it left, `odd` as it says, with the journals of
+// `anvil-applied` beside it, recovered, and what's wrong with what it does, if anything: what it
+// ends with, the line it says, and where the journals and the record are after it.
+fn record_wrong(dir: String, odd: Odd) -> String? {
+    let tag = odd_tag(odd)
+    let case = "{dir}/record-{tag}"
+    set_up(case.copy(), case_named(String("anvil-applied")))
+    let rescue = "{case}/rescue"
+    var top = List<String>()
+    journals_under(rescue.copy(), String(), mut top)
+    var saver = String()
+    var log = String()
+    for n in top {
+        if n.starts_with("journal-") {
+            saver = n.copy()
+        } else {
+            log = n.copy()
+        }
+    }
+    let aside = "{rescue}/{SET_ASIDE}"
+    match odd {
+        Odd.Absent => {
+            make_dir_all(aside.copy())!
+            rename("{rescue}/{log}", "{aside}/{log}")!
+        },
+        Odd.Unmovable => {
+            make_dir_all("{aside}/{log}")!
+            write("{aside}/{log}/in-the-way", [1u8])!
+        },
+        Odd.Stuck => {
+            remove_file("{rescue}/{log}")!
+            make_dir_all("{rescue}/{log}")!
+            write("{rescue}/{log}/held", [1u8])!
+            make_dir_all("{aside}/{log}")!
+            write("{aside}/{log}/in-the-way", [1u8])!
+        },
+        _ => {},
+    }
+    let (saver_size, saver_sum) = identity_of("{rescue}/{saver}")
+    let (log_size, log_sum) = if odd == Odd.Absent { identity_of("{aside}/{log}") } else { identity_of("{rescue}/{log}") }
+    let saver_said = if odd == Odd.Changed { String("00") } else { saver_sum.copy() }
+    let level_said = if odd == Odd.OtherLevel { String("other") } else { String("world") }
+    let record = Retiring { level: level_said, to: some(String(SET_ASIDE)), journals: [(saver.copy(), saver_size, saver_said), (log.copy(), log_size, log_sum)] }
+    let bytes = if odd == Odd.Unreadable { "{RETIRING_MAGIC}format=1\nlevel=zz\n".to_bytes() } else { record.bytes() }
+    write("{rescue}/{RETIRING}", bytes)!
+
+    var stores = cut_stores(case.copy(), false, 0)
+    var lines = List<Entry>()
+    let r = recover_case(case.copy(), mut stores, "2026-12-14_15-00-00", mut lines)
+    stores.let_go()
+    let got = outcome(r)
+    let said = "{lines}"
+    let at_top = is_file("{rescue}/{saver}") and is_file("{rescue}/{log}")
+    let recorded = is_file("{rescue}/{RETIRING}")
+    let e1 = name_in(case.copy(), false, E1)
+    let e2 = name_in(case.copy(), false, E2)
+    let wrong: String? = match odd {
+        Odd.Unreadable => if not got.starts_with("retry") or not said.contains("can't be read") or not at_top or not recorded or e1 != "saved" {
+            some("unreadable: {got}, journals at the top {at_top}, the record kept {recorded}, E1 {e1}: {said}")
+        } else {
+            none
+        },
+        Odd.OtherLevel => if not got.starts_with("retry") or not said.contains("for the world other") or not at_top or not recorded or e1 != "saved" {
+            some("other-level: {got}, journals at the top {at_top}, the record kept {recorded}, E1 {e1}: {said}")
+        } else {
+            none
+        },
+        Odd.Changed => if got != "applied" or not said.contains("isn't the journal a start before this one was letting go of") or not said.contains("let go of the rest as") or not is_file("{aside}/{log}") or is_file("{rescue}/{saver}") or recorded or e1 != "saver-50" or e2 != "saver-50" {
+            some("changed: {got}, the log set aside {is_file("{aside}/{log}")}, the saver's left {is_file("{rescue}/{saver}")}, the record kept {recorded}, E1 {e1}, E2 {e2}: {said}")
+        } else {
+            none
+        },
+        Odd.Absent => if got != "nothing" or not said.contains("let go of the rest as") or not is_file("{aside}/{saver}") or not is_file("{aside}/{log}") or recorded or e1 != "saved" {
+            some("absent: {got}, both set aside {is_file("{aside}/{saver}") and is_file("{aside}/{log}")}, the record kept {recorded}, E1 {e1}: {said}")
+        } else {
+            none
+        },
+        Odd.Unmovable => if got != "nothing" or not said.contains("couldn't be moved into {SET_ASIDE}, so it was removed") or is_file("{rescue}/{log}") or not is_file("{aside}/{saver}") or recorded or e1 != "saved" {
+            some("unmovable: {got}, the log left {is_file("{rescue}/{log}")}, the saver's set aside {is_file("{aside}/{saver}")}, the record kept {recorded}, E1 {e1}: {said}")
+        } else {
+            none
+        },
+        Odd.Stuck => if not got.starts_with("retry") or not said.contains("can't all be let go of") or not is_dir("{rescue}/{log}") or not recorded or e1 != "saved" {
+            some("stuck: {got}, the log left {is_dir("{rescue}/{log}")}, the record kept {recorded}, E1 {e1}: {said}")
+        } else {
+            none
+        },
+    }
+    if wrong != none or odd != Odd.Stuck {
+        remove_dir_all(case)!
+        return wrong
+    }
+    // Once what's in its way is gone, the next start lets go of the rest.
+    remove_dir_all("{aside}/{log}")!
+    var again = cut_stores(case.copy(), false, 0)
+    var next = List<Entry>()
+    let r2 = recover_case(case.copy(), mut again, "2026-12-14_15-00-01", mut next)
+    again.let_go()
+    let got2 = outcome(r2)
+    var after: String? = none
+    if got2 != "nothing" or not is_dir("{aside}/{log}") or is_file("{rescue}/{RETIRING}") {
+        after = some("stuck, then cleared: {got2}, the log set aside {is_dir("{aside}/{log}")}, the record kept {is_file("{rescue}/{RETIRING}")}: {next}")
+    }
+    remove_dir_all(case)!
+    return after
+}
+
 // `c` recovered whole, then cut off at each point, each then started again, each failure added
 // to `fails`.
 fn cut_each_step(dir: String, c: Case, fails: mut List<String>) {
@@ -394,6 +608,9 @@ fn cut_each_step(dir: String, c: Case, fails: mut List<String>) {
             fails.push(wrong)
         }
         remove_dir_all(case)!
+    }
+    for k in 1..steps + 1 {
+        cut_twice(dir.copy(), c.copy(), k, mut fails)
     }
 }
 
@@ -476,6 +693,11 @@ pub fn main() {
         cut_each_step(dir.copy(), c, mut fails)
     }
     anvil_matched(dir.copy(), mut fails)
+    for odd in [Odd.Unreadable, Odd.OtherLevel, Odd.Changed, Odd.Absent, Odd.Unmovable, Odd.Stuck] {
+        if let wrong = record_wrong(dir.copy(), odd) {
+            fails.push("a record found: {wrong}")
+        }
+    }
     remove_dir_all(dir)!
     for f in fails {
         eprintln("cal_1938: {f}")
