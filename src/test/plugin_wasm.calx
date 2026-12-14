@@ -17,7 +17,7 @@ import plugin.abi_v1.{
 }
 import plugin.host.{HostBox}
 import plugin.isolation.{native_heap}
-import plugin.wasm.{EXPORT_ON_LOAD, PluginRouter, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmPlugin, WasmRuntime, event_call, wasmtime_version}
+import plugin.wasm.{EXPORT_ON_LOAD, PluginRouter, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmPlugin, WasmRuntime, WasmStores, event_call, wasmtime_version}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_sidecar.{SidecarError, WASMTIME_VERSION, pin_for, pins}
 import server.i18n.{Locale}
@@ -27,6 +27,7 @@ import std.fs.{current_dir, is_file, read, read_text, remove_dir_all, temp_dir, 
 import std.path
 import std.plugin.{Heap}
 import std.process.{Command, Output, which}
+import std.thread.{Task}
 import std.time.{Instant}
 
 fn check(good: bool, what: String) {
@@ -500,6 +501,14 @@ fn tick(ctx: u64) -> i32 {
     return if status == 0 { i32.wrap(t[0]) } else { status }
 }
 
+fn host_spin(ctx: u64) -> i32 {
+    var calls = 0
+    while tick(ctx) > 0 {
+        calls += 1
+    }
+    return calls
+}
+
 fn print_hello() -> i32 {
     println("hello from wasm")
     return 0
@@ -532,6 +541,7 @@ fn on_call(ctx: u64, _kind: u32, target: u64, input_len: u32) -> i32 {
         14 => random_pair(),
         15 => if registration.set(1, 42) { -1 } else { i32.wrap(registration.get(0) ?? -2) },
         16 => recurse(u32.wrap(read_input(ctx).len())),
+        17 => host_spin(ctx),
         _ => 0,
     }
 }
@@ -830,6 +840,133 @@ fn worker_pools(rt: WasmRuntime, bytes: List<u8>) {
     p.give_worker(SCOPE_WORLDGEN, 0, wgen)
 }
 
+// One chunk worker's calls in a plugin's worker stores: each takes a store, reads the
+// registrations the plugin's load froze, and gives the store back. It says when its first call is
+// done, then makes `rounds` more, and sends how many read the frozen value.
+struct StoreCalls {
+    stores: WasmStores
+    rounds: i32
+    started: Sender<bool>
+    done: Sender<i32>
+}
+
+impl Task for StoreCalls {
+    fn run(own self) {
+        var slot: (dyn HostV1)? = some(mock(tokens()))
+        var right = 0
+        var started = self.started
+        for round in 0..self.rounds + 1 {
+            var inst = match self.stores.take() {
+                ok(i) => i,
+                err(e) => panic("a worker store: {e.message(Locale.En)}"),
+            }
+            if ok_call(mut inst, mut slot, 15, 0, "a worker store's call") == 1234 {
+                right += 1
+            }
+            self.stores.give(inst)
+            if round == 0 {
+                started.send(true)
+            }
+        }
+        var done = self.done
+        done.send(right)
+    }
+}
+
+// One chunk worker's call that loops in a host import, so only the epoch deadline stops it.
+struct EpochCall {
+    stores: WasmStores
+    done: Sender<(bool, u64)>
+}
+
+impl Task for EpochCall {
+    fn run(own self) {
+        var slot: (dyn HostV1)? = some(mock(tokens()))
+        var inst = match self.stores.take() {
+            ok(i) => i,
+            err(e) => panic("a worker store: {e.message(Locale.En)}"),
+        }
+        let start = unsafe { Instant.now() }
+        let timed = fault_of(mut inst, mut slot, 17, 0, "a loop in a host import") == FaultKind.Time(30)
+        let ms = unsafe { Instant.now() }.nanos_since(start) / 1000000
+        self.stores.give(inst)
+        var done = self.done
+        done.send((timed, ms))
+    }
+}
+
+// A WASM plugin's worker stores on three threads (CAL-1736). The plugin is dropped and the pool
+// closed on the main thread while the workers take, make and use stores; the pool's share of the
+// module and linker keeps both alive for the stores made after. A loop in a host import, which
+// uses no fuel, is stopped on each worker thread by the epoch deadline.
+fn worker_stores(rt: WasmRuntime, bytes: List<u8>) {
+    var p = load(rt, "stores", bytes.copy(), CAPS_GRANTED, WasmLimits {})
+    var slot: (dyn HostV1)? = some(mock(tokens()))
+    same(p.on_load(mut slot, load_ctx())!, 0, "the load the worker stores are made after")
+    let stores = p.worker_stores()
+    var plugin: WasmPlugin? = some(p)
+    var started = Receiver<bool>()
+    var done = Receiver<i32>()
+    var threads = List<Thread>()
+    let rounds = 400
+    for _ in 0..3 {
+        threads.push(unsafe { Thread.spawn(StoreCalls { stores: stores.copy(), rounds: rounds, started: started.sender(), done: done.sender() }) })
+    }
+    for _ in 0..3 {
+        check(started.wait()!, "a worker's first call")
+    }
+    _ = plugin.take()
+    stores.close()
+    var right = 0
+    while let thread = threads.pop() {
+        thread.join()
+        right += done.wait()!
+    }
+    same(right, 3 * (rounds + 1), "every call in a worker store read the frozen registrations")
+    check(stores.kept() == 0, "a closed pool keeps no store given back")
+    var late = match stores.take() {
+        ok(i) => i,
+        err(e) => panic("a store made after the plugin was dropped: {e.message(Locale.En)}"),
+    }
+    same(ok_call(mut late, mut slot, 15, 0, "a store made after the plugin was dropped"), 1234, "the pool alone keeps the module and linker")
+    stores.give(late)
+
+    let slow = load(rt, "slow_stores", bytes, CAPS_GRANTED, WasmLimits { tick_ms: 30, fuel_per_ms: 1000000000000 })
+    let timed_stores = slow.worker_stores()
+    var timed = Receiver<(bool, u64)>()
+    for _ in 0..3 {
+        threads.push(unsafe { Thread.spawn(EpochCall { stores: timed_stores.copy(), done: timed.sender() }) })
+    }
+    while let thread = threads.pop() {
+        thread.join()
+        let (stopped, ms) = timed.wait()!
+        check(stopped, "the epoch deadline stops a loop in a host import on a worker thread")
+        check(ms >= 25 and ms < 5000, "the worker's epoch deadline fired near its 30 ms budget: {ms} ms")
+    }
+    check(timed_stores.kept() == 0, "a store the deadline poisoned isn't kept")
+
+    // A store needs a native heap slot for its registrations, which a terrain stage waits for as
+    // for a scratch heap. Only Linux reserves the slots without committing a MiB each.
+    if os() != "linux" { return }
+    var occupied = List<Heap>()
+    while let heap = native_heap(1048576) { occupied.push(heap) }
+    match stores.take() {
+        ok(_) => panic("a worker store made with no heap slot for its registrations"),
+        err(e) => {
+            let WasmError.Fault(f) = e else panic("no heap slot gave {e.message(Locale.En)}")
+            check(f.kind == FaultKind.Memory(1048576), "no heap slot for a worker store: {f.alert(Locale.En)}")
+        },
+    }
+    _ = occupied.pop()
+    var freed = match stores.take() {
+        ok(i) => i,
+        err(e) => panic("a worker store once a heap slot is free: {e.message(Locale.En)}"),
+    }
+    same(ok_call(mut freed, mut slot, 15, 0, "a store made in the freed slot"), 1234, "a store made in the freed slot")
+    stores.give(freed)
+    occupied.clear()
+}
+
 fn exhausted_rollback(rt: WasmRuntime, calx: String, dir: String, v1: List<u8>) {
     // Only Linux reserves the heap slots without committing a MiB per heap.
     if os() != "linux" { return }
@@ -1042,6 +1179,7 @@ fn with_wasmtime(calx: String, root: String) {
     faults_and_budgets(rt, basic.copy())
     guest_stack(rt, basic.copy())
     worker_pools(rt, basic.copy())
+    worker_stores(rt, basic.copy())
     exhausted_rollback(rt, calx.copy(), dir.copy(), basic.copy())
     hot_reload(rt, calx.copy(), dir.copy(), basic.copy())
     cross_runtime(rt, basic)
