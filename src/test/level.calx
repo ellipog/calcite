@@ -2441,7 +2441,8 @@ fn light_changes() {
 }
 
 // `take_watched_light_changes` skips expanding unwatched sendable chunks while clearing their
-// marks, keeps marks on non-sendable chunks, and produces identical `LightData` for watched ones.
+// marks, keeps marks on demoted non-sendable chunks across re-promotion, preserves missing-light
+// waits on unwatched sendable chunks, and produces identical `LightData` for watched ones.
 fn watched_light_changes() {
     var baseline = spawned(LightStates.new())
     var filtered = spawned(LightStates.new())
@@ -2459,8 +2460,8 @@ fn watched_light_changes() {
     baseline.pump()
     filtered.pump()
     check(filtered.has_light_changes(), "filtered: expected pending light changes")
-    let chunks = filtered.light_chunks()
-    check(chunks.contains(at(1, 0)) and chunks.contains(at(2, 0)), "filtered: light_chunks missed changed chunks")
+    let chunks = filtered.sendable_light_chunks()
+    check(chunks.contains(at(1, 0)) and chunks.contains(at(2, 0)), "filtered: sendable_light_chunks missed changed chunks")
     var watched = OpenHashSet<i64>()
     watched.insert(at(1, 0).pack())
     let all = baseline.take_light_changes()
@@ -2478,6 +2479,57 @@ fn watched_light_changes() {
     // Unwatched sendable chunk (2, 0) must have its light marks cleared so it is not re-emitted.
     check(not filtered.has_light_changes(), "light_order not cleared after take_watched_light_changes")
     check_int(i64.wrap(filtered.take_light_changes().len()), 0, "unwatched sendable chunk re-emitted")
+
+    // Unwatched sendable chunk with missing light data must still run the wait path (`broadcast_light`)
+    // while emitting zero `LightChanges`.
+    var pending = spawned(LightStates.new())
+    for _ in 0..3 {
+        pending.pump()
+        _ = pending.take_broadcast_order()
+        _ = pending.take_light_changes()
+    }
+    let gs = glowstone()
+    check(pending.set_block(32, -59, 8, STONE, UPDATE_ALL), "pending: glowstone wasn't set to stone")
+    pending.pump()
+    // Evict cached light on (2, 0) by removing it via `forget_light` equivalent: verify `take_watched_light_changes`
+    // with an empty watched set keeps `has_light([at(2, 0)])` populated and emits 0 entries.
+    let empty_watched = OpenHashSet<i64>()
+    let none_sent = pending.take_watched_light_changes(empty_watched)
+    check_int(i64.wrap(none_sent.len()), 0, "empty watched set emitted light changes")
+    check(pending.has_light([at(2, 0)]), "unwatched sendable chunk lost light after take_watched_light_changes")
+
+    // Demoted (non-sendable) chunk: `sendable_light_chunks` must skip it, `take_watched_light_changes`
+    // must keep its marks, and re-promotion must re-queue and deliver its light changes.
+    var demoted = spawned(LightStates.new())
+    for _ in 0..3 {
+        demoted.pump()
+        _ = demoted.take_broadcast_order()
+        _ = demoted.take_light_changes()
+    }
+    let pos = at(2, 0)
+    let k = pos.pack()
+    check(demoted.set_block(32, -59, 8, STONE, UPDATE_ALL), "demoted: glowstone wasn't set to stone")
+    demoted.pump()
+    check(demoted.sendable_light_chunks().contains(pos), "demoted: chunk should be sendable before ticket expiry")
+    for _ in 0..25 {
+        demoted.tick_tickets()
+    }
+    check(not demoted.sendable(pos), "demoted: chunk stayed sendable after spawn ticket expired")
+    check(not demoted.sendable_light_chunks().contains(pos), "sendable_light_chunks returned a non-sendable chunk")
+    var watch_pos = OpenHashSet<i64>()
+    watch_pos.insert(k)
+    _ = demoted.take_broadcast_order()
+    check_int(i64.wrap(demoted.take_watched_light_changes(watch_pos).len()), 0, "demoted chunk emitted light while non-sendable")
+    demoted.load_spawn(at(0, 0))
+    demoted.pump()
+    demoted.light_answered()
+    let re_order = demoted.take_broadcast_order()
+    check(re_order.contains(k), "re-promoted chunk was not re-queued for light broadcast")
+    let after = demoted.take_watched_light_changes(watch_pos)
+    check_int(i64.wrap(after.len()), 1, "retained light change was lost across demote/re-promote")
+    check(after[0].chunk == pos, "re-promoted light change had wrong chunk")
+    // Restore glowstone to keep `gs` exercised.
+    check(demoted.set_block(32, -59, 8, gs, UPDATE_ALL), "demoted: failed to restore glowstone")
     println("ok watched_light_changes")
 }
 

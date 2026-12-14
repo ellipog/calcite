@@ -1,16 +1,29 @@
 /// Regression and byte-parity tests for CAL-1769:
 /// 1. `ChunkSender.neighbors_in_view` matches brute-force 8-neighbour `sees` checks across views.
-/// 2. End-to-end `Network.broadcast_changes` sends byte-identical `ClientboundLightUpdate` packets
-///    to border watchers and zero `light_update` packets to interior watchers, while preserving
-///    block updates for both.
+/// 2. End-to-end `Network.broadcast_changes` sends `ClientboundLightUpdate` packets byte-identical
+///    to main's unconditional `take_light_changes` baseline to simultaneous border watchers (in
+///    vanilla light-before-block order) and zero `light_update` packets to interior watchers.
+/// 3. A late-arriving player whose capture starts before `finish_join` receives the placed
+///    glowstone's light inside `level_chunk_with_light` for chunk (0, 0) and no stale incremental
+///    `light_update` for chunk (0, 0).
 module test.cal_1769
 
-import protocol.play.{ClientboundLightUpdate, LightData}
+import protocol.play.{ClientboundLevelChunkWithLight, ClientboundLightUpdate, LightData}
 import protocol.wire.{Reader, Writer}
+import registry.builtin.{builtin_entries}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
 import server.chunks.{ChunkSender, Chunks, Next, Spiral, in_view_all}
-import server.level.{light_value}
+import server.level.{Level, SPAWN_RADIUS, light_value}
 import std.crypto.{RsaKey}
+import storage.chunk.{ChunkFormat}
 import test.support.hostile.{Vanilla, load_vanilla_data, one_player, stopped}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{BlockStates}
+import world.flat.{FlatBlocks, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
 import world.pos.{ChunkPos}
 
 struct AllReady {
@@ -29,11 +42,66 @@ impl Chunks for AllReady {
     }
 }
 
+fn glowstone_state() -> u32 {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == "glowstone" {
+            return first_states()[i] + default_offsets()[i]
+        }
+    }
+    panic("no glowstone block")
+}
+
 fn encode_light_payload(chunk: ChunkPos, light: own LightData) -> List<u8> {
     var w = Writer.new()
     let pkt = ClientboundLightUpdate { x: chunk.x, z: chunk.z, light: light }
     pkt.write(mut w)
     return w.into_bytes()
+}
+
+// Builds the wire bytes of `ClientboundLightUpdate` for `target_chunk` after placing `state` at
+// `(x, y, z)` in a flat world using main's unconditional `Level.take_light_changes()` path.
+fn main_baseline_light_packet(target_chunk: ChunkPos, x: i32, y: i32, z: i32, state: u32) -> List<u8> {
+    let builtin = builtin_registries()
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let format = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    let ctx = ChunkContext { format: format, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+    var flat = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let fc = flat.take_chunk() else panic("no flat chunk")
+    var level = Level.new(10, 10)
+    level.ground(fc)
+    level.open(none, ctx, none)
+    level.load_spawn(target_chunk)
+    let reach = SPAWN_RADIUS + 1
+    for cx in target_chunk.x - reach..target_chunk.x + reach + 1 {
+        for cz in target_chunk.z - reach..target_chunk.z + reach + 1 {
+            _ = level.read_chunk(ChunkPos { x: cx, z: cz }, [], Loaded.Generate, [])
+        }
+    }
+    for _ in 0..3 {
+        level.pump()
+        _ = level.take_broadcast_order()
+        _ = level.take_light_changes()
+    }
+    assert(level.set_block(x, y, z, state, UPDATE_ALL), "baseline set_block failed")
+    level.pump()
+    let changes = level.take_light_changes()
+    for c in changes {
+        if c.chunk == target_chunk {
+            return encode_light_payload(target_chunk, c.light.copy())
+        }
+    }
+    panic("main baseline did not emit light change for ({target_chunk.x},{target_chunk.z})")
+}
+
+fn first_index(items: List<String>, needle: str) -> i64 {
+    for i in 0..items.len() {
+        if items[i] == needle {
+            return i64.wrap(i)
+        }
+    }
+    return -1
 }
 
 fn test_neighbors_in_view_exhaustive() {
@@ -89,13 +157,13 @@ fn test_border_and_interior_light_broadcast(v: Vanilla, rsa: RsaKey) {
     var rig = made
     // With view_distance = 2 and Border at chunk (0, 0):
     // - chunk (0, 0) is strictly interior (all 8 neighbours are in Border's view).
-    // - chunk (3, 0) is on Border's tracked border ((3, 0) is in view, (4, 0) is not).
+    // - chunk (3, 0) is on Border's tracked east border ((3, 0) is in view, (4, 0) is not).
     rig.console(String("tp Border 8.5 -60 8.5 0 0"))
     rig.accept_pending(border_c)
     rig.tick_n(15)
     rig.drain()
 
-    // Part 1: single player, light change strictly inside interior chunk (0, 0).
+    // Part 1 (negative control): single player, light change strictly inside interior chunk (0, 0).
     // No border watcher exists: Border receives block_update and zero light_update packets.
     rig.clients[border_c].heard.clear()
     rig.clients[border_c].light_packets = some(List<List<u8>>())
@@ -107,18 +175,56 @@ fn test_border_and_interior_light_broadcast(v: Vanilla, rsa: RsaKey) {
     let interior_lights = rig.clients[border_c].light_packets.copy() ?? List<List<u8>>()
     assert(interior_lights.is_empty(), "expected 0 light_update packets for interior chunk (0,0), got {interior_lights.len()}")
 
-    // Part 2: add a second player centered at chunk (3, 0) so (3, 0) is strictly interior
-    // for Interior and on the tracked border for Border.
-    let interior_c = rig.join(String("Interior"))
+    // Part 2 (late arrival): configure a second player and enable capture BEFORE finish_join.
+    // Assert initial level_chunk_with_light for (0, 0) carries the placed glowstone's light and
+    // no stale incremental light_update for (0, 0) follows.
+    let interior_c = rig.configure(String("Interior"))
+    rig.clients[interior_c].chunk_packets = some(List<List<u8>>())
+    rig.clients[interior_c].light_packets = some(List<List<u8>>())
+    rig.clients[interior_c].heard.clear()
+    rig.clients[interior_c].listening = true
+    rig.finish_join(interior_c)
+    rig.tick_n(10)
+    rig.drain()
+
+    let join_chunks = rig.clients[interior_c].chunk_packets.copy() ?? List<List<u8>>()
+    var saw_initial_0_0 = false
+    for raw in join_chunks {
+        var r = Reader.new(raw.copy())
+        let pkt = ClientboundLevelChunkWithLight.read(mut r)!
+        if pkt.x == 0 and pkt.z == 0 {
+            saw_initial_0_0 = true
+            let at_source = light_value(pkt.light, false, -4, 24, 8, -59, 8)
+            let beside = light_value(pkt.light, false, -4, 24, 9, -59, 8)
+            assert(at_source == 15 and beside == 14, "late-arrival chunk (0,0) expected glowstone light 15/14, got {at_source}/{beside}")
+        }
+    }
+    assert(saw_initial_0_0, "late-arrival player did not receive level_chunk_with_light for chunk (0,0)")
+    let join_lights = rig.clients[interior_c].light_packets.copy() ?? List<List<u8>>()
+    for raw in join_lights {
+        var r = Reader.new(raw.copy())
+        let pkt = ClientboundLightUpdate.read(mut r)!
+        assert(not (pkt.x == 0 and pkt.z == 0), "late-arrival player received stale incremental light_update for chunk (0,0)")
+    }
+    rig.clients[interior_c].chunk_packets = none
+
+    // Part 3: move Interior to chunk (3, 0) and join BorderTwo at chunk (6, 0).
+    // Now chunk (3, 0) is strictly interior for Interior and simultaneously on the tracked border
+    // of BOTH Border (east edge) and BorderTwo (west edge).
     rig.console(String("tp Interior 56.5 -60 8.5 0 0"))
     rig.accept_pending(interior_c)
+    let border2_c = rig.join(String("BorderTwo"))
+    rig.console(String("tp BorderTwo 104.5 -60 8.5 0 0"))
+    rig.accept_pending(border2_c)
     rig.tick_n(20)
     rig.drain()
 
-    // Also verify Interior did NOT get any stale light_update from chunk (0, 0) after joining.
     rig.clients[border_c].heard.clear()
     rig.clients[border_c].light_packets = some(List<List<u8>>())
     rig.clients[border_c].listening = true
+    rig.clients[border2_c].heard.clear()
+    rig.clients[border2_c].light_packets = some(List<List<u8>>())
+    rig.clients[border2_c].listening = true
     rig.clients[interior_c].heard.clear()
     rig.clients[interior_c].light_packets = some(List<List<u8>>())
     rig.clients[interior_c].listening = true
@@ -127,42 +233,73 @@ fn test_border_and_interior_light_broadcast(v: Vanilla, rsa: RsaKey) {
     rig.tick_n(3)
     rig.drain()
 
-    let border_packets = rig.clients[border_c].light_packets.copy() ?? List<List<u8>>()
+    let border1_packets = rig.clients[border_c].light_packets.copy() ?? List<List<u8>>()
+    let border2_packets = rig.clients[border2_c].light_packets.copy() ?? List<List<u8>>()
     let interior_packets = rig.clients[interior_c].light_packets.copy() ?? List<List<u8>>()
     assert(rig.clients[border_c].heard.contains(String("block_update")), "expected block_update for Border on (3,0)")
+    assert(rig.clients[border2_c].heard.contains(String("block_update")), "expected block_update for BorderTwo on (3,0)")
     assert(rig.clients[interior_c].heard.contains(String("block_update")), "expected block_update for Interior on (3,0)")
     assert(interior_packets.is_empty(), "expected 0 light_update packets for Interior on (3,0), got {interior_packets.len()}")
-    assert(not border_packets.is_empty(), "expected light_update packet for Border on tracked border chunk (3,0)")
+    assert(not border1_packets.is_empty(), "expected light_update packet for Border on tracked border chunk (3,0)")
+    assert(not border2_packets.is_empty(), "expected light_update packet for BorderTwo on tracked border chunk (3,0)")
 
-    // Verify Border's packet decodes as chunk (3, 0) with exact glowstone light values and
-    // round-trips byte-for-byte.
-    var saw_chunk_3_0 = false
-    for raw in border_packets {
+    // Verify packet order on both simultaneous border recipients: light_update strictly precedes block_update.
+    let b1_light_idx = first_index(rig.clients[border_c].heard, "light_update")
+    let b1_block_idx = first_index(rig.clients[border_c].heard, "block_update")
+    assert(b1_light_idx >= 0 and b1_light_idx < b1_block_idx, "Border expected light_update before block_update, got {b1_light_idx} vs {b1_block_idx}")
+    let b2_light_idx = first_index(rig.clients[border2_c].heard, "light_update")
+    let b2_block_idx = first_index(rig.clients[border2_c].heard, "block_update")
+    assert(b2_light_idx >= 0 and b2_light_idx < b2_block_idx, "BorderTwo expected light_update before block_update, got {b2_light_idx} vs {b2_block_idx}")
+
+    // Compare both border recipients' wire packets byte-for-byte against main's unconditional baseline.
+    let baseline = main_baseline_light_packet(ChunkPos { x: 3, z: 0 }, 56, -59, 8, glowstone_state())
+    var saw_b1_3_0 = false
+    for raw in border1_packets {
         var r = Reader.new(raw.copy())
         let pkt = ClientboundLightUpdate.read(mut r)!
-        assert(r.left() == 0, "trailing bytes in ClientboundLightUpdate")
+        assert(r.left() == 0, "trailing bytes in Border ClientboundLightUpdate")
         if pkt.x == 3 and pkt.z == 0 {
-            saw_chunk_3_0 = true
+            saw_b1_3_0 = true
+            assert(raw == baseline, "Border ClientboundLightUpdate bytes differed from main baseline")
             let at_source = light_value(pkt.light, false, -4, 24, 56, -59, 8)
             let beside = light_value(pkt.light, false, -4, 24, 57, -59, 8)
             assert(at_source == 15 and beside == 14, "expected glowstone block light 15/14, got {at_source}/{beside}")
-            let reencoded = encode_light_payload(ChunkPos { x: 3, z: 0 }, pkt.light)
-            assert(reencoded == raw, "ClientboundLightUpdate wire bytes differed on round-trip")
         }
     }
-    assert(saw_chunk_3_0, "Border did not receive ClientboundLightUpdate for border chunk (3, 0)")
+    assert(saw_b1_3_0, "Border did not receive ClientboundLightUpdate for border chunk (3, 0)")
 
-    // Part 3: symmetric check on chunk (0, 0), which is on Interior's tracked border and
-    // strictly interior for Border.
+    var saw_b2_3_0 = false
+    for raw in border2_packets {
+        var r = Reader.new(raw.copy())
+        let pkt = ClientboundLightUpdate.read(mut r)!
+        assert(r.left() == 0, "trailing bytes in BorderTwo ClientboundLightUpdate")
+        if pkt.x == 3 and pkt.z == 0 {
+            saw_b2_3_0 = true
+            assert(raw == baseline, "BorderTwo ClientboundLightUpdate bytes differed from main baseline")
+        }
+    }
+    assert(saw_b2_3_0, "BorderTwo did not receive ClientboundLightUpdate for border chunk (3, 0)")
+
+    // Part 4: symmetric check on chunk (0, 0), which is on Interior's tracked border,
+    // strictly interior for Border, and out of view for BorderTwo.
+    rig.clients[border_c].heard.clear()
     rig.clients[border_c].light_packets = some(List<List<u8>>())
+    rig.clients[border2_c].heard.clear()
+    rig.clients[border2_c].light_packets = some(List<List<u8>>())
+    rig.clients[interior_c].heard.clear()
     rig.clients[interior_c].light_packets = some(List<List<u8>>())
     rig.console(String("setblock 8 -59 8 minecraft:stone"))
     rig.tick_n(3)
     rig.drain()
 
     let border_on_0_0 = rig.clients[border_c].light_packets.copy() ?? List<List<u8>>()
+    let border2_on_0_0 = rig.clients[border2_c].light_packets.copy() ?? List<List<u8>>()
     let interior_on_0_0 = rig.clients[interior_c].light_packets.copy() ?? List<List<u8>>()
     assert(border_on_0_0.is_empty(), "expected 0 light_update packets for Border on interior (0,0)")
+    assert(border2_on_0_0.is_empty(), "expected 0 light_update packets for out-of-view BorderTwo on (0,0)")
+    let int_light_idx = first_index(rig.clients[interior_c].heard, "light_update")
+    let int_block_idx = first_index(rig.clients[interior_c].heard, "block_update")
+    assert(int_light_idx >= 0 and int_light_idx < int_block_idx, "Interior expected light_update before block_update on (0,0)")
     var saw_chunk_0_0 = false
     for raw in interior_on_0_0 {
         var r = Reader.new(raw.copy())
