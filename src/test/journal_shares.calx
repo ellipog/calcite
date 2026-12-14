@@ -13,16 +13,20 @@
 module test.journal_shares
 
 import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag}
+import protocol.state.{State}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
 import server.log.{Entry}
-import server.network.{journal_entity_share, journal_progress_share}
+import server.network.{journal_entity_share, journal_progress_share, next_journal_dim}
 import std.crypto.{RsaKey}
-import std.fs.{copy, is_dir, list, make_dir_all, read, remove_dir_all, write}
+import std.fs.{copy, is_dir, is_file, list, make_dir_all, read, remove_dir_all, write}
 import std.net.{Net}
 import storage.players.{PlayerFiles}
 import storage.progress.{Kind, ProgressFiles}
 import storage.regions.{RegionStorage}
 import storage.rescue.{JournalSetup, Recovery, journal_files, read_journal, recover, spatial_key}
-import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server}
+import storage.world.{read_compressed}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server, packet}
 import world.pos.{ChunkPos}
 
 // The batches of 10 seconds at the default quarter second, and the forced square's first chunk
@@ -206,8 +210,8 @@ fn journal_spreads_and_restores(v: Vanilla, rsa: RsaKey) {
 }
 
 fn progress_shares_cover_and_spread() {
-    for serial in [0i64, 1i64, 17i64, 99i64] {
-        assert(journal_progress_share(serial, 1) == 0 and journal_progress_share(serial, 0) == 0, "one share holds every player")
+    for accepted in [0u64, 1u64, 17u64, 99u64] {
+        assert(journal_progress_share(accepted, 1) == 0 and journal_progress_share(accepted, 0) == 0, "one share holds every player")
     }
     // 100 players over 120 shares (default rescue-interval-ticks=5, JOURNAL_PROGRESS_TICKS=600):
     // at most 1 player per batch, every player covered once in any 120 consecutive batches.
@@ -215,9 +219,9 @@ fn progress_shares_cover_and_spread() {
     for _ in 0..120 {
         counts120.push(0)
     }
-    for serial in 1..101i64 {
-        let s = journal_progress_share(serial, 120)
-        assert(s < 120, "serial {serial} share {s} out of range")
+    for accepted in 1..101u64 {
+        let s = journal_progress_share(accepted, 120)
+        assert(s < 120, "accepted {accepted} share {s} out of range")
         counts120[usize.wrap(s)] += 1
     }
     for s in 0..counts120.len() {
@@ -228,13 +232,395 @@ fn progress_shares_cover_and_spread() {
     for _ in 0..30 {
         counts30.push(0)
     }
-    for serial in 1..101i64 {
-        counts30[usize.wrap(journal_progress_share(serial, 30))] += 1
+    for accepted in 1..101u64 {
+        counts30[usize.wrap(journal_progress_share(accepted, 30))] += 1
     }
     for s in 0..counts30.len() {
         assert(counts30[s] >= 3 and counts30[s] <= 4, "share {s} holds {counts30[s]} of 100 players over 30 shares")
     }
     println("ok progress_shares_cover_and_spread")
+}
+
+// `next_journal_dim` advances only when an eligible chunk-draining step ran, so alternating
+// `saver_busy` ticks cannot starve any dimension out of a 3-dimension rotation (CAL-1761).
+fn dim_cursor_under_periodic_backpressure() {
+    assert(next_journal_dim(0, 0, true) == 0, "zero dims returns 0")
+    var cur: usize = 0
+    var visits = [0, 0, 0]
+    for step in 0..18 {
+        let busy = step % 2 == 1
+        if not busy {
+            visits[cur] += 1
+            cur = next_journal_dim(cur, 3, true)
+        } else {
+            let before = cur
+            cur = next_journal_dim(cur, 3, false)
+            assert(cur == before, "cursor advanced during busy step {step}")
+        }
+    }
+    assert(visits[0] == 3 and visits[1] == 3 and visits[2] == 3, "uneven 3-dim visits: {visits[0]}, {visits[1]}, {visits[2]}")
+    println("ok dim_cursor_under_periodic_backpressure")
+}
+
+fn read_nbt_snbt(path: String) -> String {
+    assert(is_file(path.copy()), "missing nbt file: {path}")
+    var acc = Accounter.unlimited()
+    let tag = read_compressed(path, mut acc)!
+    return Tag.Compound(tag).to_snbt()
+}
+
+fn copy_dir_files(src: String, dst: String) {
+    fresh(dst.copy())
+    for name in list(src.copy())! {
+        copy("{src}/{name}", "{dst}/{name}")!
+    }
+}
+
+fn wait_saves(rig: mut Rig) {
+    var waits = 0
+    while rig.server.saves_away() > 0 and waits < 2000 {
+        rig.wait_step()
+        waits += 1
+    }
+    assert(rig.server.saves_away() == 0, "saves did not finish in time")
+}
+
+fn stop_rig(rig: mut Rig) {
+    rig.server.halt()
+    var waits = 0
+    while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and waits < 2000 {
+        rig.wait_step()
+        rig.server.settle_journal()
+        waits += 1
+    }
+    assert(rig.server.saves_away() == 0, "stop saves did not finish in time")
+}
+
+// Atomic crash recovery across the 16-chunk live budget boundary (CAL-1761): moving a diamond out
+// of a chest in the 20th dirty chunk into Alice's inventory in the same tick must never commit
+// Alice's new inventory without the 20th chunk. Recovering after the first partial staging tick
+// restores the consistent pre-transfer state (diamond in chest, not in inventory); recovering
+// after staging finishes restores the consistent post-transfer state (diamond in inventory, chest
+// empty).
+fn journal_atomic_chunk_and_player_transfer(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-atomic-transfer"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed_mid = "{base}/crashed-mid"
+    let restored_mid = "{base}/restored-mid"
+    let crashed_after = "{base}/crashed-after"
+    let restored_after = "{base}/restored-after"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    make_dir_all("{folder}/players/data")!
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    // Force-load 5x4 = 20 chunks at cx = 10..15, cz = 10..14.
+    rig.console(String("forceload add 160 160 239 223"))
+    rig.tick_n(30)
+    // Open the journal first, then place the chest holding 1 diamond in the 20th chunk
+    // (cx = 14, cz = 13 -> x = 228, y = -60, z = 212) so the baseline journal batch captures both
+    // the chest with the diamond and Alice with an empty inventory.
+    let chest_pos = ChunkPos { x: 14, z: 13 }
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5c"), started_ms: 0, prefix: String("journal") }, 5)
+    rig.console(String("setblock 228 -60 212 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    // Now dirty 19 chunks before the chest chunk, then in the same tick take the diamond out of
+    // the chest (20th chunk, past the 16-chunk live budget) and give it to Alice.
+    for cx in 10..15 {
+        for cz in 10..14 {
+            if cx == 14 and cz == 13 {
+                continue
+            }
+            rig.console("setblock {cx * 16 + 4} -60 {cz * 16 + 4} minecraft:stone")
+        }
+    }
+    rig.console(String("setblock 228 -60 212 minecraft:chest\{Items:[]\}"))
+    rig.console(String("item replace entity Alice hotbar.0 with minecraft:diamond 1"))
+    // Advance until the first live staging step runs (16 chunks staged, 4 still dirty -> NO commit).
+    var staged_mid = false
+    for _ in 0..10 {
+        rig.tick()
+        if rig.server.journal_staged_chunks() > 0 {
+            staged_mid = true
+            break
+        }
+    }
+    assert(staged_mid, "expected partial chunk staging before atomic commit")
+    assert(rig.server.journal_staged_chunks() == 16usize, "expected 16 staged chunks on first step, got {rig.server.journal_staged_chunks()}")
+    wait_saves(mut rig)
+    copy_dir_files(rescue.copy(), crashed_mid.copy())
+    fresh(restored_mid.copy())
+    write("{restored_mid}/level.dat", [1u8, 2u8, 3u8])!
+    var lines_mid = List<Entry>()
+    match recover(crashed_mid.copy(), restored_mid.copy(), String("world"), String("test"), none, mut lines_mid) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("mid-stage recovery refused: {why}"),
+        _ => panic("mid-stage recovery returned nothing"),
+    }
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    let mid_player = read_nbt_snbt("{restored_mid}/players/data/{alice_id}.dat")
+    let mid_chunk = saved_snbt("{restored_mid}/dimensions/minecraft/overworld/region", chest_pos)
+    assert(not mid_player.contains("minecraft:diamond"), "mid-stage recovery split state: player already has diamond before chest chunk committed: {mid_player}")
+    assert(mid_chunk.contains("minecraft:diamond"), "mid-stage recovery lost baseline diamond in chest: {mid_chunk}")
+    // One more tick finishes staging the remaining 4 chunks and commits ONE atomic batch.
+    rig.tick()
+    assert(rig.server.journal_staged_chunks() == 0usize, "staged chunks should be cleared after atomic commit")
+    wait_saves(mut rig)
+    copy_dir_files(rescue.copy(), crashed_after.copy())
+    fresh(restored_after.copy())
+    write("{restored_after}/level.dat", [1u8, 2u8, 3u8])!
+    var lines_after = List<Entry>()
+    match recover(crashed_after.copy(), restored_after.copy(), String("world"), String("test"), none, mut lines_after) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("post-commit recovery refused: {why}"),
+        _ => panic("post-commit recovery returned nothing"),
+    }
+    let after_player = read_nbt_snbt("{restored_after}/players/data/{alice_id}.dat")
+    let after_chunk = saved_snbt("{restored_after}/dimensions/minecraft/overworld/region", chest_pos)
+    assert(after_player.contains("minecraft:diamond"), "post-commit recovery missing diamond in Alice's inventory: {after_player}")
+    assert(not after_chunk.contains("minecraft:diamond"), "post-commit recovery duplicated diamond in chest: {after_chunk}")
+    stop_rig(mut rig)
+    println("ok journal_atomic_chunk_and_player_transfer")
+}
+
+// Disconnecting a player while >16 chunks are dirty in the journal backlog must drain all dirty
+// chunks atomically with the departing player's save (CAL-1761).
+fn journal_disconnect_drains_backlog(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-disconnect-backlog"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    make_dir_all("{folder}/players/data")!
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let alice = rig.join(String("Alice"))
+    // Force-load 6x4 = 24 chunks (>16 budget).
+    rig.console(String("forceload add 160 160 255 223"))
+    rig.tick_n(35)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    // Large cadence so no periodic tick fires; only Alice's disconnect triggers the journal commit.
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5d"), started_ms: 0, prefix: String("journal") }, 10000)
+    for cx in 10..16 {
+        for cz in 10..14 {
+            let block = if cx == 15 and cz == 13 { "minecraft:emerald_block" } else { "minecraft:stone" }
+            rig.console("setblock {cx * 16 + 4} -60 {cz * 16 + 4} {block}")
+        }
+    }
+    rig.console(String("item replace entity Alice hotbar.0 with minecraft:emerald 1"))
+    rig.tick()
+    // Disconnect Alice immediately while all 24 chunks are dirty.
+    rig.net.close(rig.clients[alice].conn)
+    rig.clients[alice].closed = true
+    for _ in 0..10 {
+        rig.wait_step()
+    }
+    rig.tick()
+    wait_saves(mut rig)
+    assert(rig.server.journal_staged_chunks() == 0usize, "disconnect left staged chunks uncommitted")
+    copy_dir_files(rescue.copy(), crashed.copy())
+    fresh(restored.copy())
+    write("{restored}/level.dat", [1u8, 2u8, 3u8])!
+    var lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut lines) {
+        Recovery.Done(d) => assert(d.chunks >= 24usize, "disconnect recovery brought back only {d.chunks} of 24 chunks"),
+        Recovery.Refused(why) => panic("disconnect recovery refused: {why}"),
+        _ => panic("disconnect recovery returned nothing"),
+    }
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    let player_snbt = read_nbt_snbt("{restored}/players/data/{alice_id}.dat")
+    let last_chunk = saved_snbt("{restored}/dimensions/minecraft/overworld/region", ChunkPos { x: 15, z: 13 })
+    assert(player_snbt.contains("minecraft:emerald"), "disconnect recovery missing Alice's emerald: {player_snbt}")
+    assert(last_chunk.contains("minecraft:emerald_block"), "disconnect recovery missing 24th chunk's emerald_block: {last_chunk}")
+    stop_rig(mut rig)
+    println("ok journal_disconnect_drains_backlog")
+}
+
+// Respawning reassigns `player.serial` without saving progress, so progress share scheduling is
+// keyed by connection `accepted` instead: respawning repeatedly before a share across two
+// consecutive 600-tick windows still journals Alice's stats and advancements in both windows.
+// Also verifies max configurable `rescue-interval-ticks` (1200) saves progress on every batch
+// (CAL-1761).
+fn journal_progress_stable_across_respawns(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-progress-respawn"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    make_dir_all("{folder}/players/data")!
+    make_dir_all("{folder}/players/stats")!
+    make_dir_all("{folder}/players/advancements")!
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.set_progress(some(ProgressFiles { kind: Kind.Advancements, folder: "{folder}/players/advancements" }))
+    server.set_stats(some(ProgressFiles { kind: Kind.Stats, folder: "{folder}/players/stats" }))
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let alice = rig.join(String("Alice"))
+    _ = rig.join(String("Bob"))
+    rig.console(String("advancement grant Alice only minecraft:story/root"))
+    rig.console(String("advancement grant Bob only minecraft:story/root"))
+    rig.tick_n(5)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    let opened = game_time(mut rig)
+    // 100-tick cadence -> 6 shares over 600 ticks. Run 2 full windows (1200 ticks), killing and
+    // respawning Alice every 150 ticks so `player.serial` changes repeatedly before her share.
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5e"), started_ms: 0, prefix: String("journal") }, 100)
+    for round in 0..8 {
+        if round == 4 {
+            // Mutate Alice's advancements in window 2 so the saver's CRC deduplication writes a
+            // fresh advancements record alongside her updated stats.
+            rig.console(String("advancement grant Alice only minecraft:story/mine_stone"))
+        }
+        rig.tick_n(50)
+        rig.console(String("kill Alice"))
+        rig.tick_n(2)
+        rig.send(alice, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+        rig.tick_n(98)
+    }
+    wait_saves(mut rig)
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    let sk = "players/stats/{alice_id}.json"
+    let ak = "players/advancements/{alice_id}.json"
+    var stats_w1 = false
+    var stats_w2 = false
+    var adv_w1 = false
+    var adv_w2 = false
+    for (_, file) in journal_files(rescue.copy(), String("journal")) {
+        let r = read_journal(read(file.copy())!)
+        assert(r.problem == none, "respawn journal read error: {r.problem}")
+        for b in r.batches {
+            for rec in b.records {
+                if rec.key == sk {
+                    if rec.tick > opened and rec.tick <= opened + 600 {
+                        stats_w1 = true
+                    } else if rec.tick > opened + 600 and rec.tick <= opened + 1200 {
+                        stats_w2 = true
+                    }
+                } else if rec.key == ak {
+                    if rec.tick > opened and rec.tick <= opened + 600 {
+                        adv_w1 = true
+                    } else if rec.tick > opened + 600 and rec.tick <= opened + 1200 {
+                        adv_w2 = true
+                    }
+                }
+            }
+        }
+    }
+    assert(stats_w1 and stats_w2, "Alice stats missed a 600-tick window across respawns (w1={stats_w1}, w2={stats_w2})")
+    assert(adv_w1 and adv_w2, "Alice advancements missed a 600-tick window across respawns (w1={adv_w1}, w2={adv_w2})")
+    // Verify max configurable rescue-interval-ticks (1200 -> 1 share): progress saves on the very
+    // first batch at +1200 ticks.
+    let rescue1200 = "{base}/rescue-1200"
+    fresh(rescue1200.copy())
+    let opened1200 = game_time(mut rig)
+    rig.server.open_journal(JournalSetup { folder: rescue1200.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5f"), started_ms: 0, prefix: String("journal") }, 1200)
+    rig.tick_n(1202)
+    wait_saves(mut rig)
+    var seen_1200 = false
+    for (_, file) in journal_files(rescue1200.copy(), String("journal")) {
+        let r = read_journal(read(file.copy())!)
+        assert(r.problem == none, "1200-tick journal read error: {r.problem}")
+        for b in r.batches {
+            for rec in b.records {
+                if rec.key == sk and rec.tick > opened1200 and rec.tick <= opened1200 + 1200 {
+                    seen_1200 = true
+                }
+            }
+        }
+    }
+    assert(seen_1200, "progress save missing on 1200-tick interval batch")
+    stop_rig(mut rig)
+    println("ok journal_progress_stable_across_respawns")
+}
+
+// Across 3 dimensions (overworld, nether, end), periodic `saver_busy` backpressure must not
+// advance the dimension rotation cursor or starve any dimension (CAL-1761).
+fn journal_three_dims_backpressure(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-3dim-backpressure"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    // Force-load 4x5 = 20 chunks (>16 budget) in each of the 3 dimensions.
+    let dims: List<str> = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"]
+    for dim in dims {
+        rig.console("execute in {dim} run forceload add 160 160 223 239")
+    }
+    rig.tick_n(45)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5g"), started_ms: 0, prefix: String("journal") }, 5)
+    // Wait for initial empty batch so saver is idle.
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    // Run 3 rounds with periodic `saver_busy` backpressure before every round:
+    // cursor must stay pinned during every busy window and rotate 0 -> 1 -> 2 -> 0 across
+    // eligible chunk-draining steps, giving each dimension an equal turn with zero starvation.
+    var led = [0, 0, 0]
+    for round in 0..3 {
+        // Hold saver and let 2 empty batches queue so `saving_busy()` becomes true.
+        rig.server.hold_saving()
+        rig.tick_n(11)
+        assert(rig.server.saving_busy(), "expected saver_busy in round {round}")
+        let pinned = rig.server.journal_dim_cursor()
+        // Dirty 20 chunks (>16 budget) in every dimension while saver is busy.
+        let bx = 4 + round
+        for dim in dims {
+            for cx in 10..14 {
+                for cz in 10..15 {
+                    rig.console("execute in {dim} run setblock {cx * 16 + bx} 50 {cz * 16 + 4} minecraft:gold_block")
+                }
+            }
+        }
+        // Advance several ticks under backpressure: cursor MUST NOT advance and nothing stages.
+        rig.tick_n(5)
+        assert(rig.server.journal_dim_cursor() == pinned, "cursor advanced under saver_busy in round {round}")
+        assert(rig.server.journal_staged_chunks() == 0usize, "chunks staged while saver was busy in round {round}")
+        // Release backpressure: the first eligible step starts at `pinned`, stages 16 chunks, and
+        // advances cursor to `(pinned + 1) % 3`.
+        rig.server.release_saving()
+        wait_saves(mut rig)
+        led[pinned % 3] += 1
+        rig.tick()
+        assert(rig.server.journal_staged_chunks() == 16usize, "round {round} first eligible step staged {rig.server.journal_staged_chunks()} chunks")
+        assert(rig.server.journal_dim_cursor() == (pinned + 1) % 3, "round {round} cursor should advance from {pinned} to {(pinned + 1) % 3}, got {rig.server.journal_dim_cursor()}")
+        // Finish staging all remaining chunks from all 3 dimensions and commit atomically.
+        rig.tick_n(5)
+        assert(rig.server.journal_staged_chunks() == 0usize, "round {round} left staged chunks uncommitted")
+        wait_saves(mut rig)
+    }
+    assert(led[0] == 1 and led[1] == 1 and led[2] == 1, "uneven 3-dim lead counts under backpressure: {led[0]}, {led[1]}, {led[2]}")
+    copy_dir_files(rescue.copy(), crashed.copy())
+    fresh(restored.copy())
+    write("{restored}/level.dat", [1u8, 2u8, 3u8])!
+    var lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut lines) {
+        Recovery.Done(d) => assert(d.chunks >= 60usize, "3-dim recovery brought back only {d.chunks} of 60 chunks"),
+        Recovery.Refused(why) => panic("3-dim recovery refused: {why}"),
+        _ => panic("3-dim recovery returned nothing"),
+    }
+    stop_rig(mut rig)
+    println("ok journal_three_dims_backpressure")
 }
 
 // Staggered progress saves still journal every connected player's stats and advancements within
@@ -320,9 +706,14 @@ fn journal_progress_staggered_within_window(v: Vanilla, rsa: RsaKey) {
 pub fn main() {
     shares_cover_and_spread()
     progress_shares_cover_and_spread()
+    dim_cursor_under_periodic_backpressure()
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
     journal_spreads_and_restores(v, rsa)
     journal_progress_staggered_within_window(v, rsa)
+    journal_atomic_chunk_and_player_transfer(v, rsa)
+    journal_disconnect_drains_backlog(v, rsa)
+    journal_progress_stable_across_respawns(v, rsa)
+    journal_three_dims_backpressure(v, rsa)
     println("ok")
 }

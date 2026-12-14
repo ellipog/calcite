@@ -1092,9 +1092,9 @@ fn rest_store_copied_bytes() {
     println("ok rest_store_copied_bytes")
 }
 
-// `journal_snapshots_budget` caps per-tick snapshots and leaves remaining dirty chunks queued in
-// FIFO order without duplicating re-dirtied chunks, while `journal_snapshots` drains all remaining
-// dirty chunks (CAL-1761).
+// `journal_snapshots_budget` caps per-tick snapshots by chunk count and elapsed time and leaves
+// remaining dirty chunks queued in FIFO order without duplicating re-dirtied chunks, while
+// `journal_snapshots` drains all remaining dirty chunks unboundedly (>256 chunks) (CAL-1761).
 fn journal_snapshots_budgeted_and_full() {
     var level = Level.new(10, 10)
     level.ground(flat_chunk())
@@ -1109,14 +1109,28 @@ fn journal_snapshots_budgeted_and_full() {
         }
     }
     check(level.full_around(spawn, SPAWN_RADIUS), "spawn isn't full")
+    // Load a 17x17 = 289 chunk grid (>256) so we can verify both the time budget cutoff
+    // against a large chunk cap and an unbounded full drain past the old 256-chunk cap.
+    for x in -8..9 {
+        for z in -8..9 {
+            level.load_now(at(x, z))
+        }
+    }
+    for x in -10..11 {
+        for z in -10..11 {
+            _ = level.read_chunk(at(x, z), [], Loaded.Generate, [])
+        }
+    }
     var dirty = List<ChunkPos>()
-    for x in -1..2 {
-        for z in -1..2 {
+    for x in -8..9 {
+        for z in -8..9 {
             let p = at(x, z)
             need(level.set_block(x * 16 + 5, -60, z * 16 + 5, STONE, UPDATE_ALL), "set_block failed at {x},{z}")
             dirty.push(p)
         }
     }
+    need(dirty.len() == 289usize, "expected 289 dirty chunks, got {dirty.len()}")
+    check(level.has_journal_dirty(), "has_journal_dirty should be true")
     // Budget of 0 leaves everything queued.
     check_int(i64.wrap(level.journal_snapshots_budget(0).len()), 0, "zero budget takes no snapshots")
     // First budgeted batch of 3 takes the first 3 chunks in FIFO order.
@@ -1127,12 +1141,15 @@ fn journal_snapshots_budgeted_and_full() {
     }
     // Re-dirtying an already-queued chunk must not duplicate it in the queue.
     check(level.set_block(dirty[4].x * 16 + 6, -60, dirty[4].z * 16 + 5, STONE, UPDATE_ALL), "re-dirty queued chunk")
-    // A tight 1 ns time budget still snapshots at least 1 chunk.
+    // A 1 ns time budget with a 16-chunk cap must stop strictly below the chunk cap (would return
+    // 16 and fail if the timeout check were removed), while still taking at least 1 chunk.
     let b2 = level.journal_snapshots_budget(16, 1)
-    need(b2.len() >= 1 and b2.len() <= 6, "time-budgeted batch took {b2.len()} chunks")
-    // Full drain drains every remaining dirty chunk and empties the queue.
+    need(b2.len() >= 1 and b2.len() < 16, "time-budgeted batch took {b2.len()} chunks (expected 1..15)")
+    // Full drain drains all remaining >256 dirty chunks unboundedly and empties the queue.
     let rest = level.journal_snapshots()
+    need(rest.len() > 256usize, "full drain returned {rest.len()} chunks, expected >256")
     check_int(i64.wrap(b1.len() + b2.len() + rest.len()), i64.wrap(dirty.len()), "total drained chunks")
+    check(not level.has_journal_dirty(), "has_journal_dirty should be false after full drain")
     check_int(i64.wrap(level.journal_snapshots().len()), 0, "queue is empty after full drain")
     println("ok journal_snapshots_budgeted_and_full")
 }

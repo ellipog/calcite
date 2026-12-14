@@ -15275,55 +15275,69 @@ impl Level {
         self.journaling = true
     }
 
+    /// Whether any chunk changed in play is waiting in the rescue journal's dirty queue (CAL-1761).
+    pub fn has_journal_dirty(self) -> bool {
+        return not self.journal_order.is_empty()
+    }
+
     /// The chunks changed in play since this was last asked, each as it is now, for the rescue
     /// journal (CAL-1040), as `save_eagerly` would save it but changing nothing: none is marked
     /// saved, and its points of interest and block entities waiting to be promoted are left. One
     /// with block entities waiting, or that can't be held whole now, is given as none: the journal
     /// leaves it to its saves from then on. Drains all remaining dirty chunks.
     pub fn journal_snapshots(mut self) -> List<(ChunkPos, Whole?)> {
-        return self.journal_snapshots_inner(0, 0)
+        return self.journal_snapshots_inner(0, 0, false)
+    }
+
+    /// Like `journal_snapshots`, draining all remaining dirty chunks while also returning `none`
+    /// tombstones for queued chunks that are no longer held whole, so any older staged snapshot for
+    /// a chunk that was re-dirtied and then unloaded is superseded (CAL-1761).
+    pub fn journal_snapshots_drain(mut self) -> List<(ChunkPos, Whole?)> {
+        return self.journal_snapshots_inner(0, 0, true)
     }
 
     /// Like `journal_snapshots`, but caps each call to at most `max_chunks` snapshots (and, when
     /// `max_ns > 0`, stops once elapsed time reaches `max_ns` nanoseconds after at least one
-    /// chunk), leaving any remaining dirty chunks queued for subsequent ticks (CAL-1761).
-    pub fn journal_snapshots_budget(mut self, max_chunks: usize, max_ns: u64 = 0) -> List<(ChunkPos, Whole?)> {
+    /// processed queue entry), leaving any remaining dirty chunks queued for subsequent ticks
+    /// (CAL-1761).
+    pub fn journal_snapshots_budget(mut self, max_chunks: usize, max_ns: u64 = 0, mark_gone: bool = false) -> List<(ChunkPos, Whole?)> {
         if max_chunks == 0 {
             return List<(ChunkPos, Whole?)>()
         }
-        return self.journal_snapshots_inner(max_chunks, max_ns)
+        return self.journal_snapshots_inner(max_chunks, max_ns, mark_gone)
     }
 
-    fn journal_snapshots_inner(mut self, max_chunks: usize, max_ns: u64) -> List<(ChunkPos, Whole?)> {
+    fn journal_snapshots_inner(mut self, max_chunks: usize, max_ns: u64, mark_gone: bool) -> List<(ChunkPos, Whole?)> {
         var out = List<(ChunkPos, Whole?)>()
         if self.journal_order.is_empty() {
             return out
         }
         let started: Instant? = if max_ns > 0 { some(unsafe { Instant.now() }) } else { none }
+        var processed: usize = 0
         while max_chunks == 0 or out.len() < max_chunks {
             let k = self.journal_order.pop_first() else break
+            processed += 1
             if not self.saves_whole(k) {
                 // Gone, or not held whole: what was saved of it is what it is.
                 self.journal_dirty.remove(k)
-                continue
-            }
-            // One with block entities waiting to be promoted, or that can't be snapshotted now, is
-            // left to its saves, as without the journal, and the journal told so, so an older record
-            // of it isn't put back: keeping it would hold its eager save too.
-            if not self.waiting_places(k).is_empty() {
+                if mark_gone {
+                    out.push((unpacked(k), none))
+                }
+            } else if not self.waiting_places(k).is_empty() {
+                // One with block entities waiting to be promoted, or that can't be snapshotted now, is
+                // left to its saves, as without the journal, and the journal told so, so an older record
+                // of it isn't put back: keeping it would hold its eager save too.
                 self.journal_dirty.remove(k)
                 out.push((unpacked(k), none))
-                continue
-            }
-            let whole = self.snapshot(k) else {
+            } else if let whole = self.snapshot(k) {
+                self.journal_dirty.remove(k)
+                out.push((unpacked(k), some(whole)))
+            } else {
                 self.journal_dirty.remove(k)
                 out.push((unpacked(k), none))
-                continue
             }
-            self.journal_dirty.remove(k)
-            out.push((unpacked(k), some(whole)))
             if let s = started {
-                if unsafe { Instant.now() }.nanos_since(s) >= max_ns {
+                if processed >= 1 and unsafe { Instant.now() }.nanos_since(s) >= max_ns {
                     break
                 }
             }

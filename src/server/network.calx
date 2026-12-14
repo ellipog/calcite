@@ -105,7 +105,7 @@ import server.access.{Access, Ban, Change as ListChange, NameLookup, Named, Refu
 import server.users.{Profiles, UserCache}
 import server.build_info.{BUILD_TAG, short_commit}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, Whole as ChunkWhole}
 import server.contain.{Budget, CODEC_MARKER, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
 import server.chunks.{ChunkSender, Spiral, chunks_held, column}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
@@ -3911,6 +3911,15 @@ pub struct Network {
     journal_every: i32 = 0
     journal_in: i32 = 0
     journal_batches: u64 = 0
+    // Dedicated dimension rotation cursor for budgeted chunk staging, advanced only on eligible
+    // chunk-draining steps (CAL-1761).
+    journal_dim: usize = 0
+    // Staged chunk snapshots accumulated across ticks until every dirty chunk across all
+    // dimensions has been snapshotted, so players, entities, level.dat and chunks commit together
+    // in one atomic rescue-journal batch (CAL-1761).
+    journal_staged: LinkedMap<String, LinkedMap<i64, (ChunkPos, ChunkWhole?)>>? = none
+    journal_staged_count: usize = 0
+    journal_stage_ticks: i32 = 0
     // The autosave whose chunks the chunk and entity threads are to be asked about at the next
     // batch, and once asked, its tick and their answers to come; and whether a clean stop's to
     // remove the journal once everything's written (CAL-1040).
@@ -4342,11 +4351,16 @@ pub const AUTOSAVE_TICKS: i32 = 6000
 // every 30 seconds (CAL-1039). Spread across batches via `journal_progress_share` (CAL-1761).
 const JOURNAL_PROGRESS_TICKS: i32 = 600
 
-// Per-batch budget for live rescue-journal chunk snapshots (CAL-1761): at most 16 chunks and
-// ~2 ms on the tick thread per batch (always snapshotting at least 1 chunk when any are dirty),
-// while `journal_now()` (stop, save-all, hot-restart freeze) drains all remaining dirty chunks.
+// Per-tick budget for live rescue-journal chunk staging (CAL-1761): at most 16 chunks and ~2 ms
+// on the tick thread per step (always processing at least 1 queued chunk when any are dirty).
+// Chunks are staged across ticks until all dirty chunks across all dimensions are snapshotted,
+// then committed together with players, entities and level.dat in one atomic batch. A safety cap
+// of `JOURNAL_STAGE_MAX_TICKS` forces a full atomic drain under sustained >16-chunk/tick bursts.
+// `journal_now()` (stop, save-all, freeze) and `save_player_as()` (disconnect) always drain all
+// remaining dirty chunks immediately into one atomic batch.
 const JOURNAL_LIVE_CHUNK_BUDGET: usize = 16
 const JOURNAL_LIVE_TIME_BUDGET_NS: u64 = 2000000
+const JOURNAL_STAGE_MAX_TICKS: i32 = 60
 
 // How often the rescue journal's batches hold every entity chunk, not just those around the
 // players and those entities moved between, in ticks: every 10 seconds; and how far around each
@@ -4362,14 +4376,25 @@ fn journal_batches_in(ticks: i32, every: i32) -> u64 {
 }
 
 /// The share of the rescue journal's player progress saves (statistics and advancements) that
-/// player `serial` belongs to, of `shares`: batch `b` saves progress for players whose share
-/// equals `b % shares`, spreading progress serialization evenly across `JOURNAL_PROGRESS_TICKS`
-/// so every connected player is saved once in every `shares` batches (CAL-1761).
-pub fn journal_progress_share(serial: i64, shares: u64) -> u64 {
+/// connection `accepted` belongs to, of `shares`: committed batch `b` saves progress for
+/// connections whose share equals `b % shares`, spreading progress serialization evenly across
+/// `JOURNAL_PROGRESS_TICKS` while remaining stable across respawns (CAL-1761).
+pub fn journal_progress_share(accepted: u64, shares: u64) -> u64 {
     if shares <= 1 {
         return 0
     }
-    return u64.wrap(serial) % shares
+    return accepted % shares
+}
+
+/// Next dimension rotation cursor for budgeted rescue-journal chunk staging (CAL-1761): advances
+/// by one only when an eligible chunk-draining step actually ran, so periodic `saver_busy`
+/// backpressure cannot starve any dimension.
+pub fn next_journal_dim(cursor: usize, dim_count: usize, drained: bool) -> usize {
+    if dim_count == 0 {
+        return 0
+    }
+    let cur = cursor % dim_count
+    return if drained { (cur + 1) % dim_count } else { cur }
 }
 
 /// The share of the rescue journal's entity chunks that the chunk `k`, packed, is in, of
@@ -5138,11 +5163,12 @@ impl Network {
                 }
                 let folder = "{self.dim_folder(d)}/region"
                 for pos in self.levels[d].journal_clear_saved() {
+                    self.unstage_journal_chunk(folder.copy(), pos)
                     tombstones.push(Save.Chunk(folder.copy(), pos, none))
                 }
             }
             if not tombstones.is_empty() {
-                self.journal_snapshot_with(tombstones)
+                self.journal_snapshot_with(tombstones, [], true, false)
             }
         }
         let saving = self.saving else return none
@@ -5342,6 +5368,7 @@ impl Network {
             }
             self.journal_sealed = self.journal_every
             self.journal_every = 0
+            self.clear_staged_journal_chunks()
         }
         for d in self.all_levels() {
             for why in self.levels[d].seal_saves() {
@@ -8266,7 +8293,7 @@ impl Network {
             var files = self.player_saves(con, stats, true)
             var live = List<Save>()
             while let s = files.pop_first() { live.push(s) }
-            self.journal_snapshot_with([], live)
+            self.journal_snapshot_with([], live, true, false)
         } else {
             self.hand_player_saves(con, stats)
         }
@@ -8503,6 +8530,8 @@ impl Network {
         }
         self.journal_every = if every < 1 { 1 } else { every }
         self.journal_in = self.journal_every
+        self.journal_dim = 0
+        self.clear_staged_journal_chunks()
     }
 
     // Each dimension with an entity thread's log's setup, its files `entities-<dimension>-<n>.bin`.
@@ -8534,45 +8563,231 @@ impl Network {
         // same point even when the journal is disabled or the log is replaying.
         if let d = mut self.driver { d.host.settle_service_writes() }
         if self.journal_every > 0 {
-            self.journal_snapshot_with(List<Save>(), [], true)
+            self.journal_snapshot_with(List<Save>(), [], true, true)
         }
     }
 
-    // At a tick's end, every `journal_every` ticks: the journal's batch (CAL-1039).
+    /// Number of chunk snapshots currently staged across dimensions waiting for the next atomic
+    /// rescue-journal commit (CAL-1761).
+    pub fn journal_staged_chunks(self) -> usize {
+        return self.journal_staged_count
+    }
+
+    /// Current dimension rotation cursor for budgeted rescue-journal chunk staging (CAL-1761).
+    pub fn journal_dim_cursor(self) -> usize {
+        return self.journal_dim
+    }
+
+    /// Holds the background saver so queued batches wait until `release_saving` (for deterministic
+    /// backpressure testing).
+    pub fn hold_saving(mut self) {
+        if let sv = mut self.saving {
+            sv.hold()
+        }
+    }
+
+    /// Releases a held background saver.
+    pub fn release_saving(mut self) {
+        if let sv = mut self.saving {
+            sv.release()
+        }
+    }
+
+    /// Whether the background saver currently reports backpressure (`busy()`).
+    pub fn saving_busy(self) -> bool {
+        return if let sv = self.saving { sv.busy() } else { false }
+    }
+
+    fn clear_staged_journal_chunks(mut self) {
+        self.journal_staged = none
+        self.journal_staged_count = 0
+        self.journal_stage_ticks = 0
+    }
+
+    fn has_journal_dirty(self) -> bool {
+        for d in self.all_levels() {
+            if self.levels[d].has_journal_dirty() {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn stage_journal_chunk(mut self, folder: own String, pos: ChunkPos, whole: own ChunkWhole?) {
+        let k = pos.pack()
+        var staged = self.journal_staged.take() ?? LinkedMap<String, LinkedMap<i64, (ChunkPos, ChunkWhole?)>>()
+        var dim_map = staged.remove(folder.copy()) ?? LinkedMap<i64, (ChunkPos, ChunkWhole?)>()
+        if not dim_map.contains(k) {
+            self.journal_staged_count += 1
+        }
+        dim_map.insert(k, (pos, whole))
+        staged.insert(folder, dim_map)
+        self.journal_staged = some(staged)
+    }
+
+    fn unstage_journal_chunk(mut self, folder: String, pos: ChunkPos) {
+        let k = pos.pack()
+        if let held = self.journal_staged.take() {
+            var staged = held
+            if let dim_map = mut staged.find(folder) {
+                if dim_map.remove(k) != none and self.journal_staged_count > 0 {
+                    self.journal_staged_count -= 1
+                }
+            }
+            self.journal_staged = some(staged)
+        }
+    }
+
+    fn stage_journal_budget(mut self, dims: List<usize>, max_chunks: usize, max_ns: u64) -> usize {
+        let dim_count = dims.len()
+        if dim_count == 0 or max_chunks == 0 {
+            return 0
+        }
+        let start_dim = self.journal_dim % dim_count
+        var chunks_left = max_chunks
+        var ns_left = max_ns
+        var total_taken: usize = 0
+        for offset in 0..dim_count {
+            let d = dims[(start_dim + offset) % dim_count]
+            if not self.levels[d].has_journal_dirty() {
+                continue
+            }
+            if chunks_left == 0 or (ns_left == 0 and total_taken > 0) {
+                break
+            }
+            let folder = "{self.dim_folder(d)}/region"
+            let t0 = unsafe { Instant.now() }
+            let budget_ns = if ns_left > 0 { ns_left } else { 1u64 }
+            var snapshots = self.levels[d].journal_snapshots_budget(chunks_left, budget_ns, true)
+            let taken = snapshots.len()
+            if taken > 0 {
+                let spent = unsafe { Instant.now() }.nanos_since(t0)
+                ns_left = if spent >= ns_left { 0 } else { ns_left - spent }
+                chunks_left = if taken >= chunks_left { 0 } else { chunks_left - taken }
+                total_taken += taken
+            }
+            snapshots.reverse()
+            while let (pos, whole) = snapshots.pop() {
+                self.stage_journal_chunk(folder.copy(), pos, whole)
+            }
+        }
+        self.journal_dim = next_journal_dim(start_dim, dim_count, total_taken > 0)
+        return total_taken
+    }
+
+    fn drain_all_journal_chunks(mut self, dims: List<usize>) {
+        for d in dims {
+            if not self.levels[d].has_journal_dirty() {
+                continue
+            }
+            let folder = "{self.dim_folder(d)}/region"
+            var snapshots = self.levels[d].journal_snapshots_drain()
+            snapshots.reverse()
+            while let (pos, whole) = snapshots.pop() {
+                self.stage_journal_chunk(folder.copy(), pos, whole)
+            }
+        }
+    }
+
+    fn take_staged_journal_chunks(mut self, out: mut List<Save>) {
+        let held = self.journal_staged.take() else {
+            self.journal_staged_count = 0
+            self.journal_stage_ticks = 0
+            return
+        }
+        self.journal_staged_count = 0
+        self.journal_stage_ticks = 0
+        var staged = held
+        var folders = List<String>()
+        for (folder, _) in staged {
+            folders.push(folder.copy())
+        }
+        for folder in folders {
+            let dim_held = staged.remove(folder.copy()) else continue
+            var dim_map = dim_held
+            var keys = List<i64>()
+            for (k, _) in dim_map {
+                keys.push(k)
+            }
+            for k in keys {
+                if let (pos, whole) = dim_map.remove(k) {
+                    out.push(Save.Chunk(folder.copy(), pos, whole))
+                }
+            }
+        }
+    }
+
+    // At a tick's end, every `journal_every` ticks: stage budgeted chunk snapshots across ticks
+    // until all dirty chunks across all dimensions are snapshotted, then commit one atomic batch
+    // (CAL-1039, CAL-1761).
     fn journal_tick(mut self) {
         if self.journal_every <= 0 or self.halted {
             return
         }
-        self.journal_in -= 1
         if self.journal_in > 0 {
-            return
+            self.journal_in -= 1
+            if self.journal_in > 0 {
+                return
+            }
         }
-        self.journal_in = self.journal_every
-        self.journal_snapshot()
+        if self.journal_snapshot_live() {
+            self.journal_in = self.journal_every
+        }
     }
 
-    // One batch for the rescue journal, all as this tick left it (CAL-1039): each player in the
-    // world as `save_player_as` saves them, with their statistics and advancements staggered over
-    // `JOURNAL_PROGRESS_TICKS`, which change all the time and are big; then `level.dat`
-    // and the saved data that's changed since it was saved, as `save_level` and `save_dimension`
-    // would save them, left marked for them. The saver leaves out what's as it last wrote it.
-    fn journal_snapshot(mut self) {
-        self.journal_snapshot_with(List<Save>())
+    // Live budgeted journal step: stages up to `JOURNAL_LIVE_CHUNK_BUDGET` chunks (within
+    // `JOURNAL_LIVE_TIME_BUDGET_NS`) and commits one atomic batch only once every dirty chunk
+    // across all dimensions has been snapshotted (or the staging safety cap is reached). Returns
+    // `true` when an atomic batch was committed, `false` when more staging or saver catch-up is
+    // needed on the next tick (CAL-1761).
+    fn journal_snapshot_live(mut self) -> bool {
+        let saver_busy = if let sv = self.saving { sv.busy() } else { false }
+        let any_dirty = self.has_journal_dirty()
+        if saver_busy {
+            if any_dirty or self.journal_staged_count > 0 {
+                return false
+            }
+            self.journal_snapshot_with(List<Save>(), [], false, false)
+            return true
+        }
+        if any_dirty {
+            let dims = self.all_levels()
+            _ = self.stage_journal_budget(dims, JOURNAL_LIVE_CHUNK_BUDGET, JOURNAL_LIVE_TIME_BUDGET_NS)
+            if self.has_journal_dirty() {
+                self.journal_stage_ticks += 1
+                if self.journal_stage_ticks < JOURNAL_STAGE_MAX_TICKS {
+                    return false
+                }
+                self.journal_snapshot_with(List<Save>(), [], true, false)
+                return true
+            }
+        }
+        self.journal_snapshot_with(List<Save>(), [], false, false)
+        return true
     }
 
-    fn journal_snapshot_with(mut self, extra: own List<Save>, live: own List<Save> = [], drain_all: bool = false) {
+    // One atomic batch for the rescue journal, all as this tick left it (CAL-1039): each player in
+    // the world as `save_player_as` saves them, with their statistics and advancements staggered
+    // over `JOURNAL_PROGRESS_TICKS` by connection `accepted` ID; `level.dat`, saved data, plugin
+    // services, every staged/dirty chunk across all dimensions, and entity chunks. The saver
+    // leaves out what's as it last wrote it.
+    fn journal_snapshot_with(mut self, extra: own List<Save>, live: own List<Save> = [], drain_all: bool = false, all_progress: bool = false) {
         let tick = u64.wrap(self.world.game_time)
+        let dims = self.all_levels()
+        if drain_all {
+            self.drain_all_journal_chunks(dims.copy())
+        }
         let batch = self.journal_batches
         let progress_shares = journal_batches_in(JOURNAL_PROGRESS_TICKS, self.journal_every)
         let progress_share = batch % progress_shares
         self.journal_batches += 1
-        var saves = extra
+        var saves = List<Save>()
         for i in 0..self.connections.len() {
             if not self.playing(i) {
                 continue
             }
             if let con = self.connections[i] {
-                let progress = drain_all or journal_progress_share(con.player.serial, progress_shares) == progress_share
+                let progress = all_progress or journal_progress_share(con.accepted, progress_shares) == progress_share
                 var more = self.player_saves(con, con.player.stats, progress)
                 while let s = more.pop_first() {
                     saves.push(s)
@@ -8581,41 +8796,23 @@ impl Network {
         }
         self.journal_level_saves(mut saves)
         if let d = mut self.driver { d.host.journal_services(mut saves) }
-        // The chunks changed in play and the entity chunks, the same tick's (CAL-1040).
-        let saver_busy = if let sv = self.saving { sv.busy() } else { false }
+        // The chunks changed in play (all staged and drained so players, entities and chunks share
+        // one consistent recovery point) and the entity chunks, the same tick's (CAL-1040).
+        self.take_staged_journal_chunks(mut saves)
+        var extra_list = extra
+        extra_list.reverse()
+        while let s = extra_list.pop() {
+            saves.push(s)
+        }
         // This batch's share of every entity chunk, so each is in one batch of every 10 seconds.
         let shares = journal_batches_in(JOURNAL_ENTITIES_TICKS, self.journal_every)
         let share = self.journal_batches % shares
-        let dims = self.all_levels()
-        let dim_count = dims.len()
-        if dim_count > 0 {
-            let start_dim = if drain_all { 0usize } else { usize.wrap(batch % u64(dim_count)) }
-            var chunks_left = JOURNAL_LIVE_CHUNK_BUDGET
-            var ns_left = JOURNAL_LIVE_TIME_BUDGET_NS
-            for offset in 0..dim_count {
-                let d = dims[(start_dim + offset) % dim_count]
-                let folder = self.dim_folder(d)
-                if drain_all {
-                    var snapshots = self.levels[d].journal_snapshots()
-                    while let (pos, whole) = snapshots.pop() {
-                        saves.push(Save.Chunk("{folder}/region", pos, whole))
-                    }
-                } else if not saver_busy and chunks_left > 0 and (ns_left > 0 or chunks_left == JOURNAL_LIVE_CHUNK_BUDGET) {
-                    let t0 = unsafe { Instant.now() }
-                    let budget_ns = if ns_left > 0 { ns_left } else { 1u64 }
-                    var snapshots = self.levels[d].journal_snapshots_budget(chunks_left, budget_ns)
-                    let taken = snapshots.len()
-                    if taken > 0 {
-                        let spent = unsafe { Instant.now() }.nanos_since(t0)
-                        ns_left = if spent >= ns_left { 0 } else { ns_left - spent }
-                        chunks_left = if taken >= chunks_left { 0 } else { chunks_left - taken }
-                    }
-                    while let (pos, whole) = snapshots.pop() {
-                        saves.push(Save.Chunk("{folder}/region", pos, whole))
-                    }
-                }
-                self.journal_entities(d, share, shares, "{folder}/entities", mut saves)
-            }
+        for d in dims {
+            let folder = self.dim_folder(d)
+            self.journal_entities(d, share, shares, "{folder}/entities", mut saves)
+        }
+        if drain_all and self.journal_in == 0 {
+            self.journal_in = self.journal_every
         }
         // A batch after an autosave, the chunk and entity threads asked to say once they've
         // written what it handed them, so the journal can let go of its chunks of then.
