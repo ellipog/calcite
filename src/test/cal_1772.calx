@@ -1,21 +1,36 @@
-/// Checks CAL-1772: cached Halloween date check and NBT-free plain `/summon` fast path.
-/// Verifies every mob species and armor_stand produce identical state, synced data, attributes,
-/// saved NBT, and RNG draws between `summoned_plain` and `loaded` with `{"id": name}`, and
-/// verifies end-to-end `/summon` behavior on and off Halloween including `execute ... run summon`.
+/// Checks CAL-1772: cached Halloween date check, shared empty-load / plain `/summon` fast path,
+/// and plugin command registry synchronization before command projection.
+/// Verifies:
+/// 1. Every mob species in `species_named` and `armor_stand` produce identical post-processed
+///    state, synced entity data, pairing & initial update attributes (`syncable` / `take_synced` /
+///    `pack`), saved NBT, and RNG draws between `summoned_plain` / `load_empty` and full NBT
+///    `load_onto` (using a non-empty probe tag so `load_onto` cannot short-circuit).
+/// 2. Live Enderman `/summon` and `execute summon` preserve synchronized `minecraft:movement_speed`.
+/// 3. Timezone-safe local Halloween date checks across local noon, both local midnight boundaries
+///    around Oct 31, same-minute stability, and backwards clock changes.
+/// 4. Immediate console/RCON command projection right after `install_plugins` and after reload,
+///    including non-global plugin commands and `execute` chains whose earlier modifiers must not run.
 module test.cal_1772
 
 import nbt.tag.{Tag}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
 import registry.builtin.{builtin_entries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
+import server.i18n.{Locale}
 import server.log.{Entry}
 import std.crypto.{RsaKey}
-import std.time.{Timestamp}
+import std.fs.{remove_dir_all, temp_dir}
+import std.path.{join}
+import std.time.{DateTime, Timestamp}
 import test.support.fluids.{with_fluid_tags}
 import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import test.support.plugin_fixture.{build_plugin}
+import world.attributes.{Snapshot}
 import world.chunk.{BlockStates}
 import world.living.{ArmorStand, LivingFacts}
-import world.mob.{Mob, species_named}
+import world.mob.{ENDERMAN, Mob, species_named}
 import world.variants.{MobFacts}
 import worldgen.facts.{Facts}
 
@@ -46,6 +61,48 @@ fn tag_bytes(t: Tag) -> List<u8> {
     return out
 }
 
+fn snapshots_equal(a: List<Snapshot>, b: List<Snapshot>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].attribute != b[i].attribute or a[i].base != b[i].base or a[i].modifiers.len() != b[i].modifiers.len() {
+            return false
+        }
+        for j in 0..a[i].modifiers.len() {
+            let ma = a[i].modifiers[j].copy()
+            let mb = b[i].modifiers[j].copy()
+            if ma.id != mb.id or ma.amount != mb.amount or ma.operation != mb.operation {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Mirrors `Network.mob_after_load_in` for a freshly summoned mob (empty `kept`, no target).
+fn run_after_load(mb: mut Mob, hard: bool, game_time: i64) {
+    mb.reassess_weapon(hard, 0)
+    mb.anger_from(game_time)
+    if mb.neutral() {
+        mb.anger_target_loaded(none, [])
+    }
+}
+
+// Constructs the exact UTC `Timestamp` corresponding to a local wall-clock `(year..second)` in the
+// host's current time zone, valid from UTC-12 through UTC+14 including DST transitions.
+fn local_ts(year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32) -> Timestamp {
+    let dt = DateTime { year: year, month: month, day: day, hour: hour, minute: minute, second: second, milli: 0 }
+    let guess = dt.timestamp(0)
+    let off1 = unsafe { guess.local_offset() }
+    let t1 = dt.timestamp(off1)
+    let off2 = unsafe { t1.local_offset() }
+    let out = dt.timestamp(off2)
+    let verified = out.date_time(unsafe { out.local_offset() })
+    check(verified.year == year and verified.month == month and verified.day == day and verified.hour == hour and verified.minute == minute and verified.second == second, "local_ts mismatch: got {verified.year}-{verified.month}-{verified.day} {verified.hour}:{verified.minute}:{verified.second}, want {year}-{month}-{day} {hour}:{minute}:{second}")
+    return out
+}
+
 fn test_all_mobs_and_stand_parity() {
     let blocks = make_registry(5, "block")
     let fluids = with_fluid_tags(make_registry(2, "fluid"))
@@ -57,13 +114,15 @@ fn test_all_mobs_and_stand_parity() {
     let facts = MobFacts.vanilla(4, [1], [2])
     let types = make_registry(7, "entity_type")
 
-    // Verify ArmorStand plain summon vs NBT load.
+    // Verify ArmorStand plain summon vs full `load_onto` (using a non-empty probe key so `loaded`
+    // cannot take its empty-tag fast path).
     let stand_kind = u32.wrap(types.id(full(String("minecraft:armor_stand"))) ?? panic("no armor_stand"))
     var stand_tag = JavaHashMap<String, Tag>()
     stand_tag.insert(String("id"), Tag.Str(String("minecraft:armor_stand")))
+    stand_tag.insert(String("_cal1772_probe"), Tag.Int(0))
     var lines = List<Entry>()
     var stand_loaded = ArmorStand.loaded(lf, stand_kind, 10, 123456789i64, stand_tag, mut lines) ?? panic("stand loaded failed")
-    check(lines.is_empty(), String("unexpected log lines loading empty armor_stand"))
+    check(lines.is_empty(), String("unexpected log lines loading probe armor_stand"))
     var stand_plain = ArmorStand.summoned_plain(lf, stand_kind, 10, 123456789i64)
     check(stand_plain.living.body.needs_sync == stand_loaded.living.body.needs_sync, String("stand needs_sync mismatch"))
     check(stand_plain.living.body.no_physics == stand_loaded.living.body.no_physics, String("stand no_physics mismatch"))
@@ -73,7 +132,10 @@ fn test_all_mobs_and_stand_parity() {
     check(stand_plain.living.y_head_rot_o == stand_loaded.living.y_head_rot_o, String("stand y_head_rot_o mismatch"))
     check(stand_plain.living.y_body_rot == stand_loaded.living.y_body_rot, String("stand y_body_rot mismatch"))
     check(stand_plain.living.y_body_rot_o == stand_loaded.living.y_body_rot_o, String("stand y_body_rot_o mismatch"))
+    check(stand_plain.living.data.non_default_entries() == stand_loaded.living.data.non_default_entries(), String("stand non_default_entries mismatch"))
     check(stand_plain.living.data.dirty_entries() == stand_loaded.living.data.dirty_entries(), String("stand dirty_entries mismatch"))
+    check(snapshots_equal(stand_plain.living.attributes.syncable(), stand_loaded.living.attributes.syncable()), String("stand syncable attributes mismatch"))
+    check(snapshots_equal(stand_plain.living.attributes.take_synced(), stand_loaded.living.attributes.take_synced()), String("stand take_synced attributes mismatch"))
     check(tag_bytes(stand_plain.saved()) == tag_bytes(stand_loaded.saved()), String("stand saved NBT mismatch"))
     for draw in 0..10 {
         let a = stand_plain.living.body.random.next_long()
@@ -81,22 +143,51 @@ fn test_all_mobs_and_stand_parity() {
         check(a == b, "stand rng draw {draw} mismatch: {a} vs {b}")
     }
 
-    // Verify EVERY mob species supported by `species_named`.
+    // Count every mob species in `builtin_entries(7)` recognized by `species_named` and assert
+    // 100% coverage (no silent skipping, and at least 92 species).
+    var expected_species = 0
+    for e in builtin_entries(7) {
+        let name = if e.contains(":") { e.copy() } else { "minecraft:{e}" }
+        if species_named(name) != none {
+            expected_species += 1
+        }
+    }
+    check(expected_species >= 92, "expected >= 92 mob species in species_named, got {expected_species}")
+
     var checked = 0
+    var saw_enderman = false
     for e in builtin_entries(7) {
         let name = if e.contains(":") { e.copy() } else { "minecraft:{e}" }
         let species = species_named(name.copy()) else continue
-        let kind_id = types.id(full(name.copy())) else continue
+        let kind_id = types.id(full(name.copy())) ?? panic("missing entity_type registry id for {name}")
         let kind = u32.wrap(kind_id)
         let id = 100 + checked
         let seed = 987654321i64 + i64(checked) * 7919i64
-        var tag = JavaHashMap<String, Tag>()
-        tag.insert(String("id"), Tag.Str(name.copy()))
+
+        // Non-empty 2-key tag forces `Mob.loaded_turned` through full `Mob.load_onto`.
+        var probe_tag = JavaHashMap<String, Tag>()
+        probe_tag.insert(String("id"), Tag.Str(name.copy()))
+        probe_tag.insert(String("_cal1772_probe"), Tag.Int(0))
         var mlines = List<Entry>()
-        let (loaded_mob, _) = Mob.loaded_turned(lf, facts, kind, id, seed, tag, mut mlines) ?? panic("Mob.loaded_turned failed for {name}")
+        let (loaded_mob, _) = Mob.loaded_turned(lf, facts, kind, id, seed, probe_tag, mut mlines) ?? panic("Mob.loaded_turned failed for {name}")
         check(mlines.is_empty(), "unexpected log lines for {name}")
         var lm = loaded_mob
         var pm = Mob.summoned_plain(lf, facts, species, kind, id, seed)
+
+        // Apply the network post-load hook (`mob_after_load`) to both before comparing.
+        if species == ENDERMAN {
+            saw_enderman = true
+            // Negative control for Blocking #1: without `mob_after_load` (specifically
+            // `anger_target_loaded`), Enderman misses the instantiated `movement_speed` attribute.
+            var unhooked = pm.copy()
+            unhooked.reassess_weapon(false, 0)
+            var hooked = lm.copy()
+            run_after_load(mut hooked, false, 0)
+            check(not snapshots_equal(unhooked.living.attributes.syncable(), hooked.living.attributes.syncable()), "Enderman negative control: skipping mob_after_load must be detected in pairing syncable attributes")
+            check(tag_bytes(unhooked.saved()) != tag_bytes(hooked.saved()), "Enderman negative control: skipping mob_after_load must be detected in saved NBT")
+        }
+        run_after_load(mut lm, false, 0)
+        run_after_load(mut pm, false, 0)
 
         check(pm.living.body.needs_sync == lm.living.body.needs_sync, "{name}: needs_sync mismatch")
         check(pm.living.body.x == lm.living.body.x and pm.living.body.y == lm.living.body.y and pm.living.body.z == lm.living.body.z, "{name}: pos mismatch")
@@ -112,8 +203,11 @@ fn test_all_mobs_and_stand_parity() {
         check(pm.anger_end_time == lm.anger_end_time, "{name}: anger_end_time mismatch")
         check(pm.inventory.len() == lm.inventory.len(), "{name}: inventory mismatch")
         check(pm.warden_anger.highest == lm.warden_anger.highest, "{name}: warden anger mismatch")
+        check(pm.living.data.non_default_entries() == lm.living.data.non_default_entries(), "{name}: non_default_entries (pairing entity_data) mismatch")
         check(pm.living.data.dirty_entries() == lm.living.data.dirty_entries(), "{name}: dirty_entries mismatch")
-        check(tag_bytes(pm.living.attributes.pack()) == tag_bytes(lm.living.attributes.pack()), "{name}: attributes mismatch")
+        check(snapshots_equal(pm.living.attributes.syncable(), lm.living.attributes.syncable()), "{name}: syncable attributes (pairing update_attributes) mismatch")
+        check(snapshots_equal(pm.living.attributes.take_synced(), lm.living.attributes.take_synced()), "{name}: take_synced attributes (initial attribute update) mismatch")
+        check(tag_bytes(pm.living.attributes.pack()) == tag_bytes(lm.living.attributes.pack()), "{name}: packed attributes mismatch")
         check(tag_bytes(pm.saved()) == tag_bytes(lm.saved()), "{name}: saved NBT mismatch")
 
         for draw in 0..10 {
@@ -132,8 +226,9 @@ fn test_all_mobs_and_stand_parity() {
         }
         checked += 1
     }
-    check(checked >= 70, "expected >= 70 mob species checked, got {checked}")
-    println("ok all_mobs_and_stand_parity ({checked} mob species + armor_stand)")
+    check(saw_enderman, String("expected minecraft:enderman in species list"))
+    check(checked == expected_species, "expected all {expected_species} mob species checked, got {checked}")
+    println("ok all_mobs_and_stand_parity ({checked}/{expected_species} mob species + armor_stand)")
 }
 
 fn count_pumpkin_zombies(rig: mut Rig) -> i32 {
@@ -150,57 +245,212 @@ fn count_pumpkin_zombies(rig: mut Rig) -> i32 {
 }
 
 fn test_halloween_and_summon_e2e(v: Vanilla, rsa: RsaKey) {
-    let june = Timestamp.parse_iso(String("2026-06-15T12:00:00Z"))!
-    let halloween = Timestamp.parse_iso(String("2026-10-31T12:00:00Z"))!
-    let halloween_same_min = Timestamp { unix_ms: halloween.unix_ms + 30000 }
-    let nov1 = Timestamp.parse_iso(String("2026-11-01T12:00:00Z"))!
+    // Build all timestamps as local wall-clock instants so the test passes in UTC-12..UTC+14.
+    let june_noon = local_ts(2026, 6, 15, 12, 0, 0)
+    let oct30_before_mid = local_ts(2026, 10, 30, 23, 59, 59)
+    let oct31_midnight = local_ts(2026, 10, 31, 0, 0, 0)
+    let oct31_same_min = Timestamp { unix_ms: oct31_midnight.unix_ms + 30000 }
+    let oct31_noon = local_ts(2026, 10, 31, 12, 0, 0)
+    let oct31_before_mid = local_ts(2026, 10, 31, 23, 59, 59)
+    let nov1_midnight = local_ts(2026, 11, 1, 0, 0, 0)
+    let nov1_noon = local_ts(2026, 11, 1, 12, 0, 0)
 
-    // Non-Halloween rig: summon 40 zombies + cow + armor_stand via execute ... run summon.
-    let (made_off, _) = one_player(v, rsa, String("cal1772-off"), String("BotOff"), true)
+    // Non-Halloween rig: test plain `/summon`, `execute summon`, Enderman attributes, and clock transitions.
+    let (made_off, off_c) = one_player(v, rsa, String("cal1772-off"), String("BotOff"), true)
     var rig_off = made_off
-    rig_off.server.set_clock(june)
-    check(not rig_off.server.is_halloween(), String("expected june not halloween"))
+    rig_off.server.set_clock(june_noon)
+    check(not rig_off.server.is_halloween(), String("expected local June 15 noon not halloween"))
     rig_off.tick_n(5)
     rig_off.drain()
+
+    // Live Enderman parity across plain `/summon`, NBT `/summon`, and `execute summon`:
+    // all three must save `minecraft:movement_speed` and send `update_attributes` to watchers.
+    rig_off.clients[off_c].heard.clear()
+    rig_off.clients[off_c].listening = true
+    let plain_enderman_attrs = answer(mut rig_off, String("execute at BotOff run summon minecraft:enderman ~ ~ ~"))
+    check(plain_enderman_attrs.contains("Summoned"), "plain enderman summon failed: {plain_enderman_attrs}")
+    let plain_data = answer(mut rig_off, String("data get entity @n[type=minecraft:enderman] attributes"))
+    check(plain_data.contains("minecraft:movement_speed"), "plain /summon enderman missing minecraft:movement_speed attribute: {plain_data}")
+    rig_off.tick_n(2)
+    rig_off.drain()
+    check(rig_off.clients[off_c].heard.contains(String("update_attributes")), String("expected update_attributes packet for plain enderman summon"))
+    rig_off.console(String("kill @e[type=minecraft:enderman]"))
+    rig_off.tick_n(2)
+    rig_off.drain()
+
+    // `execute summon` also takes the plain fast path (`summon_command(..., none, none, true)`).
+    let exec_summon_data = answer(mut rig_off, String("execute at BotOff summon minecraft:enderman run data get entity @s attributes"))
+    check(exec_summon_data.contains("minecraft:movement_speed"), "execute summon enderman missing minecraft:movement_speed attribute: {exec_summon_data}")
+    rig_off.console(String("kill @e[type=minecraft:enderman]"))
+
     rig_off.console(String("execute at BotOff run summon minecraft:cow ~ ~ ~"))
     rig_off.console(String("execute at BotOff run summon minecraft:armor_stand ~ ~ ~"))
-    for i in 0..40 {
+    for i in 0..20 {
         rig_off.console("execute at BotOff run summon minecraft:zombie ~{i % 4} ~ ~")
+        rig_off.console("execute at BotOff positioned ~{i % 4} ~ ~ summon minecraft:zombie run tag @s add exec_fast")
     }
     rig_off.tick_n(3)
     rig_off.drain()
     check(count_pumpkin_zombies(mut rig_off) == 0, String("expected 0 pumpkin zombies off Halloween"))
+    let tagged = answer(mut rig_off, String("execute if entity @e[type=minecraft:zombie,tag=exec_fast]"))
+    check(tagged.contains("Test passed"), "execute summon zombie did not spawn: {tagged}")
 
-    // Verify cache transitions on set_clock forward, same-minute, and back.
-    rig_off.server.set_clock(halloween)
-    check(rig_off.server.is_halloween(), String("expected Oct 31 to flip is_halloween to true"))
-    rig_off.server.set_clock(halloween_same_min)
-    check(rig_off.server.is_halloween(), String("expected same-minute Oct 31 to stay true"))
-    rig_off.server.set_clock(nov1)
-    check(not rig_off.server.is_halloween(), String("expected Nov 1 to flip is_halloween back to false"))
+    // Verify cache transitions on both local midnight boundaries and backwards clock changes.
+    rig_off.server.set_clock(oct30_before_mid)
+    check(not rig_off.server.is_halloween(), String("expected local Oct 30 23:59:59 not halloween"))
+    rig_off.server.set_clock(oct31_midnight)
+    check(rig_off.server.is_halloween(), String("expected local Oct 31 00:00:00 to flip halloween true"))
+    rig_off.server.set_clock(oct31_same_min)
+    check(rig_off.server.is_halloween(), String("expected same-minute local Oct 31 00:00:30 to stay true"))
+    rig_off.server.set_clock(oct31_before_mid)
+    check(rig_off.server.is_halloween(), String("expected local Oct 31 23:59:59 to stay true"))
+    rig_off.server.set_clock(nov1_midnight)
+    check(not rig_off.server.is_halloween(), String("expected local Nov 1 00:00:00 to flip halloween false"))
+    // Backwards clock changes across both boundaries:
+    rig_off.server.set_clock(oct31_before_mid)
+    check(rig_off.server.is_halloween(), String("expected backwards clock Nov 1 -> Oct 31 23:59:59 to flip true"))
+    rig_off.server.set_clock(oct30_before_mid)
+    check(not rig_off.server.is_halloween(), String("expected backwards clock Oct 31 -> Oct 30 23:59:59 to flip false"))
+    rig_off.server.set_clock(nov1_noon)
+    check(not rig_off.server.is_halloween(), String("expected local Nov 1 noon false"))
     stopped(mut rig_off)
 
-    // Halloween rig: summon 40 zombies on Oct 31, at least one must wear a pumpkin/jack o' lantern.
+    // Halloween rig: summon 40 zombies on local Oct 31 noon (both plain `/summon` and `execute summon`).
     let (made_on, _) = one_player(v, rsa, String("cal1772-on"), String("BotOn"), true)
     var rig_on = made_on
-    rig_on.server.set_clock(halloween)
-    check(rig_on.server.is_halloween(), String("expected Oct 31 halloween"))
+    rig_on.server.set_clock(oct31_noon)
+    check(rig_on.server.is_halloween(), String("expected local Oct 31 noon halloween"))
     rig_on.tick_n(5)
     rig_on.drain()
-    for i in 0..40 {
+    for i in 0..20 {
         rig_on.console("execute at BotOn run summon minecraft:zombie ~{i % 4} ~ ~")
+        rig_on.console("execute at BotOn positioned ~{i % 4} ~ ~ summon minecraft:zombie run tag @s add hallo_exec")
     }
     rig_on.tick_n(3)
     rig_on.drain()
-    check(count_pumpkin_zombies(mut rig_on) >= 1, String("expected at least 1 pumpkin zombie on Halloween"))
+    check(count_pumpkin_zombies(mut rig_on) >= 1, String("expected at least 1 pumpkin zombie on local Oct 31"))
     stopped(mut rig_on)
     println("ok halloween_and_summon_e2e")
+}
+
+fn projection_fixture_code() -> str {
+    return #"
+import calcite.{CALL_KIND_COMMAND, GlobalCtx}
+import calcite.kit.{command_spec, to_bytes}
+import std.nbt.{Tag}
+
+@export_c("calcite_v1_on_load")
+fn on_load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    _ = ctx.command_register(command_spec(["playeronly"], [], -1, "", "region"))!
+    _ = ctx.command_register(command_spec(["pingglobal"], [], -1, "", "global"))!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(token: u64, kind: u32, _target: u64, _input_len: u32) -> i32 {
+    if kind != CALL_KIND_COMMAND { return 0 }
+    GlobalCtx { token: token }.command_reply(to_bytes(Tag.String("pong")), false)!
+    return 0
+}
+"#
+}
+
+fn load_projection_host(dir: String, id: str) -> PluginHost {
+    var settings = Settings {
+        dir: join(dir.copy(), "plugins"),
+        cache: join(dir.copy(), "cache"),
+        reports: join(dir.copy(), "reports"),
+        universe: dir.copy(),
+        trusted: [String(id)],
+        fault_limit: 5,
+    }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(pid, problem) = n {
+            panic("{id} refused ({pid}): {why(problem, Locale.En)}")
+        }
+    }
+    check(host.load_order == [String(id)], "{id} plugin did not load")
+    return host
+}
+
+// Verifies Blocking #2: the very first console/RCON command immediately after `install_plugins`,
+// immediately after `reload`, AND immediately after reinstalling a replacement plugin host
+// synchronizes the plugin command registry before deciding whether command projection is needed,
+// hiding non-global plugin commands and blocking earlier `execute` modifiers when the final
+// command is hidden.
+fn test_plugin_console_projection_immediate(v: Vanilla, rsa: RsaKey) {
+    let dir1 = temp_dir()!
+    if not build_plugin(dir1.copy(), "projtest1", projection_fixture_code(), "\"commands\"") {
+        remove_dir_all(dir1)!
+        println("ok plugin_console_projection_immediate (skipped: no calx on release worker; covered by play.registered_commands)")
+        return
+    }
+    let dir2 = temp_dir()!
+    check(build_plugin(dir2.copy(), "projtest2", projection_fixture_code(), "\"commands\""), String("failed to build projtest2"))
+    let (made, _) = one_player(v, rsa, String("cal1772-proj"), String("BotProj"), true)
+    var rig = made
+    rig.console(String("scoreboard objectives add proj_guard dummy"))
+    rig.tick_n(2)
+    rig.drain()
+
+    // Phase 1: first console/RCON commands immediately after install_plugins (no tick in between).
+    rig.server.install_plugins(load_projection_host(dir1.copy(), "projtest1"))
+    rig.server.rcon("playeronly")
+    let r1 = rig.server.rcon_reply()
+    check(r1.contains("Unknown or incomplete command"), "immediate post-install playeronly should be hidden from console, got: {r1}")
+    rig.server.rcon("execute summon minecraft:cow run playeronly")
+    let r2 = rig.server.rcon_reply()
+    check((r2.contains("Unknown or incomplete command") or r2.contains("Incorrect argument for command")) and r2.contains("playeronly<--[HERE]"), "immediate post-install execute chain with hidden plugin cmd should fail at parse time, got: {r2}")
+    rig.server.rcon("execute if entity @e[type=minecraft:cow]")
+    let g1 = rig.server.rcon_reply()
+    check(not g1.contains("Test passed"), "earlier execute summon modifier ran after install_plugins despite hidden final command: {g1}")
+    rig.server.rcon("pingglobal")
+    let ok1 = rig.server.rcon_reply()
+    check(ok1.contains("pong"), "expected global plugin command pong after install, got: {ok1}")
+
+    // Phase 2: immediately after `/reload` command (resets command tree) before any tick.
+    rig.server.rcon("reload")
+    _ = rig.server.rcon_reply()
+    rig.server.rcon("playeronly")
+    let r_rel = rig.server.rcon_reply()
+    check(r_rel.contains("Unknown or incomplete command"), "immediate post-reload playeronly should be hidden from console, got: {r_rel}")
+    rig.server.rcon("execute summon minecraft:cow run playeronly")
+    let r_rel2 = rig.server.rcon_reply()
+    check((r_rel2.contains("Unknown or incomplete command") or r_rel2.contains("Incorrect argument for command")) and r_rel2.contains("playeronly<--[HERE]"), "immediate post-reload execute chain with hidden plugin cmd should fail at parse time, got: {r_rel2}")
+    rig.server.rcon("execute if entity @e[type=minecraft:cow]")
+    let g_rel = rig.server.rcon_reply()
+    check(not g_rel.contains("Test passed"), "earlier execute summon modifier ran after reload despite hidden final command: {g_rel}")
+
+    // Phase 3: reinstall fresh plugin host via second install_plugins (resets plugin_commands = none
+    // & command_version = 0) and immediately test console commands before any tick.
+    rig.server.install_plugins(load_projection_host(dir2.copy(), "projtest2"))
+    rig.server.rcon("playeronly")
+    let r3 = rig.server.rcon_reply()
+    check(r3.contains("Unknown or incomplete command"), "immediate post-reinstall playeronly should be hidden from console, got: {r3}")
+    rig.server.rcon("execute summon minecraft:cow run playeronly")
+    let r4 = rig.server.rcon_reply()
+    check((r4.contains("Unknown or incomplete command") or r4.contains("Incorrect argument for command")) and r4.contains("playeronly<--[HERE]"), "immediate post-reinstall execute chain with hidden plugin cmd should fail at parse time, got: {r4}")
+    rig.server.rcon("execute if entity @e[type=minecraft:cow]")
+    let g2 = rig.server.rcon_reply()
+    check(not g2.contains("Test passed"), "earlier execute summon modifier ran after reinstall despite hidden final command: {g2}")
+    rig.server.rcon("pingglobal")
+    let ok2 = rig.server.rcon_reply()
+    check(ok2.contains("pong"), "expected global plugin command pong after reinstall, got: {ok2}")
+
+    stopped(mut rig)
+    remove_dir_all(dir1)!
+    remove_dir_all(dir2)!
+    println("ok plugin_console_projection_immediate")
 }
 
 pub fn main() {
     test_all_mobs_and_stand_parity()
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
-    test_halloween_and_summon_e2e(v, rsa)
+    test_halloween_and_summon_e2e(v.copy(), rsa.copy())
+    test_plugin_console_projection_immediate(v, rsa)
     println("ok")
 }
