@@ -17,6 +17,7 @@ import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_P
 import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, HANDLE_ENTITY, PROVIDER_MOB_AI, Vec3}
+import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_MOB_EFFECT}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.permissions.{PermissionProvider}
 import plugin.service_host.{MAX_RANDOM_BYTES, ServiceHost}
@@ -165,6 +166,9 @@ pub const MAX_MOB_SPEED: f64 = 10.0
 pub struct MobView {
     pub snapshot: EntitySnapshot
     pub region: u32
+    /// Whether it's a tame animal or a horse with an owner, which no `entity_damage` names as the
+    /// attacker (CAL-1799).
+    pub owned: bool = false
 }
 
 /// A `mob_ai` call: the mob it's for and what it may read (CAL-1568).
@@ -173,12 +177,26 @@ pub struct MobCall {
     pub entity: u64
     /// Whether this is `act`, which gives orders, not `sense`, which only reads.
     pub acting: bool
-    /// The acting mob as it is now, in `act`.
+    /// The acting mob as it is now, in `act`, whether it has an owner then, and whether its type
+    /// has an attack damage, without which it hits nothing.
     pub live: EntitySnapshot = EntitySnapshot {}
+    pub owned: bool = false
+    pub strikes: bool = false
     /// The seed of the call's `random_u64`.
     pub seed: u64
-    /// The world's mobs as they were when the tick's `sense` calls began, in tick order.
+    /// The world's mobs as they were when the tick's `sense` calls began, in tick order, and where
+    /// each is among them by its handle (CAL-1799).
     pub mobs: Shared<List<MobView>>
+    pub index: Shared<Map<u64, usize>>
+}
+
+impl MobCall {
+    /// The mob with the handle `entity` as the tick's `sense` calls began, none for one that
+    /// wasn't there (CAL-1799).
+    pub fn view(self, entity: u64) -> MobView? {
+        let at = self.index.value.get(entity) else return none
+        return some(self.mobs.value[at])
+    }
 }
 
 pub struct EventCall {
@@ -416,6 +434,9 @@ pub struct OnlinePlayer {
     // Which way they face, for `player_location`. The v1 record has no room for it.
     pub yaw: f32 = 0.0f32
     pub pitch: f32 = 0.0f32
+    // Their entity ID in the world, for a `mob_ai` mob's target, -1 where the directory has no
+    // snapshot of them (CAL-1799).
+    pub entity_id: i32 = -1
 }
 
 impl OnlinePlayer {
@@ -1010,9 +1031,57 @@ impl CoreHost {
         return sensing
     }
 
+    // The entity ID of `other`, a mob or player in the region of the `mob_ai` `act` for the mob
+    // `entity`, as the tick's `sense` calls began; the acting mob itself only where `itself`. An
+    // `attacker` is a mob with no owner, as no plugin hurts anything in a player's name. A call
+    // that isn't that `act` fails as `order` says, with `outside` outside `mob_ai` (CAL-1799).
+    fn order_entity(self, entity: AbiHandle, other: AbiHandle, outside: i32, itself: bool, attacker: bool = false) -> i32 ! i32 {
+        let (call, region, region_world) = self.mob_call() else fail outside
+        if not call.acting { fail STATUS_WRONG_PHASE }
+        if entity.raw != call.entity { fail STATUS_DENIED }
+        if other.raw == call.entity {
+            if not itself or (attacker and call.owned) { fail STATUS_BAD_ARGUMENT }
+            return i32.wrap(other.index())
+        }
+        if other.generation() == MOB_HANDLE_GENERATION {
+            let v = call.view(other.raw) else fail STATUS_STALE_HANDLE
+            if region == 0 or v.region != region { fail STATUS_OUT_OF_REGION }
+            if attacker and v.owned { fail STATUS_BAD_ARGUMENT }
+            return i32.wrap(other.index())
+        }
+        if attacker { fail STATUS_BAD_ARGUMENT }
+        let online = self.directory() else fail STATUS_STALE_HANDLE
+        for p in online.value {
+            if p.snapshot.entity == 0 or p.snapshot.entity != other.raw { continue }
+            if p.removed or p.entity_id < 0 { fail STATUS_STALE_HANDLE }
+            if region == 0 or p.region != region or p.info.world != region_world { fail STATUS_OUT_OF_REGION }
+            return p.entity_id
+        }
+        fail STATUS_STALE_HANDLE
+    }
+
+    // The name of `entry`, an entry of `registry`, none for another registry's or no entry, as
+    // `id_name` reads it (CAL-1799).
+    fn entry_name(self, entry: AbiHandle, registry: u32) -> String? {
+        let (r, index) = entry_of(entry) else return none
+        if r != registry { return none }
+        let s = unsafe { state_at(self.state) }
+        var id = index
+        if index & 0x80000000 != 0 {
+            let (_, kind) = registry_name(registry)
+            if kind == 1 or kind == 2 {
+                if let b = s.value.bindings { id = b.custom.value.base(registry) + (index & 0x7fffffff) }
+            }
+        }
+        let found = s.value.name_of(registry, id)
+        unsafe { _ = s.into_ptr() }
+        return found
+    }
+
     // Queues `order` for the mob `entity`, which must be the one a `mob_ai` `act` is for, if it's
-    // `valid`, in place of an earlier one of its kind; a call outside `mob_ai` gets `outside`.
-    fn order(self, entity: AbiHandle, order: own MobOrder, valid: bool, outside: i32) -> i32 {
+    // `valid`, in place of an earlier one of its kind, counting `extra` bytes more against the
+    // call's effects; a call outside `mob_ai` gets `outside`.
+    fn order(self, entity: AbiHandle, order: own MobOrder, valid: bool, outside: i32, extra: usize = 0) -> i32 {
         var s = unsafe { state_at(self.state) }
         var status = outside
         if let b = s.value.bindings {
@@ -1032,7 +1101,7 @@ impl CoreHost {
             unsafe { _ = s.into_ptr() }
             return status
         }
-        if not s.value.reserve(MOB_ORDER_BYTES) { return exhausted(s) }
+        if not s.value.reserve(MOB_ORDER_BYTES + extra) { return exhausted(s) }
         var e = s.value.changes()
         queue_order(mut e.value.orders, order)
         return leave(s, e, STATUS_OK)
@@ -1444,13 +1513,10 @@ impl HostV1 for CoreHost {
                 out = call.live
                 return STATUS_OK
             }
-            for v in call.mobs.value {
-                if v.snapshot.entity != entity.raw { continue }
-                if region == 0 or v.region != region { return STATUS_OUT_OF_REGION }
-                out = v.snapshot
-                return STATUS_OK
-            }
-            return STATUS_STALE_HANDLE
+            let v = call.view(entity.raw) else return STATUS_STALE_HANDLE
+            if region == 0 or v.region != region { return STATUS_OUT_OF_REGION }
+            out = v.snapshot
+            return STATUS_OK
         }
         let online = self.directory() else return STATUS_UNSUPPORTED
         for p in online.value {
@@ -1513,6 +1579,59 @@ impl HostV1 for CoreHost {
 
     fn mob_look_at(mut self, ctx: CtxToken, entity: AbiHandle, at: Vec3) -> i32 {
         return self.order(entity, MobOrder.LookAt(at.x, at.y, at.z), in_world(at), STATUS_DENIED)
+    }
+
+    fn mob_set_target(mut self, ctx: CtxToken, entity: AbiHandle, target: AbiHandle) -> i32 {
+        var to: i32? = none
+        if not target.is_null() {
+            to = some(match self.order_entity(entity, target, STATUS_DENIED, false) { ok(v) => v, err(e) => return e })
+        }
+        return self.order(entity, MobOrder.Target(to), true, STATUS_DENIED)
+    }
+
+    fn mob_attack(mut self, ctx: CtxToken, entity: AbiHandle, target: AbiHandle) -> i32 {
+        // A mob whose type has no attack damage, as a cow's or a horse's, has no attack in
+        // vanilla, `Mob.doHurtTarget` reading what it hasn't (CAL-1799).
+        if let (call, _, _) = self.mob_call() {
+            if call.acting and entity.raw == call.entity and not call.strikes { return STATUS_UNSUPPORTED }
+        }
+        let id = match self.order_entity(entity, target, STATUS_DENIED, false) { ok(v) => v, err(e) => return e }
+        return self.order(entity, MobOrder.Attack(id), true, STATUS_DENIED)
+    }
+
+    // Only a `mob_ai` `act` hurts, heals or gives effects, to its own mob, as it returns
+    // (CAL-1799).
+    fn entity_damage(mut self, ctx: CtxToken, entity: AbiHandle, amount: f32, source: AbiHandle, attacker: AbiHandle) -> i32 {
+        var by: i32? = none
+        if not attacker.is_null() {
+            by = some(match self.order_entity(entity, attacker, STATUS_UNSUPPORTED, true, true) { ok(v) => v, err(e) => return e })
+        }
+        let name = self.entry_name(source, REGISTRY_DAMAGE_TYPE)
+        let valid = name != none and amount.is_finite() and amount >= 0.0f32
+        let named = name ?? String()
+        let extra = named.len()
+        return self.order(entity, MobOrder.Hurt(named, amount, by), valid, STATUS_UNSUPPORTED, extra)
+    }
+
+    fn entity_heal(mut self, ctx: CtxToken, entity: AbiHandle, amount: f32) -> i32 {
+        let valid = amount.is_finite() and amount >= 0.0f32
+        return self.order(entity, MobOrder.Heal(amount), valid, STATUS_UNSUPPORTED)
+    }
+
+    fn entity_add_effect(mut self, ctx: CtxToken, entity: AbiHandle, effect: AbiHandle, duration: i32, amplifier: i32, flags: u32) -> i32 {
+        let name = self.entry_name(effect, REGISTRY_MOB_EFFECT)
+        let valid = name != none and (duration == -1 or duration >= 1) and amplifier >= 0 and amplifier <= 255 and flags < 8
+        let named = name ?? String()
+        let extra = named.len()
+        return self.order(entity, MobOrder.Effect(named, duration, amplifier, flags), valid, STATUS_UNSUPPORTED, extra)
+    }
+
+    fn entity_remove_effect(mut self, ctx: CtxToken, entity: AbiHandle, effect: AbiHandle) -> i32 {
+        let name = self.entry_name(effect, REGISTRY_MOB_EFFECT)
+        let valid = name != none
+        let named = name ?? String()
+        let extra = named.len()
+        return self.order(entity, MobOrder.RemoveEffect(named), valid, STATUS_UNSUPPORTED, extra)
     }
 
     fn world_by_name(mut self, ctx: CtxToken, name: String, out: mut AbiHandle) -> i32 {

@@ -975,12 +975,14 @@ fn plugin_snapshot(player: mut Player, info: DirectoryInfo, sequence: mut u64, k
 
 /// A level's `mob_ai` tick (CAL-1568): which plugin runs each claimed type's AI, by species, with
 /// its claim's handle; what each claimed mob's `sense` gave its `act`; the mobs who've had their
-/// `act`; and what the calls read, as it was when the `sense` calls began.
+/// `act`; and what the calls read, as it was when the `sense` calls began, the mobs with where
+/// each is among them by its handle (CAL-1799).
 struct MobAiFrame {
     claims: Map<i32, (usize, u64)>
     states: Map<i32, List<u8>>
     acted: Set<i32> = Set<i32>()
     mobs: Shared<List<MobView>>
+    index: Shared<Map<u64, usize>>
     directory: Shared<List<OnlinePlayer>>
     owners: Shared<Owners>?
     worlds: Shared<List<(u64, String)>>
@@ -3857,6 +3859,9 @@ pub struct Network {
     net_hooks: NetHooks = NetHooks()
     net_tick_started: bool = false
     pub driver: Driver? = none
+    // How many plugin hosts the server has installed, each a new count, as a `mob_ai` claim's
+    // handle names a plugin only in its own host (CAL-1799).
+    plugin_hosts: u64 = 0
     permission_paths: Paths? = none
     plugin_commands: Merged? = none
     command_version: u64 = 0
@@ -9829,6 +9834,10 @@ impl Network {
     }
 
     fn ticked(mut self, now: u64) {
+        // The types plugins' `mob_ai` claims this tick, set for every level as it starts, before
+        // any plugin's called in it, so a plugin disabled in the tick keeps its types to its end
+        // (CAL-1799).
+        self.set_mob_claims()
         self.link.tick(now)
         self.settle_plugin_terrain()
         self.services.tick(now, mut self.logs, mut self.link)
@@ -18323,6 +18332,36 @@ impl Network {
         return out
     }
 
+    /// For tests: the target of the mob `id` of the level `d`, none where it has none or isn't a
+    /// mob there (CAL-1799).
+    pub fn mob_target(self, d: usize, id: i32) -> i32? {
+        if d >= self.entities.len() { return none }
+        let es = self.entities[d] else return none
+        if not es.list.is_mob(id) { return none }
+        return es.list.mob(id).target_unchecked()
+    }
+
+    /// For tests: the ID of the owner the mob `id` of the level `d` found as its last turn began,
+    /// where it looked one up and isn't with them among the level's players, `Mob.owner_found`
+    /// (CAL-1799).
+    pub fn mob_owner_found(self, d: usize, id: i32) -> i32? {
+        if d >= self.entities.len() { return none }
+        let es = self.entities[d] else return none
+        if not es.list.is_mob(id) { return none }
+        let found = es.list.mob(id).owner_found else return none
+        return some(found.value.id)
+    }
+
+    /// For tests: whether the mob `id` of the level `d` has the effect `name`, as `effect_id`
+    /// reads it, dying or not, which no selector finds (CAL-1799).
+    pub fn mob_has_effect(self, d: usize, id: i32, name: String) -> bool {
+        if d >= self.entities.len() { return false }
+        let es = self.entities[d] else return false
+        if not es.list.is_mob(id) { return false }
+        let effect = effect_id(name) else return false
+        return es.list.mob(id).living.has_effect(effect)
+    }
+
     /// For lockstep comparisons: the live owner, tick count, vehicle and leash
     /// holder beside each entity, in stable arrival order.
     pub fn entity_turns(self, d: usize) -> List<(Picking, u32?, i32, i32?, i32?)> {
@@ -19851,6 +19890,7 @@ impl Network {
             if not next.replay_clocks(clocks) { self.link.clocks_damaged() }
         }
         self.driver = some(Driver { host: next })
+        self.plugin_hosts += 1
         // A handshake can run before the first gameplay tick, even on reload.
         if self.net_hooks.active() {
             var joined = List<usize>()
@@ -20062,6 +20102,7 @@ impl Network {
                     online[i].gliding = gliding(c)
                     online[i].invisibility_effect = c.player.effects.has(INVISIBILITY)
                     online[i].snapshot = plugin_snapshot(mut c.player, online[i].info, mut self.plugin_entities, self.plugin_player_kind)
+                    online[i].entity_id = c.player.entity_id
                 }
             }
             snapshot = some(Shared(Owners.of_layout(layout, placed)))
@@ -20193,35 +20234,51 @@ impl Network {
         return result
     }
 
+    // Tells every level's entities which types plugins' `mob_ai` claims from now, each with its
+    // claim's handle in the plugin host installed now, as the tick starts, before any plugin's
+    // called in it (CAL-1568, CAL-1799). So a claim begins, ends or passes to another plugin or
+    // host only between ticks, and all a level reads of its mobs in a tick, its split regions'
+    // cut, the owners its horses have in other dimensions and what its mobs sense, sees the same
+    // claims. A mob whose type's claim ended lets go of the target its plugin gave it. With no
+    // claim, it only clears what an earlier tick claimed.
+    fn set_mob_claims(mut self) {
+        var claimed = List<(i32, u64)>()
+        if let driver = self.driver {
+            if driver.host.has_mob_ai() {
+                for (target, _, handle) in driver.host.mob_ai_claims() {
+                    let s = species_named(target) else continue
+                    claimed.push((s, handle.raw))
+                }
+            }
+        }
+        for d in 0..self.entities.len() {
+            if self.entities[d] == none { continue }
+            if claimed.is_empty() and self.entities[d]!.list.mob_claims.is_empty() { continue }
+            var es = self.take_entities(d)
+            es.list.claim_mobs(claimed.copy(), self.plugin_hosts)
+            self.put_entities(d, es)
+        }
+    }
+
     // Runs `sense` for each mob of the level `d` a plugin's `mob_ai` claims, in tick order, before
-    // anything there moves, and tells its entities which types are claimed this tick (CAL-1568).
-    // With no claim, it only clears what an earlier tick claimed.
+    // anything there moves (CAL-1568), by the claims the level holds this tick, `set_mob_claims`:
+    // one whose plugin was disabled since keeps it, with no orders, and one that began or passed
+    // on since waits for the next tick (CAL-1799).
     fn sense_mobs(mut self, d: usize) {
         if d >= self.entities.len() or self.entities[d] == none { return }
+        if self.entities[d]!.list.mob_claims.is_empty() { return }
         var claims = List<(String, usize, AbiHandle)>()
         if let driver = self.driver {
             if driver.host.has_mob_ai() { claims = driver.host.mob_ai_claims() }
         }
-        if claims.is_empty() {
-            if not self.entities[d]!.list.mob_claims.is_empty() {
-                var cleared = self.take_entities(d)
-                cleared.list.mob_claims.clear()
-                self.put_entities(d, cleared)
-            }
-            return
-        }
         var species = Map<i32, (usize, u64)>()
-        var claimed = List<i32>()
         for (target, i, handle) in claims {
             let s = species_named(target) else continue
-            species.insert(s, (i, handle.raw))
-            claimed.push(s)
+            if self.entities[d]!.list.holds_claim(s, handle.raw) { species.insert(s, (i, handle.raw)) }
         }
-        var es = self.take_entities(d)
-        es.list.mob_claims = claimed
-        let sights = es.list.mob_sights()
-        let frozen = es.list.frozen
-        self.put_entities(d, es)
+        if species.is_empty() { return }
+        let sights = self.entities[d]!.list.mob_sights()
+        let frozen = self.entities[d]!.list.frozen
         // The mobs a claim covers that think this tick. With none, there's no call to bind, so no
         // services to publish, directory to build or profiles to copy.
         var sensing = List<usize>()
@@ -20240,14 +20297,17 @@ impl Network {
         let slots = self.by_joining()
         let (directory, owners) = self.player_directory(slots, false, mut joined, true)
         var mobs = List<MobView>()
+        var index = Map<u64, usize>()
         for s in sights {
             let (cx, cz) = (i32.saturate(s.x.floor()) >> 4, i32.saturate(s.z.floor()) >> 4)
             let region = if let o = owners { o.value.of(d, cx, cz) } else { GLOBAL }
-            mobs.push(MobView { snapshot: mob_snapshot(s, entry_handle(REGISTRY_ENTITY_TYPE, s.kind).raw), region: region })
+            index.insert(mob_handle(s.id), mobs.len())
+            mobs.push(MobView { snapshot: mob_snapshot(s, entry_handle(REGISTRY_ENTITY_TYPE, s.kind).raw), region: region, owned: s.owned })
         }
         let shared = Shared(mobs)
+        let indexed = Shared(index)
         var frame = MobAiFrame {
-            claims: species, states: Map<i32, List<u8>>(), mobs: shared.copy(), directory: directory, owners: owners,
+            claims: species, states: Map<i32, List<u8>>(), mobs: shared.copy(), index: indexed.copy(), directory: directory, owners: owners,
             worlds: Shared(view.worlds.copy()), profiles: self.users.profiles_snapshot(self.clock.unix_ms),
         }
         // A replay decides each call as the recording's clock did (CAL-1568).
@@ -20263,7 +20323,7 @@ impl Network {
                 let id = sights[at].id
                 let snapshot = shared.value[at].snapshot
                 dr.host.bindings.region = shared.value[at].region
-                dr.host.bindings.mob = some(MobCall { entity: snapshot.entity, acting: false, seed: seed_mix(seed, "{dr.host.plugins[i].manifest.id}\0mob {id} {time} {PROVIDER_MOB_AI_OP_SENSE}"), mobs: shared.copy() })
+                dr.host.bindings.mob = some(MobCall { entity: snapshot.entity, acting: false, seed: seed_mix(seed, "{dr.host.plugins[i].manifest.id}\0mob {id} {time} {PROVIDER_MOB_AI_OP_SENSE}"), mobs: shared.copy(), index: indexed.copy() })
                 _ = dr.host.take_clock(i)
                 if let f = forced {
                     if k < f.len() { dr.host.force_clock(i, some(Clocked { ms: f[k].0, fault: f[k].1 })) }
@@ -20320,7 +20380,7 @@ impl Network {
                     if let dr = mut self.driver {
                         bind_mob_ai(mut dr.host, frame, AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw)
                         dr.host.bindings.region = if let o = frame.owners { o.value.of(d, cx, cz) } else { GLOBAL }
-                        dr.host.bindings.mob = some(MobCall { entity: live.entity, acting: true, live: live, seed: seed_mix(seed, "{dr.host.plugins[i].manifest.id}\0mob {id} {time} {PROVIDER_MOB_AI_OP_ACT}"), mobs: frame.mobs.copy() })
+                        dr.host.bindings.mob = some(MobCall { entity: live.entity, acting: true, live: live, owned: s.owned, strikes: s.strikes, seed: seed_mix(seed, "{dr.host.plugins[i].manifest.id}\0mob {id} {time} {PROVIDER_MOB_AI_OP_ACT}"), mobs: frame.mobs.copy(), index: frame.index.copy() })
                         _ = dr.host.take_clock(i)
                         if let f = forced {
                             if not f.is_empty() { dr.host.force_clock(i, some(Clocked { ms: f[0].0, fault: f[0].1 })) }
@@ -20334,9 +20394,93 @@ impl Network {
                 }
             }
         }
-        all.list.give_orders(id, orders)
         self.mob_ai_frames.insert(d, frame)
+        // Its hurt, heal and effects now, the rest as it thinks (CAL-1799).
+        var now = List<MobOrder>()
+        var later = List<MobOrder>()
+        for o in orders {
+            if o.at_once() { now.push(o.copy()) } else { later.push(o.copy()) }
+        }
+        if not now.is_empty() {
+            self.put_entities(d, all)
+            self.mob_orders_now(d, id, now)
+            all = self.take_entities(d)
+            // One they killed or took away follows none of the rest, as a dying horse thinks on.
+            let lives = if let s = all.list.mob_sight(id) { s.health > 0.0f32 } else { false }
+            if not lives { later.clear() }
+        }
+        all.list.give_orders(id, later)
         return all
+    }
+
+    // The orders of a `mob_ai` `act` that change the mob `id` of the level `d` as it returns, in
+    // the order the `act` last gave each (CAL-1799): its hurt, as `damage` deals it, by the mob it
+    // named where it named one; its heal; and its effects given, as `effect give` gives them, or
+    // taken off. A damage type or effect the server doesn't know does nothing, and once one has
+    // killed it or taken it away, the rest do nothing.
+    fn mob_orders_now(mut self, d: usize, id: i32, orders: List<MobOrder>) {
+        for o in orders {
+            let here = self.entities[d]!.list.mob_sight(id) else return
+            if here.health <= 0.0f32 { return }
+            match o {
+                MobOrder.Hurt(name, amount, by) => {
+                    let lf = self.living_facts.take() else continue
+                    let kind = lf.damage.id_named(name.copy())
+                    self.living_facts = some(lf)
+                    if kind < 0 { continue }
+                    var dmg = Damage { kind: kind }
+                    var attacker: LootEntity? = none
+                    if let a = by {
+                        // A mob, gone since or not. No player answers for it, as a tame wolf's
+                        // owner would, `entity_damage` taking no owned mob: one tamed since its
+                        // `sense` is still only itself (CAL-1799).
+                        let who = Picked.Entity(d, a)
+                        let s = self.damage_party(d, who)
+                        dmg.direct = s.id
+                        if let pose = self.picked_pose(who) {
+                            dmg.at = some((pose.x, pose.y, pose.z))
+                        }
+                        dmg.cause = s.id
+                        dmg.living_cause = s.mob or s.living != none
+                        dmg.mob = s.living
+                        attacker = s.loot.copy()
+                    }
+                    let es = self.take_entities(d)
+                    let (back, _, _) = self.shoot_mob(es, d, id, dmg, amount, attacker, none, false, false, none)
+                    self.put_entities(d, back)
+                    // What it dropped, made and seen now, as `damage` makes it (CAL-692).
+                    self.make_drops(d)
+                },
+                MobOrder.Heal(amount) => {
+                    let lf = self.living_facts.take() else continue
+                    var es = self.take_entities(d)
+                    if let lent = es.list.lend_mob(id) {
+                        var m = lent
+                        m.living.heal(lf, amount)
+                        es.list.give_back_mob(m)
+                    }
+                    self.put_entities(d, es)
+                    self.living_facts = some(lf)
+                },
+                MobOrder.Effect(name, duration, amplifier, flags) => {
+                    let kind = effect_id(name.copy()) else continue
+                    let lf = self.living_facts.take() else continue
+                    var e = ActiveEffect.new(kind, duration, amplifier)
+                    e.now.ambient = flags & 1 != 0
+                    e.now.visible = flags & 2 != 0
+                    e.now.show_icon = flags & 4 != 0
+                    _ = self.effect_entity(d, id, lf, e)
+                    self.living_facts = some(lf)
+                },
+                MobOrder.RemoveEffect(name) => {
+                    let kind = effect_id(name.copy()) else continue
+                    let lf = self.living_facts.take() else continue
+                    _ = self.clear_entity_effects(d, id, lf, some(kind))
+                    self.living_facts = some(lf)
+                },
+                _ => {},
+            }
+        }
     }
 
     // Read only the final command, keeping argument offsets in the original input.
@@ -54855,8 +54999,8 @@ impl Network {
             }
         }
         // The owners of its tame animals that are living entities of other levels, as `getOwner`
-        // finds an owner in any level, `getEntityInAnyDimension` (CAL-1251); a player's there
-        // already.
+        // finds an owner in any level, `getEntityInAnyDimension` (CAL-1251), and of its horses a
+        // plugin's `mob_ai` claims (CAL-1799); a player's there already.
         let owners = list.owners_away()
         for u in owners {
             if self.slot_of_uuid_anywhere(u) != none {
