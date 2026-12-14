@@ -32,8 +32,9 @@ pub fn is_stop(line: String) -> bool {
 pub struct StopNote {
     channel: i64 = -1
     told: bool = false
-    // The channel, taken in on this thread's own `Net` once there's a stop to tell. It's kept, never
-    // freed: a hot restart hands the same socket to the next process.
+    // The channel, taken in on this thread's own `Net` as the thread starts, `ready`, so a stop
+    // told later needs no new descriptor, which a stuck server may have run out of. It's kept,
+    // never freed: a hot restart hands the same socket to the next process.
     net: Net? = none
     conn: Conn? = none
 }
@@ -56,27 +57,35 @@ impl StopNote {
         self.tell()
     }
 
-    // Writes `stop` on the channel, once.
-    fn tell(mut self) {
-        if self.channel < 0 or self.told {
+    /// Takes the channel in on this thread's own `Net`: called as the thread reading the console
+    /// starts, which then tells. Again later only if it failed.
+    pub fn ready(mut self) {
+        if self.channel < 0 or self.conn != none {
             return
         }
-        self.told = true
         let net = match Net.new() {
             ok(n) => n,
             err(_) => return,
         }
-        let c = match net.adopt(self.channel) {
-            ok(c) => c,
-            err(_) => {
-                net.free()
-                return
+        match net.adopt(self.channel) {
+            ok(c) => {
+                self.net = some(net)
+                self.conn = some(c)
             },
+            err(_) => net.free(),
         }
+    }
+
+    // Writes `stop` on the channel, once it's gone: a stop typed again tries again till then.
+    fn tell(mut self) {
+        if self.told {
+            return
+        }
+        self.ready()
+        let net = self.net else return
+        let c = self.conn else return
         net.write(c, "stop\n".to_bytes())
-        _ = net.drain(1000)
-        self.net = some(net)
-        self.conn = some(c)
+        self.told = net.drain(1000)
     }
 }
 
@@ -96,6 +105,7 @@ impl Task for ConsoleReader {
         var to = self.to
         let waker = self.waker
         var note = self.note
+        note.ready()
         var lines = Lines()
         while let line = lines.next() {
             note.heard(line.copy())
