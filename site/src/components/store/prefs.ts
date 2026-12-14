@@ -1,0 +1,71 @@
+'use client';
+
+// What a reader keeps in this browser: the projects they saved and the grid they like. Storage can
+// be blocked, full or missing (private windows, previews), so every read and write is guarded and a
+// failed write still updates the page for this visit.
+
+import { useCallback, useSyncExternalStore } from 'react';
+
+const SAVED = 'calcite.store.saved';
+const DENSITY = 'calcite.store.density';
+
+export const DENSITIES = ['list', 'large', 'normal', 'compact'] as const;
+export type Density = (typeof DENSITIES)[number];
+
+const memory = new Map<string, string>();
+const listeners = new Set<() => void>();
+
+function read(key: string): string | null {
+	try {
+		const value = window.localStorage.getItem(key);
+		if (value !== null) return value;
+	} catch {}
+	return memory.get(key) ?? null;
+}
+
+function write(key: string, value: string) {
+	memory.set(key, value);
+	try {
+		window.localStorage.setItem(key, value);
+	} catch {}
+	for (const l of listeners) l();
+}
+
+function subscribe(listener: () => void) {
+	listeners.add(listener);
+	const onStorage = (e: StorageEvent) => {
+		if (e.key === SAVED || e.key === DENSITY) listener();
+	};
+	window.addEventListener('storage', onStorage);
+	return () => {
+		listeners.delete(listener);
+		window.removeEventListener('storage', onStorage);
+	};
+}
+
+/** The saved project IDs, as stored: a stable string, so the snapshot compares by value. */
+const savedRaw = () => read(SAVED) ?? '';
+const noneSaved = () => '';
+
+export function useSaved(): [ReadonlySet<string>, (id: string) => void] {
+	const raw = useSyncExternalStore(subscribe, savedRaw, noneSaved);
+	const set = new Set(raw.split(',').filter(Boolean));
+	const toggle = useCallback((id: string) => {
+		const next = new Set(savedRaw().split(',').filter(Boolean));
+		if (next.has(id)) next.delete(id);
+		else next.add(id);
+		write(SAVED, [...next].join(','));
+	}, []);
+	return [set, toggle];
+}
+
+const densityRaw = (): Density => {
+	const v = read(DENSITY);
+	return (DENSITIES as readonly string[]).includes(v ?? '') ? (v as Density) : 'normal';
+};
+const defaultDensity = (): Density => 'normal';
+
+export function useDensity(): [Density, (d: Density) => void] {
+	const density = useSyncExternalStore(subscribe, densityRaw, defaultDensity);
+	return [density, useCallback((d: Density) => write(DENSITY, d), [])];
+}
