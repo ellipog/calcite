@@ -9,13 +9,14 @@
 /// **Install.** `install` takes releases the way a verified selection hands them over, each an ID,
 /// a literal version, the expected SHA-256 and the bytes, and refuses any whose bytes aren't that
 /// SHA-256 or whose plugin.toml says another ID or version, before it changes anything. It takes
-/// a snapshot first, then writes each bundle beside its place, checks it, and moves it in. A
-/// failure part way puts back every file it changed from the snapshot. Once all are in, it records
-/// the snapshot as the rollback point.
+/// a snapshot first and records it as the rollback point, then writes each bundle beside its
+/// place, checks it, and moves it in. A failure part way puts back every file it changed from the
+/// snapshot, and the rollback point from before. A process killed part way leaves the new
+/// rollback point, so `/update rollback` puts the set from before back.
 ///
 /// **Rollback.** `mark_restore` only records that the rollback point goes back at the next boot.
-/// `apply_pending` does it at boot, before any plugin loads and after the old server has saved
-/// and let go of the world: it copies what's there now into `backups/plugins-replaced-<time>/`
+/// `apply_pending` does it at boot, before any plugin loads, on a start no old server can take
+/// back (`restore_at_boot` leaves it waiting on a hot restart's new process): it copies what's there now into `backups/plugins-replaced-<time>/`
 /// and checks that copy, stages both folders from the snapshot beside their places and checks
 /// them, then swaps both in. Plugin data written after the snapshot isn't merged: it's in the
 /// `plugins-replaced` folder. A failure undoes the swaps, and a crash part way is finished or
@@ -575,6 +576,22 @@ pub enum RestoreProblem {
     /// It stopped part way and couldn't put everything back: why. The pending record stays, so
     /// the next boot finishes or undoes it. `replaced` holds what was there.
     Stuck(SetProblem, String)
+    /// This is a hot restart's new process, and the old one can still take the server back and
+    /// run on with `plugins/` and `plugins-data/`, so nothing was done. The pending record stays
+    /// for the next start with no old process.
+    Waiting
+}
+
+/// The rollback at boot: `apply_pending`, except where `handed_over` says this process took the
+/// server from an old one still running, which leaves a pending rollback `Waiting`.
+pub fn restore_at_boot(paths: PluginPaths, backups: String, handed_over: bool, fault: String = String()) -> Restored? ! RestoreProblem {
+    if handed_over {
+        if restore_pending(backups.copy()) {
+            fail RestoreProblem.Waiting
+        }
+        return none
+    }
+    return try apply_pending(paths, backups, fault)
 }
 
 struct Pending {
@@ -967,22 +984,37 @@ pub fn install(paths: PluginPaths, backups: String, releases: List<Release>, fau
     if let err(e) = make_dir_all(paths.plugins.copy()) {
         fail InstallProblem.Set(SetProblem.Write(paths.plugins.copy(), fs_words(e)))
     }
+    // The rollback point goes first, so a process killed part way still leaves `/update
+    // rollback` the set from before. Where the files all go back, so does the point before.
+    let point = path.join(backups.copy(), String(ROLLBACK_POINT))
+    let point_before = read_small(point.copy())
+    if let err(e) = write_small(point.copy(), "{snap.dir}\n", mut run, "point") {
+        fail InstallProblem.Set(e)
+    }
     match put_all(paths.copy(), releases, mut places, mut run) {
         ok => {},
         err(e) => {
             match put_back(paths.copy(), snap.dir.copy(), places) {
-                ok => fail InstallProblem.Set(e),
+                ok => {
+                    put_point_back(point, point_before)
+                    fail InstallProblem.Set(e)
+                },
                 err(_) => fail InstallProblem.Stuck(e, snap.dir.copy()),
             }
         },
     }
-    if let err(e) = write_small(path.join(backups.copy(), String(ROLLBACK_POINT)), "{snap.dir}\n", mut run, "point") {
-        match put_back(paths.copy(), snap.dir.copy(), places) {
-            ok => fail InstallProblem.Set(e),
-            err(_) => fail InstallProblem.Stuck(e, snap.dir.copy()),
-        }
-    }
     return Installed { snapshot: snap.dir, ids: ids }
+}
+
+// Puts the rollback point an install found back, or removes the one it wrote where there was
+// none. Where that fails, the point left names a snapshot of the set as it is again.
+fn put_point_back(point: String, before: String?) {
+    var run = Run.new(String())
+    if let text = before {
+        if let err(_) = write_small(point, text, mut run, "point") {}
+    } else if is_file(point.copy()) {
+        if let err(_) = remove_file(point) {}
+    }
 }
 
 fn part_of(paths: PluginPaths, id: String) -> String {

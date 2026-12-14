@@ -5,8 +5,8 @@
 module test.plugin_set
 
 import server.plugin_set.{
-    InstallProblem, PluginPaths, RECORD, RESTORE_PENDING, Release, Restored, RestoreProblem, SetProblem, apply_pending,
-    check_snapshot, install, mark_restore, restore_pending, rollback_point, snapshot, unmark_restore,
+    InstallProblem, PluginPaths, RECORD, RESTORE_PENDING, Release, Restored, RestoreProblem, SetProblem,
+    check_snapshot, install, mark_restore, restore_at_boot, restore_pending, rollback_point, snapshot, unmark_restore,
 }
 import std.bytes.{hex}
 import std.env.{os}
@@ -152,23 +152,29 @@ fn set_name(e: SetProblem) -> String {
     })
 }
 
-// Runs the boot's rollback step: "restored", "none", or what kept it out, "not done <why>" or
-// "stuck <why>".
+// Runs the boot's rollback step: "restored", "none", or what kept it out, "not done <why>",
+// "stuck <why>" or "waiting".
 fn boot(p: PluginPaths, backups: String, fault: String = String()) -> String {
-    return match apply_pending(p, backups, fault) {
+    return boot_as(p, backups, false, fault)
+}
+
+fn boot_as(p: PluginPaths, backups: String, handed_over: bool, fault: String = String()) -> String {
+    return match restore_at_boot(p, backups, handed_over, fault) {
         ok(some(_)) => String("restored"),
         ok(none) => String("none"),
         err(RestoreProblem.NotDone(e)) => "not done {set_name(e)}",
         err(RestoreProblem.Stuck(e, _)) => "stuck {set_name(e)}",
+        err(RestoreProblem.Waiting) => String("waiting"),
     }
 }
 
 fn booted(p: PluginPaths, backups: String) -> Restored {
-    return match apply_pending(p, backups) {
+    return match restore_at_boot(p, backups, false) {
         ok(some(r)) => r,
         ok(none) => panic("no rollback was pending"),
         err(RestoreProblem.NotDone(e)) => panic("the rollback didn't go in: {set_name(e)}"),
         err(RestoreProblem.Stuck(e, _)) => panic("the rollback is stuck: {set_name(e)}"),
+        err(RestoreProblem.Waiting) => panic("the rollback waited on a cold start"),
     }
 }
 
@@ -356,7 +362,42 @@ fn install_faults() {
         same(state(f.paths.copy()), before.copy(), "{fault}: changed the plugins")
         check(rollback_point(f.backups.copy()) == none, "{fault}: wrote a rollback point")
     }
-    _ = install(f.paths.copy(), f.backups.copy(), updates())!
+    let first = install(f.paths.copy(), f.backups.copy(), updates())!
+    // With a rollback point there, a failed install leaves that one.
+    let after = state(f.paths.copy())
+    let again: List<Release> = [
+        release("alpha", "3.0.0", bundle("alpha", "3.0.0", "alpha three")),
+        release("beta", "3.0.0", bundle("beta", "3.0.0", "beta three")),
+        release("epsilon", "1.0.0", bundle("epsilon", "1.0.0", "epsilon one")),
+    ]
+    for fault in ["copy", "verify", "commit", "point", "write", "write:2", "swap", "swap:2", "swap:3"] {
+        match install(f.paths.copy(), f.backups.copy(), again.copy(), String(fault)) {
+            ok(_) => panic("{fault}, again: installed"),
+            err(e) => same(install_name(e), "injected", "{fault}, again"),
+        }
+        same(state(f.paths.copy()), after.copy(), "{fault}, again: changed the plugins")
+        same(rollback_point(f.backups.copy()) ?? String(), first.snapshot.copy(), "{fault}, again: the rollback point")
+    }
+    remove_dir_all(f.root)!
+}
+
+// The new process of a hot restart leaves a rollback waiting: the old process could still take
+// the server back and run on with what's in `plugins/` and `plugins-data/`.
+fn waits_on_hot_restart() {
+    let f = fixture()
+    let before = state(f.paths.copy())
+    same(boot_as(f.paths.copy(), f.backups.copy(), true), "none", "nothing pending, handed over")
+    let done = install(f.paths.copy(), f.backups.copy(), updates())!
+    newer(f.copy())
+    let live = state(f.paths.copy())
+    _ = mark_restore(f.backups.copy())!
+    same(boot_as(f.paths.copy(), f.backups.copy(), true), "waiting", "handed over")
+    same(state(f.paths.copy()), live, "a waiting rollback changed the set")
+    check(restore_pending(f.backups.copy()), "a waiting rollback isn't pending")
+    same(rollback_point(f.backups.copy()) ?? String(), done.snapshot.copy(), "a waiting rollback's point")
+    check(list(f.backups.copy())!.len() == 3, "a waiting rollback set something aside")
+    same(boot(f.paths.copy(), f.backups.copy()), "restored", "the cold start after")
+    same(state(f.paths.copy()), before, "the cold start's set")
     remove_dir_all(f.root)!
 }
 
@@ -491,6 +532,7 @@ pub fn main() {
     installs_and_rolls_back()
     install_faults()
     boot_faults()
+    waits_on_hot_restart()
     resumes()
     marks()
     println("ok")
