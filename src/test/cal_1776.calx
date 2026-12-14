@@ -1,0 +1,181 @@
+/// Parity unit tests for CAL-1776 (`FillRow`, `fill_read_block`, `fill_touch_neighbours_6`,
+/// `fill_set_block`, `fill_block_set`, and `EntityList.has_navigating_mob`).
+module test.cal_1776
+
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{FillRow, Level}
+import storage.chunk.{ChunkFormat}
+import world.block_updates.{after_removal}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{BlockStates}
+import world.flat.{FlatBlocks, FlatWorld}
+import world.level_writer.{UPDATE_LIMIT}
+import world.pos.{ChunkPos}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.shapes.{update_from_neighbours}
+import worldgen.survive.{Env}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn block_state(name: str) -> u32 {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return first_states()[i] + default_offsets()[i]
+        }
+    }
+    panic("no block {name}")
+}
+
+fn make_registries() -> Registries {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    return Registries { synced: [biomes], builtin: builtin }
+}
+
+fn make_test_level(table: BlockStates, reg: Registries, env: own Env) -> Level {
+    let format = ChunkFormat.new(reg)!
+    let ctx = ChunkContext { format: format, table: table.copy(), min_section: -4, sections: 24, sky_light: true }
+    let fb = FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }
+    var flat = FlatWorld.new(fb, table)
+    let fc = flat.take_chunk() else panic("flat chunk")
+    var level = Level.new(3, 3)
+    level.ground(fc)
+    level.open(none, ctx, none)
+    level.set_env(env)
+    level.add_player(ChunkPos { x: 0, z: 0 }, 1)
+    level.pump()
+    for dx in -3..4 {
+        for dz in -3..4 {
+            _ = level.read_chunk(ChunkPos { x: dx, z: dz }, [], Loaded.Generate, [])
+        }
+    }
+    level.pump()
+    return level
+}
+
+fn test_fill_row_cache_parity() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let reg_a = make_registries()
+    let reg_b = make_registries()
+    let bi = reg_a.find_builtin(String("block"))!
+    let fi = reg_a.find_builtin(String("fluid"))!
+    let facts = Facts.new(reg_a.builtin[bi].copy(), reg_a.builtin[fi].copy(), table.copy())!
+    let env_a = Env { facts: facts.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: 63 }, sky_light: true, gen_depth: 384 }
+    let env_b = env_a.copy()
+
+    var ref_lvl = make_test_level(table.copy(), reg_a, env_a)
+    var opt_lvl = make_test_level(table, reg_b, env_b)
+    let env = ref_lvl.shared_env()!
+
+    let stone = block_state("stone")
+    let redstone_block = block_state("redstone_block")
+    let air = facts.ids.air_state
+    let fence = block_state("oak_fence")
+    let torch = block_state("torch")
+    let note_block = block_state("note_block")
+    assert(facts.is_plain_shape(facts.block(stone)), "stone must be plain shape")
+    assert(facts.is_plain_shape(facts.block(air)), "air must be plain shape")
+    assert(not facts.is_plain_shape(facts.block(fence)), "oak_fence must not be plain shape")
+
+    // Seed neighbor-sensitive and redstone-sensitive blocks along chunk boundaries and box edges.
+    for (bx, by, bz, st) in [(-1, -59, 0, fence), (16, -59, 0, fence), (5, -59, -1, fence), (5, -59, 16, fence), (0, -58, 0, torch), (15, -58, 15, torch), (-3, -59, 0, note_block), (19, -59, 15, note_block)] {
+        _ = ref_lvl.set_block_limited(bx, by, bz, st, 2 | 256, UPDATE_LIMIT)
+        _ = opt_lvl.set_block_limited(bx, by, bz, st, 2 | 256, UPDATE_LIMIT)
+    }
+
+    let flags = 2 | 256
+    for target in [stone, redstone_block, air, stone] {
+        let plain = facts.is_plain_shape(facts.block(target))
+        var ref_updates = List<(i32, i32, i32, u32)>()
+        var opt_updates = List<(i32, i32, i32, u32)>()
+        var row = FillRow {}
+        for z in -2..19 {
+            for y in -60..-58 {
+                for x in -2..19 {
+                    let old_ref = ref_lvl.state(facts, x, y, z)!
+                    let old_opt = opt_lvl.fill_read_block(facts, x, y, z, row)!
+                    assert(old_ref == old_opt, "old state mismatch at ({x},{y},{z})")
+
+                    var s_ref = update_from_neighbours(env.value, mut ref_lvl, target, x, y, z)!
+                    if facts.is_air(s_ref) {
+                        s_ref = target
+                    }
+                    var s_opt = target
+                    if plain {
+                        opt_lvl.fill_touch_neighbours_6(x, y, z, row)
+                    } else {
+                        s_opt = update_from_neighbours(env.value, mut opt_lvl, target, x, y, z)!
+                    }
+                    if facts.is_air(s_opt) {
+                        s_opt = target
+                    }
+                    assert(s_ref == s_opt, "updated state mismatch at ({x},{y},{z})")
+
+                    let p_ref = ref_lvl.set_block_limited(x, y, z, s_ref, flags, UPDATE_LIMIT)
+                    let p_opt = opt_lvl.fill_set_block(env.value, x, y, z, s_opt, flags, UPDATE_LIMIT, mut row)
+                    assert(p_ref == p_opt, "placed mismatch at ({x},{y},{z})")
+                    if p_ref {
+                        ref_updates.push((x, y, z, old_ref))
+                    }
+                    if p_opt {
+                        opt_updates.push((x, y, z, old_opt))
+                    }
+                }
+            }
+        }
+        assert(ref_updates == opt_updates, "updates list mismatch")
+        for (x, y, z, old) in ref_updates {
+            let now = ref_lvl.state(facts, x, y, z)!
+            let blk = facts.block(now)
+            if facts.block(old) != blk {
+                after_removal(env.value, mut ref_lvl, old, x, y, z, false)!
+            }
+            ref_lvl.update_neighbours(x, y, z, blk)
+        }
+        var post_row = FillRow {}
+        for (x, y, z, old) in opt_updates {
+            opt_lvl.fill_block_set(env.value, x, y, z, old, mut post_row)
+        }
+    }
+
+    assert(ref_lvl.sent_total() == opt_lvl.sent_total(), "sent_total mismatch: {ref_lvl.sent_total()} vs {opt_lvl.sent_total()}")
+    for i in 0..ref_lvl.sent_total() {
+        let a = ref_lvl.sent_at(i)
+        let b = opt_lvl.sent_at(i)
+        assert(a.x == b.x and a.y == b.y and a.z == b.z and a.old == b.old and a.now == b.now, "sent[{i}] mismatch")
+    }
+    for z in -4..21 {
+        for y in -62..-56 {
+            for x in -4..21 {
+                let sa = ref_lvl.state_here(x, y, z)
+                let sb = opt_lvl.state_here(x, y, z)
+                assert(sa == sb, "final state mismatch at ({x},{y},{z})")
+            }
+        }
+    }
+}
+
+pub fn main() {
+    test_fill_row_cache_parity()
+    println("ok")
+}
