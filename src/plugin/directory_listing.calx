@@ -9,6 +9,9 @@
 /// homepage = "https://example.org/homes"
 /// source = "https://example.org/homes/src"
 /// issues = "https://example.org/homes/issues"
+/// license = "MIT"
+/// notes = "Homes can have names."
+/// description_file = "assets/description.md"
 ///
 /// [[directory.compatibility]]
 /// mc_version = "26.4"
@@ -20,6 +23,9 @@
 /// A mod port adds a `[directory.port]` table, and each of its rows says what players install:
 /// `no_client_install`, or a `[directory.compatibility.players]` table naming the mod.
 ///
+/// `license` and `notes` go into the entry. The description file doesn't: the inspector checks it
+/// at upload, and the directory serves it beside the entry, unsigned.
+///
 /// The table names no publisher, port status, submission route, badge or media. The directory
 /// takes the publisher from the account that uploads the release, the route and badge from how
 /// it arrived, and a port's status from its review, so plugin.toml can't claim them.
@@ -30,6 +36,7 @@
 /// about, and quotes the upload's text escaped.
 module plugin.directory_listing
 
+import plugin.bundle.{name_problem}
 import plugin.escape.{clipped, escaped, hidden}
 import plugin.manifest.{Manifest, UpgradeProblem, UpgradeTarget}
 import server.i18n.{DIRECTORY_CATEGORIES}
@@ -45,13 +52,19 @@ pub const TAG_MAX: usize = 24
 pub const TEXT_MAX: usize = 256
 /// The longest link a listing gives, in bytes.
 pub const LINK_MAX: usize = 256
+/// The longest license expression, in bytes.
+pub const LICENSE_MAX: usize = 256
+/// The longest release notes, in characters, a CR LF counted as one.
+pub const NOTES_MAX: usize = 2000
+/// The longest description, in characters, a CR LF counted as one.
+pub const DESCRIPTION_MAX: usize = 20000
 /// `players` when they install nothing.
 pub const NO_CLIENT_INSTALL: str = "no_client_install"
 /// The provenance badge of a release sent by CI from a build the directory verified. It's set by
 /// the directory, never by plugin.toml.
 pub const VERIFIED_CI_BUILD: str = "Verified CI Build"
 
-const KEYS: [str; 8] = ["summary", "category", "tags", "homepage", "source", "issues", "compatibility", "port"]
+const KEYS: [str; 11] = ["summary", "category", "tags", "homepage", "source", "issues", "license", "notes", "description_file", "compatibility", "port"]
 const ROW_KEYS: [str; 4] = ["mc_version", "protocol", "calcite_version", "players"]
 const MOD_KEYS: [str; 5] = ["mod", "mod_version", "loader", "loader_version", "dependencies"]
 const PORT_KEYS: [str; 5] = ["upstream", "project_page", "authors", "maintainers", "license_or_permission"]
@@ -94,6 +107,13 @@ pub struct Listing {
     pub homepage: String? = none
     pub source: String? = none
     pub issues: String? = none
+    /// An SPDX license expression, as `license_problem` checks it.
+    pub license: String? = none
+    /// The release notes, each CR LF as LF, as `long_text` gives them.
+    pub notes: String? = none
+    /// The bundle's Markdown file that describes the plugin: `assets/`, a name `name_problem`
+    /// passes, and `.md`.
+    pub description_file: String? = none
     /// At least one row, no two the same.
     pub compatibility: List<Row> = List<Row>()
     pub port: Port? = none
@@ -158,6 +178,9 @@ pub fn read_listing(text: String) -> (Listing?, List<String>) {
     let homepage = link_at(table, "homepage", at.copy(), false, mut problems)
     let source = link_at(table, "source", at.copy(), false, mut problems)
     let issues = link_at(table, "issues", at.copy(), false, mut problems)
+    let license = license_at(table, at.copy(), mut problems)
+    let notes = notes_at(table, at.copy(), mut problems)
+    let description_file = description_file_at(table, at.copy(), mut problems)
     let port = port_at(table, at.copy(), mut problems)
     let rows = rows_at(table, port != none, at.copy(), mut problems)
     if not problems.is_empty() {
@@ -165,13 +188,13 @@ pub fn read_listing(text: String) -> (Listing?, List<String>) {
     }
     let s = summary else return (none, problems)
     let c = category else return (none, problems)
-    return (some(Listing { summary: s, category: c, tags: tags, homepage: homepage, source: source, issues: issues, compatibility: rows, port: port }), problems)
+    return (some(Listing { summary: s, category: c, tags: tags, homepage: homepage, source: source, issues: issues, license: license, notes: notes, description_file: description_file, compatibility: rows, port: port }), problems)
 }
 
 /// The entry members `listing` gives, for a release whose plugin.toml `manifest` read: `summary`,
-/// `category`, `tags` and `links` when it has them, `compatibility` with each row's `server`
-/// naming plugin.toml's dependencies, and `port`, with `status` as its status if given. The
-/// status isn't the listing's: the review sets it.
+/// `category`, `tags`, `links`, `license` and `notes` when it has them, `compatibility` with each
+/// row's `server` naming plugin.toml's dependencies, and `port`, with `status` as its status if
+/// given. The status isn't the listing's: the review sets it.
 pub fn listed_members(listing: Listing, manifest: Manifest, status: String?) -> LinkedMap<String, Json> {
     var m = LinkedMap<String, Json>()
     m.insert(String("summary"), Json.Str(listing.summary.copy()))
@@ -191,6 +214,12 @@ pub fn listed_members(listing: Listing, manifest: Manifest, status: String?) -> 
     }
     if not links.is_empty() {
         m.insert(String("links"), Json.Object(links))
+    }
+    if let l = listing.license {
+        m.insert(String("license"), Json.Str(l.copy()))
+    }
+    if let n = listing.notes {
+        m.insert(String("notes"), Json.Str(n.copy()))
     }
     var deps = LinkedMap<String, Json>()
     for d in manifest.depends {
@@ -238,6 +267,142 @@ pub fn text_problem(value: String) -> String? {
     }
     if count > TEXT_MAX {
         return some("it's over {TEXT_MAX} characters")
+    }
+    return none
+}
+
+/// `value` as text over lines a listing shows, with each CR LF as LF, or why it can't be: as
+/// `text_problem` checks text, but with tabs and line ends, and at most `max` characters. A CR is
+/// only before an LF.
+pub fn long_text(value: String, max: usize) -> String ! String {
+    var count: usize = 0
+    var shown = false
+    var cr = false
+    for r in value.runes() {
+        let c = u32(r)
+        if cr and c != 10 {
+            fail String("it has a CR that isn't before an LF")
+        }
+        cr = c == 13
+        if cr {
+            continue
+        }
+        if c != 9 and c != 10 {
+            if hidden(c) {
+                fail String("it has a control, invisible or direction-changing character")
+            }
+            if not blank(c) {
+                shown = true
+            }
+        }
+        count += 1
+        if count > max {
+            fail "it's over {max} characters"
+        }
+    }
+    if cr {
+        fail String("it has a CR that isn't before an LF")
+    }
+    if not shown {
+        fail String("it's blank")
+    }
+    return value.replace("\r\n", "\n")
+}
+
+/// The description in `bytes`, the file `description_file` names, with each CR LF as LF, or why
+/// it can't be one: UTF-8, as `long_text` checks it, and at most `DESCRIPTION_MAX` characters.
+pub fn description_of(bytes: own List<u8>) -> String ! String {
+    // A character is at most four bytes, so this bounds the work before decoding.
+    if bytes.len() > 4 * DESCRIPTION_MAX {
+        fail "it's over {DESCRIPTION_MAX} characters"
+    }
+    let text = String.from_utf8(bytes) else fail String("it isn't UTF-8")
+    return try long_text(text, DESCRIPTION_MAX)
+}
+
+/// Why `bytes` can't be a description, as `description_of` finds it, or none.
+pub fn description_problem(bytes: own List<u8>) -> String? {
+    return match description_of(bytes) {
+        ok(_) => none,
+        err(why) => some(why),
+    }
+}
+
+/// Why `value` can't be a listing's license, or none: an SPDX license expression of at most
+/// `LICENSE_MAX` bytes, such as `MIT` or `(Apache-2.0 OR MIT) AND BSD-3-Clause`. Each license is
+/// a license ID, with `+` after it for that version or later, a `LicenseRef-` ID or a
+/// `DocumentRef-…:LicenseRef-…` ID, with `WITH` and an exception ID after it or not. `AND` and
+/// `OR` join them, in parentheses where needed. It checks the form, not that an ID is on the
+/// SPDX lists.
+pub fn license_problem(value: String) -> String? {
+    if value.len() > LICENSE_MAX {
+        return some("it's over {LICENSE_MAX} bytes")
+    }
+    for c in value.to_bytes() {
+        if not (ascii_alnum(c) or c == b'.' or c == b'-' or c == b'+' or c == b':' or c == b'(' or c == b')' or c == b' ') {
+            return some(String("it has a character other than ASCII letters, digits, `.`, `-`, `+`, `:`, parentheses and spaces"))
+        }
+    }
+    let tokens = license_tokens(value)
+    if tokens.is_empty() {
+        return some(String("it's blank"))
+    }
+    // A license or `)` came last, so AND, OR or `)` comes next.
+    var after = false
+    // A license came last, so WITH can come next.
+    var licensed = false
+    // WITH came last, so an exception ID comes next.
+    var exception = false
+    var depth: usize = 0
+    for t in tokens {
+        if exception {
+            if not id_ok(t.copy()) {
+                return some("`{t}` after WITH isn't an exception ID")
+            }
+            exception = false
+            after = true
+            licensed = false
+        } else if t == "(" {
+            if after {
+                return some(String("it has a `(` where AND or OR goes"))
+            }
+            depth += 1
+        } else if t == ")" {
+            if not after {
+                return some(String("it has a `)` where a license goes"))
+            }
+            if depth == 0 {
+                return some(String("it has a `)` with no `(` before it"))
+            }
+            depth -= 1
+            licensed = false
+        } else if t == "AND" or t == "OR" {
+            if not after {
+                return some("it has {t} where a license goes")
+            }
+            after = false
+            licensed = false
+        } else if t == "WITH" {
+            if not licensed {
+                return some(String("it has WITH where it doesn't follow a license"))
+            }
+            exception = true
+        } else {
+            if after {
+                return some("it has `{t}` where AND, OR or WITH goes, which are in capitals")
+            }
+            if not license_id_ok(t.copy()) {
+                return some("`{t}` isn't a license ID, a LicenseRef- ID or a DocumentRef-…:LicenseRef-… ID")
+            }
+            after = true
+            licensed = true
+        }
+    }
+    if exception or not after {
+        return some(String("it ends where a license goes"))
+    }
+    if depth > 0 {
+        return some(String("it has a `(` with no `)` after it"))
     }
     return none
 }
@@ -409,6 +574,104 @@ fn tag_ok(tag: String) -> bool {
     }
     for c in tag.to_bytes() {
         if not ((c >= b'a' and c <= b'z') or (c >= b'0' and c <= b'9') or c == b'-') {
+            return false
+        }
+    }
+    return true
+}
+
+fn license_at(table: Toml, at: String, problems: mut List<String>) -> String? {
+    let v = table.get(String("license")) else return none
+    let s = v.as_str() else {
+        problems.push("{at}.license: it's {v.kind()}, not text")
+        return none
+    }
+    if let why = license_problem(s.copy()) {
+        problems.push("{at}.license: `{escaped(clipped(s))}` isn't an SPDX license expression, such as MIT or Apache-2.0 OR MIT: {why}")
+        return none
+    }
+    return some(s)
+}
+
+fn notes_at(table: Toml, at: String, problems: mut List<String>) -> String? {
+    let v = table.get(String("notes")) else return none
+    let s = v.as_str() else {
+        problems.push("{at}.notes: it's {v.kind()}, not text")
+        return none
+    }
+    match long_text(s, NOTES_MAX) {
+        ok(t) => return some(t),
+        err(why) => problems.push("{at}.notes: {why}"),
+    }
+    return none
+}
+
+fn description_file_at(table: Toml, at: String, problems: mut List<String>) -> String? {
+    let v = table.get(String("description_file")) else return none
+    let s = v.as_str() else {
+        problems.push("{at}.description_file: it's {v.kind()}, not text")
+        return none
+    }
+    if let why = name_problem(s.copy()) {
+        problems.push("{at}.description_file: `{escaped(clipped(s))}` isn't a file name a bundle holds: {why}")
+        return none
+    }
+    if not s.starts_with("assets/") or not s.ends_with(".md") {
+        problems.push("{at}.description_file: `{escaped(clipped(s))}` isn't a `.md` file in assets/, such as assets/description.md")
+        return none
+    }
+    return some(s)
+}
+
+// The words of `value`, an SPDX license expression of the characters `license_problem` allows:
+// split at spaces, with each parenthesis a word of its own.
+fn license_tokens(value: String) -> List<String> {
+    var out: List<String> = []
+    var start: usize = 0
+    let b = value.to_bytes()
+    for i in 0usize..b.len() {
+        let c = b[i]
+        if c == b' ' or c == b'(' or c == b')' {
+            if i > start {
+                out.push(value[start..i].copy())
+            }
+            if c != b' ' {
+                out.push(value[i..i + 1].copy())
+            }
+            start = i + 1
+        }
+    }
+    if b.len() > start {
+        out.push(value[start..].copy())
+    }
+    return out
+}
+
+// Whether `t` is a license in an SPDX expression: an ID with `+` after it or not, a `LicenseRef-`
+// ID, or a `DocumentRef-` ID, `:` and a `LicenseRef-` ID.
+fn license_id_ok(t: String) -> bool {
+    if let colon = t.find(":") {
+        return ref_ok(t[..colon].copy(), "DocumentRef-") and ref_ok(t[colon + 1..].copy(), "LicenseRef-")
+    }
+    if t.starts_with("LicenseRef-") {
+        return ref_ok(t, "LicenseRef-")
+    }
+    let id = if t.ends_with("+") { t[..t.len() - 1].copy() } else { t.copy() }
+    return id_ok(id)
+}
+
+// Whether `t` is `prefix` and an SPDX idstring.
+fn ref_ok(t: String, prefix: str) -> bool {
+    return t.starts_with(prefix) and id_ok(t[prefix.len()..].copy())
+}
+
+// Whether `t` is an SPDX idstring: one or more ASCII letters, digits, `.` and `-`.
+fn id_ok(t: String) -> bool {
+    if t.is_empty() {
+        return false
+    }
+    for c in t.to_bytes() {
+        if not (ascii_alnum(c) or c == b'.' or c == b'-') {
             return false
         }
     }
