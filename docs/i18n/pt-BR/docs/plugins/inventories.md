@@ -54,12 +54,19 @@ O inventário de um jogador tem 41 slots: de 0 a 8 a hotbar, de 9 a 35 o restant
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `item_make(item, count, components)` | Monta uma pilha a partir de um item, uma quantidade e patches de componentes de dados, verificando os componentes com os codecs deles. | `unsupported`. |
-| `item_component(stack, component)` | Um componente de dados de uma pilha, ou o padrão do item se a pilha não o altera. | `unsupported`. |
+| `item_make(item, count, components)` | Monta uma pilha de `count` de `item`, a entrada de registro de um item, com `components`: um compound de patches de componentes de dados, como o `components` de uma pilha os guarda, em que `!` antes de um ID remove esse componente, ou bytes vazios para nenhum. Retorna a pilha como NBT, como `inventory_set` a aceita. A pilha é verificada como o vanilla verifica uma montada a partir do argumento de item de um comando: cada componente com o codec dele, e a quantidade de 1 até o tamanho máximo de pilha do item. | `bad_handle` para uma entrada que não é um item. `bad_argument` para ar, uma quantidade fora de 1 até o tamanho da pilha, um tipo de componente que não existe, um valor que o codec dele não aceita, ou `components` que não é um compound. `bad_layout` se `components` não for NBT. `wrong_phase` antes de o mundo ter os registros dele, como em `on_load`. |
+| `item_component(stack, component)` | Um componente de dados de uma pilha como NBT, dada a entrada de registro do tipo de componente: o valor da própria pilha, ou senão o padrão do item dela. Bytes vazios quando nenhum dos dois o tem, ou para uma pilha vazia. | `bad_handle` para uma entrada que não é um tipo de componente. `bad_argument` para uma pilha que não é lida como uma. `bad_layout` se `stack` não for NBT. `wrong_phase` antes de o mundo ter os registros dele. |
 | `inventory_open_virtual(player, menu, title)` | Abre uma tela de contêiner sem bloco por trás e retorna o inventário dela. Exige o recurso e a capacidade `virtual`. | `unsupported`. |
 
-Ainda não estão no host: `item_make`, `item_component`, `inventory_open_virtual`. Elas retornam `unsupported`.
+Ainda não estão no host: `inventory_open_virtual`, que retorna `unsupported`.
 
-Até `item_make` funcionar, monte você mesmo o NBT de uma pilha com `std.nbt`, como faz o exemplo em [Jogadores](players.md).
+```calx
+let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
+let damage = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:damage")
+var patch = List<u8>()
+encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
+let edge = try ctx.item_make(sword, 1, patch)
+let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
 
 Referência (em inglês): [inventory](../../../../../docs/plugins/api/inventory.md).

@@ -54,12 +54,19 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `item_make(item, count, components)` | アイテム、個数、データコンポーネントのパッチからスタックを作り、コンポーネントをコーデックで検証します。 | `unsupported`。 |
-| `item_component(stack, component)` | スタックのデータコンポーネントの 1 つ。スタックが変更していなければアイテムの既定値。 | `unsupported`。 |
+| `item_make(item, count, components)` | アイテムのレジストリエントリ `item` から、個数 `count` のスタックを `components` 付きで作ります。`components` はデータコンポーネントのパッチの複合タグで、スタックの `components` と同じ形です。ID の前の `!` はそのコンポーネントを取り除きます。パッチがなければ空のバイト列を渡します。スタックを `inventory_set` が受け取る NBT で返します。スタックはバニラがコマンドのアイテム引数から作るスタックと同じように検証されます：各コンポーネントをコーデックで、個数を 1 からアイテムの最大スタック数までで。 | アイテムでないエントリは `bad_handle`。空気、1 から最大スタック数の外の個数、存在しないコンポーネントの種類、コーデックが受け付けない値、複合タグでない `components` は `bad_argument`。`components` が NBT でなければ `bad_layout`。ワールドのレジストリが揃う前（`on_load` の中など）は `wrong_phase`。 |
+| `item_component(stack, component)` | コンポーネントの種類のレジストリエントリから、スタックのデータコンポーネントの 1 つを NBT で返します。スタック自身の値、なければアイテムの既定値です。どちらにもない場合と空のスタックでは空のバイト列。 | コンポーネントの種類でないエントリは `bad_handle`。スタックとして読めないスタックは `bad_argument`。`stack` が NBT でなければ `bad_layout`。ワールドのレジストリが揃う前は `wrong_phase`。 |
 | `inventory_open_virtual(player, menu, title)` | 背後にブロックのないコンテナ画面を開き、そのインベントリを返します。`virtual` の機能と権限が必要です。 | `unsupported`。 |
 
-まだホストにないもの：`item_make`、`item_component`、`inventory_open_virtual`。これらは `unsupported` を返します。
+まだホストにないもの：`inventory_open_virtual`。これは `unsupported` を返します。
 
-`item_make` が使えるようになるまでは、[プレイヤー](players.md)の例のように、スタックの NBT を `std.nbt` で自分で作成してください。
+```calx
+let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
+let damage = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:damage")
+var patch = List<u8>()
+encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
+let edge = try ctx.item_make(sword, 1, patch)
+let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
 
 リファレンス（英語）：[インベントリ](../../../../../docs/plugins/api/inventory.md)。
