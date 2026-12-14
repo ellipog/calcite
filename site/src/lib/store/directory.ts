@@ -106,15 +106,26 @@ export function weakestBadge(entry: Entry): Badge {
 	return all[all.length - 1] ?? 'WASM Sandboxed';
 }
 
-/** The targets that carry `badge`, in schema order. */
-export function targetsWith(entry: Entry, badge: Badge): Target[] {
-	return TARGETS.filter((t) => (entry.targets as Partial<Record<Target, Badge>>)[t] === badge);
-}
-
 /** The build a server on `target` loads: its native build if there is one, else the WASM one. */
 export function buildFor(entry: Entry, target: Target): Badge | undefined {
 	const targets = entry.targets as Partial<Record<Target, Badge>>;
 	return targets[target] ?? targets['plugin.wasm'];
+}
+
+/** Where the build with `badge` runs, in schema order: each system whose server loads it, or only
+ *  `plugin.wasm` when the release has no native build, since WASM then runs on every system. A
+ *  system with a native build loads that, never the WASM one beside it. */
+export function runsOn(entry: Entry, badge: Badge): Target[] {
+	const systems = TARGETS.filter((t) => t !== 'plugin.wasm');
+	if (systems.every((t) => entry.targets[t] === undefined)) {
+		return entry.targets['plugin.wasm'] === badge ? ['plugin.wasm'] : [];
+	}
+	return systems.filter((t) => buildFor(entry, t) === badge);
+}
+
+/** Each badge of a build some server loads, strongest first. */
+export function loadedBadges(entry: Entry): Badge[] {
+	return badgesOf(entry).filter((b) => runsOn(entry, b).length > 0);
 }
 
 export const mcVersions = (entry: Entry) => [...new Set(entry.compatibility.map((c) => c.mc_version))];

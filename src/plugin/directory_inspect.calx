@@ -3,17 +3,19 @@
 ///
 /// The report gives the review key (ID, version without build metadata, SHA-256), each build
 /// target with its trust badge, the capabilities plugin.toml asks for and the ones
-/// `plugin.wasm`'s imports need, plugin.toml's name and `[directory]` table, and every problem
-/// that keeps the upload out of the directory. A reviewer still decides; an upload without
-/// problems is only consistent, not approved. The inspection keeps a draft entry, built from the
-/// bundle alone, where callers can't change it (CAL-1927, CAL-1989). Once a reviewer approves the
-/// upload, `finish_entry`, or `entry_for` with the reviews, makes the entry from that draft.
+/// `plugin.wasm`'s imports need, plugin.toml's name and `[directory]` table, every problem
+/// that keeps the upload out of the directory, and notes for the reviewer. A reviewer still
+/// decides; an upload without problems is only consistent, not approved. The inspection keeps a
+/// draft entry, built from the bundle alone, where callers can't change it (CAL-1927, CAL-1989).
+/// Once a reviewer approves the upload, `finish_entry`, or `entry_for` with the reviews, makes
+/// the entry from that draft.
 ///
 /// A native library's host calls aren't visible in its file, so only `plugin.wasm` is checked
 /// against the capabilities it asks for. Native libraries are checked at run time, as always. A
 /// native library's badge comes from the descriptor head `calx build --plugin` writes into it,
 /// read with `std.plugin.file` without loading the library: it's the file's own claim about how
-/// it was built, which nothing here can check.
+/// it was built, which nothing here can check. A head that's there but can't be read leaves the
+/// build Trusted Native, and a note tells the reviewer why (CAL-1839).
 ///
 /// Only an upload in the form `calcite --pack-plugin` writes is inspected, and any other is
 /// refused, as `layout` lists: each record is the one std.zip's Writer gives its file, byte for
@@ -51,7 +53,7 @@ import plugin.wasm_imports.{KIND_FUNCTION, WasmImport, wasm_imports}
 import plugin.wasm_v1.{IMPORT_MODULE}
 import std.json.{Json}
 import std.panic.{isolate}
-import std.plugin.file.{Head, read_head}
+import std.plugin.file.{Head, HeadError, read_head}
 import std.zlib.{Error as ZlibError, Format, crc32, crc32_range, decompress_stream}
 
 /// The badge of a `plugin.wasm` build.
@@ -90,6 +92,36 @@ const LOCAL: u32 = 0x04034b50
 const CENTRAL: u32 = 0x02014b50
 const END: u32 = 0x06054b50
 
+/// Whether an entry may give a build the badge `claim` when inspection gives it `badge`. A WASM
+/// build is WASM Sandboxed and nothing else, and only a WASM build is. A native build may have
+/// the badge inspection gives it or a weaker one, Trusted Native being the weakest. Text that
+/// isn't a build badge is never allowed.
+pub fn badge_allowed(claim: String, badge: str) -> bool {
+    let c = strength(claim) else return false
+    let b = strength(String(badge)) else return false
+    if c == WASM_STRENGTH or b == WASM_STRENGTH {
+        return c == b
+    }
+    return c <= b
+}
+
+const WASM_STRENGTH: u8 = 2
+
+// How much `badge` says about a build, the strongest highest, or none for text that isn't a
+// build's badge.
+fn strength(badge: String) -> u8? {
+    if badge == WASM_SANDBOXED {
+        return some(WASM_STRENGTH)
+    }
+    if badge == SAFE_NATIVE_CALX {
+        return some(1)
+    }
+    if badge == TRUSTED_NATIVE {
+        return some(0)
+    }
+    return none
+}
+
 /// What a native library's file says about itself, read without loading it.
 pub enum NativeHead {
     /// Nothing usable: not read, no head this Calcite knows, or reading it failed.
@@ -111,42 +143,54 @@ pub fn native_badge(head: NativeHead) -> str {
 /// What the descriptor head in `bytes`, a native library's, says. No head, one this Calx can't
 /// read, and every other error are `Unknown`.
 pub fn native_head(bytes: List<u8>) -> NativeHead {
-    let h = head_in(bytes) else return NativeHead.Unknown
+    let (found, _) = head_in(bytes)
+    let h = found else return NativeHead.Unknown
     return NativeHead.Claims(h.trusted_required, h.fuel)
 }
 
-// The head in `lib`, or none, read under isolate so a panic in the reader is no head.
-fn head_in(lib: List<u8>) -> Head? {
-    return match isolate(|| {
-        match read_head(lib) {
-            ok(h) => some(h),
-            err(_) => none,
-        }
-    }) {
-        ok(h) => h,
-        err(_) => none,
+// The head in `lib`, or none and why, read under isolate so a panic in the reader is no head.
+// A library with no head at all, as every one not built by `calx build --plugin` is, has no why.
+fn head_in(lib: List<u8>) -> (Head?, String?) {
+    return match isolate(|| head_or_why(lib)) {
+        ok(r) => r,
+        err(_) => (none, some(String("reading the plugin descriptor head failed"))),
     }
 }
 
-/// The badge of `lib`, the native library a bundle has at `entry` for the target `key`, and what
-/// keeps it out of the directory. A file that isn't a shared library for that target, or whose
-/// head describes a descriptor Calcite's loader refuses, has a problem and the Trusted badge,
-/// whatever its head claims. `entry` is the path `target_entry(key)` gives.
-pub fn native_check(entry: String, key: String, lib: List<u8>) -> (str, List<String>) {
+fn head_or_why(lib: List<u8>) -> (Head?, String?) {
+    return match read_head(lib) {
+        ok(h) => (some(h), none),
+        err(e) => match e {
+            HeadError.NotFound => (none, none),
+            _ => (none, some(escaped("{e}"))),
+        },
+    }
+}
+
+/// The badge of `lib`, the native library a bundle has at `entry` for the target `key`, what
+/// keeps it out of the directory, and a note for the reviewer when a head is there but can't be
+/// read: twice, cut short, with a flag that isn't 0 or 1, or in a newer layout. That build is
+/// Trusted Native whatever the head tried to say, and the note says why. A file that isn't a
+/// shared library for that target, or whose head describes a descriptor Calcite's loader
+/// refuses, has a problem and the Trusted badge, whatever its head claims. `entry` is the path
+/// `target_entry(key)` gives.
+pub fn native_check(entry: String, key: String, lib: List<u8>) -> (str, List<String>, String?) {
     var problems: List<String> = []
     if let p = format_problem(key, lib) {
         problems.push("{entry}: {p}")
     }
-    let h = head_in(lib) else return (TRUSTED_NATIVE, problems)
+    let (found, why) = head_in(lib)
+    let note = if let w = why { some("{entry}: {w}, so it's {TRUSTED_NATIVE}") } else { none }
+    let h = found else return (TRUSTED_NATIVE, problems, note)
     if h.abi_version != CALX_PLUGIN_ABI_VERSION {
         problems.push("{entry}: its descriptor head says ABI version {h.abi_version}, and Calcite reads version {CALX_PLUGIN_ABI_VERSION}")
     } else if h.struct_size < CALX_PLUGIN_DESCRIPTOR_MIN {
         problems.push("{entry}: its descriptor head says the descriptor is {h.struct_size} bytes, under the {CALX_PLUGIN_DESCRIPTOR_MIN} Calcite reads")
     }
     if not problems.is_empty() {
-        return (TRUSTED_NATIVE, problems)
+        return (TRUSTED_NATIVE, problems, note)
     }
-    return (native_badge(NativeHead.Claims(h.trusted_required, h.fuel)), problems)
+    return (native_badge(NativeHead.Claims(h.trusted_required, h.fuel)), problems, note)
 }
 
 /// Why `lib` isn't a shared library for the target `key`, or none: a 64-bit little-endian ELF
@@ -255,6 +299,10 @@ pub struct Inspection {
     /// Why the directory can't list the upload, empty when nothing stands in the way. At most
     /// `PROBLEMS_MAX`, and then a last line saying how many more there were.
     pub problems: List<String> = List<String>()
+    /// What a reviewer should know that keeps nothing out: for each native build with a
+    /// descriptor head that can't be read, why, which leaves the build Trusted Native. At most one
+    /// for each native target.
+    pub notes: List<String> = List<String>()
     // Problems past PROBLEMS_MAX, counted, not listed.
     left_out: usize = 0
     // What `inspect_upload` found, kept where callers can't change it, which `draft` gives.
@@ -470,9 +518,12 @@ pub fn inspect_upload(bytes: own List<u8>) -> (Inspection, List<u8>) ! String {
             problem(mut r, "targets: `{escaped(f.name.copy())}` isn't a build the directory lists, such as native/linux-x64.so")
             continue
         }
-        let (badge, found) = native_check(f.name.copy(), key_of.copy(), code)
+        let (badge, found, note) = native_check(f.name.copy(), key_of.copy(), code)
         for p in found {
             problem(mut r, p.copy())
+        }
+        if let n = note {
+            r.notes.push(n)
         }
         r.targets.push(Target { key: key_of, entry: f.name.copy(), badge: badge })
     }
