@@ -246,6 +246,9 @@ import world.weather.{RAIN_DELAY_MAX, RAIN_DELAY_MIN, RAIN_DURATION_MAX, RAIN_DU
 import world.flat.{SURFACE_Y}
 import world.brewing.{brewing_data, potions_match}
 import world.furnace.{furnace_data, furnace_slots, input_set}
+import world.precipitation.{Precipitation}
+import world.random_ticks.{BlockRandom, RandomTicks}
+import worldgen.temperature.{Temperatures}
 import worldgen.providers.{GenContext, IntProvider}
 import worldgen.facts.{BlockSet, DOWN, Facts, NORTH, SOUTH, UP, WATER_FLUID, direction_name, direction_named, opposite, step_x, step_y, step_z}
 import worldgen.end.{Spike, fight_gateway_at, level_spikes, spike_blocks, spike_tops}
@@ -15854,16 +15857,26 @@ impl Network {
         self.spawn_state = none
         self.making = none
         let p_rt_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
-        let taping = self.levels[d].taping()
-        for pos in ticking.value {
-            if taping {
-                self.levels[d].set_random_site("tickChunk:{pos.x},{pos.z}")
+        if speed > 0 {
+            let taping = self.levels[d].taping()
+            let precipitation = self.world.precipitation.take()
+            let ticks = self.world.random_ticks.take()
+            var block_random = self.world.dims[d].block_random
+            let shared_env = self.levels[d].shared_env()
+            let shared_climate = self.levels[d].shared_climate()
+            for pos in ticking.value {
+                if taping {
+                    self.levels[d].set_random_site("tickChunk:{pos.x},{pos.z}")
+                }
+                let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
+                self.tick_chunk_fast(d, pos, speed, precipitation, ticks, shared_env, shared_climate, mut block_random)
+                if self.profiler.active {
+                    self.profiler.record_chunk_work_since(d, pos.x, pos.z, c0)
+                }
             }
-            let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
-            self.tick_chunk(d, pos, speed)
-            if self.profiler.active {
-                self.profiler.record_chunk_work_since(d, pos.x, pos.z, c0)
-            }
+            self.world.dims[d].block_random = block_random
+            self.world.random_ticks = ticks
+            self.world.precipitation = precipitation
         }
         if self.profiler.active {
             self.profiler.add_chunk_sub_since(d, CHUNK_SUB_RANDOM, p_rt_0)
@@ -16628,83 +16641,57 @@ impl Network {
     // vanilla picks them whether or not the world has what random ticks read, and the block at
     // each given its random tick, then its fluid, with what the level's `place` says of it
     // (D338).
-    fn tick_chunk(mut self, d: usize, pos: ChunkPos, speed: i32) {
+    fn tick_chunk_fast(mut self, d: usize, pos: ChunkPos, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, shared_env: Shared<Env>?, shared_climate: Shared<Temperatures>?, block_random: mut BlockRandom) {
         let min_x = pos.x * 16
         let min_z = pos.z * 16
-        // Taken out while it runs, as random ticks are.
-        let precipitation = self.world.precipitation.take()
+        let k = pos.pack()
         for _ in 0..speed {
-            if self.levels[d].next_int_below(48) == 0 {
-                let (x, _, z) = self.world.dims[d].block_random.next_pos(min_x, 0, min_z, 15)
+            if self.levels[d].roll_precip_48() {
+                let (x, _, z) = block_random.next_pos(min_x, 0, min_z, 15)
+                var needs_flush = false
                 if let p = precipitation {
-                    self.levels[d].precipitate(p, x, z)
+                    needs_flush = self.levels[d].precipitate_resolved(p, shared_env, shared_climate, pos, k, x, z)
                 }
-                self.flush_level_work(d)
+                if needs_flush {
+                    self.flush_level_work(d)
+                }
             }
         }
-        self.world.precipitation = precipitation
-        if speed <= 0 {
-            return
-        }
-        // Taken out while they run, as they read the world while the level and the random change.
-        let ticks = self.world.random_ticks.take()
-        // Each section asked as the loop reaches it, as vanilla's asks `isRandomlyTicking`, so
-        // one that a random tick below has just grown into, sugar cane from 63 into 64, ticks in
-        // this pass too (CAL-1394).
-        var index: usize = 0
-        if let (min_y, sec_count, initial_mask) = self.levels[d].ticking_chunk_mask(pos) {
-            var mask = initial_mask
-            while index < sec_count and (mask >> u64(index)) != 0u64 {
-                if (mask & (1u64 << u64(index))) == 0u64 {
+        var cur_sec: usize = 0
+        var cur_roll = 0
+        loop {
+            let (next_sec, next_roll, needs_flush, tall_fallback) = self.levels[d].tick_chunk_random_step(ticks, shared_env, pos, k, speed, mut block_random, cur_sec, cur_roll)
+            if tall_fallback {
+                var index: usize = 0
+                loop {
+                    let (bottom, ticking) = self.levels[d].ticking_section(pos, index) else break
                     index += 1
-                    continue
-                }
-                let bottom = min_y + 16 * i32.wrap(index)
-                index += 1
-                var any_ticked = false
-                for _ in 0..speed {
-                    let (x, y, z) = self.world.dims[d].block_random.next_pos(min_x, bottom, min_z, 15)
-                    var ticked_here = false
-                    if let t = ticks {
-                        ticked_here = self.levels[d].random_tick_active(t, x, y, z)
+                    if not ticking {
+                        continue
                     }
-                    if ticked_here {
-                        any_ticked = true
+                    for _ in 0..speed {
+                        let (x, y, z) = block_random.next_pos(min_x, bottom, min_z, 15)
+                        if let t = ticks {
+                            self.levels[d].random_tick(t, x, y, z)
+                        }
                         self.flush_level_work(d)
                         if let (px, py, pz) = self.levels[d].portal_spawned.take() {
                             self.portal_piglin(d, px, py, pz)
                         }
                     }
                 }
-                // Refresh mask in case a random tick grew into a higher section (CAL-1394).
-                if any_ticked and index < sec_count {
-                    if let (_, _, refreshed) = self.levels[d].ticking_chunk_mask(pos) {
-                        mask = refreshed
-                    } else {
-                        break
-                    }
-                }
+                return
             }
-        } else {
-            loop {
-                let (bottom, ticking) = self.levels[d].ticking_section(pos, index) else break
-                index += 1
-                if not ticking {
-                    continue
-                }
-                for _ in 0..speed {
-                    let (x, y, z) = self.world.dims[d].block_random.next_pos(min_x, bottom, min_z, 15)
-                    if let t = ticks {
-                        self.levels[d].random_tick(t, x, y, z)
-                    }
-                    self.flush_level_work(d)
-                    if let (px, py, pz) = self.levels[d].portal_spawned.take() {
-                        self.portal_piglin(d, px, py, pz)
-                    }
-                }
+            if not needs_flush {
+                return
             }
+            self.flush_level_work(d)
+            if let (px, py, pz) = self.levels[d].portal_spawned.take() {
+                self.portal_piglin(d, px, py, pz)
+            }
+            cur_sec = next_sec
+            cur_roll = next_roll
         }
-        self.world.random_ticks = ticks
     }
 
     // `NetherPortalBlock.randomTick`'s spawn of the nether portal at x, y, z of the level `d` past
