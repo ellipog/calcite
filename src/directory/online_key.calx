@@ -1,0 +1,225 @@
+/// The online key the directory service signs with (CAL-1574): release entries, the index and
+/// plugin ID hand-over records. The offline root key signs only the key list, `keys.json`, which
+/// names this key and when it stops signing, its `not_after`: it signs nothing at or after it.
+///
+/// The service reads the key once, at start, with `OnlineKey.load`, from a file that holds only
+/// the unencrypted PKCS#8 PEM `calx src/directory/keys.calx new` writes. It checks the key against
+/// the key list it serves, so it never signs with a key its clients refuse, and refuses to sign
+/// at or past `not_after`.
+module directory.online_key
+
+import plugin.directory_canonical.{parse_strict}
+import plugin.directory_sign.{Context, DocType, KEYS_TEXT_MAX, key_id_ok, lower_hex, sign}
+import std.bytes.{base64, hex}
+import std.crypto.{Ed25519Key}
+import std.env.{os}
+import std.fs.{File, Kind, kind, open_read}
+import std.json.{Json}
+
+// RFC 8410's PKCS#8 PrivateKeyInfo for Ed25519, version 0, up to the 32-byte seed.
+const PKCS8_HEAD: str = "302e020100300506032b657004220420"
+
+// The longest key file read. The PEM of an Ed25519 key is 119 bytes.
+const KEY_FILE_MAX: u64 = 4096
+
+/// `key` as the unencrypted PKCS#8 PEM file the key tool writes and `OnlineKey.load` reads.
+pub fn pem_text(key: Ed25519Key) -> String {
+    var der = lower_hex(String(PKCS8_HEAD), 16) ?? List<u8>()
+    der.extend(key.seed())
+    let body = base64(der)
+    var out = String("-----BEGIN PRIVATE KEY-----\n")
+    var i: usize = 0
+    while i < body.len() {
+        let end = (i + 64).min(body.len())
+        out.push_str(body[i..end].copy())
+        out.push_str("\n")
+        i = end
+    }
+    out.push_str("-----END PRIVATE KEY-----\n")
+    return out
+}
+
+/// An online key, by the key ID the key list names it under, for one directory.
+pub struct OnlineKey {
+    held: Ed25519Key
+    id: String
+    dir: String
+    // When it stops signing: it signs nothing at or after it. None for no end.
+    end: i64?
+    // The text of the key list it was loaded against, or none for `of`.
+    keys: String?
+}
+
+impl OnlineKey {
+    /// The key in the file at `path`, once each of these holds:
+    ///
+    /// - The path names a regular file, not a link. Outside Windows, its group and others have no
+    ///   access to it.
+    /// - It holds exactly the PEM `pem_text` writes, and nothing else.
+    /// - `keys_json`, the key list the service serves, is a key list for `directory` that names the
+    ///   key under `key_id` with the same public key, and `key_id` isn't the key ID of the root
+    ///   that signed the list.
+    /// - The key's `not_after` there is after `now`.
+    ///
+    /// The list's root signature isn't checked: the service doesn't hold the root keys, and the
+    /// clients check it.
+    pub fn load(path: String, keys_json: String, key_id: String, directory: String, now: i64) -> OnlineKey ! String {
+        if not key_id_ok(key_id.copy()) {
+            fail "`{key_id}` can't name a key"
+        }
+        if not key_id_ok(directory.copy()) {
+            fail "`{directory}` can't name a directory"
+        }
+        let text = try key_file(path.copy())
+        let key = Ed25519Key.from_pem(text.copy()) else fail "{path} isn't an unencrypted PKCS#8 Ed25519 key"
+        if text != pem_text(key) {
+            fail "{path} holds more than the key, or the key in another form than the key tool writes"
+        }
+        let end = try listed_end(keys_json.copy(), key_id.copy(), directory.copy(), hex(key.public_key().bytes()))
+        if now >= end {
+            fail "the key list says `{key_id}` stopped signing at {end}"
+        }
+        return OnlineKey { held: key, id: key_id.copy(), dir: directory.copy(), end: some(end), keys: some(keys_json.copy()) }
+    }
+
+    /// `key` under `key_id` for `directory`, with no end and no key list. For tests and local
+    /// directories: hand-over records it signs have no key list, so no client takes them.
+    pub fn of(key: Ed25519Key, key_id: String, directory: String) -> OnlineKey {
+        return OnlineKey { held: key.copy(), id: key_id.copy(), dir: directory.copy(), end: none, keys: none }
+    }
+
+    /// The same key, signing nothing at or after `not_after`, or its own end if that's sooner.
+    pub fn ending(own self, not_after: i64) -> OnlineKey {
+        let end = if let e = self.end { e.min(not_after) } else { not_after }
+        return OnlineKey { held: self.held, id: self.id, dir: self.dir, end: some(end), keys: self.keys }
+    }
+
+    /// The text of the key list `load` checked it against, or none for a key from `of`.
+    pub fn key_list(self) -> String? {
+        if let k = self.keys {
+            return some(k.copy())
+        }
+        return none
+    }
+
+    pub fn key_id(self) -> String {
+        return self.id.copy()
+    }
+
+    pub fn directory(self) -> String {
+        return self.dir.copy()
+    }
+
+    /// When it stops signing: it signs nothing at or after it. None for no end.
+    pub fn not_after(self) -> i64? {
+        return self.end
+    }
+
+    /// Its 32-byte public key.
+    pub fn public(self) -> List<u8> {
+        return self.held.public_key().bytes()
+    }
+
+    /// Whether it signs at `now`: before its `not_after`.
+    pub fn signs_at(self, now: i64) -> bool {
+        if let e = self.end {
+            return now < e
+        }
+        return true
+    }
+
+    /// `doc` signed as `doc_type` for its directory.
+    pub fn sign(self, doc: Json, doc_type: DocType) -> Json ! String {
+        return try sign(doc, self.held, self.id.copy(), Context { doc: doc_type, directory: self.dir.copy() })
+    }
+}
+
+// The text of the key file at `path`, once it's a regular file only its owner can open.
+fn key_file(path: String) -> String ! String {
+    let found = match kind(path.copy()) {
+        ok(k) => k,
+        err(e) => fail "{path}: {e}",
+    }
+    if found != some(Kind.File) {
+        fail "{path} isn't a regular file"
+    }
+    let f = match open_read(path.copy()) {
+        ok(opened) => opened,
+        err(e) => fail "{path}: {e}",
+    }
+    let bytes = match read_owned(f) {
+        ok(b) => b,
+        err(e) => fail "{path}: {e}",
+    }
+    let text = String.from_utf8(bytes) else fail "{path} isn't UTF-8"
+    return text
+}
+
+// The file's bytes, read through the open file, once its own metadata says it's a regular file
+// with no access for group or others outside Windows, and at most KEY_FILE_MAX bytes.
+fn read_owned(f: own File) -> List<u8> ! String {
+    let got = match f.metadata() {
+        ok(m) => m,
+        err(e) => {
+            if let err(_) = f.close() {}
+            fail "{e}"
+        },
+    }
+    var why: String? = none
+    if got.kind != Kind.File {
+        why = some(String("it isn't a regular file"))
+    } else if os() != "windows" and (got.mode & 0o077) != 0 {
+        why = some(String("its group or others can open it; make it readable by its owner only (chmod 600)"))
+    } else if got.size > KEY_FILE_MAX {
+        why = some("it's over {KEY_FILE_MAX} bytes")
+    }
+    if let w = why {
+        if let err(_) = f.close() {}
+        fail w
+    }
+    let bytes = match f.read_part(0, usize.wrap(got.size)) {
+        ok(b) => b,
+        err(e) => {
+            if let err(_) = f.close() {}
+            fail "{e}"
+        },
+    }
+    if let err(e) = f.close() {
+        fail "{e}"
+    }
+    return bytes
+}
+
+// The `not_after` the key list `text` gives `key_id`, once the list is signed as a key list for
+// `directory`, not under `key_id`, and lists `key_id` with the public key `public`, in hex.
+fn listed_end(text: String, key_id: String, directory: String, public: String) -> i64 ! String {
+    if text.len() > KEYS_TEXT_MAX {
+        fail "the key list is over {KEYS_TEXT_MAX} bytes"
+    }
+    let doc = match parse_strict(text) {
+        ok(d) => d,
+        err(e) => fail "the key list: {e}",
+    }
+    let kind_signed = (doc.pointer(String("/signature/type")) ?? Json.Null).as_str() ?? String()
+    let signed_for = (doc.pointer(String("/signature/directory")) ?? Json.Null).as_str() ?? String()
+    let root = (doc.pointer(String("/signature/key_id")) ?? Json.Null).as_str() ?? String()
+    if kind_signed != DocType.Keys.name() or signed_for != directory {
+        fail "the key list isn't signed as a key list for the directory `{directory}`"
+    }
+    if root == key_id {
+        fail "`{key_id}` is the root key that signs the key list, never an online key"
+    }
+    let listed = doc.get(String("keys")) else fail "the key list has no keys"
+    let Json.Array(items) = listed else fail "the key list's keys aren't a list"
+    for item in items {
+        if (item.get(String("key_id")) ?? Json.Null).as_str() != some(key_id.copy()) {
+            continue
+        }
+        if (item.get(String("public")) ?? Json.Null).as_str() != some(public.copy()) {
+            fail "the key list names another public key `{key_id}`"
+        }
+        let Json.Int(end) = item.get(String("not_after")) ?? Json.Null else fail "the key list gives `{key_id}` no not_after"
+        return end
+    }
+    fail "the key list doesn't name `{key_id}`"
+}
