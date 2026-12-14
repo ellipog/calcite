@@ -1899,6 +1899,7 @@ pub struct Level {
     // them, `stall_light_for_test` (CAL-1975). Never set otherwise.
     light_stalled: bool = false
     preflushed: OpenHashSet<i64> = OpenHashSet<i64>()
+    preflush_unloaded: Map<i64, Whole> = Map<i64, Whole>()
     // Total encode failures reported via `Done.NotSaved` per loaded chunk lifetime (CAL-1879).
     encode_failures: OpenHashMap<i64, u8> = OpenHashMap<i64, u8>()
     parked: List<i64> = List<i64>()
@@ -1946,10 +1947,12 @@ pub struct Level {
     join_searches: List<i64> = List<i64>()
     join_urgent_sent: bool = false
     // With the rescue journal, the chunks changed in play since its last batch, in the order they
-    // changed first (CAL-1040).
+    // changed first (CAL-1040). Chunks that unload while still queued keep their latest unload
+    // snapshot in `journal_unloaded` until snapshotted or confirmed pre-flushed (CAL-1761).
     journaling: bool = false
     journal_dirty: OpenHashSet<i64> = OpenHashSet<i64>()
     journal_order: Deque<i64> = Deque<i64>()
+    journal_unloaded: Map<i64, Whole> = Map<i64, Whole>()
     next_save: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
     // Whether the chunks unsaved without a change in play are to be saved soon too (CAL-261).
     eager_all: bool = false
@@ -13498,6 +13501,17 @@ impl Level {
         for k in keys {
             self.close_chunk(k)
         }
+        var unloaded_keys = List<i64>()
+        for (k, _) in self.preflush_unloaded {
+            unloaded_keys.push(k)
+        }
+        for k in unloaded_keys {
+            if let whole = self.preflush_unloaded.remove(k) {
+                if not self.saves_whole(k) {
+                    self.save_now(k, whole, none, false)
+                }
+            }
+        }
         // A chunk waiting for its light to be post-processed isn't post-processed as light comes
         // now: its neighbours may be handed over already, and nothing would save what it changed.
         // Its marks stay in its rest, as one's do that stops being full (D329) (CAL-576).
@@ -13620,9 +13634,24 @@ impl Level {
         return self.light_save_done >= self.preflush_light_target
     }
 
-    /// Clears tracked pre-flushed keys and light target on freeze, cancel, or timeout (CAL-1553).
+    /// Restores still-loaded pre-flushed chunks back to `unsaved` and clears tracked pre-flushed
+    /// keys and light target on failure, freeze, cancel, or timeout so freeze/stop retries any
+    /// unconfirmed region writes (CAL-1553, CAL-1761).
     pub fn clear_preflushed(mut self) {
+        for k in self.preflushed {
+            if self.saves_whole(k) {
+                self.unsaved.insert(k)
+            }
+        }
         self.preflushed.clear()
+        self.preflush_light_target = 0
+    }
+
+    /// Confirms pre-flushed chunks reached disk when journaling is off, dropping tracked pre-flush
+    /// state without re-marking them unsaved (CAL-1761).
+    pub fn confirm_preflushed(mut self) {
+        self.preflushed.clear()
+        self.preflush_unloaded.clear()
         self.preflush_light_target = 0
     }
 
@@ -13643,7 +13672,23 @@ impl Level {
                 _ = self.settled.remove(k)
                 self.settled_saved.remove(k)
                 _ = self.next_save.remove(k)
+                self.preflushed.insert(k)
                 self.save_lit(k, whole, false)
+            }
+            var unloaded_keys = List<i64>()
+            for (k, _) in self.preflush_unloaded {
+                unloaded_keys.push(k)
+            }
+            for k in unloaded_keys {
+                if not self.saves_whole(k) {
+                    var snap: Whole? = none
+                    if let whole = self.preflush_unloaded.find(k) {
+                        snap = some(whole.copy())
+                    }
+                    if let whole = snap {
+                        self.save_now(k, whole, none, false)
+                    }
+                }
             }
         }
         self.save_pois()
@@ -13772,6 +13817,71 @@ impl Level {
         if let held = self.jobs.take() {
             var jobs = held
             if let r = jobs.flush_probe() {
+                asked.push(r)
+            }
+            self.jobs = some(jobs)
+        }
+        if let held = self.poi_jobs.take() {
+            var jobs = held
+            if let r = jobs.flush_probe() {
+                asked.push(r)
+            }
+            self.poi_jobs = some(jobs)
+        }
+        return asked
+    }
+
+    /// As `flush_saves_asked`, but fsyncs chunk region files before answering so rescue-journal
+    /// pre-flush tombstones only clear chunks whose writes and syncs succeeded (CAL-1761).
+    pub fn flush_saves_synced(mut self) -> List<Receiver<bool>> {
+        var asked = List<Receiver<bool>>()
+        if let held = self.jobs.take() {
+            var jobs = held
+            if let r = jobs.sync_probe() {
+                asked.push(r)
+            }
+            self.jobs = some(jobs)
+        }
+        if let held = self.poi_jobs.take() {
+            var jobs = held
+            if let r = jobs.flush_probe() {
+                asked.push(r)
+            }
+            self.poi_jobs = some(jobs)
+        }
+        return asked
+    }
+
+    /// As `flush_saves_asked` / `flush_saves_synced`, naming each store (`region` / `poi`) for
+    /// hot-restart settle diagnostics (CAL-1761, CAL-1974).
+    pub fn flush_saves_named(mut self, synced: bool) -> List<(String, Receiver<bool>)> {
+        var asked = List<(String, Receiver<bool>)>()
+        if let held = self.jobs.take() {
+            var jobs = held
+            let probe = if synced { jobs.sync_probe() } else { jobs.flush_probe() }
+            if let r = probe {
+                asked.push((String("region"), r))
+            }
+            self.jobs = some(jobs)
+        }
+        if let held = self.poi_jobs.take() {
+            var jobs = held
+            if let r = jobs.flush_probe() {
+                asked.push((String("poi"), r))
+            }
+            self.poi_jobs = some(jobs)
+        }
+        return asked
+    }
+
+    /// Gate-aware `flush_saves_synced`: writes only chunks already permitted by `ChunkGate`,
+    /// fsyncs chunk region files, and replies `true` only when writes and sync succeeded with no
+    /// uncommitted gated chunks left unwritten (CAL-1761).
+    pub fn flush_saves_synced_ready(mut self) -> List<Receiver<bool>> {
+        var asked = List<Receiver<bool>>()
+        if let held = self.jobs.take() {
+            var jobs = held
+            if let r = jobs.sync_ready_probe() {
                 asked.push(r)
             }
             self.jobs = some(jobs)
@@ -16152,7 +16262,10 @@ impl Level {
         }
         // What waits in it promoted where it's saved, as `getBlockEntityNbtForSaving` reads each
         // place, after `setLoaded(false)`, so nothing's registered (CAL-913).
-        if self.opened and self.unsaved.contains(k) {
+        let unsaved = self.unsaved.contains(k)
+        let keep_for_journal = self.journaling and self.journal_dirty.contains(k)
+        let keep_for_preflush = self.preflushed.contains(k)
+        if self.opened and unsaved {
             self.promote_for_save(k, false)
         }
         // Its block entities `setRemoved` once it's saved, `ServerLevel.unload` (CAL-1021).
@@ -16162,8 +16275,41 @@ impl Level {
             if self.opened {
                 // `ChunkMap.save` flushes its points of interest first (CAL-960).
                 self.flush_pois(k)
-                let save = self.to_save(k, gone, ticks)
+                let save = if unsaved {
+                    self.to_save(k, gone, ticks)
+                } else {
+                    if keep_for_journal or keep_for_preflush {
+                        if let w = self.body_to_whole(k, gone, ticks) {
+                            if keep_for_journal {
+                                self.journal_unloaded.insert(k, w.copy())
+                            }
+                            if keep_for_preflush {
+                                self.preflush_unloaded.insert(k, w)
+                            }
+                        }
+                    }
+                    none
+                }
+                if keep_for_journal or keep_for_preflush {
+                    if let w = save {
+                        if keep_for_journal {
+                            self.journal_unloaded.insert(k, w.copy())
+                        }
+                        if keep_for_preflush {
+                            self.preflush_unloaded.insert(k, w.copy())
+                        }
+                    }
+                }
                 self.forget_light(k, save)
+            } else if keep_for_journal or keep_for_preflush {
+                if let w = self.body_to_whole(k, gone, ticks) {
+                    if keep_for_journal {
+                        self.journal_unloaded.insert(k, w.copy())
+                    }
+                    if keep_for_preflush {
+                        self.preflush_unloaded.insert(k, w)
+                    }
+                }
             }
             for (kind, pos, state) in removed {
                 self.set_removed(kind, pos, state)
@@ -16242,6 +16388,10 @@ impl Level {
         _ = self.settled.remove(k)
         self.settled_saved.remove(k)
         _ = self.next_save.remove(k)
+        return self.body_to_whole(k, gone, ticks)
+    }
+
+    fn body_to_whole(self, k: i64, gone: own Body, ticks: own (List<SavedTick>, List<SavedTick>)?) -> Whole? {
         match gone {
             Body.Saved(s) => {
                 let SavedChunk { chunk: chunk, whole: whole, rest: rest, old: old, upgrade: upgrade_left, part_way: part_way, init_only: init_only, .. } = s
@@ -16655,10 +16805,14 @@ impl Level {
         if not self.preflushed.is_empty() {
             self.preflushed.remove(k)
         }
+        _ = self.preflush_unloaded.remove(k)
         self.save_soon(k)
-        if self.journaling and not self.journal_dirty.contains(k) {
-            self.journal_dirty.insert(k)
-            self.journal_order.push_last(k)
+        if self.journaling {
+            _ = self.journal_unloaded.remove(k)
+            if not self.journal_dirty.contains(k) {
+                self.journal_dirty.insert(k)
+                self.journal_order.push_last(k)
+            }
         }
     }
 
@@ -16952,35 +17106,69 @@ impl Level {
         self.journaling = true
     }
 
+    /// Whether any chunk changed in play is waiting in the rescue journal's dirty queue (CAL-1761).
+    pub fn has_journal_dirty(self) -> bool {
+        return not self.journal_order.is_empty()
+    }
+
     /// The chunks changed in play since this was last asked, each as it is now, for the rescue
     /// journal (CAL-1040), as `save_eagerly` would save it but changing nothing: none is marked
     /// saved, and its points of interest and block entities waiting to be promoted are left. One
     /// with block entities waiting, or that can't be held whole now, is given as none: the journal
-    /// leaves it to its saves from then on.
+    /// leaves it to its saves from then on. Drains all remaining dirty chunks.
     pub fn journal_snapshots(mut self) -> List<(ChunkPos, Whole?)> {
+        return self.journal_snapshots_inner(0, 0)
+    }
+
+    /// Like `journal_snapshots`, but caps each call to at most `max_chunks` snapshots (and, when
+    /// `max_ns > 0`, stops once elapsed time reaches `max_ns` nanoseconds after at least one
+    /// processed queue entry), leaving any remaining dirty chunks queued for subsequent ticks
+    /// (CAL-1761).
+    pub fn journal_snapshots_budget(mut self, max_chunks: usize, max_ns: u64 = 0) -> List<(ChunkPos, Whole?)> {
+        if max_chunks == 0 {
+            return List<(ChunkPos, Whole?)>()
+        }
+        return self.journal_snapshots_inner(max_chunks, max_ns)
+    }
+
+    fn journal_snapshots_inner(mut self, max_chunks: usize, max_ns: u64) -> List<(ChunkPos, Whole?)> {
         var out = List<(ChunkPos, Whole?)>()
-        while out.len() < 256usize {
+        if self.journal_order.is_empty() {
+            return out
+        }
+        let started: Instant? = if max_ns > 0 { some(unsafe { Instant.now() }) } else { none }
+        var processed: usize = 0
+        while max_chunks == 0 or out.len() < max_chunks {
             let k = self.journal_order.pop_first() else break
+            processed += 1
             if not self.saves_whole(k) {
-                // Gone, or not held whole: what was saved of it is what it is.
+                // Unloaded while dirty: emit its preserved unload snapshot so recovery stays
+                // atomic even if the region write is still waiting on light or the journal gate.
                 self.journal_dirty.remove(k)
-                continue
-            }
-            // One with block entities waiting to be promoted, or that can't be snapshotted now, is
-            // left to its saves, as without the journal, and the journal told so, so an older record
-            // of it isn't put back: keeping it would hold its eager save too.
-            if not self.waiting_places(k).is_empty() {
+                if let unloaded = self.journal_unloaded.remove(k) {
+                    out.push((unpacked(k), some(unloaded)))
+                }
+            } else if not self.waiting_places(k).is_empty() {
+                // One with block entities waiting to be promoted, or that can't be snapshotted now, is
+                // left to its saves, as without the journal, and the journal told so, so an older record
+                // of it isn't put back: keeping it would hold its eager save too.
                 self.journal_dirty.remove(k)
+                _ = self.journal_unloaded.remove(k)
                 out.push((unpacked(k), none))
-                continue
-            }
-            let whole = self.snapshot(k) else {
+            } else if let whole = self.snapshot(k) {
                 self.journal_dirty.remove(k)
+                _ = self.journal_unloaded.remove(k)
+                out.push((unpacked(k), some(whole)))
+            } else {
+                self.journal_dirty.remove(k)
+                _ = self.journal_unloaded.remove(k)
                 out.push((unpacked(k), none))
-                continue
             }
-            self.journal_dirty.remove(k)
-            out.push((unpacked(k), some(whole)))
+            if let s = started {
+                if processed >= 1 and unsafe { Instant.now() }.nanos_since(s) >= max_ns {
+                    break
+                }
+            }
         }
         return out
     }
@@ -16993,6 +17181,7 @@ impl Level {
         var cleared = List<ChunkPos>()
         if not self.journaling or self.journal_order.is_empty() or self.preflushed.is_empty() {
             self.preflushed.clear()
+            self.preflush_unloaded.clear()
             return cleared
         }
         var still = Deque<i64>()
@@ -17002,6 +17191,7 @@ impl Level {
             }
             if self.preflushed.contains(k) and not self.unsaved.contains(k) {
                 self.journal_dirty.remove(k)
+                _ = self.journal_unloaded.remove(k)
                 cleared.push(unpacked(k))
             } else {
                 still.push_last(k)
@@ -17009,6 +17199,7 @@ impl Level {
         }
         self.journal_order = still
         self.preflushed.clear()
+        self.preflush_unloaded.clear()
         return cleared
     }
 
@@ -17033,6 +17224,26 @@ impl Level {
         let held = self.jobs.take() else return none
         var jobs = held
         let probe = jobs.flush_probe()
+        self.jobs = some(jobs)
+        return probe
+    }
+
+    /// Asks the chunk thread to wait until `ChunkGate` durability reaches `tick`, write ready
+    /// chunks without bypassing `ChunkGate`, and reply with status (CAL-1761).
+    pub fn chunk_flush_probe_at(mut self, tick: u64) -> Receiver<bool>? {
+        let held = self.jobs.take() else return none
+        var jobs = held
+        let probe = jobs.flush_probe_at(tick)
+        self.jobs = some(jobs)
+        return probe
+    }
+
+    /// Asks the chunk thread to write and fsync all it's been handed, sending whether all writes
+    /// and syncs succeeded.
+    pub fn chunk_sync_probe(mut self) -> Receiver<bool>? {
+        let held = self.jobs.take() else return none
+        var jobs = held
+        let probe = jobs.sync_probe()
         self.jobs = some(jobs)
         return probe
     }
