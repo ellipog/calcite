@@ -1,0 +1,712 @@
+/// Checks CAL-1772: cached Halloween date check, shared empty-load / plain `/summon` fast path,
+/// and plugin command registry synchronization before command projection.
+/// Verifies:
+/// 1. Every mob species in `species_named` and `armor_stand` produce identical post-processed
+///    state, synced entity data, pairing & initial update attributes (`syncable` / `take_synced` /
+///    `pack`), saved NBT, and RNG draws between `summoned_plain` / `load_empty` and full NBT
+///    `load_onto` (using a non-empty probe tag so `load_onto` cannot short-circuit).
+/// 2. Live Enderman `/summon` and `execute summon` preserve synchronized `minecraft:movement_speed`.
+/// 3. Timezone-safe local Halloween date checks across local noon, both local midnight boundaries
+///    around Oct 31, same-minute stability, and backwards clock changes.
+/// 4. Immediate console/RCON command projection right after `install_plugins` and after reload,
+///    including non-global plugin commands and `execute` chains whose earlier modifiers must not run.
+module test.cal_1772
+
+import nbt.tag.{Tag}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import server.network.{unix_second}
+import std.crypto.{RsaKey}
+import std.env.{args, os, variable}
+import std.fs.{remove_dir_all, temp_dir}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import std.time.{DateTime, Timestamp}
+import test.support.fluids.{with_fluid_tags}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import test.support.plugin_fixture.{build_plugin}
+import world.attributes.{Snapshot}
+import world.chunk.{BlockStates}
+import world.living.{ArmorStand, LivingFacts}
+import world.mob.{ENDERMAN, Mob, species_named}
+import world.uuids.{seeded}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn make_registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic(msg)
+    }
+}
+
+fn tag_bytes(t: Tag) -> List<u8> {
+    var out = List<u8>()
+    t.write_unnamed(mut out)
+    return out
+}
+
+fn snapshots_equal(a: List<Snapshot>, b: List<Snapshot>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].attribute != b[i].attribute or a[i].base != b[i].base or a[i].modifiers.len() != b[i].modifiers.len() {
+            return false
+        }
+        for j in 0..a[i].modifiers.len() {
+            let ma = a[i].modifiers[j].copy()
+            let mb = b[i].modifiers[j].copy()
+            if ma.id != mb.id or ma.amount != mb.amount or ma.operation != mb.operation {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Mirrors `Network.mob_after_load_in` for a freshly summoned mob (empty `kept`, no target).
+fn run_after_load(mb: mut Mob, hard: bool, game_time: i64) {
+    mb.reassess_weapon(hard, 0)
+    mb.anger_from(game_time)
+    if mb.neutral() {
+        mb.anger_target_loaded(none, [])
+    }
+}
+
+// Constructs the exact UTC `Timestamp` corresponding to a local wall-clock `(year..second)` in the
+// host's current time zone, valid from UTC-12 through UTC+14 including DST transitions.
+fn local_ts(year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32) -> Timestamp {
+    let dt = DateTime { year: year, month: month, day: day, hour: hour, minute: minute, second: second, milli: 0 }
+    let guess = dt.timestamp(0)
+    let off1 = unsafe { guess.local_offset() }
+    let t1 = dt.timestamp(off1)
+    let off2 = unsafe { t1.local_offset() }
+    let out = dt.timestamp(off2)
+    let verified = out.date_time(unsafe { out.local_offset() })
+    check(verified.year == year and verified.month == month and verified.day == day and verified.hour == hour and verified.minute == minute and verified.second == second, "local_ts mismatch: got {verified.year}-{verified.month}-{verified.day} {verified.hour}:{verified.minute}:{verified.second}, want {year}-{month}-{day} {hour}:{minute}:{second}")
+    return out
+}
+
+fn check_stand_parity(label: String, got: mut ArmorStand, want: mut ArmorStand) {
+    check(got.hand_epoch == want.hand_epoch, "{label}: hand_epoch mismatch: {got.hand_epoch} vs {want.hand_epoch}")
+    check(got.living.body.needs_sync == want.living.body.needs_sync, "{label}: needs_sync mismatch")
+    check(got.living.body.fire == want.living.body.fire, "{label}: fire mismatch")
+    check(got.living.body.no_physics == want.living.body.no_physics, "{label}: no_physics mismatch")
+    check(got.living.body.y_rot == want.living.body.y_rot, "{label}: y_rot mismatch")
+    check(got.living.body.x_rot == want.living.body.x_rot, "{label}: x_rot mismatch")
+    check(got.living.y_head_rot == want.living.y_head_rot, "{label}: y_head_rot mismatch")
+    check(got.living.y_head_rot_o == want.living.y_head_rot_o, "{label}: y_head_rot_o mismatch")
+    check(got.living.y_body_rot == want.living.y_body_rot, "{label}: y_body_rot mismatch")
+    check(got.living.y_body_rot_o == want.living.y_body_rot_o, "{label}: y_body_rot_o mismatch")
+    check(got.living.data.non_default_entries() == want.living.data.non_default_entries(), "{label}: non_default_entries mismatch")
+    check(got.living.data.dirty_entries() == want.living.data.dirty_entries(), "{label}: dirty_entries mismatch")
+    check(snapshots_equal(got.living.attributes.syncable(), want.living.attributes.syncable()), "{label}: syncable attributes mismatch")
+    check(snapshots_equal(got.living.attributes.take_synced(), want.living.attributes.take_synced()), "{label}: take_synced attributes mismatch")
+    check(tag_bytes(got.saved()) == tag_bytes(want.saved()), "{label}: saved NBT mismatch")
+    for draw in 0..10 {
+        let a = got.living.body.random.next_long()
+        let b = want.living.body.random.next_long()
+        check(a == b, "{label}: rng draw {draw} mismatch: {a} vs {b}")
+    }
+}
+
+fn check_mob_parity(name: String, label: String, pm: mut Mob, lm: mut Mob) {
+    check(pm.hand_epoch == lm.hand_epoch, "{name} ({label}): hand_epoch mismatch: {pm.hand_epoch} vs {lm.hand_epoch}")
+    check(pm.living.body.needs_sync == lm.living.body.needs_sync, "{name} ({label}): needs_sync mismatch")
+    check(pm.living.body.fire == lm.living.body.fire, "{name} ({label}): fire mismatch")
+    check(pm.living.body.x == lm.living.body.x and pm.living.body.y == lm.living.body.y and pm.living.body.z == lm.living.body.z, "{name} ({label}): pos mismatch")
+    check(pm.living.body.width == lm.living.body.width and pm.living.body.height == lm.living.body.height and pm.living.body.eyes == lm.living.body.eyes, "{name} ({label}): dimensions mismatch")
+    check(pm.living.body.y_rot == lm.living.body.y_rot and pm.living.body.x_rot == lm.living.body.x_rot, "{name} ({label}): rot mismatch")
+    check(pm.living.y_rot_o == lm.living.y_rot_o and pm.living.x_rot_o == lm.living.x_rot_o, "{name} ({label}): rot_o mismatch")
+    check(pm.living.y_head_rot == lm.living.y_head_rot and pm.living.y_head_rot_o == lm.living.y_head_rot_o, "{name} ({label}): head_rot mismatch")
+    check(pm.living.y_body_rot == lm.living.y_body_rot and pm.living.y_body_rot_o == lm.living.y_body_rot_o, "{name} ({label}): body_rot mismatch")
+    check(pm.can_pick_up_loot == lm.can_pick_up_loot, "{name} ({label}): can_pick_up_loot mismatch")
+    check(pm.age == lm.age and pm.despawn_delay == lm.despawn_delay, "{name} ({label}): age/despawn mismatch")
+    check(pm.max_swell == lm.max_swell and pm.explosion_radius == lm.explosion_radius, "{name} ({label}): creeper fields mismatch")
+    check(pm.ghast_power == lm.ghast_power, "{name} ({label}): ghast_power mismatch")
+    check(pm.anger_end_time == lm.anger_end_time, "{name} ({label}): anger_end_time mismatch")
+    check(pm.inventory.len() == lm.inventory.len(), "{name} ({label}): inventory mismatch")
+    check(pm.is_inventory_read() == lm.is_inventory_read(), "{name} ({label}): inventory_read mismatch")
+    check(pm.warden_anger.highest == lm.warden_anger.highest, "{name} ({label}): warden anger highest mismatch")
+    check(pm.warden_anger.conversion_delay == lm.warden_anger.conversion_delay, "{name} ({label}): warden anger conversion_delay mismatch: {pm.warden_anger.conversion_delay} vs {lm.warden_anger.conversion_delay}")
+    check(pm.warden_anger.suspects.len() == lm.warden_anger.suspects.len(), "{name} ({label}): warden anger suspects mismatch")
+    check(pm.warden_anger.by_uuid.stream() == lm.warden_anger.by_uuid.stream(), "{name} ({label}): warden anger by_uuid mismatch")
+    check(pm.live_goals().signature() == lm.live_goals().signature(), "{name} ({label}): goal selector mismatch")
+    check(pm.live_targets().signature() == lm.live_targets().signature(), "{name} ({label}): target selector mismatch")
+    check(pm.fox.targets_set == lm.fox.targets_set, "{name} ({label}): fox.targets_set mismatch")
+    check(pm.hide_description == lm.hide_description, "{name} ({label}): hide_description mismatch")
+    check(pm.turtle.home == lm.turtle.home, "{name} ({label}): turtle.home mismatch")
+    check(pm.bee.validate_hive == lm.bee.validate_hive, "{name} ({label}): bee.validate_hive mismatch: {pm.bee.validate_hive} vs {lm.bee.validate_hive}")
+    check(pm.bee.validate_flower == lm.bee.validate_flower, "{name} ({label}): bee.validate_flower mismatch: {pm.bee.validate_flower} vs {lm.bee.validate_flower}")
+    check(pm.bee.hive == lm.bee.hive and pm.bee.flower == lm.bee.flower, "{name} ({label}): bee hive/flower mismatch")
+    check(pm.bee.without_nectar == lm.bee.without_nectar and pm.bee.stay_out == lm.bee.stay_out and pm.bee.crops_grown == lm.bee.crops_grown, "{name} ({label}): bee nectar/stay_out/crops mismatch")
+    check(pm.bee.hive_cooldown == lm.bee.hive_cooldown and pm.bee.flower_cooldown == lm.bee.flower_cooldown, "{name} ({label}): bee cooldowns mismatch")
+    check(pm.bee.since_sting == lm.bee.since_sting and pm.bee.under_water == lm.bee.under_water, "{name} ({label}): bee sting/water mismatch")
+    check(pm.bee.hive_checked == lm.bee.hive_checked and pm.bee.flower_checked == lm.bee.flower_checked, "{name} ({label}): bee checked ticks mismatch")
+    check(pm.bee.pollinating == lm.bee.pollinating and pm.bee.pollinating_ticks == lm.bee.pollinating_ticks and pm.bee.pollinated == lm.bee.pollinated and pm.bee.buzzed == lm.bee.buzzed, "{name} ({label}): bee pollination state mismatch")
+    check(pm.bee.hover == lm.bee.hover and pm.bee.unreachable.len() == lm.bee.unreachable.len(), "{name} ({label}): bee hover/unreachable mismatch")
+    check(pm.bee.hive_travel == lm.bee.hive_travel and pm.bee.hive_stuck == lm.bee.hive_stuck and pm.bee.blacklist == lm.bee.blacklist and pm.bee.flower_travel == lm.bee.flower_travel, "{name} ({label}): bee travel/blacklist mismatch")
+    let pm_bee_path = match pm.bee.last_path {
+        none => false,
+        some(_) => true,
+    }
+    let lm_bee_path = match lm.bee.last_path {
+        none => false,
+        some(_) => true,
+    }
+    check(pm_bee_path == lm_bee_path, "{name} ({label}): bee last_path mismatch")
+    check(pm.next_weather_age == lm.next_weather_age, "{name} ({label}): next_weather_age mismatch")
+    check(pm.gossips.of.len() == lm.gossips.of.len(), "{name} ({label}): gossips mismatch")
+    check(pm.living.body.vx == lm.living.body.vx and pm.living.body.vy == lm.living.body.vy and pm.living.body.vz == lm.living.body.vz, "{name} ({label}): delta movement mismatch")
+    check(pm.living.body.known_dx == lm.living.body.known_dx and pm.living.body.known_dy == lm.living.body.known_dy and pm.living.body.known_dz == lm.living.body.known_dz, "{name} ({label}): known delta movement mismatch")
+    check(pm.sulfur.fuse == lm.sulfur.fuse, "{name} ({label}): sulfur.fuse mismatch")
+    check(pm.cure_time == lm.cure_time, "{name} ({label}): cure_time mismatch")
+    let same_dragon = match (pm.dragon.copy(), lm.dragon.copy()) {
+        (none, none) => true,
+        (some(a), some(b)) => a.same_runtime_state(b),
+        _ => false,
+    }
+    check(same_dragon, "{name} ({label}): dragon runtime state mismatch")
+    check(pm.living.data.non_default_entries() == lm.living.data.non_default_entries(), "{name} ({label}): non_default_entries (pairing entity_data) mismatch")
+    check(pm.living.data.dirty_entries() == lm.living.data.dirty_entries(), "{name} ({label}): dirty_entries mismatch")
+    check(snapshots_equal(pm.living.attributes.syncable(), lm.living.attributes.syncable()), "{name} ({label}): syncable attributes (pairing update_attributes) mismatch")
+    check(snapshots_equal(pm.living.attributes.take_synced(), lm.living.attributes.take_synced()), "{name} ({label}): take_synced attributes (initial attribute update) mismatch")
+    check(tag_bytes(pm.living.attributes.pack()) == tag_bytes(lm.living.attributes.pack()), "{name} ({label}): packed attributes mismatch")
+    check(tag_bytes(pm.saved()) == tag_bytes(lm.saved()), "{name} ({label}): saved NBT mismatch")
+    for draw in 0..10 {
+        let a = pm.living.body.random.next_long()
+        let b = lm.living.body.random.next_long()
+        check(a == b, "{name} ({label}): rng draw {draw} mismatch: {a} vs {b}")
+    }
+}
+
+fn test_all_mobs_and_stand_parity() {
+    let blocks = make_registry(5, "block")
+    let fluids = with_fluid_tags(make_registry(2, "fluid"))
+    let f = match Facts.new(blocks, fluids, BlockStates.new([1], [1], 1)) {
+        ok(x) => x,
+        err(e) => panic("facts: {e}"),
+    }
+    let lf = LivingFacts.new(f)
+    let facts = MobFacts.vanilla(4, [1], [2])
+    let types = make_registry(7, "entity_type")
+
+    // Verify ArmorStand plain summon, empty-tag `loaded({})`, and ID-only `loaded({"id": ...})`
+    // all match full `load_onto` (using a non-empty probe key so `loaded` cannot short-circuit).
+    let stand_kind = u32.wrap(types.id(full(String("minecraft:armor_stand"))) ?? panic("no armor_stand"))
+    var stand_tag = JavaHashMap<String, Tag>()
+    stand_tag.insert(String("id"), Tag.Str(String("minecraft:armor_stand")))
+    stand_tag.insert(String("_cal1772_probe"), Tag.Int(0))
+    var lines = List<Entry>()
+    let stand_loaded_base = ArmorStand.loaded(lf, stand_kind, 10, 123456789i64, stand_tag, mut lines) ?? panic("stand loaded failed")
+    check(lines.is_empty(), String("unexpected log lines loading probe armor_stand"))
+    var stand_plain = ArmorStand.summoned_plain(lf, stand_kind, 10, 123456789i64)
+    var stand_want_1 = stand_loaded_base.copy()
+    check_stand_parity(String("armor_stand summoned_plain"), mut stand_plain, mut stand_want_1)
+
+    var stand_empty_lines = List<Entry>()
+    var stand_empty = ArmorStand.loaded(lf, stand_kind, 10, 123456789i64, JavaHashMap<String, Tag>(), mut stand_empty_lines) ?? panic("stand empty loaded failed")
+    check(stand_empty_lines.is_empty(), String("unexpected log lines loading empty armor_stand"))
+    var stand_want_2 = stand_loaded_base.copy()
+    check_stand_parity(String("armor_stand loaded(empty)"), mut stand_empty, mut stand_want_2)
+
+    var stand_id_tag = JavaHashMap<String, Tag>()
+    stand_id_tag.insert(String("id"), Tag.Str(String("minecraft:armor_stand")))
+    var stand_id_lines = List<Entry>()
+    var stand_id = ArmorStand.loaded(lf, stand_kind, 10, 123456789i64, stand_id_tag, mut stand_id_lines) ?? panic("stand id-only loaded failed")
+    check(stand_id_lines.is_empty(), String("unexpected log lines loading id-only armor_stand"))
+    var stand_want_3 = stand_loaded_base.copy()
+    check_stand_parity(String("armor_stand loaded(id-only)"), mut stand_id, mut stand_want_3)
+
+    // Count every mob species in `builtin_entries(7)` recognized by `species_named` and assert
+    // 100% coverage (no silent skipping, and at least 92 species).
+    var expected_species = 0
+    for e in builtin_entries(7) {
+        let name = if e.contains(":") { e.copy() } else { "minecraft:{e}" }
+        if species_named(name) != none {
+            expected_species += 1
+        }
+    }
+    check(expected_species >= 92, "expected >= 92 mob species in species_named, got {expected_species}")
+
+    var checked = 0
+    var saw_enderman = false
+    for e in builtin_entries(7) {
+        let name = if e.contains(":") { e.copy() } else { "minecraft:{e}" }
+        let species = species_named(name.copy()) else continue
+        let kind_id = types.id(full(name.copy())) ?? panic("missing entity_type registry id for {name}")
+        let kind = u32.wrap(kind_id)
+        let id = 100 + checked
+        let seed = 987654321i64 + i64(checked) * 7919i64
+
+        // Non-empty 2-key tag forces `Mob.loaded_turned` through full `Mob.load_onto`.
+        var probe_tag = JavaHashMap<String, Tag>()
+        probe_tag.insert(String("id"), Tag.Str(name.copy()))
+        probe_tag.insert(String("_cal1772_probe"), Tag.Int(0))
+        var mlines = List<Entry>()
+        let (loaded_mob, loaded_turn) = Mob.loaded_turned(lf, facts, kind, id, seed, probe_tag, mut mlines) ?? panic("Mob.loaded_turned failed for {name}")
+        check(mlines.is_empty(), "unexpected log lines for {name}")
+        var lm = loaded_mob
+        var pm = Mob.summoned_plain(lf, facts, species, kind, id, seed)
+
+        // ID-only 1-key tag exercises `Mob.loaded_turned`'s `tag.len() == 1` -> `load_empty` branch.
+        var id_only_tag = JavaHashMap<String, Tag>()
+        id_only_tag.insert(String("id"), Tag.Str(name.copy()))
+        var id_lines = List<Entry>()
+        let (id_only_mob, id_only_turn) = Mob.loaded_turned(lf, facts, kind, id, seed, id_only_tag, mut id_lines) ?? panic("Mob.loaded_turned (id-only) failed for {name}")
+        check(id_lines.is_empty(), "unexpected log lines for id-only {name}")
+        check(id_only_turn == loaded_turn, "{name}: id-only turn mismatch: {id_only_turn} vs {loaded_turn}")
+        var im = id_only_mob
+
+        // Apply the network post-load hook (`mob_after_load`) to all three before comparing.
+        if species == ENDERMAN {
+            saw_enderman = true
+            // Negative control: without `mob_after_load` (specifically `anger_target_loaded`),
+            // Enderman misses the instantiated `movement_speed` attribute.
+            var unhooked = pm.copy()
+            unhooked.reassess_weapon(false, 0)
+            var hooked = lm.copy()
+            run_after_load(mut hooked, false, 0)
+            check(not snapshots_equal(unhooked.living.attributes.syncable(), hooked.living.attributes.syncable()), "Enderman negative control: skipping mob_after_load must be detected in pairing syncable attributes")
+            check(tag_bytes(unhooked.saved()) != tag_bytes(hooked.saved()), "Enderman negative control: skipping mob_after_load must be detected in saved NBT")
+        }
+        run_after_load(mut lm, false, 0)
+        run_after_load(mut pm, false, 0)
+        run_after_load(mut im, false, 0)
+
+        var lm_for_plain = lm.copy()
+        check_mob_parity(name.copy(), String("summoned_plain"), mut pm, mut lm_for_plain)
+        var lm_for_id = lm.copy()
+        check_mob_parity(name.copy(), String("loaded(id-only)"), mut im, mut lm_for_id)
+
+        // Negative control on first species: verify the parity assertions detect a real field
+        // mismatch (e.g. unreset `Body.fire = -20`) or extra RNG draw.
+        if checked == 0 {
+            var mutated = pm.copy()
+            mutated.living.body.fire = -20
+            check(tag_bytes(mutated.saved()) != tag_bytes(lm.saved()), "{name}: negative control failed to detect fire mismatch in saved NBT")
+            _ = mutated.living.body.random.next_long()
+            check(mutated.living.body.random.next_long() != lm.living.body.random.next_long(), "{name}: negative control failed to detect shifted RNG stream")
+        }
+        checked += 1
+    }
+    check(saw_enderman, String("expected minecraft:enderman in species list"))
+    check(checked == expected_species, "expected all {expected_species} mob species checked, got {checked}")
+    println("ok all_mobs_and_stand_parity ({checked}/{expected_species} mob species + armor_stand)")
+}
+
+fn count_pumpkin_zombies(rig: mut Rig) -> i32 {
+    let a = answer(mut rig, String("execute if entity @e[type=minecraft:zombie,nbt=\{equipment:\{head:\{id:\"minecraft:carved_pumpkin\"\}\}\}]"))
+    let b = answer(mut rig, String("execute if entity @e[type=minecraft:zombie,nbt=\{equipment:\{head:\{id:\"minecraft:jack_o_lantern\"\}\}\}]"))
+    var found = 0
+    if a.contains("Test passed") {
+        found += 1
+    }
+    if b.contains("Test passed") {
+        found += 1
+    }
+    return found
+}
+
+fn test_halloween_and_summon_e2e(v: Vanilla, rsa: RsaKey) {
+    // Build all timestamps as local wall-clock instants so the test passes in UTC-12..UTC+14.
+    let june_noon = local_ts(2026, 6, 15, 12, 0, 0)
+    let oct30_before_mid = local_ts(2026, 10, 30, 23, 59, 59)
+    let oct31_midnight = local_ts(2026, 10, 31, 0, 0, 0)
+    let oct31_same_min = Timestamp { unix_ms: oct31_midnight.unix_ms + 30000 }
+    let oct31_noon = local_ts(2026, 10, 31, 12, 0, 0)
+    let oct31_before_mid = local_ts(2026, 10, 31, 23, 59, 59)
+    let nov1_midnight = local_ts(2026, 11, 1, 0, 0, 0)
+    let nov1_noon = local_ts(2026, 11, 1, 12, 0, 0)
+
+    // Non-Halloween rig: test plain `/summon`, `execute summon`, Enderman attributes, and clock transitions.
+    let (made_off, off_c) = one_player(v, rsa, String("cal1772-off"), String("BotOff"), true)
+    var rig_off = made_off
+    rig_off.server.set_clock(june_noon)
+    check(not rig_off.server.is_halloween(), String("expected local June 15 noon not halloween"))
+    rig_off.tick_n(5)
+    rig_off.drain()
+
+    // Live Enderman parity across plain `/summon`, NBT `/summon`, and `execute summon`:
+    // all three must save `minecraft:movement_speed` and send `update_attributes` to watchers.
+    rig_off.clients[off_c].heard.clear()
+    rig_off.clients[off_c].listening = true
+    let plain_enderman_attrs = answer(mut rig_off, String("execute at BotOff run summon minecraft:enderman ~ ~ ~"))
+    check(plain_enderman_attrs.contains("Summoned"), "plain enderman summon failed: {plain_enderman_attrs}")
+    let plain_data = answer(mut rig_off, String("data get entity @n[type=minecraft:enderman] attributes"))
+    check(plain_data.contains("minecraft:movement_speed"), "plain /summon enderman missing minecraft:movement_speed attribute: {plain_data}")
+    rig_off.tick_n(2)
+    rig_off.drain()
+    check(rig_off.clients[off_c].heard.contains(String("update_attributes")), String("expected update_attributes packet for plain enderman summon"))
+    rig_off.console(String("kill @e[type=minecraft:enderman]"))
+    rig_off.tick_n(2)
+    rig_off.drain()
+
+    // `execute summon` also takes the plain fast path (`summon_command(..., none, none, true)`).
+    let exec_summon_data = answer(mut rig_off, String("execute at BotOff summon minecraft:enderman run data get entity @s attributes"))
+    check(exec_summon_data.contains("minecraft:movement_speed"), "execute summon enderman missing minecraft:movement_speed attribute: {exec_summon_data}")
+    rig_off.console(String("kill @e[type=minecraft:enderman]"))
+
+    rig_off.console(String("execute at BotOff run summon minecraft:cow ~ ~ ~"))
+    rig_off.console(String("execute at BotOff run summon minecraft:armor_stand ~ ~ ~"))
+    for i in 0..20 {
+        rig_off.console("execute at BotOff run summon minecraft:zombie ~{i % 4} ~ ~")
+        rig_off.console("execute at BotOff positioned ~{i % 4} ~ ~ summon minecraft:zombie run tag @s add exec_fast")
+    }
+    rig_off.tick_n(3)
+    rig_off.drain()
+    check(count_pumpkin_zombies(mut rig_off) == 0, String("expected 0 pumpkin zombies off Halloween"))
+    let tagged = answer(mut rig_off, String("execute if entity @e[type=minecraft:zombie,tag=exec_fast]"))
+    check(tagged.contains("Test passed"), "execute summon zombie did not spawn: {tagged}")
+
+    // Verify cache transitions on both local midnight boundaries and backwards clock changes.
+    rig_off.server.set_clock(oct30_before_mid)
+    check(not rig_off.server.is_halloween(), String("expected local Oct 30 23:59:59 not halloween"))
+    rig_off.server.set_clock(oct31_midnight)
+    check(rig_off.server.is_halloween(), String("expected local Oct 31 00:00:00 to flip halloween true"))
+    rig_off.server.set_clock(oct31_same_min)
+    check(rig_off.server.is_halloween(), String("expected same-minute local Oct 31 00:00:30 to stay true"))
+    rig_off.server.set_clock(oct31_before_mid)
+    check(rig_off.server.is_halloween(), String("expected local Oct 31 23:59:59 to stay true"))
+    rig_off.server.set_clock(nov1_midnight)
+    check(not rig_off.server.is_halloween(), String("expected local Nov 1 00:00:00 to flip halloween false"))
+    // Backwards clock changes across both boundaries:
+    rig_off.server.set_clock(oct31_before_mid)
+    check(rig_off.server.is_halloween(), String("expected backwards clock Nov 1 -> Oct 31 23:59:59 to flip true"))
+    rig_off.server.set_clock(oct30_before_mid)
+    check(not rig_off.server.is_halloween(), String("expected backwards clock Oct 31 -> Oct 30 23:59:59 to flip false"))
+    rig_off.server.set_clock(nov1_noon)
+    check(not rig_off.server.is_halloween(), String("expected local Nov 1 noon false"))
+    stopped(mut rig_off)
+
+    // Halloween rig: summon 40 zombies on local Oct 31 noon (both plain `/summon` and `execute summon`).
+    let (made_on, _) = one_player(v, rsa, String("cal1772-on"), String("BotOn"), true)
+    var rig_on = made_on
+    rig_on.server.set_clock(oct31_noon)
+    check(rig_on.server.is_halloween(), String("expected local Oct 31 noon halloween"))
+    rig_on.tick_n(5)
+    rig_on.drain()
+    for i in 0..20 {
+        rig_on.console("execute at BotOn run summon minecraft:zombie ~{i % 4} ~ ~")
+        rig_on.console("execute at BotOn positioned ~{i % 4} ~ ~ summon minecraft:zombie run tag @s add hallo_exec")
+    }
+    rig_on.tick_n(3)
+    rig_on.drain()
+    check(count_pumpkin_zombies(mut rig_on) >= 1, String("expected at least 1 pumpkin zombie on local Oct 31"))
+    stopped(mut rig_on)
+    println("ok halloween_and_summon_e2e")
+}
+
+fn projection_fixture_code() -> str {
+    return #"
+import calcite.{CALL_KIND_COMMAND, GlobalCtx}
+import calcite.kit.{command_spec, to_bytes}
+import std.nbt.{Tag}
+
+@export_c("calcite_v1_on_load")
+fn on_load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    _ = ctx.command_register(command_spec(["playeronly"], [], -1, "", "region"))!
+    _ = ctx.command_register(command_spec(["pingglobal"], [], -1, "", "global"))!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(token: u64, kind: u32, _target: u64, _input_len: u32) -> i32 {
+    if kind != CALL_KIND_COMMAND { return 0 }
+    GlobalCtx { token: token }.command_reply(to_bytes(Tag.String("pong")), false)!
+    return 0
+}
+"#
+}
+
+fn load_projection_host(dir: String, id: str) -> PluginHost {
+    var settings = Settings {
+        dir: join(dir.copy(), "plugins"),
+        cache: join(dir.copy(), "cache"),
+        reports: join(dir.copy(), "reports"),
+        universe: dir.copy(),
+        trusted: [String(id)],
+        fault_limit: 5,
+    }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(pid, problem) = n {
+            panic("{id} refused ({pid}): {why(problem, Locale.En)}")
+        }
+    }
+    check(host.load_order == [String(id)], "{id} plugin did not load")
+    return host
+}
+
+// Verifies Blocking #2: the very first console/RCON command immediately after `install_plugins`,
+// immediately after `reload`, AND immediately after reinstalling a replacement plugin host
+// synchronizes the plugin command registry before deciding whether command projection is needed,
+// hiding non-global plugin commands and blocking earlier `execute` modifiers when the final
+// command is hidden.
+fn test_plugin_console_projection_immediate(v: Vanilla, rsa: RsaKey) {
+    let dir1 = temp_dir()!
+    if not build_plugin(dir1.copy(), "projtest1", projection_fixture_code(), "\"commands\"") {
+        remove_dir_all(dir1)!
+        println("ok plugin_console_projection_immediate (skipped: no calx on release worker; covered by play.registered_commands)")
+        return
+    }
+    let dir2 = temp_dir()!
+    check(build_plugin(dir2.copy(), "projtest2", projection_fixture_code(), "\"commands\""), String("failed to build projtest2"))
+    let (made, _) = one_player(v, rsa, String("cal1772-proj"), String("BotProj"), true)
+    var rig = made
+    rig.console(String("scoreboard objectives add proj_guard dummy"))
+    rig.tick_n(2)
+    rig.drain()
+
+    // Phase 1: first console/RCON commands immediately after install_plugins (no tick in between).
+    rig.server.install_plugins(load_projection_host(dir1.copy(), "projtest1"))
+    rig.server.rcon("playeronly")
+    let r1 = rig.server.rcon_reply()
+    check(r1.contains("Unknown or incomplete command"), "immediate post-install playeronly should be hidden from console, got: {r1}")
+    rig.server.rcon("execute summon minecraft:cow run playeronly")
+    let r2 = rig.server.rcon_reply()
+    check((r2.contains("Unknown or incomplete command") or r2.contains("Incorrect argument for command")) and r2.contains("playeronly<--[HERE]"), "immediate post-install execute chain with hidden plugin cmd should fail at parse time, got: {r2}")
+    rig.server.rcon("execute if entity @e[type=minecraft:cow]")
+    let g1 = rig.server.rcon_reply()
+    check(not g1.contains("Test passed"), "earlier execute summon modifier ran after install_plugins despite hidden final command: {g1}")
+    rig.server.rcon("pingglobal")
+    let ok1 = rig.server.rcon_reply()
+    check(ok1.contains("pong"), "expected global plugin command pong after install, got: {ok1}")
+
+    // Phase 2: immediately after `/reload` command (resets command tree) before any tick.
+    rig.server.rcon("reload")
+    _ = rig.server.rcon_reply()
+    rig.server.rcon("playeronly")
+    let r_rel = rig.server.rcon_reply()
+    check(r_rel.contains("Unknown or incomplete command"), "immediate post-reload playeronly should be hidden from console, got: {r_rel}")
+    rig.server.rcon("execute summon minecraft:cow run playeronly")
+    let r_rel2 = rig.server.rcon_reply()
+    check((r_rel2.contains("Unknown or incomplete command") or r_rel2.contains("Incorrect argument for command")) and r_rel2.contains("playeronly<--[HERE]"), "immediate post-reload execute chain with hidden plugin cmd should fail at parse time, got: {r_rel2}")
+    rig.server.rcon("execute if entity @e[type=minecraft:cow]")
+    let g_rel = rig.server.rcon_reply()
+    check(not g_rel.contains("Test passed"), "earlier execute summon modifier ran after reload despite hidden final command: {g_rel}")
+
+    // Phase 3: reinstall fresh plugin host via second install_plugins (resets plugin_commands = none
+    // & command_version = 0) and immediately test console commands before any tick.
+    rig.server.install_plugins(load_projection_host(dir2.copy(), "projtest2"))
+    rig.server.rcon("playeronly")
+    let r3 = rig.server.rcon_reply()
+    check(r3.contains("Unknown or incomplete command"), "immediate post-reinstall playeronly should be hidden from console, got: {r3}")
+    rig.server.rcon("execute summon minecraft:cow run playeronly")
+    let r4 = rig.server.rcon_reply()
+    check((r4.contains("Unknown or incomplete command") or r4.contains("Incorrect argument for command")) and r4.contains("playeronly<--[HERE]"), "immediate post-reinstall execute chain with hidden plugin cmd should fail at parse time, got: {r4}")
+    rig.server.rcon("execute if entity @e[type=minecraft:cow]")
+    let g2 = rig.server.rcon_reply()
+    check(not g2.contains("Test passed"), "earlier execute summon modifier ran after reinstall despite hidden final command: {g2}")
+    rig.server.rcon("pingglobal")
+    let ok2 = rig.server.rcon_reply()
+    check(ok2.contains("pong"), "expected global plugin command pong after reinstall, got: {ok2}")
+
+    stopped(mut rig)
+    match remove_dir_all(dir1) {
+        ok => {},
+        err(_) => {},
+    }
+    match remove_dir_all(dir2) {
+        ok => {},
+        err(_) => {},
+    }
+    println("ok plugin_console_projection_immediate")
+}
+
+fn test_ender_dragon_fast_path_parity(v: Vanilla, rsa: RsaKey) {
+    let june_noon = local_ts(2026, 6, 15, 12, 0, 0)
+    let (made_a, _) = one_player(v.copy(), rsa.copy(), String("cal1772-dragon-plain"), String("BotDragon"), true)
+    let (made_b, _) = one_player(v, rsa, String("cal1772-dragon-nbt"), String("BotDragon"), true)
+    var rig_plain = made_a
+    var rig_nbt = made_b
+    rig_plain.server.set_clock(june_noon)
+    rig_nbt.server.set_clock(june_noon)
+    rig_plain.tick_n(3)
+    rig_nbt.tick_n(3)
+    rig_plain.drain()
+    rig_nbt.drain()
+
+    let (id_before_a, seed_before_a) = rig_plain.server.identity_counters()
+    let (id_before_b, seed_before_b) = rig_nbt.server.identity_counters()
+    check(id_before_a == id_before_b and seed_before_a == seed_before_b, "initial identity counters diverged: ({id_before_a}, {seed_before_a}) vs ({id_before_b}, {seed_before_b})")
+
+    let out_plain = answer(mut rig_plain, String("execute at BotDragon run summon minecraft:ender_dragon ~ ~ ~"))
+    let out_nbt = answer(mut rig_nbt, String("execute at BotDragon run summon minecraft:ender_dragon ~ ~ ~ \{CustomNameVisible:0b\}"))
+    check(out_plain.contains("Summoned"), "plain ender_dragon summon failed: {out_plain}")
+    check(out_nbt.contains("Summoned"), "nbt ender_dragon summon failed: {out_nbt}")
+
+    // Dragon allocates 1 entity ID + 8 EnderDragonPart IDs (9 total) and 9 entity_seed draws.
+    let (id_after_a, seed_after_a) = rig_plain.server.identity_counters()
+    let (id_after_b, seed_after_b) = rig_nbt.server.identity_counters()
+    check(id_after_a == id_after_b, "ender_dragon entity ID counter mismatch: {id_after_a} vs {id_after_b}")
+    check(id_after_a == id_before_a + 9, "ender_dragon must allocate 1 + 8 part IDs, got delta {id_after_a - id_before_a}")
+    check(seed_after_a == seed_after_b, "ender_dragon seed counter mismatch: {seed_after_a} vs {seed_after_b}")
+    var expected_seed_next = seed_before_a
+    for step in 0..9 {
+        let (_, next_s) = seeded(none, expected_seed_next, u64.wrap(june_noon.unix_ms), id_before_a + 1 + step)
+        expected_seed_next = next_s
+    }
+    check(seed_after_a == expected_seed_next, "ender_dragon must draw 1 + 8 part seeds matching seeded(): got {seed_after_a}, want {expected_seed_next}")
+
+    let dragon_id = id_before_a + 1
+    let uuid_plain = answer(mut rig_plain, String("data get entity @n[type=minecraft:ender_dragon] UUID"))
+    let uuid_nbt = answer(mut rig_nbt, String("data get entity @n[type=minecraft:ender_dragon] UUID"))
+    check(uuid_plain == uuid_nbt, "ender_dragon UUID mismatch: {uuid_plain} vs {uuid_nbt}")
+    let turn_plain = rig_plain.server.living_turn(0, dragon_id)
+    let turn_nbt = rig_nbt.server.living_turn(0, dragon_id)
+    check(turn_plain == turn_nbt, String("ender_dragon living_turn (RNG seed/state) mismatch"))
+
+    // Summon a follow-up entity on both rigs to prove post-part IDs and seeds stayed in lockstep.
+    _ = answer(mut rig_plain, String("execute at BotDragon run summon minecraft:cow ~ ~ ~"))
+    _ = answer(mut rig_nbt, String("execute at BotDragon run summon minecraft:cow ~ ~ ~"))
+    let cow_id = dragon_id + 9
+    let cow_uuid_plain = answer(mut rig_plain, String("data get entity @n[type=minecraft:cow] UUID"))
+    let cow_uuid_nbt = answer(mut rig_nbt, String("data get entity @n[type=minecraft:cow] UUID"))
+    check(cow_uuid_plain == cow_uuid_nbt, "post-dragon cow UUID mismatch (part seed drift): {cow_uuid_plain} vs {cow_uuid_nbt}")
+    check(rig_plain.server.living_turn(0, cow_id) == rig_nbt.server.living_turn(0, cow_id), String("post-dragon cow living_turn mismatch"))
+
+    stopped(mut rig_plain)
+    stopped(mut rig_nbt)
+    println("ok ender_dragon_fast_path_parity")
+}
+
+fn check_midnight_transitions(rig: mut Rig) {
+    let oct30_before_mid = local_ts(2026, 10, 30, 23, 59, 59)
+    let oct31_midnight = local_ts(2026, 10, 31, 0, 0, 0)
+    let oct31_same_min = Timestamp { unix_ms: oct31_midnight.unix_ms + 15000 }
+    let oct31_before_mid = local_ts(2026, 10, 31, 23, 59, 59)
+    let nov1_midnight = local_ts(2026, 11, 1, 0, 0, 0)
+    rig.server.set_clock(oct30_before_mid)
+    check(not rig.server.is_halloween(), String("expected local Oct 30 23:59:59 not halloween"))
+    rig.server.set_clock(oct31_midnight)
+    check(rig.server.is_halloween(), String("expected local Oct 31 00:00:00 to flip halloween true"))
+    rig.server.set_clock(oct31_same_min)
+    check(rig.server.is_halloween(), String("expected local Oct 31 00:00:15 to stay true"))
+    rig.server.set_clock(oct31_before_mid)
+    check(rig.server.is_halloween(), String("expected local Oct 31 23:59:59 to stay true"))
+    rig.server.set_clock(nov1_midnight)
+    check(not rig.server.is_halloween(), String("expected local Nov 1 00:00:00 to flip halloween false"))
+    rig.server.set_clock(oct31_before_mid)
+    check(rig.server.is_halloween(), String("expected backwards clock Nov 1 -> Oct 31 23:59:59 to flip true"))
+    rig.server.set_clock(oct30_before_mid)
+    check(not rig.server.is_halloween(), String("expected backwards clock Oct 31 -> Oct 30 23:59:59 to flip false"))
+}
+
+fn test_halloween_seconds_offset_zone() {
+    // Pure `unix_second` floor-division checks across positive, zero, and pre-1970 negative
+    // timestamps (runs on all platforms including Windows).
+    check(unix_second(0) == 0, String("unix_second(0) must be 0"))
+    check(unix_second(999) == 0, String("unix_second(999) must be 0"))
+    check(unix_second(1000) == 1, String("unix_second(1000) must be 1"))
+    check(unix_second(-1) == -1, String("unix_second(-1) must be -1"))
+    check(unix_second(-999) == -1, String("unix_second(-999) must be -1"))
+    check(unix_second(-1000) == -1, String("unix_second(-1000) must be -1"))
+    check(unix_second(-1001) == -2, String("unix_second(-1001) must be -2"))
+    let neg_before = DateTime { year: 1969, month: 10, day: 30, hour: 23, minute: 59, second: 59, milli: 999 }.timestamp(30)
+    let neg_mid = DateTime { year: 1969, month: 10, day: 31, hour: 0, minute: 0, second: 0, milli: 0 }.timestamp(30)
+    check(unix_second(neg_before.unix_ms) + 1 == unix_second(neg_mid.unix_ms), String("pre-1970 +30s boundary must cross a UTC second"))
+
+    // End-to-end POSIX TZ subprocess tests:
+    // 1. Non-whole-minute fixed offset (`TZ=XXX-0:00:30`).
+    // 2. Sub-minute DST spring-forward across local midnight (`TZ=XXX0YYY,J303/23:59:30,J310/2`).
+    if os() != "windows" {
+        let exe = current_exe()
+        var cmd1 = Command.new(exe.copy())
+        if args().contains(String("cal_1772")) {
+            cmd1 = cmd1.arg("cal_1772")
+        }
+        cmd1 = cmd1.env(String("TZ"), String("XXX-0:00:30")).env(String("CAL_1772_TZ_SUBTEST"), String("1"))
+        let res1 = match cmd1.output() {
+            ok(o) => o,
+            err(e) => panic("failed to spawn TZ=XXX-0:00:30 subtest: {e}"),
+        }
+        check(res1.status.success(), "TZ=XXX-0:00:30 subtest failed:\n{res1.text()}{res1.error_text()}")
+
+        var cmd2 = Command.new(exe)
+        if args().contains(String("cal_1772")) {
+            cmd2 = cmd2.arg("cal_1772")
+        }
+        cmd2 = cmd2.env(String("TZ"), String("XXX0YYY,J303/23:59:30,J310/2")).env(String("CAL_1772_TZ_SUBTEST"), String("2"))
+        let res2 = match cmd2.output() {
+            ok(o) => o,
+            err(e) => panic("failed to spawn sub-minute DST subtest: {e}"),
+        }
+        check(res2.status.success(), "sub-minute DST subtest failed:\n{res2.text()}{res2.error_text()}")
+    }
+    println("ok halloween_seconds_offset_zone")
+}
+
+pub fn main() {
+    if variable("CAL_1772_TZ_SUBTEST") == some(String("1")) {
+        let probe = DateTime { year: 2026, month: 10, day: 31, hour: 0, minute: 0, second: 0, milli: 0 }.timestamp(30)
+        let off = unsafe { probe.local_offset() }
+        check(off == 30, "expected TZ=XXX-0:00:30 local_offset == 30, got {off}")
+        let v = load_vanilla_data()
+        let rsa = RsaKey.generate(1024)
+        let (made, _) = one_player(v, rsa, String("cal1772-tz30"), String("BotTz"), true)
+        var rig = made
+        check_midnight_transitions(mut rig)
+        stopped(mut rig)
+        println("ok halloween_tz_subtest_fixed")
+        return
+    }
+    if variable("CAL_1772_TZ_SUBTEST") == some(String("2")) {
+        // Under TZ=XXX0YYY,J303/23:59:30,J310/2:
+        // UTC 2026-10-30 23:59:29 -> offset 0 -> local Oct 30 23:59:29 (not Halloween)
+        // UTC 2026-10-30 23:59:30 -> offset +3600 -> local Oct 31 00:59:30 (Halloween!)
+        let before_dst = DateTime { year: 2026, month: 10, day: 30, hour: 23, minute: 59, second: 29, milli: 0 }.timestamp(0)
+        let before_dst_end = Timestamp { unix_ms: before_dst.unix_ms + 999 }
+        let at_dst = DateTime { year: 2026, month: 10, day: 30, hour: 23, minute: 59, second: 30, milli: 0 }.timestamp(0)
+        let off_before = unsafe { before_dst.local_offset() }
+        let off_at = unsafe { at_dst.local_offset() }
+        check(off_before == 0 and off_at == 3600, "expected DST spring-forward 0 -> 3600 at 23:59:30, got {off_before} -> {off_at}")
+        let v = load_vanilla_data()
+        let rsa = RsaKey.generate(1024)
+        let (made, _) = one_player(v, rsa, String("cal1772-tzdst"), String("BotDst"), true)
+        var rig = made
+        rig.server.set_clock(before_dst)
+        check(not rig.server.is_halloween(), String("expected UTC 23:59:29 (local Oct 30 23:59:29) not halloween"))
+        rig.server.set_clock(before_dst_end)
+        check(not rig.server.is_halloween(), String("expected UTC 23:59:29.999 still not halloween"))
+        rig.server.set_clock(at_dst)
+        check(rig.server.is_halloween(), String("expected UTC 23:59:30 sub-minute DST jump (local Oct 31 00:59:30) to flip halloween true"))
+        rig.server.set_clock(before_dst)
+        check(not rig.server.is_halloween(), String("expected backwards move across sub-minute DST boundary to flip halloween false"))
+        rig.server.set_clock(at_dst)
+        check(rig.server.is_halloween(), String("expected re-crossing sub-minute DST boundary to flip halloween true"))
+        stopped(mut rig)
+        println("ok halloween_tz_subtest_dst")
+        return
+    }
+    test_all_mobs_and_stand_parity()
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    test_halloween_and_summon_e2e(v.copy(), rsa.copy())
+    test_halloween_seconds_offset_zone()
+    test_ender_dragon_fast_path_parity(v.copy(), rsa.copy())
+    test_plugin_console_projection_immediate(v, rsa)
+    println("ok")
+}

@@ -157,7 +157,8 @@ import world.light.{CompactLayer, CompactLight, SkySources, expand_compact_layer
 import world.mob.{ChestAt, MobLight, bed_wake, held_name}
 import world.goals.{Grazed}
 import world.navigation.{NavLevel, SentBlock, SentLog}
-import world.natural.{SpawnLevel, StartAt, raw_brightness}
+import world.entity_facts.{MONSTER}
+import world.natural.{Mobs, SpawnLevel, Spawner, StartAt, raw_brightness}
 import world.orientation.{Orientation, initial_orientation as initial_orientation_of, with_front_of}
 import server.listeners.{Listeners}
 import world.pos.{BlockPos, ChunkPos}
@@ -230,6 +231,8 @@ const MOST_TICKS: usize = 65536
 // (CAL-145).
 const EAGER_SAVES: usize = 20
 const EAGER_COOLDOWN_MS: i64 = 10000
+// Maximum `Done.NotSaved` re-marks per loaded chunk before unload or close (CAL-1879).
+const MAX_ENCODE_RETRIES: u8 = 3
 // `LevelEvent.END_GATEWAY_SPAWN`, which a dragon fight's new gateway makes heard (D627).
 const GATEWAY_SPAWNED: i32 = 3000
 
@@ -1586,6 +1589,17 @@ impl ChunkBitset {
     }
 }
 
+/// Row-cached live chunk handle held across contiguous `x` iterations of `fill_command`.
+pub struct FillRow {
+    pub valid: bool = false
+    pub cx: i32 = 0
+    pub cz: i32 = 0
+    pub k: i64 = 0
+    pub li: usize = 0
+    pub touched: bool = false
+    pub broadcast: bool = false
+}
+
 /// A search a mining transaction ran on the live level before its callback, in order
 /// (CAL-1687): its answer, and what the level keeps of it only where the break goes ahead,
 /// the chunks it read at `STRUCTURE_STARTS`, what it found missing and its lines.
@@ -1867,6 +1881,8 @@ pub struct Level {
     light_save_done: u64 = 0
     preflush_light_target: u64 = 0
     preflushed: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Total encode failures reported via `Done.NotSaved` per loaded chunk lifetime (CAL-1879).
+    encode_failures: OpenHashMap<i64, u8> = OpenHashMap<i64, u8>()
     parked: List<i64> = List<i64>()
     // The holders whose chunks are to tick their entities once the 5×5 around them is loaded,
     // each with its place on the level's `clock` as it came to wait; and those that may have
@@ -13243,6 +13259,7 @@ impl Level {
     // The chunk at `k`, unsaved, handed to be saved as the server stops, `close_chunks`, and no
     // longer held.
     fn close_chunk(mut self, k: i64) {
+        _ = self.encode_failures.remove(k)
         let ticks = self.ticks_now(k)
         // What waits in it promoted, as its save reads each place; nothing ticks after, so
         // nothing's registered (CAL-913).
@@ -15779,6 +15796,7 @@ impl Level {
     // hasn't begun to (D243).
     fn unloaded(mut self, k: i64) {
         self.terrain_revision += 1
+        _ = self.encode_failures.remove(k)
         if self.reading.failed.contains(k) {
             if not self.far.contains(k) { self.reading.failed.remove(k) }
             self.reading.chunks.remove(k)
@@ -16329,12 +16347,19 @@ impl Level {
         }
     }
 
-    /// The chunk at `pos`, handed to be saved, panicked as it was encoded, so it wasn't saved: one
-    /// still held is unsaved again, and saved at the next save (CAL-1046).
+    /// The chunk at `pos`, handed to be saved, failed to encode (either panicking or hitting an
+    /// ordinary encode error such as a damaged biome palette), so it wasn't saved: one still held
+    /// is marked unsaved again up to `MAX_ENCODE_RETRIES` (3) times so transient faults retry
+    /// without looping forever on a deterministic damaged chunk (CAL-1046, CAL-1879).
     pub fn not_saved(mut self, pos: ChunkPos) {
         let k = pos.pack()
         self.preflushed.remove(k)
-        if self.saves_whole(k) {
+        if not self.saves_whole(k) {
+            return
+        }
+        let tries = (self.encode_failures.get(k) ?? 0) + 1
+        self.encode_failures.insert(k, tries)
+        if tries <= MAX_ENCODE_RETRIES {
             self.unsaved.insert(k)
         }
     }
@@ -16633,6 +16658,358 @@ impl Level {
     /// How many ticks the chunk at `pos` has been where mobs may spawn, `getInhabitedTime`.
     pub fn inhabited_time(self, pos: ChunkPos) -> i64 {
         return self.inhabited.get(pos.pack()) ?? 0
+    }
+
+    /// Whether the explosion block cache is currently active on this level.
+    pub fn exp_cache_active(self) -> bool {
+        return self.exp_cache.valid
+    }
+
+    /// Reads the block state at `x`, `y`, `z` for `fill_command`, reusing `row`'s live chunk
+    /// handle while preserving `asked_chunks` cache and `UNKNOWN` ticket updates.
+    pub fn fill_read_block(mut self, f: Facts, x: i32, y: i32, z: i32, row: FillRow) -> u32? {
+        if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 {
+            return some(f.ids.void_air_state)
+        }
+        if not in_valid_across(x, z) {
+            return some(f.ids.void_air_state)
+        }
+        let cx = x >> 4
+        let cz = z >> 4
+        if row.valid and row.cx == cx and row.cz == cz and self.post_center == none {
+            if not self.asked_chunks.hit(row.k, READ_FULL, true) {
+                self.read_block_chunk(x, y, z)
+            }
+            return some(self.columns.live_chunks[row.li].block(x & 15, y, z & 15))
+        }
+        return match self.state(f, x, y, z) {
+            ok(s) => some(s),
+            err(thrown) => {
+                self.report(thrown.message)
+                none
+            },
+        }
+    }
+
+    /// Preserves the `asked_chunks` LRU and `UNKNOWN` ticket side effects of
+    /// `update_from_neighbours` in `UPDATE_SHAPE_ORDER` without running `update_shape` for
+    /// stateless plain-shape blocks (`is_plain_shape`).
+    pub fn fill_touch_neighbours_6(self, x: i32, y: i32, z: i32, row: mut FillRow) {
+        let min_y = self.min_section * 16
+        let max_y = (self.min_section + self.sections) * 16
+        let lx = x & 15
+        let lz = z & 15
+        if row.valid and row.cx == (x >> 4) and row.cz == (z >> 4) and lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and y > min_y and y + 1 < max_y and self.post_center == none and self.asked_chunks.hit(row.k, READ_FULL, true) {
+            return
+        }
+        var i = 0
+        while i < 6 {
+            let d = shape_order(i)
+            let nx = x + step_x(d)
+            let ny = y + step_y(d)
+            let nz = z + step_z(d)
+            if ny >= min_y and ny < max_y and in_valid_across(nx, nz) {
+                var skip = false
+                if let center = self.post_center {
+                    if center == (ChunkPos { x: nx >> 4, z: nz >> 4 }.pack()) {
+                        skip = true
+                    }
+                }
+                if not skip {
+                    let nk = ChunkPos { x: nx >> 4, z: nz >> 4 }.pack()
+                    if not self.asked_chunks.hit(nk, READ_FULL, true) {
+                        row.valid = false
+                    }
+                    self.read_block_chunk(nx, ny, nz)
+                }
+            }
+            i += 1
+        }
+    }
+
+    /// Row-cached `set_block_limited` for `fill_command`: reuses `shared` (`Env`) and `row`'s
+    /// live chunk index, `touched`, and broadcast state across contiguous blocks in the same
+    /// chunk while preserving exact vanilla side effects.
+    pub fn fill_set_block(mut self, shared: Env, x: i32, y: i32, z: i32, state: u32, flags: i32, limit: i32, row: mut FillRow) -> bool {
+        if self.exp_cache.valid {
+            row.valid = false
+            return self.set_block_limited(x, y, z, state, flags, limit)
+        }
+        if not self.idle_tickers.is_empty() {
+            self.idle_tickers.remove(BlockPos { x: x, y: y, z: z }.pack())
+        }
+        if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 {
+            return false
+        }
+        if not in_valid_across(x, z) {
+            return false
+        }
+        let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+        let k = pos.pack()
+        if not (row.valid and row.k == k and self.table != none and self.asked_chunks.hit(k, READ_FULL, true)) {
+            self.ask_chunk(pos)
+            if not self.full(pos) or self.table == none {
+                row.valid = false
+                return false
+            }
+            if not self.made_live(k) {
+                row.valid = false
+                return false
+            }
+            let li = self.columns.live_idx[k]
+            if not row.valid or row.k != k {
+                row = FillRow { valid: true, cx: pos.x, cz: pos.z, k: k, li: li, touched: false, broadcast: false }
+            } else {
+                row.li = li
+            }
+        }
+        let li = row.li
+        let t = self.table.take() else return false
+        let set = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
+        self.table = some(t)
+        let old = set else return false
+        self.block_edits += 1
+        _ = self.columns.refresh_rtick_live(k, li)
+        // Only the mob_terrain snapshot reads terrain_revision, so bumping once per row is enough.
+        if not row.touched {
+            row.touched = true
+            self.touched(k)
+        }
+        if not self.packets.is_empty() {
+            _ = self.packets.remove(k)
+        }
+        if self.lighting {
+            self.send_light(LightAsk.Block { k: k, x: x, y: y, z: z, state: state })
+        }
+        let Env { facts: f, .. } = shared
+        let block = f.block(state)
+        let old_block = f.block(old)
+        let moved = flags & UPDATE_MOVE_BY_PISTON != 0
+        var hooks_ran = false
+        if old_block != block and f.has_block_entity(old) and not keeps_block_entity(f, old, state) {
+            self.remove_block_entity(k, BlockPos { x: x, y: y, z: z }, flags & UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS == 0, old)
+            hooks_ran = true
+        }
+        if (old_block != block or f.is_a(block, "BaseRailBlock")) and (flags & UPDATE_NEIGHBORS != 0 or moved) and not f.is_plain_removal(old_block) {
+            hooks_ran = true
+            match after_removal(shared, mut self, old, x, y, z, moved) {
+                ok => {},
+                err(thrown) => self.report(thrown.message),
+            }
+        }
+        if hooks_ran {
+            let here = self.block_state(x, y, z) ?? state
+            if f.block(here) != block {
+                row.valid = false
+                return false
+            }
+        }
+        if flags & UPDATE_SKIP_ON_PLACE == 0 and not f.is_plain_place(block) {
+            hooks_ran = true
+            match on_place(shared, mut self, state, x, y, z, old, moved) {
+                ok => {},
+                err(thrown) => self.report(thrown.message),
+            }
+        }
+        if f.has_block_entity(state) and f.block(if hooks_ran { self.block_state(x, y, z) ?? state } else { state }) == block {
+            self.make_block_entity(f, k, BlockPos { x: x, y: y, z: z }, state)
+            hooks_ran = true
+        }
+        let now = if hooks_ran { self.block_state(x, y, z) ?? state } else { state }
+        if now != state {
+            row.valid = false
+            return true
+        }
+        if flags & UPDATE_CLIENTS != 0 and self.sendable(pos) {
+            self.sent.push(SentBlock { x: x, y: y, z: z, old: old, now: state })
+            let skey = section_key(pos.x, y >> 4, pos.z)
+            let packed = i16.wrap(((x & 15) << 8) | ((z & 15) << 4) | (y & 15))
+            if let bset = mut self.changed_blocks.find(skey) {
+                bset.insert(packed)
+            } else {
+                var bset = OpenHashSet<i16>()
+                bset.insert(packed)
+                self.changed_blocks.insert(skey, bset)
+            }
+            if not row.broadcast {
+                row.broadcast = true
+                self.to_broadcast.insert(k)
+                self.broadcast_order.insert(k)
+            }
+        }
+        let do_neighbours = flags & UPDATE_NEIGHBORS != 0
+        let do_shapes = flags & UPDATE_KNOWN_SHAPE == 0 and limit > 0
+        if do_neighbours and do_shapes and not f.has_analog_output(block) and old_block != f.ids.redstone_wire and block != f.ids.redstone_wire {
+            let shape_flags = flags & -34
+            self.update_neighbours_and_shapes_fast(f, state, x, y, z, old_block, shape_flags, limit - 1, li, k)
+        } else {
+            if do_neighbours {
+                self.update_neighbours_at_fast(f, x, y, z, old_block, li, k)
+                if f.has_analog_output(block) {
+                    match update_output_signal(f, mut self, block, x, y, z) {
+                        ok => {},
+                        err(thrown) => self.report(thrown.message),
+                    }
+                }
+            }
+            if do_shapes {
+                let shape_flags = flags & -34
+                self.update_indirect_shapes(f, old, x, y, z, shape_flags, limit - 1)
+                self.update_neighbour_shapes_fast(f, state, x, y, z, shape_flags, limit - 1, li, k)
+                self.update_indirect_shapes(f, state, x, y, z, shape_flags, limit - 1)
+            }
+        }
+        let was = f.poi(old)
+        let is = f.poi(now)
+        if was != is {
+            let at = BlockPos { x: x, y: y, z: z }
+            if self.in_task {
+                self.pois_due.push((at, was, is))
+            } else {
+                self.poi_changed(at, was, is)
+            }
+        }
+        if hooks_ran {
+            row.valid = false
+        }
+        return true
+    }
+
+    /// Row-cached `Level.updateNeighboursOnBlockSet` for the post-pass of `fill_command`:
+    /// skips `after_removal` for plain-removal blocks (`air`, `stone`, etc.) and uses
+    /// `update_neighbours_at_fast` directly against the cached live chunk.
+    pub fn fill_block_set(mut self, shared: Env, x: i32, y: i32, z: i32, old: u32, row: mut FillRow) {
+        let Env { facts: f, .. } = shared
+        let cx = x >> 4
+        let cz = z >> 4
+        var now = f.ids.air_state
+        if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 or not in_valid_across(x, z) {
+            now = f.ids.void_air_state
+            row.valid = false
+        } else {
+            let k = ChunkPos { x: cx, z: cz }.pack()
+            if not (row.valid and row.k == k) {
+                if let li = self.columns.live_idx.get(k) {
+                    row = FillRow { valid: true, cx: cx, cz: cz, k: k, li: li, touched: false, broadcast: false }
+                } else {
+                    row.valid = false
+                }
+            }
+            if row.valid and self.post_center == none {
+                if not self.asked_chunks.hit(k, READ_FULL, true) {
+                    self.read_block_chunk(x, y, z)
+                }
+                now = self.columns.live_chunks[row.li].block(x & 15, y, z & 15)
+            } else {
+                now = match self.state(f, x, y, z) {
+                    ok(s) => s,
+                    err(thrown) => {
+                        self.report(thrown.message)
+                        f.ids.air_state
+                    },
+                }
+            }
+        }
+        let block = f.block(now)
+        let old_block = f.block(old)
+        if old_block != block and not f.is_plain_removal(old_block) {
+            match after_removal(shared, mut self, old, x, y, z, false) {
+                ok => {},
+                err(thrown) => self.report(thrown.message),
+            }
+            row.valid = false
+        }
+        if row.valid {
+            self.update_neighbours_at_fast(f, x, y, z, block, row.li, row.k)
+        } else {
+            self.update_neighbours_at(x, y, z, block)
+        }
+        if f.has_analog_output(block) {
+            match update_output_signal(f, mut self, block, x, y, z) {
+                ok => {},
+                err(thrown) => self.report(thrown.message),
+            }
+        }
+    }
+
+    pub fn fill_audit_for_test(mut self, poi_chunks: List<ChunkPos>) -> String {
+        var out = "sent={self.sent_total()}|"
+        for i in self.sent_first()..self.sent_total() {
+            let b = self.sent_at(i)
+            out.push_str("{b.x},{b.y},{b.z}:{b.old}->{b.now};")
+        }
+        out.push_str("|cb=")
+        var skeys = List<i64>()
+        for (sk, _) in self.changed_blocks {
+            skeys.push(sk)
+        }
+        skeys.sort()
+        for sk in skeys {
+            var ps = List<i16>()
+            if let bset = self.changed_blocks.find(sk) {
+                for p in bset {
+                    ps.push(p)
+                }
+            }
+            ps.sort()
+            out.push_str("[{sk}:")
+            for p in ps {
+                out.push_str("{p},")
+            }
+            out.push_str("]")
+        }
+        out.push_str("|tb=")
+        for k in self.to_broadcast {
+            out.push_str("{k},")
+        }
+        out.push_str("|bo=")
+        for k in self.broadcast_order {
+            out.push_str("{k},")
+        }
+        out.push_str("|slots=")
+        for i in 0usize..4usize {
+            if let s = self.asked_chunks.slot(i) {
+                out.push_str("{s.0}:{s.1},")
+            } else {
+                out.push_str("none,")
+            }
+        }
+        out.push_str("|unk=")
+        for i in 0..self.asked_chunks.pending() {
+            let t = self.asked_chunks.pending_at(i)
+            out.push_str("{t.0}:{t.1},")
+        }
+        out.push_str("|light={self.light_sent}:")
+        if let q = self.light_asks {
+            for ask in q {
+                match ask {
+                    LightAsk.Block { k: k, x: x, y: y, z: z, state: state } => out.push_str("B({k},{x},{y},{z},{state});"),
+                    LightAsk.Full { k: k, full: full } => out.push_str("F({k},{full});"),
+                    _ => out.push_str("O;"),
+                }
+            }
+        }
+        out.push_str("|unsaved=")
+        var uns = self.unsaved_keys()
+        uns.sort()
+        for k in uns {
+            out.push_str("{k},")
+        }
+        out.push_str("|pois=")
+        for pos in poi_chunks {
+            let recs = self.pois_in_chunk(pos)
+            var pstrs = List<String>()
+            for r in recs {
+                pstrs.push("{r.pos.x},{r.pos.y},{r.pos.z}:{r.kind}:{r.free_tickets}")
+            }
+            pstrs.sort()
+            out.push_str("[{pos.x},{pos.z}:")
+            for ps in pstrs {
+                out.push_str("{ps};")
+            }
+            out.push_str("]")
+        }
+        return out
     }
 
     // Whether the chunk at `k` is the flat world's chunk, the generator's, whether a block's been
@@ -18306,6 +18683,10 @@ impl SpawnLevel for Level {
     fn read_starts_for(self, x: i32, z: i32, id: String) {
         self.read_starts_of(x, z, id)
     }
+
+    fn structure_mobs_at(mut self, mobs: Mobs, bricks: bool, category: i32, x: i32, y: i32, z: i32) -> List<Spawner>? {
+        return self.structure_mobs_for(mobs, bricks, category, x, y, z)
+    }
 }
 
 impl Level {
@@ -18726,6 +19107,111 @@ impl Level {
             }
         }
         return out
+    }
+
+    /// What structures at x, y, z spawn of `category` in place of the biome's mobs, matching
+    /// vanilla's `NaturalSpawner.isInNetherFortressBounds` and `ChunkGenerator.getMobsAt`: checks
+    /// `mobs.structures[id].overrides[category]` before copying references, recording
+    /// `READ_STARTS`, or invoking `start_in` / `load_starts_now` (CAL-1845).
+    pub fn structure_mobs_for(mut self, mobs: Mobs, bricks: bool, category: i32, x: i32, y: i32, z: i32) -> List<Spawner>? {
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let cat = usize.wrap(category)
+        if category == MONSTER and bricks {
+            let fortress = String("minecraft:fortress")
+            if mobs.structures.contains(fortress) {
+                self.read_references(x, z)
+                if self.columns.rests.index.contains(k) {
+                    var fkeys = List<i64>()
+                    for (id, keys) in self.columns.rests.index[k].references {
+                        if id == fortress {
+                            for key in keys {
+                                fkeys.push(key)
+                            }
+                        }
+                    }
+                    if not fkeys.is_empty() {
+                        let by = if mobs.structures[fortress].adapted { 12 } else { 0 }
+                        var matched = false
+                        for key in fkeys {
+                            if self.region == none and not self.asked_chunks.hit(key, READ_STARTS, true) {
+                                self.asked_chunks.miss(key, READ_STARTS, true, true)
+                            }
+                            let (_, held) = self.start_in(key, fortress.copy())
+                            if not matched {
+                                if let s = held {
+                                    if let b = s.whole {
+                                        if x >= b[0] - by and x <= b[3] + by and y >= b[1] - by and y <= b[4] + by and z >= b[2] - by and z <= b[5] + by {
+                                            matched = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if matched {
+                            return some(mobs.fortress.copy())
+                        }
+                    }
+                }
+            }
+        }
+        self.read_references(x, z)
+        if not self.columns.rests.index.contains(k) {
+            return none
+        }
+        var any_override = false
+        for (id, _) in self.columns.rests.index[k].references {
+            if mobs.structures.contains(id) {
+                if cat < mobs.structures[id].overrides.len() and mobs.structures[id].overrides[cat] != none {
+                    any_override = true
+                    break
+                }
+            }
+        }
+        if not any_override {
+            return none
+        }
+        var refs = List<(String, List<i64>)>()
+        for (id, keys) in self.columns.rests.index[k].references {
+            if mobs.structures.contains(id) {
+                if cat < mobs.structures[id].overrides.len() and mobs.structures[id].overrides[cat] != none {
+                    refs.push((id.copy(), keys.copy()))
+                }
+            }
+        }
+        for (id, keys) in refs {
+            let piece = match mobs.structures[id].overrides[cat] {
+                some((p, _)) => p,
+                none => continue,
+            }
+            let by = if mobs.structures[id].adapted { 12 } else { 0 }
+            var matched = false
+            for key in keys {
+                if self.region == none and not self.asked_chunks.hit(key, READ_STARTS, true) {
+                    self.asked_chunks.miss(key, READ_STARTS, true, true)
+                }
+                let (_, held) = self.start_in(key, id.copy())
+                if not matched {
+                    if let s = held {
+                        if let b = s.whole {
+                            let holds = if piece {
+                                s.piece_at(x, y, z)
+                            } else {
+                                x >= b[0] - by and x <= b[3] + by and y >= b[1] - by and y <= b[4] + by and z >= b[2] - by and z <= b[5] + by
+                            }
+                            if holds {
+                                matched = true
+                            }
+                        }
+                    }
+                }
+            }
+            if matched {
+                if let (_, list) = mobs.structures[id].overrides[cat] {
+                    return some(list.copy())
+                }
+            }
+        }
+        return none
     }
 
     // The start of the structure `id` the chunk packed in `key` holds, `getStartForStructure` of

@@ -7,16 +7,21 @@ module directory.keys
 //     calx src/directory/keys.calx new KEY.pem
 //     calx src/directory/keys.calx public KEY.pem
 //     calx src/directory/keys.calx sign-keys --root ROOT.pem --root-id ID --directory ID \
-//         --sequence N [--previous OLD_KEYS.json] --days DAYS \
-//         --key ID=PUBLIC_HEX@NOT_AFTER --out keys.json
+//         --sequence N [--previous OLD_KEYS.json --dropped DROPPED.txt] [--index-floor N] \
+//         --days DAYS --key ID=PUBLIC_HEX@NOT_AFTER --out keys.json
 //     calx src/directory/keys.calx dev [--dir DIR]
+//
+// DROPPED.txt names every key a key list dropped, which is never listed again. Start it empty
+// with the first list, and keep it beside the root key: sign-keys adds the keys each list drops.
+// The keys are added when the list is signed, so a list that is thrown away instead of
+// published still leaves its dropped keys refused; remove those lines by hand to list one again.
 
-import directory.key_lists.{Previous, sign_keys, signed_list}
+import directory.key_lists.{DroppedKeys, Previous, sign_keys, signed_list}
 import plugin.directory_sign.{TrustedKey, lower_hex}
 import std.bytes.{base64, hex}
 import std.cli.{cli}
 import std.crypto.{Ed25519Key}
-import std.fs.{create_new, exists, make_dir_all, read_text}
+import std.fs.{File, append_text, create_new, exists, make_dir_all, read_text}
 import std.time.{Timestamp}
 import std.process.{exit}
 
@@ -53,6 +58,12 @@ struct SignArgs {
     sequence: i64
     /// The last key list published. Without it the sequence must be 1.
     previous: String? = none
+    /// The file of every key a key list dropped. Needed with --previous; the keys this list
+    /// drops are added to it.
+    dropped: String? = none
+    /// The lowest index sequence servers take under this list. Defaults to the last list's;
+    /// needed when this list drops a key.
+    index_floor: i64? = none
     /// How many days the list is good for.
     days: i64
     /// ID=PUBLIC_HEX@NOT_AFTER, once for each online key, NOT_AFTER in Unix seconds.
@@ -138,10 +149,18 @@ fn existing_or_new(file: String) -> Ed25519Key {
 }
 
 fn write_new(file: String, text: String) {
-    var out = match create_new(file.copy(), 0o644) {
+    let out = create_out(file.copy())
+    finish(out, file, text)
+}
+
+fn create_out(file: String) -> File {
+    return match create_new(file.copy(), 0o644) {
         ok(f) => f,
         err(e) => die("{file}: {e}"),
     }
+}
+
+fn finish(out: own File, file: String, text: String) {
     if let err(e) = out.write(text.to_bytes()) {
         die("{file}: {e}")
     }
@@ -167,11 +186,31 @@ pub fn main() {
             if let file = a.previous {
                 previous = some(Previous { file: file.copy(), text: read_file(file.copy()) })
             }
-            let text = match sign_keys(root, a.root_id.copy(), a.directory.copy(), a.sequence, previous, a.days, a.key.copy(), unix_now()) {
-                ok(t) => t,
+            var dropped: DroppedKeys? = none
+            if let file = a.dropped {
+                dropped = some(DroppedKeys { file: file.copy(), text: read_file(file.copy()) })
+            }
+            let signed = match sign_keys(root, a.root_id.copy(), a.directory.copy(), a.sequence, previous, dropped.copy(), a.index_floor, a.days, a.key.copy(), unix_now()) {
+                ok(s) => s,
                 err(e) => die(e),
             }
-            write_new(a.out.copy(), text)
+            // The list's file is made first, so nothing is added to the dropped keys for a list
+            // that can't be written, and the dropped keys are added before the list is, so a list
+            // never goes out without them.
+            let out = create_out(a.out.copy())
+            if let d = dropped {
+                if not signed.dropped.is_empty() {
+                    var add = signed.dropped.copy()
+                    if not d.text.is_empty() and not d.text.ends_with("\n") {
+                        add = "\n{add}"
+                    }
+                    if let err(e) = append_text(d.file.copy(), add) {
+                        die("{d.file}: {e}")
+                    }
+                    println("added the keys this list drops to {d.file}")
+                }
+            }
+            finish(out, a.out.copy(), signed.text)
             println("wrote {a.out}")
         },
         Command.Dev(a) => {
@@ -188,7 +227,7 @@ pub fn main() {
             let t = unix_now()
             let until = t + 90 * 86400
             let listed = TrustedKey { key_id: String("dev-online"), public: online.public_key().bytes(), not_after: some(until) }
-            let text = match signed_list(root, String("dev-root"), String("dev"), 1, t, 365, [listed]) {
+            let text = match signed_list(root, String("dev-root"), String("dev"), 1, t, 365, 1, [listed]) {
                 ok(s) => s,
                 err(e) => die(e),
             }

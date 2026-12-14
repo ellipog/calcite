@@ -70,7 +70,7 @@ docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=tr
 | `SERVER_PROPERTY_ENABLE_QUERY=true` | `server.properties` の `enable-query=true` |
 | `SERVER_PROPERTY_QUERY__PORT=25565` | `server.properties` の `query.port=25565` |
 | `CALCITE_PROPERTY_CHUNK_WORKERS=4` | `calcite.properties` の `chunk-workers=4` |
-| `CALCITE_PROPERTY_HOT_RESTART=true` | `calcite.properties` の `hot-restart=true` |
+| `CALCITE_PROPERTY_HOT_RESTART=false` | `calcite.properties` の `hot-restart=false` |
 
 どの変数でも設定されていないキーはファイルの値のままなので、ボリューム内のファイルを直接編集することもできます。キーの一覧は[設定](configuration.md)にあります。
 
@@ -153,31 +153,49 @@ docker compose down
 
 | 変数 | 既定値 | 内容 |
 | --- | --- | --- |
-| `CALCITE_BUILD` | `latest` | `latest` は `main` の最新ナイトリーをインストールします。`nightly-2026-12-13` のようなリリースタグを指定すると、そのリリースをインストールします |
+| `MINECRAFT_VERSION` | `latest` | `latest` は `main` の最新ナイトリーをインストールします。`26.3` のように Calcite のビルドがある Minecraft バージョンを指定すると、そのバージョンの最新ビルドをインストールします。ビルドのないバージョンではインストールが失敗し、あるバージョンの一覧を表示します |
+| `CALCITE_BUILD` | `latest` | `nightly-2026-12-13` や `nightly-26.3` のようなリリースタグを指定すると、`MINECRAFT_VERSION` にかかわらずそのリリースをインストールします。`latest` では `MINECRAFT_VERSION` で決まります |
 
 egg は起動のたびに `server.properties` の `server-ip` を `0.0.0.0` に、`server-port` と `query.port` をサーバーに割り当てられたポートに設定します。
 
-更新するには、特定のリリースにしたい場合は `CALCITE_BUILD` を設定し、サーバーの設定から再インストールします。再インストールはサーバープログラムを置き換え、ワールドと設定ファイルはそのまま残します。再インストールが失敗した場合、サーバーは元の Calcite のまま残ります。
+更新するには、サーバーの設定から再インストールします。再インストールは `CALCITE_BUILD` で指定したリリースを、指定がなければ `MINECRAFT_VERSION` の最新ビルドをインストールします。サーバープログラムを置き換え、ワールドと設定ファイルはそのまま残します。再インストールが失敗した場合、サーバーは元の Calcite のまま残ります。`MINECRAFT_VERSION` を変える前にワールドをバックアップしてください。Minecraft は、ワールドを最後に保存したバージョンより古いバージョンで開くことをサポートしていません。26.3 のビルドには WASM プラグインに必要な `libwasmtime.so` がないため、26.3 に再インストールするとそれは削除されます。
 
 初回起動時に、パネルが EULA への同意を求めます。初回のインストールでは、`calcite.properties` がない場合に次の内容で書き込みます。
 
 ```properties
 console-style=vanilla
-heartbeat=false
-profile-upload=false
 auto-update=off
-hot-restart=false
 ```
 
-パネルのファイルマネージャーで変更できます。再インストールしても変更は残ります。
+パネルのファイルマネージャーで変更できます。再インストールしても変更は残ります。[ホットリスタート](../hosting.md#hot-restarts)、ハートビート、プロファイルのアップロードは Calcite の既定値（オン）のままです。
+
+以前のバージョンの egg でインストールしたサーバーの `calcite.properties` には `heartbeat=false`、`profile-upload=false`、`hot-restart=false` があり、再インストールしても残ります。インストールのログに、あるものが表示されます。オンにするには、その行を消してサーバーを再起動してください。
+
+### パネルでのホットリスタート {#hot-restarts-on-a-panel}
+
+コンソールで `restart` を実行するとサーバーをホットリスタートします。コンテナは動き続け、プレイヤーは接続したままで、コンソールとパネルの停止ボタンは新しいプロセスに届きます。新しいビルドを動かすには、別の名前でアップロードしてファイルマネージャーで `calcite` にリネームし、`restart` を実行します。実行中の `calcite` に上書きすると「Text file busy」で失敗します。アップロードでファイルの実行権限が失われていた場合は、再起動が付け直します。古いビルドではその再起動が失敗し、そのまま動き続けます。
+
+### パネルでの自動更新 {#auto-update-on-a-panel}
+
+egg は再インストールで更新するので、パネルでは自動更新は最初オフです。オンにするには、`calcite.properties` に `auto-update=apply` を設定してサーバーを再起動します。すると Calcite はその Minecraft バージョンの最新ビルドをダウンロードし、SHA-256 を確認し、古いプログラムを `calcite.prev` として残して、新しいプログラムにホットリスタートします。`auto-update=check` は新しいビルドが出たことをコンソールに表示するだけです。26.3 のビルドには自動更新がありません。
+
+- コンソールの `update check` で動いているビルドがわかります。`.calcite-build` はインストールが書いたタグのままなので、更新後は古いビルドを示します。
+- 更新で置き換わるのは `calcite` だけです。再インストールでは `libwasmtime.so` と通知ファイルも置き換わります。
+- 再インストールは `MINECRAFT_VERSION` と `CALCITE_BUILD` で決まるものをインストールします。`CALCITE_BUILD` は `latest` のままにしてください。そうしないと、再インストールで指定したリリースに戻ります。
 
 ## 制限 {#limits}
 
 ### ホットリスタートと自動更新 {#hot-restart-and-auto-update}
 
-イメージと egg では[ホットリスタート](../hosting.md#hot-restarts)と自動更新がオフになっています。バージョンはイメージのタグまたは `CALCITE_BUILD` で決まります。イメージ内の Calcite は `/opt/calcite` にあり root の所有なので、サーバーが置き換えることはできません。 イメージが `auto-update=off` と `hot-restart=false` を書き込むのは `calcite.properties` で設定されていない場合だけなので、そこで設定した値はそのまま残ります。
+イメージと egg では[ホットリスタート](../hosting.md#hot-restarts)はオンです。イメージ内の Calcite は `/opt/calcite` にあり root の所有なので、サーバーが置き換えることはできません。`restart` または `docker kill --signal USR2 calcite` は同じプログラムをもう一度起動します。コンテナを作り直さずに新しいビルドへ再起動するには、それをボリュームに置き、`CALCITE_PROPERTY_RESTART_BINARY=/data/calcite` を設定します。以前のイメージは `calcite.properties` に `hot-restart=false` を書き込んでいて、既存のボリュームにはその行が残ります。そこでホットリスタートをオンにするには、その行を消すか、`-e CALCITE_PROPERTY_HOT_RESTART=true` を付けてコンテナを起動します。
 
-イメージの外でホットリスタートを再びオンにし、新しい `calcite` をアップロードした場合（パネルのファイルマネージャー、SFTP、ボリュームへのコピーなど）、ファイルの実行権限が失われてリスタートに失敗することがあります。アップロードのたびに `chmod +x calcite` を実行してください。
+イメージと egg では自動更新はオフです。バージョンはイメージのタグまたは egg の変数で決まります。イメージが `auto-update=off` を書き込むのは `calcite.properties` で設定されていない場合だけなので、そこで設定した値はそのまま残ります。26.3 のビルドには自動更新がありません。イメージでは `auto-update=apply` だけでは「binary folder /opt/calcite isn't writable」で失敗します。自分で更新させるには、プログラムを一度ボリュームにコピーし、再起動の対象をそこにします。
+
+```sh
+docker exec calcite cp /opt/calcite/calcite /opt/calcite/libwasmtime.so /data/
+```
+
+そのうえで `-e CALCITE_PROPERTY_RESTART_BINARY=/data/calcite -e CALCITE_PROPERTY_AUTO_UPDATE=apply` を付けてコンテナを起動します。コンテナを起動するたびに、まずイメージのプログラムが動きます。新しいビルドが出ていれば、それを `/data/calcite` にダウンロードしてホットリスタートします。その後の再起動は `/data/calcite` を起動するので、新しいイメージのタグで変わるのは最初に起動するプログラムだけです。パネルについては[パネルでの自動更新](#auto-update-on-a-panel)を見てください。
 
 ### CPU 制限 {#cpu-limits}
 
