@@ -1,30 +1,50 @@
-/// Local directory storage. Only the public blobs, `<root>/blobs` or the backend the operator
-/// chose, are public. The service owns the root and keeps staging/ there, private.
+/// The directory's catalog, staging and published blobs (CAL-1574). Only the public blobs,
+/// `<root>/blobs` or the backend the operator chose, are public. The service owns the root and
+/// keeps staging/ there, private.
 ///
 /// The catalog, `<root>/catalog.sqlite`, keys each release on its plugin ID and release version
 /// (CAL-1870): at most one digest of an ID and release version is ever approved, and a revoked
 /// one stays approved there, so a replacement takes a higher version. Each plugin ID has an owner
-/// from its first approval, and only the owner's uploads of it are staged or approved. The owner
-/// changes only by a signed hand-over record (`plugin.directory_handover`), kept in order beside
-/// it.
+/// from its first approval. Only the owner's uploads of it, and CI uploads from a repository the
+/// owner listed, are staged or approved. The owner changes only by a hand-over record the online
+/// key signs, kept in order beside the ID with the key list that named the key.
+///
+/// The store never reads a clock or the network: the service passes `now` and the identities it
+/// verified. A call that signs takes the online key and refuses at or past its `not_after`.
 module plugin.directory_store
 
 import directory.blobs.{BlobError, DiskBlobs}
+import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
-import plugin.bundle.{BUNDLE_MAX, read_bundle, read_bundle_bytes}
-import plugin.directory_canonical.{canonical, parse_strict}
-import plugin.directory_handover.{Handover, Owner, read_handover}
+import plugin.bundle.{BUNDLE_MAX, read_bundle_bytes}
+import plugin.directory_canonical.{SAFE_INTEGER, canonical, parse_strict}
+import plugin.directory_entry.{entry_problems}
+import plugin.directory_handover.{ForcedReason, Handover, Owner, handover_document, read_handover}
+import plugin.directory_inspect.{Draft, Inspection, Route, finish_entry}
 import plugin.directory_review.{Decision, ReleaseVersion, Review, submission}
-import plugin.directory_sign.{KeySet}
+import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, INDEX_RELEASES_MAX, INDEX_TEXT_MAX, KEYS_TEXT_MAX, KeySet, TrustedKey, check_signature, lower_hex}
 import plugin.escape.{clipped, escaped}
-import server.i18n.{Locale, directory_catalog_format, directory_catalog_old, directory_pin_not_release}
+import server.i18n.{Locale, directory_catalog_format, directory_catalog_old, directory_pin_not_release, directory_upload_changed, directory_upload_ci_account, directory_upload_ci_first, directory_upload_ci_repository, directory_upload_ci_token_used, directory_upload_ci_trigger, directory_upload_not_publisher, directory_upload_owned, directory_upload_taken, directory_upload_version_taken}
 import std.bytes.{from_hex, hex}
-import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, remove_file, rename_synced, try_lock}
+import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, read, remove_file, rename_synced, try_lock}
+import std.hash.{sha256}
 import std.json.{Json}
 import std.sqlite.{Database, SqliteError, Value}
 
 /// The catalog format this store reads and writes, as its `PRAGMA user_version`.
-pub const CATALOG_FORMAT: i64 = 1
+pub const CATALOG_FORMAT: i64 = 2
+
+/// The most reviews one call to `pending` gives.
+pub const PAGE_MAX: usize = 500
+
+/// The most plugin IDs one call to `listings` gives.
+pub const LISTINGS_MAX: usize = 1000
+
+/// How long a hand-over offer stands, in seconds: 14 days.
+pub const HANDOVER_OFFER_MAX: i64 = 1209600
+
+/// The most repositories an owner lists for CI uploads of one plugin ID.
+pub const CI_REPOSITORIES_MAX: usize = 100
 
 // SQLITE_CONSTRAINT_UNIQUE: an insert or update another row's unique key already has.
 const UNIQUE_FAILED: i32 = 2067
@@ -57,11 +77,16 @@ pub enum StoreError {
     Refused(CatalogRefusal)
     InvalidRecord
     Blobs(BlobError)
+    /// Nothing was signed or changed: why, in English. The online key stopped signing, the key
+    /// list it was loaded with expired, a published entry is signed by another key (call
+    /// `resign`), or the index would be over a limit.
+    Signing(String)
 }
 
 /// Why the store won't open a catalog.
 pub enum CatalogRefusal {
-    /// It's from before CAL-1870: reviews keyed on the version as written, and no owners.
+    /// It has tables and no format: it's from before CAL-1870, with reviews keyed on the version
+    /// as written, and no owners.
     Old
     /// Its `PRAGMA user_version` is another format than `CATALOG_FORMAT`: that one.
     Format(i64)
@@ -84,6 +109,44 @@ pub enum Staged {
     Accepted(Review)
     /// It isn't staged, and nothing of it was kept: why.
     Refused(List<String>)
+}
+
+/// Where a CI upload came from, as the service read it from the run's verified OIDC token
+/// (`directory.ci_token`). Identities are GitHub's numeric IDs.
+pub struct CiSource {
+    pub repository_id: i64
+    pub repository_owner_id: i64
+    /// The commit the run built, 40 lowercase hex digits.
+    pub commit: String
+    /// The workflow file the run started from, `OWNER/REPO/PATH@REF`.
+    pub workflow_ref: String
+    pub run_id: i64
+    /// Whether the run was the directory's own reusable workflow at a reviewed commit, which
+    /// earns the `Verified CI Build` badge.
+    pub verified_build: bool
+    /// The commit of the workflow the job ran.
+    pub workflow_commit: String
+    /// What started the run, its ref's type and whether that ref is protected.
+    pub event_name: String
+    pub ref_type: String
+    pub ref_protected: bool
+    /// The token's ID, refused at a second upload until `replay_until`.
+    pub token_id: String
+    pub replay_until: i64
+}
+
+/// A plugin ID's newest release in the directory: its signed entry, the ID's owner, who the
+/// entry doesn't name, and its place in publication order.
+pub struct Listed {
+    pub entry: Json
+    pub owner: Owner
+    pub order: i64
+}
+
+// Whom an upload is staged for, or why it isn't, in the uploader's language.
+enum Admit {
+    As(Owner)
+    Refused(String)
 }
 
 impl From<FsError> for StoreError {
@@ -130,7 +193,7 @@ fn open_catalog(root: String) -> Database ! StoreError {
 // Makes a new catalog's tables, or refuses one in another format. A catalog from before
 // formats has user_version 0 and tables: it's refused, never converted.
 fn prepare(db: Database) ! StoreError {
-    try db.execute_script("PRAGMA synchronous = FULL;")
+    try db.execute_script("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")
     let version = try db.query_one("PRAGMA user_version") else fail StoreError.InvalidRecord
     let format = version[0].as_int() else fail StoreError.InvalidRecord
     if format == CATALOG_FORMAT {
@@ -143,10 +206,20 @@ fn prepare(db: Database) ! StoreError {
     if (tables[0].as_int() ?? 1) != 0 {
         fail StoreError.Refused(CatalogRefusal.Old)
     }
-    // `release` is the release version, and `provider` and `account` the uploader. An approved
-    // review stays approved when it's revoked, so one_approved_release keeps one digest per ID
-    // and release version for good. `first_provider` and `first_account` are the owner the ID's
-    // first approval made, where its hand-over records start, and `handovers` counts them.
+    // reviews: `release` is the release version, `provider` and `account` the publisher the
+    // upload is staged for, `draft` the inspection's unsigned entry, and `ci` the CI source as
+    // JSON. An approved review stays approved when it's revoked, so one_approved_release keeps
+    // one digest per ID and release version for good. `entry` is the signed entry, made once,
+    // at the first publish, and `entry_key` the key ID that signed it.
+    //
+    // owners: `first_provider` and `first_account` are the owner the ID's first approval made,
+    // where its hand-over records start. They're the catalog's own record, not a signed one.
+    //
+    // handovers: each signed record, with the key ID and public key that signed it and the key
+    // list, in key_lists by its SHA-256, that named the key. A record signed with no key list
+    // has none, and `DirectoryStore.handovers` never takes it.
+    //
+    // ci_tokens: CI token IDs, kept until their replay time. index_state: the last index signed.
     try db.execute_script(#"
         BEGIN;
         CREATE TABLE reviews (
@@ -155,11 +228,27 @@ fn prepare(db: Database) ! StoreError {
             release TEXT NOT NULL,
             provider TEXT NOT NULL,
             account TEXT NOT NULL,
+            size INTEGER NOT NULL CHECK(size >= 0),
+            route TEXT NOT NULL CHECK(route IN ('manual','byo_ci','verified_ci')),
+            ci TEXT CHECK((ci IS NULL) = (route = 'manual')),
+            draft TEXT NOT NULL,
+            staged_at INTEGER NOT NULL,
             decision TEXT NOT NULL DEFAULT 'pending' CHECK(decision IN ('pending','approved','rejected')),
+            official INTEGER NOT NULL DEFAULT 0 CHECK(official = 0 OR (official = 1 AND decision = 'approved')),
+            decided_provider TEXT,
+            decided_account TEXT,
+            decided_at INTEGER,
             publication_order INTEGER UNIQUE CHECK(publication_order IS NULL OR decision = 'approved'),
-            published INTEGER NOT NULL DEFAULT 0 CHECK(published = 0 OR (published = 1 AND publication_order IS NOT NULL))
+            entry TEXT CHECK(entry IS NULL OR publication_order IS NOT NULL),
+            entry_key TEXT CHECK((entry_key IS NULL) = (entry IS NULL)),
+            published INTEGER NOT NULL DEFAULT 0 CHECK(published = 0 OR (published = 1 AND entry IS NOT NULL)),
+            published_at INTEGER,
+            revoked_at INTEGER CHECK(revoked_at IS NULL OR decision = 'approved'),
+            revoked_provider TEXT,
+            revoked_account TEXT
         );
         CREATE UNIQUE INDEX one_approved_release ON reviews(id, release) WHERE decision = 'approved';
+        CREATE INDEX published_releases ON reviews(id, publication_order) WHERE published = 1;
         CREATE TABLE owners (
             id TEXT PRIMARY KEY NOT NULL,
             provider TEXT NOT NULL,
@@ -168,13 +257,43 @@ fn prepare(db: Database) ! StoreError {
             first_account TEXT NOT NULL,
             handovers INTEGER NOT NULL DEFAULT 0 CHECK(handovers >= 0)
         );
+        CREATE TABLE key_lists (
+            sha256 TEXT PRIMARY KEY NOT NULL,
+            text TEXT NOT NULL
+        );
         CREATE TABLE handovers (
             id TEXT NOT NULL,
             sequence INTEGER NOT NULL CHECK(sequence >= 1),
             document TEXT NOT NULL,
+            key_id TEXT NOT NULL,
+            public TEXT NOT NULL,
+            at INTEGER NOT NULL,
+            key_list TEXT REFERENCES key_lists(sha256),
             PRIMARY KEY(id, sequence)
         );
-        PRAGMA user_version = 1;
+        CREATE TABLE handover_offers (
+            id TEXT PRIMARY KEY NOT NULL,
+            from_provider TEXT NOT NULL,
+            from_account TEXT NOT NULL,
+            to_provider TEXT NOT NULL,
+            to_account TEXT NOT NULL,
+            offered_at INTEGER NOT NULL
+        );
+        CREATE TABLE ci_repositories (
+            id TEXT NOT NULL,
+            repository_id INTEGER NOT NULL CHECK(repository_id >= 1),
+            PRIMARY KEY(id, repository_id)
+        );
+        CREATE TABLE ci_tokens (
+            token_id TEXT PRIMARY KEY NOT NULL,
+            replay_until INTEGER NOT NULL
+        );
+        CREATE TABLE index_state (
+            one INTEGER PRIMARY KEY NOT NULL CHECK(one = 1),
+            sequence INTEGER NOT NULL,
+            issued INTEGER NOT NULL
+        );
+        PRAGMA user_version = 2;
         COMMIT;
         "#)
 }
@@ -212,6 +331,75 @@ fn owner_at(row: List<Value>, at: usize) -> Owner? {
     let provider = row[at].as_text() else return none
     let account = row[at + 1].as_text() else return none
     return some(Owner { provider: provider, account: account })
+}
+
+fn owner_values(o: Owner) -> List<Value> {
+    return [Value.Text(o.provider.copy()), Value.Text(o.account.copy())]
+}
+
+fn route_name(route: Route) -> str {
+    return match route {
+        Route.Manual => "manual",
+        Route.Ci => "byo_ci",
+        Route.VerifiedCi => "verified_ci",
+    }
+}
+
+fn route_named(name: String) -> Route? {
+    return match name {
+        "manual" => some(Route.Manual),
+        "byo_ci" => some(Route.Ci),
+        "verified_ci" => some(Route.VerifiedCi),
+        _ => none,
+    }
+}
+
+// Whether a run `c` names may upload: a push of a tag, or a release, never a pull request or a
+// branch (D2324).
+fn trigger_ok(c: CiSource) -> bool {
+    return (c.event_name == "push" or c.event_name == "release") and c.ref_type == "tag"
+}
+
+// `c` as the JSON kept with its review.
+fn ci_text(c: CiSource) -> String ! StoreError {
+    var m = LinkedMap<String, Json>()
+    m.insert(String("repository_id"), Json.Int(c.repository_id))
+    m.insert(String("repository_owner_id"), Json.Int(c.repository_owner_id))
+    m.insert(String("commit"), Json.Str(c.commit.copy()))
+    m.insert(String("workflow_ref"), Json.Str(c.workflow_ref.copy()))
+    m.insert(String("run_id"), Json.Int(c.run_id))
+    m.insert(String("verified_build"), Json.Bool(c.verified_build))
+    m.insert(String("workflow_commit"), Json.Str(c.workflow_commit.copy()))
+    m.insert(String("event_name"), Json.Str(c.event_name.copy()))
+    m.insert(String("ref_type"), Json.Str(c.ref_type.copy()))
+    m.insert(String("ref_protected"), Json.Bool(c.ref_protected))
+    m.insert(String("token_id"), Json.Str(c.token_id.copy()))
+    return match canonical(Json.Object(m)) {
+        ok(t) => t,
+        err(_) => fail StoreError.InvalidRecord,
+    }
+}
+
+// Fails unless `signer` signs at `now`, a time a signed document can hold.
+fn signs(signer: OnlineKey, now: i64) ! StoreError {
+    if now < 0 or now > SAFE_INTEGER - INDEX_LIFETIME_MAX {
+        fail StoreError.Signing("{now} isn't a time a signed document holds")
+    }
+    if not signer.signs_at(now) {
+        fail StoreError.Signing("the online key `{signer.key_id()}` stopped signing at {signer.not_after() ?? 0}")
+    }
+    if let list = signer.key_list() {
+        let doc = match parse_strict(list) {
+            ok(d) => d,
+            err(e) => fail StoreError.Signing("the key list the online key was loaded with: {e}"),
+        }
+        let Json.Int(expires) = doc.get(String("expires")) ?? Json.Null else {
+            fail StoreError.Signing(String("the key list the online key was loaded with has no expiry"))
+        }
+        if now > expires {
+            fail StoreError.Signing("the key list the online key was loaded with expired at {expires}; load the online key again with the new one")
+        }
+    }
 }
 
 impl DirectoryStore {
@@ -261,35 +449,95 @@ impl DirectoryStore {
         }
     }
 
-    /// Stages `bytes`, uploaded by `uploader`, for review. Refused when they aren't a bundle with
-    /// a semver version, when another publisher owns the plugin ID or uploaded these bytes, or
-    /// when another digest of the ID and release version is approved, revoked since or not. The
-    /// ID's owner may restage bytes another account left pending, and the review becomes theirs.
-    /// Restaging identical bytes repairs staging without resetting a decision.
-    pub fn stage(self, bytes: own List<u8>, uploader: Owner) -> Staged ! StoreError {
-        if let p = uploader.problem() {
-            return Staged.Refused([p])
+    /// Stages `bytes`, which `inspected` is the inspection of, uploaded by `uploader`, for
+    /// review, with `inspected`'s draft entry. `ci` is where a CI upload came from, or none for
+    /// one uploaded by hand. Refusals are in `loc`'s language, but for the inspection's problems,
+    /// which are in English.
+    ///
+    /// Refused when `uploader` can't be a publisher; `inspected` wasn't made by `inspect_upload`
+    /// or has problems; `bytes` aren't the bytes it inspected; another publisher owns the ID or
+    /// uploaded these bytes; or another digest of the ID and release version is approved, revoked
+    /// since or not. A CI upload is refused too unless `uploader` is the account that owns the
+    /// repository, the run is a tag push or a release, and its token ID is new. It's refused when
+    /// the ID has no owner yet: the first release is uploaded by hand. The owner's own account
+    /// uploads from any repository it owns; another account's upload is staged for the owner
+    /// when the owner listed its repository, and refused otherwise. A CI upload that passes the
+    /// account and trigger checks uses up its token even when it's refused after that.
+    ///
+    /// The ID's owner may restage bytes another account left pending, and the review becomes
+    /// theirs. Restaging identical bytes repairs staging without resetting a decision.
+    pub fn stage(self, inspected: Inspection, bytes: own List<u8>, uploader: Owner, ci: CiSource?, now: i64, loc: Locale) -> Staged ! StoreError {
+        if uploader.problem() != none {
+            return Staged.Refused([directory_upload_not_publisher(loc)])
         }
-        let key = try self.receive(bytes) else {
-            return Staged.Refused([String("the upload isn't a bundle Calcite reads with a semver version in its plugin.toml")])
+        let draft = match inspected.draft() {
+            ok(d) => d,
+            err(problems) => return Staged.Refused(problems),
         }
-        let temp = self.incoming()
-        let why = match self.refusal(key, uploader) {
-            ok(w) => w,
+        if u64(bytes.len()) != draft.size or hex(sha256(bytes)) != draft.key.sha256 {
+            return Staged.Refused([directory_upload_changed(loc)])
+        }
+        var route = Route.Manual
+        if let c = ci {
+            if uploader.account != "{c.repository_owner_id}" {
+                return Staged.Refused([directory_upload_ci_account(loc)])
+            }
+            if not trigger_ok(c.copy()) {
+                return Staged.Refused([directory_upload_ci_trigger(loc)])
+            }
+            route = if c.verified_build { Route.VerifiedCi } else { Route.Ci }
+        }
+        let text = match canonical(draft.entry.copy()) {
+            ok(t) => t,
+            err(_) => fail StoreError.InvalidRecord,
+        }
+        let ci_json = if let c = ci { Value.Text(try ci_text(c.copy())) } else { Value.Null }
+        try self.write_incoming(bytes)
+        try self.db.begin()
+        let staged = match self.stage_incoming(draft.key, draft.size, text, route, ci, ci_json, uploader, now, loc) {
+            ok(s) => s,
             err(e) => {
-                try remove_file(temp)
+                try self.end()
+                if try kind(self.incoming()) == some(Kind.File) { try remove_file(self.incoming()) }
                 fail e
             },
         }
-        if let w = why {
-            try remove_file(temp)
-            return Staged.Refused([w])
+        if let err(e) = self.db.commit() {
+            try self.end()
+            fail StoreError.Catalog(e)
+        }
+        return staged
+    }
+
+    // In a transaction, with the upload in staging/incoming: uses up a CI upload's token, then
+    // keeps the upload and its review, or removes it and says why not.
+    fn stage_incoming(self, key: Review, size: u64, draft: String, route: Route, ci: CiSource?, ci_json: own Value, uploader: Owner, now: i64, loc: Locale) -> Staged ! StoreError {
+        if let c = ci {
+            _ = try self.db.execute("DELETE FROM ci_tokens WHERE replay_until < ?", [Value.Int(now)])
+            let fresh = try self.db.execute("INSERT INTO ci_tokens(token_id,replay_until) VALUES(?,?) ON CONFLICT(token_id) DO NOTHING",
+                [Value.Text(c.token_id.copy()), Value.Int(c.replay_until)])
+            if fresh != 1 {
+                try remove_file(self.incoming())
+                return Staged.Refused([directory_upload_ci_token_used(loc)])
+            }
+        }
+        let publisher = match try self.admitted(key, uploader, ci, loc) {
+            Admit.As(o) => o,
+            Admit.Refused(why) => {
+                try remove_file(self.incoming())
+                return Staged.Refused([why])
+            },
         }
         try self.keep(key.sha256.copy())
-        _ = try self.db.execute("INSERT INTO reviews(sha256,id,release,provider,account) VALUES(?,?,?,?,?) ON CONFLICT(sha256) DO UPDATE SET provider=excluded.provider,account=excluded.account WHERE decision='pending'",
+        _ = try self.db.execute(#"
+            INSERT INTO reviews(sha256,id,release,provider,account,size,route,ci,draft,staged_at) VALUES(?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(sha256) DO UPDATE SET provider=excluded.provider,account=excluded.account,route=excluded.route,
+                ci=excluded.ci,staged_at=excluded.staged_at WHERE decision='pending'
+            "#,
             [Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy()),
-                Value.Text(uploader.provider.copy()), Value.Text(uploader.account.copy())])
-        let saved = try self.review(key.sha256) else fail StoreError.InvalidRecord
+                Value.Text(publisher.provider.copy()), Value.Text(publisher.account.copy()), Value.Int(i64.wrap(size)),
+                Value.Text(String(route_name(route))), ci_json, Value.Text(draft.copy()), Value.Int(now)])
+        let saved = try self.review(key.sha256.copy()) else fail StoreError.InvalidRecord
         if not saved.matches(key) { fail StoreError.InvalidRecord }
         return Staged.Accepted(saved)
     }
@@ -298,10 +546,8 @@ impl DirectoryStore {
         return "{self.root}/staging/incoming"
     }
 
-    // Writes `bytes` to staging/incoming and reads them back as a bundle. None, with nothing
-    // left behind, when they aren't one with a semver version.
-    fn receive(self, bytes: own List<u8>) -> Review? ! StoreError {
-        if u64(bytes.len()) > BUNDLE_MAX { return none }
+    // Writes `bytes` to staging/incoming, synced.
+    fn write_incoming(self, bytes: own List<u8>) ! StoreError {
         let temp = self.incoming()
         // A previous writer may have stopped partway through its upload.
         if try kind(temp.copy()) == some(Kind.File) { try remove_file(temp.copy()) }
@@ -311,20 +557,24 @@ impl DirectoryStore {
             fail StoreError.Files(e)
         }
         try file.close()
-        let key = inspect(temp.copy()) else {
-            try remove_file(temp)
-            return none
-        }
-        return some(key)
     }
 
-    // Why `uploader` can't stage `key`, or none.
-    fn refusal(self, key: Review, uploader: Owner) -> String? ! StoreError {
+    // Whom `uploader` stages `key` for, or why not.
+    fn admitted(self, key: Review, uploader: Owner, ci: CiSource?, loc: Locale) -> Admit ! StoreError {
         let owner = try self.owner(key.id.copy())
+        var publisher = uploader.copy()
         if let o = owner {
             if o != uploader {
-                return some("the plugin ID `{key.id}` belongs to another publisher")
+                let c = ci else return Admit.Refused(directory_upload_owned(loc, key.id.copy()))
+                let listed = try self.db.query_one("SELECT 1 FROM ci_repositories WHERE id=? AND repository_id=?",
+                    [Value.Text(key.id.copy()), Value.Int(c.repository_id)])
+                if listed == none {
+                    return Admit.Refused(directory_upload_ci_repository(loc, key.id.copy()))
+                }
+                publisher = o.copy()
             }
+        } else if ci != none {
+            return Admit.Refused(directory_upload_ci_first(loc, key.id.copy()))
         }
         let found = try self.db.query_one("SELECT provider,account,decision FROM reviews WHERE sha256=?", [Value.Text(key.sha256.copy())])
         if let row = found {
@@ -332,19 +582,19 @@ impl DirectoryStore {
             // The owner takes over a pending review of these bytes that no one else could have
             // approved: one uploaded before the ID had an owner, or by an owner it moved from.
             let takeover = owner != none and row[2].as_text() == some(String("pending"))
-            if earlier != uploader and not takeover {
-                return some(String("another publisher uploaded these bytes"))
+            if earlier != publisher and not takeover {
+                return Admit.Refused(directory_upload_taken(loc))
             }
         }
         let approved = try self.db.query_one("SELECT sha256 FROM reviews WHERE id=? AND release=? AND decision='approved' AND sha256<>?",
             [Value.Text(key.id.copy()), Value.Text(key.version.copy()), Value.Text(key.sha256.copy())])
         if approved != none {
-            return some("`{key.id}` {key.version} is already approved with other bytes: a new build needs a higher version")
+            return Admit.Refused(directory_upload_version_taken(loc, key.id.copy(), key.version.copy()))
         }
-        return none
+        return Admit.As(publisher)
     }
 
-    // Moves staging/incoming, read back as `digest`, into staging, unless it's published.
+    // Moves staging/incoming, the bytes of `digest`, into staging, unless they're published.
     fn keep(self, digest: String) ! StoreError {
         let temp = self.incoming()
         let public = match self.public.get(digest.copy(), BUNDLE_MAX) {
@@ -363,18 +613,30 @@ impl DirectoryStore {
     }
 
     pub fn review(self, digest: String) -> Review? ! StoreError {
-        if not digest_ok(digest) { return none }
+        if not digest_ok(digest.copy()) { return none }
         let row = try self.db.query_one("SELECT id,release,decision FROM reviews WHERE sha256=?", [Value.Text(digest.copy())]) else return none
-        let id = row[0].as_text() else fail StoreError.InvalidRecord
-        let version = row[1].as_text() else fail StoreError.InvalidRecord
-        let state = row[2].as_text() else fail StoreError.InvalidRecord
-        let decision = match state {
-            "pending" => Decision.Pending,
-            "approved" => Decision.ManuallyApproved,
-            "rejected" => Decision.Rejected,
-            _ => fail StoreError.InvalidRecord,
+        return some(try review_at(row, digest))
+    }
+
+    /// The review of `digest` when `asker` is the publisher it's staged for, or none.
+    pub fn upload_state(self, digest: String, asker: Owner) -> Review? ! StoreError {
+        if not digest_ok(digest.copy()) { return none }
+        let row = try self.db.query_one("SELECT id,release,decision FROM reviews WHERE sha256=? AND provider=? AND account=?",
+            [Value.Text(digest.copy()), Value.Text(asker.provider.copy()), Value.Text(asker.account.copy())]) else return none
+        return some(try review_at(row, digest))
+    }
+
+    /// Up to `limit`, at most `PAGE_MAX`, pending reviews, by SHA-256, after `after` when given.
+    pub fn pending(self, after: String?, limit: usize) -> List<Review> ! StoreError {
+        let from = if let a = after { Value.Text(a.copy()) } else { Value.Null }
+        let rows = try self.db.query("SELECT id,release,decision,sha256 FROM reviews WHERE decision='pending' AND (?1 IS NULL OR sha256 > ?1) ORDER BY sha256 LIMIT ?2",
+            [from, Value.Int(i64.wrap(u64(limit.min(PAGE_MAX))))])
+        var out: List<Review> = []
+        for row in rows {
+            let digest = row[3].as_text() else fail StoreError.InvalidRecord
+            out.push(try review_at(row, digest))
         }
-        return some(Review { id: id, version: version, sha256: digest.copy(), decision: decision })
+        return out
     }
 
     /// The plugin ID's owner, or none before its first approval.
@@ -384,23 +646,31 @@ impl DirectoryStore {
         return some(owner)
     }
 
-    /// Trusted manual input only. A duplicate or conflicting decision changes nothing. An
-    /// approval also changes nothing when another publisher than the uploader owns the ID, or
-    /// another digest of its ID and release version is approved. An ID's first approval makes
-    /// the uploader its owner, in the same transaction.
-    pub fn decide(self, key: Review, decision: Decision) -> bool ! StoreError {
-        let state = match decision {
-            Decision.Pending => return false,
-            Decision.ManuallyApproved => String("approved"),
-            Decision.Rejected => String("rejected"),
+    /// `admin`'s decision on the pending review `key`, at `now`. Trusted input only: the caller
+    /// checked `admin` is an admin. A duplicate or conflicting decision changes nothing. An
+    /// approval also changes nothing when another publisher than the one it's staged for owns
+    /// the ID, or another digest of its ID and release version is approved. An ID's first
+    /// approval makes that publisher its owner, in the same transaction. `official` confirms a
+    /// port official, and changes nothing but on the approval of a port.
+    pub fn decide(self, key: Review, decision: Decision, official: bool, admin: Owner, now: i64) -> bool ! StoreError {
+        if admin.problem() != none {
+            return false
+        }
+        if decision == Decision.Pending {
+            return false
         }
         if decision == Decision.Rejected {
-            let changed = try self.db.execute("UPDATE reviews SET decision=? WHERE sha256=? AND id=? AND release=? AND decision='pending'",
-                [Value.Text(state), Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy())])
+            if official { return false }
+            let changed = try self.db.execute(#"
+                UPDATE reviews SET decision='rejected',decided_provider=?,decided_account=?,decided_at=?
+                WHERE sha256=? AND id=? AND release=? AND decision='pending'
+                "#,
+                [Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Int(now),
+                    Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy())])
             return changed == 1
         }
         try self.db.begin()
-        let approved = match self.approve(key) {
+        let approved = match self.approve(key, official, admin, now) {
             ok(done) => done,
             err(e) => {
                 try self.end()
@@ -425,22 +695,36 @@ impl DirectoryStore {
         }
     }
 
-    // In a transaction: approves `key` if it's pending and its uploader owns the ID, or nobody
+    // In a transaction: approves `key` if it's pending and its publisher owns the ID, or nobody
     // does yet and it becomes the owner.
-    fn approve(self, key: Review) -> bool ! StoreError {
-        let row = try self.db.query_one("SELECT provider,account FROM reviews WHERE sha256=? AND id=? AND release=? AND decision='pending'",
+    fn approve(self, key: Review, official: bool, admin: Owner, now: i64) -> bool ! StoreError {
+        let row = try self.db.query_one("SELECT provider,account,draft FROM reviews WHERE sha256=? AND id=? AND release=? AND decision='pending'",
             [Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy())]) else return false
-        let uploader = owner_at(row, 0) else fail StoreError.InvalidRecord
+        let publisher = owner_at(row, 0) else fail StoreError.InvalidRecord
+        if official {
+            let text = row[2].as_text() else fail StoreError.InvalidRecord
+            let draft = match parse_strict(text) {
+                ok(d) => d,
+                err(_) => fail StoreError.InvalidRecord,
+            }
+            if draft.get(String("port")) == none { return false }
+        }
         if let owner = try self.owner(key.id.copy()) {
-            if owner != uploader { return false }
+            if owner != publisher { return false }
         } else {
-            _ = try self.db.execute("INSERT INTO owners(id,provider,account,first_provider,first_account) VALUES(?,?,?,?,?)",
-                [Value.Text(key.id.copy()), Value.Text(uploader.provider.copy()), Value.Text(uploader.account.copy()),
-                    Value.Text(uploader.provider.copy()), Value.Text(uploader.account.copy())])
+            var values = [Value.Text(key.id.copy())].to_list()
+            values.extend(owner_values(publisher.copy()))
+            values.extend(owner_values(publisher.copy()))
+            _ = try self.db.execute("INSERT INTO owners(id,provider,account,first_provider,first_account) VALUES(?,?,?,?,?)", values)
         }
         // one_approved_release is the only check on a second digest of an ID and release
         // version, so two approvals can't both pass it.
-        return match self.db.execute("UPDATE reviews SET decision='approved' WHERE sha256=? AND decision='pending'", [Value.Text(key.sha256.copy())]) {
+        return match self.db.execute(#"
+            UPDATE reviews SET decision='approved',official=?,decided_provider=?,decided_account=?,decided_at=?
+            WHERE sha256=? AND decision='pending'
+            "#,
+            [Value.Int(if official { 1 } else { 0 }), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()),
+                Value.Int(now), Value.Text(key.sha256.copy())]) {
             ok(changed) => changed == 1,
             err(e) => {
                 if e.code == UNIQUE_FAILED { return false }
@@ -449,26 +733,294 @@ impl DirectoryStore {
         }
     }
 
-    /// Records `doc`, a signed hand-over record, and makes its `to` the plugin ID's owner, in one
-    /// transaction. Changes nothing unless it verifies under `keys` for `directory` at `now`, its
-    /// `at` isn't after `now`, its `from` is the owner and it's the ID's next hand-over. The old
-    /// owner's pending reviews of the ID can't be approved after it.
-    pub fn record_handover(self, doc: Json, keys: KeySet, directory: String, now: i64) -> bool ! StoreError {
-        let h = match read_handover(doc, keys, directory, now) {
-            ok(read) => read,
-            err(_) => return false,
+    /// Publishes the approved, unrevoked release `digest`, signing its entry with `signer` at
+    /// `now`. The entry is made and signed once, at the first publish, from the draft the upload
+    /// was staged with, the approval, the route and the port status, after `entry_problems`
+    /// finds nothing between it and the staged bytes. Its place in publication order is taken
+    /// with it, before the blob moves, so a delayed retry can't displace a newer release; only
+    /// the commit after the synced move makes it public. A retry publishes the same entry.
+    pub fn publish(self, digest: String, signer: OnlineKey, now: i64) -> bool ! StoreError {
+        try signs(signer, now)
+        if not digest_ok(digest.copy()) { return false }
+        let row = try self.db.query_one("SELECT id,release,size,route,draft,official,decision,revoked_at,entry FROM reviews WHERE sha256=?",
+            [Value.Text(digest.copy())]) else return false
+        if row[6].as_text() != some(String("approved")) or row[7].as_int() != none { return false }
+        let id = row[0].as_text() else fail StoreError.InvalidRecord
+        let version = row[1].as_text() else fail StoreError.InvalidRecord
+        let size = row[2].as_int() else fail StoreError.InvalidRecord
+        let staged = "{self.root}/staging/{digest}.calcite"
+        let current = match self.public.get(digest.copy(), BUNDLE_MAX) {
+            ok(found) => found,
+            err(e) => {
+                if occupied(e) { return false }
+                fail StoreError.Blobs(e)
+            },
         }
-        // `handovers` verifies each record at its own `at`. A key only has an end, so a record
-        // that verifies now verifies at any time before now, but not always after it.
-        if h.at > now {
+        let stored = current != none
+        let bytes = if let b = current {
+            b
+        } else {
+            if try kind(staged.copy()) != some(Kind.File) { return false }
+            try read(staged.copy())
+        }
+        if i64.wrap(u64(bytes.len())) != size or hex(sha256(bytes)) != digest { return false }
+        if row[8].as_text() == none {
+            let key = Review { id: id, version: version, sha256: digest.copy(), decision: Decision.ManuallyApproved }
+            let text = row[4].as_text() else fail StoreError.InvalidRecord
+            let draft = match parse_strict(text) {
+                ok(d) => d,
+                err(_) => fail StoreError.InvalidRecord,
+            }
+            let route = route_named(row[3].as_text() ?? String()) else fail StoreError.InvalidRecord
+            let unsigned = match finish_entry(Draft { key: key.copy(), size: u64.wrap(size), entry: draft }, route, row[5].as_int() == some(1)) {
+                ok(e) => e,
+                err(_) => fail StoreError.InvalidRecord,
+            }
+            if not entry_problems(unsigned, bytes, [key]).is_empty() {
+                fail StoreError.InvalidRecord
+            }
+            let signed = match signer.sign(unsigned, DocType.Entry) {
+                ok(s) => s,
+                err(e) => fail StoreError.Signing(e),
+            }
+            let entry = match canonical(signed) {
+                ok(t) => t,
+                err(e) => fail StoreError.Signing(e),
+            }
+            _ = try self.db.execute(#"
+                UPDATE reviews SET publication_order=(SELECT coalesce(max(publication_order),0)+1 FROM reviews),
+                    entry=?,entry_key=?,published_at=?
+                WHERE sha256=? AND publication_order IS NULL AND entry IS NULL
+                "#, [Value.Text(entry), Value.Text(signer.key_id()), Value.Int(now), Value.Text(digest.copy())])
+        }
+        if not stored { try self.public.take(digest.copy(), staged.copy()) }
+        _ = try self.db.execute("UPDATE reviews SET published=1 WHERE sha256=? AND published=0", [Value.Text(digest.copy())])
+        // A publish that stopped after the blob was stored leaves its staged copy.
+        if stored and try kind(staged.copy()) == some(Kind.File) { try remove_file(staged) }
+        return true
+    }
+
+    /// Withdraws the approved release `digest` for good, by `admin` at `now`: it's no longer
+    /// installed, offered as an update or downloaded, and the next index lists it as withdrawn
+    /// if it was published. Its ID and release version stay taken. False when it isn't approved
+    /// or is revoked already.
+    pub fn revoke(self, digest: String, admin: Owner, now: i64) -> bool ! StoreError {
+        if admin.problem() != none or not digest_ok(digest.copy()) {
             return false
         }
-        let text = match canonical(doc) {
-            ok(t) => t,
-            err(_) => return false,
-        }
+        let changed = try self.db.execute(#"
+            UPDATE reviews SET revoked_at=?,revoked_provider=?,revoked_account=?
+            WHERE sha256=? AND decision='approved' AND revoked_at IS NULL
+            "#,
+            [Value.Int(now), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Text(digest.copy())])
+        return changed == 1
+    }
+
+    /// Signs every published entry of an unrevoked release again with `signer`, in one
+    /// transaction, and gives how many. The service calls it after it loads a new online key,
+    /// then `sign_index`.
+    pub fn resign(self, signer: OnlineKey, now: i64) -> usize ! StoreError {
+        try signs(signer, now)
         try self.db.begin()
-        let moved = match self.hand_over(h, text) {
+        let count = match self.resign_all(signer) {
+            ok(n) => n,
+            err(e) => {
+                try self.end()
+                fail e
+            },
+        }
+        if let err(e) = self.db.commit() {
+            try self.end()
+            fail StoreError.Catalog(e)
+        }
+        return count
+    }
+
+    fn resign_all(self, signer: OnlineKey) -> usize ! StoreError {
+        var count: usize = 0
+        for row in try self.db.query("SELECT sha256,entry FROM reviews WHERE entry IS NOT NULL AND revoked_at IS NULL") {
+            let digest = row[0].as_text() else fail StoreError.InvalidRecord
+            let text = row[1].as_text() else fail StoreError.InvalidRecord
+            let old = match parse_strict(text) {
+                ok(d) => d,
+                err(_) => fail StoreError.InvalidRecord,
+            }
+            let signed = match signer.sign(old, DocType.Entry) {
+                ok(s) => s,
+                err(e) => fail StoreError.Signing(e),
+            }
+            let entry = match canonical(signed) {
+                ok(t) => t,
+                err(e) => fail StoreError.Signing(e),
+            }
+            _ = try self.db.execute("UPDATE reviews SET entry=?,entry_key=? WHERE sha256=?", [Value.Text(entry), Value.Text(signer.key_id()), Value.Text(digest)])
+            count += 1
+        }
+        return count
+    }
+
+    /// The next index, signed with `signer` at `now`, as the text to serve. It lists every
+    /// published release not revoked, by publication order, with its signed entry, and every
+    /// published release revoked since as withdrawn. Its sequence is one above the last index
+    /// this store signed, or the key list's index floor if that's higher; it's issued at `now`,
+    /// or at the last index's issue time if the clock went back; and it expires `lifetime`
+    /// seconds later, at most `INDEX_LIFETIME_MAX`, or at the online key's `not_after` if that's
+    /// sooner. Refused when an entry is signed by another key than `signer` (call `resign`
+    /// first), or the index would be over a limit. The sequence is taken only when it's signed.
+    pub fn sign_index(self, signer: OnlineKey, now: i64, lifetime: i64) -> String ! StoreError {
+        try signs(signer, now)
+        if lifetime < 1 or lifetime > INDEX_LIFETIME_MAX {
+            fail StoreError.Signing("an index is good for 1 to {INDEX_LIFETIME_MAX} seconds, not {lifetime}")
+        }
+        var last: i64 = 0
+        var issued = now
+        if let state = try self.db.query_one("SELECT sequence,issued FROM index_state WHERE one=1") {
+            let was = state[0].as_int() else fail StoreError.InvalidRecord
+            let then = state[1].as_int() else fail StoreError.InvalidRecord
+            last = was
+            issued = issued.max(then)
+        }
+        var expires = issued + lifetime
+        if let end = signer.not_after() {
+            expires = expires.min(end)
+        }
+        if expires <= issued {
+            fail StoreError.Signing("the online key `{signer.key_id()}` stops signing before an index issued at {issued} would start")
+        }
+        var sequence = last + 1
+        // A root that drops a key sets the next list's floor above every index signed before it,
+        // and clients refuse an index below it.
+        if let list = signer.key_list() {
+            if let ok(doc) = parse_strict(list) {
+                if let Json.Int(floor) = doc.get(String("index_floor")) ?? Json.Null {
+                    sequence = sequence.max(floor)
+                }
+            }
+        }
+        if sequence > SAFE_INTEGER {
+            fail StoreError.Signing(String("the index sequence is past the largest a signed document holds"))
+        }
+        let doc = try self.index_document(signer, sequence, issued, expires)
+        let signed = match signer.sign(doc, DocType.Index) {
+            ok(s) => s,
+            err(e) => fail StoreError.Signing(e),
+        }
+        let text = match canonical(signed) {
+            ok(t) => t,
+            err(e) => fail StoreError.Signing(e),
+        }
+        if text.len() > INDEX_TEXT_MAX {
+            fail StoreError.Signing("the index would be over {INDEX_TEXT_MAX} bytes")
+        }
+        _ = try self.db.execute("INSERT INTO index_state(one,sequence,issued) VALUES(1,?,?) ON CONFLICT(one) DO UPDATE SET sequence=excluded.sequence,issued=excluded.issued",
+            [Value.Int(sequence), Value.Int(issued)])
+        return text
+    }
+
+    // The unsigned index, as `plugin.directory_index.index_document` makes one.
+    fn index_document(self, signer: OnlineKey, sequence: i64, issued: i64, expires: i64) -> Json ! StoreError {
+        var listed: List<Json> = []
+        for row in try self.db.query("SELECT publication_order,entry,entry_key FROM reviews WHERE published=1 AND revoked_at IS NULL ORDER BY publication_order") {
+            let order = row[0].as_int() else fail StoreError.InvalidRecord
+            let text = row[1].as_text() else fail StoreError.InvalidRecord
+            if row[2].as_text() != some(signer.key_id()) {
+                fail StoreError.Signing("release {order}'s entry is signed by `{row[2].as_text() ?? String()}`, not `{signer.key_id()}`: call resign first")
+            }
+            let entry = match parse_strict(text) {
+                ok(d) => d,
+                err(_) => fail StoreError.InvalidRecord,
+            }
+            if listed.len() == INDEX_RELEASES_MAX {
+                fail StoreError.Signing("the index would list more than {INDEX_RELEASES_MAX} releases")
+            }
+            var m = LinkedMap<String, Json>()
+            m.insert(String("order"), Json.Int(order))
+            m.insert(String("entry"), entry)
+            listed.push(Json.Object(m))
+        }
+        var pulled: List<Json> = []
+        for row in try self.db.query("SELECT publication_order,id,release,sha256 FROM reviews WHERE published=1 AND revoked_at IS NOT NULL ORDER BY publication_order") {
+            let order = row[0].as_int() else fail StoreError.InvalidRecord
+            if pulled.len() == INDEX_RELEASES_MAX {
+                fail StoreError.Signing("the index would list more than {INDEX_RELEASES_MAX} withdrawn releases")
+            }
+            let id = row[1].as_text() else fail StoreError.InvalidRecord
+            let version = row[2].as_text() else fail StoreError.InvalidRecord
+            let digest = row[3].as_text() else fail StoreError.InvalidRecord
+            var m = LinkedMap<String, Json>()
+            m.insert(String("order"), Json.Int(order))
+            m.insert(String("id"), Json.Str(id))
+            m.insert(String("version"), Json.Str(version))
+            m.insert(String("sha256"), Json.Str(digest))
+            pulled.push(Json.Object(m))
+        }
+        var doc = LinkedMap<String, Json>()
+        doc.insert(String("schema_version"), Json.Int(1))
+        doc.insert(String("sequence"), Json.Int(sequence))
+        doc.insert(String("issued"), Json.Int(issued))
+        doc.insert(String("expires"), Json.Int(expires))
+        doc.insert(String("releases"), Json.Array(listed))
+        doc.insert(String("withdrawn"), Json.Array(pulled))
+        return Json.Object(doc)
+    }
+
+    /// `from`, the plugin ID's owner, offers it to `to` at `now`, replacing any offer it made
+    /// before. `to` takes it with `accept_handover` within `HANDOVER_OFFER_MAX` seconds.
+    pub fn offer_handover(self, id: String, from: Owner, to: Owner, now: i64) -> bool ! StoreError {
+        if from.problem() != none or to.problem() != none or from == to {
+            return false
+        }
+        if try self.owner(id.copy()) != some(from.copy()) {
+            return false
+        }
+        var values = [Value.Text(id.copy())].to_list()
+        values.extend(owner_values(from))
+        values.extend(owner_values(to))
+        values.push(Value.Int(now))
+        _ = try self.db.execute(#"
+            INSERT INTO handover_offers(id,from_provider,from_account,to_provider,to_account,offered_at) VALUES(?,?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET from_provider=excluded.from_provider,from_account=excluded.from_account,
+                to_provider=excluded.to_provider,to_account=excluded.to_account,offered_at=excluded.offered_at
+            "#, values)
+        return true
+    }
+
+    /// `to` takes the plugin ID it was offered, at `now`: the hand-over record is signed with
+    /// `signer` and kept, and `to` owns the ID, in one transaction. False when there's no such
+    /// offer from the current owner, it's older than `HANDOVER_OFFER_MAX`, or `now` is before the
+    /// ID's last hand-over.
+    pub fn accept_handover(self, id: String, to: Owner, signer: OnlineKey, now: i64) -> bool ! StoreError {
+        try signs(signer, now)
+        let offer = try self.db.query_one("SELECT from_provider,from_account,to_provider,to_account,offered_at FROM handover_offers WHERE id=?",
+            [Value.Text(id.copy())]) else return false
+        let from = owner_at(offer, 0) else fail StoreError.InvalidRecord
+        let offered_to = owner_at(offer, 2) else fail StoreError.InvalidRecord
+        let at = offer[4].as_int() else fail StoreError.InvalidRecord
+        if offered_to != to or now < at or now - at > HANDOVER_OFFER_MAX {
+            return false
+        }
+        return try self.hand_over_once(id, from, to, none, signer, now)
+    }
+
+    /// `admin` moves the plugin ID to `to` without its owner, for `reason`, at `now`: the record,
+    /// which names the reason, is signed with `signer` and kept, and `to` owns the ID, in one
+    /// transaction. Trusted input only: the caller checked `admin` is an admin. False when the
+    /// ID has no owner, `to` owns it already, or `now` is before its last hand-over.
+    pub fn force_handover(self, id: String, to: Owner, reason: ForcedReason, admin: Owner, signer: OnlineKey, now: i64) -> bool ! StoreError {
+        try signs(signer, now)
+        if admin.problem() != none or to.problem() != none {
+            return false
+        }
+        let owner = try self.owner(id.copy()) else return false
+        if owner == to {
+            return false
+        }
+        return try self.hand_over_once(id, owner, to, some(reason), signer, now)
+    }
+
+    fn hand_over_once(self, id: String, from: Owner, to: Owner, forced: ForcedReason?, signer: OnlineKey, now: i64) -> bool ! StoreError {
+        try self.db.begin()
+        let moved = match self.hand_over(id, from, to, forced, signer, now) {
             ok(done) => done,
             err(e) => {
                 try self.end()
@@ -486,53 +1038,115 @@ impl DirectoryStore {
         return true
     }
 
-    // In a transaction: appends `h`, whose signed record is `document`, and moves the ID.
-    fn hand_over(self, h: Handover, document: String) -> bool ! StoreError {
-        let row = try self.db.query_one("SELECT provider,account,handovers FROM owners WHERE id=?", [Value.Text(h.id.copy())]) else return false
+    // In a transaction: signs and appends the ID's next hand-over from `from`, its owner, to
+    // `to`, moves the ID, and drops its CI repositories and any offer. The old owner's pending
+    // reviews of the ID can't be approved after it.
+    fn hand_over(self, id: String, from: Owner, to: Owner, forced: ForcedReason?, signer: OnlineKey, now: i64) -> bool ! StoreError {
+        let row = try self.db.query_one("SELECT provider,account,handovers FROM owners WHERE id=?", [Value.Text(id.copy())]) else return false
         let owner = owner_at(row, 0) else fail StoreError.InvalidRecord
         let count = row[2].as_int() else fail StoreError.InvalidRecord
-        if owner != h.from or h.sequence != count + 1 {
+        if owner != from {
             return false
         }
-        _ = try self.db.execute("INSERT INTO handovers(id,sequence,document) VALUES(?,?,?)",
-            [Value.Text(h.id.copy()), Value.Int(h.sequence), Value.Text(document.copy())])
-        let changed = try self.db.execute("UPDATE owners SET provider=?,account=?,handovers=? WHERE id=? AND handovers=?",
-            [Value.Text(h.to.provider.copy()), Value.Text(h.to.account.copy()), Value.Int(h.sequence), Value.Text(h.id.copy()), Value.Int(count)])
+        if let latest = try self.db.query_one("SELECT max(at) FROM handovers WHERE id=?", [Value.Text(id.copy())]) {
+            if let previous = latest[0].as_int() {
+                if now < previous { return false }
+            }
+        }
+        let h = Handover { id: id.copy(), sequence: count + 1, from: from.copy(), to: to.copy(), at: now, forced: forced }
+        let doc = match handover_document(h) {
+            ok(d) => d,
+            err(_) => return false,
+        }
+        let signed = match signer.sign(doc, DocType.Handover) {
+            ok(s) => s,
+            err(e) => fail StoreError.Signing(e),
+        }
+        let text = match canonical(signed) {
+            ok(t) => t,
+            err(e) => fail StoreError.Signing(e),
+        }
+        var list = Value.Null
+        if let keys = signer.key_list() {
+            let sha = hex(sha256(keys.to_bytes()))
+            _ = try self.db.execute("INSERT INTO key_lists(sha256,text) VALUES(?,?) ON CONFLICT(sha256) DO NOTHING", [Value.Text(sha.copy()), Value.Text(keys)])
+            list = Value.Text(sha)
+        }
+        _ = try self.db.execute("INSERT INTO handovers(id,sequence,document,key_id,public,at,key_list) VALUES(?,?,?,?,?,?,?)",
+            [Value.Text(id.copy()), Value.Int(count + 1), Value.Text(text), Value.Text(signer.key_id()), Value.Text(hex(signer.public())),
+                Value.Int(now), list])
+        var values = owner_values(to)
+        values.push(Value.Int(count + 1))
+        values.push(Value.Text(id.copy()))
+        values.push(Value.Int(count))
+        let changed = try self.db.execute("UPDATE owners SET provider=?,account=?,handovers=? WHERE id=? AND handovers=?", values)
+        _ = try self.db.execute("DELETE FROM ci_repositories WHERE id=?", [Value.Text(id.copy())])
+        _ = try self.db.execute("DELETE FROM handover_offers WHERE id=?", [Value.Text(id.copy())])
         return changed == 1
     }
 
-    /// The plugin ID's hand-overs in order, each verified under `keys` for `directory` at the
-    /// time it records. None when one doesn't verify, they don't follow on from each other from
-    /// the ID's first owner at sequence 1, or they don't end at the owner the catalog holds. The
-    /// first owner is the catalog's own record, not a signed one: this finds an owner changed
-    /// without a hand-over, not a catalog rewritten throughout.
-    pub fn handovers(self, id: String, keys: KeySet, directory: String) -> List<Handover>? ! StoreError {
+    /// The plugin ID's hand-overs in order, or none when one isn't trusted. Each record is
+    /// checked at its own `at`, which is at or after the one before:
+    ///
+    /// - the key list kept with it is signed as a key list for `directory` by one of `roots`,
+    ///   unexpired then, and hasn't expired;
+    /// - it lists the key ID kept with the record, with the public key kept with it, not a root's,
+    ///   and that key's `not_after` hasn't passed;
+    /// - the record is a hand-over for `directory` signed by that key.
+    ///
+    /// They must follow on from each other from the ID's first owner at sequence 1 and end at the
+    /// owner the catalog holds. A record signed by a key from `OnlineKey.of` has no key list and
+    /// is never trusted. The first owner is the catalog's own record, not a signed one: this
+    /// finds an owner changed without a hand-over, or records signed with a key no root listed,
+    /// not a catalog whose first owner was rewritten.
+    pub fn handovers(self, id: String, directory: String, roots: List<TrustedKey>) -> List<Handover>? ! StoreError {
         let owned = try self.db.query_one("SELECT provider,account,handovers,first_provider,first_account FROM owners WHERE id=?",
             [Value.Text(id.copy())]) else return some([])
         let owner = owner_at(owned, 0) else fail StoreError.InvalidRecord
         let count = owned[2].as_int() else fail StoreError.InvalidRecord
         var previous = owner_at(owned, 3) else fail StoreError.InvalidRecord
+        let trusted_roots = match KeySet.of(roots.copy()) {
+            ok(k) => k,
+            err(_) => return none,
+        }
         var out: List<Handover> = []
         var next: i64 = 1
-        for row in try self.db.query("SELECT sequence,document FROM handovers WHERE id=? ORDER BY sequence", [Value.Text(id.copy())]) {
+        var after: i64 = 0
+        let rows = try self.db.query(#"
+            SELECT h.sequence,h.document,h.key_id,h.public,h.key_list,k.text FROM handovers h
+            LEFT JOIN key_lists k ON k.sha256 = h.key_list WHERE h.id=? ORDER BY h.sequence
+            "#, [Value.Text(id.copy())])
+        for row in rows {
             let text = row[1].as_text() else fail StoreError.InvalidRecord
+            let key_id = row[2].as_text() else fail StoreError.InvalidRecord
+            let public = row[3].as_text() else fail StoreError.InvalidRecord
+            let list_sha = row[4].as_text() else return none
+            let list = row[5].as_text() else return none
+            if hex(sha256(list.to_bytes())) != list_sha {
+                return none
+            }
             let doc = match parse_strict(text) {
                 ok(d) => d,
                 err(_) => return none,
             }
-            let at = doc.get(String("at")) ?? Json.Null
-            let Json.Int(when) = at else return none
-            let h = match read_handover(doc, keys, directory.copy(), when) {
-                ok(read) => read,
+            let Json.Int(when) = doc.get(String("at")) ?? Json.Null else return none
+            let key = listed_key(list, trusted_roots.copy(), roots.copy(), directory.copy(), when, key_id, public) else return none
+            let signers = match KeySet.of([key]) {
+                ok(k) => k,
                 err(_) => return none,
             }
-            if h.id != id or h.sequence != next or row[0].as_int() != some(next) {
+            let h = match read_handover(doc, signers, directory.copy(), when) {
+                ok(record) => record,
+                err(_) => return none,
+            }
+            if h.id != id or h.sequence != next or row[0].as_int() != some(next) or h.at < after {
                 return none
             }
             if previous != h.from {
                 return none
             }
             previous = h.to.copy()
+            after = h.at
             next += 1
             out.push(h)
         }
@@ -542,37 +1156,70 @@ impl DirectoryStore {
         return some(out)
     }
 
-    /// Reserve order before moving the blob so a delayed retry cannot displace
-    /// a newer release. Only the commit after the synced move makes it visible.
-    pub fn publish(self, digest: String) -> bool ! StoreError {
-        let saved = try self.review(digest) else return false
-        if saved.decision != Decision.ManuallyApproved { return false }
-        let staged = "{self.root}/staging/{digest}.calcite"
-        let current = match self.public.get(digest.copy(), BUNDLE_MAX) {
-            ok(found) => found,
-            err(e) => {
-                if occupied(e) { return false }
-                fail StoreError.Blobs(e)
-            },
+    /// Lists `repositories`, by GitHub's numeric repository IDs, as the ones besides its own
+    /// account's that `owner` takes CI uploads of its plugin ID from, in place of the ones it
+    /// listed before. False when `owner` doesn't own the ID, or the list is over
+    /// `CI_REPOSITORIES_MAX` or has an ID that isn't one. A hand-over clears the list.
+    pub fn set_ci_repositories(self, id: String, owner: Owner, repositories: List<i64>) -> bool ! StoreError {
+        if repositories.len() > CI_REPOSITORIES_MAX {
+            return false
         }
-        let stored = current != none
-        let checked = if let bytes = current {
-            identify(digest, bytes)
-        } else {
-            if try kind(staged.copy()) != some(Kind.File) { return false }
-            inspect(staged.copy())
+        for r in repositories {
+            if r < 1 or r > SAFE_INTEGER { return false }
         }
-        let key = checked else return false
-        if not saved.matches(key) { return false }
-        _ = try self.db.execute(#"
-            UPDATE reviews SET publication_order=(SELECT coalesce(max(publication_order),0)+1 FROM reviews)
-            WHERE sha256=? AND publication_order IS NULL
-            "#, [Value.Text(digest.copy())])
-        if not stored { try self.public.take(digest.copy(), staged.copy()) }
-        _ = try self.db.execute("UPDATE reviews SET published=1 WHERE sha256=? AND published=0", [Value.Text(digest.copy())])
-        // A publish that stopped after the blob was stored leaves its staged copy.
-        if stored and try kind(staged.copy()) == some(Kind.File) { try remove_file(staged) }
+        if try self.owner(id.copy()) != some(owner.copy()) {
+            return false
+        }
+        try self.db.begin()
+        if let err(e) = self.replace_repositories(id, repositories) {
+            try self.end()
+            fail e
+        }
+        if let err(e) = self.db.commit() {
+            try self.end()
+            fail StoreError.Catalog(e)
+        }
         return true
+    }
+
+    fn replace_repositories(self, id: String, repositories: List<i64>) ! StoreError {
+        _ = try self.db.execute("DELETE FROM ci_repositories WHERE id=?", [Value.Text(id.copy())])
+        for r in repositories {
+            _ = try self.db.execute("INSERT INTO ci_repositories(id,repository_id) VALUES(?,?) ON CONFLICT DO NOTHING", [Value.Text(id.copy()), Value.Int(r)])
+        }
+    }
+
+    /// The repositories, besides its own account's, that the owner of the plugin ID takes CI
+    /// uploads from, in order.
+    pub fn ci_repositories(self, id: String) -> List<i64> ! StoreError {
+        var out: List<i64> = []
+        for row in try self.db.query("SELECT repository_id FROM ci_repositories WHERE id=? ORDER BY repository_id", [Value.Text(id.copy())]) {
+            let repository = row[0].as_int() else fail StoreError.InvalidRecord
+            out.push(repository)
+        }
+        return out
+    }
+
+    /// Up to `limit`, at most `LISTINGS_MAX`, plugin IDs with a published release not revoked,
+    /// by ID, after `after` when given: each one's newest such release in publication order.
+    pub fn listings(self, after: String?, limit: usize) -> List<Listed> ! StoreError {
+        let from = if let a = after { Value.Text(a.copy()) } else { Value.Null }
+        let rows = try self.db.query(#"
+            SELECT r.entry,r.publication_order,o.provider,o.account FROM reviews r JOIN owners o ON o.id = r.id
+            WHERE r.published=1 AND r.revoked_at IS NULL AND (?1 IS NULL OR r.id > ?1)
+            AND r.publication_order = (SELECT max(publication_order) FROM reviews WHERE id = r.id AND published=1 AND revoked_at IS NULL)
+            ORDER BY r.id LIMIT ?2
+            "#, [from, Value.Int(i64.wrap(u64(limit.min(LISTINGS_MAX))))])
+        return try listed_rows(rows)
+    }
+
+    /// The plugin ID's published releases not revoked, newest first in publication order.
+    pub fn listing(self, id: String) -> List<Listed> ! StoreError {
+        let rows = try self.db.query(#"
+            SELECT r.entry,r.publication_order,o.provider,o.account FROM reviews r JOIN owners o ON o.id = r.id
+            WHERE r.id=? AND r.published=1 AND r.revoked_at IS NULL ORDER BY r.publication_order DESC
+            "#, [Value.Text(id.copy())])
+        return try listed_rows(rows)
     }
 
     /// Last publication for this ID.
@@ -585,9 +1232,10 @@ impl DirectoryStore {
         return try self.candidate(id, pin, Value.Null, Value.Null)
     }
 
-    /// Only advance from a known publication. On none or error keep the installed bytes.
+    /// Only advance from a known publication. On none or error keep the installed bytes. An
+    /// installed release revoked since still advances to a newer one.
     pub fn update_candidate(self, installed: Review, pin: ReleasePin) -> Review? ! StoreError {
-        if not digest_ok(installed.sha256) { return none }
+        if not digest_ok(installed.sha256.copy()) { return none }
         return try self.candidate(installed.id, pin, Value.Text(installed.version.copy()), Value.Text(installed.sha256.copy()))
     }
 
@@ -600,7 +1248,7 @@ impl DirectoryStore {
         // Select once before inspecting the blob. Never fall back to older bytes on failure.
         let row = try self.db.query_one(#"
             SELECT release,sha256 FROM reviews WHERE id=?1 AND (?2 IS NULL OR release=?2)
-            AND (?3 IS NULL OR sha256=?3) AND published=1 AND decision='approved'
+            AND (?3 IS NULL OR sha256=?3) AND published=1 AND decision='approved' AND revoked_at IS NULL
             AND (?5 IS NULL OR publication_order > (
                 SELECT publication_order FROM reviews WHERE id=?1 AND release=?4 AND sha256=?5
                 AND published=1 AND decision='approved'
@@ -610,19 +1258,19 @@ impl DirectoryStore {
             [Value.Text(id.copy()), version, hash, current_version, current_hash]) else return none
         let declared = row[0].as_text() else fail StoreError.InvalidRecord
         let digest = row[1].as_text() else fail StoreError.InvalidRecord
-        if not digest_ok(digest) { return none }
+        if not digest_ok(digest.copy()) { return none }
         let bytes = try self.public_bytes(digest.copy()) else return none
-        var key = identify(digest, bytes) else return none
+        var key = identify(digest.copy(), bytes) else return none
         if key.id != id or key.version != declared or key.sha256 != digest { return none }
         key.decision = Decision.ManuallyApproved
         return some(key)
     }
 
-    /// The bytes published under this exact digest. A blob without a committed approved
-    /// row is not public, even under blobs/. The returned bytes are the ones checked.
+    /// The bytes published under this exact digest, unless revoked. A blob without a committed
+    /// approved row is not public, even under blobs/. The returned bytes are the ones checked.
     pub fn download(self, digest: String) -> Download? ! StoreError {
-        if not digest_ok(digest) { return none }
-        let row = try self.db.query_one("SELECT id,release FROM reviews WHERE sha256=? AND published=1 AND decision='approved'",
+        if not digest_ok(digest.copy()) { return none }
+        let row = try self.db.query_one("SELECT id,release FROM reviews WHERE sha256=? AND published=1 AND decision='approved' AND revoked_at IS NULL",
             [Value.Text(digest.copy())]) else return none
         let id = row[0].as_text() else fail StoreError.InvalidRecord
         let version = row[1].as_text() else fail StoreError.InvalidRecord
@@ -638,11 +1286,75 @@ impl DirectoryStore {
     }
 }
 
-fn inspect(path: String) -> Review? {
-    return match read_bundle(path) {
-        ok(bundle) => submission(bundle),
-        err(_) => none,
+// The review in `row`, whose first three columns are its ID, release version and decision.
+fn review_at(row: List<Value>, digest: String) -> Review ! StoreError {
+    let id = row[0].as_text() else fail StoreError.InvalidRecord
+    let version = row[1].as_text() else fail StoreError.InvalidRecord
+    let state = row[2].as_text() else fail StoreError.InvalidRecord
+    let decision = match state {
+        "pending" => Decision.Pending,
+        "approved" => Decision.ManuallyApproved,
+        "rejected" => Decision.Rejected,
+        _ => fail StoreError.InvalidRecord,
     }
+    return Review { id: id, version: version, sha256: digest.copy(), decision: decision }
+}
+
+fn listed_rows(rows: List<List<Value>>) -> List<Listed> ! StoreError {
+    var out: List<Listed> = []
+    for row in rows {
+        let text = row[0].as_text() else fail StoreError.InvalidRecord
+        let entry = match parse_strict(text) {
+            ok(d) => d,
+            err(_) => fail StoreError.InvalidRecord,
+        }
+        let order = row[1].as_int() else fail StoreError.InvalidRecord
+        let owner = owner_at(row, 2) else fail StoreError.InvalidRecord
+        out.push(Listed { entry: entry, owner: owner, order: order })
+    }
+    return out
+}
+
+// The key `key_id` as the key list `text` names it, once the list is signed as a key list for
+// `directory` by a key in `roots`, unexpired at `at`; the list itself hasn't expired at `at`; it
+// names `key_id` with the public key `public`, in lowercase hex, which isn't a root's; and that
+// key's `not_after` hasn't passed at `at`. None otherwise.
+fn listed_key(text: String, roots: KeySet, root_keys: List<TrustedKey>, directory: String, at: i64, key_id: String, public: String) -> TrustedKey? {
+    if text.len() > KEYS_TEXT_MAX {
+        return none
+    }
+    let doc = match parse_strict(text) {
+        ok(d) => d,
+        err(_) => return none,
+    }
+    if let err(_) = check_signature(doc, roots, Context { doc: DocType.Keys, directory: directory.copy() }, at) {
+        return none
+    }
+    let Json.Int(expires) = doc.get(String("expires")) ?? Json.Null else return none
+    if at > expires {
+        return none
+    }
+    let bytes = lower_hex(public.copy(), 32) else return none
+    for r in root_keys {
+        if r.key_id == key_id or r.public == bytes {
+            return none
+        }
+    }
+    let Json.Array(items) = doc.get(String("keys")) ?? Json.Null else return none
+    for item in items {
+        if (item.get(String("key_id")) ?? Json.Null).as_str() != some(key_id.copy()) {
+            continue
+        }
+        if (item.get(String("public")) ?? Json.Null).as_str() != some(public.copy()) {
+            return none
+        }
+        let Json.Int(end) = item.get(String("not_after")) ?? Json.Null else return none
+        if at > end {
+            return none
+        }
+        return some(TrustedKey { key_id: key_id.copy(), public: bytes, not_after: some(end) })
+    }
+    return none
 }
 
 fn identify(digest: String, bytes: own List<u8>) -> Review? {

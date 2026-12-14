@@ -1,0 +1,159 @@
+/// Checks the blocks a live server generates where force-loaded chunks meet their neighbours'
+/// features, against vanilla 26.4's (CAL-2011, D2335): a new world of seed 421522, its ticks
+/// frozen, has the 2 by 2 chunks from (1023, -1025) force-loaded from the console in the Overworld
+/// and in the Nether, as vanilla's fixture worlds had, and is saved. Each of those chunks'
+/// sections must have the digest vanilla's had, but for the places where vanilla's two worlds
+/// differ, and those the fixture lists as known, which come of the order the chunks are asked for
+/// in, not yet vanilla's (the fixture's `known_for`). The block the report named,
+/// (16384, -14, -16400), is deepslate there, where Calcite made it moss before it decorated a full
+/// chunk's 3 by 3 in vanilla's order. Run from the checkout with `oracle/jars`; the fixture is
+/// `src/test/forced_generation.json`, which `src/rig/forced_gen.calx` writes.
+module test.forced_generation
+
+import chat.chat_type.{load_chat_types}
+import pack.data.{Data}
+import pack.resources.{KnownPack}
+import pack.vanilla.{vanilla_jar, vanilla_only}
+import registry.load.{load_registries}
+import registry.streams.{Streams}
+import rig.nbt.{load_language}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.log.{Entry}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import std.fs.{read_text}
+import std.net.{Net}
+import std.time.{Instant}
+import storage.level.{VANILLA_FEATURES, feature_ids}
+import storage.world_gen.{WorldGenSettings}
+import rig.forced_sections.{Fixture, FIXTURE, SEED, areas, calcite_regions, chunk_blocks, chunk_tag, chunks, digest, forceload, sections}
+import test.support.hostile.{Rig, Vanilla, answer, open_server_on, stopped}
+import world.advancements.{Advancements}
+import world.recipes.{Recipes}
+
+// Where the world's kept, made empty first.
+const FOLDER: str = "build/forced_generation"
+
+/// Vanilla's data and a new normal world of seed `SEED` with its structures, as `calcite.calx`
+/// makes one from server.properties.
+fn normal_world() -> Vanilla {
+    var logs = List<Entry>()
+    let zip = vanilla_jar(String("oracle/jars/server-26.4.jar"))!
+    let data = Shared(Data.of_zip(zip.copy()))
+    let resources = vanilla_only(zip)
+    let lang = load_language()!
+    let registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("the registries didn't load")
+    let shared_reg = Shared(registries)
+    let shared_lang = Shared(lang)
+    let chat_types = load_chat_types(resources, shared_reg.value)!
+    let advancements = Shared(Advancements.of(shared_reg.value, mut logs))
+    let recipes = Shared(Recipes.of(shared_reg.value, Streams.new(), mut logs))
+    let packs: List<KnownPack?> = [some(KnownPack { namespace: "minecraft", id: "core", version: "26.4" })]
+    let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared_reg.value, packs)
+    var props = ServerProperties.defaults()
+    props.level_type = String("minecraft:normal")
+    props.generate_structures = true
+    props.view_distance = 2
+    props.simulation_distance = 2
+    let gen = WorldGenSettings.new_world(SEED, true, String("minecraft:normal"))
+    var world = World.load(props, SEED, shared_reg.copy(), chat_types.copy(), gen.dimensions, some(data.copy()), shared_lang.copy())!
+    world.set_data(data)
+    world.advancements = some(advancements.copy())
+    world.recipes = some(recipes.copy())
+    return Vanilla { registries: shared_reg, lang: shared_lang, resources: resources, chat_types: chat_types, advancements: advancements, recipes: recipes, configuration: configuration, world: world }
+}
+
+fn regions(dimension: String) -> String {
+    return calcite_regions(String(FOLDER), dimension)
+}
+
+pub fn main() {
+    let text = read_text(String(FIXTURE))! ?? panic("{FIXTURE} isn't there")
+    let fixture = Fixture.from_json_text(text)!
+    assert(fixture.seed == SEED, "{FIXTURE} is for seed {fixture.seed}, not {SEED}")
+    // Every section of every force-loaded chunk, once each, so a fixture cut short or doubled
+    // can't check less.
+    var wanted = Set<String>()
+    for a in areas() {
+        let (lo, hi) = sections(a.dimension.copy())
+        for (x, z) in chunks(a) {
+            for y in lo..hi {
+                wanted.insert("{a.dimension} {x} {z} section {y}")
+            }
+        }
+    }
+    var listed = Set<String>()
+    for e in fixture.sections {
+        assert(e.known.is_empty() or not fixture.known_for.is_empty(), "{FIXTURE} lists known places but no card for them")
+        let key = "{e.dimension} {e.x} {e.z} section {e.y}"
+        assert(wanted.contains(key.copy()), "{FIXTURE} has {key}, which isn't force-loaded")
+        assert(not listed.contains(key.copy()), "{FIXTURE} has {key} twice")
+        listed.insert(key)
+    }
+    assert(listed.len() == wanted.len(), "{FIXTURE} has {listed.len()} of the {wanted.len()} sections")
+    let v = normal_world()
+    let net = Net.new()!
+    let server = open_server_on(v, Link.live(net), String(FOLDER), true)
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    let began = unsafe { Instant.now() }
+    while not rig.server.ready() {
+        assert(unsafe { Instant.now() }.secs_since(began) < 300.0, "the levels weren't prepared")
+        rig.tick()
+    }
+    // Frozen, so no fluid or block tick a feature leaves runs, as vanilla's fixture worlds froze
+    // before their force-loads.
+    rig.console(String("tick freeze"))
+    for a in areas() {
+        rig.console(forceload(a))
+    }
+    var probes = List<String>()
+    for a in areas() {
+        for (x, z) in chunks(a) {
+            probes.push("execute in {a.dimension} if loaded {x * 16} 64 {z * 16}")
+        }
+    }
+    loop {
+        var loaded = 0usize
+        for p in probes {
+            if answer(mut rig, p.copy()).contains("passed") {
+                loaded += 1
+            }
+        }
+        if loaded == probes.len() {
+            break
+        }
+        assert(unsafe { Instant.now() }.secs_since(began) < 600.0, "{loaded} of {probes.len()} chunks were loaded")
+        rig.tick()
+    }
+    stopped(mut rig)
+
+    var failed = List<String>()
+    // The report's block, deepslate in both of vanilla's worlds: in section -1 (Y -16 to -1) of
+    // chunk 1024, -1025, at its corner, 2 up.
+    let probe = chunk_tag(regions(String("minecraft:overworld")), 1024, -1025)! ?? panic("chunk 1024, -1025 wasn't saved")
+    let at = chunk_blocks(probe, -1, 0)[0][2 << 8].copy()
+    if at != "minecraft:deepslate" {
+        failed.push("16384, -14, -16400 is {at}, not minecraft:deepslate")
+    }
+    var checked = 0
+    var cached = Map<String, List<List<String>>>()
+    for e in fixture.sections {
+        let key = "{e.dimension} {e.x} {e.z}"
+        let (lo, hi) = sections(e.dimension.copy())
+        if not cached.contains(key.copy()) {
+            let tag = chunk_tag(regions(e.dimension.copy()), e.x, e.z)! ?? panic("{key} wasn't saved")
+            cached.insert(key.copy(), chunk_blocks(tag, lo, hi))
+        }
+        let blocks = cached[key.copy()][usize.wrap(i64(e.y - lo))].copy()
+        let got = digest(blocks, e.left_out())
+        checked += 1
+        if got != e.digest {
+            failed.push("{key} section {e.y} differs")
+        }
+    }
+    if not failed.is_empty() {
+        panic("{checked} sections checked, against vanilla's:\n{failed.join("\n")}")
+    }
+    println("ok")
+}

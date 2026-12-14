@@ -21,6 +21,9 @@ module rig.hot_restart
 // - `restart into` a program that ends at once, and one that never says it's ready: each fails,
 //   the server says so and runs on with both players, who chat on. The holder's channel, which
 //   the failed new processes shared, still works: SIGUSR2 reaches the server through it below.
+// - `restart into` a file that isn't a program: the pre-warm and the restart after the freeze
+//   each fail naming ENOEXEC, both players stay and chat, and a new player joins. Then `restart
+//   into` the build uploaded without its execute bit, warmed and after the freeze: both work.
 // - `restart` into a real build that loads the world, then can't start, as its management
 //   server's secret is wrong: the server runs on with both players, nothing in the world's
 //   folder changed after the old server saved it, and it saves again.
@@ -65,7 +68,7 @@ import std.bytes.{base64}
 import std.cli.{cli}
 import std.crypto.{RsaKey, X25519Key, random_bytes}
 import std.env.{os, variable}
-import std.fs.{Kind, absolute, exists, make_dir_all, metadata, read, read_text, remove_dir_all, walk, write_text}
+import std.fs.{Kind, absolute, exists, make_dir_all, metadata, read, read_text, remove_dir_all, set_mode, walk, write_text}
 import std.hash.{Algorithm}
 import std.net.{Conn, Event, Net}
 import std.palette.{BitStorage}
@@ -1825,6 +1828,28 @@ struct Args {
     older: String?
 }
 
+// Takes away `file`'s execute bits, as an upload through a hosting panel leaves them.
+fn no_execute_bit(file: String) {
+    if let err(e) = set_mode(file.copy(), 0o644) {
+        die("hot_restart: chmod 644 {file}: {e}")
+    }
+}
+
+// The lines of `file`, a script's note of each time it started, its arguments on each.
+fn start_lines(file: String) -> List<String> {
+    let text = match read_text(file) {
+        ok(t) => t ?? String(),
+        err(_) => String(),
+    }
+    var out = List<String>()
+    for line in text.lines() {
+        if not line.is_empty() {
+            out.push(line.copy())
+        }
+    }
+    return out
+}
+
 // Writes the check's directives for the next restart alone, `hot-test-once.txt`, which a server
 // started with `--hot-test files` reads and removes as the restart begins.
 fn once(world: String, directives: String) {
@@ -2227,6 +2252,79 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     c.blocks_match("after the restarts that failed")
     println("rollback: a program that ends at once and one that never says it's ready each fail, duplicate `/restart` during prewarm is rejected with no stale restart queued, and the players play on")
 
+    // A restart into a file the system won't run, as the wrong file uploaded, or one cut short,
+    // is (CAL-2003): the pre-warm can't start it and says why, the restart after the freeze can't
+    // either and fails, each naming the system's error, and the server runs on with both players,
+    // who chat on, and takes a new player in.
+    let junk = path.join(dir.copy(), "not-a-program")
+    put(junk.copy(), String("this file is not a program\n"))
+    no_execute_bit(junk.copy())
+    let junk_from = c.lines.len()
+    let junk_journals = journal_ids(c.rescue.copy())
+    c.enter("restart into {junk}")
+    c.expect_since(junk_from, "RESTART FAILED")
+    c.expect_since(junk_from, "had no execute bit")
+    c.expect_since(junk_from, "Restarting into {junk}")
+    let warm_why = c.said("to warm up for the restart") ?? String()
+    let junk_why = c.said("RESTART FAILED") ?? String()
+    if not warm_why.contains("ENOEXEC") or not junk_why.contains("ENOEXEC") or not junk_why.contains("upload the build for this system again") {
+        c.abort("a restart into a file that isn't a program didn't say why: the pre-warm said \"{warm_why}\", the failure \"{junk_why}\"")
+    }
+    c.pump(1500)
+    c.all_in("by the restart into a file that isn't a program")
+    c.journals_kept(junk_journals, "restart into a file that isn't a program")
+    c.players[bob].say(c.slow_net, "after the file that wouldn't run")
+    let bob_after_junk = c.heard(alice, "after the file that wouldn't run")
+    if not checks(c.players[alice].chats[bob_after_junk], c.players[bob], "after the file that wouldn't run", 0) {
+        c.abort("Bob's chat didn't go on after the restart into a file that isn't a program")
+    }
+    c.players[alice].say(c.net, "and Alice after it")
+    let alice_after_junk = c.heard(bob, "and Alice after it")
+    if not checks(c.players[bob].chats[alice_after_junk], c.players[alice], "and Alice after it", 3) {
+        c.abort("Alice's chat didn't go on after the restart into a file that isn't a program")
+    }
+    let nina_from = c.lines.len()
+    let nina = c.connect("Nina", false)
+    c.expect_since(nina_from, "Nina joined the game")
+    c.pump(1000)
+    c.all_in("as Nina joined after the restart into a file that isn't a program")
+    let nina_left = c.lines.len()
+    c.net.close(c.players[nina].conn)
+    c.players[nina].gone = true
+    c.expect_since(nina_left, "Nina left the game")
+    println("won't run: a restart into a file that isn't a program failed in the pre-warm and after the freeze, each naming ENOEXEC; both players stayed and chatted, and Nina joined")
+
+    // The real build, uploaded without its execute bit, behind a script that notes each start:
+    // the restart gives the bit back and starts it to warm up, and takes over both players. Then
+    // one whose warm-up ends at once, so the restart starts it again after the freeze.
+    let start_log = path.join(dir.copy(), "uploaded-starts.txt")
+    match remove_file(start_log.copy()) {
+        ok => {},
+        err(_) => {},
+    }
+    let uploaded = path.join(dir.copy(), "uploaded.sh")
+    put(uploaded.copy(), "#!/bin/sh\necho \"$*\" >> '{start_log}'\nexec '{program}' \"$@\"\n")
+    no_execute_bit(uploaded.copy())
+    let up_from = c.lines.len()
+    let (took_up, _) = c.restart_with("restart into a build uploaded without its execute bit", 2, "restart into {uploaded}")
+    c.expect_since(up_from, "had no execute bit")
+    let warm_starts = start_lines(start_log.copy())
+    if warm_starts.len() != 1 or not warm_starts[0].contains("--prewarm") {
+        c.abort("the build uploaded without its execute bit wasn't started once to warm up: {warm_starts.join(" | ")}")
+    }
+    println("no execute bit, pre-warm: the restart gave the bit back and the warmed build took over both players, in {took_up}")
+    let cold = path.join(dir.copy(), "uploaded-cold.sh")
+    put(cold.copy(), "#!/bin/sh\necho \"$*\" >> '{start_log}'\ncase \" $* \" in *\" --prewarm \"*) exit 1 ;; esac\nexec '{program}' \"$@\"\n")
+    no_execute_bit(cold.copy())
+    let upload_cold_from = c.lines.len()
+    let (took_cold, _) = c.restart_with("restart into a build uploaded without its execute bit, started after the freeze", 2, "restart into {cold}")
+    c.expect_since(upload_cold_from, "had no execute bit")
+    let cold_starts = start_lines(start_log.copy())
+    if cold_starts.len() != 3 or not cold_starts[1].contains("--prewarm") or cold_starts[2].contains("--prewarm") {
+        c.abort("the build uploaded without its execute bit wasn't started to warm up, then after the freeze: {cold_starts.join(" | ")}")
+    }
+    println("no execute bit, after the freeze: the restart gave the bit back, the warm-up ended, and the build started after the freeze took over both players, in {took_cold}")
+
     // A restart into the real build, which loads the world, then can't start its management
     // server: the server runs on, and nothing in the world's folder changed after it saved.
     props.secret = some("too-short")
@@ -2351,7 +2449,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     }
     c.players[alice].say(c.net, "after the second restart")
     let after_second = c.heard(bob, "after the second restart")
-    if not checks(c.players[bob].chats[after_second], c.players[alice], "after the second restart", 3) {
+    if not checks(c.players[bob].chats[after_second], c.players[alice], "after the second restart", 4) {
         c.abort("Alice's chat didn't go on after the second restart")
     }
     c.chat_holds("after the restart by SIGUSR2", "after the second restart")
@@ -2400,7 +2498,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     }
     c.players[alice].say(c.net, "after the slow restart")
     let after_slow = c.heard(bob, "after the slow restart")
-    if not checks(c.players[bob].chats[after_slow], c.players[alice], "after the slow restart", 4) {
+    if not checks(c.players[bob].chats[after_slow], c.players[alice], "after the slow restart", 5) {
         c.abort("Bob's stream didn't go on after what waited for him")
     }
     c.chat_holds("after the restart with a slow client", "after the slow restart")
@@ -2437,7 +2535,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     }
     c.players[alice].say(c.net, "after the settings changed")
     let after_game = c.heard(bob, "after the settings changed")
-    if not checks(c.players[bob].chats[after_game], c.players[alice], "after the settings changed", 5) {
+    if not checks(c.players[bob].chats[after_game], c.players[alice], "after the settings changed", 6) {
         c.abort("Alice's chat didn't go on after the settings changed")
     }
     c.chat_holds("after settings applied in game", "after the settings changed")
@@ -2452,7 +2550,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     let (took5, _) = c.restart("restart with settings kept for the connections here", |k: Check| k.enter(String("restart")))
     c.players[alice].say(c.net, "after the compression changed")
     let after_kept = c.heard(bob, "after the compression changed")
-    if not checks(c.players[bob].chats[after_kept], c.players[alice], "after the compression changed", 6) {
+    if not checks(c.players[bob].chats[after_kept], c.players[alice], "after the compression changed", 7) {
         c.abort("Alice's stream didn't go on after the compression threshold changed")
     }
     c.chat_holds("after settings kept for the connections here", "after the compression changed")

@@ -83,7 +83,7 @@ import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEA
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
 import server.i18n.{log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
 import server.threads.{here as thread_plan}
-import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, is_hot, matches_running_build, prev_library_path, restart_after_wait, restart_way, rollback_binary, settle_update}
+import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, is_hot, matches_running_build, prev_library_path, restart_after_wait, restart_way, rollback_binary, settle_update, update_undone}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader, StopNote}
@@ -245,10 +245,12 @@ fn say(out: mut Log, level: Level, message: String, look: own Look) {
 
 // After an update swapped the Wasmtime library beside this server's own program, a WASM plugin
 // this process loads before it restarts opens the library the process started with, which the
-// update kept as `.prev`, not the new build's (CAL-1915). `CALCITE_WASMTIME` still wins.
-fn keep_old_wasmtime(network: mut Network, update_exe: String) {
+// update kept as `.prev`, not the new build's (CAL-1915). `CALCITE_WASMTIME` still wins. A
+// `rollback` that put the plugins back alone after an update was undone left the program there,
+// and `.prev` is the build before it, so the library beside it stays (CAL-1998).
+fn keep_old_wasmtime(network: mut Network, update_exe: String, rollback: bool) {
     let kept = prev_library_path(update_exe.copy())
-    if not is_file(kept.copy()) or (parent_dir(update_exe) ?? String(".")) != beside_server() {
+    if not is_file(kept.copy()) or (rollback and update_undone(update_exe.copy())) or (parent_dir(update_exe) ?? String(".")) != beside_server() {
         return
     }
     if let given = variable("CALCITE_WASMTIME") {
@@ -3681,7 +3683,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     match ev {
                         UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
                         UpdateEvent.ReadyHotRestart { tag, commit, auto } => {
-                            keep_old_wasmtime(mut network, update_exe.copy())
+                            keep_old_wasmtime(mut network, update_exe.copy(), tag == "previous")
                             let loc = out.locale()
                             let windows = os() == "windows"
                             // A plugin rollback restarts cold: an old process taking the server
@@ -3712,7 +3714,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                             }
                         },
                         UpdateEvent.ReadyColdUpgrade { target_version, tag: _, reason: _ } => {
-                            keep_old_wasmtime(mut network, update_exe.copy())
+                            keep_old_wasmtime(mut network, update_exe.copy(), false)
                             cold_exec = true
                             network.stop_for_upgrade_version(target_version)
                         },
@@ -3795,8 +3797,10 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 }
                 if update_restart_pending and not restarter.prewarming() and not network.stopping() {
                     update_restart_pending = false
+                    // The update the new process ran went in, so its `.prev` pair is the build before it,
+                    // whatever update was undone after it (CAL-1998).
                     let loc = out.locale()
-                    match rollback_binary(update_exe.copy()) {
+                    match rollback_binary(update_exe.copy(), past_undone: true) {
                         ok(_) => say(mut out, Level.Warn, updater_start_rolled_back(loc, false), Look.Plain),
                         err(e) => say(mut out, Level.Error, updater_start_rollback_failed(loc, false, e), Look.Plain),
                     }
@@ -3835,7 +3839,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 if update_restart_pending and not network.stopping() {
                     update_restart_pending = false
                     let loc = out.locale()
-                    match rollback_binary(update_exe.copy()) {
+                    match rollback_binary(update_exe.copy(), past_undone: true) {
                         ok(_) => say(mut out, Level.Warn, updater_start_rolled_back(loc, true), Look.Plain),
                         err(e) => say(mut out, Level.Error, updater_start_rollback_failed(loc, true, e), Look.Plain),
                     }
