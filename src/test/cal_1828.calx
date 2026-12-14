@@ -1,0 +1,235 @@
+/// Checks a world store's lines are shown in the language the console has as it shows them, and
+/// written in English to logs/latest.log (CAL-1828): one held back while the language changes; a
+/// stop's, through `drain_untaken`, with `calcite language` before or after the stop in the same
+/// tick, or the console switched after the stop's tick; and a store opened again, through
+/// `store_for`, shown after the language changes.
+module test.cal_1828
+
+import server.dashboard.{ToConsole}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.log.{Entry, Log, Style}
+import server.network.{Network}
+import std.fs.{is_dir, make_dir_all, read_text, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.time.{Timestamp}
+import storage.regions.{ChunkRead}
+import storage.store.{InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
+import test.support.hostile.{Rig, Vanilla, WORLDS, load_vanilla_data, open_server_on, stopped}
+import world.pos.{ChunkPos}
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("cal_1828: {what}")
+    }
+}
+
+// A log in Calcite's style, the console's lines handed to the receiver given back, its file in
+// `dir`.
+fn captured(dir: String) -> (Log, Receiver<ToConsole>) {
+    make_dir_all(dir.copy())!
+    var out = unsafe { Log.open(dir, Timestamp.now()) }
+    out.set_style(Style.Calcite)
+    let shown = Receiver<ToConsole>()
+    out.console_to(shown.sender())
+    return (out, shown)
+}
+
+// The console's lines since it was last asked.
+fn lines_of(shown: mut Receiver<ToConsole>) -> List<String> {
+    var out = List<String>()
+    while let m = shown.next() {
+        if let ToConsole.Line(text) = m {
+            out.push(text)
+        }
+    }
+    return out
+}
+
+// The console showed the error `words` on one line, whole after its time, and never `english`.
+fn shown_once(lines: List<String>, words: str, english: str, what: str) {
+    let tail = "  ×  {words}"
+    var found = 0
+    for l in lines {
+        if l.ends_with(tail[..]) {
+            found += 1
+        }
+        check(not l.contains(english), "{what}: in English: {l}")
+    }
+    check(found == 1, "{what}: {found} lines: {lines}")
+}
+
+// logs/latest.log in `dir`, once `out` is closed, has the error `english` on a line of its own.
+fn filed(out: own Log, dir: String, english: str, what: str) {
+    out.close()
+    let file = read_text("{dir}/latest.log")! ?? String()
+    let line = "[Server thread/ERROR]: {english}\n"
+    check(file.contains(line[..]), "{what}: the file: {file}")
+}
+
+// A rig for `server`, ticked till its levels are prepared, as the server's start waits for them
+// before the console's lines run, and what it logged till then let go.
+fn rig_of(net: Net, server: own Network) -> Rig {
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for _ in 0..400 {
+        if rig.server.ready() {
+            _ = rig.server.take_logs()
+            return rig
+        }
+        rig.tick()
+    }
+    panic("cal_1828: the levels were never prepared")
+}
+
+// An instance that keeps nothing, and whose flush fails.
+struct FlushFails {
+    why: String
+}
+
+impl StorageInstance for FlushFails {
+    fn open(mut self, id: StoreId) -> String? {
+        return none
+    }
+
+    fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
+        return InstanceRead.Absent
+    }
+
+    fn batches(self) -> bool {
+        return true
+    }
+
+    fn save(mut self, kind: RecordKind, records: List<(ChunkPos, List<u8>)>) -> List<String?> {
+        var out = List<String?>()
+        for _ in records {
+            out.push(none)
+        }
+        return out
+    }
+
+    fn delete(mut self, kind: RecordKind, pos: ChunkPos) -> String? {
+        return none
+    }
+
+    fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> {
+        return [0u64; 16]
+    }
+
+    fn regions(mut self, kind: RecordKind) -> List<ChunkPos> {
+        return List<ChunkPos>()
+    }
+
+    fn flush(mut self) -> String? {
+        return some(self.why.copy())
+    }
+
+    fn close(mut self) {}
+}
+
+// A store's line held back, as a hot restart's new process holds its boot's, while the console's
+// language changes: shown in the new one once it's let go, and in English in the file.
+fn held_then_switched(dir: String) {
+    let logs = "{dir}/held"
+    let (o, s) = captured(logs.copy())
+    var out = o
+    var shown = s
+    var store = RecordStore.anvil(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, RecordKind.Chunk, "{dir}/held-store", false)
+    check(store.close() == none, String("held: closed"))
+    var lines = List<Entry>()
+    match store.read_chunk(ChunkPos { x: 0, z: 0 }, mut lines) {
+        ChunkRead.Failed(_) => {},
+        _ => panic("held: a read once closed wasn't refused"),
+    }
+    check(lines.len() == 1, "held: {lines.len()} lines")
+    out.hold()
+    for e in lines {
+        out.entry(String("Server thread"), e)
+    }
+    out.set_locale(Locale.Ja)
+    out.release()
+    let en = "The region store of minecraft:overworld in world was used after it was closed"
+    shown_once(lines_of(mut shown), "world の minecraft:overworld の region ストアが閉じた後に使用されました", en, "held")
+    filed(out, logs, en, "held")
+}
+
+// A server whose Overworld has the stores of an instance whose flush fails, which no thread takes
+// but its chunks', which a read opened and which then let go; so a stop drains the other two,
+// the last flushing it, and logs that it failed (CAL-1716).
+fn untaken_server(v: Vanilla, net: Net, owners: mut StoreOwners, folder: String) -> Network {
+    var server = open_server_on(v, Link.live(net), folder, true, false)
+    var stores = owners.open_instance(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, FlushFails { why: String("disk full") })!
+    let taken = stores.take(RecordKind.Chunk) else panic("no chunk store")
+    var chunk = taken
+    var read = List<Entry>()
+    match chunk.read_chunk(ChunkPos { x: 0, z: 0 }, mut read) {
+        ChunkRead.Absent => {},
+        _ => panic("the instance's chunk didn't read as absent"),
+    }
+    check(chunk.close() == none, String("the chunk store closed"))
+    server.use_stores([stores])
+    _ = server.take_logs()
+    return server
+}
+
+// `typed` into the console in one tick, `stop` among it, and the console switched to `switched`
+// after the tick where that's given, before its lines are shown: the stop's line for the store that
+// failed to close is shown in Spanish, the language the console has as it shows it, and written in
+// English.
+fn stopped_in_one_tick(v: Vanilla, dir: String, typed: List<String>, switched: Locale?, what: str) {
+    let logs = "{dir}/{what}"
+    let (o, s) = captured(logs.copy())
+    var out = o
+    var shown = s
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    var rig = rig_of(net, untaken_server(v, net, mut owners, "{WORLDS}/cal_1828_{what}"))
+    for t in typed {
+        rig.server.command(t.copy())
+    }
+    rig.tick()
+    if let loc = switched {
+        out.set_locale(loc)
+    }
+    _ = rig.server.log_to(mut out)
+    let en = "Failed to close the poi store of minecraft:overworld in world: disk full"
+    shown_once(lines_of(mut shown), "No se pudo cerrar el almacén poi de minecraft:overworld en world: disk full", en, what)
+    stopped(mut rig)
+    filed(out, logs, en, what)
+}
+
+// The Overworld's points of interest opened again, as a second thread would have them, refused;
+// the line shown after `calcite language pt`, in Portuguese, and written in English.
+fn opened_again(v: Vanilla, dir: String) {
+    let logs = "{dir}/again"
+    let (o, s) = captured(logs.copy())
+    var out = o
+    var shown = s
+    let net = Net.new()!
+    let folder = "{WORLDS}/cal_1828_again"
+    var rig = rig_of(net, open_server_on(v, Link.live(net), folder.copy(), true))
+    rig.server.open_pois(["{folder}/dim0/poi"])
+    rig.server.command(String("calcite language pt"))
+    rig.tick()
+    _ = rig.server.log_to(mut out)
+    let en = "Refused to open the poi store of minecraft:overworld in world again: a thread has it already"
+    shown_once(lines_of(mut shown), "Abertura repetida do armazenamento poi de minecraft:overworld em world recusada: uma thread já o tem", en, "opened again")
+    stopped(mut rig)
+    filed(out, logs, en, "opened again")
+}
+
+pub fn main() {
+    let tmp = temp_dir()!
+    let dir = "{tmp}/cal_1828"
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    held_then_switched(dir.copy())
+    let v = load_vanilla_data()
+    stopped_in_one_tick(v, dir.copy(), [String("calcite language es"), String("stop")], none, "language-then-stop")
+    stopped_in_one_tick(v, dir.copy(), [String("stop"), String("calcite language es")], none, "stop-then-language")
+    stopped_in_one_tick(v, dir.copy(), [String("stop")], some(Locale.Es), "stop-then-switched")
+    opened_again(v, dir.copy())
+    remove_dir_all(dir)!
+    println("ok")
+}

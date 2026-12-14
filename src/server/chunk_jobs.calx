@@ -107,6 +107,378 @@ fn release_thread_mem() {
 // The most chunks the IO thread holds to write together.
 const WRITE_BATCH: usize = 128
 
+/// While the IO thread takes its asks before its writes, how long the first write that may go
+/// waits at most, in nanoseconds, and how many bytes of writes that may go wait at most, before
+/// it writes them whatever is asked (CAL-1750).
+pub const WRITE_WAIT_NS: u64 = 1000000000
+pub const WRITE_HELD_BYTES: usize = 64 * 1024 * 1024
+
+/// Whether the IO thread writes what may go before its next ask, at the top of its loop, with
+/// `ready` writes that may go, `ready_bytes` bytes, the first of those waiting `waited`
+/// nanoseconds (`none` where none may go). While a read is waiting (`read_waiting`, either held
+/// for an encode or queued behind saves), writes wait for the reads unless the first has waited
+/// `WRITE_WAIT_NS` or `WRITE_HELD_BYTES` are held. Without a read waiting, they go at
+/// `WRITE_BATCH * 4` ready (matching main without the rescue journal, where every write is ready),
+/// and with the rescue journal (`gated`) also at `WRITE_WAIT_NS` or `WRITE_HELD_BYTES`
+/// (CAL-1750, CAL-1796).
+pub fn writes_first_due(gated: bool, read_waiting: bool, ready: usize, waited: u64?, ready_bytes: usize) -> bool {
+    if ready == 0 {
+        return false
+    }
+    if read_waiting {
+        let w = waited else return false
+        return w >= WRITE_WAIT_NS or ready_bytes >= WRITE_HELD_BYTES
+    }
+    if ready >= WRITE_BATCH * 4 {
+        return true
+    }
+    if gated {
+        let w = waited else return false
+        return w >= WRITE_WAIT_NS or ready_bytes >= WRITE_HELD_BYTES
+    }
+    return false
+}
+
+/// The chunks the IO thread holds to write, in the order first held, each once with its newest
+/// bytes, as `IOWorker.store` keeps one `PendingStore` a chunk (CAL-751), and which of them may
+/// go: all, without the rescue journal; with it, those whose game time the journal has on the
+/// disk, so no chunk on the disk is ahead of the journal (CAL-1040). It counts those that may go,
+/// and their bytes, as they change, and keeps since when each of them has waited (nanoseconds
+/// since the IO thread started), so the IO thread knows at each ask whether to write without a
+/// search (CAL-1750, CAL-1796).
+pub struct PendingWrites {
+    pub list: List<(ChunkPos, List<u8>?)> = List<(ChunkPos, List<u8>?)>()
+    // Each chunk's place in `list`, and the bytes held.
+    at: Map<i64, usize> = Map<i64, usize>()
+    total_bytes: usize = 0
+    // The chunks that may go with when each became ready, their bytes, and the oldest ready time.
+    ready: Map<i64, u64> = Map<i64, u64>()
+    ready_byte_count: usize = 0
+    since: u64? = none
+    // With the rescue journal: whether writes wait for it, the game time its batches are on the
+    // disk up to, and each chunk's game time its batches must reach before it's written.
+    is_gated: bool = false
+    durable: u64 = 0
+    need: Map<i64, u64> = Map<i64, u64>()
+}
+
+impl PendingWrites {
+    pub fn new() -> PendingWrites {
+        return PendingWrites {}
+    }
+
+    pub fn len(self) -> usize {
+        return self.list.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.list.is_empty()
+    }
+
+    /// Where the chunk at `key` is in `list`, if it's held.
+    pub fn place(self, key: i64) -> usize? {
+        return self.at.get(key)
+    }
+
+    pub fn has(self, key: i64) -> bool {
+        return self.at.contains(key)
+    }
+
+    pub fn gated(self) -> bool {
+        return self.is_gated
+    }
+
+    pub fn bytes(self) -> usize {
+        return self.total_bytes
+    }
+
+    /// How many held may go, and their bytes.
+    pub fn ready_len(self) -> usize {
+        return self.ready.len()
+    }
+
+    pub fn ready_bytes(self) -> usize {
+        return self.ready_byte_count
+    }
+
+    /// Since when the oldest held that may go has waited, `none` where none may.
+    pub fn ready_since(self) -> u64? {
+        return self.since
+    }
+
+    /// When `key` became ready to write, `none` where it isn't ready.
+    pub fn ready_at(self, key: i64) -> u64? {
+        return self.ready.get(key)
+    }
+
+    /// How long the oldest held that may go has waited at `now`, `none` where none may.
+    pub fn waited(self, now: u64) -> u64? {
+        let s = self.since else return none
+        return some(if now >= s { now - s } else { 0 })
+    }
+
+    /// Whether the chunk at `key`'s write may go.
+    pub fn may_go(self, key: i64) -> bool {
+        return not self.is_gated or (self.need.get(key) ?? 0) <= self.durable
+    }
+
+    /// Holds `bytes` to write at `pos`, `none` to clear it, in place of what's held of it, at
+    /// `now`: whether it wasn't held. One that may go and is held again keeps its wait.
+    pub fn put(mut self, pos: ChunkPos, bytes: own List<u8>?, now: u64) -> bool {
+        let key = chunk_key(pos.x, pos.z)
+        let size = byte_count(bytes)
+        let go = self.may_go(key)
+        if let place = self.at.get(key) {
+            let old = byte_count(self.list[place].1)
+            self.total_bytes = self.total_bytes - old + size
+            self.list[place] = (pos, bytes)
+            if self.ready.contains(key) {
+                if go {
+                    self.ready_byte_count = self.ready_byte_count - old + size
+                } else {
+                    self.unready(key, old)
+                }
+            } else if go {
+                self.mark_ready(key, size, now)
+            }
+            return false
+        }
+        self.at.insert(key, self.list.len())
+        self.list.push((pos, bytes))
+        self.total_bytes += size
+        if go {
+            self.mark_ready(key, size, now)
+        }
+        return true
+    }
+
+    /// With the rescue journal, the chunk at `key` saved at a game time before `t`: what's held
+    /// of it, and its save being encoded, wait till the journal has `t` on the disk.
+    pub fn need_at_least(mut self, key: i64, t: u64) {
+        if not self.is_gated or t <= (self.need.get(key) ?? 0) {
+            return
+        }
+        self.need.insert(key, t)
+        if t > self.durable {
+            if let place = self.at.get(key) {
+                let size = byte_count(self.list[place].1)
+                self.unready(key, size)
+            }
+        }
+    }
+
+    /// Gated by the rescue journal from its first batch, at `now` (CAL-1040, CAL-1054).
+    pub fn gate(mut self, now: u64) {
+        self.is_gated = true
+        self.durable = 0
+        self.recount(now)
+    }
+
+    /// The journal's batches up to game time `t` on the disk, at `now`: those held that waited
+    /// for them may go.
+    pub fn advance(mut self, t: u64, now: u64) {
+        if t <= self.durable {
+            return
+        }
+        self.durable = t
+        if self.ready.len() == self.list.len() {
+            return
+        }
+        for i in 0..self.list.len() {
+            let key = chunk_key(self.list[i].0.x, self.list[i].0.z)
+            if not self.ready.contains(key) and (self.need.get(key) ?? 0) <= t {
+                let size = byte_count(self.list[i].1)
+                self.mark_ready(key, size, now)
+            }
+        }
+    }
+
+    /// Takes every write held, in order, each chunk's wait for the journal with it.
+    pub fn take_all(mut self) -> List<(ChunkPos, List<u8>?)> {
+        var all = List<(ChunkPos, List<u8>?)>()
+        while let w = self.list.pop() {
+            _ = self.need.remove(chunk_key(w.0.x, w.0.z))
+            all.push(w)
+        }
+        all.reverse()
+        self.at.clear()
+        self.total_bytes = 0
+        self.ready.clear()
+        self.ready_byte_count = 0
+        self.since = none
+        return all
+    }
+
+    /// Takes every ready write belonging to one region, in order, keeping the rest in theirs.
+    /// When `prefer_largest` is false (the oldest ready write has reached `WRITE_WAIT_NS`), picks
+    /// the region of the oldest ready write so the time bound holds strictly. Otherwise picks the
+    /// region with the most ready writes (tie-broken by oldest) to minimise repeated region syncs
+    /// when writes scatter across regions. Coalesces one full region file per write call (two
+    /// syncs for the whole region) while letting the IO thread check for newly arrived reads
+    /// between regions (CAL-1750, CAL-1796).
+    pub fn take_ready_region(mut self, prefer_largest: bool) -> List<(ChunkPos, List<u8>?)> {
+        if self.ready.is_empty() {
+            return List<(ChunkPos, List<u8>?)>()
+        }
+        var region_x: i32 = 0
+        var region_z: i32 = 0
+        var chosen = false
+        if prefer_largest {
+            var counts = Map<i64, usize>()
+            var earliest = Map<i64, u64>()
+            for (pos, _) in self.list {
+                let key = chunk_key(pos.x, pos.z)
+                if let t = self.ready.get(key) {
+                    let rx = pos.x >> 5
+                    let rz = pos.z >> 5
+                    let rkey = chunk_key(rx, rz)
+                    counts.insert(rkey, (counts.get(rkey) ?? 0) + 1)
+                    if let prev = earliest.get(rkey) {
+                        if t < prev {
+                            earliest.insert(rkey, t)
+                        }
+                    } else {
+                        earliest.insert(rkey, t)
+                    }
+                }
+            }
+            var best_count: usize = 0
+            var best_time: u64 = 0
+            for (pos, _) in self.list {
+                let key = chunk_key(pos.x, pos.z)
+                if not self.ready.contains(key) {
+                    continue
+                }
+                let rx = pos.x >> 5
+                let rz = pos.z >> 5
+                let rkey = chunk_key(rx, rz)
+                let c = counts.get(rkey) ?? 0
+                let t = earliest.get(rkey) ?? 0
+                let better = not chosen or c > best_count or (c == best_count and t < best_time)
+                if better {
+                    chosen = true
+                    best_count = c
+                    best_time = t
+                    region_x = rx
+                    region_z = rz
+                }
+            }
+        } else {
+            var oldest: u64 = 0
+            for (pos, _) in self.list {
+                let key = chunk_key(pos.x, pos.z)
+                if let t = self.ready.get(key) {
+                    if not chosen or t < oldest {
+                        chosen = true
+                        oldest = t
+                        region_x = pos.x >> 5
+                        region_z = pos.z >> 5
+                    }
+                }
+            }
+        }
+        if not chosen {
+            return List<(ChunkPos, List<u8>?)>()
+        }
+        var go = List<(ChunkPos, List<u8>?)>()
+        var wait = List<(ChunkPos, List<u8>?)>()
+        while let w = self.list.pop() {
+            let key = chunk_key(w.0.x, w.0.z)
+            if (w.0.x >> 5) == region_x and (w.0.z >> 5) == region_z and self.ready.contains(key) {
+                _ = self.need.remove(key)
+                _ = self.ready.remove(key)
+                self.ready_byte_count -= byte_count(w.1)
+                go.push(w)
+            } else {
+                wait.push(w)
+            }
+        }
+        go.reverse()
+        wait.reverse()
+        self.list = wait
+        self.at.clear()
+        self.total_bytes = 0
+        for i in 0..self.list.len() {
+            self.at.insert(chunk_key(self.list[i].0.x, self.list[i].0.z), i)
+            self.total_bytes += byte_count(self.list[i].1)
+        }
+        self.refresh_since()
+        return go
+    }
+
+    /// Lets go of what's held of the chunk at `key`, at `now`, without writing it.
+    pub fn remove(mut self, key: i64, now: u64) {
+        _ = self.need.remove(key)
+        if not self.at.contains(key) {
+            return
+        }
+        self.list.retain(|w| chunk_key(w.0.x, w.0.z) != key)
+        self.recount(now)
+    }
+
+    // `key`, its `size` bytes held, counted among those that may go, from `now`.
+    fn mark_ready(mut self, key: i64, size: usize, now: u64) {
+        if self.ready.contains(key) {
+            return
+        }
+        self.ready.insert(key, now)
+        self.ready_byte_count += size
+        match self.since {
+            none => self.since = some(now),
+            some(prev) => if now < prev {
+                self.since = some(now)
+            },
+        }
+    }
+
+    // `key`, its `size` bytes held, no longer counted among those that may go.
+    fn unready(mut self, key: i64, size: usize) {
+        if not self.ready.contains(key) {
+            return
+        }
+        let removed = self.ready.remove(key)
+        self.ready_byte_count -= size
+        if self.ready.is_empty() {
+            self.since = none
+        } else if removed == self.since {
+            self.refresh_since()
+        }
+    }
+
+    fn refresh_since(mut self) {
+        var oldest: u64? = none
+        for (_, t) in self.ready {
+            match oldest {
+                none => oldest = some(t),
+                some(prev) => if t < prev {
+                    oldest = some(t)
+                },
+            }
+        }
+        self.since = oldest
+    }
+
+    // Each count made again from `list`, at `now`, keeping each ready chunk's wait time.
+    fn recount(mut self, now: u64) {
+        let prev_ready = self.ready.copy()
+        self.at.clear()
+        self.total_bytes = 0
+        self.ready.clear()
+        self.ready_byte_count = 0
+        self.since = none
+        for i in 0..self.list.len() {
+            let key = chunk_key(self.list[i].0.x, self.list[i].0.z)
+            let size = byte_count(self.list[i].1)
+            self.at.insert(key, i)
+            self.total_bytes += size
+            if self.may_go(key) {
+                let ready_at = prev_ready.get(key) ?? now
+                self.mark_ready(key, size, ready_at)
+            }
+        }
+    }
+}
+
 // How long the generator's thread waits after its last work before it lets go of what its
 // scheduler keeps, in nanoseconds (D228, D260).
 const SETTLE_NANOS: u64 = 2000000000
@@ -1052,11 +1424,11 @@ pub fn upgrade(fields: own JavaHashMap<String, Tag>, context: ChunkContext, line
 // What the IO thread read of a chunk's saved starts for `StructureCheck` (CAL-1190): the fields
 // `CollectFields` collects of it, none where it isn't saved; whether its region file has it;
 // whether the read failed; and what reading it logged.
-struct Scanned {
-    fields: JavaHashMap<String, Tag>? = none
-    stored: bool = false
-    failed: bool = false
-    lines: List<Entry> = List<Entry>()
+pub struct Scanned {
+    pub fields: JavaHashMap<String, Tag>? = none
+    pub stored: bool = false
+    pub failed: bool = false
+    pub lines: List<Entry> = List<Entry>()
 }
 
 // What `SerializableChunkData.scanStructures`'s `CollectFields` collects of a chunk's root:
@@ -1254,7 +1626,7 @@ fn on(from: List<Entry>, thread: String, to: mut List<Entry>) {
 // from the saver that encoded them, none if they couldn't be (D258), or everything written and the
 // files closed; and, for the generator's thread, which chunks a region's file has, what's saved
 // of a chunk (D334), and a chunk it lets go of part-way saved (CAL-114).
-enum Ask {
+pub enum Ask {
     Region(ChunkPos)
     Chunk(ChunkPos)
     Presence(ChunkPos)
@@ -1315,7 +1687,7 @@ enum Ask {
 // encode with its light, to go back to the IO thread to write (D258), or a chunk the IO thread
 // read for the generator's thread to look at (D334), or a chunk the generator let go of part-way
 // to encode (CAL-114).
-enum Work {
+pub enum Work {
     Read(ChunkPos, List<Entry>, ChunkRead)
     Save(ChunkPos, u64, Whole, Shared<LightData>?)
     Peek(ChunkPos, Stored)
@@ -1372,7 +1744,8 @@ struct IoThread {
 }
 
 // What the IO thread keeps as it goes.
-struct IoState {
+pub struct IoState {
+    table: BlockStates? = none
     storage: RecordStore
     report: IoReport?
     work: Sender<Work>
@@ -1390,10 +1763,9 @@ struct IoState {
     recent_proto: Map<i64, Tag?> = Map<i64, Tag?>()
     recent_proto_order: Deque<i64> = Deque<i64>()
     light_states: LightStates? = none
-    writes: List<(ChunkPos, List<u8>?)> = List<(ChunkPos, List<u8>?)>()
-    // The chunks among `writes`, so a read of one writes them first and a read of another doesn't
-    // wait for them (D258).
-    pending: Set<i64> = Set<i64>()
+    // What's held to write, so a read of one of them reads the bytes held and a read of another
+    // doesn't wait for them (D258), with the rescue journal's gate (CAL-1040, CAL-1750).
+    pub writes: PendingWrites = PendingWrites {}
     // The chunks being encoded to save, with how many saves of each are, and the reads that wait
     // for them, in the order they were asked.
     encoding: Map<i64, u32> = Map<i64, u32>()
@@ -1417,421 +1789,455 @@ struct IoState {
     // asked, as vanilla's `scanChunk` reads a chunk's pending write (CAL-1190).
     held_starts: List<(ChunkPos, Sender<Scanned>)> = List<(ChunkPos, Sender<Scanned>)>()
     close_asked: bool = false
-    closed: bool = false
+    pub closed: bool = false
     // The flushes waiting for the chunks being encoded (CAL-909), each with whether it syncs the
     // files after (CAL-1130).
     flushes: List<(Sender<bool>, bool)> = List<(Sender<bool>, bool)>()
     // The chunks never written while the server runs, `Ask.Hold` (CAL-1046).
     kept: Set<i64> = Set<i64>()
-    // With the rescue journal: whether writes wait for it, the game time its batches are on the
-    // disk up to, and each chunk's game time its batches must reach before it's written (CAL-1040).
-    gated: bool = false
-    durable: u64 = 0
-    checked_durable: u64 = 0
-    need: Map<i64, u64> = Map<i64, u64>()
     // Whether the files are sealed, for a hot restart's new process, and what's been asked
     // since, which waits, in order, till they aren't (CAL-1054).
-    sealed: bool = false
+    pub sealed: bool = false
     deferred: Deque<Ask> = Deque<Ask>()
+    pub deferred_reads: usize = 0
+    // Asks drained from the channel in FIFO order so the IO thread knows whether a read is
+    // queued behind pending saves (CAL-1750).
+    inbox: Deque<Ask> = Deque<Ask>()
+    pub inbox_reads: usize = 0
+    began: Instant
+}
+
+fn is_read_ask(ask: Ask) -> bool {
+    return match ask {
+        Ask.Region(_) | Ask.Chunk(_) | Ask.Presence(_) | Ask.Peek(_) | Ask.Whole(_) | Ask.Starts(_, _) | Ask.Bits(_, _) | Ask.Proto(_, _) | Ask.ProtoNow(_, _) => true,
+        _ => false,
+    }
 }
 
 impl Task for IoThread {
     fn run(own self) {
         thread_name("Chunk IO")
         var asks = self.asks
-        var s = IoState { storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk }
-        loop {
-            // Drain pending writes proactively when a large backlog builds up during rapid flight
-            // without interrupting normal bursts with mid-flight synchronous fsyncs.
-            if not s.sealed and s.writes.len() >= WRITE_BATCH * 4 and s.ready() {
-                s.write_ready()
-                continue
-            }
-            // What waited while the files were sealed goes first, in the order it was asked.
-            var got: Ask? = none
-            if not s.sealed {
-                got = s.deferred.pop_first()
-            }
-            if got == none {
-                got = asks.next()
-            }
-            if got == none {
-                if not s.sealed and s.ready() {
-                    s.write_ready()
-                    continue
-                }
-                got = asks.wait()
-            }
-            let ask = got else return
-            if s.sealed {
-                s.while_sealed(ask)
-                continue
-            }
-            match ask {
-                Ask.Seal(to) => {
-                    s.recent.clear()
-                    s.recent_order.clear()
-                    s.recent_proto.clear()
-                    s.recent_proto_order.clear()
-                    s.seal(to)
-                },
-                Ask.Unseal => {},
-                Ask.Write(pos, bytes) => {
-                    let key = chunk_key(pos.x, pos.z)
+        var s = IoState { table: some(self.table), storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk, began: unsafe { Instant.now() } }
+        while step_io(mut s, mut asks, true) {}
+    }
+}
+
+pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> bool {
+    if not s.sealed {
+        s.drain_asks(mut asks)
+        // Drain pending writes proactively once `writes_first_due` (CAL-1750, CAL-1796).
+        if s.writes_first() {
+            s.write_ready()
+            return true
+        }
+    }
+    // What waited while the files were sealed goes first, in the order it was asked.
+    var got: Ask? = none
+    if not s.sealed {
+        got = s.pop_deferred()
+    }
+    if got == none {
+        got = s.pop_inbox()
+    }
+    if got == none {
+        got = asks.next()
+    }
+    if got == none {
+        if not s.sealed and s.writes.ready_len() > 0 {
+            s.write_ready()
+            return true
+        }
+        if not wait_for_ask {
+            return false
+        }
+        got = asks.wait()
+    }
+    let ask = got else return false
+    if s.sealed {
+        s.while_sealed(ask)
+        return true
+    }
+    match ask {
+        Ask.Seal(to) => {
+            s.recent.clear()
+            s.recent_order.clear()
+            s.recent_proto.clear()
+            s.recent_proto_order.clear()
+            s.seal(to)
+        },
+        Ask.Unseal => {},
+        Ask.Write(pos, bytes) => {
+            let key = chunk_key(pos.x, pos.z)
+            _ = s.recent.remove(key)
+            _ = s.recent_proto.remove(key)
+            s.write(pos, some(bytes))
+        },
+        Ask.Save(pos, whole, light) => {
+            if not s.closed {
+                let key = chunk_key(pos.x, pos.z)
+                _ = s.recent_proto.remove(key)
+                s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
+                // One held decorated and no further is saved part-way, so a look at it
+                // waits for it to be written and reads it, as one parked (CAL-901).
+                if whole.part_way != none or whole.init_only {
+                    s.parking.insert(key)
                     _ = s.recent.remove(key)
-                    _ = s.recent_proto.remove(key)
-                    s.write(pos, some(bytes))
-                },
-                Ask.Save(pos, whole, light) => {
-                    if not s.closed {
-                        let key = chunk_key(pos.x, pos.z)
-                        _ = s.recent_proto.remove(key)
-                        s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
-                        // One held decorated and no further is saved part-way, so a look at it
-                        // waits for it to be written and reads it, as one parked (CAL-901).
-                        if whole.part_way != none or whole.init_only {
-                            s.parking.insert(key)
-                            _ = s.recent.remove(key)
-                        } else {
-                            s.parking.remove(key)
-                            if s.cache_recent and not whole.spawn_due and whole.upgrade == none {
-                                let shared_light: Shared<LightData>? = match light {
-                                    some(l) => some(Shared(l)),
-                                    none => none,
-                                }
-                                let existed = s.recent.contains(key)
-                                s.recent.insert(key, RecentFull { chunk: whole.chunk.copy(), rest: whole.rest.copy(), inhabited: whole.inhabited, light_on: whole.light_on, light: shared_light.copy() })
-                                if not existed {
-                                    s.recent_order.push_last(key)
-                                    while s.recent.len() > RECENT_FULL_MAX {
-                                        let old_k = s.recent_order.pop_first() else break
-                                        if let evicted = s.recent.remove(old_k) {
-                                            if s.empty_chunk != none {
-                                                var any_poi = false
-                                                let sc = evicted.chunk.value.section_count()
-                                                for si in 0..sc {
-                                                    if evicted.chunk.value.section_may_have_pois(si) {
-                                                        any_poi = true
+                } else {
+                    s.parking.remove(key)
+                    if s.cache_recent and not whole.spawn_due and whole.upgrade == none {
+                        let shared_light: Shared<LightData>? = match light {
+                            some(l) => some(Shared(l)),
+                            none => none,
+                        }
+                        let existed = s.recent.contains(key)
+                        s.recent.insert(key, RecentFull { chunk: whole.chunk.copy(), rest: whole.rest.copy(), inhabited: whole.inhabited, light_on: whole.light_on, light: shared_light.copy() })
+                        if not existed {
+                            s.recent_order.push_last(key)
+                            while s.recent.len() > RECENT_FULL_MAX {
+                                let old_k = s.recent_order.pop_first() else break
+                                if let evicted = s.recent.remove(old_k) {
+                                    if s.empty_chunk != none {
+                                        var any_poi = false
+                                        let sc = evicted.chunk.value.section_count()
+                                        for si in 0..sc {
+                                            if evicted.chunk.value.section_may_have_pois(si) {
+                                                any_poi = true
+                                                break
+                                            }
+                                        }
+                                        if not any_poi {
+                                            var any_p = evicted.has_pieces
+                                            if not evicted.checked_pieces {
+                                                for held in evicted.rest.structure_index().starts {
+                                                    if not held.pieces.is_empty() {
+                                                        any_p = true
                                                         break
                                                     }
                                                 }
-                                                if not any_poi {
-                                                    var any_p = evicted.has_pieces
-                                                    if not evicted.checked_pieces {
-                                                        for held in evicted.rest.structure_index().starts {
-                                                            if not held.pieces.is_empty() {
-                                                                any_p = true
-                                                                break
-                                                            }
-                                                        }
-                                                    }
-                                                    if not any_p {
-                                                        let st_tag = if evicted.starts_computed { evicted.starts } else { starts_of(evicted.rest.unpack().structures) }
-                                                        let p_existed = s.recent_proto.contains(old_k)
-                                                        s.recent_proto.insert(old_k, st_tag)
-                                                        if not p_existed {
-                                                            s.recent_proto_order.push_last(old_k)
-                                                            while s.recent_proto.len() > RECENT_PROTO_MAX {
-                                                                let pk = s.recent_proto_order.pop_first() else break
-                                                                _ = s.recent_proto.remove(pk)
-                                                            }
-                                                        }
+                                            }
+                                            if not any_p {
+                                                let st_tag = if evicted.starts_computed { evicted.starts } else { starts_of(evicted.rest.unpack().structures) }
+                                                let p_existed = s.recent_proto.contains(old_k)
+                                                s.recent_proto.insert(old_k, st_tag)
+                                                if not p_existed {
+                                                    s.recent_proto_order.push_last(old_k)
+                                                    while s.recent_proto.len() > RECENT_PROTO_MAX {
+                                                        let pk = s.recent_proto_order.pop_first() else break
+                                                        _ = s.recent_proto.remove(pk)
                                                     }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                                // Written once the journal has a batch after its game time (CAL-1040).
-                                if s.gated {
-                                    let t = u64.wrap(whole.last_update) + 1
-                                    if t > (s.need.get(key) ?? 0) {
-                                        s.need.insert(key, t)
-                                    }
-                                }
-                                s.asked_saves += 1
-                                s.saves.send(Work.Save(pos, s.asked_saves, whole, shared_light))
-                                continue
-                            } else {
-                                _ = s.recent.remove(key)
                             }
                         }
                         // Written once the journal has a batch after its game time (CAL-1040).
-                        if s.gated {
-                            let t = u64.wrap(whole.last_update) + 1
-                            if t > (s.need.get(key) ?? 0) {
-                                s.need.insert(key, t)
-                            }
-                        }
+                        s.writes.need_at_least(key, u64.wrap(whole.last_update) + 1)
                         s.asked_saves += 1
-                        let shared_light_out: Shared<LightData>? = match light {
-                            some(l) => some(Shared(l)),
-                            none => none,
-                        }
-                        s.saves.send(Work.Save(pos, s.asked_saves, whole, shared_light_out))
-                    }
-                },
-                Ask.Park(pos, parked) => {
-                    if not s.closed {
-                        let key = chunk_key(pos.x, pos.z)
+                        s.saves.send(Work.Save(pos, s.asked_saves, whole, shared_light))
+                        return true
+                    } else {
                         _ = s.recent.remove(key)
-                        _ = s.recent_proto.remove(key)
-                        s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
-                        s.parking.insert(key)
-                        s.asked_saves += 1
-                        s.saves.send(Work.Park(pos, s.asked_saves, parked))
                     }
-                },
-                Ask.ParkStarts(pos, structures) => {
-                    if not s.closed {
-                        let key = chunk_key(pos.x, pos.z)
-                        _ = s.recent.remove(key)
-                        _ = s.recent_proto.remove(key)
-                        s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
-                        s.parking.insert(key)
-                        s.asked_saves += 1
-                        s.saves.send(Work.ParkStarts(pos, s.asked_saves, structures))
-                    }
-                },
-                Ask.ParkBiomes(pos, biomes, structures) => {
-                    if not s.closed {
-                        let key = chunk_key(pos.x, pos.z)
-                        _ = s.recent.remove(key)
-                        _ = s.recent_proto.remove(key)
-                        s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
-                        s.parking.insert(key)
-                        s.asked_saves += 1
-                        s.saves.send(Work.ParkBiomes(pos, s.asked_saves, biomes, structures))
-                    }
-                },
-                Ask.Saved(pos, n, bytes) => {
-                    let key = chunk_key(pos.x, pos.z)
-                    // One older than a save of the chunk written already isn't written over it.
-                    let encode_failed = bytes == none
-                    if (s.written.get(key) ?? 0) < n {
-                        if let b = bytes {
-                            s.write(pos, some(b))
-                            s.written.insert(key, n)
-                        }
-                    }
-                    let left = (s.encoding.get(key) ?? 1) - 1
-                    if left == 0 {
-                        _ = s.encoding.remove(key)
-                        _ = s.written.remove(key)
-                        if encode_failed and s.parking.contains(key) and not s.pending.contains(key) {
-                            s.gen.send(GenIn.Written(List<i64>(), [key], List<Entry>()))
-                        }
-                        s.read_held(key)
-                    } else {
-                        s.encoding.insert(key, left)
-                    }
-                    if s.encoding.is_empty() and not s.flushes.is_empty() {
-                        s.flushed()
-                    }
-                    if s.close_asked and s.encoding.is_empty() {
-                        s.close()
-                    }
-                },
-                Ask.Trim => {
-                    s.recent.clear()
-                    s.recent_order.clear()
-                    s.recent_proto.clear()
-                    s.recent_proto_order.clear()
-                    release_thread_mem()
-                },
-                Ask.Close => {
-                    s.recent.clear()
-                    s.recent_order.clear()
-                    s.recent_proto.clear()
-                    s.recent_proto_order.clear()
-                    if s.encoding.is_empty() {
-                        s.close()
-                    } else {
-                        s.close_asked = true
-                    }
-                },
-                Ask.Flush(to) => {
-                    s.flushes.push((to, false))
-                    if s.encoding.is_empty() {
-                        s.flushed()
-                    }
-                },
-                Ask.Sync(to) => {
-                    s.flushes.push((to, true))
-                    if s.encoding.is_empty() {
-                        s.flushed()
-                    }
-                },
-                // Gated by a journal from its first batch, one opened again after a hot restart
-                // that failed among them, whose clean let every chunk go (CAL-1054).
-                Ask.Gate => {
-                    s.gated = true
-                    s.durable = 0
-                },
-                Ask.Durable(t) => {
-                    if t > s.durable {
-                        s.durable = t
-                    }
-                    if s.ready_count() >= WRITE_BATCH * 4 {
-                        s.write_ready()
-                    }
-                },
-                Ask.Region(region) => {
-                    var logged = List<Entry>()
-                    var presence = s.storage.presence(region, mut logged)
-                    s.overlay_presence(region, mut presence)
-                    var lines = List<Entry>()
-                    on(logged, io_thread(), mut lines)
-                    s.done.send(Done.Region(region, lines, presence))
-                    s.waker.wake()
-                },
-                Ask.Chunk(pos) => {
-                    let key = chunk_key(pos.x, pos.z)
-                    var served = false
-                    if s.recent.contains(key) {
-                        var r = s.recent[key].copy()
-                        if not r.checked_pieces {
-                            var any_p = false
-                            for held in r.rest.structure_index().starts {
-                                if not held.pieces.is_empty() {
-                                    any_p = true
-                                    break
-                                }
-                            }
-                            r.has_pieces = any_p
-                            r.checked_pieces = true
-                            s.recent.insert(key, r.copy())
-                        }
-                        if not r.has_pieces {
-                            let light_count = usize.wrap(s.sections) + 2
-                            var sky = List<List<u8>?>()
-                            var block = List<List<u8>?>()
-                            if let sl = r.light {
-                                if s.sky_light {
-                                    sky = per_section(sl.value.sky_mask, sl.value.sky, light_count)
-                                } else {
-                                    for _ in 0..light_count {
-                                        sky.push(none)
-                                    }
-                                }
-                                block = per_section(sl.value.block_mask, sl.value.block, light_count)
-                            } else {
-                                for _ in 0..light_count {
-                                    sky.push(none)
-                                    block.push(none)
-                                }
-                            }
-                            if s.light_states == none {
-                                s.light_states = some(LightStates.with_table(some(self.table.copy())))
-                            }
-                            var sources = SkySources.new(s.min_section * 16)
-                            if let ls = s.light_states {
-                                sources.fill_from(r.chunk.value, ls)
-                            }
-                            let listed: List<bool> = [true; usize.wrap(s.sections)]
-                            let sc = SavedChunk { chunk: r.chunk, listed: some(listed), sources: some(sources), sky: sky, block: block, lighted: r.light != none and r.light_on, whole: true, rest: some(r.rest), inhabited: r.inhabited }
-                            s.done.send(Done.Chunk(pos, List<Entry>(), ChunkRead.Absent, List<Entry>(), Loaded.Saved(sc)))
-                            s.waker.wake()
-                            served = true
-                        }
-                    }
-                    if not served {
-                        if s.encoding.contains(key) {
-                            s.held.push(pos)
-                        } else {
-                            s.read(pos)
-                        }
-                    }
-                },
-                Ask.Presence(region) => {
-                    // What finding it logs isn't logged: the server's own ask of the region's
-                    // file logs it.
-                    var logged = List<Entry>()
-                    let presence = s.storage.presence(region, mut logged)
-                    s.gen.send(GenIn.Presence(chunk_key(region.x, region.z), presence))
-                },
-                Ask.Peek(pos) => s.peek(pos),
-                Ask.Whole(pos) => s.whole(pos),
-                Ask.Starts(pos, to) => {
-                    if s.encoding.contains(chunk_key(pos.x, pos.z)) {
-                        s.held_starts.push((pos, to))
-                    } else {
-                        var reply = to
-                        reply.send(s.scan_starts(pos))
-                    }
-                },
-                Ask.Bits(region, to) => {
-                    var logged = List<Entry>()
-                    var presence = s.storage.presence(region, mut logged)
-                    s.overlay_presence(region, mut presence)
-                    var reply = to
-                    reply.send(presence)
-                },
-                Ask.Proto(pos, starts) => {
-                    let key = chunk_key(pos.x, pos.z)
-                    var served = false
-                    if s.recent.contains(key) {
-                        var r = s.recent[key].copy()
-                        if not r.checked_pieces {
-                            var any_p = false
-                            for held in r.rest.structure_index().starts {
-                                if not held.pieces.is_empty() {
-                                    any_p = true
-                                    break
-                                }
-                            }
-                            r.has_pieces = any_p
-                            r.checked_pieces = true
-                            s.recent.insert(key, r.copy())
-                        }
-                        if not r.has_pieces {
-                            if not r.starts_computed {
-                                r.starts = starts_of(r.rest.unpack().structures)
-                                r.starts_computed = true
-                                s.recent.insert(key, r.copy())
-                            }
-                            let listed: List<bool> = [true; usize.wrap(s.sections)]
-                            let p = Proto { chunk: some(r.chunk), listed: some(listed), starts: r.starts, started: true }
-                            s.done.send(Done.Proto(pos, List<Entry>(), ChunkRead.Absent, List<Entry>(), p))
-                            s.waker.wake()
-                            served = true
-                        }
-                    }
-                    if not served and s.recent_proto.contains(key) {
-                        if let ec = s.empty_chunk.copy() {
-                            let listed: List<bool> = [true; usize.wrap(s.sections)]
-                            let p = Proto { chunk: some(ec), listed: some(listed), starts: s.recent_proto[key].copy(), started: true }
-                            s.done.send(Done.Proto(pos, List<Entry>(), ChunkRead.Absent, List<Entry>(), p))
-                            s.waker.wake()
-                            served = true
-                        }
-                    }
-                    if not served {
-                        if s.encoding.contains(key) {
-                            s.held_protos.push((pos, starts))
-                        } else {
-                            s.read_proto(pos, starts)
-                        }
-                    }
-                },
-                Ask.ProtoNow(pos, to) => {
-                    if s.encoding.contains(chunk_key(pos.x, pos.z)) {
-                        s.held_protos_now.push((pos, to))
-                    } else {
-                        s.read_proto_now(pos, to)
-                    }
-                },
-                Ask.Hold(pos) => s.hold(pos),
+                }
+                // Written once the journal has a batch after its game time (CAL-1040).
+                s.writes.need_at_least(key, u64.wrap(whole.last_update) + 1)
+                s.asked_saves += 1
+                let shared_light_out: Shared<LightData>? = match light {
+                    some(l) => some(Shared(l)),
+                    none => none,
+                }
+                s.saves.send(Work.Save(pos, s.asked_saves, whole, shared_light_out))
             }
-        }
+        },
+        Ask.Park(pos, parked) => {
+            if not s.closed {
+                let key = chunk_key(pos.x, pos.z)
+                _ = s.recent.remove(key)
+                _ = s.recent_proto.remove(key)
+                s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
+                s.parking.insert(key)
+                s.asked_saves += 1
+                s.saves.send(Work.Park(pos, s.asked_saves, parked))
+            }
+        },
+        Ask.ParkStarts(pos, structures) => {
+            if not s.closed {
+                let key = chunk_key(pos.x, pos.z)
+                _ = s.recent.remove(key)
+                _ = s.recent_proto.remove(key)
+                s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
+                s.parking.insert(key)
+                s.asked_saves += 1
+                s.saves.send(Work.ParkStarts(pos, s.asked_saves, structures))
+            }
+        },
+        Ask.ParkBiomes(pos, biomes, structures) => {
+            if not s.closed {
+                let key = chunk_key(pos.x, pos.z)
+                _ = s.recent.remove(key)
+                _ = s.recent_proto.remove(key)
+                s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
+                s.parking.insert(key)
+                s.asked_saves += 1
+                s.saves.send(Work.ParkBiomes(pos, s.asked_saves, biomes, structures))
+            }
+        },
+        Ask.Saved(pos, n, bytes) => {
+            let key = chunk_key(pos.x, pos.z)
+            // One older than a save of the chunk written already isn't written over it.
+            let encode_failed = bytes == none
+            if (s.written.get(key) ?? 0) < n {
+                if let b = bytes {
+                    s.write(pos, some(b))
+                    s.written.insert(key, n)
+                }
+            }
+            let left = (s.encoding.get(key) ?? 1) - 1
+            if left == 0 {
+                _ = s.encoding.remove(key)
+                _ = s.written.remove(key)
+                if encode_failed and s.parking.contains(key) and not s.writes.has(key) {
+                    s.gen.send(GenIn.Written(List<i64>(), [key], List<Entry>()))
+                }
+                s.read_held(key)
+            } else {
+                s.encoding.insert(key, left)
+            }
+            if s.encoding.is_empty() and not s.flushes.is_empty() {
+                s.flushed()
+            }
+            if s.close_asked and s.encoding.is_empty() {
+                s.close()
+            }
+        },
+        Ask.Trim => {
+            s.recent.clear()
+            s.recent_order.clear()
+            s.recent_proto.clear()
+            s.recent_proto_order.clear()
+            release_thread_mem()
+        },
+        Ask.Close => {
+            s.recent.clear()
+            s.recent_order.clear()
+            s.recent_proto.clear()
+            s.recent_proto_order.clear()
+            if s.encoding.is_empty() {
+                s.close()
+            } else {
+                s.close_asked = true
+            }
+        },
+        Ask.Flush(to) => {
+            s.flushes.push((to, false))
+            if s.encoding.is_empty() {
+                s.flushed()
+            }
+        },
+        Ask.Sync(to) => {
+            s.flushes.push((to, true))
+            if s.encoding.is_empty() {
+                s.flushed()
+            }
+        },
+        // Gated by a journal from its first batch, one opened again after a hot restart
+        // that failed among them, whose clean let every chunk go (CAL-1054).
+        Ask.Gate => s.writes.gate(s.now_ns()),
+        // What waited for the journal may go, written with the rest that may by the
+        // IO thread's loop (CAL-1750, CAL-1796).
+        Ask.Durable(t) => s.writes.advance(t, s.now_ns()),
+        Ask.Region(region) => {
+            var logged = List<Entry>()
+            var presence = s.storage.presence(region, mut logged)
+            s.overlay_presence(region, mut presence)
+            var lines = List<Entry>()
+            on(logged, io_thread(), mut lines)
+            s.done.send(Done.Region(region, lines, presence))
+            s.waker.wake()
+        },
+        Ask.Chunk(pos) => {
+            let key = chunk_key(pos.x, pos.z)
+            var served = false
+            if s.recent.contains(key) {
+                var r = s.recent[key].copy()
+                if not r.checked_pieces {
+                    var any_p = false
+                    for held in r.rest.structure_index().starts {
+                        if not held.pieces.is_empty() {
+                            any_p = true
+                            break
+                        }
+                    }
+                    r.has_pieces = any_p
+                    r.checked_pieces = true
+                    s.recent.insert(key, r.copy())
+                }
+                if not r.has_pieces {
+                    let light_count = usize.wrap(s.sections) + 2
+                    var sky = List<List<u8>?>()
+                    var block = List<List<u8>?>()
+                    if let sl = r.light {
+                        if s.sky_light {
+                            sky = per_section(sl.value.sky_mask, sl.value.sky, light_count)
+                        } else {
+                            for _ in 0..light_count {
+                                sky.push(none)
+                            }
+                        }
+                        block = per_section(sl.value.block_mask, sl.value.block, light_count)
+                    } else {
+                        for _ in 0..light_count {
+                            sky.push(none)
+                            block.push(none)
+                        }
+                    }
+                    if s.light_states == none {
+                        if let tbl = s.table.copy() {
+                            s.light_states = some(LightStates.with_table(some(tbl)))
+                        }
+                    }
+                    var sources = SkySources.new(s.min_section * 16)
+                    if let ls = s.light_states {
+                        sources.fill_from(r.chunk.value, ls)
+                    }
+                    let listed: List<bool> = [true; usize.wrap(s.sections)]
+                    let sc = SavedChunk { chunk: r.chunk, listed: some(listed), sources: some(sources), sky: sky, block: block, lighted: r.light != none and r.light_on, whole: true, rest: some(r.rest), inhabited: r.inhabited }
+                    s.done.send(Done.Chunk(pos, List<Entry>(), ChunkRead.Absent, List<Entry>(), Loaded.Saved(sc)))
+                    s.waker.wake()
+                    served = true
+                }
+            }
+            if not served {
+                if s.encoding.contains(key) {
+                    s.held.push(pos)
+                } else {
+                    s.read(pos)
+                }
+            }
+        },
+        Ask.Presence(region) => {
+            // What finding it logs isn't logged: the server's own ask of the region's
+            // file logs it.
+            var logged = List<Entry>()
+            let presence = s.storage.presence(region, mut logged)
+            s.gen.send(GenIn.Presence(chunk_key(region.x, region.z), presence))
+        },
+        Ask.Peek(pos) => s.peek(pos),
+        Ask.Whole(pos) => s.whole(pos),
+        Ask.Starts(pos, to) => {
+            if s.encoding.contains(chunk_key(pos.x, pos.z)) {
+                s.held_starts.push((pos, to))
+            } else {
+                var reply = to
+                reply.send(s.scan_starts(pos))
+            }
+        },
+        Ask.Bits(region, to) => {
+            var logged = List<Entry>()
+            var presence = s.storage.presence(region, mut logged)
+            s.overlay_presence(region, mut presence)
+            var reply = to
+            reply.send(presence)
+        },
+        Ask.Proto(pos, starts) => {
+            let key = chunk_key(pos.x, pos.z)
+            var served = false
+            if s.recent.contains(key) {
+                var r = s.recent[key].copy()
+                if not r.checked_pieces {
+                    var any_p = false
+                    for held in r.rest.structure_index().starts {
+                        if not held.pieces.is_empty() {
+                            any_p = true
+                            break
+                        }
+                    }
+                    r.has_pieces = any_p
+                    r.checked_pieces = true
+                    s.recent.insert(key, r.copy())
+                }
+                if not r.has_pieces {
+                    if not r.starts_computed {
+                        r.starts = starts_of(r.rest.unpack().structures)
+                        r.starts_computed = true
+                        s.recent.insert(key, r.copy())
+                    }
+                    let listed: List<bool> = [true; usize.wrap(s.sections)]
+                    let p = Proto { chunk: some(r.chunk), listed: some(listed), starts: r.starts, started: true }
+                    s.done.send(Done.Proto(pos, List<Entry>(), ChunkRead.Absent, List<Entry>(), p))
+                    s.waker.wake()
+                    served = true
+                }
+            }
+            if not served and s.recent_proto.contains(key) {
+                if let ec = s.empty_chunk.copy() {
+                    let listed: List<bool> = [true; usize.wrap(s.sections)]
+                    let p = Proto { chunk: some(ec), listed: some(listed), starts: s.recent_proto[key].copy(), started: true }
+                    s.done.send(Done.Proto(pos, List<Entry>(), ChunkRead.Absent, List<Entry>(), p))
+                    s.waker.wake()
+                    served = true
+                }
+            }
+            if not served {
+                if s.encoding.contains(key) {
+                    s.held_protos.push((pos, starts))
+                } else {
+                    s.read_proto(pos, starts)
+                }
+            }
+        },
+        Ask.ProtoNow(pos, to) => {
+            if s.encoding.contains(chunk_key(pos.x, pos.z)) {
+                s.held_protos_now.push((pos, to))
+            } else {
+                s.read_proto_now(pos, to)
+            }
+        },
+        Ask.Hold(pos) => s.hold(pos),
     }
+    return true
 }
 
 impl IoState {
-    // Holds `bytes` to write at `pos`, unless the files are closed, writing what's held once
-    // there are `WRITE_BATCH`. A chunk already held keeps its place, with the newest bytes, so
-    // it's written once, as `IOWorker.store` keeps one `PendingStore` a chunk (CAL-751).
-    fn write(mut self, pos: ChunkPos, bytes: own List<u8>?) {
+    fn now_ns(self) -> u64 {
+        return unsafe { Instant.now() }.nanos_since(self.began)
+    }
+
+    pub fn drain_asks(mut self, asks: mut Receiver<Ask>) {
+        var drained: usize = 0
+        while drained < 16384 {
+            let next = asks.next() else break
+            if is_read_ask(next) {
+                self.inbox_reads += 1
+            }
+            self.inbox.push_last(next)
+            drained += 1
+        }
+    }
+
+    fn pop_inbox(mut self) -> Ask? {
+        let got = self.inbox.pop_first() else return none
+        if is_read_ask(got) {
+            self.inbox_reads -= 1
+        }
+        return some(got)
+    }
+
+    fn pop_deferred(mut self) -> Ask? {
+        let got = self.deferred.pop_first() else return none
+        if is_read_ask(got) {
+            self.deferred_reads -= 1
+        }
+        return some(got)
+    }
+
+    // Holds `bytes` to write at `pos`, unless the files are closed; the loop top decides when
+    // ready writes go out under one rule (`writes_first_due`, CAL-1750, CAL-1796). A chunk already
+    // held keeps its place, with the newest bytes, so it's written once.
+    pub fn write(mut self, pos: ChunkPos, bytes: own List<u8>?) {
         if self.closed {
             return
         }
@@ -1843,62 +2249,47 @@ impl IoState {
             self.gen.send(GenIn.Written([key], List<i64>(), List<Entry>()))
             return
         }
-        if self.pending.contains(key) {
-            for i in 0..self.writes.len() {
-                if self.writes[i].0.x == pos.x and self.writes[i].0.z == pos.z {
-                    self.writes[i] = (pos, bytes)
-                    return
-                }
-            }
-        }
-        self.pending.insert(key)
-        self.writes.push((pos, bytes))
-        if self.writes.len() >= WRITE_BATCH * 4 {
-            if not self.gated {
-                self.write_ready()
-            } else if self.durable > self.checked_durable {
-                if self.ready_count() >= WRITE_BATCH {
-                    self.write_ready()
-                } else {
-                    self.checked_durable = self.durable
-                }
-            }
-        }
+        _ = self.writes.put(pos, bytes, self.now_ns())
     }
 
-    fn ready_count(self) -> usize {
-        if not self.gated {
-            return self.writes.len()
+    // Whether a read waits for a chunk being encoded: the generator's looks, protos, whole reads
+    // and starts, and the server's reads (CAL-1750).
+    pub fn holding(self) -> bool {
+        return not self.held_peeks.is_empty() or not self.held_protos.is_empty() or not self.held_protos_now.is_empty() or not self.held_wholes.is_empty() or not self.held_starts.is_empty() or not self.held.is_empty()
+    }
+
+    // Whether any read waits on the IO thread, either held for an encode or queued in FIFO order
+    // behind saves (CAL-1750).
+    pub fn read_waiting(self) -> bool {
+        return self.holding() or self.inbox_reads > 0 or self.deferred_reads > 0
+    }
+
+    // Whether what may go is written before the next ask, by `writes_first_due` (CAL-1750,
+    // CAL-1796).
+    pub fn writes_first(self) -> bool {
+        let ready = self.writes.ready_len()
+        if ready == 0 {
+            return false
         }
-        var n: usize = 0
-        for (pos, _) in self.writes {
-            if (self.need.get(chunk_key(pos.x, pos.z)) ?? 0) <= self.durable {
-                n += 1
-            }
-        }
-        return n
+        let gated = self.writes.gated()
+        let waiting = self.read_waiting()
+        let waited: u64? = if gated or waiting { self.writes.waited(self.now_ns()) } else { none }
+        return writes_first_due(gated, waiting, ready, waited, self.writes.ready_bytes())
     }
 
     fn pending_stored(self, pos: ChunkPos) -> ChunkRead? {
-        if not self.pending.contains(chunk_key(pos.x, pos.z)) {
-            return none
+        let place = self.writes.place(chunk_key(pos.x, pos.z)) else return none
+        return match self.writes.list[place].1 {
+            some(bytes) => some(ChunkRead.Stored(pending_read(bytes))),
+            none => some(ChunkRead.Absent),
         }
-        for i in 0..self.writes.len() {
-            if self.writes[i].0.x == pos.x and self.writes[i].0.z == pos.z {
-                return match self.writes[i].1 {
-                    some(bytes) => some(ChunkRead.Stored(Stored { sectors: bytes.copy(), length: i64.wrap(bytes.len()), external: External.None })),
-                    none => some(ChunkRead.Absent),
-                }
-            }
-        }
-        return none
     }
 
     fn overlay_presence(self, region: ChunkPos, presence: mut List<u64>) {
         if self.writes.is_empty() {
             return
         }
-        for (pos, bytes) in self.writes {
+        for (pos, bytes) in self.writes.list {
             if (pos.x >> 5) == region.x and (pos.z >> 5) == region.z {
                 let idx = (pos.x & 31) + ((pos.z & 31) << 5)
                 let word = usize.wrap(idx >> 6)
@@ -1917,17 +2308,7 @@ impl IoState {
     fn hold(mut self, pos: ChunkPos) {
         let key = chunk_key(pos.x, pos.z)
         self.kept.insert(key)
-        if self.pending.contains(key) {
-            var left = List<(ChunkPos, List<u8>?)>()
-            while let w = self.writes.pop() {
-                if w.0.x != pos.x or w.0.z != pos.z {
-                    left.push(w)
-                }
-            }
-            left.reverse()
-            self.writes = left
-            self.pending.remove(key)
-        }
+        self.writes.remove(key, self.now_ns())
     }
 
     // Writes what's held, then, where a flush waiting syncs, forces each region file open to the
@@ -1956,82 +2337,64 @@ impl IoState {
         }
     }
 
-    // Whether any write held may go: any, without the rescue journal; with it, one whose chunk's
-    // batch is on the disk (CAL-1040).
-    fn ready(self) -> bool {
-        if self.writes.is_empty() {
-            return false
-        }
-        if not self.gated {
-            return true
-        }
-        for (pos, _) in self.writes {
-            if (self.need.get(chunk_key(pos.x, pos.z)) ?? 0) <= self.durable {
-                return true
-            }
-        }
-        return false
-    }
-
-    // Writes the writes held that may go, keeping the rest: all, without the rescue journal; with
-    // it, those whose chunk's batch is on the disk, so no chunk on the disk is ahead of the journal,
-    // which puts the chunks back to its last batch with the players (CAL-1040). A read, a flush or
-    // closing writes them all, `write_out`.
+    // Writes the writes held that may go, keeping the rest: all at once without the rescue journal
+    // and with no read waiting (matching main); otherwise one full region at a time starting from
+    // the oldest ready write so newly arrived reads never wait behind a multi-region burst while
+    // keeping two syncs per region file touched (CAL-1040, CAL-1750, CAL-1796). A flush, seal or
+    // close writes everything pending via `write_out`.
     fn write_ready(mut self) {
-        if not self.gated {
+        if not self.writes.gated() and not self.read_waiting() {
             self.write_out()
             return
         }
-        var go = List<(ChunkPos, List<u8>?)>()
-        var wait = List<(ChunkPos, List<u8>?)>()
-        while let w = self.writes.pop() {
-            if (self.need.get(chunk_key(w.0.x, w.0.z)) ?? 0) <= self.durable {
-                go.push(w)
-            } else {
-                wait.push(w)
-            }
+        let overdue = match self.writes.waited(self.now_ns()) {
+            some(w) => w >= WRITE_WAIT_NS,
+            none => false,
         }
-        go.reverse()
-        wait.reverse()
-        if go.is_empty() {
-            self.writes = wait
-            return
+        var batch = self.writes.take_ready_region(not overdue)
+        if not batch.is_empty() {
+            self.flush_batch(mut batch)
         }
-        self.writes = go
-        self.write_out()
-        for (pos, _) in wait {
-            self.pending.insert(chunk_key(pos.x, pos.z))
-        }
-        self.writes = wait
     }
 
     fn write_out(mut self) {
+        var batch = self.writes.take_all()
+        if not batch.is_empty() {
+            self.flush_batch(mut batch)
+        }
+    }
+
+    fn flush_batch(mut self, batch: mut List<(ChunkPos, List<u8>?)>) {
         // What's parked and not being saved again is on the disk after this (CAL-114).
-        for (pos, _) in self.writes {
+        for (pos, _) in batch {
             let key = chunk_key(pos.x, pos.z)
             if not self.encoding.contains(key) {
                 self.parking.remove(key)
             }
         }
-        for (pos, _) in self.writes {
-            _ = self.need.remove(chunk_key(pos.x, pos.z))
+        write_out(mut self.storage, mut batch, mut self.gen, self.report)
+    }
+
+    fn read_starts_tag(mut self, pos: ChunkPos, logged: mut List<Entry>) -> Tag? ! ReadError {
+        if let mem = self.pending_stored(pos) {
+            return match mem {
+                ChunkRead.Stored(stored) => try unpack_root(pos, stored, mut logged),
+                _ => none,
+            }
         }
-        write_out(mut self.storage, mut self.writes, mut self.gen, self.report)
-        self.pending.clear()
+        return try self.storage.read(pos, mut logged)
     }
 
     // What's saved of the chunk at `pos`'s starts, read here for the server's thread or a worker's
-    // search as `IOWorker.scanChunk` scans it for `StructureCheck` (CAL-451, CAL-1190), once what's
-    // held to write is, if it's among it: the fields `CollectFields` collects, `collected`. A chunk
-    // whose root isn't a compound has none, as `CollectFields` halts at it. A read that fails
-    // logs `Failed to bulk scan chunk` here and `Failed to read chunk` on the thread that asked.
+    // search as `IOWorker.scanChunk` scans it for `StructureCheck` (CAL-451, CAL-1190), from the
+    // held bytes in memory when it's among what's held to write, else from disk: the fields
+    // `CollectFields` collects, `collected`. A chunk whose root isn't a compound has none, as
+    // `CollectFields` halts at it. A read that fails logs `Failed to bulk scan chunk` here and
+    // `Failed to read chunk` on the thread that asked.
     fn scan_starts(mut self, pos: ChunkPos) -> Scanned {
-        if self.pending.contains(chunk_key(pos.x, pos.z)) {
-            self.write_out()
-        }
         var logged = List<Entry>()
         var out = Scanned {}
-        match self.storage.read(pos, mut logged) {
+        match self.read_starts_tag(pos, mut logged) {
             ok(some(t)) => {
                 out.stored = true
                 if let Tag.Compound(root) = t {
@@ -2116,7 +2479,7 @@ impl IoState {
                 }
                 return
             }
-        } else if self.pending.contains(key) or self.encoding.contains(key) {
+        } else if self.writes.has(key) or self.encoding.contains(key) {
             self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Full, none, none, none, none))
             return
         }
@@ -2300,7 +2663,12 @@ impl IoState {
                 var reply = to
                 reply.send([0xFFFFFFFFFFFFFFFFu64; 16])
             },
-            other => self.deferred.push_last(other),
+            other => {
+                if is_read_ask(other) {
+                    self.deferred_reads += 1
+                }
+                self.deferred.push_last(other)
+            },
         }
     }
 
@@ -2319,6 +2687,66 @@ impl IoState {
         self.close_asked = false
         self.done.send(Done.Closed(lines))
         self.waker.wake()
+    }
+}
+
+/// Read-only view over the IO thread's generator replies (`test.held_writes`); stays in
+/// `server.chunk_jobs` because `GenIn` is module-private.
+pub struct IoGenReader {
+    rx: Receiver<GenIn>
+}
+
+impl IoGenReader {
+    pub fn next_event(mut self) -> String? {
+        let ev = self.rx.next() else return none
+        return match ev {
+            GenIn.Peeked(x, z, saved, _, _, _, _) => match saved {
+                Saved.Full => some("peek_full:{x},{z}"),
+                Saved.Nothing => some("peek_nothing:{x},{z}"),
+                _ => some("peek_other:{x},{z}"),
+            },
+            GenIn.Written(keys, failed, _) => if failed.is_empty() {
+                some("written:{keys.len()}")
+            } else {
+                some("written:{keys.len()}:failed:{failed.len()}")
+            },
+            _ => some(String("other")),
+        }
+    }
+
+    pub fn next_written(mut self) -> (List<i64>, List<i64>)? {
+        let ev = self.rx.next() else return none
+        return match ev {
+            GenIn.Written(keys, failed, _) => some((keys, failed)),
+            _ => none,
+        }
+    }
+}
+
+/// Builds an unstarted `IoState` and its channels against caller-supplied `store` and `waker`
+/// (`test.held_writes`); stays in `server.chunk_jobs` because `IoState`'s fields and `GenIn` are
+/// module-private.
+pub fn open_io_state(storage: own RecordStore, waker: Waker) -> (IoState, Receiver<Ask>, Sender<Ask>, Receiver<Work>, Receiver<Work>, Receiver<Done>, IoGenReader) {
+    let asks = Receiver<Ask>()
+    let to_asks = asks.sender()
+    let work = Receiver<Work>()
+    let saves = Receiver<Work>()
+    let done = Receiver<Done>()
+    let gen = Receiver<GenIn>()
+    let state = IoState { storage: storage, report: none, work: work.sender(), saves: saves.sender(), done: done.sender(), gen: gen.sender(), waker: waker, began: unsafe { Instant.now() } }
+    return (state, asks, to_asks, work, saves, done, IoGenReader { rx: gen })
+}
+
+/// What a read of a chunk held to write finds: the bytes held, as its region file would hold them
+/// once they're written, as `IOWorker` reads a chunk's pending write (D258).
+pub fn pending_read(bytes: List<u8>) -> Stored {
+    return Stored { sectors: bytes.copy(), length: i64.wrap(bytes.len()), external: External.None }
+}
+
+fn byte_count(bytes: List<u8>?) -> usize {
+    return match bytes {
+        some(b) => b.len(),
+        none => 0,
     }
 }
 
@@ -3184,6 +3612,7 @@ enum GenIn {
     Make(GenWork)
     PauseTerrain(Sender<bool>)
     ResumeTerrain
+    PeekLines(Sender<List<Entry>>)
     Drop(ChunkPos)
     Locate(LocateAsk)
     /// A map's claim of the start of a structure, by its ID, in the chunk x, z (CAL-449).
@@ -3866,7 +4295,7 @@ impl GenState {
 
 fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
-        GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_) | GenIn.RefsSaved(_) | GenIn.InitOnly(_, _) => false,
+        GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_) | GenIn.RefsSaved(_) | GenIn.InitOnly(_, _) | GenIn.PeekLines(_) => false,
         _ => true,
     }
 }
@@ -3965,7 +4394,7 @@ impl GenOut {
     // Takes in what came to the generator's thread: all but a note of what was written is work.
     fn take_in(mut self, s: mut GenState, m: own GenIn) {
         let work = match m {
-            GenIn.Written(_, _, _) | GenIn.Time(_) => false,
+            GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) => false,
             _ => true,
         }
         if work {
@@ -3973,7 +4402,7 @@ impl GenOut {
         }
         // What its jobs and looks bring back isn't asked of it (CAL-1751).
         let asked = match m {
-            GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
+            GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
             _ => true,
         }
         if asked {
@@ -4279,6 +4708,10 @@ impl GenOut {
                 self.terrain_fence(mut s)
             },
             GenIn.ResumeTerrain => s.paused = false,
+            GenIn.PeekLines(to) => {
+                var reply = to
+                reply.send(s.lines.copy())
+            },
             GenIn.Free => {
                 s.tasks_out -= 1
                 if s.live_terrain { self.terrain_fence(mut s) }
@@ -6133,6 +6566,19 @@ impl ChunkJobs {
         var reply = Receiver<bool>()
         self.to_asks.send(Ask.Flush(reply.sender()))
         _ = reply.wait()
+    }
+
+    /// Returns a copy of the generator's pending log lines without disturbing idle state.
+    pub fn gen_lines(mut self) -> List<Entry> {
+        if self.storage != none {
+            return List<Entry>()
+        }
+        let held = self.to_gen.take() else return List<Entry>()
+        var g = held
+        var reply = Receiver<List<Entry>>()
+        g.send(GenIn.PeekLines(reply.sender()))
+        self.to_gen = some(g)
+        return unsafe { reply.wait_for(5000000000) } ?? List<Entry>()
     }
 
     /// Has the IO thread, started now if it hasn't, write no chunk ahead of the rescue journal, and

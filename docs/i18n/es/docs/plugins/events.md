@@ -50,6 +50,8 @@ El plugin solicita la capacidad `events` en `plugin.toml`, que se concede al sol
 
 `@on` recibe una prioridad: `Priority.Early`, `Priority.Normal` (la predeterminada), `Priority.Late` o `Priority.Observe`. Los manejadores se ejecutan en ese orden; dentro de una misma prioridad, los plugins se ejecutan en orden de dependencias y después por ID. Un evento cancelado sigue pasando a los manejadores posteriores, que pueden anular la cancelación. Los manejadores `Observe` ven el resultado y no pueden cambiarlo.
 
+Lo que hace un manejador, como un teletransporte o un cambio de inventario, queda confirmado cuando retorna, aunque un manejador posterior cancele el evento. Un plugin que solo debe actuar sobre lo que de verdad ocurrió lo hace en un manejador `Observe`, que ve el resultado.
+
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx}
 import calcite.attrs.{Priority, on, plugin}
@@ -79,9 +81,9 @@ Los atributos hacen estas llamadas; un plugin sin el SDK las hace por su cuenta.
 | Llamada | Devuelve | Falla con |
 | --- | --- | --- |
 | `event_subscribe` | Suscribe a un evento con una prioridad, al cargar. `@on` la llama. | `conflict` para una segunda suscripción con la misma prioridad, `wrong_phase` después de la carga. |
-| `event_cancel` | Cancela el evento actual o anula su cancelación. | `denied` en un manejador `Observe`, `wrong_phase` fuera de un manejador de eventos. |
+| `event_cancel` | Cancela el evento actual o anula su cancelación. | `denied` en un manejador `Observe` o donde el evento no se puede cancelar, `wrong_phase` fuera de un manejador de eventos. |
 | `event_cancelled` | Si el evento actual está cancelado hasta el momento. | `wrong_phase` fuera de un manejador de eventos. |
-| `event_set_field` | Cambia uno de los campos modificables del evento actual, como NBT. Con bytes vacíos se omite un campo opcional. | `not_found` para un campo que el evento no tiene, `denied` para uno que no es modificable o en un manejador `Observe`, `bad_argument` para un valor de tipo incorrecto. |
+| `event_set_field` | Cambia uno de los campos modificables del evento actual, como NBT. Con bytes vacíos se omite un campo opcional. | `not_found` para un campo que el evento no tiene, `denied` para uno que no es modificable o que ya no se puede cambiar, o en un manejador `Observe`, `bad_argument` para un valor de tipo incorrecto. |
 | `event_define` | Define un evento propio del plugin, al cargar, a partir de una struct `@event`. | |
 | `event_fire` | Dispara uno de los eventos del plugin y ejecuta sus suscriptores en este ámbito. | |
 
@@ -133,6 +135,8 @@ Un mensaje de chat se puede cancelar o enmascarar, pero nunca cambiar, para que 
 | `"container_close"` | no | `player`, `inventory` |
 | `"craft_item"` | sí | `player`, `recipe`, `result`* |
 
+Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos que provoca ejecutan algo que el servidor no puede deshacer, como un comando de un plugin o un cambio en otro jugador: para entonces el bloque ya no está y la recompensa se ha ejecutado, así que `Event.cancel` devuelve `denied`. Sus `drops` y `xp` aún se pueden cambiar, salvo un tipo del que ya ha aparecido algo, como el contenido de un cofre o la XP de un horno.
+
 ### Entidades {#entities}
 
 | Evento | Cancelable | Campos |
@@ -176,4 +180,4 @@ Un mensaje de chat se puede cancelar o enmascarar, pero nunca cambiar, para que 
 
 `"tick_start"` y `"tick_end"` están definidos para cada región y para la instancia global. Los demás se ejecutan en la instancia global.
 
-Se disparan hoy: `"player_join"`, `"player_move_block"`, `"player_quit"`, `"tick_start"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
+Se disparan hoy: `"block_break"`, `"player_join"`, `"player_move_block"`, `"player_quit"`, `"tick_start"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
