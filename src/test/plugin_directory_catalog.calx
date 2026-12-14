@@ -14,7 +14,8 @@ import plugin.directory_store.{CiSource, DirectoryStore, ReleasePin, Staged, Sto
 import server.i18n.{Locale}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir}
 import std.json.{Json}
-import test.support.directory_uploads.{DIRECTORY, NOW, ROOT_ID, account, admin, ci_run, inspected, key, key_list, loaded, online, port_upload, refusal, root, stage_from, staged, upload}
+import std.sqlite.{Database, Value}
+import test.support.directory_uploads.{DIRECTORY, NOW, ROOT_ID, account, admin, ci_run, inspected, key, key_list, loaded, native_upload, online, port_upload, refusal, root, stage_from, staged, upload}
 
 // How long the online keys in these tests sign for.
 const MONTH: i64 = 2592000
@@ -257,10 +258,47 @@ fn signing_times() {
     remove_dir_all(dir)!
 }
 
+// The store signs an entry only when no build's badge in it is stronger than the one inspection
+// gives the staged bytes, whatever the catalog's draft says (CAL-1837).
+fn stronger_badges() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
+    let signer = loaded(keys, 7, "online-1", list, NOW)
+    let store = DirectoryStore.open("{dir}/store")!
+    let plain = staged(store, native_upload("sample", "1.0.0", "as inspected"), alice())
+    check(approve(store, plain) and store.publish(plain.sha256, signer, NOW)!, "publish a Trusted Native build")
+    let history = store.listing("sample")!
+    check(history.len() == 1 and history[0].entry.pointer(String("/targets/linux-x64")) == some(Json.Str(String("Trusted Native"))), "its badge as inspected")
+
+    let raised = staged(store, native_upload("sample", "1.0.1", "raised"), alice())
+    check(approve(store, raised), "approve")
+    // A WASM build is WASM Sandboxed and nothing else, even a weaker badge.
+    let lowered = staged(store, upload("other", "1.0.0", "lowered"), alice())
+    check(approve(store, lowered), "approve the WASM build")
+    let catalog = Database.open("{dir}/store/catalog.sqlite")!
+    _ = catalog.execute("UPDATE reviews SET draft=replace(draft,'Trusted Native','Safe Native Calx') WHERE sha256=?", [Value.Text(raised.sha256.copy())])!
+    _ = catalog.execute("UPDATE reviews SET draft=replace(draft,'WASM Sandboxed','Trusted Native') WHERE sha256=?", [Value.Text(lowered.sha256.copy())])!
+    catalog.close()!
+    match store.publish(raised.sha256, signer, NOW + 1) {
+        err(StoreError.InvalidRecord) => {},
+        _ => panic("published a draft that raised a build's badge"),
+    }
+    match store.publish(lowered.sha256, signer, NOW + 1) {
+        err(StoreError.InvalidRecord) => {},
+        _ => panic("published a WASM build badged Trusted Native"),
+    }
+    check(store.listing("sample")!.len() == 1 and store.listing("other")!.len() == 0, "only the first release is published")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
     ci_uploads()
     queue()
     signing()
     signing_times()
+    stronger_badges()
     println("ok")
 }
