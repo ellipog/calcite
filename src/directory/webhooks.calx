@@ -1,0 +1,716 @@
+/// Webhooks the directory's admins set (CAL-1955): HTTPS destinations that are sent the
+/// directory's project, release and review events, in `webhooks.sqlite` beside the store's
+/// catalog.
+///
+/// Each event is kept once, as the JSON body every destination gets: `{"id", "type", "created",
+/// "data"}`, with a random event ID a receiver drops repeats by. Each attempt is signed with the
+/// destination's own secret: `Calcite-Webhook-Signature` is `v1=` and the lowercase hex of the
+/// HMAC-SHA256, keyed with the secret's text, of `{id}.{timestamp}.{body}`, where the timestamp
+/// is `Calcite-Webhook-Timestamp`, the attempt's time in Unix seconds. The secret is shown once,
+/// when the webhook is saved or its secret rotated, and is kept here only to sign with.
+///
+/// A delivery is tried at once, then after 1 minute, 5 minutes, 30 minutes, 2 hours and 6 hours:
+/// six attempts. Any 2xx answer delivers it. After the last attempt it waits for an admin's
+/// Retry, which makes one more. Taking an attempt moves its next try past the attempt's timeout,
+/// so one the service stopped during is tried again, not lost. A paused webhook's deliveries wait
+/// until it's resumed; deleting it drops them. An answer is never an approval of anything: the
+/// directory reads only its status.
+///
+/// Destinations are checked twice. Saving refuses anything but an `https://` URL whose host is
+/// a public name or a public address, and the sender refuses a loopback, private or link-local
+/// address when it connects, whatever the name resolved to.
+module directory.webhooks
+
+import plugin.directory_canonical.{canonical}
+import plugin.directory_handover.{Owner}
+import plugin.directory_listing.{text_problem}
+import plugin.directory_review.{Review}
+import server.i18n.{Locale, directory_webhook_events, directory_webhook_name, directory_webhook_too_many, directory_webhook_url}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
+import std.env.{os}
+import std.fs
+import std.hash.{hmac_sha256}
+import std.json.{Json}
+import std.net.{Ip}
+import std.sqlite.{Database, SqliteError, Value}
+import std.url.{Url}
+
+/// The most webhooks the directory keeps.
+pub const HOOKS_MAX: usize = 20
+/// The longest webhook name, in characters.
+pub const NAME_MAX: usize = 80
+/// The longest destination URL, in bytes.
+pub const URL_MAX: usize = 2048
+/// How many times a delivery is tried before it waits for an admin's Retry.
+pub const ATTEMPTS_MAX: i64 = 6
+/// How long one attempt may take, in milliseconds, and how long its connection may take.
+pub const SEND_TIMEOUT_MS: u32 = 10000
+pub const CONNECT_TIMEOUT_MS: u32 = 5000
+/// The most of a destination's answer that's read, in bytes. Only its status is used.
+pub const ANSWER_MAX: usize = 65536
+/// How long events and finished deliveries are kept, in seconds: 30 days.
+pub const KEPT_SECONDS: i64 = 2592000
+/// The most events, or deliveries, one list gives.
+pub const LIST_MAX: usize = 200
+
+// How far an attempt that's been taken moves its next try, in seconds: past its timeout.
+const LEASE_SECONDS: i64 = 60
+
+/// What happened in the directory that a webhook is sent.
+pub enum EventKind {
+    /// A plugin ID's first approval, which made its owner.
+    ProjectCreated
+    /// A plugin ID changed hands, or one of its releases was revoked.
+    ProjectUpdated
+    /// A plugin ID's first release was published.
+    ReleaseCreated
+    /// A later release of a plugin ID was published.
+    ReleaseUpdated
+    /// An upload was staged, waiting for an admin.
+    ReviewRequested
+    ReviewApproved
+    ReviewRejected
+}
+
+/// Every event kind, in the order the admin pages list them.
+pub fn event_kinds() -> List<EventKind> {
+    return [EventKind.ProjectCreated, EventKind.ProjectUpdated, EventKind.ReleaseCreated, EventKind.ReleaseUpdated,
+        EventKind.ReviewRequested, EventKind.ReviewApproved, EventKind.ReviewRejected].to_list()
+}
+
+impl EventKind {
+    /// Its name in an event's `type`.
+    pub fn name(self) -> str {
+        return match self {
+            EventKind.ProjectCreated => "project.created",
+            EventKind.ProjectUpdated => "project.updated",
+            EventKind.ReleaseCreated => "release.created",
+            EventKind.ReleaseUpdated => "release.updated",
+            EventKind.ReviewRequested => "review.requested",
+            EventKind.ReviewApproved => "review.approved",
+            EventKind.ReviewRejected => "review.rejected",
+        }
+    }
+
+    /// The kind `name` names, or none.
+    pub fn named(name: String) -> EventKind? {
+        for k in event_kinds() {
+            if name == k.name() {
+                return some(k)
+            }
+        }
+        return none
+    }
+}
+
+/// A webhook, without its secret.
+pub struct Hook {
+    pub id: i64
+    pub name: String
+    pub url: String
+    /// The kinds of event it's sent, in `event_kinds` order.
+    pub events: List<EventKind>
+    pub paused: bool
+    pub created_at: i64
+}
+
+/// An event as it was sent.
+pub struct Event {
+    pub id: String
+    pub kind: EventKind
+    pub created: i64
+    /// The body every destination was sent.
+    pub body: String
+}
+
+/// How one event's delivery to one webhook stands.
+pub struct Delivery {
+    pub hook: i64
+    pub hook_name: String
+    pub event: String
+    pub kind: EventKind
+    pub attempts: i64
+    /// The status of the last answer, 0 when the last attempt got none, or none before any.
+    pub status: i64?
+    /// When it's tried next, or none: delivered, or waiting for a Retry.
+    pub due: i64?
+    pub last_at: i64?
+}
+
+impl Delivery {
+    /// Whether an admin may retry it: it isn't delivered and isn't due.
+    pub fn retryable(self) -> bool {
+        let delivered = if let s = self.status { s >= 200 and s < 300 } else { false }
+        return self.due == none and not delivered and self.attempts > 0
+    }
+}
+
+/// One attempt to send, as `take_due` gives it: what the sender posts, and where.
+pub struct Attempt {
+    pub hook: i64
+    pub event: String
+    pub url: String
+    pub body: String
+    /// The attempt's time, in Unix seconds, and its signature header's value.
+    pub timestamp: i64
+    pub signature: String
+}
+
+impl Attempt {
+    /// The headers it's sent with, besides the ones the HTTP client adds.
+    pub fn headers(self) -> List<(String, String)> {
+        return [
+            (String("Content-Type"), String("application/json")),
+            (String("User-Agent"), String("Calcite directory webhooks")),
+            (String("Calcite-Webhook-Id"), self.event.copy()),
+            (String("Calcite-Webhook-Timestamp"), "{self.timestamp}"),
+            (String("Calcite-Webhook-Signature"), self.signature.copy()),
+        ].to_list()
+    }
+}
+
+/// Why a webhook wasn't saved.
+pub enum HookProblem {
+    Name
+    Url
+    Events
+    TooMany
+}
+
+impl HookProblem {
+    /// What's wrong, in `loc`'s language.
+    pub fn describe(self, loc: Locale) -> String {
+        return match self {
+            HookProblem.Name => directory_webhook_name(loc, NAME_MAX),
+            HookProblem.Url => directory_webhook_url(loc, URL_MAX),
+            HookProblem.Events => directory_webhook_events(loc),
+            HookProblem.TooMany => directory_webhook_too_many(loc, HOOKS_MAX),
+        }
+    }
+}
+
+/// What came of saving a webhook.
+pub enum Saved {
+    /// It's saved: the webhook, and its secret, which isn't given again.
+    Added(Hook, String)
+    Refused(HookProblem)
+}
+
+/// `secret`'s signature of the event `id`'s `body` at `timestamp`, as `Calcite-Webhook-Signature`
+/// gives it.
+pub fn signature(secret: String, id: String, timestamp: i64, body: String) -> String {
+    return "v1={hex(hmac_sha256(secret.to_bytes(), "{id}.{timestamp}.{body}".to_bytes()))}"
+}
+
+// A new secret: 32 random bytes, as 64 lowercase hex digits.
+fn new_secret() -> String {
+    return hex(random_bytes(32))
+}
+
+// A new event ID.
+fn new_event_id() -> String {
+    return "evt_{hex(random_bytes(16))}"
+}
+
+/// Whether `name` can name a webhook: text with a character that isn't a space, at most
+/// `NAME_MAX` characters, and none that's hidden.
+pub fn name_ok(name: String) -> bool {
+    if text_problem(name.copy()) != none {
+        return false
+    }
+    var n: usize = 0
+    for _ in name.runes() {
+        n += 1
+    }
+    return n <= NAME_MAX
+}
+
+/// Whether `url` can be a destination: an `https://` URL of at most `URL_MAX` bytes of printable
+/// ASCII, with no user name, password or fragment, whose host is a public address or a name a
+/// public address can have. A name for this machine or the local network, such as `localhost`,
+/// `printer.local` or `router`, is refused, and so is one whose last label isn't from a letter,
+/// as an IPv4 address written in another form is. The sender checks the address it connects to
+/// again.
+pub fn url_ok(url: String) -> bool {
+    let b = url.to_bytes()
+    if b.len() > URL_MAX {
+        return false
+    }
+    for c in b {
+        if c <= 0x20u8 or c >= 0x7Fu8 or c == 0x5Cu8 {
+            return false
+        }
+    }
+    let u = match Url.parse(url.copy()) {
+        ok(parsed) => parsed,
+        err(_) => return false,
+    }
+    if u.scheme != "https" or u.user != none or u.password != none or u.fragment != none {
+        return false
+    }
+    let host = u.host else return false
+    if let ip = Ip.parse(host.copy()) {
+        return public_ip(ip)
+    }
+    return public_name(host)
+}
+
+// Whether `host`, a name, can be one on the public internet.
+fn public_name(host: String) -> bool {
+    var name = host.to_lower_root()
+    if name.ends_with(".") {
+        name = name[..name.len() - 1].copy()
+    }
+    if name.is_empty() or name.len() > 253 {
+        return false
+    }
+    for c in name.to_bytes() {
+        let allowed = (c >= 0x61u8 and c <= 0x7Au8) or (c >= 0x30u8 and c <= 0x39u8) or c == 0x2Du8 or c == 0x2Eu8
+        if not allowed {
+            return false
+        }
+    }
+    let labels = name.split(".")
+    if labels.len() < 2 {
+        return false
+    }
+    for l in labels {
+        if l.is_empty() or l.len() > 63 or l.starts_with("-") or l.ends_with("-") {
+            return false
+        }
+    }
+    let last = labels[labels.len() - 1].copy()
+    let first = last.to_bytes()[0]
+    if first < 0x61u8 or first > 0x7Au8 {
+        return false
+    }
+    for local in ["localhost", "local", "internal", "intranet", "lan", "home", "corp", "private", "test", "invalid", "example", "onion"] {
+        if last == local {
+            return false
+        }
+    }
+    return not name.ends_with(".home.arpa")
+}
+
+/// Whether `ip` is an address on the public internet: not unspecified, loopback, private,
+/// shared (CGNAT), link-local, multicast, reserved, documentation or benchmarking, and not an
+/// IPv6 form of one (IPv4-mapped, NAT64 or 6to4).
+pub fn public_ip(ip: Ip) -> bool {
+    return match ip {
+        Ip.V4(b) => public_v4(b[0], b[1], b[2]),
+        Ip.V6(b, _) => public_v6(b),
+    }
+}
+
+// Whether the IPv4 address `a.b.c.x` is public, whatever `x` is.
+fn public_v4(a: u8, b: u8, c: u8) -> bool {
+    if a == 0 or a == 10 or a == 127 or a >= 224 {
+        return false
+    }
+    if a == 100 and (b & 0xC0u8) == 64 {
+        return false
+    }
+    if a == 169 and b == 254 {
+        return false
+    }
+    if a == 172 and (b & 0xF0u8) == 16 {
+        return false
+    }
+    if a == 192 and b == 168 {
+        return false
+    }
+    if a == 192 and b == 0 and (c == 0 or c == 2) {
+        return false
+    }
+    if a == 192 and b == 88 and c == 99 {
+        return false
+    }
+    if a == 198 and (b == 18 or b == 19) {
+        return false
+    }
+    if a == 198 and b == 51 and c == 100 {
+        return false
+    }
+    return not (a == 203 and b == 0 and c == 113)
+}
+
+fn public_v6(b: [u8; 16]) -> bool {
+    var zeros_to_10 = true
+    for i in 0usize..10 {
+        zeros_to_10 = zeros_to_10 and b[i] == 0
+    }
+    // ::, ::1, IPv4-compatible and IPv4-mapped (::ffff:a.b.c.d).
+    if zeros_to_10 and ((b[10] == 0 and b[11] == 0) or (b[10] == 0xFFu8 and b[11] == 0xFFu8)) {
+        return false
+    }
+    // NAT64 (64:ff9b::/96 and 64:ff9b:1::/48), which reaches IPv4 addresses.
+    if b[0] == 0 and b[1] == 0x64u8 and b[2] == 0xFFu8 and b[3] == 0x9Bu8 {
+        return false
+    }
+    // 6to4 (2002::/16), Teredo (2001::/32), documentation (2001:db8::/32 and 3fff::/20) and
+    // benchmarking (2001:2::/48).
+    if b[0] == 0x20u8 and b[1] == 0x02u8 {
+        return false
+    }
+    if b[0] == 0x20u8 and b[1] == 0x01u8 and ((b[2] == 0 and b[3] == 0) or (b[2] == 0x0Du8 and b[3] == 0xB8u8) or (b[2] == 0 and b[3] == 0x02u8 and b[4] == 0 and b[5] == 0)) {
+        return false
+    }
+    if b[0] == 0x3Fu8 and (b[1] & 0xF0u8) == 0xF0u8 {
+        return false
+    }
+    // Discard-only (100::/64).
+    if b[0] == 0x01u8 and b[1] == 0 and b[2] == 0 and b[3] == 0 and b[4] == 0 and b[5] == 0 and b[6] == 0 and b[7] == 0 {
+        return false
+    }
+    // Unique local (fc00::/7), link-local and site-local (fe80::/9 and fec0::/10), multicast.
+    if (b[0] & 0xFEu8) == 0xFCu8 or b[0] == 0xFFu8 or (b[0] == 0xFEu8 and (b[1] & 0x80u8) == 0x80u8) {
+        return false
+    }
+    // Only global unicast (2000::/3) is public.
+    return (b[0] & 0xE0u8) == 0x20u8
+}
+
+/// The webhooks' database.
+pub struct WebhookDb {
+    db: Database
+}
+
+impl WebhookDb {
+    /// The database at `path`, made if nothing is there. Outside Windows it's made readable by
+    /// its owner only, as it holds the webhooks' secrets, and a symlink isn't followed to it.
+    pub fn open(path: String) -> WebhookDb ! SqliteError {
+        let windows = os() == "windows"
+        let missing = match fs.kind(path.copy()) {
+            ok(found) => found == none,
+            err(_) => false,
+        }
+        if not windows and missing {
+            // Another opener may make it first, and then it's as they made it.
+            if let ok(f) = fs.create_new(path.copy(), 0o600) {
+                if let err(_) = f.close() {}
+            }
+        }
+        let db = try Database.open(path, not windows)
+        if let err(e) = db.execute_script(#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = FULL;
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS hooks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                secret TEXT NOT NULL,
+                events TEXT NOT NULL,
+                paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0, 1)),
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id TEXT PRIMARY KEY NOT NULL,
+                kind TEXT NOT NULL,
+                created INTEGER NOT NULL,
+                body TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS events_by_time ON events (created);
+            CREATE TABLE IF NOT EXISTS deliveries (
+                hook INTEGER NOT NULL REFERENCES hooks (id) ON DELETE CASCADE,
+                event TEXT NOT NULL REFERENCES events (id) ON DELETE CASCADE,
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+                status INTEGER,
+                due INTEGER,
+                last_at INTEGER,
+                PRIMARY KEY (hook, event)
+            );
+            CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries (due) WHERE due IS NOT NULL;
+            "#) {
+            if let err(_) = db.close() {}
+            fail e
+        }
+        return WebhookDb { db: db }
+    }
+
+    /// Closes it.
+    pub fn close(own self) ! SqliteError {
+        try self.db.close()
+    }
+
+    /// Saves a webhook named `name` that's sent `events` at `url`, at `now`, or says why not.
+    /// The caller checked an admin asked.
+    pub fn add(self, name: String, url: String, events: List<EventKind>, now: i64) -> Saved ! SqliteError {
+        if not name_ok(name.copy()) {
+            return Saved.Refused(HookProblem.Name)
+        }
+        if not url_ok(url.copy()) {
+            return Saved.Refused(HookProblem.Url)
+        }
+        let kinds = events_text(events) else return Saved.Refused(HookProblem.Events)
+        let count = try self.db.query("SELECT count(*) FROM hooks")
+        if (count[0][0].as_int() ?? 0) >= i64.wrap(u64(HOOKS_MAX)) {
+            return Saved.Refused(HookProblem.TooMany)
+        }
+        let secret = new_secret()
+        _ = try self.db.execute("INSERT INTO hooks (name, url, secret, events, created_at) VALUES (?, ?, ?, ?, ?)",
+            [Value.Text(name.copy()), Value.Text(url.copy()), Value.Text(secret.copy()), Value.Text(kinds), Value.Int(now)])
+        let hook = try self.hook(self.db.last_insert_id()) else fail SqliteError { code: 1, message: String("the webhook wasn't saved") }
+        return Saved.Added(hook, secret)
+    }
+
+    /// The webhook `id`, or none.
+    pub fn hook(self, id: i64) -> Hook? ! SqliteError {
+        let row = try self.db.query_one("SELECT id, name, url, events, paused, created_at FROM hooks WHERE id = ?", [Value.Int(id)]) else return none
+        return hook_at(row)
+    }
+
+    /// Every webhook, oldest first.
+    pub fn hooks(self) -> List<Hook> ! SqliteError {
+        var out: List<Hook> = []
+        for row in try self.db.query("SELECT id, name, url, events, paused, created_at FROM hooks ORDER BY id") {
+            if let h = hook_at(row) {
+                out.push(h)
+            }
+        }
+        return out
+    }
+
+    /// Pauses or resumes the webhook `id`. False when there's no such webhook.
+    pub fn set_paused(self, id: i64, paused: bool) -> bool ! SqliteError {
+        let changed = try self.db.execute("UPDATE hooks SET paused = ? WHERE id = ?", [Value.Int(if paused { 1 } else { 0 }), Value.Int(id)])
+        return changed == 1
+    }
+
+    /// Deletes the webhook `id` and its deliveries, sent or not. False when there's no such
+    /// webhook.
+    pub fn delete(self, id: i64) -> bool ! SqliteError {
+        let changed = try self.db.execute("DELETE FROM hooks WHERE id = ?", [Value.Int(id)])
+        return changed == 1
+    }
+
+    /// Gives the webhook `id` a new secret, which signs every attempt from now on, and gives it
+    /// once; none when there's no such webhook.
+    pub fn rotate(self, id: i64) -> String? ! SqliteError {
+        let secret = new_secret()
+        let changed = try self.db.execute("UPDATE hooks SET secret = ? WHERE id = ?", [Value.Text(secret.copy()), Value.Int(id)])
+        if changed != 1 {
+            return none
+        }
+        return some(secret)
+    }
+
+    /// Keeps an event of `kind` with `data` at `now`, and queues it for each webhook that's sent
+    /// that kind, paused or not. Gives the event's ID.
+    pub fn emit(self, kind: EventKind, data: Json, now: i64) -> String ! SqliteError {
+        let id = new_event_id()
+        var m = LinkedMap<String, Json>()
+        m.insert(String("id"), Json.Str(id.copy()))
+        m.insert(String("type"), Json.Str(String(kind.name())))
+        m.insert(String("created"), Json.Int(now))
+        m.insert(String("data"), data.copy())
+        let body = match canonical(Json.Object(m)) {
+            ok(t) => t,
+            err(e) => fail SqliteError { code: 1, message: "the event's body: {e}" },
+        }
+        try self.db.begin()
+        if let err(e) = self.queue(id.copy(), kind, body, now) {
+            if let err(_) = self.db.rollback() {}
+            fail e
+        }
+        try self.db.commit()
+        return id
+    }
+
+    fn queue(self, id: String, kind: EventKind, body: String, now: i64) ! SqliteError {
+        _ = try self.db.execute("INSERT INTO events (id, kind, created, body) VALUES (?, ?, ?, ?)",
+            [Value.Text(id.copy()), Value.Text(String(kind.name())), Value.Int(now), Value.Text(body.copy())])
+        for h in try self.hooks() {
+            if h.events.contains(kind) {
+                _ = try self.db.execute("INSERT INTO deliveries (hook, event, due) VALUES (?, ?, ?)",
+                    [Value.Int(h.id), Value.Text(id.copy()), Value.Int(now)])
+            }
+        }
+    }
+
+    /// The last `limit`, at most `LIST_MAX`, events, newest first.
+    pub fn events(self, limit: usize) -> List<Event> ! SqliteError {
+        var out: List<Event> = []
+        for row in try self.db.query("SELECT id, kind, created, body FROM events ORDER BY created DESC, rowid DESC LIMIT ?",
+            [Value.Int(i64.wrap(u64(limit.min(LIST_MAX))))]) {
+            let id = row[0].as_text() else continue
+            let kind = EventKind.named(row[1].as_text() ?? String()) else continue
+            let created = row[2].as_int() else continue
+            let body = row[3].as_text() else continue
+            out.push(Event { id: id, kind: kind, created: created, body: body })
+        }
+        return out
+    }
+
+    /// The last `limit`, at most `LIST_MAX`, deliveries, newest event first.
+    pub fn deliveries(self, limit: usize) -> List<Delivery> ! SqliteError {
+        var out: List<Delivery> = []
+        for row in try self.db.query(#"
+            SELECT d.hook, h.name, d.event, e.kind, d.attempts, d.status, d.due, d.last_at
+            FROM deliveries d JOIN hooks h ON h.id = d.hook JOIN events e ON e.id = d.event
+            ORDER BY e.created DESC, e.rowid DESC, d.hook LIMIT ?
+            "#, [Value.Int(i64.wrap(u64(limit.min(LIST_MAX))))]) {
+            let hook = row[0].as_int() else continue
+            let name = row[1].as_text() else continue
+            let event = row[2].as_text() else continue
+            let kind = EventKind.named(row[3].as_text() ?? String()) else continue
+            out.push(Delivery {
+                hook: hook,
+                hook_name: name,
+                event: event,
+                kind: kind,
+                attempts: row[4].as_int() ?? 0,
+                status: row[5].as_int(),
+                due: row[6].as_int(),
+                last_at: row[7].as_int(),
+            })
+        }
+        return out
+    }
+
+    /// Up to `limit` attempts due at `now`, for webhooks that aren't paused, oldest first, each
+    /// counted and moved `LEASE_SECONDS` on, so an attempt the service stops during is made again.
+    pub fn take_due(self, now: i64, limit: usize) -> List<Attempt> ! SqliteError {
+        var out: List<Attempt> = []
+        if limit == 0 {
+            return out
+        }
+        let rows = try self.db.query(#"
+            SELECT d.hook, d.event, h.url, h.secret, e.body
+            FROM deliveries d JOIN hooks h ON h.id = d.hook JOIN events e ON e.id = d.event
+            WHERE d.due IS NOT NULL AND d.due <= ? AND h.paused = 0
+            ORDER BY d.due, e.created, d.hook LIMIT ?
+            "#, [Value.Int(now), Value.Int(i64.wrap(u64(limit)))])
+        for row in rows {
+            let hook = row[0].as_int() else continue
+            let event = row[1].as_text() else continue
+            let url = row[2].as_text() else continue
+            let secret = row[3].as_text() else continue
+            let body = row[4].as_text() else continue
+            _ = try self.db.execute("UPDATE deliveries SET attempts = attempts + 1, due = ?, last_at = ? WHERE hook = ? AND event = ?",
+                [Value.Int(now + LEASE_SECONDS), Value.Int(now), Value.Int(hook), Value.Text(event.copy())])
+            out.push(Attempt {
+                hook: hook,
+                event: event.copy(),
+                url: url,
+                signature: signature(secret, event, now, body.copy()),
+                body: body,
+                timestamp: now,
+            })
+        }
+        return out
+    }
+
+    /// Records the answer to an attempt `take_due` gave, at `now`: its status, or none when it
+    /// got none. A 2xx answer delivers it; otherwise it's tried again after its backoff, or,
+    /// after `ATTEMPTS_MAX` attempts, waits for a Retry. Nothing changes when the webhook or event
+    /// is gone.
+    pub fn finish(self, hook: i64, event: String, status: u32?, now: i64) ! SqliteError {
+        let row = try self.db.query_one("SELECT attempts FROM deliveries WHERE hook = ? AND event = ?",
+            [Value.Int(hook), Value.Text(event.copy())]) else return
+        let attempts = row[0].as_int() ?? ATTEMPTS_MAX
+        let code = if let s = status { i64(s) } else { 0 }
+        var due = Value.Null
+        let delivered = code >= 200 and code < 300
+        if not delivered and attempts < ATTEMPTS_MAX {
+            due = Value.Int(now + backoff(attempts))
+        }
+        _ = try self.db.execute("UPDATE deliveries SET status = ?, due = ?, last_at = ? WHERE hook = ? AND event = ?",
+            [Value.Int(code), due, Value.Int(now), Value.Int(hook), Value.Text(event.copy())])
+    }
+
+    /// Queues one more attempt of the event `event` to the webhook `hook` at `now`, when it's
+    /// waiting for a Retry. False otherwise.
+    pub fn retry(self, hook: i64, event: String, now: i64) -> bool ! SqliteError {
+        let changed = try self.db.execute(#"
+            UPDATE deliveries SET due = ?
+            WHERE hook = ? AND event = ? AND due IS NULL AND attempts > 0 AND NOT (status >= 200 AND status < 300)
+            "#, [Value.Int(now), Value.Int(hook), Value.Text(event.copy())])
+        return changed == 1
+    }
+
+    /// Drops what's older than `KEPT_SECONDS` at `now`: deliveries that aren't due, and events
+    /// with none left.
+    pub fn prune(self, now: i64) ! SqliteError {
+        let before = now - KEPT_SECONDS
+        _ = try self.db.execute("DELETE FROM deliveries WHERE due IS NULL AND event IN (SELECT id FROM events WHERE created < ?)", [Value.Int(before)])
+        _ = try self.db.execute("DELETE FROM events WHERE created < ? AND id NOT IN (SELECT event FROM deliveries)", [Value.Int(before)])
+    }
+
+    /// When the next attempt is due, for a webhook that isn't paused, or none.
+    pub fn next_due(self) -> i64? ! SqliteError {
+        let row = try self.db.query_one("SELECT min(d.due) FROM deliveries d JOIN hooks h ON h.id = d.hook WHERE d.due IS NOT NULL AND h.paused = 0") else return none
+        return row[0].as_int()
+    }
+}
+
+// The seconds from a failed attempt to the next, after `attempts` attempts.
+fn backoff(attempts: i64) -> i64 {
+    return match attempts {
+        1 => 60,
+        2 => 300,
+        3 => 1800,
+        4 => 7200,
+        _ => 21600,
+    }
+}
+
+// The kinds `events` names, as the hooks table keeps them: their names in `event_kinds` order,
+// with a space between. None when there are none.
+fn events_text(events: List<EventKind>) -> String? {
+    var names: List<String> = []
+    for k in event_kinds() {
+        if events.contains(k) {
+            names.push(String(k.name()))
+        }
+    }
+    if names.is_empty() {
+        return none
+    }
+    return some(names.join(" "))
+}
+
+fn hook_at(row: List<Value>) -> Hook? {
+    let id = row[0].as_int() else return none
+    let name = row[1].as_text() else return none
+    let url = row[2].as_text() else return none
+    let text = row[3].as_text() else return none
+    var events: List<EventKind> = []
+    for n in text.split(" ") {
+        if let k = EventKind.named(n.copy()) {
+            events.push(k)
+        }
+    }
+    return some(Hook {
+        id: id,
+        name: name,
+        url: url,
+        events: events,
+        paused: row[4].as_int() == some(1),
+        created_at: row[5].as_int() ?? 0,
+    })
+}
+
+/// The data of an event about the review `r` of an upload staged for `publisher`: the plugin ID,
+/// release version, SHA-256 and publisher.
+pub fn review_data(r: Review, publisher: Owner) -> Json {
+    var m = LinkedMap<String, Json>()
+    m.insert(String("plugin"), Json.Str(r.id.copy()))
+    m.insert(String("version"), Json.Str(r.version.copy()))
+    m.insert(String("sha256"), Json.Str(r.sha256.copy()))
+    m.insert(String("publisher"), Json.Str("{publisher.provider}:{publisher.account}"))
+    return Json.Object(m)
+}
+
+/// The data of an event about the plugin ID `id`, owned by `owner`: the ID and owner, and what
+/// changed, `owner` or `revoked`, for `project.updated`.
+pub fn project_data(id: String, owner: Owner, change: str?) -> Json {
+    var m = LinkedMap<String, Json>()
+    m.insert(String("plugin"), Json.Str(id.copy()))
+    m.insert(String("owner"), Json.Str("{owner.provider}:{owner.account}"))
+    if let c = change {
+        m.insert(String("change"), Json.Str(String(c)))
+    }
+    return Json.Object(m)
+}
