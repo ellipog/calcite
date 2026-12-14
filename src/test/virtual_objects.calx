@@ -8,7 +8,7 @@ module test.virtual_objects
 import java.uuid.{Uuid}
 import nbt.tag.{Tag as WireTag}
 import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_HOLOGRAM}
-import plugin.virtual.{Draft, FakeBlock, MAX_BLOCKS, MAX_SEEN, MAX_STAGED, MAX_STAGED_BLOCKS, Spec, Staged, VirtualOp, VirtualTable, object_handle, object_id, read_spec}
+import plugin.virtual.{Draft, FakeBlock, MAX_BLOCKS, MAX_OBJECTS, MAX_SEEN, MAX_STAGED, MAX_STAGED_BLOCKS, Spec, Staged, VirtualOp, VirtualTable, object_handle, object_id, read_spec}
 import protocol.play.{BlockEntityInfo, ChunkData, ClientboundAddTransientBlock, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ClientboundSetTime, Heightmap, LightData, LightLayer}
 import protocol.state.{State}
 import protocol.wire.{DecodeError, Reader}
@@ -197,6 +197,24 @@ fn limits() {
     var e = Draft {}
     for _ in 0..MAX_STAGED_BLOCKS / MAX_BLOCKS { _ = big.stage_create("p", mut e, VIRTUAL_KIND_FAKE_BLOCK, row(MAX_BLOCKS, 0))! }
     check(match big.stage_create("p", mut e, VIRTUAL_KIND_FAKE_BLOCK, row(1, 0)) { ok(_) => false, err(s) => s == STATUS_DENIED }, "blocks past a call's limit were staged")
+    // Showing and hiding count the blocks they send against it too.
+    var flicker = VirtualTable {}
+    var fl = Draft {}
+    let lamp = flicker.stage_create("p", mut fl, VIRTUAL_KIND_FAKE_BLOCK, row(MAX_BLOCKS, 0))!
+    var flips: usize = 0
+    while flips < MAX_STAGED {
+        if let err(s) = flicker.stage_show("p", mut fl, lamp, steve, flips % 2 == 0) {
+            check(s == STATUS_DENIED, "a show failed with {s}")
+            break
+        }
+        flips += 1
+    }
+    check(flips == MAX_STAGED_BLOCKS / MAX_BLOCKS - 1, "showing and hiding a big object {flips} times wasn't bounded by its blocks")
+    // Many objects at one position: changing the oldest costs what it holds.
+    var deep = FakeView {}
+    for id in 1..u64(MAX_OBJECTS) + 1 { _ = deep.set(id, some(0), [block(0, 0, 0, u32.wrap(id))]) }
+    for i in 0..MAX_STAGED { _ = deep.set(1, some(0), [block(0, 0, 0, u32.wrap(i))]) }
+    check(deep.at(0, 0, 0, 0) == some(u32.wrap(MAX_OBJECTS)), "the newest of many objects at one position doesn't show")
     // A player is shown so many fake blocks, an update's counted.
     var u = VirtualTable {}
     var f = Draft {}
@@ -269,12 +287,12 @@ fn hooks() {
     _ = t.take_ops()
     t.drop_plugin("p")
     check(t.take_ops() == [VirtualOp.Gone(c, [steve])] and t.is_empty(), "unloading kept an object")
-    // A player who leaves sees nothing, and makes no op.
+    // A player who leaves sees nothing, and a connection of theirs still open is told so.
     let d = t.allocate()
     t.commit("p", Draft.of([Staged.Create(d, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(d, steve)]))
     _ = t.take_ops()
     t.left(steve)
-    check(t.take_ops().is_empty(), "leaving made an op")
+    check(t.take_ops() == [VirtualOp.Hide(d, steve)], "leaving didn't hide what the player saw")
     check(t.viewers("p", Draft {}, d)!.is_empty() and t.seen_by(Draft {}, steve) == 0, "a player who left still sees an object")
 }
 
@@ -307,7 +325,7 @@ fn restart() {
     check(t.viewers("kept", Draft {}, a)! == [steve], "settling kept a player who wasn't carried")
     let (_, after) = t.carried_view(steve)
     check(after.is_empty(), "settling kept the stale blocks")
-    check(t.take_ops().is_empty(), "settling made ops")
+    check(t.take_ops() == [VirtualOp.Hide(a, alex)], "settling didn't hide what a player not carried saw")
 }
 
 fn table() -> BlockStates {

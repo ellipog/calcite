@@ -19,14 +19,31 @@ import world.chunk.{BlockStates}
 // The most a chunk packet's sections may hold, as client_ids allows.
 const MOST_SECTIONS: usize = 2097152
 
+// The objects with a block at one position, by ID, with the state each puts there: most
+// positions have one.
+enum Stack {
+    One(u64, u32)
+    Many(SortedMap<u64, u32>)
+}
+
+impl Stack {
+    // The newest object's state.
+    fn top(self) -> u32 {
+        return match self {
+            Stack.One(_, s) => s,
+            Stack.Many(m) => m.get(m.last()!)!,
+        }
+    }
+}
+
 /// One connection's fake blocks.
 pub struct FakeView {
     // Each object shown, by ID: the index of its world among the server's, none for a world the
     // server doesn't have, and its blocks.
     objects: SortedMap<u64, (usize?, List<FakeBlock>)> = SortedMap<u64, (usize?, List<FakeBlock>)>()
-    // The objects with a block at each position, by world, then chunk, oldest first, with the
-    // state each puts there: the newest's shows.
-    shown: Map<usize, Map<(i32, i32), Map<(i32, i32, i32), List<(u64, u32)>>>> = Map<usize, Map<(i32, i32), Map<(i32, i32, i32), List<(u64, u32)>>>>()
+    // The objects with a block at each position, by world, then chunk, with the state each puts
+    // there: the newest's shows.
+    shown: Map<usize, Map<(i32, i32), Map<(i32, i32, i32), Stack>>> = Map<usize, Map<(i32, i32), Map<(i32, i32, i32), Stack>>>()
 }
 
 /// A position a change touched: its world's index and its block coordinates.
@@ -75,20 +92,28 @@ impl FakeView {
         return touched
     }
 
-    // Puts object `id`'s block of `state` at `x`, `y`, `z` among those there, in ID order.
+    // Puts object `id`'s block of `state` at `x`, `y`, `z` among those there.
     fn lay(mut self, d: usize, id: u64, x: i32, y: i32, z: i32, state: u32) {
-        if not self.shown.contains(d) { self.shown.insert(d, Map<(i32, i32), Map<(i32, i32, i32), List<(u64, u32)>>>()) }
+        if not self.shown.contains(d) { self.shown.insert(d, Map<(i32, i32), Map<(i32, i32, i32), Stack>>()) }
         let chunks = mut self.shown.find(d) else return
         let key = (x >> 4, z >> 4)
-        if not chunks.contains(key) { chunks.insert(key, Map<(i32, i32, i32), List<(u64, u32)>>()) }
+        if not chunks.contains(key) { chunks.insert(key, Map<(i32, i32, i32), Stack>()) }
         let blocks = mut chunks.find(key) else return
-        if let stack = mut blocks.find((x, y, z)) {
-            var i = stack.len()
-            while i > 0 and stack[i - 1].0 > id { i -= 1 }
-            stack.insert(i, (id, state))
-        } else {
-            blocks.insert((x, y, z), [(id, state)])
+        let next = match blocks.remove((x, y, z)) {
+            none => Stack.One(id, state),
+            some(Stack.One(other, s)) => {
+                var m = SortedMap<u64, u32>()
+                m.insert(other, s)
+                m.insert(id, state)
+                Stack.Many(m)
+            },
+            some(Stack.Many(m)) => {
+                var more = m
+                more.insert(id, state)
+                Stack.Many(more)
+            },
         }
+        blocks.insert((x, y, z), next)
     }
 
     // Takes object `id`'s block at `x`, `y`, `z` away.
@@ -98,12 +123,22 @@ impl FakeView {
         if let chunks = mut self.shown.find(d) {
             var chunk_empty = false
             if let blocks = mut chunks.find(key) {
-                var gone = false
-                if let stack = mut blocks.find((x, y, z)) {
-                    stack.retain(|e| e.0 != id)
-                    gone = stack.is_empty()
+                match blocks.remove((x, y, z)) {
+                    none => {},
+                    some(Stack.One(other, s)) => {
+                        if other != id { blocks.insert((x, y, z), Stack.One(other, s)) }
+                    },
+                    some(Stack.Many(m)) => {
+                        var left = m
+                        _ = left.remove(id)
+                        if left.len() == 1 {
+                            let only = left.first()!
+                            blocks.insert((x, y, z), Stack.One(only, left.get(only)!))
+                        } else if not left.is_empty() {
+                            blocks.insert((x, y, z), Stack.Many(left))
+                        }
+                    },
                 }
-                if gone { _ = blocks.remove((x, y, z)) }
                 chunk_empty = blocks.is_empty()
             }
             if chunk_empty { _ = chunks.remove(key) }
@@ -117,13 +152,12 @@ impl FakeView {
         let chunks = self.shown.find(dim) else return none
         let blocks = chunks.find((x >> 4, z >> 4)) else return none
         let stack = blocks.find((x, y, z)) else return none
-        if stack.is_empty() { return none }
-        return some(stack[stack.len() - 1].1)
+        return some(stack.top())
     }
 
-    // The state shown at `x`, `y`, `z` in world `dim` where it's one of `table`'s: a fake block
-    // whose state isn't, as one a hot restart carried of a block that's gone, shows the real one.
-    fn shown_state(self, dim: usize, x: i32, y: i32, z: i32, table: BlockStates) -> u32? {
+    /// The state shown at `x`, `y`, `z` in world `dim` where it's one of `table`'s: a fake block
+    /// whose state isn't, as one a hot restart carried of a block that's gone, shows the real one.
+    pub fn shown_state(self, dim: usize, x: i32, y: i32, z: i32, table: BlockStates) -> u32? {
         let state = self.at(dim, x, y, z) else return none
         if state >= table.len() { return none }
         return some(state)
@@ -162,7 +196,7 @@ impl FakeView {
         }
         if id == ClientboundBlockEntityData.id(play) {
             let (x, y, z) = unpack_block(try r.i64())
-            if self.at(dim, x, y, z) != none { return none }
+            if self.shown_state(dim, x, y, z, table) != none { return none }
             r.rewind(0)
             return some(r.into_bytes())
         }
@@ -232,7 +266,9 @@ impl FakeView {
                 _ = try r.nbt(Accounter.with_quota(DEFAULT_QUOTA))
                 let x = (cx << 4) | ((i32(xz) >> 4) & 15)
                 let z = (cz << 4) | (i32(xz) & 15)
-                if blocks.contains((x, y, z)) { continue }
+                if let s = blocks.find((x, y, z)) {
+                    if s.top() < table.len() { continue }
+                }
                 let end = r.position()
                 r.rewind(start)
                 kept.raw(try r.bytes(end - start))
@@ -261,12 +297,11 @@ fn unpack_block(at: i64) -> (i32, i32, i32) {
 
 // A chunk packet's sections `data`, chunk `cx`, `cz`'s from `min_y` up, with `blocks` laid over
 // them, each changed section's counts made again with `table`.
-fn lay_sections(data: own List<u8>, cx: i32, cz: i32, min_y: i32, blocks: Map<(i32, i32, i32), List<(u64, u32)>>, table: BlockStates) -> List<u8> ! DecodeError {
+fn lay_sections(data: own List<u8>, cx: i32, cz: i32, min_y: i32, blocks: Map<(i32, i32, i32), Stack>, table: BlockStates) -> List<u8> ! DecodeError {
     // The blocks in each section, by its index from the bottom.
     var by_section = Map<i32, List<(usize, u32)>>()
     for (pos, stack) in blocks {
-        if stack.is_empty() { continue }
-        let state = stack[stack.len() - 1].1
+        let state = stack.top()
         if state >= table.len() { continue }
         let (x, y, z) = pos
         if y < min_y { continue }

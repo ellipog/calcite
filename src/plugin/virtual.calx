@@ -22,8 +22,9 @@ pub const MAX_OBJECTS: usize = 4096
 pub const MAX_SEEN: usize = 65536
 /// The most changes one call may make to the objects.
 pub const MAX_STAGED: usize = 16384
-/// The most blocks the specs one call creates or updates objects with may hold in all.
-pub const MAX_STAGED_BLOCKS: usize = 262144
+/// The most fake blocks one call's changes may touch in all: a spec's blocks count once, and
+/// again for each player who's sent them.
+pub const MAX_STAGED_BLOCKS: usize = 1048576
 
 // The world's horizontal edge and the build limits any dimension may have, as vanilla's
 // `Level.isInWorldBounds` and `DimensionType` bound them.
@@ -210,7 +211,7 @@ pub struct Draft {
     seen: Map<Uuid, i64> = Map<Uuid, i64>()
     // How many objects its plugin has with its changes, from its first create or destroy.
     count: usize? = none
-    // How many blocks the specs it made or changed hold in all.
+    // How many fake blocks its changes touch, as `MAX_STAGED_BLOCKS` counts them.
     blocks: usize = 0
 }
 
@@ -225,9 +226,10 @@ impl Draft {
         return self.changes.is_empty()
     }
 
-    // `denied` where one more change, with a spec of `blocks` blocks, is past a call's limits.
-    fn room(self, blocks: usize) ! i32 {
-        if self.changes.len() >= MAX_STAGED or self.blocks + blocks > MAX_STAGED_BLOCKS { fail STATUS_DENIED }
+    // Counts one more change, touching `blocks` fake blocks: `denied` past a call's limits.
+    fn room(mut self, blocks: usize) ! i32 {
+        if self.changes.len() >= MAX_STAGED or blocks > MAX_STAGED_BLOCKS - self.blocks { fail STATUS_DENIED }
+        self.blocks += blocks
     }
 
     fn more_seen(mut self, who: Uuid, n: i64) {
@@ -312,12 +314,11 @@ impl VirtualTable {
     /// Stages `plugin`'s new object of `kind`, showing `spec`, in `draft`: its ID, or `denied`
     /// past the plugin's or the call's limits.
     pub fn stage_create(mut self, plugin: String, draft: mut Draft, kind: u32, spec: own Spec) -> u64 ! i32 {
-        try draft.room(spec.blocks.len())
         let count = draft.count ?? self.count_of(plugin)
         if count >= MAX_OBJECTS { fail STATUS_DENIED }
+        try draft.room(spec.blocks.len())
         let id = self.allocate()
         draft.count = some(count + 1)
-        draft.blocks += spec.blocks.len()
         draft.kinds.insert(id, kind)
         draft.viewers.insert(id, [])
         draft.specs.insert(id, spec.copy())
@@ -339,15 +340,16 @@ impl VirtualTable {
     /// Stages object `id`'s change to `spec` in `draft`, which `before_update` checked: `denied`
     /// where a player who sees it would be shown too many fake blocks, or past the call's limits.
     pub fn stage_update(self, draft: mut Draft, id: u64, spec: own Spec) ! i32 {
-        try draft.room(spec.blocks.len())
-        let was = i64.wrap(self.blocks_of(draft, id))
+        let old = self.blocks_of(draft, id)
+        let was = i64.wrap(old)
         let now = i64.wrap(spec.blocks.len())
         let viewers = self.viewers_of(draft, id)
         for who in viewers {
             if self.seen_by(draft, who) - was + now > i64.wrap(MAX_SEEN) { fail STATUS_DENIED }
         }
+        // Its blocks, and for each viewer the blocks it showed and those it shows now.
+        try draft.room(spec.blocks.len() + viewers.len() * (old + spec.blocks.len()))
         for who in viewers { draft.more_seen(who, now - was) }
-        draft.blocks += spec.blocks.len()
         draft.specs.insert(id, spec.copy())
         draft.changes.push(Staged.Update(id, spec))
     }
@@ -358,10 +360,11 @@ impl VirtualTable {
         try self.check(plugin, draft, id)
         var viewers = self.viewers_of(draft, id)
         if viewers.contains(who) == shown { return }
-        try draft.room(0)
-        let n = i64.wrap(self.blocks_of(draft, id))
+        let blocks = self.blocks_of(draft, id)
+        let n = i64.wrap(blocks)
+        if shown and self.seen_by(draft, who) + n > i64.wrap(MAX_SEEN) { fail STATUS_DENIED }
+        try draft.room(blocks)
         if shown {
-            if self.seen_by(draft, who) + n > i64.wrap(MAX_SEEN) { fail STATUS_DENIED }
             viewers.push(who)
             draft.more_seen(who, n)
             draft.changes.push(Staged.Show(id, who))
@@ -376,11 +379,13 @@ impl VirtualTable {
     /// Stages destroying `plugin`'s object `id` in `draft`.
     pub fn stage_destroy(self, plugin: String, draft: mut Draft, id: u64) ! i32 {
         try self.check(plugin, draft, id)
-        try draft.room(0)
+        let blocks = self.blocks_of(draft, id)
+        let viewers = self.viewers_of(draft, id)
+        try draft.room(blocks * viewers.len())
         let count = draft.count ?? self.count_of(plugin)
         draft.count = some(count - 1)
-        let n = i64.wrap(self.blocks_of(draft, id))
-        for who in self.viewers_of(draft, id) { draft.more_seen(who, 0 - n) }
+        let n = i64.wrap(blocks)
+        for who in viewers { draft.more_seen(who, 0 - n) }
         draft.gone.insert(id)
         _ = draft.specs.remove(id)
         _ = draft.viewers.remove(id)
@@ -486,14 +491,25 @@ impl VirtualTable {
         }
     }
 
-    /// Lets go of `who` as they leave: they see nothing now.
+    /// Lets go of `who` as they leave: they see nothing now, and a connection of theirs still
+    /// open, as one back before the old one's quit settled, is told so.
     pub fn left(mut self, who: Uuid) {
+        var hidden = List<u64>()
+        for (id, o) in self.live {
+            if o.viewers.contains(who) { hidden.push(id) }
+        }
         for o in mut self.live.values() {
             o.viewers.retain(|v| v != who)
         }
         for old in mut self.aside.values() {
-            for entry in mut old { entry.1.viewers.retain(|v| v != who) }
+            for entry in mut old {
+                if entry.1.viewers.contains(who) {
+                    entry.1.viewers.retain(|v| v != who)
+                    hidden.push(entry.0)
+                }
+            }
         }
+        for id in hidden { self.ops.push(VirtualOp.Hide(id, who)) }
         for entry in mut self.orphans { entry.1.viewers.retain(|v| v != who) }
         _ = self.seen.remove(who)
     }

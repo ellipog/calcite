@@ -23,7 +23,7 @@ Un objeto se crea oculto, se muestra a los jugadores de uno en uno y se destruye
 
 Todas las llamadas fallan además con `bad_handle` para un handle que no es uno de los objetos del plugin, y con `stale_handle` para uno ya destruido.
 
-Una llamada al plugin (un manejador, una tarea o un comando) puede hacer como mucho 16384 cambios en sus objetos y dar como mucho 262144 bloques en total a `virtual_create` y `virtual_update`. Un cambio que pase cualquiera de los dos falla con `denied`.
+Una llamada al plugin (un manejador, una tarea o un comando) puede hacer como mucho 16384 cambios en sus objetos, y entre todos pueden tocar como mucho 1048576 bloques falsos: los bloques de un spec cuentan una vez, y otra más por cada jugador al que se envían al mostrar, ocultar, cambiar o destruir un objeto. Un cambio que pase cualquiera de los dos límites falla con `denied`.
 
 Aún no están en el host: `inventory_open_virtual`. Devuelve `unsupported`.
 
