@@ -4,6 +4,7 @@
 // release runs on, and on the side how to install it and how far to trust each build.
 
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project, ProjectRelease } from '@/lib/store/catalogue';
@@ -16,7 +17,7 @@ import { useStore } from './context';
 import { Gallery } from './gallery';
 import { Icon } from './icons';
 import { AllTags, SaveButton, Select, StatusText } from './parts';
-import { useSaved } from './prefs';
+import { browseUrl, useSaved } from './prefs';
 
 // Capabilities a WASM build gets only when the server owner grants them.
 const GRANTED: ReadonlySet<Capability> = new Set(['registries', 'providers', 'dynamic_worlds', 'console', 'net_http', 'sockets', 'raw_packets', 'auth', 'modded_clients']);
@@ -51,8 +52,8 @@ function Compatibility({ project, release }: { project: Project; release: Projec
 				<b>{d.page.minecraft}</b>
 				<b>{d.page.calcite}</b>
 				<b>{d.page.serverDependencies}</b>
-				{entry.compatibility.map((c) => (
-					<Row key={`${c.mc_version}/${c.server.calcite_version}`} cells={[c.mc_version, c.server.calcite_version, dependencies(c.server.dependencies)]} />
+				{entry.compatibility.map((c, n) => (
+					<Row key={`${n}/${c.mc_version}/${c.server.calcite_version}`} cells={[c.mc_version, c.server.calcite_version, dependencies(c.server.dependencies)]} />
 				))}
 			</div>
 		);
@@ -71,8 +72,8 @@ function Compatibility({ project, release }: { project: Project; release: Projec
 	);
 	return (
 		<>
-			{entry.compatibility.map(({ mc_version, protocol, server, players }) => (
-				<div className="pair" key={`${mc_version}/${server.calcite_version}`}>
+			{entry.compatibility.map(({ mc_version, protocol, server, players }, n) => (
+				<div className="pair" key={`${n}/${mc_version}/${server.calcite_version}/${typeof players === 'string' ? players : `${players.loader}/${players.loader_version}`}`}>
 					<section>
 						<h3>{d.page.serverOwner}</h3>
 						<ul>
@@ -234,6 +235,7 @@ function Trust({ project, entry }: { project: Project; entry: Entry }) {
 
 export function ProjectPage({ project, description }: { project: Project; description: ReactNode }) {
 	const { d, intl, href } = useStore();
+	const router = useRouter();
 	const [saved, toggleSaved] = useSaved();
 	const [version, setVersion] = useState(project.releases[0].version);
 	const release = project.releases.find((r) => r.version === version) ?? project.releases[0];
@@ -244,7 +246,16 @@ export function ProjectPage({ project, description }: { project: Project; descri
 	return (
 		<article>
 			<div className="project-nav">
-				<Link className="back" href={href(tabPath(project.tab))}>
+				<Link
+					className="back"
+					href={href(tabPath(project.tab))}
+					onClick={(e) => {
+						const url = browseUrl(href(tabPath(project.tab)));
+						if (!url || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+						e.preventDefault();
+						router.push(url);
+					}}
+				>
 					<Icon name="back" /> {d.tabs[project.tab]}
 				</Link>
 			</div>

@@ -143,6 +143,7 @@ export const STORE_ZH: StoreDict = {
 		seek: '进度',
 		volume: '音量',
 		speed: '播放速度',
+		speedNamed: '播放速度 {rate}',
 		buffering: '正在缓冲',
 		unavailable: '视频不可用',
 		resume: '按播放继续',

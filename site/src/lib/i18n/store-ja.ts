@@ -143,6 +143,7 @@ export const STORE_JA: StoreDict = {
 		seek: '再生位置',
 		volume: '音量',
 		speed: '再生速度',
+		speedNamed: '再生速度 {rate}',
 		buffering: '読み込み中',
 		unavailable: '動画を再生できません',
 		resume: '再生を押すと続きから再生します',

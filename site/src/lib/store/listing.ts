@@ -82,6 +82,7 @@ export const PROVISIONAL = [
 	['description', 'slice D'],
 	['publisher.provider, publisher.account_id, publisher.display_name', 'CAL-1930'],
 	['icon, gallery, trailer, banner (media by sha256, type, size)', 'CAL-1954'],
+	['gallery[].alt (publisher text in the listing language)', 'CAL-1954'],
 	['downloads (per-day totals)', 'CAL-1957'],
 	['shelves (id, tab, title in five languages, items, ranked)', 'CAL-1955'],
 	['category names in five languages', 'CAL-1927'],

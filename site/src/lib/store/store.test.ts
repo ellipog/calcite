@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createElement } from 'react';
@@ -109,6 +110,7 @@ test('fixture media are on disk at their hash and size', () => {
 			const file = join(process.cwd(), 'public', mediaUrl(m));
 			assert.ok(existsSync(file), file);
 			assert.equal(statSync(file).size, m.size, file);
+			assert.equal(createHash('sha256').update(readFileSync(file)).digest('hex'), m.sha256, file);
 		}
 	}
 });

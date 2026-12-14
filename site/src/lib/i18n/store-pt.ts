@@ -148,6 +148,7 @@ export const STORE_PT: StoreDict = {
 		seek: 'Posição',
 		volume: 'Volume',
 		speed: 'Velocidade de reprodução',
+		speedNamed: 'Velocidade de reprodução {rate}',
 		buffering: 'Carregando',
 		unavailable: 'Vídeo indisponível',
 		resume: 'Toque em reproduzir para continuar',

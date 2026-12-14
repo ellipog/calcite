@@ -11,13 +11,13 @@ import { tabPath, type Tab } from '@/lib/store/config';
 import { BADGES, mcVersions, TARGETS } from '@/lib/store/directory';
 import { tagLabel } from '@/lib/store/format';
 import type { Shelf } from '@/lib/store/listing';
-import { FACETS, matches, rank, tagsOf, type FacetKey, type Filters, type Sort } from '@/lib/store/search';
+import { FACETS, matches, rank, SORTS, tagsOf, type FacetKey, type Filters, type Sort } from '@/lib/store/search';
 import { Card } from './card';
 import { useStore } from './context';
 import { Featured } from './featured';
 import { GridIcon, Icon, ListIcon } from './icons';
 import { Select } from './parts';
-import { DENSITIES, useDensity, useSaved, type Density } from './prefs';
+import { DENSITIES, rememberBrowse, useDensity, useSaved, type Density } from './prefs';
 
 type Chosen = Partial<Record<FacetKey, string>>;
 
@@ -64,12 +64,34 @@ export function Shop({ tab, projects, counts, shelves }: { tab: Tab; projects: P
 	const savedCount = projects.filter((p) => saved.has(p.id)).length;
 	const searching = query.trim() !== '';
 
-	// A tag link from a project page lands here as ?tag=.
+	// The search, filters and order live in the address, so a reload, a shared link, a tag link from
+	// a project page or the way back from one keeps them.
+	const [ready, setReady] = useState(false);
 	useEffect(() => {
-		const tag = new URLSearchParams(window.location.search).get('tag');
-		// eslint-disable-next-line react-hooks/set-state-in-effect
-		if (tag) setChosen({ tag });
+		const p = new URLSearchParams(window.location.search);
+		const from: Chosen = {};
+		for (const k of FACETS) from[k] = p.get(k) || undefined;
+		const s = p.get('sort');
+		/* eslint-disable react-hooks/set-state-in-effect */
+		setChosen(from);
+		setQuery(p.get('q') ?? '');
+		if (s && (SORTS as string[]).includes(s)) setSort(s as Sort);
+		setSavedOnly(p.get('saved') === '1');
+		setReady(true);
+		/* eslint-enable react-hooks/set-state-in-effect */
 	}, []);
+	useEffect(() => {
+		if (!ready) return;
+		const p = new URLSearchParams();
+		if (query) p.set('q', query);
+		for (const k of FACETS) if (chosen[k]) p.set(k, chosen[k]);
+		if (sort !== 'auto') p.set('sort', sort);
+		if (savedOnly) p.set('saved', '1');
+		const qs = p.toString();
+		const url = `${window.location.pathname}${qs ? `?${qs}` : ''}`;
+		if (url !== window.location.pathname + window.location.search) window.history.replaceState(window.history.state, '', url);
+		rememberBrowse(window.location.pathname, url);
+	}, [ready, query, chosen, sort, savedOnly]);
 
 	useEffect(() => {
 		const onKey = (e: KeyboardEvent) => {
@@ -88,7 +110,8 @@ export function Shop({ tab, projects, counts, shelves }: { tab: Tab; projects: P
 	useEffect(() => {
 		if (!refocus.current) return;
 		refocus.current = false;
-		root.current?.querySelector<HTMLElement>('.applied button, .tools .filters')?.focus({ preventScroll: true });
+		const el = root.current;
+		(el?.querySelector<HTMLElement>('.applied button') ?? el?.querySelector<HTMLElement>('.tools .filters'))?.focus({ preventScroll: true });
 	});
 
 	const pick = (key: FacetKey, value: string) => setChosen((c) => ({ ...c, [key]: value || undefined }));

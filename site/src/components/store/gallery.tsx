@@ -10,7 +10,7 @@ import type { Project } from '@/lib/store/catalogue';
 import { mediaUrl } from '@/lib/store/media';
 import { useStore } from './context';
 import { Icon } from './icons';
-import { layer, Player } from './player';
+import { layer, Player, shut } from './player';
 
 const motion = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth');
 
@@ -49,7 +49,7 @@ function Viewer({ project, start, onClose }: { project: Project; start: number; 
 			ref={ref}
 			className="viewer"
 			aria-label={fill(d.gallery.label, { name: project.name })}
-			onClose={() => onClose(i)}
+			onClose={(e) => shut(e.currentTarget, () => onClose(i))}
 			onKeyDown={(e) => {
 				if (e.key === 'ArrowRight') setI(wrap(i + 1));
 				if (e.key === 'ArrowLeft') setI(wrap(i - 1));
@@ -138,6 +138,8 @@ export function Gallery({ project }: { project: Project }) {
 					onClose={(at) => {
 						setZoom(null);
 						show(at);
+						// The dialog hands focus back to the frame that opened it; move it to the one shown.
+						(track.current?.children[at] as HTMLElement | undefined)?.focus({ preventScroll: true });
 					}}
 				/>
 			)}

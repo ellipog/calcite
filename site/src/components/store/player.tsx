@@ -15,6 +15,14 @@ const clock = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60))
 /** The element dialogs mount in, so the store's styles reach them. */
 export const layer = () => document.querySelector<HTMLElement>('.store') ?? document.body;
 
+/**
+ * Runs a dialog's close handler only when it is really shut. Strict Mode mounts effects twice, so
+ * the first cleanup's close event can arrive after the second mount has opened the dialog again.
+ */
+export const shut = (dialog: HTMLDialogElement, then: () => void) => {
+	if (!dialog.open) then();
+};
+
 export function Player({ name, src, onClose }: { name: string; src: string; onClose: () => void }) {
 	const { d } = useStore();
 	const dialog = useRef<HTMLDialogElement>(null);
@@ -115,7 +123,7 @@ export function Player({ name, src, onClose }: { name: string; src: string; onCl
 	const fullLabel = full ? d.player.exitFullscreen : d.player.fullscreen;
 
 	return createPortal(
-		<dialog ref={dialog} className="viewer cinema" aria-label={fill(d.player.label, { name })} onClose={onClose} onKeyDown={onKey}>
+		<dialog ref={dialog} className="viewer cinema" aria-label={fill(d.player.label, { name })} onClose={(e) => shut(e.currentTarget, onClose)} onKeyDown={onKey}>
 			<div className="player" ref={player}>
 				<header>
 					<b>{name}</b>
@@ -196,7 +204,7 @@ export function Player({ name, src, onClose }: { name: string; src: string; onCl
 					<button
 						type="button"
 						title={d.player.speed}
-						aria-label={d.player.speed}
+						aria-label={fill(d.player.speedNamed, { rate: `${rate}x` })}
 						onClick={() => {
 							const next = RATES[(RATES.indexOf(rate) + 1) % RATES.length];
 							const el = v();

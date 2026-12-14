@@ -94,6 +94,7 @@ export interface StoreDict {
 		seek: string;
 		volume: string;
 		speed: string;
+		speedNamed: string;
 		buffering: string;
 		unavailable: string;
 		resume: string;
@@ -245,6 +246,7 @@ export const STORE_EN: StoreDict = {
 		seek: 'Seek',
 		volume: 'Volume',
 		speed: 'Playback speed',
+		speedNamed: 'Playback speed {rate}',
 		buffering: 'Buffering',
 		unavailable: 'Video unavailable',
 		resume: 'Press play to resume',

@@ -13,13 +13,17 @@ export const DENSITIES = ['list', 'large', 'normal', 'compact'] as const;
 export type Density = (typeof DENSITIES)[number];
 
 const memory = new Map<string, string>();
+// Keys whose last write did not reach storage: storage may still hold an older value for them.
+const unsaved = new Set<string>();
 const listeners = new Set<() => void>();
 
 function read(key: string): string | null {
-	try {
-		const value = window.localStorage.getItem(key);
-		if (value !== null) return value;
-	} catch {}
+	if (!unsaved.has(key)) {
+		try {
+			const value = window.localStorage.getItem(key);
+			if (value !== null) return value;
+		} catch {}
+	}
 	return memory.get(key) ?? null;
 }
 
@@ -27,9 +31,17 @@ function write(key: string, value: string) {
 	memory.set(key, value);
 	try {
 		window.localStorage.setItem(key, value);
-	} catch {}
+		unsaved.delete(key);
+	} catch {
+		unsaved.add(key);
+	}
 	for (const l of listeners) l();
 }
+
+// The last browse address per tab in this visit, so a project's back link returns to it.
+const browse = new Map<string, string>();
+export const rememberBrowse = (path: string, url: string) => void browse.set(path, url);
+export const browseUrl = (path: string): string | undefined => browse.get(path);
 
 function subscribe(listener: () => void) {
 	listeners.add(listener);
