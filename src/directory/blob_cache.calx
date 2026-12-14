@@ -1,0 +1,262 @@
+/// A size-bounded local cache of blobs in front of another backend, the origin (CAL-1928).
+///
+/// The cache only ever holds copies of blobs it read from the origin, and checks each against its
+/// SHA-256 itself, on the way in and again each time it serves it. Bytes that don't match are
+/// never served and never cached: a damaged entry is dropped and read from the origin again, and
+/// a mismatch from the origin fails. Eviction removes only entries the cache filled, which the
+/// origin still holds, so it never drops the only copy of a blob. Writes go to the origin.
+///
+/// The folder is the cache's alone, and one process at a time has it open:
+///
+/// - `blobs/<sha256>.calcite` are the entries, and `cache.sqlite` lists each with its size and
+///   when it was last used.
+/// - An entry is listed before its file is moved into place, and its file is removed before it's
+///   unlisted, so every file the cache made is listed. A fill writes to `incoming/`, syncs, then
+///   renames into `blobs/`, so a fill that stops partway leaves nothing under a blob's name.
+/// - Opening clears `incoming/` and drops entries whose file is gone or has the wrong length,
+///   and listed bytes stay within the bound.
+module directory.blob_cache
+
+import directory.blobs.{BlobBackend, BlobError, blob_path, read_checked, temp_suffix, write_whole}
+import std.bytes.{hex}
+import std.fs.{FileLock, FsError, Kind, kind, list, make_dir_all, metadata, remove_file, try_lock}
+import std.hash.{sha256}
+import std.sqlite.{Database, Value}
+
+/// What the cache holds.
+pub struct CacheUsage {
+    pub entries: i64
+    pub bytes: i64
+}
+
+/// A cache of at most `max_bytes` of blobs from `origin`.
+pub struct CachedBlobs<B> {
+    origin: B
+    root: String
+    max_bytes: u64
+    lock: FileLock
+    db: Database
+}
+
+// The names the cache makes in its folder. SQLite adds the journal files beside its database.
+fn ours(name: String) -> bool {
+    for n in ["blobs", "incoming", "cache.lock", "cache.sqlite", "cache.sqlite-journal", "cache.sqlite-wal", "cache.sqlite-shm"] {
+        if name == n {
+            return true
+        }
+    }
+    return false
+}
+
+fn open_index(path: String) -> Database ! BlobError {
+    let db = try Database.open(path)
+    if let err(e) = db.execute_script(#"
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        CREATE TABLE IF NOT EXISTS entries (
+            sha256 TEXT PRIMARY KEY NOT NULL,
+            size INTEGER NOT NULL CHECK(size >= 0),
+            used INTEGER NOT NULL
+        );
+        "#) {
+        if let err(_) = db.close() {}
+        fail BlobError.Index(e)
+    }
+    return db
+}
+
+impl<B: BlobBackend> CachedBlobs<B> {
+    /// The cache in `root`, made if it isn't there. Fails with `NotACache` when `root` holds
+    /// anything the cache didn't make, such as a store's own blobs, and with `Busy` when another
+    /// process has it open. Entries over `max_bytes` in all are evicted, least recently used
+    /// first.
+    pub fn open(root: String, max_bytes: u64, origin: own B) -> CachedBlobs<B> ! BlobError {
+        try make_dir_all(root.copy())
+        if try kind(root.copy()) != some(Kind.Dir) {
+            fail BlobError.Files(FsError.BadPath)
+        }
+        // A folder the cache didn't make, a disk backend's root among them, is never taken over:
+        // its eviction would drop the only copy.
+        let names = try list(root.copy())
+        var marked = false
+        for name in names {
+            if not ours(name.copy()) {
+                fail BlobError.NotACache
+            }
+            if name == "cache.lock" {
+                marked = true
+            }
+        }
+        if not names.is_empty() and not marked {
+            fail BlobError.NotACache
+        }
+        let lock = try try_lock("{root}/cache.lock", []) else fail BlobError.Busy
+        let cache = match CachedBlobs.prepare(root, max_bytes, origin, lock) {
+            ok(c) => c,
+            err(e) => fail e,
+        }
+        if let err(e) = cache.reconcile() {
+            if let err(_) = cache.close() {}
+            fail e
+        }
+        return cache
+    }
+
+    fn prepare(root: String, max_bytes: u64, origin: own B, lock: own FileLock) -> CachedBlobs<B> ! BlobError {
+        for name in ["blobs", "incoming"] {
+            let dir = "{root}/{name}"
+            if let err(e) = make_dir_all(dir.copy()) {
+                if let err(_) = lock.release() {}
+                fail BlobError.Files(e)
+            }
+            let found = match kind(dir) {
+                ok(k) => k,
+                err(e) => {
+                    if let err(_) = lock.release() {}
+                    fail BlobError.Files(e)
+                },
+            }
+            if found != some(Kind.Dir) {
+                if let err(_) = lock.release() {}
+                fail BlobError.Files(FsError.BadPath)
+            }
+        }
+        let db = match open_index("{root}/cache.sqlite") {
+            ok(d) => d,
+            err(e) => {
+                if let err(_) = lock.release() {}
+                fail e
+            },
+        }
+        return CachedBlobs { origin: origin, root: root.copy(), max_bytes: max_bytes, lock: lock, db: db }
+    }
+
+    pub fn close(own self) ! BlobError {
+        if let err(e) = self.db.close() {
+            if let err(_) = self.lock.release() {}
+            fail BlobError.Index(e)
+        }
+        try self.lock.release()
+    }
+
+    /// How many entries, and bytes, the cache lists.
+    pub fn usage(self) -> CacheUsage ! BlobError {
+        let row = try self.db.query_one("SELECT count(*), coalesce(sum(size),0) FROM entries") else fail BlobError.NotACache
+        let entries = row[0].as_int() else fail BlobError.NotACache
+        let bytes = row[1].as_int() else fail BlobError.NotACache
+        return CacheUsage { entries: entries, bytes: bytes }
+    }
+
+    /// Whether the cache lists `digest` now.
+    pub fn holds(self, digest: String) -> bool ! BlobError {
+        return try self.db.query_one("SELECT 1 FROM entries WHERE sha256=?", [Value.Text(digest.copy())]) != none
+    }
+
+    fn file(self, digest: String) -> String {
+        return "{self.root}/blobs/{digest}.calcite"
+    }
+
+    // After a stop partway: nothing in incoming/ is a blob, an entry whose file is gone or has
+    // another length is dropped, and the bound holds again.
+    fn reconcile(self) ! BlobError {
+        let incoming = "{self.root}/incoming"
+        for name in try list(incoming.copy()) {
+            let path = "{incoming}/{name}"
+            if try kind(path.copy()) == some(Kind.File) {
+                try remove_file(path)
+            }
+        }
+        for row in try self.db.query("SELECT sha256,size FROM entries") {
+            let digest = row[0].as_text() else fail BlobError.NotACache
+            let size = row[1].as_int() else fail BlobError.NotACache
+            let name = blob_path(digest) else {
+                _ = try self.db.execute("DELETE FROM entries WHERE sha256=?", [Value.Text(digest.copy())])
+                continue
+            }
+            let path = "{self.root}/{name}"
+            let whole = if try kind(path.copy()) == some(Kind.File) {
+                (try metadata(path.copy())).size == u64.wrap(size)
+            } else {
+                false
+            }
+            if not whole {
+                try self.evict(digest)
+            }
+        }
+        try self.make_room(0)
+    }
+
+    // Removes an entry's file, then unlists it.
+    fn evict(self, digest: String) ! BlobError {
+        let path = self.file(digest)
+        if let found = try kind(path.copy()) {
+            if found == Kind.File {
+                try remove_file(path)
+            }
+        }
+        _ = try self.db.execute("DELETE FROM entries WHERE sha256=?", [Value.Text(digest.copy())])
+    }
+
+    // Evicts least recently used entries until `more` bytes fit under the bound.
+    fn make_room(self, more: u64) ! BlobError {
+        loop {
+            let usage = try self.usage()
+            if u64.wrap(usage.bytes) + more <= self.max_bytes {
+                return
+            }
+            let row = try self.db.query_one("SELECT sha256 FROM entries ORDER BY used ASC, sha256 ASC LIMIT 1") else return
+            let digest = row[0].as_text() else fail BlobError.NotACache
+            try self.evict(digest)
+        }
+    }
+
+    fn touch(self, digest: String) ! BlobError {
+        _ = try self.db.execute("UPDATE entries SET used=(SELECT coalesce(max(used),0)+1 FROM entries) WHERE sha256=?",
+            [Value.Text(digest.copy())])
+    }
+
+    // Lists the entry, then writes its file whole. On failure nothing of it stays.
+    fn fill(self, digest: String, bytes: own List<u8>) ! BlobError {
+        let size = u64(bytes.len())
+        if size > self.max_bytes {
+            return
+        }
+        try self.make_room(size)
+        _ = try self.db.execute("INSERT INTO entries(sha256,size,used) VALUES(?,?,(SELECT coalesce(max(used),0)+1 FROM entries))",
+            [Value.Text(digest.copy()), Value.Int(i64.wrap(size))])
+        let temp = "{self.root}/incoming/{digest}.{temp_suffix()}.part"
+        if let err(e) = write_whole(temp, self.file(digest), bytes) {
+            if let err(_) = self.evict(digest) {}
+            fail BlobError.Files(e)
+        }
+    }
+}
+
+impl<B: BlobBackend> BlobBackend for CachedBlobs<B> {
+    fn get(self, digest: String, limit: u64) -> List<u8>? ! BlobError {
+        let name = blob_path(digest) else fail BlobError.BadDigest
+        if try self.holds(digest) {
+            match read_checked("{self.root}/{name}", digest, limit) {
+                ok(some(bytes)) => {
+                    try self.touch(digest)
+                    return some(bytes)
+                },
+                err(BlobError.TooLarge) => fail BlobError.TooLarge,
+                _ => try self.evict(digest),
+            }
+        }
+        let bytes = try self.origin.get(digest.copy(), limit) else return none
+        if u64(bytes.len()) > limit {
+            fail BlobError.TooLarge
+        }
+        if hex(sha256(bytes)) != digest {
+            fail BlobError.Mismatch
+        }
+        try self.fill(digest, bytes.copy())
+        return some(bytes)
+    }
+
+    fn take(self, digest: String, from: String) ! BlobError {
+        try self.origin.take(digest, from)
+    }
+}

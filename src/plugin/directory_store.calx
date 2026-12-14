@@ -1,8 +1,10 @@
-/// Local directory storage. Only blobs/ is public. The service owns the root
-/// and keeps staging/ on the same filesystem for atomic publication.
+/// Local directory storage. Only the public blobs, `<root>/blobs` or the backend the operator
+/// chose, are public. The service owns the root and keeps staging/ there, private.
 module plugin.directory_store
 
-import plugin.bundle.{BUNDLE_MAX, read_bundle, read_bundle_bytes, read_bundle_file}
+import directory.blobs.{BlobError, DiskBlobs}
+import directory.public_blobs.{PublicBlobs}
+import plugin.bundle.{BUNDLE_MAX, read_bundle, read_bundle_bytes}
 import plugin.directory_review.{Decision, Review, submission}
 import std.bytes.{from_hex, hex}
 import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, remove_file, rename_synced, try_lock}
@@ -25,11 +27,27 @@ pub enum StoreError {
     Files(FsError)
     Catalog(SqliteError)
     InvalidRecord
+    Blobs(BlobError)
 }
 
 impl From<FsError> for StoreError {
     fn from(value: own FsError) -> StoreError {
         return StoreError.Files(value)
+    }
+}
+
+impl From<BlobError> for StoreError {
+    fn from(value: own BlobError) -> StoreError {
+        return StoreError.Blobs(value)
+    }
+}
+
+// Something other than the blob is stored under its name.
+fn occupied(e: BlobError) -> bool {
+    return match e {
+        BlobError.Mismatch => true,
+        BlobError.TooLarge => true,
+        _ => false,
     }
 }
 
@@ -68,34 +86,70 @@ pub struct DirectoryStore {
     root: String
     lock: FileLock
     db: Database
+    public: PublicBlobs
+}
+
+fn writer(root: String) -> (FileLock, Database) ! StoreError {
+    try make_dir_all(root.copy())
+    let dir = "{root}/staging"
+    try make_dir_all(dir.copy())
+    if try kind(dir) != some(Kind.Dir) { fail StoreError.Files(FsError.BadPath) }
+    let lock = try try_lock("{root}/writer.lock", []) else fail StoreError.Files(FsError.Exists)
+    let db = match open_catalog(root) {
+        ok(connection) => connection,
+        err(e) => {
+            try lock.release()
+            fail StoreError.Catalog(e)
+        },
+    }
+    return (lock, db)
 }
 
 impl DirectoryStore {
-    /// One writer, including across processes. Readers need no lock.
+    /// One writer, including across processes. Readers need no lock. Published blobs go to
+    /// `<root>/blobs`.
     pub fn open(root: String) -> DirectoryStore ! StoreError {
         try make_dir_all(root.copy())
-        for name in ["staging", "blobs"] {
-            let dir = "{root}/{name}"
-            try make_dir_all(dir.copy())
-            if try kind(dir) != some(Kind.Dir) { fail StoreError.Files(FsError.BadPath) }
-        }
-        let lock = try try_lock("{root}/writer.lock", []) else fail StoreError.Files(FsError.Exists)
-        let db = match open_catalog(root) {
-            ok(connection) => connection,
+        let disk = try DiskBlobs.open(root.copy())
+        return try DirectoryStore.open_with(root, PublicBlobs.Disk(disk))
+    }
+
+    /// As `open`, with published blobs in `public`. Uploads stay in `<root>/staging` until
+    /// `publish` hands them to it.
+    pub fn open_with(root: String, public: own PublicBlobs) -> DirectoryStore ! StoreError {
+        let (lock, db) = match writer(root.copy()) {
+            ok(parts) => parts,
             err(e) => {
-                try lock.release()
-                fail StoreError.Catalog(e)
+                if let err(_) = public.close() {}
+                fail e
             },
         }
-        return DirectoryStore { root: root.copy(), lock: lock, db: db }
+        return DirectoryStore { root: root.copy(), lock: lock, db: db, public: public }
     }
 
     pub fn close(own self) ! StoreError {
+        let blobs: BlobError? = match self.public.close() {
+            ok => none,
+            err(e) => some(e),
+        }
         if let err(e) = self.db.close() {
             try self.lock.release()
             fail StoreError.Catalog(e)
         }
         try self.lock.release()
+        if let e = blobs { fail StoreError.Blobs(e) }
+    }
+
+    // The published bytes under `digest`, checked against it, or none when there are none or
+    // other bytes are stored under its name.
+    fn public_bytes(self, digest: String) -> List<u8>? ! StoreError {
+        return match self.public.get(digest, BUNDLE_MAX) {
+            ok(found) => found,
+            err(e) => {
+                if occupied(e) { return none }
+                fail StoreError.Blobs(e)
+            },
+        }
     }
 
     /// Restaging identical bytes repairs staging without resetting a decision.
@@ -108,7 +162,7 @@ impl DirectoryStore {
         return some(saved)
     }
 
-    fn stage_blob(self, bytes: own List<u8>) -> Review? ! FsError {
+    fn stage_blob(self, bytes: own List<u8>) -> Review? ! StoreError {
         if u64(bytes.len()) > BUNDLE_MAX { return none }
         let temp = "{self.root}/staging/incoming"
         // A previous writer may have stopped partway through its upload.
@@ -116,19 +170,23 @@ impl DirectoryStore {
         let file = try create_new(temp.copy(), 0o600)
         if let err(e) = file.write_parts([(0u64, bytes)], true) {
             if let err(_) = file.close() {}
-            fail e
+            fail StoreError.Files(e)
         }
         try file.close()
         let key = inspect(temp) else {
             try remove_file(temp)
             return none
         }
-        let dest = "{self.root}/blobs/{key.sha256}.calcite"
-        if let current = try kind(dest.copy()) {
+        let public = match self.public.get(key.sha256.copy(), BUNDLE_MAX) {
+            ok(found) => found != none,
+            err(e) => {
+                try remove_file(temp)
+                if occupied(e) { fail StoreError.Files(FsError.Exists) }
+                fail StoreError.Blobs(e)
+            },
+        }
+        if public {
             try remove_file(temp)
-            if current != Kind.File { fail FsError.Exists }
-            let public = inspect(dest) else fail FsError.Exists
-            if public.sha256 != key.sha256 { fail FsError.Exists }
         } else {
             try rename_synced(temp, "{self.root}/staging/{key.sha256}.calcite")
         }
@@ -167,15 +225,20 @@ impl DirectoryStore {
     pub fn publish(self, digest: String) -> bool ! StoreError {
         let saved = try self.review(digest) else return false
         if saved.decision != Decision.ManuallyApproved { return false }
-        let dest = "{self.root}/blobs/{digest}.calcite"
         let staged = "{self.root}/staging/{digest}.calcite"
-        let current = try kind(dest.copy())
-        let checked = if let existing = current {
-            if existing != Kind.File { return false }
-            inspect(dest)
+        let current = match self.public.get(digest.copy(), BUNDLE_MAX) {
+            ok(found) => found,
+            err(e) => {
+                if occupied(e) { return false }
+                fail StoreError.Blobs(e)
+            },
+        }
+        let stored = current != none
+        let checked = if let bytes = current {
+            identify(digest, bytes)
         } else {
             if try kind(staged.copy()) != some(Kind.File) { return false }
-            inspect(staged)
+            inspect(staged.copy())
         }
         let key = checked else return false
         if not saved.matches(key) { return false }
@@ -183,7 +246,7 @@ impl DirectoryStore {
             UPDATE reviews SET publication_order=(SELECT coalesce(max(publication_order),0)+1 FROM reviews)
             WHERE sha256=? AND publication_order IS NULL
             "#, [Value.Text(digest.copy())])
-        if current == none { try rename_synced(staged, dest) }
+        if not stored { try self.public.take(digest.copy(), staged) }
         _ = try self.db.execute("UPDATE reviews SET published=1 WHERE sha256=? AND published=0", [Value.Text(digest.copy())])
         return true
     }
@@ -225,9 +288,8 @@ impl DirectoryStore {
         let declared = row[0].as_text() else fail StoreError.InvalidRecord
         let digest = row[1].as_text() else fail StoreError.InvalidRecord
         if not canonical(digest) { return none }
-        let path = "{self.root}/blobs/{digest}.calcite"
-        if try kind(path.copy()) != some(Kind.File) { return none }
-        var key = inspect(path) else return none
+        let bytes = try self.public_bytes(digest.copy()) else return none
+        var key = identify(digest, bytes) else return none
         if key.id != id or key.version != declared or key.sha256 != digest { return none }
         key.decision = Decision.ManuallyApproved
         return some(key)
@@ -241,13 +303,8 @@ impl DirectoryStore {
             [Value.Text(digest.copy())]) else return none
         let id = row[0].as_text() else fail StoreError.InvalidRecord
         let version = row[1].as_text() else fail StoreError.InvalidRecord
-        let path = "{self.root}/blobs/{digest}.calcite"
-        if try kind(path.copy()) != some(Kind.File) { return none }
-        let bytes = match read_bundle_file(path.copy()) {
-            ok(b) => b,
-            err(_) => return none,
-        }
-        let checked = match read_bundle_bytes(path, bytes.copy()) {
+        let bytes = try self.public_bytes(digest.copy()) else return none
+        let checked = match read_bundle_bytes("{digest}.calcite", bytes.copy()) {
             ok(bundle) => submission(bundle),
             err(_) => none,
         }
@@ -260,6 +317,13 @@ impl DirectoryStore {
 
 fn inspect(path: String) -> Review? {
     return match read_bundle(path) {
+        ok(bundle) => submission(bundle),
+        err(_) => none,
+    }
+}
+
+fn identify(digest: String, bytes: own List<u8>) -> Review? {
+    return match read_bundle_bytes("{digest}.calcite", bytes) {
         ok(bundle) => submission(bundle),
         err(_) => none,
     }

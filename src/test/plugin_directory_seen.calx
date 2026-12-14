@@ -1,0 +1,187 @@
+module test.plugin_directory_seen
+
+// What a server last trusted of each plugin directory (CAL-1928): saved per directory in one
+// atomic write, read back exactly, never read as nothing seen when the file is damaged, and saved
+// before an index is given back, so a restart never takes an older key list or index.
+
+import plugin.directory_index.{Directory, IndexProblem, Release, Seen, Withdrawn, index_document, key_list}
+import plugin.directory_seen.{Refusal, SeenError, accept_index, load_seen, save_seen, seen_file}
+import plugin.directory_sign.{Context, DocType, TrustedKey, sign}
+import std.bytes.{hex}
+import std.crypto.{Ed25519Key}
+import std.fs.{exists, list, make_dir, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.hash.{sha256}
+import std.json.{Json}
+
+const NOW: i64 = 1797206400
+const DAY: i64 = 86400
+const DIR: str = "test"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn h(seed: str) -> String {
+    return hex(sha256(String(seed).to_bytes()))
+}
+
+fn same(a: Seen, b: Seen) -> bool {
+    return a.keys == b.keys and a.keys_sha256 == b.keys_sha256 and a.index == b.index and a.index_sha256 == b.index_sha256 and a.index_key == b.index_key
+}
+
+fn sample() -> Seen {
+    return Seen { keys: 3, keys_sha256: h("keys"), index: 10, index_sha256: h("index"), index_key: h("key") }
+}
+
+// What loading `id` from `dir` says: "seen <index>" or the damage.
+fn loaded(dir: String, id: str) -> String {
+    return match load_seen(dir, String(id)) {
+        ok(s) => "seen {s.index}",
+        err(SeenError.Damaged(why)) => "damaged {why}",
+        err(e) => "error {e.describe()}",
+    }
+}
+
+fn damaged(dir: String, text: String, what: str) {
+    write(seen_file(dir.copy(), String(DIR)), text.to_bytes())!
+    check(loaded(dir, DIR).starts_with("damaged "), "{what}: {loaded(dir, DIR)}")
+}
+
+// The saved form of `sample()` for DIR with `from` replaced by `to`.
+fn edited(from: String, to: String) -> String {
+    let text = #"{"schema_version":1,"directory":"test","keys":3,"keys_sha256":"KS","index":10,"index_sha256":"IS","index_key":"IK"}"#
+    return String(text).replace("KS", h("keys")).replace("IS", h("index")).replace("IK", h("key")).replace(from, to)
+}
+
+fn files() {
+    let dir = temp_dir()!
+    check(same(load_seen(dir.copy(), String(DIR))!, Seen {}), "nothing seen before any file")
+    save_seen(dir.copy(), String(DIR), sample())!
+    check(same(load_seen(dir.copy(), String(DIR))!, sample()), "read back exactly")
+    let path = seen_file(dir.copy(), String(DIR))
+    check(String.from_utf8(read(path.copy())!)!.ends_with("\}\n") and not exists("{path}.part"), "one whole file")
+    check("{edited(String(), String())}\n" == String.from_utf8(read(path.copy())!)!, "the documented form")
+
+    // Each directory has its own file, and no ID reaches outside the folder.
+    check(same(load_seen(dir.copy(), String("other"))!, Seen {}), "another directory saw nothing")
+    for id in ["../escape", "/", "a/b", "", "test"] {
+        let file = seen_file(dir.copy(), String(id))
+        check(file.starts_with("{dir}/") and not file[dir.len() + 1..].contains("/"), "inside the folder: {id}")
+    }
+    save_seen(dir.copy(), String("../escape"), Seen { keys: 1, keys_sha256: h("k1") })!
+    check(load_seen(dir.copy(), String("../escape"))!.keys == 1 and list(dir.copy())!.len() == 2, "an odd ID stays inside")
+
+    // A save cut off before its rename leaves the old state, and the next save goes through.
+    write("{path}.part", String("\{\"schema").to_bytes())!
+    check(same(load_seen(dir.copy(), String(DIR))!, sample()), "a leftover part changes nothing")
+    var later = sample()
+    later.index = 11
+    save_seen(dir.copy(), String(DIR), later)!
+    check(load_seen(dir.copy(), String(DIR))!.index == 11 and not exists("{path}.part"), "the next save")
+
+    // Anything this didn't write fails, and never reads as nothing seen.
+    let good = edited(String(), String())
+    damaged(dir.copy(), good[..good.len() - 9].copy(), "cut off")
+    damaged(dir.copy(), String(), "empty")
+    damaged(dir.copy(), String("[]"), "not an object")
+    damaged(dir.copy(), edited(String("\"index_key\""), String("\"extra\":1,\"index_key\"")), "another member")
+    damaged(dir.copy(), edited(",\"index_key\":\"{h("key")}\"", String()), "a missing member")
+    damaged(dir.copy(), edited(String("\"schema_version\":1"), String("\"schema_version\":2")), "another version")
+    damaged(dir.copy(), edited(String("\"directory\":\"test\""), String("\"directory\":\"other\"")), "another directory's")
+    damaged(dir.copy(), edited(h("index"), h("index").to_upper_root()), "uppercase hex")
+    damaged(dir.copy(), edited(h("index"), h("index")[..62].copy()), "a short hash")
+    damaged(dir.copy(), edited(String("\"keys\":3"), String("\"keys\":-3")), "a negative sequence")
+    damaged(dir.copy(), edited(String("\"keys\":3"), String("\"keys\":9007199254740992")), "past 2^53 - 1")
+    damaged(dir.copy(), edited(String("\"keys\":3"), String("\"keys\":3.0")), "not an integer")
+    damaged(dir.copy(), edited(String("\"keys\":3"), String("\"keys\":0")), "a hash with no sequence")
+    damaged(dir.copy(), edited(h("index"), String()), "a sequence with no hash")
+    damaged(dir.copy(), "{edited(String(), String())}{String(" ").repeat(5000)}", "too long")
+    write(seen_file(dir.copy(), String(DIR)), [0xFFu8, 0xFE, 0x7B])!
+    check(loaded(dir.copy(), DIR).starts_with("damaged "), "not UTF-8")
+    let other = seen_file(dir.copy(), String("other"))
+    save_seen(dir.copy(), String("other"), sample())!
+    write(seen_file(dir.copy(), String(DIR)), read(other)!)!
+    check(loaded(dir.copy(), DIR) == "damaged the state is another directory's", "a copy of another directory's file")
+    remove_dir_all(dir.copy())!
+    make_dir_all(seen_file(dir.copy(), String(DIR)))!
+    check(loaded(dir.copy(), DIR) == "damaged the state isn't a file", "a folder")
+    remove_dir_all(dir)!
+}
+
+fn key(seed_byte: u8) -> Ed25519Key {
+    var seed: List<u8> = []
+    for _ in 0..32 {
+        seed.push(seed_byte)
+    }
+    return Ed25519Key.from_seed(seed) ?? panic("seed")
+}
+
+fn signed(doc: Json, k: Ed25519Key, id: str, kind: DocType) -> String {
+    return match sign(doc, k, String(id), Context { doc: kind, directory: String(DIR) }) {
+        ok(d) => "{d}",
+        err(e) => panic("sign: {e}"),
+    }
+}
+
+fn keys_text() -> String {
+    let online: List<TrustedKey> = [TrustedKey { key_id: String("online-1"), public: key(2).public_key().bytes(), not_after: some(NOW + 30 * DAY) }]
+    return signed(key_list(3, NOW - DAY, NOW + 365 * DAY, online), key(1), "root-1", DocType.Keys)
+}
+
+fn index_text(sequence: i64) -> String {
+    return signed(index_document(sequence, NOW - DAY, NOW + 7 * DAY, List<Release>(), List<Withdrawn>()), key(2), "online-1", DocType.Index)
+}
+
+fn directory() -> Directory {
+    return Directory { id: String(DIR), roots: [TrustedKey { key_id: String("root-1"), public: key(1).public_key().bytes(), not_after: none }] }
+}
+
+// What `accept_index` says of the index with `sequence`: "index <n>" or the refusal.
+fn accepted(dir: String, d: Directory, sequence: i64) -> String {
+    return match accept_index(dir, d, keys_text(), index_text(sequence), NOW) {
+        ok(i) => "index {i.sequence}",
+        err(Refusal.Untrusted(p)) => "untrusted {p.describe()}",
+        err(Refusal.State(e)) => "state {e.describe()}",
+    }
+}
+
+fn accepting() {
+    let dir = temp_dir()!
+    let path = seen_file(dir.copy(), String(DIR))
+    check(accepted(dir.copy(), directory(), 10) == "index 10", "first index")
+    let first = load_seen(dir.copy(), String(DIR))!
+    check(first.keys == 3 and first.index == 10 and first.index_key == hex(key(2).public_key().bytes()), "saved before it was given back")
+    check(accepted(dir.copy(), directory(), 10) == "index 10", "the same index again")
+
+    // An older index is refused, from the file, as after a restart, and the file is unchanged.
+    let before = read(path.copy())!
+    let older = accepted(dir.copy(), directory(), 9)
+    check(older == "untrusted {IndexProblem.Rollback(String("index.json"), 9, 10).describe()}", "rollback: {older}")
+    check(read(path.copy())! == before, "a refusal saves nothing")
+    check(accepted(dir.copy(), directory(), 11) == "index 11" and load_seen(dir.copy(), String(DIR))!.index == 11, "moving forward")
+
+    // A directory with nothing to trust gets no file.
+    let untrusted = Directory { id: String("nobody"), roots: List<TrustedKey>() }
+    check(accepted(dir.copy(), untrusted, 12) == "untrusted {IndexProblem.NoRoots.describe()}" and not exists(seen_file(dir.copy(), String("nobody"))), "no roots")
+
+    // A damaged file refuses every index rather than starting over.
+    let saved = read(path.copy())!
+    write(path.copy(), String("\{\}").to_bytes())!
+    check(accepted(dir.copy(), directory(), 12).starts_with("state "), "damaged state")
+    write(path.copy(), saved)!
+
+    // A save that fails gives no index, and the old state stays.
+    make_dir("{path}.part")!
+    write("{path}.part/x", String("x").to_bytes())!
+    check(accepted(dir.copy(), directory(), 12).starts_with("state "), "a failed save gives no index")
+    check(load_seen(dir.copy(), String(DIR))!.index == 11, "the old state stays")
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    files()
+    accepting()
+    println("ok")
+}
