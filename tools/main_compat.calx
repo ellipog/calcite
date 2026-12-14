@@ -1,0 +1,2021 @@
+module tools.main_compat
+
+// Checks pull requests for merge and semantic compatibility against current `main` (CAL-1978).
+//
+// Security boundary:
+// - `push: main` splits into three jobs so PR code is never touched by a token that can write
+//   check runs:
+//     1. `--mark-stale` (holds `checks: write`, checks out only `main`): marks every open
+//        non-draft PR targeting `main` as `Main compatibility = in_progress` immediately so a
+//        stale PR never stays green while waiting for the sweep.
+//     2. `--sweep-check` (holds `contents: read` only, zero write scopes): uses only `main`'s
+//        prebuilt checker binaries (`main_compat`, `gen_plugin_abi`, `check_i18n`), merges each
+//        PR onto `main` in an isolated worktree, runs static guards (symlink escape, `calx.toml`
+//        git dependencies, `embed()` path traversal, test stem identifier validation), and runs
+//        `calx check` inside an OS sandbox (`unshare --net --pid --fork --mount-proc` +
+//        `setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs` + `env -i` with
+//        `git` stripped from PATH and a fresh per-PR `CALX_CACHE`). Fork PRs get sandboxed
+//        static `calx check` only.
+//     3. `--publish-results` (holds `checks: write`, checks out only `main`): re-checks that
+//        `main` has not moved past `manifest.main_sha`, strictly validates results against the
+//        trusted manifest from step 1, and publishes final `completed` check runs (failing
+//        closed on missing or invalid results).
+// - `pull_request` runs `--check-pr` (holds `contents: read` only) against fresh `origin/main`
+//   and re-checks `origin/main` after passing so a run never completes green against a stale
+//   `main`.
+//
+//     calx tools/main_compat.calx --mark-stale ...
+//     calx tools/main_compat.calx --sweep-check ...
+//     calx tools/main_compat.calx --publish-results ...
+//     calx tools/main_compat.calx --check-pr ...
+//     calx tools/main_compat.calx --check-tree DIR [...]
+
+import std.cli.{cli}
+import std.env.{variable}
+import std.fs.{Kind, copy_dir_all, glob, is_dir, is_file, make_dir_all, make_link, read_text, real_path, remove_dir_all, remove_file, set_mode, temp_dir, walk, write_text}
+import std.json.{Json, parse}
+import std.path
+import std.process.{Command, Output, exit, which}
+import std.regex.{Regex}
+import std.thread
+import std.time.{Instant, Timestamp}
+import tools.ci_suite_groups.{has_public_main}
+import tools.repo.{die, find_calx}
+
+const CHECK_NAME: str = "Main compatibility"
+const EXTERNAL_ID_PREFIX: str = "main-compat:"
+const GITHUB_ACTIONS_APP_ID: i64 = 15368
+const SANDBOX_UID: str = "65534"
+const CHECK_TIMEOUT_MS: u64 = 90000
+
+struct PullEntry {
+    number: i64
+    head_sha: String
+    is_fork: bool
+    check_run_id: i64
+}
+
+struct SweepManifest {
+    main_sha: String
+    prs: List<PullEntry>
+}
+
+struct CheckOutcome {
+    ok: bool
+    title: String
+    summary: String
+    elapsed_ms: u64
+}
+
+struct SweepResult {
+    number: i64
+    head_sha: String
+    check_run_id: i64
+    conclusion: String
+    title: String
+    summary: String
+    skipped_superseded: bool
+    elapsed_ms: u64
+}
+
+struct ExistingCheckRun {
+    id: i64
+    name: String
+    status: String
+    conclusion: String
+    external_id: String
+    app_id: i64
+}
+
+enum StaleAction {
+    PostNew,
+    PatchExisting(i64),
+}
+
+enum PublishAction {
+    SkipStaleMain(String),
+    PatchCheck(i64, String, String, String),
+}
+
+fn is_valid_sha(sha: String) -> bool {
+    if sha.len() != 40 {
+        return false
+    }
+    var i: usize = 0
+    while i < 40 {
+        let b = sha.byte_at(i)
+        let digit = b >= 48 and b <= 57
+        let lower_hex = b >= 97 and b <= 102
+        if not digit and not lower_hex {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn is_valid_repo(repo: String) -> bool {
+    let slash = repo.find("/") else return false
+    if slash == 0 or slash + 1 >= repo.len() {
+        return false
+    }
+    let owner = repo[..slash].copy()
+    let name = repo[slash + 1..].copy()
+    if name.contains("/") {
+        return false
+    }
+    return is_safe_repo_part(owner) and is_safe_repo_part(name)
+}
+
+fn is_safe_repo_part(s: String) -> bool {
+    if s.is_empty() or s == "." or s == ".." {
+        return false
+    }
+    var i: usize = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        let valid_byte = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 46 or b == 95
+        if not valid_byte {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn is_valid_ident(s: String) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    var i: usize = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        let letter = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+        let digit = b >= 48 and b <= 57
+        if i == 0 {
+            if not letter {
+                return false
+            }
+        } else if not letter and not digit {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn short_sha(sha: String) -> String {
+    if sha.len() > 9 {
+        return sha[..9].copy()
+    }
+    return sha.copy()
+}
+
+fn now_iso_utc() -> String {
+    let dt = unsafe { Timestamp.now() }.date_time(0)
+    return "{dt.iso()}Z"
+}
+
+fn truncate_text(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.copy()
+    }
+    var cut = max_bytes
+    while cut > 0 and (s.byte_at(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1
+    }
+    return "{s[..cut]}..."
+}
+
+fn json_escape(s: String) -> String {
+    var out = String()
+    for ch in s.runes() {
+        if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\\' {
+            out.push_str("\\\\")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else if ch == '\r' {
+            out.push_str("\\r")
+        } else if ch == '\t' {
+            out.push_str("\\t")
+        } else {
+            let cp = u32(ch)
+            if cp < 32 {
+                out.push_str(" ")
+            } else {
+                out.push(ch)
+            }
+        }
+    }
+    return out
+}
+
+fn json_str(obj: LinkedMap<String, Json>, key: String) -> String? {
+    let v = obj.find(key) else return none
+    if let Json.Str(s) = v {
+        return some(s.copy())
+    }
+    return none
+}
+
+fn json_i64(obj: LinkedMap<String, Json>, key: String) -> i64? {
+    let v = obj.find(key) else return none
+    if let Json.Int(n) = v {
+        return some(n)
+    }
+    return none
+}
+
+fn json_bool(obj: LinkedMap<String, Json>, key: String) -> bool? {
+    let v = obj.find(key) else return none
+    if let Json.Bool(b) = v {
+        return some(b)
+    }
+    return none
+}
+
+fn json_obj(obj: LinkedMap<String, Json>, key: String) -> LinkedMap<String, Json>? {
+    let v = obj.find(key) else return none
+    if let Json.Object(m) = v {
+        return some(m.copy())
+    }
+    return none
+}
+
+fn json_array(obj: LinkedMap<String, Json>, key: String) -> List<Json>? {
+    let v = obj.find(key) else return none
+    if let Json.Array(xs) = v {
+        return some(xs.copy())
+    }
+    return none
+}
+
+fn regex(pattern: String) -> Regex {
+    return match Regex.new(pattern) {
+        ok(re) => re,
+        err(e) => die("main_compat: invalid regex '{pattern}': {e}"),
+    }
+}
+
+// --- Static pre-check security guards ---
+
+fn normalize_slashes(p: String) -> String {
+    return p.replace("\\", "/")
+}
+
+fn check_no_escaping_symlinks(tree_dir: String) -> String? {
+    let tree_real = match real_path(tree_dir.copy()) {
+        ok(p) => normalize_slashes(p),
+        err(e) => return some("cannot resolve tree path '{tree_dir}': {e}"),
+    }
+    let tree_prefix = "{tree_real}/"
+    let entries = match walk(tree_dir) {
+        ok(es) => es,
+        err(e) => return some("cannot walk repository tree: {e}"),
+    }
+    for entry in entries {
+        let ep = normalize_slashes(entry.path.copy())
+        if ep.contains("/.git/") or ep.ends_with("/.git") {
+            continue
+        }
+        if entry.kind == Kind.Link {
+            let resolved = match real_path(entry.path.copy()) {
+                ok(p) => normalize_slashes(p),
+                err(_) => return some("broken symlink blocked in checked tree: {entry.path}"),
+            }
+            if resolved != tree_real and not resolved.starts_with(tree_prefix.copy()) {
+                return some("symlink escaping repository tree blocked: {entry.path} -> {resolved}")
+            }
+        }
+    }
+    return none
+}
+
+fn strip_toml_comment(line: String) -> String {
+    var in_double = false
+    var in_single = false
+    var escaped = false
+    var i: usize = 0
+    while i < line.len() {
+        let b = line.byte_at(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 {
+                in_single = false
+            }
+        } else {
+            if b == 34u8 {
+                in_double = true
+            } else if b == 39u8 {
+                in_single = true
+            } else if b == 35u8 {
+                return line[..i].copy()
+            }
+        }
+        i += 1
+    }
+    return line.copy()
+}
+
+fn has_git_dependency_in_toml(text: String) -> bool {
+    var re = regex(String(#"(^|[\s,{])git\s*="#))
+    for raw in text.lines() {
+        let clean = strip_toml_comment(raw.copy())
+        if re.is_match(clean) {
+            return true
+        }
+    }
+    return false
+}
+
+fn check_no_git_deps(tree_dir: String) -> String? {
+    let entries = match walk(tree_dir.copy()) {
+        ok(es) => es,
+        err(e) => return some("cannot walk '{tree_dir}' for calx.toml: {e}"),
+    }
+    for entry in entries {
+        if entry.kind != Kind.File {
+            continue
+        }
+        let ep = normalize_slashes(entry.path.copy())
+        if ep.contains("/.git/") or ep.ends_with("/.git") {
+            continue
+        }
+        let name = path.file_name(entry.path.copy()) ?? String()
+        if name != "calx.toml" {
+            continue
+        }
+        let text = match read_text(entry.path.copy()) {
+            ok(t) => t ?? String(),
+            err(e) => return some("cannot read '{entry.path}': {e}"),
+        }
+        if has_git_dependency_in_toml(text) {
+            return some("git dependency in '{entry.path}' is blocked during compatibility checks")
+        }
+    }
+    return none
+}
+
+fn has_escaping_embed(text: String) -> String? {
+    var re = regex(String(#"\bembed\s*\(\s*"([^"]*)""#))
+    for cap in re.captures_all(text) {
+        let target = cap.get(1) ?? String()
+        if target.is_empty() {
+            continue
+        }
+        if target.starts_with("/") or target.starts_with("\\") or target.starts_with("~") or target.contains("..") or target.contains(":") {
+            return some(target)
+        }
+    }
+    return none
+}
+
+fn check_no_escaping_embeds(tree_dir: String) -> String? {
+    let dirs = [String("src"), String("tools"), String("rig"), String("oracle"), String("plugins")]
+    for rel in dirs {
+        let sub = path.join(tree_dir.copy(), rel.copy())
+        if not is_dir(sub.copy()) {
+            continue
+        }
+        let entries = match walk(sub.copy()) {
+            ok(es) => es,
+            err(e) => return some("cannot walk '{rel}': {e}"),
+        }
+        for entry in entries {
+            if entry.kind != Kind.File or not entry.path.ends_with(".calx") {
+                continue
+            }
+            let text = match read_text(entry.path.copy()) {
+                ok(t) => t ?? String(),
+                err(e) => return some("cannot read '{entry.path}': {e}"),
+            }
+            if let bad = has_escaping_embed(text) {
+                return some("escaping embed(\"{bad}\") in '{entry.path}' is blocked during compatibility checks")
+            }
+        }
+    }
+    return none
+}
+
+fn run_static_guards(tree_dir: String) -> String? {
+    if let sym_err = check_no_escaping_symlinks(tree_dir.copy()) {
+        return some(sym_err)
+    }
+    if let git_err = check_no_git_deps(tree_dir.copy()) {
+        return some(git_err)
+    }
+    if let emb_err = check_no_escaping_embeds(tree_dir) {
+        return some(emb_err)
+    }
+    return none
+}
+
+// --- OS Sandbox execution ---
+
+fn assert_safe_temp_cleanup_path(p: String) {
+    let norm = normalize_slashes(p.copy())
+    if norm.is_empty() or norm == "/" or norm == "/tmp" or norm == "/var/tmp" or norm.contains("..") {
+        die("main_compat: refusing unsafe cleanup path '{p}'")
+    }
+    let ok_prefix = norm.starts_with("/tmp/") or norm.starts_with("/var/tmp/") or norm.starts_with("/home/runner/work/_temp/") or norm.contains("/AppData/Local/Temp/") or norm.contains("/TEMP/") or norm.contains("/Temp/")
+    if not ok_prefix {
+        for key in [String("RUNNER_TEMP"), String("TMPDIR"), String("TEMP"), String("TMP")] {
+            if let rt = variable(key) {
+                let nrt = normalize_slashes(rt)
+                if not nrt.is_empty() and norm.starts_with("{nrt}/") {
+                    return
+                }
+            }
+        }
+        die("main_compat: refusing cleanup outside temp root: '{p}'")
+    }
+}
+
+fn try_set_mode(p: String, mode: u32) {
+    if let err(_) = set_mode(p, mode) {
+    }
+}
+
+fn try_make_link(target: String, link_path: String) {
+    if let err(_) = make_link(target, link_path) {
+    }
+}
+
+fn try_remove_file(p: String) {
+    if let err(_) = remove_file(p) {
+    }
+}
+
+fn try_remove_dir_all(p: String) {
+    if let err(_) = remove_dir_all(p) {
+    }
+}
+
+fn probe_sandbox() -> String? {
+    let args: List<String> = [
+        String("-n"), String("unshare"), String("--kill-child=SIGKILL"), String("--net"), String("--pid"), String("--fork"), String("--mount-proc"), String("--"),
+        String("setpriv"), "--reuid={SANDBOX_UID}", "--regid={SANDBOX_UID}", String("--clear-groups"), String("--no-new-privs"),
+        String("env"), String("-i"), String("PATH=/usr/bin:/bin"), String("true"),
+    ]
+    return match Command.new(String("sudo")).env_clear().env(String("PATH"), String("/usr/bin:/bin")).args(args).timeout(15000).output() {
+        ok(o) => if o.status.success() { none } else { some("sandbox probe failed (status {o.status.code}): {o.error_text().trim()}") },
+        err(e) => some("sandbox probe could not start: {e}"),
+    }
+}
+
+fn populate_safe_bin(safe_bin: String, calx_bin: String) {
+    if let err(e) = make_dir_all(safe_bin.copy()) {
+        die("main_compat: mkdir {safe_bin}: {e}")
+    }
+    try_set_mode(safe_bin.copy(), 0o755)
+    let allow = [
+        String("clang"),
+        String("clang++"),
+        String("ld.lld"),
+        String("wasm-ld"),
+        String("ar"),
+        String("llvm-ar"),
+        String("as"),
+        String("ld"),
+        String("sh"),
+        String("mkdir"),
+        String("rm"),
+        String("cp"),
+        String("mv"),
+        String("uname"),
+        String("dirname"),
+        String("basename"),
+        String("env"),
+    ]
+    for name in allow {
+        if let found = which(name.copy()) {
+            let link_path = path.join(safe_bin.copy(), name)
+            try_make_link(found, link_path)
+        }
+    }
+    let calx_link = path.join(safe_bin, "calx")
+    try_make_link(calx_bin, calx_link)
+}
+
+fn remove_sandbox_dir(sb_root: String, use_sudo: bool) {
+    assert_safe_temp_cleanup_path(sb_root.copy())
+    if use_sudo {
+        if let err(_) = Command.new(String("sudo")).env_clear().env(String("PATH"), String("/usr/bin:/bin")).args(["-n", "rm", "-rf", "--", sb_root.copy()]).timeout(15000).output() {
+        }
+    } else {
+        try_remove_dir_all(sb_root)
+    }
+}
+
+fn make_public_temp_dir(prefix: String) -> String {
+    let ts = unsafe { Timestamp.now() }.unix_ms
+    for attempt in 0..64 {
+        let candidate = "/tmp/{prefix}-{ts}-{attempt}"
+        if not is_dir(candidate.copy()) {
+            if let ok = make_dir_all(candidate.copy()) {
+                try_set_mode(candidate.copy(), 0o755)
+                return candidate
+            }
+        }
+    }
+    return match temp_dir() {
+        ok(d) => {
+            try_set_mode(d.copy(), 0o755)
+            d
+        },
+        err(e) => die("main_compat: temp_dir: {e}"),
+    }
+}
+
+fn run_checked_command(
+    work_dir: String,
+    program: String,
+    prog_args: List<String>,
+    calx_bin: String,
+    seed_cache: String,
+    sandbox: bool,
+    timeout_ms: u64,
+) -> Output {
+    let sb_root = if sandbox { make_public_temp_dir(String("calcite-compat-sb")) } else { match temp_dir() {
+        ok(d) => d,
+        err(e) => die("main_compat: temp_dir: {e}"),
+    } }
+    let safe_bin = path.join(sb_root.copy(), "bin")
+    let sb_home = path.join(sb_root.copy(), "home")
+    let sb_tmp = path.join(sb_root.copy(), "tmp")
+    let sb_cache = path.join(sb_root.copy(), "cache")
+    if let err(e) = make_dir_all(sb_home.copy()) {
+        die("main_compat: mkdir {sb_home}: {e}")
+    }
+    if let err(e) = make_dir_all(sb_tmp.copy()) {
+        die("main_compat: mkdir {sb_tmp}: {e}")
+    }
+    if not seed_cache.is_empty() and is_dir(seed_cache.copy()) {
+        if let err(e) = copy_dir_all(seed_cache.copy(), sb_cache.copy()) {
+            die("main_compat: copying seed cache: {e}")
+        }
+    } else {
+        if let err(e) = make_dir_all(sb_cache.copy()) {
+            die("main_compat: mkdir {sb_cache}: {e}")
+        }
+    }
+    populate_safe_bin(safe_bin.copy(), calx_bin.copy())
+
+    if sandbox {
+        try_set_mode(sb_root.copy(), 0o755)
+        match Command.new(String("sudo")).env_clear().env(String("PATH"), String("/usr/bin:/bin")).args(["-n", "chown", "-R", "{SANDBOX_UID}:{SANDBOX_UID}", "--", sb_home.copy(), sb_tmp.copy(), sb_cache.copy()]).timeout(30000).output() {
+            ok(o) => if not o.status.success() {
+                remove_sandbox_dir(sb_root, true)
+                die("main_compat: sandbox chown failed: {o.error_text()}")
+            },
+            err(e) => {
+                remove_sandbox_dir(sb_root, true)
+                die("main_compat: sandbox chown could not start: {e}")
+            },
+        }
+
+        var full_args: List<String> = [
+            String("-n"),
+            String("unshare"),
+            String("--kill-child=SIGKILL"),
+            String("--net"),
+            String("--pid"),
+            String("--fork"),
+            String("--mount-proc"),
+            String("--"),
+            String("setpriv"),
+            "--reuid={SANDBOX_UID}",
+            "--regid={SANDBOX_UID}",
+            String("--clear-groups"),
+            String("--no-new-privs"),
+            String("env"),
+            String("-i"),
+            "PATH={safe_bin}",
+            "HOME={sb_home}",
+            "TMPDIR={sb_tmp}",
+            "CALX_CACHE={sb_cache}",
+            "CALX={calx_bin}",
+            String("CXX=clang++"),
+            program.copy(),
+        ]
+        for a in prog_args {
+            full_args.push(a.copy())
+        }
+        let out = match Command.new(String("sudo")).env_clear().env(String("PATH"), String("/usr/bin:/bin")).args(full_args).dir(work_dir).timeout(timeout_ms).output() {
+            ok(o) => o,
+            err(e) => {
+                remove_sandbox_dir(sb_root, true)
+                die("main_compat: running sandboxed command: {e}")
+            },
+        }
+        remove_sandbox_dir(sb_root, true)
+        return out
+    }
+
+    let cmd = Command.new(program).env_remove(String("GITHUB_TOKEN")).env_remove(String("GH_TOKEN")).env(String("CALX_CACHE"), sb_cache).env(String("CALX"), calx_bin)
+    let out = match cmd.args(prog_args).dir(work_dir).timeout(timeout_ms).output() {
+        ok(o) => o,
+        err(e) => {
+            remove_sandbox_dir(sb_root, false)
+            die("main_compat: running command: {e}")
+        },
+    }
+    remove_sandbox_dir(sb_root, false)
+    return out
+}
+
+// --- Tree compatibility check ---
+
+fn build_unified_check_driver(tree_dir: String) -> (String, List<String>, String?) {
+    let pattern = path.join(tree_dir.copy(), "src/test/*.calx")
+    let files = match glob(pattern) {
+        ok(fs) => fs,
+        err(e) => return (String(), [], some("listing src/test/*.calx failed: {e}")),
+    }
+    var pub_stems: List<String> = []
+    var priv_rels: List<String> = []
+    for f in files {
+        let fname = path.file_name(f.copy()) ?? String()
+        if fname == "run.calx" or fname.starts_with("doc_") or fname.starts_with("_suite") or fname.starts_with("_ci_") {
+            continue
+        }
+        let stem = path.file_stem(f.copy()) ?? String()
+        if not is_valid_ident(stem.copy()) {
+            return (String(), [], some("invalid test filename stem blocked: {fname}"))
+        }
+        let text = match read_text(f.copy()) {
+            ok(t) => t ?? String(),
+            err(e) => return (String(), [], some("reading {fname}: {e}")),
+        }
+        if has_public_main(text) {
+            pub_stems.push(stem)
+        } else {
+            priv_rels.push("src/test/{fname}")
+        }
+    }
+    pub_stems.sort()
+    priv_rels.sort()
+
+    var lines: List<String> = [
+        String("// Temporary driver generated by tools/main_compat.calx."),
+        String("module test._ci_main_compat"),
+        String(""),
+        String(#"import std.env.{args}"#),
+        String(#"import calcite.{main as ci_server_main}"#),
+        String(#"import rig.adapter.{main as ci_adapter_main}"#),
+        String(#"import rig.swarm.{main as ci_swarm_main}"#),
+    ]
+    for stem in pub_stems {
+        lines.push("import test.{stem} as t_{stem}")
+    }
+    lines.push(String(""))
+    lines.push(String(#"pub fn main() {"#))
+    lines.push(String("    let a = args()"))
+    lines.push(String(#"    if a.is_empty() {"#))
+    lines.push(String("        return"))
+    lines.push(String(#"    }"#))
+    lines.push(String(#"    match a[0] {"#))
+    lines.push(String(#"        "__server" => ci_server_main()!,"#))
+    lines.push(String(#"        "__adapter" => ci_adapter_main(),"#))
+    lines.push(String(#"        "__swarm" => ci_swarm_main(),"#))
+    for stem in pub_stems {
+        lines.push("        \"{stem}\" => t_{stem}.main(),")
+    }
+    lines.push(String(#"        _ => {}"#))
+    lines.push(String(#"    }"#))
+    lines.push(String(#"}"#))
+    lines.push(String(""))
+    return (lines.join("\n"), priv_rels, none)
+}
+
+fn collect_extra_calx_targets(tree_dir: String, changed_files: List<String>) -> List<String> {
+    var out: List<String> = []
+    var seen = Set<String>()
+    var tools_touched = false
+    var rig_touched = false
+    var oracle_touched = false
+
+    for rel in changed_files {
+        if rel.starts_with("tools/") and rel.ends_with(".calx") {
+            tools_touched = true
+        } else if rel.starts_with("rig/") and rel.ends_with(".calx") {
+            rig_touched = true
+        } else if rel.starts_with("oracle/") and rel.ends_with(".calx") {
+            oracle_touched = true
+        }
+    }
+
+    let run_rel = String("src/test/run.calx")
+    if is_file(path.join(tree_dir.copy(), run_rel.copy())) {
+        seen.insert(run_rel.copy())
+        out.push(run_rel)
+    }
+
+    if tools_touched {
+        if let ok(fs) = glob(path.join(tree_dir.copy(), "tools/*.calx")) {
+            for f in fs {
+                let fname = path.file_name(f) ?? String()
+                let rel = "tools/{fname}"
+                if not seen.contains(rel.copy()) {
+                    seen.insert(rel.copy())
+                    out.push(rel)
+                }
+            }
+        }
+    }
+    if rig_touched {
+        for base_rel in [String("rig/lockstep.calx"), String("rig/signals.calx")] {
+            if is_file(path.join(tree_dir.copy(), base_rel.copy())) and not seen.contains(base_rel.copy()) {
+                seen.insert(base_rel.copy())
+                out.push(base_rel.copy())
+            }
+        }
+    }
+    if oracle_touched {
+        let base_rel = String("oracle/check_packets.calx")
+        if is_file(path.join(tree_dir.copy(), base_rel.copy())) and not seen.contains(base_rel.copy()) {
+            seen.insert(base_rel.copy())
+            out.push(base_rel)
+        }
+    }
+    for rel in changed_files {
+        if (rel.starts_with("tools/") or rel.starts_with("rig/") or rel.starts_with("oracle/")) and rel.ends_with(".calx") {
+            if is_file(path.join(tree_dir.copy(), rel.copy())) and not seen.contains(rel.copy()) {
+                seen.insert(rel.copy())
+                out.push(rel.copy())
+            }
+        }
+    }
+    out.sort()
+    return out
+}
+
+fn check_merged_tree(
+    tree_dir: String,
+    calx_bin: String,
+    gen_abi_bin: String,
+    check_i18n_bin: String,
+    seed_cache: String,
+    sandbox: bool,
+    is_fork: bool,
+    pr_files: List<String>,
+    main_files: List<String>,
+    main_sha: String,
+) -> CheckOutcome {
+    let began = unsafe { Instant.now() }
+    let short_m = if main_sha.is_empty() { String("HEAD") } else { short_sha(main_sha.copy()) }
+
+    if let guard_err = run_static_guards(tree_dir.copy()) {
+        let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+        return CheckOutcome {
+            ok: false,
+            title: "Blocked by compatibility security guard against main {short_m}",
+            summary: guard_err,
+            elapsed_ms: ms,
+        }
+    }
+
+    let (driver_src, priv_rels, driver_err) = build_unified_check_driver(tree_dir.copy())
+    if let err_msg = driver_err {
+        let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+        return CheckOutcome {
+            ok: false,
+            title: "Compatibility driver generation failed against main {short_m}",
+            summary: err_msg,
+            elapsed_ms: ms,
+        }
+    }
+
+    let driver_rel = String("src/test/_ci_main_compat.calx")
+    let driver_abs = path.join(tree_dir.copy(), driver_rel.copy())
+    if let err(e) = write_text(driver_abs.copy(), driver_src) {
+        let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+        return CheckOutcome {
+            ok: false,
+            title: "Could not write compatibility check driver",
+            summary: "{e}",
+            elapsed_ms: ms,
+        }
+    }
+    try_set_mode(driver_abs.copy(), 0o644)
+
+    let unified_out = run_checked_command(
+        tree_dir.copy(),
+        calx_bin.copy(),
+        [String("check"), driver_rel],
+        calx_bin.copy(),
+        seed_cache.copy(),
+        sandbox,
+        CHECK_TIMEOUT_MS,
+    )
+    try_remove_file(driver_abs)
+
+    if not unified_out.status.success() {
+        let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+        let diag = truncate_text("{unified_out.error_text()}{unified_out.text()}".trim().copy(), 3200)
+        return CheckOutcome {
+            ok: false,
+            title: "Type-check failed against main {short_m}",
+            summary: "Unified `calx check` over `src/` and `src/test/*.calx` failed against `main` (`{short_m}`):\n\n```\n{diag}\n```",
+            elapsed_ms: ms,
+        }
+    }
+
+    var all_changed: List<String> = []
+    for f in pr_files {
+        all_changed.push(f.copy())
+    }
+    for f in main_files {
+        all_changed.push(f.copy())
+    }
+    var extra_targets: List<String> = []
+    for f in priv_rels {
+        extra_targets.push(f.copy())
+    }
+    for f in collect_extra_calx_targets(tree_dir.copy(), all_changed) {
+        extra_targets.push(f.copy())
+    }
+
+    for target in extra_targets {
+        let out = run_checked_command(
+            tree_dir.copy(),
+            calx_bin.copy(),
+            [String("check"), target.copy()],
+            calx_bin.copy(),
+            seed_cache.copy(),
+            sandbox,
+            CHECK_TIMEOUT_MS,
+        )
+        if not out.status.success() {
+            let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+            let diag = truncate_text("{out.error_text()}{out.text()}".trim().copy(), 3200)
+            return CheckOutcome {
+                ok: false,
+                title: "Type-check failed in {target} against main {short_m}",
+                summary: "`calx check {target}` failed against `main` (`{short_m}`):\n\n```\n{diag}\n```",
+                elapsed_ms: ms,
+            }
+        }
+    }
+
+    if is_fork {
+        let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+        return CheckOutcome {
+            ok: true,
+            title: "Compatible with main {short_m} (static check, fork PR)",
+            summary: "Sandboxed static `calx check` passed against `main` (`{short_m}`) in {ms} ms (fork PR: static check only).",
+            elapsed_ms: ms,
+        }
+    }
+
+    let pr_touched_gen_abi = pr_files.contains(String("tools/gen_plugin_abi.calx"))
+    let main_touched_abi_schema = main_files.contains(String("plugins/api/v1/calcite_v1.toml"))
+    let pr_touched_i18n = pr_files.contains(String("tools/check_i18n.calx"))
+
+    if not gen_abi_bin.is_empty() {
+        if pr_touched_gen_abi {
+            if main_touched_abi_schema {
+                let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+                return CheckOutcome {
+                    ok: false,
+                    title: "Plugin ABI schema changed on main {short_m}",
+                    summary: "`main` (`{short_m}`) modified `plugins/api/v1/calcite_v1.toml` while this PR modifies `tools/gen_plugin_abi.calx`. Merge `main` and re-run `calx tools/gen_plugin_abi.calx`.",
+                    elapsed_ms: ms,
+                }
+            }
+        } else {
+            let abi_out = run_checked_command(
+                tree_dir.copy(),
+                gen_abi_bin,
+                [String("--check")],
+                calx_bin.copy(),
+                seed_cache.copy(),
+                sandbox,
+                CHECK_TIMEOUT_MS,
+            )
+            if not abi_out.status.success() {
+                let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+                let diag = truncate_text("{abi_out.error_text()}{abi_out.text()}".trim().copy(), 3200)
+                return CheckOutcome {
+                    ok: false,
+                    title: "Generated plugin ABI drift against main {short_m}",
+                    summary: "`main`'s `gen_plugin_abi --check` failed against `main` (`{short_m}`). Merge `main` and run `calx tools/gen_plugin_abi.calx`:\n\n```\n{diag}\n```",
+                    elapsed_ms: ms,
+                }
+            }
+        }
+    }
+
+    if not check_i18n_bin.is_empty() and not pr_touched_i18n {
+        let i18n_out = run_checked_command(
+            tree_dir.copy(),
+            check_i18n_bin,
+            [],
+            calx_bin.copy(),
+            seed_cache.copy(),
+            sandbox,
+            CHECK_TIMEOUT_MS,
+        )
+        if not i18n_out.status.success() {
+            let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+            let diag = truncate_text("{i18n_out.error_text()}{i18n_out.text()}".trim().copy(), 3200)
+            return CheckOutcome {
+                ok: false,
+                title: "i18n parity drift against main {short_m}",
+                summary: "`main`'s `check_i18n` failed against `main` (`{short_m}`):\n\n```\n{diag}\n```",
+                elapsed_ms: ms,
+            }
+        }
+    }
+
+    let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+    return CheckOutcome {
+        ok: true,
+        title: "Compatible with main {short_m}",
+        summary: "Merged cleanly and passed sandboxed `calx check`, `gen_plugin_abi --check`, and `check_i18n` against `main` (`{short_m}`) in {ms} ms.",
+        elapsed_ms: ms,
+    }
+}
+
+// --- Pure planning functions (unit-tested) ---
+
+fn plan_mark_stale_action(existing: List<ExistingCheckRun>) -> StaleAction {
+    var best_id: i64 = -1
+    for cr in existing {
+        if cr.name != CHECK_NAME {
+            continue
+        }
+        if cr.app_id != 0 and cr.app_id != GITHUB_ACTIONS_APP_ID {
+            continue
+        }
+        if cr.status != "completed" and cr.external_id.starts_with(EXTERNAL_ID_PREFIX) {
+            if cr.id > best_id {
+                best_id = cr.id
+            }
+        }
+    }
+    if best_id > 0 {
+        return StaleAction.PatchExisting(best_id)
+    }
+    return StaleAction.PostNew
+}
+
+fn plan_publish_actions(
+    manifest: SweepManifest,
+    results: List<SweepResult>,
+    live_main_sha: String,
+    live_pr_heads: Map<i64, String>,
+) -> List<PublishAction> {
+    if live_main_sha != manifest.main_sha {
+        return [PublishAction.SkipStaleMain("main moved from {short_sha(manifest.main_sha.copy())} to {short_sha(live_main_sha)}; leaving check runs in_progress for the newer sweep")]
+    }
+    var by_pr = Map<i64, SweepResult>()
+    for r in results {
+        by_pr.insert(r.number, r.copy())
+    }
+    var actions: List<PublishAction> = []
+    let short_m = short_sha(manifest.main_sha.copy())
+    for entry in manifest.prs {
+        if let r = by_pr.find(entry.number) {
+            if r.head_sha != entry.head_sha or r.check_run_id != entry.check_run_id {
+                actions.push(PublishAction.PatchCheck(
+                    entry.check_run_id,
+                    String("failure"),
+                    truncate_text("Main compatibility sweep result mismatch for main {short_m}", 120),
+                    String("Sweep result did not match manifest (head_sha or check_run_id mismatch); failing closed."),
+                ))
+                continue
+            }
+            if r.skipped_superseded {
+                var live_head = String()
+                if let lh = live_pr_heads.find(entry.number) {
+                    live_head = lh.copy()
+                }
+                if live_head != entry.head_sha {
+                    actions.push(PublishAction.PatchCheck(
+                        entry.check_run_id,
+                        String("neutral"),
+                        String("Superseded by newer PR head"),
+                        "PR #{entry.number} moved past `{short_sha(entry.head_sha.copy())}` before sweep checked it against `main` `{short_m}`.",
+                    ))
+                } else {
+                    actions.push(PublishAction.PatchCheck(
+                        entry.check_run_id,
+                        String("failure"),
+                        truncate_text("Invalid superseded result against main {short_m}", 120),
+                        "PR #{entry.number} is still at `{short_sha(entry.head_sha.copy())}` but sweep reported superseded; failing closed.",
+                    ))
+                }
+                continue
+            }
+            if r.conclusion != "success" and r.conclusion != "failure" {
+                actions.push(PublishAction.PatchCheck(
+                    entry.check_run_id,
+                    String("failure"),
+                    truncate_text("Invalid sweep conclusion against main {short_m}", 120),
+                    "Sweep returned unsupported conclusion '{r.conclusion}'; failing closed.",
+                ))
+                continue
+            }
+            actions.push(PublishAction.PatchCheck(
+                entry.check_run_id,
+                r.conclusion.copy(),
+                truncate_text(r.title.copy(), 120),
+                truncate_text(r.summary.copy(), 4000),
+            ))
+        } else {
+            actions.push(PublishAction.PatchCheck(
+                entry.check_run_id,
+                String("failure"),
+                truncate_text("Main compatibility sweep did not complete against main {short_m}", 120),
+                "Sweep job exited without reporting a result for PR #{entry.number} against `main` `{short_m}`; failing closed.",
+            ))
+        }
+    }
+    return actions
+}
+
+// --- JSON serialization for manifest and results ---
+
+fn encode_manifest(m: SweepManifest) -> String {
+    var items: List<String> = []
+    for p in m.prs {
+        let fork_s = if p.is_fork { "true" } else { "false" }
+        items.push("\{\"number\":{p.number},\"head_sha\":\"{json_escape(p.head_sha.copy())}\",\"is_fork\":{fork_s},\"check_run_id\":{p.check_run_id}\}")
+    }
+    let arr = items.join(",")
+    return "\{\"main_sha\":\"{json_escape(m.main_sha)}\",\"prs\":[{arr}]\}\n"
+}
+
+fn decode_manifest(text: String) -> SweepManifest? {
+    let parsed = match parse(text) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    let Json.Object(obj) = parsed else return none
+    let main_sha = json_str(obj.copy(), String("main_sha")) else return none
+    if not is_valid_sha(main_sha.copy()) {
+        return none
+    }
+    let prs_json = json_array(obj, String("prs")) else return none
+    var prs: List<PullEntry> = []
+    for item in prs_json {
+        let Json.Object(po) = item else return none
+        let num = json_i64(po.copy(), String("number")) else return none
+        let head = json_str(po.copy(), String("head_sha")) else return none
+        let is_fork = json_bool(po.copy(), String("is_fork")) ?? true
+        let cr_id = json_i64(po, String("check_run_id")) else return none
+        if num <= 0 or cr_id <= 0 or not is_valid_sha(head.copy()) {
+            return none
+        }
+        prs.push(PullEntry { number: num, head_sha: head, is_fork: is_fork, check_run_id: cr_id })
+    }
+    return some(SweepManifest { main_sha: main_sha, prs: prs })
+}
+
+fn encode_results(main_sha: String, results: List<SweepResult>) -> String {
+    var items: List<String> = []
+    for r in results {
+        let sup_s = if r.skipped_superseded { "true" } else { "false" }
+        items.push("\{\"number\":{r.number},\"head_sha\":\"{json_escape(r.head_sha.copy())}\",\"check_run_id\":{r.check_run_id},\"conclusion\":\"{json_escape(r.conclusion.copy())}\",\"title\":\"{json_escape(r.title.copy())}\",\"summary\":\"{json_escape(r.summary.copy())}\",\"skipped_superseded\":{sup_s},\"elapsed_ms\":{r.elapsed_ms}\}")
+    }
+    let arr = items.join(",")
+    return "\{\"main_sha\":\"{json_escape(main_sha)}\",\"results\":[{arr}]\}\n"
+}
+
+fn decode_results(text: String) -> List<SweepResult>? {
+    let parsed = match parse(text) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    let Json.Object(obj) = parsed else return none
+    let arr = json_array(obj, String("results")) else return none
+    var out: List<SweepResult> = []
+    for item in arr {
+        let Json.Object(ro) = item else return none
+        let num = json_i64(ro.copy(), String("number")) else return none
+        let head = json_str(ro.copy(), String("head_sha")) else return none
+        let cr_id = json_i64(ro.copy(), String("check_run_id")) else return none
+        let conclusion = json_str(ro.copy(), String("conclusion")) ?? String()
+        let title = json_str(ro.copy(), String("title")) ?? String()
+        let summary = json_str(ro.copy(), String("summary")) ?? String()
+        let skipped = json_bool(ro.copy(), String("skipped_superseded")) ?? false
+        let ms = json_i64(ro, String("elapsed_ms")) ?? 0
+        if num <= 0 or cr_id <= 0 or not is_valid_sha(head.copy()) {
+            return none
+        }
+        out.push(SweepResult {
+            number: num,
+            head_sha: head,
+            check_run_id: cr_id,
+            conclusion: conclusion,
+            title: title,
+            summary: summary,
+            skipped_superseded: skipped,
+            elapsed_ms: if ms > 0 { u64.wrap(ms) } else { 0 },
+        })
+    }
+    return some(out)
+}
+
+// --- GitHub API helpers (via gh api, with retry) ---
+
+fn gh_api_retry(args: List<String>, input_json: String?) -> String {
+    var last_err = String()
+    for attempt in 0..3 {
+        var cmd = Command.new(String("gh")).args(args.copy()).timeout(30000)
+        if let body = input_json.copy() {
+            cmd = cmd.input_text(body)
+        }
+        match cmd.output() {
+            ok(o) => {
+                if o.status.success() {
+                    return o.text()
+                }
+                last_err = "{o.error_text().trim()} {o.text().trim()}".trim().copy()
+            },
+            err(e) => {
+                last_err = "{e}"
+            },
+        }
+        if attempt < 2 {
+            unsafe { thread.sleep(2000000000) }
+        }
+    }
+    die("main_compat: gh api failed after 3 attempts: {last_err}")
+}
+
+fn fetch_open_main_prs(repo: String) -> List<(i64, String, bool)> {
+    var out: List<(i64, String, bool)> = []
+    var page: i64 = 1
+    loop {
+        let raw = gh_api_retry([
+            String("api"),
+            "repos/{repo}/pulls?state=open&base=main&per_page=100&page={page}",
+        ], none)
+        let parsed = match parse(raw) {
+            ok(v) => v,
+            err(e) => die("main_compat: parsing open PRs JSON: {e}"),
+        }
+        let Json.Array(arr) = parsed else die("main_compat: open PRs response was not a JSON array")
+        if arr.is_empty() {
+            break
+        }
+        for item in arr {
+            let Json.Object(po) = item else continue
+            let draft = json_bool(po.copy(), String("draft")) ?? false
+            if draft {
+                continue
+            }
+            let num = json_i64(po.copy(), String("number")) else continue
+            let head_obj = json_obj(po.copy(), String("head")) else continue
+            let head_sha = json_str(head_obj.copy(), String("sha")) else continue
+            if not is_valid_sha(head_sha.copy()) {
+                continue
+            }
+            var is_fork = true
+            if let head_repo = json_obj(head_obj, String("repo")) {
+                if let full = json_str(head_repo, String("full_name")) {
+                    is_fork = full.to_lower_root() != repo.to_lower_root()
+                }
+            }
+            out.push((num, head_sha, is_fork))
+        }
+        if arr.len() < 100 {
+            break
+        }
+        page += 1
+    }
+    return out
+}
+
+fn fetch_existing_check_runs(repo: String, head_sha: String) -> List<ExistingCheckRun> {
+    let raw = gh_api_retry([
+        String("api"),
+        "repos/{repo}/commits/{head_sha}/check-runs?check_name=Main%20compatibility&per_page=100",
+    ], none)
+    let parsed = match parse(raw) {
+        ok(v) => v,
+        err(e) => die("main_compat: parsing check-runs JSON: {e}"),
+    }
+    let Json.Object(obj) = parsed else return []
+    let arr = json_array(obj, String("check_runs")) else return []
+    var out: List<ExistingCheckRun> = []
+    for item in arr {
+        let Json.Object(co) = item else continue
+        let id = json_i64(co.copy(), String("id")) else continue
+        let name = json_str(co.copy(), String("name")) ?? String()
+        let status = json_str(co.copy(), String("status")) ?? String()
+        let conclusion = json_str(co.copy(), String("conclusion")) ?? String()
+        let ext = json_str(co.copy(), String("external_id")) ?? String()
+        var app_id: i64 = 0
+        if let app = json_obj(co, String("app")) {
+            app_id = json_i64(app, String("id")) ?? 0
+        }
+        out.push(ExistingCheckRun { id: id, name: name, status: status, conclusion: conclusion, external_id: ext, app_id: app_id })
+    }
+    return out
+}
+
+fn fetch_live_main_sha(repo: String) -> String {
+    let raw = gh_api_retry([String("api"), "repos/{repo}/git/ref/heads/main"], none)
+    let parsed = match parse(raw) {
+        ok(v) => v,
+        err(e) => die("main_compat: parsing main ref JSON: {e}"),
+    }
+    let Json.Object(obj) = parsed else die("main_compat: main ref response not object")
+    let obj_field = json_obj(obj, String("object")) else die("main_compat: main ref missing object")
+    let sha = json_str(obj_field, String("sha")) else die("main_compat: main ref missing sha")
+    if not is_valid_sha(sha.copy()) {
+        die("main_compat: invalid live main sha '{sha}'")
+    }
+    return sha
+}
+
+fn fetch_live_pr_head(repo: String, number: i64) -> String {
+    let raw = gh_api_retry([String("api"), "repos/{repo}/pulls/{number}"], none)
+    let parsed = match parse(raw) {
+        ok(v) => v,
+        err(_) => return String(),
+    }
+    let Json.Object(obj) = parsed else return String()
+    let state = json_str(obj.copy(), String("state")) ?? String()
+    if state != "open" {
+        return String()
+    }
+    let head_obj = json_obj(obj, String("head")) else return String()
+    return json_str(head_obj, String("sha")) ?? String()
+}
+
+fn post_in_progress_check_run(repo: String, head_sha: String, main_sha: String, run_url: String) -> i64 {
+    let short_m = short_sha(main_sha.copy())
+    let now = now_iso_utc()
+    let ext = "{EXTERNAL_ID_PREFIX}{main_sha}"
+    let title = "Checking compatibility with main {short_m}"
+    let summary = "`main` moved to `{short_m}`; previous compatibility result is stale until this sweep completes."
+    let body = "\{\"name\":\"{CHECK_NAME}\",\"head_sha\":\"{head_sha}\",\"status\":\"in_progress\",\"started_at\":\"{now}\",\"details_url\":\"{json_escape(run_url)}\",\"external_id\":\"{json_escape(ext)}\",\"output\":\{\"title\":\"{json_escape(title)}\",\"summary\":\"{json_escape(summary)}\"\}\}"
+    let raw = gh_api_retry([
+        String("api"),
+        String("--method"), String("POST"),
+        "repos/{repo}/check-runs",
+        String("--input"), String("-"),
+    ], some(body))
+    let parsed = match parse(raw) {
+        ok(v) => v,
+        err(e) => die("main_compat: parsing created check-run JSON: {e}"),
+    }
+    let Json.Object(obj) = parsed else die("main_compat: created check-run not object")
+    let id = json_i64(obj, String("id")) else die("main_compat: created check-run missing id")
+    return id
+}
+
+fn patch_in_progress_check_run(repo: String, check_run_id: i64, main_sha: String, run_url: String) {
+    let short_m = short_sha(main_sha.copy())
+    let now = now_iso_utc()
+    let ext = "{EXTERNAL_ID_PREFIX}{main_sha}"
+    let title = "Checking compatibility with main {short_m}"
+    let summary = "`main` moved to `{short_m}`; superseding earlier sweep check."
+    let body = "\{\"status\":\"in_progress\",\"started_at\":\"{now}\",\"details_url\":\"{json_escape(run_url)}\",\"external_id\":\"{json_escape(ext)}\",\"output\":\{\"title\":\"{json_escape(title)}\",\"summary\":\"{json_escape(summary)}\"\}\}"
+    _ = gh_api_retry([
+        String("api"),
+        String("--method"), String("PATCH"),
+        "repos/{repo}/check-runs/{check_run_id}",
+        String("--input"), String("-"),
+    ], some(body))
+}
+
+fn patch_completed_check_run(repo: String, check_run_id: i64, conclusion: String, title: String, summary: String, run_url: String) {
+    let now = now_iso_utc()
+    let body = "\{\"status\":\"completed\",\"conclusion\":\"{json_escape(conclusion)}\",\"completed_at\":\"{now}\",\"details_url\":\"{json_escape(run_url)}\",\"output\":\{\"title\":\"{json_escape(title)}\",\"summary\":\"{json_escape(summary)}\"\}\}"
+    _ = gh_api_retry([
+        String("api"),
+        String("--method"), String("PATCH"),
+        "repos/{repo}/check-runs/{check_run_id}",
+        String("--input"), String("-"),
+    ], some(body))
+}
+
+// --- Git helpers ---
+
+fn git_run(repo_dir: String, args: List<String>) -> Output {
+    var safe_args: List<String> = [
+        String("-c"), String("core.hooksPath=/dev/null"),
+        String("-c"), String("core.fsmonitor=false"),
+        String("-c"), String("protocol.file.allow=never"),
+    ]
+    for a in args {
+        safe_args.push(a.copy())
+    }
+    return match Command.new(String("git")).args(safe_args).dir(repo_dir).timeout(60000).output() {
+        ok(o) => o,
+        err(e) => die("main_compat: running git: {e}"),
+    }
+}
+
+fn git_changed_files(repo_dir: String, base_sha: String, tip_sha: String) -> List<String> {
+    let out = git_run(repo_dir, [String("diff"), String("--name-only"), base_sha.copy(), tip_sha.copy()])
+    if not out.status.success() {
+        return []
+    }
+    var files: List<String> = []
+    for raw in out.text().lines() {
+        let trimmed = raw.trim()
+        if not trimmed.is_empty() {
+            files.push(trimmed.copy())
+        }
+    }
+    return files
+}
+
+fn check_pr_against_main_in_worktree(
+    repo_dir: String,
+    main_sha: String,
+    head_sha: String,
+    is_fork: bool,
+    calx_bin: String,
+    gen_abi_bin: String,
+    check_i18n_bin: String,
+    seed_cache: String,
+    sandbox: bool,
+) -> CheckOutcome {
+    let began = unsafe { Instant.now() }
+    let short_m = short_sha(main_sha.copy())
+    let wt_parent = if sandbox { make_public_temp_dir(String("calcite-compat-wt")) } else { match temp_dir() {
+        ok(d) => d,
+        err(e) => die("main_compat: temp_dir for worktree: {e}"),
+    } }
+    try_set_mode(wt_parent.copy(), 0o755)
+    let wt_dir = path.join(wt_parent.copy(), "tree")
+
+    let add_out = git_run(repo_dir.copy(), [String("worktree"), String("add"), String("--detach"), wt_dir.copy(), main_sha.copy()])
+    if not add_out.status.success() {
+        try_remove_dir_all(wt_parent)
+        let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+        return CheckOutcome {
+            ok: false,
+            title: "Could not prepare worktree for main {short_m}",
+            summary: truncate_text(add_out.error_text(), 2000),
+            elapsed_ms: ms,
+        }
+    }
+    try_set_mode(wt_dir.copy(), 0o755)
+
+    var pr_files: List<String> = []
+    var main_files: List<String> = []
+    let mb_out = git_run(repo_dir.copy(), [String("merge-base"), main_sha.copy(), head_sha.copy()])
+    if mb_out.status.success() {
+        let mb = mb_out.text().trim().copy()
+        if is_valid_sha(mb.copy()) {
+            pr_files = git_changed_files(repo_dir.copy(), mb.copy(), head_sha.copy())
+            main_files = git_changed_files(repo_dir.copy(), mb, main_sha.copy())
+        }
+    }
+
+    let merge_out = git_run(wt_dir.copy(), [
+        String("-c"), String("user.name=main-compat"),
+        String("-c"), String("user.email=main-compat@local"),
+        String("-c"), String("merge.renormalize=false"),
+        String("merge"), String("--no-commit"), String("--no-ff"), head_sha.copy(),
+    ])
+    if not merge_out.status.success() {
+        let conflicts = git_run(wt_dir.copy(), [String("diff"), String("--name-only"), String("--diff-filter=U")]).text().trim().copy()
+        _ = git_run(repo_dir.copy(), [String("worktree"), String("remove"), String("--force"), wt_dir])
+        try_remove_dir_all(wt_parent)
+        let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+        let detail = if conflicts.is_empty() { truncate_text("{merge_out.error_text()}{merge_out.text()}".trim().copy(), 2000) } else { conflicts }
+        return CheckOutcome {
+            ok: false,
+            title: "Merge conflict with main {short_m}",
+            summary: "Could not merge PR head `{short_sha(head_sha)}` onto `main` `{short_m}`:\n\n```\n{detail}\n```",
+            elapsed_ms: ms,
+        }
+    }
+
+    // Ensure every directory/file written by `git merge` is readable (never writable) by sandbox UID 65534.
+    if sandbox {
+        if let err(_) = Command.new(String("chmod")).args(["-R", "a+rX,go-w", wt_dir.copy()]).timeout(30000).output() {
+        }
+    }
+
+    let outcome = check_merged_tree(
+        wt_dir.copy(),
+        calx_bin,
+        gen_abi_bin,
+        check_i18n_bin,
+        seed_cache,
+        sandbox,
+        is_fork,
+        pr_files,
+        main_files,
+        main_sha,
+    )
+
+    _ = git_run(repo_dir, [String("worktree"), String("remove"), String("--force"), wt_dir])
+    try_remove_dir_all(wt_parent)
+    return outcome
+}
+
+// --- Subcommand implementations ---
+
+fn cmd_mark_stale(repo: String, main_sha: String, run_url: String, manifest_out: String, dry_run: bool) {
+    if not is_valid_repo(repo.copy()) {
+        die("main_compat: invalid --repo '{repo}'")
+    }
+    if not is_valid_sha(main_sha.copy()) {
+        die("main_compat: invalid --main-sha '{main_sha}'")
+    }
+    let open_prs = fetch_open_main_prs(repo.copy())
+    var entries: List<PullEntry> = []
+    for (num, head_sha, is_fork) in open_prs {
+        let existing = fetch_existing_check_runs(repo.copy(), head_sha.copy())
+        let action = plan_mark_stale_action(existing)
+        var cr_id: i64 = 1
+        if dry_run {
+            match action {
+                StaleAction.PostNew => println("[dry-run] POST in_progress check run on PR #{num} ({short_sha(head_sha.copy())})"),
+                StaleAction.PatchExisting(id) => println("[dry-run] PATCH in_progress check run {id} on PR #{num} ({short_sha(head_sha.copy())})"),
+            }
+        } else {
+            cr_id = match action {
+                StaleAction.PostNew => post_in_progress_check_run(repo.copy(), head_sha.copy(), main_sha.copy(), run_url.copy()),
+                StaleAction.PatchExisting(id) => {
+                    patch_in_progress_check_run(repo.copy(), id, main_sha.copy(), run_url.copy())
+                    id
+                },
+            }
+            println("marked PR #{num} ({short_sha(head_sha.copy())}, fork={is_fork}) in_progress as check_run {cr_id}")
+        }
+        entries.push(PullEntry { number: num, head_sha: head_sha.copy(), is_fork: is_fork, check_run_id: cr_id })
+    }
+    let manifest = SweepManifest { main_sha: main_sha.copy(), prs: entries }
+    if let err(e) = write_text(manifest_out.copy(), encode_manifest(manifest)) {
+        die("main_compat: writing manifest '{manifest_out}': {e}")
+    }
+    println("wrote {open_prs.len()} open non-draft PR(s) to {manifest_out}")
+}
+
+fn cmd_sweep_check(
+    repo: String,
+    repo_dir: String,
+    manifest_path: String,
+    results_out: String,
+    calx_bin: String,
+    gen_abi_bin: String,
+    check_i18n_bin: String,
+    seed_cache: String,
+    sandbox: bool,
+) {
+    if not is_valid_repo(repo.copy()) {
+        die("main_compat: invalid --repo '{repo}'")
+    }
+    if sandbox {
+        if let err_msg = probe_sandbox() {
+            die("main_compat: --sandbox requested but unavailable (failing closed): {err_msg}")
+        }
+    }
+    let mtext = match read_text(manifest_path.copy()) {
+        ok(t) => t ?? String(),
+        err(e) => die("main_compat: reading manifest '{manifest_path}': {e}"),
+    }
+    let manifest = decode_manifest(mtext) else die("main_compat: invalid manifest JSON in '{manifest_path}'")
+    let remote_url = "https://github.com/{repo}.git"
+    var results: List<SweepResult> = []
+
+    for entry in manifest.prs {
+        let local_ref = "refs/compat/pr-{entry.number}"
+        let fetch_out = git_run(repo_dir.copy(), [
+            String("-c"), String("credential.helper="),
+            String("fetch"), String("--no-tags"), String("--force"),
+            remote_url.copy(),
+            "refs/pull/{entry.number}/head:{local_ref}",
+        ])
+        if not fetch_out.status.success() {
+            results.push(SweepResult {
+                number: entry.number,
+                head_sha: entry.head_sha.copy(),
+                check_run_id: entry.check_run_id,
+                conclusion: String("failure"),
+                title: "Could not fetch PR #{entry.number} head",
+                summary: truncate_text(fetch_out.error_text(), 2000),
+                skipped_superseded: false,
+                elapsed_ms: 0,
+            })
+            continue
+        }
+        let fetched_sha = git_run(repo_dir.copy(), [String("rev-parse"), local_ref.copy()]).text().trim().copy()
+        if fetched_sha != entry.head_sha {
+            _ = git_run(repo_dir.copy(), [String("update-ref"), String("-d"), local_ref])
+            println("PR #{entry.number} moved from {short_sha(entry.head_sha.copy())} to {short_sha(fetched_sha)}; marking superseded")
+            results.push(SweepResult {
+                number: entry.number,
+                head_sha: entry.head_sha.copy(),
+                check_run_id: entry.check_run_id,
+                conclusion: String("neutral"),
+                title: String("Superseded by newer PR head"),
+                summary: String("PR head changed before sweep checked it."),
+                skipped_superseded: true,
+                elapsed_ms: 0,
+            })
+            continue
+        }
+
+        let outcome = check_pr_against_main_in_worktree(
+            repo_dir.copy(),
+            manifest.main_sha.copy(),
+            entry.head_sha.copy(),
+            entry.is_fork,
+            calx_bin.copy(),
+            gen_abi_bin.copy(),
+            check_i18n_bin.copy(),
+            seed_cache.copy(),
+            sandbox,
+        )
+        _ = git_run(repo_dir.copy(), [String("update-ref"), String("-d"), local_ref])
+        let conc = if outcome.ok { String("success") } else { String("failure") }
+        println("PR #{entry.number} ({short_sha(entry.head_sha.copy())}, fork={entry.is_fork}): {conc} [{outcome.elapsed_ms} ms] - {outcome.title}")
+        results.push(SweepResult {
+            number: entry.number,
+            head_sha: entry.head_sha.copy(),
+            check_run_id: entry.check_run_id,
+            conclusion: conc,
+            title: outcome.title,
+            summary: outcome.summary,
+            skipped_superseded: false,
+            elapsed_ms: outcome.elapsed_ms,
+        })
+    }
+
+    if let err(e) = write_text(results_out.copy(), encode_results(manifest.main_sha, results)) {
+        die("main_compat: writing results '{results_out}': {e}")
+    }
+    println("wrote {results.len()} result(s) to {results_out}")
+}
+
+fn cmd_publish_results(repo: String, manifest_path: String, results_path: String, run_url: String, dry_run: bool) {
+    if not is_valid_repo(repo.copy()) {
+        die("main_compat: invalid --repo '{repo}'")
+    }
+    let mtext = match read_text(manifest_path.copy()) {
+        ok(t) => t ?? String(),
+        err(e) => die("main_compat: reading manifest '{manifest_path}': {e}"),
+    }
+    let manifest = decode_manifest(mtext) else die("main_compat: invalid manifest JSON in '{manifest_path}'")
+
+    var results: List<SweepResult> = []
+    if is_file(results_path.copy()) {
+        if let ok(maybe_r) = read_text(results_path.copy()) {
+            if let rtext = maybe_r {
+                results = decode_results(rtext) ?? []
+            }
+        }
+    }
+
+    let live_main_sha = fetch_live_main_sha(repo.copy())
+    var live_pr_heads = Map<i64, String>()
+    for r in results {
+        if r.skipped_superseded {
+            live_pr_heads.insert(r.number, fetch_live_pr_head(repo.copy(), r.number))
+        }
+    }
+
+    let actions = plan_publish_actions(manifest, results, live_main_sha, live_pr_heads)
+    for act in actions {
+        match act {
+            PublishAction.SkipStaleMain(reason) => {
+                println(reason)
+                return
+            },
+            PublishAction.PatchCheck(cr_id, conclusion, title, summary) => {
+                if dry_run {
+                    println("[dry-run] PATCH check_run {cr_id} -> {conclusion}: {title}")
+                } else {
+                    patch_completed_check_run(repo.copy(), cr_id, conclusion.copy(), title.copy(), summary, run_url.copy())
+                    println("published check_run {cr_id} -> {conclusion}: {title}")
+                }
+            },
+        }
+    }
+}
+
+fn cmd_check_pr(
+    repo_dir: String,
+    head_sha: String,
+    is_fork: bool,
+    calx_bin: String,
+    gen_abi_bin: String,
+    check_i18n_bin: String,
+    seed_cache: String,
+    sandbox: bool,
+) {
+    if not is_valid_sha(head_sha.copy()) {
+        die("main_compat: invalid --head-sha '{head_sha}'")
+    }
+    if sandbox {
+        if let err_msg = probe_sandbox() {
+            die("main_compat: --sandbox requested but unavailable (failing closed): {err_msg}")
+        }
+    }
+    for attempt in 0..3 {
+        let fetch_out = git_run(repo_dir.copy(), [String("fetch"), String("--no-tags"), String("origin"), String("main")])
+        if not fetch_out.status.success() {
+            die("main_compat: fetching origin/main failed: {fetch_out.error_text()}")
+        }
+        let main_sha = git_run(repo_dir.copy(), [String("rev-parse"), String("FETCH_HEAD")]).text().trim().copy()
+        if not is_valid_sha(main_sha.copy()) {
+            die("main_compat: could not resolve origin/main SHA: '{main_sha}'")
+        }
+        let outcome = check_pr_against_main_in_worktree(
+            repo_dir.copy(),
+            main_sha.copy(),
+            head_sha.copy(),
+            is_fork,
+            calx_bin.copy(),
+            gen_abi_bin.copy(),
+            check_i18n_bin.copy(),
+            seed_cache.copy(),
+            sandbox,
+        )
+        if not outcome.ok {
+            eprintln("FAIL: {outcome.title}\n\n{outcome.summary}")
+            exit(1)
+        }
+        // Re-check origin/main so this job never completes green against a stale main.
+        let ls_out = git_run(repo_dir.copy(), [String("ls-remote"), String("origin"), String("refs/heads/main")])
+        if ls_out.status.success() {
+            let line = ls_out.text().trim().copy()
+            let live_sha = if line.len() >= 40 { line[..40].copy() } else { String() }
+            if is_valid_sha(live_sha.copy()) and live_sha != main_sha {
+                println("origin/main moved from {short_sha(main_sha)} to {short_sha(live_sha)} during check (attempt {attempt + 1}/3); re-checking...")
+                continue
+            }
+        }
+        println("OK: {outcome.title} [{outcome.elapsed_ms} ms]")
+        return
+    }
+    die("main_compat: origin/main moved on every retry; failing closed rather than reporting a stale green")
+}
+
+/// Checks PR compatibility against current `main`.
+@cli(name: "main_compat")
+struct Args {
+    /// Mark all open non-draft PRs targeting main as in_progress and write manifest JSON.
+    mark_stale: bool = false
+    /// Run sandboxed compatibility checks for every PR in --manifest and write --results-out.
+    sweep_check: bool = false
+    /// Publish validated sweep results against --manifest (refuses stale main).
+    publish_results: bool = false
+    /// Check a single PR head against fresh origin/main (re-checks if main moves).
+    check_pr: bool = false
+    /// Check a specific --head-sha merged onto a specific --main-sha in --repo-dir.
+    check_head: bool = false
+    /// Check an already-merged repository directory.
+    check_tree: String = ""
+    /// Repository in owner/name form.
+    repo: String = ""
+    /// Local git repository directory.
+    repo_dir: String = "."
+    /// 40-hex main commit SHA.
+    main_sha: String = ""
+    /// 40-hex PR head commit SHA.
+    head_sha: String = ""
+    /// Workflow run URL linked from GitHub Check Runs.
+    run_url: String = ""
+    /// Path to sweep manifest JSON.
+    manifest: String = ""
+    /// Path to write sweep manifest JSON.
+    manifest_out: String = ""
+    /// Path to sweep results JSON.
+    results: String = ""
+    /// Path to write sweep results JSON.
+    results_out: String = ""
+    /// Path to calx compiler binary.
+    calx: String = ""
+    /// Path to prebuilt gen_plugin_abi binary compiled from main.
+    gen_abi_bin: String = ""
+    /// Path to prebuilt check_i18n binary compiled from main.
+    check_i18n_bin: String = ""
+    /// Optional read-only CALX_CACHE directory copied per PR.
+    seed_cache: String = ""
+    /// Run calx check and static tools inside the Linux net+pid+nobody sandbox (fail closed).
+    sandbox: bool = false
+    /// Treat the PR as a fork PR (sandboxed static calx check only).
+    is_fork: bool = false
+    /// Print GitHub API actions without mutating check runs.
+    dry_run: bool = false
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let calx_bin = if not args.calx.is_empty() { args.calx.copy() } else { find_calx() }
+
+    if args.mark_stale {
+        cmd_mark_stale(args.repo, args.main_sha, args.run_url, args.manifest_out, args.dry_run)
+        return
+    }
+    if args.sweep_check {
+        cmd_sweep_check(
+            args.repo,
+            args.repo_dir,
+            args.manifest,
+            args.results_out,
+            calx_bin,
+            args.gen_abi_bin,
+            args.check_i18n_bin,
+            args.seed_cache,
+            args.sandbox,
+        )
+        return
+    }
+    if args.publish_results {
+        cmd_publish_results(args.repo, args.manifest, args.results, args.run_url, args.dry_run)
+        return
+    }
+    if args.check_pr {
+        cmd_check_pr(
+            args.repo_dir,
+            args.head_sha,
+            args.is_fork,
+            calx_bin,
+            args.gen_abi_bin,
+            args.check_i18n_bin,
+            args.seed_cache,
+            args.sandbox,
+        )
+        return
+    }
+    if args.check_head {
+        if not is_valid_sha(args.main_sha.copy()) {
+            die("main_compat: invalid --main-sha '{args.main_sha}'")
+        }
+        if not is_valid_sha(args.head_sha.copy()) {
+            die("main_compat: invalid --head-sha '{args.head_sha}'")
+        }
+        if args.sandbox {
+            if let err_msg = probe_sandbox() {
+                die("main_compat: --sandbox requested but unavailable (failing closed): {err_msg}")
+            }
+        }
+        let outcome = check_pr_against_main_in_worktree(
+            args.repo_dir,
+            args.main_sha,
+            args.head_sha,
+            args.is_fork,
+            calx_bin,
+            args.gen_abi_bin,
+            args.check_i18n_bin,
+            args.seed_cache,
+            args.sandbox,
+        )
+        if outcome.ok {
+            println("OK: {outcome.title} [{outcome.elapsed_ms} ms]")
+            return
+        }
+        eprintln("FAIL: {outcome.title}\n\n{outcome.summary}")
+        exit(1)
+    }
+    if not args.check_tree.is_empty() {
+        if args.sandbox {
+            if let err_msg = probe_sandbox() {
+                die("main_compat: --sandbox requested but unavailable (failing closed): {err_msg}")
+            }
+        }
+        let outcome = check_merged_tree(
+            args.check_tree,
+            calx_bin,
+            args.gen_abi_bin,
+            args.check_i18n_bin,
+            args.seed_cache,
+            args.sandbox,
+            args.is_fork,
+            [],
+            [],
+            args.main_sha,
+        )
+        if outcome.ok {
+            println("OK: {outcome.title} [{outcome.elapsed_ms} ms]")
+            return
+        }
+        eprintln("FAIL: {outcome.title}\n\n{outcome.summary}")
+        exit(1)
+    }
+    die("main_compat: pass one of --mark-stale, --sweep-check, --publish-results, --check-pr, or --check-tree DIR")
+}
+
+// --- Unit tests ---
+
+@test
+fn mark_stale_supersedes_completed_green_and_reuses_in_progress() {
+    let old_green: List<ExistingCheckRun> = [
+        ExistingCheckRun {
+            id: 1001,
+            name: String("Main compatibility"),
+            status: String("completed"),
+            conclusion: String("success"),
+            external_id: String("main-compat:1111111111111111111111111111111111111111"),
+            app_id: GITHUB_ACTIONS_APP_ID,
+        },
+    ]
+    let act1 = plan_mark_stale_action(old_green)
+    assert(match act1 { StaleAction.PostNew => true, _ => false }, "completed green must be superseded by a fresh in_progress check run")
+
+    let already_pending: List<ExistingCheckRun> = [
+        ExistingCheckRun {
+            id: 1001,
+            name: String("Main compatibility"),
+            status: String("completed"),
+            conclusion: String("success"),
+            external_id: String(),
+            app_id: GITHUB_ACTIONS_APP_ID,
+        },
+        ExistingCheckRun {
+            id: 1002,
+            name: String("Main compatibility"),
+            status: String("in_progress"),
+            conclusion: String(),
+            external_id: String("main-compat:1111111111111111111111111111111111111111"),
+            app_id: GITHUB_ACTIONS_APP_ID,
+        },
+    ]
+    let act2 = plan_mark_stale_action(already_pending)
+    assert(match act2 { StaleAction.PatchExisting(id) => id == 1002, _ => false }, "existing in_progress sweep check run must be patched in place")
+
+    let foreign_app_pending: List<ExistingCheckRun> = [
+        ExistingCheckRun {
+            id: 2001,
+            name: String("Main compatibility"),
+            status: String("in_progress"),
+            conclusion: String(),
+            external_id: String("main-compat:1111111111111111111111111111111111111111"),
+            app_id: 99999,
+        },
+    ]
+    let act3 = plan_mark_stale_action(foreign_app_pending)
+    assert(match act3 { StaleAction.PostNew => true, _ => false }, "foreign app check run must not be reused")
+}
+
+@test
+fn publish_plan_fails_closed_on_missing_tampered_and_stale_main() {
+    let m1 = String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let m2 = String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    let h1 = String("1111111111111111111111111111111111111111")
+    let h2 = String("2222222222222222222222222222222222222222")
+    let h3 = String("3333333333333333333333333333333333333333")
+    let h4 = String("4444444444444444444444444444444444444444")
+
+    let manifest = SweepManifest {
+        main_sha: m1.copy(),
+        prs: [
+            PullEntry { number: 10, head_sha: h1.copy(), is_fork: false, check_run_id: 100 },
+            PullEntry { number: 11, head_sha: h2.copy(), is_fork: false, check_run_id: 101 },
+            PullEntry { number: 12, head_sha: h3.copy(), is_fork: true, check_run_id: 102 },
+            PullEntry { number: 13, head_sha: h4.copy(), is_fork: false, check_run_id: 103 },
+        ],
+    }
+
+    // 1. Stale main: refuses to publish any green check runs.
+    let stale_actions = plan_publish_actions(manifest.copy(), [
+        SweepResult { number: 10, head_sha: h1.copy(), check_run_id: 100, conclusion: String("success"), title: String("ok"), summary: String("ok"), skipped_superseded: false, elapsed_ms: 10 },
+    ], m2, Map<i64, String>())
+    assert(stale_actions.len() == 1, "stale main must yield one SkipStaleMain action")
+    assert(match stale_actions[0] { PublishAction.SkipStaleMain(_) => true, _ => false }, "stale main must skip publishing")
+
+    // 2. Same main: valid success, bogus conclusion ("neutral"), bogus skipped_superseded, omitted PR #13, plus extra unmanifested PR #99.
+    var live_heads = Map<i64, String>()
+    live_heads.insert(12, h3.copy())
+    let actions = plan_publish_actions(manifest, [
+        SweepResult { number: 10, head_sha: h1.copy(), check_run_id: 100, conclusion: String("success"), title: String("ok"), summary: String("ok"), skipped_superseded: false, elapsed_ms: 10 },
+        SweepResult { number: 11, head_sha: h2.copy(), check_run_id: 101, conclusion: String("neutral"), title: String("sneaky"), summary: String(""), skipped_superseded: false, elapsed_ms: 10 },
+        SweepResult { number: 12, head_sha: h3.copy(), check_run_id: 102, conclusion: String("neutral"), title: String("fake skip"), summary: String(""), skipped_superseded: true, elapsed_ms: 10 },
+        SweepResult { number: 99, head_sha: h1, check_run_id: 999, conclusion: String("success"), title: String("unmanifested"), summary: String(""), skipped_superseded: false, elapsed_ms: 10 },
+    ], m1, live_heads)
+    assert(actions.len() == 4, "only manifest PRs may be published (got {actions.len()})")
+    assert(match actions[0] { PublishAction.PatchCheck(id, c, _, _) => id == 100 and c == "success", _ => false }, "valid PR #10 succeeds")
+    assert(match actions[1] { PublishAction.PatchCheck(id, c, _, _) => id == 101 and c == "failure", _ => false }, "invalid conclusion fails closed")
+    assert(match actions[2] { PublishAction.PatchCheck(id, c, _, _) => id == 102 and c == "failure", _ => false }, "bogus superseded fails closed")
+    assert(match actions[3] { PublishAction.PatchCheck(id, c, _, _) => id == 103 and c == "failure", _ => false }, "omitted PR fails closed")
+}
+
+@test
+fn static_security_guards_block_git_deps_escaping_embeds_symlinks_and_bad_stems() {
+    assert(has_git_dependency_in_toml(String("[dependencies]\nfoo = \{ git = \"https://evil.example/x.git\" \}\n")), "inline git dep blocked")
+    assert(has_git_dependency_in_toml(String("[dependencies.foo]\ngit = \"https://evil.example/x.git\"\n")), "table git dep blocked")
+    assert(not has_git_dependency_in_toml(String("# git = \"comment\"\n[dependencies]\nfoo = \{ path = \"../sdk\" \}\n")), "commented git dep allowed")
+
+    assert(has_escaping_embed(String("const X: [u8] = embed(\"../../etc/passwd\")")) != none, "parent embed blocked")
+    assert(has_escaping_embed(String("const X: [u8] = embed(\"/etc/passwd\")")) != none, "absolute embed blocked")
+    assert(has_escaping_embed(String("const X: [u8] = embed(\"data/local.bin\")")) == none, "local relative embed allowed")
+
+    assert(is_valid_ident(String("plugin_directory_seen")), "normal test stem accepted")
+    assert(not is_valid_ident(String("evil;import")), "injection test stem blocked")
+    assert(not is_valid_ident(String("123bad")), "leading-digit test stem blocked")
+    assert(not is_valid_ident(String("a-b")), "hyphenated test stem blocked")
+
+    let dir = match temp_dir() {
+        ok(d) => d,
+        err(e) => die("temp_dir: {e}"),
+    }
+    let src_dir = path.join(dir.copy(), "src")
+    make_dir_all(src_dir.copy())!
+    write_text(path.join(src_dir.copy(), "ok.calx"), String("module ok\n"))!
+    assert(run_static_guards(dir.copy()) == none, "clean tree passes static guards")
+
+    let outside = match temp_dir() {
+        ok(d) => d,
+        err(e) => die("temp_dir: {e}"),
+    }
+    let outside_file = path.join(outside.copy(), "secret.txt")
+    write_text(outside_file.copy(), String("outside\n"))!
+    let link_path = path.join(src_dir, "escape.calx")
+    if let ok = make_link(outside_file, link_path) {
+        assert(check_no_escaping_symlinks(dir.copy()) != none, "escaping symlink blocked")
+    }
+    remove_dir_all(dir)!
+    remove_dir_all(outside)!
+}
+
+@test
+fn manifest_and_results_json_roundtrip() {
+    let m = SweepManifest {
+        main_sha: String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        prs: [
+            PullEntry { number: 326, head_sha: String("1111111111111111111111111111111111111111"), is_fork: false, check_run_id: 42 },
+            PullEntry { number: 280, head_sha: String("2222222222222222222222222222222222222222"), is_fork: true, check_run_id: 43 },
+        ],
+    }
+    let decoded_m = decode_manifest(encode_manifest(m.copy()))!
+    assert(decoded_m.main_sha == m.main_sha and decoded_m.prs.len() == 2)
+    assert(decoded_m.prs[0].number == 326 and not decoded_m.prs[0].is_fork and decoded_m.prs[0].check_run_id == 42)
+    assert(decoded_m.prs[1].number == 280 and decoded_m.prs[1].is_fork and decoded_m.prs[1].check_run_id == 43)
+
+    let rs: List<SweepResult> = [
+        SweepResult {
+            number: 326,
+            head_sha: String("1111111111111111111111111111111111111111"),
+            check_run_id: 42,
+            conclusion: String("failure"),
+            title: String("Type-check failed"),
+            summary: String("line 1\n\"quoted\""),
+            skipped_superseded: false,
+            elapsed_ms: 1234,
+        },
+    ]
+    let decoded_r = decode_results(encode_results(m.main_sha, rs))!
+    assert(decoded_r.len() == 1 and decoded_r[0].conclusion == "failure" and decoded_r[0].summary == "line 1\n\"quoted\"")
+}
+
+@test
+fn replay_merge_skew_in_temp_git_repo() {
+    let repo = match temp_dir() {
+        ok(d) => d,
+        err(e) => die("temp_dir: {e}"),
+    }
+    make_dir_all(path.join(repo.copy(), "src/rig"))!
+    make_dir_all(path.join(repo.copy(), "src/test"))!
+
+    write_text(path.join(repo.copy(), "src/calcite.calx"), String("module calcite\npub fn main() ! String \{\n    return\n\}\n"))!
+    write_text(path.join(repo.copy(), "src/rig/adapter.calx"), String("module rig.adapter\npub fn main() \{\n\}\n"))!
+    write_text(path.join(repo.copy(), "src/rig/swarm.calx"), String("module rig.swarm\npub fn main() \{\n\}\n"))!
+    write_text(path.join(repo.copy(), "src/helper.calx"), String("module helper\npub fn greet(x: i32) -> i32 \{\n    return x + 1\n\}\n"))!
+    write_text(path.join(repo.copy(), "src/test/smoke.calx"), String("module test.smoke\nimport helper.\{greet\}\npub fn main() \{\n    assert(greet(1) == 2)\n\}\n"))!
+
+    assert(git_run(repo.copy(), [String("init"), String("-b"), String("main")]).status.success(), "git init")
+    assert(git_run(repo.copy(), [String("config"), String("user.name"), String("test")]).status.success(), "git config name")
+    assert(git_run(repo.copy(), [String("config"), String("user.email"), String("test@local")]).status.success(), "git config email")
+    assert(git_run(repo.copy(), [String("add"), String(".")]).status.success(), "git add base")
+    assert(git_run(repo.copy(), [String("commit"), String("-m"), String("base")]).status.success(), "git commit base")
+    let base_sha = git_run(repo.copy(), [String("rev-parse"), String("HEAD")]).text().trim().copy()
+
+    // Branch PR2 (analogous to #326): adds a new test calling helper.greet(1).
+    assert(git_run(repo.copy(), [String("checkout"), String("-b"), String("pr2"), base_sha.copy()]).status.success(), "checkout pr2")
+    write_text(path.join(repo.copy(), "src/test/new_caller.calx"), String("module test.new_caller\nimport helper.\{greet\}\npub fn main() \{\n    assert(greet(5) == 6)\n\}\n"))!
+    assert(git_run(repo.copy(), [String("add"), String(".")]).status.success(), "git add pr2")
+    assert(git_run(repo.copy(), [String("commit"), String("-m"), String("pr2 caller")]).status.success(), "git commit pr2")
+    let pr2_sha = git_run(repo.copy(), [String("rev-parse"), String("HEAD")]).text().trim().copy()
+
+    // Advance main with PR1 (analogous to #322): gives helper.greet a second parameter and updates existing callers.
+    assert(git_run(repo.copy(), [String("checkout"), String("main")]).status.success(), "checkout main")
+    write_text(path.join(repo.copy(), "src/helper.calx"), String("module helper\npub fn greet(x: i32, delta: i32) -> i32 \{\n    return x + delta\n\}\n"))!
+    write_text(path.join(repo.copy(), "src/test/smoke.calx"), String("module test.smoke\nimport helper.\{greet\}\npub fn main() \{\n    assert(greet(1, 1) == 2)\n\}\n"))!
+    assert(git_run(repo.copy(), [String("add"), String(".")]).status.success(), "git add pr1")
+    assert(git_run(repo.copy(), [String("commit"), String("-m"), String("pr1 arity change")]).status.success(), "git commit pr1")
+    let after_pr1_sha = git_run(repo.copy(), [String("rev-parse"), String("HEAD")]).text().trim().copy()
+
+    let calx = find_calx()
+    let before_out = check_pr_against_main_in_worktree(repo.copy(), base_sha, pr2_sha.copy(), false, calx.copy(), String(), String(), String(), false)
+    assert(before_out.ok, "PR2 must pass against main before PR1 merges: {before_out.title}\n{before_out.summary}")
+
+    let after_out = check_pr_against_main_in_worktree(repo.copy(), after_pr1_sha, pr2_sha, false, calx, String(), String(), String(), false)
+    assert(not after_out.ok, "PR2 must go red against main after PR1 merges")
+    assert(after_out.summary.contains("new_caller.calx"), "failure must name the broken caller file: {after_out.summary}")
+
+    remove_dir_all(repo)!
+}

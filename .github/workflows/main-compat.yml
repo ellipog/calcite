@@ -1,0 +1,441 @@
+# Checks pull requests for merge and semantic compatibility against current `main` (CAL-1978).
+#
+# Security boundary:
+# - `push: main` splits into three jobs so PR code is never touched by a token that can write
+#   check runs:
+#   1. `sweep-mark-stale` (`checks: write`, `main` checkout only): builds/restores `main`'s
+#      checker binaries (`main_compat`, `gen_plugin_abi`, `check_i18n`) and marks every open
+#      non-draft PR targeting `main` as `Main compatibility = in_progress` immediately so a
+#      stale PR never displays an old green result while waiting for the sweep.
+#   2. `sweep-check` (`contents: read` only, zero write tokens, `persist-credentials: false`,
+#      read-only cache restore): uses only `main`'s prebuilt checker binaries, merges each PR
+#      onto `main` in an isolated worktree, runs static guards (escaping symlinks, `calx.toml`
+#      git dependencies, escaping `embed()`, test stem identifier validation), and runs
+#      `calx check` + static tools inside a fail-closed Linux sandbox (`unshare
+#      --kill-child=SIGKILL --net --pid --fork --mount-proc` + `setpriv --reuid=65534
+#      --regid=65534 --clear-groups --no-new-privs` + `env -i` with `git` removed from PATH
+#      and a fresh per-PR `CALX_CACHE`). Fork PRs run sandboxed static `calx check` only.
+#   3. `sweep-publish` (`checks: write`, no PR checkout): re-checks live `main` SHA against
+#      Job 1's trusted manifest, strictly validates Job 2's results against the manifest (failing
+#      closed on missing, mismatched, or invalid entries), and patches final `completed` check
+#      runs.
+# - `pull_request` runs `Main compatibility` (`contents: read` only) against fresh
+#   `origin/main` inside the same sandbox, and re-checks `origin/main` before exiting 0 so a
+#   run never finishes green against a stale `main`.
+name: main-compat
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: main-compat-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main-sweep' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pr-check:
+    name: Main compatibility
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout PR head (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          path: pr-head
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout origin/main (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: main-ref
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Put LLVM on PATH and resolve Calx release
+        id: calx
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          llvm=""
+          for d in $(printf '%s\n' /usr/lib/llvm-*/bin | sort -V); do
+            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
+              llvm="$d"
+            fi
+          done
+          if [ -n "$llvm" ]; then
+            echo "$llvm" >> "$GITHUB_PATH"
+          fi
+          release=$(gh api "repos/ellipog/calx/releases?per_page=20" --jq '
+            [ .[] | select((.tag_name | startswith("v")) and (.draft | not)) as $r
+              | ($r.tag_name | ltrimstr("v")) as $v
+              | select(($r.assets | map(.name) | index("calx-" + $v + "-linux-x64.tar.gz")) != null
+                   and ($r.assets | map(.name) | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null)
+              | $r.tag_name
+            ][0] // ""')
+          if [ -z "$release" ]; then
+            echo "::error::Could not find a published Calx Linux release."
+            exit 1
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "version=${release#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached Calx binary
+        id: calx-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/calcite-compat-ro-${{ github.run_id }}/calx-release
+          key: main-compat-calx-linux-${{ steps.calx.outputs.release }}
+
+      - name: Download Calx release on cache miss
+        if: steps.calx-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.calx.outputs.release }}
+          VERSION: ${{ steps.calx.outputs.version }}
+        run: |
+          set -euo pipefail
+          dir="/tmp/calcite-compat-ro-${GITHUB_RUN_ID}/calx-release"
+          mkdir -p "$dir"
+          cd "$dir"
+          archive="calx-$VERSION-linux-x64.tar.gz"
+          gh release download "$RELEASE" -R ellipog/calx -p "$archive" -p "$archive.sha256"
+          sha256sum -c "$archive.sha256"
+          tar -xzf "$archive"
+          rm -f "$archive" "$archive.sha256"
+
+      - name: Build checker binaries from main
+        env:
+          IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          set -euo pipefail
+          ro="/tmp/calcite-compat-ro-${GITHUB_RUN_ID}"
+          calx="$ro/calx-release/calx/bin/calx"
+          mkdir -p "$ro/bin" "$RUNNER_TEMP/compat-private"
+          chmod 0755 "$ro" "$ro/bin"
+          chmod 0700 "$RUNNER_TEMP/compat-private"
+
+          # Always use main's main_compat for fork PRs (once present on main) and for same-repo PRs
+          # that do not modify tools/main_compat.calx.
+          use_pr_compat="false"
+          if [ ! -f main-ref/tools/main_compat.calx ]; then
+            use_pr_compat="true"
+          elif [ "$IS_FORK" != "true" ] && ! cmp -s main-ref/tools/main_compat.calx pr-head/tools/main_compat.calx; then
+            use_pr_compat="true"
+          fi
+          if [ "$use_pr_compat" = "true" ]; then
+            (cd pr-head && "$calx" build --release tools/main_compat.calx -o "$RUNNER_TEMP/compat-private/main_compat")
+          else
+            (cd main-ref && "$calx" build --release tools/main_compat.calx -o "$RUNNER_TEMP/compat-private/main_compat")
+          fi
+
+          if [ "$IS_FORK" != "true" ]; then
+            (cd main-ref && "$calx" build --release tools/gen_plugin_abi.calx -o "$ro/bin/gen_plugin_abi")
+            (cd main-ref && "$calx" build --release tools/check_i18n.calx -o "$ro/bin/check_i18n")
+          fi
+          chmod -R a+rX,go-w "$ro"
+
+      - name: Check PR compatibility against fresh origin/main (sandboxed)
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          set -euo pipefail
+          ro="/tmp/calcite-compat-ro-${GITHUB_RUN_ID}"
+          calx="$ro/calx-release/calx/bin/calx"
+          args=(
+            --check-pr
+            --repo-dir pr-head
+            --head-sha "$HEAD_SHA"
+            --calx "$calx"
+            --sandbox
+          )
+          if [ "$IS_FORK" = "true" ]; then
+            args+=(--is-fork)
+          else
+            args+=(
+              --gen-abi-bin "$ro/bin/gen_plugin_abi"
+              --check-i18n-bin "$ro/bin/check_i18n"
+            )
+          fi
+          "$RUNNER_TEMP/compat-private/main_compat" "${args[@]}"
+
+  sweep-mark-stale:
+    name: Sweep (mark stale PRs)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: write
+    outputs:
+      has_prs: ${{ steps.mark.outputs.has_prs }}
+      calx_release: ${{ steps.calx.outputs.release }}
+      calx_version: ${{ steps.calx.outputs.version }}
+    steps:
+      - name: Checkout main only
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Put LLVM on PATH and resolve Calx release
+        id: calx
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          llvm=""
+          for d in $(printf '%s\n' /usr/lib/llvm-*/bin | sort -V); do
+            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
+              llvm="$d"
+            fi
+          done
+          if [ -n "$llvm" ]; then
+            echo "$llvm" >> "$GITHUB_PATH"
+          fi
+          release=$(gh api "repos/ellipog/calx/releases?per_page=20" --jq '
+            [ .[] | select((.tag_name | startswith("v")) and (.draft | not)) as $r
+              | ($r.tag_name | ltrimstr("v")) as $v
+              | select(($r.assets | map(.name) | index("calx-" + $v + "-linux-x64.tar.gz")) != null
+                   and ($r.assets | map(.name) | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null)
+              | $r.tag_name
+            ][0] // ""')
+          if [ -z "$release" ]; then
+            echo "::error::Could not find a published Calx Linux release."
+            exit 1
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "version=${release#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Calx release binary (trusted main job)
+        id: calx-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/compat-ro/calx-release
+          key: main-compat-calx-linux-${{ steps.calx.outputs.release }}
+
+      - name: Download Calx release on cache miss
+        if: steps.calx-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.calx.outputs.release }}
+          VERSION: ${{ steps.calx.outputs.version }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/compat-ro/calx-release"
+          mkdir -p "$dir"
+          cd "$dir"
+          archive="calx-$VERSION-linux-x64.tar.gz"
+          gh release download "$RELEASE" -R ellipog/calx -p "$archive" -p "$archive.sha256"
+          sha256sum -c "$archive.sha256"
+          tar -xzf "$archive"
+          rm -f "$archive" "$archive.sha256"
+
+      - name: Cache prebuilt main checker binaries (trusted main job)
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/main-tools
+          key: main-compat-tools-linux-${{ steps.calx.outputs.release }}-${{ hashFiles('tools/*.calx') }}
+
+      - name: Build main checker binaries on cache miss
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          calx="$RUNNER_TEMP/compat-ro/calx-release/calx/bin/calx"
+          mkdir -p "$RUNNER_TEMP/main-tools"
+          "$calx" build --release tools/main_compat.calx -o "$RUNNER_TEMP/main-tools/main_compat"
+          "$calx" build --release tools/gen_plugin_abi.calx -o "$RUNNER_TEMP/main-tools/gen_plugin_abi"
+          "$calx" build --release tools/check_i18n.calx -o "$RUNNER_TEMP/main-tools/check_i18n"
+
+      - name: Mark open non-draft PRs in_progress and write manifest
+        id: mark
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          MAIN_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sweep-manifest"
+          "$RUNNER_TEMP/main-tools/main_compat" \
+            --mark-stale \
+            --repo "$REPO" \
+            --main-sha "$MAIN_SHA" \
+            --run-url "$RUN_URL" \
+            --manifest-out "$RUNNER_TEMP/sweep-manifest/manifest.json"
+          if grep -q '"prs":\[\]' "$RUNNER_TEMP/sweep-manifest/manifest.json"; then
+            echo "has_prs=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_prs=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload trusted manifest artifact
+        if: steps.mark.outputs.has_prs == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-manifest-${{ github.run_id }}
+          path: ${{ runner.temp }}/sweep-manifest/manifest.json
+          retention-days: 1
+
+      - name: Upload trusted main checker binaries artifact
+        if: steps.mark.outputs.has_prs == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-main-tools-${{ github.run_id }}
+          path: ${{ runner.temp }}/main-tools
+          retention-days: 1
+
+  sweep-check:
+    name: Sweep (sandboxed PR check)
+    needs: [sweep-mark-stale]
+    if: needs.sweep-mark-stale.outputs.has_prs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout main (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Put LLVM on PATH
+        run: |
+          set -euo pipefail
+          llvm=""
+          for d in $(printf '%s\n' /usr/lib/llvm-*/bin | sort -V); do
+            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
+              llvm="$d"
+            fi
+          done
+          if [ -n "$llvm" ]; then
+            echo "$llvm" >> "$GITHUB_PATH"
+          fi
+
+      - name: Restore cached Calx binary (read-only)
+        id: calx-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/calcite-compat-ro-${{ github.run_id }}/calx-release
+          key: main-compat-calx-linux-${{ needs.sweep-mark-stale.outputs.calx_release }}
+
+      - name: Download Calx release on cache miss
+        if: steps.calx-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.sweep-mark-stale.outputs.calx_release }}
+          VERSION: ${{ needs.sweep-mark-stale.outputs.calx_version }}
+        run: |
+          set -euo pipefail
+          dir="/tmp/calcite-compat-ro-${GITHUB_RUN_ID}/calx-release"
+          mkdir -p "$dir"
+          cd "$dir"
+          archive="calx-$VERSION-linux-x64.tar.gz"
+          gh release download "$RELEASE" -R ellipog/calx -p "$archive" -p "$archive.sha256"
+          sha256sum -c "$archive.sha256"
+          tar -xzf "$archive"
+          rm -f "$archive" "$archive.sha256"
+
+      - name: Download trusted manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: sweep-manifest-${{ github.run_id }}
+          path: ${{ runner.temp }}/compat-private
+
+      - name: Download trusted main checker binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: sweep-main-tools-${{ github.run_id }}
+          path: /tmp/calcite-compat-ro-${{ github.run_id }}/bin
+
+      - name: Run sandboxed compatibility sweep
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ro="/tmp/calcite-compat-ro-${GITHUB_RUN_ID}"
+          mkdir -p "$RUNNER_TEMP/compat-private" "$ro/bin"
+          chmod 0700 "$RUNNER_TEMP/compat-private"
+          mv "$ro/bin/main_compat" "$RUNNER_TEMP/compat-private/main_compat"
+          chmod 0700 "$RUNNER_TEMP/compat-private/main_compat"
+          chmod +x "$ro/bin/gen_plugin_abi" "$ro/bin/check_i18n"
+          chmod -R a+rX,go-w "$ro"
+
+          "$RUNNER_TEMP/compat-private/main_compat" \
+            --sweep-check \
+            --repo "$REPO" \
+            --repo-dir repo \
+            --manifest "$RUNNER_TEMP/compat-private/manifest.json" \
+            --results-out "$RUNNER_TEMP/compat-private/results.json" \
+            --calx "$ro/calx-release/calx/bin/calx" \
+            --gen-abi-bin "$ro/bin/gen_plugin_abi" \
+            --check-i18n-bin "$ro/bin/check_i18n" \
+            --sandbox
+
+      - name: Upload untrusted sweep results artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-results-${{ github.run_id }}
+          path: ${{ runner.temp }}/compat-private/results.json
+          if-no-files-found: ignore
+          retention-days: 1
+
+  sweep-publish:
+    name: Sweep (publish check runs)
+    needs: [sweep-mark-stale, sweep-check]
+    if: always() && needs.sweep-mark-stale.result == 'success' && needs.sweep-mark-stale.outputs.has_prs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - name: Download trusted manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: sweep-manifest-${{ github.run_id }}
+          path: ${{ runner.temp }}/publish
+
+      - name: Download trusted main_compat binary
+        uses: actions/download-artifact@v4
+        with:
+          name: sweep-main-tools-${{ github.run_id }}
+          path: ${{ runner.temp }}/publish-bin
+
+      - name: Download sweep results (if produced)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: sweep-results-${{ github.run_id }}
+          path: ${{ runner.temp }}/publish-results
+
+      - name: Validate and publish check runs (fail-closed)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/publish-bin/main_compat"
+          "$RUNNER_TEMP/publish-bin/main_compat" \
+            --publish-results \
+            --repo "$REPO" \
+            --manifest "$RUNNER_TEMP/publish/manifest.json" \
+            --results "$RUNNER_TEMP/publish-results/results.json" \
+            --run-url "$RUN_URL"
