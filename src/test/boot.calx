@@ -6,15 +6,17 @@ import chat.chat_type.{Decoration, Parameter}
 import chat.component.{Component}
 import chat.language.{Language}
 import pack.pin.{data_sha256}
-import pack.repository.{PluginPack, Setup, discover, ensure_datapacks, fingerprint, pack_list}
+import pack.repository.{PluginPack, Setup, discover_for_boot, ensure_datapacks, fingerprint, pack_list}
 import pack.resources.{KnownPack}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag}
 import resources.identifier.{Identifier}
-import server.boot.{Boot, boot_matches_vanilla_default, cache_key, cache_key_with, decode, encode, load_boot, publish_boot, save_boot}
+import server.boot.{Boot, boot_matches_vanilla_default, boot_temp_path, cache_key, cache_key_with, decode, encode, load_boot, peek_boot_key, publish_boot, save_boot}
 import server.log.{Entry, Level, Look}
 import std.build.{build_id}
-import std.fs.{exists, is_dir, make_dir_all, make_link, metadata, remove_dir_all, remove_file, rename, separator, temp_dir, write}
+import std.env.{os}
+import std.fs.{exists, is_dir, list as list_dir, make_dir_all, make_link, metadata, remove_dir_all, remove_file, rename, separator, temp_dir, write}
+import std.process.{Command}
 import std.zip.{Zip}
 import std.zlib.{crc32}
 import storage.level.{DataPacks, VANILLA_FEATURES}
@@ -187,17 +189,20 @@ fn mini_vanilla() -> Zip {
     return Zip.open(make_zip(files))!
 }
 
-// Builds a real Boot from actual pack discovery and selection on `setup`.
-fn real_boot_for(setup: Setup) -> Boot {
+// Builds a real Boot from actual `discover_for_boot`, selection, and open on `setup`, returning
+// the Boot alongside its discovery-captured fingerprint.
+fn real_boot_for(setup: Setup) -> (Boot, String?) {
     var allow = AllowList.nothing()
     var logs = List<Entry>()
-    let repo = discover(mini_vanilla(), setup, mut allow, mut logs)
+    let repo = discover_for_boot(mini_vanilla(), setup, mut allow, mut logs)
+    let fp = repo.fingerprint.copy()
     let found_packs = repo.packs.copy()
     let selection = repo.select(setup, mut logs)
     let available = pack_list(repo.packs)
+    let resources = repo.open(selection, mut logs)
     var lang = Language.empty()
     lang.add("gui.done", "Done")
-    return Boot {
+    let boot = Boot {
         language: lang,
         registries: Registries { synced: [], builtin: [], reloadable: [] },
         chat_types: [Decoration.chat()],
@@ -208,6 +213,7 @@ fn real_boot_for(setup: Setup) -> Boot {
         available: available,
         found_packs: found_packs,
     }
+    return (boot, if resources.snapshot_ok { fp } else { none })
 }
 
 fn new_world_cache_and_invalidation() {
@@ -228,12 +234,14 @@ fn new_world_cache_and_invalidation() {
         config: DataPacks { enabled: ["vanilla"], disabled: ["minecart_improvements", "redstone_experiments", "trade_rebalance"] },
         features: VANILLA_FEATURES,
     }
-    let boot = real_boot_for(saved_setup)
+    let (boot, saved_discovered_fp) = real_boot_for(saved_setup)
     check("{boot_matches_vanilla_default(boot)}", "true")
     let want_shown = show(boot)
     let saved_fp = fingerprint(saved_setup)!
+    check(saved_discovered_fp!, saved_fp.copy())
     let saved_key = cache_key(saved_fp.copy())
-    check("{publish_boot(cache_file.copy(), saved_setup, saved_key.copy(), boot)!}", "true")
+    check("{publish_boot(cache_file.copy(), some(saved_key.copy()), some(saved_fp.copy()), boot)!}", "true")
+    check(peek_boot_key(cache_file.copy())!, saved_key.copy())
 
     // A brand-new world with no world/datapacks directory yet hits the saved boot cache.
     let new_dp = "{root}{sep}new_world{sep}datapacks"
@@ -275,19 +283,19 @@ fn new_world_cache_and_invalidation() {
     let race_pack = "{race_dp}{sep}raced"
     make_dir_all("{race_pack}{sep}data{sep}raced{sep}recipe")!
     write("{race_pack}{sep}pack.mcmeta", #"{"pack":{"description":"raced","min_format":129,"max_format":129}}"#.to_bytes())!
-    let raced_boot = real_boot_for(race_setup)
+    let (raced_boot, raced_fp) = real_boot_for(race_setup)
     check("{boot_matches_vanilla_default(raced_boot)}", "false")
     let race_cache = "{root}{sep}race_cache{sep}boot.bin"
-    check("{publish_boot(race_cache.copy(), race_setup, race_before_key.copy(), raced_boot)!}", "false")
+    check("{publish_boot(race_cache.copy(), some(race_before_key.copy()), raced_fp.copy(), raced_boot)!}", "false")
     check("{exists(race_cache.copy())}", "false")
-    // ABA race: even if the raced pack is removed before save, a non-vanilla Boot cannot publish
-    // under the canonical vanilla key.
+    // Vanilla ABA race: even if the raced pack is removed before save, a non-vanilla Boot cannot
+    // publish under the canonical vanilla key.
     remove_dir_all(race_pack)!
-    check("{publish_boot(race_cache.copy(), race_setup, race_before_key.copy(), raced_boot)!}", "false")
+    check("{publish_boot(race_cache.copy(), some(race_before_key.copy()), some(saved_fp.copy()), raced_boot)!}", "false")
     check("{exists(race_cache.copy())}", "false")
     // Once clean, a genuine vanilla Boot publishes and another empty world hits it.
-    let clean_boot = real_boot_for(race_setup)
-    check("{publish_boot(race_cache.copy(), race_setup, race_before_key.copy(), clean_boot)!}", "true")
+    let (clean_boot, clean_fp) = real_boot_for(race_setup)
+    check("{publish_boot(race_cache.copy(), some(race_before_key.copy()), clean_fp, clean_boot)!}", "true")
     let fresh_other = Setup {
         datapacks: "{root}{sep}other_empty{sep}datapacks",
         make: true,
@@ -297,6 +305,92 @@ fn new_world_cache_and_invalidation() {
         features: VANILLA_FEATURES,
     }
     check("{load_boot(race_cache.copy(), cache_key(fingerprint(fresh_other)!)) != none}", "true")
+
+    // Non-vanilla ABA race (edit A -> B during boot, then revert B -> A on disk before publish):
+    // discovery fingerprints the exact bytes B that it read and serves B from its preloaded
+    // snapshot even after disk reverts to A, so Boot(B) is never stored under A's key.
+    let aba_dp = "{root}{sep}aba_world{sep}datapacks"
+    let aba_recipe_dir = "{aba_dp}{sep}custom{sep}data{sep}custom{sep}recipe"
+    make_dir_all(aba_recipe_dir)!
+    write("{aba_dp}{sep}custom{sep}pack.mcmeta", #"{"pack":{"description":"aba","min_format":129,"max_format":129}}"#.to_bytes())!
+    let aba_recipe = "{aba_recipe_dir}{sep}r.json"
+    let aba_a = #"{"type":"minecraft:crafting_shapeless","id":"aaa"}"#
+    let aba_b = #"{"type":"minecraft:crafting_shapeless","id":"bbb"}"#
+    write(aba_recipe.copy(), aba_a.to_bytes())!
+    let aba_setup = Setup {
+        datapacks: aba_dp.copy(),
+        make: true,
+        safe: false,
+        init: false,
+        config: DataPacks { enabled: ["vanilla", "file/custom"], disabled: [] },
+        features: VANILLA_FEATURES,
+    }
+    let aba_fp_a = fingerprint(aba_setup)!
+    let aba_key_a = cache_key(aba_fp_a.copy())
+    // Disk changes to B before discovery reads it.
+    write(aba_recipe.copy(), aba_b.to_bytes())!
+    let aba_fp_b = fingerprint(aba_setup)!
+    let aba_key_b = cache_key(aba_fp_b.copy())
+    check("{aba_fp_a != aba_fp_b}", "true")
+    var aba_allow = AllowList.nothing()
+    var aba_logs = List<Entry>()
+    let aba_repo = discover_for_boot(mini_vanilla(), aba_setup, mut aba_allow, mut aba_logs)
+    check(aba_repo.fingerprint!, aba_fp_b.copy())
+    // Revert disk back to A BEFORE repo.open() and BEFORE publish_boot()!
+    write(aba_recipe.copy(), aba_a.to_bytes())!
+    check(fingerprint(aba_setup)!, aba_fp_a.copy())
+    let aba_sel = aba_repo.select(aba_setup, mut aba_logs)
+    let aba_found = aba_repo.packs.copy()
+    let aba_avail = pack_list(aba_repo.packs)
+    let aba_res = aba_repo.open(aba_sel, mut aba_logs)
+    check("{aba_res.snapshot_ok}", "true")
+    let aba_listed = aba_res.list(String("recipe"), String(".json"), mut aba_logs)!
+    var saw_b = false
+    for item in aba_listed {
+        if item.id.namespace == "custom" {
+            let raw = aba_res.read(item)!
+            check("{raw == aba_b.to_bytes()}", "true")
+            saw_b = true
+        }
+    }
+    check("{saw_b}", "true")
+    var aba_lang = Language.empty()
+    aba_lang.add("gui.done", "Done-B")
+    let aba_boot_b = Boot {
+        language: aba_lang,
+        registries: Registries { synced: [], builtin: [], reloadable: [] },
+        chat_types: [Decoration.chat()],
+        packs: [some(KnownPack { namespace: "minecraft", id: "core", version: "26.4" }), none],
+        selected: aba_sel.packs,
+        features: aba_sel.features,
+        logs: aba_logs,
+        available: aba_avail,
+        found_packs: aba_found,
+    }
+    let aba_cache = "{root}{sep}aba_cache{sep}boot.bin"
+    // With pre-check key A, publish refuses because discovered bytes were B.
+    check("{publish_boot(aba_cache.copy(), some(aba_key_a.copy()), some(aba_fp_b.copy()), aba_boot_b)!}", "false")
+    check("{exists(aba_cache.copy())}", "false")
+    // On a cold start (before_key = none), publish stores Boot(B) under B's key, never A's key.
+    check("{publish_boot(aba_cache.copy(), none, some(aba_fp_b.copy()), aba_boot_b)!}", "true")
+    check("{load_boot(aba_cache.copy(), aba_key_a.copy()) == none}", "true")
+    check("{load_boot(aba_cache.copy(), aba_key_b.copy()) != none}", "true")
+
+    // Mid-open directory mutation (file added or removed between discover_for_boot and open)
+    // invalidates `resources.snapshot_ok` so the racy boot is not cached.
+    var mut_allow = AllowList.nothing()
+    var mut_logs = List<Entry>()
+    let mut_repo_add = discover_for_boot(mini_vanilla(), aba_setup, mut mut_allow, mut mut_logs)
+    let mut_sel_add = mut_repo_add.select(aba_setup, mut mut_logs)
+    let extra_json = "{aba_recipe_dir}{sep}extra.json"
+    write(extra_json.copy(), aba_b.to_bytes())!
+    let mut_res_add = mut_repo_add.open(mut_sel_add, mut mut_logs)
+    check("{mut_res_add.snapshot_ok}", "false")
+    let mut_repo_del = discover_for_boot(mini_vanilla(), aba_setup, mut mut_allow, mut mut_logs)
+    let mut_sel_del = mut_repo_del.select(aba_setup, mut mut_logs)
+    remove_file(extra_json)!
+    let mut_res_del = mut_repo_del.open(mut_sel_del, mut mut_logs)
+    check("{mut_res_del.snapshot_ok}", "false")
 
     // Different Calcite build refuses the cache.
     let other_build = cache_key_with(String("different-build-id"), data_sha256(), saved_fp.copy())
@@ -497,12 +591,76 @@ fn new_world_cache_and_invalidation() {
     remove_dir_all(plugin_a)!
     check("{load_boot(cache_file.copy(), cache_key(fingerprint(world_a_plugin)!)) == none}", "true")
 
+    // `discover_for_boot` produces the exact same fingerprint as `fingerprint` for ZIP packs and
+    // plugin packs too.
+    let zip_check_path = "{new_dp}{sep}match.zip"
+    write(zip_check_path.copy(), zip_v1.copy())!
+    let (_, zip_disc_fp) = real_boot_for(new_setup)
+    check(zip_disc_fp!, fingerprint(new_setup)!)
+    remove_file(zip_check_path)!
+    var plug_match_setup = new_setup.copy()
+    plug_match_setup.plugins = [PluginPack { plugin: String("beta"), root: plugin_b.copy() }]
+    let (_, plug_disc_fp) = real_boot_for(plug_match_setup)
+    check(plug_disc_fp!, fingerprint(plug_match_setup)!)
+
     // Symlink inside datapacks refuses caching altogether (`fingerprint == none`).
     let outside = "{root}{sep}outside"
     make_dir_all(outside)!
     if let ok = make_link(outside, "{new_dp}{sep}linked") {
         check("{fingerprint(new_setup) == none}", "true")
     }
+
+    // Special (`Kind.Other`, e.g. FIFO) entry inside datapacks refuses caching (`fingerprint == none`).
+    if os() != "windows" {
+        let fifo_dp = "{root}{sep}fifo_world{sep}datapacks"
+        make_dir_all(fifo_dp)!
+        let fifo_path = "{fifo_dp}{sep}pipe"
+        match Command.new(String("mkfifo")).arg(fifo_path.copy()).output() {
+            ok(res) => {
+                if res.status.success() {
+                    var fifo_setup = new_setup.copy()
+                    fifo_setup.datapacks = fifo_dp.copy()
+                    check("{fingerprint(fifo_setup) == none}", "true")
+                    remove_file(fifo_path)!
+                }
+            },
+            err(_) => {},
+        }
+    }
+
+    // Unique staging path and body checksum verification (Item 4).
+    let tmp1 = boot_temp_path(cache_file.copy())
+    let tmp2 = boot_temp_path(cache_file.copy())
+    check("{tmp1 != tmp2}", "true")
+    check("{tmp1 != "{cache_file}.part"}", "true")
+    check("{tmp1.ends_with(".part") and tmp2.ends_with(".part")}", "true")
+    // `save_boot` leaves no `.part` staging files behind.
+    save_boot(cache_file.copy(), saved_key.copy(), boot)!
+    let cache_entries = list_dir("{root}{sep}nested{sep}cache")!
+    for entry in cache_entries {
+        if entry.ends_with(".part") {
+            panic("leftover staging file {entry}")
+        }
+    }
+    // Flip a byte inside `"Done"` (structurally valid UTF-8 and wire encoding) so only the body
+    // checksum rejects the corrupted cache file and forces a rebuild.
+    var corrupted = encode(boot, saved_key.copy())
+    var flipped = false
+    for i in 0..corrupted.len() - 3 {
+        if corrupted[i] == 68u8 and corrupted[i + 1] == 111u8 and corrupted[i + 2] == 110u8 and corrupted[i + 3] == 101u8 {
+            corrupted[i] = 69u8
+            flipped = true
+            break
+        }
+    }
+    check("{flipped}", "true")
+    match decode(corrupted.copy(), saved_key.copy()) {
+        ok(_) => panic("corrupted boot cache body decoded despite bad checksum"),
+        err(e) => check(e.message, "boot cache checksum mismatch"),
+    }
+    let bad_file = "{root}{sep}nested{sep}cache{sep}corrupt.bin"
+    write(bad_file.copy(), corrupted)!
+    check("{load_boot(bad_file.copy(), saved_key.copy()) == none}", "true")
 
     remove_dir_all(root)!
 }
@@ -532,7 +690,7 @@ pub fn main() {
     longer.push(0)
     match decode(longer, String("build data")) {
         ok(_) => panic("a cache with a byte after its end read"),
-        err(e) => check(e.message, "1 bytes after the end"),
+        err(e) => check(e.message, "boot cache checksum mismatch"),
     }
     var rich = sample()
     var lang_table = Map<String, String>()

@@ -18,7 +18,7 @@ import chat.component.{Component}
 import chat.language.{Language}
 import json.tree.{parse}
 import pack.pin.{data_sha256}
-import pack.repository.{Found, Setup, Source, fingerprint as repo_fingerprint, is_vanilla_fingerprint}
+import pack.repository.{Found, Source, is_vanilla_fingerprint, vanilla_default_fingerprint}
 import pack.resources.{KnownPack}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.registries.{Registries}
@@ -26,8 +26,12 @@ import registry.registry.{Registry, Tag}
 import resources.identifier.{Identifier}
 import server.log.{Entry, Level, Look}
 import std.build.{build_id}
-import std.fs.{make_dir_all, read, rename, write}
+import std.c.{CLibrary}
+import std.crypto.{random_bytes}
+import std.env.{os}
+import std.fs.{exists, make_dir_all, open_read, read, remove_file, rename, write}
 import std.path.{parent_dir}
+import std.zlib.{crc32_range}
 import storage.level.{DataPacks, VANILLA_FEATURES}
 
 /// What the server makes of the data packs as it starts.
@@ -75,17 +79,64 @@ pub fn cache_key(fingerprint: String) -> String {
     return cache_key_with(build_id(), data_sha256(), fingerprint)
 }
 
+/// The prefix shared by every cache key for this build and vanilla data pin.
+pub fn cache_key_prefix() -> String {
+    return "{build_id()} {data_sha256()} "
+}
+
+/// The canonical cache key for an empty default vanilla setup on this build and vanilla data pin.
+pub fn vanilla_cache_key() -> String {
+    return cache_key(vanilla_default_fingerprint())
+}
+
 // The first bytes of the file, which say what it is, then the version of what follows them.
 fn magic() -> String {
     return String("Calcite boot cache")
 }
 
-const FORMAT: i32 = 12
+const FORMAT: i32 = 13
 
 // The longest string or list count the cache holds.
 const LONGEST: usize = 16777216
 
-/// The cache at `path`, if it's there, can be read, and has `key`.
+/// Reads only the header of the cache at `path` and returns its stored key when the magic and
+/// format match, or `none` when the file is missing, unreadable, or from another format.
+pub fn peek_boot_key(path: String) -> String? {
+    let f = match open_read(path) {
+        ok(file) => file,
+        err(_) => return none,
+    }
+    let head_opt: List<u8>? = match f.read_part(0, 512) {
+        ok(b) => some(b),
+        err(_) => none,
+    }
+    match f.close() {
+        ok => {},
+        err(_) => {},
+    }
+    let head = head_opt else return none
+    var r = Reader.new(head)
+    let m = match r.raw_string(LONGEST) {
+        ok(s) => s,
+        err(_) => return none,
+    }
+    if m != magic() {
+        return none
+    }
+    let fmt = match r.varint() {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    if fmt != FORMAT {
+        return none
+    }
+    return match r.raw_string(LONGEST) {
+        ok(k) => some(k),
+        err(_) => none,
+    }
+}
+
+/// The cache at `path`, if it's there, can be read, has `key`, and passes its body checksum.
 pub fn load_boot(path: String, key: String) -> Boot? {
     let bytes = match read(path) {
         ok(b) => b,
@@ -94,6 +145,47 @@ pub fn load_boot(path: String, key: String) -> Boot? {
     return match decode(bytes, key) {
         ok(b) => b,
         err(_) => none,
+    }
+}
+
+// Current process ID via libc/kernel32 so concurrent servers in one directory never share a
+// `.part` staging filename (`std.process` has no `pid()` yet).
+fn boot_pid() -> u64 {
+    let windows = os() == "windows"
+    let name = if windows { "kernel32.dll" } else if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" }
+    let symbol = String(if windows { "GetCurrentProcessId" } else { "getpid" })
+    let library = match unsafe { CLibrary.open(String(name)) } {
+        ok(l) => l,
+        err(_) => return 0,
+    }
+    var pid: u64 = 0
+    if library.has(symbol.copy()) {
+        let f = unsafe { library.symbol(symbol).to_fn<extern "C" fn() -> u32>() }
+        pid = u64(unsafe { f() })
+    }
+    unsafe { library.close() }
+    return pid
+}
+
+fn hex_bytes(bytes: List<u8>) -> String {
+    let digits: [rune; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    var out = String()
+    for b in bytes {
+        out.push(digits[usize(b / 16)])
+        out.push(digits[usize(b % 16)])
+    }
+    return out
+}
+
+/// A unique staging path beside `path` incorporating the process ID and random bytes so two
+/// servers starting in the same directory do not race on one `.part` file.
+pub fn boot_temp_path(path: String) -> String {
+    let pid = boot_pid()
+    loop {
+        let candidate = "{path}.{pid}.{hex_bytes(random_bytes(8))}.part"
+        if not exists(candidate) {
+            return candidate
+        }
     }
 }
 
@@ -107,14 +199,26 @@ pub fn save_boot(path: String, key: String, boot: Boot) ! String {
             }
         }
     }
-    let part = "{path}.part"
+    let part = boot_temp_path(path)
     match write(part, encode(boot, key)) {
         ok => {},
-        err(e) => fail "Couldn't write {part}: {e}",
+        err(e) => {
+            match remove_file(part) {
+                ok => {},
+                err(_) => {},
+            }
+            fail "Couldn't write {part}: {e}"
+        },
     }
     match rename(part, path) {
         ok => {},
-        err(e) => fail "Couldn't write {path}: {e}",
+        err(e) => {
+            match remove_file(part) {
+                ok => {},
+                err(_) => {},
+            }
+            fail "Couldn't write {path}: {e}"
+        },
     }
 }
 
@@ -136,32 +240,37 @@ pub fn boot_matches_vanilla_default(boot: Boot) -> bool {
     return true
 }
 
-/// Saves `boot` to `path` under `before_key` only if `setup`'s fingerprint still produces
-/// `before_key` and (for the shared vanilla key) `boot` itself came solely from vanilla packs.
-/// Returns `true` when written and `false` when skipped because pack inputs changed mid-boot.
-pub fn publish_boot(path: String, setup: Setup, before_key: String, boot: Boot) -> bool ! String {
-    let after_stamp = match repo_fingerprint(setup) {
-        some(s) => s,
-        none => return false,
+/// Saves `boot` to `path` under the key of `discovered_fingerprint` (computed from the exact bytes
+/// discovery read). Refuses when no discovery fingerprint was captured, when a pre-check
+/// `before_key` was taken and no longer matches `discovered_fingerprint`, or when a canonical
+/// vanilla fingerprint would publish a non-vanilla `Boot`.
+pub fn publish_boot(path: String, before_key: String?, discovered_fingerprint: String?, boot: Boot) -> bool ! String {
+    let fp = discovered_fingerprint else return false
+    let actual_key = cache_key(fp.copy())
+    if let bk = before_key {
+        if actual_key != bk {
+            return false
+        }
     }
-    if cache_key(after_stamp.copy()) != before_key {
+    if is_vanilla_fingerprint(fp) and not boot_matches_vanilla_default(boot) {
         return false
     }
-    if is_vanilla_fingerprint(after_stamp) and not boot_matches_vanilla_default(boot) {
-        return false
-    }
-    match save_boot(path, before_key, boot) {
+    match save_boot(path, actual_key, boot) {
         ok => return true,
         err(e) => fail e,
     }
 }
 
-/// The cache's bytes: the magic, the format and the key, then what `boot` holds.
+/// The cache's bytes: the magic, the format, the key, a CRC-32 checksum over the body, then what
+/// `boot` holds.
 pub fn encode(boot: Boot, key: String) -> List<u8> {
     var w = Writer.new()
     w.raw_string(magic())
     w.varint(FORMAT)
     w.raw_string(key)
+    let sum_at = w.len()
+    w.i32(0)
+    let body_at = w.len()
     let texts = boot.language.texts()
     w.count(texts.len())
     for (k, text) in texts {
@@ -186,7 +295,13 @@ pub fn encode(boot: Boot, key: String) -> List<u8> {
     write_entries(boot.advancement_logs, mut w)
     write_entries(boot.recipe_logs, mut w)
     w.bool(boot.has_foreign)
-    return w.into_bytes()
+    var out = w.into_bytes()
+    let sum = crc32_range(out, body_at, out.len())
+    out[sum_at] = u8.wrap((sum >> 24) & 0xFF)
+    out[sum_at + 1] = u8.wrap((sum >> 16) & 0xFF)
+    out[sum_at + 2] = u8.wrap((sum >> 8) & 0xFF)
+    out[sum_at + 3] = u8.wrap(sum & 0xFF)
+    return out
 }
 
 /// What the cache in `bytes` holds, `none` if its key isn't `key`, or why it can't be read.
@@ -195,6 +310,14 @@ pub fn decode(bytes: own List<u8>, key: String) -> Boot? ! DecodeError {
     if try r.raw_string(LONGEST) != magic() or try r.varint() != FORMAT or try r.raw_string(LONGEST) != key {
         return none
     }
+    let expected_sum = u32.wrap(try r.i32())
+    let body_at = r.position()
+    let raw = r.into_bytes()
+    if crc32_range(raw, body_at, raw.len()) != expected_sum {
+        fail DecodeError { message: String("boot cache checksum mismatch") }
+    }
+    r = Reader.new(raw)
+    r.rewind(body_at)
     var lang_table = Map<String, String>()
     let lang_count = try r.count(LONGEST)
     for _ in 0..lang_count {

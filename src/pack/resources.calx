@@ -19,7 +19,7 @@ import std.zip.{Zip}
 import protocol.codegen.{wire}
 import resources.identifier.{Identifier, valid_namespace, valid_path}
 import server.log.{Entry}
-import std.fs.{FsError, Kind, is_dir, is_file, kind, read as read_path, read_link}
+import std.fs.{FsError, Kind, is_dir, is_file, kind, read as read_path, read_link, separator}
 import storage.symlinks.{listed, resolve}
 import storage.world.{exception}
 
@@ -66,6 +66,9 @@ pub struct Pack {
     // A folder's folders that couldn't be listed as it was opened, a layer at a time from the top
     // (CAL-1195).
     unlistable: List<Unlistable> = List<Unlistable>()
+    // Pre-read file bytes captured while fingerprinting during boot discovery, keyed by resolved
+    // path, so `Resources.read` uses the exact bytes that were hashed without re-reading disk.
+    preloaded: Map<String, List<u8>> = Map<String, List<u8>>()
 }
 
 struct PackFile {
@@ -244,36 +247,78 @@ impl Pack {
     /// them (D190). One found through a link is marked so, for a listing to take it only where
     /// the link is on the way to the directory listed, as `Files.find` starts there (CAL-958).
     pub fn folder(id: own String, roots: List<String>, filter: own List<Block>?, filter_lines: own List<Entry>) -> Pack {
-        var g = Gathered.new()
-        var data_roots = List<String>()
-        for layer in 0..roots.len() {
-            let data = resolve(roots[layer], String("data"))
-            data_roots.push(data.copy())
-            for namespace in namespaces_in(data, mut g.lines) {
-                g.namespaces.insert(namespace.copy())
-                var found = List<Found>()
-                var unlisted = List<Unlisted>()
-                walk(resolve(data, namespace), String(), 0, mut found, mut unlisted)
-                for u in unlisted {
-                    g.unlistable.push(Unlistable { layer: layer, namespace: namespace.copy(), relative: u.relative.copy(), error: u.error, link: u.link.copy() })
-                }
-                for f in found {
-                    let at = g.paths.len()
-                    g.add(namespace, f.relative, layer, at, f.link.copy())
-                    g.paths.push(f.path.copy())
+        var unused = true
+        return folder_impl(id, roots, filter, filter_lines, Map<String, List<u8>>(), false, mut unused)
+    }
+
+    /// Like `folder`, reusing file bytes captured during boot discovery and clearing `snapshot_ok`
+    /// if any `.json` file under a valid namespace appeared or disappeared since the snapshot.
+    pub fn folder_preloaded(id: own String, roots: List<String>, filter: own List<Block>?, filter_lines: own List<Entry>, preloaded: Map<String, List<u8>>, snapshot_ok: mut bool) -> Pack {
+        return folder_impl(id, roots, filter, filter_lines, preloaded, true, mut snapshot_ok)
+    }
+}
+
+fn folder_impl(id: own String, roots: List<String>, filter: own List<Block>?, filter_lines: own List<Entry>, preloaded: Map<String, List<u8>>, check_snapshot: bool, snapshot_ok: mut bool) -> Pack {
+    var g = Gathered.new()
+    var data_roots = List<String>()
+    var pack_preloaded = Map<String, List<u8>>()
+    var ns_prefixes = List<String>()
+    let sep = separator()
+    for layer in 0..roots.len() {
+        let data = resolve(roots[layer], String("data"))
+        data_roots.push(data.copy())
+        for namespace in namespaces_in(data, mut g.lines) {
+            g.namespaces.insert(namespace.copy())
+            let ns_dir = resolve(data, namespace)
+            if check_snapshot {
+                ns_prefixes.push("{ns_dir}{sep}")
+            }
+            var found = List<Found>()
+            var unlisted = List<Unlisted>()
+            walk(ns_dir, String(), 0, mut found, mut unlisted)
+            for u in unlisted {
+                g.unlistable.push(Unlistable { layer: layer, namespace: namespace.copy(), relative: u.relative.copy(), error: u.error, link: u.link.copy() })
+            }
+            for f in found {
+                let at = g.paths.len()
+                g.add(namespace, f.relative, layer, at, f.link.copy())
+                g.paths.push(f.path.copy())
+                if check_snapshot and f.relative.ends_with(".json") and not f.relative.ends_with(".mcmeta") {
+                    if let bytes = preloaded.find(f.path) {
+                        pack_preloaded.insert(f.path.copy(), bytes.copy())
+                    } else {
+                        snapshot_ok = false
+                    }
                 }
             }
         }
-        var namespaces = List<String>()
-        for n in g.namespaces {
-            namespaces.push(n.copy())
-        }
-        let unlistable = g.unlistable.copy()
-        var pack = finish(id, none, none, false, g, namespaces, filter, filter_lines)
-        pack.data_roots = data_roots
-        pack.unlistable = unlistable
-        return pack
     }
+    if check_snapshot and snapshot_ok and not ns_prefixes.is_empty() {
+        for (k, _) in preloaded {
+            if not k.ends_with(".json") or k.ends_with(".mcmeta") or pack_preloaded.contains(k) {
+                continue
+            }
+            for pref in ns_prefixes {
+                if k.starts_with(pref) {
+                    snapshot_ok = false
+                    break
+                }
+            }
+            if not snapshot_ok {
+                break
+            }
+        }
+    }
+    var namespaces = List<String>()
+    for n in g.namespaces {
+        namespaces.push(n.copy())
+    }
+    let unlistable = g.unlistable.copy()
+    var pack = finish(id, none, none, false, g, namespaces, filter, filter_lines)
+    pack.data_roots = data_roots
+    pack.unlistable = unlistable
+    pack.preloaded = pack_preloaded
+    return pack
 }
 
 // The pack, with each identifier's file from its top layer, sorted.
@@ -580,6 +625,8 @@ pub struct Resources {
     packs: List<Pack>
     // The namespaces, in the order of vanilla's `HashMap` of a manager for each.
     namespaces: List<String>
+    /// Whether every opened folder pack matched the preloaded boot-discovery snapshot.
+    pub snapshot_ok: bool = true
 }
 
 impl Resources {
@@ -620,7 +667,14 @@ impl Resources {
         for n in managers {
             namespaces.push(n.copy())
         }
-        return Resources { archives: archives, packs: packs, namespaces: namespaces }
+        return Resources { archives: archives, packs: packs, namespaces: namespaces, snapshot_ok: true }
+    }
+
+    /// Returns these resources marked with whether their folder packs matched the boot snapshot.
+    pub fn with_snapshot_ok(own self, valid: bool) -> Resources {
+        var r = self
+        r.snapshot_ok = valid
+        return r
     }
 
     /// The ID of the pack at `i`.
@@ -851,6 +905,9 @@ impl Resources {
             return try self.archives[a].read(r.file)
         }
         let path = self.packs[r.pack].paths[r.file].copy()
+        if let bytes = self.packs[r.pack].preloaded.find(path) {
+            return bytes.copy()
+        }
         return match read_path(path) {
             ok(b) => b,
             err(e) => fail exception(e, path),

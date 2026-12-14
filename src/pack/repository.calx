@@ -26,9 +26,9 @@ import pack.vanilla.{core, feature_known}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.zip.{Zip}
 import server.log.{Entry}
-import std.fs.{FsError, Kind, is_file, kind, make_dir_all, read, read_link, real_path, separator}
+import std.fs.{FsError, Kind, is_file, kind, make_dir_all, open_read, read, read_link, real_path, separator}
 import std.path.{parent_dir}
-import std.hash.{Algorithm, Digest}
+import std.hash.{Algorithm, Digest, sha256}
 import storage.level.{DataPacks, VANILLA_FEATURES, feature_ids, feature_names}
 import storage.symlinks.{AllowList, Forbidden, WalkError, forbidden_links, listed, refusal, resolve}
 import storage.world.{exception}
@@ -221,6 +221,10 @@ pub struct Repository {
     pub packs: List<Found>
     // Mojang's archive, then each of the world's zips.
     archives: List<Zip>
+    /// Fingerprint computed from the exact pack bytes read during `discover_for_boot`, if any.
+    pub fingerprint: String? = none
+    // Pre-read folder pack files (`pack.mcmeta` and `.json`) captured during `discover_for_boot`.
+    preloaded: Map<String, List<u8>> = Map<String, List<u8>>()
 }
 
 /// The packs there are, as `PackRepository.reload` finds them: vanilla's from `vanilla`, the
@@ -228,6 +232,17 @@ pub struct Repository {
 /// and `setup.make`. What vanilla logs finding them goes into `logs`: a world's entry that isn't
 /// a pack, a link `allow` doesn't allow, and a pack whose metadata can't be read.
 pub fn discover(vanilla: own Zip, setup: Setup, allow: mut AllowList, logs: mut List<Entry>) -> Repository {
+    return discover_impl(vanilla, setup, mut allow, mut logs, false)
+}
+
+/// Like `discover`, but also computes `Repository.fingerprint` from the exact bytes read for each
+/// world and plugin pack so a boot-cache miss reads every file once and binds the published cache
+/// entry to the exact bytes that built `Boot`.
+pub fn discover_for_boot(vanilla: own Zip, setup: Setup, allow: mut AllowList, logs: mut List<Entry>) -> Repository {
+    return discover_impl(vanilla, setup, mut allow, mut logs, true)
+}
+
+fn discover_impl(vanilla: own Zip, setup: Setup, allow: mut AllowList, logs: mut List<Entry>, capture_fingerprint: bool) -> Repository {
     var packs = List<Found>()
     // `ServerPacksSource`'s metadata of vanilla's pack, which it has no pack.mcmeta for.
     let description = Component.translatable(String("dataPack.vanilla.description"), [])
@@ -260,10 +275,23 @@ pub fn discover(vanilla: own Zip, setup: Setup, allow: mut AllowList, logs: mut 
     }
     var archives = List<Zip>()
     archives.push(vanilla)
-    world_packs(setup, mut allow, mut packs, mut archives, mut logs)
+    var preloaded_zips = Map<String, List<u8>>()
+    var preloaded_files = Map<String, List<u8>>()
+    var world_empty = false
+    var world_stamp = Digest.new(Algorithm.Sha256)
+    var stamp_ok = capture_fingerprint
+    world_packs(setup, mut allow, mut packs, mut archives, mut logs, capture_fingerprint, mut stamp_ok, mut world_empty, mut world_stamp, mut preloaded_zips, mut preloaded_files)
     packs.sort()
-    plugin_packs(setup, mut packs, mut logs)
-    return Repository { packs: packs, archives: archives }
+    var repo_fp: String? = none
+    if capture_fingerprint and stamp_ok {
+        if world_empty and is_vanilla_default(setup) {
+            repo_fp = some(vanilla_default_fingerprint())
+        } else {
+            repo_fp = finish_full_fingerprint(setup, world_empty, world_stamp, true, mut preloaded_files)
+        }
+    }
+    plugin_packs(setup, preloaded_files, mut packs, mut logs)
+    return Repository { packs: packs, archives: archives, fingerprint: repo_fp, preloaded: preloaded_files }
 }
 
 /// The packs `found` last found, as the repository keeps them, `available`, to be opened as
@@ -379,7 +407,19 @@ enum Detected {
 
 // The world's packs, as `FolderRepositorySource.loadPacks` finds them: each entry of the folder
 // in the order Java lists them.
-fn world_packs(setup: Setup, allow: mut AllowList, packs: mut List<Found>, archives: mut List<Zip>, logs: mut List<Entry>) {
+fn world_packs(
+    setup: Setup,
+    allow: mut AllowList,
+    packs: mut List<Found>,
+    archives: mut List<Zip>,
+    logs: mut List<Entry>,
+    capture_fingerprint: bool,
+    stamp_ok: mut bool,
+    world_empty: mut bool,
+    world_stamp: mut Digest,
+    preloaded_zips: mut Map<String, List<u8>>,
+    preloaded_files: mut Map<String, List<u8>>,
+) {
     let folder = setup.datapacks.copy()
     if setup.make {
         // Made as `FileUtil.createDirectoriesSafe` makes it: where it really is, if it's there.
@@ -390,9 +430,25 @@ fn world_packs(setup: Setup, allow: mut AllowList, packs: mut List<Found>, archi
         match make_dir_all(made) {
             ok => {},
             err(e) => {
+                stamp_ok = false
                 logs.push(Entry.warn("Failed to list packs in {folder}\n{exception(e, made)}"))
                 return
             },
+        }
+    }
+    if capture_fingerprint {
+        match kind(folder) {
+            ok(none) => {
+                if let p = parent_dir(folder) {
+                    match kind(p) {
+                        ok(none) | ok(some(Kind.Dir)) => {},
+                        _ => stamp_ok = false,
+                    }
+                }
+                world_empty = true
+            },
+            ok(some(Kind.Dir)) => {},
+            _ => stamp_ok = false,
         }
     }
     let names = match listed(folder) {
@@ -400,14 +456,23 @@ fn world_packs(setup: Setup, allow: mut AllowList, packs: mut List<Found>, archi
         // A replay's world may have no folder, which it doesn't make.
         err(FsError.NotFound) => {
             if setup.make {
+                stamp_ok = false
                 logs.push(Entry.warn("Failed to list packs in {folder}\n{exception(FsError.NotFound, folder)}"))
             }
             return
         },
         err(e) => {
+            stamp_ok = false
             logs.push(Entry.warn("Failed to list packs in {folder}\n{exception(e, folder)}"))
             return
         },
+    }
+    if capture_fingerprint and stamp_ok {
+        if names.is_empty() {
+            world_empty = true
+        } else if not stamp_names_capture(mut world_stamp, folder, names, 0, true, mut preloaded_zips, mut preloaded_files) {
+            stamp_ok = false
+        }
     }
     for name in names {
         let content = resolve(folder, name)
@@ -417,13 +482,17 @@ fn world_packs(setup: Setup, allow: mut AllowList, packs: mut List<Found>, archi
             ok(Detected.Refused(message)) => logs.push(Entry.warn("Ignoring potential pack entry: {message}")),
             ok(Detected.Folder(root)) => {
                 let file = resolve(root, String("pack.mcmeta"))
-                let bytes: List<u8>? = match read(file) {
-                    ok(b) => some(b),
-                    err(FsError.NotFound) => none,
-                    err(e) => {
-                        logs.push(Entry.warn("Failed to read pack {id} metadata\n{exception(e, file)}"))
-                        continue
-                    },
+                let bytes: List<u8>? = if let pre = preloaded_files.find(file) {
+                    some(pre.copy())
+                } else {
+                    match read(file) {
+                        ok(b) => some(b),
+                        err(FsError.NotFound) => none,
+                        err(e) => {
+                            logs.push(Entry.warn("Failed to read pack {id} metadata\n{exception(e, file)}"))
+                            continue
+                        },
+                    }
                 }
                 if let meta = read_meta(id, bytes, mut logs) {
                     packs.push(Found { id: id.copy(), source: Source.World, meta: meta, place: Place.Folder(root.copy()), mcmeta: bytes })
@@ -431,7 +500,7 @@ fn world_packs(setup: Setup, allow: mut AllowList, packs: mut List<Found>, archi
             },
             ok(Detected.Zipped(path)) => {
                 // Vanilla opens the zip as it reads its metadata, and finds none if it can't.
-                let zip = match open_zip(path) {
+                let zip = match open_zip_preloaded(path, mut preloaded_zips) {
                     ok(z) => z,
                     err(thrown) => {
                         logs.push(Entry.error("Failed to open pack {path}\n{thrown}"))
@@ -466,7 +535,7 @@ pub fn is_owned_pack(id: String) -> bool {
 
 // The plugins' packs, each `plugin/<id>`, with the folder's `pack.mcmeta` where it has one, and
 // otherwise as a pack of this version named after the plugin. A plugin with no `data/` has none.
-fn plugin_packs(setup: Setup, packs: mut List<Found>, logs: mut List<Entry>) {
+fn plugin_packs(setup: Setup, preloaded_files: Map<String, List<u8>>, packs: mut List<Found>, logs: mut List<Entry>) {
     for p in setup.plugins {
         match kind(resolve(p.root, String("data"))) {
             ok(some(Kind.Dir)) => {},
@@ -474,9 +543,13 @@ fn plugin_packs(setup: Setup, packs: mut List<Found>, logs: mut List<Entry>) {
         }
         let id = "plugin/{p.plugin}"
         let file = resolve(p.root, String("pack.mcmeta"))
-        let bytes: List<u8>? = match read(file) {
-            ok(b) => some(b),
-            err(_) => none,
+        let bytes: List<u8>? = if let pre = preloaded_files.find(file) {
+            some(pre.copy())
+        } else {
+            match read(file) {
+                ok(b) => some(b),
+                err(_) => none,
+            }
         }
         var meta = PackMeta { description: Component.literal("Plugin {p.plugin}"), compatibility: Compatibility.Compatible, features: 0, overlays: [] }
         if bytes != none {
@@ -484,6 +557,21 @@ fn plugin_packs(setup: Setup, packs: mut List<Found>, logs: mut List<Entry>) {
             meta = read_one
         }
         packs.push(Found { id: id.copy(), source: Source.Plugin, meta: meta, place: Place.Folder(p.root.copy()), mcmeta: bytes })
+    }
+}
+
+// The zip at `path`, reusing bytes already captured during boot fingerprinting when available.
+fn open_zip_preloaded(path: String, preloaded_zips: mut Map<String, List<u8>>) -> Zip ! String {
+    let whole = match preloaded_zips.remove(path) {
+        some(b) => b,
+        none => match read(path) {
+            ok(b) => b,
+            err(e) => fail exception(e, path),
+        },
+    }
+    return match Zip.open(whole) {
+        ok(z) => z,
+        err(message) => fail "java.util.zip.ZipException: {message}",
     }
 }
 
@@ -699,6 +787,8 @@ impl Repository {
     /// over it, the last listed on top.
     pub fn open(own self, selection: Selection, logs: mut List<Entry>) -> Resources {
         var packs = List<Pack>()
+        let has_snapshot = self.fingerprint != none
+        var snapshot_ok = true
         for i in selection.order {
             var filter_lines = List<Entry>()
             let overlays = self.packs[i].meta.overlays.copy()
@@ -724,7 +814,11 @@ impl Repository {
                         roots.push(resolve(root, overlays[k]))
                     }
                     roots.push(root.copy())
-                    packs.push(Pack.folder(self.packs[i].id.copy(), roots, filter, filter_lines))
+                    if has_snapshot {
+                        packs.push(Pack.folder_preloaded(self.packs[i].id.copy(), roots, filter, filter_lines, self.preloaded, mut snapshot_ok))
+                    } else {
+                        packs.push(Pack.folder(self.packs[i].id.copy(), roots, filter, filter_lines))
+                    }
                 },
                 Place.Zipped { path, archive } => {
                     let filter = read_filter(self.packs[i].id, self.packs[i].mcmeta, mut filter_lines)
@@ -739,7 +833,7 @@ impl Repository {
                 },
             }
         }
-        return Resources.new(self.archives, packs, mut logs)
+        return Resources.new(self.archives, packs, mut logs).with_snapshot_ok(snapshot_ok)
     }
 }
 
@@ -815,7 +909,7 @@ fn is_vanilla_default(setup: Setup) -> bool {
     return setup.init or setup.features == VANILLA_FEATURES
 }
 
-fn vanilla_default_fingerprint() -> String {
+pub fn vanilla_default_fingerprint() -> String {
     var d = Digest.new(Algorithm.Sha256)
     d.add_text("vanilla-default-v1")
     return hex(d.finish())
@@ -826,16 +920,43 @@ pub fn is_vanilla_fingerprint(fp: String) -> bool {
     return fp == vanilla_default_fingerprint()
 }
 
+/// Returns the canonical vanilla fingerprint without reading any pack files when `setup` is a
+/// default vanilla setup with a missing or empty `world/datapacks` directory; otherwise `none`.
+pub fn try_vanilla_fingerprint(setup: Setup) -> String? {
+    if not is_vanilla_default(setup) {
+        return none
+    }
+    return match kind(setup.datapacks) {
+        ok(none) => {
+            if let p = parent_dir(setup.datapacks) {
+                match kind(p) {
+                    ok(none) | ok(some(Kind.Dir)) => {},
+                    _ => return none,
+                }
+            }
+            some(vanilla_default_fingerprint())
+        },
+        ok(some(Kind.Dir)) => match listed(setup.datapacks) {
+            ok(n) => if n.is_empty() { some(vanilla_default_fingerprint()) } else { none },
+            err(_) => none,
+        },
+        _ => none,
+    }
+}
+
 /// What the packs `setup` picks are made from, as a SHA-256 in hex: the setup, and the name, kind
 /// and contents of each thing in the world's `datapacks` folder and any plugin packs, walked,
 /// which the boot cache is keyed by (D190, D2297). A missing `datapacks` folder fingerprints
 /// identically to an empty one so a new default vanilla world without `world/datapacks` yet reuses
 /// the boot cache (CAL-1764). Non-vanilla setups always include `setup.datapacks` so cache keys
-/// never cross worlds outside the canonical vanilla default. `none` if a folder has a link in it,
-/// isn't a directory, or something in it can't be read, so the packs aren't cached.
+/// never cross worlds outside the canonical vanilla default. `none` if a folder has a link or
+/// special entry in it, isn't a directory, or something in it can't be read, so the packs aren't
+/// cached.
 pub fn fingerprint(setup: Setup) -> String? {
     var world_empty = false
     var world_stamp = Digest.new(Algorithm.Sha256)
+    var no_zips = Map<String, List<u8>>()
+    var no_files = Map<String, List<u8>>()
     match kind(setup.datapacks) {
         ok(none) => {
             if let p = parent_dir(setup.datapacks) {
@@ -853,7 +974,7 @@ pub fn fingerprint(setup: Setup) -> String? {
             }
             if names.is_empty() {
                 world_empty = true
-            } else if not stamp_names(mut world_stamp, setup.datapacks, names, 0) {
+            } else if not stamp_names_capture(mut world_stamp, setup.datapacks, names, 0, false, mut no_zips, mut no_files) {
                 return none
             }
         },
@@ -862,8 +983,18 @@ pub fn fingerprint(setup: Setup) -> String? {
     if world_empty and is_vanilla_default(setup) {
         return some(vanilla_default_fingerprint())
     }
+    return finish_full_fingerprint(setup, world_empty, world_stamp, false, mut no_files)
+}
+
+fn finish_full_fingerprint(
+    setup: Setup,
+    world_empty: bool,
+    world_stamp: own Digest,
+    capture: bool,
+    preloaded_files: mut Map<String, List<u8>>,
+) -> String? {
     var d = Digest.new(Algorithm.Sha256)
-    d.add_text("full-v3:")
+    d.add_text("full-v4:")
     d.add_text("{setup.datapacks.len()}:{setup.datapacks}")
     d.add_text("{setup.safe}/{setup.init}/{setup.features}/")
     for list in [setup.config.enabled.copy(), setup.config.disabled.copy()] {
@@ -877,24 +1008,30 @@ pub fn fingerprint(setup: Setup) -> String? {
     } else {
         d.add_text(hex(world_stamp.finish()))
     }
+    var no_zips = Map<String, List<u8>>()
     d.add_text("{setup.plugins.len()}[")
     for p in setup.plugins {
-        d.add_text("plugin-v3 {p.plugin.len()}:{p.plugin}{p.root.len()}:{p.root}")
+        d.add_text("plugin-v4 {p.plugin.len()}:{p.plugin}{p.root.len()}:{p.root}")
         match kind(p.root) {
             ok(some(Kind.Dir)) => {
                 var names: List<String> = [String("pack.mcmeta"), String("data")]
-                let file = resolve(p.root, String("pack.mcmeta"))
-                match kind(file) {
+                let mcmeta_path = resolve(p.root, String("pack.mcmeta"))
+                var mcmeta_bytes: List<u8>? = none
+                match kind(mcmeta_path) {
                     ok(some(Kind.File)) => {
-                        let bytes = match read(file) {
+                        let bytes = match read(mcmeta_path) {
                             ok(b) => b,
                             err(_) => return none,
                         }
                         var logs = List<Entry>()
-                        let meta = read_meta("plugin/{p.plugin}", some(bytes), mut logs) else return none
+                        let meta = read_meta("plugin/{p.plugin}", some(bytes.copy()), mut logs) else return none
                         for overlay in meta.overlays {
                             names.push(overlay.copy())
                         }
+                        if capture {
+                            preloaded_files.insert(mcmeta_path.copy(), bytes.copy())
+                        }
+                        mcmeta_bytes = some(bytes)
                     },
                     ok(none) => {},
                     _ => return none,
@@ -902,20 +1039,26 @@ pub fn fingerprint(setup: Setup) -> String? {
                 d.add_text("{names.len()}[")
                 for name in names {
                     let at = resolve(p.root, name)
+                    if name == "pack.mcmeta" {
+                        match mcmeta_bytes {
+                            some(bytes) => {
+                                add_file_entry(mut d, name, u64(bytes.len()), sha256(bytes))
+                                continue
+                            },
+                            none => {},
+                        }
+                    }
                     match kind(at) {
                         ok(some(Kind.Dir)) => {
                             d.add_text("d{name.len()}:{name}")
-                            if not stamp(mut d, at, 0) {
+                            if not stamp_capture(mut d, at, 0, capture, mut no_zips, mut preloaded_files) {
                                 return none
                             }
                         },
                         ok(some(Kind.File)) => {
-                            let bytes = match read(at) {
-                                ok(b) => b,
-                                err(_) => return none,
+                            if not stamp_file_capture(mut d, name, at, false, capture and should_preload_file(name), mut no_zips, mut preloaded_files) {
+                                return none
                             }
-                            d.add_text("f{name.len()}:{name}{bytes.len()}:")
-                            d.add(bytes)
                         },
                         ok(none) => d.add_text("-{name.len()}:{name}"),
                         _ => return none,
@@ -929,9 +1072,86 @@ pub fn fingerprint(setup: Setup) -> String? {
     return some(hex(d.finish()))
 }
 
+fn should_preload_file(name: String) -> bool {
+    return name == "pack.mcmeta" or name.ends_with(".json")
+}
+
+fn add_file_entry(d: mut Digest, name: String, size: u64, hash: List<u8>) {
+    d.add_text("f{name.len()}:{name}{size}:")
+    d.add(hash)
+}
+
+// Hashes a file in 1 MiB chunks so large packs do not spike peak RSS when fingerprinting.
+fn hash_file_streaming(path: String) -> (u64, List<u8>)? {
+    let f = match open_read(path) {
+        ok(file) => file,
+        err(_) => return none,
+    }
+    var d = Digest.new(Algorithm.Sha256)
+    var at: u64 = 0
+    var failed = false
+    loop {
+        match f.read_part(at, 1048576) {
+            ok(chunk) => {
+                if chunk.is_empty() {
+                    break
+                }
+                at += u64(chunk.len())
+                d.add(chunk)
+            },
+            err(_) => {
+                failed = true
+                break
+            },
+        }
+    }
+    match f.close() {
+        ok => {},
+        err(_) => {},
+    }
+    if failed {
+        return none
+    }
+    return some((at, d.finish()))
+}
+
+fn stamp_file_capture(
+    d: mut Digest,
+    name: String,
+    path: String,
+    capture_zip: bool,
+    capture_file: bool,
+    preloaded_zips: mut Map<String, List<u8>>,
+    preloaded_files: mut Map<String, List<u8>>,
+) -> bool {
+    if capture_zip or capture_file {
+        let bytes = match read(path) {
+            ok(b) => b,
+            err(_) => return false,
+        }
+        add_file_entry(mut d, name, u64(bytes.len()), sha256(bytes))
+        if capture_zip {
+            preloaded_zips.insert(path.copy(), bytes)
+        } else {
+            preloaded_files.insert(path.copy(), bytes)
+        }
+        return true
+    }
+    let (size, hash) = hash_file_streaming(path) else return false
+    add_file_entry(mut d, name, size, hash)
+    return true
+}
+
 // Adds the folder `dir`'s things to `d`, each one's name, kind, a file's contents, and a folder's
-// things. Whether it could, without a link in it.
-fn stamp(d: mut Digest, dir: String, depth: usize) -> bool {
+// things. Whether it could, without a link or special entry in it.
+fn stamp_capture(
+    d: mut Digest,
+    dir: String,
+    depth: usize,
+    capture: bool,
+    preloaded_zips: mut Map<String, List<u8>>,
+    preloaded_files: mut Map<String, List<u8>>,
+) -> bool {
     if depth > DEEPEST {
         return false
     }
@@ -939,29 +1159,35 @@ fn stamp(d: mut Digest, dir: String, depth: usize) -> bool {
         ok(n) => n,
         err(_) => return false,
     }
-    return stamp_names(mut d, dir, names, depth)
+    return stamp_names_capture(mut d, dir, names, depth, capture, mut preloaded_zips, mut preloaded_files)
 }
 
-fn stamp_names(d: mut Digest, dir: String, names: List<String>, depth: usize) -> bool {
+fn stamp_names_capture(
+    d: mut Digest,
+    dir: String,
+    names: List<String>,
+    depth: usize,
+    capture: bool,
+    preloaded_zips: mut Map<String, List<u8>>,
+    preloaded_files: mut Map<String, List<u8>>,
+) -> bool {
     d.add_text("{names.len()}[")
     for name in names {
         let path = resolve(dir, name)
         match kind(path) {
             ok(some(Kind.File)) => {
-                let bytes = match read(path) {
-                    ok(b) => b,
-                    err(_) => return false,
-                }
-                d.add_text("f{name.len()}:{name}{bytes.len()}:")
-                d.add(bytes)
-            },
-            ok(some(Kind.Dir)) => {
-                d.add_text("d{name.len()}:{name}")
-                if not stamp(mut d, path, depth + 1) {
+                let capture_zip = capture and depth == 0 and name.ends_with(".zip")
+                let capture_file = capture and depth > 0 and should_preload_file(name)
+                if not stamp_file_capture(mut d, name, path, capture_zip, capture_file, mut preloaded_zips, mut preloaded_files) {
                     return false
                 }
             },
-            ok(some(Kind.Other)) => d.add_text("o{name.len()}:{name}"),
+            ok(some(Kind.Dir)) => {
+                d.add_text("d{name.len()}:{name}")
+                if not stamp_capture(mut d, path, depth + 1, capture, mut preloaded_zips, mut preloaded_files) {
+                    return false
+                }
+            },
             _ => return false,
         }
     }

@@ -56,7 +56,7 @@ import json.tree.{Json, get}
 import worldgen.density.{data_json}
 import nbt.tag.{Tag}
 import pack.data.{Data}
-import pack.repository.{Setup, discover, ensure_datapacks, fingerprint, is_owned_pack, pack_list, selected_found}
+import pack.repository.{Setup, discover, discover_for_boot, ensure_datapacks, fingerprint, is_owned_pack, pack_list, selected_found, try_vanilla_fingerprint}
 import plugin.datapacks.{find_packs}
 import pack.vanilla.{data_path, vanilla_data, vanilla_language}
 import protocol.ids.{game_version}
@@ -67,7 +67,7 @@ import registry.streams.{Streams}
 import resources.identifier.{Identifier}
 import server.access.{Access, Converted, Named, OfflineLookup, convert_old_users, old_lists_removed}
 import server.users.{UserCache}
-import server.boot.{Boot, cache_key, cache_path, load_boot, publish_boot}
+import server.boot.{Boot, cache_key, cache_key_prefix, cache_path, load_boot, peek_boot_key, publish_boot, vanilla_cache_key}
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
@@ -671,20 +671,38 @@ fn system_property(arguments: List<String>, name: String) -> String? {
 // later starts with the same build, data and packs read instead, with the lines loading them
 // logged, so they show as they did (D140). Packs with a link among them aren't kept.
 fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut Log) -> (Boot, Shared<Advancements>?, Shared<Recipes>?)? {
-    var key: String? = none
     // Neither plugin codecs nor synchronized holder lookups are part of the boot cache.
-    if not plugins.bindings.custom.value.has_items() and not plugins.bindings.custom.value.has_synced() {
-        if let stamp = fingerprint(setup) {
-            key = some(cache_key(stamp))
-        }
-    }
-    if let k = key {
-        if let boot = load_boot(cache_path(), k) {
-            if ensure_datapacks(setup) {
-                for e in boot.logs {
-                    main_log(mut out, e)
+    let cacheable = not plugins.bindings.custom.value.has_items() and not plugins.bindings.custom.value.has_synced()
+    var before_key: String? = none
+    if cacheable {
+        if let vanilla_fp = try_vanilla_fingerprint(setup) {
+            let k = cache_key(vanilla_fp)
+            before_key = some(k.copy())
+            if let boot = load_boot(cache_path(), k) {
+                if ensure_datapacks(setup) {
+                    for e in boot.logs {
+                        main_log(mut out, e)
+                    }
+                    return some((boot, none, none))
                 }
-                return some((boot, none, none))
+            }
+        } else if let cached_key = peek_boot_key(cache_path()) {
+            // Skip hashing pack files on cold starts, build/pin changes, or vanilla->pack transitions.
+            if cached_key.starts_with(cache_key_prefix()) and cached_key != vanilla_cache_key() {
+                if let stamp = fingerprint(setup) {
+                    let k = cache_key(stamp)
+                    before_key = some(k.copy())
+                    if k == cached_key {
+                        if let boot = load_boot(cache_path(), k) {
+                            if ensure_datapacks(setup) {
+                                for e in boot.logs {
+                                    main_log(mut out, e)
+                                }
+                                return some((boot, none, none))
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -713,7 +731,12 @@ fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut L
             return none
         },
     }
-    let repository = discover(zip, setup, mut allow, mut made)
+    let repository = if cacheable {
+        discover_for_boot(zip, setup, mut allow, mut made)
+    } else {
+        discover(zip, setup, mut allow, mut made)
+    }
+    let discovered_fp = repository.fingerprint.copy()
     let found_packs = repository.packs.copy()
     let selection = repository.select(setup, mut made)
     let selected = selection.packs.copy()
@@ -742,8 +765,9 @@ fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut L
     var rec_logs = List<Entry>()
     let pre_recs = Shared(Recipes.of(registries, Streams.new(), mut rec_logs))
     let boot = Boot { language: language, registries: registries, chat_types: chat_types, packs: packs_info, selected: selected, features: features, logs: made, available: available, found_packs: found_packs, advancement_logs: adv_logs, recipe_logs: rec_logs, has_foreign: foreign }
-    if let k = key {
-        match publish_boot(cache_path(), setup, k, boot) {
+    if cacheable {
+        let final_fp: String? = if resources.snapshot_ok { discovered_fp } else { none }
+        match publish_boot(cache_path(), before_key, final_fp, boot) {
             ok(_) => {},
             err(message) => out.log("ServerMain", Level.Warn, message),
         }
