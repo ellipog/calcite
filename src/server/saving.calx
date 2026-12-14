@@ -97,6 +97,7 @@ enum Ask {
     Open(JournalSetup)
     Snapshot(u64, u64, List<Save>, List<Save>)
     Base
+    StopGate(u64)
     Clean
     // Nothing to save: `true` sent back once what came before is written, the journal's batch
     // and the files, for the crash keeper, which waits for it (CAL-1044). It isn't counted among
@@ -299,6 +300,9 @@ impl Saver {
                     self.entity_gates = List<EntityGate>()
                     self.told_entity = 0
                     self.journal = some(Journal.open(setup, self.world.copy(), mut lines))
+                    if not lines.is_empty() {
+                        self.failed = true
+                    }
                     self.reply(lines)
                 },
                 Ask.Base => {
@@ -373,6 +377,19 @@ impl Saver {
                     self.reply(lines)
                 },
                 Ask.Hold | Ask.Release => {},
+                Ask.StopGate(stop_tick) => {
+                    _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+                    entries = []
+                    held = Deque<(Ask, bool)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
+                    if not self.failed {
+                        self.tell_stop_gates(stop_tick)
+                    }
+                    self.reply([])
+                },
                 Ask.Clean => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
@@ -440,6 +457,14 @@ impl Saver {
         }
         for i in 0..self.entity_gates.len() {
             self.entity_gates[i].failed(seq)
+        }
+    }
+
+    // Tells each level's chunk IO thread the clean stop's final snapshot batch (players,
+    // dimensions, and `level.dat`) at `tick` is durably on disk without failures (CAL-1791).
+    fn tell_stop_gates(mut self, tick: u64) {
+        for i in 0..self.gates.len() {
+            self.gates[i].stop_durable(tick)
         }
     }
 
@@ -593,6 +618,11 @@ fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
         },
         Ask.Barrier(to) => {
             group.push_last(Ask.Barrier(to))
+            held = false
+            return true
+        },
+        Ask.StopGate(t) => {
+            group.push_last(Ask.StopGate(t))
             held = false
             return true
         },
@@ -1010,6 +1040,18 @@ impl Saving {
             return
         }
         self.to.send(Ask.Base)
+        self.issued += 1
+        self.pending += 1
+    }
+
+    /// Marks the clean stop's final snapshot batch at `tick` (after `level.dat`) so each level's
+    /// chunk IO thread may overlap stop-tick region writes once that batch is durably synced
+    /// without failures (CAL-1791).
+    pub fn stop_gate(mut self, tick: u64) {
+        if not self.journaling {
+            return
+        }
+        self.to.send(Ask.StopGate(tick))
         self.issued += 1
         self.pending += 1
     }
