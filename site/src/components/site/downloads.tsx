@@ -1,8 +1,8 @@
 'use client';
 
-// Interactive nightly build selector and full 5-target table for the download page.
+// Interactive nightly build selector and full target table for the download page.
 // Auto-detects the visitor's OS and CPU architecture after hydration so their build is selected
-// first while keeping all five targets one click away.
+// first while keeping every target, the Legacy x86-64-v2 ones too, one click away.
 
 import { useEffect, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
@@ -28,11 +28,17 @@ import {
 import { t as tpl, type ClientDict } from '@/lib/i18n/client-en';
 
 function localizedRequirements(target: BuildTarget, n: Nightly | null, d: ClientDict['downloads']): string {
-	if (target.id === 'windows-x64') return d.reqWin64;
-	if (target.id === 'windows-arm64') return d.reqWinArm;
+	if (target.os === 'windows') return target.arch === 'x64' ? d.reqWin64 : d.reqWinArm;
 	if (target.id === 'macos-arm64') return d.reqMac;
 	const glibc = n?.glibc_by_arch?.[target.arch] ?? n?.glibc;
 	return glibc ? tpl(d.reqLinuxGlibc, { arch: target.archLabel, glibc }) : tpl(d.reqLinuxNoGlibc, { arch: target.archLabel });
+}
+
+// Which x86-64 build this is, Standard (AVX2) or Legacy (CAL-2107); nothing for Arm.
+function cpuNote(target: BuildTarget, d: ClientDict['downloads']): string | null {
+	if (target.cpu === 'standard') return d.cpuStandard;
+	if (target.cpu === 'legacy') return d.cpuLegacy;
+	return null;
 }
 
 export function Downloads({
@@ -104,6 +110,7 @@ export function Downloads({
 							className="min-w-0 max-w-none! [&_[role=radiogroup]]:h-11 [&_[role=radiogroup]]:w-full [&_label]:flex-1 [&_label>span]:grid [&_label>span]:h-full [&_label>span]:place-items-center" />
 					</div>
 					<p className="text-sm">{missing ? d.publishedNextNightly : localizedRequirements(target, nightly, d)}</p>
+					{cpuNote(target, d) && <p className="text-sm">{cpuNote(target, d)}</p>}
 					<div className="grid auto-rows-fr gap-3 text-center sm:grid-cols-2">
 						{missing ? <Button disabled>{dict.nav.download}</Button> : (
 							<a href={downloadBase + target.file} aria-label={tpl(d.downloadFor, { label: target.label })} className={buttonClass()}>

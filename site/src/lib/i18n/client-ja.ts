@@ -144,6 +144,8 @@ export const CLIENT_JA: ClientDict = {
 		reqMac: 'macOS 11 以降（Apple Silicon）。',
 		reqLinuxGlibc: 'Linux（{arch}）、glibc {glibc} 以降、libcurl、CA 証明書が必要。',
 		reqLinuxNoGlibc: 'Linux（{arch}）、libcurl と CA 証明書が必要。',
+		cpuStandard: '標準ビルド：AVX2（x86-64-v3）が必要です。古いプロセッサーでは Legacy ビルドを選んでください。',
+		cpuLegacy: 'Legacy ビルド：AVX2 のないプロセッサー向け（x86-64-v2）。更新後も Legacy ビルドのままです。',
 		recentBuilds: '最近のビルド',
 		releaseNotes: 'GitHub リリース',
 		compareDiff: '差分',

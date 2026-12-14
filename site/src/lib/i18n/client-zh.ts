@@ -144,6 +144,8 @@ export const CLIENT_ZH: ClientDict = {
 		reqMac: 'macOS 11 或更高版本（Apple Silicon）。',
 		reqLinuxGlibc: 'Linux（{arch}），需 glibc {glibc} 或更高版本、libcurl 与 CA 证书。',
 		reqLinuxNoGlibc: 'Linux（{arch}），需 libcurl 与 CA 证书。',
+		cpuStandard: '标准构建：需要 AVX2（x86-64-v3）。较旧的处理器请选择 Legacy 构建。',
+		cpuLegacy: 'Legacy 构建：适用于不支持 AVX2 的处理器（x86-64-v2）。更新后仍使用 Legacy 构建。',
 		recentBuilds: '近期构建',
 		releaseNotes: 'GitHub 发布页',
 		compareDiff: '差异',

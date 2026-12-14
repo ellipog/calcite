@@ -144,6 +144,8 @@ export const CLIENT_ES: ClientDict = {
 		reqMac: 'macOS 11 o posterior, en Apple Silicon.',
 		reqLinuxGlibc: 'Linux en {arch}, con glibc {glibc} o posterior, libcurl y certificados CA.',
 		reqLinuxNoGlibc: 'Linux en {arch}, con libcurl y certificados CA.',
+		cpuStandard: 'Compilación estándar: requiere AVX2 (x86-64-v3). Para un procesador más antiguo, elige la compilación Legacy.',
+		cpuLegacy: 'Compilación Legacy: para procesadores sin AVX2 (x86-64-v2). Las actualizaciones siguen en compilaciones Legacy.',
 		recentBuilds: 'Compilaciones recientes',
 		releaseNotes: 'Lanzamiento en GitHub',
 		compareDiff: 'cambios',

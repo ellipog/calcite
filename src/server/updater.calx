@@ -16,14 +16,14 @@ import plugin.loader.{made_manifest}
 import plugin.manifest.{Manifest, UpgradeProblem, UpgradeTarget}
 import plugin.wasm_sidecar.{library_name}
 import protocol.ids.{game_version}
-import server.build_info.{BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, current_target, is_release_build, short_commit}
+import server.build_info.{BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, current_target, is_legacy_target, is_release_build, short_commit}
 import server.i18n.{
     Locale, upgrade_forced_plugins, upgrade_plugin_incompatible, upgrade_plugin_unchecked, upgrade_reason_api, upgrade_reason_mc,
     upgrade_reason_protocol, upgrade_reason_unknown_api, upgrade_reason_unknown_mc, upgrade_reason_unknown_protocol,
     upgrade_refused_plugins, upgrade_rejoin, updater_already_latest_build, updater_already_newest_mc, updater_available,
     updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_check_failed,
     updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_library_kept,
-    updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_release_for_mc,
+    updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_legacy_archive, updater_no_release_for_mc,
     updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip,
     updater_plugins_backing_up, updater_plugins_backup_failed, updater_plugins_backup_saved, updater_plugins_checked,
     updater_plugins_rollback_failed, updater_plugins_rollback_marked, updater_plugins_rollback_restart,
@@ -95,10 +95,17 @@ pub struct ReleaseManifest {
     pub lines: List<VersionLine>
 }
 
-/// Archive filename for a target triple (`linux-x64` -> `calcite-linux-x64.tar.gz`).
+/// Archive filename for a target triple (`linux-x64` -> `calcite-linux-x64.tar.gz`). The Legacy
+/// x86-64-v2 targets have their own archives, and never the Standard x86-64-v3 one (CAL-2107).
 pub fn archive_name(target: String) -> String? {
     if target == "windows-x64" {
         return some(String("calcite-windows-x64.zip"))
+    }
+    if target == "windows-x64-v2" {
+        return some(String("calcite-windows-x64-v2.zip"))
+    }
+    if target == "linux-x64-v2" {
+        return some(String("calcite-linux-x64-v2.tar.gz"))
     }
     if target == "windows-arm64" {
         return some(String("calcite-windows-arm64.zip"))
@@ -1115,6 +1122,19 @@ pub fn download_verify_and_swap(release_base: String, tag: String, target: Strin
     return try swap_in_release(exe_path, library)
 }
 
+/// Whether release `tag` publishes the archive for `target`, by its `SHA256SUMS`. A Legacy
+/// x86-64-v2 install asks before it updates, so a release with no Legacy archive is refused
+/// rather than answered with the Standard one, which needs AVX2 (CAL-2107).
+pub fn release_has_archive(release_base: String, tag: String, target: String) -> bool ! String {
+    if not valid_release_tag(tag.copy()) {
+        fail ("invalid release tag `{tag}`")
+    }
+    let file = archive_name(target.copy()) else fail ("unsupported platform target `{target}`")
+    let sums_url = release_asset_url(release_base, tag, String("SHA256SUMS"))
+    let sums_text = try http_get_text(sums_url, 15000)
+    return parse_sha256sums(sums_text, file) != none
+}
+
 /// How the server restarts for an update that's ready.
 pub enum RestartWay {
     /// A hot restart: a new process takes the players over.
@@ -1433,6 +1453,33 @@ impl UpdaterWorker {
         }
     }
 
+    // A Legacy x86-64-v2 install takes only a release's Legacy archive. Where `tag` has none,
+    // nothing is downloaded or backed up, and the server says why (CAL-2107).
+    fn legacy_archive_ready(self, tag: String, is_upgrade: bool) -> bool {
+        let target = self.setup.target.copy()
+        if not is_legacy_target(target.copy()) {
+            return true
+        }
+        let loc = self.setup.locale
+        return match release_has_archive(self.setup.release_base.copy(), tag.copy(), target.copy()) {
+            ok(found) => {
+                if not found {
+                    let file = archive_name(target) ?? String()
+                    self.log(Level.Error, updater_no_legacy_archive(loc, tag, file, is_upgrade))
+                }
+                found
+            },
+            err(e) => {
+                if is_upgrade {
+                    self.log(Level.Error, updater_upgrade_failed(loc, e))
+                } else {
+                    self.log(Level.Error, updater_update_failed(loc, e))
+                }
+                false
+            },
+        }
+    }
+
     fn fetch_manifest(self) -> ReleaseManifest ! String {
         let text = try http_get_text(self.setup.manifest_url.copy(), 15000)
         let parsed = parse_manifest(text) else fail ("couldn't parse release manifest from {self.setup.manifest_url}")
@@ -1586,6 +1633,9 @@ impl UpdaterWorker {
             self.log(Level.Error, updater_invalid_tag(loc, chosen_tag.copy()))
             return
         }
+        if not self.legacy_archive_ready(chosen_tag.copy(), false) {
+            return
+        }
         self.log(Level.Info, updater_downloading(loc, chosen_tag.copy(), self.setup.target.copy()))
         match download_verify_and_swap(self.setup.release_base.copy(), chosen_tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
             ok(swapped) => {
@@ -1656,6 +1706,9 @@ impl UpdaterWorker {
                 }
                 self.log(Level.Warn, upgrade_forced_plugins(loc))
             }
+        }
+        if not self.legacy_archive_ready(line.tag.copy(), true) {
+            return
         }
         if let note = plugin_sync_note(loc, include_plugins) {
             self.log(Level.Info, note)
