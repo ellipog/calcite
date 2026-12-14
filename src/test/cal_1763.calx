@@ -1,0 +1,325 @@
+/// Unit tests for CAL-1763 (lazy/spatial `blocking`, `hard_boxes`, and `free_chickens` in
+/// `level_making` and `mob_making`):
+/// 1. `finalize_reads_chickens` matches vanilla 26.4 `finalizeSpawn` across non-reading species,
+///    zombie-family species, and `ZombieHorse` (natural-only rider).
+/// 2. `Entities.unobstructed_in`, `Entities.no_hard_box_in`, `Entities.hard_boxes`,
+///    `Entities.free_chickens`, and `Entities.free_chickens_in` match eager full-level scans across
+///    mobs, boats, shulkers, happy ghasts, chunk boundaries, `1.0e-7` epsilon, removals, and both
+///    `<= 64` and `> 64` chicken counts.
+/// 3. Live server `/summon` (with `finalize == true`) for non-reading species (`cow`, `sheep`,
+///    `pig`, `armor_stand`), chicken-jockey `zombie` (mounting nearby free chicken, ignoring far
+///    chicken), rider-spawning `spider` / `strider`, and obstructed / hard-box collision paths.
+module test.cal_1763
+
+import registry.registries.{Registries}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, answer_fast, load_vanilla_data, one_player, stopped}
+import world.boat.{Boat}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb}
+import world.entities.{Entities, FreeChicken}
+import world.living.{LivingFacts}
+import world.mob.{CAT, CHICKEN, COW, CREEPER, DROWNED, FROSTBITE, HAPPY_GHAST, HUSK, IRON_GOLEM, Mob, PHANTOM, PIG, PILLAGER, SHEEP, SHULKER, SKELETON, SLIME, SPIDER, STRIDER, VILLAGER, WARDEN, ZOMBIE, ZOMBIE_HORSE, ZOMBIE_VILLAGER, ZOMBIFIED_PIGLIN, finalize_reads_chickens}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    predicate_matches_vanilla_finalize_spawn()
+    entities_spatial_and_indexed_parity(v)
+    live_summon_jockeys_riders_and_collisions(v, rsa)
+    println("ok")
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn parse_int(out: String) -> i32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in int output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int '{tail}' in: {out}")
+}
+
+fn eager_unobstructed(boxes: List<Aabb>, b: Aabb) -> bool {
+    for o in boxes {
+        if o.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+            return false
+        }
+    }
+    return true
+}
+
+fn first_chicken(list: List<FreeChicken>, area: Aabb) -> i32? {
+    var best: FreeChicken? = none
+    for c in list {
+        if not c.found_by(area) {
+            continue
+        }
+        if let cur = best {
+            if c.before(cur) {
+                best = some(c)
+            }
+        } else {
+            best = some(c)
+        }
+    }
+    if let picked = best {
+        return some(picked.id)
+    }
+    return none
+}
+
+fn predicate_matches_vanilla_finalize_spawn() {
+    for sp in [COW, SHEEP, PIG, CREEPER, SPIDER, SKELETON, STRIDER, SLIME, VILLAGER, CAT, IRON_GOLEM, WARDEN, PHANTOM, PILLAGER, CHICKEN] {
+        assert(not finalize_reads_chickens(sp, false), "species {sp} must not read chickens on non-natural spawn")
+        assert(not finalize_reads_chickens(sp, true), "species {sp} must not read chickens on natural spawn")
+    }
+    for sp in [ZOMBIE, HUSK, DROWNED, FROSTBITE, ZOMBIE_VILLAGER, ZOMBIFIED_PIGLIN] {
+        assert(finalize_reads_chickens(sp, false), "zombie-family species {sp} must read chickens on non-natural spawn")
+        assert(finalize_reads_chickens(sp, true), "zombie-family species {sp} must read chickens on natural spawn")
+    }
+    assert(not finalize_reads_chickens(ZOMBIE_HORSE, false), "zombie_horse only spawns zombie rider on natural spawn")
+    assert(finalize_reads_chickens(ZOMBIE_HORSE, true), "natural zombie_horse must read chickens for its zombie rider")
+    println("ok 1 finalize_reads_chickens predicate")
+}
+
+fn entities_spatial_and_indexed_parity(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+
+    var es = Entities.new()
+    es.begin_tick()
+
+    // Empty world fast paths.
+    let origin = Aabb { min_x: -1.0, min_y: 0.0, min_z: -1.0, max_x: 1.0, max_y: 2.0, max_z: 1.0 }
+    assert(es.unobstructed_in(origin), "empty world must be unobstructed")
+    assert(es.no_hard_box_in(origin), "empty world must have no hard box collision")
+    assert(es.hard_boxes().is_empty(), "empty world must have empty hard_boxes")
+    assert(es.free_chickens().is_empty(), "empty world must have no free chickens")
+    assert(es.free_chickens_in(origin.inflate(5.0, 3.0, 5.0)).is_empty(), "empty world must have no free_chickens_in")
+
+    // Add cows across chunks: they block building (`unobstructed_in`), never hard-collide, never
+    // appear in `free_chickens`.
+    let cow_near = Mob.made(lf, mf, COW, 1, 10, 1, 15.8, 0.0, 0.5)
+    let cow_far = Mob.made(lf, mf, COW, 1, 11, 2, 80.5, 0.0, 80.5)
+    es.add_mob(cow_near)
+    es.add_mob(cow_far)
+    assert(es.hard_boxes().is_empty(), "cows must not appear in hard_boxes")
+    assert(es.no_hard_box_in(Aabb { min_x: 15.0, min_y: 0.0, min_z: 0.0, max_x: 17.0, max_y: 2.0, max_z: 1.0 }), "cows must not trigger no_hard_box_in")
+
+    // Query across chunk border x=16.0 (cow at x=15.8 straddles chunk 0 -> chunk 1).
+    let cross_hit = Aabb { min_x: 16.0, min_y: 0.0, min_z: 0.0, max_x: 17.0, max_y: 1.0, max_z: 1.0 }
+    let cross_miss = Aabb { min_x: 17.0, min_y: 0.0, min_z: 0.0, max_x: 18.0, max_y: 1.0, max_z: 1.0 }
+    let eager = es.blocking()
+    assert(es.unobstructed_in(cross_hit) == eager_unobstructed(eager, cross_hit), "cross-chunk hit parity")
+    assert(not es.unobstructed_in(cross_hit), "cow straddling chunk border must obstruct cross_hit")
+    assert(es.unobstructed_in(cross_miss) == eager_unobstructed(eager, cross_miss), "cross-chunk miss parity")
+    assert(es.unobstructed_in(cross_miss), "cross_miss must be unobstructed")
+
+    // Hard colliders: boat, living shulker, solid happy ghast, and 1.0e-7 epsilon.
+    let boat = Boat.placed(20, 3, 5.5, 0.0, 5.5, 0.0f32, String("minecraft:oak_boat"))
+    let boat_box = boat.body.bounding_box()
+    es.add_boat(boat)
+    assert(es.hard_boxes().len() == 1, "boat must appear in hard_boxes")
+    assert(not es.no_hard_box_in(Aabb { min_x: boat_box.max_x + 5.0e-8, min_y: boat_box.min_y, min_z: boat_box.min_z, max_x: boat_box.max_x + 1.0, max_y: boat_box.max_y, max_z: boat_box.max_z }), "no_hard_box_in must honor 1.0e-7 epsilon")
+    assert(es.no_hard_box_in(Aabb { min_x: boat_box.max_x + 1.0e-4, min_y: boat_box.min_y, min_z: boat_box.min_z, max_x: boat_box.max_x + 1.0, max_y: boat_box.max_y, max_z: boat_box.max_z }), "box outside 1.0e-7 epsilon must pass no_hard_box_in")
+    assert(not es.unobstructed_in(boat_box), "boat must also obstruct unobstructed_in")
+
+    let shulker = Mob.made(lf, mf, SHULKER, 2, 21, 4, 25.5, 0.0, 25.5)
+    let shulker_box = shulker.living.body.bounding_box()
+    es.add_mob(shulker)
+    assert(es.hard_boxes().len() == 2, "living shulker must appear in hard_boxes")
+    assert(not es.no_hard_box_in(shulker_box), "living shulker must fail no_hard_box_in")
+
+    var ghast = Mob.made(lf, mf, HAPPY_GHAST, 3, 22, 5, -20.5, 0.0, -20.5)
+    ghast.still_timeout = 10
+    let ghast_box = ghast.living.body.bounding_box()
+    es.add_mob(ghast)
+    assert(es.hard_boxes().len() == 3, "solid happy ghast must appear in hard_boxes")
+    assert(not es.no_hard_box_in(ghast_box), "solid happy ghast must fail no_hard_box_in")
+
+    es.remove(20)
+    es.remove(21)
+    es.remove(22)
+    assert(es.hard_boxes().is_empty(), "removed hard colliders must disappear from hard_boxes")
+    assert(es.no_hard_box_in(boat_box), "removed boat must not fail no_hard_box_in")
+    assert(es.unobstructed_in(boat_box), "removed boat must not fail unobstructed_in")
+
+    // Chickens: fast path (<= 64) and spatial path (> 64), ordering parity, and removal pruning.
+    let c1 = Mob.made(lf, mf, CHICKEN, 4, 100, 10, 2.5, 0.0, 2.5)
+    let c2 = Mob.made(lf, mf, CHICKEN, 4, 101, 11, 3.5, 0.0, 2.5)
+    let c_far = Mob.made(lf, mf, CHICKEN, 4, 102, 12, 40.5, 0.0, 40.5)
+    var c_ridden = Mob.made(lf, mf, CHICKEN, 4, 103, 13, 1.5, 0.0, 2.5)
+    c_ridden.living.body.passengers.push(999)
+    es.add_mob(c1)
+    es.add_mob(c2)
+    es.add_mob(c_far)
+    es.add_mob(c_ridden)
+
+    let search = Aabb { min_x: -3.0, min_y: -3.0, min_z: -3.0, max_x: 7.0, max_y: 4.0, max_z: 7.0 }
+    let fast_near = es.free_chickens_in(search)
+    assert(fast_near.len() == 2, "fast path must return exactly 2 nearby free chickens, got {fast_near.len()}")
+    assert(first_chicken(fast_near, search) == first_chicken(es.free_chickens(), search), "fast path first chicken must match full scan")
+    assert(first_chicken(fast_near, search) == some(100), "earliest nearby free chicken must be id 100")
+
+    // Push chicken count past 64 to exercise spatial section path.
+    for i in 0..70 {
+        let ch = Mob.made(lf, mf, CHICKEN, 4, 200 + i, i64(200 + i), 60.5 + f64(i % 10), 0.0, 60.5 + f64(i / 10))
+        es.add_mob(ch)
+    }
+    let spatial_near = es.free_chickens_in(search)
+    assert(spatial_near.len() == 2, "spatial path must return exactly 2 nearby free chickens, got {spatial_near.len()}")
+    assert(first_chicken(spatial_near, search) == first_chicken(es.free_chickens(), search), "spatial path first chicken must match full scan")
+    assert(first_chicken(spatial_near, search) == some(100), "spatial path earliest nearby free chicken must be id 100")
+
+    // Remove chicken 100 and prune via begin_tick: next earliest must be 101.
+    es.remove(100)
+    es.begin_tick()
+    let after_remove = es.free_chickens_in(search)
+    assert(after_remove.len() == 1, "after removing id 100, 1 nearby free chicken must remain, got {after_remove.len()}")
+    assert(first_chicken(after_remove, search) == some(101), "after removing 100, earliest nearby chicken must be 101")
+
+    println("ok 2 Entities spatial and indexed parity")
+}
+
+fn live_summon_jockeys_riders_and_collisions(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, String("cal1763-live"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("time set 18000"))
+    rig.console(String("tp Tester 0.5 -60 8.5 180 0"))
+    rig.accept_pending(a)
+    rig.tick()
+
+    // 3a. Non-reading species summoned with no NBT (`finalize == true`) work cleanly with existing
+    // entities in the world.
+    for _ in 0..8 {
+        rig.console_fast(String("summon minecraft:cow 4.5 -60 0.5"))
+    }
+    rig.console_fast(String("summon minecraft:sheep 5.5 -60 0.5"))
+    rig.console_fast(String("summon minecraft:pig 6.5 -60 0.5"))
+    rig.console_fast(String("summon minecraft:armor_stand 7.5 -60 0.5"))
+    rig.tick()
+    let cow_res = answer(mut rig, String("execute if entity @e[type=minecraft:cow]"))
+    assert(cow_res.contains("8"), "expected 8 cows, got: {cow_res}")
+    let sheep_res = answer(mut rig, String("execute if entity @e[type=minecraft:sheep]"))
+    assert(sheep_res.contains("1"), "expected 1 sheep, got: {sheep_res}")
+    let pig_res = answer(mut rig, String("execute if entity @e[type=minecraft:pig]"))
+    assert(pig_res.contains("1"), "expected 1 pig, got: {pig_res}")
+    let stand_res = answer(mut rig, String("execute if entity @e[type=minecraft:armor_stand]"))
+    assert(stand_res.contains("1"), "expected 1 armor_stand, got: {stand_res}")
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 3b. Summoning `minecraft:zombie` (no NBT) near a free chicken (`c1763_near`) with another
+    // chicken outside `inflate(5,3,5)` (`c1763_far`) mounts a baby zombie onto `c1763_near` and
+    // leaves `c1763_far` untouched.
+    rig.console(String("summon minecraft:chicken 0.5 -60 0.5 \{NoAI:1b,Tags:[\"c1763_near\"]\}"))
+    rig.console(String("summon minecraft:chicken 25.5 -60 0.5 \{NoAI:1b,Tags:[\"c1763_far\"]\}"))
+    rig.tick()
+    var zombie_mounted = false
+    for _ in 0..80 {
+        for _ in 0..20 {
+            rig.console_fast(String("summon minecraft:zombie 1.5 -60 0.5"))
+        }
+        rig.tick()
+        let pax = answer_fast(mut rig, String("data get entity @e[tag=c1763_near,limit=1] Passengers"))
+        if pax.contains("minecraft:zombie") {
+            let jockey = parse_int(answer_fast(mut rig, String("data get entity @e[tag=c1763_near,limit=1] IsChickenJockey")))
+            assert(jockey == 1, "mounted nearby chicken must have IsChickenJockey=1b, got {jockey}")
+            zombie_mounted = true
+            break
+        }
+        rig.console_fast(String("kill @e[type=minecraft:zombie]"))
+        rig.console_fast(String("kill @e[type=minecraft:chicken,tag=!c1763_near,tag=!c1763_far]"))
+        rig.tick()
+    }
+    assert(zombie_mounted, "summoning zombies near a free chicken must roll an existing-chicken jockey")
+    let far_jockey = parse_int(answer_fast(mut rig, String("data get entity @e[tag=c1763_far,limit=1] IsChickenJockey")))
+    assert(far_jockey == 0, "far chicken outside 5x3x5 must never be mounted, got IsChickenJockey={far_jockey}")
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 3c. Summoning `minecraft:spider` and `minecraft:strider` (no NBT) still spawns their riders.
+    var spider_jockey = false
+    for _ in 0..30 {
+        for _ in 0..20 {
+            rig.console_fast(String("summon minecraft:spider 0.5 -60 0.5"))
+        }
+        rig.tick()
+        let skel = answer_fast(mut rig, String("execute if entity @e[type=minecraft:skeleton]"))
+        if skel.contains("Test passed") {
+            spider_jockey = true
+            break
+        }
+        rig.console_fast(String("kill @e[type=!minecraft:player]"))
+        rig.tick()
+    }
+    assert(spider_jockey, "summoning spiders must still roll skeleton spider jockeys")
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // `Strider.finalizeSpawn` checks `level.isSpawningMonsters()`, which requires `spawn_mobs true`.
+    rig.console(String("gamerule spawn_mobs true"))
+    rig.tick()
+    var strider_jockey = false
+    for _ in 0..10 {
+        for _ in 0..20 {
+            rig.console_fast(String("summon minecraft:strider 0.5 -60 0.5"))
+        }
+        rig.tick()
+        let zp = answer_fast(mut rig, String("execute if entity @e[type=minecraft:zombified_piglin]"))
+        if zp.contains("Test passed") {
+            strider_jockey = true
+            break
+        }
+        rig.console_fast(String("kill @e[type=!minecraft:player]"))
+        rig.tick()
+    }
+    assert(strider_jockey, "summoning striders must still roll zombified piglin strider jockeys")
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console_fast(String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+
+    // 3d. Mob spawner obstruction and hard-collider checks (`spawner_mob_ok` -> `maker.unobstructed`
+    // and `maker.no_entity_collision` via lent `maker.entities`): enclose a spawner at (1, -60, 0)
+    // in stone so the only open spawn cell with a solid floor is (0, -60, 0); a NoAI cow or
+    // oak_boat inside (0, -60, 0) blocks spawning, and clearing it lets the spawner spawn a pig.
+    rig.console(String("fill -2 -61 -2 3 -61 2 minecraft:stone"))
+    rig.console(String("fill -2 -60 -2 3 -58 2 minecraft:stone"))
+    rig.console(String("fill 0 -60 0 0 -59 0 minecraft:air"))
+    rig.console(String("setblock 1 -60 0 minecraft:spawner\{SpawnData:\{entity:\{id:\"minecraft:pig\",Pos:[0.5d,-60.0d,0.5d]\},custom_spawn_rules:\{\}\},SpawnRange:1s,SpawnCount:1s,MaxNearbyEntities:6s,RequiredPlayerRange:16s,MinSpawnDelay:1s,MaxSpawnDelay:1s,Delay:1s\}"))
+    rig.console(String("summon minecraft:cow 0.5 -60 0.5 \{NoAI:1b,Tags:[\"c1763_block\"]\}"))
+    for _ in 0..8 {
+        rig.tick()
+    }
+    let blocked_pigs = answer(mut rig, String("execute unless entity @e[type=minecraft:pig]"))
+    assert(blocked_pigs.contains("Test passed"), "blocking cow in spawner cell must prevent pig spawn: {blocked_pigs}")
+
+    rig.console(String("kill @e[tag=c1763_block]"))
+    rig.console(String("summon minecraft:oak_boat 0.5 -60 0.5 \{Tags:[\"c1763_boat\"]\}"))
+    for _ in 0..8 {
+        rig.tick()
+    }
+    let boat_blocked_pigs = answer(mut rig, String("execute unless entity @e[type=minecraft:pig]"))
+    assert(boat_blocked_pigs.contains("Test passed"), "hard-collider boat in spawner cell must prevent pig spawn: {boat_blocked_pigs}")
+
+    rig.console(String("kill @e[tag=c1763_boat]"))
+    for _ in 0..20 {
+        rig.tick()
+    }
+    let spawned_pigs = answer(mut rig, String("execute if entity @e[type=minecraft:pig]"))
+    assert(spawned_pigs.contains("Test passed"), "clearing blocking entities must allow spawner to spawn pig: {spawned_pigs}")
+
+    stopped(mut rig)
+    println("ok 3 live summon, jockeys, riders, and spawner obstruction")
+}

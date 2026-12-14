@@ -832,6 +832,7 @@ pub struct Entities {
     // `cart_boxes`, `cart_outputs`, `arrow_places`, `creaking_homes`, `golem_chests`, and
     // `llamas_of` never scan all 5,000+ residents.
     cat_ids: List<i32> = List<i32>()
+    chicken_ids: List<i32> = List<i32>()
     cart_ids: List<i32> = List<i32>()
     arrow_ids: List<i32> = List<i32>()
     creaking_ids: List<i32> = List<i32>()
@@ -3183,13 +3184,37 @@ impl Entities {
     /// aren't gone (CAL-489).
     pub fn hard_boxes(self) -> List<Aabb> {
         var out = List<Aabb>()
-        for row in 0..self.home.len() {
+        if not self.any_boats {
+            return out
+        }
+        for id in self.collider_ids {
+            let row = self.at.get(id) else continue
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             if hard_box(e.value!) and not body_of(e.value!).removed {
                 out.push(box_of(e.value!))
             }
         }
         return out
+    }
+
+    /// Whether no hard-collider box (`hard_boxes`) intersects `b` grown by `1e-7`, matching
+    /// `EntityGetter.getEntityCollisions(null, b)` without allocating a box list (CAL-1763).
+    pub fn no_hard_box_in(self, b: Aabb) -> bool {
+        if not self.any_boats {
+            return true
+        }
+        let eps = 1.0e-7
+        for id in self.collider_ids {
+            let row = self.at.get(id) else continue
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            if hard_box(e.value!) and not body_of(e.value!).removed {
+                let o = box_of(e.value!)
+                if o.intersects(b.min_x - eps, b.min_y - eps, b.min_z - eps, b.max_x + eps, b.max_y + eps, b.max_z + eps) {
+                    return false
+                }
+            }
+        }
+        return true
     }
 
     /// The boxes of those that block building, `blocksBuilding`: each mob and armor stand but a
@@ -3199,47 +3224,52 @@ impl Entities {
         var out = List<Aabb>()
         for row in 0..self.home.len() {
             if let e = self.stores[self.source(row)].rows[self.offset[row]] {
-                match e.value! {
-                    Entity.Stand(a) => {
-                        if not a.marker() and not a.living.body.removed {
-                            out.push(a.living.body.bounding_box())
-                        }
-                    },
-                    Entity.Mob(m) => {
-                        if not m.living.body.removed {
-                            out.push(m.living.body.bounding_box())
-                        }
-                    },
-                    Entity.Crystal(c) => {
-                        if not c.body.removed {
-                            out.push(c.body.bounding_box())
-                        }
-                    },
-                    Entity.Tnt(p) => {
-                        if not p.body.removed {
-                            out.push(p.body.bounding_box())
-                        }
-                    },
-                    Entity.Falling(b) => {
-                        if not b.body.removed {
-                            out.push(b.body.bounding_box())
-                        }
-                    },
-                    Entity.Boat(b) => {
-                        if not b.body.removed {
-                            out.push(b.body.bounding_box())
-                        }
-                    },
-                    Entity.Cart(c) => {
-                        if not c.body.removed {
-                            out.push(c.body.bounding_box())
-                        }
-                    },
-                    _ => {},
+                if let box = entity_blocking_box(e.value!) {
+                    out.push(box)
                 }
             }
         }
         return out
+    }
+
+    /// Whether no accessible non-removed blocking entity (`blocking`) intersects `b`, querying
+    /// only sections in `EntitySectionStorage.forEachAccessibleNonEmptySection` range (CAL-1763).
+    pub fn unobstructed_in(self, b: Aabb) -> bool {
+        if self.chunk_sections.is_empty() {
+            return true
+        }
+        let x0 = section(b.min_x - 2.0)
+        let y0 = section(b.min_y - 4.0)
+        let z0 = section(b.min_z - 2.0)
+        let x1 = section(b.max_x + 2.0)
+        let y1 = section(b.max_y + 0.0)
+        let z1 = section(b.max_z + 2.0)
+        for sx in x0..=x1 {
+            for sz in z0..=z1 {
+                let ck = ChunkPos { x: sx, z: sz }.pack()
+                if not self.chunk_accessible(ck) {
+                    continue
+                }
+                let secs = self.chunk_sections.find(ck) else continue
+                for key in secs {
+                    let sy = i32.wrap((key << 44) >> 44)
+                    if sy < y0 or sy > y1 {
+                        continue
+                    }
+                    let sec = self.sections.find(key) else continue
+                    for id in sec {
+                        let idx = self.at.get(id) else continue
+                        let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
+                        if let box = entity_blocking_box(e.value!) {
+                            if box.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                                return false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true
     }
 
     // The entity or player `id` come, after all that came before it (CAL-165).
@@ -3730,11 +3760,54 @@ impl Entities {
 
     pub fn free_chickens(self) -> List<FreeChicken> {
         var out = List<FreeChicken>()
-        for row in 0..self.home.len() {
-            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
-            if let Entity.Mob(m) = e.value {
-                if let c = self.free_chicken(m.living.body.id) {
-                    out.push(c)
+        for id in self.chicken_ids {
+            if let c = self.free_chicken(id) {
+                out.push(c)
+            }
+        }
+        return out
+    }
+
+    /// Free chickens that `FreeChicken.found_by(area)` accepts, querying `chicken_ids` directly
+    /// when few chickens exist or only sections in `area`'s search range otherwise (CAL-1763).
+    pub fn free_chickens_in(self, area: Aabb) -> List<FreeChicken> {
+        var out = List<FreeChicken>()
+        if self.chicken_ids.is_empty() {
+            return out
+        }
+        if self.chicken_ids.len() <= 64 {
+            for id in self.chicken_ids {
+                if let c = self.free_chicken(id) {
+                    if c.found_by(area) {
+                        out.push(c)
+                    }
+                }
+            }
+            return out
+        }
+        let x0 = section(area.min_x - 2.0)
+        let y0 = section(area.min_y - 4.0)
+        let z0 = section(area.min_z - 2.0)
+        let x1 = section(area.max_x + 2.0)
+        let y1 = section(area.max_y + 0.0)
+        let z1 = section(area.max_z + 2.0)
+        for sx in x0..=x1 {
+            for sz in z0..=z1 {
+                let ck = ChunkPos { x: sx, z: sz }.pack()
+                let secs = self.chunk_sections.find(ck) else continue
+                for key in secs {
+                    let sy = i32.wrap((key << 44) >> 44)
+                    if sy < y0 or sy > y1 {
+                        continue
+                    }
+                    let sec = self.sections.find(key) else continue
+                    for id in sec {
+                        if let c = self.free_chicken(id) {
+                            if c.found_by(area) {
+                                out.push(c)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4684,11 +4757,11 @@ impl Entities {
     fn put_new(mut self, id: i32, key: i64, e: own Entity) {
         // A warden among the wardens here, whom what's taken out tells why (CAL-1206), plus
         // incremental per-kind indices so tick-hot lookups never scan every store.
-        let (is_mob, warden, is_cat, is_cart, is_arrow, is_creaking, is_copper_golem, is_llama) = match e {
-            Entity.Mob(m) => (true, m.species == WARDEN, m.species == CAT, false, false, m.species == CREAKING, m.species == COPPER_GOLEM, llama_kind(m.species)),
-            Entity.Cart(_) => (false, false, false, true, false, false, false, false),
-            Entity.Arrow(_) => (false, false, false, false, true, false, false, false),
-            _ => (false, false, false, false, false, false, false, false),
+        let (is_mob, warden, is_cat, is_chicken, is_cart, is_arrow, is_creaking, is_copper_golem, is_llama) = match e {
+            Entity.Mob(m) => (true, m.species == WARDEN, m.species == CAT, m.species == CHICKEN, false, false, m.species == CREAKING, m.species == COPPER_GOLEM, llama_kind(m.species)),
+            Entity.Cart(_) => (false, false, false, false, true, false, false, false, false),
+            Entity.Arrow(_) => (false, false, false, false, false, true, false, false, false),
+            _ => (false, false, false, false, false, false, false, false, false),
         }
         if is_mob and not self.mob_ids.contains(id) {
             self.mob_ids.push(id)
@@ -4698,6 +4771,9 @@ impl Entities {
         }
         if is_cat and not self.cat_ids.contains(id) {
             self.cat_ids.push(id)
+        }
+        if is_chicken and not self.chicken_ids.contains(id) {
+            self.chicken_ids.push(id)
         }
         if is_cart and not self.cart_ids.contains(id) {
             self.cart_ids.push(id)
@@ -12001,6 +12077,15 @@ impl Entities {
             }
         }
         self.cat_ids.truncate(wc)
+        var wch: usize = 0
+        for i in 0..self.chicken_ids.len() {
+            let cid = self.chicken_ids[i]
+            if self.at.contains(cid) {
+                self.chicken_ids[wch] = cid
+                wch += 1
+            }
+        }
+        self.chicken_ids.truncate(wch)
         var wm: usize = 0
         for i in 0..self.cart_ids.len() {
             let cid = self.cart_ids[i]
@@ -24824,6 +24909,21 @@ fn uuid_of_entity(e: Entity) -> (i64, i64) {
 fn shulker_spot(at: (f64, f64, f64)) -> (f64, f64, f64) {
     let (x, y, z) = at
     return (x.floor() + 0.5, (y + 0.5).floor(), z.floor() + 0.5)
+}
+
+// Whether `e` blocks building (`blocksBuilding`) and is not removed, returning its bounding box
+// (CAL-182, CAL-530, CAL-1763).
+fn entity_blocking_box(e: Entity) -> Aabb? {
+    return match e {
+        Entity.Stand(a) => if not a.marker() and not a.living.body.removed { some(a.living.body.bounding_box()) } else { none },
+        Entity.Mob(m) => if not m.living.body.removed { some(m.living.body.bounding_box()) } else { none },
+        Entity.Crystal(c) => if not c.body.removed { some(c.body.bounding_box()) } else { none },
+        Entity.Tnt(p) => if not p.body.removed { some(p.body.bounding_box()) } else { none },
+        Entity.Falling(b) => if not b.body.removed { some(b.body.bounding_box()) } else { none },
+        Entity.Boat(b) => if not b.body.removed { some(b.body.bounding_box()) } else { none },
+        Entity.Cart(c) => if not c.body.removed { some(c.body.bounding_box()) } else { none },
+        _ => none,
+    }
 }
 
 // Whether `e` belongs in `collider_ids` (Boats, Shulkers, Happy Ghasts) and whether it enables the
