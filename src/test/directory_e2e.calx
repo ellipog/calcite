@@ -6,7 +6,10 @@ module test.directory_e2e
 // and a client checks the index and fetches bundles as the updater does: what isn't published
 // is never listed, indexed or served; a release revoked is withdrawn and the next one offered; a
 // blob changed in storage is never installed; and an older index after a restore is refused.
+// Admins' details, decisions, featured shelves and webhook events come with it (CAL-1955), and
+// a webhook aimed at this machine gets no connection.
 
+import directory.webhooks.{WebhookDb}
 import plugin.directory_client.{FetchProblem, Source, check_directory, fetch_release}
 import plugin.directory_index.{Directory, Index}
 import plugin.directory_listing.{VERIFIED_CI_BUILD}
@@ -18,6 +21,8 @@ import std.hash.{sha256}
 import std.http
 import std.http.{Header}
 import std.json.{Json}
+import std.net.{Event, Net}
+import std.sqlite.{Database, Value}
 import test.support.directory_uploads.{DIRECTORY, root, upload}
 import test.support.directory_web.{ADMIN, AUDIENCE, DISK_BLOBS, REVIEWED, WORKFLOW, h, json_of, refused, send, service_settings, signed_in, started, unix_now, write_headers}
 import test.support.fake_dav.{finish, start}
@@ -318,8 +323,60 @@ fn on_remote() {
     println("ok on_remote")
 }
 
+// A webhook whose destination is this machine, put straight into its database as no save would
+// put it, gets no connection: the sender refuses the address when it connects, and the attempt
+// is recorded as one that got no answer.
+fn refuses_this_machine() {
+    let dir = temp_dir()!
+    let net = Net.new()!
+    let listening = net.listen("127.0.0.1", 0)!
+    let gh = FakeGitHub.start("kid-1")
+    let settings = service_settings(dir.copy(), gh, false, String(DISK_BLOBS))
+    let path = "{dir}/store/webhooks.sqlite"
+    WebhookDb.open(path.copy())!.close()!
+    let db = Database.open(path)!
+    _ = db.execute(String("INSERT INTO hooks (name, url, secret, events, created_at) VALUES (?, ?, ?, ?, ?)"),
+        [Value.Text(String("here")), Value.Text("https://127.0.0.1:{listening}/"), Value.Text("0".repeat(64)), Value.Text(String("review.requested")), Value.Int(unix_now())])!
+    db.close()!
+    let svc = started(settings)
+    let port = svc.port
+    let (admin_session, _) = signed_in(port, ADMIN)
+    let (me, my_form) = signed_in(port, PUBLISHER)
+    _ = staged(port, write_headers(me, my_form), upload("sample", "1.0.0", "here"), "an upload")
+    let admin_cookie = [h("Cookie", "calcite_directory_session={admin_session}")].to_list()
+    var connections = 0
+    var tried: Json? = none
+    var events = List<Event>()
+    for _ in 0..120 {
+        net.poll(250, mut events)
+        for e in events {
+            match e {
+                Event.Accepted(c) => {
+                    connections += 1
+                    net.close(c, 0)
+                },
+                _ => {},
+            }
+        }
+        events.clear()
+        let deliveries = items(json_of(send("GET", port, String("/api/v1/admin/webhooks"), admin_cookie.copy(), [])).get(String("deliveries")))
+        if deliveries.len() == 1 and deliveries[0].get(String("status")) != some(Json.Null) {
+            tried = some(deliveries[0].copy())
+            break
+        }
+    }
+    let attempt = tried ?? panic("no attempt was made")
+    check(attempt.get(String("status")) == some(Json.Int(0)) and attempt.get(String("attempts")) == some(Json.Int(1)), "one attempt, with no answer")
+    check(connections == 0, "the sender connected to this machine")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+    println("ok refuses_this_machine")
+}
+
 pub fn main() {
     on_disk()
     on_remote()
+    refuses_this_machine()
     println("ok")
 }
