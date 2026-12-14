@@ -1,0 +1,966 @@
+module test.plugin_directory_index
+
+// The plugin directory's canonical JSON, signatures, key list and index (CAL-1574): RFC 8785's
+// examples, strict parsing, signatures that hold only over unchanged documents of the expected
+// type and directory, the trust chain from pinned root keys to each release, and updates that
+// only move forward. Every refusal is checked by its reason.
+
+import directory.key_lists.{Previous, sign_keys}
+import plugin.bundle.{BUNDLE_MAX}
+import plugin.directory_canonical.{DEPTH_MAX, canonical, parse_strict}
+import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, KEYS_MAX, RELEASES_MAX, Release, Seen, Withdrawn, download_limit, index_document, key_list, official_directory, published_keys_sequence, verified_blob, verify_text}
+import plugin.directory_review.{Decision, Review}
+import plugin.directory_sign.{Context, DocType, KeySet, TrustedKey, check_signature, sign, signed_bytes}
+import plugin.directory_store.{ReleasePin}
+import std.bytes.{from_hex, hex}
+import std.crypto.{Ed25519Key}
+import std.fs.{current_dir, is_file, read_text}
+import std.hash.{sha256}
+import std.json
+import std.json.{Json}
+import std.json.schema.{Draft, Registry, Validator}
+import std.path
+import std.zip.{Writer}
+
+const NOW: i64 = 1797206400
+const DAY: i64 = 86400
+// The directory the tests trust.
+const DIR: str = "test"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// Fails unless `got`, a refusal's reason, says `want`.
+fn says(got: String, want: String, what: String) {
+    check(not got.is_empty() and got.contains(want.copy()), "{what}: got `{got}`, wanted `{want}`")
+}
+
+fn parse(text: String) -> Json {
+    return match json.parse(text) {
+        ok(v) => v,
+        err(e) => panic("test JSON: {e}"),
+    }
+}
+
+fn jcs(value: Json) -> String {
+    return match canonical(value) {
+        ok(s) => s,
+        err(e) => panic("canonical: {e}"),
+    }
+}
+
+fn key(seed_byte: u8) -> Ed25519Key {
+    var seed: List<u8> = []
+    for _ in 0..32 {
+        seed.push(seed_byte)
+    }
+    return Ed25519Key.from_seed(seed) ?? panic("seed")
+}
+
+fn trusted(id: String, k: Ed25519Key, not_after: i64?) -> TrustedKey {
+    return TrustedKey { key_id: id.copy(), public: k.public_key().bytes(), not_after: not_after }
+}
+
+fn ctx(doc: DocType, directory: String) -> Context {
+    return Context { doc: doc, directory: directory.copy() }
+}
+
+fn signed(doc: Json, k: Ed25519Key, id: str, context: Context) -> Json {
+    return match sign(doc, k, String(id), context) {
+        ok(d) => d,
+        err(e) => panic("sign: {e}"),
+    }
+}
+
+// What `check_signature` says of `doc`, or "" when it holds.
+fn sig(doc: Json, keys: List<TrustedKey>, context: Context) -> String {
+    let set = match KeySet.of(keys) {
+        ok(s) => s,
+        err(e) => return "key set: {e}",
+    }
+    if let err(p) = check_signature(doc, set, context, NOW) {
+        return p.describe()
+    }
+    return String()
+}
+
+// The eight Ed25519 points of small order as public keys, in their one encoding and the others
+// a reader might take.
+fn small_order() -> List<List<u8>> {
+    var out = List<List<u8>>()
+    for text in [
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        // Second encodings: x = 0 with its sign set, and y = p and p + 1 for y = 0 and 1, each
+        // with either sign.
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    ] {
+        out.push(from_hex(String(text)) ?? panic("hex"))
+    }
+    return out
+}
+
+// `signature` with the group's order L added to its S: the same equation in a second encoding,
+// which a strict verifier refuses.
+fn malleated(signature: String) -> String {
+    var bytes = from_hex(signature) ?? panic("hex")
+    let zeros = String("00").repeat(15)
+    let order = from_hex("edd3f55c1a631258d69cf7a2def9de14{zeros}10") ?? panic("hex")
+    var carry: u32 = 0
+    for i in 0usize..32 {
+        let sum = u32(bytes[32 + i]) + u32(order[i]) + carry
+        bytes[32 + i] = u8.wrap(sum & 0xFF)
+        carry = sum >> 8
+    }
+    check(carry == 0, String("S + L fits in 32 bytes"))
+    return hex(bytes)
+}
+
+fn set_top(doc: Json, name: str, value: Json) -> Json {
+    let Json.Object(m) = doc else panic("not an object")
+    var out = m.copy()
+    out.insert(String(name), value.copy())
+    return Json.Object(out)
+}
+
+fn set_in(doc: Json, outer: str, name: str, value: Json) -> Json {
+    let inner = doc.get(String(outer)) ?? panic("no {outer}")
+    return set_top(doc, outer, set_top(inner, name, value))
+}
+
+fn drop_in(doc: Json, outer: str, name: str) -> Json {
+    let inner = doc.get(String(outer)) ?? panic("no {outer}")
+    let Json.Object(m) = inner else panic("not an object")
+    var out = m.copy()
+    _ = out.remove(name)
+    return set_top(doc, outer, Json.Object(out))
+}
+
+// RFC 8785 3.2.2 and 3.2.3, and the edges of what directory documents may hold.
+fn canonical_form() {
+    let sorted = parse(String(#"{"<20AC>":"Euro Sign","\r":"Carriage Return","<FB33>":"Hebrew Letter Dalet With Dagesh","1":"One","<1F600>":"Emoji: Grinning Face","~u0080":"Control","<F6>":"Latin Small Letter O With Diaeresis"}"#).replace("~", "\\").replace("<F6>", "\u{F6}").replace("<20AC>", "\u{20AC}").replace("<1F600>", "\u{1F600}").replace("<FB33>", "\u{FB33}"))
+    let want = String(#"{"\r":"Carriage Return","1":"One","<80>":"Control","<F6>":"Latin Small Letter O With Diaeresis","<20AC>":"Euro Sign","<1F600>":"Emoji: Grinning Face","<FB33>":"Hebrew Letter Dalet With Dagesh"}"#).replace("<80>", "\u{80}").replace("<F6>", "\u{F6}").replace("<20AC>", "\u{20AC}").replace("<1F600>", "\u{1F600}").replace("<FB33>", "\u{FB33}")
+    check(jcs(sorted.copy()) == want, "RFC 8785 3.2.3 sorts by UTF-16 units: {jcs(sorted.copy())}")
+
+    // "~" stands for a backslash so the JSON escapes stay as written.
+    let text = parse(String(#"["~u20ac$~u000F~u000aA'~u0042~u0022~u005c\\\"\/"]"#).replace("~", "\\"))
+    let escaped = String(#"["<20AC>$~u000f\nA'B\"\\\\\"/"]"#).replace("~", "\\").replace("<20AC>", "\u{20AC}")
+    check(jcs(text.copy()) == escaped, "RFC 8785 3.2.2.2 string escapes: {jcs(text.copy())}")
+
+    check(jcs(parse(String(#"[null, true, false, {}, []]"#))) == #"[null,true,false,{},[]]"#, "literals")
+    check(jcs(parse(String(#"{"b": [1, {"z": 2, "a": -3}], "a": 778}"#))) == #"{"a":778,"b":[1,{"a":-3,"z":2}]}"#, "nesting")
+    check(jcs(parse(String("[0, -0, 778, 9007199254740991, -9007199254740991]"))) == "[0,0,778,9007199254740991,-9007199254740991]", "integers")
+    let controls = String(#"["~u0001~u001f\b\f\t<7F><2028>"]"#).replace("~", "\\").replace("<7F>", "\u{7F}").replace("<2028>", "\u{2028}")
+    check(jcs(parse(String(#"["~u0001~u001f\b\f\t~u007f~u2028"]"#).replace("~", "\\"))) == controls, "control characters only")
+    // A fraction or an exponent fails even on an integer: RFC 8785 writes `778.0` as `778`, so
+    // one signature would cover both.
+    for bad in ["[0.5]", "[778.0]", "[7.78e2]", "[1E3]", "[-0.0]", "[0e0]", "[100e-2]", #"{"protocol": 778.0}"#, "[9007199254740992]", "[-9007199254740992]", "[18446744073709551615]", "[123456789012345678901234567890]", "[1e300]"] {
+        check(no_form(bad), "{bad} has no exact form here")
+    }
+}
+
+fn strict_problem(text: String) -> String {
+    return match parse_strict(text) {
+        ok(_) => String(),
+        err(e) => e,
+    }
+}
+
+// I-JSON: no object names a member twice, by the decoded name, and nesting is bounded.
+fn strict() {
+    check(strict_problem(String(#"{"a": 1, "b": {"a": 2}, "c": [{"a": 3}, {"a": 4}]}"#)) == "", "one name in several objects")
+    check(strict_problem(String(#"{"a": "{\"a\": 1, \"a\": 2}", "b": ",\"a\":"}"#)) == "", "names inside strings")
+    says(strict_problem(String(#"{"a": 1, "a": 1}"#)), String(#"an object names a member twice: "a""#), "a repeated member")
+    says(strict_problem(String(#"{"a": 1, "~u0061": 2}"#).replace("~", "\\")), String(#"an object names a member twice: "a""#), "a member repeated through an escape")
+    says(strict_problem(String(#"[{"x": {"b": [1, {"a": 1, "c": 2, "a": 2}]}}]"#)), "names a member twice", "a nested repeat")
+    says(strict_problem(String(#"{"~u0001": 1, "~u0001": 2}"#).replace("~", "\\")), String(#"names a member twice: "~u0001""#).replace("~", "\\"), "a repeated control character, shown escaped")
+    let open = String("[").repeat(DEPTH_MAX)
+    let close = String("]").repeat(DEPTH_MAX)
+    check(strict_problem("{open}{close}") == "", "nesting {DEPTH_MAX} deep")
+    says(strict_problem("[{open}{close}]"), "it nests more than {DEPTH_MAX} deep", "nesting past the limit")
+    says(strict_problem(String(#"{"a": 1"#)), "it isn't JSON", "an object that doesn't end")
+    says(strict_problem(String(#"{"a": 1}}"#)), "it isn't JSON", "more closed than opened")
+}
+
+fn signatures() {
+    let k = key(7)
+    let other = key(8)
+    let entry = ctx(DocType.Entry, DIR)
+    let keys = [trusted("online-1", k, some(NOW + DAY))].to_list()
+    let doc = signed(parse(String(#"{"name": "Example", "n": 3, "list": ["a", "b"]}"#)), k, "online-1", entry.copy())
+    check(sig(doc.copy(), keys.copy(), entry.copy()) == "", "a fresh signature holds")
+    check(signer_of(doc.copy()) == "online-1", "signature names its key")
+
+    // The same document, reordered and spaced out, is the same signed bytes.
+    let text = "{doc}"
+    let hex_sig = (doc.pointer(String("/signature/hex")) ?? Json.Null).as_str() ?? panic("hex")
+    let spaced = parse(String(#"{ "list" : [ "a", "b" ], "signature": {"hex": "HEX", "directory": "test", "type": "entry", "key_id": "online-1", "algorithm": "Ed25519"}, "n": 3, "name": "Example" }"#).replace("HEX", hex_sig.copy()))
+    check(sig(spaced, keys.copy(), entry.copy()) == "", "order and spacing don't change what's signed")
+    let as_float = parse(text.replace("\"n\":3", "\"n\":3.0"))
+    check(sig(as_float, keys.copy(), entry.copy()).contains("has a fraction or an exponent"), "3.0 in place of a signed 3 is refused")
+
+    for (before, after, want, what) in [
+        ("Example", "Exampl3", "doesn't match its contents", "a changed value"),
+        ("\"n\":3", "\"n\":4", "doesn't match its contents", "a changed number"),
+        ("[\"a\",\"b\"]", "[\"b\",\"a\"]", "doesn't match its contents", "a reordered list"),
+        ("\"name\"", "\"title\"", "doesn't match its contents", "a renamed member"),
+        ("online-1", "online-2", "`online-2`, which isn't a trusted key", "another key ID"),
+        ("Ed25519", "Ed448", "isn't Ed25519", "another algorithm"),
+        ("\"algorithm\"", "\"extra\":1,\"algorithm\"", "members other than", "an extra signature member"),
+        ("\"type\":\"entry\"", "\"type\":\"index\"", "it isn't signed as `entry`", "another type"),
+        ("\"directory\":\"test\"", "\"directory\":\"staging\"", "it isn't signed for the directory `test`", "another directory"),
+        ("\"directory\":\"test\",", "", "its signature has no `directory`", "no directory"),
+        ("\"type\":\"entry\",", "", "its signature has no `type`", "no type"),
+    ] {
+        let changed = text.replace(before, after)
+        check(changed != text, "fixture text {before}")
+        says(sig(parse(changed), keys.copy(), entry.copy()), String(want), String(what))
+    }
+    // The type and directory are signed: changed to the ones expected, the signature fails.
+    says(sig(parse(text.replace("\"type\":\"entry\"", "\"type\":\"index\"")), keys.copy(), ctx(DocType.Index, DIR)), "doesn't match its contents", "a type changed to the one expected")
+    says(sig(parse(text.replace("\"directory\":\"test\"", "\"directory\":\"staging\"")), keys.copy(), ctx(DocType.Entry, "staging")), "doesn't match its contents", "a directory changed to the one expected")
+    says(sig(doc.copy(), keys.copy(), ctx(DocType.Index, DIR)), "it isn't signed as `index`", "an entry checked as an index")
+    says(sig(doc.copy(), keys.copy(), ctx(DocType.Entry, "staging")), "it isn't signed for the directory `staging`", "a test entry checked as staging's")
+
+    says(sig(parse(text.replace(hex_sig.copy(), hex_sig.to_upper_root())), keys.copy(), entry.copy()), "isn't 128 lowercase hex digits", "uppercase hex")
+    says(sig(parse(text.replace(hex_sig.copy(), String("00").repeat(64))), keys.copy(), entry.copy()), "doesn't match its contents", "zero signature")
+    let stretched = malleated(hex_sig.copy())
+    check(stretched != hex_sig, String("S + L changes the encoding"))
+    says(sig(parse(text.replace(hex_sig.copy(), stretched)), keys.copy(), entry.copy()), "doesn't match its contents", "S + L")
+    says(sig(parse(String(#"{"name": "Example"}"#)), keys.copy(), entry.copy()), "it has no signature", "unsigned")
+    says(sig(doc.copy(), [trusted("online-1", other, none)], entry.copy()), "doesn't match its contents", "another key under the same ID")
+    says(sig(doc.copy(), [trusted("online-1", k, some(NOW - 1))], entry.copy()), "which stopped signing at {NOW - 1}", "an expired key")
+    says(sig(doc.copy(), [trusted("online-1", k, none), trusted("online-1", k, none)], entry.copy()), "two keys are named `online-1`", "two keys under one ID")
+    says(sig(doc.copy(), List<TrustedKey>(), entry.copy()), "`online-1`, which isn't a trusted key", "no trusted keys")
+    for small in small_order() {
+        says(sig(doc.copy(), [TrustedKey { key_id: String("online-1"), public: small.copy(), not_after: none }], entry.copy()), "it's a point of small order", "the small-order key {hex(small.copy())}")
+    }
+    // Other y from p up encode no point in its one encoding.
+    for odd in ["efffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"] {
+        says(sig(doc.copy(), [TrustedKey { key_id: String("online-1"), public: from_hex(String(odd)) ?? panic("hex"), not_after: none }], entry.copy()), "it isn't a point in its one encoding", "the second encoding {odd}")
+    }
+    var short = k.public_key().bytes()
+    _ = short.pop()
+    says(sig(doc.copy(), [TrustedKey { key_id: String("online-1"), public: short, not_after: none }], entry.copy()), "it isn't 32 bytes", "a 31-byte key")
+
+    // Signing again replaces the signature, and key and directory IDs must be ones.
+    let again = signed(doc.copy(), other, "online-2", entry.copy())
+    check(sig(again.copy(), [trusted("online-2", other, none)], entry.copy()) == "", "re-signed")
+    says(sig(again, keys.copy(), entry.copy()), "`online-2`, which isn't a trusted key", "old key on a re-signed document")
+    check(unsignable(doc.copy(), k, "bad id", entry.copy()), "bad key ID")
+    check(unsignable(doc.copy(), k, "online-1", ctx(DocType.Entry, "bad dir")), "bad directory")
+    check(unsignable(parse(String(#"{"x": 0.5}"#)), k, "online-1", entry.copy()), "a fraction can't be signed")
+    check(unsignable(parse(String("[1]")), k, "online-1", entry.copy()), "only objects are signed")
+
+    // RFC 8032 section 7.1, test 1: the key and its signature of the empty message.
+    let rfc = Ed25519Key.from_seed(from_hex(String("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")) ?? panic("hex")) ?? panic("seed")
+    check(hex(rfc.public_key().bytes()) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "RFC 8032 test 1 public key")
+    check(hex(rfc.sign(List<u8>())) == "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b", "RFC 8032 test 1 signature")
+    // Interoperability, not an RFC vector: the bytes a document signs, signed with that key by
+    // `openssl pkeyutl -sign -rawin`. Ed25519 is deterministic, so the two match exactly.
+    let pinned = signed(parse(String(#"{"b": 1, "a": "x"}"#)), rfc, "rfc", entry.copy())
+    let bytes = match signed_bytes(pinned.copy()) {
+        ok(b) => b,
+        err(e) => panic(e),
+    }
+    check(String.from_utf8(bytes) == some(String(#"{"a":"x","b":1,"signature":{"algorithm":"Ed25519","directory":"test","key_id":"rfc","type":"entry"}}"#)), "signed bytes leave out only the hex")
+    let openssl = "290ee7df1cf028551840d1dc4e900a2d4bc6911cbff9e4b24ef67aed7ffe24b2432e337670bef9d11bbb9927aecb94379981715a686071b1b270feda20ea880b"
+    check(pinned.pointer(String("/signature/hex")) == some(Json.Str(String(openssl))), "matches OpenSSL's signature")
+}
+
+fn signer_of(doc: Json) -> String {
+    return (doc.pointer(String("/signature/key_id")) ?? Json.Null).as_str() ?? String()
+}
+
+fn bundle(id: str, version: str, payload: str) -> List<u8> {
+    var zip = Writer.new()
+    zip.add(String("plugin.toml"), "id = '{id}'\nversion = '{version}'\napi_version = '1.0'\n".to_bytes())
+    zip.add(String("plugin.wasm"), String(payload).to_bytes())
+    return zip.finish()
+}
+
+fn entry_doc(id: str, version: str, sha: String, size: i64, decision: str) -> Json {
+    let text = #"{"schema_version": 1, "free": true, "approval": {"decision": "DECISION", "id": "ID", "version": "VERSION", "sha256": "SHA", "size": 1}, "name": "Sample", "submission": "manual", "api_version": "1.0", "targets": {"plugin.wasm": "WASM Sandboxed"}, "capabilities": [], "compatibility": [{"mc_version": "26.4", "protocol": 778, "server": {"calcite_version": "0.1.0", "dependencies": {}}, "players": "no_client_install"}]}"#
+    let doc = parse(String(text).replace("DECISION", decision).replace("\"ID\"", "\"{id}\"").replace("VERSION", version).replace("SHA", sha))
+    return set_in(doc, "approval", "size", Json.Int(size))
+}
+
+struct Chain {
+    // The directory its documents are signed for.
+    dir: String
+    root: Ed25519Key
+    online: Ed25519Key
+    roots: List<TrustedKey>
+    online_keys: List<TrustedKey>
+    bundles: List<List<u8>>
+    releases: List<Release>
+}
+
+fn release(c: Chain, order: i64, id: str, version: str, payload: str) -> (Release, List<u8>) {
+    let bytes = bundle(id, version, payload)
+    let sha = hex(sha256(bytes.copy()))
+    let size = i64.wrap(bytes.len())
+    let e = signed(entry_doc(id, version, sha.copy(), size, "manually_approved"), c.online, "online-1", ctx(DocType.Entry, c.dir))
+    return (Release { order: order, id: String(id), version: String(version), sha256: sha, size: size, entry: e }, bytes)
+}
+
+fn chain(dir: str) -> Chain {
+    var c = Chain {
+        dir: String(dir),
+        root: key(1),
+        online: key(2),
+        roots: [trusted("root-1", key(1), none)],
+        online_keys: [trusted("online-1", key(2), some(NOW + 30 * DAY))],
+        bundles: [],
+        releases: [],
+    }
+    for (order, version, payload) in [(1i64, "1.0.0", "one"), (3i64, "1.2.0", "three")] {
+        let (r, bytes) = release(c, order, "sample", version, payload)
+        c.releases.push(r)
+        c.bundles.push(bytes)
+    }
+    let (r, bytes) = release(c, 4, "other", "1.0.0", "other")
+    c.releases.push(r)
+    c.bundles.push(bytes)
+    return c
+}
+
+fn withdrawn_one() -> Withdrawn {
+    let bytes = bundle("sample", "1.1.0", "two")
+    return Withdrawn { order: 2, id: String("sample"), version: String("1.1.0"), sha256: hex(sha256(bytes)) }
+}
+
+// `doc` signed as a key list by the chain's root.
+fn root_signed(c: Chain, doc: Json) -> Json {
+    return signed(doc, c.root, "root-1", ctx(DocType.Keys, c.dir))
+}
+
+// `doc` signed as an index by the chain's online key.
+fn online_signed(c: Chain, doc: Json) -> Json {
+    return signed(doc, c.online, "online-1", ctx(DocType.Index, c.dir))
+}
+
+// `entry` signed again as an entry by the chain's online key.
+fn restamped(c: Chain, entry: Json) -> Json {
+    return signed(entry, c.online, "online-1", ctx(DocType.Entry, c.dir))
+}
+
+fn keys_doc(c: Chain, sequence: i64, issued: i64, expires: i64) -> Json {
+    return root_signed(c, key_list(sequence, issued, expires, c.online_keys.copy()))
+}
+
+// A key list naming `keys`, signed by the chain's root.
+fn listing(c: Chain, keys: List<TrustedKey>) -> Json {
+    return root_signed(c, key_list(3, NOW - DAY, NOW + DAY, keys))
+}
+
+fn index_at(c: Chain, sequence: i64, issued: i64, expires: i64, releases: List<Release>, withdrawn: List<Withdrawn>) -> Json {
+    return online_signed(c, index_document(sequence, issued, expires, releases, withdrawn))
+}
+
+fn index_doc(c: Chain, sequence: i64, expires: i64, releases: List<Release>, withdrawn: List<Withdrawn>) -> Json {
+    return index_at(c, sequence, NOW - DAY, expires, releases, withdrawn)
+}
+
+// The chain's index with `entry` for release 1, and no withdrawals.
+fn with_entry(c: Chain, entry: Json) -> Json {
+    var releases = c.releases.copy()
+    releases[0].entry = entry.copy()
+    return index_doc(c, 10, NOW + DAY, releases, List<Withdrawn>())
+}
+
+fn trusting(c: Chain) -> Directory {
+    return Directory { id: String(DIR), roots: c.roots.copy() }
+}
+
+fn trusted_index(c: Chain, keys: Json, idx: Json, seen: Seen) -> Index {
+    return trusted_text(c, "{keys}", "{idx}", seen)
+}
+
+fn trusted_text(c: Chain, keys: String, idx: String, seen: Seen) -> Index {
+    return match verify_text(trusting(c), keys, idx, NOW, seen) {
+        ok(i) => i,
+        err(e) => panic("verify: {e.describe()}"),
+    }
+}
+
+// Why `keys` and `idx`, as text, aren't trusted, which must say `want`.
+fn refusal_text(c: Chain, keys: String, idx: String, seen: Seen, want: String, what: String) -> IndexProblem {
+    let problem = match verify_text(trusting(c), keys, idx, NOW, seen) {
+        ok(_) => panic("trusted {what}"),
+        err(e) => e,
+    }
+    says(problem.describe(), want, what)
+    return problem
+}
+
+fn refusal(c: Chain, keys: Json, idx: Json, seen: Seen, want: String, what: String) -> IndexProblem {
+    return refusal_text(c, "{keys}", "{idx}", seen, want, what)
+}
+
+fn refuses_text(c: Chain, keys: String, idx: String, seen: Seen, want: String, what: String) {
+    _ = refusal_text(c, keys, idx, seen, want, what)
+}
+
+fn refuses(c: Chain, keys: Json, idx: Json, seen: Seen, want: String, what: String) {
+    _ = refusal_text(c, "{keys}", "{idx}", seen, want, what)
+}
+
+fn digest_of(doc: Json) -> String {
+    return hex(sha256(jcs(doc).to_bytes()))
+}
+
+fn no_roots(d: Directory, keys: Json, idx: Json) {
+    match verify_text(d, "{keys}", "{idx}", NOW, Seen {}) {
+        ok(_) => panic("trusted with no root keys"),
+        err(e) => check(e == IndexProblem.NoRoots, "no roots: {e.describe()}"),
+    }
+}
+
+fn trust_chain() {
+    let c = chain(DIR)
+    let keys = keys_doc(c, 3, NOW - DAY, NOW + 365 * DAY)
+    let good = index_doc(c, 10, NOW + 7 * DAY, c.releases.copy(), [withdrawn_one()])
+    let idx = trusted_index(c, keys.copy(), good.copy(), Seen {})
+    check(idx.sequence == 10 and idx.keys_sequence == 3 and idx.releases.len() == 3 and idx.withdrawn.len() == 1, "the index as signed")
+    check(idx.seen.keys == 3 and idx.seen.keys_sha256 == digest_of(keys.copy()) and idx.seen.index == 10 and idx.seen.index_sha256 == digest_of(good.copy()), "what to remember")
+    check(idx.seen.index_key == hex(key(2).public_key().bytes()), "the key that signed the index: {idx.seen.index_key}")
+    check(trusted_index(c, keys.copy(), good.copy(), idx.seen.copy()).sequence == 10, "the same documents again")
+
+    // Calcite pins no official root key yet, so the official directory is refused, as is any
+    // directory without root keys.
+    let official = official_directory()
+    check(official.id == "official" and official.roots.is_empty(), "an official root key is pinned before one exists")
+    no_roots(official, keys.copy(), good.copy())
+    no_roots(Directory { id: String(DIR), roots: List<TrustedKey>() }, keys.copy(), good.copy())
+
+    key_lists(c, keys.copy(), good.copy(), idx.seen.copy())
+    indexes(c, keys.copy(), good.copy(), idx.seen.copy())
+    stolen_key(c, keys.copy())
+    key_tool(c, keys.copy())
+    entries(c, keys.copy())
+    bounds(c, keys.copy(), good.copy())
+    schemas(keys, good)
+}
+
+fn key_lists(c: Chain, keys: Json, good: Json, seen: Seen) {
+    refuses_text(c, String("not json"), "{good}", Seen {}, "keys.json: it isn't JSON", "keys.json that isn't JSON")
+
+    // Who signed it, and for what.
+    let listed = key_list(3, NOW - DAY, NOW + DAY, c.online_keys.copy())
+    let as_keys = ctx(DocType.Keys, DIR)
+    refuses(c, signed(listed.copy(), key(9), "root-1", as_keys.copy()), good.copy(), Seen {}, "keys.json: its signature by `root-1` doesn't match its contents", "a key list another key signed under the root's ID")
+    refuses(c, signed(listed.copy(), c.online, "online-1", as_keys.copy()), good.copy(), Seen {}, "keys.json: it's signed by `online-1`, which isn't a trusted key", "a key list the online key signed under its own ID")
+    refuses(c, listed.copy(), good.copy(), Seen {}, "keys.json: it has no signature", "an unsigned key list")
+    refuses(c, signed(listed.copy(), c.root, "root-1", ctx(DocType.Index, DIR)), good.copy(), Seen {}, "keys.json: it isn't signed as `keys`", "a key list signed as an index")
+    refuses(c, keys_doc(chain("staging"), 3, NOW - DAY, NOW + DAY), good.copy(), Seen {}, "keys.json: it isn't signed for the directory `test`", "a staging key list")
+    refuses(c, parse("{keys}".replace("\"sequence\":3", "\"sequence\":30")), good.copy(), Seen {}, "keys.json: its signature by `root-1` doesn't match its contents", "an edited key list")
+    var expired_root = chain(DIR)
+    expired_root.roots = [trusted("root-1", key(1), some(NOW - 1))]
+    let lapsed = refusal(expired_root, keys.copy(), good.copy(), Seen {}, "keys.json's key `root-1` expired at {NOW - 1}", "a key list from an expired root")
+    check(lapsed == IndexProblem.Expired(String("keys.json's key `root-1`"), NOW - 1), "expired root")
+    var weak_root = chain(DIR)
+    weak_root.roots = [TrustedKey { key_id: String("root-1"), public: small_order()[0].copy(), not_after: none }]
+    refuses(weak_root, keys.copy(), good.copy(), Seen {}, "root keys: the key `root-1`: it's a point of small order", "a small-order root")
+
+    // Its own fields.
+    let expired = refusal(c, keys_doc(c, 3, NOW - 9 * DAY, NOW - DAY), good.copy(), Seen {}, "keys.json expired at {NOW - DAY}", "an expired key list")
+    check(expired == IndexProblem.Expired(String("keys.json"), NOW - DAY), "expired key list")
+    // The key tool numbers the next list from the last one published, which may have expired,
+    // once every other check holds.
+    let published = "{keys_doc(c, 3, NOW - 9 * DAY, NOW - DAY)}"
+    let found = published_text(trusting(c), published.copy())
+    check(found == "sequence 3", "an expired list's sequence: {found}")
+    var elsewhere = trusting(c)
+    elsewhere.id = String("elsewhere")
+    let other_dir = published_text(elsewhere, published.copy())
+    check(other_dir.contains("isn't signed for the directory `elsewhere`"), "a list for another directory: {other_dir}")
+    let renumbered = published_text(trusting(c), published.replace("\"sequence\":3", "\"sequence\":4"))
+    check(renumbered.contains("doesn't match its contents"), "a list changed after signing: {renumbered}")
+    let twice = published_text(trusting(c), published.replace("\"sequence\":3", "\"sequence\":3,\"sequence\":3"))
+    check(twice.contains("names a member twice"), "a list naming a member twice: {twice}")
+    let forged = published_text(trusting(c), "{signed(listed.copy(), key(9), "root-1", as_keys.copy())}")
+    check(forged.contains("its signature by `root-1` doesn't match its contents"), "a list another key signed under the root's ID: {forged}")
+    let older = refusal(c, keys.copy(), good.copy(), Seen { keys: 4 }, "keys.json has sequence 3, below 4 seen before", "an older key list")
+    check(older == IndexProblem.Rollback(String("keys.json"), 3, 4), "key list rollback")
+    let forked = refusal(c, keys_doc(c, 3, NOW - DAY, NOW + 300 * DAY), good.copy(), seen.copy(), "keys.json has sequence 3, as one seen before with other contents", "another key list under a seen sequence")
+    check(forked == IndexProblem.Changed(String("keys.json"), 3), "key list fork")
+    refuses(c, root_signed(c, set_top(listed, "schema_version", Json.Int(2))), good.copy(), Seen {}, "keys.json isn't schema version 1", "key list schema version 2")
+    refuses(c, root_signed(c, set_top(listed, "spare", Json.Null)), good.copy(), Seen {}, "keys.json has `spare`, which its schema doesn't name", "an unknown key list member")
+    refuses(c, root_signed(c, parse("{listed}".replace("\"not_after\"", "\"seed\":\"00\",\"not_after\""))), good.copy(), Seen {}, "a key in keys.json has `seed`, which its schema doesn't name", "an unknown key member")
+    refuses(c, keys_doc(c, 3, NOW + DAY, NOW + DAY), good.copy(), Seen {}, "keys.json doesn't expire after it was issued", "a key list issued as it expires")
+    refuses(c, keys_doc(c, 3, NOW + 2 * DAY, NOW + DAY), good.copy(), Seen {}, "keys.json doesn't expire after it was issued", "a key list issued after it expires")
+
+    // The keys it lists.
+    let online = trusted("online-1", key(2), some(NOW + DAY))
+    refuses(c, listing(c, List<TrustedKey>()), good.copy(), Seen {}, "keys.json lists no keys", "no keys")
+    var many: List<TrustedKey> = []
+    for i in 0..KEYS_MAX + 1 {
+        many.push(trusted("k{i}", key(u8.wrap(100 + i)), some(NOW + DAY)))
+    }
+    refuses(c, listing(c, many), good.copy(), Seen {}, "keys.json lists more than {KEYS_MAX} keys", "too many keys")
+    refuses(c, listing(c, [online.copy(), trusted("online-1", key(3), some(NOW + DAY))]), good.copy(), Seen {}, "keys.json: two keys are named `online-1`", "a key ID twice")
+    refuses(c, listing(c, [trusted("bad id", key(2), some(NOW + DAY))]), good.copy(), Seen {}, "keys.json lists a key without a key ID", "a bad key ID")
+    for small in small_order() {
+        refuses(c, listing(c, [online.copy(), TrustedKey { key_id: String("weak"), public: small.copy(), not_after: some(NOW + DAY) }]), good.copy(), Seen {}, "keys.json: the key `weak`: it's a point of small order", "the small-order online key {hex(small.copy())}")
+    }
+    refuses(c, listing(c, [online.copy(), trusted("online-2", key(1), some(NOW + DAY))]), good.copy(), Seen {}, "keys.json lists the root key `root-1` as an online key", "the root's public key as an online key")
+    refuses(c, listing(c, [trusted("root-1", key(5), some(NOW + DAY))]), good.copy(), Seen {}, "keys.json lists the root key `root-1` as an online key", "the root's key ID for an online key")
+
+    // Members named twice, by the decoded name.
+    let text = "{keys}"
+    let want = String(#"keys.json: an object names a member twice: "sequence""#)
+    refuses_text(c, text.replace("\"sequence\":3", "\"sequence\":3,\"sequence\":3"), "{good}", Seen {}, want.copy(), "a repeated member")
+    refuses_text(c, text.replace("\"sequence\":3", String("\"sequence\":3,\"~u0073equence\":4").replace("~", "\\")), "{good}", Seen {}, want, "a member repeated through an escape")
+}
+
+fn indexes(c: Chain, keys: Json, good: Json, seen: Seen) {
+    refuses_text(c, "{keys}", String("[1, 2"), Seen {}, "index.json: it isn't JSON", "index.json that isn't JSON")
+
+    // Who signed it, and for what.
+    let doc = index_document(10, NOW - DAY, NOW + DAY, c.releases.copy(), List<Withdrawn>())
+    refuses(c, keys.copy(), doc.copy(), Seen {}, "index.json: it has no signature", "an unsigned index")
+    refuses(c, keys.copy(), signed(doc.copy(), c.root, "root-1", ctx(DocType.Index, DIR)), Seen {}, "index.json: it's signed by `root-1`, which isn't a trusted key", "an index the root signed")
+    refuses(c, keys.copy(), signed(doc.copy(), c.online, "online-1", ctx(DocType.Entry, DIR)), Seen {}, "index.json: it isn't signed as `index`", "an index signed as an entry")
+    refuses(c, keys.copy(), c.releases[0].entry.copy(), Seen {}, "index.json: it isn't signed as `index`", "an entry passed off as the index")
+    refuses(c, keys.copy(), signed(doc.copy(), c.online, "online-1", ctx(DocType.Index, "staging")), Seen {}, "index.json: it isn't signed for the directory `test`", "a staging index")
+    let bad_signature = "index.json: its signature by `online-1` doesn't match its contents"
+    refuses(c, keys.copy(), parse("{good}".replace("\"sequence\":10", "\"sequence\":12")), Seen {}, bad_signature, "an edited index")
+    let hex_sig = (good.pointer(String("/signature/hex")) ?? Json.Null).as_str() ?? panic("hex")
+    refuses(c, keys.copy(), parse("{good}".replace(hex_sig.copy(), malleated(hex_sig.copy()))), Seen {}, bad_signature, "an index signature with S + L")
+    var lapsed = chain(DIR)
+    lapsed.online_keys = [trusted("online-1", key(2), some(NOW - 1))]
+    let expired_key = refusal(c, keys_doc(lapsed, 3, NOW - DAY, NOW + DAY), good.copy(), Seen {}, "index.json's key `online-1` expired at {NOW - 1}", "an index from a lapsed key")
+    check(expired_key == IndexProblem.Expired(String("index.json's key `online-1`"), NOW - 1), "lapsed online key")
+    var dropped = chain(DIR)
+    dropped.online_keys = [trusted("online-2", key(3), some(NOW + DAY))]
+    refuses(c, keys_doc(dropped, 4, NOW - DAY, NOW + DAY), good.copy(), Seen {}, "index.json: it's signed by `online-1`, which isn't a trusted key", "an index from a key the current list dropped")
+
+    // Its own fields.
+    let expired = refusal(c, keys.copy(), index_doc(c, 10, NOW - 1, c.releases.copy(), List<Withdrawn>()), Seen {}, "index.json expired at {NOW - 1}", "an expired index")
+    check(expired == IndexProblem.Expired(String("index.json"), NOW - 1), "expired index")
+    let older = refusal(c, keys.copy(), good.copy(), Seen { index: 11 }, "index.json has sequence 10, below 11 seen before", "an older index")
+    check(older == IndexProblem.Rollback(String("index.json"), 10, 11), "index rollback")
+    let forked = refusal(c, keys.copy(), index_doc(c, 10, NOW + 6 * DAY, c.releases.copy(), [withdrawn_one()]), seen.copy(), "index.json has sequence 10, as one seen before with other contents", "another index under a seen sequence")
+    check(forked == IndexProblem.Changed(String("index.json"), 10), "index fork")
+
+    // Once an index withdrawing 1.2.0 is seen, the older one still listing it is refused.
+    let three = c.releases[1].copy()
+    let pulled = Withdrawn { order: 3, id: String("sample"), version: String("1.2.0"), sha256: three.sha256.copy() }
+    let newer = index_doc(c, 11, NOW + DAY, [c.releases[0].copy(), c.releases[2].copy()], [withdrawn_one(), pulled])
+    let after = trusted_index(c, keys.copy(), newer, seen.copy())
+    check(after.withdrawn.len() == 2 and after.seen.index == 11, "the withdrawal")
+    let stale = refusal(c, keys.copy(), good.copy(), after.seen.copy(), "index.json has sequence 10, below 11 seen before", "the index from before the withdrawal")
+    check(stale == IndexProblem.Rollback(String("index.json"), 10, 11), "older index without the withdrawal")
+
+    refuses(c, keys.copy(), online_signed(c, set_top(doc, "schema_version", Json.Int(2))), Seen {}, "index.json isn't schema version 1", "index schema version 2")
+    refuses(c, keys.copy(), online_signed(c, set_top(doc, "spare", Json.Null)), Seen {}, "index.json has `spare`, which its schema doesn't name", "an unknown index member")
+    refuses(c, keys.copy(), index_at(c, 10, NOW + DAY, NOW + DAY, c.releases.copy(), List<Withdrawn>()), Seen {}, "index.json doesn't expire after it was issued", "an index issued as it expires")
+    refuses(c, keys.copy(), index_at(c, 10, NOW + 2 * DAY, NOW + DAY, c.releases.copy(), List<Withdrawn>()), Seen {}, "index.json doesn't expire after it was issued", "an index issued after it expires")
+
+    // Members named twice and deep nesting, anywhere in it.
+    let text = "{good}"
+    refuses_text(c, "{keys}", text.replace("\"name\":\"Sample\"", "\"name\":\"Sample\",\"name\":\"Evil\""), Seen {}, String(#"index.json: an object names a member twice: "name""#), "a member repeated inside an entry")
+    let open = String("[").repeat(DEPTH_MAX)
+    let close = String("]").repeat(DEPTH_MAX)
+    refuses_text(c, "{keys}", text.replace("\"withdrawn\":[", "\"spare\":{open}{close},\"withdrawn\":["), Seen {}, "index.json: it nests more than {DEPTH_MAX} deep", "deep nesting")
+}
+
+// The chain's releases, their entries signed by `k` under `id`.
+fn resigned(c: Chain, k: Ed25519Key, id: str) -> List<Release> {
+    var out = c.releases.copy()
+    for i in 0..out.len() {
+        out[i].entry = signed(out[i].entry.copy(), k, id, ctx(DocType.Entry, DIR))
+    }
+    return out
+}
+
+// An index at `sequence` of the chain's releases, it and its entries signed by `k` under `id`.
+fn index_by(c: Chain, k: Ed25519Key, id: str, sequence: i64, expires: i64) -> Json {
+    let doc = index_document(sequence, NOW - DAY, expires, resigned(c, k, id), List<Withdrawn>())
+    return signed(doc, k, id, ctx(DocType.Index, DIR))
+}
+
+// A stolen online key can sign an index far ahead, which clients accept and remember. They take
+// the directory's own indexes again once a newer key list no longer lists that key, and not
+// before.
+fn stolen_key(c: Chain, keys: Json) {
+    let top: i64 = 9007199254740991
+    let stolen = trusted("online-1", key(2), some(NOW + 30 * DAY))
+    let fresh = trusted("online-2", key(3), some(NOW + 30 * DAY))
+    let forged = index_by(c, key(2), "online-1", top, NOW + DAY)
+    let locked = trusted_index(c, keys.copy(), forged.copy(), Seen {})
+    check(locked.seen.index == top and locked.seen.index_key == hex(key(2).public_key().bytes()), "the forged index is remembered")
+
+    let real = index_by(c, key(3), "online-2", 11, NOW + DAY)
+    let below = "index.json has sequence 11, below {top} seen before"
+    let both = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, [stolen.copy(), fresh.copy()]))
+    let held = refusal(c, both.copy(), real.copy(), locked.seen.copy(), below.copy(), "a newer key list that still lists the stolen key")
+    check(held == IndexProblem.Rollback(String("index.json"), 11, top), "no recovery while the key is listed")
+
+    let wide = root_signed(c, key_list(3, NOW - DAY, NOW + DAY, [stolen.copy(), trusted("online-3", key(5), some(NOW + 30 * DAY))]))
+    let locked_wide = trusted_index(c, wide, forged.copy(), Seen {})
+    refuses(c, both.copy(), real.copy(), locked_wide.seen.copy(), below.copy(), "a newer key list that drops another key")
+
+    let rotated = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, [fresh.copy()]))
+    var same_list = locked.seen.copy()
+    same_list.keys = 4
+    same_list.keys_sha256 = digest_of(rotated.copy())
+    refuses(c, rotated.copy(), real.copy(), same_list, below.copy(), "the key list that dropped the key, seen before")
+    refuses(c, rotated.copy(), forged.copy(), locked.seen.copy(), "index.json: it's signed by `online-1`, which isn't a trusted key", "the forged index under the list that dropped its key")
+
+    let recovered = trusted_index(c, rotated.copy(), real.copy(), locked.seen.copy())
+    check(recovered.sequence == 11 and recovered.seen.keys == 4 and recovered.seen.index == 11, "recovered once the key list drops the stolen key")
+    check(recovered.seen.index_key == hex(key(3).public_key().bytes()), "the new key is remembered")
+    let older = refusal(c, rotated.copy(), index_by(c, key(3), "online-2", 10, NOW + DAY), recovered.seen.copy(), "index.json has sequence 10, below 11 seen before", "an older index after recovery")
+    check(older == IndexProblem.Rollback(String("index.json"), 10, 11), "rollback after recovery")
+    let forked = refusal(c, rotated.copy(), index_by(c, key(3), "online-2", 11, NOW + 2 * DAY), recovered.seen.copy(), "index.json has sequence 11, as one seen before with other contents", "another index under the recovered sequence")
+    check(forked == IndexProblem.Changed(String("index.json"), 11), "fork after recovery")
+
+    // A key is its public key: a list that gives the stolen key's ID to another key drops it.
+    let renamed = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, [trusted("online-1", key(3), some(NOW + 30 * DAY))]))
+    check(trusted_index(c, renamed, index_by(c, key(3), "online-1", 11, NOW + DAY), locked.seen.copy()).seen.index == 11, "recovered when the stolen key's ID names a new key")
+    // And a list that names the stolen key under a new ID still lists it.
+    let relabelled = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, [trusted("online-9", key(2), some(NOW + 30 * DAY)), fresh.copy()]))
+    let kept = refusal(c, relabelled, real.copy(), locked.seen.copy(), below.copy(), "a newer key list that lists the stolen key under another ID")
+    check(kept == IndexProblem.Rollback(String("index.json"), 11, top), "no recovery while the key is listed under another ID")
+}
+
+// `count` online key specs for the key tool, each unexpired at NOW.
+fn specs(count: usize) -> List<String> {
+    var out: List<String> = []
+    for i in 0..count {
+        out.push("k{i}={hex(key(u8.wrap(100 + i)).public_key().bytes())}@{NOW + DAY}")
+    }
+    return out
+}
+
+// What the key tool writes for these, or why it won't.
+fn tool(sequence: i64, previous: Previous?, keys: List<String>) -> String {
+    return match sign_keys(key(1), String("root-1"), String(DIR), sequence, previous, 30, keys, NOW) {
+        ok(text) => text,
+        err(e) => "refused: {e}",
+    }
+}
+
+// The key tool's checks: at most KEYS_MAX keys, and each list numbered one above the last one the
+// root published, which Calcite would take but for its expiry.
+fn key_tool(c: Chain, keys: Json) {
+    let first = tool(1, none, specs(KEYS_MAX))
+    check(published_text(trusting(c), first.copy()) == "sequence 1", "the first list, of {KEYS_MAX} keys: {first}")
+    says(tool(1, none, specs(KEYS_MAX + 1)), "refused: --key is given {KEYS_MAX + 1} times, and a key list holds at most {KEYS_MAX}", "one key too many")
+    says(tool(2, none, specs(1)), String("refused: --sequence is 1 for the first key list"), "a later list without the last one")
+
+    let last = Previous { file: String("keys.json"), text: "{keys}" }
+    let next = tool(4, some(last.copy()), specs(1))
+    check(published_text(trusting(c), next.copy()) == "sequence 4", "the next list: {next}")
+    for sequence in [3i64, 2i64, 1i64, 5i64, 9007199254740991i64] {
+        says(tool(sequence, some(last.copy()), specs(1)), "refused: --sequence {sequence} isn't 4, one above keys.json's 3", "sequence {sequence} after 3")
+    }
+    let lapsed = Previous { file: String("keys.json"), text: "{keys_doc(c, 3, NOW - 9 * DAY, NOW - DAY)}" }
+    check(published_text(trusting(c), tool(4, some(lapsed), specs(1))) == "sequence 4", "numbered from an expired list")
+    let renumbered = Previous { file: String("keys.json"), text: "{keys}".replace("\"sequence\":3", "\"sequence\":30") }
+    says(tool(31, some(renumbered), specs(1)), String("refused: --previous keys.json: keys.json: its signature by `root-1` doesn't match its contents"), "a last list changed after signing")
+    let foreign = Previous { file: String("keys.json"), text: "{keys_doc(chain("staging"), 3, NOW - DAY, NOW + DAY)}" }
+    says(tool(4, some(foreign), specs(1)), String("refused: --previous keys.json: keys.json: it isn't signed for the directory `test`"), "a last list for another directory")
+    let other_root = Previous { file: String("keys.json"), text: "{signed(key_list(3, NOW - DAY, NOW + DAY, c.online_keys.copy()), key(9), "root-1", ctx(DocType.Keys, DIR))}" }
+    says(tool(4, some(other_root), specs(1)), String("refused: --previous keys.json: keys.json: its signature by `root-1` doesn't match its contents"), "a last list another root signed")
+}
+
+fn entries(c: Chain, keys: Json) {
+    let first = c.releases[0].copy()
+    let bad_signature = "release 1: its signature by `online-1` doesn't match its contents"
+
+    // Who signed each, and for what.
+    refuses(c, keys.copy(), with_entry(c, parse("{first.entry}".replace("\"Sample\"", "\"Renamed\""))), Seen {}, bad_signature, "an edited entry")
+    refuses(c, keys.copy(), with_entry(c, signed(first.entry.copy(), key(9), "online-1", ctx(DocType.Entry, DIR))), Seen {}, bad_signature, "an entry another key signed")
+    refuses(c, keys.copy(), with_entry(c, signed(first.entry.copy(), c.online, "online-1", ctx(DocType.Index, DIR))), Seen {}, "release 1: it isn't signed as `entry`", "an entry signed as an index")
+    refuses(c, keys.copy(), with_entry(c, signed(first.entry.copy(), c.online, "online-1", ctx(DocType.Entry, "staging"))), Seen {}, "release 1: it isn't signed for the directory `test`", "a staging entry")
+    // A key the list still names, but whose not_after has passed.
+    var rotated = chain(DIR)
+    rotated.online_keys = [trusted("online-1", key(2), some(NOW + DAY)), trusted("online-old", key(4), some(NOW - 1))]
+    let old_entry = signed(first.entry.copy(), key(4), "online-old", ctx(DocType.Entry, DIR))
+    let expired = refusal(c, keys_doc(rotated, 3, NOW - DAY, NOW + DAY), with_entry(c, old_entry), Seen {}, "release 1's key `online-old` expired at {NOW - 1}", "an entry from an expired key")
+    check(expired == IndexProblem.Expired(String("release 1's key `online-old`"), NOW - 1), "entry from an expired key")
+
+    // Its own fields.
+    for decision in ["pending", "rejected"] {
+        refuses(c, keys.copy(), with_entry(c, restamped(c, set_in(first.entry, "approval", "decision", Json.Str(String(decision))))), Seen {}, "release 1 isn't manually approved", "a {decision} release")
+    }
+    for (name, value, want) in [
+        ("schema_version", Json.Int(2), "release 1 isn't schema version 1"),
+        ("free", Json.Bool(false), "release 1 isn't free"),
+        ("name", Json.Str(String("   ")), "release 1 has no name of 1 to 256 characters"),
+        ("name", Json.Str(String("n").repeat(257)), "release 1 has no name of 1 to 256 characters"),
+        ("name", Json.Int(1), "release 1 has no name of 1 to 256 characters"),
+        ("spare", Json.Null, "release 1 has `spare`, which its schema doesn't name"),
+    ] {
+        refuses(c, keys.copy(), with_entry(c, restamped(c, set_top(first.entry, name, value))), Seen {}, String(want), "entry {name}")
+    }
+    let long_name = with_entry(c, restamped(c, set_top(first.entry, "name", Json.Str(String("é").repeat(256)))))
+    check(trusted_index(c, keys.copy(), long_name, Seen {}).releases.len() == 3, "a name of 256 two-byte characters")
+
+    // Its approval.
+    for (name, value, want) in [
+        ("id", Json.Str(String("Bad.ID")), "release 1 has no plugin ID"),
+        ("sha256", Json.Str(String("A").repeat(64)), "release 1 has no 64-digit lowercase hex SHA-256"),
+        ("size", Json.Int(0), "release 1 has no size"),
+        ("size", Json.Str(String("1")), "release 1 has no size"),
+        ("spare", Json.Null, "release 1's approval has `spare`, which its schema doesn't name"),
+    ] {
+        refuses(c, keys.copy(), with_entry(c, restamped(c, set_in(first.entry, "approval", name, value))), Seen {}, String(want), "approval {name}")
+    }
+    refuses(c, keys.copy(), with_entry(c, restamped(c, drop_in(first.entry, "approval", "size"))), Seen {}, "release 1 has no size", "no size")
+    for version in bad_versions() {
+        refuses(c, keys.copy(), with_entry(c, restamped(c, set_in(first.entry, "approval", "version", Json.Str(version.copy())))), Seen {}, "release 1 has no version entry-v1 allows", "version `{version}`")
+        let odd = Withdrawn { order: 2, id: String("sample"), version: version.copy(), sha256: String("e").repeat(64) }
+        refuses(c, keys.copy(), index_doc(c, 10, NOW + DAY, c.releases.copy(), [odd]), Seen {}, "withdrawn release 2 has no version entry-v1 allows", "withdrawn version `{version}`")
+    }
+    for version in ["1", "1.2", "1.2.3-rc.1+build.5", "1.0.0-x-y", "0.0.0+20261214"] {
+        let accepted = with_entry(c, restamped(c, set_in(first.entry, "approval", "version", Json.Str(String(version)))))
+        check(trusted_index(c, keys.copy(), accepted, Seen {}).releases[0].version == version, "version {version}")
+    }
+
+    // Withdrawals, and the list items themselves.
+    var bad_id = withdrawn_one()
+    bad_id.id = String("Bad.ID")
+    refuses(c, keys.copy(), index_doc(c, 10, NOW + DAY, c.releases.copy(), [bad_id]), Seen {}, "withdrawn release 2 has no plugin ID", "a withdrawn release's ID")
+    let base = "{index_document(10, NOW - DAY, NOW + DAY, c.releases.copy(), [withdrawn_one()])}"
+    refuses(c, keys.copy(), online_signed(c, parse(base.replace(#"{"order":2,"#, #"{"order":2,"reason":"private","#))), Seen {}, "withdrawn release 2 has `reason`, which its schema doesn't name", "an unknown withdrawn member")
+    refuses(c, keys.copy(), online_signed(c, parse(base.replace(#"{"order":1,"entry""#, #"{"order":1,"spare":1,"entry""#))), Seen {}, "release 1 has `spare`, which its schema doesn't name", "an unknown release member")
+
+    // Orders and SHA-256s are unique across both lists.
+    var twice = c.releases.copy()
+    twice.push(c.releases[0].copy())
+    twice[3].order = 9
+    refuses(c, keys.copy(), index_doc(c, 10, NOW + DAY, twice, List<Withdrawn>()), Seen {}, "release 9 repeats an order or a SHA-256", "a SHA-256 listed twice")
+    var reorder = withdrawn_one()
+    reorder.order = 3
+    refuses(c, keys.copy(), index_doc(c, 10, NOW + DAY, c.releases.copy(), [reorder]), Seen {}, "withdrawn release 3 repeats an order or a SHA-256", "an order used twice")
+    var pulled = withdrawn_one()
+    pulled.sha256 = c.releases[0].sha256.copy()
+    refuses(c, keys, index_doc(c, 10, NOW + DAY, c.releases.copy(), [pulled]), Seen {}, "withdrawn release 2 repeats an order or a SHA-256", "a release both listed and withdrawn")
+}
+
+// Versions entry-v1 refuses, though some read as a manifest version.
+fn bad_versions() -> List<String> {
+    var control = String("1.0.0-a")
+    control.push(rune.try_from(1u32) ?? panic("rune"))
+    var out: List<String> = [control]
+    for v in ["", "../../x", "1.0.0/../x", "v1.0.0", " 1.0.0", "1.0.0 ", "1.0.0+", "1.0.0-", "1..0", ".1", "1.0.0.0", "1.0.0-a..b", "1.0.0-ü", "1.0.0+a_b", "99999999999999999999.0.0", "x"] {
+        out.push(String(v))
+    }
+    let long_pre = String("a").repeat(128)
+    out.push("1.0.0-{long_pre}")
+    return out
+}
+
+// Documents over the byte limits are refused before they are parsed, and lists over the count
+// limits before their items are read.
+fn bounds(c: Chain, keys: Json, good: Json) {
+    let text = "{keys}"
+    let fits = String(" ").repeat(KEYS_BYTES_MAX - text.len())
+    check(trusted_text(c, "{text}{fits}", "{good}", Seen {}).sequence == 10, "a key list at the limit")
+    refuses_text(c, "{text}{fits} ", "{good}", Seen {}, "keys.json is over {KEYS_BYTES_MAX} bytes", "a key list over the limit")
+    check(published_text(trusting(c), "{text}{fits}") == "sequence 3", "the key tool reads a key list at the limit")
+    let over = published_text(trusting(c), "{text}{fits} ")
+    check(over.contains("keys.json is over {KEYS_BYTES_MAX} bytes"), "the key tool refuses a key list over the limit: {over}")
+    let big = String(" ").repeat(INDEX_BYTES_MAX)
+    refuses_text(c, text.copy(), "{good}{big}", Seen {}, "index.json is over {INDEX_BYTES_MAX} bytes", "an index over the limit")
+
+    var items: List<Json> = []
+    var order: i64 = 0
+    for _ in 0..RELEASES_MAX + 1 {
+        order += 1
+        var m = LinkedMap<String, Json>()
+        m.insert(String("order"), Json.Int(order))
+        items.push(Json.Object(m))
+    }
+    let empty = index_document(10, NOW - DAY, NOW + DAY, List<Release>(), List<Withdrawn>())
+    refuses(c, keys.copy(), online_signed(c, set_top(empty, "releases", Json.Array(items.copy()))), Seen {}, "index.json lists more than {RELEASES_MAX} releases", "too many releases")
+    refuses(c, keys, online_signed(c, set_top(empty, "withdrawn", Json.Array(items))), Seen {}, "index.json lists more than {RELEASES_MAX} withdrawn releases", "too many withdrawn releases")
+}
+
+fn repo_root() -> String {
+    var dir = match current_dir() {
+        ok(d) => d,
+        err(e) => panic("no current directory: {e}"),
+    }
+    loop {
+        if is_file(path.join(dir.copy(), "plugins/directory/index-v1.schema.json")) {
+            return dir
+        }
+        let up = path.parent_dir(dir.copy()) ?? panic("no plugins/directory above {dir}")
+        if up == dir {
+            panic("no plugins/directory above {dir}")
+        }
+        dir = up
+    }
+}
+
+fn schema(file: str) -> Json {
+    let text = match read_text(path.join(repo_root(), "plugins/directory/{file}")) {
+        ok(t) => t ?? panic("{file} isn't UTF-8"),
+        err(e) => panic("{file}: {e}"),
+    }
+    return parse(text)
+}
+
+// What the code builds and signs is what the published schemas describe.
+fn schemas(keys: Json, idx: Json) {
+    var kv = Validator.new(schema("keys-v1.schema.json"), Draft.Draft202012)
+    var registry = Registry.new()
+    registry.add(String("entry-v1.schema.json"), schema("entry-v1.schema.json"), Draft.Draft202012)
+    var iv = Validator.with_registry(schema("index-v1.schema.json"), Draft.Draft202012, registry)
+    valid(mut kv, keys, "keys.json")
+    valid(mut iv, idx, "index.json")
+}
+
+fn review(r: Release) -> Review {
+    return Review { id: r.id.copy(), version: r.version.copy(), sha256: r.sha256.copy(), decision: Decision.ManuallyApproved }
+}
+
+// Installs pick the newest the pin allows; updates only move past the installed release, and a
+// withdrawal never brings back an older one.
+fn selection() {
+    let c = chain(DIR)
+    let keys = keys_doc(c, 1, NOW - DAY, NOW + DAY)
+    let gone = withdrawn_one()
+    let idx = trusted_index(c, keys.copy(), index_doc(c, 5, NOW + DAY, c.releases.copy(), [gone.copy()]), Seen {})
+    let one = c.releases[0].copy()
+    let three = c.releases[1].copy()
+    let id = String("sample")
+
+    check(idx.install_candidate(id.copy(), ReleasePin.Latest)?.order == some(3), "latest install is 1.2.0")
+    check(idx.install_candidate(id.copy(), ReleasePin.Version(String("1.0.0")))?.order == some(1), "pinned version")
+    check(idx.install_candidate(id.copy(), ReleasePin.Version(String("1.1.0"))) == none, "withdrawn version installs")
+    check(idx.install_candidate(id.copy(), ReleasePin.Exact(String("1.1.0"), gone.sha256.copy())) == none, "withdrawn exact pin installs")
+    check(idx.install_candidate(id.copy(), ReleasePin.Exact(String("1.2.0"), one.sha256.copy())) == none, "exact pin with other bytes")
+    check(idx.install_candidate(String("missing"), ReleasePin.Latest) == none, "unknown plugin")
+
+    let from_one = idx.update_check(review(one), ReleasePin.Latest)
+    check(from_one.order == some(1) and not from_one.withdrawn and from_one.next?.order == some(3), "update from 1.0.0")
+    let from_three = idx.update_check(review(three), ReleasePin.Latest)
+    check(from_three.order == some(3) and from_three.next == none, "up to date")
+    let held = idx.update_check(review(one), ReleasePin.Version(String("1.0.0")))
+    check(held.next == none, "a version pin holds")
+
+    let installed_gone = Review { id: gone.id.copy(), version: gone.version.copy(), sha256: gone.sha256.copy(), decision: Decision.ManuallyApproved }
+    let after_gone = idx.update_check(installed_gone.copy(), ReleasePin.Latest)
+    check(after_gone.withdrawn and after_gone.order == some(2) and after_gone.next?.order == some(3), "a withdrawn install moves forward")
+
+    // Withdraw 1.2.0 too: its installs learn so, and 1.0.0, published earlier, isn't offered.
+    var pulled = gone.copy()
+    pulled.order = 2
+    let last = Withdrawn { order: 3, id: id.copy(), version: String("1.2.0"), sha256: three.sha256.copy() }
+    let later = trusted_index(c, keys.copy(), index_doc(c, 6, NOW + DAY, [one.copy(), c.releases[2].copy()], [pulled, last]), idx.seen.copy())
+    let stranded = later.update_check(review(three), ReleasePin.Latest)
+    check(stranded.withdrawn and stranded.next == none, "an update moved back after a withdrawal")
+    check(later.install_candidate(id.copy(), ReleasePin.Latest)?.order == some(1), "new installs get the last approved release still listed")
+    check(later.install_candidate(id.copy(), ReleasePin.Version(String("1.2.0"))) == none, "a withdrawn release installs")
+
+    var stranger = review(three)
+    stranger.sha256 = String("d").repeat(64)
+    let unknown = idx.update_check(stranger, ReleasePin.Latest)
+    check(unknown.order == none and not unknown.withdrawn and unknown.next == none, "an unknown install updates")
+
+    // Downloads stop at the signed size, and match only the exact signed bytes: length, then
+    // SHA-256, then plugin.toml. What matches comes back with the bytes it checked.
+    let verified = match verified_blob(one.copy(), c.bundles[0].copy()) {
+        ok(v) => v,
+        err(e) => panic("the signed bundle: {e}"),
+    }
+    check(verified.release().order == 1 and verified.bundle().hash == one.sha256, "the signed bundle")
+    check(verified.into_bytes() == c.bundles[0], "the checked bytes come back")
+    check(download_limit(one.copy()) == some(u64(c.bundles[0].len())), "a download stops at the signed size")
+    check(blob_refusal(one.copy(), c.bundles[1].copy()) != "", "another release's bundle")
+    check(blob_refusal(one.copy(), bundle("sample", "1.0.0", "replacement")) != "", "changed bytes under the same version")
+    var longer = c.bundles[0].copy()
+    longer.push(0)
+    check(blob_refusal(one.copy(), longer).contains("bytes, and the release is"), "a byte appended")
+    var resized = one.copy()
+    resized.size = one.size + 1
+    check(blob_refusal(resized, c.bundles[0].copy()).contains("bytes, and the release is"), "a release whose size isn't the bundle's")
+    var other_digest = one.copy()
+    other_digest.sha256 = hex(sha256(String("other").to_bytes()))
+    check(blob_refusal(other_digest, c.bundles[0].copy()).contains("SHA-256 isn't the release's"), "a release with another SHA-256")
+    var misnamed = one.copy()
+    misnamed.version = String("1.0.1")
+    check(blob_refusal(misnamed, c.bundles[0].copy()).contains("plugin.toml says sample 1.0.0, and the release is sample 1.0.1"), "a release whose version isn't the bundle's")
+    let junk = String("not a zip").to_bytes()
+    var signed_junk = one.copy()
+    signed_junk.size = i64.wrap(junk.len())
+    signed_junk.sha256 = hex(sha256(junk))
+    check(blob_refusal(signed_junk, junk).starts_with("bundle: "), "signed bytes that aren't a bundle")
+    for (size, what) in [(0i64, "no size"), (-1i64, "a negative size"), (i64.wrap(BUNDLE_MAX) + 1, "past the bundle limit"), (9007199254740991i64, "2^53 - 1")] {
+        var odd = one.copy()
+        odd.size = size
+        check(download_limit(odd.copy()) == none, "{what} isn't downloaded")
+        check(blob_refusal(odd, c.bundles[0].copy()).contains("isn't one a bundle can have"), "{what} is refused")
+    }
+    var largest = one.copy()
+    largest.size = i64.wrap(BUNDLE_MAX)
+    check(download_limit(largest) == some(BUNDLE_MAX), "a bundle of the largest size")
+}
+
+fn published_text(d: own Directory, keys: own String) -> String {
+    return match published_keys_sequence(d, keys, NOW) {
+        ok(n) => "sequence {n}",
+        err(p) => p.describe(),
+    }
+}
+
+fn blob_refusal(r: own Release, bytes: own List<u8>) -> String {
+    return match verified_blob(r, bytes) {
+        ok(_) => String(),
+        err(e) => e,
+    }
+}
+
+pub fn main() {
+    canonical_form()
+    strict()
+    signatures()
+    trust_chain()
+    selection()
+    println("ok")
+}
+
+fn no_form(text: str) -> bool {
+    return match canonical(parse(String(text))) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}
+
+fn unsignable(doc: Json, k: Ed25519Key, id: str, context: Context) -> bool {
+    return match sign(doc, k, String(id), context) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}
+
+fn valid(v: mut Validator, doc: Json, name: str) {
+    match v.validate(doc) {
+        ok(problem) => {
+            if let e = problem {
+                panic("{name}: {e.json_path()}: {e.message}")
+            }
+        },
+        err(e) => panic("{name}: {e}"),
+    }
+}

@@ -1,0 +1,522 @@
+module test.cal_1748
+
+// CAL-1748: the columns a split level's mob waves read are made again from the chunks set since
+// the last wave's, and the rests' block entities kept since, so what changes between waves must
+// reach the next wave. With the level's check on, each wave's terrain, made or kept, is compared
+// with the level's, which panics where any of it is stale. Each change below is one only a
+// single change mark or revision bump makes the next wave see: a block set under the surface,
+// which moves no heightmap; a biome filled; a block entity's contents; light spilling over a
+// chunk's border; water and lava flowing; a piston pushing; a chunk unloaded and read back, its
+// rest replaced; TNT going off between two waves of one tick; a bulk section ore write between
+// two waves; and a pending block entity promoted (or dropped on failed promotion) between two
+// waves. The same is run on 1 worker and on 4, which must go the same way.
+
+import nbt.tag.{Tag}
+import server.level.{parse_check_terrain}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, remove_dir_all}
+import std.net.{Net}
+import std.pool.{set_workers, workers}
+import storage.region.{Compression, RegionFile}
+import storage.regions.{encode_tag, read_root}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, one_player, open_server, stopped}
+import world.pos.{ChunkPos}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// Ticks once, noting how many times the mob waves' terrain was made in the tick.
+fn step(rig: mut Rig, builds: mut List<usize>) {
+    rig.tick_step()
+    let (made, _) = rig.server.mob_turn_cost(0)
+    builds.push(made)
+}
+
+fn steps(rig: mut Rig, n: i32, builds: mut List<usize>) {
+    for _ in 0..n {
+        step(mut rig, mut builds)
+    }
+}
+
+// Ticks till the block at `x`, `z` is loaded, or isn't, for at most 400 ticks.
+fn until_loaded(rig: mut Rig, x: i32, z: i32, loaded: bool, builds: mut List<usize>) {
+    for _ in 0..400 {
+        let now = answer(mut rig, "execute if loaded {x} -60 {z}").contains("passed")
+        if now == loaded {
+            return
+        }
+        step(mut rig, mut builds)
+    }
+    panic("the block at {x} {z} never became {if loaded { "loaded" } else { "unloaded" }}")
+}
+
+// Runs the changes with the waves split, and gives what came of them, to compare between worker
+// counts.
+fn split_waves(rig: mut Rig, east: usize) -> String {
+    var builds = List<usize>()
+    rig.console(String("tp East 1024 -60 0"))
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    rig.server.check_mob_terrain(true)
+    rig.console(String("summon pig 1 -60 1 \{Tags:[\"west\"]\}"))
+    rig.console(String("summon pig 1025 -60 1 \{Tags:[\"east\"]\}"))
+    rig.console(String("summon cow 3 -60 3"))
+    rig.console(String("summon cow 1027 -60 3"))
+    steps(mut rig, 2, mut builds)
+    for i in 0..6 {
+        let z = 2 + i
+        // Under the surface: no heightmap moves, so only the block's own mark copies the chunk.
+        rig.console("setblock 4 -62 {z} stone")
+        rig.console("setblock 1028 -62 {z} stone")
+        // At the surface, a heightmap moves too.
+        rig.console("setblock 5 -60 {z} oak_planks")
+        if i % 2 == 1 {
+            rig.console("setblock 5 -60 {z - 1} air")
+        }
+        step(mut rig, mut builds)
+    }
+    // Only the biome fill's mark copies these again; the chunks were set above.
+    rig.console(String("fillbiome 0 -64 0 15 -48 15 minecraft:desert"))
+    rig.console(String("fillbiome 1024 -64 0 1039 -48 15 minecraft:snowy_plains"))
+    step(mut rig, mut builds)
+    // A block entity changed in place: no block set.
+    rig.console(String("setblock 2 -60 2 chest"))
+    rig.console(String("setblock 1026 -60 2 barrel"))
+    step(mut rig, mut builds)
+    rig.console(String("item replace block 2 -60 2 container.0 with diamond 3"))
+    rig.console(String("item replace block 1026 -60 2 container.4 with emerald 5"))
+    step(mut rig, mut builds)
+    rig.console(String("data merge block 2 -60 2 \{Lock:\{\}\}"))
+    step(mut rig, mut builds)
+    // Light spilling from one chunk into the next.
+    rig.console(String("setblock 15 -59 6 glowstone"))
+    rig.console(String("setblock 1039 -59 6 sea_lantern"))
+    steps(mut rig, 3, mut builds)
+    // Fluids flowing over ticks.
+    rig.console(String("setblock 10 -60 10 water"))
+    rig.console(String("setblock 1034 -60 10 lava"))
+    // A piston pushing, its moving block a block entity a while.
+    rig.console(String("setblock 12 -60 13 piston[facing=east]"))
+    rig.console(String("setblock 13 -60 13 cobblestone"))
+    step(mut rig, mut builds)
+    rig.console(String("setblock 11 -60 13 redstone_block"))
+    steps(mut rig, 12, mut builds)
+    // TNT after the first mobs and before the last goes off between two of a tick's waves.
+    rig.console(String("summon tnt 13 -60 9 \{fuse:6\}"))
+    rig.console(String("summon tnt 1037 -60 9 \{fuse:6\}"))
+    rig.console(String("summon pig 2 -60 12 \{Tags:[\"late\"]\}"))
+    rig.console(String("summon pig 1026 -60 12 \{Tags:[\"late\"]\}"))
+    let before_blast = builds.len()
+    steps(mut rig, 10, mut builds)
+    var twice = false
+    for i in before_blast..builds.len() {
+        twice = twice or builds[i] >= 2
+    }
+    check(twice, "the blast didn't come between two waves of a tick: {builds[before_blast..].copy()}")
+    let (live, _, bytes) = rig.server.mob_terrain_shares(0)
+    check(live > 0 and bytes > 0, "the split waves keep no shares: {live} chunks, {bytes} bytes")
+    // A chunk unloaded and read back twice, its chest's contents changed between, so its rest is
+    // replaced.
+    for round in 0..2 {
+        rig.console(String("tp East 1024 -60 6000"))
+        rig.accept_pending(east)
+        until_loaded(mut rig, 1026, 2, false, mut builds)
+        steps(mut rig, 3, mut builds)
+        rig.console(String("tp East 1024 -60 0"))
+        rig.accept_pending(east)
+        until_loaded(mut rig, 1026, 2, true, mut builds)
+        steps(mut rig, 3, mut builds)
+        rig.console("item replace block 1026 -60 2 container.{round} with gold_ingot {round + 1}")
+        steps(mut rig, 3, mut builds)
+    }
+    check(rig.server.mob_turn_width(0) == 2, "the mobs never ran as two waves")
+    var made: usize = 0
+    for b in builds {
+        made += b
+    }
+    check(made > builds.len() / 2, "mob terrain was made in {made} of {builds.len()} ticks")
+    var lines: List<String> = ["builds {builds}"]
+    for q in ["data get block 2 -60 2 Items", "data get block 1026 -60 2 Items", "data get entity @e[tag=west,limit=1] Pos", "data get entity @e[tag=east,limit=1] Pos", "execute if block 4 -62 7 stone", "execute if block 14 -60 13 cobblestone", "execute if block 13 -61 9 air"] {
+        lines.push(answer(mut rig, String(q)).trim().copy())
+    }
+    let out = lines.join("\n")
+    // Together, one wave runs, and the shares go after a tick without any.
+    rig.console(String("tp East 2 -60 2"))
+    rig.accept_pending(east)
+    steps(mut rig, 3, mut builds)
+    let (still, rests, kept) = rig.server.mob_terrain_shares(0)
+    check(still == 0 and rests == 0 and kept == 0, "with the waves stopped, shares are kept: {still} chunks, {rests} rests, {kept} bytes")
+    return out
+}
+
+// `CALCITE_CHECK_TERRAIN`: unset, empty and `0` are off, anything else on.
+fn check_env_parsing() {
+    check(not parse_check_terrain(none), "unset CALCITE_CHECK_TERRAIN must be off")
+    check(not parse_check_terrain(some(String(""))), "empty CALCITE_CHECK_TERRAIN must be off")
+    check(not parse_check_terrain(some(String("0"))), "CALCITE_CHECK_TERRAIN=0 must be off")
+    check(parse_check_terrain(some(String("1"))), "CALCITE_CHECK_TERRAIN=1 must be on")
+    check(parse_check_terrain(some(String("true"))), "CALCITE_CHECK_TERRAIN=true must be on")
+}
+
+// The pitches of all sound packets `client` heard since its log was cleared.
+fn heard_pitches(rig: Rig, client: usize) -> List<f32> {
+    var out = List<f32>()
+    for s in rig.clients[client].sounds {
+        out.push(s.pitch)
+    }
+    return out
+}
+
+// Runs one dying pig (fixed UUID, suffocating inside stone at `(1030, -58, 6)`) in wave 2 of a
+// split tick, with a `command_block_minecart` executing `between_cmd` between wave 1 and wave 2.
+// Gives `(builds_on_tick, pitches_heard_by_east, cursors_reply)`.
+fn dying_pig_between_waves(rig: mut Rig, east: usize, between_cmd: String) -> (usize, List<f32>, String) {
+    rig.console(String("setblock 1039 -61 0 redstone_block"))
+    rig.console(String("setblock 1039 -60 0 activator_rail[powered=true]"))
+    rig.console(String("setblock 1030 -59 6 stone"))
+    rig.console(String("setblock 1030 -58 6 stone"))
+    rig.console(String("setblock 1030 -57 6 stone"))
+    rig.tick_n(5)
+    rig.console(String("summon pig 1 -60 1 \{Tags:[\"w1w\"],NoAI:1b\}"))
+    rig.console(String("summon pig 1025 -60 1 \{Tags:[\"w1e\"],NoAI:1b\}"))
+    rig.console("summon command_block_minecart 1039.5 -59.5 0.5 \{Tags:[\"cart\"],Command:\"{between_cmd}\"\}")
+    // Command minecarts on powered activator rails execute on their 4th tick.
+    for _ in 0..3 {
+        rig.tick_step()
+    }
+    // Wave 2 needs a mob in both West and East so it runs as a split wave reading `MobTerrain`.
+    rig.console(String("summon pig 2 -60 12 \{Tags:[\"w2w\"],NoAI:1b\}"))
+    rig.console(String("summon pig 1030.5 -58.5 6.5 \{UUID:[I;11,22,33,44],Health:1.0f,Tags:[\"victim\"]\}"))
+    rig.clients[east].listening = true
+    rig.clients[east].sounds.clear()
+    rig.clients[east].heard.clear()
+    rig.tick_step()
+    let (made, _) = rig.server.mob_turn_cost(0)
+    let pitches = heard_pitches(rig, east)
+    rig.clients[east].listening = false
+    let cursors = answer(mut rig, String("data get block 1030 -60 6 cursors")).trim().copy()
+    return (made, pitches, cursors)
+}
+
+// Reference death sound pitches for the fixed-UUID suffocating pig with a catalyst already live
+// (`with_catalyst = true`) vs with no catalyst (`with_catalyst = false`).
+fn reference_death_pitches(v: Vanilla, rsa: RsaKey, label: String, with_catalyst: bool) -> List<f32> {
+    let (made, _) = one_player(v, rsa, label, "West", true, some(100))
+    var rig = made
+    let east = rig.join("East", some(200))
+    rig.console(String("tp East 1024 -60 0"))
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    if with_catalyst {
+        rig.console(String("setblock 1030 -60 6 sculk_catalyst"))
+        rig.tick_n(1)
+    }
+    let (ref_builds, pitches, _) = dying_pig_between_waves(mut rig, east, String("say noop"))
+    check(ref_builds == 1, "noop between waves should build once (wave 1) and keep for wave 2: builds {ref_builds}")
+    check(rig.server.mob_turn_width(0) == 2, "reference split waves didn't run as two waves")
+    stopped(mut rig)
+    return pitches
+}
+
+// A game event's read of a stale chunk's listeners finds them again and keeps them, which moves
+// no revision, so the next wave keeps a terrain that still holds the chunk as stale. A wave must
+// find a catalyst there or not just as in a terrain made after the read: none near, one set
+// where the chunk's listeners were known as none, replaced by a non-catalyst block entity,
+// replaced back by a catalyst, replaced by another catalyst state, removed, unloaded then
+// reloaded, and mutated between two real scheduled waves.
+fn kept_listeners(v: Vanilla, rsa: RsaKey, with_cat_pitches: List<f32>, without_cat_pitches: List<f32>) {
+    let (made, _) = one_player(v, rsa, "cal1748-listeners", "West", true, some(100))
+    var rig = made
+    let east = rig.join("East", some(200))
+    rig.console(String("tp East 1024 -60 0"))
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    rig.server.check_mob_terrain(true)
+    let (x, y, z) = (6.5, -59.0, 6.5)
+    let (_, first_kept, first_in_kept, first_in_fresh) = rig.server.catalyst_after_listener_read(0, x, y, z)
+    check(first_kept and not first_in_kept and not first_in_fresh, "with none near: kept {first_kept}, found in the kept terrain {first_in_kept}, in one made {first_in_fresh}")
+    let seq: List<(str, bool)> = [
+        ("setblock 6 -60 6 sculk_catalyst", true),
+        ("setblock 6 -60 6 chest", false),
+        ("setblock 6 -60 6 sculk_catalyst", true),
+        ("setblock 6 -60 6 sculk_catalyst[bloom=true]", true),
+        ("setblock 6 -60 6 air", false),
+    ]
+    for (command, there) in seq {
+        let before = rig.server.mob_terrain_revision(0)
+        rig.console(String(command))
+        check(rig.server.mob_terrain_revision(0) != before, "{command} didn't move the terrain's revision")
+        let (stale, kept, in_kept, in_fresh) = rig.server.catalyst_after_listener_read(0, x, y, z)
+        check(stale, "after {command}, the terrain made didn't hold the chunk as stale")
+        check(kept, "after {command}, the wave after the read didn't keep the terrain")
+        check(in_kept == there and in_fresh == there, "after {command}: found in the kept terrain {in_kept}, in one made {in_fresh}, should be {there}")
+    }
+    // Catalyst unload then reload near East.
+    var builds = List<usize>()
+    rig.console(String("setblock 1030 -60 6 sculk_catalyst"))
+    step(mut rig, mut builds)
+    let (_, _, loaded_kept, loaded_fresh) = rig.server.catalyst_after_listener_read(0, 1030.5, -59.0, 6.5)
+    check(loaded_kept and loaded_fresh, "catalyst before unload not seen: kept {loaded_kept}, fresh {loaded_fresh}")
+    let rev_before_unload = rig.server.mob_terrain_revision(0)
+    rig.console(String("tp East 1024 -60 6000"))
+    rig.accept_pending(east)
+    until_loaded(mut rig, 1030, 6, false, mut builds)
+    steps(mut rig, 3, mut builds)
+    check(rig.server.mob_terrain_revision(0) != rev_before_unload, "unloading catalyst chunk didn't move revision")
+    let (_, _, gone_kept, gone_fresh) = rig.server.catalyst_after_listener_read(0, 1030.5, -59.0, 6.5)
+    check(not gone_kept and not gone_fresh, "catalyst still seen after unload: kept {gone_kept}, fresh {gone_fresh}")
+    let rev_before_reload = rig.server.mob_terrain_revision(0)
+    rig.console(String("tp East 1024 -60 0"))
+    rig.accept_pending(east)
+    until_loaded(mut rig, 1030, 6, true, mut builds)
+    steps(mut rig, 3, mut builds)
+    check(rig.server.mob_terrain_revision(0) != rev_before_reload, "reloading catalyst chunk didn't move revision")
+    let (_, _, back_kept, back_fresh) = rig.server.catalyst_after_listener_read(0, 1030.5, -59.0, 6.5)
+    check(back_kept and back_fresh, "catalyst not seen after reload: kept {back_kept}, fresh {back_fresh}")
+    stopped(mut rig)
+
+    // Real catalyst set between two scheduled waves of a single tick (check mode on).
+    let (m2, _) = one_player(v, rsa, "cal1748-cat-between", "West", true, some(100))
+    var rig2 = m2
+    let east2 = rig2.join("East", some(200))
+    rig2.console(String("tp East 1024 -60 0"))
+    rig2.accept_pending(east2)
+    rig2.tick_n(3)
+    rig2.server.check_mob_terrain(true)
+    let (builds_set, pitches_set, cursors_set) = dying_pig_between_waves(mut rig2, east2, String("setblock 1030 -60 6 sculk_catalyst"))
+    check(builds_set >= 2, "catalyst set between waves didn't rebuild terrain: builds {builds_set}")
+    check(pitches_set == with_cat_pitches and pitches_set != without_cat_pitches, "wave-2 pig after between-waves catalyst set heard {pitches_set}, expected {with_cat_pitches} (without {without_cat_pitches})")
+    check(cursors_set.contains("charge"), "catalyst set between waves didn't receive death cursor: {cursors_set}")
+    stopped(mut rig2)
+
+    // Real catalyst removal between two scheduled waves of a single tick (check mode on).
+    let (m3, _) = one_player(v, rsa, "cal1748-cat-rm", "West", true, some(100))
+    var rig3 = m3
+    let east3 = rig3.join("East", some(200))
+    rig3.console(String("tp East 1024 -60 0"))
+    rig3.accept_pending(east3)
+    rig3.tick_n(3)
+    rig3.console(String("setblock 1030 -60 6 sculk_catalyst"))
+    rig3.tick_n(1)
+    rig3.server.check_mob_terrain(true)
+    let (builds_rm, pitches_rm, _) = dying_pig_between_waves(mut rig3, east3, String("setblock 1030 -60 6 air"))
+    check(builds_rm >= 2, "catalyst removal between waves didn't rebuild terrain: builds {builds_rm}")
+    check(pitches_rm == without_cat_pitches and pitches_rm != with_cat_pitches, "wave-2 pig after between-waves catalyst removal heard {pitches_rm}, expected {without_cat_pitches} (with {with_cat_pitches})")
+    stopped(mut rig3)
+}
+
+// Parses `Pos[1]` from `data get entity ... Pos` output such as `... has the following entity data: [8.5d, -58.08d, 8.5d]`.
+fn parse_pos_y(reply: String) -> f64 {
+    let open = reply.find("[") else panic("no '[' in Pos reply: {reply}")
+    let close = reply.find("]") else panic("no ']' in Pos reply: {reply}")
+    let inner = reply[open + 1..close]
+    let parts = inner.split(",")
+    check(parts.len() == 3, "bad Pos parts in {reply}")
+    var y = parts[1].trim().copy()
+    if y.ends_with("d") {
+        y = y[0..y.len() - 1].copy()
+    }
+    return f64.parse(y)!
+}
+
+// B1: `set_section_block` (`Placing.Section`, placed by an ore feature via a command minecart
+// between two scheduled waves) must advance `terrain_revision` so wave 2 rebuilds terrain instead
+// of reusing wave 1's snapshot. Verified both in check mode (`checking = true`) and by wave-2
+// mob output (`checking = false`, a pig standing on a `netherrack` cell replaced with `soul_sand`
+// drops below `-58.0` on that exact tick).
+fn section_write_between_waves(v: Vanilla, rsa: RsaKey, label: String, checking: bool) {
+    let (made, _) = one_player(v, rsa, label, "West", true, some(100))
+    var rig = made
+    let east = rig.join("East", some(200))
+    rig.console(String("tp East 1024 -60 0"))
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    rig.server.check_mob_terrain(checking)
+    // Warm up the `_WG` heightmaps on chunk `(1, 1)` (normal worldgen chunks already hold them)
+    // so the between-waves `ore_soul_sand` writes ONLY through `Placing.Section` (`set_section_block`).
+    // Placed at `(24, -59, 24)`, inside `simulation_distance = 2` yet well away from `West`,
+    // `w1w` and `cart` so the single wave-2 pig runs in the parallel mob wave reading `MobTerrain`.
+    rig.console(String("place feature minecraft:ore_soul_sand 24 -58 24"))
+    // A 13x5x13 netherrack pad at y=-63..-59 so `ore_soul_sand` replaces top cells via
+    // `Placing.Section` only (no `set_block_limited`).
+    rig.console(String("fill 18 -63 18 30 -59 30 netherrack"))
+    rig.console(String("setblock 15 -61 0 redstone_block"))
+    rig.console(String("setblock 15 -60 0 activator_rail[powered=true]"))
+    rig.tick_n(5)
+    rig.console(String("summon pig 1 -60 1 \{Tags:[\"w1w\"],NoAI:1b\}"))
+    rig.console(String("summon pig 1025 -60 1 \{Tags:[\"w1e\"],NoAI:1b\}"))
+    rig.console(String("summon command_block_minecart 15.5 -59.5 0.5 \{Command:\"place feature minecraft:ore_soul_sand 24 -58 24\"\}"))
+    for _ in 0..3 {
+        rig.tick_step()
+    }
+    // Late wave-2 pigs: one in East so wave 2 runs as a split wave reading `MobTerrain`, plus
+    // one isolated pig at `(24.5, -58.0, 24.5)` with downward velocity so `soul_sand` (top
+    // `-58.125`) lets it drop below `-58.0` on the very wave-2 tick.
+    rig.console(String("summon pig 1026 -60 12 \{Tags:[\"w2e\"],NoAI:1b\}"))
+    rig.console(String("summon pig 24.5 -58.0 24.5 \{Tags:[\"b1_pig\"],Motion:[0.0d,-0.08d,0.0d]\}"))
+    rig.tick_step()
+    let (made_builds, _) = rig.server.mob_turn_cost(0)
+    let hit = answer(mut rig, String("execute if block 24 -59 24 soul_sand")).contains("passed")
+    check(hit, "B1 ({label}): ore_soul_sand didn't replace (24, -59, 24) with soul_sand")
+    let y = parse_pos_y(answer(mut rig, String("data get entity @e[tag=b1_pig,limit=1] Pos")))
+    check(y < -58.0, "B1 ({label}): wave-2 pig stayed at y={y} instead of dropping onto soul_sand")
+    check(made_builds >= 2, "B1 ({label}): ore_soul_sand between waves didn't rebuild terrain: builds {made_builds}")
+    stopped(mut rig)
+}
+
+// Writes a world whose chunk `(80, 0)` (blocks x=1280..1295, z=0..15) holds two pending
+// (`keepPacked: 1b`) block entities: a valid `sculk_catalyst` at `(1280, -60, 6)` and a
+// mismatched `chest` on `moving_piston` at `(1281, -60, 6)` whose promotion will fail (and
+// `make_block_entity` returns early for `minecraft:piston`, so only `promote_waiting` can
+// advance `terrain_revision`). Forceload is removed before shutdown so reopening can load
+// `(80, 0)` at level 33 (`FULL`, neither sent nor post-processed) via `forceload add 1248 0`.
+fn write_pending_catalyst_world(v: Vanilla, rsa: RsaKey, folder: String) {
+    if is_dir(folder) {
+        remove_dir_all(folder)!
+    }
+    let net = Net.new()!
+    let server = open_server(v, net, rsa, folder.copy(), true)
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    rig.console(String("forceload add 1280 0"))
+    rig.tick_n(5)
+    rig.console(String("setblock 1280 -60 6 sculk_catalyst"))
+    rig.console(String("setblock 1281 -60 6 moving_piston"))
+    rig.tick_n(2)
+    rig.console(String("forceload remove 1280 0"))
+    rig.tick_n(1)
+    stopped(mut rig)
+    let regions = "{folder}/dim0/region"
+    var lines = List<Entry>()
+    var region = RegionFile.open("{regions}/r.2.0.mca", regions.copy(), mut lines)!
+    let pos = ChunkPos { x: 80, z: 0 }
+    let Tag.Compound(fields) = read_root(region.read(pos, mut lines)!!)! else panic("missing chunk (80, 0)")
+    var root = fields.copy()
+    let Tag.List(tags) = root.remove("block_entities")! else panic("missing block_entities in (80, 0)")
+    var packed = List<Tag>()
+    var saw_catalyst = false
+    for t in tags {
+        let Tag.Compound(m) = t else continue
+        var copy = m.copy()
+        if copy.contains("id") and copy["id"] == Tag.Str(String("minecraft:sculk_catalyst")) {
+            copy.insert(String("keepPacked"), Tag.Byte(1))
+            saw_catalyst = true
+        }
+        packed.push(Tag.Compound(copy))
+    }
+    check(saw_catalyst, "saved chunk (80, 0) had no sculk_catalyst block entity")
+    var bad = JavaHashMap<String, Tag>()
+    bad.insert(String("id"), Tag.Str(String("minecraft:chest")))
+    bad.insert(String("x"), Tag.Int(1281))
+    bad.insert(String("y"), Tag.Int(-60))
+    bad.insert(String("z"), Tag.Int(6))
+    bad.insert(String("keepPacked"), Tag.Byte(1))
+    packed.push(Tag.Compound(bad))
+    root.insert(String("block_entities"), Tag.List(packed))
+    region.write([(pos, encode_tag(Tag.Compound(root), Compression.Deflate))], 0, true, mut lines)!
+    region.close()!
+    check(lines.is_empty(), "region rewrite warnings: {lines.len()}")
+}
+
+// Opens a server on an existing world folder created by `write_pending_catalyst_world` and loads
+// chunk `(80, 0)` at level 33 (`FULL`, two chunks east of `forceload add 1248 0`, outside East's
+// view distance) so its `keepPacked: 1b` block entities remain pending.
+fn open_existing_world(v: Vanilla, rsa: RsaKey, folder: String) -> (Rig, usize, usize) {
+    let net = Net.new()!
+    let server = open_server(v, net, rsa, folder.copy(), false)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console(String("gamerule spawn_mobs false"))
+    let west = rig.join("West", some(100))
+    let east = rig.join("East", some(200))
+    rig.console(String("tp East 1024 -60 0"))
+    rig.accept_pending(east)
+    rig.console(String("forceload add 1248 0"))
+    var ready = false
+    for _ in 0..400 {
+        if answer(mut rig, String("execute if block 1280 -60 6 sculk_catalyst")).contains("passed") {
+            ready = true
+            break
+        }
+        rig.tick_step()
+    }
+    check(ready, "chunk (80, 0) never became full at 1280 -60 6")
+    rig.tick_n(3)
+    return (rig, west, east)
+}
+
+// B2: `promote_waiting` (via `/data get block` from a command minecart between two scheduled
+// waves) must advance `terrain_revision` for both a successful catalyst promotion and a failed
+// promotion. Verified both in check mode (`checking = true`) and by catalyst-scan output on the
+// next wave's `MobTerrain` (`checking = false`).
+fn pending_promotion_between_waves(v: Vanilla, rsa: RsaKey, label: String, checking: bool) {
+    // 1. Direct output check across `promote_waiting`: wave 1 builds terrain while the catalyst is
+    //    pending, `/data get block` promotes it, and wave 2's `mob_terrain(some(wave1))` must
+    //    rebuild and find the catalyst (without the fix, `in_next` is false while `in_fresh` is
+    //    true).
+    let folder2 = "{WORLDS}/{label}-scan"
+    write_pending_catalyst_world(v, rsa, folder2.copy())
+    let (opened2, _, _) = open_existing_world(v, rsa, folder2.copy())
+    var rig2 = opened2
+    rig2.server.check_mob_terrain(checking)
+    let (kept_after, in_next, in_fresh) = rig2.server.catalyst_after_block_entity_read(0, 1280.5, -59.0, 6.5, 1280, -60, 6)
+    check(in_next and in_fresh, "B2 ({label}): promoted catalyst visibility mismatch: in_next {in_next}, in_fresh {in_fresh}")
+    check(not kept_after, "B2 ({label}): next wave kept stale terrain across promote_waiting")
+    stopped(mut rig2)
+
+    // 2. Real scheduled two-wave tick with a command minecart promoting the pending catalyst
+    //    between wave 1 and wave 2, plus a second tick exercising a failed promotion.
+    let folder = "{WORLDS}/{label}"
+    write_pending_catalyst_world(v, rsa, folder.copy())
+    let (opened, _, east) = open_existing_world(v, rsa, folder.copy())
+    var rig = opened
+    rig.server.check_mob_terrain(checking)
+    // Before promotion, the pending catalyst is not yet in the live listener scan.
+    let (_, _, pre_kept, pre_fresh) = rig.server.catalyst_after_listener_read(0, 1280.5, -59.0, 6.5)
+    check(not pre_kept and not pre_fresh, "B2 ({label}): pending catalyst already promoted before data get")
+    let (builds_ok, _, _) = dying_pig_between_waves(mut rig, east, String("data get block 1280 -60 6"))
+    check(builds_ok >= 2, "B2 ({label}): promoting pending catalyst between waves didn't rebuild terrain: builds {builds_ok}")
+    let (_, _, post_kept, post_fresh) = rig.server.catalyst_after_listener_read(0, 1280.5, -59.0, 6.5)
+    check(post_kept and post_fresh, "B2 ({label}): promoted catalyst not seen after data get: kept {post_kept}, fresh {post_fresh}")
+    // Also exercise a failed promotion (pending `chest` on `moving_piston` at 1281 -60 6) between waves.
+    rig.console(String("kill @e[tag=cart]"))
+    rig.console(String("kill @e[tag=w1w]"))
+    rig.console(String("kill @e[tag=w1e]"))
+    rig.console(String("kill @e[tag=w2w]"))
+    rig.tick_n(22)
+    let (builds_fail, _, _) = dying_pig_between_waves(mut rig, east, String("data get block 1281 -60 6"))
+    check(builds_fail >= 2, "B2 ({label}): failed pending promotion between waves didn't rebuild terrain: builds {builds_fail}")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    check_env_parsing()
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    var outs = List<String>()
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        let (made, _) = one_player(v, rsa, "cal1748-{threads}", "West", true, some(100))
+        var rig = made
+        let east = rig.join("East", some(200))
+        outs.push(split_waves(mut rig, east))
+    }
+    set_workers(original)
+    let with_cat = reference_death_pitches(v, rsa, "cal1748-ref-cat", true)
+    let without_cat = reference_death_pitches(v, rsa, "cal1748-ref-nocat", false)
+    check(not with_cat.is_empty() and with_cat != without_cat, "reference death sound pitches didn't distinguish catalyst presence: with {with_cat}, without {without_cat}")
+    kept_listeners(v, rsa, with_cat, without_cat)
+    section_write_between_waves(v, rsa, "cal1748-b1-out", false)
+    section_write_between_waves(v, rsa, "cal1748-b1-check", true)
+    pending_promotion_between_waves(v, rsa, "cal1748-b2-out", false)
+    pending_promotion_between_waves(v, rsa, "cal1748-b2-check", true)
+    if outs[0] != outs[1] {
+        panic("1 worker and 4 went other ways:\n{outs[0]}\n----\n{outs[1]}")
+    }
+    println(outs[0])
+    println("ok")
+}

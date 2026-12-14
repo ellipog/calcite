@@ -21,7 +21,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 147
+pub const FN_COUNT: u32 = 150
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 47
 /// How many providers the ABI defines.
@@ -43,8 +43,9 @@ pub const STATUS_UNSUPPORTED: i32 = -4
 /// The function can't be called from the scope of this context token, such as a region function
 /// from a worldgen worker.
 pub const STATUS_WRONG_SCOPE: i32 = -5
-/// The function is only valid while the plugin loads, before the world does, and the load has
-/// finished.
+/// The function isn't valid at this point: it's only valid while the plugin loads, before the world
+/// does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s
+/// `sense` does.
 pub const STATUS_WRONG_PHASE: i32 = -6
 /// The plugin wasn't granted the capability the function needs.
 pub const STATUS_MISSING_CAPABILITY: i32 = -7
@@ -553,7 +554,12 @@ pub const EVENT_PLAYER_INTERACT_BLOCK: u32 = 12
 /// The `player_interact_entity` event. A player used an item on an entity, or clicked it with an
 /// empty hand.
 pub const EVENT_PLAYER_INTERACT_ENTITY: u32 = 13
-/// The `block_break` event. A player broke a block. Cancelling restores it.
+/// The `block_break` event. A player broke a block. Cancelling restores it. A break can't be
+/// cancelled when the advancement rewards it sets off run something the server can't take back,
+/// such as a plugin command or a change to another player: by then the block is gone and the reward
+/// function has run, so `event_cancel` returns `denied`. Its `drops` and `xp` can still be changed,
+/// except a kind of which some has already spawned, such as a chest's contents or a furnace's XP:
+/// `event_set_field` returns `denied` for it.
 pub const EVENT_BLOCK_BREAK: u32 = 14
 /// The `block_place` event. A player placed a block. Cancelling removes it and gives the item back.
 pub const EVENT_BLOCK_PLACE: u32 = 15
@@ -643,13 +649,25 @@ pub const PROVIDER_CHUNK_STORAGE_OP_SAVE: u32 = 1
 /// The `chunk_storage` provider's `flush` op. Makes every save so far durable, before the world's
 /// save is reported done.
 pub const PROVIDER_CHUNK_STORAGE_OP_FLUSH: u32 = 2
-/// The `mob_ai` provider. A mob type's AI, whole or by goals, sensors and brain behaviors, in two
-/// phases so crowded regions can run the first in parallel (CAL-1561).
+/// The `mob_ai` provider. A mob type's AI, in two phases so crowded regions can run the first in
+/// parallel (CAL-1561). Replacing a goal-driven type, such as `minecraft:zombie`, runs `sense` and
+/// `act` in place of its goals each tick; vanilla still moves it, steers its vehicle and runs its
+/// sensing. Wraps, `*`, types that aren't mobs and brain-driven types such as villagers and piglins
+/// return `unsupported`. `[mob_ai]` in `plugins/overrides.toml` picks among plugins claiming one
+/// type.
 pub const PROVIDER_MOB_AI: u32 = 2
-/// The `mob_ai` provider's `sense` op. Reads the world without changing it: targets, line of sight,
-/// nearby entities. May run on several threads at once.
+/// The `mob_ai` provider's `sense` op. Reads the world without changing it, before any entity moves
+/// this tick, for every claimed mob in the region in tick order. May run on several threads at
+/// once. Functions that change something return `wrong_phase`; `random_u64` and `random_bytes` draw
+/// from a stream seeded from the world seed, the plugin, the mob, the game time and the op, apart
+/// from every vanilla random.
 pub const PROVIDER_MOB_AI_OP_SENSE: u32 = 0
-/// The `mob_ai` provider's `act` op. Changes the mob and the world, in entity order.
+/// The `mob_ai` provider's `act` op. Gives the mob its orders at the start of its own turn, in
+/// entity order on the tick thread. They apply only if the call succeeds, where its goals would
+/// run, and only the last of each kind counts: the last `mob_navigate` or `mob_stop`, the last
+/// `mob_look_at` and the last `entity_set_velocity`. Functions that change players or send payloads
+/// return `wrong_phase`. A mob whose `sense` failed, was skipped or gave more than 4 KiB, or that
+/// died after it, gets no `act` and no orders this tick.
 pub const PROVIDER_MOB_AI_OP_ACT: u32 = 1
 /// The `pathfinding` provider. Path searches and node costs for mobs.
 pub const PROVIDER_PATHFINDING: u32 = 3
@@ -1008,6 +1026,12 @@ pub const FN_PLAYER_ENTITY: u32 = 144
 pub const FN_PLAYER_ABILITIES: u32 = 145
 /// The `player_set_abilities` function's ID.
 pub const FN_PLAYER_SET_ABILITIES: u32 = 146
+/// The `mob_navigate` function's ID.
+pub const FN_MOB_NAVIGATE: u32 = 147
+/// The `mob_stop` function's ID.
+pub const FN_MOB_STOP: u32 = 148
+/// The `mob_look_at` function's ID.
+pub const FN_MOB_LOOK_AT: u32 = 149
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -2255,6 +2279,9 @@ pub fn fn_info(id: u32) -> FnInfo? {
         144 => some(FnInfo { id: 144, name: "player_entity", group: "player", scopes: 1, load_only: false, feature: 0, capability: -1, since_minor: 0, protocol: false, arity: 2, wire: "u64 u64 out_u64" }),
         145 => some(FnInfo { id: 145, name: "player_abilities", group: "player", scopes: 1, load_only: false, feature: 0, capability: -1, since_minor: 0, protocol: false, arity: 3, wire: "u64 u64 mptr len" }),
         146 => some(FnInfo { id: 146, name: "player_set_abilities", group: "player", scopes: 1, load_only: false, feature: 0, capability: 3, since_minor: 0, protocol: false, arity: 3, wire: "u64 u64 cptr len" }),
+        147 => some(FnInfo { id: 147, name: "mob_navigate", group: "entity", scopes: 1, load_only: false, feature: 4, capability: 10, since_minor: 0, protocol: false, arity: 4, wire: "u64 u64 cptr len f64" }),
+        148 => some(FnInfo { id: 148, name: "mob_stop", group: "entity", scopes: 1, load_only: false, feature: 4, capability: 10, since_minor: 0, protocol: false, arity: 1, wire: "u64 u64" }),
+        149 => some(FnInfo { id: 149, name: "mob_look_at", group: "entity", scopes: 1, load_only: false, feature: 4, capability: 10, since_minor: 0, protocol: false, arity: 3, wire: "u64 u64 cptr len" }),
         _ => none,
     }
 }
@@ -2409,6 +2436,9 @@ pub fn fn_by_name(name: String) -> u32? {
         "player_entity" => some(144),
         "player_abilities" => some(145),
         "player_set_abilities" => some(146),
+        "mob_navigate" => some(147),
+        "mob_stop" => some(148),
+        "mob_look_at" => some(149),
         _ => none,
     }
 }
@@ -3073,7 +3103,9 @@ pub interface HostV1 {
         return STATUS_UNSUPPORTED
     }
 
-    /// An entity's position, motion, health and flags.
+    /// An entity's position, motion, health and flags. Players are served everywhere. Mobs are
+    /// served in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's
+    /// `sense` calls began. A mob's handle outside them returns `unsupported`.
     fn entity_snapshot(mut self, ctx: CtxToken, entity: AbiHandle, out: mut EntitySnapshot) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -3093,7 +3125,8 @@ pub interface HostV1 {
         return STATUS_UNSUPPORTED
     }
 
-    /// Sets an entity's velocity.
+    /// Sets an entity's velocity. Served in `mob_ai`'s `act` for the acting mob, applied with its
+    /// other orders before it moves. Elsewhere it returns `unsupported`.
     fn entity_set_velocity(mut self, ctx: CtxToken, entity: AbiHandle, velocity: Vec3) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -3123,7 +3156,9 @@ pub interface HostV1 {
         return STATUS_UNSUPPORTED
     }
 
-    /// Snapshots of every entity whose position is in a box, in one call.
+    /// Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls:
+    /// players first, then mobs in tick order, as they were when the tick's `sense` calls began.
+    /// Elsewhere it returns `unsupported`.
     fn entities_in_box(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, out: mut List<EntitySnapshot>) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -3252,7 +3287,9 @@ pub interface HostV1 {
     }
 
     /// Cancels or uncancels the current event. A cancelled event stays cancelled unless a later
-    /// handler uncancels it.
+    /// handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be
+    /// cancelled, such as a `block_break` that can't be. What a handler does is committed when it
+    /// returns, whether or not the event ends up cancelled.
     fn event_cancel(mut self, ctx: CtxToken, cancelled: bool) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -3262,8 +3299,9 @@ pub interface HostV1 {
         return STATUS_UNSUPPORTED
     }
 
-    /// Changes one of the current event's mutable fields, which later handlers see. An `observe`
-    /// handler can't.
+    /// Changes one of the current event's mutable fields, which later handlers see. Returns
+    /// `denied` in an `observe` handler, or for a field that can't be changed any more, such as a
+    /// `block_break`'s `drops` once some have spawned.
     fn event_set_field(mut self, ctx: CtxToken, field: String, value: List<u8>) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -3636,6 +3674,25 @@ pub interface HostV1 {
     fn player_set_abilities(mut self, ctx: CtxToken, player: AbiHandle, abilities: Abilities) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Orders the acting mob in `mob_ai`'s `act` to walk to a point, as a goal's `moveTo` does: its
+    /// navigation finds the path and moves it. Returns `wrong_phase` in `sense` and `denied`
+    /// elsewhere or for another mob.
+    fn mob_navigate(mut self, ctx: CtxToken, entity: AbiHandle, to: Vec3, speed: f64) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
+
+    /// Orders the acting mob in `mob_ai`'s `act` to drop its path. Returns `wrong_phase` in `sense`
+    /// and `denied` elsewhere or for another mob.
+    fn mob_stop(mut self, ctx: CtxToken, entity: AbiHandle) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
+
+    /// Orders the acting mob in `mob_ai`'s `act` to turn its head toward a point at its usual
+    /// speed. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+    fn mob_look_at(mut self, ctx: CtxToken, entity: AbiHandle, at: Vec3) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -3856,6 +3913,9 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         144 => call_player_entity(mut host, mut mem, ctx, args),
         145 => call_player_abilities(mut host, mut mem, ctx, args),
         146 => call_player_set_abilities(mut host, mem, ctx, args),
+        147 => call_mob_navigate(mut host, mem, ctx, args),
+        148 => call_mob_stop(mut host, ctx, args),
+        149 => call_mob_look_at(mut host, mem, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -5811,4 +5871,39 @@ fn call_player_set_abilities(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxToke
     let abilities_bytes = mem.read(args[1], args[2]) else return STATUS_BAD_ARGUMENT
     let abilities = Abilities.decode(abilities_bytes) else return STATUS_BAD_LAYOUT
     return host.player_set_abilities(ctx, player, abilities)
+}
+
+fn call_mob_navigate(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let entity = AbiHandle { raw: args[0] }
+    if not entity.is(HANDLE_ENTITY) {
+        return STATUS_BAD_HANDLE
+    }
+    if args[2] != u64(VEC3_SIZE) {
+        return STATUS_BAD_LAYOUT
+    }
+    let to_bytes = mem.read(args[1], args[2]) else return STATUS_BAD_ARGUMENT
+    let to = Vec3.decode(to_bytes) else return STATUS_BAD_LAYOUT
+    let speed = f64.from_bits(args[3])
+    return host.mob_navigate(ctx, entity, to, speed)
+}
+
+fn call_mob_stop(host: mut dyn HostV1, ctx: CtxToken, args: List<u64>) -> i32 {
+    let entity = AbiHandle { raw: args[0] }
+    if not entity.is(HANDLE_ENTITY) {
+        return STATUS_BAD_HANDLE
+    }
+    return host.mob_stop(ctx, entity)
+}
+
+fn call_mob_look_at(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let entity = AbiHandle { raw: args[0] }
+    if not entity.is(HANDLE_ENTITY) {
+        return STATUS_BAD_HANDLE
+    }
+    if args[2] != u64(VEC3_SIZE) {
+        return STATUS_BAD_LAYOUT
+    }
+    let at_bytes = mem.read(args[1], args[2]) else return STATUS_BAD_ARGUMENT
+    let at = Vec3.decode(at_bytes) else return STATUS_BAD_LAYOUT
+    return host.mob_look_at(ctx, entity, at)
 }
