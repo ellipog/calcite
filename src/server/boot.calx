@@ -19,7 +19,7 @@ import chat.language.{Language}
 import json.tree.{parse}
 import pack.pin.{data_sha256}
 import pack.repository.{Found, Source, is_vanilla_fingerprint, vanilla_default_fingerprint}
-import pack.resources.{KnownPack}
+import pack.resources.{KnownPack, Resources}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag}
@@ -29,8 +29,8 @@ import std.build.{build_id}
 import std.c.{CLibrary}
 import std.crypto.{random_bytes}
 import std.env.{os}
-import std.fs.{exists, make_dir_all, open_read, read, remove_file, rename, write}
-import std.path.{parent_dir}
+import std.fs.{Kind, exists, kind, list as list_dir, make_dir_all, open_read, read, remove_file, rename, write}
+import std.path.{file_name, join, parent_dir}
 import std.zlib.{crc32_range}
 import storage.level.{DataPacks, VANILLA_FEATURES}
 
@@ -148,9 +148,9 @@ pub fn load_boot(path: String, key: String) -> Boot? {
     }
 }
 
-// Current process ID via libc/kernel32 so concurrent servers in one directory never share a
-// `.part` staging filename (`std.process` has no `pid()` yet).
-fn boot_pid() -> u64 {
+/// Current process ID via libc/kernel32 so concurrent servers in one directory never share a
+/// `.part` staging filename (`std.process` has no `pid()` yet).
+pub fn boot_pid() -> u64 {
     let windows = os() == "windows"
     let name = if windows { "kernel32.dll" } else if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" }
     let symbol = String(if windows { "GetCurrentProcessId" } else { "getpid" })
@@ -165,6 +165,148 @@ fn boot_pid() -> u64 {
     }
     unsafe { library.close() }
     return pid
+}
+
+// Whether `pid` is currently a live process. Returns `true` conservatively on any error so we
+// never delete a staging file that might belong to a running server.
+fn pid_is_alive(pid: u64) -> bool {
+    if pid == 0 {
+        return true
+    }
+    if pid == boot_pid() {
+        return true
+    }
+    if pid > u64(0x7FFFFFFFu32) {
+        return false
+    }
+    if os() == "windows" {
+        let library = match unsafe { CLibrary.open(String("kernel32.dll")) } {
+            ok(l) => l,
+            err(_) => return true,
+        }
+        var alive = true
+        if library.has(String("OpenProcess")) and library.has(String("GetLastError")) and library.has(String("GetExitCodeProcess")) and library.has(String("CloseHandle")) {
+            let open_proc = unsafe { library.symbol(String("OpenProcess")).to_fn<extern "C" fn(u32, i32, u32) -> usize>() }
+            let get_last_err = unsafe { library.symbol(String("GetLastError")).to_fn<extern "C" fn() -> u32>() }
+            let get_exit_code = unsafe { library.symbol(String("GetExitCodeProcess")).to_fn<extern "C" fn(usize, *u32) -> i32>() }
+            let close_handle = unsafe { library.symbol(String("CloseHandle")).to_fn<extern "C" fn(usize) -> i32>() }
+            // PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            let handle = unsafe { open_proc(0x1000u32, 0, u32.wrap(pid)) }
+            if handle == 0 {
+                // ERROR_INVALID_PARAMETER (87) means no process with that PID exists.
+                if unsafe { get_last_err() } == 87u32 {
+                    alive = false
+                }
+            } else {
+                var code: List<u32> = [0u32]
+                let ok_code = unsafe { get_exit_code(handle, code.as_mut_ptr()) }
+                _ = unsafe { close_handle(handle) }
+                // STILL_ACTIVE = 259
+                if ok_code != 0 and code[0] != 259u32 {
+                    alive = false
+                }
+            }
+        }
+        unsafe { library.close() }
+        return alive
+    }
+    let lib_name = if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" }
+    let err_sym = String(if os() == "macos" { "__error" } else { "__errno_location" })
+    let library = match unsafe { CLibrary.open(String(lib_name)) } {
+        ok(l) => l,
+        err(_) => return true,
+    }
+    var alive = true
+    if library.has(String("kill")) and library.has(err_sym.copy()) {
+        let kill_fn = unsafe { library.symbol(String("kill")).to_fn<extern "C" fn(i32, i32) -> i32>() }
+        let err_fn = unsafe { library.symbol(err_sym).to_fn<extern "C" fn() -> *const i32>() }
+        let rc = unsafe { kill_fn(i32.wrap(pid), 0) }
+        if rc != 0 {
+            let err_num = unsafe {
+                let err_ptr = err_fn()
+                if err_ptr.is_null() { 0 } else { err_ptr.read() }
+            }
+            // ESRCH (3 on Linux and macOS) means no such process; EPERM means it is alive.
+            if err_num == 3 {
+                alive = false
+            }
+        }
+    }
+    unsafe { library.close() }
+    return alive
+}
+
+// Parses `<base>.<pid>.<16-hex>.part` and returns `<pid>` when `name` strictly matches this
+// cache's own staging filename pattern.
+fn parse_part_pid(name: String, base: String) -> u64? {
+    let prefix = "{base}."
+    if not name.starts_with(prefix) or not name.ends_with(".part") {
+        return none
+    }
+    if name.len() <= prefix.len() + 5 {
+        return none
+    }
+    let middle = name[prefix.len()..name.len() - 5]
+    let dot = middle.find(".") else return none
+    let pid_part = middle[..dot]
+    let rand_part = middle[dot + 1..]
+    if pid_part.is_empty() or rand_part.len() != 16 {
+        return none
+    }
+    var pid: u64 = 0
+    for i in 0..pid_part.len() {
+        let b = pid_part.byte_at(i)
+        if b < 48 or b > 57 {
+            return none
+        }
+        if pid > 1844674407370955161u64 {
+            return none
+        }
+        pid = pid * 10u64 + u64(b - 48)
+    }
+    if pid == 0 {
+        return none
+    }
+    for i in 0..rand_part.len() {
+        let b = rand_part.byte_at(i)
+        let ok_hex = (b >= 48 and b <= 57) or (b >= 97 and b <= 102)
+        if not ok_hex {
+            return none
+        }
+    }
+    return some(pid)
+}
+
+/// Removes stale `<cache>.<pid>.<16-hex>.part` staging files left behind in `path`'s directory by
+/// dead processes, leaving live servers' staging files and all unrelated files untouched.
+pub fn cleanup_stale_boot_parts(path: String) -> usize {
+    let base = file_name(path) else return 0
+    let dir = match parent_dir(path) {
+        some(p) => if p.is_empty() { String(".") } else { p },
+        none => String("."),
+    }
+    let entries = match list_dir(dir.copy()) {
+        ok(e) => e,
+        err(_) => return 0,
+    }
+    var removed: usize = 0
+    for name in entries {
+        let pid = parse_part_pid(name.copy(), base.copy()) else continue
+        if pid_is_alive(pid) {
+            continue
+        }
+        let full = join(dir.copy(), name)
+        match kind(full.copy()) {
+            ok(some(Kind.File)) => {
+                match remove_file(full) {
+                    ok => removed += 1,
+                    err(_) => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return removed
 }
 
 fn hex_bytes(bytes: List<u8>) -> String {
@@ -241,10 +383,23 @@ pub fn boot_matches_vanilla_default(boot: Boot) -> bool {
 }
 
 /// Saves `boot` to `path` under the key of `discovered_fingerprint` (computed from the exact bytes
-/// discovery read). Refuses when no discovery fingerprint was captured, when a pre-check
-/// `before_key` was taken and no longer matches `discovered_fingerprint`, or when a canonical
-/// vanilla fingerprint would publish a non-vanilla `Boot`.
-pub fn publish_boot(path: String, before_key: String?, discovered_fingerprint: String?, boot: Boot) -> bool ! String {
+/// discovery read), gated directly on `resources.snapshot_ok` so callers cannot omit or duplicate
+/// the snapshot integrity check.
+pub fn publish_boot_for(path: String, before_key: String?, discovered_fingerprint: String?, resources: Resources, boot: Boot) -> bool ! String {
+    if not resources.snapshot_ok {
+        return false
+    }
+    return try publish_boot(path, before_key, discovered_fingerprint, true, boot)
+}
+
+/// Saves `boot` to `path` under the key of `discovered_fingerprint` (computed from the exact bytes
+/// discovery read). Refuses when `snapshot_ok` is false, when no discovery fingerprint was
+/// captured, when a pre-check `before_key` was taken and no longer matches `discovered_fingerprint`,
+/// or when a canonical vanilla fingerprint would publish a non-vanilla `Boot`.
+pub fn publish_boot(path: String, before_key: String?, discovered_fingerprint: String?, snapshot_ok: bool, boot: Boot) -> bool ! String {
+    if not snapshot_ok {
+        return false
+    }
     let fp = discovered_fingerprint else return false
     let actual_key = cache_key(fp.copy())
     if let bk = before_key {

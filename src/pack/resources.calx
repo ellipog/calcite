@@ -19,7 +19,7 @@ import std.zip.{Zip}
 import protocol.codegen.{wire}
 import resources.identifier.{Identifier, valid_namespace, valid_path}
 import server.log.{Entry}
-import std.fs.{FsError, Kind, is_dir, is_file, kind, read as read_path, read_link, separator}
+import std.fs.{FsError, Kind, is_dir, is_file, kind, read as read_path, read_link}
 import storage.symlinks.{listed, resolve}
 import storage.world.{exception}
 
@@ -34,6 +34,18 @@ pub struct KnownPack {
 
 // How deep a folder pack is walked, past which a junction leading back up stops it.
 const DEEPEST: usize = 256
+
+/// One captured directory entry from boot discovery so folder packs open from the exact hashed
+/// tree without re-walking disk and share pre-read file bytes via `Shared`.
+pub struct SnapshotEntry {
+    pub name: String
+    pub path: String
+    pub is_dir: bool
+    /// Captured bytes for files that feed `Boot` (`pack.mcmeta` and `.json` under `data/`).
+    pub bytes: Shared<List<u8>>? = none
+    /// Children in Java listing order when `is_dir` is true.
+    pub children: List<SnapshotEntry> = List<SnapshotEntry>()
+}
 
 /// A data pack.
 pub struct Pack {
@@ -66,9 +78,9 @@ pub struct Pack {
     // A folder's folders that couldn't be listed as it was opened, a layer at a time from the top
     // (CAL-1195).
     unlistable: List<Unlistable> = List<Unlistable>()
-    // Pre-read file bytes captured while fingerprinting during boot discovery, keyed by resolved
-    // path, so `Resources.read` uses the exact bytes that were hashed without re-reading disk.
-    preloaded: Map<String, List<u8>> = Map<String, List<u8>>()
+    // Shared pre-read bytes captured during boot discovery, parallel to `paths` (`none` for files
+    // not preloaded). Cleared via `Resources.drop_preloaded` once boot loading finishes.
+    preloaded: List<Shared<List<u8>>?> = List<Shared<List<u8>>?>()
 }
 
 struct PackFile {
@@ -247,78 +259,133 @@ impl Pack {
     /// them (D190). One found through a link is marked so, for a listing to take it only where
     /// the link is on the way to the directory listed, as `Files.find` starts there (CAL-958).
     pub fn folder(id: own String, roots: List<String>, filter: own List<Block>?, filter_lines: own List<Entry>) -> Pack {
-        var unused = true
-        return folder_impl(id, roots, filter, filter_lines, Map<String, List<u8>>(), false, mut unused)
+        var g = Gathered.new()
+        var data_roots = List<String>()
+        for layer in 0..roots.len() {
+            let data = resolve(roots[layer], String("data"))
+            data_roots.push(data.copy())
+            for namespace in namespaces_in(data, mut g.lines) {
+                g.namespaces.insert(namespace.copy())
+                var found = List<Found>()
+                var unlisted = List<Unlisted>()
+                walk(resolve(data, namespace), String(), 0, mut found, mut unlisted)
+                for u in unlisted {
+                    g.unlistable.push(Unlistable { layer: layer, namespace: namespace.copy(), relative: u.relative.copy(), error: u.error, link: u.link.copy() })
+                }
+                for f in found {
+                    let at = g.paths.len()
+                    g.add(namespace, f.relative, layer, at, f.link.copy())
+                    g.paths.push(f.path.copy())
+                }
+            }
+        }
+        var namespaces = List<String>()
+        for n in g.namespaces {
+            namespaces.push(n.copy())
+        }
+        let unlistable = g.unlistable.copy()
+        var pack = finish(id, none, none, false, g, namespaces, filter, filter_lines)
+        pack.data_roots = data_roots
+        pack.unlistable = unlistable
+        return pack
     }
 
-    /// Like `folder`, reusing file bytes captured during boot discovery and clearing `snapshot_ok`
-    /// if any `.json` file under a valid namespace appeared or disappeared since the snapshot.
-    pub fn folder_preloaded(id: own String, roots: List<String>, filter: own List<Block>?, filter_lines: own List<Entry>, preloaded: Map<String, List<u8>>, snapshot_ok: mut bool) -> Pack {
-        return folder_impl(id, roots, filter, filter_lines, preloaded, true, mut snapshot_ok)
+    /// Builds a folder pack strictly from the `SnapshotEntry` tree captured during boot discovery,
+    /// with zero second-pass filesystem walks. `overlays` are the pack's overlay folder names in
+    /// `pack.mcmeta` order (bottom to top; this reverses them so the top overlay is layer 0).
+    /// Sets `snapshot_ok = false` if any overlay escapes the captured root or any `.json` file
+    /// under `data/` lacks captured bytes.
+    pub fn folder_from_snapshot(id: own String, root: String, overlays: List<String>, snapshot: SnapshotEntry, filter: own List<Block>?, filter_lines: own List<Entry>, snapshot_ok: mut bool) -> Pack {
+        var g = Gathered.new()
+        var data_roots = List<String>()
+        var pack_preloaded = List<Shared<List<u8>>?>()
+        // Layers from top overlay down to the base pack root, matching `Repository.open`.
+        var layer_names = List<String>()
+        var k = overlays.len()
+        while k > 0 {
+            k -= 1
+            layer_names.push(overlays[k].copy())
+        }
+        layer_names.push(String())
+        for layer in 0..layer_names.len() {
+            let ov = layer_names[layer].copy()
+            let layer_root = if ov.is_empty() { root.copy() } else { resolve(root, ov) }
+            let data_path = resolve(layer_root, String("data"))
+            data_roots.push(data_path)
+            let layer_node_opt: SnapshotEntry? = if ov.is_empty() {
+                some(snapshot.copy())
+            } else if ov == "." {
+                some(snapshot.copy())
+            } else if ov == ".." or ov.find("/") != none or ov.find("\\") != none {
+                snapshot_ok = false
+                none
+            } else {
+                find_child_dir(snapshot, ov)
+            }
+            let layer_node = layer_node_opt else continue
+            let data_node = find_child_dir(layer_node, String("data")) else continue
+            for ns_entry in data_node.children {
+                if not ns_entry.is_dir {
+                    g.lines.push(Entry.warn("Non-directory entry {ns_entry.path} found in namespace directory, rejecting"))
+                    continue
+                }
+                if not valid_namespace(ns_entry.name) {
+                    g.lines.push(Entry.warn("Non [a-z0-9_.-] character in namespace {ns_entry.name} in pack directory {data_node.path}, ignoring"))
+                    continue
+                }
+                let namespace = ns_entry.name.copy()
+                g.namespaces.insert(namespace.copy())
+                var found = List<SnapFound>()
+                walk_snapshot(ns_entry, String(), 0, mut found)
+                for f in found {
+                    let at = g.paths.len()
+                    g.add(namespace, f.relative, layer, at, none)
+                    g.paths.push(f.path.copy())
+                    if f.relative.ends_with(".json") and f.bytes == none {
+                        snapshot_ok = false
+                    }
+                    pack_preloaded.push(f.bytes.copy())
+                }
+            }
+        }
+        var namespaces = List<String>()
+        for n in g.namespaces {
+            namespaces.push(n.copy())
+        }
+        var pack = finish(id, none, none, false, g, namespaces, filter, filter_lines)
+        pack.data_roots = data_roots
+        pack.preloaded = pack_preloaded
+        return pack
     }
 }
 
-fn folder_impl(id: own String, roots: List<String>, filter: own List<Block>?, filter_lines: own List<Entry>, preloaded: Map<String, List<u8>>, check_snapshot: bool, snapshot_ok: mut bool) -> Pack {
-    var g = Gathered.new()
-    var data_roots = List<String>()
-    var pack_preloaded = Map<String, List<u8>>()
-    var ns_prefixes = List<String>()
-    let sep = separator()
-    for layer in 0..roots.len() {
-        let data = resolve(roots[layer], String("data"))
-        data_roots.push(data.copy())
-        for namespace in namespaces_in(data, mut g.lines) {
-            g.namespaces.insert(namespace.copy())
-            let ns_dir = resolve(data, namespace)
-            if check_snapshot {
-                ns_prefixes.push("{ns_dir}{sep}")
-            }
-            var found = List<Found>()
-            var unlisted = List<Unlisted>()
-            walk(ns_dir, String(), 0, mut found, mut unlisted)
-            for u in unlisted {
-                g.unlistable.push(Unlistable { layer: layer, namespace: namespace.copy(), relative: u.relative.copy(), error: u.error, link: u.link.copy() })
-            }
-            for f in found {
-                let at = g.paths.len()
-                g.add(namespace, f.relative, layer, at, f.link.copy())
-                g.paths.push(f.path.copy())
-                if check_snapshot and f.relative.ends_with(".json") and not f.relative.ends_with(".mcmeta") {
-                    if let bytes = preloaded.find(f.path) {
-                        pack_preloaded.insert(f.path.copy(), bytes.copy())
-                    } else {
-                        snapshot_ok = false
-                    }
-                }
-            }
+struct SnapFound {
+    relative: String
+    path: String
+    bytes: Shared<List<u8>>?
+}
+
+fn find_child_dir(node: SnapshotEntry, name: String) -> SnapshotEntry? {
+    for c in node.children {
+        if c.name == name {
+            return if c.is_dir { some(c.copy()) } else { none }
         }
     }
-    if check_snapshot and snapshot_ok and not ns_prefixes.is_empty() {
-        for (k, _) in preloaded {
-            if not k.ends_with(".json") or k.ends_with(".mcmeta") or pack_preloaded.contains(k) {
-                continue
-            }
-            for pref in ns_prefixes {
-                if k.starts_with(pref) {
-                    snapshot_ok = false
-                    break
-                }
-            }
-            if not snapshot_ok {
-                break
-            }
+    return none
+}
+
+fn walk_snapshot(node: SnapshotEntry, relative: String, depth: usize, found: mut List<SnapFound>) {
+    if depth > DEEPEST {
+        return
+    }
+    for child in node.children {
+        let below = if relative.is_empty() { child.name.copy() } else { "{relative}/{child.name}" }
+        if child.is_dir {
+            walk_snapshot(child, below, depth + 1, mut found)
+        } else {
+            found.push(SnapFound { relative: below, path: child.path.copy(), bytes: child.bytes.copy() })
         }
     }
-    var namespaces = List<String>()
-    for n in g.namespaces {
-        namespaces.push(n.copy())
-    }
-    let unlistable = g.unlistable.copy()
-    var pack = finish(id, none, none, false, g, namespaces, filter, filter_lines)
-    pack.data_roots = data_roots
-    pack.unlistable = unlistable
-    pack.preloaded = pack_preloaded
-    return pack
 }
 
 // The pack, with each identifier's file from its top layer, sorted.
@@ -899,15 +966,56 @@ impl Resources {
         return data
     }
 
+    /// Drops all preloaded boot-discovery file byte buffers held by folder packs so snapshot
+    /// memory is released as soon as boot loading finishes.
+    pub fn drop_preloaded(mut self) {
+        for i in 0..self.packs.len() {
+            self.packs[i].preloaded.clear()
+        }
+    }
+
+    /// Number of preloaded folder-pack file buffers currently retained across all packs.
+    pub fn preloaded_count(self) -> usize {
+        var n: usize = 0
+        for p in self.packs {
+            for slot in p.preloaded {
+                if slot != none {
+                    n += 1
+                }
+            }
+        }
+        return n
+    }
+
+    /// What the file holds as a shared buffer (zero-copy when served from the boot snapshot), or
+    /// why it can't be read.
+    pub fn read_shared(self, r: Resource) -> Shared<List<u8>> ! String {
+        if let a = self.packs[r.pack].archive {
+            return Shared(try self.archives[a].read(r.file))
+        }
+        if r.file < self.packs[r.pack].preloaded.len() {
+            if let bytes = self.packs[r.pack].preloaded[r.file] {
+                return bytes.copy()
+            }
+        }
+        let path = self.packs[r.pack].paths[r.file].copy()
+        return match read_path(path) {
+            ok(b) => Shared(b),
+            err(e) => fail exception(e, path),
+        }
+    }
+
     /// What the file holds, or why it can't be read.
     pub fn read(self, r: Resource) -> List<u8> ! String {
         if let a = self.packs[r.pack].archive {
             return try self.archives[a].read(r.file)
         }
-        let path = self.packs[r.pack].paths[r.file].copy()
-        if let bytes = self.packs[r.pack].preloaded.find(path) {
-            return bytes.copy()
+        if r.file < self.packs[r.pack].preloaded.len() {
+            if let bytes = self.packs[r.pack].preloaded[r.file] {
+                return bytes.value.copy()
+            }
         }
+        let path = self.packs[r.pack].paths[r.file].copy()
         return match read_path(path) {
             ok(b) => b,
             err(e) => fail exception(e, path),

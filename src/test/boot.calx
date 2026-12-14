@@ -6,12 +6,12 @@ import chat.chat_type.{Decoration, Parameter}
 import chat.component.{Component}
 import chat.language.{Language}
 import pack.pin.{data_sha256}
-import pack.repository.{PluginPack, Setup, discover_for_boot, ensure_datapacks, fingerprint, pack_list}
-import pack.resources.{KnownPack}
+import pack.repository.{PluginCapture, PluginPack, Setup, capture_world_dir, discover_for_boot, discover_from_capture, ensure_datapacks, fingerprint, finish_full_fingerprint_capture, pack_list}
+import pack.resources.{KnownPack, Pack, Resources, SnapshotEntry}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag}
 import resources.identifier.{Identifier}
-import server.boot.{Boot, boot_matches_vanilla_default, boot_temp_path, cache_key, cache_key_with, decode, encode, load_boot, peek_boot_key, publish_boot, save_boot}
+import server.boot.{Boot, boot_matches_vanilla_default, boot_pid, boot_temp_path, cache_key, cache_key_with, cleanup_stale_boot_parts, decode, encode, load_boot, peek_boot_key, publish_boot, publish_boot_for, save_boot}
 import server.log.{Entry, Level, Look}
 import std.build.{build_id}
 import std.env.{os}
@@ -190,8 +190,9 @@ fn mini_vanilla() -> Zip {
 }
 
 // Builds a real Boot from actual `discover_for_boot`, selection, and open on `setup`, returning
-// the Boot alongside its discovery-captured fingerprint.
-fn real_boot_for(setup: Setup) -> (Boot, String?) {
+// the Boot alongside its discovery-captured fingerprint and `resources.snapshot_ok` so callers
+// exercise the real `publish_boot` gate directly.
+fn real_boot_for(setup: Setup) -> (Boot, String?, bool) {
     var allow = AllowList.nothing()
     var logs = List<Entry>()
     let repo = discover_for_boot(mini_vanilla(), setup, mut allow, mut logs)
@@ -199,7 +200,9 @@ fn real_boot_for(setup: Setup) -> (Boot, String?) {
     let found_packs = repo.packs.copy()
     let selection = repo.select(setup, mut logs)
     let available = pack_list(repo.packs)
-    let resources = repo.open(selection, mut logs)
+    var resources = repo.open(selection, mut logs)
+    let snapshot_ok = resources.snapshot_ok
+    resources.drop_preloaded()
     var lang = Language.empty()
     lang.add("gui.done", "Done")
     let boot = Boot {
@@ -213,7 +216,7 @@ fn real_boot_for(setup: Setup) -> (Boot, String?) {
         available: available,
         found_packs: found_packs,
     }
-    return (boot, if resources.snapshot_ok { fp } else { none })
+    return (boot, fp, snapshot_ok)
 }
 
 fn new_world_cache_and_invalidation() {
@@ -234,13 +237,14 @@ fn new_world_cache_and_invalidation() {
         config: DataPacks { enabled: ["vanilla"], disabled: ["minecart_improvements", "redstone_experiments", "trade_rebalance"] },
         features: VANILLA_FEATURES,
     }
-    let (boot, saved_discovered_fp) = real_boot_for(saved_setup)
+    let (boot, saved_discovered_fp, saved_snap_ok) = real_boot_for(saved_setup)
+    check("{saved_snap_ok}", "true")
     check("{boot_matches_vanilla_default(boot)}", "true")
     let want_shown = show(boot)
     let saved_fp = fingerprint(saved_setup)!
     check(saved_discovered_fp!, saved_fp.copy())
     let saved_key = cache_key(saved_fp.copy())
-    check("{publish_boot(cache_file.copy(), some(saved_key.copy()), some(saved_fp.copy()), boot)!}", "true")
+    check("{publish_boot(cache_file.copy(), some(saved_key.copy()), some(saved_fp.copy()), saved_snap_ok, boot)!}", "true")
     check(peek_boot_key(cache_file.copy())!, saved_key.copy())
 
     // A brand-new world with no world/datapacks directory yet hits the saved boot cache.
@@ -283,19 +287,19 @@ fn new_world_cache_and_invalidation() {
     let race_pack = "{race_dp}{sep}raced"
     make_dir_all("{race_pack}{sep}data{sep}raced{sep}recipe")!
     write("{race_pack}{sep}pack.mcmeta", #"{"pack":{"description":"raced","min_format":129,"max_format":129}}"#.to_bytes())!
-    let (raced_boot, raced_fp) = real_boot_for(race_setup)
+    let (raced_boot, raced_fp, raced_snap_ok) = real_boot_for(race_setup)
     check("{boot_matches_vanilla_default(raced_boot)}", "false")
     let race_cache = "{root}{sep}race_cache{sep}boot.bin"
-    check("{publish_boot(race_cache.copy(), some(race_before_key.copy()), raced_fp.copy(), raced_boot)!}", "false")
+    check("{publish_boot(race_cache.copy(), some(race_before_key.copy()), raced_fp.copy(), raced_snap_ok, raced_boot)!}", "false")
     check("{exists(race_cache.copy())}", "false")
     // Vanilla ABA race: even if the raced pack is removed before save, a non-vanilla Boot cannot
     // publish under the canonical vanilla key.
     remove_dir_all(race_pack)!
-    check("{publish_boot(race_cache.copy(), some(race_before_key.copy()), some(saved_fp.copy()), raced_boot)!}", "false")
+    check("{publish_boot(race_cache.copy(), some(race_before_key.copy()), some(saved_fp.copy()), true, raced_boot)!}", "false")
     check("{exists(race_cache.copy())}", "false")
     // Once clean, a genuine vanilla Boot publishes and another empty world hits it.
-    let (clean_boot, clean_fp) = real_boot_for(race_setup)
-    check("{publish_boot(race_cache.copy(), some(race_before_key.copy()), clean_fp, clean_boot)!}", "true")
+    let (clean_boot, clean_fp, clean_snap_ok) = real_boot_for(race_setup)
+    check("{publish_boot(race_cache.copy(), some(race_before_key.copy()), clean_fp, clean_snap_ok, clean_boot)!}", "true")
     let fresh_other = Setup {
         datapacks: "{root}{sep}other_empty{sep}datapacks",
         make: true,
@@ -342,14 +346,14 @@ fn new_world_cache_and_invalidation() {
     let aba_sel = aba_repo.select(aba_setup, mut aba_logs)
     let aba_found = aba_repo.packs.copy()
     let aba_avail = pack_list(aba_repo.packs)
-    let aba_res = aba_repo.open(aba_sel, mut aba_logs)
+    var aba_res = aba_repo.open(aba_sel, mut aba_logs)
     check("{aba_res.snapshot_ok}", "true")
     let aba_listed = aba_res.list(String("recipe"), String(".json"), mut aba_logs)!
     var saw_b = false
     for item in aba_listed {
         if item.id.namespace == "custom" {
-            let raw = aba_res.read(item)!
-            check("{raw == aba_b.to_bytes()}", "true")
+            let raw = aba_res.read_shared(item)!
+            check("{raw.value == aba_b.to_bytes()}", "true")
             saw_b = true
         }
     }
@@ -369,28 +373,303 @@ fn new_world_cache_and_invalidation() {
     }
     let aba_cache = "{root}{sep}aba_cache{sep}boot.bin"
     // With pre-check key A, publish refuses because discovered bytes were B.
-    check("{publish_boot(aba_cache.copy(), some(aba_key_a.copy()), some(aba_fp_b.copy()), aba_boot_b)!}", "false")
+    check("{publish_boot(aba_cache.copy(), some(aba_key_a.copy()), some(aba_fp_b.copy()), aba_res.snapshot_ok, aba_boot_b)!}", "false")
     check("{exists(aba_cache.copy())}", "false")
     // On a cold start (before_key = none), publish stores Boot(B) under B's key, never A's key.
-    check("{publish_boot(aba_cache.copy(), none, some(aba_fp_b.copy()), aba_boot_b)!}", "true")
+    check("{publish_boot(aba_cache.copy(), none, some(aba_fp_b.copy()), aba_res.snapshot_ok, aba_boot_b)!}", "true")
     check("{load_boot(aba_cache.copy(), aba_key_a.copy()) == none}", "true")
     check("{load_boot(aba_cache.copy(), aba_key_b.copy()) != none}", "true")
+    aba_res.drop_preloaded()
 
-    // Mid-open directory mutation (file added or removed between discover_for_boot and open)
-    // invalidates `resources.snapshot_ok` so the racy boot is not cached.
-    var mut_allow = AllowList.nothing()
-    var mut_logs = List<Entry>()
-    let mut_repo_add = discover_for_boot(mini_vanilla(), aba_setup, mut mut_allow, mut mut_logs)
-    let mut_sel_add = mut_repo_add.select(aba_setup, mut mut_logs)
-    let extra_json = "{aba_recipe_dir}{sep}extra.json"
-    write(extra_json.copy(), aba_b.to_bytes())!
-    let mut_res_add = mut_repo_add.open(mut_sel_add, mut mut_logs)
-    check("{mut_res_add.snapshot_ok}", "false")
-    let mut_repo_del = discover_for_boot(mini_vanilla(), aba_setup, mut mut_allow, mut mut_logs)
-    let mut_sel_del = mut_repo_del.select(aba_setup, mut mut_logs)
-    remove_file(extra_json)!
-    let mut_res_del = mut_repo_del.open(mut_sel_del, mut mut_logs)
-    check("{mut_res_del.snapshot_ok}", "false")
+    // Item 1: Snapshot-driven folder opening. Removing a whole namespace (or all namespaces) or
+    // adding a new file between `discover_for_boot` and `open` never alters the opened view:
+    // `Pack.folder_from_snapshot` builds strictly from the captured tree so Boot always matches
+    // the hashed key.
+    let ns_dp = "{root}{sep}ns_world{sep}datapacks"
+    let ns_keep_dir = "{ns_dp}{sep}ns_pack{sep}data{sep}keep{sep}recipe"
+    let ns_gone_dir = "{ns_dp}{sep}ns_pack{sep}data{sep}gone{sep}recipe"
+    make_dir_all(ns_keep_dir)!
+    make_dir_all(ns_gone_dir)!
+    write("{ns_dp}{sep}ns_pack{sep}pack.mcmeta", #"{"pack":{"description":"ns","min_format":129,"max_format":129}}"#.to_bytes())!
+    write("{ns_keep_dir}{sep}a.json", aba_a.to_bytes())!
+    write("{ns_gone_dir}{sep}b.json", aba_b.to_bytes())!
+    let ns_setup = Setup {
+        datapacks: ns_dp.copy(),
+        make: true,
+        safe: false,
+        init: false,
+        config: DataPacks { enabled: ["vanilla", "file/ns_pack"], disabled: [] },
+        features: VANILLA_FEATURES,
+    }
+    var ns_allow = AllowList.nothing()
+    var ns_logs = List<Entry>()
+    let ns_repo = discover_for_boot(mini_vanilla(), ns_setup, mut ns_allow, mut ns_logs)
+    let ns_sel = ns_repo.select(ns_setup, mut ns_logs)
+    // Delete the entire `gone` namespace AND write an unhashed `extra.json` under `keep` on disk!
+    remove_dir_all("{ns_dp}{sep}ns_pack{sep}data{sep}gone")!
+    write("{ns_keep_dir}{sep}extra.json", aba_b.to_bytes())!
+    var ns_res = ns_repo.open(ns_sel, mut ns_logs)
+    check("{ns_res.snapshot_ok}", "true")
+    let ns_listed = ns_res.list(String("recipe"), String(".json"), mut ns_logs)!
+    var saw_keep_a = false
+    var saw_gone_b = false
+    var saw_extra = false
+    for item in ns_listed {
+        if item.id.namespace == "keep" and item.id.path == "recipe/a.json" {
+            check("{ns_res.read_shared(item)!.value == aba_a.to_bytes()}", "true")
+            saw_keep_a = true
+        }
+        if item.id.namespace == "gone" and item.id.path == "recipe/b.json" {
+            check("{ns_res.read_shared(item)!.value == aba_b.to_bytes()}", "true")
+            saw_gone_b = true
+        }
+        if item.id.path == "recipe/extra.json" {
+            saw_extra = true
+        }
+    }
+    check("{saw_keep_a}", "true")
+    check("{saw_gone_b}", "true")
+    check("{saw_extra}", "false")
+    ns_res.drop_preloaded()
+    // Also verify deleting ALL namespaces after discovery still serves the captured snapshot.
+    let ns_repo_all = discover_for_boot(mini_vanilla(), ns_setup, mut ns_allow, mut ns_logs)
+    let ns_sel_all = ns_repo_all.select(ns_setup, mut ns_logs)
+    remove_dir_all("{ns_dp}{sep}ns_pack{sep}data")!
+    let ns_res_all = ns_repo_all.open(ns_sel_all, mut ns_logs)
+    check("{ns_res_all.snapshot_ok}", "true")
+    let ns_listed_all = ns_res_all.list(String("recipe"), String(".json"), mut ns_logs)!
+    var saw_after_wipe = false
+    for item in ns_listed_all {
+        if item.id.namespace == "keep" and item.id.path == "recipe/a.json" {
+            saw_after_wipe = true
+        }
+    }
+    check("{saw_after_wipe}", "true")
+
+    // Item 2: Capture-mode discovery never re-checks disk for detection, metadata, ZIP bytes, or
+    // plugin packs. Any missing captured bytes clear `Repository.fingerprint` (no disk fallback).
+    // 2a: Folder pack and ZIP pack deleted mid-boot after capture stay detected and readable.
+    let cap_dp = "{root}{sep}cap_world{sep}datapacks"
+    let del_pack_dir = "{cap_dp}{sep}del_pack"
+    make_dir_all("{del_pack_dir}{sep}data{sep}del{sep}recipe")!
+    write("{del_pack_dir}{sep}pack.mcmeta", #"{"pack":{"description":"del","min_format":129,"max_format":129}}"#.to_bytes())!
+    write("{del_pack_dir}{sep}data{sep}del{sep}recipe{sep}r.json", aba_a.to_bytes())!
+    let del_zip = "{cap_dp}{sep}del.zip"
+    write(del_zip.copy(), make_zip([(String("pack.mcmeta"), String(#"{"pack":{"description":"delz","min_format":129,"max_format":129}}"#)), (String("data/delz/recipe/z.json"), String(aba_b))]))!
+    let cap_setup = Setup {
+        datapacks: cap_dp.copy(),
+        make: true,
+        safe: false,
+        init: false,
+        config: DataPacks { enabled: ["vanilla", "file/del_pack", "file/del.zip"], disabled: [] },
+        features: VANILLA_FEATURES,
+    }
+    let del_world_cap = capture_world_dir(cap_dp.copy(), true)
+    let (del_fp_opt, del_plug_caps) = finish_full_fingerprint_capture(cap_setup, del_world_cap.empty, del_world_cap.stamp_hex.copy(), true)
+    let del_fp = del_fp_opt!
+    // Delete BOTH packs from disk before building the repository from the capture!
+    remove_dir_all(del_pack_dir)!
+    remove_file(del_zip)!
+    var cap_logs = List<Entry>()
+    let del_repo = discover_from_capture(mini_vanilla(), cap_setup, del_world_cap, del_plug_caps, some(del_fp.copy()), mut cap_logs)
+    check(del_repo.fingerprint!, del_fp.copy())
+    var has_del_pack = false
+    var has_del_zip = false
+    for p in del_repo.packs {
+        if p.id == "file/del_pack" {
+            has_del_pack = true
+        }
+        if p.id == "file/del.zip" {
+            has_del_zip = true
+        }
+    }
+    check("{has_del_pack}", "true")
+    check("{has_del_zip}", "true")
+    let del_sel = del_repo.select(cap_setup, mut cap_logs)
+    let del_res = del_repo.open(del_sel, mut cap_logs)
+    check("{del_res.snapshot_ok}", "true")
+    var saw_del_folder = false
+    var saw_del_zip = false
+    for item in del_res.list(String("recipe"), String(".json"), mut cap_logs)! {
+        if item.id.namespace == "del" {
+            saw_del_folder = true
+        }
+        if item.id.namespace == "delz" {
+            saw_del_zip = true
+        }
+    }
+    check("{saw_del_folder}", "true")
+    check("{saw_del_zip}", "true")
+
+    // 2b: `pack.mcmeta` added mid-boot after capture is NOT loaded under the non-pack key.
+    let late_dp = "{root}{sep}late_world{sep}datapacks"
+    let late_dir = "{late_dp}{sep}late_pack"
+    make_dir_all("{late_dir}{sep}data{sep}late{sep}recipe")!
+    write("{late_dir}{sep}data{sep}late{sep}recipe{sep}x.json", aba_a.to_bytes())!
+    let late_setup = Setup {
+        datapacks: late_dp.copy(),
+        make: true,
+        safe: false,
+        init: false,
+        config: DataPacks { enabled: ["vanilla"], disabled: [] },
+        features: VANILLA_FEATURES,
+    }
+    let late_cap = capture_world_dir(late_dp.copy(), true)
+    let (late_fp_opt, late_plug_caps) = finish_full_fingerprint_capture(late_setup, late_cap.empty, late_cap.stamp_hex.copy(), true)
+    // Add pack.mcmeta on disk AFTER capture!
+    write("{late_dir}{sep}pack.mcmeta", #"{"pack":{"description":"late","min_format":129,"max_format":129}}"#.to_bytes())!
+    var late_logs = List<Entry>()
+    let late_repo = discover_from_capture(mini_vanilla(), late_setup, late_cap, late_plug_caps, late_fp_opt, mut late_logs)
+    var has_late_pack = false
+    for p in late_repo.packs {
+        if p.id == "file/late_pack" {
+            has_late_pack = true
+        }
+    }
+    check("{has_late_pack}", "false")
+
+    // 2c: Missing captured ZIP bytes never fall back to disk and clear `Repository.fingerprint`.
+    let fb_dp = "{root}{sep}fb_world{sep}datapacks"
+    make_dir_all(fb_dp)!
+    let fb_zip = "{fb_dp}{sep}fb.zip"
+    write(fb_zip.copy(), make_zip([(String("pack.mcmeta"), String(#"{"pack":{"description":"fb","min_format":129,"max_format":129}}"#))]))!
+    let fb_setup = Setup {
+        datapacks: fb_dp.copy(),
+        make: true,
+        safe: false,
+        init: false,
+        config: DataPacks { enabled: ["vanilla", "file/fb.zip"], disabled: [] },
+        features: VANILLA_FEATURES,
+    }
+    var fb_cap = capture_world_dir(fb_dp.copy(), true)
+    let (fb_fp_opt, fb_plug_caps) = finish_full_fingerprint_capture(fb_setup, fb_cap.empty, fb_cap.stamp_hex.copy(), true)
+    // Drop the captured zip bytes while `fb.zip` still exists on disk.
+    _ = fb_cap.zips.remove(fb_zip)
+    var fb_logs = List<Entry>()
+    let fb_repo = discover_from_capture(mini_vanilla(), fb_setup, fb_cap, fb_plug_caps, fb_fp_opt, mut fb_logs)
+    check("{fb_repo.fingerprint == none}", "true")
+
+    // 2d: Plugin pack mid-boot deletion uses captured view; missing plugin capture refuses fallback.
+    let p2_dp = "{root}{sep}p2_world{sep}datapacks"
+    make_dir_all(p2_dp)!
+    let p2_root = "{root}{sep}plugins{sep}p2"
+    make_dir_all("{p2_root}{sep}data{sep}p2{sep}recipe")!
+    write("{p2_root}{sep}pack.mcmeta", #"{"pack":{"description":"p2-cap","min_format":129,"max_format":129}}"#.to_bytes())!
+    write("{p2_root}{sep}data{sep}p2{sep}recipe{sep}p.json", aba_a.to_bytes())!
+    let p2_setup = Setup {
+        datapacks: p2_dp.copy(),
+        make: true,
+        safe: false,
+        init: false,
+        config: DataPacks { enabled: ["vanilla", "plugin/p2"], disabled: [] },
+        features: VANILLA_FEATURES,
+        plugins: [PluginPack { plugin: String("p2"), root: p2_root.copy() }],
+    }
+    let p2_wcap = capture_world_dir(p2_dp.copy(), true)
+    let (p2_fp_opt, p2_pcaps) = finish_full_fingerprint_capture(p2_setup, p2_wcap.empty, p2_wcap.stamp_hex.copy(), true)
+    let p2_fp = p2_fp_opt!
+    // Delete plugin data/ and overwrite pack.mcmeta on disk AFTER capture!
+    remove_dir_all("{p2_root}{sep}data")!
+    write("{p2_root}{sep}pack.mcmeta", #"{"pack":{"description":"p2-mutated","min_format":129,"max_format":129}}"#.to_bytes())!
+    var p2_logs = List<Entry>()
+    let p2_repo = discover_from_capture(mini_vanilla(), p2_setup, p2_wcap, p2_pcaps, some(p2_fp.copy()), mut p2_logs)
+    check(p2_repo.fingerprint!, p2_fp.copy())
+    var p2_desc_ok = false
+    for p in p2_repo.packs {
+        if p.id == "plugin/p2" {
+            p2_desc_ok = p.meta.description == Component.literal(String("p2-cap"))
+        }
+    }
+    check("{p2_desc_ok}", "true")
+    let p2_sel = p2_repo.select(p2_setup, mut p2_logs)
+    let p2_res = p2_repo.open(p2_sel, mut p2_logs)
+    check("{p2_res.snapshot_ok}", "true")
+    var saw_p2_json = false
+    for item in p2_res.list(String("recipe"), String(".json"), mut p2_logs)! {
+        if item.id.namespace == "p2" {
+            check("{p2_res.read_shared(item)!.value == aba_a.to_bytes()}", "true")
+            saw_p2_json = true
+        }
+    }
+    check("{saw_p2_json}", "true")
+    // Missing plugin capture (empty `plugin_caps` while `setup.plugins` has `p2`) clears fingerprint.
+    make_dir_all("{p2_root}{sep}data{sep}p2{sep}recipe")!
+    let p2_wcap2 = capture_world_dir(p2_dp.copy(), true)
+    let p2_empty_caps: List<PluginCapture> = []
+    var p2_logs2 = List<Entry>()
+    let p2_repo_fb = discover_from_capture(mini_vanilla(), p2_setup, p2_wcap2, p2_empty_caps, some(p2_fp.copy()), mut p2_logs2)
+    check("{p2_repo_fb.fingerprint == none}", "true")
+
+    // Items 4 & 5: Folder packs hash content only for Boot inputs (`pack.mcmeta` + `.json` under
+    // `data/`) and name+kind for all other files; preloaded snapshot holds only those Boot inputs
+    // and `drop_preloaded()` releases them.
+    let sel_dp = "{root}{sep}sel_world{sep}datapacks"
+    let sel_pack = "{sel_dp}{sep}selective"
+    make_dir_all("{sel_pack}{sep}data{sep}sel{sep}recipe")!
+    make_dir_all("{sel_pack}{sep}data{sep}sel{sep}structure")!
+    make_dir_all("{sel_pack}{sep}data{sep}sel{sep}function")!
+    make_dir_all("{sel_pack}{sep}assets{sep}sel{sep}models")!
+    write("{sel_pack}{sep}pack.mcmeta", #"{"pack":{"description":"sel","min_format":129,"max_format":129}}"#.to_bytes())!
+    write("{sel_pack}{sep}data{sep}sel{sep}recipe{sep}r.json", aba_a.to_bytes())!
+    let sel_nbt = "{sel_pack}{sep}data{sep}sel{sep}structure{sep}s.nbt"
+    let sel_fn = "{sel_pack}{sep}data{sep}sel{sep}function{sep}f.mcfunction"
+    let sel_asset = "{sel_pack}{sep}assets{sep}sel{sep}models{sep}m.json"
+    let sel_png = "{sel_pack}{sep}pack.png"
+    write(sel_nbt.copy(), "nbt-payload-v1".to_bytes())!
+    write(sel_fn.copy(), "say hello v1".to_bytes())!
+    write(sel_asset.copy(), #"{"model":"v1"}"#.to_bytes())!
+    write(sel_png.copy(), "png-v1".to_bytes())!
+    let sel_setup = Setup {
+        datapacks: sel_dp.copy(),
+        make: true,
+        safe: false,
+        init: false,
+        config: DataPacks { enabled: ["vanilla", "file/selective"], disabled: [] },
+        features: VANILLA_FEATURES,
+    }
+    let sel_fp_1 = fingerprint(sel_setup)!
+    // Editing non-Boot file contents keeps the fingerprint unchanged.
+    write(sel_nbt.copy(), "nbt-payload-v2-different-length".to_bytes())!
+    write(sel_fn.copy(), "say hello v2".to_bytes())!
+    write(sel_asset.copy(), #"{"model":"v2-changed"}"#.to_bytes())!
+    write(sel_png.copy(), "png-v2-changed".to_bytes())!
+    check(fingerprint(sel_setup)!, sel_fp_1.copy())
+    // Renaming a non-Boot file DOES invalidate the fingerprint (names + kinds are hashed).
+    let sel_nbt_renamed = "{sel_pack}{sep}data{sep}sel{sep}structure{sep}s2.nbt"
+    rename(sel_nbt.copy(), sel_nbt_renamed.copy())!
+    let sel_fp_renamed = fingerprint(sel_setup)!
+    check("{sel_fp_renamed != sel_fp_1}", "true")
+    rename(sel_nbt_renamed, sel_nbt.copy())!
+    check(fingerprint(sel_setup)!, sel_fp_1.copy())
+    // Item 5: Preloaded snapshot retains ONLY the 1 `data/**/*.json` file (not assets JSON, nbt,
+    // or mcfunction), and `drop_preloaded()` frees it.
+    var sel_allow = AllowList.nothing()
+    var sel_logs = List<Entry>()
+    let sel_repo = discover_for_boot(mini_vanilla(), sel_setup, mut sel_allow, mut sel_logs)
+    check(sel_repo.fingerprint!, sel_fp_1.copy())
+    let sel_choice = sel_repo.select(sel_setup, mut sel_logs)
+    var sel_res = sel_repo.open(sel_choice, mut sel_logs)
+    check("{sel_res.snapshot_ok}", "true")
+    check("{sel_res.preloaded_count()}", "1")
+    sel_res.drop_preloaded()
+    check("{sel_res.preloaded_count()}", "0")
+
+    // Item 7: Real `publish_boot_for` gate (called by `calcite.calx`) refuses to publish when
+    // `resources.snapshot_ok` is false.
+    let bad_snap_file = SnapshotEntry { name: String("bad.json"), path: String("/nonexistent/bad.json"), is_dir: false, bytes: none }
+    let bad_snap_dir = SnapshotEntry { name: String("recipe"), path: String("/nonexistent/recipe"), is_dir: true, bytes: none, children: [bad_snap_file] }
+    let bad_snap_ns = SnapshotEntry { name: String("custom"), path: String("/nonexistent/custom"), is_dir: true, bytes: none, children: [bad_snap_dir] }
+    let bad_snap_data = SnapshotEntry { name: String("data"), path: String("/nonexistent/data"), is_dir: true, bytes: none, children: [bad_snap_ns] }
+    let bad_snap_root = SnapshotEntry { name: String("bad"), path: String("/nonexistent"), is_dir: true, bytes: none, children: [bad_snap_data] }
+    var bad_snap_ok = true
+    let bad_pack = Pack.folder_from_snapshot(String("file/bad"), String("/nonexistent"), [], bad_snap_root, none, [], mut bad_snap_ok)
+    check("{bad_snap_ok}", "false")
+    var bad_res_logs = List<Entry>()
+    let bad_res = Resources.new([], [bad_pack], mut bad_res_logs).with_snapshot_ok(bad_snap_ok)
+    check("{bad_res.snapshot_ok}", "false")
+    let gated_cache = "{root}{sep}gated_cache{sep}boot.bin"
+    check("{publish_boot_for(gated_cache.copy(), none, some(sel_fp_1.copy()), bad_res, aba_boot_b)!}", "false")
+    check("{exists(gated_cache.copy())}", "false")
 
     // Different Calcite build refuses the cache.
     let other_build = cache_key_with(String("different-build-id"), data_sha256(), saved_fp.copy())
@@ -595,12 +874,14 @@ fn new_world_cache_and_invalidation() {
     // plugin packs too.
     let zip_check_path = "{new_dp}{sep}match.zip"
     write(zip_check_path.copy(), zip_v1.copy())!
-    let (_, zip_disc_fp) = real_boot_for(new_setup)
+    let (_, zip_disc_fp, zip_snap_ok) = real_boot_for(new_setup)
+    check("{zip_snap_ok}", "true")
     check(zip_disc_fp!, fingerprint(new_setup)!)
     remove_file(zip_check_path)!
     var plug_match_setup = new_setup.copy()
     plug_match_setup.plugins = [PluginPack { plugin: String("beta"), root: plugin_b.copy() }]
-    let (_, plug_disc_fp) = real_boot_for(plug_match_setup)
+    let (_, plug_disc_fp, plug_snap_ok) = real_boot_for(plug_match_setup)
+    check("{plug_snap_ok}", "true")
     check(plug_disc_fp!, fingerprint(plug_match_setup)!)
 
     // Symlink inside datapacks refuses caching altogether (`fingerprint == none`).
@@ -661,6 +942,33 @@ fn new_world_cache_and_invalidation() {
     let bad_file = "{root}{sep}nested{sep}cache{sep}corrupt.bin"
     write(bad_file.copy(), corrupted)!
     check("{load_boot(bad_file.copy(), saved_key.copy()) == none}", "true")
+
+    // Item 6: Stale `.part` cleanup removes only this cache's `<name>.<dead_pid>.<16-hex>.part`
+    // files and leaves live-PID staging files and unrelated files untouched.
+    let stale_dir = "{root}{sep}stale_cache"
+    make_dir_all(stale_dir)!
+    let stale_cache = "{stale_dir}{sep}boot.bin"
+    let live_pid = boot_pid()
+    check("{live_pid > 0}", "true")
+    let dead_pid: u64 = 2147483644u64
+    let live_part = "{stale_dir}{sep}boot.bin.{live_pid}.0123456789abcdef.part"
+    let dead_part = "{stale_dir}{sep}boot.bin.{dead_pid}.0123456789abcdef.part"
+    let other_part = "{stale_dir}{sep}other.bin.{dead_pid}.0123456789abcdef.part"
+    let bad_hex_part = "{stale_dir}{sep}boot.bin.{dead_pid}.0123456789abcdez.part"
+    let plain_part = "{stale_dir}{sep}boot.bin.part"
+    write(stale_cache.copy(), "cache".to_bytes())!
+    write(live_part.copy(), "live".to_bytes())!
+    write(dead_part.copy(), "dead".to_bytes())!
+    write(other_part.copy(), "other".to_bytes())!
+    write(bad_hex_part.copy(), "badhex".to_bytes())!
+    write(plain_part.copy(), "plain".to_bytes())!
+    check("{cleanup_stale_boot_parts(stale_cache.copy())}", "1")
+    check("{exists(dead_part)}", "false")
+    check("{exists(live_part)}", "true")
+    check("{exists(other_part)}", "true")
+    check("{exists(bad_hex_part)}", "true")
+    check("{exists(plain_part)}", "true")
+    check("{exists(stale_cache)}", "true")
 
     remove_dir_all(root)!
 }
