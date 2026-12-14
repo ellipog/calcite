@@ -65,6 +65,10 @@ impl IoLoopHarness {
         self.state.write(pos, none)
     }
 
+    fn put_ready_at(mut self, pos: ChunkPos, bytes: own List<u8>, now: u64) {
+        _ = self.state.writes.put(pos, some(bytes), now)
+    }
+
     fn send_gate(mut self) {
         self.to_asks.send(Ask.Gate)
     }
@@ -963,21 +967,17 @@ fn io_region_flush_reports_failed_keys() {
     let key_bad_b = chunk_key(p_bad_b.x, p_bad_b.z)
     let key_ok = chunk_key(p_ok.x, p_ok.z)
 
-    // Hold two ready chunks in blocked region (1,0), wait half the 1 s window, then hold one
-    // fresh ready chunk in healthy region (2,0) and finish crossing `WRITE_WAIT_NS` so only
-    // region (1,0) is overdue when `Ask.Peek` arrives.
-    h.send_write(p_bad_a, parked(p_bad_a, 5))
-    h.send_write(p_bad_b, parked(p_bad_b, 5))
-    check(h.step(), String("expected write p_bad_a"))
-    check(h.step(), String("expected write p_bad_b"))
-    unsafe { sleep(550000000) }
-    h.send_write(p_ok, parked(p_ok, 5))
-    check(h.step(), String("expected write p_ok"))
+    // Hold two ready chunks in blocked region (1,0) at timestamp 0 and one ready chunk in healthy
+    // region (2,0) stamped far in the future (`3600 * WRITE_WAIT_NS`) so a single wait past
+    // `WRITE_WAIT_NS` makes only region (1,0) overdue regardless of runner scheduling jitter.
+    h.put_ready_at(p_bad_a, parked(p_bad_a, 5), 0)
+    h.put_ready_at(p_bad_b, parked(p_bad_b, 5), 0)
+    h.put_ready_at(p_ok, parked(p_ok, 5), WRITE_WAIT_NS * 3600)
     check(h.writes_len() == 3 and h.ready_len() == 3, String("expected 3 held ready writes"))
 
-    // Cross `WRITE_WAIT_NS` for region (1,0) while region (2,0) stays fresh (< 1 s): loop-top
+    // Cross `WRITE_WAIT_NS` for region (1,0) while region (2,0) stays non-overdue: loop-top
     // `writes_first` fires with a read waiting and flushes only blocked region (1,0).
-    unsafe { sleep(550000000) }
+    unsafe { sleep(1050000000) }
     h.send_peek(ChunkPos { x: 0, z: 0 })
     check(h.step(), String("expected overdue region flush step"))
     check(h.writes_len() == 1, String("expected only blocked region (1,0) to flush"))
@@ -1011,10 +1011,11 @@ fn io_region_flush_reports_failed_keys() {
     remove_dir_all(dir)!
 }
 
-// A failed parking encode (`Ask.Saved(_, _, none)`) is swallowed when an older held write for the
-// same key exists in `PendingWrites`: no failed key is sent, the older bytes remain held to answer
-// peeks/starts consistently, and on flush the older bytes reach disk and are acknowledged. When no
-// older held write exists for the key, the failed parking encode reports the key in `failed`.
+// Pins the current bug (tracked for follow-up fix): a failed parking encode
+// (`Ask.Saved(_, _, none)`) is suppressed when an older held write for the same key exists in
+// `PendingWrites`, so the older bytes reach disk and are acknowledged as success by key while the
+// newer failed update is not retried. When no older held write exists for the key, the failed
+// parking encode reports the key in `failed`.
 fn io_failed_encode_swallowed_with_older_held_write() {
     let dir = temp_dir()!
     var h = IoLoopHarness.new(dir.copy())
