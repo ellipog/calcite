@@ -16,37 +16,47 @@ pub struct Previous {
     pub text: String
 }
 
-/// The file of every key a key list dropped, one per line, each line its public key as 64
-/// lowercase hex digits, then optionally a space and anything: the file, for messages, and its
-/// text.
+/// The root's record beside its key, one line per entry: each key a key list dropped, as its
+/// public key in 64 lowercase hex digits, then optionally a space and anything; and each key list
+/// signed, as `list SEQUENCE INDEX_FLOOR`. The file, for messages, and its text.
 pub struct DroppedKeys {
     pub file: String
     pub text: String
 }
 
-/// What `sign_keys` makes: the signed key list, and the lines to add to the dropped-keys file for
-/// the keys it drops, empty when it drops none.
+/// What `sign_keys` makes: the signed key list, and the lines to add to the dropped-keys file,
+/// one for each key it drops and then one for the list itself.
 pub struct SignedKeys {
     pub text: String
-    pub dropped: String
+    pub record: String
+}
+
+// What the dropped-keys file says: the public keys, in lowercase hex, it names, and the highest
+// sequence and index floor of the lists it records, 0 when it records none.
+struct Record {
+    refused: Set<String>
+    sequence: i64
+    index_floor: i64
 }
 
 /// The key list `root` signs under `root_id` for `directory` at `issued`, as `sign-keys` writes
 /// it, or why not. It names an online key for each of `specs`, `ID=PUBLIC_HEX@NOT_AFTER`, at most
 /// `KEYS_MAX`, and none in `dropped`, whatever ID it's given.
 ///
-/// Without `previous` its sequence must be 1. With it, `previous` must be a list Calcite takes
-/// from `root` for `directory` but for its expiry, `sequence` one above its own, and `dropped`
-/// given: a server never takes a list below one it took, so a list numbered far ahead by mistake
-/// would stop every later one. A key `previous` lists and `specs` don't, by public key, is
-/// dropped by this list, and goes into the dropped-keys file, since an index it signed would
-/// verify again if it were listed again.
+/// Without `previous` its sequence must be 1, and `dropped` must record no list. With it,
+/// `previous` must be a list Calcite takes from `root` for `directory` but for its expiry, no
+/// older than the last list `dropped` records, and `sequence` one above its own: a server never
+/// takes a list below one it took, so a list numbered far ahead by mistake would stop every later
+/// one, and a second list signed on an older one could lower the floor. A key `previous` lists and
+/// `specs` don't, by public key, is dropped by this list, and goes into the dropped-keys file,
+/// since an index it signed would verify again if it were listed again.
 ///
 /// `index_floor` is the lowest index sequence servers take under this list: `previous`'s, 1 for
-/// the first list, when not given, and never below `previous`'s. A list that drops a key needs
-/// it given, above `previous`'s and every index signed before it, so that no older index a key
-/// still listed signed is taken once servers stop counting the dropped key's.
-pub fn sign_keys(root: Ed25519Key, root_id: String, directory: String, sequence: i64, previous: Previous?, dropped: DroppedKeys?, index_floor: i64?, days: i64, specs: List<String>, issued: i64) -> SignedKeys ! String {
+/// the first list, when not given, and never below `previous`'s or any list's `dropped` records.
+/// A list that drops a key needs it given, above those and every index signed before it, so that
+/// no older index a key still listed signed is taken once servers stop counting the dropped
+/// key's.
+pub fn sign_keys(root: Ed25519Key, root_id: String, directory: String, sequence: i64, previous: Previous?, dropped: DroppedKeys, index_floor: i64?, days: i64, specs: List<String>, issued: i64) -> SignedKeys ! String {
     if not key_id_ok(root_id.copy()) {
         fail "`{root_id}` can't name a key"
     }
@@ -56,16 +66,17 @@ pub fn sign_keys(root: Ed25519Key, root_id: String, directory: String, sequence:
     if specs.len() > KEYS_MAX {
         fail "--key is given {specs.len()} times, and a key list holds at most {KEYS_MAX}"
     }
-    var floor_before: i64 = 1
+    let record = try read_record(dropped.copy())
+    var floor_before: i64 = record.index_floor.max(1)
     var listed_before: List<TrustedKey> = []
     if let p = previous {
-        if dropped == none {
-            fail "--previous needs --dropped, the file of every key a key list dropped, empty before the first is"
-        }
         let pinned = TrustedKey { key_id: root_id.copy(), public: root.public_key().bytes(), not_after: none }
         let before = match published_keys(Directory { id: directory.copy(), roots: [pinned] }, p.text.copy(), issued) {
             ok(b) => b,
             err(e) => fail "--previous {p.file}: {e.describe()}",
+        }
+        if before.sequence < record.sequence {
+            fail "--previous {p.file} has sequence {before.sequence}, and {dropped.file} records key list {record.sequence}: pass the last list the root signed"
         }
         if before.sequence >= SAFE_INTEGER {
             fail "--previous {p.file} has sequence {before.sequence}, the last a key list can have"
@@ -73,21 +84,19 @@ pub fn sign_keys(root: Ed25519Key, root_id: String, directory: String, sequence:
         if sequence != before.sequence + 1 {
             fail "--sequence {sequence} isn't {before.sequence + 1}, one above {p.file}'s {before.sequence}"
         }
-        floor_before = before.index_floor
+        floor_before = floor_before.max(before.index_floor)
         listed_before = before.keys
     } else if sequence != 1 {
         fail "--sequence is 1 for the first key list; pass --previous with the last one published"
-    }
-    var refused = Set<String>()
-    if let d = dropped {
-        refused = try dropped_keys(d)
+    } else if record.sequence > 0 {
+        fail "{dropped.file} records key list {record.sequence}, so this isn't the first; pass --previous with the last one published"
     }
     var keys: List<TrustedKey> = []
     var publics = Set<String>()
     for spec in specs {
         let k = try parse_key(spec.copy(), issued)
         let public = hex(k.public.copy())
-        if refused.contains(public.copy()) {
+        if record.refused.contains(public.copy()) {
             fail "--key {spec}: a key list dropped this key, so it's never listed again"
         }
         publics.insert(public)
@@ -118,12 +127,13 @@ pub fn sign_keys(root: Ed25519Key, root_id: String, directory: String, sequence:
         fail "--index-floor {floor} is the last list's, and a list that drops a key raises it to the sequence of the directory's next index"
     }
     let text = try signed_list(root, root_id, directory, sequence, issued, days, floor, keys)
-    return SignedKeys { text: text, dropped: lines }
+    lines.push_str("list {sequence} {floor}\n")
+    return SignedKeys { text: text, record: lines }
 }
 
-// The public keys, in lowercase hex, the dropped-keys file `d` names.
-fn dropped_keys(d: DroppedKeys) -> Set<String> ! String {
-    var out = Set<String>()
+// What the dropped-keys file `d` says, or why it can't be read.
+fn read_record(d: DroppedKeys) -> Record ! String {
+    var out = Record { refused: Set<String>(), sequence: 0, index_floor: 0 }
     var n: usize = 0
     for raw in d.text.split("\n") {
         n += 1
@@ -134,11 +144,39 @@ fn dropped_keys(d: DroppedKeys) -> Set<String> ! String {
         if line.trim().is_empty() {
             continue
         }
+        if line.starts_with("list ") {
+            let parts = line.split(" ")
+            if parts.len() != 3 {
+                fail "--dropped {d.file}: line {n} isn't `list SEQUENCE INDEX_FLOOR`"
+            }
+            let listed = whole(parts[1].copy()) else fail "--dropped {d.file}: line {n} isn't `list SEQUENCE INDEX_FLOOR`"
+            let floor = whole(parts[2].copy()) else fail "--dropped {d.file}: line {n} isn't `list SEQUENCE INDEX_FLOOR`"
+            out.sequence = out.sequence.max(listed)
+            out.index_floor = out.index_floor.max(floor)
+            continue
+        }
         let end = line.find(" ") ?? line.len()
         let public = lower_hex(line[..end].copy(), 32) else fail "--dropped {d.file}: line {n} doesn't start with a public key as 64 lowercase hex digits"
-        out.insert(hex(public))
+        out.refused.insert(hex(public))
     }
     return out
+}
+
+// `digits` as a number from 1 to 2^53 - 1, written without a sign or leading zeros.
+fn whole(digits: String) -> i64? {
+    if digits.is_empty() or digits.starts_with("0") {
+        return none
+    }
+    for ch in digits.chars() {
+        if ch < '0' or ch > '9' {
+            return none
+        }
+    }
+    let n = i64.parse(digits) else return none
+    if n > SAFE_INTEGER {
+        return none
+    }
+    return some(n)
 }
 
 /// `keys` as a key list from `sequence` at `issued` for `days`, taking no index below
