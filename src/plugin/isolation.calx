@@ -433,6 +433,8 @@ pub struct Guard {
     // in place of its own clock's verdict, and what it decided of the last call (CAL-1568).
     forced: Clocked? = none
     last_clock: Clocked = Clocked()
+    /// The clock its calls are timed on.
+    pub call_clock: CallClock = CallClock()
 }
 
 /// The clock decided nothing of a call: it ran within its budget, or wasn't run.
@@ -468,6 +470,65 @@ fn record_load(at: u64, status: i32) -> bool {
         cell.as_ptr().cast<*i32>().read().write(status)
     }
     return status >= 0
+}
+
+// The monotonic clock `Instant.now` reads, in nanoseconds (calx_rt.h).
+extern "C" fn cx_clock_ns() -> u64
+
+/// The clock plugin calls are timed on, which decides whether each kept to its budget and a
+/// service to its cap: the monotonic clock, or in a test, a set clock, which moves only as the
+/// test says, so a check at a budget's edge answers the same on a machine of any speed or load
+/// (CAL-2049).
+///
+/// No time passes on a set clock while plugin code or the host runs. A call into a plugin takes
+/// `before_ns` as it begins, before any service call it makes, and `after_ns` as it ends. A
+/// WebAssembly call on a set clock has no epoch deadline: its fuel alone stops it, as a native
+/// call's does, and the time it took is judged once it ends.
+pub struct CallClock {
+    // The address of a set clock's time, in nanoseconds, 0 for the monotonic clock.
+    at: u64 = 0
+    /// On a set clock, what each call into the plugin takes as it begins.
+    pub before_ns: u64 = 0
+    /// On a set clock, what each call into the plugin takes as it ends.
+    pub after_ns: u64 = 0
+}
+
+impl CallClock {
+    /// A set clock whose time is the cell at `at`, which must outlive it and every copy.
+    pub fn set_at(at: u64) -> CallClock {
+        return CallClock { at: at }
+    }
+
+    /// Whether it's a set clock.
+    pub fn is_set(self) -> bool {
+        return self.at != 0
+    }
+
+    /// The time now, in nanoseconds, which means something only next to another time of this clock.
+    pub fn now(self) -> u64 {
+        if self.at == 0 {
+            return unsafe { cx_clock_ns() }
+        }
+        return clock_ns(self.at)
+    }
+
+    /// The nanoseconds from `earlier`, a time of this clock, to now, 0 if `earlier` is later.
+    pub fn since(self, earlier: u64) -> u64 {
+        let now = self.now()
+        return if now < earlier { 0 } else { now - earlier }
+    }
+
+    /// The time as a call into the plugin begins, after which a set clock moves on `before_ns`.
+    pub fn begin(self) -> u64 {
+        let now = self.now()
+        if self.at != 0 { set_clock(self.at, now + self.before_ns) }
+        return now
+    }
+
+    /// Moves a set clock on `after_ns`, as a call into the plugin ends.
+    pub fn end(self) {
+        if self.at != 0 { set_clock(self.at, self.now() + self.after_ns) }
+    }
 }
 
 /// The nanoseconds the service clock at `at` holds, 0 without one. A routed service call that
@@ -834,7 +895,7 @@ impl Guard {
         // on its own fuel, never an outer call's, and running out is the cap's doing.
         let capped = budget == Budget.Service and cap >= 0 and cap < ms * FUEL_PER_MS
         push_plugin_context(self.id, handler)
-        let start = unsafe { Instant.now() }
+        let start = self.call_clock.begin()
         let nested = clock_ns(clock)
         var returned: i32? = none
         var stop: Stop? = none
@@ -876,9 +937,10 @@ impl Guard {
             },
             none => stop = some(Stop.Stopped),
         }
+        self.call_clock.end()
         let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
         if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
-        let ns = own_ns(unsafe { Instant.now() }.nanos_since(start), clock, nested)
+        let ns = own_ns(self.call_clock.since(start), clock, nested)
         pop_context()
         // A service that ran out of what its caller had left, not its own fuel, isn't at fault
         // (CAL-1760).
