@@ -509,12 +509,66 @@ jobs:
           restore-keys: |
             calx-objects-linux-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-
 
+      # Probe: the newest object caches boat saved under the old keys, which its clang 18 built.
+      - uses: actions/cache/restore@v4
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_server_suite == 'true'
+        id: probe-old-server
+        with:
+          path: calx-cache/server/obj
+          key: probe-no-such-key
+          restore-keys: |
+            calx-objects-linux-release-ci3-server-05b19dc5a66015eb3518d2b2bc04bbaeb69089d7-1679d9864ad27548cb8800198a83d57b2f9d206a724e1774c4e65e6a0bc4604a-
+
+      - uses: actions/cache/restore@v4
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_unit_suite == 'true'
+        id: probe-old-unit
+        with:
+          path: calx-cache/unit/obj
+          key: probe-no-such-key
+          restore-keys: |
+            calx-objects-linux-release-ci3-unit-05b19dc5a66015eb3518d2b2bc04bbaeb69089d7-1679d9864ad27548cb8800198a83d57b2f9d206a724e1774c4e65e6a0bc4604a-
+
       - uses: actions/cache@v4
         id: plugin-fixtures-cache
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_plugin_fixtures == 'true'
         with:
           path: calcite/build/plugin-fixtures
           key: plugin-fixtures-v1-linux-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/plugins/**', 'calcite/src/plugin/**', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/plugin_*.calx') }}
+
+      - name: "Probe: list the restored objects"
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
+        env:
+          NEW_SERVER: ${{ steps.obj-cache-server.outputs.cache-matched-key }}
+          NEW_UNIT: ${{ steps.obj-cache-unit.outputs.cache-matched-key }}
+          OLD_SERVER: ${{ steps.probe-old-server.outputs.cache-matched-key }}
+          OLD_UNIT: ${{ steps.probe-old-unit.outputs.cache-matched-key }}
+          FIXTURES_HIT: ${{ steps.plugin-fixtures-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          echo "restored under the new keys: server '$NEW_SERVER', unit '$NEW_UNIT'"
+          echo "restored under the old keys: server '$OLD_SERVER', unit '$OLD_UNIT'"
+          echo "plugin fixtures cache hit: '$FIXTURES_HIT'"
+          list="$RUNNER_TEMP/probe-restored.txt"
+          : > "$list"
+          for group in server unit; do
+            obj="$GITHUB_WORKSPACE/calx-cache/$group/obj"
+            if [ -d "$obj" ]; then
+              find "$obj" -type f >> "$list"
+            fi
+          done
+          pch_count="$(grep -c '\.pch$' "$list" || true)"
+          echo "restored files: $(wc -l < "$list"), of them PCH: $pch_count"
+          if [ "$pch_count" = "0" ]; then
+            echo "::error::The probe restored no PCH."
+            exit 1
+          fi
+          pch="$(grep -m1 '\.pch$' "$list")"
+          echo "Loading $pch with $CI_REAL_CLANG:"
+          if "$CI_REAL_CLANG" -x c -include-pch "$pch" -fsyntax-only /dev/null > "$RUNNER_TEMP/probe-pch.txt" 2>&1; then
+            echo "::error::$CI_REAL_CLANG reads the restored PCH, so this probe shows nothing."
+            exit 1
+          fi
+          sed -n 1,3p "$RUNNER_TEMP/probe-pch.txt"
 
       - name: Mark build start
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
@@ -645,6 +699,48 @@ jobs:
           name: ci-bin-linux
           path: calcite/build/ci-bin
           retention-days: 1
+
+      - name: "Probe: check no restored object was used"
+        if: always() && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
+        run: |
+          set -euo pipefail
+          # Calx touches every cached object and PCH it reuses, so a used one is newer than the build start.
+          list="$RUNNER_TEMP/probe-restored.txt"
+          used=0
+          used_pch=0
+          kept=0
+          gone=0
+          while IFS= read -r f; do
+            if [ ! -e "$f" ]; then
+              gone=$((gone + 1))
+              continue
+            fi
+            if [ "$f" -nt "$RUNNER_TEMP/build-start" ]; then
+              used=$((used + 1))
+              case "$f" in *.pch) used_pch=$((used_pch + 1)) ;; esac
+            else
+              kept=$((kept + 1))
+              # Keep the clang 18 files out of the cache this run saves.
+              rm -f -- "$f"
+            fi
+          done < "$list"
+          made=0
+          made_pch=0
+          for group in server unit; do
+            obj="$GITHUB_WORKSPACE/calx-cache/$group/obj"
+            if [ -d "$obj" ]; then
+              made=$((made + $(find "$obj" -type f -newer "$RUNNER_TEMP/build-start" | wc -l)))
+              made_pch=$((made_pch + $(find "$obj" -type f -name '*.pch' -newer "$RUNNER_TEMP/build-start" | wc -l)))
+            fi
+          done
+          echo "restored files the build used: $used (PCH: $used_pch); left unused: $kept; evicted: $gone"
+          echo "files the build made or used: $made (PCH: $made_pch)"
+          echo "CI_REAL_CLANG=$CI_REAL_CLANG"
+          echo "VERSION beside the wrapper: $(cat "$(dirname "$(dirname "$CI_WRAP_CLANG")")/VERSION")"
+          if [ "$used" != "0" ]; then
+            echo "::error::The build used $used objects a clang 18 build cached."
+            exit 1
+          fi
 
       - name: Prune unused objects before caching
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
