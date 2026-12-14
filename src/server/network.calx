@@ -3962,9 +3962,11 @@ pub struct Network {
     ticks: i32
     // The wall clock's time, which players' messages are stamped with.
     clock: Timestamp
-    // Cached Halloween check for `clock`'s local date, refreshed when the minute changes.
+    // Cached Halloween check for `clock`'s local date, valid over
+    // `[halloween_valid_from, halloween_valid_until)`.
     halloween_valid: bool = false
-    halloween_minute: i64 = 0
+    halloween_valid_from: i64 = 0
+    halloween_valid_until: i64 = 0
     halloween_cached: bool = false
     logs: List<Entry>
     // The codec threads, and the connections with something to send since the last flush.
@@ -6480,6 +6482,23 @@ fn resent_after_adopting(packet: List<u8>, names: List<String>) -> bool {
     return false
 }
 
+/// Computes `(is_halloween, valid_from_ms, valid_until_ms)` for `now` at UTC offset `offset_secs`.
+/// The validity window ends at the earliest of the next local midnight under `offset_secs`
+/// (exact to the millisecond, including sub-minute offsets such as `UTC+00:00:30`) and the next
+/// whole UTC minute (so DST transitions re-query `local_offset()` at least every minute).
+/// Backwards clock moves below `valid_from_ms` invalidate the cache immediately.
+pub fn halloween_window(now: Timestamp, offset_secs: i32) -> (bool, i64, i64) {
+    let dt = now.date_time(offset_secs)
+    let is_h = dt.month == 10 and dt.day == 31
+    let ms_in_day = ((i64(dt.hour) * 3600 + i64(dt.minute) * 60 + i64(dt.second)) * 1000) + i64(dt.milli)
+    let to_midnight = 86400000i64 - ms_in_day
+    let rem = ((now.unix_ms % 60000i64) + 60000i64) % 60000i64
+    let to_utc_min = 60000i64 - rem
+    let span = if to_midnight < to_utc_min { to_midnight } else { to_utc_min }
+    let step = if span > 0 { span } else { 1 }
+    return (is_h, now.unix_ms, now.unix_ms + step)
+}
+
 impl Network {
     /// The network on `link`, which authenticates players with `services` in online mode,
     /// configures them with `configuration`, and lets them into `world`.
@@ -7372,11 +7391,11 @@ impl Network {
         self.link.clock(now)
         self.clock = now
         let ms = now.unix_ms
-        let minute = if ms >= 0 { ms / 60000 } else { (ms - 59999) / 60000 }
-        if not self.halloween_valid or minute != self.halloween_minute {
-            let today = now.date_time(unsafe { now.local_offset() })
-            self.halloween_cached = today.month == 10 and today.day == 31
-            self.halloween_minute = minute
+        if not self.halloween_valid or ms < self.halloween_valid_from or ms >= self.halloween_valid_until {
+            let (cached, from_ms, until_ms) = halloween_window(now, unsafe { now.local_offset() })
+            self.halloween_cached = cached
+            self.halloween_valid_from = from_ms
+            self.halloween_valid_until = until_ms
             self.halloween_valid = true
         }
         if let d = mut self.driver { d.host.service_clock(self.world.game_time, now.unix_ms) }
