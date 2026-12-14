@@ -8,7 +8,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { Rich } from '@/components/store/rich';
 import { STORE_EN } from '@/lib/i18n/store-en';
 import { catalogue } from '@/lib/store/catalogue';
-import { projects, weakestBadge, type DirectoryIndex, type Entry } from '@/lib/store/directory';
+import { buildFor, loadedBadges, projects, runsOn, weakestBadge, type DirectoryIndex, type Entry } from '@/lib/store/directory';
 import { INDEX } from '@/lib/store/fixtures/index';
 import { allListings, problems, shelves } from '@/lib/store/listing';
 import { mediaUrl } from '@/lib/store/media';
@@ -26,6 +26,42 @@ test('a listing shows the weakest badge of any build', () => {
 	assert.equal(weakestBadge(entry('a', '1.0.0', { 'plugin.wasm': 'WASM Sandboxed' })), 'WASM Sandboxed');
 	assert.equal(weakestBadge(entry('a', '1.0.0', { 'plugin.wasm': 'WASM Sandboxed', 'linux-x64': 'Safe Native Calx' })), 'Safe Native Calx');
 	assert.equal(weakestBadge(entry('a', '1.0.0', { 'linux-x64': 'Safe Native Calx', 'windows-x64': 'Trusted Native' })), 'Trusted Native');
+});
+
+test('WASM Sandboxed shows only for systems with no native build beside it', () => {
+	const both = entry('a', '1.0.0', { 'plugin.wasm': 'WASM Sandboxed', 'linux-x64': 'Trusted Native' });
+	assert.equal(buildFor(both, 'linux-x64'), 'Trusted Native');
+	assert.equal(buildFor(both, 'windows-x64'), 'WASM Sandboxed');
+	assert.deepEqual(runsOn(both, 'Trusted Native'), ['linux-x64']);
+	assert.deepEqual(runsOn(both, 'WASM Sandboxed'), ['linux-arm64', 'windows-x64', 'windows-arm64', 'macos-arm64', 'macos-x64']);
+	assert.deepEqual(loadedBadges(both), ['WASM Sandboxed', 'Trusted Native']);
+
+	const wasmOnly = entry('a', '1.0.0', { 'plugin.wasm': 'WASM Sandboxed' });
+	assert.deepEqual(runsOn(wasmOnly, 'WASM Sandboxed'), ['plugin.wasm']);
+	assert.deepEqual(runsOn(entry('a', '1.0.0', { 'linux-x64': 'Safe Native Calx' }), 'WASM Sandboxed'), []);
+
+	const everywhere = entry('a', '1.0.0', {
+		'plugin.wasm': 'WASM Sandboxed',
+		'linux-x64': 'Safe Native Calx',
+		'linux-arm64': 'Safe Native Calx',
+		'windows-x64': 'Safe Native Calx',
+		'windows-arm64': 'Safe Native Calx',
+		'macos-arm64': 'Safe Native Calx',
+		'macos-x64': 'Trusted Native',
+	});
+	assert.deepEqual(loadedBadges(everywhere), ['Safe Native Calx', 'Trusted Native']);
+	assert.deepEqual(runsOn(everywhere, 'WASM Sandboxed'), []);
+
+	const { plugins } = catalogue();
+	const latest = plugins[0].releases[0];
+	const project = { ...plugins[0], releases: [{ ...latest, entry: everywhere }, ...plugins[0].releases.slice(1)] };
+	const none = new Set<string>();
+	assert.ok(!matches(project, { trust: 'WASM Sandboxed' }, none), 'a WASM build no server loads');
+	assert.ok(matches(project, { trust: 'Trusted Native', target: 'macos-x64' }, none));
+	assert.ok(!matches(project, { trust: 'WASM Sandboxed', target: 'linux-x64' }, none));
+	const mixed = { ...project, releases: [{ ...latest, entry: both }] };
+	assert.ok(matches(mixed, { trust: 'WASM Sandboxed', target: 'windows-x64' }, none));
+	assert.ok(!matches(mixed, { trust: 'WASM Sandboxed', target: 'linux-x64' }, none));
 });
 
 test('withdrawn releases leave the catalogue, the rest stay newest first', () => {

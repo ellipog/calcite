@@ -1,7 +1,7 @@
 // Searching, filtering and ordering the browse page. Pure, so the page and the tests share it.
 
 import type { Project } from './catalogue';
-import { buildFor, mcVersions, type Badge, type Target } from './directory';
+import { buildFor, loadedBadges, mcVersions, type Badge, type Target } from './directory';
 
 export interface Filters {
 	category?: string;
@@ -33,7 +33,7 @@ export function matches(p: Project, f: Filters, saved: ReadonlySet<string>): boo
 	if (f.tag && !tagsOf(p).includes(f.tag)) return false;
 	if (f.mc && !mcVersions(latest).includes(f.mc)) return false;
 	// A server loads a native build for its platform if there is one, else the WASM build.
-	const builds = f.target ? [buildFor(latest, f.target)] : (Object.values(latest.targets) as Badge[]);
+	const builds: (Badge | undefined)[] = f.target ? [buildFor(latest, f.target)] : loadedBadges(latest);
 	return builds.some((b) => b !== undefined && (!f.trust || f.trust === b));
 }
 

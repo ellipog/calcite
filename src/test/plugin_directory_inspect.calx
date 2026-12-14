@@ -6,14 +6,16 @@ module test.plugin_directory_inspect
 // with what the upload names escaped.
 
 import plugin.abi_v1.{ABI_MINOR}
-import plugin.directory_inspect.{Inspection, NativeHead, PROBLEMS_MAX, SAFE_NATIVE_CALX, TRUSTED_NATIVE, UPLOAD_DIRECTORY_MAX, UPLOAD_ENTRIES_MAX, UPLOAD_MANIFEST_MAX, VERSION_MAX, WASM_SANDBOXED, end_problem, inspect_upload, native_badge, native_head, target_entry}
+import plugin.directory_inspect.{Inspection, NativeHead, PROBLEMS_MAX, SAFE_NATIVE_CALX, TRUSTED_NATIVE, UPLOAD_DIRECTORY_MAX, UPLOAD_ENTRIES_MAX, UPLOAD_MANIFEST_MAX, VERSION_MAX, WASM_SANDBOXED, badge_allowed, end_problem, inspect_upload, native_badge, native_head, target_entry}
 import plugin.directory_listing.{Listing}
 import plugin.escape.{SHOWN_MAX, escaped}
 import plugin.wasm_imports.{IMPORTS_MAX, KIND_FUNCTION, KIND_GLOBAL, KIND_MEMORY, KIND_TABLE, KIND_TAG, NAMES_MAX, NAME_MAX, WasmImport, wasm_imports}
 import std.bytes.{hex}
 import std.hash.{sha256}
+import std.json.{Json}
 import std.zip.{Writer}
 import std.zlib.{Format, compress, crc32}
+import test.support.native_build.{elf, head, head_for, le32, library, macho, magic, native, pe, zeros}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -398,6 +400,7 @@ fn uploads() {
         check(target_entry(t.key.copy()) == some(t.entry.copy()), "{t.key} at {t.entry}")
     }
     check(natives.problems.len() == 2 and has(natives.problems, "native/freebsd-x64.so") and has(natives.problems, "native/linux-arm64.dll"), "unlisted native builds: {natives.problems}")
+    check(natives.notes.len() == 1 and has(natives.notes, "native/macos-x64.dylib: the plugin descriptor head is there twice"), "a head twice is noted, no head isn't: {natives.notes}")
     check(natives.needed.is_empty(), "native imports aren't read")
 
     let empty = inspected(bundle(toml(""), [(String("data/readme.txt"), String("hi").to_bytes())].to_list()))
@@ -408,107 +411,6 @@ fn uploads() {
     no_manifest.add(String("plugin.wasm"), wasm_module(List<List<u8>>()))
     check(upload_fails(no_manifest.finish()), "no plugin.toml")
     check(upload_fails(bundle(String("id = \"sample\""), List<(String, List<u8>)>())), "plugin.toml without a version")
-}
-
-// The descriptor head's magic, made from bytes that aren't it (each xor 0x5a) as std.plugin.file
-// makes it, so this test's own binary doesn't hold it.
-fn magic() -> List<u8> {
-    let masked: List<u8> = [0xd3, 0x19, 0x1b, 0x16, 0x02, 0x77, 0x0a, 0x16, 0x0f, 0x1d, 0x13, 0x14, 0x57, 0x50, 0x40, 0x50]
-    var out = List<u8>()
-    for b in masked {
-        out.push(b ^ 0x5a)
-    }
-    return out
-}
-
-fn le32(n: u32, out: mut List<u8>) {
-    out.push(u8.wrap(n))
-    out.push(u8.wrap(n >> 8))
-    out.push(u8.wrap(n >> 16))
-    out.push(u8.wrap(n >> 24))
-}
-
-// A 32-byte descriptor head as `calx build --plugin` writes it.
-fn head(layout: u32, trusted_required: u8, fuel: u8) -> List<u8> {
-    return head_for(layout, 1, 64, trusted_required, fuel)
-}
-
-// A head saying the descriptor has ABI version `abi` and `size` bytes.
-fn head_for(layout: u32, abi: u32, size: u32, trusted_required: u8, fuel: u8) -> List<u8> {
-    var out = magic()
-    le32(layout, mut out)
-    le32(abi, mut out)
-    le32(size, mut out)
-    out.push(trusted_required)
-    out.push(fuel)
-    out.push(0)
-    out.push(0)
-    return out
-}
-
-// A native library's bytes: some code, `parts`, then more code.
-fn library(parts: List<List<u8>>) -> List<u8> {
-    return native(String("elf code").to_bytes(), parts)
-}
-
-// A native library's bytes: `start`, its file header, then `parts`, then some code.
-fn native(start: List<u8>, parts: List<List<u8>>) -> List<u8> {
-    var out = start.copy()
-    for p in parts {
-        out.extend(p.copy())
-    }
-    out.extend(String("more code").to_bytes())
-    return out
-}
-
-fn zeros(n: usize) -> List<u8> {
-    var out = List<u8>()
-    for _ in 0..n {
-        out.push(0)
-    }
-    return out
-}
-
-// The start of a 64-bit little-endian ELF shared object for `machine`: 62 is x86-64, 183 AArch64.
-fn elf(machine: u16) -> List<u8> {
-    var out = zeros(64)
-    out[0] = 0x7F
-    out[1] = 0x45
-    out[2] = 0x4C
-    out[3] = 0x46
-    out[4] = 2
-    out[5] = 1
-    out[16] = 3
-    out[18] = u8.wrap(machine)
-    out[19] = u8.wrap(u32(machine) >> 8)
-    return out
-}
-
-// The start of a PE32+ DLL for `machine`, its PE header at 0x40.
-fn pe(machine: u16) -> List<u8> {
-    var out = zeros(0x60)
-    out[0] = 0x4D
-    out[1] = 0x5A
-    out[0x3C] = 0x40
-    out[0x40] = 0x50
-    out[0x41] = 0x45
-    out[0x44] = u8.wrap(machine)
-    out[0x45] = u8.wrap(u32(machine) >> 8)
-    out[0x57] = 0x20
-    out[0x58] = 0x0B
-    out[0x59] = 0x02
-    return out
-}
-
-// The start of a 64-bit Mach-O dynamic library for the CPU type `cpu`.
-fn macho(cpu: u32) -> List<u8> {
-    var out = List<u8>()
-    le32(0xFEEDFACF, mut out)
-    le32(cpu, mut out)
-    le32(0, mut out)
-    le32(6, mut out)
-    out.extend(zeros(16))
-    return out
 }
 
 fn said(h: NativeHead) -> String {
@@ -549,6 +451,57 @@ fn badges() {
     check(target_entry(String("windows-x64")) == some(String("native/windows-x64.dll")), "windows")
     check(target_entry(String("macos-x64")) == some(String("native/macos-x64.dylib")), "macos")
     check(target_entry(String("freebsd-x64")) == none and target_entry(String("native/linux-x64.so")) == none, "unlisted keys")
+
+    // An entry may give a build the badge inspection gives it or a weaker one (CAL-1837).
+    let order = [WASM_SANDBOXED, SAFE_NATIVE_CALX, TRUSTED_NATIVE]
+    for i in 0usize..3 {
+        for j in 0usize..3 {
+            check(badge_allowed(String(order[i]), order[j]) == (i >= j), "{order[i]} for a build inspection badges {order[j]}")
+        }
+        check(not badge_allowed(String("Verified CI Build"), order[i]) and not badge_allowed(String(""), order[i]), "text that isn't a build badge, for {order[i]}")
+    }
+}
+
+// Why a native build's descriptor head wasn't read, for the reviewer (CAL-1839). No head at all
+// is how every library not built by `calx build --plugin` is, and isn't noted.
+fn head_notes() {
+    var cut = pe(0xAA64)
+    cut.extend(magic())
+    le32(1, mut cut)
+    le32(1, mut cut)
+    let r = inspected(bundle(toml(""), [
+        (String("native/linux-x64.so"), native(elf(62), [head(1, 0, 1), head(1, 0, 1)].to_list())),
+        (String("native/linux-arm64.so"), native(elf(183), [head(1, 2, 1)].to_list())),
+        (String("native/windows-x64.dll"), native(pe(0x8664), [head(2, 0, 1)].to_list())),
+        (String("native/windows-arm64.dll"), cut),
+        (String("native/macos-arm64.dylib"), native(macho(0x0100000C), List<List<u8>>())),
+        (String("native/macos-x64.dylib"), native(macho(0x01000007), [head(1, 0, 1)].to_list())),
+    ].to_list()))
+    check(r.problems.is_empty(), "notes keep nothing out: {r.problems}")
+    for t in r.targets {
+        let want = if t.key == "macos-x64" { SAFE_NATIVE_CALX } else { TRUSTED_NATIVE }
+        check(t.badge == want, "{t.key} is {want}, not {t.badge}")
+    }
+    let noted = [
+        ("native/linux-x64.so", "is there twice"),
+        ("native/linux-arm64.so", "has a flag that isn't 0 or 1"),
+        ("native/windows-x64.dll", "unknown plugin descriptor head layout 2"),
+        ("native/windows-arm64.dll", "is cut short"),
+    ]
+    check(r.notes.len() == noted.len(), "a note for each head that wasn't read: {r.notes}")
+    for (path, why) in noted {
+        var hit = false
+        for n in r.notes {
+            hit = hit or (n.starts_with("{path}: ") and n.contains(why) and n.ends_with(", so it's {TRUSTED_NATIVE}"))
+        }
+        check(hit, "{path}: {why}: {r.notes}")
+    }
+    check(not has(r.notes, "macos"), "no note for no head, or a head that was read: {r.notes}")
+    let d = match r.draft() {
+        ok(found) => found,
+        err(p) => panic("draft: {p}"),
+    }
+    check(d.entry.pointer(String("/targets/linux-x64")) == some(Json.Str(String(TRUSTED_NATIVE))), "the draft has the Trusted badge")
 }
 
 // As many capabilities as plugin.toml has room for and tens of thousands of imports, each a
@@ -1804,6 +1757,7 @@ pub fn main() {
     flips()
     heads()
     badges()
+    head_notes()
     quadratic()
     manifest_limit()
     escaping()
