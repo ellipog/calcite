@@ -174,14 +174,30 @@ jobs:
             done
           }
           calx_changed="false"
-          last_push_json=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch "$REF_BRANCH" --event push --status success --limit 1 --json databaseId,headSha,createdAt --jq '.[0] // empty') || last_push_json=""
-          if [ -z "$last_push_json" ] && [ "$REF_BRANCH" != "main" ]; then
-            last_push_json=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch main --event push --status success --limit 1 --json databaseId,headSha,createdAt --jq '.[0] // empty') || last_push_json=""
+          find_last_full_push() {
+            local br="$1"
+            local runs_json cand_run cand_created cand_log
+            runs_json=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch "$br" --event push --status success --limit 20 --json databaseId,createdAt) || return 1
+            while IFS=$'\t' read -r cand_run cand_created; do
+              [ -n "$cand_run" ] || continue
+              cand_log=$(plan_log_of "$cand_run")
+              [ -n "$cand_log" ] || continue
+              if grep -a -q -E '(^|[[:space:]])mode=full([[:space:]]|$)' <<< "$cand_log"; then
+                last_run="$cand_run"
+                last_push_created="$cand_created"
+                last_log="$cand_log"
+                return 0
+              fi
+            done < <(jq -r '.[] | "\(.databaseId)\t\(.createdAt)"' <<< "$runs_json")
+            return 1
+          }
+          last_run=""
+          last_push_created=""
+          last_log=""
+          if ! find_last_full_push "$REF_BRANCH" && [ "$REF_BRANCH" != "main" ]; then
+            find_last_full_push "main" || true
           fi
-          if [ -n "$last_push_json" ]; then
-            last_run=$(jq -r '.databaseId // ""' <<< "$last_push_json")
-            last_push_created=$(jq -r '.createdAt // ""' <<< "$last_push_json")
-            last_log=$(plan_log_of "$last_run")
+          if [ -n "$last_run" ]; then
             last_sha=$(grep -a -o -E 'calx-commit=[0-9a-f]{40}' <<< "$last_log" | head -1 | cut -d= -f2 || true)
             if [ -n "$last_sha" ] && [ "$last_sha" != "$sha" ]; then
               calx_changed="true"
@@ -1392,7 +1408,7 @@ jobs:
         run: |
           llvm=""
           for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
-            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
+            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ] && [ -x "$d/wasm-ld" ]; then
               llvm="$d"
             fi
           done
@@ -1432,6 +1448,7 @@ jobs:
           path: calx
 
       - uses: actions/cache/restore@v4
+        id: calx-build
         if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
         with:
           path: calx/build/compiler/linux
@@ -1439,7 +1456,22 @@ jobs:
 
       - name: Put built calx on PATH
         if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
-        run: echo "${{ github.workspace }}/calx/build/compiler/linux" >> "$GITHUB_PATH"
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.calx-build.outputs.cache-hit }}" != "true" ] || [ ! -x "${{ github.workspace }}/calx/build/compiler/linux/calx" ]; then
+            echo "::error::Missing cached source-built calx compiler for Linux release tests."
+            exit 1
+          fi
+          echo "${{ github.workspace }}/calx/build/compiler/linux" >> "$GITHUB_PATH"
+
+      - name: Verify compiler toolchain for plugin tests
+        if: needs.plan.outputs.need_compiler_tests == 'true'
+        run: |
+          set -euo pipefail
+          command -v calx >/dev/null || { echo "::error::calx missing from PATH for compiler-dependent plugin tests"; exit 1; }
+          command -v clang >/dev/null || { echo "::error::clang missing from PATH for compiler-dependent plugin tests"; exit 1; }
+          command -v ld.lld >/dev/null || { echo "::error::ld.lld missing from PATH for compiler-dependent plugin tests"; exit 1; }
+          command -v wasm-ld >/dev/null || { echo "::error::wasm-ld missing from PATH for compiler-dependent plugin tests"; exit 1; }
 
       - uses: actions/cache@v4
         id: jar-cache
@@ -1581,6 +1613,7 @@ jobs:
           path: calx
 
       - uses: actions/cache/restore@v4
+        id: calx-build
         if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
         with:
           path: calx/build/compiler/windows
@@ -1589,7 +1622,21 @@ jobs:
       - name: Put built calx on PATH
         if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
         shell: bash
-        run: echo "${{ github.workspace }}/calx/build/compiler/windows" >> "$GITHUB_PATH"
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.calx-build.outputs.cache-hit }}" != "true" ] || [ ! -f "${{ github.workspace }}/calx/build/compiler/windows/calx.exe" ]; then
+            echo "::error::Missing cached source-built calx compiler for Windows release tests."
+            exit 1
+          fi
+          echo "${{ github.workspace }}/calx/build/compiler/windows" >> "$GITHUB_PATH"
+
+      - name: Verify compiler toolchain for plugin tests
+        if: needs.plan.outputs.need_compiler_tests == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v calx >/dev/null || { echo "::error::calx missing from PATH for compiler-dependent plugin tests"; exit 1; }
+          command -v link.exe >/dev/null || command -v lld-link >/dev/null || { echo "::error::Windows linker missing from PATH for compiler-dependent plugin tests"; exit 1; }
 
       - uses: actions/cache@v4
         id: jar-cache
@@ -1847,7 +1894,7 @@ jobs:
           retention-days: 7
 
   gate:
-    name: Rig gate
+    name: ${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') && 'Rig gate (ignored label)' || 'Rig gate' }}
     needs: [plan, calx-compiler, release-build-linux, release-build-windows, release-tests-linux, release-tests-windows, release-checks-linux, release-checks-windows]
     if: ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
     runs-on: ubuntu-latest

@@ -110,62 +110,56 @@ fn short_sha(sha: String) -> String {
 
 fn json_escape(s: String) -> String {
     var out = String()
-    var i: usize = 0
-    while i < s.len() {
-        let b = s.byte_at(i)
-        if b == 34 {
+    for ch in s.runes() {
+        if ch == '"' {
             out.push_str("\\\"")
-        } else if b == 92 {
+        } else if ch == '\\' {
             out.push_str("\\\\")
-        } else if b == 10 {
+        } else if ch == '\n' {
             out.push_str("\\n")
-        } else if b == 13 {
+        } else if ch == '\r' {
             out.push_str("\\r")
-        } else if b == 9 {
+        } else if ch == '\t' {
             out.push_str("\\t")
-        } else if b == 60 {
+        } else if ch == '<' {
             out.push_str("\\u003c")
-        } else if b == 62 {
+        } else if ch == '>' {
             out.push_str("\\u003e")
-        } else if b < 32 {
-            out.push_str(" ")
+        } else if ch < ' ' {
+            out.push(' ')
         } else {
-            out.push_str(s[i..i + 1])
+            out.push(ch)
         }
-        i += 1
     }
     return out
 }
 
 fn escape_md(s: String) -> String {
     var out = String()
-    var i: usize = 0
-    while i < s.len() {
-        let b = s.byte_at(i)
-        if b == 10 or b == 13 or b == 9 {
-            out.push_str(" ")
-        } else if b == 92 {
+    for ch in s.runes() {
+        if ch == '\n' or ch == '\r' or ch == '\t' {
+            out.push(' ')
+        } else if ch == '\\' {
             out.push_str("\\\\")
-        } else if b == 91 {
+        } else if ch == '[' {
             out.push_str("\\[")
-        } else if b == 93 {
+        } else if ch == ']' {
             out.push_str("\\]")
-        } else if b == 40 {
+        } else if ch == '(' {
             out.push_str("\\(")
-        } else if b == 41 {
+        } else if ch == ')' {
             out.push_str("\\)")
-        } else if b == 96 {
+        } else if ch == '`' {
             out.push_str("\\`")
-        } else if b == 60 {
+        } else if ch == '<' {
             out.push_str("&lt;")
-        } else if b == 62 {
+        } else if ch == '>' {
             out.push_str("&gt;")
-        } else if b == 38 {
+        } else if ch == '&' {
             out.push_str("&amp;")
         } else {
-            out.push_str(s[i..i + 1])
+            out.push(ch)
         }
-        i += 1
     }
     return out.trim().copy()
 }
@@ -209,8 +203,10 @@ fn parse_meta_header(body: String) -> Meta? {
     if not is_valid_sha(first_sha.copy()) {
         return none
     }
-    let raw_latest = json_str(obj.copy(), String("latest_bad_sha")) ?? first_sha.copy()
-    let latest_sha = if is_valid_sha(raw_latest.copy()) { raw_latest } else { first_sha.copy() }
+    let latest_sha = json_str(obj.copy(), String("latest_bad_sha")) else return none
+    if not is_valid_sha(latest_sha.copy()) {
+        return none
+    }
     return some(Meta {
         family: family,
         first_bad_sha: first_sha,
@@ -390,7 +386,20 @@ fn parse_pr_from_pulls_json(pulls_json: String) -> (i64, String)? {
     return none
 }
 
-fn decide_action(outcome: String, existing: List<OpenIssue>, sha: String, compare_first: String?, compare_latest: String?) -> Action {
+fn collect_tracked_shas(existing: List<OpenIssue>) -> List<String> {
+    var out: List<String> = []
+    for issue in existing {
+        if not out.contains(issue.meta.first_bad_sha) {
+            out.push(issue.meta.first_bad_sha.copy())
+        }
+        if not out.contains(issue.meta.latest_bad_sha) {
+            out.push(issue.meta.latest_bad_sha.copy())
+        }
+    }
+    return out
+}
+
+fn decide_action(outcome: String, existing: List<OpenIssue>, sha: String, compare_statuses: LinkedMap<String, String>) -> Action {
     if outcome == "failure" {
         if existing.is_empty() {
             return Action.Open
@@ -409,20 +418,23 @@ fn decide_action(outcome: String, existing: List<OpenIssue>, sha: String, compar
             return Action.Noop(String("no open issue for family"))
         }
         let canonical = existing[0].copy()
-        if not is_valid_sha(canonical.meta.first_bad_sha.copy()) {
-            return Action.Noop(String("existing issue missing valid first_bad_sha; refusing to close"))
+        let tracked = collect_tracked_shas(existing.copy())
+        if tracked.is_empty() {
+            return Action.Noop(String("existing issues missing tracked SHAs; refusing to close"))
         }
-        if sha == canonical.meta.first_bad_sha or sha == canonical.meta.latest_bad_sha {
-            return Action.Noop(String("green run is on a failing commit; refusing to close"))
-        }
-        let st_first = compare_first.copy() ?? String()
-        if st_first != "ahead" {
-            return Action.Noop("green commit is not ahead of first bad commit (compare: {st_first}); keeping issue open")
-        }
-        if canonical.meta.latest_bad_sha != canonical.meta.first_bad_sha {
-            let st_latest = compare_latest.copy() ?? String()
-            if st_latest != "ahead" {
-                return Action.Noop("green commit is not ahead of latest bad commit (compare: {st_latest}); keeping issue open")
+        for bad_sha in tracked {
+            if not is_valid_sha(bad_sha.copy()) {
+                return Action.Noop("invalid tracked SHA '{bad_sha}'; refusing to close")
+            }
+            if sha == bad_sha {
+                return Action.Noop("green run is on failing commit {short_sha(bad_sha)}; refusing to close")
+            }
+            var st = String()
+            if let v = compare_statuses.find(bad_sha.copy()) {
+                st = v.copy()
+            }
+            if st != "ahead" {
+                return Action.Noop("green commit is not ahead of failing commit {short_sha(bad_sha)} (compare: {st}); keeping issue open")
             }
         }
         var nums: List<i64> = []
@@ -629,17 +641,16 @@ pub fn main() {
         err(e) => die("ci_red_main: {e}"),
     }
 
-    var compare_first: String? = none
-    var compare_latest: String? = none
+    var compare_statuses = LinkedMap<String, String>()
     if args.outcome == "success" and not existing.is_empty() {
-        let canonical = existing[0].copy()
-        compare_first = compare_commits(args.repo.copy(), canonical.meta.first_bad_sha.copy(), args.sha.copy())
-        if canonical.meta.latest_bad_sha != canonical.meta.first_bad_sha {
-            compare_latest = compare_commits(args.repo.copy(), canonical.meta.latest_bad_sha.copy(), args.sha.copy())
+        for bad_sha in collect_tracked_shas(existing.copy()) {
+            if let st = compare_commits(args.repo.copy(), bad_sha.copy(), args.sha.copy()) {
+                compare_statuses.insert(bad_sha.copy(), st)
+            }
         }
     }
 
-    let action = decide_action(args.outcome.copy(), existing.copy(), args.sha.copy(), compare_first, compare_latest)
+    let action = decide_action(args.outcome.copy(), existing.copy(), args.sha.copy(), compare_statuses)
     match action {
         Action.Noop(why) => {
             println("ci_red_main ({args.family}): no action ({why})")
@@ -713,12 +724,33 @@ pub fn main() {
                 ok(v) => v,
                 err(_) => [],
             }
-            let cmp_latest = compare_commits(args.repo.copy(), canonical.meta.latest_bad_sha.copy(), args.sha.copy())
+            var newest_bad = canonical.meta.latest_bad_sha.copy()
+            for issue in existing {
+                for cand in [issue.meta.first_bad_sha.copy(), issue.meta.latest_bad_sha.copy()] {
+                    if cand != newest_bad {
+                        if let st = compare_commits(args.repo.copy(), newest_bad.copy(), cand.copy()) {
+                            if st == "ahead" {
+                                newest_bad = cand.copy()
+                            }
+                        }
+                    }
+                }
+            }
+            let cmp_latest = compare_commits(args.repo.copy(), newest_bad.copy(), args.sha.copy())
             let advance = match cmp_latest {
                 some(st) => st != "behind",
                 none => true,
             }
-            let body = build_updated_body(canonical.meta, args.family.copy(), args.repo.copy(), info, args.run_url.copy(), failed_jobs, advance)
+            let reconciled_meta = Meta {
+                family: canonical.meta.family.copy(),
+                first_bad_sha: canonical.meta.first_bad_sha.copy(),
+                latest_bad_sha: newest_bad,
+                first_bad_pr: canonical.meta.first_bad_pr.copy(),
+                first_bad_author: canonical.meta.first_bad_author.copy(),
+                first_bad_subject: canonical.meta.first_bad_subject.copy(),
+                first_bad_run: canonical.meta.first_bad_run.copy(),
+            }
+            let body = build_updated_body(reconciled_meta, args.family.copy(), args.repo.copy(), info, args.run_url.copy(), failed_jobs, advance)
             if args.dry_run {
                 println("ci_red_main ({args.family}): dry-run UPDATE #{num} (close {dups.len()} duplicates)")
                 return
@@ -788,8 +820,8 @@ fn metadata_header_validation_and_escaping() {
 
     let tricky = CommitInfo {
         sha: sha.copy(),
-        subject: String(#"Fix --> <!-- ci-red-main-meta:{"family":"debug"} --> [link](http://x) (#250)"#),
-        author: String("@evil<script>"),
+        subject: String(#"Fix café --> <!-- ci-red-main-meta:{"family":"debug"} --> [link](http://x) (#250)"#),
+        author: String("@évil<script>"),
         pr_number: some(250i64),
         pr_url: String("https://github.com/ellipog/calcite/pull/250"),
     }
@@ -798,8 +830,13 @@ fn metadata_header_validation_and_escaping() {
     assert(parsed.family == "release", "family parsed strictly from line-1 header")
     assert(parsed.first_bad_sha == sha, "first_bad_sha roundtrips")
     assert(parsed.latest_bad_sha == sha, "latest_bad_sha roundtrips")
+    assert(body.contains("Fix café"), "UTF-8 runes preserved intact")
     assert(not body.lines()[0].contains("--> <!--"), "raw comment terminator cannot appear inside header")
     assert(not body.contains("<script>"), "HTML tags escaped in body")
+
+    // Invalid latest_bad_sha in header must be rejected rather than silently falling back.
+    let bad_latest = String(#"<!-- ci-red-main-meta:{"v":1,"family":"debug","first_bad_sha":"1111111111111111111111111111111111111111","latest_bad_sha":"not-a-sha"} -->"#)
+    assert(parse_meta_header(bad_latest) == none, "invalid latest_bad_sha rejected")
 
     // Marker embedded after line 1 must be ignored.
     let spoofed = "User text\n{encode_meta_header(parsed)}"
@@ -814,35 +851,51 @@ fn decision_matrix_prevents_spam_and_premature_close() {
     let mid_sha = String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     let latest_sha = String("cccccccccccccccccccccccccccccccccccccccc")
     let fix_sha = String("dddddddddddddddddddddddddddddddddddddddd")
-    let meta = Meta {
+    let meta_a = Meta {
         family: String("debug"),
         first_bad_sha: first_sha.copy(),
-        latest_bad_sha: latest_sha.copy(),
+        latest_bad_sha: first_sha.copy(),
         first_bad_pr: String("[#10](https://example/10)"),
         first_bad_author: String("@ellipog"),
-        first_bad_subject: String("Break"),
+        first_bad_subject: String("Break A"),
         first_bad_run: String("https://example/run/1"),
+    }
+    let meta_c = Meta {
+        family: String("debug"),
+        first_bad_sha: latest_sha.copy(),
+        latest_bad_sha: latest_sha.copy(),
+        first_bad_pr: String("[#12](https://example/12)"),
+        first_bad_author: String("@ellipog"),
+        first_bad_subject: String("Break C"),
+        first_bad_run: String("https://example/run/3"),
     }
     let open = OpenIssue {
         number: 42,
         title: String("[ci-red-main] Debug failed on main"),
         body: String(),
-        meta: meta,
+        meta: meta_a,
     }
     let dup = OpenIssue {
         number: 99,
         title: String("[ci-red-main] Debug failed on main"),
         body: String(),
-        meta: open.meta.copy(),
+        meta: meta_c,
     }
+    let empty_cmp = LinkedMap<String, String>()
+    var mid_cmp = LinkedMap<String, String>()
+    mid_cmp.insert(first_sha.copy(), String("ahead"))
+    mid_cmp.insert(latest_sha.copy(), String("behind"))
+    var fix_cmp = LinkedMap<String, String>()
+    fix_cmp.insert(first_sha.copy(), String("ahead"))
+    fix_cmp.insert(latest_sha.copy(), String("ahead"))
 
-    assert(match decide_action(String("failure"), [], first_sha.copy(), none, none) { Action.Open => true, _ => false }, "open on first failure")
-    assert(match decide_action(String("failure"), [open.copy(), dup.copy()], latest_sha.copy(), none, none) { Action.Update(42, dups) => dups == [99i64], _ => false }, "update canonical and close duplicates")
-    assert(match decide_action(String("success"), [], fix_sha.copy(), none, none) { Action.Noop(_) => true, _ => false }, "noop when already green")
-    assert(match decide_action(String("success"), [open.copy()], first_sha.copy(), some(String("identical")), some(String("behind"))) { Action.Noop(_) => true, _ => false }, "do not close on first bad commit")
-    assert(match decide_action(String("success"), [open.copy()], latest_sha.copy(), some(String("ahead")), some(String("identical"))) { Action.Noop(_) => true, _ => false }, "do not close on latest bad commit")
-    assert(match decide_action(String("success"), [open.copy()], mid_sha.copy(), some(String("ahead")), some(String("behind"))) { Action.Noop(_) => true, _ => false }, "do not close on intermediate commit behind latest failure")
-    assert(match decide_action(String("success"), [open.copy(), dup], fix_sha, some(String("ahead")), some(String("ahead"))) { Action.Close(nums, _) => nums == [42i64, 99i64], _ => false }, "close canonical and duplicates when ahead of both first and latest bad commits")
+    assert(match decide_action(String("failure"), [], first_sha.copy(), empty_cmp.copy()) { Action.Open => true, _ => false }, "open on first failure")
+    assert(match decide_action(String("failure"), [open.copy(), dup.copy()], latest_sha.copy(), empty_cmp.copy()) { Action.Update(42, dups) => dups == [99i64], _ => false }, "update canonical and close duplicates")
+    assert(match decide_action(String("success"), [], fix_sha.copy(), empty_cmp.copy()) { Action.Noop(_) => true, _ => false }, "noop when already green")
+    assert(match decide_action(String("success"), [open.copy()], first_sha.copy(), empty_cmp.copy()) { Action.Noop(_) => true, _ => false }, "do not close on first bad commit")
+    assert(match decide_action(String("success"), [open.copy(), dup.copy()], latest_sha.copy(), mid_cmp.copy()) { Action.Noop(_) => true, _ => false }, "do not close on latest bad commit")
+    assert(match decide_action(String("success"), [open.copy(), dup.copy()], mid_sha.copy(), mid_cmp) { Action.Noop(_) => true, _ => false }, "do not close when green B is between separate failing issues A and C")
+    assert(match decide_action(String("success"), [open.copy(), dup], fix_sha, fix_cmp) { Action.Close(nums, _) => nums == [42i64, 99i64], _ => false }, "close canonical and duplicates when ahead of every tracked bad commit")
 }
 
 @test
