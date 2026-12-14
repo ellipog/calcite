@@ -10,7 +10,7 @@ module bench.boot
 // min-max ranges, paired deltas, and the share of warm folder-pack overhead saved.
 
 import std.cli.{cli}
-import std.fs.{exists, is_file, make_dir_all, metadata, remove_dir_all, remove_file, write_text}
+import std.fs.{exists, is_file, make_dir_all, metadata, real_path, remove_dir_all, remove_file, write_text}
 import std.io.{flush}
 import std.json.{Json}
 import std.path
@@ -24,6 +24,7 @@ const DEFAULT_RUNS: i64 = 7
 const DEFAULT_JSON_MIB: i64 = 40
 const DEFAULT_FILES: i64 = 1280
 const BASE_PORT: i64 = 25680
+const SLOT_MARKER: str = ".calcite-boot-bench-slot"
 
 struct Sample {
     boot_ms: f64
@@ -65,12 +66,19 @@ fn build_server(calx: String) -> String {
         ok => {},
         err(e) => die("boot: {build_dir}: {e}"),
     }
-    let server = path.join(build_dir, "calcite{exe()}")
+    let server = path.join(build_dir, "calcite-boot-cand{exe()}")
     match Command.new(calx).args([String("build"), String("--release"), String("src/calcite.calx"), String("-o"), server.copy()]).dir(root()).run() {
         ok => {},
         err(e) => die("boot: building src/calcite.calx: {e}"),
     }
     return server
+}
+
+fn canonical_path(p: String) -> String {
+    return match real_path(p.copy()) {
+        ok(r) => r,
+        err(_) => p,
+    }
 }
 
 fn parse_done_ms(line: String) -> f64? {
@@ -84,6 +92,9 @@ fn parse_done_ms(line: String) -> f64? {
 fn wait_ready(p: Child, lines: mut List<String>, timeout_s: f64) -> (bool, f64) {
     let start = unsafe { Instant.now() }
     loop {
+        if unsafe { Instant.now() }.secs_since(start) > timeout_s {
+            return (false, 0.0)
+        }
         if let line = p.read_line(50) {
             let trimmed = line.trim()
             lines.push(trimmed.copy())
@@ -102,15 +113,15 @@ fn wait_ready(p: Child, lines: mut List<String>, timeout_s: f64) -> (bool, f64) 
             }
             return (false, 0.0)
         }
-        if unsafe { Instant.now() }.secs_since(start) > timeout_s {
-            return (false, 0.0)
-        }
     }
 }
 
 fn drain_to_end(p: Child, lines: mut List<String>, timeout_s: f64) -> bool {
     let start = unsafe { Instant.now() }
     loop {
+        if unsafe { Instant.now() }.secs_since(start) > timeout_s {
+            return false
+        }
         if let line = p.read_line(50) {
             lines.push(line.trim())
             continue
@@ -120,9 +131,6 @@ fn drain_to_end(p: Child, lines: mut List<String>, timeout_s: f64) -> bool {
                 lines.push(line.trim())
             }
             return true
-        }
-        if unsafe { Instant.now() }.secs_since(start) > timeout_s {
-            return false
         }
     }
 }
@@ -282,13 +290,21 @@ fn measure_start(server: String, dir: String, clear_boot_cache: bool, label: Str
 }
 
 fn prepare_slot(server: String, dir: String, port: i64, with_pack: bool, json_mib: i64, total_files: i64) -> (i64, i64, u64) {
+    let marker = path.join(dir.copy(), SLOT_MARKER)
     if exists(dir.copy()) {
+        if not is_file(marker.copy()) {
+            die("boot: refusing to remove {dir} without ownership marker {SLOT_MARKER}")
+        }
         match remove_dir_all(dir.copy()) {
             ok => {},
             err(e) => die("boot: removing {dir}: {e}"),
         }
     }
     write_server_config(dir.copy(), port)
+    match write_text(marker, String("bench.boot\n")) {
+        ok => {},
+        err(e) => die("boot: writing {SLOT_MARKER} in {dir}: {e}"),
+    }
     var pack_info = (0i64, 0i64, 0u64)
     if with_pack {
         pack_info = write_json_heavy_pack(dir.copy(), json_mib, total_files)
@@ -385,19 +401,29 @@ fn extract_peak(samples: List<Sample>) -> List<f64> {
     return out
 }
 
+fn paired_diffs(base: List<f64>, cand: List<f64>) -> List<f64> {
+    var out: List<f64> = []
+    var i: usize = 0
+    while i < base.len() and i < cand.len() {
+        out.push(cand[i] - base[i])
+        i += 1
+    }
+    return out
+}
+
 fn print_delta(label: String, base: List<Sample>, cand: List<Sample>) {
-    let bm = median_f64(extract_boot(base.copy()))
-    let cm = median_f64(extract_boot(cand.copy()))
-    let d_boot = cm - bm
+    let base_boots = extract_boot(base.copy())
+    let cand_boots = extract_boot(cand.copy())
+    let bm = median_f64(base_boots.copy())
+    let d_boot = median_f64(paired_diffs(base_boots, cand_boots))
     let pct_boot = if bm > 0.0 { d_boot / bm * 100.0 } else { 0.0 }
-    let bc = median_f64(extract_cpu(base.copy()))
-    let cc = median_f64(extract_cpu(cand.copy()))
-    let d_cpu = cc - bc
+    let base_cpus = extract_cpu(base.copy())
+    let cand_cpus = extract_cpu(cand.copy())
+    let bc = median_f64(base_cpus.copy())
+    let d_cpu = median_f64(paired_diffs(base_cpus, cand_cpus))
     let pct_cpu = if bc > 0.0 { d_cpu / bc * 100.0 } else { 0.0 }
-    let bp = median_f64(extract_peak(base))
-    let cp = median_f64(extract_peak(cand))
-    let d_peak = cp - bp
-    println("  {label} delta (cand - base):")
+    let d_peak = median_f64(paired_diffs(extract_peak(base), extract_peak(cand)))
+    println("  {label} median paired delta (cand - base):")
     println("    boot_ms : {fmt_fixed(d_boot, 1)} ms ({fmt_fixed(pct_boot, 1)}%)")
     println("    cpu_ms  : {fmt_fixed(d_cpu, 1)} ms ({fmt_fixed(pct_cpu, 1)}%)")
     println("    peak_mib: {fmt_fixed(d_peak, 1)} MiB")
@@ -439,6 +465,9 @@ pub fn main() {
 
     let cand_bin = if bin_arg.is_empty() { build_server(find_calx()) } else { bin_arg.copy() }
     let paired = not base_arg.is_empty()
+    if paired and canonical_path(cand_bin.copy()) == canonical_path(base_arg.copy()) {
+        die("boot: --binary and --base must not point to the same executable ({cand_bin})")
+    }
 
     println("boot bench: runs={runs}, target={json_mib} MiB across {files} .json files, paired={paired}")
     flush()
