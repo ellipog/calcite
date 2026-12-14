@@ -64,7 +64,8 @@ import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, MOVE_CAUSE_WALK}
 import plugin.loader.{EventOutcome}
 import plugin.host.{InventoryChange, PLAYER_SLOTS, PlayerItems, player_slot_id}
-import plugin.host.{MobCall, MobView, mob_handle}
+import plugin.host.{MobBlocks, MobCall, MobView, mob_handle}
+import plugin.abi_v1.{BlockBox}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked}
 import plugin.services.{mix as seed_mix}
@@ -1016,7 +1017,52 @@ fn bind_mob_ai(host: mut PluginHost, frame: MobAiFrame, world: u64) {
     host.bindings.region_world = world
 }
 
+// The level of a world whose `mob_ai` calls read its blocks: its address at its place in the
+// network's list of levels, which the call reads in place, no copy made. It's only in a call's
+// bindings while the call runs on the tick thread, where nothing else runs to change or move the
+// level until it returns, however it returns (CAL-1832).
+struct LentLevel {
+    at: u64
+}
+
+impl LentLevel {
+    // The level `d` of `levels`, for the calls made before `levels` next changes.
+    fn of(levels: List<Level>, d: usize) -> LentLevel {
+        return LentLevel { at: unsafe { u64(levels.as_ptr().add(d).addr()) } }
+    }
+}
+
+impl MobBlocks for LentLevel {
+    fn state(self, x: i32, y: i32, z: i32) -> u32? {
+        let level = unsafe { level_at(self.at) }
+        let state = level.value.read_block(x, y, z)
+        unsafe { _ = level.into_ptr() }
+        return state
+    }
+
+    fn read(self, box: BlockBox, out: mut List<u8>) -> bool {
+        let level = unsafe { level_at(self.at) }
+        let whole = level.value.read_box(box.min_x, box.min_y, box.min_z, box.max_x, box.max_y, box.max_z, mut out)
+        unsafe { _ = level.into_ptr() }
+        return whole
+    }
+
+    fn top(self, kind: i32, x: i32, z: i32) -> i32? {
+        let level = unsafe { level_at(self.at) }
+        let top = level.value.height_at(kind, x, z)
+        unsafe { _ = level.into_ptr() }
+        return top
+    }
+}
+
+// The level at `addr`, borrowed where it is, which the caller hands back with `into_ptr`.
+unsafe fn level_at(addr: u64) -> Box<Level> {
+    let cell: [u64; 1] = [addr]
+    return unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+}
+
 fn unbind_mob_ai(host: mut PluginHost) {
+    host.bindings.blocks = none
     host.bindings.mob = none
     host.bindings.region = 0
     host.bindings.region_world = 0
@@ -20322,8 +20368,10 @@ impl Network {
         var clocks = List<(i64, u8)>()
         let seed = u64.wrap(self.world.seed)
         let time = self.world.game_time
+        let lent = LentLevel.of(self.levels, d)
         if let dr = mut self.driver {
             bind_mob_ai(mut dr.host, frame, AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw)
+            dr.host.bindings.blocks = some(lent)
             for k in 0..sensing.len() {
                 let at = sensing[k]
                 let (i, claim) = frame.claims[sights[at].species]
@@ -20384,8 +20432,10 @@ impl Network {
                     let seed = u64.wrap(self.world.seed)
                     let time = self.world.game_time
                     var clock = Clocked()
+                    let lent = LentLevel.of(self.levels, d)
                     if let dr = mut self.driver {
                         bind_mob_ai(mut dr.host, frame, AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw)
+                        dr.host.bindings.blocks = some(lent)
                         dr.host.bindings.region = if let o = frame.owners { o.value.of(d, cx, cz) } else { GLOBAL }
                         dr.host.bindings.mob = some(MobCall { entity: live.entity, acting: true, live: live, owned: s.owned, strikes: s.strikes, seed: seed_mix(seed, "{dr.host.plugins[i].manifest.id}\0mob {id} {time} {PROVIDER_MOB_AI_OP_ACT}"), mobs: frame.mobs.copy(), index: frame.index.copy() })
                         _ = dr.host.take_clock(i)

@@ -5,17 +5,24 @@ module test.plugin_mob_ai
 
 import auth.services.{Services}
 import chat.component.{Component}
+import plugin.abi_v1.{AbiHandle, BlockBox, BlockPos as AbiBlockPos, CAP_PROVIDERS, FEATURES_ALL, HANDLE_WORLD, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, Location, SCOPE_REGION, Uuid}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
 import plugin.bundle.{native_ext}
+import plugin.host.{Bindings, HostBox, MobBlocks, MobCall, MobView, PermissionSubject}
 import plugin.isolation.{FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{entries, ops_chat, why}
+import plugin.wasm.{WasmConfig}
 import resources.identifier.{Identifier}
 import server.i18n.{Locale}
+import server.layout.{Layout, Placed}
 import server.link.{Link}
 import server.network.{LoginSettings, Network, StatusInfo}
+import server.regions.{Owners}
 import server.status.{ServerStatus}
+import std.bytes.{put_u32_le, u32_le}
 import std.env.{variable}
-import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, remove_dir_all, remove_file, temp_dir, write_text}
+import std.fs.{copy, copy_dir_all, is_dir, is_file, make_dir_all, metadata, remove_dir_all, remove_file, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
@@ -626,6 +633,231 @@ fn call(ctx: u64, kind: u32, _target: u64, len: u32) -> i32 {
 }
 "#
 
+// Claims the AI of the zombie, husk, stray, skeleton, creeper and spider (CAL-1832). The zombie's
+// `sense` and `act` read the blocks around it each way there is, check the ways agree and what
+// they refuse, and make every other call they may between the reads; its `sense` hands its `act`
+// the block at 7, -60, 7 as it read it, and its `act` logs that and the block as it reads it then.
+// The others read the block at -8, -60, -8 each `act` and log that they did while it's air; while
+// the test sets it, each ends that call its own way after the read: the husk's panics, the
+// stray's runs out of fuel, the skeleton's runs out of time and the creeper's returns an error,
+// and the spider's `sense` returns an error.
+const READER: str = #"
+import calcite.abi
+import calcite.{BlockBox, BlockPos, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, HEIGHTMAP_MOTION_BLOCKING, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, REGISTRY_DAMAGE_TYPE, REGISTRY_MOB_EFFECT, STATUS_BAD_ARGUMENT, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_WRONG_PHASE, Vec3}
+import std.bytes.{put_u32_le, u32_le}
+import std.registration
+
+// Where the test's snow golem leaves its trail, and the block it sets for a tick to end a call.
+const SNOW_X: i32 = 7
+const SNOW_Z: i32 = 7
+const TRIGGER_X: i32 = -8
+const TRIGGER_Z: i32 = -8
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    let types: List<str> = ["minecraft:zombie", "minecraft:husk", "minecraft:stray", "minecraft:skeleton", "minecraft:creeper", "minecraft:spider"]
+    for i in 0..types.len() {
+        var h = 0u64
+        let status = abi.provider_claim(ctx, PROVIDER_MOB_AI, String(types[i]), PROVIDER_MODE_REPLACE, 0, mut h)
+        if status != STATUS_OK { return status }
+        if not registration.set(u32.wrap(i), i64.wrap(h)) { return -1 }
+    }
+    return STATUS_OK
+}
+
+// Which of the claims `load` made `target` is, -1 for none.
+fn claim_of(target: u64) -> i64 {
+    for i in 0u32..6 {
+        if registration.get(i) == some(i64.wrap(target)) { return i64(i) }
+    }
+    return -1
+}
+
+fn entry(ctx: u64, registry: u32, name: str) -> u64 {
+    var h = 0u64
+    if abi.id_resolve(ctx, registry, String(name), mut h) != STATUS_OK { return 0 }
+    return h
+}
+
+// The state at `x`, `y`, `z`, or the negative status reading it gave.
+fn state_at(ctx: u64, world: u64, x: i32, y: i32, z: i32) -> i64 {
+    var state = 0u32
+    let status = abi.block_get(ctx, world, BlockPos { x: x, y: y, z: z }.encode(), mut state)
+    return if status == STATUS_OK { i64(state) } else { i64(status) }
+}
+
+// Reads the blocks around `me` each way there is, and checks the ways agree: 0, or a negative
+// number of its own for the check that failed.
+fn reads(ctx: u64, world: u64, me: EntitySnapshot) -> i32 {
+    let (x, z) = (i32.saturate(me.x.floor()), i32.saturate(me.z.floor()))
+    // 16 by 16 by 16 blocks from two below the world's floor, the most one read takes.
+    let box = BlockBox { min_x: x - 8, min_y: -66, min_z: z - 8, max_x: x + 7, max_y: -51, max_z: z + 7 }
+    var all = List<u8>()
+    if abi.blocks_read(ctx, world, box.encode(), mut all) != 16384 { return -40 }
+    var i = 0usize
+    for by in box.min_y..=box.max_y {
+        for bz in box.min_z..=box.max_z {
+            for bx in box.min_x..=box.max_x {
+                if i64(u32_le(all, i)) != state_at(ctx, world, bx, by, bz) { return -41 }
+                i += 4
+            }
+        }
+    }
+    // Void air below the world and above it, which isn't air, the bedrock floor and the air over
+    // the grass.
+    let void = state_at(ctx, world, x, -65, z)
+    if void <= 0 or state_at(ctx, world, x, 320, z) != void { return -42 }
+    let floor = state_at(ctx, world, x, -64, z)
+    if floor <= 0 or floor == void { return -43 }
+    if state_at(ctx, world, x, -59, z) != 0 { return -44 }
+    var top = 0i32
+    if abi.world_top_y(ctx, world, x, z, HEIGHTMAP_MOTION_BLOCKING, mut top) != STATUS_OK or top != -60 { return -45 }
+    if abi.world_top_y(ctx, world, x, z, HEIGHTMAP_WORLD_SURFACE_WG, mut top) != STATUS_BAD_ARGUMENT { return -46 }
+    if abi.world_top_y(ctx, world, x, z, HEIGHTMAP_OCEAN_FLOOR_WG, mut top) != STATUS_BAD_ARGUMENT { return -47 }
+    let over = BlockBox { min_x: x, min_y: -64, min_z: z, max_x: x + 15, max_y: -49, max_z: z + 16 }
+    if abi.blocks_read(ctx, world, over.encode(), mut all) != STATUS_BAD_ARGUMENT { return -48 }
+    let flipped = BlockBox { min_x: x, min_y: -59, min_z: z, max_x: x, max_y: -60, max_z: z }
+    if abi.blocks_read(ctx, world, flipped.encode(), mut all) != STATUS_BAD_ARGUMENT { return -49 }
+    if state_at(ctx, world, 100000, -60, 0) != i64(STATUS_OUT_OF_REGION) { return -50 }
+    return 0
+}
+
+// The first mob around `me` that isn't it, 0 for none.
+fn other_near(ctx: u64, world: u64, me: EntitySnapshot) -> u64 {
+    let (x, y, z) = (i32.saturate(me.x.floor()), i32.saturate(me.y.floor()), i32.saturate(me.z.floor()))
+    let box = BlockBox { min_x: x - 12, min_y: y - 4, min_z: z - 12, max_x: x + 12, max_y: y + 4, max_z: z + 12 }
+    var found = List<u8>()
+    if abi.entities_in_box(ctx, world, box.encode(), mut found) < 0 { return 0 }
+    let seen = EntitySnapshot.decode_all(found) else return 0
+    for s in seen {
+        if s.entity != me.entity and s.flags & 128 == 0 { return s.entity }
+    }
+    return 0
+}
+
+// The zombie's `sense`: its reads, and between them each other call a `sense` may make, the
+// orders refused; it hands its `act` the block under the snow golem as it read it.
+fn sense(ctx: u64, world: u64, me: EntitySnapshot, generic: u64, glowing: u64) -> i32 {
+    let before = state_at(ctx, world, SNOW_X, -60, SNOW_Z)
+    if before < 0 { return -10 }
+    let read = reads(ctx, world, me)
+    if read != 0 { return read }
+    var snap = List<u8>()
+    if abi.entity_snapshot(ctx, me.entity, mut snap) < 0 or snap != me.encode() { return -11 }
+    var drawn = 0u64
+    if abi.random_u64(ctx, mut drawn) != STATUS_OK { return -12 }
+    let other = other_near(ctx, world, me)
+    if other == 0 { return -13 }
+    let at = Vec3 { x: me.x, y: me.y, z: me.z }.encode()
+    if abi.mob_navigate(ctx, me.entity, at, 1.0) != STATUS_WRONG_PHASE { return -14 }
+    if abi.mob_look_at(ctx, me.entity, at) != STATUS_WRONG_PHASE { return -15 }
+    if abi.mob_stop(ctx, me.entity) != STATUS_WRONG_PHASE { return -16 }
+    if abi.entity_set_velocity(ctx, me.entity, Vec3 {}.encode()) != STATUS_WRONG_PHASE { return -17 }
+    if abi.mob_set_target(ctx, me.entity, 0) != STATUS_WRONG_PHASE { return -18 }
+    if abi.mob_attack(ctx, me.entity, other) != STATUS_WRONG_PHASE { return -19 }
+    if abi.entity_damage(ctx, me.entity, 0.5f32, generic, 0) != STATUS_WRONG_PHASE { return -20 }
+    if abi.entity_heal(ctx, me.entity, 0.5f32) != STATUS_WRONG_PHASE { return -21 }
+    if abi.entity_add_effect(ctx, me.entity, glowing, 20, 0, 0) != STATUS_WRONG_PHASE { return -22 }
+    if abi.entity_remove_effect(ctx, me.entity, glowing) != STATUS_WRONG_PHASE { return -23 }
+    if abi.log(ctx, LOG_LEVEL_INFO, "sense {before}") < 0 { return -24 }
+    var state = List<u8>()
+    put_u32_le(mut state, u32.wrap(before))
+    if abi.invocation_output(ctx, state) != STATUS_OK { return -25 }
+    if state_at(ctx, world, SNOW_X, -60, SNOW_Z) != before { return -26 }
+    return 0
+}
+
+// The zombie's `act`: its reads, and between them each order an `act` may give, which keep it
+// where it stands; it logs the block under the snow golem as its `sense` read it and as it reads
+// it now.
+fn act(ctx: u64, world: u64, me: EntitySnapshot, input: List<u8>, generic: u64, glowing: u64) -> i32 {
+    let at = 4 + ENTITY_SNAPSHOT_SIZE
+    if input.len() != at + 4 { return -30 }
+    let sensed = u32_le(input, at)
+    let now = state_at(ctx, world, SNOW_X, -60, SNOW_Z)
+    if now < 0 { return -31 }
+    let read = reads(ctx, world, me)
+    if read != 0 { return read }
+    var snap = List<u8>()
+    if abi.entity_snapshot(ctx, me.entity, mut snap) < 0 or snap != me.encode() { return -32 }
+    var drawn = 0u64
+    if abi.random_u64(ctx, mut drawn) != STATUS_OK { return -33 }
+    let other = other_near(ctx, world, me)
+    if other == 0 { return -34 }
+    if abi.mob_navigate(ctx, me.entity, Vec3 { x: me.x, y: me.y, z: me.z }.encode(), 1.0) != STATUS_OK { return -35 }
+    if abi.mob_stop(ctx, me.entity) != STATUS_OK { return -36 }
+    if abi.mob_look_at(ctx, me.entity, Vec3 { x: 7.5, y: me.y + 1.5, z: 7.5 }.encode()) != STATUS_OK { return -37 }
+    if abi.entity_set_velocity(ctx, me.entity, Vec3 { x: 0.0, y: me.vy, z: 0.0 }.encode()) != STATUS_OK { return -38 }
+    if abi.mob_set_target(ctx, me.entity, 0) != STATUS_OK { return -39 }
+    if abi.mob_attack(ctx, me.entity, other) != STATUS_OK { return -51 }
+    if abi.entity_damage(ctx, me.entity, 0.5f32, generic, 0) != STATUS_OK { return -52 }
+    if abi.entity_heal(ctx, me.entity, 0.5f32) != STATUS_OK { return -53 }
+    if abi.entity_add_effect(ctx, me.entity, glowing, 20, 0, 0) != STATUS_OK { return -54 }
+    if abi.entity_remove_effect(ctx, me.entity, glowing) != STATUS_OK { return -55 }
+    if state_at(ctx, world, SNOW_X, -60, SNOW_Z) != now { return -56 }
+    return abi.log(ctx, LOG_LEVEL_INFO, "act {sensed} {now}")
+}
+
+// Spins with no host call till its fuel runs out.
+fn burn() -> i32 {
+    var h = 1u64
+    var n = 0u64
+    while n < 1000000000 {
+        h = (h * 31 + n) % 1000003
+        n += 1
+    }
+    return i32.wrap(h % 2)
+}
+
+// Reads a chunk's lowest 4,096 blocks over and over: long by the clock, but little fuel, since
+// the host's own work burns none.
+fn stall(ctx: u64, world: u64) -> i32 {
+    let box = BlockBox { min_x: 0, min_y: -64, min_z: 0, max_x: 15, max_y: -49, max_z: 15 }.encode()
+    var all = List<u8>()
+    for _ in 0..30000 {
+        if abi.blocks_read(ctx, world, box, mut all) < 0 { return -61 }
+    }
+    return 0
+}
+
+// The other claims read the block the test sets, each `act`, and log that they did while it's
+// air; once it's set, each ends that call its own way after the read: the husk's panics, the
+// stray's runs out of fuel, the skeleton's runs out of time, and the creeper's returns an error.
+// The spider's `sense` reads it, and returns an error while it's set.
+fn ending(ctx: u64, world: u64, claim: i64, op: u32) -> i32 {
+    let trigger = state_at(ctx, world, TRIGGER_X, -60, TRIGGER_Z)
+    if trigger < 0 { return -60 }
+    let set = trigger != 0
+    if op == PROVIDER_MOB_AI_OP_SENSE {
+        return if claim == 5 and set { -1 } else { 0 }
+    }
+    if not set { return abi.log(ctx, LOG_LEVEL_INFO, "{claim} read") }
+    if claim == 1 { panic("the husk's act panics") }
+    if claim == 2 { return burn() }
+    if claim == 3 { return stall(ctx, world) }
+    return -1
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, target: u64, len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -2 }
+    let me = EntitySnapshot.read(input, 4)
+    let op = u32_le(input, 0)
+    var world = 0u64
+    if abi.world_by_name(ctx, String("minecraft:overworld"), mut world) != STATUS_OK { return -3 }
+    let claim = claim_of(target)
+    if claim < 0 { return -4 }
+    if claim > 0 { return ending(ctx, world, claim, op) }
+    let generic = entry(ctx, REGISTRY_DAMAGE_TYPE, "minecraft:generic")
+    let glowing = entry(ctx, REGISTRY_MOB_EFFECT, "minecraft:glowing")
+    if generic == 0 or glowing == 0 { return -5 }
+    if op == PROVIDER_MOB_AI_OP_SENSE { return sense(ctx, world, me, generic, glowing) }
+    if op == PROVIDER_MOB_AI_OP_ACT { return act(ctx, world, me, input, generic, glowing) }
+    return -6
+}
+"#
+
 // Where the herd walks its zombies.
 const GOAL_X: f64 = 9.5
 const GOAL_Z: f64 = 2.5
@@ -643,14 +875,17 @@ fn source(code: str, pairs: List<(str, str)>) -> String {
 }
 
 // Builds `code` as the plugin `id` into `dest`, from the folder `folder` of `dir`, with `events`
-// among its capabilities if it subscribes to any.
-fn build(dir: String, calx: String, folder: str, id: str, code: String, dest: String, events: bool = false) {
+// among its capabilities if it subscribes to any, for Wasmtime with `wasm`.
+fn build(dir: String, calx: String, folder: str, id: str, code: String, dest: String, events: bool = false, wasm: bool = false) {
     let src = join(dir.copy(), String(folder))
     make_dir_all(src.copy())!
     make_dir_all(dest.copy())!
     write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
     write_text(join(src.copy(), "{id}.calx"), code)!
-    let args: List<String> = ["build", String("--plugin"), "{id}.calx", String("-o"), join(dest.copy(), "{id}.{native_ext()}")]
+    var args: List<String> = ["build"]
+    if wasm { args.extend(["--target", "wasm32"]) } else { args.push("--plugin") }
+    let ext = if wasm { "wasm" } else { native_ext() }
+    args.extend(["{id}.calx", "-o", join(dest.copy(), "{id}.{ext}")])
     let result = Command.new(calx).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
     let more = if events { ", \"events\"" } else { "" }
@@ -675,6 +910,13 @@ fn build_all(dir: String, calx: String, plugins: String) {
     build(dir.copy(), calx.copy(), "brawler", "brawler", String(BRAWLER), join(plugins.copy(), "brawler"))
     build(dir.copy(), calx.copy(), "reacher", "reacher", String(REACHER), join(plugins.copy(), "reacher"))
     build(dir.copy(), calx.copy(), "pets", "pets", String(PETS), join(plugins.copy(), "pets"))
+    build(dir.copy(), calx.copy(), "reader", "reader", String(READER), join(plugins.copy(), "reader"))
+    // The reader for Wasmtime too, which every published set of fixtures has.
+    if which("wasm-ld") != none {
+        build(dir.copy(), calx.copy(), "reader-wasm", "reader", String(READER), join(plugins.copy(), "reader-wasm"), wasm: true)
+    } else {
+        assert(variable("CALCITE_BUILD_MOB_AI_FIXTURES") == none, "CALCITE_BUILD_MOB_AI_FIXTURES requires wasm-ld to build the reader for Wasmtime")
+    }
     // The keeper beside the rival that gives no orders, the keeper that fails a tick's start
     // beside it, and the rival alone.
     let keepers = join(plugins.copy(), "keepers")
@@ -746,17 +988,18 @@ fn queued() {
     assert(at_once == [true, false, true, true, false, true], "at once: {at_once}")
 }
 
-// A host named `name` for the plugins in `plugins`. A library binds to one host in a process, so
-// each host loads a copy of its own.
-fn mob_host(dir: String, plugins: String, name: str, tick_ms: i32, fault_limit: i32, inputs: bool, replays: bool) -> PluginHost {
+// A host named `name` for the plugins in `plugins`, running WASM ones with `wasm`. A library
+// binds to one host in a process, so each host loads a copy of its own.
+fn mob_host(dir: String, plugins: String, name: String, tick_ms: i32, fault_limit: i32, inputs: bool, replays: bool, wasm: bool = false) -> PluginHost {
     let folder = join(dir.copy(), "plugins-{name}")
     assert(not is_dir(folder.copy()), "two hosts named {name}")
     copy_dir_all(plugins, folder.copy())!
     var settings = Settings {
         dir: folder, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir.copy(), "universe-{name}"),
-        trusted: ["herd", "idle", "rival", "faulty", "limits", "mortal", "brawler", "reacher", "pets", "keeper"], fault_limit: fault_limit, terrain_inputs: inputs, replays: replays,
+        trusted: ["herd", "idle", "rival", "faulty", "limits", "mortal", "brawler", "reacher", "pets", "keeper", "reader"], fault_limit: fault_limit, terrain_inputs: inputs, replays: replays,
     }
     settings.budgets.tick_ms = tick_ms
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
     return PluginHost.start(settings, [])
 }
 
@@ -2026,10 +2269,367 @@ fn clocks(v: Vanilla, dir: String, plugins: String) {
     assert(easy.tape == hurried.tape, "the levels' draws replayed otherwise in a hurry")
 }
 
+// A level for `block_reads` whose blocks say where they are, with chunk 3, 0 not full, and each
+// heightmap's top 60 below 0 and its kind up.
+struct StubLevel {}
+
+// Whether the column at `x`, `z` is in chunk 3, 0.
+fn stub_missing(x: i32, z: i32) -> bool {
+    return x >> 4 == 3 and z >> 4 == 0
+}
+
+impl MobBlocks for StubLevel {
+    fn state(self, x: i32, y: i32, z: i32) -> u32? {
+        if stub_missing(x, z) { return none }
+        return some(u32.wrap((y + 64) * 256 + (z & 15) * 16 + (x & 15)))
+    }
+
+    fn read(self, box: BlockBox, out: mut List<u8>) -> bool {
+        if box.min_x >> 4 <= 3 and box.max_x >> 4 >= 3 and box.min_z >> 4 <= 0 and box.max_z >> 4 >= 0 { return false }
+        for y in box.min_y..=box.max_y {
+            for z in box.min_z..=box.max_z {
+                for x in box.min_x..=box.max_x {
+                    put_u32_le(mut out, self.state(x, y, z)!)
+                }
+            }
+        }
+        return true
+    }
+
+    fn top(self, kind: i32, x: i32, z: i32) -> i32? {
+        if stub_missing(x, z) { return none }
+        return some(kind - 60)
+    }
+}
+
+// Regions 1 and 2 of the overworld, chunks -4 to 4 each way and chunks 26 to 34 along X.
+fn two_regions() -> Owners {
+    var l = Layout.new()
+    let placed: List<Placed> = [
+        Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 4, slot: 1 },
+        Placed { player: 2, dim: 0, x: 30, z: 0, simulation: 4, slot: 2 },
+    ]
+    _ = l.update(placed)
+    return Owners.of_layout(l, placed)
+}
+
+// What `block_get`, `blocks_read` and `world_top_y` answer (CAL-1832): `unsupported` outside a
+// `mob_ai` call, `wrong_phase` in a permission vote, `stale_handle` for a world that isn't one,
+// `out_of_region` in another world or where a chunk the box is in is another region's,
+// `bad_argument` for a box the wrong way round or of more than 4,096 blocks or a heightmap only a
+// generating chunk keeps, and `not_found` where a chunk isn't full; else the blocks, in Y, then
+// Z, then X order, the same in a `sense` as in an `act`.
+fn block_reads() {
+    let overworld = AbiHandle.make(HANDLE_WORLD, 0, 1)
+    let nether = AbiHandle.make(HANDLE_WORLD, 1, 1)
+    var b = Bindings.empty(none)
+    b.worlds = some(Shared([(overworld.raw, String("minecraft:overworld")), (nether.raw, String("minecraft:the_nether"))]))
+    b.owners = some(Shared(two_regions()))
+    b.region = 1
+    b.region_world = overworld.raw
+    var h = HostBox.new(String("reader"), 1u64 << u64(CAP_PROVIDERS), FEATURES_ALL)
+    var host = h.wasm_host()
+    let floor = AbiBlockPos { x: 1, y: -61, z: 2 }
+    var got = 0u32
+    var out = List<u8>()
+    var top = 0i32
+    for bound in [false, true] {
+        if bound { b.blocks = some(StubLevel {}) }
+        _ = h.attach(b.copy())
+        let ctx = h.begin(SCOPE_REGION, false, [])
+        assert(host.block_get(ctx, overworld, floor, mut got) == STATUS_UNSUPPORTED, "a block read outside mob_ai, blocks bound {bound}")
+        assert(host.blocks_read(ctx, overworld, BlockBox {}, mut out) == STATUS_UNSUPPORTED and host.world_top_y(ctx, overworld, 0, 0, 1, mut top) == STATUS_UNSUPPORTED, "reads outside mob_ai")
+        h.end()
+    }
+    let cube = BlockBox { min_x: 0, min_y: -64, min_z: 0, max_x: 15, max_y: -49, max_z: 15 }
+    for acting in [false, true] {
+        b.mob = some(MobCall { entity: 1, acting: acting, seed: 0, mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()) })
+        let what = if acting { "act" } else { "sense" }
+        _ = h.attach(b.copy())
+        let ctx = h.begin(SCOPE_REGION, false, [])
+        assert(host.block_get(ctx, overworld, floor, mut got) == STATUS_OK and got == 3 * 256 + 2 * 16 + 1, "{what}: the floor read {got}")
+        assert(host.blocks_read(ctx, overworld, cube, mut out) == STATUS_OK and out.len() == 16384, "{what}: the cube read {out.len()} bytes")
+        for i in 0usize..4096 {
+            let (x, z, y) = (i32.wrap(i % 16), i32.wrap(i / 16 % 16), i32.wrap(i / 256) - 64)
+            assert(u32_le(out, i * 4) == u32.wrap((y + 64) * 256 + z * 16 + x), "{what}: block {i} of the cube")
+        }
+        // 4,096 blocks in a column, but not 4,097, nor 16 by 16 by 17, nor 4,097 as 17 by 241 by 1
+        // with no side over 4,096.
+        let column = BlockBox { min_x: 1, min_y: -64, min_z: 1, max_x: 1, max_y: 4031, max_z: 1 }
+        assert(host.blocks_read(ctx, overworld, column, mut out) == STATUS_OK and out.len() == 16384, "{what}: a column of 4,096 blocks")
+        let taller = BlockBox { min_x: 1, min_y: -64, min_z: 1, max_x: 1, max_y: 4032, max_z: 1 }
+        assert(host.blocks_read(ctx, overworld, taller, mut out) == STATUS_BAD_ARGUMENT, "{what}: a column of 4,097 blocks")
+        let deeper = BlockBox { min_x: 0, min_y: -64, min_z: 0, max_x: 15, max_y: -48, max_z: 15 }
+        assert(host.blocks_read(ctx, overworld, deeper, mut out) == STATUS_BAD_ARGUMENT, "{what}: 16 by 17 by 16 blocks")
+        let wall = BlockBox { min_x: 0, min_y: -64, min_z: 0, max_x: 16, max_y: 176, max_z: 0 }
+        assert(host.blocks_read(ctx, overworld, wall, mut out) == STATUS_BAD_ARGUMENT, "{what}: 17 by 241 by 1 blocks")
+        let flipped = BlockBox { min_x: 0, min_y: -60, min_z: 0, max_x: 0, max_y: -61, max_z: 0 }
+        assert(host.blocks_read(ctx, overworld, flipped, mut out) == STATUS_BAD_ARGUMENT, "{what}: a box the wrong way round")
+        // Handles for no world, and for the nether, which isn't this call's.
+        for stale in [AbiHandle.make(HANDLE_WORLD, 2, 1), AbiHandle.make(HANDLE_WORLD, 1, 2)] {
+            assert(host.block_get(ctx, stale, floor, mut got) == STATUS_STALE_HANDLE, "{what}: a stale world")
+        }
+        assert(host.block_get(ctx, nether, floor, mut got) == STATUS_OUT_OF_REGION, "{what}: the nether")
+        assert(host.blocks_read(ctx, nether, cube, mut out) == STATUS_OUT_OF_REGION and host.world_top_y(ctx, nether, 0, 0, 1, mut top) == STATUS_OUT_OF_REGION, "{what}: the nether's blocks")
+        // Region 2's chunk 30, and a box from region 1's chunk 4 into chunk 5, which no region has.
+        assert(host.block_get(ctx, overworld, AbiBlockPos { x: 480, y: -61, z: 0 }, mut got) == STATUS_OUT_OF_REGION, "{what}: region 2")
+        assert(host.world_top_y(ctx, overworld, 480, 0, 1, mut top) == STATUS_OUT_OF_REGION, "{what}: region 2's top")
+        assert(host.blocks_read(ctx, overworld, BlockBox { min_x: 64, min_y: -61, max_x: 79, max_y: -61 }, mut out) == STATUS_OK, "{what}: chunk 4")
+        assert(host.blocks_read(ctx, overworld, BlockBox { min_x: 72, min_y: -61, max_x: 87, max_y: -61 }, mut out) == STATUS_OUT_OF_REGION, "{what}: chunks 4 and 5")
+        // Chunk 3, which isn't full.
+        assert(host.block_get(ctx, overworld, AbiBlockPos { x: 48, y: -61, z: 0 }, mut got) == STATUS_NOT_FOUND, "{what}: a chunk that isn't full")
+        assert(host.blocks_read(ctx, overworld, BlockBox { min_x: 40, min_y: -61, max_x: 55, max_y: -61 }, mut out) == STATUS_NOT_FOUND and out.is_empty(), "{what}: a box into a chunk that isn't full")
+        assert(host.world_top_y(ctx, overworld, 48, 0, 1, mut top) == STATUS_NOT_FOUND, "{what}: the top of a chunk that isn't full")
+        for kind in 0u32..6 {
+            let status = host.world_top_y(ctx, overworld, 1, 2, kind, mut top)
+            if kind == HEIGHTMAP_WORLD_SURFACE_WG or kind == HEIGHTMAP_OCEAN_FLOOR_WG {
+                assert(status == STATUS_BAD_ARGUMENT, "{what}: heightmap {kind} while it generates")
+            } else {
+                assert(status == STATUS_OK and top == i32.wrap(kind) - 60, "{what}: heightmap {kind}: {status} {top}")
+            }
+        }
+        h.end()
+    }
+    // A permission vote the call asked for.
+    b.subject = some(PermissionSubject { player: 1, mode: 0, uuid: Uuid {}, location: Location {}, dimension: String("minecraft:overworld") })
+    _ = h.attach(b.copy())
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    assert(host.block_get(ctx, overworld, floor, mut got) == STATUS_WRONG_PHASE, "a block read in a permission vote")
+    h.end()
+}
+
+// The ticks the entity tagged `tag` of the overworld has had, -1 where there's none.
+fn ticks_of(server: Network, tag: str) -> i32 {
+    for (p, _, ticks, _, _) in server.entity_turns(0) {
+        if not p.tags.is_empty() and p.tags[0] == tag { return ticks }
+    }
+    return -1
+}
+
+// The ID of the entity tagged `tag` of the overworld, -1 where there's none.
+fn tagged_id(server: Network, tag: str) -> i32 {
+    for (p, _, _, _, _) in server.entity_turns(0) {
+        if not p.tags.is_empty() and p.tags[0] == tag { return p.id }
+    }
+    return -1
+}
+
+// The reader's zombie with a pig and a snow golem with no AI, on `threads` workers, with a second
+// forced area far off for a second region of entities, and the reader on Wasmtime with `wasm`
+// (CAL-1832). Mobs may grief from the sixth tick on. None of its calls fault, so each `sense` and
+// `act` read the blocks around the zombie each way there is, with every other call it may make
+// between the reads. What the reader logged.
+fn snow_scene(v: Vanilla, dir: String, plugins: String, name: String, wasm: bool, threads: usize) -> List<String> {
+    let original = unsafe { workers() }
+    set_workers(threads)
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-{name}"))
+    let folder = join(plugins, if wasm { "reader-wasm" } else { "reader" })
+    var host = mob_host(dir, folder, name, 5000, 1000, false, false, wasm)
+    var notices = host.take_notices()
+    for n in notices {
+        if let Notice.Refused(id, problem) = n { panic("{name}: {id}: {why(problem, Locale.En)}") }
+    }
+    host.bind_registries(v.registries.copy())
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    let commands = [
+        "gamerule spawn_mobs false", "gamerule advance_time false", "gamerule mob_griefing false", "time set 18000",
+        "forceload add -16 -16 31 31", "forceload add 1024 1024 1039 1039",
+    ]
+    for c in commands {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    // The golem first, so its turn comes before the zombie's.
+    rig.console(String(#"summon snow_golem 7.5 -60 7.5 {NoAI:1b,Tags:["golem"]}"#))
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
+    rig.console(String(#"summon pig 2.5 -60 10.5 {NoAI:1b,Tags:["pig"]}"#))
+    rig.console(String(#"summon pig 1031.5 -60 1026.5 {Tags:["far"]}"#))
+    for z in 0..8 {
+        rig.console("summon pig 1031.5 -60 {1027 + z}.5")
+    }
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let (near, away) = (rig.server.entity_region(0, tagged_id(rig.server, "zombie")), rig.server.entity_region(0, tagged_id(rig.server, "far")))
+    assert(near != none and away != none and near != away, "{name}: the overworld isn't split: the zombie is in {near} and the far pig in {away}")
+    rig.console(String("gamerule mob_griefing true"))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    if let d = mut rig.server.driver { notices.extend(d.host.take_notices()) }
+    stopped(mut rig)
+    set_workers(original)
+    let faults = faults_of(notices, "reader")
+    assert(faults.is_empty(), "{name}: the reader faulted: {faults}")
+    return logs_of(notices, "reader")
+}
+
+// In the tick the snow golem, whose turn comes first, leaves its trail, the zombie's `sense`
+// reads air under it and its `act` the snow, on one worker and on four, natively and on Wasmtime
+// with `wasm` in `runtimes`, all alike (CAL-1832).
+fn snow(v: Vanilla, dir: String, plugins: String, runtimes: List<bool>) {
+    var first = List<String>()
+    for wasm in runtimes {
+        let runtime = if wasm { "wasm" } else { "native" }
+        for threads in [1usize, 4] {
+            let name = "snow-{runtime}-{threads}"
+            let lines = snow_scene(v, dir.copy(), plugins.copy(), name.copy(), wasm, threads)
+            var acts = 0
+            var snowed = 0
+            var after = 0
+            for line in lines {
+                let words = line.split_whitespace()
+                if words.len() == 2 and words[0] == "sense" { continue }
+                assert(words.len() == 3 and words[0] == "act", "{name}: the reader logged {line}")
+                acts += 1
+                if words[1] == "0" and words[2] != "0" {
+                    assert(snowed == 0, "{name}: snow fell twice: {lines}")
+                    snowed += 1
+                } else if words[1] == "0" {
+                    assert(snowed == 0, "{name}: air read after the snow: {lines}")
+                } else {
+                    assert(snowed == 1 and words[1] == words[2], "{name}: {line} before the snow: {lines}")
+                    after += 1
+                }
+            }
+            assert(acts >= 9 and snowed == 1 and after >= 3, "{name}: {acts} acts, {snowed} with the snow new and {after} after: {lines}")
+            if first.is_empty() {
+                first = lines
+            } else {
+                same_lines(first.copy(), lines, "{name} against native on one worker")
+            }
+        }
+    }
+}
+
+// How a reader call ends, for `endings`: the mob whose call it is, the budget a tick and the
+// fault limit its scene runs with, and the kind of fault it ends in natively and on Wasmtime.
+struct Ending {
+    mob: str
+    tick_ms: i32
+    fault_limit: i32
+    native: FaultKind
+    wasm: FaultKind
+}
+
+// What the reader did in an `ending_scene`: what it logged in the five ticks before the call that
+// ended and in the ten after, its faults' kinds and messages, and whether one disabled it.
+struct Ended {
+    before: List<String>
+    after: List<String>
+    kinds: List<FaultKind>
+    faults: List<String>
+    disabled: bool
+}
+
+// The reader's mob of `e`, beside a pig, has its call end as `e` says after it reads a block,
+// in the tick the test sets that block, natively or on Wasmtime with `wasm` (CAL-1832). Each tick
+// after runs on the same level: its mobs tick on, the block the test set back is air there, and
+// the mob's calls read blocks again unless the plugin was disabled.
+fn ending_scene(v: Vanilla, dir: String, plugins: String, e: Ending, wasm: bool) -> Ended {
+    let runtime = if wasm { "wasm" } else { "native" }
+    let name = "end-{e.mob}-{runtime}"
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-{name}"))
+    let folder = join(plugins, if wasm { "reader-wasm" } else { "reader" })
+    var host = mob_host(dir, folder, name.copy(), e.tick_ms, e.fault_limit, false, false, wasm)
+    var notices = host.take_notices()
+    for n in notices {
+        if let Notice.Refused(id, problem) = n { panic("{name}: {id}: {why(problem, Locale.En)}") }
+    }
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    rig.console("summon {e.mob} 2.5 -60 2.5 \{PersistenceRequired:1b,Tags:[\"claimed\"]\}")
+    rig.console(String(#"summon pig 10.5 -60 10.5 {NoAI:1b,Tags:["pig"]}"#))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    if let d = mut rig.server.driver { notices.extend(d.host.take_notices()) }
+    let before = logs_of(notices, "reader")
+    let early = faults_of(notices, "reader")
+    assert(early.is_empty(), "{name}: the reader faulted before the block was set: {early}")
+    notices = List<Notice>()
+    rig.console(String("setblock -8 -60 -8 minecraft:stone"))
+    rig.tick()
+    rig.console(String("setblock -8 -60 -8 minecraft:air"))
+    var mob = ticks_of(rig.server, "claimed")
+    var pig = ticks_of(rig.server, "pig")
+    assert(mob > 0 and pig > 0, "{name}: the mobs weren't summoned")
+    for t in 0..10 {
+        rig.tick()
+        let (m, p) = (ticks_of(rig.server, "claimed"), ticks_of(rig.server, "pig"))
+        assert(m == mob + 1 and p == pig + 1, "{name}: tick {t} after the call ended, the mob went from {mob} ticks to {m} and the pig from {pig} to {p}")
+        assert(rig.server.block_state_for_test(0, -8, -60, -8) == 0, "{name}: tick {t} after the call ended, the block set back to air reads otherwise")
+        mob = m
+        pig = p
+    }
+    if let d = mut rig.server.driver { notices.extend(d.host.take_notices()) }
+    stopped(mut rig)
+    var kinds = List<FaultKind>()
+    var disabled = false
+    for n in notices {
+        if let Notice.Faulted(f) = n {
+            if f.plugin != "reader" { continue }
+            kinds.push(f.kind)
+            if f.disabled { disabled = true }
+        }
+    }
+    return Ended { before: before, after: logs_of(notices, "reader"), kinds: kinds, faults: faults_of(notices, "reader"), disabled: disabled }
+}
+
+// A reader call that panics, runs out of fuel, runs out of time, returns an error, or disables the
+// plugin, each after a block read, leaves the level where it was for the next tick, natively and
+// on Wasmtime with `wasm` in `runtimes` (CAL-1832).
+fn endings(v: Vanilla, dir: String, plugins: String, runtimes: List<bool>) {
+    let all: List<Ending> = [
+        Ending { mob: "husk", tick_ms: 5000, fault_limit: 1000, native: FaultKind.Panicked, wasm: FaultKind.Panicked },
+        Ending { mob: "stray", tick_ms: 50, fault_limit: 1000, native: FaultKind.OutOfFuel, wasm: FaultKind.OutOfFuel },
+        Ending { mob: "skeleton", tick_ms: 50, fault_limit: 1000, native: FaultKind.OverBudget, wasm: FaultKind.OutOfFuel },
+        Ending { mob: "creeper", tick_ms: 5000, fault_limit: 1000, native: FaultKind.Failed, wasm: FaultKind.Failed },
+        Ending { mob: "spider", tick_ms: 5000, fault_limit: 1, native: FaultKind.Failed, wasm: FaultKind.Failed },
+    ]
+    for wasm in runtimes {
+        for e in all {
+            let got = ending_scene(v, dir.copy(), plugins.copy(), e, wasm)
+            let what = "{e.mob}, wasm {wasm}: disabled {got.disabled}, faults {got.faults}, {got.before.len()} reads before and {got.after.len()} after"
+            let expected = if wasm { e.wasm } else { e.native }
+            assert(not got.kinds.is_empty() and got.kinds[0] == expected, "{what}: not {expected.name()} first")
+            // A read each tick before: the summon is a command, which runs before the tick's mobs.
+            assert(got.before.len() == 5, "{what}: {got.before}")
+            if e.fault_limit == 1 {
+                // Disabled by its first fault, it's called no more.
+                assert(got.disabled and got.kinds.len() == 1 and got.after.is_empty(), what)
+            } else if wasm and expected != FaultKind.Failed {
+                // A trap, or running out of fuel or time, leaves Wasmtime's global instance unusable
+                // till the plugin is reloaded, so each `sense` after faults at once, as the fault
+                // says, and the mob gets no `act`.
+                assert(not got.disabled and got.kinds.len() == 11 and got.after.is_empty(), what)
+                for k in 1..got.kinds.len() {
+                    assert(got.kinds[k] == FaultKind.Panicked and got.faults[k].contains("unusable until"), "{what}: fault {k}")
+                }
+            } else {
+                // A read each tick after, the call that ended aside.
+                assert(not got.disabled and got.kinds.len() == 1 and got.after.len() == 10, what)
+            }
+        }
+    }
+}
+
 fn exercise(root: String) {
     let v = load_vanilla_data()
     claimable(v)
     queued()
+    block_reads()
     let dir = join(root.copy(), "run")
     make_dir_all(dir.copy())!
     let plugins = join(root, "plugins")
@@ -2046,6 +2646,10 @@ fn exercise(root: String) {
     handed(v, dir.copy(), plugins.copy(), "starters", "tick_start returned -1 (bad_argument)")
     rehosted(v, dir.copy(), plugins.copy())
     far_owner(v, dir.copy(), plugins.copy())
+    // The reader on Wasmtime too where it was built, as every published set of fixtures has it.
+    let runtimes: List<bool> = if is_dir(join(plugins.copy(), "reader-wasm")) { [false, true] } else { [false] }
+    snow(v, dir.copy(), plugins.copy(), runtimes.copy())
+    endings(v, dir.copy(), plugins.copy(), runtimes)
     // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so
     // the parent removes `dir` with the rest.
     clocks(v, dir, plugins)
@@ -2061,6 +2665,8 @@ pub fn main() {
     let plugins = join(dir.copy(), "plugins")
     if let root = variable("CALCITE_MOB_AI_FIXTURES") {
         copy_dir_all(root, plugins.copy())!
+        let wasm = join(plugins.copy(), "reader-wasm/reader.wasm")
+        assert(is_file(wasm.copy()) and metadata(wasm)!.size > 0, "the published fixtures have no reader for Wasmtime")
     } else {
         let calx = variable("CALX") ?? which("calx") else panic("the mob_ai fixtures need calx")
         copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
@@ -2071,6 +2677,7 @@ pub fn main() {
             return
         }
     }
+    if not is_dir(join(plugins.copy(), "reader-wasm")) { println("no wasm-ld, skipped the reader on Wasmtime") }
     // The child releases the mapped libraries before the parent removes the fixtures.
     let child = Command.new(current_exe()).arg("plugin_mob_ai").env("CALCITE_MOB_AI_DIR", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
