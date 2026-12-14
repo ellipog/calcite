@@ -72,7 +72,7 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-`"player_move_block"` をキャンセルすると、サーバー自身が移動を拒否するときと同じように移動が拒否されます。プレイヤーは元の位置に戻され、速度は 0 になります。それまでに移動が引き起こしたこと（足音や落下距離のリセットなど）はそのまま残ります。
+`"player_move"` または `"player_move_block"` をキャンセルすると、サーバー自身が移動を拒否するときと同じように移動が拒否されます。プレイヤーは元の位置に戻され、速度は 0 になります。`"player_move"` をキャンセルした場合は、向きも元に戻ります。それまでに移動が引き起こしたこと（足音や落下距離のリセットなど）はそのまま残ります。
 
 ## 呼び出し {#calls}
 
@@ -102,6 +102,11 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 | `"status_ping"` | いいえ | `connection`, `protocol`, `motd`*, `online`*, `max_players`*, `version_name`* |
 | `"pre_auth"` | はい | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | いいえ | `connection`, `player` |
+| `"player_login"` | はい | `connection`, `player`, `address`, `transferred`, `reason`* |
+
+`"player_login"` は、サーバーがプレイヤーの BAN、ホワイトリスト、空きがあるかを確認したあとに発火します。サーバーがログインを拒否する場合、イベントは最初からキャンセルされた状態で、サーバーの理由を持っています。キャンセルを取り消すと、プレイヤーは拒否の原因になったチェックを通れますが、サーバーのほかのチェックはそのまま適用されます。サーバーが通したログインをキャンセルすると、`reason` で拒否されます。
+
+1 tick に発火する `"player_login"` は最大 16 件です。それを超えたログインや、ハンドラーが実行されなかったログインは、下の `"pre_auth"` と同じように後の tick まで待ちます。1 つのアドレスから待てるログインは一度に 1 件です。
 
 1 tick に発生する `"status_ping"` イベントと `"pre_auth"` イベントはそれぞれ最大 16 件です。そのため、接続を次々に開く相手が、接続ごとにハンドラーを呼び出させることはできません。サーバーが前倒しで実行する tick（遅れを取り戻すときなど）は、前回数え直してから半 tick 分以上の時間が経っている場合にだけ数え直すので、1 tick 分の時間に発生するのは最大でその 2 倍です。それを超えた ping には、プラグインがない場合と同じくサーバー自身のステータスが返されます。それを超えたログインは後の tick まで待ち、接続が来た順にそのとき問い合わせられます。プラグインの tick 予算が尽きてハンドラーが実行されなかったログインも待ち、すべてのハンドラーにもう一度問い合わせるため、`"pre_auth"` ハンドラーは同じログインを複数回見ることがあります。1 つのアドレスから待てるログインは一度に 1 つだけです。アドレスは IPv4 アドレス、または IPv6 アドレスの先頭 48 ビットで、Velocity の背後ではプロキシが転送するアドレスです。そのアドレスからのログインが待っている間に来た別のログインは、試行が早すぎるとして、ハンドラーに問い合わせずに拒否されます。多数のアドレスを持つ相手は、それでもこの方法でログインを遅らせることができます。ログインは前にあるログイン 16 件ごとに 1 tick 待ち、30 秒でタイムアウトします。有効なすべてのプラグインのハンドラーが実行されるまで、ログインが先に進むことはありません。無効になったプラグインのハンドラーは実行されないため、障害でプラグインが無効になると（たとえば遅い `"status_ping"` ハンドラーが予算を超えた場合）、その `"pre_auth"` ハンドラーもログインを確認しなくなります。
 
@@ -110,9 +115,13 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
 | `"player_join"` | いいえ | `player`, `message`* |
+| `"hot_restart_adopt"` | いいえ | `player`, `how` |
 | `"player_quit"` | いいえ | `player`, `message`* |
 | `"player_kick"` | はい | `player`, `reason`* |
+| `"player_transfer"` | はい | `player`, `host`*, `port`* |
+| `"player_move"` | はい | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | はい | `player`, `from`, `to`, `cause` |
+| `"tab_complete"` | いいえ | `player`, `command`, `suggestions`* |
 | `"player_teleport"` | はい | `player`, `from`, `to`*, `to_world`* |
 | `"player_change_world"` | いいえ | `player`, `from`, `to` |
 | `"player_respawn"` | いいえ | `player`, `world`*, `at`* |
@@ -120,6 +129,14 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 | `"command_preprocess"` | はい | `player`, `command`* |
 | `"player_interact_block"` | はい | `player`, `pos`, `face`, `hand`, `item` |
 | `"player_interact_entity"` | はい | `player`, `entity`, `hand` |
+
+ホットリスタートで引き継がれたプレイヤーには、`"player_join"` の代わりに `"hot_restart_adopt"` が発火し、両方が発火することはありません。`how` は、プレイしたまま引き継がれたのか、もう一度コンフィギュレーションを通ったのか、トランスファーで一度離れて戻ってきたのかを示します。参加したことは誰にも知らされないので、メッセージはありません。
+
+`"player_transfer"` は、`/transfer` やプラグインの `player_transfer` 呼び出しがプレイヤーを別のサーバーに送る前に発火します。キャンセルするとプレイヤーはここに残り、`/transfer` はその人を数えません。ハンドラーは `host` と `port` を変更できます。空のホスト名や、1 から 65535 の範囲外のポートを設定すると、元の値のままになります。ホットリスタート自身のトランスファーでは発火しません。
+
+`"player_move"` は、プレイヤーの位置か向きを変える移動パケットをサーバーが受け入れるたびに、`"player_move_block"` より先に発火します。これがキャンセルされると `"player_move_block"` は発火しません。`to_yaw` と `to_pitch` はサーバーが保持する値で、ヨーは -180 から 180、ピッチは -90 から 90 です。乗っているときや寝ているとき、サーバーがテレポートの応答を待っている間の移動では発火しません。
+
+`"tab_complete"` は、プレイヤーがコマンドの補完候補を求めたときに発火します。ハンドラーは `suggestions` を追加、削除、並べ替えできます。もとからある候補はツールチップを保ち、新しい候補にはツールチップがありません。そのあとサーバーは先頭の 1000 件を送り、どれもコマンドの同じ部分を置き換えます。
 
 チャットメッセージはキャンセルやマスクはできますが、変更はできません。そのため署名は有効なままです。`"command_preprocess"` は、コンソールコマンドに対してグローバルインスタンスでも実行されます。
 
@@ -182,4 +199,4 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 
 `"tick_start"` と `"tick_end"` は、各リージョンとグローバルインスタンスに対して定義されています。それ以外はグローバルインスタンスで実行されます。
 
-現在発火するもの：`"block_break"`、`"configuration_start"`、`"player_join"`、`"player_move_block"`、`"player_quit"`、`"pre_auth"`、`"status_ping"`、`"tick_start"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
+現在発火するもの：`"block_break"`、`"configuration_start"`、`"hot_restart_adopt"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
