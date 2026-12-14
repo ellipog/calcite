@@ -185,6 +185,60 @@ struct ChangedWatch {
     undecorated: List<i64>
 }
 
+struct EmptyStarts {
+    regions: Map<i64, List<u64>> = Map<i64, List<u64>>()
+}
+
+impl EmptyStarts {
+    fn insert(mut self, k: i64) {
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        let rk = chunk_key(x >> 5, z >> 5)
+        let bit = (x & 31) + (z & 31) * 32
+        let word = usize.wrap(bit >> 6)
+        let mask = 1u64 << u64.wrap(bit & 63)
+        if self.regions.contains(rk) {
+            self.regions[rk][word] |= mask
+            return
+        }
+        var words: List<u64> = [0u64; 16]
+        words[word] = mask
+        self.regions.insert(rk, words)
+    }
+
+    fn contains(self, k: i64) -> bool {
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        let rk = chunk_key(x >> 5, z >> 5)
+        let words = self.regions.find(rk) else return false
+        let bit = (x & 31) + (z & 31) * 32
+        let word = usize.wrap(bit >> 6)
+        return (words[word] & (1u64 << u64.wrap(bit & 63))) != 0u64
+    }
+
+    fn remove(mut self, k: i64) {
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        let rk = chunk_key(x >> 5, z >> 5)
+        if not self.regions.contains(rk) {
+            return
+        }
+        let bit = (x & 31) + (z & 31) * 32
+        let word = usize.wrap(bit >> 6)
+        let mask = 1u64 << u64.wrap(bit & 63)
+        if (self.regions[rk][word] & mask) == 0u64 {
+            return
+        }
+        self.regions[rk][word] ^= mask
+        for w in self.regions[rk] {
+            if w != 0u64 {
+                return
+            }
+        }
+        _ = self.regions.remove(rk)
+    }
+}
+
 /// What schedules the generator's jobs, with what they've made so far.
 pub struct Scheduler {
     structures: Structures
@@ -203,6 +257,7 @@ pub struct Scheduler {
     // The chunks read at `STRUCTURE_STARTS` (`starts_tag(..., true)`) not yet past starts, to be
     // saved at `minecraft:structure_starts` by `parked_starts` if parked before terrain (CAL-526).
     starts_to_park: Set<i64> = Set<i64>()
+    empty_starts: EmptyStarts = EmptyStarts()
     // The starts each chunk saved at `minecraft:structure_starts` or after has, as a look read
     // them, its own in place of those made fresh (CAL-271), until its block's starts are made.
     saved_starts: Map<i64, List<Start>> = Map<i64, List<Start>>()
@@ -686,6 +741,7 @@ impl Scheduler {
             let refs = self.release_refs(x, z) ?? self.made_refs(x, z)
             let tag = if let sh = self.starts.chunks.find(k) { structures_tag(self.structures, refs, sh.value, x, z) } else { structures_tag(self.structures, refs, List<Start>(), x, z) }
             self.starts_to_park.remove(k)
+            self.empty_starts.remove(k)
             self.resolve_changed_saved(k)
             out.push(Parked { x: x, z: z, made: made, biomes: biomes.value.copy(), structures: tag, decorated: decorated, blending: self.blending_kept(x, z) })
         }
@@ -726,8 +782,12 @@ impl Scheduler {
         if not self.starts.chunks.contains(k) {
             return none
         }
-        if keep and not self.starts.chunks[k].value.is_empty() and not self.protos.contains(k) and not self.is_finished_or_full(x, z) and (self.seeds.get(k) ?? SAVED_NOTHING) == SAVED_NOTHING {
-            self.starts_to_park.insert(k)
+        if keep and not self.protos.contains(k) and not self.is_finished_or_full(x, z) and (self.seeds.get(k) ?? SAVED_NOTHING) == SAVED_NOTHING {
+            if self.starts.chunks[k].value.is_empty() {
+                self.empty_starts.insert(k)
+            } else {
+                self.starts_to_park.insert(k)
+            }
         }
         return some(structures_tag(self.structures, List<Refs>(), self.starts.chunks[k].value, x, z))
     }
@@ -786,6 +846,7 @@ impl Scheduler {
                 continue
             }
             if self.starts.chunks[k].value.is_empty() and not self.changed.contains(k) {
+                self.empty_starts.insert(k)
                 continue
             }
             out.push((x, z, structures_tag(self.structures, List<Refs>(), self.starts.chunks[k].value, x, z)))
@@ -842,6 +903,7 @@ impl Scheduler {
             let refs = self.made_refs(x, z)
             out.push((x, z, self.biomes[k].value.copy(), structures_tag(self.structures, refs, self.starts.chunks[k].value, x, z)))
             self.starts_to_park.remove(k)
+            self.empty_starts.remove(k)
             self.resolve_changed_saved(k)
         }
         return out
@@ -918,7 +980,7 @@ impl Scheduler {
     /// put in and taken out of its maps back as its terrain's read again, so its block entities go
     /// in the order they would have, `carried` (CAL-1322).
     pub fn renewed(own self) -> Scheduler {
-        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, made_nodes: made_nodes, carried: carried, refs_read: refs_read, refs_saved_read: refs_saved_read, .. } = self
+        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, empty_starts: empty_starts, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, made_nodes: made_nodes, carried: carried, refs_read: refs_read, refs_saved_read: refs_saved_read, .. } = self
         var fresh = Scheduler.new(structures, all)
         var kept = old_starts
         for (k, watch) in changed {
@@ -960,6 +1022,7 @@ impl Scheduler {
         // (CAL-1334).
         fresh.refs_read = refs_read
         fresh.refs_saved_read = refs_saved_read
+        fresh.empty_starts = empty_starts
         return fresh
     }
 
@@ -1415,7 +1478,7 @@ impl Scheduler {
                             } else {
                                 match saved_list {
                                     some(saved) => in_fresh_order(list, saved),
-                                    none => list,
+                                    none => if self.empty_starts.contains(key) { List<Start>() } else { list },
                                 }
                             }
                             self.starts.chunks.insert(key, Shared(own_starts))
@@ -2367,6 +2430,7 @@ impl Scheduler {
         _ = self.refs_saved_read.remove(k)
         _ = self.own_terrain.remove(k)
         self.starts_to_park.remove(k)
+        self.empty_starts.remove(k)
         self.resolve_changed_saved(k)
         self.resolve_changed_decorated(k)
     }
@@ -2611,6 +2675,9 @@ impl Generator {
         }
         if let saved = self.given_starts.find(chunk_key(x, z)) {
             return some(saved.copy())
+        }
+        if self.s.empty_starts.contains(chunk_key(x, z)) {
+            return some(structures_tag(self.s.structures, List<Refs>(), List<Start>(), x, z))
         }
         while let job = self.s.next_ring_for(x, z) {
             self.s.take(self.worker.run(job))

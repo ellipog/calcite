@@ -10,6 +10,7 @@ module test.cal_1767
 import nbt.tag.{Tag}
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
+import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
 import server.log.{Entry}
@@ -24,7 +25,7 @@ import world.chunk.{Chunk}
 import world.pos.{ChunkPos}
 import worldgen.generator.{GenSetup, Worker, biomes_data, parked_data, started_data}
 import worldgen.references.{chunk_key}
-import worldgen.scheduler.{Saved, Scheduler}
+import worldgen.scheduler.{Generator, Saved, Scheduler}
 
 const TIMEOUT_NS: u64 = 120000000000
 
@@ -47,6 +48,20 @@ fn first_start_id(structures: Tag) -> String? {
 fn has_starts_entry(starts_tag: Tag) -> bool {
     let Tag.Compound(starts) = starts_tag else return false
     return not starts.is_empty()
+}
+
+fn has_references_entry(structures: Tag) -> bool {
+    let Tag.Compound(m) = structures else return false
+    let refs_tag = m.find("References") else return false
+    let Tag.Compound(refs) = refs_tag else return false
+    for (_, v) in refs {
+        if let Tag.LongArray(origins) = v {
+            if not origins.is_empty() {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 fn start_references(structures: Tag, id: String) -> i32? {
@@ -166,11 +181,16 @@ fn test_scheduler_parking(setup: GenSetup, ctx: ChunkContext) {
     var disk = Map<i64, ChunkData>()
     let biomes = s.parked_biomes()
     assert(not biomes.is_empty(), "expected higher-stage minecraft:biomes protos to be parked")
+    var saw_empty_origin_with_refs = false
     for (bx, bz, bdata, structures) in biomes {
         let round = written_and_read(ctx.format, biomes_data(ctx.format, ctx.table, bx, bz, ctx.min_section, ctx.sections, bdata, structures.copy()))
         assert(round.status == ctx.format.noise_biomes_status() and ctx.format.has_references(round.status), "parked biomes chunk lost noise_biomes status")
+        if first_start_id(round.structures.copy()) == none and has_references_entry(round.structures.copy()) {
+            saw_empty_origin_with_refs = true
+        }
         disk.insert(chunk_key(bx, bz), round)
     }
+    assert(saw_empty_origin_with_refs, "expected at least one parked biomes chunk with empty starts and non-empty serialized References")
 
     let starts_parked = s.parked_starts()
     var parked_start_keys = Set<i64>()
@@ -260,7 +280,7 @@ fn test_disk_mca_and_reload(setup: GenSetup, ctx: ChunkContext) {
     var proto_got = 0usize
     var chunk_got = false
     var outer_empty = List<ChunkPos>()
-    var outer_nonempty = List<ChunkPos>()
+    var outer_nonempty = List<(ChunkPos, String)>()
     while proto_got < asked or not chunk_got {
         assert(unsafe { Instant.now() }.nanos_since(start) < TIMEOUT_NS, "timed out waiting for proto/chunk generation")
         net.poll(50, mut events)
@@ -272,12 +292,17 @@ fn test_disk_mca_and_reload(setup: GenSetup, ctx: ChunkContext) {
                     assert(proto.started, "proto ({pos.x}, {pos.z}) was not started")
                     let outer = pos.x <= -4 or pos.x >= 4 or pos.z <= -4 or pos.z >= 4
                     if outer {
-                        var has_start = false
+                        var first_id: String? = none
                         if let st = proto.starts {
-                            has_start = has_starts_entry(st)
+                            if let Tag.Compound(m) = st {
+                                for (k, _) in m {
+                                    first_id = some(k.copy())
+                                    break
+                                }
+                            }
                         }
-                        if has_start {
-                            outer_nonempty.push(pos)
+                        if let id = first_id {
+                            outer_nonempty.push((pos, id))
                         } else {
                             outer_empty.push(pos)
                         }
@@ -296,6 +321,8 @@ fn test_disk_mca_and_reload(setup: GenSetup, ctx: ChunkContext) {
     }
     assert(outer_empty.len() > 20, "expected empty outer protos, got {outer_empty.len()}")
     assert(not outer_nonempty.is_empty(), "expected non-empty outer protos")
+    let (claimed_pos, claimed_id) = outer_nonempty[0]
+    jobs.claim(claimed_pos.x, claimed_pos.z, claimed_id.copy())
     close_jobs(mut jobs, net, mut events, start)
 
     // Inspect the actual .mca region files written on stop/park.
@@ -308,14 +335,19 @@ fn test_disk_mca_and_reload(setup: GenSetup, ctx: ChunkContext) {
             _ => panic("empty minecraft:structure_starts chunk ({pos.x}, {pos.z}) was written to .mca"),
         }
     }
-    for pos in outer_nonempty {
+    var claimed_disk_refs: i32? = none
+    for (pos, _) in outer_nonempty {
         let read = storage.read_chunk(pos, mut lines)
         let ChunkRead.Stored(stored) = read else panic("non-empty minecraft:structure_starts chunk ({pos.x}, {pos.z}) missing from .mca")
         let Tag.Compound(fields) = unpack_root(pos, stored, mut lines)! ?? panic("unpacked empty tag") else panic("unpacked non-compound")
         let data = ChunkData.parse(ctx.format, ctx.min_section, ctx.sections, fields, mut lines)! ?? panic("stored starts chunk had no status")
         assert(data.status == ctx.format.started_status(), "non-empty starts chunk ({pos.x}, {pos.z}) had unexpected status")
         assert(first_start_id(data.structures.copy()) != none, "non-empty starts chunk ({pos.x}, {pos.z}) lost its starts on disk")
+        if pos.x == claimed_pos.x and pos.z == claimed_pos.z {
+            claimed_disk_refs = start_references(data.structures.copy(), claimed_id.copy())
+        }
     }
+    assert(claimed_disk_refs == some(1), "claimed start reference did not persist to .mca: {claimed_disk_refs}")
     // Verify higher-stage proto chunks around (0, 0) are still written (biomes / terrain / features).
     var saw_higher_proto = false
     for bx in -3..=3 {
@@ -339,10 +371,13 @@ fn test_disk_mca_and_reload(setup: GenSetup, ctx: ChunkContext) {
 
     // Reopen ChunkJobs on the same region directory and verify read_starts_now + promotion to full.
     let target = outer_empty[0]
-    let nonempty = outer_nonempty[0]
+    let nonempty = claimed_pos
     var reopened = ChunkJobs.new(region_dir, ctx.copy(), some(setup.copy()), net.waker()!, 2, false)
     let p_empty = reopened.read_starts_now(target)
     assert(p_empty.started, "read_starts_now failed on skipped empty chunk")
+    let empty_starts_tag = p_empty.starts else panic("read_starts_now returned none starts on skipped empty chunk (fallback path)")
+    let Tag.Compound(empty_starts_map) = empty_starts_tag else panic("read_starts_now returned non-compound starts on skipped empty chunk")
+    assert(empty_starts_map.is_empty(), "read_starts_now returned non-empty starts on skipped empty chunk")
     let p_nonempty = reopened.read_starts_now(nonempty)
     assert(p_nonempty.started, "read_starts_now failed on parked non-empty chunk")
     var nonempty_has = false
@@ -352,9 +387,11 @@ fn test_disk_mca_and_reload(setup: GenSetup, ctx: ChunkContext) {
     assert(nonempty_has, "read_starts_now lost starts on parked non-empty chunk")
 
     reopened.ask_chunk(target)
+    reopened.ask_chunk(nonempty)
     var promoted_bytes: List<u8>? = none
-    while promoted_bytes == none {
-        assert(unsafe { Instant.now() }.nanos_since(start) < TIMEOUT_NS, "timed out promoting skipped chunk")
+    var promoted_claimed_refs: i32? = none
+    while promoted_bytes == none or promoted_claimed_refs == none {
+        assert(unsafe { Instant.now() }.nanos_since(start) < TIMEOUT_NS, "timed out promoting skipped/claimed chunks")
         net.poll(50, mut events)
         var pending = reopened.take_done()
         while let done = pending.pop_first() {
@@ -363,6 +400,9 @@ fn test_disk_mca_and_reload(setup: GenSetup, ctx: ChunkContext) {
                     if pos.x == target.x and pos.z == target.z {
                         let Loaded.Saved(saved) = loaded else panic("promoted chunk did not load")
                         promoted_bytes = some(chunk_bytes(ctx.format, pos, saved.chunk.value, saved.rest!.unpack()))
+                    } else if pos.x == nonempty.x and pos.z == nonempty.z {
+                        let Loaded.Saved(saved) = loaded else panic("promoted claimed chunk did not load")
+                        promoted_claimed_refs = start_references(saved.rest!.unpack().structures, claimed_id.copy())
                     }
                 },
                 Done.Logged(e) => panic("unexpected log error on reopen: {e}"),
@@ -370,6 +410,7 @@ fn test_disk_mca_and_reload(setup: GenSetup, ctx: ChunkContext) {
             }
         }
     }
+    assert(promoted_claimed_refs == some(1), "claimed start reference lost after .mca reload and promotion: {promoted_claimed_refs}")
     close_jobs(mut reopened, net, mut events, start)
 
     // Compare against a fresh ChunkJobs generating target directly on a clean directory.
@@ -401,6 +442,119 @@ fn test_disk_mca_and_reload(setup: GenSetup, ctx: ChunkContext) {
     println("ok disk_mca_and_reload (absent {outer_empty.len()} empty, present {outer_nonempty.len()} non-empty)")
 }
 
+fn test_retag_after_park_and_renew_matches_saved_empty_and_replay(regs: Registries, setup: GenSetup, ctx: ChunkContext) {
+    let zip = setup.data.copy()!.value.copy()
+    let empty_disk = Map<i64, ChunkData>()
+
+    // Build a retagged registry where every biome is eligible for `minecraft:swamp_hut`
+    // (simulating `/reload` enabling a data pack that widens `#minecraft:has_structure/swamp_hut`).
+    var retagged_regs = regs.copy()
+    let biome_idx = retagged_regs.find("worldgen/biome")!
+    var all_biomes = List<i32>()
+    for i in 0..retagged_regs.synced[biome_idx].entries.len() {
+        all_biomes.push(i32.wrap(i))
+    }
+    var updated_hut_tag = false
+    for i in 0..retagged_regs.synced[biome_idx].tags.len() {
+        if retagged_regs.synced[biome_idx].tags[i].name.namespace == "minecraft" and retagged_regs.synced[biome_idx].tags[i].name.path == "has_structure/swamp_hut" {
+            retagged_regs.synced[biome_idx].tags[i].values = all_biomes.copy()
+            updated_hut_tag = true
+        }
+    }
+    assert(updated_hut_tag, "missing #minecraft:has_structure/swamp_hut tag in vanilla biome registry")
+    let shared_retagged = Shared(retagged_regs)
+
+    var w_before = Worker.new(zip.copy(), setup.copy())!
+    var w_after = w_before.retagged(shared_retagged.copy(), none)!
+
+    // Find a chunk whose starts are empty before retagging and contain `minecraft:swamp_hut`
+    // under the widened tag.
+    var s_probe_before = Scheduler.new(w_before.structures(), w_before.ring_searches())
+    s_probe_before.by_asking = true
+    var s_probe_after = Scheduler.new(w_after.structures(), w_after.ring_searches())
+    s_probe_after.by_asking = true
+    for z in -16..16 {
+        for x in -16..16 {
+            s_probe_before.want_starts(x, z)
+            s_probe_after.want_starts(x, z)
+        }
+    }
+    drive(mut w_before, mut s_probe_before, empty_disk, ctx.format)
+    drive(mut w_after, mut s_probe_after, empty_disk, ctx.format)
+
+    var chosen: (i32, i32)? = none
+    for z in -16..16 {
+        for x in -16..16 {
+            let before_tag = s_probe_before.starts_tag(x, z, false)!
+            let after_tag = s_probe_after.starts_tag(x, z, false)!
+            if first_start_id(before_tag) == none and first_start_id(after_tag) == some(String("minecraft:swamp_hut")) {
+                chosen = some((x, z))
+                break
+            }
+        }
+        if chosen != none {
+            break
+        }
+    }
+    let (hx, hz) = chosen else panic("failed to find a swamp_hut candidate flipped by #minecraft:has_structure/swamp_hut retag")
+
+    // 1. Live scheduler: evaluate empty starts before reload, park (skipping empty disk write),
+    //    renew, then promote to full with the retagged worker.
+    var w_live_before = Worker.new(zip.copy(), setup.copy())!
+    var w_live_after = w_live_before.retagged(shared_retagged.copy(), none)!
+    var s_live = Scheduler.new(w_live_before.structures(), w_live_before.ring_searches())
+    s_live.set_level(w_live_before.level())
+    s_live.set_blend_tables(w_live_before.blend_tables())
+    s_live.set_retained(w_live_before.retained_biomes())
+    s_live.want_starts(hx, hz)
+    drive(mut w_live_before, mut s_live, empty_disk, ctx.format)
+    let before_live_tag = s_live.starts_tag(hx, hz, true)!
+    assert(first_start_id(before_live_tag.copy()) == none, "candidate ({hx}, {hz}) was not empty before reload")
+    assert(s_live.parked_starts().is_empty(), "empty candidate ({hx}, {hz}) should not be written to disk")
+    var s_live_renewed = s_live.renewed()
+    s_live_renewed.want(hx, hz)
+    drive(mut w_live_after, mut s_live_renewed, empty_disk, ctx.format)
+    var live_bytes: List<u8>? = none
+    var live_has_start = false
+    while let (fx, fz, chunk, rest) = s_live_renewed.take_finished() {
+        if fx == hx and fz == hz {
+            live_has_start = first_start_id(rest.structures.copy()) != none
+            live_bytes = some(chunk_bytes(ctx.format, ChunkPos { x: fx, z: fz }, chunk, rest))
+        }
+    }
+    assert(not live_has_start, "renewed live scheduler regenerated swamp_hut at ({hx}, {hz}) after /reload")
+
+    // 2. Saved-empty baseline: exact behavior when an empty minecraft:structure_starts chunk was
+    //    saved to disk before /reload and read back through `in_fresh_order`.
+    var disk_saved_empty = Map<i64, ChunkData>()
+    disk_saved_empty.insert(chunk_key(hx, hz), written_and_read(ctx.format, started_data(ctx.format, ctx.table, hx, hz, ctx.min_section, ctx.sections, before_live_tag)))
+    var w_saved_after = Worker.new(zip.copy(), setup.copy())!.retagged(shared_retagged.copy(), none)!
+    var s_saved = Scheduler.new(w_saved_after.structures(), w_saved_after.ring_searches())
+    s_saved.set_level(w_saved_after.level())
+    s_saved.set_blend_tables(w_saved_after.blend_tables())
+    s_saved.set_retained(w_saved_after.retained_biomes())
+    s_saved.want(hx, hz)
+    drive(mut w_saved_after, mut s_saved, disk_saved_empty, ctx.format)
+    var saved_empty_bytes: List<u8>? = none
+    while let (fx, fz, chunk, rest) = s_saved.take_finished() {
+        if fx == hx and fz == hz {
+            saved_empty_bytes = some(chunk_bytes(ctx.format, ChunkPos { x: fx, z: fz }, chunk, rest))
+        }
+    }
+
+    // 3. Replay generator (`Generator`): evaluate starts before reload, retag, then promote to full.
+    var g_replay = Generator.new(zip, setup)!
+    let replay_before = g_replay.starts_at(hx, hz)!
+    assert(first_start_id(replay_before) == none, "replay candidate ({hx}, {hz}) was not empty before reload")
+    g_replay.retagged(shared_retagged, none)
+    let (r_chunk, r_rest) = g_replay.full(hx, hz)!
+    let replay_bytes = chunk_bytes(ctx.format, ChunkPos { x: hx, z: hz }, r_chunk, r_rest)
+
+    assert(live_bytes! == saved_empty_bytes!, "live renewed scheduler differed from saved-empty baseline after /reload at ({hx}, {hz})")
+    assert(live_bytes! == replay_bytes, "live renewed scheduler differed from replay generator after /reload at ({hx}, {hz})")
+    println("ok retag_after_park_and_renew_matches_saved_empty_and_replay (candidate ({hx}, {hz}))")
+}
+
 pub fn main() {
     let vanilla = load_vanilla()!
     let regs = vanilla.registries
@@ -415,6 +569,7 @@ pub fn main() {
     }
     let ctx = ChunkContext { format: ChunkFormat.new(regs)!, table: table, min_section: -4, sections: 24, sky_light: true }
     test_scheduler_parking(setup.copy(), ctx.copy())
+    test_retag_after_park_and_renew_matches_saved_empty_and_replay(regs, setup.copy(), ctx.copy())
     test_disk_mca_and_reload(setup, ctx)
     println("ok")
 }
