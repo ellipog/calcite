@@ -12,13 +12,13 @@ import plugin.wasm_sidecar.{library_name}
 import server.updater.{
     Settled, UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, backup_world, compare_mc_versions,
     extract_binary, extract_release, library_path, no_prev_library_path, parse_manifest, parse_sha256sums,
-    prev_binary_path, prev_library_path, rollback_binary, settle_swap, staging_binary_path,
+    prev_binary_path, prev_library_path, rollback_binary, settle_swap, staging_binary_path, swap_mixed,
     staging_library_path, swap_in_release, swap_journal_path, valid_release_tag,
 }
 import java.properties.{Properties}
 import std.bytes.{hex}
 import std.env.{os}
-import std.fs.{is_dir, is_file, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.fs.{is_dir, is_file, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write_text}
 import std.hash.{sha256}
 import std.http.server.{Response, Server}
 import std.path
@@ -191,6 +191,9 @@ pub fn main() {
     let release_dir = path.join(root.copy(), "release")
     make_dir_all(release_dir.copy())!
     let release_exe = path.join(release_dir.copy(), "calcite")
+    // Longer files an interrupted download left are replaced whole, not written over.
+    write_text(staging_binary_path(release_exe.copy()), String("A LONGER PROGRAM AN EARLIER DOWNLOAD LEFT"))!
+    write_text(staging_library_path(release_exe.copy()), String("A LONGER LIBRARY AN EARLIER DOWNLOAD LEFT"))!
     var tw_lib = TarWriter.new()
     tw_lib.add(String("calcite/calcite"), String("TAR_PROGRAM").to_bytes(), mode: 0o755)
     tw_lib.add("calcite/{library_name()}", String("TAR_LIBRARY").to_bytes(), mode: 0o644)
@@ -206,7 +209,11 @@ pub fn main() {
     let lib = library_path(fake_exe.copy())
     write_text(fake_exe.copy(), String("OLD_V1"))!
     write_text(staging_binary_path(fake_exe.copy()), String("NEW_V2"))!
-    let prev = swap_in_release(fake_exe.copy(), false)!
+    // A longer journal file an interrupted swap left is replaced whole too.
+    write_text("{swap_journal_path(fake_exe.copy())}.tmp", String("rollback remove and more an earlier swap left"))!
+    let swapped = swap_in_release(fake_exe.copy(), false)!
+    check_bool(swapped.unsettled == none, true, "a swap that tidied up says so")
+    let prev = swapped.prev
     check(prev.copy(), prev_binary_path(fake_exe.copy()))
     check(text_of(fake_exe.copy()), "NEW_V2")
     check(text_of(prev), "OLD_V1")
@@ -293,6 +300,67 @@ pub fn main() {
     _ = rollback_binary(fake_exe.copy())!
     check(text_of(fake_exe.copy()), "OLD_V1")
     check(text_of(lib.copy()), "LIB_V1")
+
+    // An undo cut short once the old library was back, with the staged program still there: run
+    // again, it finishes the undo, and the files kept for rollback stay as they were
+    let prev_lib = prev_library_path(fake_exe.copy())
+    write_text(prev_binary_path(fake_exe.copy()), String("OLD_V0"))!
+    write_text(prev_lib.copy(), String("LIB_V0"))!
+    write_text(staging_binary_path(fake_exe.copy()), String("NEW_V9"))!
+    write_text(swap_journal_path(fake_exe.copy()), String("update replace\n"))!
+    check_bool(swap_mixed(fake_exe.copy()), true, "a swap to undo may have left a mixed pair")
+    check_bool(settle_swap(fake_exe.copy())! == some(Settled.Undone), true, "an undo run again")
+    check(text_of(fake_exe.copy()), "OLD_V1")
+    check(text_of(lib.copy()), "LIB_V1")
+    check(text_of(prev_binary_path(fake_exe.copy())), "OLD_V0")
+    check(text_of(prev_lib.copy()), "LIB_V0")
+    check_settled(fake_exe.copy())
+
+    // An undo cut short after the staged program went: the journal says undo, so it isn't taken
+    // for a swap that finished, which would keep the running program as the one to roll back to
+    write_text("{fake_exe}.kept", String("OLD_V1"))!
+    write_text(swap_journal_path(fake_exe.copy()), String("undo replace\n"))!
+    check_bool(settle_swap(fake_exe.copy())! == some(Settled.Undone), true, "an undo journal")
+    check(text_of(fake_exe.copy()), "OLD_V1")
+    check(text_of(lib.copy()), "LIB_V1")
+    check(text_of(prev_binary_path(fake_exe.copy())), "OLD_V0")
+    check(text_of(prev_lib.copy()), "LIB_V0")
+    check_bool(is_file("{fake_exe}.kept"), false, "an undo drops the kept program")
+    check_settled(fake_exe.copy())
+
+    // A swap that can't tidy up once both are in has still happened: it says why, the journal
+    // stays, and a later settle finishes it. Here a folder stands where the library is kept.
+    remove_file(prev_lib.copy())!
+    make_dir_all(path.join(prev_lib.copy(), "blocker"))!
+    stage(fake_exe.copy(), "NEW_V10", some(String("LIB_V10")))
+    let untidy = swap_in_release(fake_exe.copy(), true)!
+    check_bool(untidy.unsettled != none, true, "a failed tidy-up is said")
+    check(text_of(fake_exe.copy()), "NEW_V10")
+    check(text_of(lib.copy()), "LIB_V10")
+    check_bool(is_file(swap_journal_path(fake_exe.copy())), true, "the journal stays")
+    check_bool(swap_mixed(fake_exe.copy()), false, "both are in")
+    remove_dir_all(prev_lib.copy())!
+    check_bool(settle_swap(fake_exe.copy())! == some(Settled.Finished), true, "finished later")
+    check(text_of(prev_binary_path(fake_exe.copy())), "OLD_V1")
+    check(text_of(prev_lib.copy()), "LIB_V1")
+    check_settled(fake_exe.copy())
+
+    // A first update cut short before what it replaced was kept: a rollback finishes it first,
+    // then rolls it back
+    remove_file(prev_binary_path(fake_exe.copy()))!
+    remove_file(prev_lib.copy())!
+    write_text(fake_exe.copy(), String("NEW_V11"))!
+    write_text("{fake_exe}.kept", String("NEW_V10"))!
+    write_text(lib.copy(), String("LIB_V11"))!
+    write_text("{lib}.kept", String("LIB_V10"))!
+    write_text(swap_journal_path(fake_exe.copy()), String("update replace\n"))!
+    _ = rollback_binary(fake_exe.copy())!
+    check(text_of(fake_exe.copy()), "NEW_V10")
+    check(text_of(lib.copy()), "LIB_V10")
+    check_settled(fake_exe.copy())
+    // The pair the download below replaces.
+    write_text(fake_exe.copy(), String("OLD_V1"))!
+    write_text(lib.copy(), String("LIB_V1"))!
 
     // World backup (skips session.lock)
     let world_dir = path.join(root.copy(), "world")

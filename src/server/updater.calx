@@ -12,7 +12,7 @@ module server.updater
 import plugin.wasm_sidecar.{library_name}
 import protocol.ids.{game_version}
 import server.build_info.{BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, current_target, is_release_build, short_commit}
-import server.i18n.{Locale, upgrade_rejoin, updater_already_latest_build, updater_already_newest_mc, updater_available, updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_check_failed, updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_library_kept, updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_release_for_mc, updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip, updater_refuse_downgrade, updater_rollback_failed, updater_rollback_ok, updater_same_mc_use_update, updater_staged, updater_staged_upgrade, updater_up_to_date, updater_update_failed, updater_upgrade_check_failed, updater_upgrade_failed}
+import server.i18n.{Locale, upgrade_rejoin, updater_already_latest_build, updater_already_newest_mc, updater_available, updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_check_failed, updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_library_kept, updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_release_for_mc, updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip, updater_refuse_downgrade, updater_rollback_failed, updater_rollback_ok, updater_same_mc_use_update, updater_staged, updater_staged_upgrade, updater_swap_unsettled, updater_up_to_date, updater_update_failed, updater_upgrade_check_failed, updater_upgrade_failed}
 import server.log.{Level}
 import std.bytes.{hex}
 import std.env.{os}
@@ -469,6 +469,9 @@ fn write_staged(out_path: String, data: own List<u8>, executable: bool) -> bool 
             err(e) => fail ("can't create directory for {out_path}: {e}"),
         }
     }
+    // write_parts keeps what's past the end of `data` in a file already there, such as a longer
+    // one an earlier download left, so that file goes first.
+    _ = try drop_file(out_path.copy())
     match write_parts(out_path.copy(), [(0u64, data)], true) {
         ok => {},
         err(e) => fail ("can't write staged file {out_path}: {e}"),
@@ -667,8 +670,10 @@ fn write_journal(exe_path: String, mode: str, step: LibraryStep) -> bool ! Strin
 
 // Swaps the staged program, and the staged library as `step` says, into place, the library first.
 // `mode` is `update`, which keeps what it replaced as `.prev`, or `rollback`, which drops it. If a
-// step fails, the files it found are put back.
-fn run_swap(exe_path: String, mode: str, step: LibraryStep) -> bool ! String {
+// step fails, the files it found are put back. Once both are in, the swap has happened: a failure
+// to tidy up after it is returned, not failed with, and the journal stays for the next start or
+// the next update to finish it.
+fn run_swap(exe_path: String, mode: str, step: LibraryStep) -> String? ! String {
     match write_journal(exe_path.copy(), mode, step) {
         ok(_) => {},
         err(e) => {
@@ -687,20 +692,33 @@ fn run_swap(exe_path: String, mode: str, step: LibraryStep) -> bool ! String {
             fail e
         },
     }
-    _ = try settle_swap(exe_path)
-    return true
+    return match settle_swap(exe_path) {
+        ok(_) => none,
+        err(e) => some(e),
+    }
 }
 
 fn swap_steps(exe_path: String, step: LibraryStep) -> bool ! String {
     let lib = library_path(exe_path.copy())
     let staged_lib = staging_library_path(exe_path.copy())
+    let exe_kept = kept_path(exe_path.copy())
+    // On Linux and macOS what's replaced is copied first, so the two renames that put the new
+    // pair in come one straight after the other, and a restart started meanwhile is less likely
+    // to find the old program beside the new library. On Windows the program is renamed aside,
+    // so that goes last, to keep the time without a program as short as can be.
+    let copy_first = os() != "windows"
     if step == LibraryStep.Replace {
         _ = try keep_live(lib.copy(), kept_path(lib.copy()), false)
-        _ = try move_file(staged_lib, lib)
-    } else if step == LibraryStep.Add {
+    }
+    if copy_first {
+        _ = try keep_live(exe_path.copy(), exe_kept.copy(), true)
+    }
+    if step == LibraryStep.Replace or step == LibraryStep.Add {
         _ = try move_file(staged_lib, lib)
     }
-    _ = try keep_live(exe_path.copy(), kept_path(exe_path.copy()), true)
+    if not copy_first {
+        _ = try keep_live(exe_path.copy(), exe_kept, true)
+    }
     return try move_file(staging_binary_path(exe_path.copy()), exe_path)
 }
 
@@ -715,13 +733,10 @@ fn put_back(kept: String, live: String) -> bool ! String {
     return try move_file(kept, live)
 }
 
-/// Finishes or undoes a swap that was under way for `exe_path`, as its journal and the files
-/// beside it show. With the staged program still there, the program never went in, so the program
-/// and library that were there are put back. Without it, the new program and library are both in,
-/// as the library goes first, and what they replaced is kept as `.prev` (an update) or dropped (a
-/// rollback). None when no swap was under way.
-pub fn settle_swap(exe_path: String) -> Settled? ! String {
-    let journal = swap_journal_path(exe_path.copy())
+// What a swap's journal says: `update`, `rollback` or `undo`, and what it does with the library.
+// None when no swap is under way.
+fn read_journal(exe_path: String) -> (String, LibraryStep)? ! String {
+    let journal = swap_journal_path(exe_path)
     if not is_file(journal.copy()) {
         return none
     }
@@ -733,31 +748,55 @@ pub fn settle_swap(exe_path: String) -> Settled? ! String {
     let mode = if parts.len() == 2 { parts[0].copy() } else { String() }
     let read_step = if parts.len() == 2 { parse_step(parts[1].copy()) } else { none }
     let step = read_step else fail ("{journal} doesn't say what was being swapped: {text}")
-    if mode != "update" and mode != "rollback" {
+    if mode != "update" and mode != "rollback" and mode != "undo" {
         fail ("{journal} doesn't say what was being swapped: {text}")
     }
+    return some((mode, step))
+}
+
+/// Whether a swap for `exe_path` is under way that `settle_swap` would undo, and that may have
+/// left the old program beside the new library, or the other way round.
+pub fn swap_mixed(exe_path: String) -> bool {
+    let found = match read_journal(exe_path.copy()) {
+        ok(j) => j,
+        err(_) => return true,
+    }
+    let (mode, step) = found else return false
+    if step != LibraryStep.Replace and step != LibraryStep.Add {
+        return false
+    }
+    return mode == "undo" or is_file(staging_binary_path(exe_path))
+}
+
+/// Finishes or undoes a swap that was under way for `exe_path`, as its journal and the files
+/// beside it show. With the staged program still there, the program never went in, so the journal
+/// is turned to `undo` and the program and library that were there are put back. Without it, the
+/// new program and library are both in, as the library goes first, and what they replaced is kept
+/// as `.prev` (an update) or dropped (a rollback). Each step is skipped once done, so a settle cut
+/// short can run again. None when no swap was under way.
+pub fn settle_swap(exe_path: String) -> Settled? ! String {
+    let found = try read_journal(exe_path.copy())
+    let (mode, step) = found else return none
+    let journal = swap_journal_path(exe_path.copy())
     let lib = library_path(exe_path.copy())
     let staged_exe = staging_binary_path(exe_path.copy())
     let staged_lib = staging_library_path(exe_path.copy())
     let exe_kept = kept_path(exe_path.copy())
     let lib_kept = kept_path(lib.copy())
-    if is_file(staged_exe.copy()) {
+    if mode == "undo" or is_file(staged_exe.copy()) {
+        // Once the first file below is gone, what's left no longer shows the program never
+        // went in, so the journal says so first.
+        if mode != "undo" {
+            _ = try write_journal(exe_path.copy(), "undo", step)
+        }
         if step == LibraryStep.Replace {
-            if not is_file(staged_lib.copy()) {
+            _ = try drop_file(staged_lib.copy())
+            if is_file(lib_kept.copy()) {
                 _ = try put_back(lib_kept.copy(), lib.copy())
-            } else {
-                _ = try drop_file(staged_lib.copy())
-                if not is_file(lib.copy()) and is_file(lib_kept.copy()) {
-                    _ = try move_file(lib_kept.copy(), lib.copy())
-                }
-                _ = try drop_file(lib_kept.copy())
             }
         } else if step == LibraryStep.Add {
-            if is_file(staged_lib.copy()) {
-                _ = try drop_file(staged_lib.copy())
-            } else {
-                _ = try drop_file(lib.copy())
-            }
+            _ = try drop_file(staged_lib.copy())
+            _ = try drop_file(lib.copy())
         }
         _ = try drop_file(staged_exe)
         if not is_file(exe_path.copy()) and is_file(exe_kept.copy()) {
@@ -808,8 +847,8 @@ pub fn settle_swap(exe_path: String) -> Settled? ! String {
 /// library they replace as `.prev` for `rollback_binary`. A failure part way puts the old pair
 /// back. A running program and a loaded library keep running from the files they opened: on Linux
 /// and macOS the new files are renamed over them, and on Windows the old ones are renamed aside
-/// first (CAL-1915). Returns the program's `.prev` path.
-pub fn swap_in_release(exe_path: String, library: bool) -> String ! String {
+/// first (CAL-1915).
+pub fn swap_in_release(exe_path: String, library: bool) -> Swapped ! String {
     let step = if not library {
         LibraryStep.Leave
     } else if is_file(library_path(exe_path.copy())) {
@@ -817,19 +856,21 @@ pub fn swap_in_release(exe_path: String, library: bool) -> String ! String {
     } else {
         LibraryStep.Add
     }
-    _ = try run_swap(exe_path.copy(), "update", step)
-    return prev_binary_path(exe_path)
+    let unsettled = try run_swap(exe_path.copy(), "update", step)
+    return Swapped { prev: prev_binary_path(exe_path), library: library, unsettled: unsettled }
 }
 
 /// Puts the program and the Wasmtime library the last update replaced back in place: the
 /// library from `prev_library_path`, or none where that update added one to an install without
-/// it. The `.prev` files stay, so a second rollback restores the same pair.
-pub fn rollback_binary(exe_path: String) -> bool ! String {
+/// it. The `.prev` files stay, so a second rollback restores the same pair. Returns why it
+/// couldn't tidy up once the pair was back, if it couldn't.
+pub fn rollback_binary(exe_path: String) -> String? ! String {
+    // A swap cut short is settled first, as finishing an update makes its `.prev` files.
+    _ = try settle_swap(exe_path.copy())
     let prev = prev_binary_path(exe_path.copy())
     if not is_file(prev.copy()) {
         fail ("no previous binary found at {prev}")
     }
-    _ = try settle_swap(exe_path.copy())
     let lib = library_path(exe_path.copy())
     let prev_lib = prev_library_path(exe_path.copy())
     let staged_lib = staging_library_path(exe_path.copy())
@@ -921,12 +962,15 @@ fn http_get_text(url: String, timeout_ms: u32) -> String ! String {
     return text
 }
 
-/// What `download_verify_and_swap` put in place.
+/// What `swap_in_release` put in place.
 pub struct Swapped {
     /// Where the program it replaced is kept.
     pub prev: String
     /// Whether the release had a Wasmtime library, which went in with the program.
     pub library: bool
+    /// Why it couldn't tidy up once both were in, if it couldn't. The next start or update tries
+    /// again.
+    pub unsettled: String?
 }
 
 /// Fetches a release's `SHA256SUMS` and platform archive directly from `release_base`, verifies
@@ -938,6 +982,11 @@ pub fn download_verify_and_swap(release_base: String, tag: String, target: Strin
     }
     let file = archive_name(target.copy()) else fail ("unsupported platform target `{target}`")
     _ = try check_writable_dir(exe_path.copy())
+    // An earlier swap cut short is settled before anything is staged over its files.
+    match settle_swap(exe_path.copy()) {
+        ok(_) => {},
+        err(e) => fail ("an earlier update of {exe_path} isn't finished: {e}"),
+    }
 
     let sums_url = release_asset_url(release_base.copy(), tag.copy(), String("SHA256SUMS"))
     let sums_text = try http_get_text(sums_url, 15000)
@@ -952,8 +1001,7 @@ pub fn download_verify_and_swap(release_base: String, tag: String, target: Strin
 
     let is_zip = file.ends_with(".zip")
     let library = try extract_release(archive, is_zip, exe_path.copy())
-    let prev = try swap_in_release(exe_path, library)
-    return Swapped { prev: prev, library: library }
+    return try swap_in_release(exe_path, library)
 }
 
 /// Future Phase 7 hook for updating plugins from the official Calcite plugin store.
@@ -1136,13 +1184,17 @@ impl UpdaterWorker {
     }
 
     // Says what an update did with the Wasmtime library: put the release's in, or, for a release
-    // without one, left the one already there (CAL-1915).
-    fn log_library(self, tag: String, swapped: bool) {
+    // without one, left the one already there (CAL-1915). Then why the swap couldn't tidy up
+    // after itself, if it couldn't.
+    fn log_library(self, tag: String, swapped: bool, unsettled: String?) {
         let lib = library_path(self.setup.exe_path.copy())
         if swapped {
             self.log(Level.Info, updater_library_staged(self.setup.locale, lib))
         } else if is_file(lib.copy()) {
             self.log(Level.Info, updater_library_kept(self.setup.locale, tag, lib))
+        }
+        if let why = unsettled {
+            self.log(Level.Warn, updater_swap_unsettled(self.setup.locale, self.setup.exe_path.copy(), why))
         }
     }
 
@@ -1269,7 +1321,7 @@ impl UpdaterWorker {
                 self.staged_tag = chosen_tag.copy()
                 self.staged_commit = chosen_commit.copy()
                 self.log(Level.Info, updater_staged(loc, chosen_tag.copy(), swapped.prev.copy()))
-                self.log_library(chosen_tag.copy(), swapped.library)
+                self.log_library(chosen_tag.copy(), swapped.library, swapped.unsettled.copy())
                 self.out.send(UpdateEvent.ReadyHotRestart { tag: chosen_tag, commit: chosen_commit, auto: auto })
             },
             err(e) => self.log(Level.Error, updater_update_failed(loc, e)),
@@ -1331,7 +1383,7 @@ impl UpdaterWorker {
         match download_verify_and_swap(self.setup.release_base.copy(), line.tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
             ok(swapped) => {
                 self.log(Level.Info, updater_staged_upgrade(loc, line.version.copy(), line.tag.copy(), swapped.prev.copy()))
-                self.log_library(line.tag.copy(), swapped.library)
+                self.log_library(line.tag.copy(), swapped.library, swapped.unsettled.copy())
                 let reason = upgrade_rejoin(loc, line.version.copy())
                 self.out.send(UpdateEvent.ReadyColdUpgrade { target_version: line.version, tag: line.tag, reason: reason })
             },
@@ -1342,10 +1394,13 @@ impl UpdaterWorker {
     fn handle_rollback(mut self) {
         let loc = self.setup.locale
         match rollback_binary(self.setup.exe_path.copy()) {
-            ok(_) => {
+            ok(unsettled) => {
                 self.staged_tag = String()
                 self.staged_commit = String()
                 self.log(Level.Info, updater_rollback_ok(loc))
+                if let why = unsettled {
+                    self.log(Level.Warn, updater_swap_unsettled(loc, self.setup.exe_path.copy(), why))
+                }
                 self.out.send(UpdateEvent.ReadyHotRestart { tag: String("previous"), commit: String(), auto: false })
             },
             err(e) => self.log(Level.Error, updater_rollback_failed(loc, e)),
