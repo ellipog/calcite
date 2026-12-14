@@ -1,0 +1,209 @@
+/// Checks that `update` brings the release's Wasmtime library in with its program (CAL-1915): a
+/// server whose library beside it can't load WASM plugins is updated, over loopback HTTP, to a
+/// release that ships the pinned Wasmtime, and a WASM plugin then loads from the library beside
+/// the server. A rollback puts the old program and library back. The library comes from beside
+/// the test, `CALCITE_WASMTIME` or the pinned download kept in cache/, as test.plugin_wasm's does.
+module test.update_wasmtime
+
+import plugin.abi_v1.{CAPS_GRANTED}
+import plugin.wasm.{WasmConfig, WasmLimits, WasmRuntime}
+import plugin.wasm_sidecar.{library_name, locate, this_target}
+import server.i18n.{Locale}
+import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
+import std.env.{os, script, variable}
+import std.fs.{current_dir, is_file, make_dir_all, read, read_text, remove_dir_all, temp_dir, write_text}
+import std.hash.{sha256}
+import std.http.server.{Response, Server}
+import std.path
+import std.tar.{Writer as TarWriter}
+import std.time.{Instant}
+import std.zip.{Writer as ZipWriter}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn repo_root() -> String {
+    let here = match current_dir() {
+        ok(d) => d,
+        err(_) => String("."),
+    }
+    var dir = script() ?? here
+    loop {
+        if is_file(path.join(dir.copy(), "oracle/versions.json")) {
+            return dir
+        }
+        let up = path.parent_dir(dir.copy()) ?? panic("no oracle/versions.json above {dir}")
+        if up == dir {
+            panic("no oracle/versions.json above {dir}")
+        }
+        dir = up
+    }
+}
+
+fn text_of(p: String) -> String {
+    return read_text(p)! ?? String()
+}
+
+// The smallest plugin the runtime loads: the three exports it requires, ABI 1.0, and nothing
+// else, so the test needs no wasm32 toolchain.
+fn tiny_plugin() -> List<u8> {
+    var m: List<u8> = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    // Types: () -> i32, (i64) -> i32, (i64, i32, i64, i32) -> i32.
+    m.extend([0x01, 0x12, 0x03, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01, 0x7e, 0x01, 0x7f, 0x60, 0x04, 0x7e, 0x7f, 0x7e, 0x7f, 0x01, 0x7f])
+    // Functions 0, 1 and 2 of those types.
+    m.extend([0x03, 0x04, 0x03, 0x00, 0x01, 0x02])
+    var exports: List<u8> = [0x03]
+    var index: u8 = 0
+    for name in ["calcite_v1_plugin_abi", "calcite_v1_on_load", "calcite_v1_on_call"] {
+        let bytes = String(name).to_bytes()
+        exports.push(u8.wrap(bytes.len()))
+        exports.extend(bytes)
+        exports.extend([0x00, index])
+        index += 1
+    }
+    m.extend([0x07, u8.wrap(exports.len())])
+    m.extend(exports)
+    // Bodies: return 0x10000, return 0, return 0.
+    m.extend([0x0a, 0x12, 0x03, 0x06, 0x00, 0x41, 0x80, 0x80, 0x04, 0x0b, 0x04, 0x00, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x41, 0x00, 0x0b])
+    return m
+}
+
+// Serves the manifest, sums and `archive` for release `tag` till the updater says its swap is
+// ready, or a minute passes.
+fn serve_update(srv: mut Server, updater: mut Updater, tag: str, archive_file: String, archive: List<u8>) {
+    let manifest = ##"{"latest_version":"26.4","lines":[{"version":"26.4","kind":"nightly","tag":"nightly-2026-12-11","commit":"aaaaaaa1234567","built":"2026-12-11T04:00:00Z","changes":2,"builds":[]}]}"##
+    let sums = "{hex(sha256(archive))}  {archive_file}\n"
+    let started = unsafe { Instant.now() }
+    var failed: String? = none
+    loop {
+        if unsafe { Instant.now() }.nanos_since(started) > 60000000000 {
+            panic("no swap within a minute")
+        }
+        if let req = srv.next(25) {
+            if req.path == "/api/releases.json" {
+                srv.respond(req, Response.json(String(manifest)))
+            } else if req.path == "/releases/download/{tag}/SHA256SUMS" {
+                srv.respond(req, Response.text(sums.copy()))
+            } else if req.path == "/releases/download/{tag}/{archive_file}" {
+                srv.respond(req, Response.new(200, String("application/octet-stream"), archive.copy()))
+            } else {
+                srv.respond(req, Response.text(String("not found"), 404))
+            }
+        }
+        while let ev = updater.next_event() {
+            match ev {
+                UpdateEvent.ReadyHotRestart { tag: _, commit: _, auto: _ } => return,
+                UpdateEvent.Log(_, msg) => {
+                    if msg.contains("failed") {
+                        failed = some(msg)
+                    }
+                },
+                _ => {},
+            }
+        }
+        if let why = failed {
+            panic(why)
+        }
+    }
+}
+
+pub fn main() {
+    let root = repo_root()
+    var notes = List<String>()
+    let real = match locate(none, true, path.join(root, "cache"), mut notes) {
+        ok(p) => p,
+        err(_) => {
+            check(variable("CI") == none, String("no Wasmtime sidecar for the update test"))
+            println("no Wasmtime sidecar, so the update test is skipped")
+            println("ok")
+            return
+        },
+    }
+    let wasmtime = read(real)!
+    let dir = path.join(temp_dir()!, "calcite-update-wasmtime-{hex(random_bytes(6))}")
+    make_dir_all(dir.copy())!
+    let exe = path.join(dir.copy(), if os() == "windows" { "calcite.exe" } else { "calcite" })
+    let lib = path.join(dir.copy(), library_name())
+    let old_lib = String("an older Wasmtime this build can't use")
+    write_text(exe.copy(), String("OLD_PROGRAM"))!
+    write_text(lib.copy(), old_lib.copy())!
+
+    let target = this_target()
+    let archive_file = archive_name(target.copy()) ?? panic("no release archive for {target}")
+    let archive = if archive_file.ends_with(".zip") {
+        var z = ZipWriter.new()
+        z.add(String("calcite/calcite.exe"), String("NEW_PROGRAM").to_bytes(), level: 1, mode: 0o755)
+        z.add("calcite/{library_name()}", wasmtime.copy(), level: 1, mode: 0o644)
+        z.finish()
+    } else {
+        var t = TarWriter.new()
+        t.add(String("calcite/calcite"), String("NEW_PROGRAM").to_bytes(), mode: 0o755)
+        t.add("calcite/{library_name()}", wasmtime.copy(), mode: 0o644)
+        t.finish_gz(1)
+    }
+
+    var srv = Server.listen(0)!
+    srv.log = false
+    let base = srv.url()
+    var updater = Updater.start_with(UpdaterSetup {
+        manifest_url: "{base}api/releases.json",
+        release_base: "{base}releases/download",
+        exe_path: exe.copy(),
+        world_dir: path.join(dir.copy(), "world"),
+        backups_dir: path.join(dir.copy(), "backups"),
+        auto_update: String("off"),
+        auto_upgrade: false,
+        initial_delay_ms: 60000,
+        check_interval_ms: 60000,
+        current_version: String("26.4"),
+        current_commit: String("0000000old"),
+        current_tag: String("nightly-2026-12-10"),
+        target: target.copy(),
+    })
+
+    // The update puts the release's library in beside the program, and a WASM plugin loads from it.
+    updater.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: false, force: false })
+    serve_update(mut srv, mut updater, "nightly-2026-12-11", archive_file.copy(), archive.copy())
+    check(text_of(exe.copy()) == "NEW_PROGRAM", String("the update's program is in"))
+    let runtime = match unsafe { WasmRuntime.open(WasmConfig { library: some(lib.copy()) }) } {
+        ok(r) => r,
+        err(e) => panic("after the update, Wasmtime beside the server doesn't open: {e.message(Locale.En)}"),
+    }
+    match runtime.load(String("after_update"), tiny_plugin(), CAPS_GRANTED, WasmLimits {}) {
+        ok(_) => {},
+        err(e) => panic("after the update, a WASM plugin doesn't load: {e.message(Locale.En)}"),
+    }
+    check(hex(sha256(read(lib.copy())!)) == hex(sha256(wasmtime)), "the update left the old {library_name()} beside the server")
+
+    // A rollback puts both back.
+    updater.send(UpdateMsg.Rollback)
+    let started = unsafe { Instant.now() }
+    var rolled_back = false
+    while not rolled_back {
+        check(unsafe { Instant.now() }.nanos_since(started) < 60000000000, String("no rollback within a minute"))
+        if let ev = updater.next_event() {
+            match ev {
+                UpdateEvent.ReadyHotRestart { tag: _, commit: _, auto: _ } => rolled_back = true,
+                _ => {},
+            }
+        } else {
+            _ = srv.next(25)
+        }
+    }
+    check(text_of(exe.copy()) == "OLD_PROGRAM", String("the rollback's program"))
+    check(text_of(lib.copy()) == old_lib, String("the rollback's library"))
+
+    updater.stop()
+    srv.shutdown(1000)
+    // Windows keeps the loaded library open, so the folder may not go yet.
+    match remove_dir_all(dir) {
+        ok => {},
+        err(_) => {},
+    }
+    println("ok")
+}
