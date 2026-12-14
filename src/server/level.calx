@@ -93,7 +93,7 @@ import world.be_components.{no_lock}
 import world.portal.{PortalLevel}
 import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
-import world.collision.{Aabb, CollisionBlocks, CollisionStates, facing_steps, lid_grown}
+import world.collision.{Aabb, CollisionBlocks, CollisionStates, ReadStamp, facing_steps, lid_grown}
 import world.distance.{DistanceManager, MAX_CHUNK_COORDINATE, Nearby, Ticking}
 import world.entities.{Entities, EntityTicking}
 import world.body.{HOSTILE_SOURCE}
@@ -1641,6 +1641,11 @@ pub struct Level {
     asked_chunks: ChunkReads
     terrain: Shared<MobTerrain>? = none
     terrain_revision: u64 = 0
+    // The pass that last found paths ahead of the mobs' turns here, 0 for none, and the revision
+    // of the shapes its moving pistons and open lids give their blocks, which a path's search
+    // meets as it reads them, `read_stamp` (CAL-2038).
+    ahead_pass: u64 = 0
+    shapes_revision: u64 = 0
     pub terrain_builds: usize = 0
     /// Whether each mob wave's columns are checked against the level's as each wave reads them,
     /// made or kept, panicking where they differ; initialized from `CALCITE_CHECK_TERRAIN`.
@@ -2930,6 +2935,23 @@ impl Level {
         self.terrain_builds = 0
     }
 
+    /// Begins the pass numbered `pass` that finds paths ahead of the mobs' turns here, 0 for none
+    /// (CAL-2038): what its searches read, stamped, `read_stamp`, none where they can't be found
+    /// ahead now, as while the chunk cache is set aside.
+    pub fn begin_paths_ahead(mut self, pass: u64) -> ReadStamp? {
+        self.ahead_pass = pass
+        if self.asked_chunks.aside() {
+            return none
+        }
+        return self.read_stamp()
+    }
+
+    /// Sets the chunk cache aside, or takes it back, as a path's search does, so reads ahead of
+    /// the mobs' turns ask nothing of it (CAL-2038).
+    pub fn set_reads_aside(self, aside: bool) {
+        self.asked_chunks.set_aside(aside)
+    }
+
     /// For tests: the revision the mob waves' terrain is kept by while it doesn't move (CAL-1748).
     pub fn mob_terrain_revision(self) -> u64 {
         return self.terrain_revision
@@ -3165,6 +3187,8 @@ impl Level {
         v.value.end_within = self.end_within
         v.value.motions = self.motions.copy()
         v.value.container_openers = self.container_openers.copy()
+        v.value.ahead_pass = self.ahead_pass
+        v.value.shapes_revision = self.shapes_revision
         v.value.block_entity_made = self.block_entity_made.copy()
         // A command between waves can move the border without editing terrain.
         v.value.place.border_min_x = self.place.border_min_x
@@ -10415,6 +10439,7 @@ impl Level {
     // its `progress`, `progressO`.
     fn set_motion(mut self, pos: BlockPos, m: MovingPiston) {
         self.motions.insert(pos.pack(), m)
+        self.shapes_revision += 1
         let k = pos.chunk().pack()
         self.own_block_entity(k, pos)
         if not self.columns.block_entities[k].contains(pos) {
@@ -10468,6 +10493,7 @@ impl Level {
         if ticker == PISTON_TICKER {
             let m = moving_of(f, saved) else return
             self.motions.insert(p, m)
+            self.shapes_revision += 1
         }
         if let old = self.bindings.get(p) {
             self.bind_ticker(p, old.id, ticker)
@@ -10552,6 +10578,7 @@ impl Level {
             }
             for p in gone {
                 _ = self.motions.remove(p)
+                self.shapes_revision += 1
             }
         }
         // And what its containers held of who has them open (CAL-144).
@@ -10564,6 +10591,7 @@ impl Level {
             }
             for p in closed {
                 _ = self.container_openers.remove(p)
+                self.shapes_revision += 1
             }
         }
         // And what its block entities kept unsaved, the recipes its furnaces and campfires last
@@ -12319,11 +12347,13 @@ impl Level {
         // A moving piston's goes with what it moves and its ticker (CAL-125), and a container's
         // with who had it open (CAL-144).
         _ = self.motions.remove(pos.pack())
+        self.shapes_revision += 1
         let opened = match self.container_openers.get(pos.pack()) {
             some(o) => o.id,
             none => 0u64,
         }
         _ = self.container_openers.remove(pos.pack())
+        self.shapes_revision += 1
         // What it kept unsaved goes with it, a test block's triggering (CAL-376) and who may
         // edit a sign among it (CAL-771), and a trial spawner's display entity (CAL-747) and what
         // it dispenses (CAL-1332).
@@ -12655,6 +12685,7 @@ impl Level {
             self.columns.unmark_held_hopper(k, pos)
             self.terrain_revision += 1
             _ = self.container_openers.remove(pos.pack())
+            self.shapes_revision += 1
         }
         self.forget_unsaved(pos.pack())
         // `MovingPistonBlock.newBlockEntity` makes none: a piston sets its own (CAL-125).
@@ -21320,6 +21351,7 @@ impl BlockLevel for Level {
         let made = Openers { id: self.next_openers }
         self.next_openers += 1
         self.container_openers.insert(pos.pack(), made)
+        self.shapes_revision += 1
         return made
     }
 
@@ -21632,6 +21664,7 @@ impl BlockLevel for Level {
         }
         if self.container_openers.get(pos.pack()) != none {
             self.container_openers.insert(pos.pack(), o)
+            self.shapes_revision += 1
         }
     }
 
@@ -22431,6 +22464,7 @@ impl BlockLevel for Level {
         self.columns.block_entities[k].insert(pos, moving_tag(f, pos, m))
         self.touched(k)
         self.motions.insert(pos.pack(), m)
+        self.shapes_revision += 1
         if let old = self.bindings.get(pos.pack()) {
             self.bind_ticker(pos.pack(), old.id, PISTON_TICKER)
         } else {
@@ -23645,6 +23679,26 @@ impl CollisionBlocks for Level {
 
     fn close_region(self) {
         self.asked_chunks.set_aside(false)
+    }
+
+    // With CALCITE_CHECK_TERRAIN, each search taken as found ahead is found again and checked
+    // the same (CAL-2038).
+    fn checks_paths_ahead(self) -> bool {
+        return self.check_terrain
+    }
+
+    // What a path's search reads here, stamped (CAL-2038): the blocks as a mob wave's terrain
+    // has them by its revision, or as the level's own columns do at that revision, and its
+    // pistons' and lids' shapes. None before a pass found paths ahead here, and while a block is
+    // read other than as its chunk holds it: in a placement's region, a post or a peek. The
+    // random tick's chunk cache needs no say: whatever would make it read other than its chunk
+    // clears it and moves the revision on.
+    fn read_stamp(self) -> ReadStamp? {
+        if self.ahead_pass == 0 or self.post_center != none or self.region != none or self.peeking {
+            return none
+        }
+        let terrain = if let t = self.terrain { t.value.revision } else { self.terrain_revision }
+        return some(ReadStamp { pass: self.ahead_pass, terrain: terrain, shapes: self.shapes_revision })
     }
 }
 
