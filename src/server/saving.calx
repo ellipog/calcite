@@ -25,7 +25,7 @@ import nbt.tag.{Tag}
 import plugin.storage.{Receipt}
 import protocol.ids.{DATA_VERSION}
 import resources.identifier.{Identifier}
-import server.i18n.{Locale, log_plugin_data_failed}
+import server.i18n.{Locale, log_plugin_data_failed, log_rescue_prune_left, log_rescue_prune_unlisted}
 import server.log.{Entry}
 import std.fs.{FsError, make_dir_all, remove_file, write}
 import std.path.{parent_dir}
@@ -102,9 +102,10 @@ enum Ask {
     // the saves handed over.
     Barrier(Sender<bool>)
     // How the chunks of the region folder named are saved, for the journal's chunks; and the
-    // chunks' records of the tick given and before to let go of, as they're on the disk.
+    // chunks' records of the tick given and before to let go of, as they're on the disk, with
+    // whether the journal holds no file but its own after (CAL-1945).
     Context(String, ChunkContext)
-    Prune(u64)
+    Prune(u64, Sender<bool>)
     // A level's chunk IO thread, told after each batch how far the journal is on the disk.
     Gate(ChunkGate)
     // What's handed over from here to `Release` is one group, `Saving.hold`: the saver waits for
@@ -252,17 +253,32 @@ impl Saver {
                     self.contexts.insert(key, context)
                     self.reply([])
                 },
-                Ask.Prune(t) => {
+                Ask.Prune(t, to) => {
                     self.flush(tick, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
                     var lines = List<Entry>()
+                    var only_its_own = false
                     if let j = self.journal.take() {
                         var journal = j
                         journal.prune(t, mut lines)
+                        // The entity logs keep their records while a file the prune let go of is
+                        // still read by a recovery (CAL-1945): said at each prune it's so.
+                        match journal.left_behind() {
+                            ok(left) => {
+                                if left.is_empty() {
+                                    only_its_own = true
+                                } else {
+                                    lines.push(Entry.warn(log_rescue_prune_left(self.locale, left[0].copy())))
+                                }
+                            },
+                            err(why) => lines.push(Entry.warn(log_rescue_prune_unlisted(self.locale, self.rescue.copy(), why))),
+                        }
                         self.journal = some(journal)
                     }
                     self.reply(lines)
+                    var reply = to
+                    reply.send(only_its_own)
                 },
                 Ask.Hold | Ask.Release => {},
                 Ask.Clean => {
@@ -728,12 +744,17 @@ impl Saving {
     }
 
     /// The chunks' records of `tick` and before let go of: the chunk threads have written them.
-    pub fn prune(mut self, tick: u64) {
+    /// What's sent back says, once it's done, whether the journal holds no file but the one it
+    /// writes now, so none of those records is left on the disk (CAL-1945); none where there's
+    /// no journal.
+    pub fn prune(mut self, tick: u64) -> Receiver<bool>? {
         if not self.journaling {
-            return
+            return none
         }
-        self.to.send(Ask.Prune(tick))
+        let reply = Receiver<bool>()
+        self.to.send(Ask.Prune(tick, reply.sender()))
         self.pending += 1
+        return some(reply)
     }
 
     /// Everything the journal holds was handed over to save since it last started: once it's

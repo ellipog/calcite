@@ -4171,6 +4171,9 @@ pub struct Network {
     // remove the journal once everything's written (CAL-1040).
     journal_probe_due: u64? = none
     journal_probes: (u64, List<Receiver<bool>>)? = none
+    // The tick the entity threads' logs are to let go of the records of, and the saver's reply
+    // to come saying whether its journal let go of its own (CAL-1945).
+    journal_prune_logs: (u64, Receiver<bool>)? = none
     journal_clean_due: bool = false
     // The journal as it was opened, and its batches' ticks while a hot restart has it removed,
     // to open it again where the restart fails (CAL-1054).
@@ -5607,6 +5610,7 @@ impl Network {
             }
             self.journal_sealed = self.journal_every
             self.journal_every = 0
+            self.journal_prune_logs = none
         }
         for d in self.all_levels() {
             for why in self.levels[d].seal_saves() {
@@ -8804,6 +8808,7 @@ impl Network {
     /// logs what it writes to a journal of its own first. It's called once the world is open.
     pub fn open_journal(mut self, setup: own JournalSetup, every: i32) {
         self.journal_setup = some(setup.copy())
+        self.journal_prune_logs = none
         var saving = self.saving.take() else return
         let entity_setups = self.entity_journal_setups(setup)
         saving.open_journal(setup)
@@ -8869,6 +8874,7 @@ impl Network {
         if self.journal_every <= 0 or self.halted {
             return
         }
+        self.prune_entity_logs()
         self.journal_in -= 1
         if self.journal_in > 0 {
             return
@@ -9119,23 +9125,49 @@ impl Network {
                 }
             }
             if all {
-                saving.prune(at)
-                for d in 0..self.entities.len() {
-                    if self.entities[d] == none {
-                        continue
-                    }
-                    var es = self.take_entities(d)
-                    if let j = es.jobs.take() {
-                        var jobs = j
-                        jobs.prune(at)
-                        es.jobs = some(jobs)
-                    }
-                    self.put_entities(d, es)
+                // The saver's journal first, the entity threads' logs only once it says no file
+                // of it holds what it let go of (CAL-1945, D2322). An entity chunk's last write in
+                // a log at `at` or before is never older than the saver's last snapshot of it
+                // then, as the entity thread wrote it at a full save or as it unloaded, after any
+                // snapshot of it: with the saver's let go first, a crash between them leaves no
+                // older record whose newer one is gone.
+                if let reply = saving.prune(at) {
+                    self.journal_prune_logs = some((at, reply))
                 }
             }
         }
         self.saving = some(saving)
         self.journal_probe_due = some(u64.wrap(self.world.game_time))
+    }
+
+    // The entity threads' logs let go of the records of the full save before, once the saver
+    // says it has let go of its own (CAL-1945). Where it couldn't, or ends without saying, the
+    // logs stay as they are, holding only more than they need, as they do where a stop, a hot
+    // restart's seal or the journal opened again drops what's waited for.
+    fn prune_entity_logs(mut self) {
+        let held = self.journal_prune_logs.take() else return
+        let (at, reply) = held
+        var r = reply
+        match r.next() {
+            none => {
+                self.journal_prune_logs = some((at, r))
+                return
+            },
+            some(false) => return,
+            some(true) => {},
+        }
+        for d in 0..self.entities.len() {
+            if self.entities[d] == none {
+                continue
+            }
+            var es = self.take_entities(d)
+            if let j = es.jobs.take() {
+                var jobs = j
+                jobs.prune(at)
+                es.jobs = some(jobs)
+            }
+            self.put_entities(d, es)
+        }
     }
 
     /// Once a stopping server has written all it was handed, its rescue journal removed: the world
@@ -9149,6 +9181,7 @@ impl Network {
 
     // A clean stop's saves handed over: the journal's removed once they're written (CAL-1039).
     fn journal_clean(mut self) {
+        self.journal_prune_logs = none
         var saving = self.saving.take() else return
         saving.clean()
         self.saving = some(saving)
