@@ -1,6 +1,6 @@
 # Vanilla 26.4 checklist
 
-Every entry of vanilla 26.4's reports, registries, built-in data pack and decompiled mob AI, against the rig's sessions and [coverage.md](coverage.md) ([CAL-529](https://acta.aaenz.no/aaen-studios/calcite#CAL-529)). Written by `calx run --release rig/runner/checklist.calx`: don't edit it.
+Every entry of vanilla 26.4's reports, registries, built-in data pack and decompiled mob AI, against the rig's sessions and [coverage.md](coverage.md) (CAL-529). Written by `calx run --release rig/runner/checklist.calx`: don't edit it.
 
 ## Classes
 

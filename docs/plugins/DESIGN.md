@@ -5,7 +5,7 @@ description: Settled greenfield design for Calcite's native Calx and WASM plugin
 
 # Phase 7: Plugin Host Design
 
-Status: Settled greenfield design (`D2274`, [CAL-30](https://acta.aaenz.no/aaen-studios/calcite#CAL-30)). Supersedes the Phase 0 imagined syntax in `plugins/samples/`; `plugins/api/HOST_API.md` and its four locale translations will be updated alongside `P7.11` ([CAL-1573](https://acta.aaenz.no/aaen-studios/calcite#CAL-1573)).
+Status: Settled greenfield design (`D2274`, CAL-30). Supersedes the Phase 0 imagined syntax in `plugins/samples/`; `plugins/api/HOST_API.md` and its four locale translations will be updated alongside `P7.11` (CAL-1573).
 
 ## 1. Goals and invariants
 
@@ -23,8 +23,8 @@ Finish parallel simulation before wiring plugin hooks into core so the host API 
 
 ### 2.1 Parallel lockstep regions (`CAL-101` + `CAL-898` layout fix)
 
-- **Simulation-distance merging:** `src/server/layout.calx` merges players by simulation footprint plus `MERGE_DISTANCE` (9 chunks, D53) rather than view distance, so view-32 players far apart split into independent regions ([CAL-898](https://acta.aaenz.no/aaen-studios/calcite#CAL-898)).
-- **Region ownership:** Each region owns its chunks' contents (blocks, block entities, scheduled ticks), entities, and players. `Level` coordinates chunk loading, generation, lighting, and unloading at the barrier ([CAL-101](https://acta.aaenz.no/aaen-studios/calcite#CAL-101)).
+- **Simulation-distance merging:** `src/server/layout.calx` merges players by simulation footprint plus `MERGE_DISTANCE` (9 chunks, D53) rather than view distance, so view-32 players far apart split into independent regions (CAL-898).
+- **Region ownership:** Each region owns its chunks' contents (blocks, block entities, scheduled ticks), entities, and players. `Level` coordinates chunk loading, generation, lighting, and unloading at the barrier (CAL-101).
 - **Tick phases (D50):**
   1. Cut tick inputs (packets, chunk/entity/light completions, async plugin I/O completions, tick wall clock).
   2. **Packet phase** (`parallel for` over regions): deliver barrier mail, handle region-local packets and commands, escalate cross-region commands.
@@ -35,7 +35,7 @@ Finish parallel simulation before wiring plugin hooks into core so the host API 
 
 ### 2.2 Deterministic intra-region parallelism (`CAL-1561`)
 
-When many players share one region (a crowded spawn hub or `simulation-distance=32`), two layers of deterministic parallelism scale single regions across cores ([CAL-1561](https://acta.aaenz.no/aaen-studios/calcite#CAL-1561), building on [CAL-1556](https://acta.aaenz.no/aaen-studios/calcite#CAL-1556) and [CAL-898](https://acta.aaenz.no/aaen-studios/calcite#CAL-898)):
+When many players share one region (a crowded spawn hub or `simulation-distance=32`), two layers of deterministic parallelism scale single regions across cores (CAL-1561, building on CAL-1556 and CAL-898):
 
 - **Level 1 (100% vanilla parity):**
   - Off-thread entity NBT decode on IO/worker threads and incremental entity-ticking / kept-light chunk sets (`CAL-898`).
@@ -46,22 +46,22 @@ When many players share one region (a crowded spawn hub or `simulation-distance=
 
 ## 3. Calx compiler and runtime prerequisites (Milestone 1)
 
-Tracked on `aaen-studios/clx`. Quarry ([CLX-75](https://acta.aaenz.no/aaen-studios/clx#CLX-75), package registry for stones) stays in Phase 9: Calx's existing `calx.toml` + `calx.lock` `path` and pinned `git` dependencies cover the SDK and third-party plugins through Phase 7.
+Tracked on `aaen-studios/clx`. Quarry (CLX-75, package registry for stones) stays in Phase 9: Calx's existing `calx.toml` + `calx.lock` `path` and pinned `git` dependencies cover the SDK and third-party plugins through Phase 7.
 
-1. **Stable C-ABI shared library / `--plugin` build mode ([CLX-390](https://acta.aaenz.no/aaen-studios/clx#CLX-390), [CLX-620](https://acta.aaenz.no/aaen-studios/clx#CLX-620)):**
+1. **Stable C-ABI shared library / `--plugin` build mode (CLX-390, CLX-620):**
    - Unlike `calx build --lib` (D123, which shares the host's internal runtime table and rejects plugins built with a different `calx` version), `calx build --plugin` (built on `--cdylib`) emits a standalone shared library exporting C-ABI symbols against the versioned `calcite_v1` host table.
    - Delivers real D35 semver stability across different Calx compiler and Calcite server builds.
    - Enforces `--safe-only` by default: forbids `unsafe` and `extern` outside blessed `calcite` SDK ABI glue modules, and stamps `trusted_required: bool` into the exported plugin descriptor. Calcite checks this flag after opening the library. Opening can run constructors, so prebuilt native libraries require `trusted-plugins` even for descriptor inspection (D15, D23, D2278).
-2. **Per-plugin isolated heap and zero-leak panic isolation ([CLX-74](https://acta.aaenz.no/aaen-studios/clx#CLX-74)):**
+2. **Per-plugin isolated heap and zero-leak panic isolation (CLX-74):**
    - Every handler call into a native Calx plugin, global ones such as `on_load`, commands and events included, runs in the plugin's own heap, which is reset when the call returns (D2278). A panic or running out of fuel frees what that call allocated. Disable or unload frees the heap itself. Reaching the fault limit disables the plugin, though a plugin with terrain batches in flight is disabled only once they settle.
-   - The only plugin-local values that `--safe-only` Calx handlers retain between calls are the registration handles set during `on_load`. Calx has no globals, so a native plugin keeps any other state between calls in host-owned data (D36). Storage providers will get a writer instance whose memory lasts between calls (D2281, [CAL-1716](https://acta.aaenz.no/aaen-studios/calcite#CAL-1716)).
+   - The only plugin-local values that `--safe-only` Calx handlers retain between calls are the registration handles set during `on_load`. Calx has no globals, so a native plugin keeps any other state between calls in host-owned data (D36). Storage providers will get a writer instance whose memory lasts between calls (D2281, CAL-1716).
    - Every call into a Wasmtime plugin runs in its one global instance, whose linear memory lasts between calls, so a C or Rust guest's statics persist. A trap poisons that instance, and it refuses every later call. A negative `on_call` status or a call that returns normally over its time budget counts as a fault without replacing the instance. A timeout that traps poisons it. A fresh load creates a new store. Hot reload switches to the new version's store after the old instance unloads, or tries to recreate the old instance if the new version's `on_load` fails. A poisoned instance cannot complete that unload. Per-worker instance pools exist (`take_worker`, `give_worker`), but production dispatch doesn't use them yet.
    - `std.registration.set(index, handle)` assigns an integer handle once during `on_load` (indices 0 to 255). After a successful load, `std.registration.get(index)` reads the frozen value in callbacks and `on_unload`. Reload starts with empty slots. Wasmtime workers share the loaded instance's slots, not its linear memory.
    - Native host callbacks allocate on the host heap and spend the plugin's live fuel. Rebuild older metered plugins if the runtime reports that they lack metered host callbacks.
    - Panics unwind via `setjmp`/`longjmp` to the host dispatch trampoline (extending `std.panic.isolate`), recording a full Calx stack trace + context frames, freeing 100% of the plugin's heap, and leaving the host and tick untouched.
-3. **Compiler-inserted tick budgets ([CLX-6](https://acta.aaenz.no/aaen-studios/clx#CLX-6)):**
+3. **Compiler-inserted tick budgets (CLX-6):**
    - In `--plugin` builds, the compiler emits a cheap fuel decrement check at loop back-edges and recursion entries (`if (--*cx_fuel <= 0) cx_budget_exceeded()`), trapping through the same isolation path as a panic (G7.3).
-4. **WebAssembly target ([CLX-7](https://acta.aaenz.no/aaen-studios/clx#CLX-7)):**
+4. **WebAssembly target (CLX-7):**
    - `calx build --target wasm32` compiles Calx's emitted C with `clang --target=wasm32` and `wasm-ld` against a minimal freestanding wasm32 runtime over linear memory, exporting/importing the exact same `calcite_v1` ABI so one Calx source compiles to both native and `.wasm`.
 
 ## 4. Single-source `calcite_v1` ABI and codegen (`P7.1`, `CAL-1562`)
@@ -217,12 +217,12 @@ Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within 
    - Version-resilient virtual/packet-only API (per-player fake blocks, fake entities/displays, holograms, scoreboards, boss bars, tab lists, dialogs, cameras, particles, sounds, world borders).
    - Vanilla-client custom content SDK: `@item` (full 26.4 data components + `custom_data` tag), `@entity` custom mob archetypes, `@block` custom block archetypes + `assets/` resource-pack merge hook, virtual container GUIs, and Dialog builders.
    - Permissions (`@permission` + region-cached `PermissionProvider`) and host-routed `@export_service` / `@export_fn` + plugin-defined `@event` working seamlessly across Native <-> Native, Native <-> WASM, and WASM <-> WASM.
-5. **World storage providers (`P7.13f`, [CAL-1715](https://acta.aaenz.no/aaen-studios/calcite#CAL-1715), `D2280`):** full contract in [World Storage Provider Contract](STORAGE.md). Design only; nothing here is routed yet (`provider_claim` returns `unsupported` for `chunk_storage`).
+5. **World storage providers (`P7.13f`, CAL-1715, `D2280`):** full contract in [World Storage Provider Contract](STORAGE.md). Design only; nothing here is routed yet (`provider_claim` returns `unsupported` for `chunk_storage`).
    - **Kept from 1.0:** the `chunk_storage` provider's whole-NBT `load`, `save` and `flush` stay valid with no new required arguments. Everything else is an opt-in addition the host offers under D35. Anvil stays the default and unchanged.
-   - **P0, required for Phase 7 ([CAL-1716](https://acta.aaenz.no/aaen-studios/calcite#CAL-1716)):** a negotiated dedicated off-tick storage context with an open, operate, drain and close lifecycle; records keyed by stable world, dimension, kind (chunk, entities, POI) and coordinates, tombstones included; explicit per-world selection pinned by provider ID and format, with no silent fallback, regeneration or failover; per-key order, read-your-writes and revision checks; absent, corrupt, transient and permanent results kept apart; durable flushes fenced with the rescue journal; one writer across unload, reload and hot restart.
-   - **P1, required for Phase 7 ([CAL-1717](https://acta.aaenz.no/aaen-studios/calcite#CAL-1717)):** negotiated lossless section loads and delta saves (final 4,096-cell and proto 64-cell biomes, namespaced palettes, light, ticks, block entities, heightmaps, structures, status and opaque fields), metadata-only edits and clear masks, base and new revisions with a full-snapshot path, and no whole-chunk NBT on the delta path; scoped random and vectored I/O through handles closed at drain, with bounded queues, batches, request and byte limits, cancellation and per-key order. No promise of memory mapping. Native and WASM share all semantics.
+   - **P0, required for Phase 7 (CAL-1716):** a negotiated dedicated off-tick storage context with an open, operate, drain and close lifecycle; records keyed by stable world, dimension, kind (chunk, entities, POI) and coordinates, tombstones included; explicit per-world selection pinned by provider ID and format, with no silent fallback, regeneration or failover; per-key order, read-your-writes and revision checks; absent, corrupt, transient and permanent results kept apart; durable flushes fenced with the rescue journal; one writer across unload, reload and hot restart.
+   - **P1, required for Phase 7 (CAL-1717):** negotiated lossless section loads and delta saves (final 4,096-cell and proto 64-cell biomes, namespaced palettes, light, ticks, block entities, heightmaps, structures, status and opaque fields), metadata-only edits and clear masks, base and new revisions with a full-snapshot path, and no whole-chunk NBT on the delta path; scoped random and vectored I/O through handles closed at drain, with bounded queues, batches, request and byte limits, cancellation and per-key order. No promise of memory mapping. Native and WASM share all semantics.
    - **Gate:** G7.9 covers P0 and P1 together: Anvil parity, crash recovery, native and WASM, no silent fallback, and a single-block save that builds no whole-chunk NBT, journal included.
-   - **After the gate:** verified Anvil conversion, maintenance and profiling ([CAL-1718](https://acta.aaenz.no/aaen-studios/calcite#CAL-1718)) come before recommending a provider for production; consistent snapshots and copy-on-write clones ([CAL-1719](https://acta.aaenz.no/aaen-studios/calcite#CAL-1719)) are optional. Neither is part of a gate.
+   - **After the gate:** verified Anvil conversion, maintenance and profiling (CAL-1718) come before recommending a provider for production; consistent snapshots and copy-on-write clones (CAL-1719) are optional. Neither is part of a gate.
 
 ### Tier 3: Deterministic async I/O, persistence, and scheduling (`CAL-1564`)
 
@@ -261,7 +261,7 @@ See [Packaging a native plugin](packaging.md) for commands to create and inspect
 - **Option B sidecar linkage:** ship `libwasmtime.so` / `.dll` / `.dylib` (Apache 2.0, notice in `THIRD_PARTY.txt`) beside `calcite` in release archives for all 5 platforms (`linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`, `macos-arm64`) and load lazily via `std.c.CLibrary` only when a `.wasm` plugin loads. Zero core link-time impact, zero idle RAM/bloat for native-only or vanilla servers, offline-ready out of the box. Dev builds without a sidecar can fall back to a SHA-256-verified cached copy in `cache/`.
 - Per-worker-thread `Store` + `Instance` pools for stateless region and worldgen worker dispatches, plus one dedicated `Store` per plugin global instance.
 - Fuel/epoch interruption for budgets, linear memory limits, capability gating, hot reload, and Native <-> WASM inter-plugin calls.
-- **As built ([CAL-1571](https://acta.aaenz.no/aaen-studios/calcite#CAL-1571)):**
+- **As built (CAL-1571):**
   - `src/plugin/wasm_sidecar.calx` pins Wasmtime 48.0.11 (LTS): each target's release asset and the library inside it by SHA-256. `tools/wasmtime_sidecar.calx` holds the same pins and packs the library into the nightly archives, and `test.plugin_wasm` checks the two agree. The runtime opens, in order, the configured library, `CALCITE_WASMTIME`, the library beside `calcite`, and, only when its configuration allows downloads, the pinned build kept in `cache/`.
   - `src/plugin/wasm_capi.calx` binds the C API through `std.c.CLibrary` alone, so nothing links against Wasmtime. Signal-based traps are off, so Wasmtime installs no `SIGSEGV` handler beside the crash guard's.
   - `src/plugin/wasm.calx`: `WasmRuntime.load(id, bytes, granted, limits)` takes a standalone `.wasm` or a `.calcite` bundle's `plugin.wasm` and checks `calcite_v1_plugin_abi`'s major version. Every `plugin.wasm_v1` import calls `plugin.abi_v1.dispatch` with its `i32` values zero-extended; an unknown `calcite_v1` import gets a stub returning `STATUS_UNSUPPORTED` (D35); a Calx module's `calx_panic`, `calx_write` and `calx_random` hooks are linked so a panic's message reaches the alert. The runtime checks the plugin's granted capabilities itself before `dispatch`. `take_worker` / `give_worker` hand each worker its own instance per scope, and replace poisoned ones.
@@ -340,30 +340,30 @@ When plugins are present, the child waits for the handoff before loading them. T
 ## 9. Parallel execution waves and card map
 
 - **Wave 1 (3 parallel tracks):**
-  - `calcite`: [CAL-101](https://acta.aaenz.no/aaen-studios/calcite#CAL-101) + [CAL-898](https://acta.aaenz.no/aaen-studios/calcite#CAL-898) (parallel lockstep regions + sim-distance merge)
-  - `calcite`: [CAL-1556](https://acta.aaenz.no/aaen-studios/calcite#CAL-1556) + off-thread entity NBT decode + incremental chunk sets
-  - `calcite`: [CAL-1562](https://acta.aaenz.no/aaen-studios/calcite#CAL-1562) (lock `calcite_v1` ABI schema)
+  - `calcite`: CAL-101 + CAL-898 (parallel lockstep regions + sim-distance merge)
+  - `calcite`: CAL-1556 + off-thread entity NBT decode + incremental chunk sets
+  - `calcite`: CAL-1562 (lock `calcite_v1` ABI schema)
 - **Wave 2 (4 parallel tracks):**
-  - `calcite`: [CAL-1561](https://acta.aaenz.no/aaen-studios/calcite#CAL-1561) (intra-region parallelism: Level 1 read-only pre-passes + Level 2 checkerboard/islands)
-  - `calx`: [CLX-390](https://acta.aaenz.no/aaen-studios/clx#CLX-390) + [CLX-620](https://acta.aaenz.no/aaen-studios/clx#CLX-620) (`--cdylib` / `--plugin` + `--safe-only` + `trusted_required`)
-  - `calx`: [CLX-74](https://acta.aaenz.no/aaen-studios/clx#CLX-74) (isolated plugin heap + zero-leak panic) + [CLX-6](https://acta.aaenz.no/aaen-studios/clx#CLX-6) (loop/recursion fuel checks)
-  - `calx`: [CLX-7](https://acta.aaenz.no/aaen-studios/clx#CLX-7) (`wasm32` target)
+  - `calcite`: CAL-1561 (intra-region parallelism: Level 1 read-only pre-passes + Level 2 checkerboard/islands)
+  - `calx`: CLX-390 + CLX-620 (`--cdylib` / `--plugin` + `--safe-only` + `trusted_required`)
+  - `calx`: CLX-74 (isolated plugin heap + zero-leak panic) + CLX-6 (loop/recursion fuel checks)
+  - `calx`: CLX-7 (`wasm32` target)
 - **Wave 3 (4 parallel tracks once Wave 1 + Calx `--plugin`/`CLX-74`/`CLX-6` land):**
-  - `calcite`: [CAL-1562](https://acta.aaenz.no/aaen-studios/calcite#CAL-1562) (binding/doc codegen)
-  - `calcite`: [CAL-1563](https://acta.aaenz.no/aaen-studios/calcite#CAL-1563) (native loader, `.calcite` bundles, isolation, budgets, dev source compiler)
-  - `calcite`: [CAL-1564](https://acta.aaenz.no/aaen-studios/calcite#CAL-1564) (SDK, NBT persistence + rescue journal, configs, permissions, commands, datapacks, async I/O)
-  - `calcite`: [CAL-1565](https://acta.aaenz.no/aaen-studios/calcite#CAL-1565) (extensible custom registries + modloader handshake/config tasks)
+  - `calcite`: CAL-1562 (binding/doc codegen)
+  - `calcite`: CAL-1563 (native loader, `.calcite` bundles, isolation, budgets, dev source compiler)
+  - `calcite`: CAL-1564 (SDK, NBT persistence + rescue journal, configs, permissions, commands, datapacks, async I/O)
+  - `calcite`: CAL-1565 (extensible custom registries + modloader handshake/config tasks)
 - **Wave 4 (7 parallel tracks):**
-  - `calcite`: [CAL-1566](https://acta.aaenz.no/aaen-studios/calcite#CAL-1566) (Tier 1 events)
-  - `calcite`: [CAL-1567](https://acta.aaenz.no/aaen-studios/calcite#CAL-1567) (Worldgen + Dynamic Worlds providers)
-  - `calcite`: [CAL-1568](https://acta.aaenz.no/aaen-studios/calcite#CAL-1568) (Mob AI, Pathfinding, Combat, Physics, Mechanics providers)
-  - `calcite`: [CAL-1569](https://acta.aaenz.no/aaen-studios/calcite#CAL-1569) (Network/Virtual/Auth providers, custom archetypes/GUIs/dialogs, inter-plugin services/events)
-  - `calcite`: [CAL-1570](https://acta.aaenz.no/aaen-studios/calcite#CAL-1570) (Hot reload, hot restarts, `/update` & `/upgrade`, profiler/viewer, RPC/Query/dashboard/i18n)
-  - `calcite`: [CAL-1571](https://acta.aaenz.no/aaen-studios/calcite#CAL-1571) (Wasmtime sidecar runtime + worker `Store` pools + Native-WASM interop)
-  - `infra`: [CAL-1574](https://acta.aaenz.no/aaen-studios/calcite#CAL-1574) (Free official Calcite plugin directory, content-addressed blob storage/CDN, admin review of exact releases before signing, Mod Ports, and BYO-CI OIDC submission)
-- **World storage track (`P7.13f`, design in [CAL-1715](https://acta.aaenz.no/aaen-studios/calcite#CAL-1715), split from CAL-1567):**
-  - `calcite`: [CAL-1716](https://acta.aaenz.no/aaen-studios/calcite#CAL-1716) (P0 pinned providers and crash recovery), then [CAL-1717](https://acta.aaenz.no/aaen-studios/calcite#CAL-1717) (P1 lossless section deltas and bounded I/O); both feed G7.9
-  - `calcite`: [CAL-1718](https://acta.aaenz.no/aaen-studios/calcite#CAL-1718) (P2 conversion, maintenance and profiling, before a production recommendation) and [CAL-1719](https://acta.aaenz.no/aaen-studios/calcite#CAL-1719) (P3 optional snapshots and clones); not gates
-- **Wave 5 (Acceptance & Gate [CAL-30](https://acta.aaenz.no/aaen-studios/calcite#CAL-30)):**
-  - `calcite`: [CAL-1572](https://acta.aaenz.no/aaen-studios/calcite#CAL-1572) (5 sample plugins + Worldgen [native + WASM], Mob AI/Combat, and Modded-client showcase plugins + acceptance tests)
-  - `calcite`: [CAL-1573](https://acta.aaenz.no/aaen-studios/calcite#CAL-1573) (Plugin developer guide, generated API docs, `HOST_API.md` + 5-language updates)
+  - `calcite`: CAL-1566 (Tier 1 events)
+  - `calcite`: CAL-1567 (Worldgen + Dynamic Worlds providers)
+  - `calcite`: CAL-1568 (Mob AI, Pathfinding, Combat, Physics, Mechanics providers)
+  - `calcite`: CAL-1569 (Network/Virtual/Auth providers, custom archetypes/GUIs/dialogs, inter-plugin services/events)
+  - `calcite`: CAL-1570 (Hot reload, hot restarts, `/update` & `/upgrade`, profiler/viewer, RPC/Query/dashboard/i18n)
+  - `calcite`: CAL-1571 (Wasmtime sidecar runtime + worker `Store` pools + Native-WASM interop)
+  - `infra`: CAL-1574 (Free official Calcite plugin directory, content-addressed blob storage/CDN, admin review of exact releases before signing, Mod Ports, and BYO-CI OIDC submission)
+- **World storage track (`P7.13f`, design in CAL-1715, split from CAL-1567):**
+  - `calcite`: CAL-1716 (P0 pinned providers and crash recovery), then CAL-1717 (P1 lossless section deltas and bounded I/O); both feed G7.9
+  - `calcite`: CAL-1718 (P2 conversion, maintenance and profiling, before a production recommendation) and CAL-1719 (P3 optional snapshots and clones); not gates
+- **Wave 5 (Acceptance & Gate CAL-30):**
+  - `calcite`: CAL-1572 (5 sample plugins + Worldgen [native + WASM], Mob AI/Combat, and Modded-client showcase plugins + acceptance tests)
+  - `calcite`: CAL-1573 (Plugin developer guide, generated API docs, `HOST_API.md` + 5-language updates)
