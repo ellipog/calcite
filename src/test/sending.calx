@@ -10,7 +10,7 @@ import protocol.codec.{Codec, Encoder, preframe_plain, preframe_plain_into}
 import protocol.compression.{compress}
 import protocol.frame.{MAX_FRAME}
 import server.link.{Link}
-import server.proxy.{DATA, Records}
+import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, PHASE, Records, THRESHOLD}
 import server.sending.{INLINE_BYTES, Outbox, SMALL_BATCH, Sending, THREAD_BYTES}
 import std.net.{Net, Event, Conn}
 
@@ -409,41 +409,335 @@ fn test_preframed_fallback_order_and_raw(net: Net, port: u16, secret: List<u8>) 
     var handed_crypt = Outbox.from_handed(enc_crypt.handed())!
     check("{handed_crypt.push_preframed(f1_64, p1.len(), 64)}", "false")
 
-    // 4. Gated outbox rejects push_preframed and wraps pre-existing raw_buf into DATA records.
-    var gated_out = Outbox.through_gate()
-    check("{gated_out.push_preframed(f1_neg1, p1.len(), -1)}", "false")
-    let (conn3, client3) = accept_pair(net, port)
-    var out3 = Outbox.new()
-    check("{out3.push_preframed(f1_neg1, p1.len(), -1)}", "true")
-    out3.set_gated(true)
-    check("{out3.push_preframed(f1_neg1, p1.len(), -1)}", "false")
-    out3.end()
-    sending2.dispatch(conn3, mut out3, mut problems, link)
-    var received3 = List<u8>()
-    var closed3 = false
-    while not closed3 {
-        net.poll(5000, mut events)
-        for e in events {
-            match e {
-                Event.Received(c) => {
-                    if c == client3 {
-                        _ = net.read(c, mut received3)
-                    }
-                },
-                Event.Closed(c) => closed3 = c == client3,
-                _ => {},
-            }
-        }
-    }
-    var recs = Records.new()
-    recs.push(received3)
-    let (kind, body) = recs.next()!!
-    check("{kind == DATA}", "true")
-    check("{body == f1_neg1}", "true")
+    // 4. Gated outbox accepts push_preframed, wraps pre-existing raw_buf on set_gated(true),
+    // and matches Enveloped gate wire bytes across plain_inline, DATA_SPLIT, and Codec handoff.
+    test_gated_fast_paths(net, port, secret)
 
     // 5. Mixed-viewer fanout (plain matching, encrypted fallback, threshold mismatch fallback)
     // plus Link.record -> Link.replay parity.
     test_fanout_replay(net, port, secret)
+}
+
+fn drain_gated_closed(net: Net, client: Conn, server: Conn, sending: mut Sending, out: mut Outbox, problems: mut List<String>, link: Link) -> List<u8> {
+    var events = List<Event>()
+    var received = List<u8>()
+    var closed = false
+    while not closed {
+        var ready = sending.take_done()
+        while let b = ready.pop() {
+            if b.conn == server {
+                sending.arrived(b, mut out, mut problems, link)
+            }
+        }
+        net.poll(5000, mut events)
+        for e in events {
+            match e {
+                Event.Woken => {
+                    var back = sending.take_done()
+                    while let b = back.pop() {
+                        if b.conn == server {
+                            sending.arrived(b, mut out, mut problems, link)
+                        }
+                    }
+                },
+                Event.Received(c) => {
+                    if c == client {
+                        _ = net.read(c, mut received)
+                    }
+                },
+                Event.Closed(c) => closed = c == client,
+                _ => {},
+            }
+        }
+    }
+    return received
+}
+
+fn test_gated_fast_paths(net: Net, port: u16, secret: List<u8>) {
+    let link = Link.live(net)
+    var problems = List<String>()
+    let p1 = packet(1, 12)
+    let p2 = packet(2, 14)
+    let p3 = packet(3, 16)
+    let p4 = packet(4, 18)
+    let p5 = packet(5, 20)
+    let p6 = packet(6, 22)
+    let p7 = packet(7, 64)
+    let p8 = packet(8, 24)
+    let f1_neg1 = preframe_plain(p1, -1)!
+    let f2_64 = preframe_plain(p2, 64)!
+    let f3_neg1 = preframe_plain(p3, -1)!
+    let f5_neg1 = preframe_plain(p5, -1)!
+    let f6_neg1 = preframe_plain(p6, -1)!
+    let f8_64 = preframe_plain(p8, 64)!
+
+    // 4a. Byte-for-byte wire parity: gated push_preframed + plain_inline vs gated Enveloped reference.
+    let (conn_fast, client_fast) = accept_pair(net, port)
+    var sending_fast = Sending.new()
+    var out_fast = Outbox.through_gate()
+
+    // Pure push_preframed flush on gated outbox: stays inline, zero codec threads.
+    check("{out_fast.push_preframed(f2_64, p2.len(), 64)}", "false")
+    check("{out_fast.push_preframed(f1_neg1, p1.len(), -1)}", "true")
+    check("{out_fast.waiting()} {out_fast.settled()}", "true false")
+    sending_fast.dispatch(conn_fast, mut out_fast, mut problems, link)
+    check("{sending_fast.threads()} {sending_fast.away()} {out_fast.settled()}", "0 0 true")
+
+    // Interleaved plain_inline batch: packet -> preframed -> shared_packet -> raw -> preframed.
+    out_fast.packet(p2.copy())
+    check("{out_fast.push_preframed(f3_neg1, p3.len(), -1)}", "true")
+    out_fast.shared_packet(Shared(p4.copy()))
+    out_fast.raw(f5_neg1.copy())
+    check("{out_fast.push_preframed(f6_neg1, p6.len(), -1)}", "true")
+    sending_fast.dispatch(conn_fast, mut out_fast, mut problems, link)
+    check("{sending_fast.threads()} {sending_fast.away()}", "0 0")
+
+    // Mid-stream compression, control record (PHASE), encryption, and close.
+    check("{out_fast.push_preframed(f1_neg1, p1.len(), -1)}", "true")
+    out_fast.start_compression(64)
+    check("{out_fast.push_preframed(f1_neg1, p1.len(), -1)}", "false")
+    check("{out_fast.push_preframed(f2_64, p2.len(), 64)}", "true")
+    check("{out_fast.push_preframed(f2_64, p7.len(), 64)}", "false")
+    out_fast.record(PHASE, [4u8])
+    check("{out_fast.push_preframed(f2_64, p2.len(), 64)}", "true")
+    out_fast.shared_packet(Shared(p7.copy()))
+    out_fast.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy())
+    check("{out_fast.push_preframed(f8_64, p8.len(), 64)}", "false")
+    out_fast.shared_packet(Shared(p8.copy()))
+    out_fast.end()
+    check("{out_fast.push_preframed(f8_64, p8.len(), 64)}", "false")
+    sending_fast.dispatch(conn_fast, mut out_fast, mut problems, link)
+    let wire_fast = drain_gated_closed(net, client_fast, conn_fast, mut sending_fast, mut out_fast, mut problems, link)
+
+    let (conn_ref, client_ref) = accept_pair(net, port)
+    var sending_ref = Sending.new()
+    sending_ref.contain_test = true
+    var out_ref = Outbox.through_gate()
+    out_ref.packet(p1.copy())
+    sending_ref.dispatch(conn_ref, mut out_ref, mut problems, link)
+    out_ref.packet(p2.copy())
+    out_ref.packet(p3.copy())
+    out_ref.shared_packet(Shared(p4.copy()))
+    out_ref.raw(f5_neg1.copy())
+    out_ref.packet(p6.copy())
+    sending_ref.dispatch(conn_ref, mut out_ref, mut problems, link)
+    out_ref.packet(p1.copy())
+    out_ref.start_compression(64)
+    out_ref.packet(p2.copy())
+    out_ref.record(PHASE, [4u8])
+    out_ref.packet(p2.copy())
+    out_ref.shared_packet(Shared(p7.copy()))
+    out_ref.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy())
+    out_ref.shared_packet(Shared(p8.copy()))
+    out_ref.end()
+    sending_ref.dispatch(conn_ref, mut out_ref, mut problems, link)
+    let wire_ref = drain_gated_closed(net, client_ref, conn_ref, mut sending_ref, mut out_ref, mut problems, link)
+    check("{problems.len()}", "0")
+    check("{wire_fast == wire_ref}", "true")
+
+    var recs = Records.new()
+    recs.push(wire_fast)
+    var kinds = List<u8>()
+    var plain_stream = List<u8>()
+    var comp_stream = List<u8>()
+    var crypt_stream = List<u8>()
+    var seen_threshold = false
+    var seen_cipher = false
+    while let rec = recs.next()! {
+        let (kind, body) = rec
+        kinds.push(kind)
+        if kind == DATA {
+            if seen_cipher {
+                crypt_stream.extend(body)
+            } else if seen_threshold {
+                comp_stream.extend(body)
+            } else {
+                plain_stream.extend(body)
+            }
+        } else if kind == THRESHOLD {
+            seen_threshold = true
+        } else if kind == CIPHER {
+            seen_cipher = true
+        }
+    }
+    check("{kinds}", "[{DATA}, {DATA}, {DATA}, {THRESHOLD}, {DATA}, {PHASE}, {DATA}, {CIPHER}, {DATA}, {CLOSE}]")
+    var dec = Codec.new()
+    dec.push(plain_stream)
+    var decoded = List<String>()
+    for _ in 0..7 {
+        decoded.push(shown(dec.next()!!))
+    }
+    check("{dec.next()!}", "none")
+    dec.start_compression(64)
+    dec.push(comp_stream)
+    for _ in 0..3 {
+        decoded.push(shown(dec.next()!!))
+    }
+    check("{dec.next()!}", "none")
+    dec.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy())
+    dec.push(crypt_stream)
+    decoded.push(shown(dec.next()!!))
+    check("{dec.next()!}", "none")
+    check("{decoded}", "[1x12, 2x14, 3x16, 4x18, 5x20, 6x22, 1x12, 2x14, 2x14, 7x64, 8x24]")
+
+    // 4b. Pure raw_buf + end() on gated outbox emits DATA then CLOSE(0) with zero codec threads.
+    let (conn_end, client_end) = accept_pair(net, port)
+    var sending_end = Sending.new()
+    var out_end = Outbox.through_gate()
+    check("{out_end.push_preframed(f1_neg1, p1.len(), -1)}", "true")
+    out_end.end()
+    sending_end.dispatch(conn_end, mut out_end, mut problems, link)
+    check("{sending_end.threads()} {sending_end.away()}", "0 0")
+    let wire_end = drain_gated_closed(net, client_end, conn_end, mut sending_end, mut out_end, mut problems, link)
+    var recs_end = Records.new()
+    recs_end.push(wire_end)
+    let (ek1, eb1) = recs_end.next()!!
+    let (ek2, eb2) = recs_end.next()!!
+    check("{ek1 == DATA} {eb1 == f1_neg1} {ek2 == CLOSE} {eb2}", "true true true [0]")
+    check("{recs_end.next()! == none}", "true")
+
+    // 4c. DATA_SPLIT boundary: gated push_preframed splits at the exact same frame boundary as Enveloped.
+    let (conn_sp, client_sp) = accept_pair(net, port)
+    let (conn_sp_ref, client_sp_ref) = accept_pair(net, port)
+    var sending_sp = Sending.new()
+    var sending_sp_ref = Sending.new()
+    sending_sp_ref.contain_test = true
+    var out_sp = Outbox.through_gate()
+    var out_sp_ref = Outbox.through_gate()
+    let sp_pkt = packet(19, 250)
+    let sp_framed = preframe_plain(sp_pkt, -1)!
+    let sp_count = (DATA_SPLIT / sp_framed.len()) + 5
+    for _ in 0..sp_count {
+        check("{out_sp.push_preframed(sp_framed, sp_pkt.len(), -1)}", "true")
+        out_sp_ref.packet(sp_pkt.copy())
+    }
+    out_sp.end()
+    sending_sp.dispatch(conn_sp, mut out_sp, mut problems, link)
+    let wire_sp = drain_gated_closed(net, client_sp, conn_sp, mut sending_sp, mut out_sp, mut problems, link)
+    out_sp_ref.end()
+    sending_sp_ref.dispatch(conn_sp_ref, mut out_sp_ref, mut problems, link)
+    let wire_sp_ref = drain_gated_closed(net, client_sp_ref, conn_sp_ref, mut sending_sp_ref, mut out_sp_ref, mut problems, link)
+    check("{wire_sp == wire_sp_ref}", "true")
+    var recs_sp = Records.new()
+    recs_sp.push(wire_sp)
+    var sp_data_count = 0
+    var sp_close = false
+    var sp_bytes = List<u8>()
+    while let rec = recs_sp.next()! {
+        let (k, b) = rec
+        if k == DATA {
+            sp_data_count += 1
+            sp_bytes.extend(b)
+        } else if k == CLOSE {
+            sp_close = true
+        }
+    }
+    check("{sp_data_count} {sp_close}", "2 true")
+    var dec_sp = Codec.new()
+    dec_sp.push(sp_bytes)
+    for _ in 0..sp_count {
+        check(shown(dec_sp.next()!!), "19x250")
+    }
+    check("{dec_sp.next()!}", "none")
+
+    // 4d. Queueing push_preframed + packet + record + push_preframed + end_lingering while encoder is away.
+    let (conn_away, client_away) = accept_pair(net, port)
+    var sending_away = Sending.new()
+    var out_away = Outbox.through_gate()
+    out_away.packet(packet(30, INLINE_BYTES + 400))
+    sending_away.dispatch(conn_away, mut out_away, mut problems, link)
+    check("{sending_away.away()}", "1")
+    let a1 = packet(31, 10)
+    let a2 = packet(32, 11)
+    let a3 = packet(33, 12)
+    check("{out_away.push_preframed(preframe_plain(a1, -1)!, a1.len(), -1)}", "true")
+    out_away.packet(a2.copy())
+    out_away.record(PHASE, [4u8])
+    check("{out_away.push_preframed(preframe_plain(a3, -1)!, a3.len(), -1)}", "true")
+    out_away.end_lingering()
+    sending_away.dispatch(conn_away, mut out_away, mut problems, link)
+    var away_wire = List<u8>()
+    var away_recs = Records.new()
+    var away_kinds = List<u8>()
+    var away_close_body = List<u8>()
+    var away_data = List<u8>()
+    var events = List<Event>()
+    var saw_close = false
+    while not saw_close {
+        net.poll(5000, mut events)
+        for e in events {
+            match e {
+                Event.Woken => {
+                    var back = sending_away.take_done()
+                    while let b = back.pop() {
+                        if b.conn == conn_away {
+                            sending_away.arrived(b, mut out_away, mut problems, link)
+                        }
+                    }
+                },
+                Event.Received(c) => {
+                    if c == client_away {
+                        away_wire.clear()
+                        _ = net.read(c, mut away_wire)
+                        away_recs.push(away_wire)
+                        while let rec = away_recs.next()! {
+                            let (k, b) = rec
+                            away_kinds.push(k)
+                            if k == DATA {
+                                away_data.extend(b)
+                            } else if k == CLOSE {
+                                away_close_body = b
+                                saw_close = true
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    check("{out_away.lingers()} {sending_away.away()} {problems.len()}", "true 0 0")
+    check("{away_close_body}", "[1]")
+    check("{away_kinds}", "[{DATA}, {DATA}, {PHASE}, {DATA}, {CLOSE}]")
+    var dec_away = Codec.new()
+    dec_away.push(away_data)
+    check(shown(dec_away.next()!!), "30x{INLINE_BYTES + 400}")
+    check(shown(dec_away.next()!!), "31x10")
+    check(shown(dec_away.next()!!), "32x11")
+    check(shown(dec_away.next()!!), "33x12")
+    check("{dec_away.next()!}", "none")
+    net.close(client_away)
+    net.close(conn_away)
+
+    // 4e. set_gated(true) flushes pre-existing raw_buf and keeps push_preframed active; from_handed preserves state.
+    let (conn_sg, client_sg) = accept_pair(net, port)
+    var out_sg = Outbox.new()
+    check("{out_sg.push_preframed(f1_neg1, p1.len(), -1)}", "true")
+    out_sg.set_gated(true)
+    check("{out_sg.push_preframed(f3_neg1, p3.len(), -1)}", "true")
+    out_sg.end()
+    sending_end.dispatch(conn_sg, mut out_sg, mut problems, link)
+    let wire_sg = drain_gated_closed(net, client_sg, conn_sg, mut sending_end, mut out_sg, mut problems, link)
+    var recs_sg = Records.new()
+    recs_sg.push(wire_sg)
+    let (sk1, sb1) = recs_sg.next()!!
+    let (sk2, sb2) = recs_sg.next()!!
+    var want_sg = f1_neg1.copy()
+    want_sg.extend(f3_neg1)
+    check("{sk1 == DATA} {sb1 == want_sg} {sk2 == CLOSE} {sb2}", "true true true [0]")
+
+    var enc_h = Encoder.new()
+    enc_h.start_compression(64)
+    var handed_g = Outbox.from_handed(enc_h.handed())!
+    handed_g.set_gated(true)
+    check("{handed_g.push_preframed(f1_neg1, p1.len(), -1)}", "false")
+    check("{handed_g.push_preframed(f2_64, p2.len(), 64)}", "true")
+    var enc_hc = Encoder.new()
+    enc_hc.start_compression(64)
+    enc_hc.start_encryption(secret.copy(), secret.copy())
+    var handed_gc = Outbox.from_handed(enc_hc.handed())!
+    handed_gc.set_gated(true)
+    check("{handed_gc.push_preframed(f2_64, p2.len(), 64)}", "false")
 }
 
 fn fanout_send(conn: Conn, out: mut Outbox, pkt: List<u8>, framed: List<u8>?, threshold: i32, shared: mut Shared<List<u8>>?, link: mut Link) -> bool {

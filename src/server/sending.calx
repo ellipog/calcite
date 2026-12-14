@@ -28,9 +28,10 @@ import protocol.play.{BlockEntityInfo, ClientboundLevelChunkWithLight, LightData
 import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
 import server.contain.{CODEC_MARKER}
-import server.proxy.{CIPHER, CLOSE, DATA_SPLIT, Enveloped, THRESHOLD, record, threshold_body}
+import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, THRESHOLD, record, threshold_body}
 import server.link.{Link}
 import server.threads.{here}
+import std.bytes.{put_u32_be, set_u32_be}
 import std.net.{Conn, Waker}
 import std.panic.{Panic, isolate_owned}
 import std.thread.{Task, set_name as thread_name}
@@ -254,7 +255,7 @@ impl Outbox {
 
     /// Has what's queued go in the gate's records, or not.
     pub fn set_gated(mut self, on: bool) {
-        if on {
+        if on != self.gated {
             self.flush_raw_to_steps()
         }
         self.gated = on
@@ -304,10 +305,10 @@ impl Outbox {
     }
 
     /// Appends already-framed wire bytes directly when this outbox is plain, unencrypted,
-    /// ungated, not ending, and shares `threshold` with `payload_len` below threshold.
+    /// not ending, and shares `threshold` with `payload_len` below threshold.
     pub fn push_preframed(mut self, framed: List<u8>, payload_len: usize, threshold: i32) -> bool {
         let norm = if threshold < 0 { -1 } else { threshold }
-        if self.ending or self.ended or self.gated or self.effective_encrypted or self.effective_threshold != norm {
+        if self.ending or self.ended or self.effective_encrypted or self.effective_threshold != norm {
             return false
         }
         if norm < 0 {
@@ -318,6 +319,9 @@ impl Outbox {
             return false
         }
         self.raw_buf.extend(framed)
+        if self.gated and self.raw_buf.len() + 5 >= DATA_SPLIT {
+            self.flush_raw_to_steps()
+        }
         return true
     }
 
@@ -395,7 +399,7 @@ impl Outbox {
     // Whether this batch has neither encryption nor any packet above the compression threshold,
     // so `try_encode_into` frames it with zero allocations inline faster than thread handoff.
     fn plain_inline(self) -> bool {
-        if self.has_special or self.bytes > 8192 or self.largest > INLINE_BYTES or self.gated {
+        if self.has_special or self.bytes > 8192 or self.largest > INLINE_BYTES {
             return false
         }
         if let e = self.encoder {
@@ -711,6 +715,15 @@ impl Sending {
         return if self.most > 1 { self.most - 1 } else { 1usize }
     }
 
+    fn write_data_record(mut self, conn: Conn, payload: List<u8>, link: Link) {
+        self.inline_buf.clear()
+        self.inline_buf.reserve(payload.len() + 5)
+        put_u32_be(mut self.inline_buf, u32.wrap(payload.len() + 1))
+        self.inline_buf.push(DATA)
+        self.inline_buf.extend(payload)
+        link.write(conn, self.inline_buf)
+    }
+
     /// Encodes what `out` queued for `conn`, and sends it through `link`: here if it's at most
     /// `INLINE_BYTES` of packets, and on a codec thread otherwise. If a codec thread has the
     /// connection's encoder already, it waits for it. Once everything is sent, a connection
@@ -720,25 +733,32 @@ impl Sending {
             return
         }
         if not out.has_steps() and not out.raw_buf.is_empty() {
-            if not self.contain_test and not out.gated {
-                link.write(conn, out.raw_buf)
+            if not self.contain_test {
+                if out.gated {
+                    self.write_data_record(conn, out.raw_buf, link)
+                } else {
+                    link.write(conn, out.raw_buf)
+                }
                 out.raw_buf.clear()
                 out.now = false
-                if out.ending and not out.ended {
-                    out.ended = true
-                    if not out.linger {
-                        link.close(conn)
-                    }
-                }
-                return
+            } else {
+                out.flush_raw_to_steps()
             }
-            out.flush_raw_to_steps()
         }
         if out.has_steps() {
             if not self.contain_test and not out.ending and out.plain_inline() {
                 if let e = out.encoder.take() {
                     self.inline_buf.clear()
-                    self.inline_buf.reserve(out.bytes + out.step_count() * 4 + 16)
+                    let hdr_len: usize = if out.gated { 5 } else { 0 }
+                    let raw_extra: usize = if out.gated { out.raw_buf.len() } else { 0 }
+                    self.inline_buf.reserve(hdr_len + out.bytes + raw_extra + out.step_count() * 4 + 16)
+                    if out.gated {
+                        self.inline_buf.push(0u8)
+                        self.inline_buf.push(0u8)
+                        self.inline_buf.push(0u8)
+                        self.inline_buf.push(0u8)
+                        self.inline_buf.push(DATA)
+                    }
                     var fast_ok = true
                     if let q = mut out.steps {
                         while let s = q.pop_first() {
@@ -767,7 +787,15 @@ impl Sending {
                         }
                     }
                     out.encoder = some(e)
-                    if not self.inline_buf.is_empty() {
+                    if fast_ok and out.gated and not out.raw_buf.is_empty() {
+                        self.inline_buf.extend(out.raw_buf)
+                        out.raw_buf.clear()
+                    }
+                    if self.inline_buf.len() > hdr_len {
+                        if out.gated {
+                            let n = u32.wrap(self.inline_buf.len() - 4)
+                            set_u32_be(mut self.inline_buf, 0, n)
+                        }
                         link.write(conn, self.inline_buf)
                     }
                     if fast_ok {
