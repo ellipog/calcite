@@ -103,6 +103,8 @@ These run in the net scope, with a `NetCtx`.
 | `"pre_auth"` | yes | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | no | `connection`, `player` |
 
+A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer that opens connection after connection can't have the handlers called for each. A ping past that gets the server's own status, as with no plugin. A login past that waits for a later tick, in the order the connections came, and is asked then. A login whose handler didn't run, its plugin's tick budget spent, waits too, and every handler is asked again, so a `"pre_auth"` handler can see one login more than once. No login goes on before every enabled plugin's handler has run.
+
 ### Players
 
 | Event | Cancellable | Fields |

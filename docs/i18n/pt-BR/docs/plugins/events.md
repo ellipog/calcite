@@ -103,6 +103,8 @@ Estes rodam no escopo net, com um `NetCtx`.
 | `"pre_auth"` | sim | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | não | `connection`, `player` |
 
+Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então um cliente que abre uma conexão após a outra não consegue fazer os handlers serem chamados para cada uma. Um ping além disso recebe o status do próprio servidor, como sem plugins. Um login além disso espera um tick posterior, na ordem em que as conexões chegaram, e é consultado então. Um login cujo handler não rodou porque o plugin esgotou o orçamento do tick também espera, e todos os handlers são consultados de novo, então um handler de `"pre_auth"` pode ver o mesmo login mais de uma vez. Nenhum login segue antes de o handler de cada plugin habilitado ter rodado.
+
 ### Jogadores {#players}
 
 | Evento | Cancelável | Campos |

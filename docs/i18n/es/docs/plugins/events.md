@@ -103,6 +103,8 @@ Se ejecutan en el ámbito net, con un `NetCtx`.
 | `"pre_auth"` | sí | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | no | `connection`, `player` |
 
+Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así que un cliente que abre una conexión tras otra no puede hacer que se llame a los manejadores por cada una. Un ping que pasa de ahí recibe el estado propio del servidor, como sin plugins. Un inicio de sesión que pasa de ahí espera a un tick posterior, en el orden en que llegaron las conexiones, y se consulta entonces. Uno cuyo manejador no se ejecutó porque su plugin agotó el presupuesto del tick también espera, y se vuelve a consultar a todos los manejadores, así que un manejador de `"pre_auth"` puede ver el mismo inicio de sesión más de una vez. Ningún inicio de sesión sigue antes de que se haya ejecutado el manejador de cada plugin habilitado.
+
 ### Jugadores {#players}
 
 | Evento | Cancelable | Campos |

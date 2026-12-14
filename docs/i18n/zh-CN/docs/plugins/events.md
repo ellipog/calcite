@@ -103,6 +103,8 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 | `"pre_auth"` | 是 | `connection`、`name`、`address`、`reason`* |
 | `"configuration_start"` | 否 | `connection`、`player` |
 
+每个 tick 最多触发 16 个 `"status_ping"` 事件和 16 个 `"pre_auth"` 事件，因此不断打开新连接的对端无法让每个连接都调用处理函数。超出的 ping 得到服务器自己的状态，与没有插件时相同。超出的登录会等到之后的 tick，按连接到来的顺序，届时再询问。某个处理函数因其插件的 tick 预算用完而没有运行的登录也会等待，之后所有处理函数都会重新询问，因此 `"pre_auth"` 处理函数可能多次看到同一个登录。在每个已启用插件的处理函数都运行之前，任何登录都不会继续。
+
 ### 玩家 {#players}
 
 | 事件 | 可取消 | 字段 |

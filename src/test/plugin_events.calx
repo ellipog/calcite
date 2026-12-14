@@ -1,14 +1,12 @@
 /// Exercise the same SDK and plain v1 subscriptions through both loader backends.
 module test.plugin_events
 
-import auth.services.{Services}
-import chat.component.{Component}
-import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import plugin.abi_v1.{EVENT_COUNT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, SCOPE_GLOBAL, SCOPE_REGION}
 import plugin.bundle.{native_ext}
 import plugin.hooks.{ActiveHooks, HOOK_WORDS, HookSet}
+import plugin.isolation.{Clocked}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
@@ -19,13 +17,9 @@ import protocol.login.{ServerboundCustomQueryAnswer, ServerboundHello}
 import protocol.state.{State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
-import registry.registries.{Registries}
-import server.configuration.{Configuration}
 import server.i18n.{Locale}
 import server.link.{Link}
-import server.network.{LoginSettings, Network, StatusInfo}
-import server.play.{World}
-import server.status.{ServerStatus}
+import server.network.{NET_EVENTS_PER_TICK, Network}
 import std.env.{variable}
 import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
 import std.hash.{hmac_sha256}
@@ -484,6 +478,61 @@ fn ping(rig: mut Rig) -> String {
     return r.string(262144)!
 }
 
+// A peer that floods the server can't have the plugins called for each connection it opens. Of
+// pings in one tick, `NET_EVENTS_PER_TICK` reach the plugins and the rest get the server's own
+// status. Of as many logins, as many ask `pre_auth`; the rest wait for the next tick's turn, in
+// the order the server accepted them, and aren't let on unasked: Mallory, last, is refused then.
+fn flood(rig: mut Rig) {
+    rig.tick()
+    _ = logged(mut rig)
+    let cap = usize(NET_EVENTS_PER_TICK)
+    var answered = List<String>()
+    var servers = List<String>()
+    for i in 0..cap + 4 {
+        let status = ping(mut rig)
+        if i < cap { answered.push("porter ping {PROTOCOL_VERSION} 0 0, keeper ping 7") } else { servers.push(status) }
+    }
+    let pinged = logged(mut rig)
+    assert(pinged == answered.join(", "), "pinged in a flood: {pinged}")
+    for status in servers {
+        assert(not status.contains("Porter") and not status.contains("Keeper") and not status.contains("\"max\":99"), "a ping past the plugins' turns: {status}")
+    }
+    var asked = List<String>()
+    var waiting = List<String>()
+    var logins = List<usize>()
+    for i in 0..cap + 2 {
+        let name = "Flood{i}"
+        let lines = "keeper pre_auth {name} false, porter pre_auth {name} false, observe {name} 127.0.0.1 false true"
+        if i < cap { asked.push(lines) } else { waiting.push(lines) }
+        logins.push(rig.hello(name))
+    }
+    let mallory = rig.hello(String("Mallory"))
+    waiting.push("keeper pre_auth Mallory false, porter pre_auth Mallory true, observe Mallory 127.0.0.1 true true")
+    let first = logged(mut rig)
+    assert(first == asked.join(", "), "a flood's logins: {first}")
+    assert(not rig.clients[mallory].closed, "Mallory was refused before her turn")
+    rig.tick()
+    let later = logged(mut rig)
+    assert(later == waiting.join(", "), "the logins that waited: {later}")
+    rig.until_finished(mallory)
+    assert(rig.clients[mallory].closed and not rig.clients[mallory].finished, "Mallory got in")
+    var told = false
+    for e in rig.server.take_logs() {
+        if e.message.starts_with("Disconnecting Mallory") and e.message.contains("No Mallory") { told = true }
+    }
+    assert(told, "Mallory's refusal after her wait isn't logged")
+    for at in logins {
+        rig.until_finished(at)
+        assert(rig.clients[at].finished and not rig.clients[at].closed, "{rig.clients[at].name} wasn't let on")
+        let conn = rig.clients[at].conn
+        rig.net.close(conn)
+        rig.clients[at].closed = true
+    }
+    rig.settle()
+    rig.tick()
+    _ = rig.server.take_logs()
+}
+
 // The net events on a live server, a native plugin's handlers and one's on Wasmtime run in
 // priority order, then dependency order, recorded in `net.log` for `replayed`.
 fn live(dir: String) {
@@ -507,6 +556,7 @@ fn live(dir: String) {
         if e.message.starts_with("Disconnecting Mallory") and e.message.contains("No Mallory") { told = true }
     }
     assert(told, "Mallory's refusal isn't logged")
+    flood(mut rig)
     // It refuses Bob too, but the porter lets him in. Both see him start configuring, the porter
     // first, as the keeper depends on it. His join fails the keeper.
     let bob = rig.join("Bob")
@@ -573,17 +623,11 @@ fn forwarding(secret: String, name: String, address: String) -> List<u8> {
     return out
 }
 
-// Behind Velocity, `pre_auth` runs once the proxy has forwarded the player, with the name and
-// address it forwards: the keeper refuses Mallory, who said hello as Steve.
-fn velocity(dir: String) {
-    let net = Net.new()!
-    let secret = String("hunter2")
-    let settings = LoginSettings { online_mode: true, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: some(secret.copy()), rate_limit: 0, login_throttle: 0 }
-    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
-    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
-    var server = Network.new(Link.live(net), status, settings, Language.empty(), Services.offline(), configuration, World.defaults())
-    server.install_plugins(gate_host(dir.copy(), false))
-    let port = server.listen("127.0.0.1", 0)!
+// One login behind Velocity, on a connection of its own: the proxy says hello as Steve, then
+// forwards `name` from 203.0.113.7. Polls till the server closes the connection, or has read the
+// forwarded data and sends nothing more: the packet IDs the proxy got, and why the server closed
+// it, if it did.
+fn login_behind(net: Net, server: mut Network, port: u16, secret: String, name: str) -> (List<i32>, String?) {
     var send = List<u8>()
     framed(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake, mut send)
     framed(ServerboundHello { name: "Steve", profile_id: Uuid.new(0, 0) }, State.Login, mut send)
@@ -591,15 +635,23 @@ fn velocity(dir: String) {
     var frames = FrameReader.new()
     var ids = List<i32>()
     var reason = String()
+    var closed = false
+    var answered = false
+    var taken = false
     var events = List<Event>()
-    var done = false
     var polls = 0
-    while not done {
-        net.poll(1000, mut events)
+    while not closed {
+        net.poll(if taken { 50 } else { 1000 }, mut events)
+        if taken and events.is_empty() { break }
         polls += 1
-        assert(polls < 30, "the server never closed the login")
+        assert(polls < 30, "the server never read {name}'s forwarded data")
         for e in events {
-            if server.handle(e, 0) { continue }
+            if server.handle(e, 0) {
+                if answered {
+                    if let Event.Received(_) = e { taken = true }
+                }
+                continue
+            }
             match e {
                 Event.Connected(c) => net.write(c, send),
                 Event.Received(c) => {
@@ -614,28 +666,69 @@ fn velocity(dir: String) {
                         // The proxy's query, which it answers with the player it forwards.
                         if id == 4 {
                             var answer = List<u8>()
-                            framed(ServerboundCustomQueryAnswer { transaction_id: r.varint()!, payload: forwarding(secret.copy(), String("Mallory"), String("203.0.113.7")) }, State.Login, mut answer)
+                            framed(ServerboundCustomQueryAnswer { transaction_id: r.varint()!, payload: forwarding(secret.copy(), String(name), String("203.0.113.7")) }, State.Login, mut answer)
                             net.write(c, answer)
+                            answered = true
                         }
                         if id == 0 { reason = r.string(262144)! }
                     }
                 },
                 Event.Closed(_) => {
-                    done = true
+                    closed = true
                 },
                 _ => {},
             }
         }
     }
-    assert(ids == [4, 0] and reason.contains("No Mallory"), "the proxy got {ids}: {reason}")
+    return (ids, if closed { some(reason) } else { none })
+}
+
+// What the plugins logged since it was last asked.
+fn plugin_lines(server: mut Network) -> String {
     var lines = List<String>()
     if let d = mut server.driver {
         for n in d.host.take_notices() {
             if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
         }
     }
-    let said = lines.join(", ")
+    return lines.join(", ")
+}
+
+// Whether the server logged the UUID of the player `name` a proxy forwarded, as it lets them on.
+fn forwarded_logged(server: mut Network, name: str) -> bool {
+    var found = false
+    for e in server.take_logs() {
+        if e.message.starts_with("UUID of player {name} is") { found = true }
+    }
+    return found
+}
+
+// Behind Velocity, `pre_auth` runs once the proxy has forwarded the player, with the name and
+// address it forwards: the keeper refuses Mallory, who said hello as Steve. Where the keeper's
+// tick budget is spent, Carol's login waits for the next tick, where every handler runs again and
+// she goes on with the profile the proxy forwarded.
+fn velocity(dir: String) {
+    let net = Net.new()!
+    let secret = String("hunter2")
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir.copy(), "velocity"), true, true, some(secret.copy()))
+    server.install_plugins(gate_host(dir.copy(), false))
+    let port = server.listen("127.0.0.1", 0)!
+    let (ids, reason) = login_behind(net, mut server, port, secret.copy(), "Mallory")
+    let told = reason ?? String("(open)")
+    assert(ids == [4, 0] and told.contains("No Mallory"), "the proxy got {ids}: {told}")
+    let said = plugin_lines(mut server)
     assert(said == "keeper pre_auth Mallory false, porter pre_auth Mallory true, observe Mallory 203.0.113.7 true true", "behind Velocity: {said}")
+    let keeper = server.driver!.host.find(String("keeper"))!
+    if let d = mut server.driver { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
+    let (carol, closed) = login_behind(net, mut server, port, secret.copy(), "Carol")
+    assert(carol == [4] and closed == none, "Carol, the keeper skipped: {carol} {closed ?? String()}")
+    let skipped = plugin_lines(mut server)
+    assert(skipped == "porter pre_auth Carol false, observe Carol 203.0.113.7 false true", "Carol, the keeper skipped: {skipped}")
+    assert(not forwarded_logged(mut server, "Carol"), "Carol went on unasked")
+    server.tick(50000000)
+    let asked = plugin_lines(mut server)
+    assert(asked == "keeper pre_auth Carol false, porter pre_auth Carol false, observe Carol 203.0.113.7 false true", "Carol, asked again: {asked}")
+    assert(forwarded_logged(mut server, "Carol"), "Carol didn't go on with the forwarded profile")
     if let d = mut server.driver { d.host.shutdown() }
 }
 
