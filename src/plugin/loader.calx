@@ -47,7 +47,8 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, log_lines, ordered_players}
-import plugin.isolation.{Budget, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, StageAccount, StageReport, StageSettled, WorkerScope, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table}
+import plugin.isolation.{Budget, CLOCK_FUEL, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, StageAccount, StageReport, StageSettled, WorkerScope, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table}
+import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.abi_v1.{FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
@@ -872,7 +873,9 @@ impl PermissionProvider for Voter {
 impl ProviderFrame {
     fn vote(mut self, player: u64, uuid: Uuid, node: String) -> Answer {
         let p = mut self.plugin else return Answer.Default
-        if p.guard.disabled or not p.guard.tick_below_percent(90) { return Answer.Default }
+        // Whether it has time left to be asked, and what the clock decides of the call, are
+        // recorded, and a replay forces them (CAL-1737).
+        if p.guard.disabled or not gate(self.bindings.clocks, p.guard.tick_below_percent(90)) { return Answer.Default }
         var b = self.bindings.copy()
         var subject = PermissionSubject { player: player, mode: 0, uuid: PluginUuid { most: u64.wrap(uuid.most), least: u64.wrap(uuid.least) }, location: Location {}, dimension: String() }
         if let online = b.online {
@@ -896,7 +899,9 @@ impl ProviderFrame {
         b.service_ctx = token.raw
         let claim = AbiHandle.make(HANDLE_PROVIDER, b.plugin, 1)
         var runtimes = List<dyn Runtime>()
+        let taped = call_begin(b.clocks, mut p.guard)
         let out = invoke(mut p, mut runtimes, b, "permissions.check", Entry.Call, SCOPE_REGION, false, Budget.Tick, CALL_KIND_PROVIDER, claim.raw, input)
+        call_end(b.clocks, taped, p.guard)
         var resumed = unsafe { services_at(b.services) }
         let success = out.fault == none and out.status != none and out.code() >= 0
         if success { _ = resumed.value.end(token) } else { resumed.value.abort(token) }
@@ -1615,6 +1620,12 @@ pub struct PluginHost {
     awaiting_play: Map<Uuid, u64> = Map<Uuid, u64>()
     carried_streams: List<(String, [u64; 4])> = []
     released: bool = false
+    // What the clock decides of calls on the tick budget, kept while recording and forced while
+    // replaying (CAL-1737), in a box of its own so the address `bindings.clocks` hands each call
+    // stays put; none otherwise.
+    clocks: Box<ClockTape>? = none
+    // The last tick's time, as `tick_time` was given it.
+    tick_ns: u64 = 0
 }
 
 impl PluginHost {
@@ -2149,6 +2160,65 @@ impl PluginHost {
         return 0
     }
 
+    // --- What the clock decides of calls (CAL-1737) -------------------------------------------
+
+    fn clock_tape(mut self) {
+        if self.clocks != none { return }
+        unsafe {
+            let p = Box(ClockTape.new()).into_ptr()
+            self.bindings.clocks = u64(p.addr())
+            self.clocks = some(p.to_box())
+        }
+    }
+
+    // From now on, until the next tick's time, every plugin counts its faults at the last tick's.
+    fn tick_times(mut self) {
+        for p in mut self.plugins { p.guard.input_time(self.tick_ns) }
+    }
+
+    /// Keeps what the clock decides of each call on the tick budget from now on, and whether
+    /// each permission provider has time left to be asked, for `take_clocks` to give a recording;
+    /// every plugin counts its faults at the tick's recorded time.
+    pub fn record_clocks(mut self) {
+        self.clock_tape()
+        if let t = mut self.clocks { t.value.record() }
+        self.tick_times()
+    }
+
+    /// Has each call on the tick budget from now on, and each permission provider's time left,
+    /// decided as `clocks`, what a recording's `take_clocks` gave, says, in order: false if they
+    /// can't be read, and then none is.
+    pub fn replay_clocks(mut self, clocks: own List<u8>) -> bool {
+        self.clock_tape()
+        var read = false
+        if let t = mut self.clocks { read = t.value.replay(clocks) }
+        if read { self.tick_times() }
+        return read
+    }
+
+    /// Recording, what the clock decided since this was last asked, encoded, empty for none.
+    /// Asked only between calls, with none under way.
+    pub fn take_clocks(mut self) -> List<u8> {
+        let t = mut self.clocks else return []
+        return t.value.take()
+    }
+
+    /// Replaying, the decisions the replay made that the recording had none of, and those the
+    /// recording had that the replay hasn't made yet.
+    pub fn clocks_unmatched(self) -> (u64, usize) {
+        let t = self.clocks else return (0, 0)
+        return t.value.unmatched()
+    }
+
+    /// Takes over `from`'s tape, recording or replaying, as a host replacing it does.
+    pub fn adopt_clocks(mut self, from: mut PluginHost) {
+        self.clocks = from.clocks.take()
+        self.bindings.clocks = from.bindings.clocks
+        from.bindings.clocks = 0
+        self.tick_ns = from.tick_ns
+        if self.clocks != none { self.tick_times() }
+    }
+
     /// Makes plugin `i`'s next call decide as `clocked` says whatever its clock reads, as a
     /// replay of a recording that had it so does (CAL-1568).
     pub fn force_clock(mut self, i: usize, clocked: Clocked?) {
@@ -2266,14 +2336,14 @@ impl PluginHost {
         return false
     }
 
-    /// Both the recording and replay use the tick's recorded nanoseconds, even on ticks with
-    /// no terrain calls. Guards outside a recording or replay keep their live clock.
-    pub fn terrain_time(mut self, now: u64) {
-        if not self.settings.terrain_inputs { return }
-        for p in mut self.plugins {
-            // Mob AI calls run on the tick and fault by its recorded clock too (CAL-1568).
-            if p.pool != none or p.mob_ai { p.guard.input_time(now) }
-        }
+    /// Both the recording and replay count every plugin's faults at the tick's recorded
+    /// nanoseconds, `now`, even on ticks with no terrain calls, so a plugin is disabled at the
+    /// same fault on a machine of any speed (CAL-1737). Guards outside a recording or replay keep
+    /// their live clock.
+    pub fn tick_time(mut self, now: u64) {
+        self.tick_ns = now
+        if not self.settings.terrain_inputs and self.clocks == none { return }
+        for p in mut self.plugins { p.guard.input_time(now) }
     }
 
     /// Settles the terrain providers' calls since the last settling, as the input log keeps it:
@@ -2374,7 +2444,12 @@ impl PluginHost {
         let id = self.plugins[i].manifest.id.copy()
         let token = self.begin_service_call(id, scope, false, input, kind == CALL_KIND_COMMAND)
         let claims = self.generation_policy.claims.len()
+        // What the clock decides of a call on the tick budget is recorded, and a replay forces it,
+        // a `mob_ai` call's too: its own record keeps no fuel, which a replay needs to stop one the
+        // clock stopped where the recording's did (CAL-1737).
+        let taped = if budget == Budget.Tick { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
         var out = self.invoke_call(i, handler, scope, budget, kind, subject, input)
+        call_end(self.bindings.clocks, taped, self.plugins[i].guard)
         self.end_service_call(token, mut out)
         self.settle_service_faults()
         if out.effects.invalidate { self.permissions_changed() }
@@ -2617,7 +2692,8 @@ impl PluginHost {
     /// Leave half the tick for on-demand checks and other handlers when polling client trees.
     pub fn permission_budget(self, polling: bool) -> bool {
         let owner = self.bindings.permissions else return false
-        return self.plugins[usize(owner)].guard.tick_below_percent(if polling { 50 } else { 90 })
+        // Recorded, and a replay forces it (CAL-1737).
+        return gate(self.bindings.clocks, self.plugins[usize(owner)].guard.tick_below_percent(if polling { 50 } else { 90 }))
     }
 
     pub fn registered_commands(self) -> CommandRegistry? {
@@ -3726,8 +3802,15 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
             wasm.limits.cap_fuel = cap_fuel
             wasm.limits.cap_ns = cap_ns
             wasm.limits.cap_clock = if cap_ns > 0 { bindings.service_clock } else { 0 }
-            // A call whose verdict a replay forces isn't stopped by this clock, only by its fuel.
-            wasm.limits.untimed = p.guard.forced_clock() != none
+            // A call whose verdict a replay forces isn't stopped by this clock, only by its fuel,
+            // at the same instruction on every machine: one the recording's clock stopped gets the
+            // fuel it had burned by then (CAL-1737).
+            let forced = p.guard.forced_clock()
+            wasm.limits.untimed = forced != none
+            wasm.limits.fuel = match forced {
+                some(f) => if f.fault == CLOCK_FUEL { f.fuel } else { -1 },
+                none => -1,
+            }
             wasm.limits.fuel_cell = caller_fuel_cell(bindings.service_clock)
             let call = EndpointCall { ctx: ctx, kind: kind, target: subject, input_len: u32.wrap(input.len()) }
             var returned: i32? = none
@@ -3743,11 +3826,13 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
                 },
             }
             let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
+            // These limits are this call's only, not a new instance's or reload's after it.
             wasm.limits.clock = 0
             wasm.limits.cap_fuel = 0
             wasm.limits.cap_ns = 0
             wasm.limits.cap_clock = 0
             wasm.limits.untimed = false
+            wasm.limits.fuel = -1
             wasm.limits.fuel_cell = 0
             let ns = own_ns(unsafe { Instant.now() }.nanos_since(start), clock, nested)
             pop_context()
@@ -3759,6 +3844,16 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
                 }
             }
             var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns)
+            match stop {
+                some(Stop.OutOfFuel(_)) => p.guard.stopped_at(wasm.global_fuel()),
+                _ => {},
+            }
+            // The recording's clock stopped it, which poisoned its instance, as this does, though
+            // with no fuel to stop at, as a `mob_ai` record in a log with no tape has none, it ran
+            // to its end here.
+            if let f = forced {
+                if f.fault == CLOCK_FUEL and stop == none { wasm.poison_global() }
+            }
             host.end(load and out.fault == none and out.code() >= 0)
             if out.fault == none and out.code() >= 0 { out.effects = effects }
             out
