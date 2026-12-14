@@ -7,11 +7,11 @@ module test.directory_client
 // once checked, so a tampered one is refused. A directory with no root key fetches nothing.
 
 import plugin.directory_client.{FetchProblem, Source, check_directory, clock_floor, fetch_release, tag_time}
-import plugin.directory_index.{Directory, INDEX_BYTES_MAX, IndexProblem, KEYS_BYTES_MAX, Release, Withdrawn, index_document, key_list}
+import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, Release, Withdrawn, index_document, key_list}
 import plugin.directory_seen.{Refusal, SeenError, load_seen, seen_file}
 import plugin.directory_sign.{Context, DocType, TrustedKey, sign}
 import server.i18n.{Locale, plugin_directory_rollback, updater_no_target_archive, updater_plugin_not_ready, updater_plugins_checked, updater_plugins_stopped}
-import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup}
+import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, plugin_state_beside}
 import std.bytes.{hex}
 import std.crypto.{Ed25519Key}
 import std.fs.{is_dir, is_file, make_dir, read, remove_dir_all, remove_file, temp_dir, write}
@@ -175,9 +175,9 @@ fn checked(state: String, h: Host, wall: i64, build: i64) -> String {
     }
 }
 
-// What fetching `r` says: "verified <bytes>" or the problem.
-fn fetched(h: Host, r: own Release) -> String {
-    return match fetch_release(source(h), r) {
+// What fetching `r` of `index` says: "verified <bytes>" or the problem.
+fn fetched(h: Host, index: Index, r: own Release) -> String {
+    return match fetch_release(source(h), index, r) {
         ok(b) => "verified {b.into_bytes().len()}",
         err(p) => p.describe(),
     }
@@ -229,36 +229,42 @@ fn fetching() {
     check(said == FetchProblem.NotSetUp.describe() and asked(mut h).is_empty() and not is_file(seen_file(state.copy(), String(DIR))), "no roots: {said}")
 
     // The index is taken, and what was seen is saved before it's given back.
-    check(checked(state.copy(), h, NOW, 0) == "index 10", "the first index")
+    let index = check_directory(state.copy(), directory(), source(h), NOW, 0)!
+    check(index.sequence == 10, "the first index")
     check(asked(mut h) == [String("/keys.json"), String("/index.json")], "the two documents, nothing else")
     let seen = load_seen(state.copy(), String(DIR))!
     check(seen.keys == 3 and seen.index == 10 and seen.index_key == hex(key(2).public_key().bytes()), "saved")
 
     // Bundles come by their SHA-256 path, and only checked bytes are handed on.
-    check(fetched(h, r2.copy()) == "verified {b2.len()}", "a release")
+    check(fetched(h, index, r2.copy()) == "verified {b2.len()}", "a release")
     check(asked(mut h) == ["/blobs/{r2.sha256}.calcite"], "by its hash")
 
     // A tampered bundle of the same size, a longer one, a shorter one and a missing one are refused.
     var tampered = b2.copy()
     tampered[tampered.len() - 30] = tampered[tampered.len() - 30] ^ 1u8
     put(h, "blobs/{r2.sha256}.calcite", tampered)
-    check(fetched(h, r2.copy()) == "blobs/{r2.sha256}.calcite isn't the release: the bytes' SHA-256 isn't the release's", "tampered: {fetched(h, r2.copy())}")
+    check(fetched(h, index, r2.copy()) == "blobs/{r2.sha256}.calcite isn't the release: the bytes' SHA-256 isn't the release's", "tampered: {fetched(h, index, r2.copy())}")
     var longer = b2.copy()
     longer.push(0u8)
     put(h, "blobs/{r2.sha256}.calcite", longer)
-    check(fetched(h, r2.copy()) == "blobs/{r2.sha256}.calcite is longer than {b2.len()} bytes", "longer: {fetched(h, r2.copy())}")
+    check(fetched(h, index, r2.copy()) == "blobs/{r2.sha256}.calcite is longer than {b2.len()} bytes", "longer: {fetched(h, index, r2.copy())}")
     put(h, "blobs/{r2.sha256}.calcite", b2[..b2.len() - 1].copy())
-    check(fetched(h, r2.copy()).ends_with("bytes, and the release is {b2.len()}"), "shorter: {fetched(h, r2.copy())}")
+    check(fetched(h, index, r2.copy()).ends_with("bytes, and the release is {b2.len()}"), "shorter: {fetched(h, index, r2.copy())}")
     remove_file("{h.root}/blobs/{r2.sha256}.calcite")!
-    check(fetched(h, r2.copy()) == "blobs/{r2.sha256}.calcite was answered with HTTP 404", "missing")
+    check(fetched(h, index, r2.copy()) == "blobs/{r2.sha256}.calcite was answered with HTTP 404", "missing")
     // Another release's bytes under this release's name are refused too.
     put(h, "blobs/{r2.sha256}.calcite", b1.copy())
-    check(fetched(h, r2.copy()).contains("isn't the release"), "another release's bytes")
+    check(fetched(h, index, r2.copy()).contains("isn't the release"), "another release's bytes")
     put(h, "blobs/{r2.sha256}.calcite", b2.copy())
+    _ = asked(mut h)
+    // A release that isn't the checked index's, even by one signed field, is never fetched.
     var no_size = r1.copy()
     no_size.size = 0
-    check(fetched(h, no_size) == "blobs/{r1.sha256}.calcite has a size no bundle has", "a size no bundle has")
-    _ = asked(mut h)
+    check(fetched(h, index, no_size) == "blobs/{r1.sha256}.calcite isn't the release: it isn't one of the checked index's releases", "a size the index didn't sign")
+    var other = r2.copy()
+    other.version = String("9.9.9")
+    check(fetched(h, index, other).contains("isn't one of the checked index's releases"), "a version the index didn't sign")
+    check(asked(mut h).is_empty(), "nothing fetched for them")
 
     // An older index is refused, as after a restart: the state is read back from the file.
     let path = seen_file(state.copy(), String(DIR))
@@ -357,7 +363,7 @@ fn plugin_updater(state: String, base: String, plugins: Directory?, loc: Locale)
         current_tag: String("nightly-2026-12-10"),
         target: String(),
         locale: loc,
-        plugin_state_dir: "{state}/plugins/.directory",
+        plugin_state_dir: plugin_state_beside("{state}/world"),
         plugin_source: base.copy(),
         plugin_directory: plugins.copy(),
     })
@@ -381,6 +387,12 @@ fn plugin_update() {
     check(first[1] == updater_no_target_archive(Locale.Es, false), "then the update goes on: {first}")
     check(asked(mut h) == [String("/keys.json"), String("/index.json")], "the two documents")
     up.stop()
+
+    // What was seen is kept beside the world, outside `plugins/` and `plugins-data/`, which a
+    // plugin rollback puts back whole: a rollback never brings back an older index.
+    let kept = plugin_state_beside("{state}/world")
+    check(kept.ends_with("plugin-directory") and is_file(seen_file(kept.copy(), String(DIR))), "saved in {kept}")
+    check(not is_dir("{state}/plugins") and not is_dir("{state}/plugins-data"), "nothing in plugins/ or plugins-data/")
 
     // After a restart an older index stops the update, and nothing after the check runs.
     put(h, String("index.json"), index_text(4, [r1.copy()], real - DAY, real + 7 * DAY).to_bytes())
