@@ -64,7 +64,7 @@ Antes de D2268 el proceso nuevo arrancaba solo después de la pausa y los mismos
 
 Mientras el proceso nuevo carga el mundo, el antiguo todavía mantiene el suyo, así que durante esos segundos la máquina necesita memoria para dos servidores. En un contenedor con límite de memoria, deja margen para ambos o el OOM killer del kernel podría terminar uno. Si termina el proceso nuevo, el antiguo sigue funcionando con sus jugadores. Si termina primero el antiguo, sus jugadores se desconectan.
 
-### Configuración {#settings}
+### Configuración de los reinicios en caliente {#hot-restart-settings}
 
 En calcite.properties:
 
@@ -446,7 +446,7 @@ Si el servidor falla `crash-loop-limit` veces dentro de `crash-loop-minutes`, 3 
 
 Un servidor que no ha ejecutado ningún tick durante `crash-hang-seconds`, 25 por defecto, mientras hay jugadores en partida, es terminado: primero con SIGQUIT para que el sistema pueda guardar un volcado de memoria, y 2 segundos después con SIGKILL. Su informe figura como "Watching Server", igual que el del watchdog, y se vuelve a iniciar como cualquier fallo. Los clientes abandonan un servidor tras 30 segundos de silencio. Un reinicio en caliente informa al supervisor de que puede tardar hasta 150 segundos, para que un guardado lento no se confunda con un bloqueo. Sin jugadores en partida, o con `crash-hang-seconds=0`, los bloqueos quedan a cargo de `max-tick-time`, igual que en vanilla. Tras escribir `stop` o `/stop` en la consola, un bloqueo termina el supervisor en su lugar, también sin jugadores en partida: consulta [Cuando falla el servidor](#when-the-server-crashes).
 
-### Configuración {#settings}
+### Configuración ante fallos {#crash-settings}
 
 En calcite.properties, leídos cuando arranca el servidor y de nuevo antes de cada arranque tras un fallo:
 
