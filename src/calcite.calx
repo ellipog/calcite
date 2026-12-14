@@ -56,9 +56,10 @@ import json.tree.{Json, get}
 import worldgen.density.{data_json}
 import nbt.tag.{Tag}
 import pack.data.{Data}
-import pack.repository.{Setup, discover, fingerprint, is_owned_pack, pack_list, selected_found}
+import pack.repository.{Repository, Setup, discover, discover_for_boot, ensure_datapacks, fingerprint, is_owned_pack, pack_list, selected_found, try_vanilla_fingerprint, world_datapacks_empty}
+import pack.resources.{Resources}
 import plugin.datapacks.{find_packs}
-import pack.vanilla.{data_path, vanilla_data, vanilla_language}
+import pack.vanilla.{data_path, vanilla_data}
 import protocol.ids.{game_version}
 import registry.components.{ItemCodecs}
 import registry.load.{load_with_plugins}
@@ -67,7 +68,7 @@ import registry.streams.{Streams}
 import resources.identifier.{Identifier}
 import server.access.{Access, Converted, Named, OfflineLookup, convert_old_users, old_lists_removed}
 import server.users.{UserCache}
-import server.boot.{Boot, cache_key, cache_path, load_boot, save_boot}
+import server.boot.{Boot, cache_key, cache_key_prefix, cache_path, cleanup_stale_boot_parts, load_boot, peek_boot_key, publish_boot_for, vanilla_cache_key}
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
@@ -664,6 +665,23 @@ fn system_property(arguments: List<String>, name: String) -> String? {
     return value
 }
 
+// Pack discovery / opened resources carried from `load_data` into `world_data_of` so every pack
+// file is read at most once across the entire server start on both warm hits and cold misses.
+enum LoadedPacks {
+    None
+    Repo(Repository)
+    Opened { resources: Resources, shown: String }
+}
+
+fn has_owned_pack(enabled: List<String>) -> bool {
+    for id in enabled {
+        if is_owned_pack(id) {
+            return true
+        }
+    }
+    return false
+}
+
 // What the data packs make: vanilla's, from the stretch of Mojang's client jar that holds it,
 // with its feature packs, and the world's own, in its `datapacks` folder, found and picked as
 // vanilla's `PackRepository` and `configurePackRepository` find and pick them (D190). They load
@@ -672,20 +690,44 @@ fn system_property(arguments: List<String>, name: String) -> String? {
 // jar as it starts, comes from the same data. What they make is kept in the boot cache, which
 // later starts with the same build, data and packs read instead, with the lines loading them
 // logged, so they show as they did (D140). Packs with a link among them aren't kept.
-fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut Log) -> (Boot, Shared<Advancements>?, Shared<Recipes>?)? {
-    var key: String? = none
+fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut Log) -> (Boot, Shared<Advancements>?, Shared<Recipes>?, LoadedPacks)? {
+    _ = cleanup_stale_boot_parts(cache_path())
     // Neither plugin codecs nor synchronized holder lookups are part of the boot cache.
-    if not plugins.bindings.custom.value.has_items() and not plugins.bindings.custom.value.has_synced() {
-        if let stamp = fingerprint(setup) {
-            key = some(cache_key(stamp))
-        }
-    }
-    if let k = key {
-        if let boot = load_boot(cache_path(), k) {
-            for e in boot.logs {
-                main_log(mut out, e)
+    let cacheable = not plugins.bindings.custom.value.has_items() and not plugins.bindings.custom.value.has_synced()
+    var before_key: String? = none
+    if cacheable {
+        if let vanilla_fp = try_vanilla_fingerprint(setup) {
+            let k = cache_key(vanilla_fp)
+            before_key = some(k.copy())
+            if let boot = load_boot(cache_path(), k) {
+                if ensure_datapacks(setup) {
+                    for e in boot.logs {
+                        main_log(mut out, e)
+                    }
+                    return some((boot, none, none, LoadedPacks.None))
+                }
             }
-            return some((boot, none, none))
+        } else if setup.plugins.is_empty() and world_datapacks_empty(setup) {
+            // Non-vanilla setup with no world or plugin pack files (e.g. safeMode or feature flags):
+            // fingerprint hashes setup metadata only without opening vanilla data on a warm hit.
+            if let cached_key = peek_boot_key(cache_path()) {
+                if cached_key.starts_with(cache_key_prefix()) and cached_key != vanilla_cache_key() {
+                    if let stamp = fingerprint(setup) {
+                        let k = cache_key(stamp)
+                        before_key = some(k.copy())
+                        if k == cached_key {
+                            if let boot = load_boot(cache_path(), k) {
+                                if ensure_datapacks(setup) {
+                                    for e in boot.logs {
+                                        main_log(mut out, e)
+                                    }
+                                    return some((boot, none, none, LoadedPacks.None))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     var lines = List<Entry>()
@@ -699,28 +741,62 @@ fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut L
             return none
         },
     }
+    var made = List<Entry>()
+    let repository = if cacheable {
+        discover_for_boot(zip, setup, mut allow, mut made)
+    } else {
+        discover(zip, setup, mut allow, mut made)
+    }
+    if cacheable and before_key == none {
+        let disc_fp = repository.fingerprint.copy()
+        if let cached_key = peek_boot_key(cache_path()) {
+            if cached_key.starts_with(cache_key_prefix()) and cached_key != vanilla_cache_key() {
+                if let fp = disc_fp {
+                    let k = cache_key(fp)
+                    if k == cached_key {
+                        if let boot = load_boot(cache_path(), k) {
+                            for e in lines {
+                                main_log(mut out, e)
+                            }
+                            for e in boot.logs {
+                                main_log(mut out, e)
+                            }
+                            return some((boot, none, none, LoadedPacks.Repo(repository)))
+                        }
+                    }
+                }
+            }
+        }
+    }
     for e in lines {
         main_log(mut out, e)
     }
-    var made = List<Entry>()
-    let language = match vanilla_language(zip, mut made) {
+    var lang_logs = List<Entry>()
+    let language = match repository.vanilla_language(mut lang_logs) {
         ok(l) => l,
         err(message) => {
-            for e in made {
+            for e in lang_logs {
                 main_log(mut out, e)
             }
             out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {message}")
             return none
         },
     }
-    let repository = discover(zip, setup, mut allow, mut made)
+    if not lang_logs.is_empty() {
+        for e in made {
+            lang_logs.push(e.copy())
+        }
+        made = lang_logs
+    }
+    let discovered_fp = repository.fingerprint.copy()
     let found_packs = repository.packs.copy()
     let selection = repository.select(setup, mut made)
     let selected = selection.packs.copy()
     let features = selection.features
     let available = pack_list(repository.packs)
-    let resources = repository.open(selection, mut made)
-    let loaded = load_with_plugins(resources, some(language.copy()), mut made, some(plugins.bindings.custom.copy()))
+    let shown = pack_list(selected_found(repository, selection))
+    var resources = repository.open(selection, mut made)
+    let loaded = load_with_plugins(mut resources, some(language.copy()), mut made, some(plugins.bindings.custom.copy()))
     for e in made {
         main_log(mut out, e)
     }
@@ -742,46 +818,60 @@ fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut L
     var rec_logs = List<Entry>()
     let pre_recs = Shared(Recipes.of(registries, Streams.new(), mut rec_logs))
     let boot = Boot { language: language, registries: registries, chat_types: chat_types, packs: packs_info, selected: selected, features: features, logs: made, available: available, found_packs: found_packs, advancement_logs: adv_logs, recipe_logs: rec_logs, has_foreign: foreign }
-    if let k = key {
-        match save_boot(cache_path(), k, boot) {
-            ok => {},
+    if cacheable {
+        match publish_boot_for(cache_path(), before_key, discovered_fp, resources, boot) {
+            ok(_) => {},
             err(message) => out.log("ServerMain", Level.Warn, message),
         }
     }
-    return some((boot, some(pre_advs), some(pre_recs)))
+    if has_owned_pack(boot.selected.enabled) {
+        return some((boot, some(pre_advs), some(pre_recs), LoadedPacks.Opened { resources: resources, shown: shown }))
+    }
+    resources.drop_preloaded()
+    return some((boot, some(pre_advs), some(pre_recs), LoadedPacks.None))
 }
 
 // The worldgen data of a world whose packs aren't only vanilla's: each file of `worldgen/` and
 // `structure/` from the top pack that has it, as the registries are read, or `none` if it has no
 // packs but vanilla's, or they can't be opened again, as they were when they loaded (CAL-92); and
-// its functions and their tags' files, which vanilla's own data has none of (D567). The packs are
-// found and opened again, which a start from the boot cache didn't, and what that logs was logged
-// as they loaded, but for what the functions' files log, which goes in `logs`. And the packs on as a
-// crash report lists them, `displayPackList`, which marks those of another format, of which only
-// the world's may be, or `none` where it has none of its own (CAL-958).
-fn world_data_of(setup: Setup, boot: Boot, allow: mut AllowList, logs: mut List<Entry>) -> (Shared<Data>?, FunctionFiles, String?) {
-    var owned = false
-    for id in boot.selected.enabled {
-        owned = owned or is_owned_pack(id)
-    }
-    if not owned {
+// its functions and their tags' files, which vanilla's own data has none of (D567). Reuses the
+// `Repository` or `Resources` already discovered by `load_data` so pack files are read once per
+// start, and drops any preloaded snapshot bytes once world data is built. What the functions' files
+// log goes in `logs`. And the packs on as a crash report lists them, `displayPackList`, which
+// marks those of another format, of which only the world's may be, or `none` where it has none
+// of its own (CAL-958).
+fn world_data_of(setup: Setup, boot: Boot, loaded: own LoadedPacks, allow: mut AllowList, logs: mut List<Entry>) -> (Shared<Data>?, FunctionFiles, String?) {
+    if not has_owned_pack(boot.selected.enabled) {
         return (none, FunctionFiles.empty(), none)
     }
     var lines = List<Entry>()
-    let zip = match vanilla_data(data_path(), mut lines) {
-        ok(z) => z,
-        err(_) => return (none, FunctionFiles.empty(), none),
+    let (opened, shown) = match loaded {
+        LoadedPacks.Opened { resources, shown } => (resources, shown),
+        LoadedPacks.Repo(repository) => {
+            let selection = repository.select(setup, mut lines)
+            let shown = pack_list(selected_found(repository, selection))
+            (repository.open(selection, mut lines), shown)
+        },
+        LoadedPacks.None => {
+            let zip = match vanilla_data(data_path(), mut lines) {
+                ok(z) => z,
+                err(_) => return (none, FunctionFiles.empty(), none),
+            }
+            let repository = discover(zip, setup, mut allow, mut lines)
+            let selection = repository.select(setup, mut lines)
+            let shown = pack_list(selected_found(repository, selection))
+            (repository.open(selection, mut lines), shown)
+        },
     }
-    let repository = discover(zip, setup, mut allow, mut lines)
-    let selection = repository.select(setup, mut lines)
-    let shown = pack_list(selected_found(repository, selection))
-    let resources = repository.open(selection, mut lines)
+    var resources = opened
     // With the worldgen tags, which features and `locate` read, else a world with a pack of its
     // own generates flat (CAL-447); and the block transformers, which an item's
     // `block_transformer` names, a pack's among them, read as one's first used (CAL-1178).
     let dirs: List<(String, String)> = [(String("worldgen"), String(".json")), (String("tags/worldgen"), String(".json")), (String("structure"), String(".nbt")), (String("dimension"), String(".json")), (String("block_transformer"), String(".json"))]
     let functions = FunctionFiles.read(resources, mut logs)
-    return (some(Shared(resources.data(dirs))), functions, some(shown))
+    let data = Shared(resources.data(dirs))
+    resources.drop_preloaded()
+    return (some(data), functions, some(shown))
 }
 
 // The world's dimensions as it runs with them, `WorldDimensions.bake`: each of `stems`, the world's
@@ -2165,12 +2255,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         var unlogged = List<Entry>()
         allow = read_allow_list(join(universe.copy(), String("allowed_symlinks.txt")), mut unlogged)
     }
-    let (boot, pre_advs, pre_recs) = load_data(setup, plugins, mut allow, mut out) else return
+    let (boot, pre_advs, pre_recs, loaded_packs) = load_data(setup, plugins, mut allow, mut out) else return
     let found_packs = boot.found_packs.copy()
     // What the world generates from: its packs' data, if it has packs of its own (CAL-92), and
     // their functions (D567).
     var function_lines = List<Entry>()
-    let (world_data, function_files, packs_shown) = world_data_of(setup, boot, mut allow, mut function_lines)
+    let (world_data, function_files, packs_shown) = world_data_of(setup, boot, loaded_packs, mut allow, mut function_lines)
     // Then what the world generates with, as `getLevelDataAndDimensions` reads it on a worker for
     // a world that has a `level.dat`: its seed and its Overworld's generator are the world's from
     // then on, whatever server.properties says. A new world's are server.properties' (D238).
