@@ -5,28 +5,38 @@
 /// is sent again as the fake goes; the server checks a player on a fake floor as it checks one
 /// over air, as vanilla checks one on a ghost block, kicking them on the same tick and sending the
 /// same packets; and the API's refusals: an unbuilt kind, bytes that aren't NBT, a stale handle.
+/// Then a hot restart: a player kept in play keeps what they're shown, sent nothing again but the
+/// real blocks of a plugin the new process didn't load, and its handles still work; a player sent
+/// through configuration again is sent their chunks with the fake blocks in.
 module test.plugin_virtual
 
+import java.uuid.{Uuid}
+import plugin.abi_v1.{VIRTUAL_KIND_FAKE_BLOCK}
+import plugin.carry.{Carried}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
 import plugin.notices.{why}
+import plugin.virtual.{FakeBlock, Live, Spec}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
 import protocol.chat.{ServerboundChatCommand}
+import protocol.codec.{Codec}
 import protocol.play.{ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ClientboundSystemChat, ServerboundClientTickEnd, ServerboundMovePlayerPos}
 import protocol.ids.{packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Reader}
+import server.handoff.{Received, from_blob}
 import server.i18n.{Locale}
+import server.restart.{plugins_carried}
 import std.crypto.{RsaKey}
-import std.env.{variable}
-import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.env.{os, variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.net.{Net}
 import std.palette.{BitStorage}
 import std.path.{join}
 import std.pool.{set_workers}
 import std.process.{Command, current_exe}
 import std.time.{Instant}
-import test.support.hostile.{Rig, chunks_received, load_vanilla_data, open_server, packet, stopped}
+import test.support.hostile.{Client, Rig, chunks_received, load_vanilla_data, open_server, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
 import world.biome_palette.{BIOME_ENTRIES}
 
@@ -170,8 +180,9 @@ fn check(okay: bool, reason: String) {
 }
 
 // The server, its plugins in `dir`, on a world of its own, Wasmtime on where `wasm`.
-fn started(dir: String, world: String, wasm: bool) -> Rig {
+fn host_for(dir: String, wasm: bool, carried: own Carried?) -> PluginHost {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)], fault_limit: 1 }
+    settings.carried = carried
     settings.budgets.tick_ms = 5000
     if wasm {
         settings.wasm = some(WasmConfig { allow_download: true })
@@ -180,6 +191,11 @@ fn started(dir: String, world: String, wasm: bool) -> Rig {
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
+    return host
+}
+
+fn started(dir: String, world: String, wasm: bool) -> Rig {
+    let host = host_for(dir.copy(), wasm, none)
     let net = Net.new()!
     var srv = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, world), true)
     srv.install_plugins(host)
@@ -580,9 +596,98 @@ fn exercise(dir: String, runtime: String) {
     stopped(mut rig)
 }
 
+// A hot restart's old server: Steve is shown a block at 3 -60 3 and one at 5 -60 3, each its own
+// object, then the server freezes and writes what it hands on, and the first object's handle.
+fn froze(dir: String, runtime: String) {
+    set_workers(case_workers())
+    var rig = started(dir.copy(), String("world-restart"), runtime == "wasm")
+    let steve = joined(mut rig, "Steve")
+    let kept = made(mut rig, steve, "mirage:vmake 3 -60 3 1 1")
+    done(mut rig, steve, "mirage:vshow {kept}")
+    let other = made(mut rig, steve, "mirage:vmake 5 -60 3 1 1")
+    done(mut rig, steve, "mirage:vshow {other}")
+    check(state_at(rig, steve, 3, -60, 3) == some(STONE) and state_at(rig, steve, 5, -60, 3) == some(STONE), "the blocks before the restart aren't shown")
+    rig.server.freeze_for_restart(rig.now)
+    for _ in 0..2000 {
+        if rig.server.restart_settled() { break }
+        rig.wait_step()
+    }
+    check(rig.server.restart_settled(), "the freeze didn't settle")
+    let handed = rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
+    write(join(dir.copy(), "restart.blob"), handed.to_blob())!
+    write_text(join(dir, "restart.handle"), kept)!
+}
+
+// A hot restart's new process taking Steve over from `froze`, sent through configuration again
+// where `reconfigured`. What it carries also has an object of a plugin it doesn't load, which
+// Steve was shown at 7 -60 3.
+fn resumed(dir: String, runtime: String, reconfigured: bool) {
+    set_workers(case_workers())
+    let Received.Handed(handoff) = from_blob(read(join(dir.copy(), "restart.blob"))!) else panic("not a handoff")
+    var handed = handoff
+    var carried = plugins_carried(handed)! ?? panic("the old server carried nothing")
+    check(carried.virtuals.len() == 2, "the old server carried {carried.virtuals.len()} objects")
+    let steve_id = Uuid.name_based("OfflinePlayer:Steve".to_bytes())
+    let ghost = Spec { world: String("minecraft:overworld"), blocks: [FakeBlock { x: 7, y: -60, z: 3, state: STONE }] }
+    carried.virtuals.push((carried.virtual_next, Live { plugin: String("ghost"), kind: VIRTUAL_KIND_FAKE_BLOCK, spec: ghost, viewers: [steve_id] }))
+    carried.virtual_next += 1
+    let net = Net.new()!
+    let srv = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir.copy(), "world-restart"), false)
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    // Stands in for the socket the new process inherits.
+    check(handed.players.len() == 1, "the old server handed {handed.players.len()} players")
+    let (conn, socket) = rig.net.pair()!
+    handed.players[0].socket = socket
+    rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: String("Steve") })
+    rig.clients[0].play_bytes = some([])
+    rig.server.continue_counts(handed)
+    rig.server.stage_handed(handed.players, rig.now)
+    for _ in 0..100 {
+        if rig.server.staged_ready() { break }
+        rig.tick()
+    }
+    check(rig.server.staged_ready(), "Steve wasn't staged")
+    rig.server.install_plugins(host_for(dir.copy(), runtime == "wasm", some(carried)))
+    let changed: List<String> = if reconfigured { [String("registries")] } else { [] }
+    check(rig.server.adopt_handed(rig.net, handed.players, changed, rig.now) == 1, "Steve wasn't taken over")
+    rig.server.settle_carried_plugins()
+    rig.settle()
+    let kept = read_text(join(dir, "restart.handle"))! ?? panic("no handle from the old server")
+    if reconfigured {
+        rig.reconfigure(0)
+        for _ in 0..10 {
+            rig.send(0, chunks_received())
+            rig.tick()
+            rig.settle()
+        }
+        check(chunk_of(rig, 0, 0, 0) != none, "Steve wasn't sent their chunks again")
+        check(state_at(rig, 0, 3, -60, 3) == some(STONE) and state_at(rig, 0, 5, -60, 3) == some(STONE), "the chunks sent again lack the carried blocks")
+        check(state_at(rig, 0, 7, -60, 3) == some(0u32), "the chunks sent again show the unloaded plugin's block")
+    } else {
+        rig.tick_n(3)
+        rig.settle()
+        let sent = names_of(ids_since(rig, 0, 0))
+        check(not sent.contains("level_chunk_with_light"), "Steve, kept in play, was sent chunks again: {sent}")
+        check(state_at(rig, 0, 7, -60, 3) == some(0u32), "the unloaded plugin's block wasn't sent as it really is: {sent}")
+        check(state_at(rig, 0, 3, -60, 3) == none and state_at(rig, 0, 5, -60, 3) == none, "the carried blocks were sent again: {sent}")
+    }
+    // The old process's handle reaches the same object.
+    done(mut rig, 0, "mirage:vhide {kept}")
+    check(state_at(rig, 0, 3, -60, 3) == some(0u32), "hiding by the carried handle left the block")
+    if not reconfigured { check(state_at(rig, 0, 5, -60, 3) == none, "the other object was sent again") }
+    stopped(mut rig)
+}
+
 pub fn main() {
     if let dir = variable("CALCITE_VIRTUAL_DIR") {
-        exercise(dir, variable("CALCITE_VIRTUAL_RUNTIME") ?? String("native"))
+        let runtime = variable("CALCITE_VIRTUAL_RUNTIME") ?? String("native")
+        match variable("CALCITE_VIRTUAL_RESTART") {
+            some(step) => {
+                if step == "freeze" { froze(dir, runtime) } else { resumed(dir, runtime, step == "reconfigured") }
+            },
+            none => exercise(dir, runtime),
+        }
         return
     }
     let prebuilt = variable("CALCITE_VIRTUAL_FIXTURES")
@@ -608,6 +713,13 @@ pub fn main() {
             check(child.status.success(), "{runtime} on {workers} workers: {child.text()}{child.error_text()}")
             print(child.text())
             println("{runtime} on {workers} workers ok")
+            // Net.pair, which stands in for the sockets a restart hands on, is Unix-only.
+            if os() == "windows" { continue }
+            for step in ["freeze", "kept", "reconfigured"] {
+                let restart = Command.new(current_exe()).arg("plugin_virtual").env("CALCITE_VIRTUAL_DIR", dir.copy()).env("CALCITE_VIRTUAL_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").env("CALCITE_VIRTUAL_RESTART", String(step)).output()!
+                check(restart.status.success(), "{runtime} restart {step} on {workers} workers: {restart.text()}{restart.error_text()}")
+            }
+            println("{runtime} restart on {workers} workers ok")
         }
         remove_dir_all(dir)!
     }
