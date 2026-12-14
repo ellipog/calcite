@@ -126,6 +126,8 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 当不再有插件声明某种类型，或由另一个插件接管时，这些生物会在下一个游戏刻开始时放弃插件给它们的目标；在此之前，在游戏刻中途被禁用的插件仍保有声明，但没有命令。插件给予的效果会保留，与 `/effect give` 相同。
 
+这两种调用都不能调用服务：`service_call` 返回 `denied`。
+
 ## 提供者 {#providers}
 
 每个提供者都注明了所需的功能。插件可以在依赖某项功能之前用 `has_feature` 检查。

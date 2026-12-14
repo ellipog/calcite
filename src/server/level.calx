@@ -232,6 +232,11 @@ const MOST_TICKS: usize = 65536
 // (CAL-145).
 const EAGER_SAVES: usize = 20
 const EAGER_COOLDOWN_MS: i64 = 10000
+// Background trickle-save for lit, settled generated chunks during live play so long flights and
+// idle walkers don't accumulate thousands of unsaved chunks for shutdown (CAL-1791).
+pub const SETTLED_SAVES: usize = 20
+pub const SETTLED_SAVE_DELAY_MS: i64 = 3000
+pub const SETTLED_LIGHT_CAP: usize = 64
 // Maximum `Done.NotSaved` re-marks per loaded chunk before unload or close (CAL-1879).
 const MAX_ENCODE_RETRIES: u8 = 3
 // `LevelEvent.END_GATEWAY_SPAWN`, which a dragon fight's new gateway makes heard (D627).
@@ -1881,6 +1886,12 @@ pub struct Level {
     light_save_sent: u64 = 0
     light_save_done: u64 = 0
     preflush_light_target: u64 = 0
+    // The saves light had been handed as the full save the rescue journal is to ask about ended,
+    // which light hands the chunk savers before it asks (CAL-1975).
+    journal_light_target: u64 = 0
+    // For tests: light's steps left where its thread hands them back, as a slow light leaves
+    // them, `stall_light_for_test` (CAL-1975). Never set otherwise.
+    light_stalled: bool = false
     preflushed: OpenHashSet<i64> = OpenHashSet<i64>()
     // Total encode failures reported via `Done.NotSaved` per loaded chunk lifetime (CAL-1879).
     encode_failures: OpenHashMap<i64, u8> = OpenHashMap<i64, u8>()
@@ -1914,6 +1925,20 @@ pub struct Level {
     // Those marked since the last eager save, which join `eager_order` as the next starts
     // (CAL-1292).
     eager_soon: List<i64> = List<i64>()
+    // Generated/lit chunks queued for background settled saving once they stay loaded past
+    // `SETTLED_SAVE_DELAY_MS` during live play (CAL-1791). Each entry carries a monotonic
+    // generation token so unloading and reloading a coordinate before its previous deadline
+    // cannot let the stale entry consume the new membership.
+    settled: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
+    settled_order: Deque<(i64, i64, u64)> = Deque<(i64, i64, u64)>()
+    settled_soon: List<(i64, u64)> = List<(i64, u64)>()
+    settled_seq: u64 = 0
+    settled_saved: OpenHashSet<i64> = OpenHashSet<i64>()
+    settled_enabled: bool = true
+    // Active `SpawnSearch` ticket coordinates tracked alongside `self.spawns` (`PlayerSpawn`) so
+    // joining players keep bounded generator progress under save backpressure (CAL-1791).
+    join_searches: List<i64> = List<i64>()
+    join_urgent_sent: bool = false
     // With the rescue journal, the chunks changed in play since its last batch, in the order they
     // changed first (CAL-1040).
     journaling: bool = false
@@ -3776,7 +3801,12 @@ impl Level {
     /// Adds a joining player's spawn ticket, `player_spawn` 3 around `chunk`, and settles what
     /// it comes to, as `addTicketAndLoadWithRadius` does.
     pub fn load_spawn(mut self, chunk: ChunkPos) {
-        _ = self.dm.add_ticket(chunk.pack(), Ticket.with_radius(TicketType.PlayerSpawn, SPAWN_RADIUS))
+        let k = chunk.pack()
+        if not self.spawns.contains(k) {
+            self.spawns.push(k)
+        }
+        _ = self.dm.add_ticket(k, Ticket.with_radius(TicketType.PlayerSpawn, SPAWN_RADIUS))
+        self.sync_join_urgent()
         self.pump()
     }
 
@@ -4141,7 +4171,12 @@ impl Level {
     /// to, as `PlayerSpawnFinder.scheduleCandidate` adds it, so the candidate there can be checked
     /// once the chunk is `full`.
     pub fn search_spawn(mut self, chunk: ChunkPos) {
-        _ = self.dm.add_ticket(chunk.pack(), Ticket.with_radius(TicketType.SpawnSearch, 0))
+        let k = chunk.pack()
+        if not self.join_searches.contains(k) {
+            self.join_searches.push(k)
+        }
+        _ = self.dm.add_ticket(k, Ticket.with_radius(TicketType.SpawnSearch, 0))
+        self.sync_join_urgent()
         self.pump()
     }
 
@@ -5253,7 +5288,86 @@ impl Level {
     /// Adds the spawn ticket again, so it doesn't run out while the player is still to join, as
     /// `PrepareSpawnTask.Ready.keepAlive` does each configuration tick.
     pub fn keep_spawn(mut self, chunk: ChunkPos) {
-        _ = self.dm.add_ticket(chunk.pack(), Ticket.with_radius(TicketType.PlayerSpawn, SPAWN_RADIUS))
+        let k = chunk.pack()
+        if not self.spawns.contains(k) {
+            self.spawns.push(k)
+        }
+        _ = self.dm.add_ticket(k, Ticket.with_radius(TicketType.PlayerSpawn, SPAWN_RADIUS))
+        self.sync_join_urgent()
+    }
+
+    // Whether any active `PlayerSpawn` or `SpawnSearch` ticket still covers a chunk that is not
+    // yet full, pruning expired ticket centres along the way (CAL-1791).
+    fn has_pending_join_chunks(mut self) -> bool {
+        var pending = false
+        if not self.spawns.is_empty() {
+            var kept = List<i64>()
+            for c in self.spawns {
+                var held = false
+                for ticket in self.dm.tickets.tickets_at(c) {
+                    if ticket.kind == TicketType.PlayerSpawn {
+                        held = true
+                    }
+                }
+                if not held {
+                    continue
+                }
+                kept.push(c)
+                if not pending {
+                    let centre = unpacked(c)
+                    if not self.full_around(centre, SPAWN_RADIUS) {
+                        pending = true
+                    }
+                }
+            }
+            self.spawns = kept
+        }
+        if not self.join_searches.is_empty() {
+            var kept = List<i64>()
+            for c in self.join_searches {
+                var held = false
+                for ticket in self.dm.tickets.tickets_at(c) {
+                    if ticket.kind == TicketType.SpawnSearch {
+                        held = true
+                    }
+                }
+                if not held {
+                    continue
+                }
+                kept.push(c)
+                if not pending and not self.full(unpacked(c)) {
+                    pending = true
+                }
+            }
+            self.join_searches = kept
+        }
+        return pending
+    }
+
+    // Keeps the chunk generator informed whether a joining player is currently waiting on
+    // `PlayerSpawn` or `SpawnSearch` chunks so save backpressure never starves joins (CAL-1791).
+    fn sync_join_urgent(mut self) {
+        let want = self.has_pending_join_chunks()
+        if want == self.join_urgent_sent {
+            return
+        }
+        self.join_urgent_sent = want
+        if let jobs = mut self.jobs {
+            jobs.set_join_urgent(want)
+        }
+    }
+
+    /// Whether this level currently asserts join-urgent generation progress (CAL-1791).
+    pub fn join_urgent_active(self) -> bool {
+        return self.join_urgent_sent
+    }
+
+    /// Enqueues `Done.SavePressure(pressured)` on the level's chunk jobs queue so `take_done()`
+    /// processes the real pressure state transition deterministically in tests (CAL-1791).
+    pub fn send_save_pressure_done(mut self, pressured: bool) {
+        if let jobs = mut self.jobs {
+            jobs.send_save_pressure_done(pressured)
+        }
     }
 
     /// Whether every chunk within `radius` of `center` is full, as `getChunkRangeFuture` waits
@@ -5830,6 +5944,8 @@ impl Level {
         let tick = self.new_tick(kind, x, y, z, delay, priority)
         if not self.block_ticks.schedule(tick) {
             self.unloaded_tick(x, y, z)
+        } else {
+            self.mark_post_settled_dirty(ChunkPos { x: x >> 4, z: z >> 4 }.pack())
         }
     }
 
@@ -5839,6 +5955,8 @@ impl Level {
         let tick = self.new_tick(kind, x, y, z, delay, priority)
         if not self.fluid_ticks.schedule(tick) {
             self.unloaded_tick(x, y, z)
+        } else {
+            self.mark_post_settled_dirty(ChunkPos { x: x >> 4, z: z >> 4 }.pack())
         }
     }
 
@@ -5884,7 +6002,13 @@ impl Level {
         if ticking.is_empty() {
             return List<ScheduledTick>()
         }
-        return self.block_ticks.collect_fast(self.game_time, MOST_TICKS, ticking)
+        let taken = self.block_ticks.collect_fast(self.game_time, MOST_TICKS, ticking)
+        if not self.settled_saved.is_empty() {
+            for t in taken {
+                self.mark_post_settled_dirty(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
+            }
+        }
+        return taken
     }
 
     /// The fluid ticks due now, as `take_block_ticks` takes the blocks'.
@@ -5906,7 +6030,13 @@ impl Level {
         if ticking.is_empty() {
             return List<ScheduledTick>()
         }
-        return self.fluid_ticks.collect_fast(self.game_time, MOST_TICKS, ticking)
+        let taken = self.fluid_ticks.collect_fast(self.game_time, MOST_TICKS, ticking)
+        if not self.settled_saved.is_empty() {
+            for t in taken {
+                self.mark_post_settled_dirty(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
+            }
+        }
+        return taken
     }
 
     /// Pre-caches full chunk `k` in `columns.rtick_*` for zero-HashMap `state_here`/`own_state` reads.
@@ -11186,6 +11316,7 @@ impl Level {
                     self.columns.invalidate_rtick()
                     self.asked_chunks.clear()
                 }
+                self.sync_join_urgent()
                 return
             }
         }
@@ -11355,6 +11486,9 @@ impl Level {
     /// more to light. Then those waiting go, one at a time, and those that come meanwhile wait
     /// for the next time (CAL-1346). Where they're no longer held, those still waiting go first.
     pub fn take_light(mut self) -> LightDone? {
+        if self.light_stalled {
+            return none
+        }
         var back = self.light_back.take() else return none
         if not self.light_wait {
             self.light_going = 0
@@ -13384,6 +13518,8 @@ impl Level {
             let whole = self.snapshot(k) else continue
             self.unsaved.remove(k)
             self.eager.remove(k)
+            _ = self.settled.remove(k)
+            self.settled_saved.remove(k)
             _ = self.next_save.remove(k)
             self.preflushed.insert(k)
             self.save_lit(k, whole, false)
@@ -13424,6 +13560,8 @@ impl Level {
                 let whole = self.snapshot(k) else continue
                 self.unsaved.remove(k)
                 self.eager.remove(k)
+                _ = self.settled.remove(k)
+                self.settled_saved.remove(k)
                 _ = self.next_save.remove(k)
                 self.save_lit(k, whole, false)
             }
@@ -13454,6 +13592,8 @@ impl Level {
                 let whole = snapped else continue
                 self.unsaved.remove(k)
                 self.eager.remove(k)
+                _ = self.settled.remove(k)
+                self.settled_saved.remove(k)
                 _ = self.next_save.remove(k)
                 self.save_lit(k, whole, false)
             }
@@ -15943,6 +16083,8 @@ impl Level {
         self.spawn_next.remove(k)
         self.spawn_watch.remove(k)
         _ = self.inhabited.remove(k)
+        _ = self.settled.remove(k)
+        self.settled_saved.remove(k)
         // Its block entities read again as it loads again (CAL-430).
         if let gone_made = self.block_entity_made_by_chunk.remove(k) {
             for p in gone_made {
@@ -16004,6 +16146,8 @@ impl Level {
         }
         self.unsaved.remove(k)
         self.eager.remove(k)
+        _ = self.settled.remove(k)
+        self.settled_saved.remove(k)
         _ = self.next_save.remove(k)
         match gone {
             Body.Saved(s) => {
@@ -16165,6 +16309,17 @@ impl Level {
     /// `alreadyRunThisTick` and `toRunThisTick`, so those don't run (CAL-1129).
     pub fn clear_ticks_in(mut self, min: (i32, i32, i32), max: (i32, i32, i32)) {
         self.block_ticks.clear_area(min, max)
+        if not self.settled_saved.is_empty() {
+            let x0 = min.0.min(max.0) >> 4
+            let x1 = min.0.max(max.0) >> 4
+            let z0 = min.2.min(max.2) >> 4
+            let z1 = min.2.max(max.2) >> 4
+            for cx in x0..x1 + 1 {
+                for cz in z0..z1 + 1 {
+                    self.mark_post_settled_dirty(ChunkPos { x: cx, z: cz }.pack())
+                }
+            }
+        }
         var running = List<ScheduledTick>()
         var running_at = self.running_at
         for i in 0..self.running.len() {
@@ -16403,6 +16558,7 @@ impl Level {
             return
         }
         self.unsaved.insert(k)
+        self.settled_saved.remove(k)
         if not self.preflushed.is_empty() {
             self.preflushed.remove(k)
         }
@@ -16420,6 +16576,7 @@ impl Level {
     pub fn not_saved(mut self, pos: ChunkPos) {
         let k = pos.pack()
         self.preflushed.remove(k)
+        self.settled_saved.remove(k)
         if not self.saves_whole(k) {
             return
         }
@@ -16469,11 +16626,134 @@ impl Level {
     // listener only once it's made full, `setUnsavedListener`, so the chunks are saved in the
     // order they came to be full, not that they were lit (CAL-560). Otherwise it's saved as it
     // unloads and as the server stops (D258).
+    // Whether background settled saving is currently active for this level (CAL-1791).
+    fn settled_saving_enabled(self) -> bool {
+        return self.settled_enabled and not self.eager_all and not self.no_save
+    }
+
+    /// Enables or disables background settled saving (disabled for recordings and replays,
+    /// CAL-1791). Disabling clears any queued settled entries so they cannot accumulate while
+    /// the consumer is skipped.
+    pub fn set_settled_saving(mut self, on: bool) {
+        self.settled_enabled = on
+        if not on {
+            self.clear_settled_queue()
+        }
+    }
+
+    /// Drops all pending settled-save queue entries (used when disabling settled saving or
+    /// turning saving off via `save-off`, CAL-1791).
+    pub fn clear_settled_queue(mut self) {
+        self.settled.clear()
+        self.settled_soon.clear()
+        self.settled_order.clear()
+    }
+
+    /// Number of queued entries awaiting settled background save (`settled_soon` + `settled_order`).
+    pub fn settled_queue_len(self) -> usize {
+        return self.settled_soon.len() + self.settled_order.len()
+    }
+
+    // Restores the unload/stop save obligation when a chunk that was already settled-saved has
+    // subsequent `InhabitedTime` or scheduled-tick mutations (CAL-1791), without re-entering
+    // eager-save or settled-save churn.
+    fn mark_post_settled_dirty(mut self, k: i64) {
+        if self.settled_saved.contains(k) {
+            self.settled_saved.remove(k)
+            self.unsaved.insert(k)
+            self.preflushed.remove(k)
+        }
+    }
+
+    fn queue_settled(mut self, k: i64) {
+        if self.settled_saving_enabled() and not self.settled.contains(k) and (not self.lighting or self.lit.contains(k)) {
+            self.settled_seq += 1
+            let gen = self.settled_seq
+            self.settled.insert(k, gen)
+            self.settled_soon.push((k, gen))
+        }
+    }
+
     fn marked_unsaved(mut self, k: i64) {
         self.unsaved.insert(k)
+        self.settled_saved.remove(k)
         self.preflushed.remove(k)
         if self.eager_all and (self.full_told.contains(k) or self.full_hidden.contains(k)) {
             self.save_soon(k)
+        } else {
+            self.queue_settled(k)
+        }
+    }
+
+    // Whether the level's chunk jobs currently report save-encoding pressure (CAL-1791).
+    fn jobs_save_pressured(self) -> bool {
+        let jobs = self.jobs else return false
+        return jobs.save_pressured()
+    }
+
+    /// Background-saves generated/lit chunks that have stayed loaded for `SETTLED_SAVE_DELAY_MS`
+    /// while light and chunk savers have headroom, so long sessions and fast flights do not carry
+    /// thousands of unsaved loaded chunks into shutdown (CAL-1791). Skipped in vanilla-tick-save
+    /// mode (`eager_all`), `no_save` (`save-off`), and while recording or replaying lockstep
+    /// sessions.
+    pub fn save_settled(mut self, now: i64) {
+        if not self.settled_saving_enabled() {
+            if not self.settled.is_empty() or not self.settled_soon.is_empty() or not self.settled_order.is_empty() {
+                self.clear_settled_queue()
+            }
+            return
+        }
+        if not self.settled_soon.is_empty() {
+            let ready_at = now + SETTLED_SAVE_DELAY_MS
+            for (k, gen) in self.settled_soon {
+                if self.settled.get(k) == some(gen) {
+                    self.settled_order.push_last((k, ready_at, gen))
+                }
+            }
+            self.settled_soon.clear()
+        }
+        if not self.opened or self.settled_order.is_empty() {
+            return
+        }
+        if self.saving.len() >= SETTLED_LIGHT_CAP or self.jobs_save_pressured() {
+            return
+        }
+        var saved: usize = 0
+        while saved < SETTLED_SAVES {
+            let front = self.settled_order.first() else break
+            if front.1 > now {
+                break
+            }
+            let (k, _, gen) = self.settled_order.pop_first() else break
+            if self.settled.get(k) != some(gen) {
+                continue
+            }
+            _ = self.settled.remove(k)
+            if not self.unsaved.contains(k) or self.eager.contains(k) or not self.saves_whole(k) {
+                continue
+            }
+            if self.lighting and not self.lit.contains(k) {
+                continue
+            }
+            if self.spawn_due.contains(k) {
+                self.settled_seq += 1
+                let next_gen = self.settled_seq
+                self.settled.insert(k, next_gen)
+                self.settled_order.push_last((k, now + SETTLED_SAVE_DELAY_MS, next_gen))
+                continue
+            }
+            if not self.waiting_places(k).is_empty() {
+                continue
+            }
+            self.flush_pois(k)
+            let snapped = self.snapshot(k)
+            _ = self.columns.save_orders.remove(k)
+            let whole = snapped else continue
+            self.unsaved.remove(k)
+            self.settled_saved.insert(k)
+            self.save_lit(k, whole, false)
+            self.drop_packed_at(k)
+            saved += 1
         }
     }
 
@@ -16482,6 +16762,7 @@ impl Level {
     /// saved at the same ticks as vanilla's, where chunks are saved by the game time (CAL-261).
     pub fn save_like_vanilla(mut self) {
         self.eager_all = true
+        self.clear_settled_queue()
     }
 
     /// Saves the chunks changed in play, as `saveChunksEagerly` saves them after the unloads,
@@ -16542,6 +16823,8 @@ impl Level {
             _ = self.columns.save_orders.remove(k)
             let whole = snapped else continue
             self.unsaved.remove(k)
+            _ = self.settled.remove(k)
+            self.settled_saved.remove(k)
             self.next_save.insert(k, now + EAGER_COOLDOWN_MS)
             self.save_lit(k, whole, false)
             self.drop_packed_at(k)
@@ -16661,6 +16944,27 @@ impl Level {
         return probe
     }
 
+    /// Notes the saves light's been handed so far, as a full save ends, for
+    /// `journal_saves_lit` (CAL-1975).
+    pub fn mark_journal_light_target(mut self) {
+        self.journal_light_target = self.light_save_sent
+    }
+
+    /// Whether light has handed the chunk savers every save it had been handed as the full save
+    /// `mark_journal_light_target` noted ended, so the chunk thread, asked now whether it's
+    /// written all it's been handed, answers for that save's chunks too: light hands them on in
+    /// the order it's handed them (CAL-1975).
+    pub fn journal_saves_lit(self) -> bool {
+        return self.light_save_done >= self.journal_light_target
+    }
+
+    /// For tests: leaves light's steps where its thread hands them back while `stalled`, as a
+    /// light that's slow to get to them does, so the chunks it's to save with their light wait
+    /// with them (CAL-1975).
+    pub fn stall_light_for_test(mut self, stalled: bool) {
+        self.light_stalled = stalled
+    }
+
     // The chunk at `k` as it's saved now it's held whole, with its rest as it is: its block
     // entities, and its ticks if it's full; none if it isn't (CAL-145).
     fn snapshot(mut self, k: i64) -> Whole? {
@@ -16719,6 +17023,7 @@ impl Level {
     pub fn inhabit(mut self, pos: ChunkPos) {
         let k = pos.pack()
         self.inhabited.insert(k, (self.inhabited.get(k) ?? 0) + 1)
+        self.mark_post_settled_dirty(k)
     }
 
     /// How many ticks the chunk at `pos` has been where mobs may spawn, `getInhabitedTime`.
@@ -17841,6 +18146,9 @@ impl Level {
                 self.marked_unsaved(k)
             }
             self.lit.insert(k)
+            if self.unsaved.contains(k) {
+                self.queue_settled(k)
+            }
             self.sync_loaded(k)
             self.spawn_maybe(k)
             self.came_loaded(k)
