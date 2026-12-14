@@ -3791,8 +3791,9 @@ fn status_of(port: u16) -> String? {
 // and two hot restarts in between leave the next server the console channel the stop goes on.
 // With `older`, a build from before the channel, the server restarts into it and back before
 // that hang. Then a supervisor started anew, with no restart before the hang, the same; again
-// with no one in play, which the hang guard watches only once a stop is typed; and a
-// last start stops cleanly.
+// with no one in play, which the hang guard watches only once a stop is typed; and on a last
+// start, a stop typed during a hot restart whose new process fails after `go` is run by the
+// server that takes back.
 fn stop_hang_server(program: String, discovery: String, dir: String, older: String?) {
     let world = path.join(dir, "world-stop-hang")
     prepare(world.copy(), Props { port: crash_port() })
@@ -3863,15 +3864,29 @@ fn stop_hang_server(program: String, discovery: String, dir: String, older: Stri
     e.expect("Done (")
     stop_in_hang(mut e, world.copy(), "with no players in play")
 
-    // And a last start stops cleanly.
-    var c = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    // And a last start: a `stop` typed during a hot restart's save goes to the new process, which
+    // panics after `go`, so the server that takes back runs it and ends with status 0.
+    var c = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_hot_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
     c.expect("Done (")
+    once(world.copy(), String("slow-save=3000\ndie=go:panic"))
+    let at = c.lines.len()
+    c.enter(String("restart"))
+    c.expect_since(at, "Restarting into")
     c.enter(String("stop"))
-    let ended = c.server.wait()
-    if not ended.status.success() {
-        die("hot_restart: the supervisor ended with {ended.status} after `stop`, the start after the hangs")
+    c.expect_since(at, "RESTART FAILED after the new process took over")
+    let ended = c.server.wait_timeout(WAIT_MS) ?? c.abort("the server that took back after a failed restart didn't run the `stop` typed during its save")
+    if not ended.success() {
+        c.abort("the supervisor ended with {ended} after `stop` was typed during a restart that failed after go")
     }
-    println("stop during a hang: the next start loaded the world and `stop` ended it with status 0")
+    println("stop during a hang: the next start loaded the world, and a `stop` typed during a restart that failed after go was run by the server that took back, ending with status 0")
+}
+
+// `start_crash_server`'s server with the hot restart check's directives on too.
+fn start_crash_hot_server(program: String, world: String, discovery: String) -> Child {
+    return match Command.new(program.copy()).args(["-Dminecraft.api.discovery.host={discovery}", "--crash-test", "files", "--hot-test", "files"]).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+        ok(c) => c,
+        err(e) => die("hot_restart: starting the crash guard's server: {e}"),
+    }
 }
 
 // Hangs the server `k` watches, with a player in play, types `stop` once it hangs, and checks the
