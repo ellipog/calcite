@@ -59,9 +59,13 @@ test('WASM Sandboxed shows only for systems with no native build beside it', () 
 	assert.ok(!matches(project, { trust: 'WASM Sandboxed' }, none), 'a WASM build no server loads');
 	assert.ok(matches(project, { trust: 'Trusted Native', target: 'macos-x64' }, none));
 	assert.ok(!matches(project, { trust: 'WASM Sandboxed', target: 'linux-x64' }, none));
+	assert.ok(!matches(project, { target: 'plugin.wasm' }, none), 'the WASM filter, with a native build on every platform');
+	assert.ok(!matches(project, { trust: 'WASM Sandboxed', target: 'plugin.wasm' }, none));
 	const mixed = { ...project, releases: [{ ...latest, entry: both }] };
 	assert.ok(matches(mixed, { trust: 'WASM Sandboxed', target: 'windows-x64' }, none));
 	assert.ok(!matches(mixed, { trust: 'WASM Sandboxed', target: 'linux-x64' }, none));
+	assert.ok(matches(mixed, { trust: 'WASM Sandboxed', target: 'plugin.wasm' }, none));
+	assert.ok(!matches({ ...project, releases: [{ ...latest, entry: entry('a', '1.0.0', { 'linux-x64': 'Safe Native Calx' }) }] }, { target: 'plugin.wasm' }, none));
 });
 
 test('withdrawn releases leave the catalogue, the rest stay newest first', () => {
