@@ -1,0 +1,273 @@
+module test.directory_blobs
+
+// The plugin directory's blob backends (CAL-1928): blobs named only by their SHA-256, the local
+// disk backend, and the size-bounded cache in front of an origin. Every read is checked against
+// the digest; a mismatch is never served and never cached; nothing replaces a stored blob; a
+// write that stops partway leaves nothing under a blob's name; and eviction only drops copies
+// the origin still holds. The remote backend and the store over it are in directory_remote_blobs.
+
+import directory.blob_cache.{CachedBlobs}
+import directory.blobs.{BlobBackend, BlobError, DiskBlobs, blob_path, canonical_digest, write_whole}
+import std.bytes.{hex}
+import std.fs.{exists, kind, Kind, list, make_dir, make_dir_all, make_link, read, remove_dir_all, remove_file, temp_dir, write}
+import std.hash.{sha256}
+import std.sqlite.{Database, Value}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn sha_of(bytes: List<u8>) -> String {
+    return hex(sha256(bytes))
+}
+
+fn blob(n: usize, seed: u8) -> List<u8> {
+    var out = List<u8>()
+    for i in 0..n {
+        out.push(u8.wrap(usize(seed) * 31 + i * 7))
+    }
+    return out
+}
+
+// What a read gives, as text a check can compare.
+fn got<B: BlobBackend>(b: B, d: String, limit: u64) -> String {
+    return match b.get(d, limit) {
+        ok(some(bytes)) => "bytes {sha_of(bytes)}",
+        ok(none) => String("none"),
+        err(e) => "error {e.describe()}",
+    }
+}
+
+fn took<B: BlobBackend>(b: B, d: String, from: String) -> String {
+    return match b.take(d, from) {
+        ok => String("ok"),
+        err(e) => "error {e.describe()}",
+    }
+}
+
+fn bytes_of(bytes: List<u8>) -> String {
+    return "bytes {sha_of(bytes)}"
+}
+
+fn mismatch() -> String {
+    return "error {BlobError.Mismatch.describe()}"
+}
+
+fn too_large() -> String {
+    return "error {BlobError.TooLarge.describe()}"
+}
+
+fn names() {
+    let d = sha_of([1, 2, 3])
+    check(blob_path(d) == some("blobs/{d}.calcite"), "canonical name")
+    check(canonical_digest(d) and not canonical_digest(d.to_upper_root()), "lowercase only")
+    for bad in [d.to_upper_root(), d[1..].copy(), "{d}0", "../blobs/{d[9..]}", String("z").repeat(64), String()] {
+        check(blob_path(bad) == none, "not a blob name: {bad}")
+    }
+}
+
+// Places `bytes` in a file of its own under `dir`, for a backend to take.
+fn source(dir: String, name: String, bytes: List<u8>) -> String {
+    let path = "{dir}/{name}"
+    write(path.copy(), bytes.copy())!
+    return path
+}
+
+fn disk_backend() {
+    let dir = temp_dir()!
+    let disk = DiskBlobs.open(dir.copy())!
+    let a = blob(300, 1)
+    let d = sha_of(a)
+    let stored = "{dir}/blobs/{d}.calcite"
+    check(got(disk, d, 1000) == "none", "nothing stored yet")
+    check(got(disk, "../{d}", 1000) == "error {BlobError.BadDigest.describe()}", "only blob names")
+
+    let wrong = source(dir, "wrong.part", blob(300, 2))
+    check(took(disk, d, wrong.copy()) == mismatch() and exists(wrong) and not exists(stored.copy()), "take only the named bytes")
+    check(took(disk, d.to_upper_root(), wrong) == "error {BlobError.BadDigest.describe()}", "take only by blob name")
+
+    let first = source(dir, "a.part", a)
+    check(took(disk, d, first.copy()) == "ok" and not exists(first) and read(stored.copy())! == a, "take moves it in")
+    check(got(disk, d, 300) == bytes_of(a), "read back")
+    check(got(disk, d, 299) == too_large(), "limit")
+    let again = source(dir, "again.part", a)
+    check(took(disk, d, again.copy()) == "ok" and not exists(again), "the same bytes again count as stored")
+
+    // Other bytes under the blob's name are never served and never replaced.
+    let other = blob(300, 3)
+    write(stored.copy(), other.copy())!
+    check(got(disk, d, 1000) == mismatch(), "tampered blob")
+    let retry = source(dir, "retry.part", a)
+    check(took(disk, d, retry.copy()) == mismatch() and exists(retry) and read(stored.copy())! == other, "never replace a stored blob")
+    write(stored.copy(), a[..299].copy())!
+    check(got(disk, d, 1000) == mismatch(), "cut-off blob")
+    remove_file(stored.copy())!
+    make_dir(stored.copy())!
+    check(got(disk, d, 1000) == mismatch(), "a folder under the blob's name")
+    remove_dir_all(stored.copy())!
+    if let ok = make_link("{dir}/a.part", stored.copy()) {
+        check(got(disk, d, 1000) == mismatch(), "a link under the blob's name")
+        remove_file(stored.copy())!
+    }
+    check(got(disk, d, 1000) == "none", "gone")
+    remove_dir_all(dir)!
+}
+
+fn whole_writes() {
+    let dir = temp_dir()!
+    let dest = "{dir}/target"
+    let temp = "{dir}/target.part"
+    write(temp.copy(), [9, 9])!
+    write_whole(temp.copy(), dest.copy(), [1, 2, 3])!
+    check(read(dest.copy())! == [1u8, 2, 3] and not exists(temp.copy()), "replaces a stale temporary file, then moves it in")
+    write_whole(temp.copy(), dest.copy(), [4, 5])!
+    check(read(dest.copy())! == [4u8, 5], "replaces the file whole")
+    // A rename that can't happen leaves the old target and no temporary file.
+    let folder = "{dir}/folder"
+    make_dir_all("{folder}/inside")!
+    if let ok = write_whole(temp.copy(), folder.copy(), [6]) {
+        panic("moved over a folder")
+    }
+    check(not exists(temp) and kind(folder)! == some(Kind.Dir), "a failed move leaves nothing behind")
+    remove_dir_all(dir)!
+}
+
+// The cache's entry for `d`, on disk.
+fn entry(cache_dir: String, d: String) -> String {
+    return "{cache_dir}/blobs/{d}.calcite"
+}
+
+fn cache() {
+    let dir = temp_dir()!
+    let origin_dir = "{dir}/origin"
+    let origin = DiskBlobs.open(origin_dir.copy())!
+    let a = blob(100, 1)
+    let b = blob(100, 2)
+    let c = blob(100, 3)
+    let big = blob(300, 4)
+    for (i, bytes) in [a.copy(), b.copy(), c.copy(), big.copy()].enumerate() {
+        check(took(origin, sha_of(bytes), source(dir, "{i}.part", bytes)) == "ok", "origin holds {i}")
+    }
+    let (da, db, dc, dbig) = (sha_of(a), sha_of(b), sha_of(c), sha_of(big))
+    let held = "{origin_dir}/blobs"
+
+    // The cache never takes a folder that holds anything it didn't make.
+    if let ok(wrong) = CachedBlobs.open(origin_dir.copy(), 250, DiskBlobs.open(origin_dir.copy())!) {
+        wrong.close()!
+        panic("a cache over the origin's own blobs")
+    }
+    let cache_dir = "{dir}/cache"
+    let cached = CachedBlobs.open(cache_dir.copy(), 250, origin)!
+    if let ok(second) = CachedBlobs.open(cache_dir.copy(), 250, DiskBlobs.open(origin_dir.copy())!) {
+        second.close()!
+        panic("two processes in one cache")
+    }
+
+    check(got(cached, da, 1000) == bytes_of(a) and cached.holds(da)!, "a miss fills")
+    check(got(cached, db, 1000) == bytes_of(b) and cached.usage()!.bytes == 200, "two entries")
+    // A hit comes from the cache, checked there, without asking the origin.
+    write("{held}/{da}.calcite", c.copy())!
+    check(got(cached, da, 1000) == bytes_of(a), "hit")
+    write("{held}/{da}.calcite", a.copy())!
+    check(got(cached, da, 99) == too_large() and cached.holds(da)!, "a hit over the limit keeps the entry")
+
+    // b was used least recently, so it goes to make room for c.
+    check(got(cached, dc, 1000) == bytes_of(c), "fill past the bound")
+    check(not cached.holds(db)! and cached.holds(da)! and cached.holds(dc)!, "least recently used evicted")
+    check(not exists(entry(cache_dir, db)) and cached.usage()!.bytes == 200, "within the bound")
+    check(exists("{held}/{db}.calcite") and got(cached, db, 1000) == bytes_of(b), "the origin keeps what's evicted")
+    check(not cached.holds(da)! and cached.holds(dc)! and cached.holds(db)!, "then a goes")
+
+    check(got(cached, dbig, 1000) == bytes_of(big) and not cached.holds(dbig)! and not exists(entry(cache_dir, dbig)), "over the bound is served, not cached")
+
+    // Bytes from the origin that don't match are never served or cached.
+    write("{held}/{da}.calcite", b.copy())!
+    check(got(cached, da, 1000) == mismatch() and not cached.holds(da)! and not exists(entry(cache_dir, da)), "origin mismatch")
+    write("{held}/{da}.calcite", blob(1000, 1))!
+    check(got(cached, da, 500) == too_large() and not cached.holds(da)!, "origin over the limit")
+    write("{held}/{da}.calcite", a.copy())!
+    check(list("{cache_dir}/incoming")!.is_empty(), "nothing left from failed fills")
+
+    // A damaged entry is dropped and read again from the origin.
+    write(entry(cache_dir, dc), b.copy())!
+    check(got(cached, dc, 1000) == bytes_of(c) and read(entry(cache_dir, dc))! == c, "damaged entry refetched")
+    write(entry(cache_dir, dc), [1, 2, 3])!
+    write("{held}/{dc}.calcite", b.copy())!
+    check(got(cached, dc, 1000) == mismatch() and not cached.holds(dc)! and not exists(entry(cache_dir, dc)), "both damaged fail closed")
+    write("{held}/{dc}.calcite", c.copy())!
+    remove_file(entry(cache_dir, db))!
+    check(got(cached, db, 1000) == bytes_of(b) and exists(entry(cache_dir, db)), "missing entry refetched")
+    check(got(cached, "../{db}", 1000) == "error {BlobError.BadDigest.describe()}", "only blob names")
+
+    // A fill whose file can't be moved into place leaves no entry and nothing in incoming, and
+    // the checked bytes are still served.
+    make_dir_all("{entry(cache_dir, dc)}/inside")!
+    check(got(cached, dc, 1000) == bytes_of(c) and not cached.holds(dc)!, "failed fill")
+    check(list("{cache_dir}/incoming")!.is_empty(), "failed fill leaves nothing")
+    remove_dir_all(entry(cache_dir, dc))!
+
+    // Writes go to the origin, not the cache.
+    let d = blob(50, 5)
+    check(took(cached, sha_of(d), source(dir, "d.part", d)) == "ok" and exists("{held}/{sha_of(d)}.calcite") and not cached.holds(sha_of(d))!, "take writes through")
+    check(got(cached, dc, 1000) == bytes_of(c), "c again")
+    cached.close()!
+
+    // After a stop partway: a half-written fill, an entry whose file never landed, one whose
+    // file has the wrong length, and files whose entries a power cut lost.
+    write("{cache_dir}/incoming/{da}.0011223344556677.part", a[..40].copy())!
+    let index = Database.open("{cache_dir}/cache.sqlite")!
+    _ = index.execute("INSERT INTO entries(sha256,size,used) VALUES(?,100,99)", [Value.Text(da.copy())])!
+    write(entry(cache_dir, db), b[..60].copy())!
+    index.close()!
+    write(entry(cache_dir, sha_of(d)), d.copy())!
+    write("{cache_dir}/blobs/stray", d.copy())!
+    let reopened = CachedBlobs.open(cache_dir.copy(), 250, DiskBlobs.open(origin_dir.copy())!)!
+    check(list("{cache_dir}/incoming")!.is_empty(), "half-written fill cleared")
+    check(not reopened.holds(da)! and not reopened.holds(db)! and not exists(entry(cache_dir, db)), "entries without their whole file dropped")
+    check(not exists(entry(cache_dir, sha_of(d))) and not exists("{cache_dir}/blobs/stray"), "files without an entry removed")
+    check(reopened.holds(dc)! and reopened.usage()!.bytes == 100, "whole entries kept")
+    check(got(reopened, da, 1000) == bytes_of(a) and got(reopened, db, 1000) == bytes_of(b), "refill after restart")
+    reopened.close()!
+
+    // A lower bound evicts down to it, least recently used first.
+    let smaller = CachedBlobs.open(cache_dir.copy(), 150, DiskBlobs.open(origin_dir.copy())!)!
+    check(smaller.usage()!.bytes == 100 and smaller.holds(db)! and not smaller.holds(dc)!, "bound lowered")
+    smaller.close()!
+
+    // The cache checks the origin's bytes itself, whatever the origin checked.
+    let liar_dir = "{dir}/liar"
+    let liar = CachedBlobs.open(liar_dir.copy(), 1000, Liar { seed: 9 })!
+    check(got(liar, da, 1000) == mismatch() and not liar.holds(da)! and not exists(entry(liar_dir, da)), "unchecked origin")
+    liar.close()!
+    remove_dir_all(dir)!
+}
+
+// An origin that gives other bytes than the ones asked for, unchecked.
+struct Liar {
+    seed: u8
+}
+
+impl BlobBackend for Liar {
+    fn get(self, digest: String, limit: u64) -> List<u8>? ! BlobError {
+        if digest.is_empty() or limit == 0 {
+            return none
+        }
+        return some(blob(10, self.seed))
+    }
+
+    fn take(self, digest: String, from: String) ! BlobError {
+        if digest.is_empty() or from.is_empty() {
+            fail BlobError.BadDigest
+        }
+    }
+}
+
+pub fn main() {
+    names()
+    disk_backend()
+    whole_writes()
+    cache()
+    println("ok")
+}
