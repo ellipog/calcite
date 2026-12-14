@@ -4,7 +4,7 @@ module test.plugin_directory_inspect
 // bytes, refusing modules the reader can't account for, and checking an upload's builds,
 // capabilities and imports without loading anything.
 
-import plugin.directory_inspect.{Inspection, NativeHead, SAFE_NATIVE_CALX, TRUSTED_NATIVE, WASM_SANDBOXED, inspect_upload, native_badge, target_entry}
+import plugin.directory_inspect.{Inspection, NativeHead, SAFE_NATIVE_CALX, TRUSTED_NATIVE, WASM_SANDBOXED, inspect_upload, native_badge, native_head, target_entry}
 import plugin.wasm_imports.{IMPORTS_MAX, KIND_FUNCTION, KIND_GLOBAL, KIND_MEMORY, KIND_TABLE, KIND_TAG, NAME_MAX, WasmImport, wasm_imports}
 import std.bytes.{hex}
 import std.hash.{sha256}
@@ -307,15 +307,17 @@ fn uploads() {
     check(garbage.problems == [String("plugin.wasm: not a WebAssembly module")].to_list(), "unreadable module: {garbage.problems}")
 
     let natives = inspected(bundle(toml(""), [
-        (String("native/linux-x64.so"), String("elf").to_bytes()),
-        (String("native/windows-arm64.dll"), String("pe").to_bytes()),
+        (String("native/linux-x64.so"), library([head(1, 0, 1)].to_list())),
+        (String("native/windows-arm64.dll"), library([head(1, 1, 1)].to_list())),
         (String("native/macos-arm64.dylib"), String("macho").to_bytes()),
-        (String("native/freebsd-x64.so"), String("elf").to_bytes()),
+        (String("native/macos-x64.dylib"), library([head(1, 0, 1), head(1, 0, 1)].to_list())),
+        (String("native/freebsd-x64.so"), library([head(1, 0, 1)].to_list())),
         (String("native/linux-arm64.dll"), String("pe").to_bytes()),
     ].to_list()))
-    check(natives.targets.len() == 3, "three listed native builds: {natives.targets.len()}")
+    check(natives.targets.len() == 4, "four listed native builds: {natives.targets.len()}")
     for t in natives.targets {
-        check(t.badge == TRUSTED_NATIVE, "{t.key} is Trusted Native until its file can be read")
+        let want = if t.key == "linux-x64" { SAFE_NATIVE_CALX } else { TRUSTED_NATIVE }
+        check(t.badge == want, "{t.key} is {want}, not {t.badge}")
         check(target_entry(t.key.copy()) == some(t.entry.copy()), "{t.key} at {t.entry}")
     }
     check(natives.problems.len() == 2 and has(natives.problems, "native/freebsd-x64.so") and has(natives.problems, "native/linux-arm64.dll"), "unlisted native builds: {natives.problems}")
@@ -329,6 +331,75 @@ fn uploads() {
     no_manifest.add(String("plugin.wasm"), wasm_module(List<List<u8>>()))
     check(upload_fails(no_manifest.finish()), "no plugin.toml")
     check(upload_fails(bundle(String("id = \"sample\""), List<(String, List<u8>)>())), "plugin.toml without a version")
+}
+
+// The descriptor head's magic, made from bytes that aren't it (each xor 0x5a) as std.plugin.file
+// makes it, so this test's own binary doesn't hold it.
+fn magic() -> List<u8> {
+    let masked: List<u8> = [0xd3, 0x19, 0x1b, 0x16, 0x02, 0x77, 0x0a, 0x16, 0x0f, 0x1d, 0x13, 0x14, 0x57, 0x50, 0x40, 0x50]
+    var out = List<u8>()
+    for b in masked {
+        out.push(b ^ 0x5a)
+    }
+    return out
+}
+
+fn le32(n: u32, out: mut List<u8>) {
+    out.push(u8.wrap(n))
+    out.push(u8.wrap(n >> 8))
+    out.push(u8.wrap(n >> 16))
+    out.push(u8.wrap(n >> 24))
+}
+
+// A 32-byte descriptor head as `calx build --plugin` writes it.
+fn head(layout: u32, trusted_required: u8, fuel: u8) -> List<u8> {
+    var out = magic()
+    le32(layout, mut out)
+    le32(1, mut out)
+    le32(64, mut out)
+    out.push(trusted_required)
+    out.push(fuel)
+    out.push(0)
+    out.push(0)
+    return out
+}
+
+// A native library's bytes: some code, `parts`, then more code.
+fn library(parts: List<List<u8>>) -> List<u8> {
+    var out = String("elf code").to_bytes()
+    for p in parts {
+        out.extend(p.copy())
+    }
+    out.extend(String("more code").to_bytes())
+    return out
+}
+
+fn said(h: NativeHead) -> String {
+    return match h {
+        NativeHead.Claims(trusted_required, fuel) => "trusted_required {trusted_required}, fuel {fuel}",
+        NativeHead.Unknown => String("unknown"),
+    }
+}
+
+fn heads() {
+    check(said(native_head(library([head(1, 0, 1)].to_list()))) == "trusted_required false, fuel true", "safe head")
+    check(said(native_head(library([head(1, 1, 1)].to_list()))) == "trusted_required true, fuel true", "needs trust")
+    check(said(native_head(library([head(1, 0, 0)].to_list()))) == "trusted_required false, fuel false", "no fuel")
+    check(said(native_head(head(1, 0, 1))) == "trusted_required false, fuel true", "head alone")
+
+    check(said(native_head(library(List<List<u8>>()))) == "unknown", "no head")
+    check(said(native_head(library([head(1, 0, 1), head(1, 0, 1)].to_list()))) == "unknown", "two heads")
+    check(said(native_head(library([head(1, 1, 1), head(1, 0, 1)].to_list()))) == "unknown", "a second head can't pick the claim")
+    check(said(native_head(library([head(1, 2, 1)].to_list()))) == "unknown", "trusted_required not 0 or 1")
+    check(said(native_head(library([head(1, 0, 7)].to_list()))) == "unknown", "fuel not 0 or 1")
+    check(said(native_head(library([head(2, 0, 1)].to_list()))) == "unknown", "a newer layout")
+    var cut = String("elf code").to_bytes()
+    cut.extend(magic())
+    le32(1, mut cut)
+    le32(1, mut cut)
+    check(said(native_head(cut)) == "unknown", "head cut short at the end of the file")
+    check(said(native_head(magic())) == "unknown", "magic alone")
+    check(said(native_head(List<u8>())) == "unknown", "empty file")
 }
 
 fn badges() {
@@ -346,6 +417,7 @@ fn badges() {
 pub fn main() {
     reader()
     uploads()
+    heads()
     badges()
     println("ok")
 }
