@@ -1,7 +1,7 @@
 /// What the clock decided of plugins' calls on the tick budget replays as recorded (CAL-1737):
 /// calls over their budget, calls skipped because it was spent, a permission provider with no
-/// time left to be asked, the fault window, and WASM calls the clock stopped, native and WASM,
-/// on a machine of any speed. A recording with no plugin keeps no such record, and one made
+/// time left to be asked, the fault window, and WASM calls the clock stopped, `mob_ai` ones too,
+/// native and WASM, on a machine of any speed. A recording with no plugin keeps no such record, and one made
 /// before there was one replays its calls on its own clock, as it did.
 module test.plugin_clock_replay
 
@@ -10,7 +10,7 @@ import plugin.abi_v1.{AbiHandle, CALL_KIND_TASK, HANDLE_PLAYER, HANDLE_WORLD, Lo
 import plugin.bundle.{native_ext}
 import plugin.capabilities.{MOST_TICK_BUDGET_MS}
 import plugin.clocks.{Decision, encode}
-import plugin.host.{PermissionSubject}
+import plugin.host.{MobCall, MobView, PermissionSubject}
 import plugin.isolation.{Budget, CLOCK_FUEL, CLOCK_NONE, Clocked, FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
@@ -30,9 +30,10 @@ import std.process.{Command, current_exe, which}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, stopped}
 import test.support.plugin_fixture.{fixture_runtimes}
 
-// Two tasks a tick for each player who joins: `slow`, which on its stall ticks asks the host the
-// tick 400000 times, logging every 20000th, for milliseconds by the clock but little fuel, then
-// logs its tick; and `after`, which logs its tick, and is skipped where `slow` spent the tick.
+// Two tasks a tick for each player who joins: `slow`, which on its stall ticks spins `ROUNDS`
+// times, logging every twentieth of the way, then logs its tick; and `after`, which logs its
+// tick, and is skipped where `slow` spent the tick. Natively each round asks the host the tick,
+// for milliseconds by the clock but little fuel; on WASM none does, for much fuel in little time.
 const CLOCKS: str = #"
 import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
 import calcite.attrs.{on, plugin, task}
@@ -40,6 +41,9 @@ import calcite.kit.{Event, TaskOn, schedule}
 
 const EVERY: i64 = @EVERY@
 const STALL_AT: i64 = @STALL_AT@
+const ROUNDS: i64 = @ROUNDS@
+const NOTE: i64 = @NOTE@
+const WASM: bool = @WASM@
 
 @plugin(id: "clocks")
 pub struct Clocks {
@@ -59,10 +63,18 @@ pub fn start(ctx: RegionCtx, e: Event) ! AbiError {
 pub fn slow(ctx: RegionCtx, _captures: List<u8>) ! AbiError {
     let tick = try ctx.server_tick()
     if tick % EVERY == STALL_AT {
-        for i in 0..400000 {
-            _ = try ctx.server_tick()
-            if i % 20000 == 0 { try ctx.log(LOG_LEVEL_INFO, "slow {tick} at {i}") }
+        var x = u64.wrap(tick) + 1
+        for i in 0..ROUNDS {
+            if WASM {
+                x ^= x << 13
+                x ^= x >> 7
+                x ^= x << 17
+            } else {
+                _ = try ctx.server_tick()
+            }
+            if i % NOTE == 0 { try ctx.log(LOG_LEVEL_INFO, "slow {tick} at {i}") }
         }
+        if x == 0 { try ctx.log(LOG_LEVEL_INFO, "slow {tick} never") }
     }
     try ctx.log(LOG_LEVEL_INFO, "slow {tick}")
 }
@@ -115,14 +127,16 @@ pub fn quick(ctx: RegionCtx, captures: List<u8>) ! AbiError {
 "#
 
 // The permission provider: grants both of the asker's nodes, and leaves every other to its
-// default. On its stall ticks, its vote on the first asks the host the tick 400000 times first,
-// logging every 20000th.
+// default. On its stall ticks, its vote on the first spins as `slow` does first.
 const KEEPER: str = #"
 import calcite.{LOG_LEVEL_INFO, RegionCtx}
 import calcite.attrs.{override, plugin}
 
 const EVERY: i64 = @EVERY@
 const STALL_AT: i64 = @STALL_AT@
+const ROUNDS: i64 = @ROUNDS@
+const NOTE: i64 = @NOTE@
+const WASM: bool = @WASM@
 
 @plugin(id: "keeper")
 pub struct Keeper {
@@ -138,10 +152,18 @@ pub fn vote(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
             err(_) => -1,
         }
         if tick % EVERY == STALL_AT {
-            for i in 0..400000 {
-                _ = ctx.server_tick()!
-                if i % 20000 == 0 { ctx.log(LOG_LEVEL_INFO, "vote {tick} at {i}")! }
+            var x = u64.wrap(tick) + 1
+            for i in 0..ROUNDS {
+                if WASM {
+                    x ^= x << 13
+                    x ^= x >> 7
+                    x ^= x << 17
+                } else {
+                    _ = ctx.server_tick()!
+                }
+                if i % NOTE == 0 { ctx.log(LOG_LEVEL_INFO, "vote {tick} at {i}")! }
             }
+            if x == 0 { return [2] }
         }
         return [1]
     }
@@ -223,8 +245,27 @@ const VOTE_AT: i64 = 7
 // The input log's record of what the clock decided of plugins' calls.
 const PLUGIN_CLOCKS: u8 = 60
 
-fn source(code: str, every: i64, at: i64) -> String {
-    return String(code).replace("@EVERY@", "{every}").replace("@STALL_AT@", "{at}")
+// How many times a stall spins: natively some 20 ms by the clock, over the tight scenes' 5 ms, but
+// well within their fuel; on WASM 3.5 to 6 billion fuel, over the 2 billion of the tight scenes'
+// second, which runs out in a tenth of it, and within the 40 billion of the easy scenes' 20, so
+// fuel, not the machine, says where it stops.
+fn rounds(wasm: bool) -> i64 {
+    return if wasm { 60000000 } else { 400000 }
+}
+
+// The tick budget of the scenes whose stalls go over it. On WASM a call the clock stops breaks its
+// instance, and every call after it fails, so the budget is a second: no call but a stall comes
+// near it, however slow or busy the machine, and none is stopped before its stall.
+fn tight_ms(wasm: String?) -> i32 {
+    return if wasm == none { 5 } else { 1000 }
+}
+
+// The tick budget of the scenes where nothing goes over it.
+const EASY_MS: i32 = 20000
+
+fn source(code: str, every: i64, at: i64, wasm: bool) -> String {
+    let spins = rounds(wasm)
+    return String(code).replace("@EVERY@", "{every}").replace("@STALL_AT@", "{at}").replace("@ROUNDS@", "{spins}").replace("@NOTE@", "{spins / 20}").replace("@WASM@", "{wasm}")
 }
 
 // Builds `code` as the plugin `id` with `capabilities` into `dest`, from a folder of its own in
@@ -252,10 +293,10 @@ fn build(dir: String, dest: String, id: str, code: String, capabilities: str, wa
 // its prober.
 fn build_all(dir: String, fixtures: String, wasm: bool) {
     let pair = join(fixtures.copy(), "pair")
-    build(join(dir.copy(), "pair"), pair.copy(), "clocks", source(CLOCKS, EVERY, SLOW_AT), "\"events\"", wasm)
+    build(join(dir.copy(), "pair"), pair.copy(), "clocks", source(CLOCKS, EVERY, SLOW_AT, wasm), "\"events\"", wasm)
     build(join(dir.copy(), "pair"), pair.copy(), "asker", String(ASKER), "\"events\"", wasm)
-    build(join(dir.copy(), "pair"), pair, "keeper", source(KEEPER, EVERY, VOTE_AT), "\"providers\"", wasm)
-    build(join(dir.copy(), "steady"), join(fixtures.copy(), "steady"), "clocks", source(CLOCKS, 1, 0), "\"events\"", wasm)
+    build(join(dir.copy(), "pair"), pair, "keeper", source(KEEPER, EVERY, VOTE_AT, wasm), "\"providers\"", wasm)
+    build(join(dir.copy(), "steady"), join(fixtures.copy(), "steady"), "clocks", source(CLOCKS, 1, 0, wasm), "\"events\"", wasm)
     let spin = join(fixtures, "spin")
     build(join(dir.copy(), "spin"), spin.copy(), "spinner", String(SPINNER), "\"providers\"", wasm)
     build(join(dir, "spin"), spin, "prober", String(PROBER), "", wasm)
@@ -398,26 +439,28 @@ fn stalls(scene: Scene, prefix: str) -> List<i64> {
     return out
 }
 
-// A recording with a 5 ms tick budget, where `slow`'s stalls go over it, or, on WASM, are
-// stopped, the `after` that follows each is skipped, and the keeper's stalling vote leaves it no
-// time to be asked the second node, replays the same with 5 seconds a tick to spare; and one with
-// 5 seconds a tick, where nothing faults, replays the same where the budget is 5 ms.
+// A recording on the tight budget, where `slow`'s stalls go over it, or, on WASM, are stopped,
+// the `after` that follows each doesn't run, and the keeper's stalling vote leaves it no time, or
+// on WASM no working instance, to be asked the second node, replays the same with 20 seconds a
+// tick to spare; and one with 20 seconds a tick, where nothing faults, replays the same on the
+// tight budget.
 fn recorded_tight(v: Vanilla, run: String, fixtures: String, wasm: String?) -> Scene {
-    let tight = recorded(v, run.copy(), fixtures.copy(), "tight", wasm, Plan {})
+    let tight = recorded(v, run.copy(), fixtures.copy(), "tight", wasm, Plan { tick_ms: tight_ms(wasm) })
     let stopped_kind = if wasm == none { "over_budget" } else { "out_of_fuel" }
     assert(tight.faults.contains("clocks task {stopped_kind} false"), "slow's stall didn't fault: {tight.faults}")
     assert(tight.faults.contains("keeper permissions.check {stopped_kind} false"), "the keeper's stall didn't fault: {tight.faults}")
     let slows = stalls(tight, "clocks: slow")
     assert(not slows.is_empty(), "slow never stalled: {tight.logs}")
     for t in slows {
-        assert(not tight.logs.contains("clocks: after {t}"), "after ran on tick {t}, when slow had spent its budget")
+        assert(not tight.logs.contains("clocks: after {t}"), "after ran on tick {t}, after slow's stall")
         // A WASM call the clock stopped doesn't finish.
         assert(tight.logs.contains("clocks: slow {t}") == (wasm == none), "slow's stall on tick {t} on WASM {wasm != none}: {tight.logs}")
     }
     let votes = stalls(tight, "keeper: vote")
     assert(not votes.is_empty(), "the keeper never stalled: {tight.logs}")
     for t in votes {
-        // The first vote faulted, and the keeper had no time left to be asked the second.
+        // The first vote faulted, and the keeper had no time left, or on WASM no working
+        // instance, to be asked the second.
         assert(tight.logs.contains("asker: quick {t} false false"), "the asker on tick {t}: {tight.logs}")
     }
     let (kept, _) = records(tight.log.copy(), PLUGIN_CLOCKS)
@@ -427,16 +470,16 @@ fn recorded_tight(v: Vanilla, run: String, fixtures: String, wasm: String?) -> S
 
 fn tight_and_easy(v: Vanilla, run: String, fixtures: String, wasm: String?) -> Scene {
     let tight = recorded_tight(v, run.copy(), fixtures.copy(), wasm)
-    let loose = replayed(v, run.copy(), fixtures.copy(), "tight-back", wasm, Plan { tick_ms: 5000 }, tight.log.copy())
+    let loose = replayed(v, run.copy(), fixtures.copy(), "tight-back", wasm, Plan { tick_ms: EASY_MS }, tight.log.copy())
     same_scene(tight, loose, "replayed with time to spare")
 
-    let easy = recorded(v, run.copy(), fixtures.copy(), "easy", wasm, Plan { tick_ms: 5000 })
-    assert(easy.faults.is_empty(), "faults with 5 seconds a tick: {easy.faults}")
+    let easy = recorded(v, run.copy(), fixtures.copy(), "easy", wasm, Plan { tick_ms: EASY_MS })
+    assert(easy.faults.is_empty(), "faults with 20 seconds a tick: {easy.faults}")
     assert(not stalls(easy, "clocks: slow").is_empty() and not stalls(easy, "keeper: vote").is_empty(), "nothing stalled: {easy.logs}")
     for line in easy.logs {
-        if line.starts_with("asker: quick ") { assert(line.ends_with(" true true"), "with 5 seconds a tick, {line}") }
+        if line.starts_with("asker: quick ") { assert(line.ends_with(" true true"), "with 20 seconds a tick, {line}") }
     }
-    let hurried = replayed(v, run, fixtures, "easy-back", wasm, Plan {}, easy.log.copy())
+    let hurried = replayed(v, run, fixtures, "easy-back", wasm, Plan { tick_ms: tight_ms(wasm) }, easy.log.copy())
     same_scene(easy, hurried, "replayed in a hurry")
     return easy
 }
@@ -446,7 +489,7 @@ fn tight_and_easy(v: Vanilla, run: String, fixtures: String, wasm: String?) -> S
 // as every replay's are; and a server with no plugins keeps no such record.
 fn old_logs(v: Vanilla, run: String, fixtures: String, wasm: String?, easy: Scene) {
     let (_, old) = records(easy.log.copy(), PLUGIN_CLOCKS)
-    let again = replayed(v, run.copy(), fixtures.copy(), "old", wasm, Plan { tick_ms: 5000 }, old)
+    let again = replayed(v, run.copy(), fixtures.copy(), "old", wasm, Plan { tick_ms: EASY_MS }, old)
     same_scene(easy, again, "an old recording")
     if wasm != none { return }
     let plain = recorded(v, run, fixtures, "plain", none, Plan {}, false)
@@ -458,7 +501,7 @@ fn old_logs(v: Vanilla, run: String, fixtures: String, wasm: String?, easy: Scen
 // so no two of its faults are within a second: at 3 faults a second it's never disabled, by the
 // recording's clock or the replay's, however fast either ran.
 fn fault_window(v: Vanilla, run: String, fixtures: String) {
-    let plan = Plan { set: "steady", fault_limit: 3, window: 1, gap: 2000000000 }
+    let plan = Plan { set: "steady", tick_ms: tight_ms(none), fault_limit: 3, window: 1, gap: 2000000000 }
     let steady = recorded(v, run.copy(), fixtures.copy(), "steady", none, plan)
     var over: usize = 0
     for f in steady.faults {
@@ -514,12 +557,13 @@ fn forced_wasm_calls_end_by_fuel(run: String, fixtures: String, wasm: String) {
     assert(f.kind == FaultKind.OutOfFuel and by_fuel(f.report), "the stopped task: {f.kind.name()} after {f.micros} us, {f.report}")
     assert(stopped_task.clocks_unmatched() == (0u64, 0usize), "the stopped task's tape")
 
-    // 3 billion fuel would take over a thousand times as long.
+    // 3 billion fuel, which it would burn on to the end of.
     var damaged = spin_host(run.copy(), fixtures.copy(), "spin-damaged", wasm.copy(), [Decision.Call(Clocked { ms: 1, fault: CLOCK_FUEL, fuel: 3000000000 })])
     let wound = damaged.find("spinner")!
     let capped = damaged.call(wound, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
     let c = capped.fault else panic("the damaged log's task ended without a fault")
-    assert(by_fuel(c.report) and c.micros < f.micros * 20, "given more fuel than its budget's: {c.kind.name()} after {c.micros} us, {f.micros} us with its budget's")
+    let burned = damaged.take_clock(wound).fuel
+    assert(by_fuel(c.report) and burned > 0 and burned <= far.fuel, "given more fuel than its budget's: {c.kind.name()} after {burned} fuel")
 
     var let_run = spin_host(run.copy(), fixtures.copy(), "spin-ran", wasm.copy(), [Decision.Call(Clocked { ms: 1, fault: CLOCK_NONE })])
     let spun = let_run.find("spinner")!
@@ -538,6 +582,41 @@ fn forced_wasm_calls_end_by_fuel(run: String, fixtures: String, wasm: String) {
     }
     assert(voted == [String("spinner permissions.check out_of_fuel true")], "the vote: {voted}")
     assert(voting.clocks_unmatched() == (0u64, 0usize), "the vote's tape")
+}
+
+// A `mob_ai` call the clock stopped is on the tape with the fuel it had burned, which its own
+// record doesn't keep, and a replay stops it there, though that record forces it first: run on,
+// it could ask a provider what the recording's never did, and take a later call's decision. Its
+// own record still gets the clock's verdict.
+fn mob_ai_calls_stop_where_recorded(run: String, fixtures: String, wasm: String) {
+    let player = AbiHandle.make(HANDLE_PLAYER, 7, 1).raw
+    var rec = scene_host(run.copy(), fixtures.copy(), String("spin"), "spin-mob", some(wasm.copy()), 1, 1000, 60, false)
+    rec.begin_services(1, 50, Snapshot { players: [(player, PlayerId.new(0, 7), 0)] })
+    rec.record_clocks()
+    let spinner = rec.find("spinner")!
+    rec.bindings.mob = some(mob_call())
+    _ = rec.call(spinner, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+    rec.bindings.mob = none
+    let kept = rec.take_clock(spinner)
+    assert(kept.fault == CLOCK_FUEL and kept.fuel > 0, "the mob AI call's own record: verdict {kept.fault} at {kept.fuel} fuel")
+    let tape = rec.take_clocks()
+    assert(not tape.is_empty(), "the mob AI call isn't on the tape")
+
+    var back = scene_host(run, fixtures, String("spin"), "spin-mob-back", some(wasm.copy()), 5000, 1000, 60, true)
+    back.begin_services(1, 50, Snapshot { players: [(player, PlayerId.new(0, 7), 0)] })
+    assert(back.replay_clocks(tape), "the mob AI call's tape doesn't read")
+    let again = back.find("spinner")!
+    back.bindings.mob = some(mob_call())
+    back.force_clock(again, some(Clocked { ms: kept.ms, fault: kept.fault }))
+    _ = back.call(again, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+    back.bindings.mob = none
+    let replayed_at = back.take_clock(again)
+    assert(replayed_at.fault == CLOCK_FUEL and replayed_at.fuel == kept.fuel, "the replay stopped the mob AI call at {replayed_at.fuel} fuel, the recording at {kept.fuel}")
+    assert(back.clocks_unmatched() == (0u64, 0usize), "the mob AI call's tape")
+}
+
+fn mob_call() -> MobCall {
+    return MobCall { entity: 0, acting: false, seed: 0, mobs: Shared(List<MobView>()) }
 }
 
 // Whether a WASM call's fault report says its 1 ms budget's fuel stopped it, not its deadline.
@@ -578,6 +657,7 @@ fn exercise(dir: String, runtime: String) {
     old_logs(v, run.copy(), fixtures.copy(), wasm, easy)
     forced_gates(run.copy(), fixtures.copy(), wasm)
     if let lib = wasm {
+        mob_ai_calls_stop_where_recorded(run.copy(), fixtures.copy(), lib.copy())
         forced_wasm_calls_end_by_fuel(run, fixtures, lib)
     } else {
         fault_window(v, run, fixtures)
