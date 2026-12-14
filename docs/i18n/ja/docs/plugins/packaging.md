@@ -31,6 +31,9 @@ tags = ["homes", "teleport"]
 homepage = "https://example.org/homes"
 source = "https://example.org/homes/src"
 issues = "https://example.org/homes/issues"
+license = "MIT"
+notes = "Homes can have names."
+description_file = "assets/description.md"
 
 [[directory.compatibility]]
 mc_version = "26.4"
@@ -43,6 +46,9 @@ players = "no_client_install"
 - `category`（必須）: `admin`、`chat`、`economy`、`gameplay`、`library`、`minigames`、`protection`、`utility`、`world`、`other` のいずれか。
 - `tags`: 最大 5 個。それぞれ `a` から `z`、`0` から `9`、`-` の 1 から 24 文字で、重複は不可。
 - `homepage`、`source`、`issues`: 256 バイト以内の `https://` リンク。`example.org` のようなドメイン名を指し、パスは任意で、ポート、ユーザー、クエリ、フラグメントは含められません。
+- `license`: リリースのライセンス。256 バイト以内の SPDX ライセンス式で、`MIT` や `Apache-2.0 OR MIT` のように書きます。Mod の移植版の上流のライセンスは引き続き `license_or_permission` に書きます。
+- `notes`: このリリースの変更点。2000 文字以内で、複数行にできます。
+- `description_file`: アーカイブの `assets/` ディレクトリにある Markdown ファイル（`assets/description.md` など）で、ディレクトリのページでプラグインを説明します。UTF-8 で 20000 文字以内、タブと改行を除いてほかのテキストと同じ文字の規則に従います。ディレクトリはアップロード時にこれを確認してエントリの横に表示しますが、署名されたエントリには含まれません。
 - `[[directory.compatibility]]`（1 行以上）: リリースが対応する Minecraft のバージョンとプロトコル、および動作する Calcite のバージョン。`plugin.toml` で `mc_version` や `protocol` を指定している場合、すべての行がそれに一致する必要があります。`players` は `no_client_install` か、プレイヤーが導入する Mod を示す `[directory.compatibility.players]` テーブルです。このテーブルには `mod`、`mod_version`、`loader`、`loader_version` と、Mod 名とバージョンを並べた省略可能な `dependencies` テーブルを書きます。エントリの各行には `[dependencies]` の必須依存関係が入ります。
 
 Mod の移植版は、`upstream`、`project_page`（パスを持つ `https://` のページで、`.jar` や `.zip` のダウンロードは不可）、`authors`、`maintainers`、`license_or_permission` を含む `[directory.port]` テーブルを追加し、すべての行に `players` を書きます。
