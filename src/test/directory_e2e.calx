@@ -1,0 +1,269 @@
+module test.directory_e2e
+
+// The plugin directory from upload to install (CAL-2037), once with blobs on disk and once on a
+// fake WebDAV store. The service runs on this machine with a fake sign-in provider and CI key set
+// and a throwaway root. Publishers upload by hand and from CI, an admin reviews and publishes,
+// and a client checks the index and fetches bundles as the updater does: what isn't published
+// is never listed, indexed or served; a release revoked is withdrawn and the next one offered; a
+// blob changed in storage is never installed; and an older index after a restore is refused.
+
+import plugin.directory_client.{FetchProblem, Source, check_directory, fetch_release}
+import plugin.directory_index.{Directory, Index}
+import plugin.directory_listing.{VERIFIED_CI_BUILD}
+import plugin.directory_review.{Decision, Review}
+import plugin.directory_store.{ReleasePin}
+import std.bytes.{hex}
+import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write}
+import std.hash.{sha256}
+import std.http
+import std.http.{Header}
+import std.json.{Json}
+import test.support.directory_uploads.{DIRECTORY, root, upload}
+import test.support.directory_web.{ADMIN, AUDIENCE, DISK_BLOBS, REVIEWED, WORKFLOW, h, json_of, refused, send, service_settings, signed_in, started, unix_now, write_headers}
+import test.support.fake_dav.{finish, start}
+import test.support.fake_github.{FakeGitHub, tag_push}
+
+// The account the fake CI tokens name as the repository's owner, who publishes `sample`, and
+// another publisher.
+const PUBLISHER: str = "8999999999990001"
+const OTHER: str = "88"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn digest(bytes: List<u8>) -> String {
+    return hex(sha256(bytes))
+}
+
+// The items of a JSON array, or none when it isn't one.
+fn items(j: Json?) -> List<Json> {
+    return match j {
+        some(Json.Array(a)) => a.copy(),
+        _ => List<Json>(),
+    }
+}
+
+// The directory as a client that trusts the throwaway root sees it.
+fn directory() -> Directory {
+    return Directory { id: String(DIRECTORY), roots: [root(1)] }
+}
+
+fn source(port: u16) -> Source {
+    return Source.new("http://127.0.0.1:{port}/")!
+}
+
+// The `upload` an answer gives, as `REVIEW`.
+fn review_in(resp: http.Response) -> Json {
+    return json_of(resp).get(String("upload")) ?? panic("no upload: {String.from_utf8(resp.body.copy()) ?? String()}")
+}
+
+fn state_of(port: u16, session: String, sha: String) -> String {
+    let resp = send("GET", port, "/api/v1/uploads/{sha}", [h("Cookie", "calcite_directory_session={session}")], [])
+    check(resp.status == 200, "upload state: {resp.status}")
+    return review_in(resp).get(String("state"))?.as_str() ?? String()
+}
+
+// Uploads `bytes` with `headers` and checks it's staged for review.
+fn staged(port: u16, headers: List<Header>, bytes: List<u8>, what: str) -> String {
+    let resp = send("POST", port, String("/api/v1/uploads"), headers, bytes.copy())
+    check(resp.status == 202, "{what}: HTTP {resp.status}, {String.from_utf8(resp.body.copy()) ?? String()}")
+    let r = review_in(resp)
+    check(r.get(String("state")) == some(Json.Str(String("pending"))), "{what}: pending")
+    let sha = r.get(String("sha256"))?.as_str() ?? String()
+    check(sha == digest(bytes), "{what}: its digest")
+    return sha
+}
+
+// An admin's write to `path` with `body`, which must change something.
+fn changed(port: u16, admin: List<Header>, path: String, body: str) {
+    let resp = send("POST", port, path.copy(), admin, String(body).to_bytes())
+    check(resp.status == 200 and json_of(resp) == Json.Object(changed_body()), "{path}: HTTP {resp.status}, {String.from_utf8(resp.body.copy()) ?? String()}")
+}
+
+fn changed_body() -> LinkedMap<String, Json> {
+    var m = LinkedMap<String, Json>()
+    m.insert(String("changed"), Json.Bool(true))
+    return m
+}
+
+fn approve(port: u16, admin: List<Header>, sha: String) {
+    changed(port, admin.copy(), "/api/v1/admin/reviews/{sha}", #"{"decision":"approve"}"#)
+}
+
+fn publish(port: u16, admin: List<Header>, sha: String) {
+    changed(port, admin, "/api/v1/admin/publish/{sha}", "")
+}
+
+// The releases index.json lists, as `id version`.
+fn indexed(port: u16) -> List<String> {
+    let resp = send("GET", port, String("/index.json"), [], [])
+    check(resp.status == 200, "index.json: {resp.status}")
+    var out: List<String> = []
+    for r in items(json_of(resp).get(String("releases"))) {
+        let id = r.pointer(String("/entry/approval/id"))?.as_str() ?? String()
+        out.push("{id} {r.pointer(String("/entry/approval/version"))?.as_str() ?? String()}")
+    }
+    return out
+}
+
+fn checked(state: String, port: u16) -> Index {
+    return match check_directory(state, directory(), source(port), unix_now(), 0) {
+        ok(i) => i,
+        err(p) => panic("the client refused the directory: {p.describe()}"),
+    }
+}
+
+// The bundle a client installs of `id`'s newest release, or what kept it out.
+fn installed(state: String, port: u16, id: str) -> List<u8> ! String {
+    let index = checked(state, port)
+    let r = index.install_candidate(String(id), ReleasePin.Latest) else fail String("no release")
+    return match fetch_release(source(port), index, r) {
+        ok(b) => b.into_bytes(),
+        err(p) => fail p.describe(),
+    }
+}
+
+// The whole round, with blobs kept where `tables` says, the published ones under `blob_dir`.
+fn round(dir: String, tables: String, blob_dir: String) {
+    let gh = FakeGitHub.start("kid-1")
+    let settings = service_settings(dir.copy(), gh, true, tables)
+    var svc = started(settings.copy())
+    var port = svc.port
+    let (admin_session, admin_form) = signed_in(port, ADMIN)
+    let (me, my_form) = signed_in(port, PUBLISHER)
+    let (other, other_form) = signed_in(port, OTHER)
+    let admin = write_headers(admin_session.copy(), admin_form.copy())
+    let mine = write_headers(me.copy(), my_form.copy())
+    let theirs = write_headers(other.copy(), other_form.copy())
+
+    // An upload waits for review, seen by its uploader and the admins only, and is nowhere
+    // public.
+    let first = upload("sample", "1.0.0", "e2e")
+    let first_sha = staged(port, mine.copy(), first.copy(), "the first upload")
+    check(state_of(port, me.copy(), first_sha.copy()) == "pending", "its uploader sees it pending")
+    refused(send("GET", port, "/api/v1/uploads/{first_sha}", [h("Cookie", "calcite_directory_session={other}")], []), 404, "not_found", "another account's upload")
+    let pending = send("GET", port, String("/api/v1/admin/pending"), [h("Cookie", "calcite_directory_session={admin_session}")], [])
+    check(pending.status == 200 and items(json_of(pending).get(String("pending"))).len() == 1, "pending for review")
+    refused(send("GET", port, "/blobs/{first_sha}.calcite", [], []), 404, "not_found", "a pending blob")
+    check(indexed(port).is_empty(), "nothing indexed while pending")
+
+    // A rejected upload stays out for good.
+    let bad = upload("sample", "1.0.1", "rejected")
+    let bad_sha = staged(port, mine.copy(), bad, "an upload to reject")
+    changed(port, admin.copy(), "/api/v1/admin/reviews/{bad_sha}", #"{"decision":"reject"}"#)
+    check(state_of(port, me.copy(), bad_sha.copy()) == "rejected", "its uploader sees it rejected")
+    refused(send("POST", port, "/api/v1/admin/reviews/{bad_sha}", admin.copy(), String(#"{"decision":"reject"}"#).to_bytes()), 409, "unchanged", "rejected twice")
+    refused(send("POST", port, "/api/v1/admin/publish/{bad_sha}", admin.copy(), []), 409, "unchanged", "publishing a rejected upload")
+
+    // The first approval makes its uploader the ID's owner: another publisher's upload of the ID
+    // is refused, saying why.
+    approve(port, admin.copy(), first_sha.copy())
+    let taken = send("POST", port, String("/api/v1/uploads"), theirs.copy(), upload("sample", "1.2.0", "theirs"))
+    refused(taken, 409, "refused", "another publisher's upload of an owned ID")
+    check(not items(json_of(taken).get(String("reasons"))).is_empty(), "with its reasons")
+    check(indexed(port).is_empty(), "approved isn't published")
+
+    // Published: indexed, listed and served, and a client installs it.
+    publish(port, admin.copy(), first_sha.copy())
+    // Publishing it again is the retry that finishes a publish that stopped halfway: it answers
+    // as the first did, and the index lists the release once.
+    publish(port, admin.copy(), first_sha.copy())
+    check(indexed(port) == [String("sample 1.0.0")], "indexed: {indexed(port)}")
+    let listings = json_of(send("GET", port, String("/api/v1/listings"), [], []))
+    let listed = items(listings.get(String("listings")))
+    check(listed.len() == 1 and listed[0].get(String("id")) == some(Json.Str(String("sample"))), "listed: {listings}")
+    check(listed[0].pointer(String("/publisher/account_id")) == some(Json.Str(String(PUBLISHER))), "with its publisher")
+    check((listed[0].pointer(String("/published/1.0.0")) ?? Json.Null) != Json.Null, "and when it was published")
+    let blob = send("GET", port, "/blobs/{first_sha}.calcite", [], [])
+    check(blob.status == 200 and blob.body == first, "the blob served")
+    let client = temp_dir()!
+    check(installed(client.copy(), port, "sample")! == first, "the client installs it")
+    let seen = checked(client.copy(), port).sequence
+
+    // A restart signs a new index from where the store was; the store kept now is restored later.
+    svc.stop()
+    copy_dir_all("{dir}/store", "{dir}/store-kept")!
+    svc = started(settings.copy())
+    port = svc.port
+    check(checked(client.copy(), port).sequence == seen + 1, "the index after a restart")
+
+    // From CI: the owner's tag push, through the directory's reviewed workflow.
+    let ci_bytes = upload("sample", "1.1.0", "from CI")
+    let token = gh.mint(tag_push(unix_now(), AUDIENCE, "jti-e2e", "{WORKFLOW}@refs/tags/v1", REVIEWED))
+    let from_ci = send("POST", port, String("/api/v1/ci/uploads"), [h("Authorization", "Bearer {token}")], ci_bytes.copy())
+    check(from_ci.status == 202, "a CI upload: HTTP {from_ci.status}, {String.from_utf8(from_ci.body.copy()) ?? String()}")
+    let ci_sha = review_in(from_ci).get(String("sha256"))?.as_str() ?? String()
+    approve(port, admin.copy(), ci_sha.copy())
+    publish(port, admin.copy(), ci_sha.copy())
+    let releases = items(json_of(send("GET", port, String("/api/v1/listings/sample"), [], [])).get(String("releases")))
+    check(releases.len() == 2 and releases[0].pointer(String("/entry/approval/sha256")) == some(Json.Str(ci_sha.copy())), "the CI release listed first")
+    check(releases[0].pointer(String("/entry/provenance_badge")) == some(Json.Str(String(VERIFIED_CI_BUILD))), "with the verified build badge")
+
+    // Revoked: withdrawn from the index and no longer served, and the next release offered.
+    changed(port, admin.copy(), "/api/v1/admin/revoke/{first_sha}", "")
+    refused(send("GET", port, "/blobs/{first_sha}.calcite", [], []), 404, "not_found", "a revoked blob")
+    let after = checked(client.copy(), port)
+    let was = Review { id: String("sample"), version: String("1.0.0"), sha256: first_sha.copy(), decision: Decision.ManuallyApproved }
+    let update = after.update_check(was, ReleasePin.Latest)
+    let next = update.next ?? panic("no release offered after the revoked one")
+    check(update.withdrawn and next.sha256 == ci_sha, "withdrawn, and the CI release offered")
+    check(installed(client.copy(), port, "sample")! == ci_bytes, "the CI release installs")
+
+    // A published blob changed in storage before anyone fetched it is never installed; put back,
+    // it is.
+    let third = upload("sample", "1.2.0", "kept whole")
+    let third_sha = staged(port, mine.copy(), third.copy(), "a third release")
+    approve(port, admin.copy(), third_sha.copy())
+    publish(port, admin.copy(), third_sha.copy())
+    let stored = "{blob_dir}/{third_sha}.calcite"
+    write(stored.copy(), upload("sample", "1.2.0", "changed in storage"))!
+    let kept_out = match installed(client.copy(), port, "sample") {
+        ok(b) => b != third,
+        err(_) => true,
+    }
+    check(kept_out, "a changed blob isn't installed")
+    write(stored, third.copy())!
+    check(installed(client.copy(), port, "sample")! == third, "the blob put back is")
+
+    // A store restored from before: its index is older than one the client saw, and refused.
+    svc.stop()
+    remove_dir_all("{dir}/store")!
+    copy_dir_all("{dir}/store-kept", "{dir}/store")!
+    svc = started(settings.copy())
+    let rolled = match check_directory(client.copy(), directory(), source(svc.port), unix_now(), 0) {
+        ok(i) => "index {i.sequence}",
+        err(FetchProblem.Refused(_)) => String("refused"),
+        err(p) => p.describe(),
+    }
+    check(rolled == "refused", "an older index after a restore: {rolled}")
+
+    svc.stop()
+    gh.stop()
+    remove_dir_all(client)!
+}
+
+fn on_disk() {
+    let dir = temp_dir()!
+    round(dir.copy(), String(DISK_BLOBS), "{dir}/blobs/blobs")
+    remove_dir_all(dir)!
+    println("ok on_disk")
+}
+
+fn on_remote() {
+    let fake = start("", String())
+    let dir = temp_dir()!
+    let tables = "[blobs]\nbackend = \"remote\"\nurl = \"{fake.base}\"\ncache = \"cache\"\ncache_bytes = 1048576\n"
+    round(dir.copy(), tables, "{fake.root}/blobs")
+    _ = finish(fake)
+    remove_dir_all(dir)!
+    println("ok on_remote")
+}
+
+pub fn main() {
+    on_disk()
+    on_remote()
+    println("ok")
+}

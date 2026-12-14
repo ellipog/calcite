@@ -1,0 +1,174 @@
+module test.support.fake_dav
+
+// A WebDAV store on this machine with just what the directory's remote blob backend uses
+// (CAL-1928), for directory_remote_blobs and directory_e2e.
+
+import std.fs.{exists, make_dir, read, remove_dir_all, remove_file, rename, temp_dir, write}
+import std.http.server.{Request, Response, Server}
+import std.thread.{Task}
+
+// A WebDAV store with just what the backend uses, under /dav/ on its own thread. `mode` makes it
+// misbehave: "cut" stores half of each upload and fails it, "short" stores half and says it took
+// it all, "lie" answers MOVE without moving, "wrong" serves other bytes for blobs, "fail"
+// answers GET with 500, "redirect" answers GET with a redirect. `auth`, when set, is the
+// Authorization it needs.
+struct FakeDav {
+    root: String
+    mode: String
+    auth: String
+    ready: Sender<u16>
+    stop: Receiver<bool>
+    log: Sender<String>
+}
+
+fn answer(server: mut Server, req: Request, root: String, mode: String, auth: String, port: u16, log: mut Sender<String>) {
+    let given = req.header(String("Authorization")) ?? String()
+    log.send("{req.method} {req.path} {if given.is_empty() { "anonymous" } else { "signed" }}")
+    if not auth.is_empty() and given != auth {
+        server.respond(req, Response.text(String("no"), 401))
+        return
+    }
+    if not req.path.starts_with("/dav/") or req.path.contains("..") {
+        server.respond(req, Response.text(String("no"), 404))
+        return
+    }
+    let path = "{root}/{req.path[5..]}"
+    let method = req.method.copy()
+    if method == "MKCOL" {
+        let code: u16 = if exists(path.copy()) { 405 } else {
+            match make_dir(path.trim_suffix("/")) {
+                ok => 201,
+                err(_) => 409,
+            }
+        }
+        server.respond(req, Response.text(String(), code))
+    } else if method == "PUT" {
+        if mode == "cut" {
+            write(path, req.body[..req.body.len() / 2].copy())!
+            server.respond(req, Response.text(String(), 500))
+            return
+        }
+        if mode == "short" {
+            write(path, req.body[..req.body.len() / 2].copy())!
+            server.respond(req, Response.text(String(), 201))
+            return
+        }
+        let code: u16 = match write(path, req.body.copy()) {
+            ok => 201,
+            err(_) => 409,
+        }
+        server.respond(req, Response.text(String(), code))
+    } else if method == "MOVE" {
+        let prefix = "http://127.0.0.1:{port}/dav/"
+        let to = req.header(String("Destination")) ?? String()
+        if not to.starts_with(prefix.copy()) or to.contains("..") {
+            server.respond(req, Response.text(String(), 400))
+            return
+        }
+        let dest = "{root}/{to[prefix.len()..]}"
+        if exists(dest.copy()) and req.header(String("Overwrite")) == some(String("F")) {
+            server.respond(req, Response.text(String(), 412))
+            return
+        }
+        if mode == "lie" {
+            server.respond(req, Response.text(String(), 201))
+            return
+        }
+        let code: u16 = match rename(path, dest) {
+            ok => 201,
+            err(_) => 409,
+        }
+        server.respond(req, Response.text(String(), code))
+    } else if method == "GET" {
+        if mode == "fail" {
+            server.respond(req, Response.text(String(), 500))
+            return
+        }
+        if mode == "redirect" {
+            server.respond(req, Response.redirect("http://127.0.0.1:{port}/dav/elsewhere"))
+            return
+        }
+        let bytes = match read(path) {
+            ok(b) => b,
+            err(_) => {
+                server.respond(req, Response.text(String(), 404))
+                return
+            },
+        }
+        var body = bytes.copy()
+        if mode == "wrong" {
+            body.push(1)
+        }
+        server.respond(req, Response.new(200, String("application/octet-stream"), body))
+    } else if method == "DELETE" {
+        let code: u16 = match remove_file(path) {
+            ok => 204,
+            err(_) => 404,
+        }
+        server.respond(req, Response.text(String(), code))
+    } else {
+        server.respond(req, Response.text(String(), 405))
+    }
+}
+
+impl Task for FakeDav {
+    fn run(own self) {
+        var task = self
+        var server = Server.listen(0)!
+        server.log = false
+        let port = server.port
+        task.ready.send(port)
+        loop {
+            if task.stop.next() != none {
+                break
+            }
+            if let req = server.next(20) {
+                answer(mut server, req, task.root.copy(), task.mode.copy(), task.auth.copy(), port, mut task.log)
+            }
+        }
+        server.shutdown(1000)
+    }
+}
+
+/// A fake WebDAV store running: its base URL, `http://127.0.0.1:<port>/dav/`, and the folder
+/// it keeps files in.
+pub struct Fake {
+    thread: Thread
+    stop: Sender<bool>
+    log: Receiver<String>
+    pub base: String
+    pub root: String
+}
+
+/// A fake store in a new temporary folder. `mode` makes it misbehave as `FakeDav` says, and
+/// `auth`, when set, is the Authorization it needs.
+pub fn start(mode: str, auth: String) -> Fake {
+    let root = temp_dir()!
+    var ready = Receiver<u16>()
+    let stop = Receiver<bool>()
+    let stop_end = stop.sender()
+    let log = Receiver<String>()
+    let task = FakeDav { root: root.copy(), mode: String(mode), auth: auth.copy(), ready: ready.sender(), stop: stop, log: log.sender() }
+    let thread = unsafe { Thread.spawn(task) }
+    let port = ready.wait() ?? panic("the fake store didn't start")
+    return Fake { thread: thread, stop: stop_end, log: log, base: "http://127.0.0.1:{port}/dav/", root: root }
+}
+
+/// The requests the fake has had since the last call, as `METHOD PATH signed|anonymous`.
+pub fn requests(fake: mut Fake) -> List<String> {
+    var lines = List<String>()
+    while let line = fake.log.next() {
+        lines.push(line)
+    }
+    return lines
+}
+
+/// Stops the fake and removes its folder, giving the requests it had since the last call.
+pub fn finish(fake: own Fake) -> List<String> {
+    var done = fake
+    let lines = requests(mut done)
+    done.stop.send(true)
+    done.thread.join()
+    remove_dir_all(done.root)!
+    return lines
+}
