@@ -8,8 +8,11 @@
 /// remote blob store. Each inspection runs on a thread of its own, as many at once as the limits
 /// allow. Nothing waits in a queue: what's over a limit is refused, with when to try again.
 ///
-/// Routes not yet wired to the store's calls answer `not_open` (503) once the session and the
-/// form token are checked.
+/// The store's thread holds the online key, loaded at start against the key list the service
+/// serves. It signs every published entry with it again, then the first index, and a new index
+/// after each publish or revoke and once the one served is halfway to its end. The loop serves
+/// the last index signed; when signing fails, it says why in the log and asks again a minute
+/// later, and clients go on with the last index until it expires.
 ///
 /// Run it with the settings file: `calx src/directory/service.calx directory.toml`.
 module directory.service
@@ -19,22 +22,26 @@ import directory.blobs.{DiskBlobs}
 import directory.ci_gate.{KEY_SET_BYTES_MAX, KeyRing, KeyStep, key_set, trigger_ok}
 import directory.ci_token.{CiKeys, CiToken, CiTokenProblem, official, verify_ci_token}
 import directory.limits.{Inspections}
+import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, Route, SESSION_COOKIE, SIGN_IN_COOKIE, answer, bearer, blob, document, locale_of, over_limit, path_of, refusal, route, same_site}
+import directory.routes.{FORM_TOKEN_HEADER, Route, SESSION_COOKIE, SIGN_IN_COOKIE, answer, bearer, blob, body_json, decision_in, document, forced_in, listed_json, locale_of, over_limit, owner_in, page_of, path_of, refusal, refused_upload, repositories_in, review_json, route, same_site, wrapped}
 import directory.sessions.{SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, Settings, read_credentials, read_settings}
 import directory.sign_in.{SignIn, account_of_user, token_of, unanswered}
+import plugin.directory_handover.{ForcedReason, Owner}
 import plugin.directory_inspect.{Inspection, inspect_upload}
-import plugin.directory_store.{DirectoryStore, StoreError}
+import plugin.directory_review.{Decision, Review}
+import plugin.directory_store.{CiSource, DirectoryStore, LISTINGS_MAX, Listed, PAGE_MAX, Staged, StoreError}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, directory_admins_only, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_sign_in, directory_not_found, directory_not_open, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_wrong_method}
+import server.i18n.{Locale, directory_admins_only, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_sign_in, directory_not_found, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_unchanged, directory_wrong_method}
 import std.crypto.{compare_digest}
 import std.env.{args}
 import std.fs.{read}
 import std.http
 import std.http.{Header}
 import std.http.server.{Request, Response, Server, ServerEvent}
+import std.json
 import std.json.{Json}
 import std.net.{Waker}
 import std.process.{exit}
@@ -54,29 +61,86 @@ const KEYS_CONNECT_MS: u32 = 5000
 const KEYS_JSON_MAX: usize = 1048576
 // How long stopping waits for answers to go out, in milliseconds.
 const SHUTDOWN_MS: i64 = 5000
+// After signing fails, how long the loop waits before it asks for an index again, in seconds.
+const SIGN_RETRY_SECONDS: i64 = 60
+// How many reviews or listings a page gives unless it asks for another number.
+const PAGE_SIZE: usize = 100
 
 fn unix_now() -> i64 {
     return unsafe { Timestamp.now() }.unix_ms / 1000
 }
 
-// What the loop asks the store thread.
+// What the loop asks the store thread, each with its ticket but `Sign` and `Stop`. The times
+// are the loop's clock, read when the request came.
 enum StoreAsk {
-    // The published blob under this digest, for this ticket.
+    // The published blob under this digest.
     Download(u64, String)
+    // An inspected upload, its bytes, the publisher it's from, the CI run it came from if it
+    // did, and the uploader's language.
+    Stage(u64, Inspection, List<u8>, Owner, CiSource?, i64, Locale)
+    // The review of this digest, for the publisher who uploaded it.
+    UploadState(u64, String, Owner)
+    Pending(u64, String?, usize)
+    // An admin's decision on the review of this digest, and whether it confirms a port official.
+    Decide(u64, String, Decision, bool, Owner, i64)
+    Publish(u64, String, i64)
+    Revoke(u64, String, Owner, i64)
+    // A hand-over of the plugin ID offered by its owner to another publisher, taken by the one
+    // it was offered to, or forced by an admin.
+    Offer(u64, String, Owner, Owner, i64)
+    Accept(u64, String, Owner, i64)
+    Force(u64, String, Owner, ForcedReason, Owner, i64)
+    // The repositories the plugin ID's owner takes CI uploads from.
+    CiRepositories(u64, String, Owner, List<i64>)
+    Listings(u64, String?, usize)
+    Listing(u64, String)
+    // A new index, the one served being halfway to its end.
+    Sign(i64)
     Stop
 }
 
-// What the store thread answers.
+// What the store thread answers, each with the ticket it was asked with but `Index` and
+// `Unsigned`.
 enum StoreAnswer {
     // The blob's bytes, or none when nothing is published under its digest.
     Blob(u64, List<u8>?)
+    Staged(u64, Staged)
+    // The review asked for, or none when there's none the asker may see.
+    Review(u64, Review?)
+    Reviews(u64, List<Review>)
+    // Whether the call changed anything, or none when nothing has the digest it named.
+    Changed(u64, bool?)
+    Listed(u64, List<Listed>)
+    // A new index: its text, and when it was issued and expires.
+    Index(String, i64, i64)
+    // Signing an index failed: why, in English, for the operator's log.
+    Unsigned(String)
     // The store failed: why, in English, for the operator's log.
     Failed(u64, String)
+}
+
+impl StoreAnswer {
+    // Its ticket, or 0 for an answer the loop didn't ask for with one.
+    fn ticket(self) -> u64 {
+        return match self {
+            StoreAnswer.Blob(t, _) => t,
+            StoreAnswer.Staged(t, _) => t,
+            StoreAnswer.Review(t, _) => t,
+            StoreAnswer.Reviews(t, _) => t,
+            StoreAnswer.Changed(t, _) => t,
+            StoreAnswer.Listed(t, _) => t,
+            StoreAnswer.Failed(t, _) => t,
+            _ => 0,
+        }
+    }
 }
 
 struct StoreTask {
     root: String
     blobs: Backend
+    signer: OnlineKey
+    // How long each index stays good, in seconds.
+    lifetime: i64
     asks: Receiver<StoreAsk>
     answers: Sender<StoreAnswer>
     // None once the store is open, or why it can't be.
@@ -98,24 +162,123 @@ impl Task for StoreTask {
             },
         }
         opened.send(none)
+        // The loop waits for this answer before it serves.
+        var resigned = false
+        answers.send(next_index(store, self.signer, unix_now(), self.lifetime, mut resigned))
         while let ask = asks.wait() {
-            match ask {
-                StoreAsk.Stop => break,
-                StoreAsk.Download(ticket, digest) => {
-                    let found = match store.download(digest) {
-                        ok(some(d)) => StoreAnswer.Blob(ticket, some(d.bytes)),
-                        ok(none) => StoreAnswer.Blob(ticket, none),
-                        err(e) => StoreAnswer.Failed(ticket, store_problem(e)),
-                    }
-                    answers.send(found)
-                    self.waker.wake()
-                },
+            if let StoreAsk.Stop = ask {
+                break
             }
+            var out = answered(store, self.signer, self.lifetime, ask, mut resigned)
+            while not out.is_empty() {
+                answers.send(out.remove(0))
+            }
+            self.waker.wake()
         }
         if let err(e) = store.close() {
             answers.send(StoreAnswer.Failed(0, store_problem(e)))
         }
     }
+}
+
+// The next index, signed with `signer` at `now`. Until that has worked once, the published
+// entries are signed with `signer` again first: the key may be new since they were, and the
+// index lists them.
+fn next_index(store: DirectoryStore, signer: OnlineKey, now: i64, lifetime: i64, resigned: mut bool) -> StoreAnswer {
+    if not resigned {
+        if let err(e) = store.resign(signer, now) {
+            return StoreAnswer.Unsigned(store_problem(e))
+        }
+        resigned = true
+    }
+    return signed_index(store, signer, now, lifetime)
+}
+
+// The next index, signed with `signer` at `now`, or why it can't be.
+fn signed_index(store: DirectoryStore, signer: OnlineKey, now: i64, lifetime: i64) -> StoreAnswer {
+    let text = match store.sign_index(signer, now, lifetime) {
+        ok(t) => t,
+        err(e) => return StoreAnswer.Unsigned(store_problem(e)),
+    }
+    let doc = match json.parse(text.copy()) {
+        ok(d) => d,
+        err(e) => return StoreAnswer.Unsigned("the index the store signed isn't JSON: {e}"),
+    }
+    let Json.Int(issued) = doc.get(String("issued")) ?? Json.Null else return StoreAnswer.Unsigned(String("the index the store signed has no issue time"))
+    let Json.Int(expires) = doc.get(String("expires")) ?? Json.Null else return StoreAnswer.Unsigned(String("the index the store signed has no expiry"))
+    return StoreAnswer.Index(text, issued, expires)
+}
+
+// What the store answers `ask`, which isn't `Stop`: after a publish or revoke that changed
+// something, a new index first, so the loop serves it before it answers.
+fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own StoreAsk, resigned: mut bool) -> List<StoreAnswer> {
+    return match ask {
+        StoreAsk.Download(t, digest) => match store.download(digest) {
+            ok(some(d)) => [StoreAnswer.Blob(t, some(d.bytes))],
+            ok(none) => [StoreAnswer.Blob(t, none)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Stage(t, inspection, bytes, uploader, ci, now, loc) => match store.stage(inspection, bytes, uploader, ci, now, loc) {
+            ok(s) => [StoreAnswer.Staged(t, s)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.UploadState(t, digest, asker) => match store.upload_state(digest, asker) {
+            ok(r) => [StoreAnswer.Review(t, r)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Pending(t, after, limit) => match store.pending(after, limit) {
+            ok(list) => [StoreAnswer.Reviews(t, list)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Decide(t, digest, decision, confirms, admin, now) => match store.review(digest) {
+            ok(some(key)) => match store.decide(key, decision, confirms, admin, now) {
+                ok(b) => [StoreAnswer.Changed(t, some(b))],
+                err(e) => [failed(t, e)],
+            },
+            ok(none) => [StoreAnswer.Changed(t, none)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Publish(t, digest, now) => match store.publish(digest, signer, now) {
+            ok(true) => [next_index(store, signer, now, lifetime, mut resigned), StoreAnswer.Changed(t, some(true))],
+            ok(false) => [StoreAnswer.Changed(t, some(false))],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Revoke(t, digest, admin, now) => match store.revoke(digest, admin, now) {
+            ok(true) => [next_index(store, signer, now, lifetime, mut resigned), StoreAnswer.Changed(t, some(true))],
+            ok(false) => [StoreAnswer.Changed(t, some(false))],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Offer(t, id, from, to, now) => match store.offer_handover(id, from, to, now) {
+            ok(b) => [StoreAnswer.Changed(t, some(b))],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Accept(t, id, to, now) => match store.accept_handover(id, to, signer, now) {
+            ok(b) => [StoreAnswer.Changed(t, some(b))],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Force(t, id, to, reason, admin, now) => match store.force_handover(id, to, reason, admin, signer, now) {
+            ok(b) => [StoreAnswer.Changed(t, some(b))],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.CiRepositories(t, id, owner, repositories) => match store.set_ci_repositories(id, owner, repositories) {
+            ok(b) => [StoreAnswer.Changed(t, some(b))],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Listings(t, after, limit) => match store.listings(after, limit) {
+            ok(list) => [StoreAnswer.Listed(t, list)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Listing(t, id) => match store.listing(id) {
+            ok(list) => [StoreAnswer.Listed(t, list)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Sign(now) => [next_index(store, signer, now, lifetime, mut resigned)],
+        StoreAsk.Stop => List<StoreAnswer>(),
+    }
+}
+
+fn failed(t: u64, e: StoreError) -> StoreAnswer {
+    return StoreAnswer.Failed(t, store_problem(e))
 }
 
 // The store under `root`, with its public blobs where the settings put them.
@@ -226,6 +389,29 @@ struct Upload {
     thread: Thread
 }
 
+// What a request parked on the store does with the answer.
+enum Then {
+    // Sends it as it is.
+    Plain
+    // An upload by this account, of this many bytes, being staged: it's logged.
+    Staged(Account, u64)
+    // A decision on the upload with this digest: when it's a rejection that changed something,
+    // the upload stops counting against its account's storage.
+    Decided(String, bool)
+    // A page of pending reviews or of listings, of at most this many.
+    Pending(usize)
+    Listings(usize)
+    // The releases of this plugin ID.
+    Listing(String)
+}
+
+// A request waiting for the store's answer to the ask with its ticket.
+struct Waiting {
+    ticket: u64
+    at: Parked
+    then: Then
+}
+
 struct Loop {
     settings: Settings
     server: Server
@@ -249,8 +435,14 @@ struct Loop {
     calls: List<Call> = List<Call>()
     ci_waits: List<CiWait> = List<CiWait>()
     uploads: List<Upload> = List<Upload>()
-    blobs: List<(u64, Parked)> = List<(u64, Parked)>()
+    waiting: List<Waiting> = List<Waiting>()
     tickets: u64 = 0
+    // The index served, or none before one is signed, when it was issued, and when the loop asks
+    // for the next one; and whether it has asked.
+    index: List<u8>? = none
+    index_issued: i64 = 0
+    sign_at: i64 = 0
+    signing: bool = false
     swept_at: i64 = 0
     // The latest time the database was swept at. A CI token is checked at no earlier time, so a
     // clock stepped back can't let in a token whose ID a sweep dropped as past its use.
@@ -268,6 +460,12 @@ impl Loop {
         }
         if keys_json.len() > KEYS_JSON_MAX {
             fail "{settings.keys_json}: over {KEYS_JSON_MAX} bytes"
+        }
+        let keys_text = String.from_utf8(keys_json.copy()) else fail "{settings.keys_json} isn't UTF-8"
+        // Only a key the served list names, so the service never signs what its clients refuse.
+        let signer = match OnlineKey.load(settings.online_key.copy(), keys_text, settings.online_key_id.copy(), settings.directory.copy(), unix_now()) {
+            ok(k) => k,
+            err(e) => fail "the online key: {e}",
         }
         let sign_in = try SignIn.load(settings.sign_in.copy())
         var server = match Server.listen(settings.listen_port, settings.listen_host.copy()) {
@@ -287,9 +485,9 @@ impl Loop {
         }
         let asks = Receiver<StoreAsk>()
         let store_asks = asks.sender()
-        let store_answers = Receiver<StoreAnswer>()
+        var store_answers = Receiver<StoreAnswer>()
         var opened = Receiver<String?>()
-        let store_thread = unsafe { Thread.spawn(StoreTask { root: settings.store.copy(), blobs: settings.blobs.copy(), asks: asks, answers: store_answers.sender(), opened: opened.sender(), waker: waker }) }
+        let store_thread = unsafe { Thread.spawn(StoreTask { root: settings.store.copy(), blobs: settings.blobs.copy(), signer: signer, lifetime: settings.index_lifetime, asks: asks, answers: store_answers.sender(), opened: opened.sender(), waker: waker }) }
         if let why = opened.wait() ?? some(String("the store's thread ended")) {
             store_thread.join()
             if let err(e) = db.close() {
@@ -297,9 +495,12 @@ impl Loop {
             }
             fail why
         }
+        // The first index, or why it couldn't be signed: the store's thread signs it before it
+        // takes an ask, so the service serves one from its first request.
+        let first = store_answers.wait() ?? StoreAnswer.Unsigned(String("the store's thread ended"))
         let inspected = Receiver<Inspected>()
         let inspected_to = inspected.sender()
-        return Loop {
+        var l = Loop {
             callback: path_of(settings.sign_in.redirect_url.copy()),
             secure: settings.public_url.starts_with("https://"),
             inspections: Inspections.new(settings.limits),
@@ -318,6 +519,8 @@ impl Loop {
             store_thread: store_thread,
             log: Locale.detect_system(),
         }
+        l.signed(first, unix_now())
+        return l
     }
 
     // Takes requests until `stop` says so or a signal comes.
@@ -331,10 +534,14 @@ impl Loop {
                 break
             }
             let now = unix_now()
-            self.store_done()
+            self.store_done(now)
             self.inspections_done(now)
             self.calls_done(now)
             self.keys_done(now)
+            if not self.signing and now >= self.sign_at {
+                self.signing = true
+                self.store_asks.send(StoreAsk.Sign(now))
+            }
             if now >= self.swept_at + SWEEP_SECONDS or now < self.swept_at {
                 self.swept_at = now
                 self.swept_max = self.swept_max.max(now)
@@ -362,9 +569,9 @@ impl Loop {
             let w = l.ci_waits.remove(0)
             l.unavailable(w.at)
         }
-        while not l.blobs.is_empty() {
-            let (_, at) = l.blobs.remove(0)
-            l.unavailable(at)
+        while not l.waiting.is_empty() {
+            let w = l.waiting.remove(0)
+            l.unavailable(w.at)
         }
         l.server.shutdown(SHUTDOWN_MS)
         l.store_thread.join()
@@ -407,24 +614,47 @@ impl Loop {
                 let keys = document(self.keys_json.copy())
                 self.send(at, keys)
             },
+            Route.IndexDoc => {
+                if let text = self.index.copy() {
+                    self.send(at, document(text))
+                } else {
+                    self.unavailable(at)
+                }
+            },
             Route.Blob(digest) => {
-                let ticket = self.ticket()
-                self.store_asks.send(StoreAsk.Download(ticket, digest))
-                self.blobs.push((ticket, at))
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Download(t, digest))
+                self.park(t, at, Then.Plain)
+            },
+            Route.Listings => {
+                let page = page_of(at.req.query.copy(), false, PAGE_SIZE, LISTINGS_MAX) else {
+                    self.bad_request(at)
+                    return
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Listings(t, page.after.copy(), page.limit))
+                self.park(t, at, Then.Listings(page.limit))
+            },
+            Route.Listing(id) => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Listing(t, id.copy()))
+                self.park(t, at, Then.Listing(id))
             },
             Route.SignIn => self.start_sign_in(at, now),
             Route.Callback => self.finish_sign_in(at, now),
             Route.CiUpload => self.ci_upload(at, now),
-            Route.IndexDoc => self.not_open(at),
-            Route.Listings => self.not_open(at),
-            Route.Listing(_) => self.not_open(at),
             _ => self.signed_in_route(at, r, now),
         }
     }
 
-    fn not_open(mut self, at: own Parked) {
+    // Waits for the store's answer to the ask with ticket `t`, then does `then` with it.
+    fn park(mut self, t: u64, at: own Parked, then: own Then) {
+        self.waiting.push(Waiting { ticket: t, at: at, then: then })
+    }
+
+    fn bad_request(mut self, at: own Parked) {
         let loc = at.loc
-        self.send(at, refusal(503, "not_open", directory_not_open(loc)))
+        self.send(at, refusal(400, "bad_request", directory_bad_request(loc)))
     }
 
     // A route for a signed-in account: checks the session, and for a write that it came from the
@@ -471,7 +701,79 @@ impl Loop {
                 self.send(at, res)
             },
             Route.Upload => self.upload(at, session.account.copy(), none, now),
-            _ => self.not_open(at),
+            Route.UploadState(digest) => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.UploadState(t, digest.copy(), owner_of(session.account)))
+                self.park(t, at, Then.Plain)
+            },
+            Route.Handover(id) => {
+                let to = owner_in(body_json(at.req.body) ?? Json.Null, "to") else {
+                    self.bad_request(at)
+                    return
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Offer(t, id.copy(), owner_of(session.account), to, now))
+                self.park(t, at, Then.Plain)
+            },
+            Route.HandoverAccept(id) => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Accept(t, id.copy(), owner_of(session.account), now))
+                self.park(t, at, Then.Plain)
+            },
+            Route.CiRepositories(id) => {
+                let repositories = repositories_in(body_json(at.req.body) ?? Json.Null) else {
+                    self.bad_request(at)
+                    return
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.CiRepositories(t, id.copy(), owner_of(session.account), repositories))
+                self.park(t, at, Then.Plain)
+            },
+            Route.Pending => {
+                let page = page_of(at.req.query.copy(), true, PAGE_SIZE, PAGE_MAX) else {
+                    self.bad_request(at)
+                    return
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Pending(t, page.after.copy(), page.limit))
+                self.park(t, at, Then.Pending(page.limit))
+            },
+            Route.Decide(digest) => {
+                let given = decision_in(body_json(at.req.body) ?? Json.Null) else {
+                    self.bad_request(at)
+                    return
+                }
+                let (decision, confirms) = given
+                let rejects = match decision {
+                    Decision.Rejected => true,
+                    _ => false,
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Decide(t, digest.copy(), decision, confirms, owner_of(session.account), now))
+                self.park(t, at, Then.Decided(digest.copy(), rejects))
+            },
+            Route.Publish(digest) => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Publish(t, digest.copy(), now))
+                self.park(t, at, Then.Plain)
+            },
+            Route.Revoke(digest) => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Revoke(t, digest.copy(), owner_of(session.account), now))
+                self.park(t, at, Then.Plain)
+            },
+            Route.ForceHandover(id) => {
+                let given = forced_in(body_json(at.req.body) ?? Json.Null) else {
+                    self.bad_request(at)
+                    return
+                }
+                let (to, reason) = given
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Force(t, id.copy(), to, reason, owner_of(session.account), now))
+                self.park(t, at, Then.Plain)
+            },
+            // The routes signing in isn't needed for were taken before.
+            _ => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
         }
     }
 
@@ -754,49 +1056,191 @@ impl Loop {
                     }
                     self.send(u.at, refusal(400, "bad_upload", directory_bad_upload(loc, escaped(why))))
                 },
-                // The store stages it next, once this route is wired to it: `stage(inspection,
-                // bytes, uploader, ci, now, loc)` with `u.account` as the uploader, `u.ci` as its CI
-                // source and the request's locale, and its refusals are passed on as it words
-                // them; the upload is logged with `log_upload`, and dropped from storage with
-                // `drop_upload` when it's refused. Who may upload an ID from CI is the store's rule
-                // (an ID with no owner is refused there, so a first release goes up by hand); this
-                // route adds none. Until then it's logged as kept nowhere.
-                Inspected.Good(_, _, _) => {
-                    if let err(e) = self.db.log_unkept_upload(u.account.copy(), u.size, now) {
-                        self.note("{e}")
-                    }
-                    self.not_open(u.at)
+                // The store stages it, with the rules for who may upload an ID, from CI too (an
+                // ID with no owner is refused there, so a first release goes up by hand), and
+                // words its refusals in the uploader's language. It's logged once it answers.
+                Inspected.Good(_, inspection, bytes) => {
+                    let ci = if let f = u.ci { some(ci_source(f)) } else { none }
+                    let t = self.ticket()
+                    self.store_asks.send(StoreAsk.Stage(t, inspection, bytes, owner_of(u.account), ci, now, loc))
+                    self.park(t, u.at, Then.Staged(u.account, u.size))
                 },
             }
         }
     }
 
-    fn store_done(mut self) {
-        while let a = self.store_answers.next() {
-            let (ticket, bytes, why) = match a {
-                StoreAnswer.Blob(t, b) => (t, b, String()),
-                StoreAnswer.Failed(t, w) => (t, none, w),
-            }
-            var i: usize = 0
-            while i < self.blobs.len() and self.blobs[i].0 != ticket {
-                i += 1
-            }
-            if not why.is_empty() {
+    // The index the store signed, or why it couldn't be: the loop serves a new one at once and
+    // asks for the next halfway to its end, or a minute after a failure.
+    fn signed(mut self, a: own StoreAnswer, now: i64) {
+        match a {
+            StoreAnswer.Index(text, issued, expires) => {
+                self.index = some(text.to_bytes())
+                self.index_issued = issued
+                self.sign_at = issued + ((expires - issued) / 2).max(1)
+                self.signing = false
+            },
+            StoreAnswer.Unsigned(why) => {
                 self.note(why)
-            }
-            if i == self.blobs.len() {
+                self.sign_at = now + SIGN_RETRY_SECONDS
+                self.signing = false
+            },
+            StoreAnswer.Failed(_, why) => self.note(why),
+            _ => {},
+        }
+    }
+
+    fn store_done(mut self, now: i64) {
+        while let a = self.store_answers.next() {
+            let ticket = a.ticket()
+            if ticket == 0 {
+                self.signed(a, now)
                 continue
             }
-            let (_, at) = self.blobs.remove(i)
-            let loc = at.loc
-            if not why.is_empty() {
-                self.unavailable(at)
-            } else if let b = bytes {
-                self.send(at, blob(b))
-            } else {
-                self.send(at, refusal(404, "not_found", directory_not_found(loc)))
+            var i: usize = 0
+            while i < self.waiting.len() and self.waiting[i].ticket != ticket {
+                i += 1
             }
+            if i == self.waiting.len() {
+                if let StoreAnswer.Failed(_, why) = a {
+                    self.note(why)
+                }
+                continue
+            }
+            let w = self.waiting.remove(i)
+            self.store_answered(w.at, w.then, a, now)
         }
+    }
+
+    // Answers the request at `at` with what the store said, doing `then` with it.
+    fn store_answered(mut self, at: own Parked, then: own Then, a: own StoreAnswer, now: i64) {
+        let loc = at.loc
+        match a {
+            StoreAnswer.Failed(_, why) => {
+                self.note(why)
+                self.unavailable(at)
+            },
+            StoreAnswer.Blob(_, some(b)) => self.send(at, blob(b)),
+            StoreAnswer.Staged(_, s) => {
+                let Then.Staged(account, size) = then else {
+                    self.unavailable(at)
+                    return
+                }
+                self.staged(at, account, size, s, now)
+            },
+            StoreAnswer.Review(_, some(r)) => self.send(at, answer(200, wrapped("upload", review_json(r)))),
+            StoreAnswer.Reviews(_, list) => {
+                let limit = match then {
+                    Then.Pending(n) => n,
+                    _ => PAGE_MAX,
+                }
+                var items: List<Json> = []
+                for r in list {
+                    items.push(review_json(r))
+                }
+                let next = if list.len() == limit { Json.Str(list[limit - 1].sha256.copy()) } else { Json.Null }
+                var body = LinkedMap<String, Json>()
+                body.insert(String("pending"), Json.Array(items))
+                body.insert(String("next"), next)
+                self.send(at, answer(200, Json.Object(body)))
+            },
+            StoreAnswer.Changed(_, some(true)) => {
+                if let Then.Decided(digest, true) = then {
+                    // A rejected upload stops counting against its uploader's storage.
+                    if let err(e) = self.db.drop_upload(digest) {
+                        self.note("{e}")
+                    }
+                }
+                self.send(at, answer(200, wrapped("changed", Json.Bool(true))))
+            },
+            StoreAnswer.Changed(_, some(false)) => self.send(at, refusal(409, "unchanged", directory_unchanged(loc))),
+            StoreAnswer.Listed(_, list) => {
+                var items: List<Json> = []
+                for l in list {
+                    items.push(listed_json(l))
+                }
+                var body = LinkedMap<String, Json>()
+                body.insert(String("as_of"), Json.Int(self.index_issued))
+                match then {
+                    Then.Listings(limit) => {
+                        let next = if list.len() == limit { Json.Str(list[limit - 1].id.copy()) } else { Json.Null }
+                        body.insert(String("listings"), Json.Array(items))
+                        body.insert(String("next"), next)
+                    },
+                    Then.Listing(id) => {
+                        if items.is_empty() {
+                            self.send(at, refusal(404, "not_found", directory_not_found(loc)))
+                            return
+                        }
+                        body.insert(String("id"), Json.Str(id))
+                        body.insert(String("releases"), Json.Array(items))
+                    },
+                    _ => {
+                        self.unavailable(at)
+                        return
+                    },
+                }
+                self.send(at, answer(200, Json.Object(body)))
+            },
+            // No blob, review or record has the digest or ID asked for.
+            _ => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
+        }
+    }
+
+    // The store's answer to an upload by `account` of `size` bytes: logged against its limits,
+    // and its storage unless nothing of it is kept.
+    fn staged(mut self, at: own Parked, account: Account, size: u64, s: own Staged, now: i64) {
+        match s {
+            Staged.Accepted(r) => {
+                // Bytes rejected before are staged again as they were: they stay unkept.
+                match r.decision {
+                    Decision.Rejected => {
+                        if let err(e) = self.db.log_unkept_upload(account.copy(), size, now) {
+                            self.note("{e}")
+                        }
+                    },
+                    _ => {
+                        if let err(e) = self.db.log_upload(account.copy(), r.sha256.copy(), size, now) {
+                            self.note("{e}")
+                        }
+                    },
+                }
+                let status: u16 = match r.decision {
+                    Decision.Pending => 202,
+                    _ => 200,
+                }
+                self.send(at, answer(status, wrapped("upload", review_json(r))))
+            },
+            Staged.Refused(reasons) => {
+                if let err(e) = self.db.log_unkept_upload(account.copy(), size, now) {
+                    self.note("{e}")
+                }
+                self.send(at, refused_upload(reasons))
+            },
+        }
+    }
+}
+
+// The publisher a signed-in account is to the store.
+fn owner_of(a: Account) -> Owner {
+    return Owner { provider: a.provider.copy(), account: a.account.copy() }
+}
+
+// The CI source the store keeps for an upload from a run with the token `f` describes.
+fn ci_source(f: CiFacts) -> CiSource {
+    let t = f.token.copy()
+    return CiSource {
+        repository_id: t.repository_id,
+        repository_owner_id: t.repository_owner_id,
+        commit: t.sha.copy(),
+        workflow_ref: t.workflow_ref.copy(),
+        run_id: t.run_id,
+        verified_build: f.official,
+        workflow_commit: t.job_workflow_sha.copy(),
+        event_name: t.event_name.copy(),
+        ref_type: t.ref_type.copy(),
+        ref_protected: t.ref_protected,
+        token_id: t.token_id.copy(),
+        replay_until: t.replay_until,
     }
 }
 
