@@ -16,7 +16,8 @@
 #      Linux sandbox (`unshare --kill-child=SIGKILL --net --pid --fork --mount-proc` + `setpriv
 #      --reuid=65534 --regid=65534 --clear-groups --no-new-privs` + `prlimit` + `env -i` with
 #      `git` removed from PATH and a fresh per-PR `CALX_CACHE`). Persists results incrementally
-#      after each PR. Fork PRs run sandboxed static `calx check` only.
+#      after each PR under a bounded step timeout so completed sibling results always upload.
+#      Fork PRs run sandboxed static `calx check` only.
 #   3. `sweep-publish` (`checks: write`, no PR checkout): re-checks live `main` SHA up front
 #      and again immediately before publishing each `success`/`neutral` check run, strictly
 #      validates Job 2's results against Job 1's trusted manifest (failing closed on missing,
@@ -104,25 +105,30 @@ jobs:
         id: bootstrap-cache
         uses: actions/cache/restore@v4
         with:
-          path: /tmp/calcite-compat-ro-${{ github.run_id }}/calx-bootstrap
-          key: main-compat-calx-linux-${{ steps.bootstrap.outputs.release }}
+          path: ${{ runner.temp }}/calx-bootstrap-cache
+          key: main-compat-calx-linux-v2-${{ steps.bootstrap.outputs.release }}
 
-      - name: Download bootstrap Calx release on cache miss
-        if: steps.bootstrap-cache.outputs.cache-hit != 'true'
+      - name: Stage bootstrap Calx release into read-only sandbox prefix
         env:
           GH_TOKEN: ${{ github.token }}
+          CACHE_HIT: ${{ steps.bootstrap-cache.outputs.cache-hit }}
           RELEASE: ${{ steps.bootstrap.outputs.release }}
           VERSION: ${{ steps.bootstrap.outputs.version }}
         run: |
           set -euo pipefail
-          dir="/tmp/calcite-compat-ro-${GITHUB_RUN_ID}/calx-bootstrap"
-          mkdir -p "$dir"
-          cd "$dir"
-          archive="calx-$VERSION-linux-x64.tar.gz"
-          gh release download "$RELEASE" -R ellipog/calx -p "$archive" -p "$archive.sha256"
-          sha256sum -c "$archive.sha256"
-          tar -xzf "$archive"
-          rm -f "$archive" "$archive.sha256"
+          ro="/tmp/calcite-compat-ro-${GITHUB_RUN_ID}/calx-bootstrap"
+          rm -rf "$ro"
+          mkdir -p "$ro"
+          if [ "$CACHE_HIT" = "true" ] && [ -x "$RUNNER_TEMP/calx-bootstrap-cache/calx/bin/calx" ]; then
+            cp -a "$RUNNER_TEMP/calx-bootstrap-cache/calx" "$ro/calx"
+          else
+            cd "$ro"
+            archive="calx-$VERSION-linux-x64.tar.gz"
+            gh release download "$RELEASE" -R ellipog/calx -p "$archive" -p "$archive.sha256"
+            sha256sum -c "$archive.sha256"
+            tar -xzf "$archive"
+            rm -f "$archive" "$archive.sha256"
+          fi
 
       - name: Build exact-main checkers and run sandboxed compatibility check
         env:
@@ -180,6 +186,7 @@ jobs:
                 mkdir -p "$calx_dir/bin"
                 cp "$src_dir/build/calx" "$calx_dir/bin/calx"
                 cp -r "$src_dir/std" "$calx_dir/std"
+                cp -r "$src_dir/runtime" "$calx_dir/runtime"
                 rm -rf "$src_dir"
               fi
               calx="$calx_dir/bin/calx"
@@ -250,6 +257,9 @@ jobs:
       calx_release: ${{ steps.calx.outputs.release }}
       calx_version: ${{ steps.calx.outputs.version }}
       calx_from_source: ${{ steps.calx.outputs.from_source }}
+      manifest_artifact: ${{ steps.mark.outputs.manifest_artifact }}
+      tools_artifact: ${{ steps.mark.outputs.tools_artifact }}
+      calx_src_artifact: ${{ steps.mark.outputs.calx_src_artifact }}
     steps:
       - name: Checkout main only
         uses: actions/checkout@v4
@@ -296,8 +306,8 @@ jobs:
         id: bootstrap-cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/compat-ro/calx-bootstrap
-          key: main-compat-calx-linux-${{ steps.bootstrap.outputs.release }}
+          path: ${{ runner.temp }}/calx-bootstrap-cache
+          key: main-compat-calx-linux-v2-${{ steps.bootstrap.outputs.release }}
 
       - name: Download bootstrap Calx release on cache miss
         if: steps.bootstrap-cache.outputs.cache-hit != 'true'
@@ -307,7 +317,7 @@ jobs:
           VERSION: ${{ steps.bootstrap.outputs.version }}
         run: |
           set -euo pipefail
-          dir="$RUNNER_TEMP/compat-ro/calx-bootstrap"
+          dir="$RUNNER_TEMP/calx-bootstrap-cache"
           mkdir -p "$dir"
           cd "$dir"
           archive="calx-$VERSION-linux-x64.tar.gz"
@@ -323,7 +333,7 @@ jobs:
           BOOTSTRAP_RELEASE: ${{ steps.bootstrap.outputs.release }}
         run: |
           set -euo pipefail
-          bootstrap_calx="$RUNNER_TEMP/compat-ro/calx-bootstrap/calx/bin/calx"
+          bootstrap_calx="$RUNNER_TEMP/calx-bootstrap-cache/calx/bin/calx"
           run_created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
           choice_file="$RUNNER_TEMP/calx-choice.env"
           rm -f "$choice_file"
@@ -347,8 +357,8 @@ jobs:
         id: calx-src-cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/compat-ro/calx-resolved
-          key: main-compat-calx-src-linux-${{ steps.calx.outputs.sha }}
+          path: ${{ runner.temp }}/calx-src-cache
+          key: main-compat-calx-src-linux-v2-${{ steps.calx.outputs.sha }}
 
       - name: Prepare resolved Calx binary
         env:
@@ -361,22 +371,27 @@ jobs:
         run: |
           set -euo pipefail
           out_dir="$RUNNER_TEMP/compat-ro/calx-resolved"
+          rm -rf "$out_dir"
+          mkdir -p "$RUNNER_TEMP/compat-ro"
           if [ "$FROM_SOURCE" = "true" ]; then
-            if [ ! -x "$out_dir/calx/bin/calx" ]; then
+            src_cache="$RUNNER_TEMP/calx-src-cache"
+            if [ ! -x "$src_cache/calx/bin/calx" ] || [ ! -f "$src_cache/calx/runtime/calx_rt.h" ]; then
+              rm -rf "$src_cache"
               src_dir="$RUNNER_TEMP/calx-src-$CALX_SHA"
               rm -rf "$src_dir"
               git clone --filter=blob:none https://github.com/ellipog/calx.git "$src_dir"
               git -C "$src_dir" checkout --detach "$CALX_SHA"
               cmake -S "$src_dir/compiler" -B "$src_dir/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
               cmake --build "$src_dir/build"
-              mkdir -p "$out_dir/calx/bin"
-              cp "$src_dir/build/calx" "$out_dir/calx/bin/calx"
-              cp -r "$src_dir/std" "$out_dir/calx/std"
+              mkdir -p "$src_cache/calx/bin"
+              cp "$src_dir/build/calx" "$src_cache/calx/bin/calx"
+              cp -r "$src_dir/std" "$src_cache/calx/std"
+              cp -r "$src_dir/runtime" "$src_cache/calx/runtime"
               rm -rf "$src_dir"
             fi
+            ln -s "$src_cache" "$out_dir"
           elif [ "$CALX_RELEASE" = "$BOOTSTRAP_RELEASE" ]; then
-            rm -rf "$out_dir"
-            ln -s "$RUNNER_TEMP/compat-ro/calx-bootstrap" "$out_dir"
+            ln -s "$RUNNER_TEMP/calx-bootstrap-cache" "$out_dir"
           else
             mkdir -p "$out_dir"
             archive="calx-$CALX_VERSION-linux-x64.tar.gz"
@@ -388,7 +403,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/main-tools
-          key: main-compat-tools-linux-${{ steps.calx.outputs.sha }}-${{ hashFiles('tools/*.calx') }}
+          key: main-compat-tools-linux-v2-${{ steps.calx.outputs.sha }}-${{ hashFiles('tools/*.calx') }}
 
       - name: Build main checker binaries on cache miss
         if: steps.tools-cache.outputs.cache-hit != 'true'
@@ -418,6 +433,11 @@ jobs:
             --run-id "$RUN_ID" \
             --run-url "$RUN_URL" \
             --manifest-out "$RUNNER_TEMP/sweep-manifest/manifest.json"
+          {
+            echo "manifest_artifact=sweep-manifest-$RUN_ID"
+            echo "tools_artifact=sweep-main-tools-$RUN_ID"
+            echo "calx_src_artifact=sweep-calx-src-$RUN_ID"
+          } >> "$GITHUB_OUTPUT"
           if grep -q '"prs":\[\]' "$RUNNER_TEMP/sweep-manifest/manifest.json"; then
             echo "has_prs=false" >> "$GITHUB_OUTPUT"
           else
@@ -428,7 +448,7 @@ jobs:
         if: steps.mark.outputs.has_prs == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: sweep-manifest-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.mark.outputs.manifest_artifact }}
           path: ${{ runner.temp }}/sweep-manifest/manifest.json
           retention-days: 1
 
@@ -436,7 +456,7 @@ jobs:
         if: steps.mark.outputs.has_prs == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: sweep-main-tools-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.mark.outputs.tools_artifact }}
           path: ${{ runner.temp }}/main-tools
           retention-days: 1
 
@@ -444,7 +464,7 @@ jobs:
         if: steps.mark.outputs.has_prs == 'true' && steps.calx.outputs.from_source == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: sweep-calx-src-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.mark.outputs.calx_src_artifact }}
           path: ${{ runner.temp }}/compat-ro/calx-resolved/calx
           retention-days: 1
 
@@ -456,7 +476,14 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      results_artifact: ${{ steps.artifact-name.outputs.name }}
     steps:
+      - name: Record results artifact name for downstream publisher
+        id: artifact-name
+        run: |
+          echo "name=sweep-results-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
       - name: Checkout main (no persisted credentials)
         uses: actions/checkout@v4
         with:
@@ -482,46 +509,53 @@ jobs:
         id: calx-cache
         uses: actions/cache/restore@v4
         with:
-          path: /tmp/calcite-compat-ro-${{ github.run_id }}/calx-release
-          key: main-compat-calx-linux-${{ needs.sweep-mark-stale.outputs.calx_release }}
+          path: ${{ runner.temp }}/calx-bootstrap-cache
+          key: main-compat-calx-linux-v2-${{ needs.sweep-mark-stale.outputs.calx_release }}
 
-      - name: Download Calx release on cache miss
-        if: needs.sweep-mark-stale.outputs.calx_from_source != 'true' && steps.calx-cache.outputs.cache-hit != 'true'
+      - name: Stage Calx release into read-only sandbox prefix
+        if: needs.sweep-mark-stale.outputs.calx_from_source != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          CACHE_HIT: ${{ steps.calx-cache.outputs.cache-hit }}
           RELEASE: ${{ needs.sweep-mark-stale.outputs.calx_release }}
           VERSION: ${{ needs.sweep-mark-stale.outputs.calx_version }}
         run: |
           set -euo pipefail
           dir="/tmp/calcite-compat-ro-${GITHUB_RUN_ID}/calx-release"
+          rm -rf "$dir"
           mkdir -p "$dir"
-          cd "$dir"
-          archive="calx-$VERSION-linux-x64.tar.gz"
-          gh release download "$RELEASE" -R ellipog/calx -p "$archive" -p "$archive.sha256"
-          sha256sum -c "$archive.sha256"
-          tar -xzf "$archive"
-          rm -f "$archive" "$archive.sha256"
+          if [ "$CACHE_HIT" = "true" ] && [ -x "$RUNNER_TEMP/calx-bootstrap-cache/calx/bin/calx" ]; then
+            cp -a "$RUNNER_TEMP/calx-bootstrap-cache/calx" "$dir/calx"
+          else
+            cd "$dir"
+            archive="calx-$VERSION-linux-x64.tar.gz"
+            gh release download "$RELEASE" -R ellipog/calx -p "$archive" -p "$archive.sha256"
+            sha256sum -c "$archive.sha256"
+            tar -xzf "$archive"
+            rm -f "$archive" "$archive.sha256"
+          fi
 
       - name: Download source-built Calx artifact (if needed)
         if: needs.sweep-mark-stale.outputs.calx_from_source == 'true'
         uses: actions/download-artifact@v4
         with:
-          name: sweep-calx-src-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.sweep-mark-stale.outputs.calx_src_artifact }}
           path: /tmp/calcite-compat-ro-${{ github.run_id }}/calx-release/calx
 
       - name: Download trusted manifest
         uses: actions/download-artifact@v4
         with:
-          name: sweep-manifest-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.sweep-mark-stale.outputs.manifest_artifact }}
           path: ${{ runner.temp }}/compat-private
 
       - name: Download trusted main checker binaries
         uses: actions/download-artifact@v4
         with:
-          name: sweep-main-tools-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.sweep-mark-stale.outputs.tools_artifact }}
           path: /tmp/calcite-compat-ro-${{ github.run_id }}/bin
 
       - name: Run sandboxed compatibility sweep
+        timeout-minutes: 12
         env:
           REPO: ${{ github.repository }}
         run: |
@@ -543,13 +577,14 @@ jobs:
             --calx "$ro/calx-release/calx/bin/calx" \
             --gen-abi-bin "$ro/bin/gen_plugin_abi" \
             --check-i18n-bin "$ro/bin/check_i18n" \
+            --sweep-budget-secs 660 \
             --sandbox
 
       - name: Upload untrusted sweep results artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sweep-results-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.artifact-name.outputs.name }}
           path: ${{ runner.temp }}/compat-private/results.json
           if-no-files-found: ignore
           retention-days: 1
@@ -567,20 +602,21 @@ jobs:
       - name: Download trusted manifest
         uses: actions/download-artifact@v4
         with:
-          name: sweep-manifest-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.sweep-mark-stale.outputs.manifest_artifact }}
           path: ${{ runner.temp }}/publish
 
       - name: Download trusted main_compat binary
         uses: actions/download-artifact@v4
         with:
-          name: sweep-main-tools-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.sweep-mark-stale.outputs.tools_artifact }}
           path: ${{ runner.temp }}/publish-bin
 
       - name: Download sweep results (if produced)
+        if: needs.sweep-check.outputs.results_artifact != ''
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: sweep-results-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.sweep-check.outputs.results_artifact }}
           path: ${{ runner.temp }}/publish-results
 
       - name: Validate and publish check runs (fail-closed)
