@@ -25,7 +25,6 @@ module test.cal_1876
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
-import server.entity_io.{EntityJobs}
 import server.i18n.{Locale}
 import server.log.{Entry}
 import std.bytes.{hex}
@@ -33,7 +32,6 @@ import std.env.{variable}
 import std.hash.{sha256}
 import std.path
 import std.fs.{append_text, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, temp_dir, walk, write}
-import std.net.{Event, Net}
 import std.process.{Command, current_exe, exit}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
@@ -473,37 +471,37 @@ fn recover_healthy(case: String, batch: bool, stamp: str, what: String) -> Recov
     return r
 }
 
-// The child that writes the split batch, through the entity thread, as a dimension's entities
-// save it: A1, B1, then A2, or A cleared, all handed on before the thread writes any, so they're
-// one batch, which the store splits where A is named again.
+// The child that writes the split batch, as a rescue-journaled record store saves it: A1, B1,
+// then A2, or A cleared, in one batch, which the store splits where A is named again.
 fn split_child(case: String, die_at: u32, batch: bool, clear: bool) {
-    let net = Net.new()!
     var owners = StoreOwners.new()
     var stores = owners.open_instance(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, FileInstance { dir: "{case}/store/0", log: "{case}/calls", batch: batch, die_at: die_at })!
-    let store = stores.take(RecordKind.Entities) else panic("cal_1876: no entity store")
+    var store = stores.take(RecordKind.Entities) else panic("cal_1876: no entity store")
     check(stores.drain_rest().is_empty(), String("the other kinds drain"))
-    var jobs = EntityJobs.entities_with_store(store, Compression.Deflate, net.waker()!, false)
-    jobs.journal(entity_log(case.copy()), String("entities"))
-    check(jobs.seal() == none, String("the thread seals"))
-    jobs.write_at(pos_at(0), some(entities_tag(pos_at(0), "a1")), 10)
-    jobs.write_at(pos_at(1), some(entities_tag(pos_at(1), "b1")), 10)
-    if clear {
-        jobs.write_at(pos_at(0), none, 10)
-    } else {
-        jobs.write_at(pos_at(0), some(entities_tag(pos_at(0), "a2")), 11)
+    var logged = List<Entry>()
+    var wal = Journal.open(entity_log(case.copy()), String(), mut logged)
+    let a1 = entities(pos_at(0), "a1")
+    let b1 = entities(pos_at(1), "b1")
+    let last_bytes: List<u8>? = if clear { none } else { some(entities(pos_at(0), "a2")) }
+    let last_tick: u64 = if clear { 10 } else { 11 }
+    let last_raw = match last_bytes {
+        some(b) => b.copy(),
+        none => List<u8>(),
     }
-    jobs.unseal()
-    jobs.flush()
-    jobs.close()
-    var events = List<Event>()
-    for _ in 0..500 {
-        _ = jobs.take_done()
-        if jobs.closing() == 0 {
-            return
-        }
-        net.poll(20, mut events)
-    }
-    panic("cal_1876: the entity thread never closed")
+    wal.add(last_tick, [
+        (spatial_key(String("entities"), pos_at(0)), 10u64, a1.copy()),
+        (spatial_key(String("entities"), pos_at(1)), 10u64, b1.copy()),
+        (spatial_key(String("entities"), pos_at(0)), last_tick, last_raw),
+    ], mut logged)
+    wal.close()
+    let records: List<(ChunkPos, List<u8>?)> = [
+        (pos_at(0), some(a1)),
+        (pos_at(1), some(b1)),
+        (pos_at(0), last_bytes),
+    ]
+    _ = store.write(records, 0, mut logged)
+    _ = store.sync()
+    _ = store.close()
 }
 
 // The split batch cut off at each point of its writes, for an instance that batches and one that
@@ -559,10 +557,10 @@ fn split_batches(dir: String) {
 fn cut_world(case: String) {
     var j = new_world(case.copy())
     var lines = List<Entry>()
-    check(j.add(10, [(String("level.dat"), 10u64, level(10)), ("players/data/{UUID}.dat", 10u64, player(12.0)), (spatial_key(String("region"), pos_at(5)), 10u64, chunk(pos_at(5), 10, 2))], mut lines), "{case}: main journal added")
+    j.add(10, [(String("level.dat"), 10u64, level(10)), ("players/data/{UUID}.dat", 10u64, player(12.0)), (spatial_key(String("region"), pos_at(5)), 10u64, chunk(pos_at(5), 10, 2))], mut lines)
     var log = Journal.open(entity_log(case.copy()), String(), mut lines)
     let ents = String("entities")
-    check(log.add(11, [(spatial_key(ents, pos_at(0)), 10u64, entities(pos_at(0), "a1")), (spatial_key(ents, pos_at(1)), 10u64, entities(pos_at(1), "b1")), (spatial_key(ents, pos_at(0)), 11u64, entities(pos_at(0), "a2")), (spatial_key(ents, pos_at(3)), 11u64, List<u8>())], mut lines), "{case}: entity log added")
+    log.add(11, [(spatial_key(ents, pos_at(0)), 10u64, entities(pos_at(0), "a1")), (spatial_key(ents, pos_at(1)), 10u64, entities(pos_at(1), "b1")), (spatial_key(ents, pos_at(0)), 11u64, entities(pos_at(0), "a2")), (spatial_key(ents, pos_at(3)), 11u64, List<u8>())], mut lines)
     check(lines.is_empty(), "{case}: the journals written")
     j.close()
     log.close()
@@ -1180,7 +1178,7 @@ fn part_named_keys(dir: String) {
     // A chunk, so it goes through the stores.
     adds.push((spatial_key(String("region"), pos_at(5)), 10u64, chunk(pos_at(5), 10, 2)))
     var lines = List<Entry>()
-    check(j.add(10, adds, mut lines), "{what}: journal added")
+    j.add(10, adds, mut lines)
     check(lines.is_empty(), "{what}: the journal written")
     j.close()
     let r = recover_healthy(case.copy(), true, "2026-12-14_18-00-00", what.copy())

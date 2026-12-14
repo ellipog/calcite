@@ -2391,6 +2391,8 @@ pub struct Journal {
     // un-pruned set itself exceeds `max_bytes` so `add()` doesn't rewrite the entire journal on
     // every batch.
     compact_at: u64 = 0
+    last_ok: bool = false
+    next_sync_fails: bool = false
     // The tick whose records and those before `add` writes again where the bytes repeat, as they
     // would be with those records let go of (CAL-1945).
     repeat_upto: u64? = none
@@ -2403,32 +2405,21 @@ impl Journal {
     /// that server may yet run on (CAL-909); its first full save removes them.
     pub fn open(setup: own JournalSetup, world: own String, lines: mut List<Entry>) -> Journal {
         let max_b = setup.max_bytes
-        var j = Journal { setup: setup, world: world, file: none, current_path: none, size: 0, seq: 0, meta: Map<String, LatestMeta>(), order: [], compact_at: max_b }
-        j.start_file(Keep.Nothing, false, mut lines)
+        var j = Journal { setup: setup, world: world, file: none, current_path: none, size: 0, seq: 0, meta: Map<String, LatestMeta>(), order: [], compact_at: max_b, last_ok: false, next_sync_fails: false }
+        j.last_ok = j.start_file(Keep.Nothing, false, mut lines)
         return j
     }
 
+    /// Injects a single post-write sync failure on the next `add()` frame (for tests).
+    pub fn fail_next_sync(mut self) {
+        self.next_sync_fails = true
+    }
+
     // A new journal file started after the newest of its prefix, with its header and what `keep`
-    // keeps as one batch, synced; and, with `older`, those before it removed.
-    fn start_file(mut self, keep: Keep, older: bool, lines: mut List<Entry>) {
-        if let f = self.file.take() {
-            close_quietly(f)
-        }
-        let prev_path = self.current_path.take()
-        if let err(e) = make_dir_all(self.setup.folder.copy()) {
-            lines.push(Entry.error(log_rescue_mkdir_failed(self.setup.locale, self.setup.folder.copy(), "{e}")))
-            return
-        }
-        let old = journal_files(self.setup.folder.copy(), self.setup.prefix.copy())
-        var n: u64 = 1
-        for (k, _) in old {
-            if k >= n {
-                n = k + 1
-            }
-        }
-        let level_hash = if self.world.is_empty() { String() } else { file_hash(join(self.world.copy(), String("level.dat"))) }
-        let header = Header { level: self.setup.level.copy(), data_version: DATA_VERSION, id: self.setup.id.copy(), level_hash: level_hash, started_ms: self.setup.started_ms }
-        var bytes = file_start(header)
+    // keeps as one batch, synced; and, with `older`, those before it removed. Returns `false` and
+    // preserves the previous journal file and metadata intact if retained records cannot be read
+    // and validated or if writing/opening the replacement fails.
+    fn start_file(mut self, keep: Keep, older: bool, lines: mut List<Entry>) -> bool {
         var want = Map<String, LatestMeta>()
         var order = List<String>()
         var most: u64 = 0
@@ -2448,42 +2439,77 @@ impl Journal {
                 }
                 want.insert(key.copy(), m)
                 order.push(key.copy())
-            } else {
-                _ = self.meta.remove(key)
-            }
-        }
-        var payloads = Map<String, (u64, List<u8>)>()
-        if not want.is_empty() {
-            if let p = prev_path {
-                if let ok(raw) = read(p) {
-                    let parsed = read_journal(raw)
-                    for b in parsed.batches {
-                        for r in b.records {
-                            if want.contains(r.key) {
-                                payloads.insert(r.key.copy(), (r.tick, r.payload.copy()))
-                            }
-                        }
-                    }
-                }
             }
         }
         var records = List<Record>()
         var kept_order = List<String>()
-        for key in order {
-            if let found = payloads.remove(key) {
+        if not want.is_empty() {
+            if let f = self.file.take() {
+                close_quietly(f)
+            }
+            let prev = self.current_path else {
+                lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, self.setup.folder.copy())))
+                return false
+            }
+            let raw = match read(prev.copy()) {
+                ok(b) => b,
+                err(_) => {
+                    lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, prev)))
+                    return false
+                },
+            }
+            let synced_len = usize.wrap(self.size)
+            if raw.len() < synced_len {
+                lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, prev)))
+                return false
+            }
+            let synced_raw = if raw.len() == synced_len { raw } else { raw[..synced_len].copy() }
+            let parsed = read_journal(synced_raw)
+            if parsed.header == none or parsed.problem != none {
+                lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, prev)))
+                return false
+            }
+            var payloads = Map<String, (u64, List<u8>)>()
+            for b in parsed.batches {
+                for r in b.records {
+                    if want.contains(r.key) {
+                        payloads.insert(r.key.copy(), (r.tick, r.payload.copy()))
+                    }
+                }
+            }
+            for key in order {
+                let expected = want[key]
+                let found = payloads.remove(key) else {
+                    lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, prev)))
+                    return false
+                }
                 let (t, payload) = found
+                if t != expected.tick or payload.len() != expected.len or crc32c(payload.copy()) != expected.sum {
+                    lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, prev)))
+                    return false
+                }
                 records.push(Record { kind: KIND_FILE, tick: t, key: key.copy(), payload: payload })
                 kept_order.push(key.copy())
-            } else {
-                _ = self.meta.remove(key)
             }
         }
-        self.order = kept_order
-        self.seq = 0
+        if let err(e) = make_dir_all(self.setup.folder.copy()) {
+            lines.push(Entry.error(log_rescue_mkdir_failed(self.setup.locale, self.setup.folder.copy(), "{e}")))
+            return false
+        }
+        let old = journal_files(self.setup.folder.copy(), self.setup.prefix.copy())
+        var n: u64 = 1
+        for (k, _) in old {
+            if k >= n {
+                n = k + 1
+            }
+        }
+        let level_hash = if self.world.is_empty() { String() } else { file_hash(join(self.world.copy(), String("level.dat"))) }
+        let header = Header { level: self.setup.level.copy(), data_version: DATA_VERSION, id: self.setup.id.copy(), level_hash: level_hash, started_ms: self.setup.started_ms }
+        var bytes = file_start(header)
+        var new_seq: u64 = 0
         if not records.is_empty() {
-            self.seq += 1
-            bytes.extend(frame(self.seq, most, records))
-            self.batches += 1
+            new_seq = 1
+            bytes.extend(frame(new_seq, most, records))
         }
         let name = join(self.setup.folder.copy(), "{self.setup.prefix}-{n}.bin")
         let temp = "{name}.tmp"
@@ -2497,21 +2523,29 @@ impl Journal {
         if not made {
             forget(temp)
             lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, name)))
-            return
+            return false
         }
-        self.bytes += u64(bytes.len())
-        self.syncs += 2
-        match open(name.copy()) {
-            ok(f) => {
-                self.file = some(f)
-                self.current_path = some(name.copy())
-            },
+        let new_file = match open(name.copy()) {
+            ok(f) => f,
             err(e) => {
                 lines.push(Entry.error(log_rescue_open_failed(self.setup.locale, name.copy(), "{e}")))
                 forget(name)
-                return
+                return false
             },
         }
+        if let f = self.file.take() {
+            close_quietly(f)
+        }
+        self.file = some(new_file)
+        self.current_path = some(name.copy())
+        self.meta = want
+        self.order = kept_order
+        self.seq = new_seq
+        if new_seq > 0 {
+            self.batches += 1
+        }
+        self.bytes += u64(bytes.len())
+        self.syncs += 2
         self.size = u64(bytes.len())
         self.compact_at = if self.size >= self.setup.max_bytes { self.size + self.setup.max_bytes } else { self.setup.max_bytes }
         for (k, file) in old {
@@ -2520,67 +2554,96 @@ impl Journal {
             }
         }
         release_thread_mem()
+        return true
     }
 
     /// Adds `entries`, files and chunks of the world by their keys, ticks and bytes, as one batch
     /// of the tick `tick`, with one write and one sync. A key whose bytes are what the journal last
     /// has for it is left out, unless that record is of the tick `repeat_through` was last given
-    /// or before. If the journal can't be written, it's removed, so it's never replayed with
-    /// records missing, and started again with the next batch. Returns `true` when the batch is
-    /// durable on disk (including when every entry was already durable and deduplicated), and
-    /// `false` on open, write, or sync failure.
-    pub fn add(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>) -> bool {
+    /// or before (or forced). If writing or rotating fails, the last valid journal file and its
+    /// recorded metadata are kept intact so a subsequent retry preserves prior committed records.
+    pub fn add(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool> = []) {
         if self.file == none {
-            self.start_file(Keep.Nothing, true, mut lines)
+            let keep = if self.current_path != none and not self.meta.is_empty() { Keep.All } else { Keep.Nothing }
+            if not self.start_file(keep, true, mut lines) {
+                self.last_ok = false
+                return
+            }
         }
         var records = List<Record>()
-        for (key, t, bytes) in entries {
+        var batch_meta = Map<String, LatestMeta>()
+        var batch_new = Set<String>()
+        var batch_new_order = List<String>()
+        for i in 0..entries.len() {
+            let (key, t, bytes) = entries[i]
             let sum = crc32c(bytes.copy())
             let len = bytes.len()
-            if self.meta.contains(key) {
-                let prev = self.meta[key]
-                if prev.sum == sum and prev.len == len and not self.repeats(prev.tick) {
+            let forced = i < force.len() and force[i]
+            let prev: LatestMeta? = if batch_meta.contains(key) {
+                some(batch_meta[key])
+            } else if self.meta.contains(key) {
+                some(self.meta[key])
+            } else {
+                none
+            }
+            if let p = prev {
+                if not forced and p.sum == sum and p.len == len and not self.repeats(p.tick) {
                     continue
                 }
-            } else {
-                self.order.push(key.copy())
+            } else if not batch_new.contains(key) {
+                batch_new.insert(key.copy())
+                batch_new_order.push(key.copy())
             }
-            self.meta.insert(key.copy(), LatestMeta { tick: t, sum: sum, len: len })
+            batch_meta.insert(key.copy(), LatestMeta { tick: t, sum: sum, len: len })
             records.push(Record { kind: KIND_FILE, tick: t, key: key.copy(), payload: bytes.copy() })
         }
         if records.is_empty() {
-            return self.file != none
+            self.last_ok = self.file != none
+            return
         }
-        self.seq += 1
-        let framed = frame(self.seq, tick, records)
+        let next_seq = self.seq + 1
+        let framed = frame(next_seq, tick, records)
+        let inject_sync_fail = self.next_sync_fails
+        self.next_sync_fails = false
         var failed = true
         if let f = self.file.take() {
             let held = f
-            failed = match held.write_parts([(self.size, framed.copy())], true) {
-                ok => false,
+            failed = match held.write_parts([(self.size, framed.copy())], not inject_sync_fail) {
+                ok => inject_sync_fail,
                 err(_) => true,
             }
-            self.file = some(held)
+            if failed {
+                close_quietly(held)
+            } else {
+                self.file = some(held)
+            }
         }
         if failed {
             lines.push(Entry.error(log_rescue_write_failed(self.setup.locale, self.setup.folder.copy())))
-            self.drop_all()
-            return false
+            self.last_ok = false
+            return
         }
+        for key in batch_new_order {
+            self.order.push(key.copy())
+        }
+        for (key, m) in batch_meta {
+            self.meta.insert(key.copy(), m)
+        }
+        self.seq = next_seq
         self.size += u64(framed.len())
         self.bytes += u64(framed.len())
         self.syncs += 1
         self.batches += 1
+        self.last_ok = true
         if self.size > self.compact_at {
-            self.start_file(Keep.All, true, mut lines)
+            self.last_ok = self.start_file(Keep.All, true, mut lines)
         }
-        return true
     }
 
     /// A save of every file the journal holds reached the disk: a new journal, the old removed,
     /// keeping the chunks' records, which the chunk threads may not have written yet.
     pub fn base(mut self, lines: mut List<Entry>) {
-        self.start_file(Keep.Spatial(0), true, mut lines)
+        self.last_ok = self.start_file(Keep.Spatial(0), true, mut lines)
     }
 
     /// The chunk threads have written every chunk saved at the tick `tick` and before: their
@@ -2594,8 +2657,14 @@ impl Journal {
             }
         }
         if any {
-            self.start_file(Keep.Spatial(tick), true, mut lines)
+            self.last_ok = self.start_file(Keep.Spatial(tick), true, mut lines)
         }
+    }
+
+    /// Whether the journal currently has an open, synced file holding its recorded metadata and
+    /// its most recent open/add/base/prune operation succeeded.
+    pub fn active(self) -> bool {
+        return self.file != none and self.last_ok
     }
 
     /// From now on a record of `tick` or before is written again where its key's bytes repeat, not
@@ -2626,7 +2695,7 @@ impl Journal {
         let all = try listed_journals(self.setup.folder.copy())
         var out = List<String>()
         for (prefix, _, file) in all {
-            if prefix == self.setup.prefix and self.current_path != some(file.copy()) {
+            if prefix == self.setup.prefix and (not self.active() or self.current_path != some(file.copy())) {
                 out.push(file.copy())
             }
         }
@@ -2654,6 +2723,7 @@ impl Journal {
             close_quietly(f)
         }
         self.current_path = none
+        self.last_ok = false
         for (_, file) in journal_files(self.setup.folder.copy(), self.setup.prefix.copy()) {
             forget(file.copy())
         }

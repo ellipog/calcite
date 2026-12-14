@@ -5,7 +5,7 @@ module test.plugin_directory_entry
 // each case is a disagreement only this check finds.
 
 import plugin.directory_entry.{entry_problems}
-import plugin.directory_inspect.{Inspection, Route, entry_for, inspect_upload}
+import plugin.directory_inspect.{Draft as EntryDraft, Inspection, Route, entry_for, finish_entry, inspect_upload}
 import plugin.directory_review.{Decision, Review}
 import server.i18n.{DIRECTORY_CATEGORIES, Locale, directory_category}
 import std.bytes.{hex}
@@ -640,6 +640,100 @@ fn generated(v: mut Validator) {
     }
 }
 
+// `value` without `key`.
+fn without(value: Json, key: str) -> Json {
+    let Json.Object(m) = value else panic("not an object")
+    var out = LinkedMap<String, Json>()
+    for (k, v) in m {
+        if k != key {
+            out.insert(k.copy(), v.copy())
+        }
+    }
+    return Json.Object(out)
+}
+
+// Why `finish_entry` makes no entry of `d`, which it must not.
+fn unfinished(d: EntryDraft, official: bool, what: str) -> String {
+    return match finish_entry(d, Route.Manual, official) {
+        ok(_) => panic("finished {what}"),
+        err(e) => e,
+    }
+}
+
+// The draft `inspect_upload` keeps: what the bundle alone gives, which `finish_entry` makes the
+// entry of. Changing an inspection's fields changes neither (CAL-1989).
+fn drafts() {
+    var port_only_wasm = port()
+    port_only_wasm.files = [String("plugin.wasm")]
+    for f in [plugin(), port_only_wasm] {
+        let bytes = wasm_bundle("{f.toml}{f.listing}")
+        let r = inspected(bytes.copy())
+        let d = match r.draft() {
+            ok(found) => found,
+            err(found) => panic("{f.name}: {found.len()} problems"),
+        }
+        assert(d.key.id == f.id and d.key.version == f.version and d.key.sha256 == digest(bytes.copy()) and d.size == u64(bytes.len()), "{f.name}: the draft's key")
+        for name in ["approval", "submission", "provenance_badge", "signature"] {
+            assert(d.entry.get(String(name)) == none, "{f.name}: a draft has no {name}")
+        }
+        assert(d.entry.pointer(String("/port/status")) == none, "{f.name}: a draft port has no status")
+        let approved: List<Review> = [review(f.id, f.version, bytes.copy(), Decision.ManuallyApproved)]
+        let entry = entry_for(r.copy(), Route.Manual, false, approved.copy())!
+        assert(finish_entry(d.copy(), Route.Manual, false)! == entry, "{f.name}: entry_for finishes the draft")
+
+        // Fields a caller changes don't reach the entry or the review key it's checked against.
+        var edited = r.copy()
+        edited.id = String("other")
+        edited.version = String("9.9.9")
+        edited.sha256 = String("0").repeat(64)
+        edited.size = 1
+        edited.listing = none
+        assert(entry_for(edited.copy(), Route.Manual, false, approved.copy())! == entry, "{f.name}: an edited inspection")
+        let other: List<Review> = [Review { id: String("other"), version: String("9.9.9"), sha256: String("0").repeat(64), decision: Decision.ManuallyApproved }]
+        assert(unbuilt(edited, false, other, "{f.name} edited to another review").starts_with("no single manual approval"), "{f.name}: the edited key")
+
+        if f.listing.contains("[directory.port]") {
+            let official = finish_entry(d.copy(), Route.Manual, true)!
+            assert(official.pointer(String("/port/status")) == some(Json.Str(String("confirmed_official"))), "{f.name}: official")
+            var bad_port = d.copy()
+            bad_port.entry = put(d.entry.copy(), "port", Json.Int(1))
+            assert(unfinished(bad_port, false, "a port that isn't an object") == "a draft entry's port is an object", "{f.name}: port")
+        } else {
+            assert(unfinished(d.copy(), true, "an official plugin") == "only a port is confirmed official, and this release isn't one", "{f.name}: official")
+        }
+        var no_name = d.copy()
+        no_name.entry = without(d.entry.copy(), "name")
+        assert(unfinished(no_name, false, "no name") == "the draft entry has no name or no API version", "{f.name}: no name")
+        var no_api = d.copy()
+        no_api.entry = without(d.entry.copy(), "api_version")
+        assert(unfinished(no_api, false, "no API version") == "the draft entry has no name or no API version", "{f.name}: no API version")
+        var not_object = d.copy()
+        not_object.entry = Json.Null
+        assert(unfinished(not_object, false, "null") == "a draft entry is an object", "{f.name}: not an object")
+    }
+
+    // Clearing the problems of an upload with problems doesn't make it listable.
+    var flawed = inspected(wasm_bundle(plugin().toml))
+    let found_first = flawed.problems.copy()
+    assert(not found_first.is_empty(), "no table is a problem")
+    flawed.problems = List<String>()
+    let kept = match flawed.draft() {
+        ok(_) => panic("a draft with problems"),
+        err(found) => found,
+    }
+    assert(kept == found_first, "the problems stay: {kept.len()}")
+    assert(unbuilt(flawed, false, List<Review>(), "cleared problems").contains("problems"), "cleared problems")
+
+    // An inspection `inspect_upload` didn't make has no draft.
+    let made = Inspection { id: String("example_homes"), version: String("1.2.0"), sha256: String("a").repeat(64) }
+    let none_made = match made.draft() {
+        ok(_) => panic("a draft of an inspection nothing made"),
+        err(found) => found,
+    }
+    assert(none_made == [String("the upload wasn't inspected")], "not inspected")
+    assert(unbuilt(made, false, List<Review>(), "not inspected") == "the upload wasn't inspected", "entry_for, not inspected")
+}
+
 fn pin_diagnostics(v: mut Validator) {
     let f = port()
     let mc = String("x").repeat(256)
@@ -750,6 +844,7 @@ pub fn main() {
     refusals(mut v)
     categories(mut v)
     generated(mut v)
+    drafts()
     pin_diagnostics(mut v)
     unreadable(mut v)
     println("ok")

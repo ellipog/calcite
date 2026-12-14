@@ -16,7 +16,7 @@ import server.chunk_jobs.{io_thread}
 import server.log.{Entry}
 import std.net.{Waker}
 import std.thread.{Task, set_name as thread_name}
-import std.time.{Timestamp}
+import std.time.{Instant, Timestamp}
 import storage.entities.{EntityChunk}
 import storage.region.{Compression, External, Stored}
 import storage.regions.{ChunkRead, encode_tag, unpack_root}
@@ -27,21 +27,31 @@ import world.pos.{ChunkPos}
 import worldgen.references.{chunk_key}
 
 // The most chunks the thread holds to write together.
-const WRITE_BATCH: usize = 256
+pub const WRITE_BATCH: usize = 256
+pub const WRITE_WAIT_NS: u64 = 1000000000
+pub const WRITE_COALESCE_NS: u64 = 250000000
+pub const WRITE_HARD_CAP: usize = 1024
 const IDLE_TRIM_NANOS: u64 = 2000000000
 
 extern "C" fn cx_alloc_idle()
 
 // What the thread's asked: a chunk to read, a chunk's NBT to write, or none to clear it, every
 // saved chunk with a record in it (CAL-450), and to close the files.
-enum Ask {
+pub enum Ask {
     Read(ChunkPos)
     ReadBatch(List<ChunkPos>)
     Recorded(Sender<List<(ChunkPos, Tag)>>)
     ReadNow(List<ChunkPos>, Sender<List<(ChunkPos, Tag)>>)
-    /// A chunk's NBT to write, or none to clear it, with the tick it was handed on and the
-    /// minimum atomic rescue-journal batch sequence required before it may flush (CAL-1040, CAL-1761).
-    Write(ChunkPos, Tag?, u64, u64)
+    /// A chunk's NBT to write, or none to clear it, with the tick it was handed on, for the
+    /// rescue journal's log (CAL-1040).
+    Write(ChunkPos, Tag?, u64)
+    /// `Write`, gated behind atomic rescue-journal batch sequence `need_seq` (CAL-1761).
+    WriteGated(ChunkPos, Tag?, u64, u64)
+    /// An atomic group of entity chunk writes from a single logical save/unload pass so a
+    /// cross-region entity move is never split across journal commits or region flushes.
+    WriteBatch(List<(ChunkPos, Tag?, u64)>)
+    /// `WriteBatch`, with per-write atomic rescue-journal batch sequence gates (CAL-1761).
+    WriteBatchGated(List<(ChunkPos, Tag?, u64, u64)>)
     Close
     /// From now on, each batch written is first added to a rescue journal of its own, as `setup`
     /// says, its chunks' keys in the folder given (CAL-1040).
@@ -125,6 +135,1427 @@ pub enum EntityDone {
     Closed(List<Entry>)
 }
 
+fn is_read_ask(ask: Ask) -> bool {
+    return match ask {
+        Ask.Read(_) | Ask.ReadBatch(_) | Ask.Recorded(_) | Ask.ReadNow(_, _) => true,
+        _ => false,
+    }
+}
+
+pub fn entity_writes_first_due(read_waiting: bool, held: usize, waited: u64?) -> bool {
+    if held == 0 {
+        return false
+    }
+    if read_waiting {
+        if held >= WRITE_HARD_CAP {
+            return true
+        }
+        let w = waited else return false
+        return w >= WRITE_WAIT_NS
+    }
+    if held >= WRITE_BATCH {
+        return true
+    }
+    let w = waited else return false
+    return w >= WRITE_COALESCE_NS
+}
+
+pub struct PendingEntityWrite {
+    pub pos: ChunkPos
+    pub tag: Tag?
+    pub tick: u64
+    pub at_ns: u64
+    pub journaled: bool = false
+    pub coalesced: bool = false
+    pub need: u64 = 0
+    pub repeat: u64? = none
+}
+
+pub struct PendingEntityWrites {
+    pub list: List<PendingEntityWrite> = List<PendingEntityWrite>()
+    at: Map<i64, usize> = Map<i64, usize>()
+    since: u64? = none
+}
+
+impl PendingEntityWrites {
+    pub fn new() -> PendingEntityWrites {
+        return PendingEntityWrites {}
+    }
+
+    pub fn len(self) -> usize {
+        return self.list.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.list.is_empty()
+    }
+
+    pub fn has(self, key: i64) -> bool {
+        return self.at.contains(key)
+    }
+
+    pub fn place(self, key: i64) -> usize? {
+        return self.at.get(key)
+    }
+
+    pub fn waited(self, now: u64) -> u64? {
+        let s = self.since else return none
+        return some(if now >= s { now - s } else { 0 })
+    }
+
+    pub fn put(mut self, pos: ChunkPos, tag: own Tag?, tick: u64, now: u64) {
+        self.put_gated(pos, tag, tick, now, 0, none)
+    }
+
+    pub fn put_gated(mut self, pos: ChunkPos, tag: own Tag?, tick: u64, now: u64, need: u64, repeat: u64?) {
+        let key = chunk_key(pos.x, pos.z)
+        if let idx = self.at.get(key) {
+            let keep_at = self.list[idx].at_ns
+            self.list[idx] = PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: keep_at, journaled: false, coalesced: true, need: need, repeat: repeat }
+            return
+        }
+        self.at.insert(key, self.list.len())
+        self.list.push(PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: now, journaled: false, coalesced: false, need: need, repeat: repeat })
+        match self.since {
+            none => self.since = some(now),
+            some(prev) => if now < prev {
+                self.since = some(now)
+            },
+        }
+    }
+
+    pub fn has_ready(self, gated: bool, durable: u64) -> bool {
+        if self.list.is_empty() {
+            return false
+        }
+        if not gated {
+            return true
+        }
+        for w in self.list {
+            if w.need <= durable {
+                return true
+            }
+        }
+        return false
+    }
+
+    pub fn ready_len(self, gated: bool, durable: u64) -> usize {
+        if not gated {
+            return self.list.len()
+        }
+        var count: usize = 0
+        for w in self.list {
+            if w.need <= durable {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    pub fn waited_ready(self, now: u64, gated: bool, durable: u64) -> u64? {
+        if not gated {
+            return self.waited(now)
+        }
+        var oldest: u64? = none
+        for w in self.list {
+            if w.need > durable {
+                continue
+            }
+            match oldest {
+                none => oldest = some(w.at_ns),
+                some(prev) => if w.at_ns < prev {
+                    oldest = some(w.at_ns)
+                },
+            }
+        }
+        let s = oldest else return none
+        return some(if now >= s { now - s } else { 0 })
+    }
+
+    pub fn take_all(mut self) -> List<PendingEntityWrite> {
+        return self.take_ready_all(false, 0)
+    }
+
+    pub fn take_ready_all(mut self, gated: bool, durable: u64) -> List<PendingEntityWrite> {
+        var out = List<PendingEntityWrite>()
+        var wait = List<PendingEntityWrite>()
+        while let w = self.list.pop() {
+            if not gated or w.need <= durable {
+                out.push(w)
+            } else {
+                wait.push(w)
+            }
+        }
+        out.reverse()
+        wait.reverse()
+        self.list = wait
+        self.rebuild_index()
+        return out
+    }
+
+    pub fn take_region(mut self, prefer_largest: bool) -> List<PendingEntityWrite> {
+        return self.take_ready_region(prefer_largest, false, 0)
+    }
+
+    pub fn take_ready_region(mut self, prefer_largest: bool, gated: bool, durable: u64) -> List<PendingEntityWrite> {
+        if self.list.is_empty() {
+            return List<PendingEntityWrite>()
+        }
+        var region_x: i32 = 0
+        var region_z: i32 = 0
+        var chosen = false
+        if prefer_largest {
+            var counts = Map<i64, usize>()
+            var earliest = Map<i64, u64>()
+            for w in self.list {
+                if gated and w.need > durable {
+                    continue
+                }
+                let rx = w.pos.x >> 5
+                let rz = w.pos.z >> 5
+                let rkey = chunk_key(rx, rz)
+                counts.insert(rkey, (counts.get(rkey) ?? 0) + 1)
+                if let prev = earliest.get(rkey) {
+                    if w.at_ns < prev {
+                        earliest.insert(rkey, w.at_ns)
+                    }
+                } else {
+                    earliest.insert(rkey, w.at_ns)
+                }
+            }
+            var best_count: usize = 0
+            var best_time: u64 = 0
+            for w in self.list {
+                if gated and w.need > durable {
+                    continue
+                }
+                let rx = w.pos.x >> 5
+                let rz = w.pos.z >> 5
+                let rkey = chunk_key(rx, rz)
+                let c = counts.get(rkey) ?? 0
+                let t = earliest.get(rkey) ?? 0
+                if not chosen or c > best_count or (c == best_count and t < best_time) {
+                    chosen = true
+                    best_count = c
+                    best_time = t
+                    region_x = rx
+                    region_z = rz
+                }
+            }
+        } else {
+            var oldest: u64 = 0
+            for w in self.list {
+                if gated and w.need > durable {
+                    continue
+                }
+                if not chosen or w.at_ns < oldest {
+                    chosen = true
+                    oldest = w.at_ns
+                    region_x = w.pos.x >> 5
+                    region_z = w.pos.z >> 5
+                }
+            }
+        }
+        if not chosen {
+            return List<PendingEntityWrite>()
+        }
+        var go = List<PendingEntityWrite>()
+        var wait = List<PendingEntityWrite>()
+        while let w = self.list.pop() {
+            if (not gated or w.need <= durable) and (w.pos.x >> 5) == region_x and (w.pos.z >> 5) == region_z {
+                go.push(w)
+            } else {
+                wait.push(w)
+            }
+        }
+        go.reverse()
+        wait.reverse()
+        self.list = wait
+        self.rebuild_index()
+        return go
+    }
+
+    fn rebuild_index(mut self) {
+        self.at.clear()
+        self.since = none
+        for i in 0..self.list.len() {
+            let p = self.list[i].pos
+            let at = self.list[i].at_ns
+            self.at.insert(chunk_key(p.x, p.z), i)
+            match self.since {
+                none => self.since = some(at),
+                some(prev) => if at < prev {
+                    self.since = some(at)
+                },
+            }
+        }
+    }
+}
+
+pub struct EntityIoState {
+    storage: RecordStore
+    compression: Compression
+    decode_entities: bool
+    keep_raw: bool
+    done: Sender<EntityDone>
+    waker: Waker
+    pub writes: PendingEntityWrites = PendingEntityWrites {}
+    pending_regions: Deque<List<(ChunkPos, List<u8>?)>> = Deque<List<(ChunkPos, List<u8>?)>>()
+    pending_encoded: Map<i64, List<u8>?> = Map<i64, List<u8>?>()
+    closed: bool = false
+    wal: Journal? = none
+    folder_key: String = String()
+    repeat_upto: u64? = none
+    gated: bool = false
+    durable: u64 = 0
+    gate_failed_from: u64 = 0
+    failed_writes: Set<i64> = Set<i64>()
+    sync_failed: bool = false
+    wal_failed: bool = false
+    waiting_flushes: List<(u64, Sender<bool>)> = List<(u64, Sender<bool>)>()
+    sealed: bool = false
+    inbox: Deque<Ask> = Deque<Ask>()
+    pub inbox_reads: usize = 0
+    deferred: Deque<Ask> = Deque<Ask>()
+    pub deferred_reads: usize = 0
+    dirty_mem: bool = false
+    last_was_write: bool = false
+    wal_failed_at: u64? = none
+    began: Instant
+    pub clock_override: u64? = none
+}
+
+impl EntityIoState {
+    pub fn now_ns(self) -> u64 {
+        if let fixed = self.clock_override {
+            return fixed
+        }
+        return unsafe { Instant.now() }.nanos_since(self.began)
+    }
+
+    fn wal_backoff(self) -> bool {
+        let failed_at = self.wal_failed_at else return false
+        return self.now_ns() < failed_at + WRITE_COALESCE_NS
+    }
+
+    fn invalidate_journaled(mut self) {
+        for i in 0..self.writes.list.len() {
+            self.writes.list[i].journaled = false
+        }
+    }
+
+    // Pops the earliest waiting read (`Read`, `ReadBatch`, or `ReadNow`) ahead of queued writes
+    // without crossing any non-write ordering barrier or any queued write for a requested chunk.
+    fn pop_ready_read(mut self) -> Ask? {
+        var blocked = Set<i64>()
+        let (from_def, stop) = pop_ready_read_from(mut self.deferred, mut self.deferred_reads, mut blocked)
+        if from_def != none or stop {
+            return from_def
+        }
+        let (from_in, _) = pop_ready_read_from(mut self.inbox, mut self.inbox_reads, mut blocked)
+        return from_in
+    }
+
+    pub fn drain_asks(mut self, asks: mut Receiver<Ask>) {
+        while self.inbox.len() < 16384 {
+            let next = asks.next() else break
+            if is_read_ask(next) {
+                self.inbox_reads += 1
+            }
+            self.inbox.push_last(next)
+        }
+    }
+
+    fn pop_inbox(mut self) -> Ask? {
+        let got = self.inbox.pop_first() else return none
+        if is_read_ask(got) {
+            self.inbox_reads -= 1
+        }
+        return some(got)
+    }
+
+    fn pop_deferred(mut self) -> Ask? {
+        let got = self.deferred.pop_first() else return none
+        if is_read_ask(got) {
+            self.deferred_reads -= 1
+        }
+        return some(got)
+    }
+
+    pub fn read_waiting(self) -> bool {
+        return self.inbox_reads > 0 or self.deferred_reads > 0
+    }
+
+    pub fn inbox_len(self) -> usize {
+        return self.inbox.len()
+    }
+
+    pub fn pending_regions_len(self) -> usize {
+        return self.pending_regions.len()
+    }
+
+    pub fn fail_next_wal_sync(mut self) {
+        if let j = self.wal.take() {
+            var journal = j
+            journal.fail_next_sync()
+            self.wal = some(journal)
+        }
+    }
+
+    pub fn writes_first(self) -> bool {
+        let held = self.writes.ready_len(self.gated, self.durable)
+        if held == 0 or self.wal_backoff() {
+            return false
+        }
+        return entity_writes_first_due(self.read_waiting(), held, self.writes.waited_ready(self.now_ns(), self.gated, self.durable))
+    }
+
+    // Journals every unjournaled ready pending write across all regions as one atomic
+    // rescue-journal batch (preserving FIFO ordering with `Ask.Repeat` for held gated writes)
+    // before any region file is written, so an entity move split across regions recovers
+    // atomically and coalesced A-B-A overwrites preserve their latest logical tick. Returns
+    // `false` if a configured rescue journal failed to commit (in which case all pending writes
+    // are invalidated for re-journaling while preserving coalescing metadata).
+    fn journal_pending(mut self) -> bool {
+        let j = self.wal.take() else return true
+        var journal = j
+        if not journal.active() {
+            self.invalidate_journaled()
+        }
+        var any_ready_unjournaled = false
+        for i in 0..self.writes.list.len() {
+            if self.writes.list[i].journaled {
+                continue
+            }
+            if self.gated and self.writes.list[i].need > self.durable {
+                continue
+            }
+            any_ready_unjournaled = true
+            break
+        }
+        var durable = journal.active()
+        if any_ready_unjournaled {
+            var logged = List<Entry>()
+            var group_entries = List<(String, u64, List<u8>)>()
+            var group_force = List<bool>()
+            var group_most: u64 = 0
+            var group_rep: u64? = none
+            var has_group = false
+            var all_ok = true
+            for i in 0..self.writes.list.len() {
+                if self.writes.list[i].journaled {
+                    continue
+                }
+                if self.gated and self.writes.list[i].need > self.durable {
+                    continue
+                }
+                let rep = self.writes.list[i].repeat
+                if has_group and rep != group_rep and not group_entries.is_empty() {
+                    if let r = group_rep {
+                        journal.repeat_through(r)
+                    }
+                    journal.add(group_most, group_entries, mut logged, group_force)
+                    if not journal.active() {
+                        all_ok = false
+                        break
+                    }
+                    group_entries = List<(String, u64, List<u8>)>()
+                    group_force = List<bool>()
+                    group_most = 0
+                }
+                if not has_group or rep != group_rep {
+                    has_group = true
+                    group_rep = rep
+                }
+                let pos = self.writes.list[i].pos
+                let t = self.writes.list[i].tick
+                if t > group_most {
+                    group_most = t
+                }
+                let bytes: List<u8> = match self.writes.list[i].tag {
+                    some(tag) => encode_tag(tag.copy(), self.compression),
+                    none => List<u8>(),
+                }
+                group_entries.push((spatial_key(self.folder_key, pos), t, bytes))
+                group_force.push(self.writes.list[i].coalesced)
+            }
+            if all_ok and not group_entries.is_empty() {
+                if let r = group_rep {
+                    journal.repeat_through(r)
+                }
+                journal.add(group_most, group_entries, mut logged, group_force)
+                all_ok = journal.active()
+            }
+            durable = all_ok and journal.active()
+            self.wal_failed = not durable
+            if durable {
+                for i in 0..self.writes.list.len() {
+                    if not self.gated or self.writes.list[i].need <= self.durable {
+                        self.writes.list[i].journaled = true
+                        self.writes.list[i].coalesced = false
+                    }
+                }
+                self.wal_failed_at = none
+            } else {
+                self.invalidate_journaled()
+                self.wal_failed_at = some(self.now_ns())
+            }
+            if not logged.is_empty() {
+                var lines = List<Entry>()
+                on_io(logged, mut lines)
+                self.done.send(EntityDone.Wrote(lines))
+                self.waker.wake()
+            }
+        } else {
+            self.wal_failed = not durable
+        }
+        self.wal = some(journal)
+        return durable
+    }
+
+    fn apply_deferred_repeat(mut self) {
+        if not self.writes.is_empty() {
+            return
+        }
+        if let r = self.repeat_upto {
+            if let j = self.wal.take() {
+                var journal = j
+                journal.repeat_through(r)
+                self.wal = some(journal)
+            }
+        }
+    }
+
+    fn write_one_region(mut self) -> bool {
+        if not self.writes.has_ready(self.gated, self.durable) {
+            return true
+        }
+        if not self.journal_pending() {
+            return false
+        }
+        let overdue = match self.writes.waited_ready(self.now_ns(), self.gated, self.durable) {
+            some(w) => w >= WRITE_WAIT_NS,
+            none => false,
+        }
+        let batch = self.writes.take_ready_region(not overdue, self.gated, self.durable)
+        if not batch.is_empty() {
+            self.flush_batch(batch)
+        }
+        self.apply_deferred_repeat()
+        return true
+    }
+
+    fn flush_one_pending_region(mut self) -> bool {
+        let next = self.pending_regions.pop_first() else return false
+        var batch = next
+        for i in 0..batch.len() {
+            let pos = batch[i].0
+            _ = self.pending_encoded.remove(chunk_key(pos.x, pos.z))
+        }
+        write_out(mut self.storage, mut batch, mut self.done, self.waker, mut self.failed_writes)
+        return true
+    }
+
+    // Journals an oversized atomic write batch (> WRITE_HARD_CAP distinct chunks) as one atomic
+    // rescue-journal frame and queues its encoded per-region batches for step-by-step flushing so
+    // `self.writes` stays strictly <= WRITE_HARD_CAP and waiting reads interleave between regions.
+    fn commit_oversized_batch(mut self, items: List<(ChunkPos, Tag?, u64)>, coalesced: List<bool>) -> bool {
+        var encoded = List<(ChunkPos, List<u8>?)>()
+        var entries = List<(String, u64, List<u8>)>()
+        var force = List<bool>()
+        var most: u64 = 0
+        for i in 0..items.len() {
+            let (pos, tag, t) = items[i]
+            if t > most {
+                most = t
+            }
+            let enc: List<u8>? = match tag {
+                some(tg) => some(encode_tag(tg.copy(), self.compression)),
+                none => none,
+            }
+            if self.wal != none {
+                let raw: List<u8> = match enc {
+                    some(b) => b.copy(),
+                    none => List<u8>(),
+                }
+                entries.push((spatial_key(self.folder_key, pos), t, raw))
+                force.push(i < coalesced.len() and coalesced[i])
+            }
+            encoded.push((pos, enc))
+        }
+        if let j = self.wal.take() {
+            var journal = j
+            var logged = List<Entry>()
+            if let r = self.repeat_upto {
+                journal.repeat_through(r)
+            }
+            journal.add(most, entries, mut logged, force)
+            let active = journal.active()
+            self.wal_failed = not active
+            if active {
+                self.wal_failed_at = none
+            } else {
+                self.wal_failed_at = some(self.now_ns())
+            }
+            if not logged.is_empty() {
+                var lines = List<Entry>()
+                on_io(logged, mut lines)
+                self.done.send(EntityDone.Wrote(lines))
+                self.waker.wake()
+            }
+            self.wal = some(journal)
+            if not active {
+                return false
+            }
+        }
+        var region_order = List<i64>()
+        var by_region = Map<i64, List<(ChunkPos, List<u8>?)>>()
+        encoded.reverse()
+        while let (pos, bytes) = encoded.pop() {
+            let ckey = chunk_key(pos.x, pos.z)
+            let stored_copy: List<u8>? = match bytes {
+                some(b) => some(b.copy()),
+                none => none,
+            }
+            self.pending_encoded.insert(ckey, stored_copy)
+            let rkey = chunk_key(pos.x >> 5, pos.z >> 5)
+            if let existing = by_region.remove(rkey) {
+                var list = existing
+                list.push((pos, bytes))
+                by_region.insert(rkey, list)
+            } else {
+                region_order.push(rkey)
+                by_region.insert(rkey, [(pos, bytes)])
+            }
+        }
+        for rkey in region_order {
+            if let list = by_region.remove(rkey) {
+                self.pending_regions.push_last(list)
+            }
+        }
+        _ = self.flush_one_pending_region()
+        return true
+    }
+
+    fn write_all(mut self) -> bool {
+        while self.flush_one_pending_region() {}
+        if not self.writes.has_ready(self.gated, self.durable) {
+            self.apply_deferred_repeat()
+            return true
+        }
+        if not self.journal_pending() {
+            return false
+        }
+        let batch = self.writes.take_ready_all(self.gated, self.durable)
+        if not batch.is_empty() {
+            self.flush_batch(batch)
+        }
+        self.apply_deferred_repeat()
+        return true
+    }
+
+    fn flush_batch(mut self, batch: own List<PendingEntityWrite>) {
+        var encoded = List<(ChunkPos, List<u8>?)>()
+        for w in batch {
+            let bytes: List<u8>? = match w.tag {
+                some(t) => some(encode_tag(t, self.compression)),
+                none => none,
+            }
+            encoded.push((w.pos, bytes))
+        }
+        write_out(mut self.storage, mut encoded, mut self.done, self.waker, mut self.failed_writes)
+    }
+
+    fn sync_instance(mut self) {
+        if not self.storage.is_anvil() {
+            match self.storage.sync() {
+                none => self.sync_failed = false,
+                some(e) => {
+                    self.sync_failed = true
+                    var lines = List<Entry>()
+                    on_io([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], mut lines)
+                    self.done.send(EntityDone.Wrote(lines))
+                    self.waker.wake()
+                },
+            }
+        }
+    }
+
+    fn base_good(self) -> bool {
+        return self.failed_writes.is_empty() and not self.sync_failed and not self.wal_failed
+    }
+
+    fn seal_good(self) -> bool {
+        return self.base_good() and (not self.gated or (self.gate_failed_from == 0 and self.writes.is_empty()))
+    }
+
+    fn read_one(mut self, pos: ChunkPos) {
+        let key = chunk_key(pos.x, pos.z)
+        if let idx = self.writes.place(key) {
+            let mem: ChunkRead = match self.writes.list[idx].tag {
+                some(t) => {
+                    let bytes = encode_tag(t.copy(), self.compression)
+                    ChunkRead.Stored(Stored { sectors: bytes.copy(), length: i64.wrap(bytes.len()), external: External.None })
+                },
+                none => ChunkRead.Absent,
+            }
+            send_read_done(pos, List<Entry>(), mem, self.decode_entities, self.keep_raw, mut self.done)
+            return
+        }
+        if self.pending_encoded.contains(key) {
+            let mem: ChunkRead = match self.pending_encoded[key] {
+                some(bytes) => ChunkRead.Stored(Stored { sectors: bytes.copy(), length: i64.wrap(bytes.len()), external: External.None }),
+                none => ChunkRead.Absent,
+            }
+            send_read_done(pos, List<Entry>(), mem, self.decode_entities, self.keep_raw, mut self.done)
+            return
+        }
+        var logged = List<Entry>()
+        let read = self.storage.read_chunk(pos, mut logged)
+        var lines = List<Entry>()
+        on_io(logged, mut lines)
+        send_read_done(pos, lines, read, self.decode_entities, self.keep_raw, mut self.done)
+    }
+
+    fn read_now_chunks(mut self, chunks: List<ChunkPos>) -> List<(ChunkPos, Tag)> {
+        var out = List<(ChunkPos, Tag)>()
+        var ignored = List<Entry>()
+        for pos in chunks {
+            let key = chunk_key(pos.x, pos.z)
+            if let idx = self.writes.place(key) {
+                if let t = self.writes.list[idx].tag {
+                    if has_sections(t) {
+                        out.push((pos, t.copy()))
+                    }
+                }
+                continue
+            }
+            if self.pending_encoded.contains(key) {
+                if let bytes = self.pending_encoded[key] {
+                    let stored = Stored { sectors: bytes.copy(), length: i64.wrap(bytes.len()), external: External.None }
+                    if let ok(some(t)) = unpack_root(pos, stored, mut ignored) {
+                        if has_sections(t) {
+                            out.push((pos, t))
+                        }
+                    }
+                }
+                continue
+            }
+            match self.storage.read(pos, mut ignored) {
+                ok(some(t)) => {
+                    if has_sections(t) {
+                        out.push((pos, t))
+                    }
+                },
+                _ => {},
+            }
+        }
+        return out
+    }
+
+    fn while_sealed(mut self, ask: own Ask) {
+        // The server's thread, frozen, asks nothing it waits for; what comes anyway is
+        // answered without waiting on the seal that same thread lifts, preserving gate
+        // and durability failure semantics (CAL-1761).
+        let base_good = self.base_good()
+        let seal_good = self.seal_good()
+        match ask {
+            Ask.Unseal => self.sealed = false,
+            Ask.Seal(to) => {
+                var reply = to
+                reply.send(seal_good)
+            },
+            Ask.Flush(to) => {
+                var reply = to
+                reply.send(seal_good)
+            },
+            Ask.FlushReady(to) => {
+                var reply = to
+                reply.send(base_good)
+            },
+            Ask.FlushAt(seq, to) => {
+                var reply = to
+                let allowed = not self.gated or (seq <= self.durable and (self.gate_failed_from == 0 or seq < self.gate_failed_from))
+                reply.send(base_good and allowed)
+            },
+            Ask.Sync(to) => {
+                var reply = to
+                reply.send(seal_good)
+            },
+            Ask.Recorded(to) => {
+                var reply = to
+                reply.send(List<(ChunkPos, Tag)>())
+            },
+            Ask.ReadNow(_, to) => {
+                var reply = to
+                reply.send(List<(ChunkPos, Tag)>())
+            },
+            other => {
+                if is_read_ask(other) {
+                    self.deferred_reads += 1
+                }
+                self.deferred.push_last(other)
+            },
+        }
+    }
+}
+
+pub fn open_entity_io_state(storage: own RecordStore, compression: Compression, waker: Waker, decode_entities: bool, keep_raw: bool) -> (EntityIoState, Receiver<Ask>, Sender<Ask>, Receiver<EntityDone>) {
+    let asks = Receiver<Ask>()
+    let to_asks = asks.sender()
+    let done = Receiver<EntityDone>()
+    let state = EntityIoState { storage: storage, compression: compression, decode_entities: decode_entities, keep_raw: keep_raw, done: done.sender(), waker: waker, began: unsafe { Instant.now() } }
+    return (state, asks, to_asks, done)
+}
+
+fn restore_prefix(queue: mut Deque<Ask>, prefix: own List<Ask>) {
+    var items = prefix
+    while let item = items.pop() {
+        queue.push_first(item)
+    }
+}
+
+fn any_blocked(positions: List<ChunkPos>, blocked: Set<i64>) -> bool {
+    for p in positions {
+        if blocked.contains(p.pack()) {
+            return true
+        }
+    }
+    return false
+}
+
+fn pop_ready_read_from(queue: mut Deque<Ask>, reads: mut usize, blocked: mut Set<i64>) -> (Ask?, bool) {
+    if reads == 0 {
+        // Still record any writes / check for barriers ahead of a read in the next queue.
+        var prefix = List<Ask>()
+        var hit_barrier = false
+        while let front = queue.pop_first() {
+            match front {
+                Ask.Write(pos, tag, tick) => {
+                    blocked.insert(pos.pack())
+                    prefix.push(Ask.Write(pos, tag, tick))
+                },
+                Ask.WriteGated(pos, tag, tick, need) => {
+                    blocked.insert(pos.pack())
+                    prefix.push(Ask.WriteGated(pos, tag, tick, need))
+                },
+                Ask.WriteBatch(items) => {
+                    for i in 0..items.len() {
+                        blocked.insert(items[i].0.pack())
+                    }
+                    prefix.push(Ask.WriteBatch(items))
+                },
+                Ask.WriteBatchGated(items) => {
+                    for i in 0..items.len() {
+                        blocked.insert(items[i].0.pack())
+                    }
+                    prefix.push(Ask.WriteBatchGated(items))
+                },
+                other => {
+                    prefix.push(other)
+                    hit_barrier = true
+                    break
+                },
+            }
+        }
+        restore_prefix(mut queue, prefix)
+        return (none, hit_barrier)
+    }
+    var prefix = List<Ask>()
+    while let front = queue.pop_first() {
+        match front {
+            Ask.Read(pos) => {
+                if not blocked.contains(pos.pack()) {
+                    restore_prefix(mut queue, prefix)
+                    reads -= 1
+                    return (some(Ask.Read(pos)), true)
+                }
+                prefix.push(Ask.Read(pos))
+                restore_prefix(mut queue, prefix)
+                return (none, true)
+            },
+            Ask.ReadBatch(positions) => {
+                if not any_blocked(positions, blocked) {
+                    restore_prefix(mut queue, prefix)
+                    reads -= 1
+                    return (some(Ask.ReadBatch(positions)), true)
+                }
+                prefix.push(Ask.ReadBatch(positions))
+                restore_prefix(mut queue, prefix)
+                return (none, true)
+            },
+            Ask.ReadNow(positions, to) => {
+                if not any_blocked(positions, blocked) {
+                    restore_prefix(mut queue, prefix)
+                    reads -= 1
+                    return (some(Ask.ReadNow(positions, to)), true)
+                }
+                prefix.push(Ask.ReadNow(positions, to))
+                restore_prefix(mut queue, prefix)
+                return (none, true)
+            },
+            Ask.Write(pos, tag, tick) => {
+                blocked.insert(pos.pack())
+                prefix.push(Ask.Write(pos, tag, tick))
+            },
+            Ask.WriteGated(pos, tag, tick, need) => {
+                blocked.insert(pos.pack())
+                prefix.push(Ask.WriteGated(pos, tag, tick, need))
+            },
+            Ask.WriteBatch(items) => {
+                for i in 0..items.len() {
+                    blocked.insert(items[i].0.pack())
+                }
+                prefix.push(Ask.WriteBatch(items))
+            },
+            Ask.WriteBatchGated(items) => {
+                for i in 0..items.len() {
+                    blocked.insert(items[i].0.pack())
+                }
+                prefix.push(Ask.WriteBatchGated(items))
+            },
+            other => {
+                prefix.push(other)
+                restore_prefix(mut queue, prefix)
+                return (none, true)
+            },
+        }
+    }
+    restore_prefix(mut queue, prefix)
+    return (none, false)
+}
+
+// Waits up to `rem` nanoseconds for an ask; distinguishes timeout from sender disconnect so a
+// disconnected channel with pending writes flushes cleanly instead of spinning in backoff.
+fn wait_or_disconnect(s: EntityIoState, asks: mut Receiver<Ask>, rem: u64, deadline: u64) -> (Ask?, bool) {
+    let got = unsafe { asks.wait_for(rem) }
+    if got != none {
+        return (got, false)
+    }
+    if s.clock_override == none {
+        let after = s.now_ns()
+        if after < deadline {
+            let probe = unsafe { asks.wait_for(1000000) }
+            if probe != none {
+                return (probe, false)
+            }
+            if s.now_ns() < after + 500000 {
+                return (none, true)
+            }
+        }
+    }
+    return (none, false)
+}
+
+fn dedupe_write_batch(items: own List<(ChunkPos, Tag?, u64)>) -> (List<(ChunkPos, Tag?, u64)>, List<bool>) {
+    var out = List<(ChunkPos, Tag?, u64)>()
+    var coalesced = List<bool>()
+    var at = Map<i64, usize>()
+    var queue = items
+    queue.reverse()
+    while let (pos, tag, tick) = queue.pop() {
+        let key = chunk_key(pos.x, pos.z)
+        if let idx = at.get(key) {
+            out[idx] = (pos, tag, tick)
+            coalesced[idx] = true
+        } else {
+            at.insert(key, out.len())
+            out.push((pos, tag, tick))
+            coalesced.push(false)
+        }
+    }
+    return (out, coalesced)
+}
+
+fn wait_backoff_or_disconnect(s: mut EntityIoState, asks: mut Receiver<Ask>) -> bool {
+    let failed_at = s.wal_failed_at else return true
+    let now = s.now_ns()
+    let deadline = failed_at + WRITE_COALESCE_NS
+    if now >= deadline {
+        return true
+    }
+    let (woken, disconnected) = wait_or_disconnect(s, mut asks, deadline - now, deadline)
+    if disconnected {
+        _ = s.write_all()
+        return false
+    }
+    if let w = woken {
+        if is_read_ask(w) {
+            s.inbox_reads += 1
+        }
+        s.inbox.push_last(w)
+    }
+    return true
+}
+
+pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> bool {
+    if not s.sealed {
+        s.drain_asks(mut asks)
+        if not s.pending_regions.is_empty() {
+            if s.read_waiting() and s.last_was_write {
+                if let ready = s.pop_ready_read() {
+                    s.last_was_write = false
+                    s.dirty_mem = true
+                    match ready {
+                        Ask.Read(pos) => {
+                            s.read_one(pos)
+                            s.waker.wake()
+                        },
+                        Ask.ReadBatch(positions) => {
+                            for pos in positions {
+                                s.read_one(pos)
+                            }
+                            s.waker.wake()
+                        },
+                        Ask.ReadNow(chunks, to) => {
+                            var reply = to
+                            reply.send(s.read_now_chunks(chunks))
+                        },
+                        other => s.deferred.push_first(other),
+                    }
+                    return true
+                }
+            }
+            if s.flush_one_pending_region() {
+                s.last_was_write = true
+                s.dirty_mem = true
+                return true
+            }
+        }
+        if s.writes_first() and (not s.read_waiting() or not s.last_was_write) {
+            let flushed = s.write_one_region()
+            s.last_was_write = true
+            s.dirty_mem = true
+            if flushed {
+                return true
+            }
+        }
+    }
+    var got: Ask? = none
+    if not s.sealed and s.read_waiting() {
+        got = s.pop_ready_read()
+    }
+    if got == none and not s.sealed {
+        got = s.pop_deferred()
+    }
+    if got == none {
+        got = s.pop_inbox()
+    }
+    if got == none {
+        got = asks.next()
+    }
+    if got == none {
+        if not s.sealed and s.writes.has_ready(s.gated, s.durable) {
+            let now = s.now_ns()
+            var waited_backoff = false
+            if let failed_at = s.wal_failed_at {
+                let deadline = failed_at + WRITE_COALESCE_NS
+                if now < deadline {
+                    waited_backoff = true
+                    if not wait_for_ask {
+                        return false
+                    }
+                    let (woken, disconnected) = wait_or_disconnect(s, mut asks, deadline - now, deadline)
+                    if disconnected {
+                        _ = s.write_all()
+                        return false
+                    }
+                    got = woken
+                    if got == none {
+                        _ = s.write_one_region()
+                        s.last_was_write = true
+                        s.dirty_mem = true
+                        return true
+                    }
+                }
+            }
+            if got == none and not waited_backoff {
+                let waited = s.writes.waited_ready(now, s.gated, s.durable) ?? 0
+                if s.writes.ready_len(s.gated, s.durable) >= WRITE_BATCH or waited >= WRITE_COALESCE_NS {
+                    let flushed = s.write_one_region()
+                    s.last_was_write = true
+                    s.dirty_mem = true
+                    return if wait_for_ask { true } else { flushed }
+                }
+                if not wait_for_ask {
+                    return false
+                }
+                let rem = WRITE_COALESCE_NS - waited
+                let (woken, disconnected) = wait_or_disconnect(s, mut asks, rem, now + rem)
+                if disconnected {
+                    _ = s.write_all()
+                    return false
+                }
+                got = woken
+                if got == none {
+                    _ = s.write_one_region()
+                    s.last_was_write = true
+                    s.dirty_mem = true
+                    return true
+                }
+            }
+        } else {
+            if not wait_for_ask {
+                return false
+            }
+            if s.dirty_mem {
+                got = unsafe { asks.wait_for(IDLE_TRIM_NANOS) }
+                if got == none {
+                    s.dirty_mem = false
+                    unsafe { cx_alloc_idle() }
+                    got = asks.wait()
+                }
+            } else {
+                got = asks.wait()
+            }
+        }
+    }
+    let ask = got else return false
+    s.last_was_write = false
+    s.dirty_mem = true
+    if s.sealed {
+        s.while_sealed(ask)
+        return true
+    }
+    match ask {
+        Ask.Seal(to) => {
+            _ = s.write_all()
+            let base_good = s.base_good()
+            while let (need, wto) = s.waiting_flushes.pop() {
+                var wreply = wto
+                let allowed = not s.gated or (need <= s.durable and (s.gate_failed_from == 0 or need < s.gate_failed_from))
+                wreply.send(base_good and allowed)
+            }
+            var logged = List<Entry>()
+            var drain_ok = true
+            if let e = s.storage.drain() {
+                drain_ok = false
+                logged.push(Entry.error("Failed to close the entity region files: {e}"))
+            }
+            if not logged.is_empty() {
+                var lines = List<Entry>()
+                on_io(logged, mut lines)
+                s.done.send(EntityDone.Wrote(lines))
+                s.waker.wake()
+            }
+            s.sealed = true
+            var reply = to
+            reply.send(drain_ok and s.seal_good())
+        },
+        Ask.Unseal => {},
+        Ask.Read(pos) => {
+            s.read_one(pos)
+            s.waker.wake()
+        },
+        Ask.ReadBatch(positions) => {
+            for pos in positions {
+                s.read_one(pos)
+            }
+            s.waker.wake()
+        },
+        Ask.Recorded(to) => {
+            _ = s.write_all()
+            var reply = to
+            reply.send(recorded(mut s.storage))
+        },
+        Ask.ReadNow(chunks, to) => {
+            var reply = to
+            reply.send(s.read_now_chunks(chunks))
+        },
+        Ask.Flush(to) => {
+            let wrote = s.write_all()
+            s.sync_instance()
+            var reply = to
+            reply.send(wrote and s.seal_good())
+        },
+        Ask.FlushReady(to) => {
+            let wrote = s.write_all()
+            s.sync_instance()
+            var reply = to
+            reply.send(wrote and s.base_good())
+        },
+        Ask.FlushAt(seq, to) => {
+            if s.gated and s.gate_failed_from > 0 and seq >= s.gate_failed_from {
+                var reply = to
+                reply.send(false)
+            } else if not s.gated or s.durable >= seq {
+                let wrote = s.write_all()
+                s.sync_instance()
+                var reply = to
+                reply.send(wrote and s.base_good())
+            } else {
+                s.waiting_flushes.push((seq, to))
+            }
+        },
+        Ask.Sync(to) => {
+            let wrote = s.write_all()
+            match s.storage.sync() {
+                none => s.sync_failed = false,
+                some(e) => {
+                    s.sync_failed = true
+                    var lines = List<Entry>()
+                    on_io([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], mut lines)
+                    s.done.send(EntityDone.Wrote(lines))
+                    s.waker.wake()
+                },
+            }
+            var reply = to
+            reply.send(wrote and s.seal_good())
+        },
+        Ask.Write(pos, tag, tick) => {
+            if not s.closed {
+                let key = chunk_key(pos.x, pos.z)
+                if s.writes.place(key) == none and s.writes.len() >= WRITE_HARD_CAP and s.writes.has_ready(s.gated, s.durable) {
+                    s.deferred.push_first(Ask.Write(pos, tag, tick))
+                    let flushed = s.write_one_region()
+                    s.last_was_write = true
+                    s.dirty_mem = true
+                    if not flushed and wait_for_ask {
+                        return wait_backoff_or_disconnect(mut s, mut asks)
+                    }
+                    return if wait_for_ask { true } else { flushed }
+                }
+                s.writes.put_gated(pos, tag, tick, s.now_ns(), 0, s.repeat_upto)
+            }
+        },
+        Ask.WriteGated(pos, tag, tick, need_seq) => {
+            if not s.closed {
+                let key = chunk_key(pos.x, pos.z)
+                if s.writes.place(key) == none and s.writes.len() >= WRITE_HARD_CAP and s.writes.has_ready(s.gated, s.durable) {
+                    s.deferred.push_first(Ask.WriteGated(pos, tag, tick, need_seq))
+                    let flushed = s.write_one_region()
+                    s.last_was_write = true
+                    s.dirty_mem = true
+                    if not flushed and wait_for_ask {
+                        return wait_backoff_or_disconnect(mut s, mut asks)
+                    }
+                    return if wait_for_ask { true } else { flushed }
+                }
+                s.writes.put_gated(pos, tag, tick, s.now_ns(), need_seq, s.repeat_upto)
+            }
+        },
+        Ask.WriteBatch(items) => {
+            if not s.closed {
+                let (deduped, coalesced) = dedupe_write_batch(items)
+                if deduped.len() > WRITE_HARD_CAP and not s.gated {
+                    if not s.writes.is_empty() {
+                        s.deferred.push_first(Ask.WriteBatch(deduped))
+                        let flushed = s.write_one_region()
+                        s.last_was_write = true
+                        s.dirty_mem = true
+                        if not flushed and wait_for_ask {
+                            return wait_backoff_or_disconnect(mut s, mut asks)
+                        }
+                        return if wait_for_ask { true } else { flushed }
+                    }
+                    let committed = s.commit_oversized_batch(deduped, coalesced)
+                    if not committed {
+                        s.deferred.push_first(Ask.WriteBatch(deduped))
+                        s.last_was_write = true
+                        s.dirty_mem = true
+                        if wait_for_ask {
+                            return wait_backoff_or_disconnect(mut s, mut asks)
+                        }
+                        return false
+                    }
+                    s.last_was_write = true
+                    s.dirty_mem = true
+                    return true
+                }
+                var new_keys: usize = 0
+                for i in 0..deduped.len() {
+                    let pos = deduped[i].0
+                    if s.writes.place(chunk_key(pos.x, pos.z)) == none {
+                        new_keys += 1
+                    }
+                }
+                if s.writes.len() + new_keys > WRITE_HARD_CAP and s.writes.has_ready(s.gated, s.durable) {
+                    s.deferred.push_first(Ask.WriteBatch(deduped))
+                    let flushed = s.write_one_region()
+                    s.last_was_write = true
+                    s.dirty_mem = true
+                    if not flushed and wait_for_ask {
+                        return wait_backoff_or_disconnect(mut s, mut asks)
+                    }
+                    return if wait_for_ask { true } else { flushed }
+                }
+                let now = s.now_ns()
+                var queue = deduped
+                var flags = coalesced
+                queue.reverse()
+                flags.reverse()
+                while let (pos, tag, tick) = queue.pop() {
+                    let was_coalesced = flags.pop() ?? false
+                    s.writes.put_gated(pos, tag, tick, now, 0, s.repeat_upto)
+                    if was_coalesced {
+                        if let idx = s.writes.place(chunk_key(pos.x, pos.z)) {
+                            s.writes.list[idx].coalesced = true
+                        }
+                    }
+                }
+            }
+        },
+        Ask.WriteBatchGated(items) => {
+            if not s.closed {
+                var new_keys: usize = 0
+                for i in 0..items.len() {
+                    let pos = items[i].0
+                    if s.writes.place(chunk_key(pos.x, pos.z)) == none {
+                        new_keys += 1
+                    }
+                }
+                if s.writes.len() + new_keys > WRITE_HARD_CAP and s.writes.has_ready(s.gated, s.durable) {
+                    s.deferred.push_first(Ask.WriteBatchGated(items))
+                    let flushed = s.write_one_region()
+                    s.last_was_write = true
+                    s.dirty_mem = true
+                    if not flushed and wait_for_ask {
+                        return wait_backoff_or_disconnect(mut s, mut asks)
+                    }
+                    return if wait_for_ask { true } else { flushed }
+                }
+                let now = s.now_ns()
+                var queue = items
+                queue.reverse()
+                while let (pos, tag, tick, need_seq) = queue.pop() {
+                    s.writes.put_gated(pos, tag, tick, now, need_seq, s.repeat_upto)
+                }
+            }
+        },
+        Ask.Journal(setup, key) => {
+            var logged = List<Entry>()
+            s.wal = some(Journal.open(setup, String(), mut logged))
+            s.folder_key = key
+            s.repeat_upto = none
+            s.wal_failed = false
+            s.wal_failed_at = none
+            s.invalidate_journaled()
+            if not logged.is_empty() {
+                s.done.send(EntityDone.Wrote(logged))
+                s.waker.wake()
+            }
+        },
+        Ask.Gate => {
+            s.gated = true
+            s.durable = 0
+            s.gate_failed_from = 0
+        },
+        Ask.Durable(seq) => {
+            let cap = if s.gate_failed_from > 0 { s.gate_failed_from - 1 } else { seq }
+            let target = if seq < cap { seq } else { cap }
+            if target > s.durable {
+                s.durable = target
+            }
+            if not s.waiting_flushes.is_empty() {
+                var any_ready = false
+                for (need, _) in s.waiting_flushes {
+                    if need <= s.durable {
+                        any_ready = true
+                        break
+                    }
+                }
+                if any_ready {
+                    let wrote = s.write_all()
+                    s.sync_instance()
+                    let good = wrote and s.base_good()
+                    var still = List<(u64, Sender<bool>)>()
+                    while let (need, wto) = s.waiting_flushes.pop() {
+                        if need <= s.durable {
+                            var wreply = wto
+                            wreply.send(good)
+                        } else {
+                            still.push((need, wto))
+                        }
+                    }
+                    still.reverse()
+                    s.waiting_flushes = still
+                }
+            } else if s.writes.ready_len(s.gated, s.durable) >= WRITE_BATCH {
+                _ = s.write_one_region()
+            }
+        },
+        Ask.Failed(seq) => {
+            if seq > 0 and (s.gate_failed_from == 0 or seq < s.gate_failed_from) {
+                s.gate_failed_from = seq
+            }
+            if not s.waiting_flushes.is_empty() and s.gate_failed_from > 0 {
+                var still = List<(u64, Sender<bool>)>()
+                while let (need, wto) = s.waiting_flushes.pop() {
+                    if need >= s.gate_failed_from {
+                        var wreply = wto
+                        wreply.send(false)
+                    } else {
+                        still.push((need, wto))
+                    }
+                }
+                still.reverse()
+                s.waiting_flushes = still
+            }
+        },
+        Ask.Prune(tick) => {
+            if let j = s.wal.take() {
+                var journal = j
+                var logged = List<Entry>()
+                var pending_at_or_before = not s.pending_regions.is_empty()
+                if not pending_at_or_before {
+                    for w in s.writes.list {
+                        if w.tick <= tick {
+                            pending_at_or_before = true
+                            break
+                        }
+                    }
+                }
+                if journal.active() and not pending_at_or_before {
+                    journal.prune(tick, mut logged)
+                }
+                if not journal.active() {
+                    s.invalidate_journaled()
+                }
+                s.wal = some(journal)
+                if not logged.is_empty() {
+                    s.done.send(EntityDone.Wrote(logged))
+                    s.waker.wake()
+                }
+            }
+        },
+        Ask.Repeat(tick) => {
+            let advance = match s.repeat_upto {
+                some(r) => tick > r,
+                none => true,
+            }
+            if advance {
+                s.repeat_upto = some(tick)
+            }
+            if s.writes.is_empty() {
+                if let j = s.wal.take() {
+                    var journal = j
+                    journal.repeat_through(tick)
+                    s.wal = some(journal)
+                }
+            }
+        },
+        Ask.Close => {
+            let wrote = s.write_all()
+            let good = wrote and s.base_good()
+            while let (need, wto) = s.waiting_flushes.pop() {
+                var wreply = wto
+                let allowed = not s.gated or (need <= s.durable and (s.gate_failed_from == 0 or need < s.gate_failed_from))
+                wreply.send(good and allowed)
+            }
+            var logged = List<Entry>()
+            if let e = s.storage.drain() {
+                logged.push(Entry.error("Failed to close the entity region files: {e}"))
+            }
+            var lines = List<Entry>()
+            on_io(logged, mut lines)
+            s.closed = true
+            s.done.send(EntityDone.Closed(lines))
+            s.waker.wake()
+        },
+    }
+    return true
+}
+
 struct EntityIoThread {
     storage: RecordStore
     compression: Compression
@@ -139,359 +1570,8 @@ impl Task for EntityIoThread {
     fn run(own self) {
         thread_name("Entity IO")
         var asks = self.asks
-        var storage = self.storage
-        var done = self.done
-        var writes = List<(ChunkPos, List<u8>?)>()
-        var pending = Set<i64>()
-        var closed = false
-        // The rescue journal's log of what's written, the key of the folder's chunks in it, and
-        // the tick and minimum atomic batch sequence each write held needs before flushing
-        // (CAL-1040, CAL-1761).
-        var wal: Journal? = none
-        var folder_key = String()
-        var ticks = List<u64>()
-        var needs = List<u64>()
-        var repeats = List<u64?>()
-        var repeat_upto: u64? = none
-        var gated = false
-        var durable: u64 = 0
-        var gate_failed_from: u64 = 0
-        var failed_writes = Set<i64>()
-        var sync_failed = false
-        var wal_failed = false
-        var waiting_flushes = List<(u64, Sender<bool>)>()
-        // Whether the files are sealed, for a hot restart's new process, and what's been asked
-        // since, which waits, in order, till they aren't (CAL-1054).
-        var sealed = false
-        var deferred = Deque<Ask>()
-        var dirty_mem = false
-        loop {
-            var got: Ask? = none
-            if not sealed {
-                got = deferred.pop_first()
-            }
-            if got == none {
-                got = asks.next()
-            }
-            if got == none {
-                if not sealed and ready(writes, needs, gated, durable) {
-                    write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, mut repeats, repeat_upto, gated, durable, mut failed_writes, mut wal_failed)
-                    dirty_mem = true
-                    continue
-                }
-                if dirty_mem {
-                    got = unsafe { asks.wait_for(IDLE_TRIM_NANOS) }
-                    if got == none {
-                        dirty_mem = false
-                        unsafe { cx_alloc_idle() }
-                        got = asks.wait()
-                    }
-                } else {
-                    got = asks.wait()
-                }
-            }
-            let ask = got else return
-            dirty_mem = true
-            if sealed {
-                // The server's thread, frozen, asks nothing it waits for; what comes anyway is
-                // answered as though nothing were saved, rather than waiting for the seal that
-                // same thread lifts, while preserving gate and write failure semantics (CAL-1761).
-                let base_good = failed_writes.is_empty() and not sync_failed and not wal_failed
-                let seal_good = base_good and (not gated or (gate_failed_from == 0 and writes.is_empty()))
-                match ask {
-                    Ask.Unseal => sealed = false,
-                    Ask.Seal(to) => {
-                        var reply = to
-                        reply.send(seal_good)
-                    },
-                    Ask.Flush(to) => {
-                        var reply = to
-                        reply.send(seal_good)
-                    },
-                    Ask.FlushReady(to) => {
-                        var reply = to
-                        reply.send(base_good)
-                    },
-                    Ask.FlushAt(seq, to) => {
-                        let allowed = not gated or (seq <= durable and (gate_failed_from == 0 or seq < gate_failed_from))
-                        var reply = to
-                        reply.send(base_good and allowed)
-                    },
-                    Ask.Sync(to) => {
-                        var reply = to
-                        reply.send(seal_good)
-                    },
-                    Ask.Recorded(to) => {
-                        var reply = to
-                        reply.send(List<(ChunkPos, Tag)>())
-                    },
-                    Ask.ReadNow(_, to) => {
-                        var reply = to
-                        reply.send(List<(ChunkPos, Tag)>())
-                    },
-                    other => deferred.push_last(other),
-                }
-                continue
-            }
-            match ask {
-                Ask.Seal(to) => {
-                    if ready(writes, needs, gated, durable) {
-                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, mut repeats, repeat_upto, gated, durable, mut failed_writes, mut wal_failed)
-                    }
-                    let base_good = failed_writes.is_empty() and not sync_failed and not wal_failed
-                    while let (need, wto) = waiting_flushes.pop() {
-                        var wreply = wto
-                        let allowed = not gated or (need <= durable and (gate_failed_from == 0 or need < gate_failed_from))
-                        wreply.send(base_good and allowed)
-                    }
-                    var drain_failed = false
-                    var logged = List<Entry>()
-                    if let e = storage.drain() {
-                        drain_failed = true
-                        logged.push(Entry.error("Failed to close the entity region files: {e}"))
-                    }
-                    if not logged.is_empty() {
-                        var lines = List<Entry>()
-                        on_io(logged, mut lines)
-                        done.send(EntityDone.Wrote(lines))
-                        self.waker.wake()
-                    }
-                    let good = base_good and not drain_failed and (not gated or (gate_failed_from == 0 and writes.is_empty()))
-                    sealed = true
-                    var reply = to
-                    reply.send(good)
-                },
-                Ask.Unseal => {},
-                Ask.Read(pos) => {
-                    read_one(pos, mut storage, pending, writes, self.decode_entities, self.keep_raw, mut done)
-                    self.waker.wake()
-                },
-                Ask.ReadBatch(positions) => {
-                    for pos in positions {
-                        read_one(pos, mut storage, pending, writes, self.decode_entities, self.keep_raw, mut done)
-                    }
-                    self.waker.wake()
-                },
-                Ask.Recorded(to) => {
-                    if ready(writes, needs, gated, durable) {
-                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, mut repeats, repeat_upto, gated, durable, mut failed_writes, mut wal_failed)
-                    }
-                    var reply = to
-                    reply.send(recorded(mut storage))
-                },
-                Ask.ReadNow(chunks, to) => {
-                    if ready(writes, needs, gated, durable) {
-                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, mut repeats, repeat_upto, gated, durable, mut failed_writes, mut wal_failed)
-                    }
-                    var reply = to
-                    reply.send(recorded_of(mut storage, chunks))
-                },
-                Ask.Flush(to) => {
-                    if ready(writes, needs, gated, durable) {
-                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, mut repeats, repeat_upto, gated, durable, mut failed_writes, mut wal_failed)
-                    }
-                    sync_instance(mut storage, mut done, self.waker, mut sync_failed)
-                    let good = failed_writes.is_empty() and not sync_failed and not wal_failed and (not gated or (gate_failed_from == 0 and writes.is_empty()))
-                    var reply = to
-                    reply.send(good)
-                },
-                Ask.FlushReady(to) => {
-                    if ready(writes, needs, gated, durable) {
-                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, mut repeats, repeat_upto, gated, durable, mut failed_writes, mut wal_failed)
-                    }
-                    sync_instance(mut storage, mut done, self.waker, mut sync_failed)
-                    let good = failed_writes.is_empty() and not sync_failed and not wal_failed
-                    var reply = to
-                    reply.send(good)
-                },
-                Ask.FlushAt(seq, to) => {
-                    if gated and gate_failed_from > 0 and (seq >= gate_failed_from or seq > durable) {
-                        var reply = to
-                        reply.send(false)
-                    } else if not gated or durable >= seq {
-                        if ready(writes, needs, gated, durable) {
-                            write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, mut repeats, repeat_upto, gated, durable, mut failed_writes, mut wal_failed)
-                        }
-                        sync_instance(mut storage, mut done, self.waker, mut sync_failed)
-                        let good = failed_writes.is_empty() and not sync_failed and not wal_failed
-                        var reply = to
-                        reply.send(good)
-                    } else {
-                        waiting_flushes.push((seq, to))
-                    }
-                },
-                Ask.Sync(to) => {
-                    if ready(writes, needs, gated, durable) {
-                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, mut repeats, repeat_upto, gated, durable, mut failed_writes, mut wal_failed)
-                    }
-                    match storage.sync() {
-                        none => sync_failed = false,
-                        some(e) => {
-                            sync_failed = true
-                            var lines = List<Entry>()
-                            on_io([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], mut lines)
-                            done.send(EntityDone.Wrote(lines))
-                            self.waker.wake()
-                        },
-                    }
-                    let good = failed_writes.is_empty() and not sync_failed and not wal_failed and (not gated or (gate_failed_from == 0 and writes.is_empty()))
-                    var reply = to
-                    reply.send(good)
-                },
-                Ask.Write(pos, tag, tick, need_seq) => {
-                    if not closed {
-                        let bytes: List<u8>? = match tag {
-                            some(t) => some(encode_tag(t, self.compression)),
-                            none => none,
-                        }
-                        let key = chunk_key(pos.x, pos.z)
-                        var slot: usize? = none
-                        if gated and pending.contains(key) {
-                            for i in 0..writes.len() {
-                                if writes[i].0.x == pos.x and writes[i].0.z == pos.z {
-                                    slot = some(i)
-                                    break
-                                }
-                            }
-                        }
-                        if let i = slot {
-                            writes[i] = (pos, bytes)
-                            ticks[i] = tick
-                            needs[i] = need_seq
-                            repeats[i] = repeat_upto
-                        } else {
-                            pending.insert(key)
-                            writes.push((pos, bytes))
-                            ticks.push(tick)
-                            needs.push(need_seq)
-                            repeats.push(repeat_upto)
-                        }
-                        if writes.len() >= WRITE_BATCH and ready(writes, needs, gated, durable) {
-                            write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, mut repeats, repeat_upto, gated, durable, mut failed_writes, mut wal_failed)
-                        }
-                    }
-                },
-                Ask.Journal(setup, key) => {
-                    var logged = List<Entry>()
-                    wal = some(Journal.open(setup, String(), mut logged))
-                    folder_key = key
-                    repeat_upto = none
-                    if not logged.is_empty() {
-                        done.send(EntityDone.Wrote(logged))
-                        self.waker.wake()
-                    }
-                },
-                Ask.Gate => {
-                    gated = true
-                    durable = 0
-                    gate_failed_from = 0
-                },
-                Ask.Durable(seq) => {
-                    let allowed = if gate_failed_from > 0 and seq >= gate_failed_from { gate_failed_from - 1 } else { seq }
-                    if allowed > durable {
-                        durable = allowed
-                    }
-                    if not waiting_flushes.is_empty() {
-                        var any_ready = false
-                        for (need, _) in waiting_flushes {
-                            if need <= durable {
-                                any_ready = true
-                                break
-                            }
-                        }
-                        if any_ready {
-                            if ready(writes, needs, gated, durable) {
-                                write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, mut repeats, repeat_upto, gated, durable, mut failed_writes, mut wal_failed)
-                            }
-                            sync_instance(mut storage, mut done, self.waker, mut sync_failed)
-                            let good = failed_writes.is_empty() and not sync_failed and not wal_failed
-                            var still = List<(u64, Sender<bool>)>()
-                            while let (need, to) = waiting_flushes.pop() {
-                                if need <= durable {
-                                    var reply = to
-                                    reply.send(good)
-                                } else if gate_failed_from > 0 {
-                                    var reply = to
-                                    reply.send(false)
-                                } else {
-                                    still.push((need, to))
-                                }
-                            }
-                            still.reverse()
-                            waiting_flushes = still
-                        }
-                    } else if writes.len() >= WRITE_BATCH and ready(writes, needs, gated, durable) {
-                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, mut repeats, repeat_upto, gated, durable, mut failed_writes, mut wal_failed)
-                    }
-                },
-                Ask.Failed(seq) => {
-                    if seq > 0 and (gate_failed_from == 0 or seq < gate_failed_from) {
-                        gate_failed_from = seq
-                    }
-                    if not waiting_flushes.is_empty() and gate_failed_from > 0 {
-                        var still = List<(u64, Sender<bool>)>()
-                        while let (need, to) = waiting_flushes.pop() {
-                            if need > durable {
-                                var reply = to
-                                reply.send(false)
-                            } else {
-                                still.push((need, to))
-                            }
-                        }
-                        still.reverse()
-                        waiting_flushes = still
-                    }
-                },
-                Ask.Prune(tick) => {
-                    if let j = wal.take() {
-                        var journal = j
-                        var logged = List<Entry>()
-                        journal.prune(tick, mut logged)
-                        wal = some(journal)
-                        if not logged.is_empty() {
-                            done.send(EntityDone.Wrote(logged))
-                            self.waker.wake()
-                        }
-                    }
-                },
-                Ask.Repeat(tick) => {
-                    let advance = match repeat_upto {
-                        some(r) => tick > r,
-                        none => true,
-                    }
-                    if advance {
-                        repeat_upto = some(tick)
-                    }
-                    if writes.is_empty() {
-                        if let j = wal.take() {
-                            var journal = j
-                            journal.repeat_through(tick)
-                            wal = some(journal)
-                        }
-                    }
-                },
-                Ask.Close => {
-                    if ready(writes, needs, gated, durable) {
-                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, mut repeats, repeat_upto, gated, durable, mut failed_writes, mut wal_failed)
-                    }
-                    let good = failed_writes.is_empty() and not sync_failed and not wal_failed
-                    while let (need, wto) = waiting_flushes.pop() {
-                        var wreply = wto
-                        let allowed = not gated or (need <= durable and (gate_failed_from == 0 or need < gate_failed_from))
-                        wreply.send(good and allowed)
-                    }
-                    var logged = List<Entry>()
-                    if let e = storage.drain() {
-                        logged.push(Entry.error("Failed to close the entity region files: {e}"))
-                    }
-                    var lines = List<Entry>()
-                    on_io(logged, mut lines)
-                    closed = true
-                    done.send(EntityDone.Closed(lines))
-                    self.waker.wake()
-                },
-            }
-        }
+        var s = EntityIoState { storage: self.storage, compression: self.compression, decode_entities: self.decode_entities, keep_raw: self.keep_raw, done: self.done, waker: self.waker, began: unsafe { Instant.now() } }
+        while step_entity_io(mut s, mut asks, true) {}
     }
 }
 
@@ -515,41 +1595,6 @@ fn recorded(storage: mut RecordStore) -> List<(ChunkPos, Tag)> {
                 },
                 _ => {},
             }
-        }
-    }
-    return out
-}
-
-// An instance may keep the saves it accepted in memory till it's flushed: the rescue journal's log
-// that covers them may go only once it has (CAL-1877). Anvil's are in its files once written.
-fn sync_instance(storage: mut RecordStore, done: mut Sender<EntityDone>, waker: Waker, sync_failed: mut bool) {
-    if not storage.is_anvil() {
-        match storage.sync() {
-            none => sync_failed = false,
-            some(e) => {
-                sync_failed = true
-                var lines = List<Entry>()
-                on_io([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], mut lines)
-                done.send(EntityDone.Wrote(lines))
-                waker.wake()
-            },
-        }
-    }
-}
-
-// Those of `chunks` saved in the folder's region files with any section data, with their NBT,
-// in the order asked (CAL-960, CAL-1418).
-fn recorded_of(storage: mut RecordStore, chunks: List<ChunkPos>) -> List<(ChunkPos, Tag)> {
-    var out = List<(ChunkPos, Tag)>()
-    var ignored = List<Entry>()
-    for pos in chunks {
-        match storage.read(pos, mut ignored) {
-            ok(some(t)) => {
-                if has_sections(t) {
-                    out.push((pos, t))
-                }
-            },
-            _ => {},
         }
     }
     return out
@@ -580,145 +1625,9 @@ fn has_records(t: Tag) -> bool {
     return false
 }
 
-// Whether any held write is ready to flush under the rescue journal gate (CAL-1761).
-fn ready(writes: List<(ChunkPos, List<u8>?)>, needs: List<u64>, gated: bool, durable: u64) -> bool {
-    if writes.is_empty() {
-        return false
-    }
-    if not gated {
-        return true
-    }
-    for i in 0..writes.len() {
-        let need = if i < needs.len() { needs[i] } else { 0u64 }
-        if need <= durable {
-            return true
-        }
-    }
-    return false
-}
-
-// Writes only the held entries whose atomic rescue-journal batch sequence is already durable,
-// keeping newer entries in memory so entity unloads cannot overtake an in-progress chunk staging
-// recovery point (CAL-1761).
-fn write_ready(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, pending: mut Set<i64>, done: mut Sender<EntityDone>, waker: Waker, wal: mut Journal?, folder_key: String, ticks: mut List<u64>, needs: mut List<u64>, repeats: mut List<u64?>, repeat_upto: u64?, gated: bool, durable: u64, failed_writes: mut Set<i64>, wal_failed: mut bool) {
-    if not gated {
-        _ = write_out(mut storage, mut writes, mut pending, mut done, waker, mut wal, folder_key, mut ticks, mut needs, mut repeats, mut failed_writes, mut wal_failed)
-        if let r = repeat_upto {
-            if let j = wal.take() {
-                var journal = j
-                journal.repeat_through(r)
-                wal = some(journal)
-            }
-        }
-        return
-    }
-    var go = List<(ChunkPos, List<u8>?)>()
-    var go_ticks = List<u64>()
-    var go_needs = List<u64>()
-    var go_repeats = List<u64?>()
-    var wait = List<(ChunkPos, List<u8>?)>()
-    var wait_ticks = List<u64>()
-    var wait_needs = List<u64>()
-    var wait_repeats = List<u64?>()
-    while let w = writes.pop() {
-        let t = ticks.pop() ?? 0u64
-        let n = needs.pop() ?? 0u64
-        let r = repeats.pop() ?? none
-        if n <= durable {
-            go.push(w)
-            go_ticks.push(t)
-            go_needs.push(n)
-            go_repeats.push(r)
-        } else {
-            wait.push(w)
-            wait_ticks.push(t)
-            wait_needs.push(n)
-            wait_repeats.push(r)
-        }
-    }
-    go.reverse()
-    go_ticks.reverse()
-    go_needs.reverse()
-    go_repeats.reverse()
-    wait.reverse()
-    wait_ticks.reverse()
-    wait_needs.reverse()
-    wait_repeats.reverse()
-    if go.is_empty() {
-        writes = wait
-        ticks = wait_ticks
-        needs = wait_needs
-        repeats = wait_repeats
-        return
-    }
-    writes = go
-    ticks = go_ticks
-    needs = go_needs
-    repeats = go_repeats
-    _ = write_out(mut storage, mut writes, mut pending, mut done, waker, mut wal, folder_key, mut ticks, mut needs, mut repeats, mut failed_writes, mut wal_failed)
-    for (pos, _) in wait {
-        pending.insert(chunk_key(pos.x, pos.z))
-    }
-    writes = wait
-    ticks = wait_ticks
-    needs = wait_needs
-    repeats = wait_repeats
-    if writes.is_empty() {
-        if let r = repeat_upto {
-            if let j = wal.take() {
-                var journal = j
-                journal.repeat_through(r)
-                wal = some(journal)
-            }
-        }
-    }
-}
-
 // Writes the chunks held, each that fails logging vanilla's `Failed to store entity chunk` line.
-// Returns `true` when every write succeeded.
-fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, pending: mut Set<i64>, done: mut Sender<EntityDone>, waker: Waker, wal: mut Journal?, folder_key: String, ticks: mut List<u64>, needs: mut List<u64>, repeats: mut List<u64?>, failed_writes: mut Set<i64>, wal_failed: mut bool) -> bool {
+fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, done: mut Sender<EntityDone>, waker: Waker, failed_writes: mut Set<i64>) {
     var logged = List<Entry>()
-    // The rescue journal's log first, synced, so it's never older than the files (CAL-1040).
-    // Preserve FIFO ordering with `Ask.Repeat` for held gated writes (CAL-1761, CAL-1945).
-    if let j = wal.take() {
-        var journal = j
-        var group_entries = List<(String, u64, List<u8>)>()
-        var group_most: u64 = 0
-        var group_rep: u64? = if not repeats.is_empty() { repeats[0] } else { none }
-        var any_failed = false
-        for i in 0..writes.len() {
-            let t = if i < ticks.len() { ticks[i] } else { 0 }
-            let rep: u64? = if i < repeats.len() { repeats[i] } else { none }
-            if rep != group_rep and not group_entries.is_empty() {
-                if let r = group_rep {
-                    journal.repeat_through(r)
-                }
-                if not journal.add(group_most, group_entries, mut logged) {
-                    any_failed = true
-                }
-                group_entries = List<(String, u64, List<u8>)>()
-                group_most = 0
-                group_rep = rep
-            }
-            if t > group_most {
-                group_most = t
-            }
-            group_entries.push((spatial_key(folder_key, writes[i].0), t, writes[i].1.copy() ?? List<u8>()))
-        }
-        if not group_entries.is_empty() {
-            if let r = group_rep {
-                journal.repeat_through(r)
-            }
-            if not journal.add(group_most, group_entries, mut logged) {
-                any_failed = true
-            }
-        }
-        wal_failed = any_failed
-        wal = some(journal)
-    }
-    ticks.clear()
-    needs.clear()
-    repeats.clear()
     let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
     // Each that failed then reported, `reportChunkSaveFailure` (CAL-505): Anvil's write fails
     // every chunk of it at once, as a region file's write does.
@@ -737,16 +1646,14 @@ fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, 
             failed_writes.remove(key)
         }
     }
-    let good = result.failed.is_empty() and not wal_failed
     writes.clear()
-    pending.clear()
-    if not logged.is_empty() {
-        var lines = List<Entry>()
-        on_io(logged, mut lines)
-        done.send(EntityDone.Wrote(lines))
-        waker.wake()
+    if logged.is_empty() {
+        return
     }
-    return good
+    var lines = List<Entry>()
+    on_io(logged, mut lines)
+    done.send(EntityDone.Wrote(lines))
+    waker.wake()
 }
 
 // Sends a completed chunk read back to the server thread, decoding entity chunk NBT off the
@@ -766,30 +1673,6 @@ fn on_io(from: List<Entry>, to: mut List<Entry>) {
     for e in from {
         to.push(e.copy().on(io_thread()))
     }
-}
-
-fn read_one(pos: ChunkPos, storage: mut RecordStore, pending: Set<i64>, writes: List<(ChunkPos, List<u8>?)>, decode_entities: bool, keep_raw: bool, done: mut Sender<EntityDone>) {
-    let key = chunk_key(pos.x, pos.z)
-    if pending.contains(key) {
-        var mem: ChunkRead? = none
-        for i in 0..writes.len() {
-            if writes[i].0.x == pos.x and writes[i].0.z == pos.z {
-                mem = match writes[i].1 {
-                    some(bytes) => some(ChunkRead.Stored(Stored { sectors: bytes.copy(), length: i64.wrap(bytes.len()), external: External.None })),
-                    none => some(ChunkRead.Absent),
-                }
-            }
-        }
-        if let m = mem {
-            send_read_done(pos, List<Entry>(), m, decode_entities, keep_raw, mut done)
-            return
-        }
-    }
-    var logged = List<Entry>()
-    let read = storage.read_chunk(pos, mut logged)
-    var lines = List<Entry>()
-    on_io(logged, mut lines)
-    send_read_done(pos, lines, read, decode_entities, keep_raw, mut done)
 }
 
 /// What the crash keeper holds to ask the entity or POI thread to write what it was handed
@@ -858,6 +1741,9 @@ pub struct EntityJobs {
     // How many reads are asked for and not back, and whether the thread's closing the files.
     away: usize = 0
     closing_away: usize = 0
+    // Reentrant producer-side write grouping so multi-chunk entity saves/moves publish atomically.
+    write_group_depth: usize = 0
+    grouped_writes: List<(ChunkPos, Tag?, u64, u64)>? = none
 }
 
 impl EntityJobs {
@@ -894,8 +1780,82 @@ impl EntityJobs {
         return EntityJobs { storage: some(store), compression: compression, decode_entities: true, keep_raw: keep_raw, waker: waker, asks: asks, to_asks: to_asks, done: done, to_done: to_done }
     }
 
+    /// Test-only `EntityJobs` wired to caller-owned channels without spawning a background thread.
+    pub fn for_test(waker: Waker) -> (EntityJobs, Receiver<Ask>, Sender<EntityDone>) {
+        let asks = Receiver<Ask>()
+        let to_asks = asks.sender()
+        let done = Receiver<EntityDone>()
+        let to_done = done.sender()
+        let unused_asks = Receiver<Ask>()
+        let jobs = EntityJobs { storage: none, compression: Compression.Deflate, decode_entities: true, keep_raw: false, waker: waker, asks: unused_asks, to_asks: to_asks, done: done, to_done: to_done.share() }
+        return (jobs, asks, to_done)
+    }
+
+    fn flush_write_group(mut self) {
+        let batch = self.grouped_writes.take() else return
+        if batch.is_empty() {
+            return
+        }
+        var any_gated = false
+        for i in 0..batch.len() {
+            if batch[i].3 > 0 {
+                any_gated = true
+                break
+            }
+        }
+        self.start()
+        if any_gated {
+            self.to_asks.send(Ask.WriteBatchGated(batch))
+        } else {
+            var plain = List<(ChunkPos, Tag?, u64)>()
+            var queue = batch
+            queue.reverse()
+            while let (pos, tag, tick, _) = queue.pop() {
+                plain.push((pos, tag, tick))
+            }
+            self.to_asks.send(Ask.WriteBatch(plain))
+        }
+    }
+
+    /// Starts buffering subsequent `write_at` calls into one atomic `Ask.WriteBatch` published on
+    /// the matching `end_write_group()` call. Reentrant across nested callers.
+    pub fn begin_write_group(mut self) {
+        self.write_group_depth += 1
+    }
+
+    /// Ends a producer-side write group, publishing all buffered writes as one atomic channel
+    /// message once the outermost group finishes.
+    pub fn end_write_group(mut self) {
+        if self.write_group_depth == 0 {
+            return
+        }
+        self.write_group_depth -= 1
+        if self.write_group_depth == 0 {
+            self.flush_write_group()
+        }
+    }
+
+    /// Number of writes currently buffered in an open producer-side write group.
+    pub fn grouped_len(self) -> usize {
+        return match self.grouped_writes {
+            some(list) => list.len(),
+            none => 0,
+        }
+    }
+
+    /// Publishes `entries` as one atomic `Ask.WriteBatch`.
+    pub fn write_batch(mut self, entries: own List<(ChunkPos, Tag?, u64)>) {
+        if entries.is_empty() {
+            return
+        }
+        self.flush_write_group()
+        self.start()
+        self.to_asks.send(Ask.WriteBatch(entries))
+    }
+
     /// Asks for what's saved of the chunk at `pos`.
     pub fn read(mut self, pos: ChunkPos) {
+        self.flush_write_group()
         self.start()
         self.to_asks.send(Ask.Read(pos))
         self.away += 1
@@ -906,6 +1866,7 @@ impl EntityJobs {
         if positions.is_empty() {
             return
         }
+        self.flush_write_group()
         let n = positions.len()
         self.start()
         self.to_asks.send(Ask.ReadBatch(positions))
@@ -924,13 +1885,24 @@ impl EntityJobs {
 
     /// `write_at`, gated behind atomic rescue-journal batch sequence `need_seq` (CAL-1761).
     pub fn write_gated(mut self, pos: ChunkPos, tag: own Tag?, tick: u64, need_seq: u64) {
+        if self.write_group_depth > 0 {
+            var list = self.grouped_writes.take() ?? List<(ChunkPos, Tag?, u64, u64)>()
+            list.push((pos, tag, tick, need_seq))
+            self.grouped_writes = some(list)
+            return
+        }
         self.start()
-        self.to_asks.send(Ask.Write(pos, tag, tick, need_seq))
+        if need_seq > 0 {
+            self.to_asks.send(Ask.WriteGated(pos, tag, tick, need_seq))
+        } else {
+            self.to_asks.send(Ask.Write(pos, tag, tick))
+        }
     }
 
     /// Logs each batch it writes to a rescue journal of its own first, as `setup` says, its
     /// chunks' keys in the folder `key` (CAL-1040). It starts the thread.
     pub fn journal(mut self, setup: own JournalSetup, key: own String) {
+        self.flush_write_group()
         self.start()
         self.to_asks.send(Ask.Journal(setup, key))
     }
@@ -938,6 +1910,7 @@ impl EntityJobs {
     /// Holds entity writes until the saver reports the matching atomic journal batch durable,
     /// returning the gate handle for `Saving` (CAL-1761).
     pub fn gate(mut self) -> EntityGate {
+        self.flush_write_group()
         self.start()
         self.to_asks.send(Ask.Gate)
         return EntityGate { to: self.to_asks.copy() }
@@ -945,6 +1918,7 @@ impl EntityJobs {
 
     /// Lets the rescue journal's log go of the writes of `tick` and before (CAL-1040).
     pub fn prune(mut self, tick: u64) {
+        self.flush_write_group()
         if self.storage != none {
             return
         }
@@ -954,6 +1928,7 @@ impl EntityJobs {
     /// Has the rescue journal's log write a repeat of one of its writes of `tick` and before
     /// again, not leave it out, till `prune(tick)` lets them go (CAL-1945).
     pub fn repeat_through(mut self, tick: u64) {
+        self.flush_write_group()
         if self.storage != none {
             return
         }
@@ -963,6 +1938,7 @@ impl EntityJobs {
     /// Asks the thread, if it's started, to say once it's written all it holds, without waiting
     /// (CAL-1040). `none` where it hasn't started.
     pub fn flush_probe(mut self) -> Receiver<bool>? {
+        self.flush_write_group()
         if self.storage != none {
             return none
         }
@@ -974,6 +1950,7 @@ impl EntityJobs {
     /// Asks the thread to write only entries already durable-ready under `Gate`, without overtaking
     /// an in-progress staging recovery point.
     pub fn flush_ready_probe(mut self) -> Receiver<bool>? {
+        self.flush_write_group()
         if self.storage != none {
             return none
         }
@@ -984,6 +1961,7 @@ impl EntityJobs {
 
     /// Asks the thread to wait until `durable >= seq`, write ready entries, and reply with status.
     pub fn flush_probe_at(mut self, seq: u64) -> Receiver<bool>? {
+        self.flush_write_group()
         if self.storage != none {
             return none
         }
@@ -995,6 +1973,7 @@ impl EntityJobs {
     /// Every chunk saved in the folder with a point of interest in it, and its NBT, read on the
     /// thread once what it holds to write is written, which this waits for (CAL-450).
     pub fn recorded(mut self) -> List<(ChunkPos, Tag)> {
+        self.flush_write_group()
         self.start()
         var reply = Receiver<List<(ChunkPos, Tag)>>()
         self.to_asks.send(Ask.Recorded(reply.sender()))
@@ -1006,6 +1985,7 @@ impl EntityJobs {
     /// read on the thread once what it holds to write is written, which this waits for, as
     /// `recorded` but for those chunks alone (CAL-960).
     pub fn read_now(mut self, chunks: List<ChunkPos>) -> List<(ChunkPos, Tag)> {
+        self.flush_write_group()
         self.start()
         var reply = Receiver<List<(ChunkPos, Tag)>>()
         self.to_asks.send(Ask.ReadNow(chunks.copy(), reply.sender()))
@@ -1017,6 +1997,7 @@ impl EntityJobs {
     /// stops; `closing` counts it until it has. Where it never started, its store is drained
     /// here, as the thread drains it (CAL-1716).
     pub fn close(mut self) {
+        self.flush_write_group()
         if self.storage != none {
             if let why = self.drain_unstarted() {
                 // Told as the thread tells its close, so the stop waits for it and logs it.
@@ -1035,6 +2016,7 @@ impl EntityJobs {
     /// open to the disk, and waits till it has, as `save-all flush`'s `permanentStorage.flush(true)`
     /// waits (CAL-1130).
     pub fn sync(mut self) {
+        self.flush_write_group()
         if self.storage != none {
             return
         }
@@ -1046,6 +2028,7 @@ impl EntityJobs {
     /// Has the thread, if it's started, write all it's been handed, and waits till it has, for a hot
     /// restart, whose new process reads the files next (CAL-909).
     pub fn flush(mut self) {
+        self.flush_write_group()
         if self.storage != none {
             return
         }
@@ -1076,6 +2059,7 @@ impl EntityJobs {
     /// as the thread drains it, so an instance the dimension's kinds share is flushed and closed
     /// with the rest (CAL-1716): what failed then, as a line to log, which the thread logs itself.
     pub fn seal(mut self) -> String? {
+        self.flush_write_group()
         if self.storage != none {
             if let why = self.drain_unstarted() {
                 return some("Failed to close the entity region files: {why}")

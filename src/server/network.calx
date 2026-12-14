@@ -2023,6 +2023,23 @@ struct LevelEntities {
     waypoints: Waypoints = Waypoints()
 }
 
+fn entity_chunk_needs_read(es: LevelEntities, k: i64) -> ChunkPos? {
+    if es.loads.contains(k) {
+        return none
+    }
+    let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+    for id in es.list.in_chunk(pos) {
+        if id < 0 {
+            if es.kept.contains(id) {
+                return some(pos)
+            }
+        } else if es.list.saved_by_itself(id) and not es.list.one_player_rides(id) {
+            return some(pos)
+        }
+    }
+    return none
+}
+
 impl LevelEntities {
     fn track_add(mut self, id: i32, player: bool) {
         let existed = self.tracked.contains(id)
@@ -7974,6 +7991,10 @@ impl Network {
     /// are joined: nothing unless the link records.
     pub fn take_log(mut self) -> List<u8> {
         self.keep_routes()
+        // What the clock decided of plugins' calls since, kept between calls (CAL-1737).
+        if self.link.recording() {
+            if let d = mut self.driver { self.link.keep_clocks(d.host.take_clocks()) }
+        }
         return self.link.take_log()
     }
 
@@ -7992,6 +8013,8 @@ impl Network {
         let input = self.link.next_input() else {
             let (missing, left) = if let d = self.driver { d.host.routes_unmatched() } else { (0u64, 0usize) }
             self.link.routes_unmatched(missing, left)
+            let (unclocked, clocks_left) = if let d = self.driver { d.host.clocks_unmatched() } else { (0u64, 0usize) }
+            self.link.clocks_unmatched(unclocked, clocks_left)
             self.link.finish()
             return false
         }
@@ -10539,7 +10562,7 @@ impl Network {
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
     pub fn tick(mut self, now: u64) {
         if let d = mut self.driver {
-            d.host.terrain_time(now)
+            d.host.tick_time(now)
             d.host.new_tick()
             d.host.start_service_tick(i64(self.ticks) + 1, self.world.game_time, self.clock.unix_ms)
         }
@@ -21237,16 +21260,25 @@ impl Network {
         }
         if self.driver != none { self.clear_plugin_players() }
         self.set_net_hooks(host.bindings.net_hooks())
-        // What the clock decides of routed service calls is recorded, and a replay forces it: a
-        // host replacing another carries on with its verdicts (CAL-1760).
+        // What the clock decides of routed service calls (CAL-1760) and of plugins' calls
+        // (CAL-1737) is recorded, and a replay forces it: a host replacing another carries on
+        // with its verdicts and its tape.
         var next = host
         if let old = mut self.driver {
-            if self.link.recording() { self.link.keep_routes(old.host.take_routes()) }
+            if self.link.recording() {
+                self.link.keep_routes(old.host.take_routes())
+                self.link.keep_clocks(old.host.take_clocks())
+            }
             next.adopt_routes(mut old.host)
+            next.adopt_clocks(mut old.host)
         } else if self.link.recording() {
             next.record_routes()
+            next.record_clocks()
         } else if self.link.replaying() {
             if not next.replay_routes(self.link.take_routes()) { self.link.routes_damaged() }
+            if let clocks = self.link.take_clocks() {
+                if not next.replay_clocks(clocks) { self.link.clocks_damaged() }
+            }
         }
         self.driver = some(Driver { host: next })
         self.plugin_hosts += 1
@@ -61710,18 +61742,38 @@ impl Network {
     // saved, so it has none.
     // The entities of the chunk at `pos` of the level `d`, which came hidden, asked for where
     // they aren't yet, and it no longer waits for that, `hidden` (CAL-1247).
-    fn ask_hidden(mut self, d: usize, pos: ChunkPos) {
-        let k = pos.pack()
+    fn ask_hidden_batch(mut self, d: usize, positions: own List<ChunkPos>) {
         var es = self.take_entities(d)
-        let fresh = not es.loads.contains(k)
-        es.hidden_set.remove(k)
+        var fresh = List<ChunkPos>()
+        for pos in positions {
+            let k = pos.pack()
+            let is_fresh = not es.loads.contains(k)
+            es.hidden_set.remove(k)
+            if is_fresh {
+                es.loads.insert(k, false)
+                self.levels[d].entities_loaded(k, false)
+                if es.jobs != none {
+                    fresh.push(pos)
+                    es.reading += 1
+                } else if not self.entities_logged {
+                    es.empty.insert(k)
+                    es.inbox.push(ReadEntities { pos: pos, entities: List<ReadEntity>() })
+                } else {
+                    es.reading += 1
+                }
+            }
+        }
         if es.hidden.len() > es.hidden_set.len() * 2 + 64 {
             es.hidden = es.hidden.filter(|h| es.hidden_set.contains(h))
         }
-        self.put_entities(d, es)
-        if fresh {
-            self.ask_entities(d, pos)
+        if not fresh.is_empty() {
+            if let held = es.jobs.take() {
+                var jobs = held
+                jobs.read_batch(fresh)
+                es.jobs = some(jobs)
+            }
         }
+        self.put_entities(d, es)
     }
 
     fn ask_entities(mut self, d: usize, pos: ChunkPos) {
@@ -61820,6 +61872,11 @@ impl Network {
             return
         }
         var es = self.take_entities(d)
+        if let held = es.jobs.take() {
+            var j = held
+            j.begin_write_group()
+            es.jobs = some(j)
+        }
         var keys = List<i64>()
         for k in es.to_unload {
             keys.push(k)
@@ -61851,6 +61908,11 @@ impl Network {
                 es.to_unload.remove(k)
                 unloaded_ks.push(k)
             }
+        }
+        if let held = es.jobs.take() {
+            var j = held
+            j.end_write_group()
+            es.jobs = some(j)
         }
         self.put_entities(d, es)
         for pos in to_ask {
@@ -61916,6 +61978,11 @@ impl Network {
         var run_promoted = run.is_empty()
         if not changes.is_empty() {
             var es = self.take_entities(d)
+            if let held = es.jobs.take() {
+                var j = held
+                j.begin_write_group()
+                es.jobs = some(j)
+            }
             var to_ask = List<ChunkPos>()
             for (pos, change) in changes {
                 let k = pos.pack()
@@ -61938,11 +62005,26 @@ impl Network {
                 if made {
                     let unloading = es.to_unload.contains(k) and not es.visible.contains(k)
                     if unloading {
+                        var unload_ask = List<ChunkPos>()
                         self.put_entities(d, es)
-                        let did_unload = self.unload_entity_chunk(d, k)
+                        let did_unload = self.unload_entity_chunk_collect(d, k, mut unload_ask)
                         es = self.take_entities(d)
                         if did_unload {
                             es.to_unload.remove(k)
+                        }
+                        for ask_pos in unload_ask {
+                            let ak = ask_pos.pack()
+                            es.loads.insert(ak, false)
+                            self.levels[d].entities_loaded(ak, false)
+                            if es.jobs != none {
+                                to_ask.push(ask_pos)
+                                es.reading += 1
+                            } else if not self.entities_logged {
+                                es.empty.insert(ak)
+                                es.inbox.push(ReadEntities { pos: ask_pos, entities: List<ReadEntity>() })
+                            } else {
+                                es.reading += 1
+                            }
                         }
                     }
                 }
@@ -62069,6 +62151,11 @@ impl Network {
                     }
                 }
             }
+            if let held = es.jobs.take() {
+                var j = held
+                j.end_write_group()
+                es.jobs = some(j)
+            }
             if not to_ask.is_empty() {
                 if let held = es.jobs.take() {
                     var jobs = held
@@ -62132,6 +62219,7 @@ impl Network {
         if not gone.is_empty() {
             if let held = es.jobs.take() {
                 var j = held
+                j.begin_write_group()
                 for k in gone {
                     let tags = es.generated.remove(k) else continue
                     if not tags.is_empty() {
@@ -62140,6 +62228,7 @@ impl Network {
                         j.write_at(pos, write_entities(pos, some(tags)), u64.wrap(self.world.game_time))
                     }
                 }
+                j.end_write_group()
                 es.jobs = some(j)
             }
         }
@@ -62481,11 +62570,15 @@ impl Network {
             }
         }
         self.put_entities(d, held)
+        var to_ask = List<ChunkPos>()
         for k in waiting {
             let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
             if (pos.x - center.x).abs() <= radius and (pos.z - center.z).abs() <= radius and self.levels[d].full(pos) {
-                self.ask_hidden(d, pos)
+                to_ask.push(pos)
             }
+        }
+        if not to_ask.is_empty() {
+            self.ask_hidden_batch(d, to_ask)
         }
         _ = self.take_in_entities(d)
         let es = self.take_entities(d)
@@ -62607,12 +62700,12 @@ impl Network {
         return (some(ids), none)
     }
 
-    fn store_entity_chunk(mut self, d: usize, k: i64, unloading: bool = false) -> List<i32>? {
+    fn store_entity_chunk_collect(mut self, d: usize, k: i64, to_ask: mut List<ChunkPos>, unloading: bool = false) -> List<i32>? {
         var es = self.take_entities(d)
         let (ids, ask_pos) = self.store_entity_chunk_in(mut es, k, unloading)
         self.put_entities(d, es)
         if let pos = ask_pos {
-            self.ask_entities(d, pos)
+            to_ask.push(pos)
         }
         return ids
     }
@@ -62620,8 +62713,8 @@ impl Network {
     // `processChunkUnload` of the chunk at `k` of the level `d`: its entities saved, then its
     // items gone from the level, `unloadEntity`, and from those who saw them, as their trackers
     // go, and the kept let go of; `false` if it can't be saved yet.
-    fn unload_entity_chunk(mut self, d: usize, k: i64) -> bool {
-        let ids = self.store_entity_chunk(d, k, true) else return false
+    fn unload_entity_chunk_collect(mut self, d: usize, k: i64, to_ask: mut List<ChunkPos>) -> bool {
+        let ids = self.store_entity_chunk_collect(d, k, mut to_ask, true) else return false
         var es = self.take_entities(d)
         for id in ids {
             if id < 0 {
@@ -62638,6 +62731,26 @@ impl Network {
         self.put_entities(d, es)
         self.levels[d].entities_loaded(k, false)
         return true
+    }
+
+    fn begin_entity_write_group(mut self, d: usize) {
+        var es = self.take_entities(d)
+        if let held = es.jobs.take() {
+            var j = held
+            j.begin_write_group()
+            es.jobs = some(j)
+        }
+        self.put_entities(d, es)
+    }
+
+    fn end_entity_write_group(mut self, d: usize) {
+        var es = self.take_entities(d)
+        if let held = es.jobs.take() {
+            var j = held
+            j.end_write_group()
+            es.jobs = some(j)
+        }
+        self.put_entities(d, es)
     }
 
     // `autoSave` of the level `d`'s entities (CAL-148): each chunk with items, and each whose
@@ -62657,23 +62770,30 @@ impl Network {
             }
         }
         self.put_entities(d, es)
+        var to_ask = List<ChunkPos>()
+        self.begin_entity_write_group(d)
         for k in keys {
             let now = self.take_entities(d)
             let visible = now.visible.contains(k)
             self.put_entities(d, now)
             if visible {
-                _ = self.store_entity_chunk(d, k)
-            } else if self.unload_entity_chunk(d, k) {
+                _ = self.store_entity_chunk_collect(d, k, mut to_ask)
+            } else if self.unload_entity_chunk_collect(d, k, mut to_ask) {
                 var after = self.take_entities(d)
                 after.to_unload.remove(k)
                 self.put_entities(d, after)
             }
         }
+        self.end_entity_write_group(d)
+        for pos in to_ask {
+            self.ask_entities(d, pos)
+        }
     }
 
     // `PersistentEntitySectionManager.saveAll()` for `/save-all flush` and management RPC
-    // `minecraft:server/save` with `flush: true` (CAL-1418): loops until all `PENDING`/`FRESH`
-    // entity chunks finish loading and are stored or unloaded before `saved_synced` syncs disk.
+    // `minecraft:server/save` with `flush: true` (CAL-1418): loads every `PENDING`/`FRESH`
+    // entity chunk first, then publishes all stores and unloads in one atomic write group before
+    // `saved_synced` syncs disk.
     fn save_all_entity_chunks(mut self, d: usize) {
         let es = self.take_entities(d)
         var chunks = List<i64>()
@@ -62690,37 +62810,31 @@ impl Network {
             }
         }
         self.put_entities(d, es)
+        // Phase 1: finish all prerequisite reads before publishing any write so a move whose
+        // destination chunk is still fresh cannot publish the source clear alone.
         loop {
             _ = self.take_in_entities(d)
-            var left = List<i64>()
+            var to_ask = List<ChunkPos>()
+            var waiting = false
+            let cur = self.take_entities(d)
             for k in chunks {
-                let now = self.take_entities(d)
-                let visible = now.visible.contains(k)
-                self.put_entities(d, now)
-                let done = if visible {
-                    self.store_entity_chunk(d, k) != none
-                } else if self.unload_entity_chunk(d, k) {
-                    var after = self.take_entities(d)
-                    after.to_unload.remove(k)
-                    self.put_entities(d, after)
-                    true
-                } else {
-                    false
-                }
-                if not done {
-                    left.push(k)
+                if cur.loads.contains(k) {
+                    if not cur.loads[k] {
+                        waiting = true
+                    }
+                } else if let pos = entity_chunk_needs_read(cur, k) {
+                    to_ask.push(pos)
+                    waiting = true
                 }
             }
-            if left.is_empty() {
+            self.put_entities(d, cur)
+            for pos in to_ask {
+                self.ask_entities(d, pos)
+            }
+            if not waiting {
                 break
             }
-            chunks = left
-            var before_wait = self.take_entities(d)
-            if let held = before_wait.jobs.take() {
-                var jobs = held
-                jobs.flush()
-                before_wait.jobs = some(jobs)
-            }
+            let before_wait = self.take_entities(d)
             let inbox_ready = not before_wait.inbox.is_empty()
             let reading_before = before_wait.reading
             self.put_entities(d, before_wait)
@@ -62737,6 +62851,25 @@ impl Network {
             if not progressed {
                 break
             }
+        }
+        // Phase 2: publish all ready stores/unloads as one atomic write group.
+        var late_ask = List<ChunkPos>()
+        self.begin_entity_write_group(d)
+        for k in chunks {
+            let now = self.take_entities(d)
+            let visible = now.visible.contains(k)
+            self.put_entities(d, now)
+            if visible {
+                _ = self.store_entity_chunk_collect(d, k, mut late_ask)
+            } else if self.unload_entity_chunk_collect(d, k, mut late_ask) {
+                var after = self.take_entities(d)
+                after.to_unload.remove(k)
+                self.put_entities(d, after)
+            }
+        }
+        self.end_entity_write_group(d)
+        for pos in late_ask {
+            self.ask_entities(d, pos)
         }
     }
 
@@ -62756,15 +62889,21 @@ impl Network {
         if first {
             self.save_entity_chunks(d)
         } else {
+            var to_ask = List<ChunkPos>()
+            self.begin_entity_write_group(d)
             for k in came {
                 let now = self.take_entities(d)
                 let visible = now.visible.contains(k)
                 self.put_entities(d, now)
                 if visible {
-                    _ = self.store_entity_chunk(d, k)
+                    _ = self.store_entity_chunk_collect(d, k, mut to_ask)
                 } else {
-                    _ = self.unload_entity_chunk(d, k)
+                    _ = self.unload_entity_chunk_collect(d, k, mut to_ask)
                 }
+            }
+            self.end_entity_write_group(d)
+            for pos in to_ask {
+                self.ask_entities(d, pos)
             }
         }
         var after = self.take_entities(d)
@@ -89929,6 +90068,44 @@ impl Network {
             }
         }
         return none
+    }
+
+    /// Installs a caller-owned `EntityJobs` on level `d` (for deterministic save-pass unit tests).
+    pub fn install_entity_jobs_for_test(mut self, d: usize, jobs: own EntityJobs) {
+        var es = self.take_entities(d)
+        es.jobs = some(jobs)
+        self.put_entities(d, es)
+    }
+
+    /// Seeds a visible entity chunk on level `d` as loaded (`loaded == true`) or fresh
+    /// (`loaded == false`) with an optional kept entity (for deterministic save-pass unit tests).
+    pub fn seed_entity_chunk_for_test(mut self, d: usize, pos: ChunkPos, loaded: bool, entity_tag: own Tag?) {
+        let k = pos.pack()
+        var es = self.take_entities(d)
+        es.visible.insert(k)
+        es.empty.remove(k)
+        if loaded {
+            es.loads.insert(k, true)
+        } else {
+            _ = es.loads.remove(k)
+        }
+        if let tag = entity_tag {
+            es.last_kept -= 1
+            let id = es.last_kept
+            es.list.place_kept(id, f64(pos.x * 16) + 8.0, 64.0, f64(pos.z * 16) + 8.0)
+            es.kept.insert(id, tag)
+        }
+        self.put_entities(d, es)
+    }
+
+    /// Runs production `save_entity_chunks(d)` (for deterministic save-pass unit tests).
+    pub fn run_save_entity_chunks_for_test(mut self, d: usize) {
+        self.save_entity_chunks(d)
+    }
+
+    /// Runs production `save_all_entity_chunks(d)` (for deterministic save-pass unit tests).
+    pub fn run_save_all_entity_chunks_for_test(mut self, d: usize) {
+        self.save_all_entity_chunks(d)
     }
 
     pub fn player_game_mode_id(self, name: String) -> i32? {
@@ -131242,6 +131419,12 @@ impl Network {
         self.restart.path = path.copy()
         self.restart.secret = none
         self.restart.warned = false
+    }
+
+    /// Sets `restart_transfer_address` and `accepts_transfers` for transfer-restart tests.
+    pub fn set_restart_transfer_address(mut self, target: String) {
+        self.settings.accepts_transfers = not target.is_empty()
+        self.settings.restart_transfer_address = target.copy()
     }
 
     /// Closes what each player has open, as their client's close closes it, and wakes those

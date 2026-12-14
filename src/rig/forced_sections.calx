@@ -1,0 +1,244 @@
+/// What a force-load generates, read back from the region files a server saved: each section's
+/// blocks as names with their properties, and a digest of a section's blocks but those at given
+/// places. `src/rig/forced_gen.calx` writes vanilla's digests with it, and
+/// `test.forced_generation` checks Calcite's against them (CAL-2011).
+module rig.forced_sections
+
+import std.bytes.{hex}
+import std.fs.{is_file}
+import std.hash.{sha256}
+import std.json.{json}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import std.path
+
+/// The fixture: for each section of each force-loaded chunk, vanilla's digest and the places left
+/// out of it.
+pub const FIXTURE: str = "src/test/forced_generation.json"
+
+/// The seed the fixture's worlds are made from.
+pub const SEED: i64 = 421522
+
+/// A dimension's force-loaded area, 2 by 2 chunks from chunk `x`, `z`.
+pub struct Area {
+    pub dimension: String
+    pub x: i32
+    pub z: i32
+}
+
+/// The areas the fixture covers: chunk (1024, -1025) and three beside it, in the Overworld and in
+/// the Nether.
+pub fn areas() -> List<Area> {
+    return [Area { dimension: String("minecraft:overworld"), x: 1023, z: -1025 }, Area { dimension: String("minecraft:the_nether"), x: 1023, z: -1025 }]
+}
+
+/// The console command that force-loads `a`.
+pub fn forceload(a: Area) -> String {
+    return "execute in {a.dimension} run forceload add {a.x * 16} {a.z * 16} {a.x * 16 + 31} {a.z * 16 + 31}"
+}
+
+/// The chunks of `a`, x first.
+pub fn chunks(a: Area) -> List<(i32, i32)> {
+    var out = List<(i32, i32)>()
+    for dx in 0..2 {
+        for dz in 0..2 {
+            out.push((a.x + dx, a.z + dz))
+        }
+    }
+    return out
+}
+
+/// The section Ys compared in `dimension`, from the first to below the second: the Overworld's 24
+/// and the others' 16.
+pub fn sections(dimension: String) -> (i32, i32) {
+    return if dimension == "minecraft:overworld" { (-4, 20) } else { (0, 16) }
+}
+
+/// The region folder of `dimension` in the vanilla server folder `folder`, whose world is `world`.
+pub fn vanilla_regions(folder: String, dimension: String) -> String {
+    return path.join(folder, "world/dimensions/{dimension.replace(":", "/")}/region")
+}
+
+/// The region folder of `dimension` in `folder`, as the tests' `open_server_on` names them
+/// (src/test/support/hostile.calx): the Overworld's, the Nether's and the End's, in the order the
+/// levels are made.
+pub fn calcite_regions(folder: String, dimension: String) -> String {
+    let d = if dimension == "minecraft:overworld" { 0 } else if dimension == "minecraft:the_nether" { 1 } else { 2 }
+    return path.join(folder, "dim{d}/region")
+}
+
+/// The saved chunk at `x`, `z` in the region folder `regions`, none where it isn't saved.
+pub fn chunk_tag(regions: String, x: i32, z: i32) -> Tag? ! String {
+    let file = path.join(regions, "r.{x >> 5}.{z >> 5}.mca")
+    if not is_file(file.copy()) {
+        return none
+    }
+    var region = match RegionFile.open_read(file.copy()) {
+        ok(r) => r,
+        err(e) => fail "{file}: {e}",
+    }
+    let got = match region.read(x, z) {
+        ok(t) => t,
+        err(e) => fail "{file}: chunk {x}, {z}: {e}",
+    }
+    match region.close() {
+        ok => {},
+        err(_) => {},
+    }
+    return got
+}
+
+fn listed(t: Tag, key: str) -> List<Tag> {
+    return match t.get(String(key)) {
+        some(Tag.List(xs)) => xs.copy(),
+        some(Tag.LongArray(xs)) => {
+            var out = List<Tag>()
+            for x in xs {
+                out.push(Tag.Long(x))
+            }
+            out
+        },
+        _ => List<Tag>(),
+    }
+}
+
+/// A palette entry's name, with its properties sorted by key: a bare name, as 26.3 saves one with
+/// none, or a compound of `Name` or `id` and `Properties` or `properties`.
+pub fn state_name(entry: Tag) -> String {
+    if let s = entry.as_str() {
+        return s
+    }
+    let name = (entry.get(String("Name")) ?? entry.get(String("id")) ?? Tag.End).as_str() ?? String("?")
+    let props = entry.get(String("Properties")) ?? entry.get(String("properties")) ?? Tag.End
+    var keys = props.keys()
+    if keys.is_empty() {
+        return name
+    }
+    keys.sort()
+    var parts = List<String>()
+    for k in keys {
+        let value = (props.get(k.copy()) ?? Tag.End).as_str() ?? String("?")
+        parts.push("{k}={value}")
+    }
+    return "{name}[{parts.join(",")}]"
+}
+
+fn filled(name: String) -> List<String> {
+    var out = List<String>()
+    for _ in 0..4096 {
+        out.push(name.copy())
+    }
+    return out
+}
+
+/// The 4096 block names of the saved section `section`, by index `y << 8 | z << 4 | x`.
+fn section_blocks(section: Tag) -> List<String> {
+    let states = section.get(String("block_states")) else {
+        return filled(String("minecraft:air"))
+    }
+    var palette = List<String>()
+    for entry in listed(states, "palette") {
+        palette.push(state_name(entry))
+    }
+    let data = listed(states, "data")
+    if palette.is_empty() {
+        return filled(String("minecraft:air"))
+    }
+    if palette.len() == 1 or data.is_empty() {
+        return filled(palette[0].copy())
+    }
+    var bits = 0u64
+    var n = palette.len() - 1
+    while n > 0 {
+        bits += 1
+        n >>= 1
+    }
+    if bits < 4 {
+        bits = 4
+    }
+    let per = 64 / bits
+    let mask = (1u64 << bits) - 1
+    var out = List<String>()
+    for d in data {
+        let word = u64.wrap(d.as_int() ?? 0)
+        for j in 0..per {
+            if out.len() < 4096 {
+                let i = usize.wrap((word >> (j * bits)) & mask)
+                out.push(if i < palette.len() { palette[i].copy() } else { String("?") })
+            }
+        }
+    }
+    while out.len() < 4096 {
+        out.push(palette[0].copy())
+    }
+    return out
+}
+
+/// The saved chunk's blocks, 4096 names a section, from section `lo` to below `hi`, air where a
+/// section isn't saved.
+pub fn chunk_blocks(chunk: Tag, lo: i32, hi: i32) -> List<List<String>> {
+    var by_y = Map<i64, List<String>>()
+    for section in listed(chunk, "sections") {
+        let y = (section.get(String("Y")) ?? Tag.Byte(0)).as_int() ?? 0
+        by_y.insert(y, section_blocks(section))
+    }
+    var out = List<List<String>>()
+    for y in lo..hi {
+        if let blocks = by_y.find(i64(y)) {
+            out.push(blocks.copy())
+        } else {
+            out.push(filled(String("minecraft:air")))
+        }
+    }
+    return out
+}
+
+/// The digest of a section's blocks, each name on a line of its own, `?` for those at the places
+/// in `left_out`.
+pub fn digest(blocks: List<String>, left_out: Set<usize>) -> String {
+    var all = String()
+    for i in 0..blocks.len() {
+        if left_out.contains(i) {
+            all.push_str("?\n")
+        } else {
+            all.push_str(blocks[i])
+            all.push_str("\n")
+        }
+    }
+    return hex(sha256(all.to_bytes()))
+}
+
+/// One section of the fixture: its chunk and Y, vanilla's digest, the places where vanilla's two
+/// worlds differ, and those where Calcite is known to differ from both (`known`).
+@json
+pub struct Expected {
+    pub dimension: String
+    pub x: i32
+    pub z: i32
+    pub y: i32
+    pub digest: String
+    pub unstable: List<u32>
+    pub known: List<u32>
+}
+
+impl Expected {
+    /// The places its digest leaves out.
+    pub fn left_out(self) -> Set<usize> {
+        var out = Set<usize>()
+        for i in self.unstable {
+            out.insert(usize(i))
+        }
+        for i in self.known {
+            out.insert(usize(i))
+        }
+        return out
+    }
+}
+
+/// The fixture: the seed, the card whose fix takes the `known` places out, and the sections.
+@json
+pub struct Fixture {
+    pub seed: i64
+    pub known_for: String
+    pub sections: List<Expected>
+}

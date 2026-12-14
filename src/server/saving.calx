@@ -116,6 +116,8 @@ enum Ask {
     // all of it before it writes (CAL-909). Neither is counted among the saves handed over.
     Hold
     Release
+    // Injects a single post-write sync failure on the next journal append (for tests).
+    FailNextJournalSync
 }
 
 // The saver: it writes what it's handed, in order, then sends back what each save logged and
@@ -372,14 +374,16 @@ impl Saver {
                     if not self.failed {
                         if let j = self.journal.take() {
                             var journal = j
-                            journal.prune(t, mut lines)
+                            if journal.active() {
+                                journal.prune(t, mut lines)
+                            }
                             // The entity logs keep their records while a file the prune let go of is
                             // still read by a recovery (CAL-1945): said at each prune it's so.
                             match journal.left_behind() {
                                 ok(left) => {
-                                    if left.is_empty() {
+                                    if journal.active() and left.is_empty() {
                                         only_its_own = true
-                                    } else {
+                                    } else if not left.is_empty() {
                                         lines.push(Entry.warn(log_rescue_prune_left(self.locale, left[0].copy())))
                                     }
                                 },
@@ -394,6 +398,20 @@ impl Saver {
                     self.reply(lines)
                 },
                 Ask.Hold | Ask.Release => {},
+                Ask.FailNextJournalSync => {
+                    _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+                    entries = []
+                    held = Deque<(Ask, bool)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
+                    if let j = self.journal.take() {
+                        var journal = j
+                        journal.fail_next_sync()
+                        self.journal = some(journal)
+                    }
+                },
                 Ask.StopGate(stop_tick) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
@@ -500,11 +518,12 @@ impl Saver {
         if not entries.is_empty() {
             if let j = self.journal.take() {
                 var journal = j
-                journal_ok = journal.add(tick, entries, mut journal_lines)
+                journal.add(tick, entries, mut journal_lines)
+                journal_ok = journal.active()
                 self.journal = some(journal)
             }
         }
-        if not journal_ok {
+        if not journal_ok or not journal_lines.is_empty() {
             self.failed = true
         }
         var waiting = held
@@ -512,7 +531,11 @@ impl Saver {
         var saves = Deque<(usize, Save)>()
         while let (ask, j) = waiting.pop_first() {
             match ask {
-                Ask.Live(save, _) => saves.push_last((journaled.len(), save)),
+                Ask.Live(save, _) => {
+                    if journal_ok or not j {
+                        saves.push_last((journaled.len(), save))
+                    }
+                },
                 _ => {},
             }
             journaled.push(j)
@@ -523,7 +546,9 @@ impl Saver {
             logged.push(none)
             write_ok.push(true)
         }
-        write_all(self.players, self.world, self.locale, saves, mut logged, mut write_ok)
+        if not saves.is_empty() {
+            write_all(self.players, self.world, self.locale, saves, mut logged, mut write_ok)
+        }
         var live_ok = true
         for i in 0..journaled.len() {
             if journaled[i] and not write_ok[i] {
@@ -1206,6 +1231,11 @@ impl Saving {
     /// How many saves were handed over whose lines haven't been taken.
     pub fn away(self) -> usize {
         return self.pending
+    }
+
+    /// Injects a single post-write sync failure on the next journal append (for tests).
+    pub fn fail_next_journal_sync(mut self) {
+        self.to.send(Ask.FailNextJournalSync)
     }
 }
 
