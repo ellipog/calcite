@@ -1,7 +1,8 @@
 /// Tests of `world.paths`, what pathfinding makes of blocks (CAL-157): every state's path type,
 /// with vanilla's tags, as vanilla's own `getPathTypeFromState` gives it; `isPathfindable` of a
-/// few; a block's path type over and beside others, `getPathTypeStatic`; and `PathTypeCache`
-/// keeping what it read until it's told the block changed.
+/// few; a block's path type over and beside others, `getPathTypeStatic`; `PathTypeCache`
+/// keeping what it read until it's told the block changed; and a lane's cache, which a search
+/// found ahead reads as the mob's own search would where `agrees` says so (CAL-2060).
 module test.paths
 
 import registry.builtin.{builtin_entries}
@@ -10,7 +11,7 @@ import resources.identifier.{Identifier}
 import world.chunk.{AIR_STATE, BlockStates}
 import world.collision.{CollisionBlocks}
 import world.entity_facts.{COMPUTATION_AIR, COMPUTATION_LAND, COMPUTATION_WATER, PATH_BLOCKED, PATH_DAMAGE_CAUTIOUS, PATH_DAMAGING_IN_NEIGHBOR, PATH_FIRE, PATH_FIRE_IN_NEIGHBOR, PATH_ON_TOP_OF_POWDER_SNOW, PATH_ON_TOP_OF_DROP_DOWN, PATH_OPEN, PATH_WALKABLE, PATH_WATER, PATH_WATER_BORDER, path_block_tag_blocks, path_block_tag_names, path_fluid_tag_fluids, path_fluid_tag_names, path_type_names, vanilla_path_types}
-import world.paths.{PathStates, PathTypeCache}
+import world.paths.{PathStates, PathTypeCache, slot_for_test}
 import worldgen.facts.{Facts}
 
 fn check(cond: bool, what: str) {
@@ -168,11 +169,145 @@ fn cached(f: Facts, p: PathStates) {
     println("cached: kept until told")
 }
 
+// Each type `reads` reads through `cache` on `blocks`, in order.
+fn read_all(cache: mut PathTypeCache, p: PathStates, blocks: Level, reads: List<(i32, i32, i32)>) -> List<u8> {
+    var out = List<u8>()
+    for (x, y, z) in reads {
+        out.push(cache.get_or_compute(p, blocks, x, y, z))
+    }
+    return out
+}
+
+// A level's cache that read each of `fill`, on `stone` where its flag says so and else on `open`,
+// then was told of each of `told`.
+fn filled(p: PathStates, stone: Level, open: Level, fill: List<(bool, i32, i32, i32)>, told: List<(i32, i32, i32)>) -> PathTypeCache {
+    var cache = PathTypeCache.new()
+    for (on_stone, x, y, z) in fill {
+        if on_stone {
+            _ = cache.get_or_compute(p, stone, x, y, z)
+        } else {
+            _ = cache.get_or_compute(p, open, x, y, z)
+        }
+    }
+    for (x, y, z) in told {
+        cache.invalidate(x, y, z)
+    }
+    return cache
+}
+
+// A search ahead through a lane (CAL-2060): the reads that left the level's cache as the lane was
+// frozen from it, `frozen`; those that left it as the mob's turn finds it, `live`, and the places
+// it was told of since, `told`; whether the search reads the stone level or the open one; the
+// places it reads; and whether the mob's turn takes it.
+struct LaneCase {
+    name: String
+    frozen: List<(bool, i32, i32, i32)>
+    live: List<(bool, i32, i32, i32)>
+    told: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
+    on_stone: bool
+    reads: List<(i32, i32, i32)>
+    takes: bool
+}
+
+// A search ahead through a lane reads as the mob's own search would exactly where `agrees` says
+// so, and the cache it adopts is the one its own search leaves (CAL-2060). The lane runs another
+// search first, and is left as it was frozen after each.
+fn lane_case(p: PathStates, stone: Level, open: Level, c: LaneCase) {
+    let none_told = List<(i32, i32, i32)>()
+    let frozen = filled(p, stone, open, c.frozen, none_told)
+    var lane = PathTypeCache.lane()
+    lane.freeze(frozen)
+    lane.begin()
+    _ = read_all(mut lane, p, open, [(1000, 0, 1000), (1000, 1, 1000)])
+    for (_, x, y, z) in c.frozen {
+        _ = lane.get_or_compute(p, open, x, y, z)
+    }
+    _ = lane.end(frozen)
+    check(lane.snapshot_for_test() == frozen.snapshot_for_test(), "the lane wasn't left as it was frozen")
+    lane.begin()
+    var ahead = List<u8>()
+    if c.on_stone {
+        ahead = read_all(mut lane, p, stone, c.reads)
+    } else {
+        ahead = read_all(mut lane, p, open, c.reads)
+    }
+    let (worked, firsts) = lane.end(frozen)
+    check(lane.snapshot_for_test() == frozen.snapshot_for_test(), "the lane wasn't left as it was frozen")
+    let live = filled(p, stone, open, c.live, c.told)
+    var itself = filled(p, stone, open, c.live, c.told)
+    var agrees = false
+    var mine = List<u8>()
+    if c.on_stone {
+        agrees = live.agrees(p, stone, firsts)
+        mine = read_all(mut itself, p, stone, c.reads)
+    } else {
+        agrees = live.agrees(p, open, firsts)
+        mine = read_all(mut itself, p, open, c.reads)
+    }
+    if agrees != c.takes {
+        panic("{c.name}: agrees gave {agrees}")
+    }
+    if agrees != (ahead == mine) {
+        panic("{c.name}: agrees gave {agrees}, read ahead {ahead}, its own search {mine}")
+    }
+    if agrees {
+        var adopted = filled(p, stone, open, c.live, c.told)
+        adopted.adopt(worked)
+        if adopted.snapshot_for_test() != itself.snapshot_for_test() {
+            panic("{c.name}: the cache adopted isn't the one its own search leaves")
+        }
+    }
+}
+
+// A lane's searches ahead against the level's cache as the mob's turn finds it (CAL-2060), at a
+// place below 0 on every axis, `pl`, where the stone level has stone and the open one air, a
+// place in the same slot, `q`, and one in another, `r`.
+fn lanes(f: Facts, p: PathStates) {
+    let grass = default_of(f, "minecraft:grass_block")
+    let stone_state = default_of(f, "minecraft:stone")
+    let pl = (-7, -5, -3)
+    let (px, py, pz) = pl
+    let r = (-7, -4, -3)
+    let (rx, ry, rz) = r
+    let stone = Level { set: [(px, py, pz, stone_state), (rx, ry, rz, AIR_STATE)], grass: grass }
+    let open = Level { set: [(px, py, pz, AIR_STATE), (rx, ry, rz, AIR_STATE)], grass: grass }
+    let at = slot_for_test(px, py, pz)
+    check(slot_for_test(rx, ry, rz) != at, "r shares p's slot")
+    var qx = 0
+    while slot_for_test(qx, 0, 0) != at {
+        qx += 1
+    }
+    let q = (qx, 0, 0)
+    let ps = (true, px, py, pz)
+    let po = (false, px, py, pz)
+    let qs = (true, qx, 0, 0)
+    let qo = (false, qx, 0, 0)
+    let cases: List<LaneCase> = [
+        LaneCase { name: String("frozen and live hold p as its block has it"), frozen: [ps], live: [ps], on_stone: true, reads: [pl, r, pl], takes: true },
+        LaneCase { name: String("the frozen type is stale and the live cache empty"), frozen: [ps], live: List<(bool, i32, i32, i32)>(), on_stone: false, reads: [pl, r], takes: false },
+        LaneCase { name: String("the frozen type is the block's and the live cache empty"), frozen: [ps], live: List<(bool, i32, i32, i32)>(), on_stone: true, reads: [pl, r], takes: true },
+        LaneCase { name: String("an earlier turn put q in p's slot, p's block as frozen"), frozen: [ps], live: [ps, qs], on_stone: true, reads: [pl], takes: true },
+        LaneCase { name: String("an earlier turn put q in p's slot, p's block changed"), frozen: [ps], live: [ps, qo], on_stone: false, reads: [pl], takes: false },
+        LaneCase { name: String("the live slot holds p with another type than frozen"), frozen: [ps], live: [po], on_stone: false, reads: [pl], takes: false },
+        LaneCase { name: String("the live slot holds p with another type than its block"), frozen: [ps], live: [po], on_stone: true, reads: [pl], takes: false },
+        LaneCase { name: String("the search's own read of q put p out of its slot"), frozen: [ps], live: [ps], on_stone: false, reads: [pl, q, pl], takes: true },
+        LaneCase { name: String("p worked out ahead, the live slot holds it stale"), frozen: List<(bool, i32, i32, i32)>(), live: [ps], on_stone: false, reads: [pl], takes: false },
+        LaneCase { name: String("the live cache was told of p since, p's block changed"), frozen: [ps], live: [ps], told: [pl], on_stone: false, reads: [pl], takes: false },
+        LaneCase { name: String("the live cache was told of p since, p's block as frozen"), frozen: [ps], live: [ps], told: [pl], on_stone: true, reads: [pl], takes: true },
+        LaneCase { name: String("the frozen slot held q, both work p out"), frozen: [qs], live: [qs], on_stone: false, reads: [pl, q], takes: true },
+    ]
+    for c in cases {
+        lane_case(p, stone, open, c)
+    }
+    println("lanes: {cases.len()} searches ahead against the cache their mobs' turns find")
+}
+
 pub fn main() {
     let f = facts()
     let p = PathStates.new(f)
     every_state(f, p)
     static_types(f, p)
     cached(f, p)
+    lanes(f, p)
     println("ok")
 }

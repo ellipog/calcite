@@ -28,9 +28,20 @@ const CACHE_MASK: i64 = 4095
 pub struct PathTypeCache {
     positions: List<i64> = List<i64>()
     types: List<u8> = List<u8>()
-    // A cache a search ahead of its mob's turn reads through (`world.path_ahead`): each place it
-    // worked a type out for, with the type, in order.
-    worked: List<(i64, u8)>? = none
+    // A lane's, that searches ahead of their mobs' turns read one after another
+    // (`world.path_ahead`, CAL-2060): what the search reading it now has read.
+    noted: Noted? = none
+}
+
+// What the search reading a lane's cache has read (CAL-2060): each read that worked a type out or
+// was its slot's first, with the type, in order; each slot's first read, with the type and
+// whether the cache the lane was frozen from gave it; and for each slot, the search that last
+// read it.
+struct Noted {
+    worked: List<(i64, u8)> = List<(i64, u8)>()
+    firsts: List<(i64, u8, bool)> = List<(i64, u8, bool)>()
+    seen: List<u32>
+    search: u32 = 0
 }
 
 impl PathTypeCache {
@@ -40,39 +51,96 @@ impl PathTypeCache {
         return PathTypeCache { positions: [0i64; CACHE_SLOTS], types: [NO_TYPE; CACHE_SLOTS] }
     }
 
-    /// An empty cache that notes each place it works a type out for, for a search ahead of its
-    /// mob's turn (`world.path_ahead`). As it starts empty, every type it gives is the one the
-    /// place's block has.
-    pub fn noting() -> PathTypeCache {
-        return PathTypeCache { worked: some(List<(i64, u8)>()) }
+    /// A lane's cache, for searches ahead of their mobs' turns (`world.path_ahead`, CAL-2060) to
+    /// read one after another, each from `begin` to `end`, as the level's cache was when it was
+    /// frozen into it, `freeze`, noting what each reads.
+    pub fn lane() -> PathTypeCache {
+        return PathTypeCache { positions: [0i64; CACHE_SLOTS], types: [NO_TYPE; CACHE_SLOTS], noted: some(Noted { seen: [0u32; CACHE_SLOTS] }) }
     }
 
-    /// The places a `noting` cache worked a type out for, with the types, in order.
-    pub fn take_worked(mut self) -> List<(i64, u8)> {
-        return self.worked.take() ?? List<(i64, u8)>()
-    }
-
-    /// Whether a search reading through this cache reads each of `worked`'s places as the
-    /// `noting` cache that worked them out did: no slot holds one of them with another type,
-    /// which only a place read while its chunk wasn't loaded can, its block not sent since.
-    /// The blocks must be as they were when `worked` was noted.
-    pub fn agrees(self, worked: List<(i64, u8)>) -> bool {
-        if self.positions.is_empty() {
-            return true
+    /// Sets each of a lane's slots to hold what `frozen`'s does, as a pass begins (CAL-2060).
+    pub fn freeze(mut self, frozen: PathTypeCache) {
+        if frozen.positions.is_empty() {
+            for i in 0..CACHE_SLOTS {
+                self.positions[i] = 0
+                self.types[i] = NO_TYPE
+            }
+            return
         }
-        for (key, t) in worked {
+        for i in 0..CACHE_SLOTS {
+            self.positions[i] = frozen.positions[i]
+            self.types[i] = frozen.types[i]
+        }
+    }
+
+    /// Begins a search on a lane, none of its slots read yet (CAL-2060).
+    pub fn begin(mut self) {
+        if let n = mut self.noted {
+            n.search += 1
+            if n.search == 0 {
+                for i in 0..CACHE_SLOTS {
+                    n.seen[i] = 0
+                }
+                n.search = 1
+            }
+            n.worked.clear()
+            n.firsts.clear()
+        }
+    }
+
+    /// Ends a lane's search: what it read, as `worked` and `firsts` note it, with each slot it
+    /// read set back to hold what `frozen`'s does, as `freeze` left it (CAL-2060).
+    pub fn end(mut self, frozen: PathTypeCache) -> (List<(i64, u8)>, List<(i64, u8, bool)>) {
+        var worked = List<(i64, u8)>()
+        var firsts = List<(i64, u8, bool)>()
+        if let n = mut self.noted {
+            worked = n.worked.copy()
+            firsts = n.firsts.copy()
+            n.worked.clear()
+            n.firsts.clear()
+        }
+        for (key, _, _) in firsts {
             let i = slot(key)
-            if self.positions[i] == key and self.types[i] != NO_TYPE and self.types[i] != t {
-                return false
+            if frozen.positions.is_empty() {
+                self.positions[i] = 0
+                self.types[i] = NO_TYPE
+            } else {
+                self.positions[i] = frozen.positions[i]
+                self.types[i] = frozen.types[i]
+            }
+        }
+        return (worked, firsts)
+    }
+
+    /// Whether a search reading through this cache, on the blocks the search ahead that noted
+    /// `firsts` read, reads as that one did (CAL-2060). Each of a search's reads leaves its slot
+    /// holding the place it read, so its later reads of a slot follow from its own earlier ones,
+    /// and it reads as that one did where each slot's first read gives the same type: where this
+    /// cache holds the place with a type, that one; else the type worked out of its block, which
+    /// a first read that worked its type out gave, and which is worked out again here for one the
+    /// frozen cache gave, which may have held a type its block no longer gives, as a place read
+    /// while its chunk wasn't loaded does till its block is sent again.
+    pub fn agrees<B: CollisionBlocks>(self, p: PathStates, blocks: B, firsts: List<(i64, u8, bool)>) -> bool {
+        for (key, t, frozen) in firsts {
+            let i = slot(key)
+            if not self.positions.is_empty() and self.positions[i] == key and self.types[i] != NO_TYPE {
+                if self.types[i] != t {
+                    return false
+                }
+            } else if frozen {
+                let (x, y, z) = unpack(key)
+                if p.of(state_at(blocks, x, y, z)) != t {
+                    return false
+                }
             }
         }
         return true
     }
 
     /// Leaves the cache as the search that noted `worked` leaves it where it `agrees`: each slot
-    /// it reached holding the last place it read there. A search's reads of a slot end with the
-    /// last place it worked out there, as any later read of that slot finds that place, and an
-    /// empty cache works out the first read of each place.
+    /// it reached holding the last place it read there, with the type it read. A search's reads
+    /// of a slot end with the last place it read there, its first read of a slot or one that
+    /// worked its type out, as a later read finds the place it holds (CAL-2060).
     pub fn adopt(mut self, worked: List<(i64, u8)>) {
         if worked.is_empty() {
             return
@@ -113,15 +181,35 @@ impl PathTypeCache {
         }
         let key = pack(x, y, z)
         let i = slot(key)
+        if let n = mut self.noted {
+            // A lane's: a slot's first read in this search is noted, whether the frozen cache
+            // gave its type or it's worked out, and so is each read that works one out.
+            let first = n.seen[i] != n.search
+            if first {
+                n.seen[i] = n.search
+            }
+            if self.positions[i] == key and self.types[i] != NO_TYPE {
+                if first {
+                    n.firsts.push((key, self.types[i], true))
+                    n.worked.push((key, self.types[i]))
+                }
+                return self.types[i]
+            }
+            let t = p.of(state_at(blocks, x, y, z))
+            self.positions[i] = key
+            self.types[i] = t
+            if first {
+                n.firsts.push((key, t, false))
+            }
+            n.worked.push((key, t))
+            return t
+        }
         if self.positions[i] == key and self.types[i] != NO_TYPE {
             return self.types[i]
         }
         let t = p.of(state_at(blocks, x, y, z))
         self.positions[i] = key
         self.types[i] = t
-        if let noted = mut self.worked {
-            noted.push((key, t))
-        }
         return t
     }
 
@@ -139,9 +227,19 @@ impl PathTypeCache {
     }
 }
 
+/// The slot the place `x`, `y`, `z` takes in a cache, for tests of places that share one.
+pub fn slot_for_test(x: i32, y: i32, z: i32) -> usize {
+    return slot(pack(x, y, z))
+}
+
 // The place packed in a long, `BlockPos.asLong`.
 fn pack(x: i32, y: i32, z: i32) -> i64 {
     return ((i64(x) & 0x3FFFFFF) << 38) | ((i64(z) & 0x3FFFFFF) << 12) | (i64(y) & 0xFFF)
+}
+
+// The place a long packs, `BlockPos.getX`, `getY` and `getZ` of it.
+fn unpack(key: i64) -> (i32, i32, i32) {
+    return (i32.wrap(key >> 38), i32.wrap((key << 52) >> 52), i32.wrap((key << 26) >> 38))
 }
 
 // The slot of a packed place, `HashCommon.mix` of it masked.
