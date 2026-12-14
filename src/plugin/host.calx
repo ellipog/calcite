@@ -11,7 +11,7 @@ module plugin.host
 import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
-import plugin.abi_v1.{event_field}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
@@ -26,7 +26,7 @@ import plugin.text.{checked_message, checked_wire, component_tag}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.worldgen_selection.{Claim, valid_target}
-import registry.components.{ItemCodecs}
+import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import protocol.play.{Abilities as PlayerAbilities}
 import server.regions.{Owners}
@@ -34,6 +34,7 @@ import server.users.{Profiles}
 import std.bytes.{u64_le}
 import std.crypto.{random_bytes}
 import std.random.{Random}
+import world.attributes.{broken}
 import world.blocks.{STATE_COUNT}
 import world.modes.{GameType}
 import world.mob.{MobOrder, goal_driven, queue_order, species_named}
@@ -202,6 +203,11 @@ pub struct EventCall {
     // The event's ID, for its fields, and whether the handler can change them: all but `observe`.
     pub event: u32 = 0
     pub mutable: bool = false
+    // Only while the drop list still comes from the server, not a plugin.
+    pub break_frame: Shared<Tag>? = none
+    // Fields this dispatch shows but won't take a change to, `STATUS_DENIED`: a late
+    // `block_break`'s drops or XP of which some already spawned (CAL-1685).
+    pub fixed: List<String> = []
 }
 
 pub enum PlayerChange {
@@ -292,6 +298,7 @@ pub struct Effects {
     pub cancelled: bool? = none
     // One checked event snapshot for the whole invocation, including same-priority handlers.
     pub event_input: List<u8> = []
+    pub break_frame: Shared<Tag>? = none
     pub touched: List<String> = []
     pub load: Registration? = none
     pub actions: NetActions = NetActions()
@@ -302,11 +309,55 @@ pub struct Effects {
     pub orders: List<MobOrder> = List<MobOrder>()
 }
 
-fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>, codecs: Shared<ItemCodecs>?) -> List<u8> ! i32 {
+fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
+    let Tag.List(items) = tag else fail STATUS_BAD_ARGUMENT
+    if items.is_empty() { return Tag.List([]) }
+    let codecs = bindings.items.copy() ?? bindings.text_codecs.copy() else fail STATUS_WRONG_PHASE
+    var drops = List<Tag>()
+    for item in items {
+        let Tag.Compound(_) = item else fail STATUS_BAD_ARGUMENT
+        let stack = codecs.value.stack(item, false) else fail STATUS_BAD_ARGUMENT
+        if event == EVENT_BLOCK_BREAK and broken(stack, codecs.value) { fail STATUS_BAD_ARGUMENT }
+        // A saved item has one more enclosing compound than the event list.
+        if not stack.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) { fail STATUS_BAD_ARGUMENT }
+        drops.push(stack)
+    }
+    return Tag.List(drops)
+}
+
+fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>, bindings: Bindings) -> (List<u8>, Shared<Tag>?) ! i32 {
     let info = event_field(call.event, name) else fail STATUS_NOT_FOUND
-    if not info.mutable or not call.mutable { fail STATUS_DENIED }
+    if not info.mutable or not call.mutable or call.fixed.contains(name) { fail STATUS_DENIED }
     if value.len() > MAX_PAYLOAD or (value.is_empty() and not info.optional) { fail STATUS_BAD_ARGUMENT }
     var fields = JavaHashMap<String, Tag>()
+    if let original = call.break_frame {
+        // A spill repeats stack data for every split. Don't decode that server
+        // snapshot with the guest quota, or copy a list we're about to replace.
+        let Tag.Compound(m) = original.value else fail STATUS_BAD_LAYOUT
+        let ok(tag) = component_tag(value) else fail STATUS_BAD_LAYOUT
+        if name == "xp" {
+            // The only other mutable field is a fixed-width Int. Replacing it
+            // cannot grow the frame or its depth. Charge the whole result below.
+            if not field_fits(String(info.ty), tag) { fail STATUS_BAD_ARGUMENT }
+            if input.len() > EFFECT_BYTES { fail STATUS_BUDGET_EXCEEDED }
+            fields = m.copy()
+            fields.insert(name.copy(), tag)
+            let frame = Shared(Tag.Compound(fields))
+            var bytes = List<u8>()
+            if let err(_) = frame.value.write_any(mut bytes) { fail STATUS_BAD_ARGUMENT }
+            if bytes.len() != input.len() { fail STATUS_BAD_ARGUMENT }
+            return (bytes, some(frame))
+        }
+        if name != "drops" or not m.contains(name) { fail STATUS_BAD_ARGUMENT }
+        if tag.java_equals(m[name]) { return (input.copy(), call.break_frame.copy()) }
+        for (key, kept) in m {
+            if key != name { fields.insert(key.copy(), kept.copy()) }
+        }
+        fields.insert(name.copy(), try checked_drops(tag, bindings, call.event))
+        // Once the spill has been replaced, the ordinary guest frame limits
+        // cover the complete event, including later edits in this invocation.
+        return (try frame_event(fields), none)
+    }
     if not input.is_empty() {
         let ok(Tag.Compound(m)) = component_tag(input) else fail STATUS_BAD_LAYOUT
         fields = m
@@ -316,13 +367,18 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
     } else {
         let ok(tag) = component_tag(value) else fail STATUS_BAD_LAYOUT
         if info.ty == "text" {
-            fields.insert(name.copy(), try checked_message(tag, codecs))
+            fields.insert(name.copy(), try checked_message(tag, bindings.text_codecs))
+        } else if info.ty == "list:item" {
+            // An unchanged spill keeps its own spawn semantics, even when it
+            // contains a broken tool that cannot be spawned as a replacement.
+            if call.event == EVENT_BLOCK_BREAK and fields.contains(name) and tag.java_equals(fields[name]) { return (input.copy(), none) }
+            fields.insert(name.copy(), try checked_drops(tag, bindings, call.event))
         } else {
             if not field_fits(String(info.ty), tag) { fail STATUS_BAD_ARGUMENT }
             fields.insert(name.copy(), tag)
         }
     }
-    return try frame_event(fields)
+    return (try frame_event(fields), none)
 }
 
 /// Check the exact input a handler will read, including the surrounding
@@ -620,6 +676,11 @@ impl CoreState {
         }
         self.effect_left -= EFFECT_OVERHEAD + bytes
         return true
+    }
+
+    fn event(self) -> EventCall? {
+        let b = self.bindings else return none
+        return b.event.copy()
     }
 
     fn changes(mut self) -> Box<Effects> {
@@ -1708,7 +1769,7 @@ impl HostV1 for CoreHost {
 
     fn event_cancel(mut self, ctx: CtxToken, cancelled: bool) -> i32 {
         var s = unsafe { state_at(self.state) }
-        let call = s.value.bindings?.event else {
+        let call = s.value.event() else {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
@@ -1720,7 +1781,7 @@ impl HostV1 for CoreHost {
 
     fn event_cancelled(mut self, ctx: CtxToken) -> i32 {
         var s = unsafe { state_at(self.state) }
-        let call = s.value.bindings?.event else {
+        let call = s.value.event() else {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
@@ -1731,11 +1792,11 @@ impl HostV1 for CoreHost {
 
     fn event_set_field(mut self, ctx: CtxToken, field: String, value: List<u8>) -> i32 {
         var s = unsafe { state_at(self.state) }
-        let call = s.value.bindings?.event else {
+        let call = s.value.event() else {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
-        let framed = match changed_event(call, field, value, s.value.input, s.value.bindings!.text_codecs) {
+        let (framed, frame) = match changed_event(call, field, value, s.value.input, s.value.bindings!) {
             ok(bytes) => bytes,
             err(status) => {
                 unsafe { _ = s.into_ptr() }
@@ -1744,8 +1805,12 @@ impl HostV1 for CoreHost {
         }
         if not s.value.reserve(field.len() + value.len().max(framed.len())) { return exhausted(s) }
         s.value.input = framed.copy()
+        if let b = mut s.value.bindings {
+            if let event = mut b.event { event.break_frame = frame.copy() }
+        }
         var e = s.value.changes()
         e.value.event_input = framed
+        e.value.break_frame = frame
         if not e.value.touched.contains(field) { e.value.touched.push(field.copy()) }
         return leave(s, e, STATUS_OK)
     }

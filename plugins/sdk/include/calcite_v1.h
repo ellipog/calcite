@@ -922,13 +922,16 @@ CALCITE_V1_IMPORT("item_component") int32_t calcite_v1_item_component(uint64_t c
  */
 CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
 /* Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler
- * uncancels it. (ID 75)
+ * uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled,
+ * such as a `block_break` that can't be. What a handler does is committed when it returns, whether
+ * or not the event ends up cancelled. (ID 75)
  */
 CALCITE_V1_IMPORT("event_cancel") int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 /* Whether the current event is cancelled so far. (ID 76) */
 CALCITE_V1_IMPORT("event_cancelled") int32_t calcite_v1_event_cancelled(uint64_t ctx);
-/* Changes one of the current event's mutable fields, which later handlers see. An `observe`
- * handler can't. (ID 77)
+/* Changes one of the current event's mutable fields, which later handlers see. Returns `denied` in
+ * an `observe` handler, or for a field that can't be changed any more, such as a `block_break`'s
+ * `drops` once some have spawned. (ID 77)
  */
 CALCITE_V1_IMPORT("event_set_field") int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
 /* Defines a plugin event other plugins can subscribe to. (ID 78) */
