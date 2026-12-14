@@ -2,10 +2,13 @@
 /// answers every route shares. Nothing here touches the store, the network or the clock.
 ///
 /// The signed documents and blobs are public and cached: `GET /keys.json` and `GET /index.json`
-/// for a minute, `GET /blobs/<sha256>.calcite` for a year, since a blob never changes. Everything
-/// under `/api/v1/` is a JSON object, never a bare array, and is never cached. A refused request
-/// gets `{"error": CODE, "message": TEXT}`, with `TEXT` in the language its `Accept-Language`
-/// asks for, of the five Calcite speaks.
+/// for a minute, `GET /blobs/<sha256>.calcite` for a year, since a blob never changes. `HEAD` of
+/// a blob gives its length from the store's catalog without reading it. Everything under
+/// `/api/v1/` is a JSON object, never a bare array, and is never cached. A refused request gets
+/// `{"error": CODE, "message": TEXT}`, with `TEXT` in the language its `Accept-Language` asks
+/// for, of the five Calcite speaks. Past the service's caps on calls to the sign-in provider
+/// and on requests with no account waiting for the store, a request is refused with `busy`
+/// (503) and a `Retry-After`.
 ///
 /// A request that changes something with a session must come from the directory's own pages:
 /// its `Origin`, when it has one, is the public URL's, its `Sec-Fetch-Site`, when it has one, is
@@ -25,7 +28,11 @@
 /// A write that changes something answers `{"changed": true}`, and one that changes nothing as
 /// the directory is now is refused with `unchanged` (409). Publishing a release that is
 /// published answers as the first publish did: it's how a publish that stopped halfway is
-/// finished. An upload answers `{"upload": REVIEW}`, with 202 while it waits for review, and
+/// finished. A publish or revoke whose new index couldn't be signed, or that comes while an
+/// earlier change waits for one, answers `{"changed": true, "served": false}`: the change is
+/// made, and the index served may not show it until a signing works, which the service tries
+/// every ten seconds meanwhile. An upload answers `{"upload": REVIEW}`, with 202 while it waits
+/// for review, and
 /// `GET /api/v1/uploads/<sha256>` gives the same to the publisher the store holds it for: the
 /// plugin ID's owner for an upload from one of the ID's CI repositories, or once the owner has
 /// sent the same bytes, and otherwise its uploader. An upload the store refuses gets `refused`
@@ -35,20 +42,27 @@
 ///
 /// - `GET /api/v1/admin/pending`: `{"pending": [REVIEW, ...], "next"}`, by SHA-256.
 /// - `GET /api/v1/listings`: `{"as_of", "listings": [LISTING, ...], "next"}`, each plugin ID's
-///   newest release, by ID. `as_of` is when the index served now was issued.
+///   newest release, by ID. `as_of` is when the index served now was issued, or null before one
+///   is signed.
 /// - `GET /api/v1/listings/<id>`: `{"as_of", "id", "releases": [LISTING, ...]}`, newest first.
 ///
 /// `LISTING` is `{"id", "entry", "publisher": ACCOUNT, "order", "published": {VERSION: TIME}}`,
 /// with the signed entry as the index lists it.
+///
+/// `GET /api/v1/ids/<id>/handovers` gives `{"id", "handovers": [{"record", "key_list"}, ...]}`:
+/// each signed hand-over record of the ID by sequence, with the key list that named the key it's
+/// signed with, or null for a record kept without one, which is never trusted. A client checks
+/// them in order from the ID's first owner, so it can follow an ID to its new owner. An ID no one
+/// owns is `not_found`.
 module directory.routes
 
 import directory.blobs.{canonical_digest}
 import directory.limits.{Over}
 import plugin.directory_handover.{ForcedReason, Owner, forced_reason}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{Listed}
+import plugin.directory_store.{HandoverRecord, Listed}
 import plugin.manifest.{id_problem}
-import server.i18n.{Locale, directory_account_busy, directory_busy, directory_daily, directory_hourly, directory_storage, directory_too_large}
+import server.i18n.{Locale, directory_account_busy, directory_busy, directory_daily, directory_hourly, directory_service_busy, directory_storage, directory_too_large}
 import std.http.server.{Response}
 import std.json
 import std.json.{Json}
@@ -89,6 +103,8 @@ pub enum Route {
     Handover(String)
     HandoverAccept(String)
     CiRepositories(String)
+    /// `GET /api/v1/ids/<id>/handovers`, which needs no account.
+    Handovers(String)
     /// `GET /api/v1/admin/pending`, `POST /api/v1/admin/reviews/<sha256>`,
     /// `.../publish/<sha256>`, `.../revoke/<sha256>`, `.../ids/<id>/force-handover`.
     Pending
@@ -192,6 +208,7 @@ fn target(path: String, callback: String) -> (Route, str)? {
             "handover" => some((Route.Handover(p1), "POST")),
             "handover/accept" => some((Route.HandoverAccept(p1), "POST")),
             "ci-repositories" => some((Route.CiRepositories(p1), "PUT")),
+            "handovers" => some((Route.Handovers(p1), "GET")),
             _ => none,
         }
     }
@@ -355,6 +372,12 @@ pub fn over_limit(over: Over, loc: Locale) -> Response {
     return r.with_header(String("Retry-After"), "{wait}")
 }
 
+/// The answer past one of the service's caps on calls to the sign-in provider and on requests
+/// waiting for the store.
+pub fn too_busy(loc: Locale) -> Response {
+    return refusal(503, "busy", directory_service_busy(loc)).with_header(String("Retry-After"), String("10"))
+}
+
 /// keys.json or index.json, as signed, for caches to keep `DOCUMENT_MAX_AGE` seconds.
 pub fn document(bytes: own List<u8>) -> Response {
     return Response.new(200, String("application/json"), bytes).with_header(String("Cache-Control"), "public, max-age={DOCUMENT_MAX_AGE}").with_header(String("X-Content-Type-Options"), String("nosniff"))
@@ -363,6 +386,11 @@ pub fn document(bytes: own List<u8>) -> Response {
 /// A published blob, which never changes, for caches to keep a year.
 pub fn blob(bytes: own List<u8>) -> Response {
     return Response.new(200, String("application/octet-stream"), bytes).with_header(String("Cache-Control"), String("public, max-age=31536000, immutable")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+}
+
+/// The answer to `HEAD` of a published blob of `size` bytes: its headers, without its bytes.
+pub fn blob_head(size: i64) -> Response {
+    return blob(List<u8>()).with_header(String("Content-Length"), "{size}")
 }
 
 /// The JSON object in a request's `body`, or none when it isn't one or is over `BODY_MAX` bytes.
@@ -498,4 +526,19 @@ pub fn listed_json(l: Listed) -> Json {
     m.insert(String("order"), Json.Int(l.order))
     m.insert(String("published"), Json.Object(published))
     return Json.Object(m)
+}
+
+/// The plugin ID's hand-over records, as `GET /api/v1/ids/<id>/handovers` gives them.
+pub fn handovers_json(id: String, records: List<HandoverRecord>) -> Json {
+    var list: List<Json> = []
+    for r in records {
+        var m = LinkedMap<String, Json>()
+        m.insert(String("record"), r.record.copy())
+        m.insert(String("key_list"), r.key_list.copy() ?? Json.Null)
+        list.push(Json.Object(m))
+    }
+    var body = LinkedMap<String, Json>()
+    body.insert(String("id"), Json.Str(id.copy()))
+    body.insert(String("handovers"), Json.Array(list))
+    return Json.Object(body)
 }

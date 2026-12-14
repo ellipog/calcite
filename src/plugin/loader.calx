@@ -33,6 +33,7 @@ import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
 import plugin.service_host.{LiveInputs, ServiceHost, Snapshot}
 import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
+import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_LOAD, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
 import plugin.storage.{Owner, SessionRecord}
 import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
@@ -303,6 +304,9 @@ pub struct Plugin {
     pub ready_micros: u64
     pub load_micros: u64
     pub guard: Guard
+    /// Its own time, per handler (CAL-1733), boxed: a call moves its whole `Plugin`, so the
+    /// table adds a pointer to what each call copies, not 88 bytes.
+    pub stats: Box<PluginStats>
     permission_priority: i32? = none
     worldgen: bool = false
     // Whether it claimed a mob type's AI (CAL-1568).
@@ -1022,7 +1026,7 @@ impl ProviderFrame {
         let claim = AbiHandle.make(HANDLE_PROVIDER, b.plugin, 1)
         var runtimes = List<dyn Runtime>()
         let taped = call_begin(b.clocks, mut p.guard)
-        let out = invoke(mut p, mut runtimes, b, "permissions.check", Entry.Call, SCOPE_REGION, false, Budget.Tick, CALL_KIND_PROVIDER, claim.raw, input)
+        let out = invoke(mut p, mut runtimes, b, "permissions.check", SLOT_PERMISSIONS, Entry.Call, SCOPE_REGION, false, Budget.Tick, CALL_KIND_PROVIDER, claim.raw, input)
         call_end(b.clocks, taped, p.guard)
         var resumed = unsafe { services_at(b.services) }
         let success = out.fault == none and out.status != none and out.code() >= 0
@@ -1325,9 +1329,14 @@ impl ServiceRouter for Router {
             }
             let held = clock_ns(clock)
             let routed_held = clock_ns(routed_clock(clock))
+            // The service's row is counted below, once its fault is known, as `invoke` counts
+            // other calls.
+            let outer_ns = clock_ns(b.nest)
+            set_clock(b.nest, 0)
             let called = timer.now()
-            let out = invoke(mut lent.plugin, mut runtimes, b, String("service"), Entry.Call, scope, false, Budget.Service, CALL_KIND_SERVICE, service.raw, given, false)
+            let out = invoke_backend(mut lent.plugin, mut runtimes, b, String("service"), Entry.Call, scope, false, Budget.Service, CALL_KIND_SERVICE, service.raw, given, false)
             let ran_ns = timer.since(called)
+            let nested_ns = clock_ns(b.nest)
             let clocked = lent.plugin.guard.take_clock()
             // Its time as its caller is charged it: less what its own service calls kept out.
             let inside = clock_ns(clock) - held
@@ -1360,6 +1369,10 @@ impl ServiceRouter for Router {
             // Every call's time, its own services' included once, which a calling service's own
             // time leaves out.
             set_clock(routed_clock(clock), routed_held + took)
+            // Its row: all of the call, its fault report and fresh instance included, less the
+            // plugin calls in it, with an overrun counted as running out of budget (CAL-1733).
+            set_clock(b.nest, outer_ns + took)
+            if out.ran { lent.plugin.stats.value.record(SLOT_SERVICE, if took > nested_ns { took - nested_ns } else { 0 }, fault_class(failed)) }
             let over = match failed {
                 some(f) => f.kind == FaultKind.OverBudget or f.kind == FaultKind.OutOfFuel,
                 none => false,
@@ -1660,7 +1673,8 @@ pub struct EventOutcome {
     pub actions: List<(usize, NetActions)> = List<(usize, NetActions)>()
     /// Whether a handler's fault disabled its plugin.
     pub disabled: bool = false
-    /// Whether an enabled plugin's handler didn't run, its tick budget spent.
+    /// Whether an enabled plugin's handler didn't run, the budget it was to run on spent. Where it
+    /// was for what a client did and could have cancelled it, the event ends cancelled.
     pub skipped: bool = false
 }
 
@@ -1708,6 +1722,13 @@ pub struct PluginHost {
     /// The built-in events an enabled plugin subscribes to (D2315).
     pub hooks: ActiveHooks = ActiveHooks()
     pub bindings: Bindings
+    /// The client whose packet the events and net calls under way are for, which run on
+    /// `Budget.Client` and `Budget.Packet` (CAL-2019): a player's handle in configuration and
+    /// play, else the key of the address a connection comes from; 0 for the server's own. The
+    /// network sets it around each.
+    pub client: u64 = 0
+    /// The clients whose packets wait for the next tick, as `defers` tells.
+    pub waiting_clients: List<u64> = List<u64>()
     wasm: WasmRuntime? = none
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
     pub settings: Settings
@@ -1727,6 +1748,9 @@ pub struct PluginHost {
     // handed stays put; none while nothing records or replays them (CAL-1760).
     routes: Box<RouteTape>? = none
     routes_at: u64 = 0
+    // The wall time of the plugin calls nested in the one running, in a box of its own so the
+    // address `bindings.nest` holds stays put (CAL-1733).
+    nest: Box<[u64; 1]>? = none
     // The clock calls are timed on, which each guard has a copy of, and a set clock's time, in a
     // box of its own so the address the copies read stays put (CAL-2049).
     call_clock: CallClock = CallClock()
@@ -1834,6 +1858,11 @@ impl PluginHost {
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
             host.bindings.before_packs = true
+        }
+        unsafe {
+            let p = Box([0u64]).into_ptr()
+            host.bindings.nest = u64(p.addr())
+            host.nest = some(p.to_box())
         }
         var refused = 0usize
         for u in unreadable {
@@ -2107,6 +2136,7 @@ impl PluginHost {
             ready_micros: c.micros,
             load_micros: 0,
             guard: guard,
+            stats: Box(PluginStats.new()),
             backend: backend,
             cache_entry: c.cache_entry.copy(),
         }
@@ -2126,7 +2156,7 @@ impl PluginHost {
             }
         }
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
-        var out = invoke(mut p, mut self.runtimes, self.bindings, String("on_load"), Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
+        var out = invoke(mut p, mut self.runtimes, self.bindings, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
         self.end_service_call(token, mut out)
         p.load_micros = out.micros
         self.drain_logs(mut p)
@@ -2574,7 +2604,7 @@ impl PluginHost {
         let previous = self.bindings.worlds.take()
         self.bindings.worlds = worlds
         self.bindings.generation = some(gen.copy())
-        let out = self.call(i, String("worldgen.stage"), SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input)
+        let out = self.call(i, String("worldgen.stage"), SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input, slot: SLOT_WORLDGEN)
         self.bindings.generation = none
         self.bindings.worlds = previous
         if out.code() < 0 { return out.code() }
@@ -2586,7 +2616,7 @@ impl PluginHost {
     /// Calls plugin `i`'s `on_call` with `kind`, `subject` (its target) and `input`, in `scope` on `budget`, as
     /// `handler` in its context frame and reports: the outcome. A disabled plugin isn't called.
     /// A fault, and any line it logs, is a notice; too many faults disable it.
-    pub fn call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
+    pub fn call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, slot: usize = SLOT_BY_KIND) -> Outcome {
         if i >= self.plugins.len() or not self.calls_run(i) {
             return Outcome { status: none, fault: none, micros: 0 }
         }
@@ -2596,10 +2626,18 @@ impl PluginHost {
         let claims = self.generation_policy.claims.len()
         // What the clock decides of a call on the tick budget is recorded, and a replay forces it,
         // a `mob_ai` call's too: its own record keeps no fuel, which a replay needs to stop one the
-        // clock stopped where the recording's did (CAL-1737).
-        let taped = if budget == Budget.Tick { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
-        var out = self.invoke_call(i, handler, scope, budget, kind, subject, input)
+        // clock stopped where the recording's did (CAL-1737). A call for a client is taped the same,
+        // and spends that client's part of the budget for clients, a raw hook's too (CAL-2019).
+        let for_client = budget == Budget.Client or budget == Budget.Packet
+        if for_client { self.plugins[i].guard.client = self.client }
+        let taped = if budget == Budget.Tick or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
+        var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
         call_end(self.bindings.clocks, taped, self.plugins[i].guard)
+        // A raw hook's call that leaves its client past its part defers what else that client
+        // sent until the next tick. Whether it did is taped, so a replay defers the same packets.
+        if budget == Budget.Packet and not self.waiting_clients.contains(self.client) {
+            if gate(self.bindings.clocks, self.plugins[i].guard.client_over(self.client)) { self.waiting_clients.push(self.client) }
+        }
         self.end_service_call(token, mut out)
         self.settle_service_faults()
         if out.effects.invalidate { self.permissions_changed() }
@@ -2610,9 +2648,8 @@ impl PluginHost {
             self.player_changes.push((owner, change.copy()))
         }
         if not out.effects.inventory.is_empty() { self.take_inventory(out.effects.inventory) }
-        var p = self.plugins.remove(i)
-        self.drain_logs(mut p)
-        self.plugins.insert(i, p)
+        // In place: taking the plugin out and back moves every plugin after it, twice.
+        drain_logs_into(mut self.notices, mut self.plugins[i])
         if let f = out.fault {
             if f.disabled { self.disable_plugin(i) }
             if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
@@ -2681,17 +2718,17 @@ impl PluginHost {
         if self.bindings.inventories != none { self.bindings.inventories = some(Shared(shown)) }
     }
 
-    fn invoke_call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
+    fn invoke_call(mut self, i: usize, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
         let winner = self.bindings.permissions
         var voting = winner != none and winner != some(u32.wrap(i)) and self.services != none
         if voting {
             if let Backend.Foreign(_, _) = self.plugins[usize(winner!)].backend { voting = false }
         }
         if self.routes_services(i, scope) {
-            return self.invoke_routed(i, if voting { winner } else { none }, handler, scope, budget, kind, subject, input)
+            return self.invoke_routed(i, if voting { winner } else { none }, handler, slot, scope, budget, kind, subject, input)
         }
         if not voting {
-            return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
+            return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input)
         }
         let owner = usize(winner!)
         var bindings = self.bindings.copy()
@@ -2703,7 +2740,7 @@ impl PluginHost {
             ptr.to_box()
         }
         let at = if owner < i { i - 1 } else { i }
-        let out = invoke(mut self.plugins[at], mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
+        let out = invoke(mut self.plugins[at], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input)
         self.bindings.voter = none
         var provider = returned.value.plugin.take()!
         self.drain_logs(mut provider)
@@ -2757,6 +2794,11 @@ impl PluginHost {
         let at = usize(event)
         var current = input.copy()
         var frame = original
+        // An event fired for what a client sent runs on the budget for clients, and what the
+        // client did is refused where a handler that could cancel it didn't run, so a flood
+        // can't get past a check (CAL-2019).
+        let budget = if self.client != 0 { Budget.Client } else { Budget.Tick }
+        var unjudged = false
         for priority in 0..=PRIORITY_OBSERVE {
             let bit = 1u32 << priority
             for i in 0..self.events[at].len() {
@@ -2765,9 +2807,12 @@ impl PluginHost {
                 let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
                 let observe = priority == PRIORITY_OBSERVE
                 self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe, break_frame: frame.copy(), fixed: fixed.copy() })
-                let out = self.call(plugin, String(info.name), scope, Budget.Tick, CALL_KIND_EVENT, target, current)
+                let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, current)
                 self.bindings.event = none
-                if out.status == none and out.fault == none and self.calls_run(plugin) { outcome.skipped = true }
+                if out.status == none and out.fault == none and self.calls_run(plugin) {
+                    outcome.skipped = true
+                    if budget == Budget.Client and info.cancellable and cancellable and not observe { unjudged = true }
+                }
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
                 if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
                 outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
@@ -2779,6 +2824,7 @@ impl PluginHost {
                 }
             }
         }
+        if unjudged { outcome.cancelled = true }
         if not outcome.touched.is_empty() {
             if let kept = frame {
                 if let Tag.Compound(fields) = kept.value { outcome.fields = some(fields.copy()) }
@@ -2876,7 +2922,7 @@ impl PluginHost {
         let input = permission_input(subject.player, node)
         self.bindings.subject = some(subject.copy())
         let claim = AbiHandle.make(HANDLE_PROVIDER, owner, 1)
-        let out = self.call(usize(owner), String("permissions.check"), SCOPE_REGION, Budget.Tick, CALL_KIND_PROVIDER, claim.raw, input)
+        let out = self.call(usize(owner), String("permissions.check"), SCOPE_REGION, Budget.Tick, CALL_KIND_PROVIDER, claim.raw, input, slot: SLOT_PERMISSIONS)
         self.bindings.subject = none
         if out.fault != none or out.status == none { return none }
         let data = self.output(usize(owner))
@@ -2887,9 +2933,114 @@ impl PluginHost {
     pub fn new_tick(mut self) {
         self.collect_terrain()
         self.permission_tick += 1
+        self.waiting_clients.clear()
         for p in mut self.plugins {
             p.guard.new_tick()
         }
+    }
+
+    /// Whether what `client` sent waits for the next tick: a raw hook's call for it in this tick
+    /// left it past its part of a plugin's budget for clients (CAL-2019).
+    pub fn defers(self, client: u64) -> bool {
+        return self.waiting_clients.contains(client)
+    }
+
+    /// Ends the tick for every plugin's stats, as a tick's time is counted: what they took since
+    /// the last tick ended, the plugin that took the most and its longest call (CAL-1733).
+    pub fn close_tick(mut self) -> PluginTick {
+        var t = PluginTick()
+        for i in 0..self.plugins.len() {
+            let ns = self.plugins[i].stats.value.tick_ns
+            t.ns += ns
+            if ns > t.top_ns {
+                t.top = i
+                t.top_ns = ns
+                t.top_slot = self.plugins[i].stats.value.tick_top_slot
+                t.top_call_ns = self.plugins[i].stats.value.tick_top_ns
+            }
+            self.plugins[i].stats.value.close_tick()
+        }
+        return t
+    }
+
+    /// What its plugins took since the last tick closed, which the next close counts.
+    pub fn pending_ns(self) -> u64 {
+        var ns = 0u64
+        for p in self.plugins {
+            ns += p.stats.value.tick_ns
+        }
+        return ns
+    }
+
+    /// Clears what its plugins took since the last tick closed without counting it, as the
+    /// server takes the host: their loads ran before any tick.
+    pub fn forget_tick(mut self) {
+        for i in 0..self.plugins.len() {
+            self.plugins[i].stats.value.forget_tick()
+        }
+    }
+
+    /// Starts each handler's peak again, as a profile starts.
+    pub fn reset_peaks(mut self) {
+        for i in 0..self.plugins.len() {
+            self.plugins[i].stats.value.reset_peaks()
+        }
+    }
+
+    /// The plugin with the place `i`'s ID, or empty.
+    pub fn id_at(self, i: usize) -> String {
+        return if i < self.plugins.len() { self.plugins[i].manifest.id.copy() } else { String() }
+    }
+
+    /// How many plugins it has, and how many of those are disabled or never loaded.
+    pub fn counts(self) -> (usize, usize) {
+        var off: usize = 0
+        for p in self.plugins {
+            if not p.enabled { off += 1 }
+        }
+        return (self.plugins.len(), off)
+    }
+
+    /// Each plugin's row, as the screens show it, in load order: a copy of its table, its heap
+    /// read now.
+    pub fn rows(self) -> List<PluginRow> {
+        var out = List<PluginRow>()
+        for p in self.plugins {
+            let m = p.guard.metrics()
+            let heap: u64 = match p.backend {
+                Backend.Wasm(w, _) => w.memory_bytes(),
+                _ => u64(m.heap_bytes),
+            }
+            out.push(PluginRow {
+                id: p.manifest.id.copy(),
+                version: "{p.manifest.version}",
+                runtime: p.runtime.copy(),
+                enabled: p.enabled,
+                recent_ns: p.stats.value.recent_ns(),
+                handlers: p.stats.value.handlers.copy(),
+                heap: if p.enabled { heap } else { 0 },
+                stage_calls: m.stage_calls,
+                stage_ns: m.stage_ns,
+                stage_hits: m.stage_hits,
+                stage_faults: m.stage_faults,
+            })
+        }
+        return out
+    }
+
+    /// The plugins a GameSpy4 query lists, as Bukkit lists them: the server, then each enabled
+    /// plugin's ID and version, `Calcite 1.2: a 1.0; b 2.0`, or empty with none, as vanilla
+    /// answers.
+    pub fn query_list(self, server: String) -> String {
+        var listed = String()
+        for p in self.plugins {
+            if not p.enabled { continue }
+            let sep = if listed.is_empty() { ": " } else { "; " }
+            listed.push_str(sep)
+            listed.push_str("{p.manifest.id} {p.manifest.version}")
+        }
+        if listed.is_empty() { return String() }
+        return "{server}{listed}"
     }
 
     /// Puts `work` off until the server is listening.
@@ -2909,7 +3060,7 @@ impl PluginHost {
                     String("prune_cache")
                 },
                 Work.Call(i, kind, subject) => {
-                    _ = self.call(i, String("post_listen"), SCOPE_GLOBAL, Budget.Load, kind, subject, [])
+                    _ = self.call(i, String("post_listen"), SCOPE_GLOBAL, Budget.Load, kind, subject, [], slot: SLOT_POST_LISTEN)
                     "call:{i}"
                 },
             }
@@ -2966,7 +3117,7 @@ impl PluginHost {
                 let token = self.begin_service_call(id, SCOPE_GLOBAL, false, [])
                 var bindings = self.bindings.copy()
                 bindings.worlds = worlds.copy()
-                var out = invoke(mut self.plugins[i], mut self.runtimes, bindings, String("on_unload"), Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
+                var out = invoke(mut self.plugins[i], mut self.runtimes, bindings, String("on_unload"), SLOT_UNLOAD, Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
                 self.end_service_call(token, mut out)
                 self.posts.extend(out.effects.posts)
                 if let f = out.fault {
@@ -3281,7 +3432,7 @@ impl PluginHost {
     // Runs plugin `i`'s call with the other plugins lent to a service frame (CAL-1760), the
     // permission provider `voter` among them, voting from there. Its services' faults are
     // settled once the call has ended with the services.
-    fn invoke_routed(mut self, i: usize, voter: u32?, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
+    fn invoke_routed(mut self, i: usize, voter: u32?, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
         var caller = self.plugins.remove(i)
         var others = List<Lent>()
         while let p = self.plugins.pop() {
@@ -3317,7 +3468,7 @@ impl PluginHost {
             frame.value.bindings.voter = self.bindings.voter.copy()
         }
         self.bindings.router = some(Router { at: lent_at })
-        let out = invoke(mut caller, mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
+        let out = invoke(mut caller, mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input)
         self.bindings.router = none
         self.bindings.voter = none
         self.bindings.service_clock = 0
@@ -3628,6 +3779,7 @@ impl PluginHost {
     }
 
     pub fn clear_region(mut self) {
+        self.client = 0
         self.bindings.region_player = 0
         self.bindings.region = 0
         self.bindings.region_world = 0
@@ -3783,14 +3935,19 @@ impl PluginHost {
 
     // Each line `p` logged, as a notice.
     fn drain_logs(mut self, p: mut Plugin) {
-        let lines: List<LogLine> = match mut p.backend {
-            Backend.Native(lib) => lib.take_logs(),
-            Backend.Wasm(_, host) => host.take_logs(),
-            _ => [],
-        }
-        for l in lines {
-            self.notices.push(Notice.Log(p.manifest.id.copy(), l.level, l.text.copy()))
-        }
+        drain_logs_into(mut self.notices, mut p)
+    }
+}
+
+// The lines plugin `p` logged, as notices.
+fn drain_logs_into(notices: mut List<Notice>, p: mut Plugin) {
+    let lines: List<LogLine> = match mut p.backend {
+        Backend.Native(lib) => lib.take_logs(),
+        Backend.Wasm(_, host) => host.take_logs(),
+        _ => [],
+    }
+    for l in lines {
+        notices.push(Notice.Log(p.manifest.id.copy(), l.level, l.text.copy()))
     }
 }
 
@@ -4006,7 +4163,7 @@ fn wasm_stage(guard: mut Guard, api: own dyn HostV1, stores: WasmStores, store: 
     return out
 }
 
-fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool = true) -> Outcome {
+fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
     let status_faults = entry == Entry.Call and statuses_fault
     // A service's own time leaves out every service it calls; any other call's, only those that
     // faulted (CAL-1760).
@@ -4087,13 +4244,17 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
             wasm.limits.untimed = false
             wasm.limits.fuel = -1
             wasm.limits.fuel_cell = 0
-            let ns = own_ns(p.guard.call_clock.since(start), clock, nested)
+            let wall = p.guard.call_clock.since(start)
+            let ns = own_ns(wall, clock, nested)
             pop_context()
             // Stopped on its cap, below its own budget: no fault, as a native service.
             if capped {
                 if let Stop.OutOfFuel(_) = stop.copy() {
                     host.end(false)
-                    return p.guard.stopped_outer(ns)
+                    var stopped = p.guard.stopped_outer(ns)
+                    stopped.ran = true
+                    stopped.wall = wall
+                    return stopped
                 }
             }
             var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns)
@@ -4109,6 +4270,8 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
             }
             host.end(load and out.fault == none and out.code() >= 0)
             if out.fault == none and out.code() >= 0 { out.effects = effects }
+            out.ran = true
+            out.wall = wall
             out
         },
         Backend.Foreign(r, handle) => {
@@ -4127,10 +4290,35 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
                 p.guard.call_clock.end()
                 let ns = p.guard.call_clock.since(start)
                 pop_context()
-                p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns)
+                var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns)
+                out.ran = true
+                out.wall = ns
+                out
             }
         },
         Backend.None => Outcome { status: none, fault: none, micros: 0 },
+    }
+}
+
+/// Runs `entry` of plugin `p` as `invoke_backend` does, and counts the call in `slot` of its
+/// stats with its self time: its wall time less that of the plugin calls nested in it, which the
+/// cell at `bindings.nest` gathers. Nothing here allocates (CAL-1733, D2317).
+fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, slot: usize, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool = true) -> Outcome {
+    let nest = bindings.nest
+    let outer = clock_ns(nest)
+    set_clock(nest, 0)
+    let out = invoke_backend(mut p, mut runtimes, bindings, handler, entry, scope, load, budget, kind, subject, input, statuses_fault)
+    let inner = clock_ns(nest)
+    set_clock(nest, outer + out.wall)
+    if out.ran { p.stats.value.record(slot, if out.wall > inner { out.wall - inner } else { 0 }, fault_class(out.fault)) }
+    return out
+}
+
+// How a plugin's stats count a call that ended with `fault`.
+fn fault_class(fault: Fault?) -> u8 {
+    return match fault {
+        none => FAULT_NONE,
+        some(f) => if f.kind == FaultKind.OutOfFuel or f.kind == FaultKind.OverBudget { FAULT_BUDGET } else { FAULT_OTHER },
     }
 }
 
@@ -4571,12 +4759,15 @@ impl PluginHost {
             ready_micros: r.micros,
             load_micros: 0,
             guard: guard,
+            // A plugin's time is counted across its versions, its unload's and the new version's
+            // load's included (CAL-1733).
+            stats: old.stats.copy(),
             backend: backend,
             cache_entry: r.cache_entry.copy(),
         })
         self.bindings.plugin = u32.wrap(i)
         let token = self.begin_service_call(id.copy(), SCOPE_GLOBAL, true, [])
-        var out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, String("on_load"), Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
+        var out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
         self.end_service_call(token, mut out)
         var fresh = self.plugins.remove(i)
         fresh.load_micros = out.micros
@@ -4614,6 +4805,7 @@ impl PluginHost {
             // The old version runs on as it was, without another `on_load`, as a hot restart
             // that fails resumes it.
             fresh.guard.disable()
+            old.stats.value = fresh.stats.value.copy()
             self.retire(fresh.backend)
             self.plugins.insert(i, old)
             self.events = events
@@ -4779,7 +4971,7 @@ impl PluginHost {
         let token = self.begin_service_call(id, SCOPE_GLOBAL, false, [])
         var bindings = self.bindings.copy()
         if not self.dimensions.is_empty() { bindings.worlds = some(Shared(self.dimensions.copy())) }
-        var out = invoke(mut self.plugins[i], mut self.runtimes, bindings, String("on_unload"), Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
+        var out = invoke(mut self.plugins[i], mut self.runtimes, bindings, String("on_unload"), SLOT_UNLOAD, Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
         self.end_service_call(token, mut out)
         self.posts.extend(out.effects.posts)
         if let f = out.fault {
@@ -4844,7 +5036,10 @@ impl NetPlugins for Driver {
 
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
         self.host.bindings.net = NetCall { connection: connection, state: self.state, kind: kind, target: target }
-        let out = self.host.call(usize(plugin), String("net"), SCOPE_NET, Budget.Tick, kind, target, input)
+        // A net call is for the connection the network set as the host's client, and always
+        // starts: a skipped one would refuse the client or lose what it sent (CAL-2019).
+        let budget = if self.host.client != 0 { Budget.Packet } else { Budget.Tick }
+        let out = self.host.call(usize(plugin), String("net"), SCOPE_NET, budget, kind, target, input)
         self.host.bindings.net = NetCall()
         if let fault = out.fault {
             if fault.disabled { self.disabled_during_dispatch = true }
