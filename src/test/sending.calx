@@ -1018,4 +1018,78 @@ fn test_codec_thread_cap(net: Net, port: u16) {
         }
     }
     check("{s3.threads() <= 3} {s3.away()} {probs.len()}", "true 0 0")
+
+    // `Outbox.push_plain` interleaved with `push_preframed`, `packet`, `start_compression`,
+    // `start_encryption`, and `end`: preserves exact wire bytes and packet ordering.
+    var sp = Sending.with_limit(2)
+    let (ps, pc) = accept_pair(net, port)
+    var op = Outbox.new()
+    let p1 = packet(51, 20)
+    let p2 = packet(52, 30)
+    let p3 = packet(53, 40)
+    let p4 = packet(54, 300) // >= 256 threshold -> must reject push_plain after start_compression
+    let p5 = packet(55, 16)
+    let p6 = packet(56, 24)
+    check("{op.push_plain(p1)}", "true")
+    if let framed2 = preframe_plain(p2, -1) {
+        check("{op.push_preframed(framed2, p2.len(), -1)}", "true")
+    } else {
+        panic("preframe_plain failed")
+    }
+    op.start_compression(256)
+    check("{op.push_plain(p3)}", "true")
+    check("{op.push_plain(p4)}", "false")
+    op.packet(p4.copy())
+    check("{op.push_plain(p5)}", "true")
+    let key: List<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    op.start_encryption(key.copy(), key.copy(), key.copy(), key.copy())
+    check("{op.push_plain(p6)}", "false")
+    op.packet(p6.copy())
+    op.end()
+    sp.dispatch(ps, mut op, mut probs, link)
+    var rplain = List<u8>()
+    var done_plain = false
+    var polls_plain = 0
+    while not done_plain {
+        polls_plain += 1
+        if polls_plain > 50 {
+            panic("push_plain loopback timed out")
+        }
+        net.poll(200, mut events)
+        for e in events {
+            match e {
+                Event.Woken => {
+                    var back = sp.take_done()
+                    while let b = back.pop() {
+                        if b.conn == ps {
+                            sp.arrived(b, mut op, mut probs, link)
+                        }
+                    }
+                },
+                Event.Received(c) => {
+                    if c == pc {
+                        _ = net.read(c, mut rplain)
+                    }
+                },
+                Event.Closed(c) => {
+                    if c == pc {
+                        done_plain = true
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    check("{sp.away()} {probs.len()}", "0 0")
+    var decp = Codec.new()
+    decp.push(rplain)
+    check("{decp.next()!! == p1}", "true")
+    check("{decp.next()!! == p2}", "true")
+    decp.start_compression(256)
+    check("{decp.next()!! == p3}", "true")
+    check("{decp.next()!! == p4}", "true")
+    check("{decp.next()!! == p5}", "true")
+    decp.start_encryption(key.copy(), key.copy(), key.copy(), key.copy())
+    check("{decp.next()!! == p6}", "true")
+    check("{decp.next()! == none}", "true")
 }
