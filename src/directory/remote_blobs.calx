@@ -3,9 +3,10 @@
 /// The store needs only four methods of WebDAV (RFC 4918), which most file stores and web
 /// servers take: GET to read, PUT to upload, MOVE to rename and DELETE to tidy up, with MKCOL to
 /// make the two folders. Blobs are `<base>blobs/<sha256>.calcite`. An upload goes to
-/// `<base>incoming/<sha256>.calcite.part` first and is moved into place with `Overwrite: F`, so a
-/// cut-off upload leaves nothing under a blob's name and a stored blob is never replaced. The
-/// staged copy is removed only once the blob reads back whole.
+/// `<base>incoming/<sha256>.calcite.part` first, is read back and checked, and is then moved into
+/// place with `Overwrite: F`, so a cut-off or damaged upload leaves nothing under a blob's name
+/// and a stored blob is never replaced. The staged copy is removed only once the blob reads back
+/// whole.
 ///
 /// Redirects are never followed, so credentials go only to the base the operator gave. Plain
 /// `http://` is taken only for this machine, for tests and local proxies.
@@ -73,7 +74,8 @@ fn base_problem(base: String) -> String? {
         return some(String("the base URL must end in /"))
     }
     if base.starts_with("https://") {
-        return if base.len() > 9 { none } else { some(String("the base URL has no host")) }
+        let host = base[8..].copy()
+        return if host.len() > 1 and not host.starts_with("/") and not host.starts_with(":") { none } else { some(String("the base URL has no host")) }
     }
     if base.starts_with("http://") and loopback(base[7..].copy()) {
         return none
@@ -153,13 +155,11 @@ impl RemoteBlobs {
     fn discard(self, part: String) {
         if let err(_) = self.call("DELETE", part, []) {}
     }
-}
 
-impl BlobBackend for RemoteBlobs {
-    fn get(self, digest: String, limit: u64) -> List<u8>? ! BlobError {
-        let name = blob_path(digest) else fail BlobError.BadDigest
+    // The bytes at `path`, once their length is at most `limit` and their SHA-256 is `digest`.
+    fn fetch(self, path: String, digest: String, limit: u64) -> List<u8>? ! BlobError {
         let cap = usize.wrap(limit.min(u64(u32.MAX)))
-        let r = http.get(self.url(name), self.headers.copy(), self.total_ms, cap,
+        let r = http.get(self.url(path), self.headers.copy(), self.total_ms, cap,
             redirects: 0, connect_timeout_ms: self.connect_ms, read_timeout_ms: self.read_ms)
         let resp = try answer(r)
         if resp.status == 404 or resp.status == 410 {
@@ -175,6 +175,13 @@ impl BlobBackend for RemoteBlobs {
             fail BlobError.Mismatch
         }
         return some(resp.body)
+    }
+}
+
+impl BlobBackend for RemoteBlobs {
+    fn get(self, digest: String, limit: u64) -> List<u8>? ! BlobError {
+        let name = blob_path(digest) else fail BlobError.BadDigest
+        return try self.fetch(name, digest, limit)
     }
 
     fn take(self, digest: String, from: String) ! BlobError {
@@ -199,6 +206,19 @@ impl BlobBackend for RemoteBlobs {
         if not ok_status(sent.status, [200, 201, 204]) {
             self.discard(part)
             fail BlobError.Status(sent.status)
+        }
+        // The part is read back before it gets the blob's name: other bytes under that name would
+        // stay there for good, since a stored blob is never replaced.
+        let uploaded = match self.fetch(part.copy(), digest.copy(), size) {
+            ok(found) => found != none,
+            err(e) => {
+                self.discard(part)
+                fail e
+            },
+        }
+        if not uploaded {
+            self.discard(part)
+            fail BlobError.Status(404)
         }
         let destination = Header { name: String("Destination"), value: self.url(name) }
         let keep = Header { name: String("Overwrite"), value: String("F") }

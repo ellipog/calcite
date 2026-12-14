@@ -12,7 +12,7 @@ import directory.blobs.{write_whole}
 import plugin.directory_canonical.{parse_strict}
 import plugin.directory_index.{Directory, Index, IndexProblem, Seen, verify_text}
 import std.bytes.{from_hex, hex}
-import std.fs.{FsError, Kind, kind, metadata, read_text}
+import std.fs.{FsError, Kind, kind, metadata, read_text, try_lock}
 import std.hash.{sha256}
 import std.json.{Json}
 
@@ -26,6 +26,8 @@ pub enum SeenError {
     Files(FsError)
     /// The file isn't a state this wrote for the directory: what's wrong with it.
     Damaged(String)
+    /// Another caller is checking an index for the directory now.
+    Busy
 }
 
 impl From<FsError> for SeenError {
@@ -40,6 +42,7 @@ impl SeenError {
         return match self {
             SeenError.Files(e) => "files: {e}",
             SeenError.Damaged(why) => why.copy(),
+            SeenError.Busy => String("another caller is checking an index for the directory"),
         }
     }
 }
@@ -131,7 +134,8 @@ pub fn load_seen(dir: String, id: String) -> Seen ! SeenError {
     return seen
 }
 
-/// Saves `seen` as what was seen of the directory `id`, in one atomic write.
+/// Saves `seen` as what was seen of the directory `id`, in one atomic write. It takes no lock:
+/// `accept_index` is the one caller that may run beside another.
 pub fn save_seen(dir: String, id: String, seen: Seen) ! SeenError {
     var doc = LinkedMap<String, Json>()
     doc.insert(String("schema_version"), Json.Int(1))
@@ -145,9 +149,34 @@ pub fn save_seen(dir: String, id: String, seen: Seen) ! SeenError {
     try write_whole("{path}.part", path, "{Json.Object(doc)}\n".to_bytes())
 }
 
+/// The lock `accept_index` holds on the directory `id`'s state in `dir`.
+pub fn seen_lock(dir: String, id: String) -> String {
+    return "{seen_file(dir, id)}.lock"
+}
+
 /// The index in `index`, checked by `verify_text` against what was saved for `directory` in
-/// `dir`, once the new state is saved there. Act on an index only through this.
+/// `dir`, once the new state is saved there. Act on an index only through this. It holds the
+/// directory's lock throughout, so two callers can't both pass the check on one saved state.
 pub fn accept_index(dir: String, directory: Directory, keys: String, index: String, now: i64) -> Index ! Refusal {
+    let lock = match try_lock(seen_lock(dir.copy(), directory.id.copy()), []) {
+        ok(some(held)) => held,
+        ok(none) => fail Refusal.State(SeenError.Busy),
+        err(e) => fail Refusal.State(SeenError.Files(e)),
+    }
+    let trusted = match accept_locked(dir, directory, keys, index, now) {
+        ok(i) => i,
+        err(r) => {
+            if let err(_) = lock.release() {}
+            fail r
+        },
+    }
+    if let err(e) = lock.release() {
+        fail Refusal.State(SeenError.Files(e))
+    }
+    return trusted
+}
+
+fn accept_locked(dir: String, directory: Directory, keys: String, index: String, now: i64) -> Index ! Refusal {
     let seen = match load_seen(dir.copy(), directory.id.copy()) {
         ok(s) => s,
         err(e) => fail Refusal.State(e),

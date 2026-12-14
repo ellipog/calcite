@@ -64,9 +64,10 @@ fn mismatch() -> String {
 }
 
 // A WebDAV store with just what the backend uses, under /dav/ on its own thread. `mode` makes it
-// misbehave: "cut" stores half of each upload and fails it, "lie" answers MOVE without moving,
-// "wrong" serves other bytes for blobs, "fail" answers GET with 500, "redirect" answers GET with
-// a redirect. `auth`, when set, is the Authorization it needs.
+// misbehave: "cut" stores half of each upload and fails it, "short" stores half and says it took
+// it all, "lie" answers MOVE without moving, "wrong" serves other bytes for blobs, "fail"
+// answers GET with 500, "redirect" answers GET with a redirect. `auth`, when set, is the
+// Authorization it needs.
 struct FakeDav {
     root: String
     mode: String
@@ -101,6 +102,11 @@ fn answer(server: mut Server, req: Request, root: String, mode: String, auth: St
         if mode == "cut" {
             write(path, req.body[..req.body.len() / 2].copy())!
             server.respond(req, Response.text(String(), 500))
+            return
+        }
+        if mode == "short" {
+            write(path, req.body[..req.body.len() / 2].copy())!
+            server.respond(req, Response.text(String(), 201))
             return
         }
         let code: u16 = match write(path, req.body.copy()) {
@@ -248,6 +254,8 @@ fn settings() {
     check(refused("https://user@store.invalid/", Credentials.Anonymous), "a user name in the URL")
     check(refused("https://store.invalid/a b/", Credentials.Anonymous), "a space")
     check(refused("https://", Credentials.Anonymous), "no host")
+    check(refused("https:///blobs/", Credentials.Anonymous), "an empty host")
+    check(refused("https://:443/", Credentials.Anonymous), "a port without a host")
     check(refused("https://store.invalid/", Credentials.Basic(String("a:b"), String("c"))), "a colon in the user name")
     check(refused("https://store.invalid/", Credentials.Basic(String("a"), String("c\r\nX: y"))), "a line break in the password")
     check(refused("https://store.invalid/", Credentials.Bearer(String("t\n"))), "a line break in the token")
@@ -270,7 +278,7 @@ fn round_trip() {
     check(took(store, d, staged.copy()) == "ok" and not exists(staged) and read(at.copy())! == a, "upload")
     let made = requests(mut fake)
     let part = "/dav/incoming/{d}.calcite.part"
-    check(made == ["MKCOL /dav/incoming/ signed", "MKCOL /dav/blobs/ signed", "PUT {part} signed", "MOVE {part} signed", "GET /dav/blobs/{d}.calcite signed"], "requests: {made}")
+    check(made == ["MKCOL /dav/incoming/ signed", "MKCOL /dav/blobs/ signed", "PUT {part} signed", "GET {part} signed", "MOVE {part} signed", "GET /dav/blobs/{d}.calcite signed"], "requests: {made}")
     check(list("{fake.root}/incoming")!.is_empty(), "the part was moved into place")
     check(got(store, d, 500) == "bytes {d}" and got(store, d, 499) == "error {BlobError.TooLarge.describe()}", "read back and limit")
     check(got(store, digest(blob(10, 9)), 1000) == "none", "absent")
@@ -311,6 +319,14 @@ fn misbehaving() {
     check(took(remote(cut), d, staged.copy()) == status(500) and exists(staged.copy()), "cut-off upload")
     check(not exists("{cut.root}/blobs/{d}.calcite") and list("{cut.root}/incoming")!.is_empty(), "nothing stored, the part removed")
     _ = finish(cut)
+
+    // A store that keeps other bytes than it was sent: the part fails its check before it gets
+    // the blob's name, so nothing holds that name for good.
+    let short = start("short", String())
+    check(took(remote(short), d, staged.copy()) == mismatch() and exists(staged.copy()), "a damaged upload")
+    check(not exists("{short.root}/blobs/{d}.calcite") and list("{short.root}/incoming")!.is_empty(), "never moved into place")
+    let short_asked = finish(short)
+    check(not short_asked.contains("MOVE /dav/incoming/{d}.calcite.part signed"), "no move: {short_asked}")
 
     // A store that says it moved the blob and didn't: the read back finds nothing.
     let lie = start("lie", String())
@@ -386,6 +402,13 @@ fn store_over_remote() {
     check(store.download(sha.copy())! == none and store.install_candidate(String("sample"), ReleasePin.Latest)! == none, "fail closed")
     write(public.copy(), bytes.copy())!
     check(store.download(sha.copy())!!.bytes == bytes and read(cached)! == bytes, "healed from the remote")
+
+    // A publish that stopped once the blob was on the remote leaves the staged copy; publishing
+    // again finds the blob stored and lets the staged copy go.
+    check(store.decide(next.copy(), Decision.ManuallyApproved)!, "approve the update")
+    write("{fake.root}/blobs/{next.sha256}.calcite", bundle("2", "two"))!
+    check(exists("{dir}/store/staging/{next.sha256}.calcite"), "staged before")
+    check(store.publish(next.sha256.copy())! and not exists("{dir}/store/staging/{next.sha256}.calcite"), "a half-done publish finishes")
     store.close()!
 
     let again = DirectoryStore.open_with("{dir}/store", PublicBlobs.Remote(CachedBlobs.open(cache_dir.copy(), 1 << 20, remote(fake))!))!

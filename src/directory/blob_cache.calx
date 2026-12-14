@@ -11,10 +11,11 @@
 /// - `blobs/<sha256>.calcite` are the entries, and `cache.sqlite` lists each with its size and
 ///   when it was last used.
 /// - An entry is listed before its file is moved into place, and its file is removed before it's
-///   unlisted, so every file the cache made is listed. A fill writes to `incoming/`, syncs, then
-///   renames into `blobs/`, so a fill that stops partway leaves nothing under a blob's name.
-/// - Opening clears `incoming/` and drops entries whose file is gone or has the wrong length,
-///   and listed bytes stay within the bound.
+///   unlisted. A fill writes to `incoming/`, syncs, then renames into `blobs/`, so a fill that
+///   stops partway leaves nothing under a blob's name. A fill that fails leaves nothing, and the
+///   checked bytes are still served.
+/// - Opening clears `incoming/`, removes files in `blobs/` that aren't listed, and drops entries
+///   whose file is gone or has the wrong length, and listed bytes stay within the bound.
 module directory.blob_cache
 
 import directory.blobs.{BlobBackend, BlobError, blob_path, read_checked, temp_suffix, write_whole}
@@ -157,7 +158,7 @@ impl<B: BlobBackend> CachedBlobs<B> {
     }
 
     // After a stop partway: nothing in incoming/ is a blob, an entry whose file is gone or has
-    // another length is dropped, and the bound holds again.
+    // another length is dropped, a file with no entry is removed, and the bound holds again.
     fn reconcile(self) ! BlobError {
         let incoming = "{self.root}/incoming"
         for name in try list(incoming.copy()) {
@@ -181,6 +182,20 @@ impl<B: BlobBackend> CachedBlobs<B> {
             }
             if not whole {
                 try self.evict(digest)
+            }
+        }
+        // A power cut can lose a row whose file was already moved into place.
+        let blobs = "{self.root}/blobs"
+        for name in try list(blobs.copy()) {
+            let path = "{blobs}/{name}"
+            let found = try kind(path.copy()) else continue
+            if found == Kind.Dir {
+                continue
+            }
+            let digest = name.trim_suffix(".calcite").copy()
+            let listed = blob_path(digest.copy()) == some("blobs/{name}") and try self.holds(digest)
+            if not listed {
+                try remove_file(path)
             }
         }
         try self.make_room(0)
@@ -252,7 +267,8 @@ impl<B: BlobBackend> BlobBackend for CachedBlobs<B> {
         if hex(sha256(bytes)) != digest {
             fail BlobError.Mismatch
         }
-        try self.fill(digest, bytes.copy())
+        // The bytes are checked, so a fill that fails (a full disk) still serves them.
+        if let err(_) = self.fill(digest, bytes.copy()) {}
         return some(bytes)
     }
 
