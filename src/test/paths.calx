@@ -179,9 +179,10 @@ fn read_all(cache: mut PathTypeCache, p: PathStates, blocks: Level, reads: List<
 }
 
 // A level's cache that read each of `fill`, on `stone` where its flag says so and else on `open`,
-// then was told of each of `told`.
-fn filled(p: PathStates, stone: Level, open: Level, fill: List<(bool, i32, i32, i32)>, told: List<(i32, i32, i32)>) -> PathTypeCache {
-    var cache = PathTypeCache.new()
+// then was told of each of `told`; made as the level's own is, its slots made as it first keeps a
+// type, where `fresh` says so, so one that read nothing has none.
+fn filled(p: PathStates, stone: Level, open: Level, fill: List<(bool, i32, i32, i32)>, told: List<(i32, i32, i32)>, fresh: bool) -> PathTypeCache {
+    var cache = if fresh { PathTypeCache() } else { PathTypeCache.new() }
     for (on_stone, x, y, z) in fill {
         if on_stone {
             _ = cache.get_or_compute(p, stone, x, y, z)
@@ -197,25 +198,37 @@ fn filled(p: PathStates, stone: Level, open: Level, fill: List<(bool, i32, i32, 
 
 // A search ahead through a lane (CAL-2060): the reads that left the level's cache as the lane was
 // frozen from it, `frozen`; those that left it as the mob's turn finds it, `live`, and the places
-// it was told of since, `told`; whether the search reads the stone level or the open one; the
-// places it reads; and whether the mob's turn takes it.
+// it was told of since, `told`; whether those caches were made as the level's own is, `fresh`;
+// whether the search reads the stone level or the open one; the places it reads; and whether the
+// mob's turn takes it.
 struct LaneCase {
     name: String
     frozen: List<(bool, i32, i32, i32)>
     live: List<(bool, i32, i32, i32)>
     told: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
+    fresh: bool = false
     on_stone: bool
     reads: List<(i32, i32, i32)>
     takes: bool
 }
 
 // A search ahead through a lane reads as the mob's own search would exactly where `agrees` says
-// so, and the cache it adopts is the one its own search leaves (CAL-2060). The lane runs another
-// search first, and is left as it was frozen after each.
+// so, and the cache it adopts is the one its own search leaves (CAL-2060). The lane is frozen from
+// another cache first, as in an earlier pass, and runs another search first, and is left as it
+// was frozen after each.
 fn lane_case(p: PathStates, stone: Level, open: Level, c: LaneCase) {
     let none_told = List<(i32, i32, i32)>()
-    let frozen = filled(p, stone, open, c.frozen, none_told)
+    let frozen = filled(p, stone, open, c.frozen, none_told, c.fresh)
+    if frozen.is_empty() != (c.fresh and c.frozen.is_empty()) {
+        panic("{c.name}: the frozen cache's slots weren't made as the case says")
+    }
+    if filled(p, stone, open, c.live, c.told, c.fresh).is_empty() != (c.fresh and c.live.is_empty()) {
+        panic("{c.name}: the live cache's slots weren't made as the case says")
+    }
     var lane = PathTypeCache.lane()
+    var before = PathTypeCache.new()
+    _ = read_all(mut before, p, stone, [(1000, 2, 1000), (1000, 3, 1000)])
+    lane.freeze(before)
     lane.freeze(frozen)
     lane.begin()
     _ = read_all(mut lane, p, open, [(1000, 0, 1000), (1000, 1, 1000)])
@@ -233,8 +246,8 @@ fn lane_case(p: PathStates, stone: Level, open: Level, c: LaneCase) {
     }
     let (worked, firsts) = lane.end(frozen)
     check(lane.snapshot_for_test() == frozen.snapshot_for_test(), "the lane wasn't left as it was frozen")
-    let live = filled(p, stone, open, c.live, c.told)
-    var itself = filled(p, stone, open, c.live, c.told)
+    let live = filled(p, stone, open, c.live, c.told, c.fresh)
+    var itself = filled(p, stone, open, c.live, c.told, c.fresh)
     var agrees = false
     var mine = List<u8>()
     if c.on_stone {
@@ -251,7 +264,7 @@ fn lane_case(p: PathStates, stone: Level, open: Level, c: LaneCase) {
         panic("{c.name}: agrees gave {agrees}, read ahead {ahead}, its own search {mine}")
     }
     if agrees {
-        var adopted = filled(p, stone, open, c.live, c.told)
+        var adopted = filled(p, stone, open, c.live, c.told, c.fresh)
         adopted.adopt(worked)
         if adopted.snapshot_for_test() != itself.snapshot_for_test() {
             panic("{c.name}: the cache adopted isn't the one its own search leaves")
@@ -260,8 +273,8 @@ fn lane_case(p: PathStates, stone: Level, open: Level, c: LaneCase) {
 }
 
 // A lane's searches ahead against the level's cache as the mob's turn finds it (CAL-2060), at a
-// place below 0 on every axis, `pl`, where the stone level has stone and the open one air, a
-// place in the same slot, `q`, and one in another, `r`.
+// place below 0 on every axis, `pl`, and a place in the same slot, `q`, where the stone level has
+// stone and the open one air, and one in another slot, `r`.
 fn lanes(f: Facts, p: PathStates) {
     let grass = default_of(f, "minecraft:grass_block")
     let stone_state = default_of(f, "minecraft:stone")
@@ -269,8 +282,6 @@ fn lanes(f: Facts, p: PathStates) {
     let (px, py, pz) = pl
     let r = (-7, -4, -3)
     let (rx, ry, rz) = r
-    let stone = Level { set: [(px, py, pz, stone_state), (rx, ry, rz, AIR_STATE)], grass: grass }
-    let open = Level { set: [(px, py, pz, AIR_STATE), (rx, ry, rz, AIR_STATE)], grass: grass }
     let at = slot_for_test(px, py, pz)
     check(slot_for_test(rx, ry, rz) != at, "r shares p's slot")
     var qx = 0
@@ -278,6 +289,8 @@ fn lanes(f: Facts, p: PathStates) {
         qx += 1
     }
     let q = (qx, 0, 0)
+    let stone = Level { set: [(px, py, pz, stone_state), (qx, 0, 0, stone_state), (rx, ry, rz, AIR_STATE)], grass: grass }
+    let open = Level { set: [(px, py, pz, AIR_STATE), (qx, 0, 0, AIR_STATE), (rx, ry, rz, AIR_STATE)], grass: grass }
     let ps = (true, px, py, pz)
     let po = (false, px, py, pz)
     let qs = (true, qx, 0, 0)
@@ -295,6 +308,11 @@ fn lanes(f: Facts, p: PathStates) {
         LaneCase { name: String("the live cache was told of p since, p's block changed"), frozen: [ps], live: [ps], told: [pl], on_stone: false, reads: [pl], takes: false },
         LaneCase { name: String("the live cache was told of p since, p's block as frozen"), frozen: [ps], live: [ps], told: [pl], on_stone: true, reads: [pl], takes: true },
         LaneCase { name: String("the frozen slot held q, both work p out"), frozen: [qs], live: [qs], on_stone: false, reads: [pl, q], takes: true },
+        LaneCase { name: String("the frozen slot holds q, the live one q with another type"), frozen: [qs], live: [qo], on_stone: false, reads: [q, pl], takes: false },
+        LaneCase { name: String("the frozen type is stale, the live cache never kept one"), frozen: [ps], live: List<(bool, i32, i32, i32)>(), fresh: true, on_stone: false, reads: [pl, r], takes: false },
+        LaneCase { name: String("the frozen type is the block's, the live cache never kept one"), frozen: [ps], live: List<(bool, i32, i32, i32)>(), fresh: true, on_stone: true, reads: [pl, r], takes: true },
+        LaneCase { name: String("the frozen cache never kept one, the live slot holds p stale"), frozen: List<(bool, i32, i32, i32)>(), live: [ps], fresh: true, on_stone: false, reads: [pl], takes: false },
+        LaneCase { name: String("neither cache ever kept one"), frozen: List<(bool, i32, i32, i32)>(), live: List<(bool, i32, i32, i32)>(), fresh: true, on_stone: true, reads: [pl, r, q, pl], takes: true },
     ]
     for c in cases {
         lane_case(p, stone, open, c)
