@@ -9,10 +9,12 @@
 /// extracting or swapping the binary.
 module server.updater
 
+import plugin.directory_client.{FetchProblem, Source, build_time, check_directory}
+import plugin.directory_index.{Directory, Index, official_directory}
 import plugin.wasm_sidecar.{library_name}
 import protocol.ids.{game_version}
 import server.build_info.{BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, current_target, is_release_build, short_commit}
-import server.i18n.{Locale, upgrade_rejoin, updater_already_latest_build, updater_already_newest_mc, updater_available, updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_check_failed, updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_library_kept, updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_release_for_mc, updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip, updater_refuse_downgrade, updater_rollback_failed, updater_rollback_ok, updater_same_mc_use_update, updater_staged, updater_staged_upgrade, updater_swap_unsettled, updater_up_to_date, updater_update_failed, updater_upgrade_check_failed, updater_upgrade_failed}
+import server.i18n.{Locale, upgrade_rejoin, updater_already_latest_build, updater_already_newest_mc, updater_available, updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_check_failed, updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_library_kept, updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_release_for_mc, updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip, updater_plugins_checked, updater_plugins_stopped, updater_refuse_downgrade, updater_rollback_failed, updater_rollback_ok, updater_same_mc_use_update, updater_staged, updater_staged_upgrade, updater_swap_unsettled, updater_up_to_date, updater_update_failed, updater_upgrade_check_failed, updater_upgrade_failed}
 import server.log.{Level}
 import std.bytes.{hex}
 import std.env.{os}
@@ -1004,15 +1006,12 @@ pub fn download_verify_and_swap(release_base: String, tag: String, target: Strin
     return try swap_in_release(exe_path, library)
 }
 
-/// Future Phase 7 hook for updating plugins from the official Calcite plugin store.
-/// `update` leaves plugins pinned unless `--plugins` is passed; `upgrade` includes plugins by
-/// default unless `--no-plugins` is passed.
-fn plugin_sync_note(loc: Locale, is_upgrade: bool, include_plugins: bool) -> String? {
-    if is_upgrade and not include_plugins {
+/// Future Phase 7 hook for upgrading plugins from the official Calcite plugin store: `upgrade`
+/// includes plugins by default unless `--no-plugins` is passed. `update` leaves plugins pinned
+/// unless `--plugins` is passed, which checks the plugin directory first (`check_plugins`).
+fn plugin_sync_note(loc: Locale, include_plugins: bool) -> String? {
+    if not include_plugins {
         return some(updater_plugin_skip(loc))
-    }
-    if not is_upgrade and include_plugins {
-        return some(updater_plugin_not_ready(loc))
     }
     return none
 }
@@ -1167,6 +1166,12 @@ pub struct UpdaterSetup {
     pub current_tag: String
     pub target: String
     pub locale: Locale = Locale.En
+    /// The folder that keeps what was seen of the plugin directory (CAL-1990). Empty: plugin
+    /// updates aren't set up, and `update --plugins` updates the binary only.
+    pub plugin_state_dir: String = String()
+    /// The plugin directory's base URL, and the directory: none is the official one.
+    pub plugin_source: String = String()
+    pub plugin_directory: Directory? = none
 }
 
 struct UpdaterWorker {
@@ -1202,6 +1207,42 @@ impl UpdaterWorker {
         let text = try http_get_text(self.setup.manifest_url.copy(), 15000)
         let parsed = parse_manifest(text) else fail ("couldn't parse release manifest from {self.setup.manifest_url}")
         return parsed
+    }
+
+    // The plugin directory's index, checked and its state saved, or why there's none to act on.
+    // A directory with no root key fails before anything is fetched or written.
+    fn plugin_index(self, directory: Directory) -> Index ! FetchProblem {
+        if directory.roots.is_empty() or self.setup.plugin_state_dir.is_empty() {
+            fail FetchProblem.NotSetUp
+        }
+        let source = try Source.new(self.setup.plugin_source.copy())
+        if let err(e) = make_dir_all(self.setup.plugin_state_dir.copy()) {
+            fail FetchProblem.Unreachable(self.setup.plugin_state_dir.copy(), "{e}")
+        }
+        let wall = unsafe { Timestamp.now() }.unix_ms / 1000
+        return try check_directory(self.setup.plugin_state_dir.copy(), directory, source, wall, build_time())
+    }
+
+    // `update --plugins` checks the plugin directory before anything else, and stops the whole
+    // update on any failure. A directory with no root key yet isn't a failure: nobody else can
+    // cause it, so the binary still updates. Installing plugin updates comes later (CAL-1917).
+    fn check_plugins(self) -> bool {
+        let loc = self.setup.locale
+        let directory = self.setup.plugin_directory.copy() ?? official_directory()
+        return match self.plugin_index(directory.copy()) {
+            ok(index) => {
+                self.log(Level.Info, updater_plugins_checked(loc, directory.id.copy(), index.sequence, index.releases.len()))
+                true
+            },
+            err(FetchProblem.NotSetUp) => {
+                self.log(Level.Info, updater_plugin_not_ready(loc))
+                true
+            },
+            err(p) => {
+                self.log(Level.Error, updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)))
+                false
+            },
+        }
     }
 
     fn handle_check_update(self, quiet_when_current: bool) {
@@ -1263,6 +1304,9 @@ impl UpdaterWorker {
 
     fn handle_apply_update(mut self, tag_override: String, include_plugins: bool, force: bool, auto: bool) {
         let loc = self.setup.locale
+        if include_plugins and not self.check_plugins() {
+            return
+        }
         if self.setup.target.is_empty() {
             self.log(Level.Error, updater_no_target_archive(loc, false))
             return
@@ -1311,9 +1355,6 @@ impl UpdaterWorker {
         } else if not valid_release_tag(chosen_tag.copy()) {
             self.log(Level.Error, updater_invalid_tag(loc, chosen_tag.copy()))
             return
-        }
-        if let note = plugin_sync_note(loc, false, include_plugins) {
-            self.log(Level.Info, note)
         }
         self.log(Level.Info, updater_downloading(loc, chosen_tag.copy(), self.setup.target.copy()))
         match download_verify_and_swap(self.setup.release_base.copy(), chosen_tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
@@ -1366,7 +1407,7 @@ impl UpdaterWorker {
             self.log(Level.Info, updater_same_mc_use_update(loc, self.setup.current_version.copy()))
             return
         }
-        if let note = plugin_sync_note(loc, true, include_plugins) {
+        if let note = plugin_sync_note(loc, include_plugins) {
             self.log(Level.Info, note)
         }
         if do_backup {
@@ -1492,6 +1533,9 @@ impl Updater {
             current_tag: String(BUILD_TAG),
             target: current_target() ?? String(),
             locale: locale,
+            // The loader passes over names starting with a dot. The official directory's address
+            // comes with its root keys; until then `update --plugins` updates the binary only.
+            plugin_state_dir: String("plugins/.directory"),
         })
     }
 

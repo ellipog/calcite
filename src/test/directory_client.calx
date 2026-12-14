@@ -8,16 +8,19 @@ module test.directory_client
 
 import plugin.directory_client.{FetchProblem, Source, check_directory, clock_floor, fetch_release, tag_time}
 import plugin.directory_index.{Directory, INDEX_BYTES_MAX, IndexProblem, KEYS_BYTES_MAX, Release, Withdrawn, index_document, key_list}
-import plugin.directory_seen.{load_seen, seen_file}
+import plugin.directory_seen.{Refusal, SeenError, load_seen, seen_file}
 import plugin.directory_sign.{Context, DocType, TrustedKey, sign}
+import server.i18n.{Locale, plugin_directory_rollback, updater_no_target_archive, updater_plugin_not_ready, updater_plugins_checked, updater_plugins_stopped}
+import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup}
 import std.bytes.{hex}
 import std.crypto.{Ed25519Key}
-import std.fs.{is_file, make_dir, read, remove_dir_all, remove_file, temp_dir, write}
+import std.fs.{is_dir, is_file, make_dir, read, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
 import std.http.server.{Response, Server}
 import std.json
 import std.json.{Json}
-import std.thread.{Task}
+import std.thread.{Task, sleep}
+import std.time.{Timestamp}
 import std.zip.{Writer}
 
 const NOW: i64 = 1797206400
@@ -317,9 +320,138 @@ fn fetching() {
     remove_dir_all(gone)!
 }
 
+// The updater's lines, until `n` have come or `polls` waits of 10 ms have passed.
+fn lines(up: mut Updater, n: usize, polls: u32) -> List<String> {
+    var out = List<String>()
+    var waited: u32 = 0
+    while out.len() < n and waited < polls {
+        while let ev = up.next_event() {
+            match ev {
+                UpdateEvent.Log(_, msg) => out.push(msg),
+                _ => {},
+            }
+        }
+        if out.len() < n {
+            unsafe { sleep(10000000) }
+            waited += 1
+        }
+    }
+    return out
+}
+
+// An updater that can't download a build for this machine, so a checked directory goes on to say
+// so and nothing is downloaded, and whose release manifest nothing serves.
+fn plugin_updater(state: String, base: String, plugins: Directory?, loc: Locale) -> Updater {
+    return Updater.start_with(UpdaterSetup {
+        manifest_url: String("http://127.0.0.1:1/api/releases.json"),
+        release_base: String("http://127.0.0.1:1/releases/download"),
+        exe_path: "{state}/calcite",
+        world_dir: "{state}/world",
+        backups_dir: "{state}/backups",
+        auto_update: String("off"),
+        auto_upgrade: false,
+        initial_delay_ms: 600000,
+        check_interval_ms: 600000,
+        current_version: String("26.4"),
+        current_commit: String("0000000old"),
+        current_tag: String("nightly-2026-12-10"),
+        target: String(),
+        locale: loc,
+        plugin_state_dir: "{state}/plugins/.directory",
+        plugin_source: base.copy(),
+        plugin_directory: plugins.copy(),
+    })
+}
+
+// `update --plugins` checks the plugin directory before anything else and stops the whole update
+// on any failure but a directory with no root key yet, saying why in the operator's language. The
+// updater reads the real clock, so the documents here are signed around it.
+fn plugin_update() {
+    var h = host()
+    let state = temp_dir()!
+    let real = unsafe { Timestamp.now() }.unix_ms / 1000
+    let (r1, _) = release(1, "1.0.0", "first")
+    put(h, String("keys.json"), keys_text(real - DAY, real + 365 * DAY).to_bytes())
+    put(h, String("index.json"), index_text(5, [r1.copy()], real - DAY, real + 7 * DAY).to_bytes())
+
+    var up = plugin_updater(state.copy(), h.base.copy(), some(directory()), Locale.Es)
+    up.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
+    let first = lines(mut up, 2, 1000)
+    check(first.len() == 2 and first[0] == updater_plugins_checked(Locale.Es, String(DIR), 5, 1), "checked: {first}")
+    check(first[1] == updater_no_target_archive(Locale.Es, false), "then the update goes on: {first}")
+    check(asked(mut h) == [String("/keys.json"), String("/index.json")], "the two documents")
+    up.stop()
+
+    // After a restart an older index stops the update, and nothing after the check runs.
+    put(h, String("index.json"), index_text(4, [r1.copy()], real - DAY, real + 7 * DAY).to_bytes())
+    var again = plugin_updater(state.copy(), h.base.copy(), some(directory()), Locale.Es)
+    again.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
+    let second = lines(mut again, 2, 50)
+    let rollback = plugin_directory_rollback(Locale.Es, String("index.json"), 4, 5)
+    check(second == [updater_plugins_stopped(Locale.Es, String(DIR), rollback)], "an older index stops it: {second}")
+    again.stop()
+
+    // A tampered index stops it too.
+    let tampered = index_text(6, [r1.copy()], real - DAY, real + 7 * DAY).replace("\"sequence\":6", "\"sequence\":7")
+    check(tampered.contains("\"sequence\":7"), "the sequence was changed")
+    put(h, String("index.json"), tampered.to_bytes())
+    var forged = plugin_updater(state.copy(), h.base.copy(), some(directory()), Locale.Pt)
+    forged.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
+    let third = lines(mut forged, 2, 50)
+    check(third.len() == 1 and third[0].starts_with("Atualização interrompida: não foi possível verificar o diretório de plugins test: os arquivos assinados dele não são confiáveis ("), "a forged index: {third}")
+    forged.stop()
+    _ = asked(mut h)
+
+    // The official directory has no root key yet. That isn't a failed check, since nobody else can
+    // cause it: nothing is fetched or saved, and the binary update goes on.
+    let bare = temp_dir()!
+    var official = plugin_updater(bare.copy(), h.base.copy(), none, Locale.Ja)
+    official.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
+    let fourth = lines(mut official, 2, 1000)
+    check(fourth == [updater_plugin_not_ready(Locale.Ja), updater_no_target_archive(Locale.Ja, false)], "official: {fourth}")
+    check(asked(mut h).is_empty() and not is_dir("{bare}/plugins"), "nothing fetched or made")
+    official.stop()
+    remove_dir_all(bare)!
+    remove_dir_all(state)!
+    finish(h)
+}
+
+// Every problem has words in every language, and English says what `describe` does in its terms.
+fn words() {
+    let problems: List<FetchProblem> = [
+        FetchProblem.NotSetUp,
+        FetchProblem.BadSource(String("why")),
+        FetchProblem.Unreachable(String("keys.json"), String("why")),
+        FetchProblem.Status(String("keys.json"), 503),
+        FetchProblem.TooLong(String("keys.json"), 65536),
+        FetchProblem.NotText(String("index.json")),
+        FetchProblem.Refused(Refusal.Untrusted(IndexProblem.NoRoots)),
+        FetchProblem.Refused(Refusal.Untrusted(IndexProblem.Malformed(String("why")))),
+        FetchProblem.Refused(Refusal.Untrusted(IndexProblem.Untrusted(String("why")))),
+        FetchProblem.Refused(Refusal.Untrusted(IndexProblem.Expired(String("index.json"), NOW))),
+        FetchProblem.Refused(Refusal.Untrusted(IndexProblem.Rollback(String("index.json"), 4, 5))),
+        FetchProblem.Refused(Refusal.Untrusted(IndexProblem.Changed(String("index.json"), 5))),
+        FetchProblem.Refused(Refusal.Untrusted(IndexProblem.BelowFloor(4, 5))),
+        FetchProblem.Refused(Refusal.State(SeenError.Busy)),
+        FetchProblem.NoDownload(String("blobs/x.calcite")),
+        FetchProblem.BadBlob(String("blobs/x.calcite"), String("why")),
+    ]
+    for p in problems {
+        var said = List<String>()
+        for loc in [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt] {
+            let w = p.words(loc)
+            check(not w.is_empty() and not said.contains(w.copy()), "{p.describe()} in {loc.code()}: {w}")
+            said.push(w)
+        }
+    }
+    check(FetchProblem.Refused(Refusal.Untrusted(IndexProblem.Expired(String("index.json"), NOW))).words(Locale.En) == "index.json expired at 2026-12-14 00:00 UTC", "an expiry as a UTC date")
+}
+
 pub fn main() {
     clock()
     sources()
     fetching()
+    plugin_update()
+    words()
     println("ok")
 }
