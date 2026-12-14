@@ -19,7 +19,7 @@ import storage.world_gen.{WorldGenSettings}
 import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped, with_registries}
 import world.advancements.{Advancement, Advancements}
 import world.entities.{Entities}
-import world.pos.{ChunkPos}
+import world.pos.{BlockPos, ChunkPos}
 
 pub fn main() {
     let v = load_vanilla_data()
@@ -40,6 +40,7 @@ pub fn main() {
     test_b8_reward_function_cart_replace_not_overwritten_by_hopper_world(v_struct, rsa)
     test_b9_conduit_wind_charged_stand_explosion_unframes_map(v_struct, rsa)
     test_b10_water_outline_tag_reload_consistent_across_push(v_struct, rsa)
+    test_b11_comparator_unpack_after_last_hopper_visible_to_reward_function(v_struct, rsa)
     test_relend_world_invalidates_scoreboard_storage_and_clocks(v, rsa)
     println("ok")
 }
@@ -357,10 +358,12 @@ fn flat_structure_map_vanilla(v: Vanilla) -> Vanilla {
     var all_advs = v_reg.advancements.value.all.copy()
     all_advs.push(Advancement.of("test:trial_omen_kill_frame", parse(#"{criteria:{omen:{trigger:"minecraft:effects_changed",conditions:{effects:{"minecraft:trial_omen":{}}}}},requirements:[["omen"]],rewards:{function:"test:kill_map_frame"}}"#)!))
     all_advs.push(Advancement.of("test:trial_omen_cart_replace", parse(#"{criteria:{omen:{trigger:"minecraft:effects_changed",conditions:{effects:{"minecraft:trial_omen":{}}}}},requirements:[["omen"]],rewards:{function:"test:b8_cart_replace"}}"#)!))
+    all_advs.push(Advancement.of("test:trial_omen_b11_check_cart", parse(#"{criteria:{omen:{trigger:"minecraft:effects_changed",conditions:{effects:{"minecraft:trial_omen":{}}}}},requirements:[["omen"]],rewards:{function:"test:b11_check_cart"}}"#)!))
     var adv_lines = List<Entry>()
     let advs = Shared(Advancements.made(all_advs, mut adv_lines))
     world.functions.files.push((Identifier.parse("test:kill_map_frame")!, String("kill @e[type=minecraft:item_frame]")))
     world.functions.files.push((Identifier.parse("test:b8_cart_replace")!, String("execute if entity @e[tag=b8_cart] run setblock 9 -60 1 minecraft:stone\nexecute if entity @e[tag=b8_cart] run item replace entity @e[tag=b8_cart,limit=1] container.0 with minecraft:nether_star 1")))
+    world.functions.files.push((Identifier.parse("test:b11_check_cart")!, String("execute if entity @e[tag=b11_cart] if data entity @e[tag=b11_cart,limit=1] LootTable run scoreboard players set stale b11 1\nexecute if entity @e[tag=b11_cart] unless data entity @e[tag=b11_cart,limit=1] LootTable run scoreboard players set clean b11 1")))
     world.advancements = some(advs.copy())
     world.recipes = some(v_reg.recipes.copy())
     return Vanilla {
@@ -781,6 +784,87 @@ fn test_b10_water_outline_tag_reload_consistent_across_push(v_struct: Vanilla, r
     assert(nz0 > 0, "B10 regression: map 0 rolled before piston push missed reloaded #water_on_map_outlines tag (non-zero pixels={nz0})")
     assert(nz1 > 0, "B10 regression: map 1 rolled after piston push missed reloaded #water_on_map_outlines tag (non-zero pixels={nz1})")
     assert(c0 == c1, "B10 regression: exploration map preview pixels differed before vs after push (nz0={nz0}, nz1={nz1})")
+    stopped(mut rig)
+}
+
+// B11 regression: after the last hopper in `resume_block_entities` runs and an intervening yield
+// drops `hopper_world` (`has_remaining_hoppers() == false`), a subsequent block entity (a furnace
+// extinguishing `lit=true -> false`) triggers a neighbor comparator to unpack a minecart's loot
+// into `carts_unpacked`. At the following trial-spawner yield, `carts_unpacked` must be committed
+// before the synchronous Trial Omen reward function inspects the cart's `LootTable`.
+fn test_b11_comparator_unpack_after_last_hopper_visible_to_reward_function(v_struct: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v_struct, rsa, String("cal1846-b11"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("tp Tester 2.5 -58 5.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+    rig.console(String("scoreboard objectives add b11 dummy"))
+    rig.console(String("scoreboard players set stale b11 0"))
+    rig.console(String("scoreboard players set clean b11 0"))
+
+    // Align `game_time` so `(pos_pack + game_time) % 20 == 18` BEFORE placing the detector rail
+    // and blocks: 1 warm-up tick lands on `19 (mod 20)` (furnace `2 -> 1`, trial spawner idle)
+    // and the following single target tick lands on `0 (mod 20)` (furnace `1 -> 0` extinguishes
+    // and unpacks `b11_cart`, trial spawner detects player on the exact same pass).
+    let gt_ans = answer(mut rig, String("time query gametime"))
+    var gt: i64 = -1
+    if let (_, tail) = gt_ans.split_once("is ") {
+        let num = if let (n, _) = tail.split_once(" ") { n } else { tail }
+        gt = i64.parse(num.trim()) ?? -1
+    }
+    assert(gt >= 0, "B11 setup: could not parse gametime from: {gt_ans}")
+    let pos_pack = BlockPos { x: 2, y: -60, z: 6 }.pack()
+    let rem_mod = ((pos_pack + gt) % 20 + 20) % 20
+    let pad = (18 - rem_mod + 20) % 20
+    if pad > 0 {
+        rig.tick_n(i32.wrap(pad))
+    }
+
+    // Exact ticker order in `resume_block_entities`:
+    // 1. Locked hopper (last hopper in level -> `last_hopper_end` ends right after it)
+    rig.console(String("setblock 10 -61 0 minecraft:hopper[facing=down,enabled=false]"))
+    rig.console(String("setblock 11 -61 0 minecraft:redstone_block"))
+    // 2. Intervening yielding block entity (drops `hopper_world` because `has_remaining_hoppers()`
+    //    is now false)
+    rig.console(String("setblock 14 -60 0 minecraft:spawner"))
+    // Settle the unopened loot minecart on the detector rail BEFORE placing the comparator so
+    // rail entry does not trigger the comparator (`(pos_pack + game_time) % 20` advances to 19).
+    rig.console(String("setblock 10 -60 0 minecraft:detector_rail[powered=true]"))
+    rig.console(String("summon minecraft:chest_minecart 10.5 -59.9 0.5 \{LootTable:\"minecraft:chests/abandoned_mineshaft\",LootTableSeed:12345L,Tags:[\"b11_cart\"]\}"))
+    rig.tick()
+
+    // 3. Furnace beside (10, -60, 1) with `lit_time_remaining: 1s`: extinguishes on the very next
+    //    tick (`0 mod 20`).
+    rig.console(String("setblock 9 -60 1 minecraft:furnace[lit=true]\{lit_time_remaining:1s\}"))
+    // 4. Trial spawner placed AFTER the furnace in ticker order.
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamerule spawn_mobs true"))
+    rig.console(String("gamemode survival Tester"))
+    rig.console(String("setblock 2 -60 6 minecraft:trial_spawner[trial_spawner_state=waiting_for_players]\{normal_config:\{spawn_potentials:[\{data:\{entity:\{id:\"minecraft:zombie\"\}\},weight:1\}]\},ominous_config:\{spawn_potentials:[\{data:\{entity:\{id:\"minecraft:zombie\"\}\},weight:1\}]\}\}"))
+    // Place the unpowered comparator AFTER the furnace so furnace placement does not update it.
+    rig.console(String("setblock 10 -60 1 minecraft:comparator[facing=north,powered=false]"))
+
+    let still_lit = answer(mut rig, String("execute if block 9 -60 1 minecraft:furnace[lit=true]"))
+    assert(still_lit.contains("Test passed"), "B11 setup: expected furnace to still be lit 1 tick before target: {still_lit}")
+    let still_unopened = answer(mut rig, String("data get entity @e[tag=b11_cart,limit=1] LootTable"))
+    assert(still_unopened.contains("abandoned_mineshaft"), "B11 setup: expected b11_cart to remain unopened 1 tick before target: {still_unopened}")
+
+    // Target tick (`0 mod 20`): hopper -> spawner yield (drops hopper_world) -> furnace
+    // extinguishes (triggers comparator -> unpack_cart_loot into carts_unpacked) ->
+    // trial_spawner yield (detects Bad Omen -> Trial Omen -> synchronously runs test:b11_check_cart).
+    rig.console(String("effect give Tester minecraft:bad_omen 60 0"))
+    rig.tick()
+
+    let post_lit = answer(mut rig, String("execute if block 9 -60 1 minecraft:furnace[lit=false]"))
+    assert(post_lit.contains("Test passed"), "B11 setup: expected furnace to extinguish on target tick: {post_lit}")
+    let post_loot = answer(mut rig, String("data get entity @e[tag=b11_cart,limit=1] LootTable"))
+    assert(not post_loot.contains("abandoned_mineshaft"), "B11 setup: expected furnace burn-out to unpack b11_cart via comparator: {post_loot}")
+    let stale = answer(mut rig, String("scoreboard players get stale b11"))
+    let clean = answer(mut rig, String("scoreboard players get clean b11"))
+    assert(clean.contains("has 1"), "B11 regression: reward function did not see cleared LootTable after post-hopper comparator unpack (clean={clean}, stale={stale})")
+    assert(stale.contains("has 0"), "B11 regression: reward function observed stale LootTable on b11_cart because carts_unpacked was not drained after last hopper (stale={stale}, clean={clean})")
     stopped(mut rig)
 }
 
