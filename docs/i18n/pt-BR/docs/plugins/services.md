@@ -7,24 +7,116 @@ description: Funções que um plugin exporta com um nome e uma versão para outr
 
 Um serviço é um conjunto de funções que um plugin exporta para outros chamarem, com bytes de entrada e bytes de saída, seja cada plugin nativo ou WebAssembly. Um plugin exporta um serviço por nome e versão semântica enquanto carrega, e outro o procura pelo ID do plugin que o exporta, pelo nome e por um requisito de versão, e então chama as funções dele por índice.
 
-Nada disso funciona ainda. As chamadas exigem o recurso `services`, que o host não oferece, e cada uma retorna `unsupported`. Por isso esta página não tem exemplo. Verifique `has_feature(FEATURE_SERVICES)` antes de contar com ele.
+As chamadas exigem o recurso `services` e a capacidade `messaging`, que é concedida mediante solicitação.
 
 ## Exportar {#exporting}
 
-`@export_service(name:, version:)` vai em `fn(ctx, input: List<u8>) -> List<u8>`, que também pode falhar com `AbiError`. Ele exporta o serviço quando o plugin carrega e executa a função em cada chamada, no escopo de quem chama, com os argumentos em `input`; o que ela retorna é o resultado de quem chama. O padrão de `version` é `1.0.0`. Um plugin com uma parte `@export_service` falha ao carregar com `unsupported` até que as chamadas funcionem.
+`@export_service(name:, version:)` vai em `fn(ctx, caller: String, input: List<u8>) -> List<u8>`, que também pode falhar com `AbiError`. Ele exporta o serviço quando o plugin carrega e executa a função em cada chamada, no escopo de quem chama, com o ID do plugin que chama em `caller` e os argumentos em `input`; o que ela retorna é o resultado de quem chama. O padrão de `version` é `1.0.0`. Um serviço que não precisa saber quem chama pode omitir `caller`: `fn(ctx, input: List<u8>) -> List<u8>`.
 
-Uma chamada a um serviço exportado chega como uma chamada `service`: seu alvo é o handle do serviço, e sua entrada começa com o índice da função, em 4 bytes, seguido dos argumentos.
+Qualquer plugin carregado pode procurar um serviço e chamá-lo. O host define `caller`, então um plugin não pode chamar como se fosse outro, e um serviço que age por quem chama, ou que confia no que recebe, verifica `caller` primeiro e recusa plugins que não conhece.
+
+Este banco guarda um total de moedas e exporta um serviço de depósito, só para a loja, que soma ao total e responde com o novo total como texto:
+
+```calx
+import calcite.{AbiError, GlobalCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import calcite.attrs.{Owner, export_service, plugin, save}
+
+@plugin(id: "bank", name: "Bank", version: "1.0.0")
+pub struct Bank {
+    vault: Vault
+    deposit: Deposit
+}
+
+@save(per: Owner.Global)
+pub struct Vault {
+    pub coins: i32 = 0
+}
+
+@export_service("bank.deposit", version: "1.1.0")
+pub fn deposit(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! AbiError {
+    if caller != "shop" { fail AbiError { code: STATUS_DENIED } }
+    if input.len() != 1 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    var v = try Vault.of(ctx)
+    v.coins += i32(input[0])
+    try v.put(ctx)
+    return "{v.coins}".to_bytes()
+}
+```
+
+Uma chamada a um serviço exportado chega como uma chamada `service`: seu alvo é o handle do serviço, e sua entrada é o índice da função, em 4 bytes, little-endian, depois o ID de quem chama, como seu tamanho em 1 byte e essa quantidade de bytes, e então os argumentos. `service_input`, de `calcite.kit`, a divide em `function`, `caller` e `args`. `@export_service` dá a cada serviço uma função e ignora o índice. Um plugin que trata as chamadas `service` por conta própria pode dar várias a um serviço.
+
+## Chamar um serviço {#calling}
+
+`service_lookup` encontra o serviço e `service_call` chama uma das funções dele. Esta loja deposita 5 moedas no banco acima quando um jogador executa `/sell`:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "shop", name: "Shop", version: "1.0.0")
+pub struct Shop {
+    sell: Sell
+}
+
+@command("sell")
+pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
+    _ = src
+    let bank = match ctx.service_lookup("bank", "bank.deposit", "^1.1") {
+        ok(s) => s,
+        err(_) => fail Text.plain("The bank isn't open."),
+    }
+    let total = match ctx.service_call(bank, 0, [5]) {
+        ok(out) => String.from_utf8(out) ?? String("?"),
+        err(e) => fail Text.plain("The bank refused: {e.name()}."),
+    }
+    return Text.plain("Sold. The bank holds {total} coins.")
+}
+```
+
+Um serviço roda dentro da chamada de quem o chama, no escopo de quem chama, e o que ele faz passa a fazer parte dessa chamada. Quando a chamada mais externa tem sucesso, o que cada serviço alcançado por ela fez permanece junto. Quando essa chamada falha ou tem uma falha grave, tudo é desfeito, incluindo as gravações de dados, mensagens, tarefas e mudanças em jogadores dos serviços. Dentro de uma mesma chamada externa, um serviço lê o que uma chamada anterior a ele gravou. As mensagens que a chamada e os serviços dela enviam saem na ordem em que foram enviadas: quem envia uma mensagem e depois chama um serviço que envia outra entrega a sua primeiro.
+
+Desfazer uma chamada alcança o que ela pediu ao host, não o plugin do serviço em si: a memória dele, as linhas que registrou, o que tirou do próprio fluxo aleatório e as métricas ficam. Um serviço que guarda estado em memória o deriva dos dados salvos em vez de contar chamadas, assim uma chamada desfeita o deixa certo.
+
+Um serviço que falha ou tem uma falha grave desfaz o próprio trabalho e o que ele chamou, e quem o chamou recebe o status e continua. Uma falha grave conta para o serviço que a teve, nunca para quem o chamou, e falhas suficientes desativam o plugin do serviço como desativariam qualquer plugin. Um serviço WebAssembly que gera um trap continua quebrado: cada chamada seguinte a ele recebe `service_failed` e conta mais uma falha grave, até que falhas suficientes desativem o plugin dele e as chamadas recebam `stale_handle`.
+
+Uma mudança que um serviço faz em um jogador, como um prefixo, é do plugin do serviço, não de quem o chamou: esse plugin pode desfazê-la, e ela some quando esse plugin é desativado.
+
+Um plugin não pode chamar os próprios serviços, nem um plugin que já está rodando na cadeia de chamadas, incluindo quem chamou quem o chama. Uma cadeia de chamadas tem no máximo 4 de profundidade.
+
+As chamadas de um provedor `"mob_ai"` não podem chamar serviços: `service_call` a partir de uma retorna `denied`. Na chamada de um serviço, as ordens de mob `mob_navigate`, `mob_stop`, `mob_look_at` e `entity_set_velocity` retornam `wrong_phase`.
+
+## Tempo {#time}
+
+Cada chamada a um serviço recebe o orçamento por tick do próprio serviço, o `tick_ms` inteiro, separado do tempo que o plugin do serviço gasta nas próprias chamadas no tick. Um serviço que passa dele tem uma falha grave, como qualquer chamada que passa do orçamento.
+
+Uma chamada também roda no tempo de quem chama. O teto dela é o menor entre o orçamento do próprio serviço e o que sobra para quem chama menos 1 ms, em tempo e em combustível: esse 1 ms é a reserva de quem chama, para continuar quando a chamada volta. O combustível de quem chama em WebAssembly é o que sobra para a própria chamada dele. Quando não sobra nada além da reserva, a chamada não começa.
+
+O serviço para no teto: um nativo quando o combustível acaba, um WebAssembly quando o combustível ou o tempo acaba, e então recebe uma instância nova para a próxima chamada. Uma chamada que para no teto ou termina depois dele é desfeita, e quem chama recebe `budget_exceeded` como status. Quando o teto era o orçamento do próprio serviço, porque sobrava mais para quem chama, um serviço que para nele ou termina mais de 2 ms depois dele recebe `service_failed`, como um serviço que esgota o próprio orçamento: quem chama consegue distinguir o orçamento do serviço acabando do seu próprio. Quem chama em WebAssembly não gera um trap, e quando uma chamada devolve `budget_exceeded`, toda chamada de serviço seguinte dentro da mesma chamada mais externa também o devolve sem começar, em qualquer profundidade.
+
+Quem chama paga pelo tempo da chamada até o teto e nunca mais que isso, então depois de uma chamada parada ou atrasada ainda tem a reserva. Quem chama e depois continua além do próprio orçamento tem uma falha grave como sempre. Ninguém tem culpa por uma chamada que para no teto ou termina até 2 ms depois dele (18 ms para um serviço WebAssembly no Windows). Um serviço que termina mais tarde que isso tem culpa, não quem o chama, mesmo dentro do próprio orçamento: um serviço nativo que dorme, por exemplo, não para por combustível. Uma chamada em que o serviço tem uma falha grave é tempo do serviço, relatório incluído, e não é cobrada de quem chama.
+
+Um serviço paga do mesmo jeito pelos serviços que chama: o tempo deles é dele, então cada nível de uma cadeia recebe menos e fica com o próprio 1 ms. Ainda assim, o tick espera um serviço até ele parar, o que pode ser depois do teto. O combustível conta voltas de laço e chamadas, não tempo, então um serviço nativo para mais tarde quanto mais devagar o código dele roda para o combustível, e um que espera, como um que dorme, só para quando retorna. Um serviço WebAssembly também para por tempo, no máximo cerca de 1 ms depois do teto, ou cerca de 16 ms no Windows, onde o temporizador do sistema anda em passos de 15,6 ms.
+
+Uma gravação guarda o que o relógio decidiu de cada chamada, e uma reprodução decide cada chamada do mesmo jeito, qualquer que seja o próprio ritmo. Um serviço reproduzido roda com o combustível gravado, não com o próprio relógio, e quem chama não é cobrado por mais do tempo dele do que a gravação cobrou.
 
 ## Chamadas {#calls}
 
-As chamadas exigem a capacidade `messaging`, que é concedida mediante solicitação.
-
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `service_export(name, version)` | Exporta um serviço e retorna seu handle. Instância global, enquanto o plugin carrega. | `unsupported`. |
-| `service_lookup(plugin, name, version)` | Encontra um serviço de outro plugin cuja versão atende a um requisito, como `^1.2`, e retorna seu handle. Região, instância global, worldgen e thread de rede. | `unsupported`. |
-| `service_call(service, function, input)` | Chama uma função de um serviço, pelo índice, no escopo de quem chama, e retorna seu resultado. O serviço define o que `input` e o resultado contêm. Região, instância global, worldgen e thread de rede. | `unsupported`. |
+| `service_export(name, version)` | Exporta um serviço e retorna seu handle. Instância global, enquanto o plugin carrega. | `bad_argument` para um nome ou versão inválidos, `conflict` quando o plugin já exporta esse nome. |
+| `service_lookup(plugin, name, version)` | Encontra um serviço de outro plugin cuja versão atende a um requisito, como `^1.2`, e retorna seu handle. Região, instância global e thread de rede. | `not_found` quando o plugin não está carregado ou não exporta esse serviço, `bad_argument` para um ID, nome ou requisito malformado. |
+| `service_call(service, function, input)` | Chama uma função de um serviço, pelo índice, no escopo de quem chama, e retorna seu resultado. O serviço define o que `input` e o resultado contêm. Região, instância global e thread de rede. | Os status abaixo. |
 
-Ainda não estão no host: `service_export`, `service_lookup`, `service_call`. Elas retornam `unsupported`.
+Com o que `service_call` falha:
+
+| Status | Quando |
+| --- | --- |
+| `stale_handle` | O plugin do serviço foi desativado ou descarregado depois da busca. |
+| `denied` | O serviço é do próprio chamador, o plugin dele já está rodando nesta cadeia de chamadas ou roda em um runtime diferente de nativo ou WebAssembly, a cadeia tem 4 chamadas de profundidade, ou quem chama é um provedor `"mob_ai"`. |
+| `service_failed` | O serviço entrou em pânico, gerou um trap ou respondeu com mais de 1 MiB, ou o próprio orçamento acabou: sobrava mais para quem chama, e o serviço parou no orçamento dele ou terminou mais de 2 ms depois dele (18 ms para um serviço WebAssembly no Windows). Nada do que ele fez permanece. Cada um desses casos conta uma falha grave para o serviço, exceto uma resposta acima de 1 MiB, que não conta nenhuma. |
+| `budget_exceeded` | Quem chama não tinha nada além da reserva de 1 ms de tempo ou de combustível quando a chamada começou, uma chamada anterior dentro da mesma chamada mais externa devolveu `budget_exceeded`, o serviço parou no teto que o tempo ou o combustível de quem chama definiu ou terminou depois dele, um serviço no próprio orçamento terminou até 2 ms depois dele, ou o que o serviço mudou levaria as mudanças na fila de quem chama além do limite. Nada do que o serviço fez permanece. O serviço só tem culpa quando terminou mais de 2 ms depois do teto (18 ms para um serviço WebAssembly no Windows). |
+| `bad_argument` | `input` passa de 1 MiB. |
+| O status do próprio serviço | O serviço falhou com um status negativo, que quem chama recebe sem mudança. Nada do que ele fez permanece. |
 
 Referência (em inglês): [service](../../../../../docs/plugins/api/service.md).

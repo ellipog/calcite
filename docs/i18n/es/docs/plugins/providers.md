@@ -107,6 +107,8 @@ En cada tick el proveedor recibe dos llamadas por cada mob que reclama:
 
 Un mob cuyo `sense` falla, se omite o devuelve más de 4 KiB, o que muere después, no recibe `act` en ese tick. En ambas llamadas `entity_snapshot` y `entities_in_box` leen mobs, y `random_u64` saca valores de un flujo propio del plugin, aparte de los aleatorios de vanilla, así que una grabación se reproduce igual. `[mob_ai]` en `plugins/overrides.toml` fija un tipo a un plugin, como `"minecraft:zombie" = "homing"`. Las reclamaciones solo cambian entre ticks: cuando se desactiva el plugin en uso, sus mobs siguen reclamados por él, sin órdenes, hasta el siguiente tick, y entonces la siguiente reclamación se queda con el tipo, o vuelven a sus metas.
 
+Ambas llamadas leen bloques con `block_get`, `blocks_read` y `world_top_y`, en la región que llama del mundo del mob. En `sense` los bloques están como estaban antes de que se moviera ninguna entidad; en `act`, como están al empezar el turno del mob, con lo que cambiaron los turnos anteriores. `blocks_read` toma como mucho 4.096 bloques, por ejemplo un cubo de 16 por 16 por 16. Fuera de la región devuelven `out_of_region`, y donde un chunk no está cargado del todo, `not_found`. Consulta [Mundos y bloques](worlds-and-blocks.md#blocks).
+
 Las órdenes, todas sobre el propio mob:
 
 | Orden | Hace | Se aplica |
@@ -123,6 +125,8 @@ Las órdenes, todas sobre el propio mob:
 Las órdenes que se aplican al volver la llamada van en el orden de sus últimas llamadas, y cuando una mata al mob, ninguna de sus otras órdenes se aplica. Un objetivo o atacante es un mob o jugador de la región: uno de otra región da `out_of_region`, uno que ya no está da `stale_handle`, y el propio mob como objetivo da `bad_argument`. A ningún jugador se le atribuye el daño de un plugin ni un golpe que ordene: un atacante que sea un jugador, o un animal domesticado o caballo con dueño, da `bad_argument`, y un lobo domesticado cuyo tipo reclama un plugin no le da nada a su dueño por lo que cause. Un mob al que un jugador hirió en los últimos 100 ticks sigue contando como muerte de ese jugador, como con `/damage` en vanilla.
 
 Cuando ningún plugin reclama ya un tipo, u otro plugin se queda con él, sus mobs sueltan el objetivo que el plugin les dio al empezar el siguiente tick; hasta entonces, un plugin desactivado durante el tick conserva su reclamación, sin órdenes. Los efectos que dio un plugin persisten, como los deja `/effect give`.
+
+Ninguna de las dos llamadas puede llamar a un servicio: `service_call` devuelve `denied`.
 
 ## Proveedores {#providers}
 

@@ -85,7 +85,7 @@ Defines a plugin event other plugins can subscribe to.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 78 | 1.0 | global, load phase only | `messaging` | `services` | version-resilient |
+| 78 | 1.0 | global, load phase only | `messaging` | `plugin_events` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* schema_ptr, size_t schema_len, uint32_t* out);
@@ -104,7 +104,7 @@ Fires a plugin event the plugin defined, running its subscribers in this scope.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 79 | 1.0 | region, global | `messaging` | `services` | version-resilient |
+| 79 | 1.0 | region, global | `messaging` | `plugin_events` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len);

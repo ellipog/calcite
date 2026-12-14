@@ -96,6 +96,10 @@ extern "C" {
 #define CALCITE_V1_STATUS_PENDING (-18)
 /* The host failed in a way the plugin can't fix. The host logs the details. */
 #define CALCITE_V1_STATUS_INTERNAL (-19)
+/* The service a `service_call` reached panicked, trapped, ran past its own budget or answered over
+ * 1 MiB. Nothing it did stands.
+ */
+#define CALCITE_V1_STATUS_SERVICE_FAILED (-20)
 
 #define CALCITE_V1_SCOPE_REGION 1u
 #define CALCITE_V1_SCOPE_GLOBAL 2u
@@ -112,6 +116,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_RAW_PACKETS 7u
 #define CALCITE_V1_FEATURE_MODDED_CLIENTS 8u
 #define CALCITE_V1_FEATURE_SERVICES 9u
+#define CALCITE_V1_FEATURE_PLUGIN_EVENTS 10u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -876,17 +881,34 @@ CALCITE_V1_IMPORT("world_name") int32_t calcite_v1_world_name(uint64_t ctx, uint
 CALCITE_V1_IMPORT("world_create") int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
 /* Unloads a world the plugin created, moving its players to the overworld's spawn first. (ID 54) */
 CALCITE_V1_IMPORT("world_unload") int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
-/* The top of a column by one of vanilla's heightmaps. (ID 55) */
+/* The top of a column by one of vanilla's heightmaps. Served in `mob_ai` calls, from the world as
+ * it is while the call runs, as `block_get` reads it. A chunk keeps four heightmaps, so
+ * `world_surface_wg` and `ocean_floor_wg`, which only a generating chunk has, return
+ * `bad_argument`. Returns `out_of_region` for another world or a column outside the calling
+ * region, `not_found` where the column's chunk isn't fully loaded, and `unsupported` outside
+ * `mob_ai`. (ID 55)
+ */
 CALCITE_V1_IMPORT("world_top_y") int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
 /* Plays a sound to the players in range, as vanilla does. (ID 56) */
 CALCITE_V1_IMPORT("world_play_sound") int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
 /* Shows particles to the players in range, as `/particle` does. (ID 57) */
 CALCITE_V1_IMPORT("world_particles") int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
-/* The block state at a position. (ID 58) */
+/* The block state at a position. Served in `mob_ai` calls, from the world as it is while the call
+ * runs: in `sense` as it is before any entity moves this tick, and in `act` as it is when the
+ * mob's turn begins, with what the turns before it changed. Above and below the world it's
+ * `minecraft:void_air`, as in vanilla. Returns `out_of_region` for another world or a position
+ * outside the calling region, `not_found` where its chunk isn't fully loaded, and `unsupported`
+ * outside `mob_ai`. (ID 58)
+ */
 CALCITE_V1_IMPORT("block_get") int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
 /* Sets the block state at a position, as vanilla's `setBlock` does. (ID 59) */
 CALCITE_V1_IMPORT("block_set") int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
-/* Every block state in a box, in one call. (ID 60) */
+/* Every block state in a box, in one call. Served in `mob_ai` calls, each block as `block_get`
+ * reads it. A box holds at most 4,096 blocks, such as a 16 by 16 by 16 cube; a bigger one, or one
+ * with a side the wrong way round, returns `bad_argument`. Returns `out_of_region` for another
+ * world or where a chunk the box is in is outside the calling region, `not_found`, with nothing
+ * read, where one isn't fully loaded, and `unsupported` outside `mob_ai`. (ID 60)
+ */
 CALCITE_V1_IMPORT("blocks_read") int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
 /* Sets every block state in a box, in one call. (ID 61) */
 CALCITE_V1_IMPORT("blocks_write") int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
@@ -985,7 +1007,9 @@ CALCITE_V1_IMPORT("message_send_plugin") int32_t calcite_v1_message_send_plugin(
 CALCITE_V1_IMPORT("service_export") int32_t calcite_v1_service_export(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* version_ptr, size_t version_len, uint64_t* out);
 /* Finds another plugin's service by a version requirement. (ID 95) */
 CALCITE_V1_IMPORT("service_lookup") int32_t calcite_v1_service_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* version_ptr, size_t version_len, uint64_t* out);
-/* Calls a function of another plugin's service, in the caller's scope. (ID 96) */
+/* Calls a function of another plugin's service, in the caller's scope. What the service does
+ * stands only if the caller's own call succeeds. (ID 96)
+ */
 CALCITE_V1_IMPORT("service_call") int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t function, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
 /* Adds an entry to a registry before the world loads. Entries are append-only and saved by
  * namespaced ID, so worlds keep them across plugin updates. (ID 97)

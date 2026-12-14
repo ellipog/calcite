@@ -1,0 +1,404 @@
+/// Regression and byte-parity tests for CAL-1769:
+/// 1. `ChunkSender.neighbors_in_view` matches brute-force 8-neighbour `sees` checks across views.
+/// 2. End-to-end `Network.broadcast_changes` sends `ClientboundLightUpdate` packets byte-identical
+///    to an independent flat-world light reference encoder (no calls to `take_light_changes` /
+///    `take_watched_light_changes`) to simultaneous border watchers with exact ordered packet
+///    sequences, coordinates, and counts (no duplicates, light strictly before block) and zero
+///    `light_update` packets to interior watchers.
+/// 3. A late-arriving player whose capture starts before `finish_join` receives the placed
+///    glowstone's light inside `level_chunk_with_light` for chunk (0, 0) and no stale incremental
+///    `light_update` for chunk (0, 0).
+module test.cal_1769
+
+import protocol.play.{ClientboundLevelChunkWithLight, ClientboundLightUpdate, LightData, LightLayer}
+import protocol.wire.{Reader, Writer}
+import server.chunks.{ChunkSender, Chunks, Next, Spiral, in_view_all}
+import server.level.{light_value}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, load_vanilla_data, one_player, stopped}
+import world.pos.{ChunkPos}
+
+struct AllReady {
+    _unused: bool = false
+}
+
+impl Chunks for AllReady {
+    fn next(mut self, pos: ChunkPos, near: bool) -> Next {
+        _ = (pos, near)
+        return Next.Send
+    }
+
+    fn ready(self, pos: ChunkPos) -> bool {
+        _ = pos
+        return true
+    }
+}
+
+fn encode_light_payload(chunk: ChunkPos, light: own LightData) -> List<u8> {
+    var w = Writer.new()
+    let pkt = ClientboundLightUpdate { x: chunk.x, z: chunk.z, light: light }
+    pkt.write(mut w)
+    return w.into_bytes()
+}
+
+fn set_nibble(buf: mut List<u8>, lx: i32, ly: i32, lz: i32, val: u8) {
+    let idx = usize.wrap((ly << 8) | (lz << 4) | lx)
+    let byte_i = idx >> 1
+    let v = u32(val) & 15u32
+    if (idx & 1) == 0 {
+        buf[byte_i] = (buf[byte_i] & 0xf0u8) | u8.wrap(v)
+    } else {
+        buf[byte_i] = (buf[byte_i] & 0x0fu8) | u8.wrap(v << 4)
+    }
+}
+
+fn zero_layer() -> List<u8> {
+    var out = List<u8>()
+    for _ in 0..2048 {
+        out.push(0u8)
+    }
+    return out
+}
+
+// Independent reference encoder for `ClientboundLightUpdate` on a flat world (`min_section = -4`,
+// bedrock y=-64, dirt y=-63..-62, grass y=-61, air y>=-60) after placing a single glowstone block
+// at `(gx, gy, gz)` (with `gy = -59`, emitting block light 15 and opaque to sky light).
+// Computes every mask bit and 2048-byte nibble array directly from vanilla propagation rules
+// without invoking `Level.take_light_changes`, `take_watched_light_changes`, or `compact_light_part`.
+fn independent_glowstone_light_packet(chunk: ChunkPos, gx: i32, gy: i32, gz: i32) -> List<u8> {
+    var sky_mask = List<u8>()
+    var sky = List<LightLayer>()
+    let in_own = gx >= chunk.x * 16 and gx < chunk.x * 16 + 16 and gz >= chunk.z * 16 and gz < chunk.z * 16 + 16
+    if in_own {
+        // Section -4 (light section index 1 = bit 1 = 2): sky light is 0 at y <= -61 (solid),
+        // 0 inside the opaque glowstone at (gx, -59, gz), 14 in the single air block beneath it
+        // at (gx, -60, gz), and 15 in every other air block in section -4.
+        var s = zero_layer()
+        let glx = gx - chunk.x * 16
+        let glz = gz - chunk.z * 16
+        for ly in 0..16 {
+            let y = -64 + ly
+            if y < -60 {
+                continue
+            }
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    let v: u8 = if lx == glx and lz == glz and y == gy {
+                        0u8
+                    } else if lx == glx and lz == glz and y == gy - 1 {
+                        14u8
+                    } else {
+                        15u8
+                    }
+                    set_nibble(mut s, lx, ly, lz, v)
+                }
+            }
+        }
+        sky_mask.push(2u8)
+        sky.push(LightLayer { data: s })
+    }
+
+    var block_bits: u32 = 0
+    var block = List<LightLayer>()
+    // Check section -4 (index 1, y=-64..-49) and section -3 (index 2, y=-48..-33).
+    for sec_i in 0..2 {
+        let sec_y = -4 + sec_i
+        let base_y = sec_y * 16
+        var b = zero_layer()
+        var any = false
+        for ly in 0..16 {
+            let y = base_y + ly
+            if y < -60 {
+                continue
+            }
+            let dy = if y >= gy { y - gy } else { gy - y }
+            for lz in 0..16 {
+                let z = chunk.z * 16 + lz
+                let dz = if z >= gz { z - gz } else { gz - z }
+                for lx in 0..16 {
+                    let x = chunk.x * 16 + lx
+                    let dx = if x >= gx { x - gx } else { gx - x }
+                    let dist = dx + dy + dz
+                    if dist < 15 {
+                        set_nibble(mut b, lx, ly, lz, u8.wrap(15 - dist))
+                        any = true
+                    }
+                }
+            }
+        }
+        if any {
+            block_bits |= (1u32 << u32.wrap(sec_i + 1))
+            block.push(LightLayer { data: b })
+        }
+    }
+    var block_mask = List<u8>()
+    if block_bits != 0 {
+        block_mask.push(u8.wrap(block_bits))
+    }
+    let light = LightData {
+        sky_mask: sky_mask,
+        block_mask: block_mask,
+        empty_sky_mask: List<u8>(),
+        empty_block_mask: List<u8>(),
+        sky: sky,
+        block: block,
+    }
+    return encode_light_payload(chunk, light)
+}
+
+// Independent reference encoder for replacing that glowstone with opaque stone:
+// sky light is unchanged, and vanilla's `DataLayer` keeps its allocated (now all-zero) 2048-byte
+// layers in `block_mask` rather than `empty_block_mask` (sections -4 and -3 for own chunk, -4 only
+// for north/south neighbours).
+fn independent_cleared_glowstone_packet(chunk: ChunkPos, sections: i32) -> List<u8> {
+    var block = List<LightLayer>()
+    var mask: u8 = 0u8
+    for i in 0..sections {
+        mask |= u8.wrap(1u32 << u32.wrap(i + 1))
+        block.push(LightLayer { data: zero_layer() })
+    }
+    let light = LightData {
+        sky_mask: List<u8>(),
+        block_mask: [mask],
+        empty_sky_mask: List<u8>(),
+        empty_block_mask: List<u8>(),
+        sky: List<LightLayer>(),
+        block: block,
+    }
+    return encode_light_payload(chunk, light)
+}
+
+fn filter_light_block(items: List<String>) -> List<String> {
+    var out = List<String>()
+    for s in items {
+        if s == "light_update" or s == "block_update" {
+            out.push(s.copy())
+        }
+    }
+    return out
+}
+
+fn check_light_sequence(label: str, packets: List<List<u8>>, expected_chunks: List<ChunkPos>, expected_bytes: List<List<u8>>) {
+    assert(packets.len() == expected_chunks.len(), "{label}: expected {expected_chunks.len()} light_update packets, got {packets.len()}")
+    for i in 0..packets.len() {
+        var r = Reader.new(packets[i].copy())
+        let pkt = ClientboundLightUpdate.read(mut r)!
+        assert(r.left() == 0, "{label}[{i}]: trailing bytes in ClientboundLightUpdate")
+        let want_pos = expected_chunks[i]
+        assert(pkt.x == want_pos.x and pkt.z == want_pos.z, "{label}[{i}]: expected chunk ({want_pos.x},{want_pos.z}), got ({pkt.x},{pkt.z})")
+        assert(packets[i] == expected_bytes[i], "{label}[{i}] ({want_pos.x},{want_pos.z}): wire bytes differed from independent reference")
+    }
+}
+
+fn test_neighbors_in_view_exhaustive() {
+    let centers: List<ChunkPos> = [ChunkPos { x: 0, z: 0 }, ChunkPos { x: 3, z: -7 }]
+    for center in centers {
+        for view in 0..17 {
+            var sender = ChunkSender()
+            sender.move_to(center, view)
+            sender.mark_all()
+            if view > 0 {
+                assert(not sender.all_sent(), "view {view}: fresh sender should not report all_sent")
+            }
+            for x in center.x - view - 4..center.x + view + 5 {
+                for z in center.z - view - 4..center.z + view + 5 {
+                    let pos = ChunkPos { x: x, z: z }
+                    var brute = true
+                    for dx in -1..2 {
+                        for dz in -1..2 {
+                            if (dx != 0 or dz != 0) and not sender.sees(ChunkPos { x: x + dx, z: z + dz }) {
+                                brute = false
+                            }
+                        }
+                    }
+                    let got = sender.neighbors_in_view(pos)
+                    assert(got == brute, "view {view} center ({center.x},{center.z}) pos ({x},{z}): neighbors_in_view={got}, brute={brute}")
+                }
+            }
+        }
+    }
+    var s = ChunkSender.with_rate(64, 1.0f32, 1.0f32)
+    s.move_to(ChunkPos { x: 0, z: 0 }, 2)
+    s.mark_all()
+    var ready = AllReady()
+    s.moved(ChunkPos { x: 0, z: 0 }, -1, ready)
+    var spiral = Spiral()
+    spiral.fit(2)
+    for _ in 0..20 {
+        let batch = s.next_batch(mut spiral, mut ready)
+        if batch.is_empty() {
+            break
+        }
+        s.batch_received(64.0f32)
+    }
+    assert(s.all_sent(), "expected all_sent after draining every chunk in view 2")
+    for pos in in_view_all(ChunkPos { x: 0, z: 0 }, 2) {
+        assert(s.has(pos), "expected sender.has({pos.x},{pos.z}) when all_sent")
+    }
+    println("ok neighbors_in_view_exhaustive")
+}
+
+fn test_border_and_interior_light_broadcast(v: Vanilla, rsa: RsaKey) {
+    let (made, border_c) = one_player(v, rsa, String("cal1769-light"), String("Border"), true)
+    var rig = made
+    // With view_distance = 2 and Border at chunk (0, 0):
+    // - chunk (0, 0) is strictly interior (all 8 neighbours are in Border's view).
+    // - chunk (3, 0) is on Border's tracked east border ((3, 0) is in view, (4, 0) is not).
+    rig.console(String("tp Border 8.5 -60 8.5 0 0"))
+    rig.accept_pending(border_c)
+    rig.tick_n(15)
+    rig.drain()
+
+    // Part 1 (negative control): single player, light change strictly inside interior chunk (0, 0).
+    // No border watcher exists: Border receives block_update and zero light_update packets.
+    rig.clients[border_c].heard.clear()
+    rig.clients[border_c].light_packets = some(List<List<u8>>())
+    rig.clients[border_c].listening = true
+    rig.console(String("setblock 8 -59 8 minecraft:glowstone"))
+    rig.tick_n(3)
+    rig.drain()
+    assert(rig.clients[border_c].heard.contains(String("block_update")), "expected block_update for interior glowstone")
+    let interior_lights = rig.clients[border_c].light_packets.copy() ?? List<List<u8>>()
+    assert(interior_lights.is_empty(), "expected 0 light_update packets for interior chunk (0,0), got {interior_lights.len()}")
+
+    // Part 2 (late arrival): configure a second player and enable capture BEFORE finish_join.
+    // Assert initial level_chunk_with_light for (0, 0) carries the placed glowstone's light and
+    // no stale incremental light_update for (0, 0) follows.
+    let interior_c = rig.configure(String("Interior"))
+    rig.clients[interior_c].chunk_packets = some(List<List<u8>>())
+    rig.clients[interior_c].light_packets = some(List<List<u8>>())
+    rig.clients[interior_c].heard.clear()
+    rig.clients[interior_c].listening = true
+    rig.finish_join(interior_c)
+    rig.tick_n(10)
+    rig.drain()
+
+    let join_chunks = rig.clients[interior_c].chunk_packets.copy() ?? List<List<u8>>()
+    var saw_initial_0_0 = false
+    for raw in join_chunks {
+        var r = Reader.new(raw.copy())
+        let pkt = ClientboundLevelChunkWithLight.read(mut r)!
+        if pkt.x == 0 and pkt.z == 0 {
+            saw_initial_0_0 = true
+            let at_source = light_value(pkt.light, false, -4, 24, 8, -59, 8)
+            let beside = light_value(pkt.light, false, -4, 24, 9, -59, 8)
+            assert(at_source == 15 and beside == 14, "late-arrival chunk (0,0) expected glowstone light 15/14, got {at_source}/{beside}")
+        }
+    }
+    assert(saw_initial_0_0, "late-arrival player did not receive level_chunk_with_light for chunk (0,0)")
+    let join_lights = rig.clients[interior_c].light_packets.copy() ?? List<List<u8>>()
+    for raw in join_lights {
+        var r = Reader.new(raw.copy())
+        let pkt = ClientboundLightUpdate.read(mut r)!
+        assert(not (pkt.x == 0 and pkt.z == 0), "late-arrival player received stale incremental light_update for chunk (0,0)")
+    }
+    rig.clients[interior_c].chunk_packets = none
+
+    // Part 3: move Interior to chunk (3, 0) and join BorderTwo at chunk (6, 0).
+    // Now chunk (3, 0) is strictly interior for Interior and simultaneously on the tracked border
+    // of BOTH Border (east edge) and BorderTwo (west edge).
+    rig.console(String("tp Interior 56.5 -60 8.5 0 0"))
+    rig.accept_pending(interior_c)
+    let border2_c = rig.join(String("BorderTwo"))
+    rig.console(String("tp BorderTwo 104.5 -60 8.5 0 0"))
+    rig.accept_pending(border2_c)
+    rig.tick_n(20)
+    rig.drain()
+
+    rig.clients[border_c].heard.clear()
+    rig.clients[border_c].light_packets = some(List<List<u8>>())
+    rig.clients[border_c].listening = true
+    rig.clients[border2_c].heard.clear()
+    rig.clients[border2_c].light_packets = some(List<List<u8>>())
+    rig.clients[border2_c].listening = true
+    rig.clients[interior_c].heard.clear()
+    rig.clients[interior_c].light_packets = some(List<List<u8>>())
+    rig.clients[interior_c].listening = true
+
+    rig.console(String("setblock 56 -59 8 minecraft:glowstone"))
+    rig.tick_n(3)
+    rig.drain()
+
+    let border1_packets = rig.clients[border_c].light_packets.copy() ?? List<List<u8>>()
+    let border2_packets = rig.clients[border2_c].light_packets.copy() ?? List<List<u8>>()
+    let interior_packets = rig.clients[interior_c].light_packets.copy() ?? List<List<u8>>()
+
+    // Verify whole ordered light/block packet sequences and exact multiplicity (no duplicates).
+    // Placing glowstone at (56, -59, 8) in chunk (3, 0) sets its block before lighting spills into
+    // neighbouring chunks, so chunk (3, 0) is first in broadcast_order: its light_update precedes
+    // its block_update, followed by border neighbours (3, -1) and (3, 1) (light only, no block).
+    let expected_b_heard: List<String> = [
+        String("light_update"),
+        String("block_update"),
+        String("light_update"),
+        String("light_update"),
+    ]
+    let b1_heard = filter_light_block(rig.clients[border_c].heard)
+    let b2_heard = filter_light_block(rig.clients[border2_c].heard)
+    let int_heard = filter_light_block(rig.clients[interior_c].heard)
+    assert(b1_heard == expected_b_heard, "Border light/block sequence mismatch: got {b1_heard}")
+    assert(b2_heard == expected_b_heard, "BorderTwo light/block sequence mismatch: got {b2_heard}")
+    assert(int_heard == [String("block_update")], "Interior light/block sequence mismatch: got {int_heard}")
+    assert(interior_packets.is_empty(), "expected 0 light_update packets for Interior on (3,0), got {interior_packets.len()}")
+
+    // Compare EVERY packet in BOTH simultaneous border recipients' ordered sequences (exact
+    // pinned coordinate order, count, and wire bytes) against the independent flat-world light
+    // reference encoder.
+    let expected_b_coords: List<ChunkPos> = [
+        ChunkPos { x: 3, z: 0 },
+        ChunkPos { x: 3, z: 1 },
+        ChunkPos { x: 3, z: -1 },
+    ]
+    let expected_bytes: List<List<u8>> = [
+        independent_glowstone_light_packet(expected_b_coords[0], 56, -59, 8),
+        independent_glowstone_light_packet(expected_b_coords[1], 56, -59, 8),
+        independent_glowstone_light_packet(expected_b_coords[2], 56, -59, 8),
+    ]
+    check_light_sequence("Border", border1_packets, expected_b_coords, expected_bytes)
+    check_light_sequence("BorderTwo", border2_packets, expected_b_coords, expected_bytes)
+
+    // Part 4: symmetric check on chunk (0, 0), which is on Interior's tracked border,
+    // strictly interior for Border, and out of view for BorderTwo.
+    rig.clients[border_c].heard.clear()
+    rig.clients[border_c].light_packets = some(List<List<u8>>())
+    rig.clients[border2_c].heard.clear()
+    rig.clients[border2_c].light_packets = some(List<List<u8>>())
+    rig.clients[interior_c].heard.clear()
+    rig.clients[interior_c].light_packets = some(List<List<u8>>())
+    rig.console(String("setblock 8 -59 8 minecraft:stone"))
+    rig.tick_n(3)
+    rig.drain()
+
+    let border_on_0_0 = rig.clients[border_c].light_packets.copy() ?? List<List<u8>>()
+    let border2_on_0_0 = rig.clients[border2_c].light_packets.copy() ?? List<List<u8>>()
+    let interior_on_0_0 = rig.clients[interior_c].light_packets.copy() ?? List<List<u8>>()
+    assert(border_on_0_0.is_empty(), "expected 0 light_update packets for Border on interior (0,0)")
+    assert(border2_on_0_0.is_empty(), "expected 0 light_update packets for out-of-view BorderTwo on (0,0)")
+    assert(filter_light_block(rig.clients[border_c].heard) == [String("block_update")], "Border expected only block_update on (0,0)")
+    assert(filter_light_block(rig.clients[border2_c].heard).is_empty(), "BorderTwo expected no light/block updates on (0,0)")
+
+    let int_0_heard = filter_light_block(rig.clients[interior_c].heard)
+    assert(int_0_heard == expected_b_heard, "Interior light/block sequence mismatch on (0,0): got {int_0_heard}")
+    let expected_int_coords: List<ChunkPos> = [
+        ChunkPos { x: 0, z: 0 },
+        ChunkPos { x: 0, z: -1 },
+        ChunkPos { x: 0, z: 1 },
+    ]
+    let want_int_bytes: List<List<u8>> = [
+        independent_cleared_glowstone_packet(expected_int_coords[0], 2),
+        independent_cleared_glowstone_packet(expected_int_coords[1], 1),
+        independent_cleared_glowstone_packet(expected_int_coords[2], 1),
+    ]
+    check_light_sequence("Interior-cleared", interior_on_0_0, expected_int_coords, want_int_bytes)
+
+    stopped(mut rig)
+    println("ok border_and_interior_light_broadcast")
+}
+
+pub fn main() {
+    test_neighbors_in_view_exhaustive()
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    test_border_and_interior_light_broadcast(v, rsa)
+    println("ok")
+}

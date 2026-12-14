@@ -74,15 +74,17 @@ import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{beside_server}
 import plugin.escape.{escaped}
 import plugin.notices.{entries, ops_chat}
 import plugin.pack.{describe, pack_plugin, warning}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
-import server.i18n.{log_restart_plugin_state, log_threads, pack_done, pack_failed}
+import server.i18n.{log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
 import server.threads.{here as thread_plan}
-import server.updater.{StagedUpdate, UpdateEvent, UpdateMsg, Updater, matches_running_build, rollback_binary}
+import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, is_hot, matches_running_build, prev_library_path, restart_after_wait, restart_way, rollback_binary, settle_update}
+import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader, StopNote}
 import server.dashboard.{ToConsole, can_draw, place_of}
@@ -239,6 +241,22 @@ fn error(out: mut Log, message: String) {
 // A line on the server thread that Calcite's style shows as `look`.
 fn say(out: mut Log, level: Level, message: String, look: own Look) {
     out.write("Server thread", level, message, look)
+}
+
+// After an update swapped the Wasmtime library beside this server's own program, a WASM plugin
+// this process loads before it restarts opens the library the process started with, which the
+// update kept as `.prev`, not the new build's (CAL-1915). `CALCITE_WASMTIME` still wins.
+fn keep_old_wasmtime(network: mut Network, update_exe: String) {
+    let kept = prev_library_path(update_exe.copy())
+    if not is_file(kept.copy()) or (parent_dir(update_exe) ?? String(".")) != beside_server() {
+        return
+    }
+    if let given = variable("CALCITE_WASMTIME") {
+        if not given.is_empty() {
+            return
+        }
+    }
+    network.keep_wasmtime(kept)
 }
 
 // `runServer`'s end for a server whose `initServer` failed, as it couldn't listen or the lists
@@ -1922,6 +1940,19 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let holder_fd = if gated_fd >= 0 { gated_fd } else { i64.parse(flag(arguments, "--holder") ?? String("-1")) ?? -1 }
     var restarter = Restarter.new(program_path(flag(arguments, "--program")), args(), holder_fd)
     let handoff_flag = flag(arguments, "--handoff")
+    // The program and its Wasmtime library first, then the plugin set (`restore_at_boot` below):
+    // an update's swap of the pair that a crash or a power cut cut short is finished or undone
+    // before a plugin is restored or opens the library, so the two match (CAL-1915), and where the
+    // pair may be mixed the server stops here, before it touches plugins. A hot restart's new
+    // process leaves the swap to the old one, whose updater may still be running, and stops before
+    // taking the handoff where the pair may be mixed, so the old server runs on (CAL-1732). Keep
+    // this above `restore_at_boot`.
+    if replaying == none {
+        if not settle_update(restarter.target_program(config.restart_binary.copy()), handoff_flag != none, server_locale, mut out) {
+            out.flush()
+            exit(1)
+        }
+    }
     // A pre-warmed hot restart's new process (CAL-909): started while the old server still runs,
     // it boots as far as what that server won't change, then says it's warm and waits for the
     // handoff, which comes as the old one freezes.
@@ -1930,7 +1961,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let warm_asked = handoff_flag != none and arguments.contains("--prewarm")
     // Plugin packs depend on on_load. Use the recording path's handoff-first
     // protocol rather than run that code while the old process owns the world.
-    let prewarming = warm_asked and not config.record_inputs and not may_have_plugins(Settings {}.dir)
+    // A plugin rollback waiting for this boot goes in once the old server has let go of the
+    // world, so it takes the handoff first too (CAL-1732).
+    let prewarming = warm_asked and not config.record_inputs and not may_have_plugins(Settings {}.dir) and not restore_pending(String(BACKUPS))
     var warm_control: Control? = none
     var adoption: Adoption? = none
     var net: Net? = none
@@ -2229,8 +2262,52 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     } else {
         picks = DataPacks { enabled: split_trimmed(props.initial_enabled_packs, 44), disabled: split_trimmed(props.initial_disabled_packs, 44) }
     }
+    // A plugin rollback `/update rollback` asked for goes in here, before any plugin loads. It
+    // waits where an old server handed this one the world and could still take it back and run
+    // on with the plugins it has (CAL-1732). It comes after `settle_update` above, which settles
+    // the program and its Wasmtime library first and stops the server where they may not match;
+    // keep it below that.
+    var plugins_rolled_back = false
+    // A rollback stuck or stopped part way leaves no plugin to load, on a cold start or a hot
+    // restart's new process alike: one loading now would write data the next start's finish or
+    // undo moves over.
+    var plugins_held = false
+    if not prewarming and replaying == none {
+        match restore_at_boot(PluginPaths.beside(world_path.copy(), Settings {}.dir), String(BACKUPS), handoff_flag != none) {
+            ok(some(r)) => {
+                plugins_rolled_back = true
+                out.write("ServerMain", Level.Warn, log_plugins_restored(Locale.En, r.from.copy(), r.replaced.copy()), Look.Words(log_plugins_restored(server_locale, r.from.copy(), r.replaced.copy())))
+            },
+            ok(none) => {},
+            err(RestoreProblem.NotDone(e)) => out.write("ServerMain", Level.Error, log_plugins_restore_not_done(Locale.En, e.describe(Locale.En)), Look.Words(log_plugins_restore_not_done(server_locale, e.describe(server_locale)))),
+            err(RestoreProblem.Stuck(e, replaced)) => {
+                plugins_held = true
+                out.write("ServerMain", Level.Error, log_plugins_restore_stuck(Locale.En, e.describe(Locale.En), replaced.copy()), Look.Words(log_plugins_restore_stuck(server_locale, e.describe(server_locale), replaced.copy())))
+            },
+            err(RestoreProblem.Kept(e, stays, replaced)) => {
+                plugins_held = true
+                out.write("ServerMain", Level.Error, log_plugins_restore_kept(Locale.En, e.describe(Locale.En), stays.describe(Locale.En), replaced.copy()), Look.Words(log_plugins_restore_kept(server_locale, e.describe(server_locale), stays.describe(server_locale), replaced.copy())))
+            },
+            err(RestoreProblem.Aside(e, live, aside, replaced)) => {
+                plugins_held = true
+                if replaced.is_empty() {
+                    out.write("ServerMain", Level.Error, log_plugins_restore_aside(Locale.En, e.describe(Locale.En), live.copy(), aside.copy()), Look.Words(log_plugins_restore_aside(server_locale, e.describe(server_locale), live.copy(), aside.copy())))
+                } else {
+                    out.write("ServerMain", Level.Error, log_plugins_restore_aside_stuck(Locale.En, e.describe(Locale.En), live.copy(), aside.copy(), replaced.copy()), Look.Words(log_plugins_restore_aside_stuck(server_locale, e.describe(server_locale), live.copy(), aside.copy(), replaced.copy())))
+                }
+            },
+            err(RestoreProblem.Waiting(started)) => {
+                if started {
+                    plugins_held = true
+                    out.write("ServerMain", Level.Error, log_plugins_restore_waiting_held(Locale.En), Look.Words(log_plugins_restore_waiting_held(server_locale)))
+                } else {
+                    out.write("ServerMain", Level.Warn, log_plugins_restore_waiting(Locale.En), Look.Words(log_plugins_restore_waiting(server_locale)))
+                }
+            },
+        }
+    }
     // Plugins' data packs, `plugins/<id>/data/`, load after the world's (CAL-1564).
-    var plugins = if prewarming {
+    var plugins = if prewarming or plugins_held {
         PluginHost.empty()
     } else {
         var plugin_config = plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale)
@@ -2247,7 +2324,16 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         if let a = adoption {
             plugin_config.probation = true
             match a.carried_plugins() {
-                ok(c) => plugin_config.carried = c,
+                // Session state the rolled-back plugins' newer versions kept isn't theirs.
+                ok(c) => {
+                    if plugins_rolled_back {
+                        if let _ = c {
+                            out.write("ServerMain", Level.Warn, log_plugins_restore_sessions_dropped(Locale.En), Look.Words(log_plugins_restore_sessions_dropped(server_locale)))
+                        }
+                    } else {
+                        plugin_config.carried = c
+                    }
+                },
                 err(e) => out.write("ServerMain", Level.Warn, log_restart_plugin_state(Locale.En, e), Look.Words(log_restart_plugin_state(server_locale, e))),
             }
         }
@@ -3257,17 +3343,15 @@ fn prepare_world(net: Net, network: mut Network, start: Instant, recorder: mut S
         net.poll(wait, mut events)
         let now = unsafe { Instant.now() }.nanos_since(start)
         network.set_clock(unsafe { Timestamp.now() })
+        var net_events = List<Event>()
         for e in events {
             if restarter.takes(net, e) {
                 continue
             }
-            _ = network.handle(e, now)
+            net_events.push(e)
         }
         pulse.beat()
-        if now >= next {
-            next += network.tick_nanos()
-            network.tick(now)
-            network.sweep(now)
+        if network.prepare_step(net_events, now, mut next) {
             network.tick_took(unsafe { Instant.now() }.nanos_since(start) - now)
         }
         for e in network.take_logs() {
@@ -3567,30 +3651,38 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     match ev {
                         UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
                         UpdateEvent.ReadyHotRestart { tag, commit, auto } => {
+                            keep_old_wasmtime(mut network, update_exe.copy())
                             let loc = out.locale()
-                            if os() == "windows" {
-                                if auto and auto_update_when == "empty" and network.players_online() > 0 {
+                            let windows = os() == "windows"
+                            // A plugin rollback restarts cold: an old process taking the server
+                            // back would run on with the folders the rollback swapped (CAL-1732).
+                            let plugin_restore = restore_pending(String(BACKUPS))
+                            match restart_way(windows, auto and auto_update_when == "empty", network.players_online() > 0, network.restart_in_progress() or not restarter.can_restart(), plugin_restore) {
+                                RestartWay.WaitEmpty => {
                                     waiting_empty_update = some(StagedUpdate { tag: tag.copy(), commit: commit.copy(), wait_empty: true })
-                                    say(mut out, Level.Info, updater_waiting_empty(loc, tag.copy(), false), Look.Plain)
-                                } else {
+                                    say(mut out, Level.Info, updater_waiting_empty(loc, tag.copy(), is_hot(restart_after_wait(windows, plugin_restore))), Look.Plain)
+                                },
+                                RestartWay.WaitRestart => {
+                                    waiting_empty_update = none
+                                    waiting_restart_update = some(StagedUpdate { tag: tag.copy(), commit: commit.copy(), wait_empty: false })
+                                    say(mut out, Level.Info, updater_waiting_restart(loc, tag.copy()), Look.Plain)
+                                },
+                                RestartWay.Cold => {
+                                    waiting_empty_update = none
+                                    waiting_restart_update = none
                                     cold_exec = true
                                     network.stop_for_update()
-                                }
-                            } else if auto and auto_update_when == "empty" and network.players_online() > 0 {
-                                waiting_empty_update = some(StagedUpdate { tag: tag.copy(), commit: commit.copy(), wait_empty: true })
-                                say(mut out, Level.Info, updater_waiting_empty(loc, tag.copy(), true), Look.Plain)
-                            } else if network.restart_in_progress() or not restarter.can_restart() {
-                                waiting_empty_update = none
-                                waiting_restart_update = some(StagedUpdate { tag: tag.copy(), commit: commit.copy(), wait_empty: false })
-                                say(mut out, Level.Info, updater_waiting_restart(loc, tag.copy()), Look.Plain)
-                            } else {
-                                waiting_empty_update = none
-                                waiting_restart_update = none
-                                update_restart_pending = true
-                                network.ask_restart(RestartAsk.Here)
+                                },
+                                RestartWay.Hot => {
+                                    waiting_empty_update = none
+                                    waiting_restart_update = none
+                                    update_restart_pending = true
+                                    network.ask_restart(RestartAsk.Here)
+                                },
                             }
                         },
                         UpdateEvent.ReadyColdUpgrade { target_version, tag: _, reason: _ } => {
+                            keep_old_wasmtime(mut network, update_exe.copy())
                             cold_exec = true
                             network.stop_for_upgrade_version(target_version)
                         },
@@ -3601,14 +3693,14 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             if waiting_empty_update != none and not network.stopping() and network.players_online() == 0 and (os() == "windows" or (not network.restart_in_progress() and restarter.can_restart())) {
                 if let pending = waiting_empty_update.take() {
                     let loc = out.locale()
-                    if os() == "windows" {
-                        say(mut out, Level.Info, updater_empty_restarting(loc, pending.tag.copy(), false), Look.Plain)
-                        cold_exec = true
-                        network.stop_for_update()
-                    } else {
+                    if is_hot(restart_after_wait(os() == "windows", restore_pending(String(BACKUPS)))) {
                         say(mut out, Level.Info, updater_empty_restarting(loc, pending.tag.copy(), true), Look.Plain)
                         update_restart_pending = true
                         network.ask_restart(RestartAsk.Here)
+                    } else {
+                        say(mut out, Level.Info, updater_empty_restarting(loc, pending.tag.copy(), false), Look.Plain)
+                        cold_exec = true
+                        network.stop_for_update()
                     }
                 }
             }
@@ -3616,8 +3708,13 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 if let pending = waiting_restart_update.take() {
                     let loc = out.locale()
                     say(mut out, Level.Info, updater_restart_resuming(loc, pending.tag.copy()), Look.Plain)
-                    update_restart_pending = true
-                    network.ask_restart(RestartAsk.Here)
+                    if is_hot(restart_after_wait(os() == "windows", restore_pending(String(BACKUPS)))) {
+                        update_restart_pending = true
+                        network.ask_restart(RestartAsk.Here)
+                    } else {
+                        cold_exec = true
+                        network.stop_for_update()
+                    }
                 }
             }
             // A hot restart asked for runs between ticks, the watchdog told it's no stuck tick; where
