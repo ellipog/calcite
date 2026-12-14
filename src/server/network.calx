@@ -157,6 +157,7 @@ import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.process.{memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
 import std.pool.{workers}
+import std.env.{variable}
 import std.thread
 import std.thread.{Task as ThreadTask}
 import std.panic.{Panic, isolate, isolate_owned}
@@ -244,7 +245,7 @@ import world.variants.{MobFacts, SpawnAt}
 import world.loot.{Attacked, context_float_exact, context_int_exact, provider_storages, provider_attributes, contents_can_grow, Burst, Located, LocatedEntry, Loot, LootEntity, LootParams, PostAttack, condition_holds, disk_blocks, disk_holds, distance_holds, doubles_match, doubles_match_sqr, enchanted_amount, equipment_drop_chance, item_entity_value, mob_experience as enchanted_experience, float_sample, ints_hold, inventory_may_hold, item_holds, item_may_hold, item_test_holds, place_holds, location_entries, located_entries_of, location_holds, piercing_entries, post_attack_until, hit_block_until, EffectCursor, random_sequence, state_holds, tick_entries, tick_holds, trade_sequence, weapon_effects, looted_entity, texts_to_resolve, spawned_until}
 import world.item_tracker.{PathStep, Tracker, Sent, cart_steps_bytes, delta_bytes, delta_rot_bytes, lp_vec3_bytes, path_sync_bytes, section_of, steps_properties}
 import world.movement.{AXIS_Y, MovementStates, Mover, collide_along, lit_campfire, meets}
-import world.path_ahead.{PathAhead, PathAsk, find_ahead}
+import world.path_ahead.{PathAhead, PathAsk, find_ahead, parse_paths_ahead}
 import math.mth.{RAD_TO_DEG, floor as mth_floor, round_double, round_float, table_atan2, table_cos, table_sin}
 import std.java.math.{acos as strict_acos, cos as strict_cos, sin as strict_sin}
 import random.xoroshiro.{mix_stafford13}
@@ -4948,9 +4949,11 @@ pub struct Network {
     // read, just before its step, `portal_ways_read`, for its travel in that step,
     // `entity_travel` (D578, CAL-527).
     portal_known_of: List<PortalKnown> = List<PortalKnown>()
-    // The passes that found paths ahead of the mobs' turns, counted, which numbers each; and
-    // whether they run, where none leaves it to the workers: they run on more than one (CAL-2038).
+    // The passes that found paths ahead of the mobs' turns, counted, which numbers each; whether
+    // `CALCITE_PATHS_AHEAD` turns them on, as they're off by default (D2338); and whether they
+    // run, where none leaves it to that: on, they run on more than one worker (CAL-2038).
     ahead_passes: u64 = 0
+    paths_ahead_env: bool = false
     pub paths_ahead: bool? = none
     movement: MovementStates? = none
     cached_watery: List<i32>? = none
@@ -7020,6 +7023,8 @@ impl Network {
         }
         // Encoding panics on its marker with `--contain-test codec` (CAL-1046).
         network.profiler = Profiler.new()
+        // Paths are found ahead of the mobs' turns only where this turns them on (D2338).
+        network.paths_ahead_env = parse_paths_ahead(variable("CALCITE_PATHS_AHEAD"))
         network.sending.contain_test = network.world.settings.contain_test.codec
         // The random sequences the world came with, held by the one region (CAL-153, D52).
         let sequences = network.world.sequences.take()
@@ -21493,14 +21498,16 @@ impl Network {
     // they came, all found at once in parallel, each reading the level with its chunk cache set
     // aside and a cache of path types of its own, `find_ahead`, so the level's left as it was;
     // then given to their mobs, whose navigations take one where it's the very search asked for,
-    // reading the same, and else find their own, as they always did. A pass runs where there's
-    // more than one thread to run its searches on, or where `paths_ahead` says so.
+    // reading the same, and else find their own, as they always did. A pass runs where
+    // `CALCITE_PATHS_AHEAD` turns them on and there's more than one thread to run its searches on,
+    // or where `paths_ahead` says so. They're off by default: in a crowd they cost CPU for no tick
+    // gain yet (D2338).
     fn find_paths_ahead(mut self, d: usize) {
         if d >= self.entities.len() or self.entities[d] == none {
             return
         }
         self.ahead_passes += 1
-        let on = self.paths_ahead ?? (unsafe { workers() } > 1)
+        let on = self.paths_ahead ?? (self.paths_ahead_env and unsafe { workers() } > 1)
         let ready = on and self.tick_rate.runs and self.movement != none and self.living_facts != none
         let stamp = self.levels[d].begin_paths_ahead(if ready { self.ahead_passes } else { 0 })
         let shared = self.levels[d].shared_env()
