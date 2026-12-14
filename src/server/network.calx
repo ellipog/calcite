@@ -342,7 +342,66 @@ import world.stats.{PlayerStats, stat_ids}
 
 extern "C" fn cx_alloc_idle()
 
-const ALLOC_IDLE_TICKS: u32 = 60
+/// Quiet ticks with no active players and no pending async IO before the main thread runs
+/// `cx_alloc_idle()` (CAL-1575, CAL-1766).
+pub const ALLOC_IDLE_TICKS: u32 = 60
+
+/// Quiet-tick gate for main-thread `cx_alloc_idle()` trimming (CAL-1575, CAL-1766).
+/// Defers trimming while any player is joining or online, or while async IO/sending is in flight,
+/// and fires once after `ALLOC_IDLE_TICKS` truly idle ticks.
+pub struct AllocTrimGate {
+    dirty: bool = true
+    quiet_ticks: u32 = 0
+}
+
+impl AllocTrimGate {
+    pub fn new() -> AllocTrimGate {
+        return AllocTrimGate()
+    }
+
+    pub fn note_activity(mut self) {
+        self.dirty = true
+        self.quiet_ticks = 0
+    }
+
+    pub fn step(mut self, replaying: bool, busy: bool, active_players: bool) -> bool {
+        if replaying {
+            return false
+        }
+        if busy or active_players {
+            self.dirty = true
+            self.quiet_ticks = 0
+            return false
+        }
+        if not self.dirty {
+            return false
+        }
+        self.quiet_ticks += 1
+        if self.quiet_ticks >= ALLOC_IDLE_TICKS {
+            self.dirty = false
+            self.quiet_ticks = 0
+            return true
+        }
+        return false
+    }
+
+    pub fn try_trim_now(mut self, replaying: bool, busy: bool, active_players: bool) -> bool {
+        if replaying {
+            return false
+        }
+        if busy or active_players {
+            self.dirty = true
+            self.quiet_ticks = 0
+            return false
+        }
+        if not self.dirty {
+            return false
+        }
+        self.dirty = false
+        self.quiet_ticks = 0
+        return true
+    }
+}
 
 // A player on their way to another dimension: their entity, the dimension, by its place in the
 // world's, where in it they're going, and the source who sent them, if it's not they (CAL-69).
@@ -3912,8 +3971,8 @@ pub struct Network {
     tick_time_subscribers: List<usize> = List<usize>()
     last_tick_start: u64? = none
     last_tick_took: u64 = 0
-    alloc_dirty: bool = true
-    alloc_quiet_ticks: u32 = 0
+    alloc_trim: AllocTrimGate = AllocTrimGate()
+    alloc_trims: u32 = 0
     // With `rig-gate`, when the next tick began to wait for the players' acks, on the caller's
     // clock, and what the loop's to log of the last wait (CAL-539).
     gate_since: u64? = none
@@ -9175,8 +9234,18 @@ impl Network {
     }
 
     fn note_alloc_activity(mut self) {
-        self.alloc_dirty = true
-        self.alloc_quiet_ticks = 0
+        self.alloc_trim.note_activity()
+    }
+
+    fn has_active_players(self) -> bool {
+        for slot in 0..self.connections.len() {
+            if let c = self.connections[slot] {
+                if c.phase == Phase.Login or c.phase == Phase.Configuration or c.phase == Phase.Play {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     fn alloc_busy(self) -> bool {
@@ -9192,23 +9261,22 @@ impl Network {
     }
 
     fn maybe_trim_alloc(mut self) {
-        if self.link.replaying() {
-            return
-        }
-        if self.alloc_busy() {
-            self.alloc_dirty = true
-            self.alloc_quiet_ticks = 0
-            return
-        }
-        if not self.alloc_dirty {
-            return
-        }
-        self.alloc_quiet_ticks += 1
-        if self.alloc_quiet_ticks >= ALLOC_IDLE_TICKS {
+        if self.alloc_trim.step(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
             unsafe { cx_alloc_idle() }
-            self.alloc_dirty = false
-            self.alloc_quiet_ticks = 0
+            self.alloc_trims += 1
         }
+    }
+
+    fn trim_alloc_now(mut self) {
+        if self.alloc_trim.try_trim_now(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
+            unsafe { cx_alloc_idle() }
+            self.alloc_trims += 1
+        }
+    }
+
+    /// How many main-thread idle allocator trims have run.
+    pub fn alloc_trim_count(self) -> u32 {
+        return self.alloc_trims
     }
 
     // Waits for the saver to write what it's been handed, so a player's data is read once their
@@ -10999,9 +11067,9 @@ impl Network {
             self.autosave()
             // Use `cx_alloc_idle()` (`trim_all(0)`) instead of `std.memory.trim()` (`trim_all(1)`)
             // because `autosave()` just dispatched async saves and worker threads are still running
-            // (CLX-607, CAL-1508).
-            unsafe { cx_alloc_idle() }
-            self.note_alloc_activity()
+            // (CLX-607, CAL-1508). Route through `trim_alloc_now()` so connecting players, replay,
+            // and pending async IO defer the trim until quiet (CAL-1766).
+            self.trim_alloc_now()
         }
         return true
     }
