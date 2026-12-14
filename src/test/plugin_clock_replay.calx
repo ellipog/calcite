@@ -2,7 +2,8 @@
 /// calls over their budget, calls skipped because it was spent, a permission provider with no
 /// time left to be asked, the fault window, and WASM calls the clock stopped, `mob_ai` ones too,
 /// native and WASM, on a machine of any speed. A recording with no plugin keeps no such record, and one made
-/// before there was one replays its calls on its own clock, as it did.
+/// before there was one replays its calls on its own clock, as it did. What the clock decided of
+/// one call never carries over to the next, on the tape or in a `mob_ai` call's own record.
 module test.plugin_clock_replay
 
 import java.uuid.{Uuid as PlayerId}
@@ -11,7 +12,7 @@ import plugin.bundle.{native_ext}
 import plugin.capabilities.{MOST_TICK_BUDGET_MS}
 import plugin.clocks.{Decision, encode}
 import plugin.host.{MobCall, MobView, PermissionSubject}
-import plugin.isolation.{Budget, CLOCK_FUEL, CLOCK_NONE, Clocked, FaultKind}
+import plugin.isolation.{Budget, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER, Clocked, FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.permissions.{Answer}
@@ -220,6 +221,29 @@ fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
 }
 "#
 
+// A task that asks the host the tick as many times as the number it's given, then returns.
+const STALLER: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_TASK}
+
+@export_c("calcite_v1_on_load")
+fn load(_ctx: u64) -> i32 {
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, rounds: u64, _len: u32) -> i32 {
+    if kind != CALL_KIND_TASK { return -1 }
+    var tick = 0i64
+    var n = 0u64
+    while n < rounds {
+        n += 1
+        _ = abi.server_tick(ctx, mut tick)
+    }
+    return 0
+}
+"#
+
 // What a WASM plugin may do, and the asker's own budget, which no scene's clock can spend.
 const GRANTS: str = #"
 [plugins.clocks]
@@ -234,7 +258,7 @@ grant = ["providers"]
 "#
 
 // Each fixture, by the folder of the set it's in.
-fn ids() -> List<str> { return ["pair/clocks", "pair/asker", "pair/keeper", "steady/clocks", "spin/spinner", "spin/prober"] }
+fn ids() -> List<str> { return ["pair/clocks", "pair/asker", "pair/keeper", "steady/clocks", "spin/spinner", "spin/prober", "stall/staller"] }
 
 // How long each scene runs once its player has joined.
 const TICKS: i32 = 50
@@ -289,8 +313,8 @@ fn build(dir: String, dest: String, id: str, code: String, capabilities: str, wa
 }
 
 // The fixtures in `fixtures`, a folder for each set: `pair` the clocks, the asker and the keeper
-// that stall now and then, `steady` the clocks stalling every tick, and `spin` the spinner and
-// its prober.
+// that stall now and then, `steady` the clocks stalling every tick, `spin` the spinner and its
+// prober, and `stall` the staller.
 fn build_all(dir: String, fixtures: String, wasm: bool) {
     let pair = join(fixtures.copy(), "pair")
     build(join(dir.copy(), "pair"), pair.copy(), "clocks", source(CLOCKS, EVERY, SLOW_AT, wasm), "\"events\"", wasm)
@@ -299,7 +323,8 @@ fn build_all(dir: String, fixtures: String, wasm: bool) {
     build(join(dir.copy(), "steady"), join(fixtures.copy(), "steady"), "clocks", source(CLOCKS, 1, 0, wasm), "\"events\"", wasm)
     let spin = join(fixtures, "spin")
     build(join(dir.copy(), "spin"), spin.copy(), "spinner", String(SPINNER), "\"providers\"", wasm)
-    build(join(dir, "spin"), spin, "prober", String(PROBER), "", wasm)
+    build(join(dir.copy(), "spin"), spin, "prober", String(PROBER), "", wasm)
+    build(join(dir, "stall"), join(fixtures, "stall"), "staller", String(STALLER), "", wasm)
 }
 
 // What a scene came to: the plugins' log lines and faults, each plugin's state, and its
@@ -355,7 +380,7 @@ fn scene_host(run: String, fixtures: String, set: String, name: str, wasm: Strin
     if let lib = wasm {
         settings.wasm = some(WasmConfig { library: some(lib.copy()) })
     } else {
-        settings.trusted = ["clocks", "asker", "keeper", "spinner", "prober"]
+        settings.trusted = ["clocks", "asker", "keeper", "spinner", "prober", "staller"]
     }
     var host = PluginHost.start(settings, [])
     for n in host.take_notices() {
@@ -619,6 +644,58 @@ fn mob_call() -> MobCall {
     return MobCall { entity: 0, acting: false, seed: 0, mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()) }
 }
 
+// What the clock decided of one call never carries over to the next, though after a taped call
+// the verdict stays on its guard for a `mob_ai` call's own record to take: each call clears it
+// before it runs or is skipped. A task runs over its 5 ms, and in the same tick a `mob_ai` call
+// and a task are skipped for the spent budget; the task runs over again, and a `mob_ai` call in
+// the next tick runs clean. With a tape and without one, each `mob_ai` call's own record gets
+// its own verdict, not the slow task's, and the tape keeps each call's own.
+fn verdicts_never_carry_over(run: String, fixtures: String) {
+    let over = Clocked { ms: 5, fault: CLOCK_OVER }
+    let skipped = Clocked { ms: 0, fault: CLOCK_NONE }
+    let clean = Clocked { ms: 5, fault: CLOCK_NONE }
+    for taped in [true, false] {
+        let name = if taped { "stall-taped" } else { "stall-live" }
+        var host = scene_host(run.copy(), fixtures.copy(), String("stall"), name, none, 5, 1000, 60, false)
+        if taped { host.record_clocks() }
+        let staller = host.find("staller")!
+        host.new_tick()
+        stall(mut host, staller, name)
+        let mob_skipped = mob_once(mut host, staller)
+        assert(mob_skipped.ms == skipped.ms and mob_skipped.fault == skipped.fault, "{name}: a skipped mob AI call's own record: {mob_skipped.ms} ms, verdict {mob_skipped.fault}")
+        let spent = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+        assert(spent.status == none and spent.fault == none, "{name}: a task ran with the budget spent")
+        host.new_tick()
+        stall(mut host, staller, name)
+        host.new_tick()
+        let mob_clean = mob_once(mut host, staller)
+        assert(mob_clean.ms == clean.ms and mob_clean.fault == clean.fault, "{name}: a clean mob AI call's own record: {mob_clean.ms} ms, verdict {mob_clean.fault}")
+        let tape = host.take_clocks()
+        if taped {
+            let want: List<Decision> = [Decision.Call(over), Decision.Call(skipped), Decision.Call(skipped), Decision.Call(over), Decision.Call(clean)]
+            assert(tape == encode(want), "{name}: the tape doesn't keep each call's own verdict")
+        } else {
+            assert(tape.is_empty(), "{name}: a host with no tape kept verdicts")
+        }
+    }
+}
+
+// Has the staller run over its 5 ms, with host calls that take some 20 ms on little fuel.
+fn stall(host: mut PluginHost, staller: usize, name: str) {
+    let slow = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.wrap(rounds(false)), [])
+    let f = slow.fault else panic("{name}: the slow task ran inside its 5 ms")
+    assert(f.kind == FaultKind.OverBudget, "{name}: the slow task: {f.kind.name()} after {f.micros} us")
+}
+
+// A `mob_ai` call by `plugin`, and the verdict its own record takes, as the server's does. The
+// server takes the clock before each one as well; this doesn't, so the call itself must clear it.
+fn mob_once(host: mut PluginHost, plugin: usize) -> Clocked {
+    host.bindings.mob = some(mob_call())
+    _ = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+    host.bindings.mob = none
+    return host.take_clock(plugin)
+}
+
 // Whether a WASM call's fault report says its 1 ms budget's fuel stopped it, not its deadline.
 fn by_fuel(report: String?) -> bool {
     let path = report else return false
@@ -660,6 +737,7 @@ fn exercise(dir: String, runtime: String) {
         mob_ai_calls_stop_where_recorded(run.copy(), fixtures.copy(), lib.copy())
         forced_wasm_calls_end_by_fuel(run, fixtures, lib)
     } else {
+        verdicts_never_carry_over(run.copy(), fixtures.copy())
         fault_window(v, run, fixtures)
     }
 }
