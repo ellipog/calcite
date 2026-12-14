@@ -1,0 +1,206 @@
+/// Checks CAL-1772: cached Halloween date check and NBT-free plain `/summon` fast path.
+/// Verifies every mob species and armor_stand produce identical state, synced data, attributes,
+/// saved NBT, and RNG draws between `summoned_plain` and `loaded` with `{"id": name}`, and
+/// verifies end-to-end `/summon` behavior on and off Halloween including `execute ... run summon`.
+module test.cal_1772
+
+import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.time.{Timestamp}
+import test.support.fluids.{with_fluid_tags}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.chunk.{BlockStates}
+import world.living.{ArmorStand, LivingFacts}
+import world.mob.{Mob, species_named}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn make_registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic(msg)
+    }
+}
+
+fn tag_bytes(t: Tag) -> List<u8> {
+    var out = List<u8>()
+    t.write_unnamed(mut out)
+    return out
+}
+
+fn test_all_mobs_and_stand_parity() {
+    let blocks = make_registry(5, "block")
+    let fluids = with_fluid_tags(make_registry(2, "fluid"))
+    let f = match Facts.new(blocks, fluids, BlockStates.new([1], [1], 1)) {
+        ok(x) => x,
+        err(e) => panic("facts: {e}"),
+    }
+    let lf = LivingFacts.new(f)
+    let facts = MobFacts.vanilla(4, [1], [2])
+    let types = make_registry(7, "entity_type")
+
+    // Verify ArmorStand plain summon vs NBT load.
+    let stand_kind = u32.wrap(types.id(full(String("minecraft:armor_stand"))) ?? panic("no armor_stand"))
+    var stand_tag = JavaHashMap<String, Tag>()
+    stand_tag.insert(String("id"), Tag.Str(String("minecraft:armor_stand")))
+    var lines = List<Entry>()
+    var stand_loaded = ArmorStand.loaded(lf, stand_kind, 10, 123456789i64, stand_tag, mut lines) ?? panic("stand loaded failed")
+    check(lines.is_empty(), String("unexpected log lines loading empty armor_stand"))
+    var stand_plain = ArmorStand.summoned_plain(lf, stand_kind, 10, 123456789i64)
+    check(stand_plain.living.body.needs_sync == stand_loaded.living.body.needs_sync, String("stand needs_sync mismatch"))
+    check(stand_plain.living.body.no_physics == stand_loaded.living.body.no_physics, String("stand no_physics mismatch"))
+    check(stand_plain.living.body.y_rot == stand_loaded.living.body.y_rot, String("stand y_rot mismatch"))
+    check(stand_plain.living.body.x_rot == stand_loaded.living.body.x_rot, String("stand x_rot mismatch"))
+    check(stand_plain.living.y_head_rot == stand_loaded.living.y_head_rot, String("stand y_head_rot mismatch"))
+    check(stand_plain.living.y_head_rot_o == stand_loaded.living.y_head_rot_o, String("stand y_head_rot_o mismatch"))
+    check(stand_plain.living.y_body_rot == stand_loaded.living.y_body_rot, String("stand y_body_rot mismatch"))
+    check(stand_plain.living.y_body_rot_o == stand_loaded.living.y_body_rot_o, String("stand y_body_rot_o mismatch"))
+    check(stand_plain.living.data.dirty_entries() == stand_loaded.living.data.dirty_entries(), String("stand dirty_entries mismatch"))
+    check(tag_bytes(stand_plain.saved()) == tag_bytes(stand_loaded.saved()), String("stand saved NBT mismatch"))
+    for draw in 0..10 {
+        let a = stand_plain.living.body.random.next_long()
+        let b = stand_loaded.living.body.random.next_long()
+        check(a == b, "stand rng draw {draw} mismatch: {a} vs {b}")
+    }
+
+    // Verify EVERY mob species supported by `species_named`.
+    var checked = 0
+    for e in builtin_entries(7) {
+        let name = if e.contains(":") { e.copy() } else { "minecraft:{e}" }
+        let species = species_named(name.copy()) else continue
+        let kind_id = types.id(full(name.copy())) else continue
+        let kind = u32.wrap(kind_id)
+        let id = 100 + checked
+        let seed = 987654321i64 + i64(checked) * 7919i64
+        var tag = JavaHashMap<String, Tag>()
+        tag.insert(String("id"), Tag.Str(name.copy()))
+        var mlines = List<Entry>()
+        let (loaded_mob, _) = Mob.loaded_turned(lf, facts, kind, id, seed, tag, mut mlines) ?? panic("Mob.loaded_turned failed for {name}")
+        check(mlines.is_empty(), "unexpected log lines for {name}")
+        var lm = loaded_mob
+        var pm = Mob.summoned_plain(lf, facts, species, kind, id, seed)
+
+        check(pm.living.body.needs_sync == lm.living.body.needs_sync, "{name}: needs_sync mismatch")
+        check(pm.living.body.x == lm.living.body.x and pm.living.body.y == lm.living.body.y and pm.living.body.z == lm.living.body.z, "{name}: pos mismatch")
+        check(pm.living.body.width == lm.living.body.width and pm.living.body.height == lm.living.body.height and pm.living.body.eyes == lm.living.body.eyes, "{name}: dimensions mismatch")
+        check(pm.living.body.y_rot == lm.living.body.y_rot and pm.living.body.x_rot == lm.living.body.x_rot, "{name}: rot mismatch")
+        check(pm.living.y_rot_o == lm.living.y_rot_o and pm.living.x_rot_o == lm.living.x_rot_o, "{name}: rot_o mismatch")
+        check(pm.living.y_head_rot == lm.living.y_head_rot and pm.living.y_head_rot_o == lm.living.y_head_rot_o, "{name}: head_rot mismatch")
+        check(pm.living.y_body_rot == lm.living.y_body_rot and pm.living.y_body_rot_o == lm.living.y_body_rot_o, "{name}: body_rot mismatch")
+        check(pm.can_pick_up_loot == lm.can_pick_up_loot, "{name}: can_pick_up_loot mismatch")
+        check(pm.age == lm.age and pm.despawn_delay == lm.despawn_delay, "{name}: age/despawn mismatch")
+        check(pm.max_swell == lm.max_swell and pm.explosion_radius == lm.explosion_radius, "{name}: creeper fields mismatch")
+        check(pm.ghast_power == lm.ghast_power, "{name}: ghast_power mismatch")
+        check(pm.anger_end_time == lm.anger_end_time, "{name}: anger_end_time mismatch")
+        check(pm.inventory.len() == lm.inventory.len(), "{name}: inventory mismatch")
+        check(pm.warden_anger.highest == lm.warden_anger.highest, "{name}: warden anger mismatch")
+        check(pm.living.data.dirty_entries() == lm.living.data.dirty_entries(), "{name}: dirty_entries mismatch")
+        check(tag_bytes(pm.living.attributes.pack()) == tag_bytes(lm.living.attributes.pack()), "{name}: attributes mismatch")
+        check(tag_bytes(pm.saved()) == tag_bytes(lm.saved()), "{name}: saved NBT mismatch")
+
+        for draw in 0..10 {
+            let a = pm.living.body.random.next_long()
+            let b = lm.living.body.random.next_long()
+            check(a == b, "{name}: rng draw {draw} mismatch: {a} vs {b}")
+        }
+        // Negative control on first species: verify the parity assertions detect a real field
+        // mismatch (e.g. unreset `Body.fire = -20`) or extra RNG draw.
+        if checked == 0 {
+            var mutated = pm.copy()
+            mutated.living.body.fire = -20
+            check(tag_bytes(mutated.saved()) != tag_bytes(lm.saved()), "{name}: negative control failed to detect fire mismatch in saved NBT")
+            _ = mutated.living.body.random.next_long()
+            check(mutated.living.body.random.next_long() != lm.living.body.random.next_long(), "{name}: negative control failed to detect shifted RNG stream")
+        }
+        checked += 1
+    }
+    check(checked >= 70, "expected >= 70 mob species checked, got {checked}")
+    println("ok all_mobs_and_stand_parity ({checked} mob species + armor_stand)")
+}
+
+fn count_pumpkin_zombies(rig: mut Rig) -> i32 {
+    let a = answer(mut rig, String("execute if entity @e[type=minecraft:zombie,nbt=\{equipment:\{head:\{id:\"minecraft:carved_pumpkin\"\}\}\}]"))
+    let b = answer(mut rig, String("execute if entity @e[type=minecraft:zombie,nbt=\{equipment:\{head:\{id:\"minecraft:jack_o_lantern\"\}\}\}]"))
+    var found = 0
+    if a.contains("Test passed") {
+        found += 1
+    }
+    if b.contains("Test passed") {
+        found += 1
+    }
+    return found
+}
+
+fn test_halloween_and_summon_e2e(v: Vanilla, rsa: RsaKey) {
+    let june = Timestamp.parse_iso(String("2026-06-15T12:00:00Z"))!
+    let halloween = Timestamp.parse_iso(String("2026-10-31T12:00:00Z"))!
+    let halloween_same_min = Timestamp { unix_ms: halloween.unix_ms + 30000 }
+    let nov1 = Timestamp.parse_iso(String("2026-11-01T12:00:00Z"))!
+
+    // Non-Halloween rig: summon 40 zombies + cow + armor_stand via execute ... run summon.
+    let (made_off, _) = one_player(v, rsa, String("cal1772-off"), String("BotOff"), true)
+    var rig_off = made_off
+    rig_off.server.set_clock(june)
+    check(not rig_off.server.is_halloween(), String("expected june not halloween"))
+    rig_off.tick_n(5)
+    rig_off.drain()
+    rig_off.console(String("execute at BotOff run summon minecraft:cow ~ ~ ~"))
+    rig_off.console(String("execute at BotOff run summon minecraft:armor_stand ~ ~ ~"))
+    for i in 0..40 {
+        rig_off.console("execute at BotOff run summon minecraft:zombie ~{i % 4} ~ ~")
+    }
+    rig_off.tick_n(3)
+    rig_off.drain()
+    check(count_pumpkin_zombies(mut rig_off) == 0, String("expected 0 pumpkin zombies off Halloween"))
+
+    // Verify cache transitions on set_clock forward, same-minute, and back.
+    rig_off.server.set_clock(halloween)
+    check(rig_off.server.is_halloween(), String("expected Oct 31 to flip is_halloween to true"))
+    rig_off.server.set_clock(halloween_same_min)
+    check(rig_off.server.is_halloween(), String("expected same-minute Oct 31 to stay true"))
+    rig_off.server.set_clock(nov1)
+    check(not rig_off.server.is_halloween(), String("expected Nov 1 to flip is_halloween back to false"))
+    stopped(mut rig_off)
+
+    // Halloween rig: summon 40 zombies on Oct 31, at least one must wear a pumpkin/jack o' lantern.
+    let (made_on, _) = one_player(v, rsa, String("cal1772-on"), String("BotOn"), true)
+    var rig_on = made_on
+    rig_on.server.set_clock(halloween)
+    check(rig_on.server.is_halloween(), String("expected Oct 31 halloween"))
+    rig_on.tick_n(5)
+    rig_on.drain()
+    for i in 0..40 {
+        rig_on.console("execute at BotOn run summon minecraft:zombie ~{i % 4} ~ ~")
+    }
+    rig_on.tick_n(3)
+    rig_on.drain()
+    check(count_pumpkin_zombies(mut rig_on) >= 1, String("expected at least 1 pumpkin zombie on Halloween"))
+    stopped(mut rig_on)
+    println("ok halloween_and_summon_e2e")
+}
+
+pub fn main() {
+    test_all_mobs_and_stand_parity()
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    test_halloween_and_summon_e2e(v, rsa)
+    println("ok")
+}
