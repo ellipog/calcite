@@ -27,9 +27,10 @@ import pack.vanilla.{core, feature_known, vanilla_language as read_vanilla_langu
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.zip.{Zip}
 import server.log.{Entry}
-import std.fs.{FsError, Kind, is_file, kind, make_dir_all, open_read, read, read_link, real_path, separator}
+import std.fs.{File, FsError, Kind, is_file, kind, make_dir_all, open_read, read, read_link, real_path, separator}
 import std.path.{parent_dir}
 import std.hash.{Algorithm, Digest, sha256}
+import std.zlib.{Format, crc32, decompress_into}
 import storage.level.{DataPacks, VANILLA_FEATURES, feature_ids, feature_names}
 import storage.symlinks.{AllowList, Forbidden, WalkError, forbidden_links, listed, refusal, resolve}
 import storage.world.{exception}
@@ -229,7 +230,14 @@ pub struct Repository {
     snapshots: Map<String, SnapshotEntry> = Map<String, SnapshotEntry>()
 }
 
-/// Captured snapshot of `world/datapacks` from a single walk: exact directory tree, preloaded
+/// A ZIP archive inspected once during boot discovery: either opened with its verified
+/// `pack.mcmeta` bytes, or broken with the `Zip.open` error message captured from the same read.
+pub enum CapturedZip {
+    Opened { zip: Zip, mcmeta: List<u8>? }
+    Broken(String)
+}
+
+/// Captured snapshot of `world/datapacks` from a single walk: exact directory tree, opened
 /// ZIP archives, and SHA-256 stamp.
 pub struct WorldCapture {
     pub folder: String
@@ -237,7 +245,7 @@ pub struct WorldCapture {
     pub stamp_ok: bool
     pub stamp_hex: String
     pub entries: List<SnapshotEntry>
-    pub zips: Map<String, List<u8>>
+    pub zips: Map<String, CapturedZip>
 }
 
 /// Captured snapshot of one plugin pack from a single walk: `data/` presence, `pack.mcmeta`
@@ -356,7 +364,7 @@ fn discover_impl(vanilla: own Zip, setup: Setup, allow: mut AllowList, logs: mut
     let world_cap = if made_ok {
         capture_world_dir(folder, true)
     } else {
-        WorldCapture { folder: folder.copy(), empty: false, stamp_ok: false, stamp_hex: String(), entries: [], zips: Map<String, List<u8>>() }
+        WorldCapture { folder: folder.copy(), empty: false, stamp_ok: false, stamp_hex: String(), entries: [], zips: Map<String, CapturedZip>() }
     }
     let world_empty = world_cap.empty
     let world_stamp_hex = world_cap.stamp_hex.copy()
@@ -629,23 +637,13 @@ fn world_packs_from_capture(
                 snapshots.insert(content, entry.copy())
             }
         } else if entry.name.ends_with(".zip") {
-            let zip = match open_zip_captured(content, mut zips, mut stamp_ok) {
+            let (zip, bytes) = match open_zip_captured(content, mut zips, mut stamp_ok) {
                 ok(z) => z,
                 err(thrown) => {
                     logs.push(Entry.error("Failed to open pack {content}\n{thrown}"))
                     logs.push(Entry.warn("Missing metadata in pack {id}"))
                     continue
                 },
-            }
-            let bytes: List<u8>? = match zip.find(String("pack.mcmeta")) {
-                some(i) => match zip.read(i) {
-                    ok(b) => some(b),
-                    err(message) => {
-                        logs.push(Entry.warn("Failed to read pack {id} metadata\njava.util.zip.ZipException: {message}"))
-                        continue
-                    },
-                },
-                none => none,
             }
             if let meta = read_meta(id, bytes, mut logs) {
                 packs.push(Found { id: id.copy(), source: Source.World, meta: meta, place: Place.Zipped { path: content.copy(), archive: archives.len() }, mcmeta: bytes })
@@ -725,19 +723,19 @@ fn plugin_packs_from_capture(
     }
 }
 
-// Opens the zip at `path` strictly from bytes already captured during boot fingerprinting.
-// Never falls back to reading disk; sets `stamp_ok = false` if the captured bytes are missing.
-fn open_zip_captured(path: String, preloaded_zips: mut Map<String, List<u8>>, stamp_ok: mut bool) -> Zip ! String {
-    let whole = match preloaded_zips.remove(path) {
-        some(b) => b,
+// Takes the zip at `path` strictly from archives already opened and fingerprinted during boot
+// discovery. Never falls back to reading disk; sets `stamp_ok = false` if missing.
+fn open_zip_captured(path: String, preloaded_zips: mut Map<String, CapturedZip>, stamp_ok: mut bool) -> (Zip, List<u8>?) ! String {
+    let captured = match preloaded_zips.remove(path) {
+        some(z) => z,
         none => {
             stamp_ok = false
             fail exception(FsError.NotFound, path)
         },
     }
-    return match Zip.open(whole) {
-        ok(z) => z,
-        err(message) => fail "java.util.zip.ZipException: {message}",
+    return match captured {
+        CapturedZip.Opened { zip, mcmeta } => (zip, mcmeta),
+        CapturedZip.Broken(message) => fail "java.util.zip.ZipException: {message}",
     }
 }
 
@@ -1135,12 +1133,14 @@ pub fn try_vanilla_fingerprint(setup: Setup) -> String? {
 }
 
 /// Captures `folder` (`world/datapacks`) in a single walk, computing its SHA-256 stamp and, when
-/// `capture` is true, retaining the exact directory tree (`SnapshotEntry`) and depth-0 `.zip`
-/// archive bytes. For folder packs, hashes file contents only for files that feed `Boot`
+/// `capture` is true, retaining the exact directory tree (`SnapshotEntry`) and opened depth-0
+/// `.zip` archives. For folder packs, hashes file contents only for files that feed `Boot`
 /// (`pack.mcmeta` at pack root and `.json` under `data/`); all other regular files hash name and
-/// kind only without opening the file. ZIP packs are hashed whole.
+/// kind only without opening the file. ZIP packs are fingerprinted from their central directory
+/// (file length, central directory offset/size, every entry's name/compressed/size/CRC-32/method/
+/// offset) plus verified `pack.mcmeta` content.
 pub fn capture_world_dir(folder: String, capture: bool) -> WorldCapture {
-    var zips = Map<String, List<u8>>()
+    var zips = Map<String, CapturedZip>()
     match kind(folder) {
         ok(none) => {
             var ok_parent = true
@@ -1163,7 +1163,7 @@ pub fn capture_world_dir(folder: String, capture: bool) -> WorldCapture {
             var d = Digest.new(Algorithm.Sha256)
             let (ok_walk, entries) = stamp_names_capture(mut d, folder, names, 0, false, capture, mut zips)
             if not ok_walk {
-                return WorldCapture { folder: folder.copy(), empty: false, stamp_ok: false, stamp_hex: String(), entries: [], zips: Map<String, List<u8>>() }
+                return WorldCapture { folder: folder.copy(), empty: false, stamp_ok: false, stamp_hex: String(), entries: [], zips: Map<String, CapturedZip>() }
             }
             return WorldCapture { folder: folder.copy(), empty: false, stamp_ok: true, stamp_hex: hex(d.finish()), entries: entries, zips: zips }
         },
@@ -1200,7 +1200,7 @@ pub fn finish_full_fingerprint_capture(
     capture: bool,
 ) -> (String?, List<PluginCapture>) {
     var d = Digest.new(Algorithm.Sha256)
-    d.add_text("full-v5:")
+    d.add_text("full-v6:")
     d.add_text("{setup.datapacks.len()}:{setup.datapacks}")
     d.add_text("{setup.safe}/{setup.init}/{setup.features}/")
     for list in [setup.config.enabled.copy(), setup.config.disabled.copy()] {
@@ -1214,11 +1214,11 @@ pub fn finish_full_fingerprint_capture(
     } else {
         d.add_text(world_stamp_hex)
     }
-    var no_zips = Map<String, List<u8>>()
+    var no_zips = Map<String, CapturedZip>()
     var plugin_caps = List<PluginCapture>()
     d.add_text("{setup.plugins.len()}[")
     for p in setup.plugins {
-        d.add_text("plugin-v5 {p.plugin.len()}:{p.plugin}{p.root.len()}:{p.root}")
+        d.add_text("plugin-v6 {p.plugin.len()}:{p.plugin}{p.root.len()}:{p.root}")
         match kind(p.root) {
             ok(some(Kind.Dir)) => {
                 var names: List<String> = [String("pack.mcmeta"), String("data")]
@@ -1305,16 +1305,132 @@ fn add_file_entry(d: mut Digest, name: String, size: u64, hash: List<u8>) {
     d.add(hash)
 }
 
-// Hashes a file in 1 MiB chunks so large ZIP packs do not spike peak RSS when fingerprinting
-// without capturing (`capture == false`).
-fn hash_file_streaming(path: String) -> (u64, List<u8>)? {
-    let f = match open_read(path) {
-        ok(file) => file,
-        err(_) => return none,
+const ZIP_END: u32 = 0x06054b50
+const ZIP_END64: u32 = 0x06064b50
+const ZIP_LOCATOR64: u32 = 0x07064b50
+const ZIP_CENTRAL: u32 = 0x02014b50
+const ZIP_LOCAL: u32 = 0x04034b50
+
+struct ZipCdEntry {
+    name: String
+    compressed: u64
+    size: u64
+    crc: u32
+    method: u16
+    offset: u64
+}
+
+fn zip_le16(bytes: List<u8>, at: usize) -> u16 {
+    return u16.wrap(u32(bytes[at]) | (u32(bytes[at + 1]) << 8))
+}
+
+fn zip_le32(bytes: List<u8>, at: usize) -> u32 {
+    return u32(bytes[at]) | (u32(bytes[at + 1]) << 8) | (u32(bytes[at + 2]) << 16) | (u32(bytes[at + 3]) << 24)
+}
+
+fn zip_le64(bytes: List<u8>, at: usize) -> u64 {
+    return u64(zip_le32(bytes, at)) | (u64(zip_le32(bytes, at + 4)) << 32)
+}
+
+fn zip_text(bytes: List<u8>, at: usize, len: usize) -> String? {
+    var out = List<u8>()
+    out.reserve(len)
+    for i in 0..len {
+        out.push(bytes[at + i])
     }
+    return String.from_utf8(out)
+}
+
+fn add_zip_cd_stamp(
+    d: mut Digest,
+    name: String,
+    file_len: u64,
+    cd_offset: u64,
+    cd_size: u64,
+    entries: List<ZipCdEntry>,
+    mcmeta: List<u8>?,
+) {
+    d.add_text("z{name.len()}:{name}{file_len}:{cd_offset}:{cd_size}:{entries.len()}[")
+    for e in entries {
+        d.add_text("{e.name.len()}:{e.name}{e.compressed}:{e.size}:{e.crc}:{e.method}:{e.offset};")
+    }
+    match mcmeta {
+        some(mc) => {
+            d.add_text("]m1:{mc.len()}:")
+            d.add(sha256(mc))
+        },
+        none => d.add_text("]m0:"),
+    }
+}
+
+// Finds `(cd_offset, cd_size, count)` in `bytes` using the same EOCD / Zip64 rules as `Zip.open`.
+fn zip_cd_bounds_in_bytes(bytes: List<u8>) -> (u64, u64, u64)? {
+    let n = bytes.len()
+    if n < 22 {
+        return none
+    }
+    var at: usize = n - 22
+    var found = false
+    let lowest: usize = if n - 22 > 65535 { n - 22 - 65535 } else { 0 }
+    loop {
+        if zip_le32(bytes, at) == ZIP_END and usize(zip_le16(bytes, at + 20)) <= n - at - 22 {
+            found = true
+            break
+        }
+        if at == lowest {
+            break
+        }
+        at -= 1
+    }
+    if not found {
+        return none
+    }
+    var count = u64(zip_le16(bytes, at + 10))
+    var directory = u64(zip_le32(bytes, at + 16))
+    var directory_size = u64(zip_le32(bytes, at + 12))
+    var dir_limit = u64(at)
+    if count == 0xFFFF or directory == 0xFFFFFFFF or directory_size == 0xFFFFFFFF {
+        if at < 20 or zip_le32(bytes, at - 20) != ZIP_LOCATOR64 {
+            return none
+        }
+        let locator = at - 20
+        let end64 = zip_le64(bytes, locator + 8)
+        if locator < 56 or end64 > u64(locator - 56) {
+            return none
+        }
+        let e = usize.wrap(end64)
+        if zip_le32(bytes, e) != ZIP_END64 {
+            return none
+        }
+        let end64_size = zip_le64(bytes, e + 4)
+        if end64_size < 44 or end64_size > u64(locator - e - 12) {
+            return none
+        }
+        let count64 = zip_le64(bytes, e + 32)
+        let size64 = zip_le64(bytes, e + 40)
+        let directory64 = zip_le64(bytes, e + 48)
+        if directory64 > u64(e) or size64 > u64(e) - directory64 or count64 > size64 / 46 {
+            return none
+        }
+        count = count64
+        directory_size = size64
+        directory = directory64
+        dir_limit = u64(e)
+    }
+    if directory > dir_limit or directory_size > dir_limit - directory or count > directory_size / 46 {
+        return none
+    }
+    return some((directory, directory_size, count))
+}
+
+fn add_zip_broken_stamp(d: mut Digest, name: String, file_len: u64, hash: List<u8>) {
+    d.add_text("zerr:{name.len()}:{name}{file_len}:")
+    d.add(hash)
+}
+
+fn hash_open_file(f: File) -> (u64, List<u8>)? {
     var d = Digest.new(Algorithm.Sha256)
     var at: u64 = 0
-    var failed = false
     loop {
         match f.read_part(at, 1048576) {
             ok(chunk) => {
@@ -1324,20 +1440,289 @@ fn hash_file_streaming(path: String) -> (u64, List<u8>)? {
                 at += u64(chunk.len())
                 d.add(chunk)
             },
-            err(_) => {
-                failed = true
-                break
-            },
+            err(_) => return none,
+        }
+    }
+    return some((at, d.finish()))
+}
+
+// Reads a ZIP pack once, opens `Zip`, verifies `pack.mcmeta` CRC-32 if present, hashes its
+// central directory + file length + central directory offset/size + `pack.mcmeta`, and returns
+// the opened `CapturedZip` so discovery and `world_data_of` reuse it without re-reading disk.
+// A file ending in `.zip` that fails `Zip.open` (e.g. an empty `d.zip`) is hashed as a broken
+// archive and returned as `CapturedZip.Broken` so discovery logs the exact vanilla error.
+// A valid ZIP whose `pack.mcmeta` fails CRC-32 verification returns `none` (refusing caching).
+fn stamp_zip_captured(d: mut Digest, name: String, path: String) -> CapturedZip? {
+    let bytes = match read(path) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    let file_len = u64(bytes.len())
+    let bounds = zip_cd_bounds_in_bytes(bytes)
+    let (cd_offset, cd_size) = match bounds {
+        some((off, sz, _)) => (off, sz),
+        none => {
+            let broken_hash = sha256(bytes)
+            let msg = match Zip.open(bytes) {
+                ok(_) => String("invalid zip central directory"),
+                err(m) => m,
+            }
+            add_zip_broken_stamp(mut d, name, file_len, broken_hash)
+            return some(CapturedZip.Broken(msg))
+        },
+    }
+    let zip = match Zip.open(bytes) {
+        ok(z) => z,
+        err(_) => return none,
+    }
+    let mcmeta: List<u8>? = match zip.find(String("pack.mcmeta")) {
+        some(i) => match zip.read(i) {
+            ok(b) => some(b),
+            err(_) => return none,
+        },
+        none => none,
+    }
+    var entries = List<ZipCdEntry>()
+    let raw = zip.entries()
+    entries.reserve(raw.len())
+    for e in raw {
+        entries.push(ZipCdEntry { name: e.name.copy(), compressed: u64(e.compressed), size: u64(e.size), crc: e.crc, method: e.method, offset: u64(e.offset) })
+    }
+    add_zip_cd_stamp(mut d, name, file_len, cd_offset, cd_size, entries, mcmeta)
+    return some(CapturedZip.Opened { zip: zip, mcmeta: mcmeta })
+}
+
+// Fingerprints a ZIP pack without loading the whole archive into memory: reads only the EOCD
+// tail, central directory, and `pack.mcmeta` (verifying its CRC-32) from one open file handle.
+// Produces the exact same digest as `stamp_zip_captured`.
+fn stamp_zip_from_file(d: mut Digest, name: String, path: String) -> bool {
+    let f = match open_read(path) {
+        ok(file) => file,
+        err(_) => return false,
+    }
+    let state = stamp_zip_file_inner(f, mut d, name)
+    var ok_stamp = state == 1
+    if state == 0 {
+        if let (size, hash) = hash_open_file(f) {
+            add_zip_broken_stamp(mut d, name, size, hash)
+            ok_stamp = true
         }
     }
     match f.close() {
         ok => {},
         err(_) => {},
     }
-    if failed {
-        return none
+    return ok_stamp
+}
+
+// Returns `1` when stamped from central directory, `0` when the file is not a valid ZIP archive
+// (caller hashes it as `zerr:`), or `-1` on IO failure or corrupt `pack.mcmeta` CRC-32 (refuse
+// caching).
+fn stamp_zip_file_inner(f: File, d: mut Digest, name: String) -> i32 {
+    let meta = match f.metadata() {
+        ok(m) => m,
+        err(_) => return -1,
     }
-    return some((at, d.finish()))
+    let file_len = meta.size
+    if file_len < 22 {
+        return 0
+    }
+    let tail_len: usize = if file_len > 65557 { 65557 } else { usize.wrap(file_len) }
+    let tail_start = file_len - u64(tail_len)
+    let tail = match f.read_part(tail_start, tail_len) {
+        ok(b) => b,
+        err(_) => return -1,
+    }
+    if tail.len() != tail_len {
+        return -1
+    }
+    var pos: usize = tail_len - 22
+    var found = false
+    loop {
+        if zip_le32(tail, pos) == ZIP_END and usize(zip_le16(tail, pos + 20)) <= tail_len - pos - 22 {
+            found = true
+            break
+        }
+        if pos == 0 {
+            break
+        }
+        pos -= 1
+    }
+    if not found {
+        return 0
+    }
+    let at = tail_start + u64(pos)
+    var count = u64(zip_le16(tail, pos + 10))
+    var directory = u64(zip_le32(tail, pos + 16))
+    var directory_size = u64(zip_le32(tail, pos + 12))
+    var dir_limit = at
+    if count == 0xFFFF or directory == 0xFFFFFFFF or directory_size == 0xFFFFFFFF {
+        if pos < 20 or zip_le32(tail, pos - 20) != ZIP_LOCATOR64 {
+            return 0
+        }
+        let locator = at - 20
+        let end64 = zip_le64(tail, pos - 12)
+        if locator < 56 or end64 > locator - 56 {
+            return 0
+        }
+        let e64 = match f.read_part(end64, 56) {
+            ok(b) => b,
+            err(_) => return -1,
+        }
+        if e64.len() != 56 or zip_le32(e64, 0) != ZIP_END64 {
+            return 0
+        }
+        let end64_size = zip_le64(e64, 4)
+        if end64_size < 44 or end64_size > locator - end64 - 12 {
+            return 0
+        }
+        let count64 = zip_le64(e64, 32)
+        let size64 = zip_le64(e64, 40)
+        let directory64 = zip_le64(e64, 48)
+        if directory64 > end64 or size64 > end64 - directory64 or count64 > size64 / 46 {
+            return 0
+        }
+        count = count64
+        directory_size = size64
+        directory = directory64
+        dir_limit = end64
+    }
+    if directory > dir_limit or directory_size > dir_limit - directory or count > directory_size / 46 {
+        return 0
+    }
+    let cd_len = usize.wrap(directory_size)
+    if u64(cd_len) != directory_size {
+        return 0
+    }
+    let cd = match f.read_part(directory, cd_len) {
+        ok(b) => b,
+        err(_) => return -1,
+    }
+    if cd.len() != cd_len {
+        return -1
+    }
+    var entries = List<ZipCdEntry>()
+    let entry_count = usize.wrap(count)
+    if u64(entry_count) != count {
+        return -1
+    }
+    entries.reserve(entry_count)
+    var p: usize = 0
+    var mcmeta_entry: ZipCdEntry? = none
+    for _ in 0..entry_count {
+        if cd_len - p < 46 or zip_le32(cd, p) != ZIP_CENTRAL {
+            return -1
+        }
+        let flags = zip_le16(cd, p + 8)
+        if flags & 1 != 0 {
+            return -1
+        }
+        let method = zip_le16(cd, p + 10)
+        let crc = zip_le32(cd, p + 16)
+        let name_len = usize(zip_le16(cd, p + 28))
+        let extra_len = usize(zip_le16(cd, p + 30))
+        let comment_len = usize(zip_le16(cd, p + 32))
+        let variable = name_len + extra_len + comment_len
+        if variable > cd_len - p - 46 {
+            return -1
+        }
+        let next = p + 46 + variable
+        var compressed = u64(zip_le32(cd, p + 20))
+        var size = u64(zip_le32(cd, p + 24))
+        var header = u64(zip_le32(cd, p + 42))
+        var x = p + 46 + name_len
+        let x_end = x + extra_len
+        while x_end - x >= 4 {
+            let id = zip_le16(cd, x)
+            let len = usize(zip_le16(cd, x + 2))
+            if len > x_end - x - 4 {
+                break
+            }
+            let f_end = x + 4 + len
+            if id == 1 {
+                var field = x + 4
+                if size == 0xFFFFFFFF and f_end - field >= 8 {
+                    size = zip_le64(cd, field)
+                    field += 8
+                }
+                if compressed == 0xFFFFFFFF and f_end - field >= 8 {
+                    compressed = zip_le64(cd, field)
+                    field += 8
+                }
+                if header == 0xFFFFFFFF and f_end - field >= 8 {
+                    header = zip_le64(cd, field)
+                }
+            }
+            x = f_end
+        }
+        if header >= file_len or compressed > file_len or size > compressed * 1032 + 1024 or u64(usize.wrap(size)) != size {
+            return -1
+        }
+        let entry_name = zip_text(cd, p + 46, name_len) else return -1
+        let entry = ZipCdEntry { name: entry_name, compressed: compressed, size: size, crc: crc, method: method, offset: header }
+        if entry.name == "pack.mcmeta" {
+            mcmeta_entry = some(entry.copy())
+        }
+        entries.push(entry)
+        p = next
+    }
+    var mcmeta: List<u8>? = none
+    if let mc = mcmeta_entry {
+        if mc.offset > file_len or file_len - mc.offset < 30 {
+            return -1
+        }
+        let loc = match f.read_part(mc.offset, 30) {
+            ok(b) => b,
+            err(_) => return -1,
+        }
+        if loc.len() != 30 or zip_le32(loc, 0) != ZIP_LOCAL {
+            return -1
+        }
+        let variable = u64(zip_le16(loc, 26)) + u64(zip_le16(loc, 28))
+        if variable > file_len - mc.offset - 30 {
+            return -1
+        }
+        let start = mc.offset + 30 + variable
+        if mc.compressed > file_len - start {
+            return -1
+        }
+        let comp_len = usize.wrap(mc.compressed)
+        if u64(comp_len) != mc.compressed {
+            return -1
+        }
+        let raw = match f.read_part(start, comp_len) {
+            ok(b) => b,
+            err(_) => return -1,
+        }
+        if raw.len() != comp_len {
+            return -1
+        }
+        var out = List<u8>()
+        if mc.method == 0 {
+            if mc.compressed != mc.size {
+                return -1
+            }
+            out = raw
+        } else if mc.method == 8 {
+            let uncomp_len = usize.wrap(mc.size)
+            out.reserve(uncomp_len)
+            let ended = match decompress_into(raw, 0, raw.len(), Format.Raw, uncomp_len, mut out) {
+                ok(b) => b,
+                err(_) => return -1,
+            }
+            if not ended or out.len() != uncomp_len {
+                return -1
+            }
+        } else {
+            return -1
+        }
+        if crc32(out) != mc.crc {
+            return -1
+        }
+        mcmeta = some(out)
+    }
+    add_zip_cd_stamp(mut d, name, file_len, directory, directory_size, entries, mcmeta)
+    return 1
 }
 
 // Adds the folder `dir`'s entries to `d` and returns their captured `SnapshotEntry` list when
@@ -1349,7 +1734,7 @@ fn stamp_capture(
     depth: usize,
     in_data: bool,
     capture: bool,
-    preloaded_zips: mut Map<String, List<u8>>,
+    preloaded_zips: mut Map<String, CapturedZip>,
 ) -> (bool, List<SnapshotEntry>) {
     if depth > DEEPEST {
         return (false, [])
@@ -1368,7 +1753,7 @@ fn stamp_names_capture(
     depth: usize,
     in_data: bool,
     capture: bool,
-    preloaded_zips: mut Map<String, List<u8>>,
+    preloaded_zips: mut Map<String, CapturedZip>,
 ) -> (bool, List<SnapshotEntry>) {
     d.add_text("{names.len()}[")
     var entries = List<SnapshotEntry>()
@@ -1379,16 +1764,13 @@ fn stamp_names_capture(
                 if depth == 0 {
                     if name.ends_with(".zip") {
                         if capture {
-                            let bytes = match read(path) {
-                                ok(b) => b,
-                                err(_) => return (false, []),
-                            }
-                            add_file_entry(mut d, name, u64(bytes.len()), sha256(bytes))
-                            preloaded_zips.insert(path.copy(), bytes)
+                            let captured = stamp_zip_captured(mut d, name, path) else return (false, [])
+                            preloaded_zips.insert(path.copy(), captured)
                             entries.push(SnapshotEntry { name: name.copy(), path: path, is_dir: false })
                         } else {
-                            let (size, hash) = hash_file_streaming(path) else return (false, [])
-                            add_file_entry(mut d, name, size, hash)
+                            if not stamp_zip_from_file(mut d, name, path) {
+                                return (false, [])
+                            }
                         }
                     } else {
                         d.add_text("n{name.len()}:{name}")

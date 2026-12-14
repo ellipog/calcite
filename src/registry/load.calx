@@ -28,7 +28,7 @@ import registry.providers.{enchantment_provider, trial_spawner_config}
 import registry.trades.{trade_set, villager_trade}
 import registry.registries.{Registries, builtin_registries, synced_names, world_names}
 import registry.registry.{Registry}
-import registry.tags.{load_tags}
+import registry.tags.{load_tags, load_tags_checked}
 import registry.validation.{check_loot}
 import registry.variants.{variant_full}
 import resources.identifier.{Identifier}
@@ -60,10 +60,20 @@ impl Order for Problem {
 /// problem stops the server, which is logged in `logs` with the rest. `lang` is the language an
 /// SNBT syntax error's message is given in, or `none` for its key.
 pub fn load_registries(resources: Resources, lang: own Language?, logs: mut List<Entry>) -> Registries? {
-    return load_with_plugins(resources, lang, mut logs, none)
+    var ignored = true
+    return load_inner(resources, lang, mut logs, none, mut ignored)
 }
 
-pub fn load_with_plugins(resources: Resources, lang: own Language?, logs: mut List<Entry>, custom: Shared<PluginRegistries>?) -> Registries? {
+pub fn load_with_plugins(resources: mut Resources, lang: own Language?, logs: mut List<Entry>, custom: Shared<PluginRegistries>?) -> Registries? {
+    var read_ok = true
+    let got = load_inner(resources, lang, mut logs, custom, mut read_ok)
+    if not read_ok {
+        resources.snapshot_ok = false
+    }
+    return got
+}
+
+fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, custom: Shared<PluginRegistries>?, read_ok: mut bool) -> Registries? {
     var made = List<Registry>()
     var files = List<List<Resource>>()
     for name in synced_names() {
@@ -92,7 +102,7 @@ pub fn load_with_plugins(resources: Resources, lang: own Language?, logs: mut Li
         }
     }
     for i in 0..registries.builtin.len() {
-        match load_tags(resources, mut registries.builtin[i], mut logs) {
+        match load_tags_checked(resources, mut registries.builtin[i], mut logs, mut read_ok) {
             ok(_) => {},
             err(_) => return none,
         }
@@ -105,7 +115,7 @@ pub fn load_with_plugins(resources: Resources, lang: own Language?, logs: mut Li
     var refs = Refs.new()
     var fulls = List<List<List<u8>>>()
     var codecs = resource_codecs(registries, lang)
-    let contents = read_contents(mut codecs, registries, files, resources, mut refs, mut problems, mut fulls)
+    let contents = read_contents(mut codecs, registries, files, resources, mut refs, mut problems, mut fulls, mut read_ok)
     // What `promotePartial` logged as the entries were read: a biome's carvers, features or
     // spawners that didn't read, at ERROR with its codec's prefix (CAL-1101).
     for line in refs.logged {
@@ -127,14 +137,14 @@ pub fn load_with_plugins(resources: Resources, lang: own Language?, logs: mut Li
                 }
             }
         }
-        match load_tags(resources, mut r, mut logs) {
+        match load_tags_checked(resources, mut r, mut logs, mut read_ok) {
             ok(u) => unbound.push(u),
             err(_) => return none,
         }
         registries.synced[i] = r
     }
     for w in 0..registries.world.len() {
-        match load_tags(resources, mut registries.world[w], mut logs) {
+        match load_tags_checked(resources, mut registries.world[w], mut logs, mut read_ok) {
             ok(u) => unbound.push(u),
             err(_) => return none,
         }
@@ -165,11 +175,11 @@ pub fn load_with_plugins(resources: Resources, lang: own Language?, logs: mut Li
     // others are frozen, as nothing names them, each registry, entry and tag one names must be
     // there as it's read (CAL-160, CAL-217).
     codecs.frozen = true
-    let trades = match read_trades(mut codecs, registries, resources, mut problems, mut logs) {
+    let trades = match read_trades(mut codecs, registries, resources, mut problems, mut logs, mut read_ok) {
         ok(t) => t,
         err(_) => return none,
     }
-    match check_structure_types(registries, resources, mut problems) {
+    match check_structure_types(registries, resources, mut problems, mut read_ok) {
         ok => {},
         err(_) => return none,
     }
@@ -191,7 +201,7 @@ pub fn load_with_plugins(resources: Resources, lang: own Language?, logs: mut Li
         return none
     }
     // Then the reloadable registries, with the others frozen and their tags bound.
-    let read = match read_reloadables(mut codecs, registries, resources, mut problems, mut logs) {
+    let read = match read_reloadables(mut codecs, registries, resources, mut problems, mut logs, mut read_ok) {
         ok(r) => r,
         err(_) => return none,
     }
@@ -212,7 +222,7 @@ pub fn load_with_plugins(resources: Resources, lang: own Language?, logs: mut Li
     }
     // And what the structures spawn (CAL-309).
     let cats = cats_spawn_in(registries)
-    match read_structure_spawns(resources, cats, mut logs) {
+    match read_structure_spawns(resources, cats, mut logs, mut read_ok) {
         ok(r) => registries.reloadable.push(r),
         err(_) => return none,
     }
@@ -278,7 +288,8 @@ pub fn reload_registries(resources: Resources, old: Registries, lang: own Langua
     var codecs = resource_codecs(registries, lang)
     codecs.frozen = true
     var problems = List<Problem>()
-    let read = match read_reloadables(mut codecs, registries, resources, mut problems, mut logs) {
+    var ignored_read_ok = true
+    let read = match read_reloadables(mut codecs, registries, resources, mut problems, mut logs, mut ignored_read_ok) {
         ok(r) => r,
         err(_) => return none,
     }
@@ -355,7 +366,7 @@ fn world_registries(resources: Resources, logs: mut List<Entry>) -> List<Registr
 // it's read. They're read together, in `RegistryDataLoader.RELOADABLE_REGISTRIES`' order, so an
 // entry of one can name one of another, which is checked once they're all read, as each is
 // frozen (CAL-153), the advancements among them (CAL-164); what's wrong goes in `problems`.
-fn read_reloadables(codecs: mut Codecs, registries: Registries, resources: Resources, problems: mut List<Problem>, logs: mut List<Entry>) -> List<Registry> ! String {
+fn read_reloadables(codecs: mut Codecs, registries: Registries, resources: Resources, problems: mut List<Problem>, logs: mut List<Entry>, read_ok: mut bool) -> List<Registry> ! String {
     let names: List<String> = [String("loot_table"), String("predicate"), String("context_float_provider"), String("context_int_provider"), String("item_modifier"), String("slot_source"), String("advancement"), String("recipe")]
     for n in names {
         codecs.reloading.push("minecraft:{n}")
@@ -365,12 +376,12 @@ fn read_reloadables(codecs: mut Codecs, registries: Registries, resources: Resou
     var read = List<Registry>()
     var unbound = List<List<Identifier>>()
     for k in 0..names.len() {
-        var r = try read_reloadable(codecs, names[k], codecs_of[k], registries, resources, mut refs, mut problems, mut logs)
+        var r = try read_reloadable(codecs, names[k], codecs_of[k], registries, resources, mut refs, mut problems, mut logs, mut read_ok)
         // Each loads its tags once its entries are in, `TagLoader.loadTagsForRegistry` with
         // `ElementLookup.fromGetters`, which makes a placeholder for an entry a tag needs that
         // never came, as a synchronized registry's are made (CAL-497).
         r.synced = true
-        unbound.push(try load_tags(resources, mut r, mut logs))
+        unbound.push(try load_tags_checked(resources, mut r, mut logs, mut read_ok))
         r.synced = false
         read.push(r)
     }
@@ -387,21 +398,21 @@ fn read_reloadables(codecs: mut Codecs, registries: Registries, resources: Resou
 // file's identifier, as the world registry of its name has them; each trade set's trades listed
 // by ID, a tag of them its entries in its order, so they're known without the world registries'
 // tags, which the boot cache doesn't keep.
-fn read_trades(codecs: mut Codecs, registries: Registries, resources: Resources, problems: mut List<Problem>, logs: mut List<Entry>) -> List<Registry> ! String {
+fn read_trades(codecs: mut Codecs, registries: Registries, resources: Resources, problems: mut List<Problem>, logs: mut List<Entry>, read_ok: mut bool) -> List<Registry> ! String {
     var refs = Refs.new()
     let trade = villager_trade(mut codecs)
     let set = trade_set(mut codecs)
     let provider = enchantment_provider(mut codecs)
-    let trades = try read_reloadable(codecs, String("villager_trade"), trade, registries, resources, mut refs, mut problems, mut logs)
-    var sets = try read_reloadable(codecs, String("trade_set"), set, registries, resources, mut refs, mut problems, mut logs)
+    let trades = try read_reloadable(codecs, String("villager_trade"), trade, registries, resources, mut refs, mut problems, mut logs, mut read_ok)
+    var sets = try read_reloadable(codecs, String("trade_set"), set, registries, resources, mut refs, mut problems, mut logs, mut read_ok)
     if let w = registries.find_world(String("minecraft:villager_trade")) {
         for k in 0..sets.contents.len() {
             sets.contents[k] = listed_trades(sets.contents[k], registries.world[w])
         }
     }
-    let providers = try read_reloadable(codecs, String("enchantment_provider"), provider, registries, resources, mut refs, mut problems, mut logs)
+    let providers = try read_reloadable(codecs, String("enchantment_provider"), provider, registries, resources, mut refs, mut problems, mut logs, mut read_ok)
     let trial = trial_spawner_config(mut codecs)
-    let configs = try read_reloadable(codecs, String("trial_spawner"), trial, registries, resources, mut refs, mut problems, mut logs)
+    let configs = try read_reloadable(codecs, String("trial_spawner"), trial, registries, resources, mut refs, mut problems, mut logs, mut read_ok)
     return [trades, sets, providers, configs]
 }
 
@@ -411,14 +422,20 @@ fn read_trades(codecs: mut Codecs, registries: Registries, resources: Resources,
 // worldgen reads the rest of each structure as it starts and says what's wrong with that; a file
 // that isn't a JSON map is left to it too. The files were listed, and what that logged logged,
 // with the world registries.
-fn check_structure_types(registries: Registries, resources: Resources, problems: mut List<Problem>) ! String {
+fn check_structure_types(registries: Registries, resources: Resources, problems: mut List<Problem>, read_ok: mut bool) ! String {
     let types = registries.find_builtin(String("worldgen/structure_type")) else return
     let name = String("worldgen/structure")
     let id = Identifier { namespace: "minecraft", path: name.copy() }
     let prefix_len = name.len() + 1
     var ignored = List<Entry>()
     for f in try resources.list(name.copy(), String(".json"), mut ignored) {
-        let ok(bytes) = resources.read_shared(f) else continue
+        let bytes = match resources.read_shared(f) {
+            ok(b) => b,
+            err(_) => {
+                read_ok = false
+                continue
+            },
+        }
         let ok(json) = parse_resource_json(bytes.value) else continue
         let Json.Object(members) = json else continue
         let why = match get(members, String("type")) {
@@ -453,13 +470,19 @@ fn check_structure_types(registries: Registries, resources: Resources, problems:
 // `{piece, spawns}` by its serialized name, `piece` whether it holds by pieces, `spawns` its
 // mobs as the codec writes them. Worldgen reads the structures and says what's wrong with them;
 // one that doesn't read here isn't in it.
-fn read_structure_spawns(resources: Resources, cats: List<String>, logs: mut List<Entry>) -> Registry ! String {
+fn read_structure_spawns(resources: Resources, cats: List<String>, logs: mut List<Entry>, read_ok: mut bool) -> Registry ! String {
     var r = Registry.new(Identifier { namespace: "calcite", path: "structure_spawns" }, false)
     let name = String("worldgen/structure")
     let prefix_len = name.len() + 1
     for f in try resources.list(name, String(".json"), mut logs) {
         let entry = Identifier { namespace: f.id.namespace.copy(), path: f.id.path[prefix_len..f.id.path.len() - 5] }
-        let ok(bytes) = resources.read_shared(f) else continue
+        let bytes = match resources.read_shared(f) {
+            ok(b) => b,
+            err(_) => {
+                read_ok = false
+                continue
+            },
+        }
         let ok(json) = parse_resource_json(bytes.value) else continue
         let tag = spawns_tag(json, cats.contains(entry.to_string())) else continue
         var out = List<u8>()
@@ -579,13 +602,13 @@ fn listed_trades(bytes: List<u8>, trades: Registry) -> List<u8> {
 // of their files' identifiers, as `RegistryDataLoader.load` registers them, the entries of the
 // reloadable registries they name in `refs`. An entry that can't be read is a problem, and isn't
 // there.
-fn read_reloadable(codecs: Codecs, name: String, codec: usize, registries: Registries, resources: Resources, refs: mut Refs, problems: mut List<Problem>, logs: mut List<Entry>) -> Registry ! String {
+fn read_reloadable(codecs: Codecs, name: String, codec: usize, registries: Registries, resources: Resources, refs: mut Refs, problems: mut List<Problem>, logs: mut List<Entry>, read_ok: mut bool) -> Registry ! String {
     let id = Identifier { namespace: "minecraft", path: name.copy() }
     var r = Registry.new(id.copy(), false)
     let prefix_len = name.len() + 1
     for f in try resources.list(name, String(".json"), mut logs) {
         let entry = Identifier { namespace: f.id.namespace.copy(), path: f.id.path[prefix_len..f.id.path.len() - 5] }
-        match read_entry(codecs, codec, resources, f, registries, mut refs) {
+        match read_entry(codecs, codec, resources, f, registries, mut refs, mut read_ok) {
             ok(bytes) => {
                 r.add(entry, some(f.pack))
                 r.contents.push(bytes)
@@ -627,7 +650,7 @@ fn freeze(r: Registry, at: usize, unbound: List<Identifier>, refs: Refs, problem
 // Where the server reads a registry's entries in full (`full_codec`), each entry's full contents
 // go in `fulls`, by registry and then entry, each read again with that codec, which can't fail
 // where the network codec read it; the other registries have none.
-fn read_contents(codecs: mut Codecs, registries: Registries, files: List<List<Resource>>, resources: Resources, refs: mut Refs, problems: mut List<Problem>, fulls: mut List<List<List<u8>>>) -> List<List<List<u8>?>> {
+fn read_contents(codecs: mut Codecs, registries: Registries, files: List<List<Resource>>, resources: Resources, refs: mut Refs, problems: mut List<Problem>, fulls: mut List<List<List<u8>>>, read_ok: mut bool) -> List<List<List<u8>?>> {
     var out = List<List<List<u8>?>>()
     for i in 0..registries.synced.len() {
         var mine = List<List<u8>?>()
@@ -637,7 +660,7 @@ fn read_contents(codecs: mut Codecs, registries: Registries, files: List<List<Re
         let full_with = full_codec(codecs, registries.synced[i].name.path) ?? variant_full(codecs, registries.synced[i].name.path)
         for k in 0..files[i].len() {
             let logged_before = refs.logged.len()
-            match read_entry(codecs, codec, resources, files[i][k], registries, mut refs, true) {
+            match read_entry(codecs, codec, resources, files[i][k], registries, mut refs, mut read_ok, true) {
                 ok(bytes) => {
                     mine.push(some(bytes))
                     // Only entries with ordered maps need a separate server copy when the
@@ -650,7 +673,7 @@ fn read_contents(codecs: mut Codecs, registries: Registries, files: List<List<Re
                         // What `promotePartial` logged once, as vanilla reads the entry with its
                         // full codec alone: the full read's (CAL-1101).
                         refs.logged.truncate(logged_before)
-                        full.push(match read_entry(codecs, f, resources, files[i][k], registries, mut refs) {
+                        full.push(match read_entry(codecs, f, resources, files[i][k], registries, mut refs, mut read_ok) {
                             ok(b) => b,
                             err(_) => List<u8>(),
                         })
@@ -691,10 +714,13 @@ fn parse_resource_json(bytes: List<u8>) -> Json ! Unread {
 // `Resource` opens, then with `codec`, in NBT as `NbtIo.writeAnyTag` writes it. Or the exception
 // that stopped it, as the cause of the one vanilla's `loadFromResource` throws: `getOrThrow`'s of
 // an error, or one a codec threw, Gson's message as its `JsonSyntaxException` gives it.
-fn read_entry(codecs: Codecs, codec: usize, resources: Resources, file: Resource, registries: Registries, refs: mut Refs, syncing: bool = false) -> List<u8> ! String {
+fn read_entry(codecs: Codecs, codec: usize, resources: Resources, file: Resource, registries: Registries, refs: mut Refs, read_ok: mut bool, syncing: bool = false) -> List<u8> ! String {
     let bytes = match resources.read_shared(file) {
         ok(b) => b,
-        err(e) => fail "java.io.IOException: {e}",
+        err(e) => {
+            read_ok = false
+            fail "java.io.IOException: {e}"
+        },
     }
     let json = match parse_resource_json(bytes.value) {
         ok(j) => j,
