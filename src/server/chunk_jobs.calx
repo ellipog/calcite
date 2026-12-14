@@ -3744,6 +3744,10 @@ struct GenState {
     // since: the IO thread's notes of what it wrote come whether it has work or not (D260).
     busy_at: u64 = 0
     settled: bool = false
+    // Whether its scheduler started again as it settled, and nothing's come since that its own
+    // jobs and looks didn't bring: started again, it makes again what the chunks the server holds
+    // decorated need, so settling again would only start it again to make the same (CAL-1751).
+    idle_renewed: bool = false
     // `--stage-times`: the file, the nanoseconds the workers have spent on each kind of job, by
     // `write_stages`'s order, when they were last written, and whether they've changed since (D287).
     stage_file: String? = none
@@ -3920,6 +3924,14 @@ impl GenOut {
         }
         if work {
             s.busy()
+        }
+        // What its jobs and looks bring back isn't asked of it (CAL-1751).
+        let asked = match m {
+            GenIn.Written(_, _) | GenIn.Time(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
+            _ => true,
+        }
+        if asked {
+            s.idle_renewed = false
         }
         match m {
             GenIn.Make(given) => {
@@ -5131,11 +5143,6 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     return fresh
 }
 
-// The generator's thread has had nothing come in for a while, so nothing is waiting to be made:
-// what the scheduler keeps of the chunks around those it made goes, and is made again, the same,
-// if it's needed, and the templates' service lets go of what it loaded (D220, D228). What the
-// busy while freed goes back to the system: what's free now, and the next time what's been freed
-// since, as the workers let go of their copies (CLX-114, D226).
 fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Sender<TemplateAsk>?, to_inbox: own Sender<GenIn>) {
     s.record_terrain = s.record_looks and setup.terrain_hook != none
     match setup_data(setup, mut s.lines) {
@@ -5197,14 +5204,23 @@ fn ensure_gen_workers(s: mut GenState, want: usize) {
     s.workers_spawned = spawned
 }
 
+// The generator's thread has had nothing come in for a while, so nothing is waiting to be made:
+// what the scheduler keeps of the chunks around those it made goes, and is made again, the same,
+// if it's needed, and the templates' service lets go of what it loaded (D220, D228). What the
+// busy while freed goes back to the system: what's free now, and the next time what's been freed
+// since, as the workers let go of their copies (CLX-114, D226). Once it's started again so,
+// it isn't again till something's asked of it: the new one makes again the starts and biomes
+// about the chunks the server holds decorated, and starting again from those would make them
+// again, every few seconds, for as long as the server holds them (CAL-1751).
 fn settle(s: mut GenState, out: mut GenOut) {
     if not s.asked.is_empty() or s.spawn != none or s.spawn_wanted or not s.protos.is_empty() or not s.protos_now.is_empty() {
         return
     }
     if let g = s.sched.take() {
-        if g.holds_any() and g.chunk_jobs_out() == 0 {
+        if g.holds_any() and g.chunk_jobs_out() == 0 and not s.idle_renewed {
             s.sched = some(renewed(mut s, g, mut out))
             forget(mut s)
+            s.idle_renewed = true
         } else {
             s.sched = some(g)
         }

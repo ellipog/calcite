@@ -1,0 +1,132 @@
+/// A generator asked for nothing goes quiet, though the server holds a chunk decorated and no
+/// further, as it holds those at its view's edge, and tells it the time each tick (CAL-1751): it
+/// settles and starts its scheduler again, which makes again the starts and biomes about that
+/// chunk, and then waits, where it started again every few seconds and made them again each time.
+module test.cal_1751
+
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded}
+import server.play.{block_states}
+import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.chunk.{ChunkFormat}
+import world.difficulty.{Moon}
+import world.modes.{Difficulty}
+import world.pos.{ChunkPos}
+import worldgen.generator.{GenSetup, GenTime}
+
+// How long the stage times must go unchanged, and the longest the test waits for the chunks and
+// then for that, in nanoseconds. The generator settles 2 s after its last job, and its workers
+// write their stage times each second while they work, so a generator that starts again each time
+// it settles changes them at least every 3 s or so.
+const QUIET: u64 = 6000000000
+const MOST: u64 = 90000000000
+
+fn stages(path: String) -> String {
+    if not is_file(path.copy()) {
+        return String()
+    }
+    return match read_text(path) {
+        ok(text) => text ?? String(),
+        err(_) => String(),
+    }
+}
+
+// A tick's wait, and the time the level tells the generator each tick.
+fn tick(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, ticks: mut i64) {
+    net.poll(50, mut events)
+    ticks += 1
+    jobs.set_gen_time(GenTime { base: Difficulty.Normal, total: ticks, moon: Moon.of(1.0f32), game_time: ticks })
+}
+
+pub fn main() {
+    let vanilla = load_vanilla()!
+    let regs = vanilla.registries
+    let table = block_states(regs)!
+    let blocks = regs.builtin[regs.find_builtin("block")!].copy()
+    let setup = GenSetup {
+        settings: "minecraft:overworld", seed: 1751, structures: true,
+        data: some(Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.jar")!))),
+        uncarvable: blocks.tag_values("uncarvable"), blocks: blocks, table: table.copy(),
+        fluids: regs.builtin[regs.find_builtin("fluid")!].copy(),
+        biomes: regs.synced[regs.find("worldgen/biome")!].copy(),
+    }
+    let ctx = ChunkContext { format: ChunkFormat.new(regs)!, table: table, min_section: -4, sections: 24, sky_light: true }
+    let root = temp_dir()!
+    let dir = join(root.copy(), "world")
+    make_dir_all(dir.copy())!
+    let stage_file = join(dir.copy(), "stages.txt")
+    let net = Net.new()!
+    var jobs = ChunkJobs.new(join(dir.copy(), "region"), ctx, some(setup), net.waker()!, 2, false)
+    jobs.set_stage_times(stage_file.copy())
+    // One chunk finished, and the one beside it decorated and no further.
+    jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
+    jobs.init_only(ChunkPos { x: 1, z: 0 }, INIT_WANT)
+    jobs.ask_chunk(ChunkPos { x: 1, z: 0 })
+    var events = List<Event>()
+    var ticks: i64 = 0
+    let start = unsafe { Instant.now() }
+    // Each is handed back once made, and the one decorated again as decorations beside it change it.
+    var finished = false
+    var decorated = false
+    while not finished or not decorated {
+        assert(unsafe { Instant.now() }.nanos_since(start) < MOST, "the chunks weren't made")
+        tick(mut jobs, net, mut events, mut ticks)
+        var pending = jobs.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Chunk(pos, _, _, _, loaded) => {
+                    let Loaded.Saved(saved) = loaded else panic("no chunk at {pos.x}, {pos.z}")
+                    assert(saved.init_only == (pos.x == 1), "chunk {pos.x}, {pos.z}: init_only {saved.init_only}")
+                    if pos.x == 1 {
+                        decorated = true
+                    } else {
+                        finished = true
+                    }
+                },
+                Done.Logged(e) => panic("generation failed: {e}"),
+                _ => {},
+            }
+        }
+    }
+    // Asked for nothing more, its stage times go unchanged for a while.
+    let made = unsafe { Instant.now() }
+    var last = stages(stage_file.copy())
+    var changes = 0
+    var since = made
+    loop {
+        let now = unsafe { Instant.now() }
+        if now.nanos_since(since) >= QUIET {
+            break
+        }
+        assert(now.nanos_since(made) < MOST, "the generator kept working with nothing asked: its stage times changed {changes} times, last to {last.trim()}")
+        tick(mut jobs, net, mut events, mut ticks)
+        _ = jobs.take_done()
+        let seen = stages(stage_file.copy())
+        if seen != last {
+            last = seen
+            changes += 1
+            since = unsafe { Instant.now() }
+        }
+    }
+    jobs.close()
+    var closed = false
+    while not closed {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 2 * MOST + 30000000000, "the generator didn't close")
+        net.poll(250, mut events)
+        var pending = jobs.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Drained => jobs.close_io(),
+                Done.Closed(_) => closed = true,
+                _ => {},
+            }
+        }
+    }
+    remove_dir_all(root)!
+    println("ok")
+}
