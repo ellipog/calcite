@@ -32,7 +32,7 @@ import server.config.{CalciteConfig}
 import server.console.{ConsoleInput, is_stop}
 import server.crash.{system_details}
 import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, needs_configuring, socket_local_ip, split_gate_listen, switch_listener}
-import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_made_executable, log_restart_listening_again, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent, updater_handoff_forwarding}
+import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_made_executable, log_restart_listening_again, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_prewarm_spawn_failed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_spawn_eacces, log_restart_spawn_enoent, log_restart_spawn_enoexec, log_restart_spawn_eperm, log_restart_spawn_error, log_restart_spawn_etxtbsy, log_restart_spawn_failed, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent, updater_handoff_forwarding}
 import server.proxy.{Offer, split_offers}
 import server.start_pulse.{StartPulse}
 import server.log.{Entry, Level, Log, Look}
@@ -45,7 +45,7 @@ import std.c.{CLibrary}
 import std.env.{os, started_as}
 import std.fs.{absolute, is_file, metadata, read, read_text, remove_file, set_mode}
 import std.net.{Conn, Event, Net, close_socket}
-import std.process.{Child, Command, current_exe, exit, which}
+import std.process.{Child, Command, ProcessError, current_exe, exit, which}
 import std.signal.{Signal, raise, take}
 import std.signal.{hold as hold_signals}
 import std.thread
@@ -438,6 +438,35 @@ pub fn give_execute_bit(program: String) -> bool {
     return match set_mode(program, mode | 0o100) {
         ok => true,
         err(_) => false,
+    }
+}
+
+// The system's error code the runtime kept for the last spawn that failed on this thread, which
+// `ProcessError.Denied` doesn't carry (CLX-691).
+extern "C" fn cx_proc_error_code() -> i32
+
+/// The system's error code for the spawn that just failed on this thread, read before anything
+/// else starts a program (CAL-2003).
+pub fn spawn_error_code() -> i32 {
+    return unsafe { cx_proc_error_code() }
+}
+
+/// Why a program couldn't be started, from the spawn's error `e` and the system's error `code`:
+/// where the system wouldn't run it, the error's name and what the operator can do, so EACCES,
+/// ENOEXEC and EPERM read apart (CAL-2003). Their numbers are the same on Linux and macOS. A
+/// restart has seen the file there, so ENOENT is what it needs to run, a script's interpreter or
+/// a build's loader.
+pub fn spawn_why(loc: Locale, e: ProcessError, code: i32) -> String {
+    return match e {
+        ProcessError.Denied(_) | ProcessError.Os(_) | ProcessError.NotFound(_) | ProcessError.Unreachable(_) => match code {
+            1 => log_restart_spawn_eperm(loc),
+            2 => log_restart_spawn_enoent(loc),
+            8 => log_restart_spawn_enoexec(loc),
+            13 => log_restart_spawn_eacces(loc),
+            26 => log_restart_spawn_etxtbsy(loc),
+            _ => log_restart_spawn_error(loc, code),
+        },
+        _ => "{e}",
     }
 }
 
@@ -945,8 +974,9 @@ impl Restarter {
     // Starts `program` for a hot restart before the server freezes, `--prewarm`, handed what it's
     // handed then: the listener, each in-world player's socket, the holder's channel and the control
     // channel; this server ticks on till it says it's warm, pre-flushing dirty chunks meanwhile
-    // (CAL-909, CAL-1553). Whether it started.
-    fn begin_prewarm(mut self, program: own String, config: own CalciteConfig, save_ms: i64, theirs_once: own List<String>, net: Net, network: mut Network) -> bool {
+    // (CAL-909, CAL-1553). Whether it started; where it couldn't be, the console's told why
+    // (CAL-2003).
+    fn begin_prewarm(mut self, program: own String, config: own CalciteConfig, save_ms: i64, theirs_once: own List<String>, net: Net, network: mut Network, out: mut Log) -> bool {
         let listener = net.listen_socket(self.port) ?? -1
         let control_net = match Net.new() {
             ok(n) => n,
@@ -1002,12 +1032,15 @@ impl Restarter {
         }
         let child = match command.spawn() {
             ok(c) => c,
-            err(_) => {
+            err(e) => {
+                let code = spawn_error_code()
                 close_socket(theirs)
                 if made_holder and holder_child >= 0 {
                     close_socket(holder_child)
                 }
                 control.free()
+                let loc = out.locale()
+                say(mut out, Level.Warn, log_restart_prewarm_spawn_failed(loc, program.copy(), spawn_why(loc, e, code)))
                 return false
             },
         }
@@ -1158,7 +1191,7 @@ impl Restarter {
         // on, and the server freezes once it says it's warm, `restart_prewarmed`; by transfer, or
         // with the check's handoff no build reads, the restart runs at once.
         if not transfer and not bad_format and not self.holder_gone {
-            if self.begin_prewarm(program.copy(), config.copy(), save_ms, theirs_once.copy(), net, mut network) {
+            if self.begin_prewarm(program.copy(), config.copy(), save_ms, theirs_once.copy(), net, mut network, mut out) {
                 return
             }
         }
@@ -1302,12 +1335,14 @@ impl Restarter {
         let child = match command.spawn() {
             ok(c) => c,
             err(e) => {
+                let code = spawn_error_code()
                 close_socket(theirs)
                 if made_holder and holder_child >= 0 {
                     close_socket(holder_child)
                 }
                 control.free()
-                self.failed(net, mut network, none, config.restart_messages, "{program} couldn't be started: {e}", mut out)
+                let loc = out.locale()
+                self.failed(net, mut network, none, config.restart_messages, log_restart_spawn_failed(loc, program.copy(), spawn_why(loc, e, code)), mut out)
                 return
             },
         }
