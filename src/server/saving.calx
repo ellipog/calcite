@@ -35,6 +35,7 @@ import std.time.{Timestamp}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
 import server.chunk_jobs.{ChunkContext, ChunkGate, Whole, journal_bytes_cached}
+import server.entity_io.{EntityGate}
 import storage.chunk.{SaveCache}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
@@ -94,7 +95,7 @@ impl SaverFlush {
 enum Ask {
     Live(Save, u64)
     Open(JournalSetup)
-    Snapshot(u64, List<Save>, List<Save>)
+    Snapshot(u64, u64, List<Save>, List<Save>)
     Base
     Clean
     // Nothing to save: `true` sent back once what came before is written, the journal's batch
@@ -107,6 +108,8 @@ enum Ask {
     Prune(u64)
     // A level's chunk IO thread, told after each batch how far the journal is on the disk.
     Gate(ChunkGate)
+    // A level's entity IO thread, told after each atomic batch how far the journal is on the disk.
+    EntityGate(EntityGate)
     // What's handed over from here to `Release` is one group, `Saving.hold`: the saver waits for
     // all of it before it writes (CAL-909). Neither is counted among the saves handed over.
     Hold
@@ -131,6 +134,9 @@ struct Saver {
     // they were last told its batches are on the disk up to (CAL-1040).
     gates: List<ChunkGate> = List<ChunkGate>()
     told: u64 = 0
+    // The levels' entity IO threads, gated behind atomic rescue-journal batch sequence (CAL-1761).
+    entity_gates: List<EntityGate> = List<EntityGate>()
+    told_entity: u64 = 0
     // The server's locale, for the lines the saver writes itself, as the journal's setup gives it.
     locale: Locale = Locale.En
     // Whether a save to a file the journal holds logged a failure since it opened: the journal
@@ -180,6 +186,7 @@ impl Saver {
         var entries = List<(String, u64, List<u8>)>()
         var held = Deque<(Ask, bool)>()
         var tick: u64 = 0
+        var entity_seq: u64 = 0
         while let ask = asks.pop_first() {
             match ask {
                 Ask.Live(save, t) => {
@@ -193,14 +200,17 @@ impl Saver {
                     }
                     held.push_last((Ask.Live(save, t), journaled))
                 },
-                Ask.Snapshot(t, saves, live) => {
+                Ask.Snapshot(t, seq, saves, live) => {
                     for s in saves {
                         if let e = self.entry(s, t) {
                             entries.push(e)
                         }
                     }
                     tick = t
-                    held.push_last((Ask.Snapshot(t, [], []), false))
+                    if seq > entity_seq {
+                        entity_seq = seq
+                    }
+                    held.push_last((Ask.Snapshot(t, seq, [], []), false))
                     // Process the attached files as ordinary saves, in order, before
                     // any later request (including a crash-keeper barrier).
                     var files = live
@@ -209,9 +219,10 @@ impl Saver {
                     }
                 },
                 Ask.Open(setup) => {
-                    self.flush(tick, entries, held)
+                    self.flush(tick, entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
+                    entity_seq = 0
                     var lines = List<Entry>()
                     self.rescue = setup.folder.copy()
                     self.locale = setup.locale
@@ -220,13 +231,16 @@ impl Saver {
                     // anew, as the clean before it let every one go (CAL-1054).
                     self.gates = List<ChunkGate>()
                     self.told = 0
+                    self.entity_gates = List<EntityGate>()
+                    self.told_entity = 0
                     self.journal = some(Journal.open(setup, self.world.copy(), mut lines))
                     self.reply(lines)
                 },
                 Ask.Base => {
-                    self.flush(tick, entries, held)
+                    self.flush(tick, entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
+                    entity_seq = 0
                     var lines = List<Entry>()
                     if not self.failed {
                         if let j = self.journal.take() {
@@ -238,9 +252,10 @@ impl Saver {
                     self.reply(lines)
                 },
                 Ask.Barrier(to) => {
-                    self.flush(tick, entries, held)
+                    self.flush(tick, entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
+                    entity_seq = 0
                     var reply = to
                     reply.send(true)
                 },
@@ -248,14 +263,19 @@ impl Saver {
                     self.gates.push(g)
                     self.reply([])
                 },
+                Ask.EntityGate(g) => {
+                    self.entity_gates.push(g)
+                    self.reply([])
+                },
                 Ask.Context(key, context) => {
                     self.contexts.insert(key, context)
                     self.reply([])
                 },
                 Ask.Prune(t) => {
-                    self.flush(tick, entries, held)
+                    self.flush(tick, entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
+                    entity_seq = 0
                     var lines = List<Entry>()
                     if let j = self.journal.take() {
                         var journal = j
@@ -266,9 +286,10 @@ impl Saver {
                 },
                 Ask.Hold | Ask.Release => {},
                 Ask.Clean => {
-                    self.flush(tick, entries, held)
+                    self.flush(tick, entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
+                    entity_seq = 0
                     if not self.failed {
                         if let j = self.journal.take() {
                             var journal = j
@@ -281,12 +302,14 @@ impl Saver {
                     // before it, beside the one a hot restart's new process writes (CAL-1054).
                     self.journal = none
                     self.tell_gates(u64.wrap(-1i64))
+                    self.tell_entity_gates(u64.wrap(-1i64))
                     self.reply([])
                 },
             }
         }
-        self.flush(tick, entries, held)
+        self.flush(tick, entity_seq, entries, held)
         self.tell_gates(tick)
+        self.tell_entity_gates(entity_seq)
     }
 
     // Tells each level's chunk IO thread the journal's batches are on the disk up to `tick`, once
@@ -301,13 +324,23 @@ impl Saver {
         }
     }
 
+    fn tell_entity_gates(mut self, seq: u64) {
+        if seq <= self.told_entity {
+            return
+        }
+        self.told_entity = seq
+        for i in 0..self.entity_gates.len() {
+            self.entity_gates[i].durable(seq)
+        }
+    }
+
     // The batch written to the journal, synced, then each save held for it written to its file.
     // The files are written side by side, each on a lane of its own, as each is written
     // crash-safely, by itself, and what's saved twice to one file stays in the order it was
     // handed over; what each logged goes back in that order (CAL-909). Once the files are written
     // and every writer thread has joined, the levels' chunk IO threads are told how far the
     // journal is on disk, so chunk syncs never race with writer threads or outrun a failed save.
-    fn flush(mut self, tick: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool)>) {
+    fn flush(mut self, tick: u64, entity_seq: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool)>) {
         var journal_lines = List<Entry>()
         let entry_count = entries.len()
         if not entries.is_empty() {
@@ -337,6 +370,7 @@ impl Saver {
         write_all(self.players, self.world, self.locale, saves, mut logged)
         if entry_count > 0 {
             self.tell_gates(tick)
+            self.tell_entity_gates(entity_seq)
         }
         for i in 0..journaled.len() {
             var lines = List<Entry>()
@@ -699,12 +733,12 @@ impl Saving {
 
     /// One indivisible request: journal `saves` and `live` together, then write only
     /// `live` to the world's files, with a reply for the snapshot and each file.
-    pub fn snapshot(mut self, tick: u64, saves: own List<Save>, live: own List<Save> = []) {
+    pub fn snapshot(mut self, tick: u64, saves: own List<Save>, live: own List<Save> = [], batch_seq: u64 = 0) {
         if not self.journaling {
             return
         }
         self.pending += 1 + live.len()
-        self.to.send(Ask.Snapshot(tick, saves, live))
+        self.to.send(Ask.Snapshot(tick, batch_seq, saves, live))
     }
 
     /// How the chunks of the region folder `key` are saved, for the journal's records of them
@@ -724,6 +758,16 @@ impl Saving {
             return
         }
         self.to.send(Ask.Gate(g))
+        self.pending += 1
+    }
+
+    /// A level's entity IO thread, to be told after each atomic batch how far the journal is on
+    /// disk, so entity unloads cannot overtake an in-progress staging recovery point (CAL-1761).
+    pub fn entity_gate(mut self, g: own EntityGate) {
+        if not self.journaling {
+            return
+        }
+        self.to.send(Ask.EntityGate(g))
         self.pending += 1
     }
 

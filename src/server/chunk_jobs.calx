@@ -1421,6 +1421,7 @@ struct IoState {
     // The flushes waiting for the chunks being encoded (CAL-909), each with whether it syncs the
     // files after (CAL-1130).
     flushes: List<(Sender<bool>, bool)> = List<(Sender<bool>, bool)>()
+    write_failed: bool = false
     // The chunks never written while the server runs, `Ask.Hold` (CAL-1046).
     kept: Set<i64> = Set<i64>()
     // With the rescue journal: whether writes wait for it, the game time its batches are on the
@@ -1608,6 +1609,9 @@ impl Task for IoThread {
                     let key = chunk_key(pos.x, pos.z)
                     // One older than a save of the chunk written already isn't written over it.
                     let encode_failed = bytes == none
+                    if encode_failed {
+                        s.write_failed = true
+                    }
                     if (s.written.get(key) ?? 0) < n {
                         if let b = bytes {
                             s.write(pos, some(b))
@@ -1934,8 +1938,11 @@ impl IoState {
     // disk, `RegionFileStorage.flush`, logging vanilla's warning where that fails (CAL-1130), then
     // tells each flush waiting that it's done (CAL-909).
     fn flushed(mut self) {
+        var good = not self.write_failed
         if not self.writes.is_empty() {
-            self.write_out()
+            if not self.write_out() {
+                good = false
+            }
         }
         var syncs = false
         for (_, sync) in self.flushes {
@@ -1945,14 +1952,16 @@ impl IoState {
         }
         if syncs {
             if let e = self.storage.sync() {
+                good = false
                 var lines = List<Entry>()
                 on([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], io_thread(), mut lines)
                 self.gen.send(GenIn.Written(List<i64>(), List<i64>(), lines))
             }
         }
+        self.write_failed = false
         while let (to, _) = self.flushes.pop() {
             var reply = to
-            reply.send(true)
+            reply.send(good)
         }
     }
 
@@ -1979,7 +1988,7 @@ impl IoState {
     // closing writes them all, `write_out`.
     fn write_ready(mut self) {
         if not self.gated {
-            self.write_out()
+            _ = self.write_out()
             return
         }
         var go = List<(ChunkPos, List<u8>?)>()
@@ -1998,14 +2007,14 @@ impl IoState {
             return
         }
         self.writes = go
-        self.write_out()
+        _ = self.write_out()
         for (pos, _) in wait {
             self.pending.insert(chunk_key(pos.x, pos.z))
         }
         self.writes = wait
     }
 
-    fn write_out(mut self) {
+    fn write_out(mut self) -> bool {
         // What's parked and not being saved again is on the disk after this (CAL-114).
         for (pos, _) in self.writes {
             let key = chunk_key(pos.x, pos.z)
@@ -2016,8 +2025,12 @@ impl IoState {
         for (pos, _) in self.writes {
             _ = self.need.remove(chunk_key(pos.x, pos.z))
         }
-        write_out(mut self.storage, mut self.writes, mut self.gen, self.report)
+        let good = write_out(mut self.storage, mut self.writes, mut self.gen, self.report)
+        if not good {
+            self.write_failed = true
+        }
         self.pending.clear()
+        return good
     }
 
     // What's saved of the chunk at `pos`'s starts, read here for the server's thread or a worker's
@@ -2027,7 +2040,7 @@ impl IoState {
     // logs `Failed to bulk scan chunk` here and `Failed to read chunk` on the thread that asked.
     fn scan_starts(mut self, pos: ChunkPos) -> Scanned {
         if self.pending.contains(chunk_key(pos.x, pos.z)) {
-            self.write_out()
+            _ = self.write_out()
         }
         var logged = List<Entry>()
         var out = Scanned {}
@@ -2252,7 +2265,7 @@ impl IoState {
     // encoded come back to wait with the rest, so their reads are still held for them.
     fn seal(mut self, to: own Sender<bool>) {
         if not self.writes.is_empty() {
-            self.write_out()
+            _ = self.write_out()
         }
         var logged = List<Entry>()
         if let e = self.storage.drain() {
@@ -2307,7 +2320,7 @@ impl IoState {
     // Writes what's held, closes the files and says so.
     fn close(mut self) {
         if not self.writes.is_empty() {
-            self.write_out()
+            _ = self.write_out()
         }
         var logged = List<Entry>()
         if let e = self.storage.drain() {
@@ -2325,7 +2338,8 @@ impl IoState {
 // Writes the chunks waiting, then tells the generator's thread which are on the disk and which
 // failed: not those whose write failed, when each logs vanilla's `IOWorker` line, and they're
 // kept to hand back. Anvil's write fails every chunk of it at once, as a region file's write does.
-fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gen: mut Sender<GenIn>, report: IoReport?) {
+// Returns `true` when every write succeeded.
+fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gen: mut Sender<GenIn>, report: IoReport?) -> bool {
     var logged = List<Entry>()
     var keys = List<i64>()
     let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
@@ -2347,10 +2361,12 @@ fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, 
             keys.push(key)
         }
     }
+    let good = failed.is_empty()
     writes.clear()
     var lines = List<Entry>()
     on(logged, io_thread(), mut lines)
     gen.send(GenIn.Written(keys, failed, lines))
+    return good
 }
 
 // A chunk worker: it makes each chunk the IO thread read, sends it back, and wakes the poll; one
@@ -6164,6 +6180,17 @@ impl ChunkJobs {
         return some(reply)
     }
 
+    /// Asks the IO thread to write and fsync every chunk it was handed, replying with whether all
+    /// writes and syncs succeeded.
+    pub fn sync_probe(mut self) -> Receiver<bool>? {
+        if self.storage != none {
+            return none
+        }
+        let reply = Receiver<bool>()
+        self.to_asks.send(Ask.Sync(reply.sender()))
+        return some(reply)
+    }
+
     /// What the chunks are saved with, for the rescue journal (CAL-1040).
     pub fn saved_with(self) -> ChunkContext {
         return self.context.copy()
@@ -6286,7 +6313,8 @@ pub fn check_partial_batch_park_read(region_dir: String, context: ChunkContext, 
     s.parking.insert(key_a, true)
     s.parking.insert(key_b, true)
     var writes: List<(ChunkPos, List<u8>?)> = [(pos_a, some(bytes_a)), (pos_b, some(bytes_b))]
-    write_out(mut storage, mut writes, mut to_gen, none)
+    let wrote_ok = write_out(mut storage, mut writes, mut to_gen, none)
+    assert(not wrote_ok, "write_out should report failure when storage write fails")
     let msg = gen_rx.next() else panic("write_out did not send GenIn.Written")
     out.take_in(mut s, msg)
     assert(not s.idle_renewed and not s.settled, "failed parking write did not rearm idle settlement")

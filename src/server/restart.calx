@@ -149,7 +149,10 @@ struct Prewarm {
     state: Warming = Warming.Waiting
     preflush: Preflush = Preflush.Done
     preflush_dims: List<(usize, List<i64>)> = List<(usize, List<i64>)>()
-    preflush_probes: List<Receiver<bool>> = List<Receiver<bool>>()
+    preflush_probes: List<(usize, Receiver<bool>)> = List<(usize, Receiver<bool>)>()
+    preflush_ok: Set<usize> = Set<usize>()
+    preflush_failed: Set<usize> = Set<usize>()
+    preflush_barrier: List<Receiver<bool>> = List<Receiver<bool>>()
     preflush_started: Instant
     preflush_initial: usize = 0
     preflush_passes: usize = 0
@@ -264,6 +267,27 @@ fn drain_probes(probes: mut List<Receiver<bool>>) -> bool {
     return probes.is_empty()
 }
 
+fn drain_dim_probes(probes: mut List<(usize, Receiver<bool>)>, good: mut Set<usize>, failed: mut Set<usize>) -> bool {
+    var still = List<(usize, Receiver<bool>)>()
+    while let (dim, probe) = probes.pop() {
+        var r = probe
+        match r.next() {
+            none => still.push((dim, r)),
+            some(true) => {
+                if not failed.contains(dim) {
+                    good.insert(dim)
+                }
+            },
+            some(false) => {
+                good.remove(dim)
+                failed.insert(dim)
+            },
+        }
+    }
+    probes = still
+    return probes.is_empty()
+}
+
 // Advances asynchronous dirty-chunk pre-flushing during prewarm without blocking ticks (CAL-1553).
 fn step_preflush(pw: mut Prewarm, network: mut Network) {
     if pw.preflush == Preflush.Done {
@@ -273,6 +297,9 @@ fn step_preflush(pw: mut Prewarm, network: mut Network) {
     if spent >= PREFLUSH_MS {
         pw.preflush_dims.clear()
         pw.preflush_probes.clear()
+        pw.preflush_ok.clear()
+        pw.preflush_failed.clear()
+        pw.preflush_barrier.clear()
         network.preflush_clear()
         pw.preflush = Preflush.Done
         return
@@ -286,10 +313,12 @@ fn step_preflush(pw: mut Prewarm, network: mut Network) {
     }
     if pw.preflush == Preflush.Lighting {
         if network.preflush_lighting_done() {
+            pw.preflush_ok.clear()
+            pw.preflush_failed.clear()
             pw.preflush_probes = network.preflush_io_probes()
             if pw.preflush_probes.is_empty() {
-                if let barrier = network.preflush_mark_journal_saved() {
-                    pw.preflush_probes.push(barrier)
+                if let barrier = network.preflush_mark_journal_saved(pw.preflush_ok) {
+                    pw.preflush_barrier.push(barrier)
                     pw.preflush = Preflush.Settling
                 } else {
                     pw.preflush = Preflush.Done
@@ -300,8 +329,8 @@ fn step_preflush(pw: mut Prewarm, network: mut Network) {
         }
     }
     if pw.preflush == Preflush.Flushing {
-        if drain_probes(mut pw.preflush_probes) {
-            if pw.preflush_passes == 0 {
+        if drain_dim_probes(mut pw.preflush_probes, mut pw.preflush_ok, mut pw.preflush_failed) {
+            if pw.preflush_passes == 0 and pw.preflush_failed.is_empty() {
                 let delta = network.preflush_dirty_keys()
                 let delta_count = count_dirty(delta)
                 if delta_count >= 64usize and delta_count * 2 < pw.preflush_initial {
@@ -316,8 +345,8 @@ fn step_preflush(pw: mut Prewarm, network: mut Network) {
                     return
                 }
             }
-            if let barrier = network.preflush_mark_journal_saved() {
-                pw.preflush_probes.push(barrier)
+            if let barrier = network.preflush_mark_journal_saved(pw.preflush_ok) {
+                pw.preflush_barrier.push(barrier)
                 pw.preflush = Preflush.Settling
             } else {
                 pw.preflush = Preflush.Done
@@ -325,7 +354,7 @@ fn step_preflush(pw: mut Prewarm, network: mut Network) {
         }
     }
     if pw.preflush == Preflush.Settling {
-        if drain_probes(mut pw.preflush_probes) {
+        if drain_probes(mut pw.preflush_barrier) {
             pw.preflush = Preflush.Done
         }
     }
@@ -594,7 +623,7 @@ impl Restarter {
     /// Lets go of a new process warming for a restart, as the server stops before it's warm.
     pub fn cancel_prewarm(mut self) {
         if let pw = self.prewarm.take() {
-            let Prewarm { program: _, config: _, save_ms: _, theirs_once: _, started: _, listener: _, holder_mine: _, players: _, files: _, control: control, child: child, state: _, preflush: _, preflush_dims: _, preflush_probes: _, preflush_started: _, preflush_initial: _, preflush_passes: _, preflushed_chunks: _, child_has_update: _ } = pw
+            let Prewarm { program: _, config: _, save_ms: _, theirs_once: _, started: _, listener: _, holder_mine: _, players: _, files: _, control: control, child: child, state: _, preflush: _, preflush_dims: _, preflush_probes: _, preflush_ok: _, preflush_failed: _, preflush_barrier: _, preflush_started: _, preflush_initial: _, preflush_passes: _, preflushed_chunks: _, child_has_update: _ } = pw
             let_go(control, child)
         }
     }
@@ -947,7 +976,7 @@ impl Restarter {
     /// restart fails, and the server runs on.
     pub fn restart_prewarmed(mut self, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, updater: mut Updater?, auto_update_when: String, out: mut Log) {
         let pw = self.prewarm.take() else return
-        let Prewarm { program: program, config: config, save_ms: save_ms, theirs_once: theirs_once, started: _, listener: listener, holder_mine: holder_mine, players: players, files: files, control: control, child: child, state: state, preflush: _, preflush_dims: _, preflush_probes: _, preflush_started: _, preflush_initial: _, preflush_passes: _, preflushed_chunks: preflushed_chunks, child_has_update: child_has_update } = pw
+        let Prewarm { program: program, config: config, save_ms: save_ms, theirs_once: theirs_once, started: _, listener: listener, holder_mine: holder_mine, players: players, files: files, control: control, child: child, state: state, preflush: _, preflush_dims: _, preflush_probes: _, preflush_ok: _, preflush_failed: _, preflush_barrier: _, preflush_started: _, preflush_initial: _, preflush_passes: _, preflushed_chunks: preflushed_chunks, child_has_update: child_has_update } = pw
         self.last_child_had_update = child_has_update
         if state == Warming.Late {
             let_go(control, child)
