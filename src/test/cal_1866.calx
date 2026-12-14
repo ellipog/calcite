@@ -481,9 +481,9 @@ fn check_s1_preskip_side_effects(v: Vanilla, lf: LivingFacts, mf: MobFacts) {
         es.end_tick()
     }
 
-    // 2. Tamed wolf with owner_found == none while its non-player living owner is in `Entities`
-    //    + cow with stale `others` & `teleport_boxes`: must NOT pre-skip, must refresh
-    //    `owner_found`, and must clear `others` and `teleport_boxes`.
+    // 2. Tamed wolf with owner_found == none while its non-player living owner is in `Entities`,
+    //    a cow with ONLY stale `others`, and a separate cow with ONLY stale `teleport_boxes`:
+    //    none may pre-skip; must refresh `owner_found`, clear `others`, and clear `teleport_boxes`.
     {
         var es = Entities.new()
         es.set_check_entities(true)
@@ -492,18 +492,21 @@ fn check_s1_preskip_side_effects(v: Vanilla, lf: LivingFacts, mf: MobFacts) {
         var wolf = Mob.made(lf, mf, WOLF, 0u32, 301, 3001i64, 5.5, 64.0, 5.5)
         wolf.wolf_born_tame(owner_uuid, 14)
         wolf.owner_found = none
-        var dirty_cow = Mob.made(lf, mf, COW, 0u32, 302, 3002i64, 8.5, 64.0, 8.5)
-        dirty_cow.living.body.others.push(Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 })
-        dirty_cow.living.teleport_boxes.push(Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 })
+        var dirty_others_cow = Mob.made(lf, mf, COW, 0u32, 302, 3002i64, 8.5, 64.0, 8.5)
+        dirty_others_cow.living.body.others.push(Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 })
+        var dirty_tp_cow = Mob.made(lf, mf, COW, 0u32, 303, 3003i64, 9.5, 64.0, 9.5)
+        dirty_tp_cow.living.teleport_boxes.push(Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 })
         let dummy = Mob.made(lf, mf, COW, 0u32, 399, 3999i64, 1005.5, 64.0, 5.5)
         es.add_mob(owner_mob)
         es.add_mob(wolf)
-        es.add_mob(dirty_cow)
+        es.add_mob(dirty_others_cow)
+        es.add_mob(dirty_tp_cow)
         es.add_mob(dummy)
         var homes = Map<i32, usize>()
         homes.insert(305, 0)
         homes.insert(301, 0)
         homes.insert(302, 0)
+        homes.insert(303, 0)
         homes.insert(399, 1)
         es.migrate(homes, 2)
         es.begin_tick()
@@ -516,10 +519,12 @@ fn check_s1_preskip_side_effects(v: Vanilla, lf: LivingFacts, mf: MobFacts) {
         let w_after = es.lend_mob(301) ?? panic("missing 301")
         check(w_after.owner_found != none, String("S1 pre-skip skipped prepare_mob owner_found refresh"))
         es.give_back_mob(w_after)
-        let c_after = es.lend_mob(302) ?? panic("missing 302")
-        check(c_after.living.body.others.is_empty(), String("S1 pre-skip skipped clearing living.body.others"))
-        check(c_after.living.teleport_boxes.is_empty(), String("S1 pre-skip skipped clearing living.teleport_boxes"))
-        es.give_back_mob(c_after)
+        let c_others = es.lend_mob(302) ?? panic("missing 302")
+        check(c_others.living.body.others.is_empty(), String("S1 pre-skip skipped clearing living.body.others"))
+        es.give_back_mob(c_others)
+        let c_tp = es.lend_mob(303) ?? panic("missing 303")
+        check(c_tp.living.teleport_boxes.is_empty(), String("S1 pre-skip skipped clearing living.teleport_boxes"))
+        es.give_back_mob(c_tp)
     }
 }
 
@@ -609,6 +614,41 @@ fn check_lazy_cut_operations(lf: LivingFacts, mf: MobFacts) {
     check(es.place(101) == some((50.5, 96.0, 50.5)), String("post-tick 101 live position lost"))
     check(not es.contains(102), String("post-tick removed 102 still present"))
     check(es.contains(199), String("post-tick spawned 199 missing"))
+
+    // Tick 2 (with check_entities enabled): begin_tick asserts no frozen slots leaked from tick 1,
+    // and remote reads must observe tick 1's written state rather than tick 1's stale snapshot.
+    es.begin_tick()
+    es.begin_owner(2)
+    es.read_cut(2)
+    let p101_t2 = es.place(101) ?? panic("tick 2 remote missing 101")
+    check(p101_t2 == (50.5, 96.0, 50.5), String("tick 2 remote saw stale tick-1 frozen snapshot for 101"))
+    let p199_t2 = es.place(199) ?? panic("tick 2 remote missing tick-1 spawned 199")
+    check(p199_t2 == (2.5, 64.0, 2.5), String("tick 2 remote saw wrong position for 199"))
+    es.close_cut()
+    es.end_owner()
+    es.end_tick()
+
+    // Also verify cross-tick frozen-slot clearing with check_entities disabled (production path).
+    {
+        var prod = build_split_store(lf, mf)
+        prod.set_check_entities(false)
+        prod.begin_tick()
+        prod.begin_owner(1)
+        var m = prod.lend_mob(101) ?? panic("missing 101")
+        m.living.snap_to(77.5, 70.0, 88.5, 0.0f32, 0.0f32)
+        prod.give_back_mob(m)
+        prod.end_owner()
+        prod.end_tick()
+
+        prod.begin_tick()
+        prod.begin_owner(2)
+        prod.read_cut(2)
+        let got = prod.place(101) ?? panic("prod tick 2 remote missing 101")
+        check(got == (77.5, 70.0, 88.5), String("prod tick 2 remote saw stale tick-1 snapshot for 101"))
+        prod.close_cut()
+        prod.end_owner()
+        prod.end_tick()
+    }
 }
 
 // Negative control 1 (single-barrier): skip the row barrier for ONE entity (101) once.
