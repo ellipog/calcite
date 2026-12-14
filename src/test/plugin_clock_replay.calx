@@ -2,12 +2,13 @@
 /// calls over their budget, calls skipped because it was spent, a permission provider with no
 /// time left to be asked, the fault window, and WASM calls the clock stopped, native and WASM,
 /// on a machine of any speed. A recording with no plugin keeps no such record, and one made
-/// before there was one replays as it did.
+/// before there was one replays its calls on its own clock, as it did.
 module test.plugin_clock_replay
 
 import java.uuid.{Uuid as PlayerId}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_TASK, HANDLE_PLAYER, HANDLE_WORLD, Location, SCOPE_REGION, Uuid}
 import plugin.bundle.{native_ext}
+import plugin.capabilities.{MOST_TICK_BUDGET_MS}
 import plugin.clocks.{Decision, encode}
 import plugin.host.{PermissionSubject}
 import plugin.isolation.{Budget, CLOCK_FUEL, CLOCK_NONE, Clocked, FaultKind}
@@ -18,11 +19,11 @@ import plugin.service_host.{Snapshot}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
 import protocol.wire.{Reader, Writer}
-import server.i18n.{Locale}
+import server.i18n.{Locale, plugin_fault_fuel}
 import server.link.{Link}
 import server.network.{Network}
 import std.env.{variable}
-import std.fs.{copy_dir_all, current_dir, is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.fs.{copy_dir_all, current_dir, is_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
@@ -150,9 +151,11 @@ pub fn vote(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 "#
 
 // A permission provider whose votes and tasks never end: only fuel or the clock can stop them.
+// It asks the host each time round, which takes far longer than the fuel it burns, so a
+// millisecond's deadline stops it long before a millisecond's fuel would.
 const SPINNER: str = #"
 import calcite.abi
-import calcite.{CALL_KIND_PROVIDER, CALL_KIND_TASK, LOG_LEVEL_INFO, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS}
+import calcite.{CALL_KIND_PROVIDER, CALL_KIND_TASK, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS}
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
@@ -161,10 +164,11 @@ fn load(ctx: u64) -> i32 {
 }
 
 fn forever(ctx: u64) -> i32 {
+    var tick = 0i64
     var n = 0u64
     while n < u64.MAX {
         n += 1
-        if n % 50000000 == 0 { _ = abi.log(ctx, LOG_LEVEL_INFO, "spun {n}") }
+        _ = abi.server_tick(ctx, mut tick)
     }
     return -1
 }
@@ -437,8 +441,9 @@ fn tight_and_easy(v: Vanilla, run: String, fixtures: String, wasm: String?) -> S
     return easy
 }
 
-// A recording made before the clock's record was kept, the easy one without it, replays on the
-// replay's own clock, as it did then; and a server with no plugins keeps no such record.
+// A recording made before the clock's record was kept, the easy one without it, replays its
+// calls on the replay's own clock, as it did then, its faults counted at the recorded tick time
+// as every replay's are; and a server with no plugins keeps no such record.
 fn old_logs(v: Vanilla, run: String, fixtures: String, wasm: String?, easy: Scene) {
     let (_, old) = records(easy.log.copy(), PLUGIN_CLOCKS)
     let again = replayed(v, run.copy(), fixtures.copy(), "old", wasm, Plan { tick_ms: 5000 }, old)
@@ -475,6 +480,9 @@ fn forced_gates(run: String, fixtures: String, wasm: String?) {
     }
     var host = scene_host(run, fixtures, String("pair"), "gates", wasm, 5000, 1000, 60, true)
     host.begin_services(1, 50, Snapshot { players: [(subject.player, PlayerId.new(0, 7), 0)] })
+    // No plugin's ever granted more on the tick, so a log that says one was is damaged.
+    let over: List<Decision> = [Decision.Call(Clocked { ms: MOST_TICK_BUDGET_MS + 1, fault: CLOCK_NONE })]
+    assert(not host.replay_clocks(encode(over)), "a call given {MOST_TICK_BUDGET_MS + 1} ms read")
     let tape: List<Decision> = [Decision.Gate(false), Decision.Gate(false), Decision.Gate(true), Decision.Call(Clocked { ms: 5000, fault: CLOCK_NONE })]
     assert(host.replay_clocks(encode(tape)), "the gates' tape doesn't read")
     assert(host.command_answer(subject.copy(), String("clocks.second"), true) == none, "polling, a gate the recording's clock closed")
@@ -492,25 +500,32 @@ fn spin_host(run: String, fixtures: String, name: str, wasm: String, tape: List<
 }
 
 // A WASM call a replay forces runs with no deadline, so its fuel alone must stop it, on each
-// path a call takes: a task the recording's clock stopped ends at the fuel it had burned, though
-// that's far more than a millisecond's; one it let run ends at its budget's fuel; and a vote
-// inside another plugin's call does too. None hangs, though none would ever end by itself.
+// path a call takes: a task the recording's clock stopped ends at the fuel it had burned; one it
+// let run ends at its budget's fuel; and a vote inside another plugin's call does too. Each would
+// run past its 1 ms deadline long before its fuel ran out, as its report would say, and none would
+// ever end by itself. Nor does one hang that a damaged log gives more fuel than its budget's.
 fn forced_wasm_calls_end_by_fuel(run: String, fixtures: String, wasm: String) {
-    let far = Clocked { ms: 1, fault: CLOCK_FUEL, fuel: 3000000000 }
+    // All the fuel a 1 ms call has, so all a recording's clock can have let it burn.
+    let far = Clocked { ms: 1, fault: CLOCK_FUEL, fuel: 2000000 }
     var stopped_task = spin_host(run.copy(), fixtures.copy(), "spin-stopped", wasm.copy(), [Decision.Call(far)])
     let spinner = stopped_task.find("spinner")!
     let out = stopped_task.call(spinner, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
     let f = out.fault else panic("the stopped task ended without a fault")
-    // 3 billion fuel takes over 100 ms here, where the recorded 1 ms deadline would have stopped
-    // it within a few.
-    assert(f.kind == FaultKind.OutOfFuel and f.micros > 20000, "the stopped task: {f.kind.name()} after {f.micros} us")
+    assert(f.kind == FaultKind.OutOfFuel and by_fuel(f.report), "the stopped task: {f.kind.name()} after {f.micros} us, {f.report}")
     assert(stopped_task.clocks_unmatched() == (0u64, 0usize), "the stopped task's tape")
+
+    // 3 billion fuel would take over a thousand times as long.
+    var damaged = spin_host(run.copy(), fixtures.copy(), "spin-damaged", wasm.copy(), [Decision.Call(Clocked { ms: 1, fault: CLOCK_FUEL, fuel: 3000000000 })])
+    let wound = damaged.find("spinner")!
+    let capped = damaged.call(wound, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+    let c = capped.fault else panic("the damaged log's task ended without a fault")
+    assert(by_fuel(c.report) and c.micros < f.micros * 20, "given more fuel than its budget's: {c.kind.name()} after {c.micros} us, {f.micros} us with its budget's")
 
     var let_run = spin_host(run.copy(), fixtures.copy(), "spin-ran", wasm.copy(), [Decision.Call(Clocked { ms: 1, fault: CLOCK_NONE })])
     let spun = let_run.find("spinner")!
     let ran = let_run.call(spun, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
     let g = ran.fault else panic("the task the clock let run ended without a fault")
-    assert(g.kind == FaultKind.OutOfFuel, "the task the clock let run: {g.kind.name()}")
+    assert(g.kind == FaultKind.OutOfFuel and by_fuel(g.report), "the task the clock let run: {g.kind.name()} after {g.micros} us, {g.report}")
 
     let player = AbiHandle.make(HANDLE_PLAYER, 7, 1).raw
     var voting = spin_host(run, fixtures, "spin-vote", wasm, [Decision.Call(Clocked { ms: 5000, fault: CLOCK_NONE }), Decision.Gate(true), Decision.Call(far)])
@@ -519,10 +534,19 @@ fn forced_wasm_calls_end_by_fuel(run: String, fixtures: String, wasm: String) {
     assert(asked.fault == none and asked.status == some(0), "the prober: {asked.status}")
     var voted = List<String>()
     for n in voting.take_notices() {
-        if let Notice.Faulted(v) = n { voted.push("{v.plugin} {v.handler} {v.kind.name()} {v.micros > 20000}") }
+        if let Notice.Faulted(v) = n { voted.push("{v.plugin} {v.handler} {v.kind.name()} {by_fuel(v.report)}") }
     }
     assert(voted == [String("spinner permissions.check out_of_fuel true")], "the vote: {voted}")
     assert(voting.clocks_unmatched() == (0u64, 0usize), "the vote's tape")
+}
+
+// Whether a WASM call's fault report says its 1 ms budget's fuel stopped it, not its deadline.
+fn by_fuel(report: String?) -> bool {
+    let path = report else return false
+    return match read_text(path) {
+        ok(some(text)) => text.contains(plugin_fault_fuel(Locale.En, 1)),
+        _ => false,
+    }
 }
 
 // The Wasmtime library, none where there's none here to use outside CI.
