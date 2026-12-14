@@ -96,7 +96,7 @@ valid_version() {
 # The Minecraft version a release is for, from its nightly.json, or nothing.
 release_version() {
     local v
-    v=$(curl -fsSL --retry 3 --max-time 30 "$REPO/releases/download/$1/nightly.json" |
+    v=$(curl -fsL --retry 3 --max-time 30 "$REPO/releases/download/$1/nightly.json" |
         jq -r '.minecraft | select(type == "string")' 2> /dev/null || true)
     if valid_version "$v"; then printf '%s\n' "$v"; fi
 }
@@ -109,16 +109,20 @@ newest_in_feed() {
 }
 
 # Each Minecraft version Calcite has builds for, as "<version> <tag of its newest build>", one a
-# line, newest version first: from the release list on calcitemc.com, else from GitHub, where the
-# newest nightly's nightly.json names main's version and each maintenance branch's builds are
-# the release nightly-<version>.
+# line: from the release list on calcitemc.com, else from the release feed on GitHub. There the
+# newest nightly's nightly.json names main's version, and a maintenance branch's builds are
+# <version>-YYYY-MM-DD (with .N for a later one that day) or, for older ones, nightly-<version>.
+# The feed lists the newest first, so the first tag for a version is its newest build.
 version_lines() {
     local lines v t
+    # A list that doesn't parse as a whole counts as no list.
     lines=$(curl -fsSL --retry 3 --max-time 30 "$RELEASES" |
-        jq -r '.lines[]? | select((.version | type) == "string" and (.tag | type) == "string") | "\(.version) \(.tag)"' 2> /dev/null || true)
+        jq -r '.lines | arrays | .[] | objects
+            | select((.version | type) == "string" and (.tag | type) == "string")
+            | "\(.version) \(.tag)"' 2> /dev/null) || lines=""
     LINES=""
     while read -r v t; do
-        if valid_version "$v" && valid_tag "$t"; then LINES+="$v $t"$'\n'; fi
+        if valid_version "$v" && valid_tag "$t" && ! has_version "$v"; then LINES+="$v $t"$'\n'; fi
     done <<< "$lines"
     if [ -n "$LINES" ]; then return; fi
     echo "calcitemc.com did not list Calcite's Minecraft versions, reading the releases on GitHub instead."
@@ -128,20 +132,29 @@ version_lines() {
         v=$(release_version "$t")
         if [ -n "$v" ]; then LINES+="$v $t"$'\n'; fi
     fi
-    for t in $(printf '%s\n' "$FEED" | grep -oE "href=\"$REPO/releases/tag/nightly-[0-9]{1,4}(\.[0-9]{1,4}){1,2}\"" |
-        sed -e 's|.*/releases/tag/||' -e 's|"$||' | sort -ruV || true); do
-        if ! has_version "${t#nightly-}"; then LINES+="${t#nightly-} $t"$'\n'; fi
-    done
-    # A maintenance branch whose release has dropped out of the feed.
+    while read -r t; do
+        v=${t#nightly-}
+        v=${v%%-*}
+        if valid_version "$v" && ! has_version "$v"; then LINES+="$v $t"$'\n'; fi
+    done < <(printf '%s\n' "$FEED" |
+        grep -oE "href=\"$REPO/releases/tag/(nightly-[0-9]{1,4}(\.[0-9]{1,4}){1,2}|[0-9]{1,4}(\.[0-9]{1,4}){1,2}-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?)\"" |
+        sed -e 's|.*/releases/tag/||' -e 's|"$||' || true)
+    # A maintenance branch whose release named nightly-<version> has dropped out of the feed.
     if valid_version "$VERSION" && ! has_version "$VERSION" &&
         [ "$(release_version "nightly-$VERSION")" = "$VERSION" ]; then
         LINES+="$VERSION nightly-$VERSION"$'\n'
     fi
 }
 
+# The tag LINES has for the Minecraft version $1, or nothing. Versions compare as text, so 26.40
+# is not 26.4.
+version_tag() {
+    awk -v v="$1" '($1 "") == (v "") { print $2; exit }' <<< "$LINES"
+}
+
 # Whether LINES has the Minecraft version $1.
 has_version() {
-    awk -v v="$1" '$1 == v { found = 1 } END { exit !found }' <<< "$LINES"
+    [ -n "$(version_tag "$1")" ]
 }
 
 case "$(uname -m)" in
@@ -168,10 +181,10 @@ elif [ "$VERSION" = latest ]; then
 else
     version_lines
     [ -n "$LINES" ] || fail "could not find which Minecraft versions Calcite has builds for."
-    known=$(printf '%s' "$LINES" | cut -d ' ' -f 1 | paste -sd ' ' - | sed 's/ /, /g')
+    known=$(printf '%s' "$LINES" | cut -d ' ' -f 1 | sort -rV | paste -sd ' ' - | sed 's/ /, /g')
     TAG=""
     if valid_version "$VERSION"; then
-        TAG=$(printf '%s' "$LINES" | awk -v v="$VERSION" '$1 == v { print $2; exit }')
+        TAG=$(version_tag "$VERSION")
     fi
     [ -n "$TAG" ] || fail "Calcite has no build for Minecraft \"$VERSION\". Use latest or one of: $known."
     # The release says which version it's for. One that says another is refused.
