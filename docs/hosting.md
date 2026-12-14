@@ -377,7 +377,7 @@ A crash is the server ending without `stop` or a stop signal: a panic, an abort,
 2. logs `**** The server crashed (<how>). The crash report is at <path>`, with how many crashes that makes;
 3. starts the server again. The new server logs that it was started after a crash, and where the report is.
 
-Players stay connected through it: see [Players through a crash](#players-through-a-crash). With `crash-keep-players=false` they're disconnected and can join again as soon as the server is back, and with `crash-messages=true` each player who joins in the 2 minutes after the restart gets `crash-message-back` in chat. A crash while the server is stopping isn't followed by a start. The supervisor writes the report and ends with status 1. The same goes for a crash or a hang after `stop` or `/stop` was typed on the console and before the server ran it, as when a hosting panel types `stop` while the server hangs. After a typed `stop`, the hang guard watches the server even with no players in play. The next start recovers the world from the rescue journal, as after any crash.
+Players stay connected through it: see [Players through a crash](#players-through-a-crash). With `crash-keep-players=false` they're disconnected and can join again as soon as the server is back, and with `crash-messages=true` each player who joins in the 2 minutes after the restart gets `crash-message-back` in chat. A crash while the server is stopping isn't followed by a start. The supervisor writes the report and ends with status 1. The same goes for a crash or a hang after `stop` or `/stop` was typed on the console and before the server ran it, as when a hosting panel types `stop` while the server hangs. After a typed `stop`, the hang guard watches the server even with no players in play, and one still starting from when `stop` was typed. The next start recovers the world from the rescue journal, as after any crash.
 
 The new server puts back what the [rescue journal](#the-rescue-journal) kept before it reads the world, so a fraction of a second of play is lost.
 
@@ -445,7 +445,7 @@ If the server crashes `crash-loop-limit` times within `crash-loop-minutes`, 3 in
 
 ### Hangs
 
-A server that hasn't ticked for `crash-hang-seconds`, 25 by default, while players are in play, is killed: SIGQUIT first, so the system can keep a core dump, then SIGKILL 2 seconds later. Its report is "Watching Server", as the watchdog's is, and it's started again like any crash. Clients give up on a server after 30 seconds of silence. A hot restart tells the supervisor it may take up to 150 seconds, so a slow save isn't taken for a hang. With no players in play, or with `crash-hang-seconds=0`, hangs are left to `max-tick-time`, as in vanilla.
+A server that hasn't ticked for `crash-hang-seconds`, 25 by default, while players are in play, is killed: SIGQUIT first, so the system can keep a core dump, then SIGKILL 2 seconds later. Its report is "Watching Server", as the watchdog's is, and it's started again like any crash. Clients give up on a server after 30 seconds of silence. A hot restart tells the supervisor it may take up to 150 seconds, so a slow save isn't taken for a hang. With no players in play, or with `crash-hang-seconds=0`, hangs are left to `max-tick-time`, as in vanilla. After `stop` or `/stop` is typed on the console, a hang ends the supervisor instead, with no players in play too: see [When the server crashes](#when-the-server-crashes).
 
 ### Settings
 
