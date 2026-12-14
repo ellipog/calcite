@@ -25,6 +25,7 @@ If the new version fails to get ready, or its `on_load` fails or faults, the old
 | Its random streams. | Async I/O the old version started, which is cancelled as an unload cancels it. |
 | Its place in the load order, and the mob types it claims again in `on_load`. | Events it subscribed to. The new version subscribes in `on_load`. |
 | Other plugins' handles to the services it exports again, at a version they asked for. | Its own lookups of other plugins' services. The new version looks them up again. |
+| | Its virtual objects. They're removed from every player once the new version has loaded. |
 
 The config is read again before the new version's `on_load`, so `Config.get` returns what the file holds now.
 

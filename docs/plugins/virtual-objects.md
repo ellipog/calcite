@@ -7,7 +7,7 @@ description: Objects that exist only in packets, such as holograms, boss bars an
 
 A virtual object exists only in the packets some players are sent: blocks shown in place of the real ones, entities, floating text, boss bars and so on. The server keeps no block or entity for it, and only the players it's shown to see it.
 
-None of this works yet. The calls need the `virtual` feature, which the host doesn't offer, and each returns `unsupported`. This page has no example for that reason. Check `has_feature(FEATURE_VIRTUAL)` before relying on it.
+Fake blocks work. The other kinds aren't built yet, and `virtual_create` returns `unsupported` for them. The [kinds](#kinds) table says which is which. Check `has_feature(FEATURE_VIRTUAL)` before relying on any of it.
 
 ## Calls
 
@@ -15,30 +15,83 @@ An object is created hidden, shown to players one at a time, and destroyed for e
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `virtual_create(kind, spec)` | Creates an object of a `VIRTUAL_KIND_*` kind from an NBT compound, shown to no one yet. Region or global instance. | `unsupported`. |
-| `virtual_update(object, spec)` | Changes some of the object's fields and resends it to the players who see it. Region or global instance. | `unsupported`. |
-| `virtual_show(object, player)` | Shows the object to a player in the calling region. | `unsupported`. |
-| `virtual_hide(object, player)` | Hides the object from a player in the calling region. | `unsupported`. |
-| `virtual_destroy(object)` | Removes the object from every player who sees it. Region or global instance. | `unsupported`. |
+| `virtual_create(kind, spec)` | Creates an object of a `VIRTUAL_KIND_*` kind from an NBT compound, shown to no one yet. Region or global instance. | `unsupported` for a kind that isn't built, `bad_layout` if `spec` doesn't decode, `bad_argument` if it breaks the kind's rules, `denied` past the plugin's 4096 objects. |
+| `virtual_update(object, spec)` | Changes the fields `spec` gives and resends the object to the players who see it. Region or global instance. | `bad_layout`, `bad_argument`, `denied` past a player's limit. |
+| `virtual_show(object, player)` | Shows the object to a player in the calling region. Showing it again does nothing. | `stale_handle` if the player left, `denied` past their limit. |
+| `virtual_hide(object, player)` | Hides the object from a player in the calling region. Hiding it again does nothing. | `stale_handle` if the player left. |
+| `virtual_destroy(object)` | Removes the object from every player who sees it. Region or global instance. | |
 
-Not in the host yet: `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `inventory_open_virtual`. They return `unsupported`.
+Every call also fails with `bad_handle` for a handle that isn't one of the plugin's objects, and `stale_handle` for one already destroyed.
+
+Not in the host yet: `inventory_open_virtual`. It returns `unsupported`.
+
+A call's changes take effect when it returns, and the players are sent them at the end of the tick. Later calls in the same invocation already see them, so an object can be created, shown and destroyed in one command. If the invocation faults, none of its changes stand.
 
 ## Kinds
 
-| Kind | Is |
-| --- | --- |
-| `VIRTUAL_KIND_FAKE_BLOCK` | Blocks shown in place of the real ones. |
-| `VIRTUAL_KIND_FAKE_ENTITY` | An entity, display entities included. |
-| `VIRTUAL_KIND_HOLOGRAM` | Lines of text floating at a position. |
-| `VIRTUAL_KIND_BOSS_BAR` | A boss bar. |
-| `VIRTUAL_KIND_SCOREBOARD` | A sidebar, below-name or list objective. |
-| `VIRTUAL_KIND_TAB_LIST` | The tab list's header, footer and entries. |
-| `VIRTUAL_KIND_DIALOG` | A dialog screen. |
-| `VIRTUAL_KIND_CAMERA` | A camera position the player sees from. |
-| `VIRTUAL_KIND_WORLD_BORDER` | A world border only that player sees. |
+| Kind | Is | Built |
+| --- | --- | --- |
+| `VIRTUAL_KIND_FAKE_BLOCK` | Blocks shown in place of the real ones. | Yes |
+| `VIRTUAL_KIND_FAKE_ENTITY` | An entity, display entities included. | No |
+| `VIRTUAL_KIND_HOLOGRAM` | Lines of text floating at a position. | No |
+| `VIRTUAL_KIND_BOSS_BAR` | A boss bar. | No |
+| `VIRTUAL_KIND_SCOREBOARD` | A sidebar, below-name or list objective. | No |
+| `VIRTUAL_KIND_TAB_LIST` | The tab list's header, footer and entries. | No |
+| `VIRTUAL_KIND_DIALOG` | A dialog screen. | No |
+| `VIRTUAL_KIND_CAMERA` | A camera position the player sees from. | No |
+| `VIRTUAL_KIND_WORLD_BORDER` | A world border only that player sees. | No |
 
-The reference doesn't give each kind's `spec` fields yet.
+## Fake blocks
 
-A container screen with no block behind it is `inventory_open_virtual`, on [Inventories](inventories.md). `player_set_prefix`, on [Players](players.md), also uses the `virtual` capability and works today.
+A fake block object is a set of block states in one world:
+
+| Field | Type | Is |
+| --- | --- | --- |
+| `world` | String | The world, such as `"overworld"` or `"minecraft:the_nether"`. Required on create. |
+| `blocks` | List of compounds | Each a `pos`, an `IntArray` of x, y and z, and a `state`, an `Int` block state ID. |
+
+An update may give either field, and keeps the one it doesn't give. No other fields are allowed, a position may appear once, and a state must be one the server has. An object holds at most 4096 blocks, a spec at most 256 KiB, and each player sees at most 65536 fake blocks across every plugin's objects.
+
+```calx
+import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_FAKE_BLOCK, VirtualObject}
+import calcite.kit.{Source, to_bytes}
+import std.nbt.{Tag}
+
+// Shows the player who ran the command a row of `state` blocks only they see.
+fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var blocks = List<Tag>()
+    for i in 0..5 {
+        var b = LinkedMap<String, Tag>()
+        b.insert(String("pos"), Tag.IntArray([x + i, y, z]))
+        b.insert(String("state"), Tag.Int(state))
+        blocks.push(Tag.Compound(b))
+    }
+    var spec = LinkedMap<String, Tag>()
+    spec.insert(String("world"), Tag.String(String("overworld")))
+    spec.insert(String("blocks"), Tag.List(blocks))
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_BLOCK, to_bytes(Tag.Compound(spec)))
+    try ctx.virtual_show(o, player)
+    return o
+}
+```
+
+Where two objects shown to a player cover the same position, the one created last wins. Hiding or destroying it shows the other again, or the real block where none is left.
+
+Only the client sees a fake block. The server goes on using the real one for everything it decides:
+
+- Light comes from the real block. The client lights the fake one as it would any block it was sent.
+- The client collides with the fake block and the server doesn't. A player standing on a fake floor over air is floating to the server, which kicks them for flying after 80 ticks as it would a player on a block only their client has. When the client says it's on the ground with nothing under it, the server sends the blocks under the player again, and those show the fake floor.
+- A fake block hides the real block's block entity: its data isn't sent while the fake block is shown, and is sent again when it's hidden. A fake chest or sign gets no block entity, so it's shown empty or blank.
+
+## Reloads and restarts
+
+A reload removes the old version's objects from every player once the new version has loaded, and the old handles are stale from then. If the reload fails, the old version keeps its objects. Unloading a plugin, or disabling it after a fault, removes its objects.
+
+A hot restart carries every object, its handle and who sees it. A player kept in play goes on seeing what they saw, and one sent through configuration again is sent their chunks with the fake blocks in. If a plugin doesn't load in the new process, its objects are removed and the real blocks are sent again.
+
+A player who leaves sees nothing on rejoining. Show them the objects again.
+
+A container screen with no block behind it is `inventory_open_virtual`, on [Inventories](inventories.md). `player_set_prefix`, on [Players](players.md), also uses the `virtual` capability.
 
 Reference: [virtual](api/virtual.md).

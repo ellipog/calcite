@@ -130,7 +130,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `dynamic_worlds` | 2 | 1.0 | Creating and unloading worlds at run time, with custom generators and chunk storage. |
 | `custom_registries` | 3 | 1.0 | Registering custom blocks, block states, items, data components, entities, block entities, fluids, menus, recipes, particles and sounds before the world loads. |
 | `providers` | 4 | 1.0 | Claiming replaceable game systems: mob AI, pathfinding, spawning, combat, physics, block rules, loot, recipes, trades, chunk storage, authentication, permissions and per-player views. |
-| `virtual` | 5 | 1.0 | Packet-only objects shown to chosen players: fake blocks and entities, holograms, boss bars, scoreboards, tab lists, dialogs, cameras, world borders and virtual containers. |
+| `virtual` | 5 | 1.0 | Packet-only objects shown to chosen players: fake blocks and entities, holograms, boss bars, scoreboards, tab lists, dialogs, cameras, world borders and virtual containers. Fake blocks are built; `virtual_create` returns `unsupported` for the other kinds, and `inventory_open_virtual` returns it too. |
 | `async_io` | 6 | 1.0 | Off-tick HTTP, files in the plugin's folder, a per-plugin SQLite database and sockets, whose results enter the tick as recorded inputs (D21). |
 | `raw_packets` | 7 | 1.0 | Protocol-pinned access to raw packets and the handshake. A plugin using it declares its `protocol` range in `plugin.toml`. |
 | `modded_clients` | 8 | 1.0 | Configuration tasks, custom payload channels and per-connection registry remapping, for server-side ports of client mods. |

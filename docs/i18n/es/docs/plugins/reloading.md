@@ -25,6 +25,7 @@ Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo,
 | Sus flujos aleatorios. | La E/S asíncrona que inició la versión antigua, que se cancela como la cancela una descarga. |
 | Su lugar en el orden de carga, y los tipos de mob que vuelve a reclamar en `on_load`. | Los eventos a los que se suscribió. La nueva versión se suscribe en `on_load`. |
 | Los handles que otros plugins tienen de los servicios que vuelve a exportar, en una versión que pidieron. | Sus propias búsquedas de servicios de otros plugins. La nueva versión los vuelve a buscar. |
+| | Sus objetos virtuales. Se quitan a cada jugador en cuanto la nueva versión ha cargado. |
 
 La configuración se vuelve a leer antes del `on_load` de la nueva versión, así que `Config.get` devuelve lo que tiene ahora el archivo.
 
