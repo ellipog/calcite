@@ -35,14 +35,12 @@ Phase 9 can overlap Phase 8.
 
 The Phase 3 gate is the one to take seriously. If Calx can't reproduce vanilla's RNG exactly or keep up with Rust on a tick loop, stop and change Calx (D37) before building a server on it.
 
-Task IDs (`P3.5`) and gate IDs (`G3.1`) are stable. Never renumber them, and add new tasks at the end of their phase. Work is tracked on two Acta boards, one per repo:
+Task IDs (`P3.5`) and gate IDs (`G3.1`) are stable. Never renumber them, and add new tasks at the end of their phase. The docs and commits also cite internal task numbers:
 
-- [aaen-studios/calcite](https://acta.aaenz.no/aaen-studios/calcite) (`CAL-n`) has the server, the rig, the plugin host and every gate card.
-- [aaen-studios/clx](https://acta.aaenz.no/aaen-studios/clx) (`CLX-n`, named "calx") has the language, compiler, runtime, standard library and Calx tooling.
-- Each phase is an Acta project on whichever boards have work in it.
-- Each `P` task is a card that names its plan ID. A task that is all Calx, like `P0.3` or `P4.1`, goes on the calx board.
-- Each phase's gate is a "Pass the Phase N gate" card on the calcite board whose subtasks are the gate conditions. It links any calx cards it depends on.
-- Phases 3–9 have only their gate card and a few placeholder cards for now. Their task cards are created when the previous gate passes.
+- `CAL-n` covers the server, the rig, the plugin host and every gate.
+- `CLX-n` covers the language, compiler, runtime, standard library and Calx tooling. A task that is all Calx, like `P0.3` or `P4.1`, is a `CLX-n` task.
+
+Bugs and requests go to [GitHub issues](https://github.com/ellipog/calcite/issues).
 
 **Rules for every phase**
 
@@ -282,8 +280,8 @@ Command parsing is a pure probe, so it can run in parallel with any phase after 
 - [ ] **G6.1** Each suite's parity is where you want it on the scoreboard
 - [ ] **G6.2** You can play an ordinary survival session on Calcite without noticing a difference
 - [ ] **G6.3** Nothing in [parity/](parity/README.md) is left: Calcite has every feature vanilla 26.3 has ([D1152](decisions.md))
-- [ ] **G6.4** A second gap audit, run once G6.3 holds by fresh agents on slices none of them had before and without the old rows, finds nothing left unfixed; another round runs where one finds a lot ([CAL-520](https://acta.aaenz.no/aaen-studios/calcite#CAL-520), [D1161](decisions.md))
-- [ ] **G6.5** Every area in [parity/](parity/README.md), and those the audit called done, has its vanilla behaviour run by some rig session, and what those sessions show is fixed ([CAL-521](https://acta.aaenz.no/aaen-studios/calcite#CAL-521), [D1161](decisions.md))
+- [ ] **G6.4** A second gap audit, run once G6.3 holds by fresh agents on slices none of them had before and without the old rows, finds nothing left unfixed; another round runs where one finds a lot (CAL-520, [D1161](decisions.md))
+- [ ] **G6.5** Every area in [parity/](parity/README.md), and those the audit called done, has its vanilla behaviour run by some rig session, and what those sessions show is fixed (CAL-521, [D1161](decisions.md))
 
 Performance work (CAL-101, CAL-152, CAL-169, CAL-479) waits for G6.3 to G6.5.
 
@@ -387,7 +385,7 @@ Notes on licensing and legal questions:
 - GPL code can't go into an MIT project, which is one more reason not to read GPL servers. Pumpkin, Paper and Folia are GPL; Pumpkin's plugin API crates are MIT/Apache.
 - **Hosts and contributors (D2190).** Anyone may run or offer Calcite, hosting companies and panels included, with no separate license ([`hosting.md`](hosting.md)). Contributions are licensed under MIT like the rest of Calcite, with no CLA.
 - **The name.** "Calcite" can't be registered for software as it stands: Adobe holds CALCITE for its typeface, in the EU for computer software (EUTM 001012731, renewed to 2028) and in the US for font software (2449593), and Apache Calcite is the ASF's unregistered mark for a data framework. Using it for a Minecraft server is a different market from both, so Calcite keeps it, but a hosting business needs a name of its own to register.
-- **Code written by agents.** Copyright needs a human author: the US Copyright Office's 2025 report and *Thaler v. Perlmutter* say so, and Norway's and the EU's originality test, the author's own intellectual creation, points the same way. How much of Calcite is protected depends on how much of it is Elliot's creative choices rather than generated text, which no court has measured for code. That limits any license. The record of Elliot's direction, in the plan, the decision log and Acta, is the evidence, and the brand and running Calcite best are the protection that doesn't depend on it.
+- **Code written by agents.** Copyright needs a human author: the US Copyright Office's 2025 report and *Thaler v. Perlmutter* say so, and Norway's and the EU's originality test, the author's own intellectual creation, points the same way. How much of Calcite is protected depends on how much of it is Elliot's creative choices rather than generated text, which no court has measured for code. That limits any license. The record of Elliot's direction, in the plan, the decision log and the task history, is the evidence, and the brand and running Calcite best are the protection that doesn't depend on it.
 - Bit-exact parity means reproducing Mojang's behaviour closely, and vanilla's code is easy to read now that it's unobfuscated. Mojang's code has no license that allows copying, so Calcite is written from it as a reference, in its own structure for regions and actors. Where the bits force it, the arithmetic still follows vanilla's, in the same order. That raises the same derivative-work question every third-party server lives with. Before publishing anything, read Mojang's EULA and usage guidelines; I'm not a lawyer.
 - Wasmtime's Apache 2.0 license is fine to embed in Calcite; its license and NOTICE go in THIRD_PARTY.txt when it lands. No other native library is vendored: zlib, lz4 and the crypto are written in Calx's runtime (D118).
 - For Bedrock, Geyser's standalone proxy translates to the Java protocol, so it should work in front of Calcite unchanged. Bedrock-only accounts would need an auth plugin along the lines of Floodgate.
