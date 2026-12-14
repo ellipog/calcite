@@ -27,7 +27,7 @@ function isAssetOrSystem(pathname: string): boolean {
 	) {
 		return true;
 	}
-	return /\.(?:ico|png|jpg|jpeg|svg|webp|gif|woff2?|ttf|css|js|map|xml|txt|webmanifest)$/i.test(pathname);
+	return /\.(?:ico|png|jpg|jpeg|svg|webp|gif|woff2?|ttf|css|js|map|xml|txt|webmanifest|webm)$/i.test(pathname);
 }
 
 /** Redirect using request.url as base so Next.js relativizes Location without leaking internal hosts. */
