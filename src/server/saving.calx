@@ -31,7 +31,7 @@ import std.fs.{FsError, make_dir_all, remove_file, write}
 import std.path.{parent_dir}
 import std.net.{Waker}
 import std.thread.{Task, set_name as thread_name}
-import std.time.{Timestamp}
+import std.time.{Instant, Timestamp}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
 import server.chunk_jobs.{ChunkContext, ChunkGate, Whole, journal_bytes_cached}
@@ -136,29 +136,58 @@ struct Saver {
     // Whether a save to a file the journal holds logged a failure since it opened: the journal
     // is then kept through full saves and stops, as it may hold what the file doesn't.
     failed: bool = false
+    idle_nanos: u64 = SAVER_IDLE_NANOS
+    flush_trim_nanos: u64 = SAVER_FLUSH_TRIM_INTERVAL_NANOS
+    last_trim: Instant? = none
+    trimmed: Sender<u32>? = none
+    exited: Sender<bool>? = none
+    trims: u32 = 0
 }
 
 extern "C" fn cx_alloc_idle()
 
-const SAVER_IDLE_NANOS: u64 = 2000000000
+/// How long the saver waits after writing before dropping `save_cache` and trimming allocator
+/// slabs (CAL-1766).
+pub const SAVER_IDLE_NANOS: u64 = 2000000000
+
+/// Minimum interval between `cx_alloc_idle()` calls after large (`>= 32`-entry) rescue-journal
+/// flushes so sustained bursts do not trim 4x/sec while still reclaiming ephemeral writer-thread
+/// slabs (CAL-1766).
+pub const SAVER_FLUSH_TRIM_INTERVAL_NANOS: u64 = 5000000000
+
+/// Whether enough time (`elapsed_nanos`) has passed since the last saver trim for a large flush
+/// to trigger a rate-limited `cx_alloc_idle()` trim (CAL-1766).
+pub fn saver_flush_trim_due(elapsed_nanos: u64, interval_nanos: u64) -> bool {
+    return interval_nanos == 0 or elapsed_nanos >= interval_nanos
+}
 
 impl Task for Saver {
     fn run(own self) {
         thread_name("Saver")
         var me = self
+        me.last_trim = some(unsafe { Instant.now() })
+        var dirty_mem = false
         loop {
             var first: Ask? = none
-            if me.save_cache != none {
-                first = unsafe { me.asks.wait_for(SAVER_IDLE_NANOS) }
+            if me.save_cache != none or dirty_mem {
+                first = unsafe { me.asks.wait_for(me.idle_nanos) }
                 if first == none {
                     me.save_cache = none
-                    unsafe { cx_alloc_idle() }
+                    dirty_mem = false
+                    me.trim_idle()
                     first = me.asks.wait()
                 }
             } else {
                 first = me.asks.wait()
             }
-            let head = first else return
+            let head = first else {
+                if let tx = me.exited.take() {
+                    var s = tx
+                    s.send(true)
+                }
+                return
+            }
+            dirty_mem = true
             var group = Deque<Ask>()
             var held = false
             var done = grouped(mut group, head, mut held)
@@ -173,6 +202,23 @@ impl Task for Saver {
 }
 
 impl Saver {
+    fn flush_trim_due(self) -> bool {
+        if let prev = self.last_trim {
+            return saver_flush_trim_due(unsafe { Instant.now() }.nanos_since(prev), self.flush_trim_nanos)
+        }
+        return true
+    }
+
+    fn trim_idle(mut self) {
+        unsafe { cx_alloc_idle() }
+        self.last_trim = some(unsafe { Instant.now() })
+        self.trims += 1
+        if let tx = self.trimmed.take() {
+            var s = tx
+            s.send(self.trims)
+            self.trimmed = some(s)
+        }
+    }
     // Everything handed over by now: the journal's part of each save and snapshot as one batch,
     // then each save written, in order. An open, a base and a clean end the batch before them.
     fn run_group(mut self, group: own Deque<Ask>) {
@@ -325,9 +371,6 @@ impl Saver {
                 self.journal = some(journal)
             }
         }
-        if entry_count >= 32usize {
-            unsafe { cx_alloc_idle() }
-        }
         var waiting = held
         var journaled = List<bool>()
         var saves = Deque<(usize, Save)>()
@@ -363,6 +406,9 @@ impl Saver {
         // A journal's lines with nothing handed over to send them with.
         if not journal_lines.is_empty() {
             self.reply(journal_lines)
+        }
+        if entry_count >= 32 and self.flush_trim_due() {
+            self.trim_idle()
         }
     }
 
@@ -681,12 +727,18 @@ impl Saving {
     /// Starts the saver, which writes players' data to `players` and `level.dat` to the world's
     /// folder at `world`, and wakes the server's poll with `waker` as each save is written.
     pub fn start(players: own PlayerFiles, world: own String, waker: Waker, coalesce: bool = true) -> Saving {
+        return Saving.start_with_idle_trim(players, world, waker, coalesce, SAVER_IDLE_NANOS, none, SAVER_FLUSH_TRIM_INTERVAL_NANOS, none)
+    }
+
+    /// Starts the saver with an explicit idle trim timeout, flush-trim interval, and optional
+    /// trim/exit notification channels.
+    pub fn start_with_idle_trim(players: own PlayerFiles, world: own String, waker: Waker, coalesce: bool, idle_nanos: u64, trimmed: own Sender<u32>?, flush_trim_nanos: u64, exited: own Sender<bool>?) -> Saving {
         let asks = Receiver<Ask>()
         let to = asks.sender()
         let done = Receiver<List<Entry>>()
         let back = done.sender()
         let folder = world.copy()
-        _ = unsafe { Thread.spawn(Saver { players: players, world: world, coalesce: coalesce, asks: asks, done: back, waker: waker }) }
+        _ = unsafe { Thread.spawn(Saver { players: players, world: world, coalesce: coalesce, asks: asks, done: back, waker: waker, idle_nanos: idle_nanos, flush_trim_nanos: flush_trim_nanos, trimmed: trimmed, exited: exited }) }
         return Saving { to: to, done: done, held: Deque<List<Entry>>(), pending: 0, world: folder }
     }
 

@@ -107,6 +107,8 @@ Each tick the provider gets two calls for every mob it claims:
 
 A mob whose `sense` fails, is skipped or returns more than 4 KiB, or that dies after it, gets no `act` that tick. In both calls `entity_snapshot` and `entities_in_box` read mobs, and `random_u64` draws from a stream of the plugin's own, apart from vanilla's randoms, so a recording replays the same. `[mob_ai]` in `plugins/overrides.toml` pins a type to a plugin, as `"minecraft:zombie" = "homing"`. Claims change only between ticks: when the plugin in use is disabled, its mobs keep its claim, with no orders, until the next tick, and then the next claim takes the type over, or they go back to their goals.
 
+Both calls read blocks with `block_get`, `blocks_read` and `world_top_y`, in the calling region of the mob's world. In `sense` the blocks are as they were before any entity moved; in `act` they're as they are when the mob's turn begins, with what earlier turns changed. `blocks_read` takes at most 4,096 blocks, such as a 16 by 16 by 16 cube. Outside the region these return `out_of_region`, and where a chunk isn't fully loaded, `not_found`. See [Worlds and blocks](worlds-and-blocks.md#blocks).
+
 The orders, all on the mob itself:
 
 | Order | Does | Applies |

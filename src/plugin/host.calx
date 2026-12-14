@@ -17,6 +17,7 @@ import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_P
 import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, HANDLE_ENTITY, PROVIDER_MOB_AI, Vec3}
+import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_MOB_EFFECT}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.permissions.{PermissionProvider}
@@ -197,6 +198,24 @@ impl MobCall {
         let at = self.index.value.get(entity) else return none
         return some(self.mobs.value[at])
     }
+}
+
+/// The most blocks `blocks_read` reads in one call, a 16 by 16 by 16 cube (CAL-1832).
+pub const MAX_BLOCKS_READ: i64 = 4096
+
+/// What a `mob_ai` call reads of the blocks of its mob's world: the world's level itself, read
+/// where it is while the call runs, which nothing changes until the call returns. So every `sense`
+/// of a tick reads the blocks as they are before any entity moves, and an `act` as they are as its
+/// mob's turn begins (CAL-1832).
+pub interface MobBlocks {
+    /// The block state at `x`, `y`, `z`, none where its chunk isn't full.
+    fn state(self, x: i32, y: i32, z: i32) -> u32?
+    /// The block states of `box`, pushed onto `out` as little-endian `u32`s in Y, then Z, then X
+    /// order; false, with none pushed, where a chunk it's in isn't full.
+    fn read(self, box: BlockBox, out: mut List<u8>) -> bool
+    /// The height of the column at `x`, `z` on the heightmap `kind`, one above the highest block
+    /// it counts, none where its chunk isn't full.
+    fn top(self, kind: i32, x: i32, z: i32) -> i32?
 }
 
 pub struct EventCall {
@@ -496,6 +515,8 @@ pub struct Bindings {
     pub service_ctx: u64 = 0
     /// The `mob_ai` call this is, if it's one.
     pub mob: MobCall? = none
+    /// The blocks a `mob_ai` call reads, while it runs (CAL-1832).
+    pub blocks: dyn MobBlocks? = none
     /// The address of the loader's `ClockTape`, which records or forces what the clock decides of
     /// calls on the tick budget, or 0 for none (CAL-1737).
     pub clocks: u64 = 0
@@ -1134,6 +1155,30 @@ fn in_box(box: BlockBox, x: f64, y: f64, z: f64) -> bool {
     return bx >= box.min_x and bx <= box.max_x and by >= box.min_y and by <= box.max_y and bz >= box.min_z and bz <= box.max_z
 }
 
+// What a read of the blocks of `box` in `world` gets before it reads them, in a call with the
+// bindings `b`: `unsupported` outside a `mob_ai` call; `stale_handle` for a world that isn't one;
+// `out_of_region` in another world or where a chunk the box is in is outside the call's region;
+// `bad_argument` for a box with a side the wrong way round or more than `MAX_BLOCKS_READ` blocks;
+// else `ok`, as `entities_in_box` checks a box (CAL-1832).
+fn mob_block_status(b: Bindings, world: AbiHandle, box: BlockBox) -> i32 {
+    if b.mob == none or b.blocks == none { return STATUS_UNSUPPORTED }
+    if b.subject != none { return STATUS_WRONG_PHASE }
+    let worlds = b.worlds.copy() else return STATUS_WRONG_PHASE
+    let dim = usize(world.index())
+    if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { return STATUS_STALE_HANDLE }
+    if b.region == 0 or world.raw != b.region_world { return STATUS_OUT_OF_REGION }
+    if box.min_x > box.max_x or box.min_y > box.max_y or box.min_z > box.max_z { return STATUS_BAD_ARGUMENT }
+    let (dx, dy, dz) = (i64(box.max_x) - i64(box.min_x) + 1, i64(box.max_y) - i64(box.min_y) + 1, i64(box.max_z) - i64(box.min_z) + 1)
+    if dx > MAX_BLOCKS_READ or dy > MAX_BLOCKS_READ or dz > MAX_BLOCKS_READ or dx * dy * dz > MAX_BLOCKS_READ { return STATUS_BAD_ARGUMENT }
+    let owners = b.owners.copy() else return STATUS_WRONG_PHASE
+    for cx in box.min_x >> 4..=box.max_x >> 4 {
+        for cz in box.min_z >> 4..=box.max_z >> 4 {
+            if owners.value.of(dim, cx, cz) != b.region { return STATUS_OUT_OF_REGION }
+        }
+    }
+    return STATUS_OK
+}
+
 impl HostV1 for CoreHost {
     fn player_abilities(mut self, ctx: CtxToken, player: AbiHandle, out: mut Abilities) -> i32 {
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
@@ -1559,6 +1604,65 @@ impl HostV1 for CoreHost {
             if v.region == region and in_box(box, v.snapshot.x, v.snapshot.y, v.snapshot.z) { out.push(v.snapshot) }
         }
         return STATUS_OK
+    }
+
+    // Only `mob_ai` calls read blocks, in their own region, from the level as it is while the
+    // call runs; a chunk that isn't full reads as `not_found` (CAL-1832).
+    fn block_get(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, out: mut u32) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        var status = STATUS_UNSUPPORTED
+        if let b = s.value.bindings {
+            status = mob_block_status(b, world, BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z })
+            if status == STATUS_OK {
+                if let blocks = b.blocks {
+                    match blocks.state(pos.x, pos.y, pos.z) {
+                        some(state) => out = state,
+                        none => status = STATUS_NOT_FOUND,
+                    }
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
+    fn blocks_read(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        var status = STATUS_UNSUPPORTED
+        if let b = s.value.bindings {
+            status = mob_block_status(b, world, box)
+            if status == STATUS_OK {
+                if let blocks = b.blocks {
+                    out.clear()
+                    if not blocks.read(box, mut out) { status = STATUS_NOT_FOUND }
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
+    // A world's chunks keep four of vanilla's heightmaps; the two a chunk has while it generates
+    // are `bad_argument` (CAL-1832).
+    fn world_top_y(mut self, ctx: CtxToken, world: AbiHandle, x: i32, z: i32, heightmap: u32, out: mut i32) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        var status = STATUS_UNSUPPORTED
+        if let b = s.value.bindings {
+            status = mob_block_status(b, world, BlockBox { min_x: x, min_y: 0, min_z: z, max_x: x, max_y: 0, max_z: z })
+            if status == STATUS_OK and (heightmap == HEIGHTMAP_WORLD_SURFACE_WG or heightmap == HEIGHTMAP_OCEAN_FLOOR_WG) {
+                status = STATUS_BAD_ARGUMENT
+            }
+            if status == STATUS_OK {
+                if let blocks = b.blocks {
+                    match blocks.top(i32.wrap(heightmap), x, z) {
+                        some(top) => out = top,
+                        none => status = STATUS_NOT_FOUND,
+                    }
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
     }
 
     // Only a `mob_ai` `act` sets a velocity, its own mob's (CAL-1568).

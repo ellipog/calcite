@@ -590,6 +590,10 @@ pub struct SpawnState {
     near_idx: List<usize> = List<usize>()
     local_has: List<bool>
     local: List<i32>
+    under_cap: List<usize>
+    under_cap_mask: u32
+    player_under_mask: List<u32>
+    cap_gen: u32 = 0u32
     // The spawn potential, `PotentialCalculator` (CAL-482): each charge at its block, in the order
     // they came; and the place, type and charge `can_spawn` last checked.
     charges: List<(i32, i32, i32, f64)> = List<(i32, i32, i32, f64)>()
@@ -625,7 +629,31 @@ impl SpawnState {
         for _ in 0..n * cat_count {
             local.push(0)
         }
-        return SpawnState { chunks: chunks, counts: counts, cat_count: cat_count, active_players: active, local_has: local_has, local: local }
+        var all_cats_mask = 0u32
+        var under_cap = List<usize>()
+        under_cap.reserve(cat_count)
+        var under_cap_mask = 0u32
+        let active_count = active.len()
+        for i in 0..cat_count {
+            if max_per_chunk(i32.wrap(i)) > 0 {
+                let bit = 1u32 << u32.wrap(i)
+                all_cats_mask = all_cats_mask | bit
+                if active_count > 0usize {
+                    under_cap.push(active_count)
+                    under_cap_mask = under_cap_mask | bit
+                } else {
+                    under_cap.push(0usize)
+                }
+            } else {
+                under_cap.push(0usize)
+            }
+        }
+        var player_under_mask = List<u32>()
+        player_under_mask.reserve(n)
+        for i in 0..n {
+            player_under_mask.push(if players[i].spectator { 0u32 } else { all_cats_mask })
+        }
+        return SpawnState { chunks: chunks, counts: counts, cat_count: cat_count, active_players: active, local_has: local_has, local: local, under_cap: under_cap, under_cap_mask: under_cap_mask, player_under_mask: player_under_mask }
     }
 
     /// `createState`'s count of a mob of `category` and the type `type_id` at x, y, z that needn't
@@ -698,13 +726,25 @@ impl SpawnState {
     fn add_mob<L: SpawnLevel>(mut self, level: mut L, category: i32, x: f64, z: f64) {
         let c = usize.wrap(category)
         self.counts[c] += 1
+        let cap = max_per_chunk(category)
         let (start, end) = self.players_near_span(mut level, i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
         let stride = self.cat_count
         var idx = start
         while idx < end {
             let p = self.near_idx[idx]
             self.local_has[p] = true
-            self.local[p * stride + c] += 1
+            let slot = p * stride + c
+            let next = self.local[slot] + 1
+            self.local[slot] = next
+            if cap > 0 and next == cap {
+                let bit = 1u32 << u32.wrap(c)
+                self.player_under_mask[p] = self.player_under_mask[p] & ~bit
+                self.under_cap[c] -= 1
+                self.cap_gen += 1
+                if self.under_cap[c] == 0usize {
+                    self.under_cap_mask = self.under_cap_mask & ~bit
+                }
+            }
             idx += 1
         }
     }
@@ -713,6 +753,35 @@ impl SpawnState {
     /// than its most a chunk over the chunks counted.
     pub fn can_spawn_global(self, category: i32) -> bool {
         return self.counts[usize.wrap(category)] < max_per_chunk(category) * self.chunks / 289
+    }
+
+    pub fn can_spawn_any_local(self, category: i32) -> bool {
+        if category < 0 or category >= 32 {
+            return false
+        }
+        return (self.under_cap_mask & (1u32 << u32.wrap(category))) != 0u32
+    }
+
+    pub fn local_eligible_mask(self) -> u32 {
+        return self.under_cap_mask
+    }
+
+    pub fn local_cap_gen(self) -> u32 {
+        return self.cap_gen
+    }
+
+    pub fn local_span_for_chunk<L: SpawnLevel>(mut self, level: mut L, chunk_x: i32, chunk_z: i32) -> (usize, usize) {
+        return self.players_near_span(mut level, chunk_x, chunk_z)
+    }
+
+    pub fn local_eligible_mask_for_span(self, start: usize, end: usize) -> u32 {
+        var mask = 0u32
+        var idx = start
+        while idx < end {
+            mask = mask | self.player_under_mask[self.near_idx[idx]]
+            idx += 1
+        }
+        return mask
     }
 
     pub fn charges_snapshot_for_test(self) -> List<(i32, i32, i32, f64)> {
@@ -726,9 +795,23 @@ impl SpawnState {
     /// Whether `category` may spawn in the chunk, `canSpawnForCategoryLocal`: a player near it
     /// has none counted, or fewer of it than its most a chunk.
     pub fn can_spawn_local<L: SpawnLevel>(mut self, level: mut L, category: i32, chunk_x: i32, chunk_z: i32) -> bool {
-        let (start, end) = self.players_near_span(mut level, chunk_x, chunk_z)
-        let c = usize.wrap(category)
         let cap = max_per_chunk(category)
+        if cap > 0 and not self.can_spawn_any_local(category) {
+            return false
+        }
+        let (start, end) = self.players_near_span(mut level, chunk_x, chunk_z)
+        if cap > 0 and category >= 0 and category < 32 {
+            let bit = 1u32 << u32.wrap(category)
+            var idx = start
+            while idx < end {
+                if (self.player_under_mask[self.near_idx[idx]] & bit) != 0u32 {
+                    return true
+                }
+                idx += 1
+            }
+            return false
+        }
+        let c = usize.wrap(category)
         let stride = self.cat_count
         var idx = start
         while idx < end {
@@ -1991,6 +2074,26 @@ fn ceil_float(f: f32) -> i32 {
     return if f > f32.nearest(i) { i + 1 } else { i }
 }
 
+pub fn category_mask(cats: List<i32>) -> u32 {
+    var mask = 0u32
+    for c in cats {
+        if c >= 0 and c < 32 {
+            mask = mask | (1u32 << u32.wrap(c))
+        }
+    }
+    return mask
+}
+
+pub fn filter_categories_by_mask(cats: List<i32>, allow: u32) -> List<i32> {
+    var out = List<i32>()
+    for c in cats {
+        if c >= 0 and c < 32 and (allow & (1u32 << u32.wrap(c))) != 0u32 {
+            out.push(c)
+        }
+    }
+    return out
+}
+
 /// `NaturalSpawner.spawnForChunk` for the chunk at `chunk_x`, `chunk_z`: each of `spawning` in
 /// turn that's under its local cap there, as `state` counts, as `spawnCategoryForChunk` spawns
 /// it, drawing from `r`, the level's random, its mobs made by `maker`.
@@ -1998,6 +2101,27 @@ pub fn spawn_for_chunk<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T:
     var player_hint = 0usize
     for c in spawning {
         if state.can_spawn_local(mut level, c, chunk_x, chunk_z) {
+            try spawn_category_for_chunk(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, mut player_hint, mut r)
+        }
+    }
+}
+
+pub fn spawn_for_chunk_span<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, chunk_x: i32, chunk_z: i32, start: usize, end: usize, spawning: List<i32>, local_mask: u32, r: mut T) ! Thrown {
+    if start >= end or local_mask == 0u32 {
+        return
+    }
+    var mask = local_mask
+    var gen = state.local_cap_gen()
+    var player_hint = 0usize
+    for c in spawning {
+        if state.local_cap_gen() != gen {
+            gen = state.local_cap_gen()
+            mask = state.local_eligible_mask_for_span(start, end)
+            if mask == 0u32 {
+                return
+            }
+        }
+        if c >= 0 and c < 32 and (mask & (1u32 << u32.wrap(c))) != 0u32 {
             try spawn_category_for_chunk(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, mut player_hint, mut r)
         }
     }
