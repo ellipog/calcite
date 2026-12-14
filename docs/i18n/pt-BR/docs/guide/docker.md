@@ -181,9 +181,13 @@ Se você religar o reinício sem queda fora da imagem e enviar um `calcite` novo
 
 ### Limites de CPU {#cpu-limits}
 
-Nas builds atuais, o Calcite dimensiona seus pools de threads pelos processadores do host, não pelo limite de CPU do contêiner. Num host de 32 threads, o Calcite pode usar até 31 workers de geração mesmo com um limite de quatro CPUs (`--cpus 4`, ou 400% num painel), e o kernel então estrangula o processo inteiro, inclusive a thread de ticks, e o TPS cai.
+O Calcite dimensiona seus pools de threads pelos processadores que pode usar: os do host, ou menos sob um limite de CPU do contêiner (`--cpus 4`, ou 400% num painel) ou CPU pinning (`--cpuset-cpus 0-3`). Um limite não inteiro é arredondado para cima: `--cpus 2.5` conta como 3. Com um limite de quatro CPUs, o Calcite usa 3 workers de geração, até 3 threads de leitura e 3 de salvamento de chunks por dimensão, e 3 de codificação de pacotes. Ao iniciar, ele registra o que escolheu:
 
-Defina `chunk-workers` como um a menos que o seu limite de CPU, com mínimo de 1: `CALCITE_PROPERTY_CHUNK_WORKERS=3` para 4 CPUs, ou `chunk-workers=3` no `calcite.properties` num painel. Os outros pools do Calcite seguem o número de processadores. Limitar os processadores com `--cpuset-cpus 0-3` (o CPU pinning de um painel) também funciona, porque o Calcite os conta.
+```
+Threads para 4 processadores: por dimensão, 3 de geração de mundo e até 3 de leitura e 3 de salvamento de chunks; 3 de codificação de pacotes; 4 para trabalho em paralelo
+```
+
+`chunk-workers` continua definindo os workers de geração, e as threads de leitura e salvamento o seguem até 10. Builds anteriores dimensionavam seus pools pelos processadores do host e não registram essa linha. Nelas, defina `chunk-workers` como um a menos que o limite de CPU: `CALCITE_PROPERTY_CHUNK_WORKERS=3` para 4 CPUs, ou `chunk-workers=3` no `calcite.properties` num painel.
 
 ### Sua própria imagem {#your-own-image}
 
