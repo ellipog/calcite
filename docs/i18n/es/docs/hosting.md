@@ -64,7 +64,7 @@ Antes de D2268 el proceso nuevo arrancaba solo después de la pausa y los mismos
 
 Mientras el proceso nuevo carga el mundo, el antiguo todavía mantiene el suyo, así que durante esos segundos la máquina necesita memoria para dos servidores. En un contenedor con límite de memoria, deja margen para ambos o el OOM killer del kernel podría terminar uno. Si termina el proceso nuevo, el antiguo sigue funcionando con sus jugadores. Si termina primero el antiguo, sus jugadores se desconectan.
 
-### Configuración {#settings}
+### Configuración de los reinicios en caliente {#hot-restart-settings}
 
 En calcite.properties:
 
@@ -395,7 +395,7 @@ Un fallo ocurre cuando el servidor termina sin `stop` ni señal de parada: un p�
 2. registra `**** The server crashed (<how>). The crash report is at <path>`, indicando cuántos fallos lleva;
 3. inicia el servidor de nuevo. El nuevo servidor registra que arrancó tras un fallo y dónde está el informe.
 
-Los jugadores permanecen conectados durante el proceso: consulta [Jugadores ante un fallo](#players-through-a-crash). Con `crash-keep-players=false` se desconectan y pueden volver a entrar en cuanto arranca el servidor, y con `crash-messages=true` cada jugador que entra en los 2 minutos posteriores al reinicio recibe `crash-message-back` en el chat. Un fallo mientras el servidor se está deteniendo no va seguido de un nuevo arranque: el supervisor escribe el informe y termina con código de salida 1. Lo mismo ocurre con un fallo o un bloqueo después de escribir `stop` o `/stop` en la consola y antes de que el servidor lo ejecute, como cuando un panel de hosting escribe `stop` mientras el servidor está bloqueado. Tras escribir `stop`, el detector de bloqueos vigila el servidor aunque no haya jugadores en partida, y también uno que aún está arrancando, desde que se escribió `stop`. El siguiente arranque recupera el mundo del diario de rescate, como tras cualquier fallo.
+Los jugadores permanecen conectados durante el proceso: consulta [Jugadores ante un fallo](#players-through-a-crash). Con `crash-keep-players=false` se desconectan y pueden volver a entrar en cuanto arranca el servidor, y con `crash-messages=true` cada jugador que entra en los 2 minutos posteriores al reinicio recibe `crash-message-back` en el chat. Un fallo mientras el servidor se está deteniendo no va seguido de un nuevo arranque: el supervisor escribe el informe y termina con código de salida 1. Lo mismo ocurre con un fallo o un bloqueo después de escribir `stop` o `/stop` en la consola y antes de que el servidor lo ejecute, como cuando un panel de hosting escribe `stop` mientras el servidor está bloqueado. Tras escribir `stop`, el detector de bloqueos vigila el servidor aunque no haya jugadores en partida. Uno que aún está arrancando se vigila desde que se escribió `stop` o desde el último paso que avanzó su arranque, lo que ocurra más tarde, así que un arranque lento que sigue avanzando termina y luego ejecuta el `stop`. El siguiente arranque recupera el mundo del diario de rescate, como tras cualquier fallo.
 
 El servidor nuevo aplica lo que guardó el [diario de rescate](#the-rescue-journal) antes de leer el mundo, de modo que solo se pierde una fracción de segundo de partida.
 
@@ -464,7 +464,7 @@ Si el servidor falla `crash-loop-limit` veces dentro de `crash-loop-minutes`, 3 
 
 Un servidor que no ha ejecutado ningún tick durante `crash-hang-seconds`, 25 por defecto, mientras hay jugadores en partida, es terminado: primero con SIGQUIT para que el sistema pueda guardar un volcado de memoria, y 2 segundos después con SIGKILL. Su informe figura como "Watching Server", igual que el del watchdog, y se vuelve a iniciar como cualquier fallo. Los clientes abandonan un servidor tras 30 segundos de silencio. Un reinicio en caliente informa al supervisor de que puede tardar hasta 150 segundos, para que un guardado lento no se confunda con un bloqueo. Sin jugadores en partida, o con `crash-hang-seconds=0`, los bloqueos quedan a cargo de `max-tick-time`, igual que en vanilla. Tras escribir `stop` o `/stop` en la consola, un bloqueo termina el supervisor en su lugar, también sin jugadores en partida: consulta [Cuando falla el servidor](#when-the-server-crashes).
 
-### Configuración {#settings}
+### Configuración ante fallos {#crash-settings}
 
 En calcite.properties, leídos cuando arranca el servidor y de nuevo antes de cada arranque tras un fallo:
 

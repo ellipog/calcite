@@ -6,7 +6,8 @@
 # Pull requests build and test the newest main nightly and push nothing. Images are pushed only:
 # - after a nightly or maintenance build is published (workflow_run of `nightly`), for the release
 #   that run published;
-# - when docker/server changes on main, for the newest main nightly;
+# - when docker/server, docker/compose.yaml, this workflow or the test bots change on main, for
+#   the newest main nightly;
 # - by hand from main (workflow_dispatch), for a given release tag.
 # Tags: the release tag (nightly-2026-12-13) and sha-<commit> (7 hex), pushed by `publish`; and
 # the line's own tag, `nightly` for main's nightlies or the branch (26.3) for a maintenance line,
@@ -34,6 +35,7 @@ on:
     branches: [main]
     paths:
       - docker/server/**
+      - docker/compose.yaml
       - .github/workflows/docker.yml
       - .github/actions/test-bots/**
   workflow_run:
@@ -58,6 +60,20 @@ env:
   IMAGE: ghcr.io/ellipog/calcite
 
 jobs:
+  # docker/compose.yaml must parse as a Compose file. It needs no image, so it doesn't wait on a build.
+  compose:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check docker/compose.yaml
+        run: docker compose -f docker/compose.yaml config --quiet
+
   resolve:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
@@ -243,6 +259,7 @@ jobs:
       - name: Runs to ready, stops cleanly, starts again
         env:
           SWARM: ${{ steps.bots.outputs.swarm }}
+          SWARM_STOP_FILE: ${{ steps.bots.outputs.stop_file }}
         run: |
           set -euo pipefail
           docker volume create calcite-test-data > /dev/null
@@ -296,7 +313,12 @@ jobs:
           # again, so swarm's count at the end (2 joined, none closed or kicked) shows their
           # first connections lasted through both restarts. Each says "hello from bot N" every
           # 10 seconds, for 300 seconds; every check has to pass in the first 240.
-          "$SWARM" 25565 2 2 300 4 > swarm.json 2> swarm.err &
+          swarm_args=(25565 2 2 300 4)
+          if [ "${SWARM_STOP_FILE:-false}" = true ]; then
+            rm -f swarm.stop
+            swarm_args+=(--stop-file=swarm.stop)
+          fi
+          "$SWARM" "${swarm_args[@]}" > swarm.json 2> swarm.err &
           bots=$!
           deadline=$((SECONDS + 240))
           count() { docker logs calcite-test 2>&1 | grep -c "$1" || true; }
@@ -325,6 +347,9 @@ jobs:
               exit 1
             fi
           done
+          if [ "${SWARM_STOP_FILE:-false}" = true ]; then
+            touch swarm.stop
+          fi
           if ! wait "$bots"; then
             cat swarm.err
             echo "::error::The bots failed"

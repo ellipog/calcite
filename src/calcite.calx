@@ -102,6 +102,7 @@ import server.options.{HELP, Options, parse, split}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
 import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, adopt_control, program_path, receive, receive_prewarmed}
+import server.start_pulse.{StartPulse}
 import server.handoff.{Control, SwitchResult, hold, listen_label}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk}
 import server.status.{ServerStatus, check_icon, icon_file}
@@ -135,7 +136,7 @@ import storage.saved.{SavedFiles, dimension_folder, parse_failed}
 import storage.store.{DimensionStores, StoreId, StoreOwners}
 import storage.symlinks.{AllowList, read_allow_list}
 import storage.world.{WorldFolder, exception as fs_exception, file_date, join, level_path}
-import storage.upgrade.{UpgradeDimension, force_upgrade}
+import storage.upgrade.{UpgradeDimension, force_upgrade_told}
 import storage.region.{Compression}
 import server.chunk_jobs.{IoReport}
 import storage.world_gen.{WorldGenSettings, read_world_gen}
@@ -1939,6 +1940,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var recorder: Sender<List<u8>>? = none
     var recorder_thread: Thread? = none
     var made: Link? = none
+    var pulse = StartPulse.quiet()
     // What's typed into the console, which a replay has in its log instead.
     let typed = Receiver<ConsoleInput>()
     if let path = replaying {
@@ -1995,6 +1997,11 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // each take parts of lines (CAL-909).
         if handoff_flag == none {
             _ = start_console(n, config.console_dashboard.copy(), typed.sender(), start, restarter.console_channel, mut out)
+            // A supervisor is told of the start's progress from here (CAL-1937); a hot restart's
+            // program has the old server's ticks behind it instead.
+            if gated_fd >= 0 {
+                pulse = restarter.start_pulse(n)
+            }
         } else {
             restarter.console_later(config.console_dashboard.copy())
         }
@@ -2316,11 +2323,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         allow = read_allow_list(join(universe.copy(), String("allowed_symlinks.txt")), mut unlogged)
     }
     let (boot, pre_advs, pre_recs, loaded_packs) = load_data(setup, plugins, mut allow, mut out) else return
+    pulse.beat()
     let found_packs = boot.found_packs.copy()
     // What the world generates from: its packs' data, if it has packs of its own (CAL-92), and
     // their functions (D567).
     var function_lines = List<Entry>()
     let (world_data, function_files, packs_shown) = world_data_of(setup, boot, loaded_packs, mut allow, mut function_lines)
+    pulse.beat()
     // Then what the world generates with, as `getLevelDataAndDimensions` reads it on a worker for
     // a world that has a `level.dat`: its seed and its Overworld's generator are the world's from
     // then on, whatever server.properties says. A new world's are server.properties' (D238).
@@ -2419,6 +2428,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var loaded_world: World? = none
     var text_filter: TextFilter? = none
     let configuration = load_configuration(props, seed, stems, world_data.copy(), pack, boot, pre_advs, pre_recs, function_lines, mut language, mut loaded_world, mut text_filter, mut plugins, mut out) else return
+    pulse.beat()
     var world = loaded_world else return
     if let d = world_data {
         world.set_data(d)
@@ -2587,7 +2597,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                 }
                 dims.push(dim)
             }
-            force_upgrade(dims, options.has("eraseCache"), options.has("recreateRegionFiles"), compression, language, mut out)
+            force_upgrade_told(dims, options.has("eraseCache"), options.has("recreateRegionFiles"), compression, language, mut out, mut pulse)
         }
     }
     // Then `level.dat` is written with what was loaded, as `Main`'s `access.saveDataTag(data)`
@@ -2613,6 +2623,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let pregen_tasks = pregen_of(folder, mut link, mut out)
     // The weather, the clocks and the borders it saved, and its levels' randoms' seeds (CAL-105).
     let world_state = world_state_of(folder, world, rules, props, parse_seed(config.level_random_seed), mut link, mut out)
+    pulse.beat()
 
     // `--port` and `--serverId`, read as the server's made, `MinecraftServer.spin`: a port of 0
     // or more is the one listened on, not `server-port` (CAL-507).
@@ -2680,6 +2691,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var network = Network.new(link, status_info(props, none), settings, language, services, configuration, world)
     network.set_locale(server_locale, locale_auto)
     network.install_plugins(plugins)
+    pulse.beat()
     if let facts = warm_facts.take() {
         network.take_facts(facts)
     }
@@ -2812,6 +2824,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // Then each level's saved tickets are activated, and the first tick waits for the chunks
     // they load, as `prepareLevels` waits (D319).
     network.prepare_levels()
+    pulse.beat()
     let op_level = i32.parse(written.get(String("op-permission-level")) ?? String("4")) ?? 4
     network.set_function_level(i32.parse(written.get(String("function-permission-level")) ?? String("2")) ?? 2)
     let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
@@ -2916,6 +2929,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // there (CAL-1095). A replay reads them too, as they were, and writes nothing.
     var access_warnings = List<Entry>()
     var access = Access.load(String("."), props.white_list, mut access_warnings)
+    pulse.beat()
     access.enforce_whitelist = written.get(String("enforce-whitelist")) == some(String("true"))
     access.op_level = op_level
     if replaying == none {
@@ -2953,7 +2967,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     say(mut out, Level.Info, "Preparing level \"{level_id}\"", Look.Quiet)
     let level_from = unsafe { Instant.now() }.nanos_since(start)
     if let n = net {
-        prepare_world(n, mut network, start, mut recorder, mut out)
+        prepare_world(n, mut network, start, mut recorder, mut restarter, mut pulse, mut out)
     } else {
         replay_preparation(mut network, start, mut out)
     }
@@ -3284,8 +3298,9 @@ pub fn replay(network: mut Network, path: String, out: mut Log) ! String {
 // Prepares the levels before the server says it's done, as `prepareLevels` waits for them
 // (CAL-556): the network's handed what comes, and a tick each tick's time, as `run` hands them,
 // the ticks doing nothing else till one finds them prepared, which is the last. What's typed
-// waits for the server's loop. What it logs as it goes is `LoadLog`'s.
-fn prepare_world(net: Net, network: mut Network, start: Instant, recorder: mut Sender<List<u8>>?, out: mut Log) {
+// waits for the server's loop. What it logs as it goes is `LoadLog`'s. The supervisor's told of
+// each turn, and what its channel brings is the restarter's (CAL-1937).
+fn prepare_world(net: Net, network: mut Network, start: Instant, recorder: mut Sender<List<u8>>?, restarter: mut Restarter, pulse: mut StartPulse, out: mut Log) {
     var events = List<Event>()
     let begin = unsafe { Instant.now() }.nanos_since(start)
     var log = LoadLog.new(network, begin / 1000000, mut out)
@@ -3297,8 +3312,12 @@ fn prepare_world(net: Net, network: mut Network, start: Instant, recorder: mut S
         let now = unsafe { Instant.now() }.nanos_since(start)
         network.set_clock(unsafe { Timestamp.now() })
         for e in events {
+            if restarter.takes(net, e) {
+                continue
+            }
             _ = network.handle(e, now)
         }
+        pulse.beat()
         if now >= next {
             next += network.tick_nanos()
             network.tick(now)

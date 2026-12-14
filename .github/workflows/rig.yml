@@ -5,11 +5,14 @@
 #   commit/release and `calx_changed` baseline.
 # - `Resolve Calx compiler` keys its baseline on the `Rig gate` job result (never whole-run
 #   conclusion), so a non-gating failure can never push PRs back to `mode=full`.
-# - Scoped 1-shard PR runs (`inline_release=true`) execute unit tests, packet checks, Score,
-#   Lockstep, and Signals directly inside `Build release` with zero artifact upload/download and
-#   zero downstream test queue hop. Full and 2-shard runs keep parallel static shards
+# - Ordinary PR runs (without the `full-ci` label) fold `Rig gate` into the Linux job and execute
+#   release tests, packet checks, Score, Lockstep, and Signals inline on both OSes (`inline_release=true`),
+#   cutting PRs to 2 runner pickups and 1 queue hop with zero post-test `Rig gate` runner pickup.
+#   The Linux `Rig gate` job polls and verifies Windows peer completion and plan parity (`calx_sha`,
+#   `mode`, `inline_release`, suites), failing closed on red, cancelled, skipped, or mismatched peers.
+#   `main`, `26.*`, `workflow_dispatch`, and `full-ci` PRs keep parallel static shards
 #   (`Release tests (ubuntu-latest 1/2, 2/2)`, `Release tests (windows-latest 1/2, 2/2)`,
-#   `Score & lockstep (ubuntu-latest)`, `Score & lockstep (windows-latest)`).
+#   `Score & lockstep (ubuntu-latest)`, `Score & lockstep (windows-latest)`) plus the standalone `Rig gate` job.
 # - Non-gating `Debug` and `Stack depth` coverage runs in `.github/workflows/rig-deep.yml` after
 #   `rig.yml` completes on `main` and `26.*`, never competing with `Rig gate` for runners and
 #   never marking `rig.yml` failed. `nightly.yml` requires both `rig.yml` and `rig-deep.yml` green.
@@ -62,10 +65,10 @@ env:
 
 jobs:
   release-build-linux:
-    name: Build release (ubuntu-latest)
+    name: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !(github.event.action == 'labeled' && github.event.label.name != 'full-ci')) && 'Rig gate' || 'Build release (ubuntu-latest)' }}
     if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       contents: read
       actions: write
@@ -250,6 +253,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_FULL_LABEL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          FOLDED_PR_GATE: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !(github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
           PUSH_BEFORE: ${{ github.event.before }}
           FORCE_FULL: ${{ inputs.full || (inputs.refresh_baseline && inputs.calx_ref == '') || false }}
           CALX_CHANGED: ${{ steps.calx.outputs.changed }}
@@ -258,6 +262,9 @@ jobs:
         run: |
           set -euo pipefail
           args=(tools/ci_plan.calx --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY")
+          if [ "$FOLDED_PR_GATE" = "true" ]; then
+            args+=(--inline-all)
+          fi
           if [ "$SKIP_REFRESH" = "true" ]; then
             args+=(--skip-reason "${SKIP_REASON:-stale or duplicate baseline refresh}")
           elif [ "$FORCE_FULL" = "true" ] || [ "$PR_FULL_LABEL" = "true" ]; then
@@ -296,7 +303,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf -- "$RUNNER_TEMP/calx-bootstrap"
-          dir="$RUNNER_TEMP/calx-release"
+          dir="$RUNNER_TEMP/calx-bootstrap"
           mkdir -p "$dir"
           cd "$dir"
           gh release download "$RELEASE" -R ellipog/calx -p "$ARCHIVE" -p "$ARCHIVE.sha256"
@@ -777,14 +784,38 @@ jobs:
           set -euo pipefail
           calx src/test/run.calx --no-tests --no-builds --no-packets --mode debug
 
+      - name: Verify Windows peer (Rig gate)
+        if: ${{ success() && !cancelled() && github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !(github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
+        working-directory: calcite
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
+          EXPECTED_CALX_SHA: ${{ steps.calx.outputs.sha }}
+          EXPECTED_MODE: ${{ steps.plan.outputs.mode }}
+          EXPECTED_INLINE: ${{ steps.plan.outputs.inline_release }}
+          EXPECTED_SUITES: ${{ steps.plan.outputs.build_server_suite }}/${{ steps.plan.outputs.build_unit_suite }}
+        run: |
+          set -euo pipefail
+          calx tools/ci_plan.calx --verify-peer-job \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --peer-job "Build release (windows-latest)" \
+            --self-job "Rig gate" \
+            --expected-calx-sha "$EXPECTED_CALX_SHA" \
+            --expected-mode "$EXPECTED_MODE" \
+            --expected-inline "$EXPECTED_INLINE" \
+            --expected-suites "$EXPECTED_SUITES"
+
   release-build-windows:
     name: Build release (windows-latest)
     if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       contents: read
       actions: write
+      checks: write
     outputs:
       calx_sha: ${{ steps.calx.outputs.sha }}
       calx_release: ${{ steps.calx.outputs.release }}
@@ -808,6 +839,71 @@ jobs:
       build_server_suite: ${{ steps.plan.outputs.build_server_suite }}
       build_unit_suite: ${{ steps.plan.outputs.build_unit_suite }}
     steps:
+      - name: Guard Rig gate on Windows-only rerun
+        id: windows-gate-guard
+        if: ${{ github.run_attempt > 1 && github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !(github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # When a user clicks "Re-run this job" only on Windows after an earlier green run,
+          # Linux ("Rig gate") is inherited from an earlier attempt and does not rerun. Post a
+          # fresh in_progress "Rig gate" check run immediately so branch protection never treats
+          # the stale attempt-1 green as valid if this Windows rerun fails, cancels, or drifts.
+          jobs_json=""
+          for _ in 1 2 3; do
+            if jobs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100"); then
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$jobs_json" ]; then
+            echo "::error::Failed to query attempt $GITHUB_RUN_ATTEMPT jobs while guarding Rig gate on Windows rerun."
+            exit 1
+          fi
+          truncated=$(jq -r 'if (.total_count // 0) > ((.jobs // []) | length) then "true" else "false" end' <<< "$jobs_json")
+          if [ "$truncated" = "true" ]; then
+            echo "::error::Attempt jobs response truncated while checking whether Rig gate is running in attempt $GITHUB_RUN_ATTEMPT."
+            exit 1
+          fi
+          gate_in_attempt=$(jq -r --argjson attempt "$GITHUB_RUN_ATTEMPT" '
+            if (.jobs | type) == "array" and (.jobs | any(.name == "Rig gate" and .run_attempt == $attempt)) then "true" else "false" end
+          ' <<< "$jobs_json")
+          if [ "$gate_in_attempt" = "true" ]; then
+            echo "windows_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! [[ "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid pull request head SHA '$PR_HEAD_SHA' during Windows-only rerun guard."
+            exit 1
+          fi
+          started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          details_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          jq -n \
+            --arg name "Rig gate" \
+            --arg head_sha "$PR_HEAD_SHA" \
+            --arg status "in_progress" \
+            --arg started_at "$started_at" \
+            --arg details_url "$details_url" \
+            --arg title "Re-verifying Windows rerun (attempt $GITHUB_RUN_ATTEMPT)" \
+            --arg summary "Build release (windows-latest) was rerun independently of Rig gate; holding Rig gate until Windows and Linux plan parity are re-verified." \
+            '{name:$name, head_sha:$head_sha, status:$status, started_at:$started_at, details_url:$details_url, output:{title:$title, summary:$summary}}' \
+            > "$RUNNER_TEMP/rig-gate-guard-start.json"
+          if ! check_id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" \
+            --input "$RUNNER_TEMP/rig-gate-guard-start.json" --jq '.id'); then
+            echo "::error::Cannot update required Rig gate check on a Windows-only rerun (read-only token or Checks API error); use 'Re-run all jobs' instead."
+            exit 1
+          fi
+          if ! [[ "$check_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::Unexpected check run ID '$check_id' while guarding Rig gate on Windows-only rerun."
+            exit 1
+          fi
+          echo "windows_only=true" >> "$GITHUB_OUTPUT"
+          echo "check_run_id=$check_id" >> "$GITHUB_OUTPUT"
+          echo "Holding required Rig gate check (check run $check_id) during Windows-only rerun attempt $GITHUB_RUN_ATTEMPT."
+
       - uses: actions/checkout@v4
         with:
           path: calcite
@@ -946,6 +1042,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_FULL_LABEL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          FOLDED_PR_GATE: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !(github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
           PUSH_BEFORE: ${{ github.event.before }}
           FORCE_FULL: ${{ inputs.full || (inputs.refresh_baseline && inputs.calx_ref == '') || false }}
           CALX_CHANGED: ${{ steps.calx.outputs.changed }}
@@ -954,6 +1051,9 @@ jobs:
         run: |
           set -euo pipefail
           args=(tools/ci_plan.calx --github-output "$GITHUB_OUTPUT")
+          if [ "$FOLDED_PR_GATE" = "true" ]; then
+            args+=(--inline-all)
+          fi
           if [ "$SKIP_REFRESH" = "true" ]; then
             args+=(--skip-reason "${SKIP_REASON:-stale or duplicate baseline refresh}")
           elif [ "$FORCE_FULL" = "true" ] || [ "$PR_FULL_LABEL" = "true" ]; then
@@ -993,7 +1093,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf -- "$RUNNER_TEMP/calx-bootstrap"
-          dir="$RUNNER_TEMP/calx-release"
+          dir="$RUNNER_TEMP/calx-bootstrap"
           mkdir -p "$dir"
           cd "$dir"
           gh release download "$RELEASE" -R ellipog/calx -p "$ARCHIVE" -p "$ARCHIVE.sha256"
@@ -1468,6 +1568,66 @@ jobs:
           name: lockstep-windows-latest
           path: calcite/build/lockstep/*/world
           retention-days: 7
+
+      - name: Finalize Rig gate on Windows-only rerun
+        if: ${{ always() && steps.windows-gate-guard.outputs.check_run_id != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
+          CHECK_RUN_ID: ${{ steps.windows-gate-guard.outputs.check_run_id }}
+          JOB_STATUS: ${{ job.status }}
+          EXPECTED_CALX_SHA: ${{ steps.calx.outputs.sha }}
+          EXPECTED_MODE: ${{ steps.plan.outputs.mode }}
+          EXPECTED_INLINE: ${{ steps.plan.outputs.inline_release }}
+          EXPECTED_SUITES: ${{ steps.plan.outputs.build_server_suite }}/${{ steps.plan.outputs.build_unit_suite }}
+        run: |
+          set -euo pipefail
+          conclusion="failure"
+          title="Windows rerun failed"
+          summary="Build release (windows-latest) failed on attempt $GITHUB_RUN_ATTEMPT."
+          fail_step=false
+          if [ "$JOB_STATUS" = "success" ]; then
+            if verify_out=$(cd calcite && calx tools/ci_plan.calx --verify-peer-job \
+              --repo "$GITHUB_REPOSITORY" \
+              --run-id "$GITHUB_RUN_ID" \
+              --run-attempt "$GITHUB_RUN_ATTEMPT" \
+              --peer-job "Rig gate" \
+              --self-job "Build release (windows-latest)" \
+              --expected-calx-sha "$EXPECTED_CALX_SHA" \
+              --expected-mode "$EXPECTED_MODE" \
+              --expected-inline "$EXPECTED_INLINE" \
+              --expected-suites "$EXPECTED_SUITES" 2>&1); then
+              echo "$verify_out"
+              conclusion="success"
+              title="Windows rerun verified"
+              summary="$verify_out"
+            else
+              echo "$verify_out"
+              conclusion="failure"
+              title="Windows rerun peer verification failed"
+              summary="$verify_out"
+              fail_step=true
+            fi
+          elif [ "$JOB_STATUS" = "cancelled" ]; then
+            conclusion="cancelled"
+            title="Windows rerun cancelled"
+            summary="Build release (windows-latest) was cancelled on attempt $GITHUB_RUN_ATTEMPT."
+          fi
+          completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          jq -n \
+            --arg status "completed" \
+            --arg conclusion "$conclusion" \
+            --arg completed_at "$completed_at" \
+            --arg title "$title" \
+            --arg summary "$summary" \
+            '{status:$status, conclusion:$conclusion, completed_at:$completed_at, output:{title:$title, summary:$summary}}' \
+            > "$RUNNER_TEMP/rig-gate-guard-finish.json"
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/check-runs/$CHECK_RUN_ID" \
+            --input "$RUNNER_TEMP/rig-gate-guard-finish.json" > /dev/null
+          if [ "$fail_step" = "true" ]; then
+            exit 1
+          fi
 
   release-tests-linux:
     name: Release tests (ubuntu-latest ${{ matrix.shard }})
@@ -2017,9 +2177,9 @@ jobs:
           retention-days: 7
 
   gate:
-    name: ${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') && 'Rig gate (ignored label)' || 'Rig gate' }}
+    name: ${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') && 'Rig gate (ignored label)' || ((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'Rig gate (sharded)' || 'Rig gate') }}
     needs: [release-build-linux, release-build-windows, release-tests-linux, release-tests-windows, release-checks-linux, release-checks-windows]
-    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') && !(github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
