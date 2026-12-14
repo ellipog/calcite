@@ -216,6 +216,8 @@ struct Upload {
     at: Parked
     account: Account
     ci: CiFacts?
+    // Its body's length in bytes.
+    size: u64
     thread: Thread
 }
 
@@ -245,6 +247,9 @@ struct Loop {
     blobs: List<(u64, Parked)> = List<(u64, Parked)>()
     tickets: u64 = 0
     swept_at: i64 = 0
+    // The latest time the database was swept at. A CI token is checked at no earlier time, so a
+    // clock stepped back can't let in a token whose ID a sweep dropped as past its use.
+    swept_max: i64 = 0
     // The operator's language, for the log.
     log: Locale
 }
@@ -322,11 +327,12 @@ impl Loop {
             }
             let now = unix_now()
             self.store_done()
-            self.inspections_done()
+            self.inspections_done(now)
             self.calls_done(now)
             self.keys_done(now)
             if now >= self.swept_at + SWEEP_SECONDS or now < self.swept_at {
                 self.swept_at = now
+                self.swept_max = self.swept_max.max(now)
                 if let err(e) = self.db.sweep(now) {
                     self.note("{e}")
                 }
@@ -597,7 +603,7 @@ impl Loop {
 
     fn ci_verify(mut self, w: own CiWait, keys: CiKeys, ci: own CiSettings, now: i64) {
         let loc = w.at.loc
-        let t = match verify_ci_token(w.token.copy(), keys, ci.audience.copy(), now) {
+        let t = match verify_ci_token(w.token.copy(), keys, ci.audience.copy(), now.max(self.swept_max)) {
             ok(t) => t,
             err(CiTokenProblem.UnknownKey(kid)) => {
                 // GitHub may have added a key: fetch the set again, at most once every few
@@ -710,14 +716,15 @@ impl Loop {
             }
         }
         var parked = at
+        let size = u64(parked.req.body.len())
         let bytes = parked.req.body
         parked.req.body = List<u8>()
         let ticket = self.ticket()
         let thread = unsafe { Thread.spawn(InspectTask { ticket: ticket, bytes: bytes, out: self.inspected_to.copy(), waker: self.waker }) }
-        self.uploads.push(Upload { ticket: ticket, at: parked, account: account.copy(), ci: ci, thread: thread })
+        self.uploads.push(Upload { ticket: ticket, at: parked, account: account.copy(), ci: ci, size: size, thread: thread })
     }
 
-    fn inspections_done(mut self) {
+    fn inspections_done(mut self, now: i64) {
         while let result = self.inspected.next() {
             let ticket = match result {
                 Inspected.Good(t, _, _) => t,
@@ -735,13 +742,26 @@ impl Loop {
             self.inspections.give_back(u.account.label())
             let loc = u.at.loc
             match result {
-                Inspected.Bad(_, why) => self.send(u.at, refusal(400, "bad_upload", directory_bad_upload(loc, escaped(why)))),
+                Inspected.Bad(_, why) => {
+                    // It counts against the hourly and daily limits, and nothing of it is kept.
+                    if let err(e) = self.db.log_unkept_upload(u.account.copy(), u.size, now) {
+                        self.note("{e}")
+                    }
+                    self.send(u.at, refusal(400, "bad_upload", directory_bad_upload(loc, escaped(why))))
+                },
                 // The store stages it next, once it takes inspected uploads: `stage(inspection,
                 // bytes, uploader, ci, now, loc)` with `u.account` as the uploader, `u.ci` as its CI
                 // source and the request's locale, and its refusals are passed on as it words
-                // them. Who may upload an ID from CI is the store's rule (an ID with no owner is
-                // refused there, so a first release goes up by hand); this route adds none.
-                Inspected.Good(_, _, _) => self.not_open(u.at),
+                // them; the upload is logged with `log_upload`, and dropped from storage with
+                // `drop_upload` when it's refused. Who may upload an ID from CI is the store's rule
+                // (an ID with no owner is refused there, so a first release goes up by hand); this
+                // route adds none. Until then it's logged as kept nowhere.
+                Inspected.Good(_, _, _) => {
+                    if let err(e) = self.db.log_unkept_upload(u.account.copy(), u.size, now) {
+                        self.note("{e}")
+                    }
+                    self.not_open(u.at)
+                },
             }
         }
     }
