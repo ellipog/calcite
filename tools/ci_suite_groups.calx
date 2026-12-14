@@ -247,9 +247,47 @@ pub fn strip_strings_and_comments(text: String) -> String {
     return String.from_utf8(out) ?? String()
 }
 
+/// Top-level statements from comment/string-stripped source, split on newlines and `;` at
+/// brace depth 0. Each entry pairs the statement text with whether it began after `;` on the same
+/// line.
+fn top_level_statements(clean: String) -> List<(String, bool)> {
+    let b = clean.to_bytes()
+    let n = b.len()
+    var out: List<(String, bool)> = []
+    var start: usize = 0
+    var depth: usize = 0
+    var after_semi = false
+    var i: usize = 0
+    while i < n {
+        let c = b[i]
+        if c == 123u8 {
+            depth += 1
+        } else if c == 125u8 and depth > 0 {
+            depth -= 1
+        } else if depth == 0 and (c == 10u8 or c == 59u8) {
+            if i > start {
+                out.push((clean[start..i].copy(), after_semi))
+            }
+            start = i + 1
+            after_semi = c == 59u8
+        }
+        i += 1
+    }
+    if n > start {
+        out.push((clean[start..n].copy(), after_semi))
+    }
+    return out
+}
+
 fn has_clean_public_main(clean: String) -> bool {
-    var pub_main_re = regex(#"(?m)^pub fn main\(\)\s*\{"#)
-    return pub_main_re.is_match(clean)
+    var pub_main_re = regex(#"^pub fn main\(\)\s*\{"#)
+    for (raw, after_semi) in top_level_statements(clean) {
+        let stmt = if after_semi { raw.trim_start().copy() } else { raw.copy() }
+        if pub_main_re.is_match(stmt) {
+            return true
+        }
+    }
+    return false
 }
 
 /// Whether `text` defines a top-level `pub fn main() {` outside comments and string literals.
@@ -258,16 +296,25 @@ pub fn has_public_main(text: String) -> bool {
 }
 
 fn parse_clean_module_source(clean: String) -> (String, List<String>) {
-    var mod_re = regex(#"(?m)^module\s+([A-Za-z_][\w.]*)"#)
-    var imp_re = regex(#"(?m)^import\s+([A-Za-z_][\w.]*?)(?:\.\{|\s+as\s+[A-Za-z_]\w*[ \t\r]*$|[ \t\r]*$)"#)
-    let mod_name = if let m = mod_re.captures(clean.copy()) { m.get(1) ?? String() } else { String() }
+    var mod_re = regex(#"^module\s+([A-Za-z_][\w.]*)[ \t\r]*$"#)
+    var imp_re = regex(#"(?s)^import\s+([A-Za-z_][\w.]*?)(?:\.\{.*\}|\s+as\s+[A-Za-z_]\w*)?[ \t\r]*$"#)
+    var mod_name = String()
     var imps: List<String> = []
-    for c in imp_re.captures_all(clean) {
-        let target = c.get(1) ?? String()
-        if target.is_empty() or target == "std" or target.starts_with("std.") or imps.contains(target) {
-            continue
+    for (raw, after_semi) in top_level_statements(clean) {
+        let stmt = if after_semi { raw.trim_start().copy() } else { raw.copy() }
+        if mod_name.is_empty() {
+            if let m = mod_re.captures(stmt.copy()) {
+                mod_name = m.get(1) ?? String()
+                continue
+            }
         }
-        imps.push(target.copy())
+        if let c = imp_re.captures(stmt) {
+            let target = c.get(1) ?? String()
+            if target.is_empty() or target == "std" or target.starts_with("std.") or imps.contains(target) {
+                continue
+            }
+            imps.push(target.copy())
+        }
     }
     return (mod_name, imps)
 }
@@ -461,12 +508,15 @@ fn raw_string_interpolation_and_bom_parse_accurately() {
     let exposed_imp: List<String> = [
         String("module test.raw_multi"),
         String("fn helper(x: i32) -> String \{"),
-        String(###"    let a = #"prefix "#{x}"###),
+        String(###"    let a = #""###),
+        String(###"prefix "#{x}"###),
         String("import server.network"),
         String(###""#"###),
-        String(###"    let b = ##"nested "##{#"inner "#{x}"#}"###),
+        String(###"    let b = ##""###),
+        String(###"nested "##{#"inner "#{x}"#}"###),
         String("import server.level"),
-        String(###"""##"###),
+        String(###"""###),
+        String(###""##"###),
         String("    return a + b"),
         String(#"}"#),
         String("pub fn main() \{"),
@@ -477,6 +527,31 @@ fn raw_string_interpolation_and_bom_parse_accurately() {
     assert(emod == "test.raw_multi", emod)
     assert(eimps.is_empty(), "embedded imports after raw interpolation must stay stripped: {eimps}")
     assert(has_public_main(exposed_src))
+
+    // Semicolon-terminated and same-line declarations must preserve module, imports, and group.
+    let semi_lines: List<String> = [
+        String("module test.semi_top; import server.network; import server.level as lvl;"),
+        String(#"import world.mob.{"#),
+        String("    Mob,"),
+        String(#"}; import nbt.snbt; // trailing comment"#),
+        String("pub fn main() \{ \}"),
+    ]
+    let semi_src = "{semi_lines.join("\n")}\n"
+    let (smod, simps) = parse_module_source(semi_src.copy())
+    assert(smod == "test.semi_top", smod)
+    assert(simps == [String("server.network"), String("server.level"), String("world.mob"), String("nbt.snbt")], "{simps}")
+    assert(has_public_main(semi_src))
+
+    let oneline_src = String("module test.oneline; import world.bridge; pub fn main() \{ \}\n")
+    let (omod, oimps) = parse_module_source(oneline_src.copy())
+    assert(omod == "test.oneline", omod)
+    assert(oimps == [String("world.bridge")], "{oimps}")
+    assert(has_public_main(oneline_src))
+    let semi_graph = graph([
+        (omod.copy(), oimps.copy()),
+        (String("world.bridge"), [String("server.network")]),
+    ])
+    assert(test_group(String("oneline"), classify_tests(semi_graph, [String("oneline")])) == some(String("server")))
 
     // Private main with an embedded `pub fn main() {` inside a raw fixture is not a public test.
     let priv_lines: List<String> = [
