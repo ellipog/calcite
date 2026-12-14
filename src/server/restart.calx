@@ -29,7 +29,7 @@ import plugin.carry.{Carried}
 import protocol.ids.{PROTOCOL_VERSION}
 import server.commands.{RestartAsk}
 import server.config.{CalciteConfig}
-import server.console.{ConsoleInput}
+import server.console.{ConsoleInput, is_stop}
 import server.crash.{system_details}
 import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, needs_configuring, socket_local_ip, split_gate_listen, switch_listener}
 import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_made_executable, log_restart_listening_again, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent, updater_handoff_forwarding}
@@ -176,6 +176,10 @@ struct Frozen {
     refreshed: Instant
 }
 
+/// How a supervisor names the console channel (CAL-1756), its number after it: a `-D` setting,
+/// which a build from before the channel takes and ignores, so a restart into one still starts.
+pub const CONSOLE_CHANNEL: str = "-Dcalcite.consoleChannel="
+
 /// What a server needs to restart: the program it was started as, at the path it was started
 /// from, its arguments without a handoff's, the port it listens on, its world's folder, whose
 /// lock the new program takes, and the channel to the holder in its place, where there is one,
@@ -221,6 +225,14 @@ pub struct Restarter {
     // when it stops. `report_before` and `report_after` are the report's details that don't
     // change as it runs, `Player Count` between them.
     gated: bool = false
+    /// The console channel a supervisor started this server with, `-Dcalcite.consoleChannel=FD`,
+    /// -1 for none: the console tells it of a stop typed (CAL-1756), and each restart hands it on.
+    /// Only with `--gated`, as a supervisor starts a server and a restart starts its next one, so a
+    /// setting given by hand to a server of its own isn't taken for a channel to hand on.
+    pub console_channel: i64 = -1
+    // A stop typed in a restart's handover, which went to the new program to run: this one runs
+    // it if it takes the server back (CAL-1756).
+    stop_forwarded: ConsoleInput? = none
     pid: u32 = 0
     last_beat: Instant? = none
     last_details: Instant? = none
@@ -448,12 +460,21 @@ impl Restarter {
     /// those, which isn't passed further.
     pub fn new(program: String, arguments: List<String>, holder: i64) -> Restarter {
         var r = Restarter { program: program.copy(), arguments: List<String>(), holder: holder }
+        var supervised = false
         var i: usize = 0
         while i < arguments.len() {
             let a = arguments[i].copy()
             if a == "--prewarm" {
                 i += 1
                 continue
+            }
+            if a.starts_with(CONSOLE_CHANNEL) {
+                r.console_channel = i64.parse(a[CONSOLE_CHANNEL.len()..]) ?? -1
+                i += 1
+                continue
+            }
+            if a == "--gated" {
+                supervised = true
             }
             if a == "--handoff" or a == "--holder" or a == "--program" or a == "--gated" or a == "--after-crash" {
                 i += 2
@@ -480,6 +501,9 @@ impl Restarter {
             }
             r.arguments.push(a)
             i += 1
+        }
+        if not supervised {
+            r.console_channel = -1
         }
         return r
     }
@@ -707,6 +731,15 @@ impl Restarter {
         return self.gate_port_update.take()
     }
 
+    /// The supervisor's channel, where one started this server (`--gated`): the holder's, which
+    /// a stop tells it's stopping on as it begins (CAL-1756).
+    pub fn supervisor(self) -> Conn? {
+        if not self.gated {
+            return none
+        }
+        return self.holder_conn
+    }
+
     // Keeps `--gate-port` in `self.arguments` aligned with the gate's actual port so future hot
     // restarts inherit it accurately (CAL-964).
     fn set_gate_port_arg(mut self, port: u16) {
@@ -928,6 +961,9 @@ impl Restarter {
         }
         if holder_child >= 0 {
             command = command.arg(String(if self.gated { "--gated" } else { "--holder" })).arg("{holder_child}").pass(holder_child)
+        }
+        if self.console_channel >= 0 {
+            command = command.arg("{CONSOLE_CHANNEL}{self.console_channel}").pass(self.console_channel)
         }
         if listener >= 0 {
             command = command.pass(listener)
@@ -1222,6 +1258,9 @@ impl Restarter {
         if holder_child >= 0 {
             command = command.arg(String(if self.gated { "--gated" } else { "--holder" })).arg("{holder_child}").pass(holder_child)
         }
+        if self.console_channel >= 0 {
+            command = command.arg("{CONSOLE_CHANNEL}{self.console_channel}").pass(self.console_channel)
+        }
         if listener >= 0 {
             command = command.pass(listener)
         }
@@ -1446,13 +1485,21 @@ impl Restarter {
     }
 
     // What was typed into the console and this server hasn't run, sent to the new program to run,
-    // as this one runs no more and both read the same console (CAL-909).
-    fn forward_console(self, control: Control, console: mut Receiver<ConsoleInput>) {
-        _ = self
+    // as this one runs no more and both read the same console (CAL-909). A stop's kept too, for
+    // this one to run if the new program fails before it does and this one takes back (CAL-1756).
+    fn forward_console(mut self, control: Control, console: mut Receiver<ConsoleInput>) {
         while let input = console.next() {
             match input {
-                ConsoleInput.Line(line) => control.say("console {line}"),
-                ConsoleInput.Halt => control.say(String("halt")),
+                ConsoleInput.Line(line) => {
+                    if is_stop(line.copy()) {
+                        self.stop_forwarded = some(ConsoleInput.Line(line.copy()))
+                    }
+                    control.say("console {line}")
+                },
+                ConsoleInput.Halt => {
+                    self.stop_forwarded = some(ConsoleInput.Halt)
+                    control.say(String("halt"))
+                },
             }
         }
     }
@@ -1477,7 +1524,7 @@ impl Restarter {
     // server's, are told the time every `FRESH_MS` meanwhile. If the new program changed its
     // listening address and asks `release-listener`, this process closes its copy of the old
     // listener and answers `released` (CAL-964).
-    fn wait_running(self, net: Net, control: mut Control, child: Child, network: mut Network, fresh: bool, console: mut Receiver<ConsoleInput>, released: mut bool, out: mut Log) -> Waited {
+    fn wait_running(mut self, net: Net, control: mut Control, child: Child, network: mut Network, fresh: bool, console: mut Receiver<ConsoleInput>, released: mut bool, out: mut Log) -> Waited {
         let began = unsafe { Instant.now() }
         var told = began
         loop {
@@ -1730,6 +1777,14 @@ impl Restarter {
         out.write("Server thread", Level.Error, "**** RESTART FAILED after the new process took over, so this server runs on, {players}. The management server stays off till the next restart. Why: {why}", Look.Words(console_restart_failed_after(loc, players.copy(), why.copy())))
         hotbar(mut network, tell and not went, self.failed_text.copy(), RestartHotbar.Failed, 0, "red")
         flush_logs(mut network, mut out)
+        // A stop typed in the handover went to the new program, which didn't run it: it's this
+        // one's to run (CAL-1756).
+        if let input = self.stop_forwarded.take() {
+            match input {
+                ConsoleInput.Line(line) => network.command(line),
+                ConsoleInput.Halt => network.halt(),
+            }
+        }
         return true
     }
 
