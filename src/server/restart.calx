@@ -32,11 +32,11 @@ import server.config.{CalciteConfig}
 import server.console.{ConsoleInput, is_stop}
 import server.crash.{system_details}
 import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, needs_configuring, socket_local_ip, split_gate_listen, switch_listener}
-import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_made_executable, log_restart_listening_again, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_prewarm_spawn_failed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_spawn_eacces, log_restart_spawn_enoent, log_restart_spawn_enoexec, log_restart_spawn_eperm, log_restart_spawn_error, log_restart_spawn_etxtbsy, log_restart_spawn_failed, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent, updater_handoff_forwarding}
+import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_made_executable, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_prewarm_spawn_failed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_spawn_eacces, log_restart_spawn_enoent, log_restart_spawn_enoexec, log_restart_spawn_eperm, log_restart_spawn_error, log_restart_spawn_etxtbsy, log_restart_spawn_failed, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent, restart_stores, restart_why_flush_failed, restart_why_flush_late, updater_handoff_forwarding}
 import server.proxy.{Offer, split_offers}
 import server.start_pulse.{StartPulse}
 import server.log.{Entry, Level, Log, Look}
-import server.network.{Network, RestartHotbar}
+import server.network.{Network, RestartHotbar, RestartSettle}
 import server.properties.{load}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
@@ -273,16 +273,31 @@ fn count_dirty(dims: List<(usize, List<i64>)>) -> usize {
     return total
 }
 
-fn drain_probes(probes: mut List<Receiver<bool>>) -> bool {
+// What the probes said: false as soon as one says its store couldn't make what it was handed
+// durable (CAL-1974), else true once every one has said it did, else `none`, those that haven't
+// answered kept.
+pub fn drain_probes(probes: mut List<Receiver<bool>>) -> bool? {
     var still = List<Receiver<bool>>()
+    var all = true
     while let probe = probes.pop() {
         var r = probe
-        if r.next() == none {
-            still.push(r)
+        match r.next() {
+            none => still.push(r),
+            some(said) => {
+                if not said {
+                    all = false
+                }
+            },
         }
     }
     probes = still
-    return probes.is_empty()
+    if not all {
+        return some(false)
+    }
+    if probes.is_empty() {
+        return some(true)
+    }
+    return none
 }
 
 // Advances asynchronous dirty-chunk pre-flushing during prewarm without blocking ticks (CAL-1553).
@@ -321,7 +336,19 @@ fn step_preflush(pw: mut Prewarm, network: mut Network) {
         }
     }
     if pw.preflush == Preflush.Flushing {
-        if drain_probes(mut pw.preflush_probes) {
+        let said = drain_probes(mut pw.preflush_probes)
+        if said == some(false) {
+            // A store that couldn't make what it took durable ends the prewarm. The rescue journal
+            // keeps those chunks; the freeze doesn't save them again, as they're no longer unsaved,
+            // but asks the store again, and its flush covers every save it took and hasn't made
+            // durable, theirs too (CAL-1974).
+            pw.preflush_dims.clear()
+            pw.preflush_probes.clear()
+            network.preflush_clear()
+            pw.preflush = Preflush.Done
+            return
+        }
+        if said == some(true) {
             if pw.preflush_passes == 0 {
                 let delta = network.preflush_dirty_keys()
                 let delta_count = count_dirty(delta)
@@ -346,7 +373,8 @@ fn step_preflush(pw: mut Prewarm, network: mut Network) {
         }
     }
     if pw.preflush == Preflush.Settling {
-        if drain_probes(mut pw.preflush_probes) {
+        if drain_probes(mut pw.preflush_probes) != none {
+            pw.preflush_probes.clear()
             pw.preflush = Preflush.Done
         }
     }
@@ -1225,16 +1253,16 @@ impl Restarter {
         _ = net.pause_listening(self.port)
         network.freeze_for_restart(unsafe { Instant.now() }.nanos_since(start))
         flush_logs(mut network, mut out)
-        if not self.settle(net, mut network, save_ms, mut out) {
-            self.failed(net, mut network, none, config.restart_messages, String("the world's save wasn't written in 30 seconds"), mut out)
+        if let (why, words) = self.settle(net, mut network, save_ms, String("the world's save wasn't written in 30 seconds"), mut out) {
+            self.failed_said(net, mut network, none, config.restart_messages, why, words, mut out)
             return none
         }
         // The clients are told the time, so the 30 seconds each waits for a silent server count
         // from here; then what's still queued for a client that reads slowly is taken with it.
         network.refresh_for_restart()
         let refreshed = unsafe { Instant.now() }
-        if not self.settle(net, mut network, 0, mut out) {
-            self.failed(net, mut network, none, config.restart_messages, String("what the players were sent didn't go out"), mut out)
+        if let (why, words) = self.settle(net, mut network, 0, String("what the players were sent didn't go out"), mut out) {
+            self.failed_said(net, mut network, none, config.restart_messages, why, words, mut out)
             return none
         }
         if self.holder_gone {
@@ -1680,18 +1708,38 @@ impl Restarter {
     // is with the network, telling their clients the time every `FRESH_MS` meanwhile. Only what
     // saves and sends is handled, and the holder's signals, kept; what the players send waits
     // unread, for whichever process carries on. It takes `at_least_ms` at least, as the check of a
-    // slow save asks. False if it takes more than `SAVE_MS`.
-    fn settle(mut self, net: Net, network: mut Network, at_least_ms: i64, out: mut Log) -> bool {
+    // slow save asks. Why not, where it isn't, in English and in the console's language where it
+    // has one: `timeout` where it takes more than `SAVE_MS`; else the IO threads whose store said
+    // it couldn't make their saves durable, or that didn't say they'd written them by then, which
+    // the world isn't sealed over, its rescue journal kept (CAL-1974).
+    fn settle(mut self, net: Net, network: mut Network, at_least_ms: i64, timeout: String, out: mut Log) -> (String, String?)? {
         let began = unsafe { Instant.now() }
         var fresh = began
         var events = List<Event>()
         loop {
             let spent = i64.wrap(unsafe { Instant.now() }.nanos_since(began) / 1000000)
-            if network.restart_settled() and spent >= at_least_ms {
-                return true
+            let left = if spent < SAVE_MS { u64.wrap(SAVE_MS - spent) * 1000000 } else { 0u64 }
+            match network.restart_settle(some(left)) {
+                RestartSettle.Settled => {
+                    if spent >= at_least_ms {
+                        return none
+                    }
+                },
+                RestartSettle.Failed(stores) => {
+                    let loc = out.locale()
+                    let why = restart_why_flush_failed(Locale.En, restart_stores(Locale.En, stores.copy()))
+                    return some((why, some(restart_why_flush_failed(loc, restart_stores(loc, stores.copy())))))
+                },
+                RestartSettle.Late(stores) => {
+                    let loc = out.locale()
+                    let seconds = i32.wrap(SAVE_MS / 1000)
+                    let why = restart_why_flush_late(Locale.En, seconds, restart_stores(Locale.En, stores.copy()))
+                    return some((why, some(restart_why_flush_late(loc, seconds, restart_stores(loc, stores.copy())))))
+                },
+                RestartSettle.Waiting => {},
             }
             if spent >= SAVE_MS {
-                return false
+                return some((timeout.copy(), none))
             }
             if i64.wrap(unsafe { Instant.now() }.nanos_since(fresh) / 1000000) >= FRESH_MS {
                 network.refresh_for_restart()
@@ -1776,6 +1824,11 @@ impl Restarter {
     // lock taken back, what was taken off the players' queues put back, the listener accepting
     // again, and the server runs on with its players, told so, and the console told why, loudly.
     fn failed(mut self, net: Net, network: mut Network, child: own Child?, tell: bool, why: String, out: mut Log) {
+        self.failed_said(net, mut network, child, tell, why, none, mut out)
+    }
+
+    // `failed`, the console told why in its language, `words`, where it's given (CAL-1974).
+    fn failed_said(mut self, net: Net, network: mut Network, child: own Child?, tell: bool, why: String, words: String?, out: mut Log) {
         if let c = child {
             var running = c
             running.kill()
@@ -1787,7 +1840,7 @@ impl Restarter {
         network.requeue_unsent(net)
         _ = net.resume_listening(self.port)
         let loc = out.locale()
-        out.write("Server thread", Level.Error, "**** RESTART FAILED: the new process didn't take over, so this server runs on with its players. Why: {why}", Look.Words(console_restart_failed(loc, why.copy())))
+        out.write("Server thread", Level.Error, "**** RESTART FAILED: the new process didn't take over, so this server runs on with its players. Why: {why}", Look.Words(console_restart_failed(loc, words.copy() ?? why.copy())))
         hotbar(mut network, tell, self.failed_text.copy(), RestartHotbar.Failed, 0, "red")
         flush_logs(mut network, mut out)
     }

@@ -111,7 +111,7 @@ These work in a region and the global instance, and need `persistence`.
 
 At load, the struct calls `write_default_config`: the first time it writes the defaults to `plugins/<id>/config.toml`, and later it adds any key the file lacks, keeping the operator's values and comments. `Config.get(ctx)` returns the config as of this tick. Keys the file lacks are at their defaults. If the file has a value of the wrong type, `get` logs why and returns every default. A struct that implements `Configured` can be read with the SDK's `config<C, T>(ctx)` instead.
 
-The host reads the file when the plugin loads. It can stage a reload, which takes effect at the barrier so every region and the global instance see the same config for a whole tick, but nothing in the server starts one yet: an edit to the file takes effect when the server restarts.
+The host reads the file when the plugin loads, and again when a [live reload](reloading.md) loads its new version. It can stage a reload of the file alone, which takes effect at the barrier so every region and the global instance see the same config for a whole tick, but nothing in the server starts one yet: otherwise an edit to the file takes effect when the server restarts.
 
 | Call | Does | Fails with |
 | --- | --- | --- |

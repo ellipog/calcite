@@ -111,7 +111,7 @@ Funcionan en una región y en la instancia global, y requieren `persistence`.
 
 Al cargar, la struct llama a `write_default_config`: la primera vez escribe los valores predeterminados en `plugins/<id>/config.toml`, y después añade las claves que le falten al archivo, conservando los valores y comentarios del operador. `Config.get(ctx)` devuelve la configuración tal como está en este tick. Las claves que le faltan al archivo tienen su valor predeterminado. Si el archivo tiene un valor del tipo equivocado, `get` escribe el motivo en el log y devuelve todos los valores predeterminados. Una struct que implemente `Configured` se puede leer con `config<C, T>(ctx)` del SDK.
 
-El host lee el archivo cuando se carga el plugin. Puede preparar una recarga, que surte efecto en la barrera para que todas las regiones y la instancia global vean la misma configuración durante un tick entero, pero nada en el servidor inicia una todavía: un cambio en el archivo surte efecto cuando el servidor se reinicia.
+El host lee el archivo cuando se carga el plugin, y de nuevo cuando una [recarga en vivo](reloading.md) carga su nueva versión. Puede preparar una recarga solo del archivo, que surte efecto en la barrera para que todas las regiones y la instancia global vean la misma configuración durante un tick entero, pero nada en el servidor inicia una todavía: fuera de eso, un cambio en el archivo surte efecto cuando el servidor se reinicia.
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |

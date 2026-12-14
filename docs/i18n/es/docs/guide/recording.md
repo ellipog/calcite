@@ -17,6 +17,8 @@ record-inputs=true
 
 Cada arranque escribe entonces un nuevo registro de entradas en `recordings/`, nombrado por el día: `2026-10-28-1.inputs`, luego `-2` y así sucesivamente. Guarda lo que la red entregó al servidor y cuándo, cada tick, el reloj, los bytes aleatorios que generó, las respuestas de Mojang, cada línea escrita en la consola y lo que el servidor leyó de los archivos del mundo en el orden en que los pidió, junto con un hash de cada paquete que envió y cada línea que registró.
 
+Con plugins cargados, también guarda lo que el reloj decidió de sus llamadas en el tick: cuáles se quedaron sin tiempo, cuáles se saltaron porque su plugin ya había gastado su tiempo del tick y cuándo ocurrió cada fallo. Una reproducción se rige por esto y no por su propio reloj, así que detiene, salta y desactiva plugins en las mismas llamadas en una máquina más rápida o más lenta. Lo que el reloj decide mientras un plugin carga todavía no se graba.
+
 Un hilo dedicado escribe el registro tras cada vuelta del bucle, así que el tick nunca espera al disco. Grabar cuesta alrededor de un microsegundo por cada chunk de 7 KB enviado, para calcular su hash; desactivado, no cuesta nada.
 
 El registro contiene lo que enviaron los jugadores y la clave privada del servidor. Mantenlo en privado.
