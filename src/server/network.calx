@@ -4258,9 +4258,15 @@ const PREGEN_SAVE_EVERY: u64 = 30000000000
 /// ticks a second: 300 seconds' worth, and at least 100.
 pub const AUTOSAVE_TICKS: i32 = 6000
 
-// How often the rescue journal's batches hold the players' statistics and advancements, in ticks:
-// every 30 seconds (CAL-1039).
+// How often the rescue journal's batches hold each player's statistics and advancements, in ticks:
+// every 30 seconds (CAL-1039). Spread across batches via `journal_progress_share` (CAL-1761).
 const JOURNAL_PROGRESS_TICKS: i32 = 600
+
+// Per-batch budget for live rescue-journal chunk snapshots (CAL-1761): at most 16 chunks and
+// ~2 ms on the tick thread per batch (always snapshotting at least 1 chunk when any are dirty),
+// while `journal_now()` (stop, save-all, hot-restart freeze) drains all remaining dirty chunks.
+const JOURNAL_LIVE_CHUNK_BUDGET: usize = 16
+const JOURNAL_LIVE_TIME_BUDGET_NS: u64 = 2000000
 
 // How often the rescue journal's batches hold every entity chunk, not just those around the
 // players and those entities moved between, in ticks: every 10 seconds; and how far around each
@@ -4273,6 +4279,17 @@ const JOURNAL_ENTITY_REACH: i32 = 2
 fn journal_batches_in(ticks: i32, every: i32) -> u64 {
     let n = if every <= 0 { 1 } else { ticks / every }
     return if n < 1 { 1 } else { u64.wrap(n) }
+}
+
+/// The share of the rescue journal's player progress saves (statistics and advancements) that
+/// player `serial` belongs to, of `shares`: batch `b` saves progress for players whose share
+/// equals `b % shares`, spreading progress serialization evenly across `JOURNAL_PROGRESS_TICKS`
+/// so every connected player is saved once in every `shares` batches (CAL-1761).
+pub fn journal_progress_share(serial: i64, shares: u64) -> u64 {
+    if shares <= 1 {
+        return 0
+    }
+    return u64.wrap(serial) % shares
 }
 
 /// The share of the rescue journal's entity chunks that the chunk `k`, packed, is in, of
@@ -8387,13 +8404,13 @@ impl Network {
 
     // A journal batch now, before a player's saved, so what's saved of them is in a batch with
     // everything else as this tick has it (CAL-1040). A stopping server's too, as its last saves
-    // go through the journal.
+    // go through the journal. Drains all remaining dirty chunks.
     fn journal_now(mut self) {
         // A player save can precede this tick's global callbacks. Settle at the
         // same point even when the journal is disabled or the log is replaying.
         if let d = mut self.driver { d.host.settle_service_writes() }
         if self.journal_every > 0 {
-            self.journal_snapshot()
+            self.journal_snapshot_with(List<Save>(), [], true)
         }
     }
 
@@ -8411,7 +8428,7 @@ impl Network {
     }
 
     // One batch for the rescue journal, all as this tick left it (CAL-1039): each player in the
-    // world as `save_player_as` saves them, with their statistics and advancements every
+    // world as `save_player_as` saves them, with their statistics and advancements staggered over
     // `JOURNAL_PROGRESS_TICKS`, which change all the time and are big; then `level.dat`
     // and the saved data that's changed since it was saved, as `save_level` and `save_dimension`
     // would save them, left marked for them. The saver leaves out what's as it last wrote it.
@@ -8419,9 +8436,11 @@ impl Network {
         self.journal_snapshot_with(List<Save>())
     }
 
-    fn journal_snapshot_with(mut self, extra: own List<Save>, live: own List<Save> = []) {
+    fn journal_snapshot_with(mut self, extra: own List<Save>, live: own List<Save> = [], drain_all: bool = false) {
         let tick = u64.wrap(self.world.game_time)
-        let progress = self.journal_batches % journal_batches_in(JOURNAL_PROGRESS_TICKS, self.journal_every) == 0
+        let batch = self.journal_batches
+        let progress_shares = journal_batches_in(JOURNAL_PROGRESS_TICKS, self.journal_every)
+        let progress_share = batch % progress_shares
         self.journal_batches += 1
         var saves = extra
         for i in 0..self.connections.len() {
@@ -8429,6 +8448,7 @@ impl Network {
                 continue
             }
             if let con = self.connections[i] {
+                let progress = drain_all or journal_progress_share(con.player.serial, progress_shares) == progress_share
                 var more = self.player_saves(con, con.player.stats, progress)
                 while let s = more.pop_first() {
                     saves.push(s)
@@ -8442,15 +8462,36 @@ impl Network {
         // This batch's share of every entity chunk, so each is in one batch of every 10 seconds.
         let shares = journal_batches_in(JOURNAL_ENTITIES_TICKS, self.journal_every)
         let share = self.journal_batches % shares
-        for d in self.all_levels() {
-            let folder = self.dim_folder(d)
-            if not saver_busy {
-                var snapshots = self.levels[d].journal_snapshots()
-                while let (pos, whole) = snapshots.pop() {
-                    saves.push(Save.Chunk("{folder}/region", pos, whole))
+        let dims = self.all_levels()
+        let dim_count = dims.len()
+        if dim_count > 0 {
+            let start_dim = if drain_all { 0usize } else { usize.wrap(batch % u64(dim_count)) }
+            var chunks_left = JOURNAL_LIVE_CHUNK_BUDGET
+            var ns_left = JOURNAL_LIVE_TIME_BUDGET_NS
+            for offset in 0..dim_count {
+                let d = dims[(start_dim + offset) % dim_count]
+                let folder = self.dim_folder(d)
+                if drain_all {
+                    var snapshots = self.levels[d].journal_snapshots()
+                    while let (pos, whole) = snapshots.pop() {
+                        saves.push(Save.Chunk("{folder}/region", pos, whole))
+                    }
+                } else if not saver_busy and chunks_left > 0 and (ns_left > 0 or chunks_left == JOURNAL_LIVE_CHUNK_BUDGET) {
+                    let t0 = unsafe { Instant.now() }
+                    let budget_ns = if ns_left > 0 { ns_left } else { 1u64 }
+                    var snapshots = self.levels[d].journal_snapshots_budget(chunks_left, budget_ns)
+                    let taken = snapshots.len()
+                    if taken > 0 {
+                        let spent = unsafe { Instant.now() }.nanos_since(t0)
+                        ns_left = if spent >= ns_left { 0 } else { ns_left - spent }
+                        chunks_left = if taken >= chunks_left { 0 } else { chunks_left - taken }
+                    }
+                    while let (pos, whole) = snapshots.pop() {
+                        saves.push(Save.Chunk("{folder}/region", pos, whole))
+                    }
                 }
+                self.journal_entities(d, share, shares, "{folder}/entities", mut saves)
             }
-            self.journal_entities(d, share, shares, "{folder}/entities", mut saves)
         }
         // A batch after an autosave, the chunk and entity threads asked to say once they've
         // written what it handed them, so the journal can let go of its chunks of then.
