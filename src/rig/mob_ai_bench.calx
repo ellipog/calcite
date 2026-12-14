@@ -2,14 +2,19 @@ module rig.mob_ai_bench
 
 // Times the server tick with a field of zombies, pigs and skeletons at night (CAL-1568): with no
 // plugin, with a plugin that claims nothing, and with one running the zombies' AI through
-// `mob_ai`. Each run starts a fresh flat world, ticks it a while, then times `Network.tick`.
+// `mob_ai`, reading no blocks, 256 with `block_get` or 8 full `blocks_read` boxes each `act`
+// (CAL-1832). Each run starts a fresh flat world, ticks it a while, then times `Network.tick`.
 //
 //     calx run --release src/rig/mob_ai_bench.calx -- --build idle --into DIR/idle
 //     calx run --release src/rig/mob_ai_bench.calx -- --build herd --into DIR/herd
+//     calx run --release src/rig/mob_ai_bench.calx -- --build getter --into DIR/getter
+//     calx run --release src/rig/mob_ai_bench.calx -- --build reader --into DIR/reader
 //     calx run --release src/rig/mob_ai_bench.calx -- [--plugins DIR/idle] [--runs 5] [--csv FILE]
 //
 // `--build` builds a plugin folder against this checkout's `plugins/sdk`; `herd` needs an SDK
-// with `mob_ai`.
+// with `mob_ai`, `getter` and `reader` one with its block reads. The time the plugins' calls
+// took is given beside the tick's, so the reads' cost a call is the getter's or reader's less
+// the herd's, over the reads made.
 
 import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Settings}
@@ -41,6 +46,7 @@ fn call(_ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
 const HERD: str = #"
 import calcite.abi
 import calcite.{CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MODE_REPLACE, STATUS_OK, Vec3}
+// USES
 import std.bytes.{u32_le}
 
 @export_c("calcite_v1_on_load")
@@ -63,8 +69,40 @@ fn call(ctx: u64, kind: u32, _target: u64, len: u32) -> i32 {
         return -3
     }
     if abi.mob_look_at(ctx, me.entity, Vec3 { x: 0.5, y: me.y + 1.5, z: 0.5 }.encode()) != STATUS_OK { return -4 }
+    // READS
     return 0
 }
+"#
+
+// What the getter and reader add to the herd: where their imports go and where their reads do.
+const USES_AT: str = "// USES\n"
+const READS_AT: str = "    // READS\n"
+
+// The herd, reading the 16 by 16 blocks under each zombie's feet with `block_get`.
+const GETTER_USES: str = "import calcite.\{BlockPos\}\n"
+const GETTER_READS: str = #"
+    var world = 0u64
+    if abi.world_by_name(ctx, String("minecraft:overworld"), mut world) != STATUS_OK { return -5 }
+    let (x, z) = (i32.saturate(me.x.floor()), i32.saturate(me.z.floor()))
+    var state = 0u32
+    for dz in -8..8 {
+        for dx in -8..8 {
+            if abi.block_get(ctx, world, BlockPos { x: x + dx, y: -61, z: z + dz }.encode(), mut state) != STATUS_OK { return -6 }
+        }
+    }
+"#
+
+// The herd, reading the 16 by 16 by 16 blocks around each zombie with `blocks_read` 8 times.
+const READER_USES: str = "import calcite.\{BlockBox\}\n"
+const READER_READS: str = #"
+    var world = 0u64
+    if abi.world_by_name(ctx, String("minecraft:overworld"), mut world) != STATUS_OK { return -5 }
+    let (x, z) = (i32.saturate(me.x.floor()), i32.saturate(me.z.floor()))
+    let box = BlockBox { min_x: x - 8, min_y: -64, min_z: z - 8, max_x: x + 7, max_y: -49, max_z: z + 7 }.encode()
+    var all = List<u8>()
+    for _ in 0..8 {
+        if abi.blocks_read(ctx, world, box, mut all) != 16384 { return -6 }
+    }
 "#
 
 @cli(name: "mob-ai")
@@ -133,8 +171,18 @@ fn quantile(values: List<f64>, p: f64) -> f64 {
     return ordered[rank.min(ordered.len() - 1)]
 }
 
+// The plugin `kind`'s source.
+fn source(kind: String) -> String {
+    if kind == "idle" {
+        return String(IDLE)
+    }
+    let (uses, reads) = if kind == "herd" { ("", "") } else if kind == "getter" { (GETTER_USES, GETTER_READS) } else if kind == "reader" { (READER_USES, READER_READS) } else { die("mob-ai: --build takes idle, herd, getter or reader") }
+    // A raw string keeps no newline at its end, so the reads get one back.
+    return String(HERD).replace(String(USES_AT), String(uses)).replace(String(READS_AT), "{reads}\n")
+}
+
 fn build(kind: String, into: String) {
-    let code = if kind == "idle" { IDLE } else if kind == "herd" { HERD } else { die("mob-ai: --build takes idle or herd") }
+    let code = source(kind.copy())
     if into.is_empty() {
         die("mob-ai: --build needs --into")
     }
@@ -143,7 +191,7 @@ fn build(kind: String, into: String) {
     make_dir_all(src.copy())!
     make_dir_all(into.copy())!
     write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{kind}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"{sdk}\" \}\n")!
-    write_text(join(src.copy(), "{kind}.calx"), String(code))!
+    write_text(join(src.copy(), "{kind}.calx"), code)!
     let args: List<String> = ["build", String("--plugin"), "{kind}.calx", String("-o"), join(into.copy(), "{kind}.{native_ext()}")]
     let result = Command.new(String("calx")).args(args).dir(src.copy()).output()!
     if not result.status.success() {
@@ -153,8 +201,14 @@ fn build(kind: String, into: String) {
     remove_dir_all(src)!
 }
 
+// What one run's plugins did: their calls, and the time those took in milliseconds.
+struct Calls {
+    made: i64 = 0
+    busy_ms: f64 = 0.0
+}
+
 // One run: each timed tick's time in milliseconds, and the plugins' calls.
-fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, i64) {
+fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, Calls) {
     let net = Net.new()!
     let server = new_server(v, net, rsa, join(dir.copy(), "world"))
     var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
@@ -162,7 +216,7 @@ fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, i64)
         // A library binds to one host in a process, so each run loads a copy of its own.
         let folder = join(dir.copy(), "plugins")
         copy_dir_all(args.plugins.copy(), folder.copy())!
-        var settings = Settings { dir: folder, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: ["idle", "herd"] }
+        var settings = Settings { dir: folder, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: ["idle", "herd", "getter", "reader"] }
         settings.budgets.tick_ms = 5000
         var host = PluginHost.start(settings, [])
         for n in host.take_notices() {
@@ -195,10 +249,15 @@ fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, i64)
         times.push(ms(end, start))
         rig.drain()
     }
-    var calls = 0i64
+    // Every call is timed, warmup ones too, so the busy time is the run's, timed ticks or not.
+    var calls = Calls()
     if let d = rig.server.driver {
         for p in d.host.plugins {
-            calls += i64.wrap(p.guard.calls)
+            if p.guard.faults > 0 {
+                die("mob-ai: {p.guard.id} faulted {p.guard.faults} times")
+            }
+            calls.made += i64.wrap(p.guard.calls)
+            calls.busy_ms += f64.nearest(p.guard.busy_micros) / 1000.0
         }
     }
     stopped(mut rig)
@@ -218,11 +277,14 @@ pub fn main() {
     let rsa = RsaKey.generate(1024)
     var means = List<f64>()
     var p99s = List<f64>()
+    var per_call = List<f64>()
     var calls = 0i64
-    println("run  MSPT mean  MSPT p99  plugin calls")
+    println("run  MSPT mean  MSPT p99  plugin calls  us a call")
     for r in 0..args.runs {
         let dir = temp_dir()!
-        let (times, made) = one_run(args, v, rsa, dir.copy())
+        let (times, run_calls) = one_run(args, v, rsa, dir.copy())
+        let made = run_calls.made
+        let us = if made > 0 { run_calls.busy_ms * 1000.0 / f64.nearest(made) } else { 0.0 }
         match remove_dir_all(dir.copy()) {
             ok => {},
             // Windows keeps a loaded plugin library's file until the process exits.
@@ -232,15 +294,17 @@ pub fn main() {
         let p = quantile(times, 0.99)
         means.push(m)
         p99s.push(p)
+        per_call.push(us)
         calls = made
-        println("{r:>3}  {m:>9.3}  {p:>8.3}  {made:>12}")
+        println("{r:>3}  {m:>9.3}  {p:>8.3}  {made:>12}  {us:>9.3}")
     }
     let tick_ms = median(means)
     let p99 = median(p99s)
-    println("median  {tick_ms:.3} ms a tick, p99 {p99:.3} ms, {calls} plugin calls a run")
+    let call_us = median(per_call)
+    println("median  {tick_ms:.3} ms a tick, p99 {p99:.3} ms, {calls} plugin calls a run, {call_us:.3} us a call")
     if not args.csv.is_empty() {
         var row = String()
-        row.push_str("{args.label},{tick_ms:.4},{p99:.4},{calls}\n")
+        row.push_str("{args.label},{tick_ms:.4},{p99:.4},{calls},{call_us:.4}\n")
         match append_text(args.csv.copy(), row) {
             ok => {},
             err(e) => die("mob-ai: {args.csv}: {e}"),

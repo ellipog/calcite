@@ -10,15 +10,19 @@ import server.commands.{OWNERS, Parsed, UpdateAsk, UpgradeAsk, full_tree, parse_
 import server.config.{CalciteConfig, default_text}
 import plugin.wasm_sidecar.{library_name}
 import server.updater.{
-    Settled, UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, backup_world, compare_mc_versions,
-    extract_binary, extract_release, library_path, no_prev_library_path, parse_manifest, parse_sha256sums,
-    prev_binary_path, prev_library_path, rollback_binary, settle_swap, staging_binary_path, swap_mixed,
-    staging_library_path, swap_in_release, swap_journal_path, valid_release_tag,
+    RestartWay, Settled, UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, backup_world,
+    compare_mc_versions, extract_binary, extract_release, is_hot, library_path, no_prev_library_path,
+    parse_manifest, parse_sha256sums, prev_binary_path, prev_library_path, restart_after_wait, restart_way,
+    rollback_binary, settle_swap, settle_update, staging_binary_path, staging_library_path, swap_in_release,
+    swap_journal_path, swap_mixed, valid_release_tag,
 }
+import server.i18n.{Locale}
+import server.log.{Log}
+import server.plugin_set.{RESTORE_PENDING}
 import java.properties.{Properties}
 import std.bytes.{hex}
 import std.env.{os}
-import std.fs.{is_dir, is_file, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write_text}
+import std.fs.{is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write_text}
 import std.hash.{sha256}
 import std.http.server.{Response, Server}
 import std.path
@@ -47,6 +51,74 @@ fn stage(exe: String, program: str, library: String?) {
     if let l = library {
         write_text(staging_library_path(exe), l)!
     }
+}
+
+// The bytes of the plugin set and its rollback record in `dir`, to show settling at boot leaves
+// them as they were.
+fn plugin_files(dir: String) -> List<List<u8>> {
+    var got = List<List<u8>>()
+    for name in [String("plugins/p.wasm"), String("plugins-data/p/state"), "backups/{RESTORE_PENDING}"] {
+        got.push(read(path.join(dir.copy(), name.copy()))!)
+    }
+    return got
+}
+
+// Settling the program and its Wasmtime library at boot comes before the plugin set and stops
+// the server before it touches plugins where the pair may be mixed (CAL-1732): a cold start
+// settles what it can, and a hot restart's new process leaves the swap to the old server.
+fn check_boot_settle(root: String) {
+    let dir = path.join(root, "boot-settle")
+    make_dir_all(path.join(dir.copy(), "plugins"))!
+    make_dir_all(path.join(dir.copy(), "plugins-data/p"))!
+    make_dir_all(path.join(dir.copy(), "backups"))!
+    write_text(path.join(dir.copy(), "plugins/p.wasm"), String("PLUGIN"))!
+    write_text(path.join(dir.copy(), "plugins-data/p/state"), String("DATA"))!
+    write_text(path.join(dir.copy(), "backups/{RESTORE_PENDING}"), String("calcite plugin restore 1\nfrom\tbackups/plugins-x\n"))!
+    let before = plugin_files(dir.copy())
+    let exe = path.join(dir.copy(), "calcite")
+    let lib = library_path(exe.copy())
+    let journal = swap_journal_path(exe.copy())
+    write_text(exe.copy(), String("OLD"))!
+    write_text(lib.copy(), String("LIB_NEW"))!
+    var out = Log.console()
+    out.hold()
+
+    // Nothing under way: both start.
+    check_bool(settle_update(exe.copy(), false, Locale.En, mut out), true, "cold, no swap")
+    check_bool(settle_update(exe.copy(), true, Locale.En, mut out), true, "hot, no swap")
+
+    // A journal that can't be read can't be settled, and the pair may be mixed: a cold start stops.
+    write_text(journal.copy(), String("garbage\n"))!
+    check_bool(settle_update(exe.copy(), false, Locale.En, mut out), false, "cold, mixed")
+    check(text_of(journal.copy()), "garbage\n")
+    check_bool(plugin_files(dir.copy()) == before, true, "a cold start that stops leaves the plugin set")
+
+    // An update under way, the new library in and the staged program not yet: a hot restart's new
+    // process stops, and leaves the old server's swap and the plugin set as they were.
+    write_text(journal.copy(), String("update replace\n"))!
+    write_text(staging_binary_path(exe.copy()), String("NEW"))!
+    write_text("{exe}.kept", String("OLD"))!
+    check_bool(settle_update(exe.copy(), true, Locale.En, mut out), false, "hot, mixed")
+    check(text_of(journal.copy()), "update replace\n")
+    check(text_of(staging_binary_path(exe.copy())), "NEW")
+    check(text_of(exe.copy()), "OLD")
+    check(text_of(lib.copy()), "LIB_NEW")
+    check_bool(plugin_files(dir.copy()) == before, true, "a hot restart that stops leaves the plugin set")
+
+    // Both in, the tidy-up left: the pair matches. A hot restart's new process starts and leaves the
+    // journal to the old server; a cold start finishes it.
+    remove_file(staging_binary_path(exe.copy()))!
+    write_text(exe.copy(), String("NEW"))!
+    write_text("{lib}.kept", String("LIB_OLD"))!
+    check_bool(settle_update(exe.copy(), true, Locale.En, mut out), true, "hot, both in")
+    check_bool(is_file(journal.copy()), true, "a hot restart leaves the journal")
+    check_bool(settle_update(exe.copy(), false, Locale.En, mut out), true, "cold, both in")
+    check_bool(is_file(journal.copy()), false, "a cold start finishes the swap")
+    check(text_of(prev_binary_path(exe.copy())), "OLD")
+    check(text_of(prev_library_path(exe.copy())), "LIB_OLD")
+    check_bool(plugin_files(dir.copy()) == before, true, "settling leaves the plugin set")
+    out.discard()
+    out.close()
 }
 
 // Checks no swap is left under way beside `exe`.
@@ -92,7 +164,52 @@ fn check_commands() {
     }
 }
 
+fn way_name(w: RestartWay) -> String {
+    return String(match w {
+        RestartWay.Hot => "hot",
+        RestartWay.Cold => "cold",
+        RestartWay.WaitEmpty => "wait-empty",
+        RestartWay.WaitRestart => "wait-restart",
+    })
+}
+
+// How a ready update restarts, for every mix of what it hangs on (CAL-1732): Windows always
+// cold, a plugin rollback cold everywhere, players waited for only where `empty` asks it, and
+// a restart under way waited for before any restart on Linux and macOS.
+fn check_restart_ways() {
+    for windows in [false, true] {
+        for when_empty in [false, true] {
+            for players in [false, true] {
+                for busy in [false, true] {
+                    for plugins in [false, true] {
+                        let want = if when_empty and players {
+                            "wait-empty"
+                        } else if windows {
+                            "cold"
+                        } else if busy {
+                            "wait-restart"
+                        } else if plugins {
+                            "cold"
+                        } else {
+                            "hot"
+                        }
+                        let label = "windows {windows} empty {when_empty} players {players} busy {busy} plugins {plugins}"
+                        if way_name(restart_way(windows, when_empty, players, busy, plugins)) != want {
+                            panic("{label}: got {way_name(restart_way(windows, when_empty, players, busy, plugins))}, want {want}")
+                        }
+                    }
+                }
+            }
+        }
+        for plugins in [false, true] {
+            let after = restart_after_wait(windows, plugins)
+            check_bool(is_hot(after), not windows and not plugins, "after a wait")
+            check(way_name(after), String(if windows or plugins { "cold" } else { "hot" }))
+        }
+    }
+}
 pub fn main() {
+    check_restart_ways()
     // 1. Config defaults and parsing
     let d = CalciteConfig.defaults()
     check("{d.auto_update} {d.auto_update_when} {d.auto_upgrade}", "check anytime false")
@@ -520,6 +637,7 @@ pub fn main() {
     // Clean up any backups folder created in cwd by handle_apply_upgrade, and join worker cleanly.
     updater.stop()
     srv.shutdown(1000)
+    check_boot_settle(root.copy())
     remove_dir_all(root)!
     println("ok")
 }

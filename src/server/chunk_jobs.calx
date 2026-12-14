@@ -1676,7 +1676,7 @@ fn on(from: List<Entry>, thread: String, to: mut List<Entry>) {
 // of a chunk (D334), and a chunk it lets go of part-way saved (CAL-114).
 pub enum Ask {
     Region(ChunkPos)
-    Chunk(ChunkPos)
+    Chunk(ChunkPos, u64)
     Presence(ChunkPos)
     Peek(ChunkPos)
     /// A full chunk's save read whole for the generator's thread, read through as the chunks
@@ -1736,7 +1736,7 @@ pub enum Ask {
 // read for the generator's thread to look at (D334), or a chunk the generator let go of part-way
 // to encode (CAL-114).
 pub enum Work {
-    Read(ChunkPos, List<Entry>, ChunkRead)
+    Read(ChunkPos, u64, List<Entry>, ChunkRead)
     Save(ChunkPos, u64, Whole, Shared<LightData>?)
     Peek(ChunkPos, Stored, u64)
     Whole(ChunkPos, Stored)
@@ -1827,7 +1827,7 @@ pub struct IoState {
     // Latest handed-off partial save `(ask_n, gen)` per key so a newer level write (`gen == 0`)
     // that replaces or supersedes it notifies `GenState` via `GenIn.Superseded` (CAL-1879).
     latest_park: Map<i64, (u64, u64)> = Map<i64, (u64, u64)>()
-    held: List<ChunkPos> = List<ChunkPos>()
+    held: List<(ChunkPos, u64)> = List<(ChunkPos, u64)>()
     held_protos: List<(ChunkPos, bool)> = List<(ChunkPos, bool)>()
     held_protos_now: List<(ChunkPos, Sender<Proto>)> = List<(ChunkPos, Sender<Proto>)>()
     // The chunks whose last save is of one the generator let go of part-way, until it's written,
@@ -1861,7 +1861,7 @@ pub struct IoState {
 
 fn is_read_ask(ask: Ask) -> bool {
     return match ask {
-        Ask.Region(_) | Ask.Chunk(_) | Ask.Presence(_) | Ask.Peek(_) | Ask.Whole(_) | Ask.Starts(_, _) | Ask.Bits(_, _) | Ask.Proto(_, _) | Ask.ProtoNow(_, _) => true,
+        Ask.Region(_) | Ask.Chunk(_, _) | Ask.Presence(_) | Ask.Peek(_) | Ask.Whole(_) | Ask.Starts(_, _) | Ask.Bits(_, _) | Ask.Proto(_, _) | Ask.ProtoNow(_, _) => true,
         _ => false,
     }
 }
@@ -2148,7 +2148,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             s.done.send(Done.Region(region, lines, presence))
             s.waker.wake()
         },
-        Ask.Chunk(pos) => {
+        Ask.Chunk(pos, seq) => {
             let key = chunk_key(pos.x, pos.z)
             var served = false
             if s.recent.contains(key) {
@@ -2195,6 +2195,9 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                     }
                     let listed: List<bool> = [true; usize.wrap(s.sections)]
                     let sc = SavedChunk { chunk: r.chunk, listed: some(listed), sources: some(sources), sky: sky, block: block, lighted: r.light != none and r.light_on, whole: true, rest: some(r.rest), inhabited: r.inhabited }
+                    if seq > 0 {
+                        s.gen.send(GenIn.AskDone(seq))
+                    }
                     s.done.send(Done.Chunk(pos, List<Entry>(), ChunkRead.Absent, List<Entry>(), Loaded.Saved(sc)))
                     s.waker.wake()
                     served = true
@@ -2202,9 +2205,9 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             }
             if not served {
                 if s.encoding.contains(key) {
-                    s.held.push(pos)
+                    s.held.push((pos, seq))
                 } else {
-                    s.read(pos)
+                    s.read(pos, seq)
                 }
             }
         },
@@ -2548,16 +2551,16 @@ impl IoState {
 
     // Reads the chunk at `pos` for a worker to make, once what's held to write is, if the chunk is
     // among it: a read of another doesn't wait for the writes (D258).
-    fn read(mut self, pos: ChunkPos) {
+    fn read(mut self, pos: ChunkPos, seq: u64) {
         if let mem = self.pending_stored(pos) {
-            self.work.send(Work.Read(pos, List<Entry>(), mem))
+            self.work.send(Work.Read(pos, seq, List<Entry>(), mem))
             return
         }
         var logged = List<Entry>()
         let read = self.storage.read_chunk(pos, mut logged)
         var lines = List<Entry>()
         on(logged, io_thread(), mut lines)
-        self.work.send(Work.Read(pos, lines, read))
+        self.work.send(Work.Read(pos, seq, lines, read))
     }
 
     // Reads the chunk at `pos` for a status before `FULL`, as `read` reads it, for a worker to
@@ -2724,18 +2727,18 @@ impl IoState {
         if self.held.is_empty() {
             return
         }
-        var left = List<ChunkPos>()
-        var now = List<ChunkPos>()
-        for pos in self.held {
+        var left = List<(ChunkPos, u64)>()
+        var now = List<(ChunkPos, u64)>()
+        for (pos, seq) in self.held {
             if chunk_key(pos.x, pos.z) == key {
-                now.push(pos)
+                now.push((pos, seq))
             } else {
-                left.push(pos)
+                left.push((pos, seq))
             }
         }
         self.held = left
-        for pos in now {
-            self.read(pos)
+        for (pos, seq) in now {
+            self.read(pos, seq)
         }
     }
 
@@ -3142,7 +3145,7 @@ impl Task for ChunkWorker {
                         generate = some(g)
                     }
                 },
-                Work.Read(pos, io, read) => {
+                Work.Read(pos, seq, io, read) => {
                     let made = states.take() ?? LightStates.with_table(some(shared.value.table.copy()))
                     let (loaded, logged) = match isolate_owned(ReadJob { context: shared.copy(), pos: pos, read: read.copy(), light: made.copy(), cache: load_cache }, read_job) {
                         ok((r, l, returned)) => {
@@ -3157,6 +3160,21 @@ impl Task for ChunkWorker {
                     var lines = logged
                     states = some(made)
                     var handed = false
+                    var ask_done_sent = false
+                    if seq > 0 {
+                        let is_saved = match loaded {
+                            Loaded.Saved(_) => true,
+                            _ => false,
+                        }
+                        if is_saved {
+                            if let held = generate.take() {
+                                var g = held
+                                g.send(GenIn.AskDone(seq))
+                                generate = some(g)
+                                ask_done_sent = true
+                            }
+                        }
+                    }
                     // Its starts given their boxes by a worker of the generator, which has the
                     // templates (CAL-1213).
                     var back = match loaded {
@@ -3168,7 +3186,7 @@ impl Task for ChunkWorker {
                         Loaded.Generate => {
                             if let held = generate.take() {
                                 var g = held
-                                g.send(GenIn.Make(GenWork { pos: pos, io: io.copy(), read: read.copy(), made: lines.copy() }))
+                                g.send(GenIn.Make(GenWork { pos: pos, io: io.copy(), read: read.copy(), made: lines.copy(), ask_seq: seq }))
                                 generate = some(g)
                                 handed = true
                             }
@@ -3178,7 +3196,7 @@ impl Task for ChunkWorker {
                             // which its thread knows (D584).
                             if let held = generate.take() {
                                 var g = held
-                                g.send(GenIn.Make(GenWork { pos: pos, io: io.copy(), read: read.copy(), made: lines.copy(), lit: some(s.copy()) }))
+                                g.send(GenIn.Make(GenWork { pos: pos, io: io.copy(), read: read.copy(), made: lines.copy(), lit: some(s.copy()), ask_seq: seq }))
                                 generate = some(g)
                                 handed = true
                             }
@@ -3187,6 +3205,13 @@ impl Task for ChunkWorker {
                         _ => {},
                     }
                     if not handed {
+                        if seq > 0 and not ask_done_sent {
+                            if let held = generate.take() {
+                                var g = held
+                                g.send(GenIn.AskDone(seq))
+                                generate = some(g)
+                            }
+                        }
                         done.send(Done.Chunk(pos, io, read, lines, back))
                         self.waker.wake()
                     }
@@ -3771,13 +3796,15 @@ fn per_section(bits: List<u8>, given: List<LightLayer>, count: usize) -> List<Li
 // find; or a chunk nothing wants any more (D243); or a search for the nearest structure (D599).
 enum GenIn {
     Make(GenWork)
+    /// An `ask_chunk` sequence served from disk/cache without reaching `Make` (CAL-1795).
+    AskDone(u64)
     PauseTerrain(Sender<bool>)
     ResumeTerrain
     PeekLines(Sender<List<Entry>>)
-    Drop(ChunkPos)
+    Drop(ChunkPos, u64)
     Locate(LocateAsk)
     /// A map's claim of the start of a structure, by its ID, in the chunk x, z (CAL-449).
-    Claim(i32, i32, String)
+    Claim(i32, i32, String, u64)
     /// The running level's time, which decorations made after carry (CAL-266).
     Time(GenTime)
     /// Whether bulk idle pregeneration is active (disables flight-trail throttling).
@@ -3829,13 +3856,13 @@ enum GenIn {
     // What the server wants of a chunk short of full (CAL-901): `INIT_WANT`, decorated and no
     // further, as its level-34 holder's read comes; `INIT_FINISH`, finished after all, as its
     // holder comes to be full; `INIT_GONE`, nothing, as it let it go and saved it itself.
-    InitOnly(ChunkPos, u8)
+    InitOnly(ChunkPos, u8, u64)
     // A chunk whose holder took it past `STRUCTURE_REFERENCES`, let go of before it was read for
     // its decoration (CAL-1326): vanilla saves its `ProtoChunk` with its references and, as it's
     // asked for again, reads them back, each structure's set made from the array its save keeps,
     // `unpackStructureReferences`, which gives them in another order where a set's table was a
     // size its count doesn't make.
-    RefsSaved(ChunkPos)
+    RefsSaved(ChunkPos, u64)
 }
 
 // What `GenIn.InitOnly` says the server wants of a chunk (CAL-901).
@@ -3859,6 +3886,15 @@ struct ProtoNowAsk {
     reply: Sender<Proto>
 }
 
+// Out-of-order sequenced generator input waiting for earlier `ask_seq` entries to arrive (CAL-1795).
+enum PendingSeq {
+    Make(GenWork)
+    InitOnly(ChunkPos, u8)
+    RefsSaved(ChunkPos)
+    Drop(ChunkPos)
+    Claim(i32, i32, String)
+}
+
 // A chunk to generate, with what the IO thread logged and read, and what the worker logged.
 struct GenWork {
     pos: ChunkPos
@@ -3870,6 +3906,8 @@ struct GenWork {
     lit: SavedChunk? = none
     // Whether the server wants it decorated and no further, for a level-34 holder (CAL-901).
     init: bool = false
+    // Monotonic `ChunkJobs.ask_chunk` sequence, or 0 for an internal reread (CAL-1795).
+    ask_seq: u64 = 0
 }
 
 // What a generator worker is handed: jobs to do in order, with their scheduler's epoch, or the
@@ -4494,6 +4532,12 @@ struct GenState {
     // written while the spawn is looked for are kept until it's found, as the search may try
     // them.
     asked: Map<i64, List<GenWork>> = Map<i64, List<GenWork>>()
+    // Next `ChunkJobs.ask_chunk` sequence expected in order, out-of-order `GenIn.Make` arrivals
+    // waiting for earlier asks, and sequences already served from disk without generation
+    // (CAL-1795).
+    next_ask_seq: u64 = 1
+    pending_seq: Map<u64, PendingSeq> = Map<u64, PendingSeq>()
+    done_asks: Set<u64> = Set<u64>()
     finished: Map<i64, SavedChunk> = Map<i64, SavedChunk>()
     held: List<i64> = List<i64>()
     // Which chunks each region's file has, by `chunk_key` of the region, as the IO thread found
@@ -4637,7 +4681,7 @@ impl GenState {
 
 fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
-        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_) | GenIn.RefsSaved(_) | GenIn.InitOnly(_, _) | GenIn.PeekLines(_) => false,
+        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) => false,
         _ => true,
     }
 }
@@ -4759,7 +4803,7 @@ impl GenOut {
     // Takes in what came to the generator's thread: all but a note of what was written is work.
     fn take_in(mut self, s: mut GenState, m: own GenIn) {
         let work = match m {
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) => false,
             _ => true,
         }
         if work {
@@ -4767,7 +4811,7 @@ impl GenOut {
         }
         // What its jobs and looks bring back isn't asked of it (CAL-1751).
         let asked = match m {
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
             _ => true,
         }
         if asked {
@@ -4775,79 +4819,59 @@ impl GenOut {
         }
         match m {
             GenIn.Make(given) => {
-                var w = given
-                let key = chunk_key(w.pos.x, w.pos.z)
-                // For a level-34 holder, decorated and no further (CAL-901).
-                w.init = s.init_asks.contains(key)
-                let x = w.pos.x
-                let z = w.pos.z
-                let was_dropped = s.dropped.remove(key) != none
-                // Read lit: it's as it was saved, and only its mobs are still to spawn, as a
-                // replay has it whatever the generator kept of it (D584).
-                let lit: Loaded? = match w.lit {
-                    some(l) => some(lit_as_saved(Loaded.Lit(l.copy()), s.mobs, s.legacy)),
-                    none => none,
-                }
-                if let back = lit {
-                    if was_dropped and not spawn_tries(s, x, z) {
-                        self.withdraw(mut s, w)
-                    } else {
-                        self.hand_back(mut s, w, back.copy())
+                if given.ask_seq == 0 {
+                    self.take_make(mut s, given)
+                } else if given.ask_seq <= s.next_ask_seq {
+                    if given.ask_seq == s.next_ask_seq {
+                        s.next_ask_seq += 1
                     }
-                } else if s.finished.contains(key) {
-                    let saved = s.finished[key].copy()
-                    self.hand_back(mut s, w, Loaded.Saved(saved))
-                } else if was_dropped and not spawn_tries(s, x, z) {
-                    self.withdraw(mut s, w)
-                } else if s.asked.contains(key) {
-                    // Wanted finished, where it may have been wanted only decorated (CAL-901).
-                    if not w.init {
-                        if s.want_queued.contains(key) {
-                            s.want_full.insert(key)
-                        } else if let g = s.sched.take() {
-                            var sched = g
-                            sched.want(x, z)
-                            s.sched_active.insert(key)
-                            s.sched = some(sched)
-                        }
-                    }
-                    s.asked[key].push(w)
-                } else if written(s, x, z) and not s.reread.contains(key) {
-                    // Read before it was written: read again, and it's there.
-                    if s.reread.len() >= MOST_REREAD {
-                        s.reread = Map<i64, bool>()
-                    }
-                    s.reread.insert(key, true)
-                    s.to_io.send(Ask.Chunk(w.pos))
+                    self.take_make(mut s, given)
+                    self.drain_pending_seq(mut s)
                 } else {
-                    let init = w.init
-                    s.asked.insert(key, [w])
-                    if s.reread.contains(key) {
-                        // Not there when it was read again: it's made again from nothing, by a
-                        // scheduler started again once no chunk's out, which doesn't take it as
-                        // full (CAL-114).
-                        _ = s.reread.remove(key)
-                        _ = s.full_unwritten.remove(key)
-                        s.renew_due = true
-                    } else if init and not s.closing and s.sched_active.len() >= MAX_SCHED_ACTIVE {
-                        s.want_queue.push_last((x, z, init))
-                        s.want_queued.insert(key)
-                    } else if let g = s.sched.take() {
-                        var sched = g
-                        if init {
-                            sched.want_decorated(x, z, true)
-                        } else {
-                            sched.want(x, z)
-                        }
-                        s.sched_active.insert(key)
-                        s.sched = some(sched)
-                    }
-                    wanted(mut s, x, z)
+                    s.pending_seq.insert(given.ask_seq, PendingSeq.Make(given))
                 }
             },
-            GenIn.InitOnly(pos, what) => self.init_only(mut s, pos, what),
-            GenIn.RefsSaved(pos) => self.refs_saved(mut s, pos),
-            GenIn.Drop(pos) => self.drop_chunk(mut s, pos),
+            GenIn.AskDone(seq) => {
+                if seq == s.next_ask_seq {
+                    s.next_ask_seq += 1
+                    self.drain_pending_seq(mut s)
+                } else if seq > s.next_ask_seq {
+                    s.done_asks.insert(seq)
+                }
+            },
+            GenIn.InitOnly(pos, what, seq) => {
+                if seq == 0 or seq <= s.next_ask_seq {
+                    if seq == s.next_ask_seq {
+                        s.next_ask_seq += 1
+                    }
+                    self.init_only(mut s, pos, what)
+                    self.drain_pending_seq(mut s)
+                } else {
+                    s.pending_seq.insert(seq, PendingSeq.InitOnly(pos, what))
+                }
+            },
+            GenIn.RefsSaved(pos, seq) => {
+                if seq == 0 or seq <= s.next_ask_seq {
+                    if seq == s.next_ask_seq {
+                        s.next_ask_seq += 1
+                    }
+                    self.refs_saved(mut s, pos)
+                    self.drain_pending_seq(mut s)
+                } else {
+                    s.pending_seq.insert(seq, PendingSeq.RefsSaved(pos))
+                }
+            },
+            GenIn.Drop(pos, seq) => {
+                if seq == 0 or seq <= s.next_ask_seq {
+                    if seq == s.next_ask_seq {
+                        s.next_ask_seq += 1
+                    }
+                    self.drop_chunk(mut s, pos)
+                    self.drain_pending_seq(mut s)
+                } else {
+                    s.pending_seq.insert(seq, PendingSeq.Drop(pos))
+                }
+            },
             GenIn.Locate(ask) => {
                 // Where nothing generates, nothing's found (D599).
                 if s.sched == none {
@@ -4862,11 +4886,19 @@ impl GenOut {
                 }
             },
             // A map's claim, on the starts the scheduler made (CAL-449).
-            GenIn.Claim(x, z, id) => {
-                if let held = s.sched.take() {
-                    var sched = held
-                    sched.claim(x, z, id)
-                    s.sched = some(sched)
+            GenIn.Claim(x, z, id, seq) => {
+                if seq == 0 or seq <= s.next_ask_seq {
+                    if seq == s.next_ask_seq {
+                        s.next_ask_seq += 1
+                    }
+                    if let held = s.sched.take() {
+                        var sched = held
+                        sched.claim(x, z, id)
+                        s.sched = some(sched)
+                    }
+                    self.drain_pending_seq(mut s)
+                } else {
+                    s.pending_seq.insert(seq, PendingSeq.Claim(x, z, id))
                 }
             },
             GenIn.Time(t) => {
@@ -5759,6 +5791,108 @@ impl GenOut {
         }
     }
 
+    fn drain_pending_seq(mut self, s: mut GenState) {
+        loop {
+            if s.done_asks.contains(s.next_ask_seq) {
+                s.done_asks.remove(s.next_ask_seq)
+                s.next_ask_seq += 1
+                continue
+            }
+            if let item = s.pending_seq.remove(s.next_ask_seq) {
+                s.next_ask_seq += 1
+                s.busy()
+                s.idle_renewed = false
+                match item {
+                    PendingSeq.Make(w) => self.take_make(mut s, w),
+                    PendingSeq.InitOnly(pos, what) => self.init_only(mut s, pos, what),
+                    PendingSeq.RefsSaved(pos) => self.refs_saved(mut s, pos),
+                    PendingSeq.Drop(pos) => self.drop_chunk(mut s, pos),
+                    PendingSeq.Claim(x, z, id) => {
+                        if let held = s.sched.take() {
+                            var sched = held
+                            sched.claim(x, z, id)
+                            s.sched = some(sched)
+                        }
+                    },
+                }
+                continue
+            }
+            break
+        }
+    }
+
+    fn take_make(mut self, s: mut GenState, given: own GenWork) {
+        var w = given
+        let key = chunk_key(w.pos.x, w.pos.z)
+        // For a level-34 holder, decorated and no further (CAL-901).
+        w.init = s.init_asks.contains(key)
+        let x = w.pos.x
+        let z = w.pos.z
+        let was_dropped = s.dropped.remove(key) != none
+        // Read lit: it's as it was saved, and only its mobs are still to spawn, as a
+        // replay has it whatever the generator kept of it (D584).
+        let lit: Loaded? = match w.lit {
+            some(l) => some(lit_as_saved(Loaded.Lit(l.copy()), s.mobs, s.legacy)),
+            none => none,
+        }
+        if let back = lit {
+            if was_dropped and not spawn_tries(s, x, z) {
+                self.withdraw(mut s, w)
+            } else {
+                self.hand_back(mut s, w, back.copy())
+            }
+        } else if s.finished.contains(key) {
+            let saved = s.finished[key].copy()
+            self.hand_back(mut s, w, Loaded.Saved(saved))
+        } else if was_dropped and not spawn_tries(s, x, z) {
+            self.withdraw(mut s, w)
+        } else if s.asked.contains(key) {
+            // Wanted finished, where it may have been wanted only decorated (CAL-901).
+            if not w.init {
+                if s.want_queued.contains(key) {
+                    s.want_full.insert(key)
+                } else if let g = s.sched.take() {
+                    var sched = g
+                    sched.want(x, z)
+                    s.sched_active.insert(key)
+                    s.sched = some(sched)
+                }
+            }
+            s.asked[key].push(w)
+        } else if written(s, x, z) and not s.reread.contains(key) {
+            // Read before it was written: read again, and it's there.
+            if s.reread.len() >= MOST_REREAD {
+                s.reread = Map<i64, bool>()
+            }
+            s.reread.insert(key, true)
+            s.to_io.send(Ask.Chunk(w.pos, 0))
+        } else {
+            let init = w.init
+            s.asked.insert(key, [w])
+            if s.reread.contains(key) {
+                // Not there when it was read again: it's made again from nothing, by a
+                // scheduler started again once no chunk's out, which doesn't take it as
+                // full (CAL-114).
+                _ = s.reread.remove(key)
+                _ = s.full_unwritten.remove(key)
+                s.renew_due = true
+            } else if init and not s.closing and s.sched_active.len() >= MAX_SCHED_ACTIVE {
+                s.want_queue.push_last((x, z, init))
+                s.want_queued.insert(key)
+            } else if let g = s.sched.take() {
+                var sched = g
+                if init {
+                    sched.want_decorated(x, z, true)
+                } else {
+                    sched.want(x, z)
+                }
+                s.sched_active.insert(key)
+                s.sched = some(sched)
+            }
+            wanted(mut s, x, z)
+        }
+    }
+
     // Nothing wants the chunk at `pos` any more (D243). Asked for and not made, it's handed back
     // unmade, and the scheduler drops the jobs only it needed, unless the spawn's search is trying
     // it. Not yet come, it's handed back unmade when it comes. Finished, it goes back as it is.
@@ -6571,6 +6705,8 @@ pub struct ChunkJobs {
     chunks_away: usize
     regions_away: usize
     spawn_away: usize
+    // Monotonic sequence stamped onto each `ask_chunk` when a generator is present (CAL-1795).
+    next_ask_seq: u64 = 0
     // Whether the IO thread is closing the region files.
     closing_away: usize = 0
     // The server's one templates' service, which its generator asks, or none for one of its own
@@ -6752,8 +6888,10 @@ impl ChunkJobs {
     pub fn claim(mut self, x: i32, z: i32, id: own String) {
         self.start()
         let held = self.to_gen.take() else return
+        self.next_ask_seq += 1
+        let seq = self.next_ask_seq
         var g = held
-        g.send(GenIn.Claim(x, z, id))
+        g.send(GenIn.Claim(x, z, id, seq))
         self.to_gen = some(g)
     }
 
@@ -6924,7 +7062,12 @@ impl ChunkJobs {
         if self.chunks_away >= self.started and self.started < reader_cap {
             self.add_worker()
         }
-        self.to_asks.send(Ask.Chunk(pos))
+        var seq: u64 = 0
+        if self.to_gen != none {
+            self.next_ask_seq += 1
+            seq = self.next_ask_seq
+        }
+        self.to_asks.send(Ask.Chunk(pos, seq))
         self.chunks_away += 1
     }
 
@@ -6979,8 +7122,10 @@ impl ChunkJobs {
     pub fn init_only(mut self, pos: ChunkPos, what: u8) {
         self.start()
         if let held = self.to_gen.take() {
+            self.next_ask_seq += 1
+            let seq = self.next_ask_seq
             var g = held
-            g.send(GenIn.InitOnly(pos, what))
+            g.send(GenIn.InitOnly(pos, what, seq))
             self.to_gen = some(g)
         }
     }
@@ -6990,8 +7135,10 @@ impl ChunkJobs {
     pub fn refs_saved(mut self, pos: ChunkPos) {
         self.start()
         if let held = self.to_gen.take() {
+            self.next_ask_seq += 1
+            let seq = self.next_ask_seq
             var g = held
-            g.send(GenIn.RefsSaved(pos))
+            g.send(GenIn.RefsSaved(pos, seq))
             self.to_gen = some(g)
         }
     }
@@ -7000,8 +7147,10 @@ impl ChunkJobs {
     /// comes back as `Done.Withdrawn` if it wasn't made (D243).
     pub fn drop_chunk(mut self, pos: ChunkPos) {
         if let held = self.to_gen.take() {
+            self.next_ask_seq += 1
+            let seq = self.next_ask_seq
             var g = held
-            g.send(GenIn.Drop(pos))
+            g.send(GenIn.Drop(pos, seq))
             self.to_gen = some(g)
         }
     }
@@ -8225,7 +8374,7 @@ pub fn check_drain_finishes_when_parked_pending_empties_outside_written(region_d
     gs_b.parked_pending.insert(key_b, PendingPark { gen: 1, save: ParkedSave.Starts(pos_b, Shared(start_structures_tag(pos_b, 1))) })
     out_b.take_in(mut gs_b, GenIn.Close)
     assert(done_b.next() == none, "Done.Drained fired before parked_pending emptied (B)")
-    out_b.take_in(mut gs_b, GenIn.InitOnly(pos_b, INIT_GONE))
+    out_b.take_in(mut gs_b, GenIn.InitOnly(pos_b, INIT_GONE, 0))
     let drained_b = done_b.next() else panic("InitOnly(INIT_GONE) emptying parked_pending did not emit Done.Drained")
     match drained_b {
         Done.Drained => {},
@@ -8353,7 +8502,7 @@ pub fn check_init_gone_gen0_ack_preserves_init_saved_during_park(sched_a: own Sc
         if mode == 0 {
             // Mode 0: INIT_GONE followed by a successful gen=0 level-save ack must keep init_saved
             // set so `park()` does NOT send `Ask.Park` for `pos`.
-            out.take_in(mut gs, GenIn.InitOnly(pos, INIT_GONE))
+            out.take_in(mut gs, GenIn.InitOnly(pos, INIT_GONE, 0))
             assert(gs.init_saved.contains(key), "INIT_GONE did not mark init_saved")
             out.take_in(mut gs, GenIn.Written([(key, 0u64)], List<(i64, u64)>(), List<Entry>()))
             assert(gs.init_saved.contains(key), "successful gen=0 ack wrongly cleared init_saved")

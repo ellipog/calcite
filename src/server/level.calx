@@ -78,6 +78,7 @@ import server.entity_io.{EntityDone, EntityFlush, EntityJobs}
 import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_at}
 import storage.level.{VANILLA_FEATURES}
 import storage.world.{read_gzipped}
+import std.bytes.{put_u32_le}
 import std.env.{variable}
 import std.fs.{is_file, read as read_file}
 import std.panic.{pop_context, push_context_values}
@@ -23321,6 +23322,89 @@ impl Level {
         }
         return self.columns.state(k, x, y, z)
     }
+
+    /// The block at `x`, `y`, `z` as a plugin's `mob_ai` call reads it, with nothing asked of the
+    /// chunk cache: void air above and below the world, before its chunk is looked at, as
+    /// `getBlockState` reads there, and none where its chunk isn't full (CAL-1832).
+    pub fn read_block(self, x: i32, y: i32, z: i32) -> u32? {
+        if not self.in_height(y) {
+            return some(self.void_air())
+        }
+        let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+        if not self.full(pos) {
+            return none
+        }
+        return self.own_state(pos.pack(), x, y, z)
+    }
+
+    /// The blocks from `x0`, `y0`, `z0` to `x1`, `y1`, `z1` as `read_block` reads each, pushed
+    /// onto `out` as little-endian `u32` states in Y, then Z, then X order. False, with nothing
+    /// pushed, where the box reaches into the world in a chunk that isn't full (CAL-1832).
+    pub fn read_box(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, out: mut List<u8>) -> bool {
+        // A box wholly above or below the world is void air, whatever its chunks hold.
+        let reaches = y0 < (self.min_section + self.sections) * 16 and y1 >= self.min_section * 16
+        for cx in x0 >> 4..=x1 >> 4 {
+            for cz in z0 >> 4..=z1 >> 4 {
+                if reaches and not self.full(ChunkPos { x: cx, z: cz }) {
+                    return false
+                }
+            }
+        }
+        let void_air = self.void_air()
+        let start = out.len()
+        for y in y0..=y1 {
+            let inside = self.in_height(y)
+            for z in z0..=z1 {
+                // Each run of the row in one chunk is read from that chunk, found once.
+                var x = x0
+                loop {
+                    let end = x1.min(x | 15)
+                    if not inside {
+                        for _ in x..=end {
+                            put_u32_le(mut out, void_air)
+                        }
+                    } else if not self.push_row(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), x, end, y, z, mut out) {
+                        out.truncate(start)
+                        return false
+                    }
+                    if end == x1 {
+                        break
+                    }
+                    x = end + 1
+                }
+            }
+        }
+        return true
+    }
+
+    // The state of `minecraft:void_air`, what a block above or below the world reads as.
+    fn void_air(self) -> u32 {
+        if let e = self.env {
+            return e.value.facts.ids.void_air_state
+        }
+        return AIR_STATE
+    }
+
+    // Pushes the blocks from `x0` to `x1` of the row at `y`, `z` of the chunk at `k`, each a
+    // little-endian `u32`, as `own_state` reads them; false where its blocks aren't here.
+    fn push_row(self, k: i64, x0: i32, x1: i32, y: i32, z: i32, out: mut List<u8>) -> bool {
+        if let t = self.terrain {
+            for x in x0..=x1 {
+                let state = t.value.columns.state(k, x, y, z) else return false
+                put_u32_le(mut out, state)
+            }
+            return true
+        }
+        return self.columns.push_row(k, x0, x1, y, z, mut out)
+    }
+}
+
+// Pushes the blocks from `x0` to `x1` of the row at `y`, `z` of `chunk`, each a little-endian
+// `u32` (CAL-1832).
+fn push_chunk_row(chunk: Chunk, x0: i32, x1: i32, y: i32, z: i32, out: mut List<u8>) {
+    for x in x0..=x1 {
+        put_u32_le(mut out, chunk.block(x & 15, y, z & 15))
+    }
 }
 
 fn flat_columns(columns: Columns, pos: ChunkPos) -> bool {
@@ -23349,6 +23433,29 @@ fn flat_terrain(columns: TerrainColumns, pos: ChunkPos) -> bool {
 }
 
 impl Columns {
+    // As `state`, for the blocks from `x0` to `x1` of the row at `y`, `z` of the chunk at `k`,
+    // found once, each pushed as a little-endian `u32`: false, pushing none, where its blocks
+    // aren't here (CAL-1832). It skips `state`'s random tick cache, which reads the same chunk's
+    // blocks, so the two agree; a change that lets that cache differ must change this too.
+    fn push_row(self, k: i64, x0: i32, x1: i32, y: i32, z: i32, out: mut List<u8>) -> bool {
+        if not self.live_chunks.is_empty() {
+            if let idx = self.live_idx.get(k) {
+                push_chunk_row(self.live_chunks[idx], x0, x1, y, z, mut out)
+                return true
+            }
+        }
+        let held = self.slots.find(k) else return false
+        match held {
+            Body.Saved(s) => push_chunk_row(s.chunk.value, x0, x1, y, z, mut out),
+            Body.Flat => {
+                let f = self.flat else return false
+                push_chunk_row(f.chunk, x0, x1, y, z, mut out)
+            },
+            Body.Loading => return false,
+        }
+        return true
+    }
+
     fn held(self, k: i64, pos: BlockPos) -> Tag? {
         if let entries = self.block_entities.find(k) {
             let tag = entries.find(pos) else return none
