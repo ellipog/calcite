@@ -1,0 +1,340 @@
+module test.plugin_directory_owners
+
+// Plugin ID owners and release versions in the directory store (CAL-1870): an ID belongs to the
+// publisher of its first approval, one release version is one set of bytes, an owner changes
+// only by a signed hand-over record at the next sequence, and a catalog from before any of this
+// is refused, never converted.
+
+import plugin.directory_handover.{ForcedReason, Handover, Owner, handover_document, read_handover}
+import plugin.directory_review.{Decision, ReleaseVersion, Review}
+import plugin.directory_sign.{Context, DocType, KeySet, TrustedKey, sign}
+import plugin.directory_store.{CATALOG_FORMAT, CatalogRefusal, DirectoryStore, ReleasePin, Staged, StoreError, pin_version}
+import server.i18n.{Locale}
+import std.crypto.{Ed25519Key}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.json.{Json}
+import std.sqlite.{Database, Value}
+import std.zip.{Writer}
+
+const NOW: i64 = 1797206400
+// The directory the tests sign for.
+const DIR: str = "test"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn bundle(id: str, version: str, payload: str) -> List<u8> {
+    var zip = Writer.new()
+    let text = "id = '{id}'\nversion = '{version}'\napi_version = '1.0'\n"
+    zip.add(String("plugin.toml"), text.to_bytes())
+    zip.add(String("plugin.wasm"), String(payload).to_bytes())
+    return zip.finish()
+}
+
+fn account(id: str) -> Owner {
+    return Owner { provider: String("github"), account: String(id) }
+}
+
+fn alice() -> Owner {
+    return account("583231")
+}
+
+fn bob() -> Owner {
+    return account("9919")
+}
+
+fn carol() -> Owner {
+    return account("70000001")
+}
+
+fn staged(store: DirectoryStore, bytes: List<u8>, who: Owner) -> Review {
+    return match store.stage(bytes.copy(), who)! {
+        Staged.Accepted(r) => r,
+        Staged.Refused(why) => panic("refused: {why}"),
+    }
+}
+
+// Why `who`'s upload of `bytes` was refused, or "" when it was staged.
+fn refusal(store: DirectoryStore, bytes: List<u8>, who: Owner) -> String {
+    return match store.stage(bytes.copy(), who)! {
+        Staged.Accepted(_) => String(),
+        Staged.Refused(why) => why.join("; "),
+    }
+}
+
+fn says(got: String, want: str, what: String) {
+    check(not got.is_empty() and got.contains(want), "{what}: got `{got}`, wanted `{want}`")
+}
+
+fn release(text: str) -> ReleaseVersion {
+    return ReleaseVersion.parse(String(text)) ?? panic("release version {text}")
+}
+
+fn key(seed_byte: u8) -> Ed25519Key {
+    var seed: List<u8> = []
+    for _ in 0..32 {
+        seed.push(seed_byte)
+    }
+    return Ed25519Key.from_seed(seed) ?? panic("seed")
+}
+
+fn keys(k: Ed25519Key) -> KeySet {
+    let t = TrustedKey { key_id: String("online-1"), public: k.public_key().bytes() }
+    return match KeySet.of([t]) {
+        ok(set) => set,
+        err(e) => panic("keys: {e}"),
+    }
+}
+
+fn record(h: Handover, k: Ed25519Key, doc: DocType, directory: str) -> Json {
+    let unsigned = match handover_document(h) {
+        ok(d) => d,
+        err(e) => panic("hand-over document: {e}"),
+    }
+    return match sign(unsigned, k, String("online-1"), Context { doc: doc, directory: String(directory) }) {
+        ok(d) => d,
+        err(e) => panic("sign: {e}"),
+    }
+}
+
+fn handover(sequence: i64, from: own Owner, to: own Owner) -> Handover {
+    return Handover { id: String("sample"), sequence: sequence, from: from, to: to, at: NOW }
+}
+
+// An ID's first approval makes its uploader the owner; after that only the owner's uploads of it
+// are staged or approved.
+fn owners() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    check(store.owner("sample")! == none, "no owner before an approval")
+    let first = staged(store, bundle("sample", "1.0.0", "alice"), alice())
+    let rival = staged(store, bundle("sample", "1.0.1", "bob"), bob())
+    let copied = bundle("sample", "1.0.2", "alice's public build")
+    _ = staged(store, copied, bob())
+    says(refusal(store, copied, alice()), "another publisher uploaded these bytes", "bytes another account staged while the ID has no owner")
+    check(store.owner("sample")! == none, "uploads alone own nothing")
+    check(store.decide(first, Decision.ManuallyApproved)!, "first approval")
+    check(store.owner("sample")! == some(alice()), "the first approval's uploader owns the ID")
+    check(not store.decide(rival, Decision.ManuallyApproved)!, "another account's review of an owned ID")
+    check(store.review(rival.sha256)!!.decision == Decision.Pending, "a refused approval changes nothing")
+    check(store.owner("sample")! == some(alice()), "the owner stays")
+    says(refusal(store, bundle("sample", "1.1.0", "bob again"), bob()), "belongs to another publisher", "another account's upload")
+    check(staged(store, bundle("sample", "1.1.0", "alice again"), alice()).decision == Decision.Pending, "the owner's upload")
+    check(store.decide(rival, Decision.Rejected)!, "a reviewer still rejects it")
+    says(refusal(store, bundle("sample", "1.0.1", "bob"), alice()), "another publisher uploaded these bytes", "another account's rejected bytes")
+    let taken = staged(store, copied, alice())
+    check(store.decide(taken, Decision.ManuallyApproved)!, "the owner takes over bytes another account left pending")
+
+    let shared = bundle("other", "1.0.0", "same bytes")
+    _ = staged(store, shared, alice())
+    says(refusal(store, shared, bob()), "another publisher uploaded these bytes", "the same bytes from another account")
+    for bad in [Owner { provider: String("gitlab"), account: String("583231") }, account(""), account("0583231"), account("58a"), account("123456789012345678901")] {
+        says(refusal(store, bundle("third", "1.0.0", "x"), bad), "an owner's", "malformed uploader")
+    }
+    store.close()!
+
+    let reopened = DirectoryStore.open(dir)!
+    check(reopened.owner("sample")! == some(alice()), "owners are durable")
+    says(refusal(reopened, bundle("sample", "9.0.0", "bob"), bob()), "belongs to another publisher", "after a restart")
+    reopened.close()!
+    remove_dir_all(dir)!
+}
+
+// At most one digest of an ID and release version is approved: `1.0.0+a` and `1.0.0+b` are one
+// release. The catalog's unique index is the only check on a second approval.
+fn one_release() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    let a = staged(store, bundle("sample", "1.0.0+a", "a"), alice())
+    let b = staged(store, bundle("sample", "1.0.0+b", "b"), alice())
+    check(a.version == "1.0.0" and b.version == "1.0.0" and a.sha256 != b.sha256, "one release version, two digests")
+    check(store.decide(a, Decision.ManuallyApproved)!, "approve one")
+    check(not store.decide(b, Decision.ManuallyApproved)!, "a second approved digest for one release")
+    check(store.review(b.sha256)!!.decision == Decision.Pending, "the refused approval rolled back")
+    says(refusal(store, bundle("sample", "1.0.0+c", "c"), alice()), "already approved with other bytes", "an upload of an approved release")
+    says(refusal(store, bundle("sample", "1.0.0", "d"), alice()), "already approved with other bytes", "the release without build metadata")
+    check(staged(store, bundle("sample", "1.0.0+a", "a"), alice()).decision == Decision.ManuallyApproved, "its own bytes again")
+    says(refusal(store, bundle("sample", "1.0.0+b", "b"), alice()), "already approved with other bytes", "pending bytes of a release approved since")
+    let higher = staged(store, bundle("sample", "1.0.1", "e"), alice())
+    check(store.decide(higher, Decision.ManuallyApproved)!, "a higher version")
+    check(store.decide(b, Decision.Rejected)!, "the other digest can be rejected")
+    check(store.publish(a.sha256)!, "publish")
+    let pinned = store.install_candidate("sample", ReleasePin.Version(release("1.0.0")))!!
+    check(pinned.matches(a), "a pin names the release version")
+    check(ReleaseVersion.parse(String("1.0.0+a")) == none, "a pin has no build metadata")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// The owner changes only by a hand-over record the online key signs, from the owner, at the ID's
+// next sequence, and the old owner's pending reviews can't be approved after it.
+fn handovers() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    let online = key(7)
+    let trusted = keys(online)
+    let first = staged(store, bundle("sample", "1.0.0", "alice"), alice())
+    check(store.decide(first, Decision.ManuallyApproved)!, "first approval")
+    let left = staged(store, bundle("sample", "1.1.0", "alice pending"), alice())
+    check(not store.record_handover(record(handover(1, bob(), carol()), online, DocType.Handover, DIR), trusted, String(DIR), NOW)!, "not from the owner")
+    check(not store.record_handover(record(handover(2, alice(), bob()), online, DocType.Handover, DIR), trusted, String(DIR), NOW)!, "out of order")
+    check(not store.record_handover(record(handover(1, alice(), bob()), key(8), DocType.Handover, DIR), trusted, String(DIR), NOW)!, "signed by an untrusted key")
+    check(not store.record_handover(record(handover(1, alice(), bob()), online, DocType.Entry, DIR), trusted, String(DIR), NOW)!, "signed as another type")
+    check(not store.record_handover(record(handover(1, alice(), bob()), online, DocType.Handover, "staging"), trusted, String(DIR), NOW)!, "signed for another directory")
+    let good = record(handover(1, alice(), bob()), online, DocType.Handover, DIR)
+    let Json.Object(members) = good else panic("object")
+    var forged = members.copy()
+    forged.insert(String("to"), members["from"].copy())
+    forged.insert(String("from"), members["to"].copy())
+    check(not store.record_handover(Json.Object(forged), trusted, String(DIR), NOW)!, "a record changed after signing")
+    check(store.owner("sample")! == some(alice()), "nothing moved yet")
+    check((store.handovers("sample", trusted, String(DIR))! ?? panic("no chain")).is_empty(), "no hand-overs yet")
+
+    check(store.record_handover(good.copy(), trusted, String(DIR), NOW)!, "a signed hand-over")
+    check(store.owner("sample")! == some(bob()), "the new owner")
+    check(not store.record_handover(good.copy(), trusted, String(DIR), NOW)!, "the same record again")
+    check(not store.decide(left, Decision.ManuallyApproved)!, "the old owner's pending review")
+    says(refusal(store, bundle("sample", "1.2.0", "alice late"), alice()), "belongs to another publisher", "the old owner's upload")
+    let kept = staged(store, bundle("sample", "1.1.0", "alice pending"), bob())
+    check(kept.sha256 == left.sha256 and store.decide(kept, Decision.ManuallyApproved)!, "the new owner takes over the old owner's pending bytes")
+    let next = staged(store, bundle("sample", "1.2.0", "bob"), bob())
+    check(store.decide(next, Decision.ManuallyApproved)!, "the new owner's approval")
+
+    var forced = handover(2, bob(), carol())
+    forced.forced = some(ForcedReason.BadFaith)
+    let doc = record(forced, online, DocType.Handover, DIR)
+    check(read_handover(doc.copy(), trusted, String(DIR), NOW)!.forced == some(ForcedReason.BadFaith), "the reason reads back")
+    check(store.record_handover(doc, trusted, String(DIR), NOW)!, "a forced hand-over at the next sequence")
+    let chain = store.handovers("sample", trusted, String(DIR))!!
+    check(chain.len() == 2 and chain[0].to == bob() and chain[1].from == bob() and chain[1].to == carol(), "the records in order")
+    check(chain[1].forced == some(ForcedReason.BadFaith) and chain[0].forced == none, "forced and not")
+    store.close()!
+
+    let catalog = Database.open("{dir}/catalog.sqlite")!
+    let stored = catalog.query_one("SELECT document FROM handovers WHERE id='sample' AND sequence=1")!!
+    let text = stored[0].as_text() ?? panic("document")
+    _ = catalog.execute("UPDATE handovers SET document=? WHERE id='sample' AND sequence=1", [Value.Text(text.replace("9919", "9918"))])!
+    let reopened = DirectoryStore.open(dir)!
+    check(reopened.handovers("sample", trusted, String(DIR))! == none, "a changed stored record")
+    _ = catalog.execute("UPDATE handovers SET document=? WHERE id='sample' AND sequence=1", [Value.Text(text)])!
+    check(reopened.handovers("sample", trusted, String(DIR))! != none, "restored")
+    _ = catalog.execute("UPDATE owners SET account='9919' WHERE id='sample'")!
+    check(reopened.handovers("sample", trusted, String(DIR))! == none, "an owner the records don't end at")
+    catalog.close()!
+    reopened.close()!
+    remove_dir_all(dir)!
+}
+
+// A hand-over record dated after the time it's recorded is refused, since the chain is read at
+// each record's own time, and the chain starts at the ID's first owner even with no records.
+fn anchored() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    let online = key(7)
+    let ending = TrustedKey { key_id: String("online-1"), public: online.public_key().bytes(), not_after: some(NOW + 100) }
+    let trusted = match KeySet.of([ending]) {
+        ok(set) => set,
+        err(e) => panic("keys: {e}"),
+    }
+    let first = staged(store, bundle("sample", "1.0.0", "alice"), alice())
+    check(store.decide(first, Decision.ManuallyApproved)!, "first approval")
+    var late = handover(1, alice(), bob())
+    late.at = NOW + 200
+    check(not store.record_handover(record(late, online, DocType.Handover, DIR), trusted, String(DIR), NOW + 50)!, "a record dated after now and its key's end")
+    check(store.owner("sample")! == some(alice()), "nothing moved")
+    check((store.handovers("sample", trusted, String(DIR))! ?? panic("no chain")).is_empty(), "no hand-overs")
+
+    let catalog = Database.open("{dir}/catalog.sqlite")!
+    _ = catalog.execute("UPDATE owners SET account='9919' WHERE id='sample'")!
+    check(store.handovers("sample", trusted, String(DIR))! == none, "an owner changed with no record")
+    _ = catalog.execute("UPDATE owners SET account='583231' WHERE id='sample'")!
+    catalog.close()!
+
+    var on_time = handover(1, alice(), bob())
+    on_time.at = NOW + 50
+    check(store.record_handover(record(on_time, online, DocType.Handover, DIR), trusted, String(DIR), NOW + 60)!, "a record dated before now")
+    let chain = store.handovers("sample", trusted, String(DIR))!!
+    check(chain.len() == 1 and chain[0].at == NOW + 50 and chain[0].to == bob(), "the record reads back at its own time")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// What a refusal to open the catalog at `dir` was, or none when it opened.
+fn opened(dir: String) -> CatalogRefusal? {
+    return match DirectoryStore.open(dir) {
+        ok(store) => {
+            store.close()!
+            none
+        },
+        err(StoreError.Refused(why)) => some(why),
+        err(_) => panic("expected a refusal"),
+    }
+}
+
+// A catalog from before CAL-1870, or in a format this store doesn't read, is refused with a
+// message and left as it was.
+fn catalogs() {
+    let dir = temp_dir()!
+    let old = "{dir}/old"
+    make_dir_all(old.copy())!
+    let db = Database.open("{old}/catalog.sqlite")!
+    db.execute_script(#"
+        CREATE TABLE reviews (sha256 TEXT PRIMARY KEY NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL,
+            decision TEXT NOT NULL DEFAULT 'pending');
+        INSERT INTO reviews(sha256,id,version) VALUES('00','sample','1+ci');
+        "#)!
+    db.close()!
+    let refused = opened(old.copy()) ?? panic("an old catalog opened")
+    check(refused == CatalogRefusal.Old, "an old catalog")
+    says(refused.describe(Locale.En, old.copy()), "from before plugin IDs had owners", "the old catalog's message")
+    says(refused.describe(Locale.Ja, old.copy()), "所有者", "the message in Japanese")
+    let left = Database.open("{old}/catalog.sqlite")!
+    check(left.query_one("SELECT version FROM reviews WHERE sha256='00'")!!.len() == 1, "the old rows stay")
+    check(left.query_one("PRAGMA user_version")!![0].as_int() == some(0), "the old catalog is left as it was")
+    left.close()!
+
+    let newer = "{dir}/newer"
+    make_dir_all(newer.copy())!
+    let n = Database.open("{newer}/catalog.sqlite")!
+    n.execute_script("PRAGMA user_version = 2;")!
+    n.close()!
+    let format = opened(newer.copy()) ?? panic("a newer catalog opened")
+    check(format == CatalogRefusal.Format(2), "a newer catalog")
+    says(format.describe(Locale.En, newer.copy()), "in format 2, and this Calcite reads format 1", "the newer catalog's message")
+
+    let fresh = "{dir}/fresh"
+    check(opened(fresh.copy()) == none and opened(fresh.copy()) == none, "a new catalog, opened twice")
+    let f = Database.open("{fresh}/catalog.sqlite")!
+    check(f.query_one("PRAGMA user_version")!![0].as_int() == some(CATALOG_FORMAT), "a new catalog's format")
+    f.close()!
+    remove_dir_all(dir)!
+}
+
+fn pins() {
+    let pin = pin_version(String("1.2.0"), Locale.En)!
+    check(pin == ReleasePin.Version(release("1.2.0")), "a release version pin")
+    check(pin_version(String("2.0.0-rc.1"), Locale.En)! == ReleasePin.Version(release("2.0.0-rc.1")), "a pre-release pin")
+    for text in ["1.2", "1+ci", "1.2.0+ci.7", " 1.2.0", "v1.2.0", "01.2.0", ""] {
+        match pin_version(String(text), Locale.En) {
+            ok(_) => panic("pinned `{text}`"),
+            err(why) => says(why, "isn't a release version", "pin `{text}`"),
+        }
+    }
+    match pin_version(String("1.2.0+ci.7"), Locale.Es) {
+        ok(_) => panic("pinned with build metadata"),
+        err(why) => says(why, "metadatos de compilación", "the message in Spanish"),
+    }
+}
+
+pub fn main() {
+    owners()
+    one_release()
+    handovers()
+    anchored()
+    catalogs()
+    pins()
+    println("ok")
+}

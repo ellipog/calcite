@@ -1,7 +1,8 @@
 module test.plugin_directory_review
 
-import plugin.directory_review.{Decision, Review, eligible}
-import plugin.directory_store.{DirectoryStore, ReleasePin}
+import plugin.directory_handover.{Owner}
+import plugin.directory_review.{Decision, ReleaseVersion, Review, eligible}
+import plugin.directory_store.{DirectoryStore, ReleasePin, Staged}
 import std.bytes.{hex}
 import std.fs.{exists, list, read, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
@@ -26,12 +27,28 @@ fn approval(bytes: List<u8>, version: String) -> Review {
     return Review { id: String("sample"), version: version.copy(), sha256: hex(sha256(bytes)), decision: Decision.ManuallyApproved }
 }
 
+// The publisher every upload in `publication` comes from.
+fn publisher() -> Owner {
+    return Owner { provider: String("github"), account: String("583231") }
+}
+
+fn staged(store: DirectoryStore, bytes: List<u8>) -> Review {
+    return match store.stage(bytes.copy(), publisher())! {
+        Staged.Accepted(r) => r,
+        Staged.Refused(why) => panic("refused: {why}"),
+    }
+}
+
+fn release(text: str) -> ReleaseVersion {
+    return ReleaseVersion.parse(String(text)) ?? panic("release version {text}")
+}
+
 fn submissions() {
     for route in ["manual", "ci"] {
         for kind in ["plugin", "port"] {
             let claims = "route = '{route}'\nkind = '{kind}'\napproved = true\nverified_ci = true\nbadge = 'Trusted Native'"
-            let first = bundle(String("1"), claims, "original")
-            let approved = approval(first, String("1"))
+            let first = bundle(String("1.0.0"), claims, "original")
+            let approved = approval(first, String("1.0.0"))
             check(not eligible(first.copy(), List<Review>()), "{route} {kind}: self-approval")
             check(eligible(first.copy(), [approved.copy()]), "{route} {kind}: exact approval")
             for state in [Decision.Pending, Decision.Rejected] {
@@ -40,7 +57,7 @@ fn submissions() {
                 check(not eligible(first.copy(), [held.copy()]), "{route} {kind}: not approved")
                 check(not eligible(first.copy(), [approved.copy(), held.copy()]), "conflicting decisions")
                 check(not eligible(first.copy(), [held.copy(), approved.copy()]), "reversed conflict")
-                for version in ["1", "2"] {
+                for version in ["1.0.0", "2.0.0"] {
                     let next = bundle(String(version), claims, "replacement")
                     var replacement = approval(next, String(version))
                     replacement.decision = state
@@ -53,26 +70,29 @@ fn submissions() {
     }
 }
 
+// A review names the release version, plugin.toml's version without build metadata, and the
+// SHA-256 names the exact bytes (CAL-1870).
 fn exact_identity() {
-    let bytes = bundle(String("1.2+one"), String(), "original")
-    let approved = approval(bytes, String("1.2+one"))
-    check(eligible(bytes.copy(), [approved.copy()]), "declared build suffix")
+    let bytes = bundle(String("1.2.0+one"), String(), "original")
+    let approved = approval(bytes, String("1.2.0"))
+    check(eligible(bytes.copy(), [approved.copy()]), "release version without the build suffix")
     check(not eligible(bytes.copy(), [approved.copy(), approved.copy()]), "duplicate approval")
     var other = approved.copy()
     other.id = String("another")
     check(not eligible(bytes.copy(), [other]), "wrong ID")
-    for version in ["2.0", "1.2", "1.2+two", "1.2.0+one", "v1.2+one", " 1.2+one "] {
+    for version in ["2.0.0", "1.2", "1.2.1", "1.2.0+one", "1.2.0+two", "v1.2.0", " 1.2.0 "] {
         check(not eligible(bytes.copy(), [approval(bytes, String(version))]), "wrong version {version}")
     }
-    let changed = bundle(String("1.2+one"), String(), "changed")
-    check(not eligible(changed, [approved]), "same ID and version but different SHA-256")
-    let spaced = bundle(String(" 1.2 "), String(), "original")
-    check(not eligible(spaced.copy(), [approval(spaced, String("1.2"))]), "trimmed version")
-    check(eligible(spaced.copy(), [approval(spaced, String(" 1.2 "))]), "exact whitespace")
+    let changed = bundle(String("1.2.0+two"), String(), "changed")
+    check(not eligible(changed, [approved]), "same ID and release version but different SHA-256")
+    for version in [" 1.2.0 ", "1.2", "1+ci", "1.2.0-01"] {
+        let loose = bundle(String(version), String(), "original")
+        check(not eligible(loose.copy(), [approval(loose, String(version))]), "not a semver version: {version}")
+    }
 }
 
 fn exact(key: Review) -> ReleasePin {
-    return ReleasePin.Exact(key.version.copy(), key.sha256.copy())
+    return ReleasePin.Exact(ReleaseVersion.parse(key.version.copy()) ?? panic("stored version"), key.sha256.copy())
 }
 
 fn served(store: DirectoryStore, key: Review, bytes: List<u8>) -> bool {
@@ -94,13 +114,17 @@ fn publication() {
         second.close()!
         panic("two directory writers")
     }
-    let bytes = bundle("1+ci", "approved = true", "original")
-    let first = store.stage(bytes.copy())!!
+    let bytes = bundle("1.0.0+ci", "approved = true", "original")
+    let first = staged(store, bytes)
     let digest = first.sha256.copy()
     let public = "{dir}/blobs/{digest}.calcite"
-    check(first.id == "sample" and first.version == "1+ci" and digest == hex(sha256(bytes)), "identity from upload")
+    check(first.id == "sample" and first.version == "1.0.0" and digest == hex(sha256(bytes)), "identity from upload")
     check(first.decision == Decision.Pending and not store.publish(digest)!, "starts pending")
-    check(store.stage([1, 2, 3])! == none and list("{dir}/blobs")!.is_empty(), "nothing public yet")
+    let junk = match store.stage([1, 2, 3], publisher())! {
+        Staged.Accepted(_) => false,
+        Staged.Refused(_) => true,
+    }
+    check(junk and list("{dir}/blobs")!.is_empty() and list("{dir}/staging")!.len() == 1, "nothing public yet")
     store.close()!
 
     let reopened = DirectoryStore.open(dir)!
@@ -108,12 +132,12 @@ fn publication() {
     var wrong = first.copy()
     wrong.id = String("Sample")
     check(not reopened.decide(wrong, Decision.ManuallyApproved)!, "literal ID")
-    for version in ["1", "1+CI", " 1+ci ", "1.0+ci"] {
+    for version in ["1.0.0+ci", "1.0.0+CI", " 1.0.0 ", "1.0", "1.0.1"] {
         var alias = first.copy()
         alias.version = String(version)
-        check(not reopened.decide(alias, Decision.ManuallyApproved)!, "literal version {version}")
+        check(not reopened.decide(alias, Decision.ManuallyApproved)!, "release version {version}")
     }
-    check(not reopened.decide(approval(bundle("1+ci", "", "other"), "1+ci"), Decision.ManuallyApproved)!, "unknown digest")
+    check(not reopened.decide(approval(bundle("1.0.0", "", "other"), "1.0.0"), Decision.ManuallyApproved)!, "unknown digest")
     check(reopened.decide(first, Decision.ManuallyApproved)!, "manual approval")
     check(not reopened.decide(first, Decision.ManuallyApproved)! and not reopened.decide(first, Decision.Rejected)!, "one decision")
     check(not reopened.publish("../staging/{digest}")!, "only canonical digest paths")
@@ -122,30 +146,28 @@ fn publication() {
     check(reopened.publish(digest)!, "publish after restart")
     check(served(reopened, first, bytes), "download published bytes")
     check(reopened.download("../blobs/{digest}")! == none and reopened.download(digest.to_upper_root())! == none, "only canonical download paths")
-    check(reopened.stage(bytes.copy())!!.decision == Decision.ManuallyApproved, "resubmission")
+    check(staged(reopened, bytes).decision == Decision.ManuallyApproved, "resubmission")
     check(reopened.publish(digest)! and list("{dir}/staging")!.is_empty(), "idempotent promotion")
-    for version in ["1+ci", "2"] {
-        let held = bundle(String(version), "", "held")
-        let pending = reopened.stage(held.copy())!!
-        unavailable(reopened, first, pending)
-        check(not reopened.publish(pending.sha256)! and reopened.lookup("sample")!!.matches(first), "pending replacement")
-        check(reopened.decide(pending, Decision.Rejected)!, "reject")
-        check(reopened.stage(held.copy())!!.decision == Decision.Rejected, "resubmitted rejection")
-        check(not reopened.decide(pending, Decision.ManuallyApproved)! and not reopened.publish(pending.sha256)!, "final rejection")
-        check(reopened.lookup("sample")!!.matches(first), "rejected replacement")
-        unavailable(reopened, first, pending)
-    }
+    let held = bundle("2.0.0", "", "held")
+    let pending = staged(reopened, held)
+    unavailable(reopened, first, pending)
+    check(not reopened.publish(pending.sha256)! and reopened.lookup("sample")!!.matches(first), "pending replacement")
+    check(reopened.decide(pending, Decision.Rejected)!, "reject")
+    check(staged(reopened, held).decision == Decision.Rejected, "resubmitted rejection")
+    check(not reopened.decide(pending, Decision.ManuallyApproved)! and not reopened.publish(pending.sha256)!, "final rejection")
+    check(reopened.lookup("sample")!!.matches(first), "rejected replacement")
+    unavailable(reopened, first, pending)
     check(list("{dir}/blobs")!.len() == 1 and read(public)! == bytes, "last approved remains available")
-    let late = bundle("1+ci", "", "delayed replacement")
-    let delayed = reopened.stage(late.copy())!!
+    let late = bundle("1.1.0", "", "delayed replacement")
+    let delayed = staged(reopened, late)
     check(reopened.decide(delayed, Decision.ManuallyApproved)!, "approve earlier replacement")
-    let changed = bundle("1+ci", "", "replacement")
-    let update = reopened.stage(changed.copy())!!
+    let changed = bundle("1.2.0+ci", "", "replacement")
+    let update = staged(reopened, changed)
     check(reopened.decide(update, Decision.ManuallyApproved)!, "fresh approval")
     let private_path = "{dir}/staging/{update.sha256}.calcite"
     write(private_path, bytes.copy())!
     check(not reopened.publish(update.sha256)!, "different approved bytes under staged key")
-    _ = reopened.stage(changed.copy())!
+    _ = staged(reopened, changed)
     // Interrupt the real publish between the synced move and catalog commit.
     let db = Database.open("{dir}/catalog.sqlite")!
     db.execute_script("CREATE TRIGGER interrupt BEFORE UPDATE OF published ON reviews BEGIN SELECT RAISE(ABORT,'stop'); END;")!
@@ -162,20 +184,22 @@ fn publication() {
     let retry = DirectoryStore.open(dir)!
     unavailable(retry, first, update)
     check(retry.lookup("sample")!!.matches(first), "uncommitted move did not displace release")
-    check(retry.review(hex(sha256(bundle("2", "", "held"))))!!.decision == Decision.Rejected, "durable rejection")
+    check(retry.review(hex(sha256(bundle("2.0.0", "", "held"))))!!.decision == Decision.Rejected, "durable rejection")
     check(retry.download(delayed.sha256)! == none, "moved blob after restart")
     check(retry.publish(update.sha256)! and retry.lookup("sample")!!.matches(update), "recover moved blob")
     check(served(retry, update, changed) and served(retry, first, bytes), "download after retry")
-    let pinned = ReleasePin.Version(String("1+ci"))
-    check(retry.update_candidate(first, pinned)!!.matches(update), "version pin follows replacement")
+    let pinned = ReleasePin.Version(release("1.2.0"))
+    check(retry.update_candidate(first, pinned)!!.matches(update), "version pin")
+    check(retry.update_candidate(first, ReleasePin.Version(release("1.0.0")))! == none, "one release version is one set of bytes")
     check(retry.update_candidate(first, exact(first))! == none, "exact pin stays put")
     check(retry.update_candidate(first, exact(update))!!.matches(update), "explicit replacement")
     check(retry.publish(digest)! and retry.lookup("sample")!!.matches(update), "old retry cannot roll back")
-    let next = retry.stage(bundle("2", "", "new version"))!!
+    let next = staged(retry, bundle("2.0.0", "", "new version"))
     check(retry.decide(next, Decision.ManuallyApproved)! and retry.publish(next.sha256)!, "ordinary update")
     check(retry.publish(delayed.sha256)!, "finish interrupted publication out of order")
     check(retry.lookup("sample")!!.matches(next), "late recovery cannot roll back latest version")
-    check(retry.lookup("sample", some(String("1+ci")))!!.matches(update), "late recovery cannot roll back pinned version")
+    check(retry.install_candidate("sample", ReleasePin.Version(release("1.1.0")))!!.matches(delayed), "late recovery publishes its own version")
+    check(retry.update_candidate(update, ReleasePin.Latest)!!.matches(next), "late recovery isn't an update")
     check(served(retry, delayed, late), "late recovery downloads its own bytes")
     retry.close()!
 
@@ -183,26 +207,26 @@ fn publication() {
     let original = last.install_candidate("sample", exact(first))!!
     check(original.matches(first) and original.decision == Decision.ManuallyApproved, "old approved bytes remain addressable")
     check(served(last, first, bytes) and served(last, update, changed), "old approved downloads after restart")
-    check(last.install_candidate("sample", pinned)!!.matches(update), "literal version after restart")
+    check(last.install_candidate("sample", pinned)!!.matches(update), "release version after restart")
     check(last.install_candidate("Sample", exact(first))! == none, "wrong exact ID")
-    check(last.install_candidate("sample", ReleasePin.Exact(String("1+CI"), digest.copy()))! == none, "wrong literal version")
-    check(last.install_candidate("sample", ReleasePin.Exact(String("1+ci"), next.sha256.copy()))! == none, "other version's hash")
+    check(last.install_candidate("sample", ReleasePin.Exact(release("1.0.1"), digest.copy()))! == none, "wrong release version")
+    check(last.install_candidate("sample", ReleasePin.Exact(release("1.0.0"), next.sha256.copy()))! == none, "other version's hash")
     check(last.update_candidate(update, ReleasePin.Latest)!!.matches(next), "new publication after restart")
     check(last.update_candidate(next, pinned)! == none, "automatic updates never roll back")
     var stale = update.copy()
-    stale.version = String("1")
+    stale.version = String("1.0.1")
     check(last.update_candidate(stale, ReleasePin.Latest)! == none, "stale installed identity")
-    check(last.lookup("sample")!!.matches(next) and last.lookup("sample", some(String("1+ci")))!!.matches(update), "published history")
-    check(last.lookup("Sample")! == none and last.lookup("sample", some(String("1")))! == none, "literal lookup")
+    check(last.lookup("sample")!!.matches(next) and last.install_candidate("sample", pinned)!!.matches(update), "published history")
+    check(last.lookup("Sample")! == none and last.install_candidate("sample", ReleasePin.Version(release("1.0.1")))! == none, "unknown release")
     let catalog = Database.open("{dir}/catalog.sqlite")!
-    catalog.execute_script("UPDATE reviews SET version='3' WHERE sha256='{next.sha256}';")!
+    catalog.execute_script("UPDATE reviews SET release='3.0.0' WHERE sha256='{next.sha256}';")!
     unavailable(last, first, next)
-    check(last.install_candidate("sample", ReleasePin.Exact(String("3"), next.sha256.copy()))! == none, "stale catalog version")
-    catalog.execute_script("UPDATE reviews SET version='2', id='other' WHERE sha256='{next.sha256}';")!
+    check(last.install_candidate("sample", ReleasePin.Exact(release("3.0.0"), next.sha256.copy()))! == none, "stale catalog version")
+    catalog.execute_script("UPDATE reviews SET release='2.0.0', id='other' WHERE sha256='{next.sha256}';")!
     check(last.download(next.sha256)! == none, "stale catalog ID")
     catalog.execute_script("UPDATE reviews SET id='sample' WHERE sha256='{next.sha256}';")!
-    check(served(last, next, bundle("2", "", "new version")), "restored catalog row")
-    let unpublished = last.stage(bundle("4", "", "staged only"))!!
+    check(served(last, next, bundle("2.0.0", "", "new version")), "restored catalog row")
+    let unpublished = staged(last, bundle("4.0.0", "", "staged only"))
     check(last.decide(unpublished, Decision.ManuallyApproved)!, "approve staged only")
     catalog.execute_script("UPDATE reviews SET publication_order=99, published=1 WHERE sha256='{unpublished.sha256}';")!
     check(last.download(unpublished.sha256)! == none, "committed row without a public blob")
@@ -221,7 +245,7 @@ fn publication() {
     check(last.download(update.sha256)! == none, "no download of substituted bytes")
     check(read(public)! == bytes and served(last, first, bytes), "original remains intact")
     check(last.lookup("sample")! == none and not last.publish(next.sha256)!, "tampered public blob")
-    let third = last.stage(bundle("3", "", "third"))!!
+    let third = staged(last, bundle("3.0.0", "", "third"))
     let occupied = "{dir}/blobs/{third.sha256}.calcite"
     write(occupied, bytes.copy())!
     check(last.decide(third, Decision.ManuallyApproved)! and not last.publish(third.sha256)! and read(occupied)! == bytes, "do not replace existing blobs")
@@ -234,10 +258,10 @@ pub fn main() {
     publication()
     submissions()
     exact_identity()
-    let invalid = bundle(String("1"), String("protocol = false"), "original")
-    check(not eligible(invalid.copy(), [approval(invalid, String("1"))]), "invalid manifest")
-    let oversized = bundle(String("1"), String("#").repeat(1048576), "original")
-    check(not eligible(oversized.copy(), [approval(oversized, String("1"))]), "manifest over bundle limit")
+    let invalid = bundle(String("1.0.0"), String("protocol = false"), "original")
+    check(not eligible(invalid.copy(), [approval(invalid, String("1.0.0"))]), "invalid manifest")
+    let oversized = bundle(String("1.0.0"), String("#").repeat(1048576), "original")
+    check(not eligible(oversized.copy(), [approval(oversized, String("1.0.0"))]), "manifest over bundle limit")
     check(not eligible(String("not a zip").to_bytes(), List<Review>()), "invalid archive")
     println("ok")
 }
