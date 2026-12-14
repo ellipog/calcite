@@ -9,10 +9,12 @@ import nbt.tag.{Tag}
 import pack.data.{Data, Place}
 import pack.vanilla.{vanilla_jar, vanilla_only}
 import plugin.abi_v1.{AbiHandle, HANDLE_WORLD}
+import plugin.isolation.{FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.service_host.{LiveInputs, Snapshot}
 import plugin.services.{Randoms, mix}
 import plugin.source_compiler.{Request, calx_version, compile}
+import plugin.wasm.{WasmConfig, WasmLimits}
 import random.any.{AnyRandom}
 import registry.registries.{Registries}
 import rig.nbt.{load_language}
@@ -20,6 +22,7 @@ import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, journal_bytes, prepare, proto_of, saved_of}
 import server.chunks.{Next}
 import server.configuration.{Configuration}
+import server.i18n.{Locale, plugin_fault_time}
 import server.level.{Level}
 import server.link.{Link}
 import server.log.{Entry}
@@ -28,7 +31,7 @@ import server.play.{World, block_states}
 import server.properties.{ServerProperties}
 import server.status.{ServerStatus}
 import std.env.{os, variable}
-import std.fs.{absolute, copy, copy_dir_all, is_dir, is_file, list, make_dir_all, read_text, remove_dir_all, set_mode, temp_dir, write, write_text}
+import std.fs.{absolute, copy, copy_dir_all, current_dir, is_dir, is_file, list, make_dir_all, read_text, remove_dir_all, set_mode, temp_dir, write, write_text}
 import std.net.{Event, Net}
 import std.path.{join}
 import std.plugin.{Heap, memory}
@@ -179,8 +182,11 @@ fn compile_providers(cache: String, dir: String, calx: String, providers: List<(
 }
 
 /// Builds `providers` as a host builds source plugins, into the cache in `root`, beside the
-/// stand-in for calx, with `dir` to work in.
-pub fn publish(root: String, dir: String, calx: String, providers: List<(str, String)>) {
+/// stand-in for calx, with `dir` to work in, and with `wasm` and wasm-ld the WASM providers into
+/// its `wasm` folder, which a release worker can't build for want of wasm-ld. Without that folder
+/// the WASM test skips, or in CI fails.
+pub fn publish(root: String, dir: String, calx: String, providers: List<(str, String)>, wasm: bool = false) {
+    if wasm and which("wasm-ld") != none { build_wasm(calx.copy(), "{dir}/wasm-src", "{root}/wasm") }
     let version = compile_providers("{root}/cache", dir.copy(), calx.copy(), providers)
     make_dir_all("{dir}/standin")!
     write_text("{dir}/standin/calx.calx", String(STANDIN).replace("VERSION", version))!
@@ -206,6 +212,8 @@ pub fn run_child(test: str, fixture_set: str = "") {
         copy(standin, calx.copy())!
         set_mode(calx.copy(), 0o755)!
         child = child.env("CALCITE_TERRAIN_CALX", calx).env("CALCITE_TERRAIN_CACHE", cache)
+        let wasm = join(fixtures.copy(), "wasm")
+        if is_dir(wasm.copy()) { child = child.env("CALCITE_TERRAIN_WASM", wasm) }
     } else {
         let calx = variable("CALX") ?? which("calx") else panic("{test} builds native terrain providers with calx, or takes them from CALCITE_TERRAIN_FIXTURES")
         child = child.env("CALCITE_TERRAIN_CALX", calx)
@@ -226,12 +234,12 @@ pub fn in_child() -> bool {
 }
 
 /// In a test's child: its directory and builds, or none once it has published the fixtures it was
-/// asked to.
-pub fn child_builds(providers: List<(str, String)>) -> (String, Builds)? {
+/// asked to, the WASM providers too with `wasm`.
+pub fn child_builds(providers: List<(str, String)>, wasm: bool = false) -> (String, Builds)? {
     let dir = variable("CALCITE_TERRAIN_DIR") ?? panic("not a terrain test's child")
     let calx = variable("CALCITE_TERRAIN_CALX") ?? panic("no calx for the child")
     if let root = variable("CALCITE_TERRAIN_PUBLISH") {
-        publish(root, dir, calx, providers)
+        publish(root, dir, calx, providers, wasm)
         return none
     }
     let cache = if let prebuilt = variable("CALCITE_TERRAIN_CACHE") {
@@ -2069,7 +2077,8 @@ pub fn run_jobs_core() {
         return
     }
     let sources = provider_sources()
-    let (dir, builds) = child_builds(sources) else return
+    // The jobs' fixtures hold the WASM providers' builds too, for plugin_terrain_jobs_wasm.
+    let (dir, builds) = child_builds(sources, wasm: true) else return
     let env = jobs_env()
     let (regs, type_id, setup, ctx) = (env.regs, env.type_id, env.setup, env.ctx)
     if let chosen = variable("CALCITE_TERRAIN_CASE") {
@@ -2228,4 +2237,245 @@ pub fn run_jobs_flat() {
     flat_server("{dir}/flat", setup, regs, live, true)
     flat_recorded("{dir}/flat-recorded", builds, setup, regs, flat)
     custom_states("{dir}/custom-states", builds, setup, regs, type_id)
+}
+
+// The ridge provider's WASM builds `run_jobs_wasm` loads, by file name: the provider itself, one
+// that panics at X=0, 8 and 16, and one that loops reading a section, a host import that uses no
+// fuel, at the sky's X=0, 8 and 16.
+fn wasm_sources() -> List<(str, String)> {
+    let sources = provider_sources()
+    let ridge = sources[0].1.copy()
+    let logs = "    if z == 0 and x >= 0 and (x <= 2"
+    let looping = #"
+    if world == 2 and z == 0 and (x == 0 or x == 8 or x == 16) {
+        var held = List<u8>()
+        var reads = 0
+        while abi.worldgen_section_read(ctx, 19, mut held) == 16648 { reads += 1 }
+        return reads
+    }
+"#
+    let spin = ridge.replace(logs, "{looping}\n{logs}")
+    return [("ridge", ridge), ("ridge_faults", sources[4].1.copy()), ("ridge_spin", spin)]
+}
+
+// Builds the WASM providers with `calx` into `out`, working in `dir`.
+fn build_wasm(calx: String, dir: String, out: String) {
+    assert(which("wasm-ld") != none, "the WASM terrain providers need wasm-ld to build")
+    let sdk = join(current_dir()!, "plugins/sdk").replace("\\", "/")
+    make_dir_all(out.copy())!
+    let into = absolute(out)!
+    for (name, source) in wasm_sources() {
+        let src = "{dir}/{name}"
+        make_dir_all(src.copy())!
+        write_text("{src}/calx.toml", "[package]\nname = \"ridge\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
+        write_text("{src}/ridge.calx", source)!
+        let args: List<String> = ["build", "--target", "wasm32", "ridge.calx", "-o", join(into.copy(), "{name}.wasm")]
+        // Plugins build with calx's own compiler, not a CI wrapper.
+        let built = Command.new(calx.copy()).args(args).dir(src).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+        assert(built.status.success(), "{name} didn't build for wasm32: {built.text()}{built.error_text()}")
+    }
+}
+
+// The folder of the WASM providers' builds: CALCITE_TERRAIN_WASM's, which the fixtures give a
+// release worker, or built here where there's wasm-ld, else none.
+fn wasm_builds(dir: String, builds: Builds) -> String? {
+    if let given = variable("CALCITE_TERRAIN_WASM") { return some(given) }
+    if which("wasm-ld") == none { return none }
+    let out = "{dir}-wasm"
+    build_wasm(builds.calx.copy(), "{dir}-wasm-src", out.copy())
+    return some(out)
+}
+
+// `dir`, its plugins folder holding the WASM build `name` as the provider "ridge", and the settings
+// a host loads it with.
+fn wasm_fixture(dir: String, builds: Builds, wasm: String, name: str) -> Settings {
+    make_dir_all("{dir}/plugins")!
+    copy("{wasm}/{name}.wasm", "{dir}/plugins/ridge.wasm")!
+    write_text("{dir}/plugins/ridge.toml", "id = \"ridge\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+    write_text("{dir}/plugins/capabilities.toml", "[plugins.ridge]\ngrant = [\"providers\"]\n[plugins.valley]\ngrant = [\"providers\"]\n")!
+    return Settings {
+        dir: "{dir}/plugins", cache: builds.cache_at("{dir}/cache"), reports: "{dir}/reports", universe: dir.copy(),
+        compile_source: true, calx: builds.calx.copy(), live_terrain: true, fault_limit: 40,
+        wasm: some(WasmConfig { allow_download: true }),
+    }
+}
+
+// `settings` with the native source provider "valley" beside its own, as its runner-up.
+fn with_valley(dir: String, settings: own Settings) -> Settings {
+    let sources = provider_sources()
+    provider(dir.copy(), "valley", sources[1].1.copy())
+    copy_dir_all("plugins/sdk", "{dir}/plugins/sdk")!
+    var both = settings
+    both.trusted_source.push("valley")
+    return both
+}
+
+// The notices' log lines, in order.
+fn log_lines(host: mut PluginHost) -> List<String> {
+    var lines = List<String>()
+    for notice in host.take_notices() {
+        if let Notice.Log(_, _, message) = notice { lines.push(message.copy()) }
+    }
+    return lines
+}
+
+// A WASM provider that panics: the stage rolls back, the other 24 calls go on in other stores, and
+// the fault gets its report. An SDK build links no panic hook, so the message is the trap's
+// (CAL-2029).
+fn wasm_panics(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32) {
+    let settings = wasm_fixture(dir, builds, wasm, "ridge_faults")
+    var host = terrain_host(settings, regs)
+    let hook = host.terrain_hook(2, 3, type_id, setup.seed, -64, 384)!
+    let made = generate("{dir}/jobs", setup, ctx, some(hook), 3)
+    host.collect_terrain()
+    var panics = 0
+    for notice in host.take_notices() {
+        if let Notice.Faulted(f) = notice {
+            assert(f.kind == FaultKind.Panicked and not f.disabled, "wrong WASM panic: {f}")
+            let text = read_text(f.report!)!!
+            assert(text.contains("Handler: worldgen.stage"), "the panic's report: {text}")
+            panics += 1
+        }
+    }
+    assert(panics == 1 and host.plugins[0].guard.faults == 1 and host.plugins[0].enabled, "one panic in 25 calls: {panics}")
+    assert(made.block(0, 304, 0) == 0 and made.block(1, 304, 0) == 0, "a panicked WASM stage kept its writes")
+    host.shutdown()
+}
+
+// A WASM provider looping in a host import at three chunks at once, with fuel for hours: the
+// epoch deadline stops each call on its own chunk worker, near the 50 ms budget, and each stage
+// rolls back.
+fn wasm_epoch(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32) {
+    var settings = wasm_fixture(dir, builds, wasm, "ridge_spin")
+    settings.budgets.worldgen_ms = 50
+    settings.wasm = some(WasmConfig { allow_download: true, limits: WasmLimits { fuel_per_ms: 1000000000000 } })
+    var host = terrain_host(settings, regs)
+    let hook = host.terrain_hook(2, 3, type_id, setup.seed, -64, 384)!
+    make_dir_all("{dir}/jobs")!
+    let net = Net.new()!
+    var jobs = ChunkJobs.new("{dir}/jobs", ctx.copy(), some(setup.copy()), net.waker()!, 3, false)
+    jobs.bind_terrain(hook)
+    let start = unsafe { Instant.now() }
+    for x in [0, 8, 16] { jobs.ask_chunk(ChunkPos { x: x, z: 0 }) }
+    let made = finish(net, mut jobs, 3, false)
+    let ms = unsafe { Instant.now() }.nanos_since(start) / 1000000
+    host.collect_terrain()
+    let said = plugin_fault_time(Locale.En, 50)
+    var stopped = 0
+    for notice in host.take_notices() {
+        if let Notice.Faulted(f) = notice {
+            assert(f.kind == FaultKind.OutOfFuel and not f.disabled, "wrong stop: {f}")
+            let text = read_text(f.report!)!!
+            assert(text.contains(said), "not the epoch deadline: {text}")
+            stopped += 1
+        }
+    }
+    assert(stopped == 3 and host.plugins[0].guard.faults == 3 and host.plugins[0].enabled, "three stopped calls: {stopped}")
+    assert(ms < 60000, "three 50 ms deadlines took {ms} ms")
+    for x in [0, 8, 16] {
+        assert(made[x].block(0, 304, 0) == 0, "a stopped WASM stage kept its writes at {x}")
+    }
+    host.shutdown()
+}
+
+/// The ridge provider built for wasm32, on the chunk workers (CAL-1736, CAL-1695): the same
+/// chunks, draws and logs as its native build with 1 worker or 3; the sky's world handle; a
+/// failing stage rolled back; faults counted, reported and disabling it only after the batch;
+/// promotion to a native runner-up; withdrawal and shutdown mid-batch; a stale hook after
+/// shutdown; a recording that replays the same; and the epoch deadline on each worker.
+pub fn run_jobs_wasm() {
+    if not in_child() {
+        run_child("plugin_terrain_jobs_wasm", "plugin_terrain_jobs")
+        return
+    }
+    let all = provider_sources()
+    let (dir, builds) = child_builds([all[0].copy(), all[1].copy()]) else return
+    let wasm = wasm_builds(dir, builds) else {
+        assert(variable("CI") == none, "CI runs the WASM terrain providers, but there's no wasm-ld and no CALCITE_TERRAIN_WASM")
+        println("no wasm-ld, so the WASM terrain providers are skipped")
+        return
+    }
+    let env = jobs_env()
+    let (regs, type_id, setup, ctx) = (env.regs, env.type_id, env.setup, env.ctx)
+
+    var native = terrain_host(fixture("{dir}/native", builds, all[0].1.copy()), regs)
+    let native_hook = native.terrain_hook(2, 3, type_id, setup.seed, -64, 384)!
+    let reference = generate("{dir}/native/one", setup, ctx, some(native_hook), 3)
+    native.shutdown()
+
+    var off = wasm_fixture("{dir}/off", builds, wasm, "ridge")
+    off.live_terrain = false
+    var gated = PluginHost.before_packs(off)
+    assert(gated.load_order.is_empty(), "a WASM provider got worldgen without a live generator")
+    gated.shutdown()
+
+    let settings = wasm_fixture("{dir}/wasm", builds, wasm, "ridge")
+    var host = terrain_host(settings.copy(), regs)
+    if host.load_order != ["ridge"] { panic("the WASM provider didn't load: {host.take_notices()}") }
+    let hook = host.terrain_hook(2, 3, type_id, setup.seed, -64, 384)!
+    random_stages("{dir}/random", setup, ctx, mut host, hook)
+    let one = generate("{dir}/one", setup, ctx, some(hook.copy()), 1)
+    _ = host.take_notices()
+    same(reference, one)
+    assert(one.block(0, 304, 0) == 2 and one.block(1, 304, 0) == u32.wrap(type_id + 2), "the WASM provider's markers")
+    let many = generate("{dir}/many", setup, ctx, some(hook.copy()), 3)
+    same(one, many)
+    let (draw, _) = draws(setup.seed, 0)
+    let ordered = log_lines(mut host)
+    assert(ordered == ["terrain 0", draw, "terrain 1", "terrain 2"], "WASM worker logs not in coordinate order: {ordered}")
+    let once = host.terrain_hook(1, 3, type_id, setup.seed, -64, 384)!
+    let rolled_back = generate("{dir}/once", setup, ctx, some(once.copy()), 3)
+    host.collect_terrain()
+    assert(rolled_back.block(0, 304, 0) == 0 and host.plugins[0].enabled and host.plugins[0].guard.faults == 1, "one failing chunk should roll back without disabling")
+    _ = host.take_notices()
+    withdraw_batch("{dir}/withdraw", setup, ctx, mut host, once.copy(), false)
+    withdraw_batch("{dir}/shared", setup, ctx, mut host, once, true)
+    _ = host.take_notices()
+    let fail_hook = host.terrain_hook(0, 3, type_id, setup.seed, -64, 384)!
+    let before = host.plugins[0].guard.faults
+    make_dir_all("{dir}/failed")!
+    let net = Net.new()!
+    var jobs = ChunkJobs.new("{dir}/failed", ctx.copy(), some(setup.copy()), net.waker()!, 3, false)
+    jobs.bind_terrain(fail_hook)
+    for x in [0, 8, 16] { jobs.ask_chunk(ChunkPos { x: x, z: 0 }) }
+    var failed_chunks = finish(net, mut jobs, 3, false)
+    let failed = failed_chunks.remove(0)!
+    var retained = 0
+    var disabled = 0
+    for notice in host.take_notices() {
+        if let Notice.Faulted(f) = notice {
+            retained += 1
+            if f.disabled {
+                assert(f.count == 40, "overflow lost the fault threshold")
+                disabled += 1
+            }
+        }
+    }
+    assert(retained == 32 and disabled == 1 and not host.plugins[0].enabled and host.plugins[0].guard.faults == before + 75, "bounded reports lost aggregate faults: {retained}, {disabled}, {host.plugins[0].guard.faults - before}")
+    let vanilla = generate("{dir}/vanilla", setup, ctx, none, 1)
+    same(failed, vanilla)
+    host.shutdown()
+    let stale = generate("{dir}/stale", setup, ctx, some(hook), 3)
+    same(stale, vanilla)
+
+    var stop = settings.copy()
+    stop.cache = builds.cache_at("{dir}/stop-cache")
+    var stopping = terrain_host(stop, regs)
+    let active = stopping.terrain_hook(2, 3, type_id, setup.seed, -64, 384)!
+    shutdown_batch("{dir}/shutdown", setup, ctx, mut stopping, active)
+
+    let fallback = with_valley("{dir}/fallback", wasm_fixture("{dir}/fallback", builds, wasm.copy(), "ridge"))
+    var reference_chunks = List<Chunk>()
+    for workers in [1, 3] {
+        let made = promotion("{dir}/fallback", builds, setup, ctx, fallback.copy(), regs, type_id, workers, false)
+        if reference_chunks.is_empty() { reference_chunks = made.copy() }
+        for i in 0..3usize { same(reference_chunks[i], made[i]) }
+    }
+    var flat = fallback.copy()
+    flat.cache = builds.cache_at("{dir}/fallback/flat-cache")
+    flat.fault_limit = 1
+    flat_recorded("{dir}/flat-recorded", builds, setup, regs, flat)
+
+    wasm_panics("{dir}/panics", builds, wasm, setup, ctx, regs, type_id)
+    wasm_epoch("{dir}/epoch", builds, wasm, setup, ctx, regs, type_id)
 }
