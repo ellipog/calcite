@@ -72,7 +72,7 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Cancelling `"player_move"` or `"player_move_block"` rejects the move the way the server rejects one itself: the player is put back where they were and their velocity is zeroed. What the move caused before that, such as step sounds or a fall reset, stays.
+Cancelling `"player_move"` or `"player_move_block"` rejects the move the way the server rejects one itself: the player is put back where they were and their velocity is zeroed. A cancelled `"player_move"` also turns them back the way they faced. What the move caused before that, such as step sounds or a fall reset, stays.
 
 ## Calls
 

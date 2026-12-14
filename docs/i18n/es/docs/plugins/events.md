@@ -72,7 +72,7 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Cancelar `"player_move"` o `"player_move_block"` rechaza el movimiento igual que el servidor rechaza uno por su cuenta: el jugador vuelve a donde estaba y su velocidad queda a cero. Lo que el movimiento ya causó antes, como los sonidos de pasos o el reinicio de la caída, se mantiene.
+Cancelar `"player_move"` o `"player_move_block"` rechaza el movimiento igual que el servidor rechaza uno por su cuenta: el jugador vuelve a donde estaba y su velocidad queda a cero. Cancelar `"player_move"` también lo vuelve a girar hacia donde miraba. Lo que el movimiento ya causó antes, como los sonidos de pasos o el reinicio de la caída, se mantiene.
 
 ## Llamadas {#calls}
 

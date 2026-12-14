@@ -696,7 +696,7 @@ A hot restart carried a player over into this process. It comes in place of `pla
 
 ## player_move
 
-A player moved or turned on their own, before `player_move_block`. Cancelling sends them back.
+A player moved or turned on their own, before `player_move_block`. Cancelling sends them back, facing the way they did.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

@@ -15,7 +15,7 @@ import protocol.frame.{FrameReader, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
 import protocol.login.{ServerboundCustomQueryAnswer, ServerboundHello}
-import protocol.play.{ClientboundCommandSuggestions, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerRot}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundPlayerPosition, ServerboundAcceptTeleportation, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerRot}
 import protocol.state.{State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
@@ -358,7 +358,7 @@ pub fn sent(ctx: RegionCtx, e: Event) ! AbiError {
     }
 }
 
-// A move past x 3 is cancelled.
+// A move past x 3, or a look further down than 80, is cancelled.
 @on("player_move")
 pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
     let from: Vec3? = e.get("from")
@@ -367,8 +367,9 @@ pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
     let pitch: f32? = e.get("to_pitch")
     let a = from else return
     let b = to else return
-    try ctx.log(LOG_LEVEL_INFO, "move {a.x} {b.x} {yaw ?? -1.0f32} {pitch ?? -1.0f32}")
-    if b.x > 3.0 { try Event.cancel(ctx, true) }
+    let down = pitch ?? 0.0f32
+    try ctx.log(LOG_LEVEL_INFO, "move {a.x} {b.x} {yaw ?? -1.0f32} {down}")
+    if b.x > 3.0 or down > 80.0f32 { try Event.cancel(ctx, true) }
 }
 
 @on("player_move_block")
@@ -980,6 +981,35 @@ fn replied(rig: mut Rig, command: str) -> String {
     return reply
 }
 
+// The last teleport the server sent the client at `c` since `play_bytes` was emptied, accepted
+// as a client accepts one, at its place and facing: its yaw, pitch and x.
+fn accept_sent(rig: mut Rig, c: usize) -> (f32, f32, f64) {
+    let id = ClientboundPlayerPosition.id(State.Play)
+    var sent: ClientboundPlayerPosition? = none
+    var found = false
+    var tries = 0
+    while not found {
+        assert(tries < 500, "no teleport sent")
+        let got = rig.clients[c].play_bytes.take() ?? List<(i32, List<u8>)>()
+        rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+        for (kind, body) in got {
+            if kind != id { continue }
+            var r = Reader.new(body.copy())
+            sent = some(ClientboundPlayerPosition.read(mut r)!)
+            found = true
+        }
+        if not found {
+            rig.wait_step()
+            tries += 1
+        }
+    }
+    let p = sent else panic("no teleport sent")
+    rig.clients[c].pending = false
+    rig.clients[c].accepted_teleport = some(p.teleport_id)
+    rig.send(c, packet(ServerboundAcceptTeleportation { teleport_id: p.teleport_id, x: p.x, y: p.y, z: p.z, y_rot: p.y_rot, x_rot: p.x_rot }, State.Play))
+    return (p.y_rot, p.x_rot, p.x)
+}
+
 fn turn(rig: mut Rig, c: usize, y_rot: f32, x_rot: f32) {
     rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
     rig.send(c, packet(ServerboundMovePlayerRot { y_rot: y_rot, x_rot: x_rot, flags: 1 }, State.Play))
@@ -1058,8 +1088,9 @@ fn ushered(dir: String) {
     rig.tick()
     _ = rig.server.take_logs()
     // A turn alone fires `player_move`, as does a step within a block; a step into the next block
-    // fires it before `player_move_block`. One past x 3 is cancelled, which sends Steve back and
-    // fires no `player_move_block`. The yaw is wrapped and the pitch clamped.
+    // fires it before `player_move_block`. The yaw comes wrapped and the pitch clamped. A
+    // cancelled turn sends Steve back facing as he did; a cancelled step sends him back and fires
+    // no `player_move_block`.
     rig.console("op Steve")
     rig.console("tp Steve 0.5 -60 0.5")
     rig.accept_pending(steve)
@@ -1068,15 +1099,18 @@ fn ushered(dir: String) {
     turn(mut rig, steve, 90.0, 30.0)
     step(mut rig, steve, 0.7)
     step(mut rig, steve, 1.5)
-    let teleport = rig.clients[steve].teleport
-    step(mut rig, steve, 3.5)
-    assert(rig.clients[steve].teleport != teleport, "the cancelled move didn't send Steve back")
-    rig.accept_pending(steve)
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
     turn(mut rig, steve, 270.0, 120.0)
+    let (back_yaw, back_pitch, back_x) = accept_sent(mut rig, steve)
+    assert(back_yaw == 90.0f32 and back_pitch == 30.0f32 and back_x == 1.5, "a cancelled turn sent Steve to {back_x} facing {back_yaw} {back_pitch}")
+    step(mut rig, steve, 3.5)
+    let (_, _, stepped_back) = accept_sent(mut rig, steve)
+    assert(stepped_back == 1.5, "a cancelled step sent Steve to {stepped_back}")
+    rig.clients[steve].play_bytes = none
     let moves = logged(mut rig)
     let (x0, x1, x2, x3) = (0.5f64, 0.7f64, 1.5f64, 3.5f64)
-    let (yaw, pitch, back, down) = (90.0f32, 30.0f32, -90.0f32, 90.0f32)
-    let want = "move {x0} {x0} {yaw} {pitch}, move {x0} {x1} {yaw} {pitch}, move {x1} {x2} {yaw} {pitch}, block, move {x2} {x3} {yaw} {pitch}, move {x2} {x2} {back} {down}"
+    let (yaw, pitch, wrapped, clamped) = (90.0f32, 30.0f32, -90.0f32, 90.0f32)
+    let want = "move {x0} {x0} {yaw} {pitch}, move {x0} {x1} {yaw} {pitch}, move {x1} {x2} {yaw} {pitch}, block, move {x2} {x2} {wrapped} {clamped}, move {x2} {x3} {yaw} {pitch}"
     assert(moves == want, "moves: {moves}")
     // `tab_complete`: a removed suggestion goes, the rest keep their tooltips, and one added has
     // none. The handler sees them all, past 1000; the client is sent the first 1000 it leaves,

@@ -72,7 +72,7 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-取消 `"player_move"` 或 `"player_move_block"` 会像服务器自己拒绝移动那样拒绝这次移动：玩家被放回原处，速度归零。移动在此之前已造成的效果（如脚步声或摔落距离重置）会保留。
+取消 `"player_move"` 或 `"player_move_block"` 会像服务器自己拒绝移动那样拒绝这次移动：玩家被放回原处，速度归零。取消 `"player_move"` 还会让玩家转回原来的朝向。移动在此之前已造成的效果（如脚步声或摔落距离重置）会保留。
 
 ## 调用 {#calls}
 

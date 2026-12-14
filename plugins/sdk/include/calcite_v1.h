@@ -835,9 +835,9 @@ CALCITE_V1_IMPORT("player_locale") int32_t calcite_v1_player_locale(uint64_t ctx
 CALCITE_V1_IMPORT("player_inventory") int32_t calcite_v1_player_inventory(uint64_t ctx, uint64_t player, uint64_t* out);
 /* A player's connection, for custom payloads and raw packets. (ID 38) */
 CALCITE_V1_IMPORT("player_connection") int32_t calcite_v1_player_connection(uint64_t ctx, uint64_t player, uint64_t* out);
-/* Sends a player to another server, as `/transfer` does. The send is queued: after the call,
- * `player_transfer` fires as it does for `/transfer`, and a cancel drops the send. The caller sees
- * the outcome in its own `player_transfer` handler. (ID 39)
+/* Sends a player to another server, as `/transfer` does. The send is queued: once the handler or
+ * callback that made the call returns, `player_transfer` fires as it does for `/transfer`, and a
+ * cancel drops the send. The caller sees the outcome in its own `player_transfer` handler. (ID 39)
  */
 CALCITE_V1_IMPORT("player_transfer") int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len, uint32_t port);
 /* An entity's position, motion, health and flags. Players are served everywhere. Mobs are served

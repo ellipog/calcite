@@ -268,7 +268,7 @@ Result: [`handle:connection`](README.md#handles). The connection.
 
 ## player_transfer
 
-Sends a player to another server, as `/transfer` does. The send is queued: after the call, `player_transfer` fires as it does for `/transfer`, and a cancel drops the send. The caller sees the outcome in its own `player_transfer` handler.
+Sends a player to another server, as `/transfer` does. The send is queued: once the handler or callback that made the call returns, `player_transfer` fires as it does for `/transfer`, and a cancel drops the send. The caller sees the outcome in its own `player_transfer` handler.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
