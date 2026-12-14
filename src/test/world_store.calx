@@ -2,9 +2,10 @@
 /// the region files byte for byte as `RegionStorage` does; a store's life from open to close, an
 /// instance opened with its first call and flushed and closed once every kind's let go of it;
 /// one store open for each world and dimension; a delete only of an entity chunk and never an
-/// empty save, each refusal's line in English in logs/latest.log and in the server's language in
-/// Calcite's console style; an instance's calls holding no key twice, a delete a call of its own, each
-/// record's result its own, and one save a call for an instance that doesn't batch; and a hot
+/// empty save, each refusal's line in English in logs/latest.log and in Calcite's console style
+/// in the language the console has as it shows it; an instance's calls holding no key twice, a
+/// delete a call of its own, each record's result its own, and one save a call for an instance
+/// that doesn't batch; and a hot
 /// restart's seal and a stop flushing and closing an instance whose kinds' threads didn't all
 /// start, or weren't all handed a store.
 module test.world_store
@@ -16,14 +17,16 @@ import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, ChunkJobs}
 import server.entity_io.{EntityJobs}
-import server.i18n.{Locale}
-import server.log.{Entry, Look}
+import server.i18n.{Locale, StoreEvent}
+import server.log.{Entry, styled_in}
+import server.paint.{Colors}
 import std.fs.{is_dir, list, read, remove_dir_all, temp_dir, write}
 import std.net.{Event, Net}
+import std.time.{Timestamp}
 import storage.chunk.{ChunkFormat}
 import storage.region.{Compression, encode}
 import storage.regions.{ChunkRead, RegionStorage, encode_tag}
-import storage.store.{DimensionStores, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners, WriteFailures}
+import storage.store.{DimensionStores, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners, WriteFailures, store_error, store_line}
 import world.chunk.{BlockStates}
 import world.pos.{ChunkPos}
 
@@ -191,10 +194,21 @@ fn anvil_writes_as_before(dir: String) {
 
 // --- Deletes and empty saves ---
 
-fn refused(got: WriteFailures, pos: ChunkPos, says: str, what: String) {
+// `got` failed at `pos` alone, saying `says`, whole.
+fn refused(got: WriteFailures, pos: ChunkPos, says: String, what: String) {
     check(got.failed.len() == 1, "{what}: {got.failed.len()} failed")
     check(got.failed[0].0 == pos, "{what}: the one failed")
-    check(got.failed[0].1.contains(says), "{what}: {got.failed[0].1}")
+    check(got.failed[0].1 == says, "{what}: {got.failed[0].1}")
+}
+
+// What a refused delete at `pos` of the `kind` store named `store` says, in English.
+fn delete_refused(kind: RecordKind, pos: ChunkPos, store: String) -> String {
+    return "Refused to delete the {kind.folder()} record [{pos.x}, {pos.z}] of {store}: only an entity chunk is deleted"
+}
+
+// What a refused empty save at `pos` of the `kind` store named `store` says, in English.
+fn empty_refused(kind: RecordKind, pos: ChunkPos, store: String) -> String {
+    return "Refused an empty save of the {kind.folder()} record [{pos.x}, {pos.z}] of {store}"
 }
 
 fn deletes_only_entities(dir: String) {
@@ -205,16 +219,16 @@ fn deletes_only_entities(dir: String) {
         var store = RecordStore.anvil(StoreId.of_folder(folder.copy()), kind, folder.copy(), false)
         var lines = List<Entry>()
         let delete: List<(ChunkPos, List<u8>?)> = [(a, none)]
-        refused(store.write(delete, 1, mut lines), a, "only an entity chunk is deleted", "a {kind.folder()} delete")
+        refused(store.write(delete, 1, mut lines), a, delete_refused(kind, a, folder.copy()), "a {kind.folder()} delete")
         check(lines.len() == 1, "a {kind.folder()} delete: its line")
         // Refused before the region file's touched: a clear would make the file.
         check(not is_dir(folder), "a {kind.folder()} delete: the folder")
         let empty: List<(ChunkPos, List<u8>?)> = [(a, some(List<u8>()))]
-        refused(store.write(empty, 1, mut lines), a, "empty save", "an empty {kind.folder()} save")
+        refused(store.write(empty, 1, mut lines), a, empty_refused(kind, a, folder.copy()), "an empty {kind.folder()} save")
         check(not is_dir(folder), "an empty {kind.folder()} save: the folder")
         // In a batch, the rest are written.
         let mixed: List<(ChunkPos, List<u8>?)> = [(a, some(bytes(a, 8, 1))), (b, none)]
-        refused(store.write(mixed, 1, mut lines), b, "only an entity chunk is deleted", "a {kind.folder()} batch")
+        refused(store.write(mixed, 1, mut lines), b, delete_refused(kind, b, folder.copy()), "a {kind.folder()} batch")
         reads_as(mut store, a, some(root(a, 8, 1)), "a {kind.folder()} batch's save")
         check(store.close() == none, "{kind.folder()}: closed")
     }
@@ -226,7 +240,7 @@ fn deletes_only_entities(dir: String) {
     let save: List<(ChunkPos, List<u8>?)> = [(a, some(bytes(a, 8, 1)))]
     all_written(store.write(save, 1, mut lines), "an entity chunk")
     let empty: List<(ChunkPos, List<u8>?)> = [(a, some(List<u8>()))]
-    refused(store.write(empty, 1, mut lines), a, "empty save", "an empty entity save")
+    refused(store.write(empty, 1, mut lines), a, empty_refused(RecordKind.Entities, a, folder.copy()), "an empty entity save")
     reads_as(mut store, a, some(root(a, 8, 1)), "an entity chunk after an empty save")
     let delete: List<(ChunkPos, List<u8>?)> = [(a, none)]
     all_written(store.write(delete, 1, mut lines), "an entity chunk's delete")
@@ -240,15 +254,16 @@ fn hollow() -> List<List<u8>> {
     return [[0u8, 0, 0, 1, 3], [0u8, 0, 0, 1, 2, 120, 156], [0u8, 0, 0, 0, 2, 120, 156, 3, 0], [3u8]]
 }
 
-// Each is refused as an empty save, and the record it would have replaced still reads.
-fn hollow_saves_refused(store: mut RecordStore, what: String) {
+// Each is refused as an empty save of the `kind` store named `name`, and the record it would have
+// replaced still reads.
+fn hollow_saves_refused(store: mut RecordStore, kind: RecordKind, name: String, what: String) {
     let a = ChunkPos { x: 3, z: 4 }
     var lines = List<Entry>()
     let save: List<(ChunkPos, List<u8>?)> = [(a, some(bytes(a, 8, 1)))]
     all_written(store.write(save, 1, mut lines), "{what}: the record")
     for b in hollow() {
         let empty: List<(ChunkPos, List<u8>?)> = [(a, some(b.copy()))]
-        refused(store.write(empty, 2, mut lines), a, "empty save", "{what}: {b}")
+        refused(store.write(empty, 2, mut lines), a, empty_refused(kind, a, name.copy()), "{what}: {b}")
         reads_as(mut store, a, some(root(a, 8, 1)), "{what}: the record after {b}")
     }
 }
@@ -257,7 +272,7 @@ fn hollow_saves(dir: String) {
     for kind in kinds_each() {
         let folder = "{dir}/hollow/{kind.folder()}"
         var store = RecordStore.anvil(StoreId.of_folder(folder.copy()), kind, folder.copy(), false)
-        hollow_saves_refused(mut store, "Anvil's {kind.folder()}")
+        hollow_saves_refused(mut store, kind, folder.copy(), "Anvil's {kind.folder()}")
         check(store.close() == none, "Anvil's {kind.folder()}: closed")
     }
 }
@@ -498,43 +513,76 @@ fn instance_that_wont_open() {
     said(mut log, "", "closed, never opened")
 }
 
-// --- Lines in the server's language ---
+// --- Lines in the console's language ---
 
-// `lines` holds one line, `message` as logs/latest.log has it and `words` in Calcite's console
-// style, and is emptied.
-fn logged(lines: mut List<Entry>, message: str, words: str, what: str) {
+// `e` as Calcite's console style shows it in `loc`, at a fixed time.
+fn console_line(e: Entry, loc: Locale) -> String {
+    return styled_in(Timestamp { unix_ms: 1792540805000 }, 0, e.level, e.message.copy(), e.look.copy(), Colors.Off, loc) ?? String()
+}
+
+// With the console in `loc`, Calcite's style shows the error `e` as the error `words`, whole.
+fn shows_in(e: Entry, loc: Locale, words: str, what: str) {
+    let got = console_line(e, loc)
+    check(got == console_line(Entry.error(String(words)), loc), "{what} in {loc.code()}: {got}")
+}
+
+// `e` is an error that logs/latest.log has as `en`, and Calcite's console style shows in the
+// language the console has as it's shown: `en`, `zh`, `ja`, `es` or `pt`.
+fn shows(e: Entry, en: str, zh: str, ja: str, es: str, pt: str, what: str) {
+    check(e.message == en, "{what}: {e.message}")
+    shows_in(e, Locale.En, en, what)
+    shows_in(e, Locale.Zh, zh, what)
+    shows_in(e, Locale.Ja, ja, what)
+    shows_in(e, Locale.Es, es, what)
+    shows_in(e, Locale.Pt, pt, what)
+}
+
+// `lines` holds the one line `shows` describes, and is emptied.
+fn logged(lines: mut List<Entry>, en: str, zh: str, ja: str, es: str, pt: str, what: str) {
     check(lines.len() == 1, "{what}: {lines.len()} lines")
-    check(lines[0].message == message, "{what}: {lines[0].message}")
-    match lines[0].look {
-        Look.Words(w) => check(w == words, "{what}: {w}"),
-        _ => panic("{what}: no words of its own"),
-    }
+    shows(lines[0], en, zh, ja, es, pt, what)
     lines.clear()
 }
 
-// A store's refusals are in English in logs/latest.log and in what failed, and in its owners'
-// language in Calcite's console style (CAL-1828).
-fn lines_localized(dir: String) {
-    var owners = StoreOwners.localized(Locale.Es)
+// A store opened while the server's in English, whose lines are shown after `calcite language`
+// changes the console's: they're in English in logs/latest.log and in what failed, and in the
+// console's language as it shows them, not the one the store opened in (CAL-1828).
+fn language_changed(dir: String) {
+    var owners = StoreOwners.new()
     var stores = owners.open_anvil(StoreId { world: String("alpha"), dimension: String("minecraft:overworld") }, "{dir}/localized", false)!
     var chunk = take_kind(mut stores, RecordKind.Chunk)
     let a = ChunkPos { x: 3, z: 4 }
     var lines = List<Entry>()
     let delete: List<(ChunkPos, List<u8>?)> = [(a, none)]
     let delete_en = "Refused to delete the region record [3, 4] of minecraft:overworld in alpha: only an entity chunk is deleted"
-    refused(chunk.write(delete, 1, mut lines), a, delete_en, "a delete")
-    logged(mut lines, delete_en, "Borrado del registro region [3, 4] de minecraft:overworld en alpha rechazado: solo se borra un chunk de entidades", "a delete")
+    refused(chunk.write(delete, 1, mut lines), a, String(delete_en), "a delete")
+    logged(mut lines, delete_en,
+        "拒绝删除 alpha 中的 minecraft:overworld 的 region 记录 [3, 4]：只有实体区块会被删除",
+        "alpha の minecraft:overworld の region レコード [3, 4] の削除を拒否しました：削除されるのはエンティティチャンクだけです",
+        "Borrado del registro region [3, 4] de minecraft:overworld en alpha rechazado: solo se borra un chunk de entidades",
+        "Exclusão do registro region [3, 4] de minecraft:overworld em alpha recusada: só um chunk de entidades é excluído",
+        "a delete")
     let empty: List<(ChunkPos, List<u8>?)> = [(a, some(List<u8>()))]
     let empty_en = "Refused an empty save of the region record [3, 4] of minecraft:overworld in alpha"
-    refused(chunk.write(empty, 1, mut lines), a, empty_en, "an empty save")
-    logged(mut lines, empty_en, "Guardado vacío del registro region [3, 4] de minecraft:overworld en alpha rechazado", "an empty save")
+    refused(chunk.write(empty, 1, mut lines), a, String(empty_en), "an empty save")
+    logged(mut lines, empty_en,
+        "拒绝对 alpha 中的 minecraft:overworld 的 region 记录 [3, 4] 进行空保存",
+        "alpha の minecraft:overworld の region レコード [3, 4] への空の保存を拒否しました",
+        "Guardado vacío del registro region [3, 4] de minecraft:overworld en alpha rechazado",
+        "Salvamento vazio do registro region [3, 4] de minecraft:overworld em alpha recusado",
+        "an empty save")
     check(chunk.close() == none, "closed")
     let closed_en = "The region store of minecraft:overworld in alpha was used after it was closed"
     match chunk.read_chunk(a, mut lines) {
         ChunkRead.Failed(e) => check(e.message == closed_en, "a read once closed: {e.message}"),
         _ => panic("a read once closed wasn't refused"),
     }
-    logged(mut lines, closed_en, "Se usó el almacén region de minecraft:overworld en alpha después de cerrarlo", "a read once closed")
+    logged(mut lines, closed_en,
+        "alpha 中的 minecraft:overworld 的 region 存储在关闭后仍被使用",
+        "alpha の minecraft:overworld の region ストアが閉じた後に使用されました",
+        "Se usó el almacén region de minecraft:overworld en alpha después de cerrarlo",
+        "O armazenamento region de minecraft:overworld em alpha foi usado depois de fechado",
+        "a read once closed")
 
     // An instance's store, refusing NBT that unpacks to nothing.
     var log = Receiver<String>()
@@ -542,16 +590,46 @@ fn lines_localized(dir: String) {
     var entities = take_kind(mut held, RecordKind.Entities)
     let nothing: List<(ChunkPos, List<u8>?)> = [(a, some(encode(List<u8>(), Compression.Deflate)))]
     let nothing_en = "Refused an empty save of the entities record [3, 4] of minecraft:the_end in beta"
-    refused(entities.write(nothing, 1, mut lines), a, nothing_en, "an instance's empty save")
-    logged(mut lines, nothing_en, "Guardado vacío del registro entities [3, 4] de minecraft:the_end en beta rechazado", "an instance's empty save")
+    refused(entities.write(nothing, 1, mut lines), a, String(nothing_en), "an instance's empty save")
+    logged(mut lines, nothing_en,
+        "拒绝对 beta 中的 minecraft:the_end 的 entities 记录 [3, 4] 进行空保存",
+        "beta の minecraft:the_end の entities レコード [3, 4] への空の保存を拒否しました",
+        "Guardado vacío del registro entities [3, 4] de minecraft:the_end en beta rechazado",
+        "Salvamento vazio do registro entities [3, 4] de minecraft:the_end em beta recusado",
+        "an instance's empty save")
     said(mut log, "", "an empty save never sent")
 
-    // A tool's store, known by its folder alone, names it alone, in English.
+    // A tool's store, known by its folder alone, names it alone.
     var tool = RecordStore.anvil(StoreId.of_folder(String("tool")), RecordKind.Poi, "{dir}/localized-tool", false)
     let tool_en = "Refused to delete the poi record [3, 4] of tool: only an entity chunk is deleted"
-    refused(tool.write(delete, 1, mut lines), a, tool_en, "a tool's delete")
-    logged(mut lines, tool_en, tool_en, "a tool's delete")
+    refused(tool.write(delete, 1, mut lines), a, String(tool_en), "a tool's delete")
+    logged(mut lines, tool_en,
+        "拒绝删除 tool 的 poi 记录 [3, 4]：只有实体区块会被删除",
+        "tool の poi レコード [3, 4] の削除を拒否しました：削除されるのはエンティティチャンクだけです",
+        "Borrado del registro poi [3, 4] de tool rechazado: solo se borra un chunk de entidades",
+        "Exclusão do registro poi [3, 4] de tool recusada: só um chunk de entidades é excluído",
+        "a tool's delete")
     check(tool.close() == none, "a tool's store closed")
+}
+
+// The network's lines for a store a thread has already and for one no thread took that failed to
+// close, as it makes them.
+fn network_lines() {
+    let id = StoreId { world: String("alpha"), dimension: String("minecraft:the_nether") }
+    shows(store_error(store_line(StoreEvent.Taken, RecordKind.Chunk, id.copy())),
+        "Refused to open the region store of minecraft:the_nether in alpha again: a thread has it already",
+        "拒绝再次打开 alpha 中的 minecraft:the_nether 的 region 存储：已有线程持有它",
+        "alpha の minecraft:the_nether の region ストアを再び開くことを拒否しました：既に別のスレッドが保持しています",
+        "Se rechazó abrir de nuevo el almacén region de minecraft:the_nether en alpha: ya lo tiene un hilo",
+        "Abertura repetida do armazenamento region de minecraft:the_nether em alpha recusada: uma thread já o tem",
+        "a store taken")
+    shows(store_error(store_line(StoreEvent.CloseFailed(String("disk full")), RecordKind.Poi, id)),
+        "Failed to close the poi store of minecraft:the_nether in alpha: disk full",
+        "无法关闭 alpha 中的 minecraft:the_nether 的 poi 存储：disk full",
+        "alpha の minecraft:the_nether の poi ストアを閉じられませんでした：disk full",
+        "No se pudo cerrar el almacén poi de minecraft:the_nether en alpha: disk full",
+        "Não foi possível fechar o armazenamento poi de minecraft:the_nether em alpha: disk full",
+        "a close that failed")
 }
 
 // --- One store for each world and dimension ---
@@ -666,9 +744,9 @@ fn instance_calls() {
     // Nor are bytes that hold nothing, nor a compressed stream of nothing, whose NBT unpacks to
     // nothing: each is refused as an empty save, and what was saved before still reads.
     let held = ChunkPos { x: 3, z: 4 }
-    hollow_saves_refused(mut entities, String("an instance"))
+    hollow_saves_refused(mut entities, RecordKind.Entities, String("minecraft:overworld in alpha"), String("an instance"))
     let nothing: List<(ChunkPos, List<u8>?)> = [(held, some(encode(List<u8>(), Compression.Deflate)))]
-    refused(entities.write(nothing, 2, mut bad_lines), held, "empty save", "an instance: a compressed stream of nothing")
+    refused(entities.write(nothing, 2, mut bad_lines), held, empty_refused(RecordKind.Entities, held, String("minecraft:overworld in alpha")), "an instance: a compressed stream of nothing")
     reads_as(mut entities, held, some(root(held, 8, 1)), "an instance: the record after a compressed stream of nothing")
     said(mut log, "save entities 3,4 | load entities 3,4 | load entities 3,4 | load entities 3,4 | load entities 3,4 | load entities 3,4", "hollow saves never sent")
 
@@ -807,7 +885,8 @@ pub fn main() {
     hollow_saves(dir.copy())
     instance_lifetime()
     instance_that_wont_open()
-    lines_localized(dir.copy())
+    language_changed(dir.copy())
+    network_lines()
     one_store_each(dir.copy())
     instance_calls()
     one_thread_started()
