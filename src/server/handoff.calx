@@ -40,11 +40,10 @@ import world.digging.{Digging}
 /// The handoff's format: what a blob of this version holds, field by field. A change to what's
 /// handed over is a new version. Format 4 added each player's block breaking (CAL-1037), format 5
 /// their address (CAL-1056), format 6 the server's live locale and each player's language override
-/// (CAL-1550), format 7 the listening socket's `server-ip` (CAL-964), and format 8 what the
-/// plugins' services carry (`plugin.carry`, CAL-1570). A server with nothing of its plugins'
-/// services to carry writes format 7, which is format 8 without them, so it can still restart
-/// into a build that reads format 7 at most.
-pub const FORMAT: i32 = 8
+/// (CAL-1550), format 7 the listening socket's `server-ip` (CAL-964), format 8 what the
+/// plugins' services carry (`plugin.carry`, CAL-1570), and format 9 each player's cancelled
+/// break guard (CAL-1711). Earlier formats leave the guard clear.
+pub const FORMAT: i32 = 9
 
 /// The oldest format a child reads: format 7 is format 8 without the plugins' services, which
 /// then start empty, format 6 is format 7 without the listening socket's
@@ -190,15 +189,20 @@ fn read_bytes(r: mut Reader) -> List<u8> ! DecodeError {
 }
 
 impl HandedPlayer {
-    fn write(self, w: mut Writer) {
+    fn write(self, w: mut Writer, format: i32) {
         w.i64(self.socket)
         w.byte_array(self.unsent)
         w.byte_array(self.decoder)
         w.byte_array(self.encoder)
-        self.write_play(mut w)
+        self.write_stage(mut w, format)
     }
 
-    // The input log can replay gameplay, never the socket, unsent bytes or ciphers.
+    pub fn write_stage(self, w: mut Writer, format: i32) {
+        self.write_play(mut w)
+        if format >= 9 { w.bool(self.digging.stop_cancelled) }
+    }
+
+    // The original Stage payload, without the socket, unsent bytes or ciphers.
     pub fn write_play(self, w: mut Writer) {
         w.i64(i64.wrap(self.accepted))
         w.bool(self.transferred)
@@ -345,15 +349,20 @@ impl HandedPlayer {
         if format >= 6 {
             locale_override = try r.string(32)
         }
+        if format >= 9 {
+            let guard = try r.u8()
+            if guard > 1 { fail DecodeError { message: "invalid cancelled break guard" } }
+            digging.stop_cancelled = guard == 1
+        }
         return HandedPlayer { socket: -1, unsent: [], decoder: [], encoder: [], accepted: accepted, transferred: transferred, profile: profile, information: information, keep_alive_challenge: challenge, keep_alive_age: keep_age, keep_alive_pending: pending, latency: latency, times_sent: times_sent, times_read: times_read, entity_id: entity_id, joined: joined, tick_count: tick_count, teleport_id: teleport_id, awaiting: awaiting, awaiting_time: awaiting_time, awaiting_x: ax, awaiting_y: ay, awaiting_z: az, ack: ack, container_counter: counter, menu_state: menu_state, asked: asked, action_age: action_age, sender: sender, session: session, chain: chain, last_seen: last_seen, signatures: signatures, next_chat_index: next_chat_index, entities: entities, bars: bars, cooldowns: cooldowns, secure: secure, digging: digging, load_timer: load_timer, waiting_for_respawn: waiting_for_respawn, peer: peer, locale_override: locale_override }
     }
 }
 
 impl HandedServer {
-    /// The blob: `MAGIC`, the format, then the rest. The format is `FORMAT`, or 7 where there's
-    /// nothing of the plugins' services, which format 7 is without.
+    /// Keep writing the older formats when they can carry everything, so a restart into
+    /// an older build still works.
     pub fn to_blob(self) -> List<u8> {
-        let format = if self.plugins.is_empty() { 7 } else { FORMAT }
+        let format = if self.players.any(|p| p.digging.stop_cancelled) { FORMAT } else if self.plugins.is_empty() { 7 } else { 8 }
         var w = Writer.new()
         w.string(String(MAGIC), 64)
         w.i32(format)
@@ -375,7 +384,7 @@ impl HandedServer {
             w.i64(until)
         }
         for p in self.players {
-            p.write(mut w)
+            p.write(mut w, format)
         }
         w.string(self.locale, 32)
         match self.ip {
