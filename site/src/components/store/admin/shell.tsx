@@ -61,6 +61,12 @@ export function AdminShell({ children }: { children: ReactNode }) {
 	const [version, setVersion] = useState(0);
 	const [pending, setPending] = useState<ReleaseDetails[] | null>(null);
 	const [status, setStatus] = useState<{ ok: boolean; lines: string[] } | null>(null);
+	// A tab's outcome belongs to that tab: switching tabs clears it.
+	const [statusPath, setStatusPath] = useState(path);
+	if (statusPath !== path) {
+		setStatusPath(path);
+		setStatus(null);
+	}
 	const [busy, setBusy] = useState(false);
 	const running = useRef(false);
 	const statusRef = useRef<HTMLDivElement>(null);
