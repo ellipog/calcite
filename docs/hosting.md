@@ -377,7 +377,7 @@ A crash is the server ending without `stop` or a stop signal: a panic, an abort,
 2. logs `**** The server crashed (<how>). The crash report is at <path>`, with how many crashes that makes;
 3. starts the server again. The new server logs that it was started after a crash, and where the report is.
 
-Players stay connected through it: see [Players through a crash](#players-through-a-crash). With `crash-keep-players=false` they're disconnected and can join again as soon as the server is back, and with `crash-messages=true` each player who joins in the 2 minutes after the restart gets `crash-message-back` in chat. A crash while the server is stopping isn't followed by a start. The supervisor writes the report and ends with status 1.
+Players stay connected through it: see [Players through a crash](#players-through-a-crash). With `crash-keep-players=false` they're disconnected and can join again as soon as the server is back, and with `crash-messages=true` each player who joins in the 2 minutes after the restart gets `crash-message-back` in chat. A crash while the server is stopping isn't followed by a start. The supervisor writes the report and ends with status 1. The same goes for a crash or a hang after `stop` or `/stop` was typed on the console and before the server ran it, as when a hosting panel types `stop` while the server hangs. The next start recovers the world from the rescue journal, as after any crash.
 
 The new server puts back what the [rescue journal](#the-rescue-journal) kept before it reads the world, so a fraction of a second of play is lost.
 

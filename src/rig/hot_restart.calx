@@ -1816,7 +1816,7 @@ fn script(file: String, body: str) {
 struct Args {
     /// A server already built, instead of building one.
     server: String?
-    /// Only one phase: `crash`, `hops`, `rcon`, or `server-ip`.
+    /// Only one phase: `crash`, `hops`, `rcon`, `server-ip` or `stop-hang`.
     only: String?
 }
 
@@ -1915,6 +1915,10 @@ pub fn main() {
         server_ip_server(program, discovery, dir)
         return
     }
+    if args.only == some(String("stop-hang")) {
+        stop_hang_server(program, discovery, dir)
+        return
+    }
     if args.only != some(String("crash")) {
         main_server(program.copy(), discovery.copy(), dir.copy(), mojang)
         multi_hop_server(program.copy(), discovery.copy(), dir.copy())
@@ -1923,6 +1927,7 @@ pub fn main() {
         rollback_server(program.copy(), discovery.copy(), dir.copy())
         pid_one(program.copy(), discovery.copy(), dir.copy())
     }
+    stop_hang_server(program.copy(), discovery.copy(), dir.copy())
     crash_server(program, discovery, dir)
     println("same: players stay connected across a hot restart, and a crash comes back by itself")
 }
@@ -3768,6 +3773,116 @@ fn status_of(port: u16) -> String? {
     }
     net.free()
     return none
+}
+
+// A `stop` typed while the server thread hangs (CAL-1756), as a hosting panel types it: the
+// supervisor doesn't start the server again once the hang guard kills it, but ends with status 1,
+// and the next start recovers the world. A hang with no stop typed is started again as before,
+// and two hot restarts in between leave the next server the console channel the stop goes on.
+// Then a supervisor started anew, with no restart before the hang, the same; and a third start
+// stops cleanly.
+fn stop_hang_server(program: String, discovery: String, dir: String) {
+    let world = path.join(dir, "world-stop-hang")
+    prepare(world.copy(), Props { port: crash_port() })
+    crash_settings(world.copy(), "crash-loop-limit=10\ncrash-hang-seconds=4\n")
+    var k = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    k.expect("Done (")
+    let gina = k.connect("Gina", false)
+    k.expect("Gina joined the game")
+    k.pump(1500)
+    k.all_in("as she joined")
+
+    // A hang with no stop typed: started again, and Gina back in play.
+    let logins = k.players[gina].logins.len()
+    let from = k.lines.len()
+    put(path.join(world.copy(), "crash-test-now.txt"), String("hang\n"))
+    k.expect_since(from, "The check hangs the server thread now")
+    k.expect_since(from, "Starting the server again")
+    k.expect_since(from, "Done (")
+    let began = k.now()
+    while k.players[gina].logins.len() <= logins or not k.players[gina].placed {
+        if k.now() - began >= WAIT_MS {
+            k.abort(String("Gina wasn't back in play after the hang"))
+        }
+        k.pump(20)
+    }
+    k.pump(1500)
+    k.all_in("after the hang")
+    println("stop during a hang: a hang with no stop typed was started again, and Gina was back in play")
+
+    // Two hot restarts, then a hang and `stop` typed during it.
+    for hop in 1..3 {
+        let at = k.lines.len()
+        k.enter(String("restart"))
+        k.expect_since(at, "Took over 1 players")
+        k.expect_since(at, "is running, so this one lets go")
+        k.pump(1000)
+        k.all_in("after a hot restart")
+        println("stop during a hang: hot restart {hop} took Gina over")
+    }
+    stop_in_hang(mut k, world.copy(), "after two hot restarts")
+
+    // Started anew: the world's recovered, and a hang with `stop` typed ends it the same.
+    var n = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    n.expect("Done (")
+    _ = n.connect("Hana", false)
+    n.expect("Hana joined the game")
+    n.pump(1500)
+    n.all_in("as she joined")
+    stop_in_hang(mut n, world.copy(), "with no restart before it")
+
+    // And a third start stops cleanly.
+    var c = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    c.expect("Done (")
+    c.enter(String("stop"))
+    let ended = c.server.wait()
+    if not ended.status.success() {
+        die("hot_restart: the supervisor ended with {ended.status} after `stop`, the start after the hangs")
+    }
+    println("stop during a hang: the next start loaded the world and `stop` ended it with status 0")
+}
+
+// Hangs the server `k` watches, with a player in play, types `stop` once it hangs, and checks the
+// supervisor ends with status 1 after the hang guard's kill, with a crash report and without
+// starting the server again (CAL-1756).
+fn stop_in_hang(k: mut Check, world: String, when: str) {
+    let from = k.lines.len()
+    let before = reports(world.copy())
+    put(path.join(world.copy(), "crash-test-now.txt"), String("hang\n"))
+    k.expect_since(from, "The check hangs the server thread now")
+    k.enter(String("stop"))
+    let began = k.now()
+    while not k.server.ended() {
+        for line in k.lines[from..] {
+            if line.contains("Starting the server again") {
+                k.abort("the supervisor started the server again after `stop` was typed during a hang, {when}")
+            }
+        }
+        if k.now() - began >= WAIT_MS {
+            k.abort("the supervisor didn't end after `stop` was typed during a hang, {when}")
+        }
+        k.pump(50)
+    }
+    k.pump(200)
+    let status = k.server.wait_timeout(5000) ?? k.abort("the supervisor's status after `stop` during a hang, {when}")
+    if status.code != some(1) {
+        k.abort("the supervisor ended with {status} after `stop` was typed during a hang, {when}, not status 1")
+    }
+    for line in k.lines[from..] {
+        if line.contains("Starting the server again") {
+            k.abort("the supervisor started the server again after `stop` was typed during a hang, {when}")
+        }
+    }
+    k.expect_since(from, "and `stop` was typed, so it's killed and not started again")
+    k.expect_since(from, "after `stop` was typed, before it ran it")
+    let report = match new_report(world.copy(), before) {
+        ok(t) => t,
+        err(e) => k.abort("after `stop` during a hang, {when}: {e}"),
+    }
+    if not report.contains("calx.Hang: no tick for 4 seconds") {
+        k.abort("the crash report after `stop` during a hang, {when}, isn't the hang guard's:\n{report}")
+    }
+    println("stop during a hang, {when}: the hang guard killed the server, and the supervisor ended with status 1 instead of starting it again")
 }
 
 // The crash guard (CAL-1038): the process started is a supervisor that runs the server as a

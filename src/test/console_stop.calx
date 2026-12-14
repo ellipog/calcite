@@ -1,0 +1,100 @@
+/// Checks what the console tells the supervisor of a stop typed (CAL-1756): a line is a stop
+/// exactly where the server runs it as `stop`, as the console's lines are read against Calcite's
+/// commands with one leading `/` taken off; the note says `stop` on the console channel once, for
+/// a stop typed or the dashboard's Ctrl+C, and nothing for any other line or without a channel;
+/// and `--console-channel FD` is Calcite's own option, which a restart hands on itself rather
+/// than in the arguments it copies.
+module test.console_stop
+
+import command.dispatcher.{entity_types}
+import server.commands.{Parsed, parse}
+import server.console.{StopNote, is_stop}
+import server.options.{split}
+import server.restart.{Restarter}
+import std.env.{os}
+import std.net.{Conn, Event, Net}
+import std.time.{Instant}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// Whether the server runs `line`, typed into the console, as `stop`: one leading `/` off, as
+// `console_inputs` takes it, then read as a console's command, with every permission.
+fn server_stops(line: String) -> bool {
+    let input = if line.starts_with("/") { line[1..] } else { line.copy() }
+    return match parse(input, 4, entity_types()) {
+        ok(Parsed.Stop) => true,
+        _ => false,
+    }
+}
+
+// What came on `c` within `ms` milliseconds.
+fn heard(net: Net, c: Conn, ms: u64) -> String {
+    var got = List<u8>()
+    var events = List<Event>()
+    let began = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.nanos_since(began) / 1000000 < ms {
+        net.poll(10, mut events)
+        _ = net.read(c, mut got)
+    }
+    return String.from_utf8(got) ?? String("<not UTF-8>")
+}
+
+pub fn main() {
+    // The supervisor's idea of a stop is the server's.
+    let lines: List<str> = ["stop", "/stop", "//stop", " stop", "stop ", "\tstop", "STOP", "Stop", "/STOP", "stop now", "stopx", "stop\r", "", "/", "say stop", "execute run stop", "restart", "minecraft:stop", "/ stop", "stop\u{0}"]
+    for l in lines {
+        let line = String(l)
+        let server = server_stops(line.copy())
+        check(is_stop(line.copy()) == server, "`{line}`: the server stops: {server}, the note says {is_stop(line.copy())}")
+    }
+    check(is_stop(String("stop")) and is_stop(String("/stop")), "stop and /stop are stops")
+    println("is_stop: {lines.len()} lines, each a stop exactly where the server runs it as one")
+
+    // Without a channel, nothing is told and nothing fails.
+    var none_note = StopNote.new(-1)
+    none_note.heard(String("stop"))
+    none_note.halted()
+
+    // `--console-channel FD` is Calcite's own option, and a restart keeps it apart.
+    let s = split([String("--console-channel"), String("7"), String("--world"), String("w"), String("nogui")])
+    check(s.calcite.len() == 2 and s.calcite[0] == "--console-channel" and s.calcite[1] == "7", "split's own options: {s.calcite.len()}")
+    check(s.vanilla.len() == 3, "split's vanilla options: {s.vanilla.len()}")
+    let r = Restarter.new(String("calcite"), [String("--console-channel"), String("7"), String("--world"), String("w")], -1)
+    check(r.console_channel == 7, "the restarter's console channel is {r.console_channel}")
+    let kept = r.clean_args()
+    check(not kept.contains(String("--console-channel")) and not kept.contains(String("7")), "a restart copies the console channel in its arguments")
+    let none_given = Restarter.new(String("calcite"), [String("--world"), String("w")], -1)
+    check(none_given.console_channel == -1, "a server without a supervisor has a console channel")
+    println("options: --console-channel is Calcite's, and a restart hands it on itself")
+
+    if os() == "windows" {
+        println("skipped the channel: a socket pair needs Linux or macOS")
+        println("ok")
+        return
+    }
+    let net = Net.new()!
+    // A stop typed says `stop` once, and nothing else is told.
+    let (mine, theirs) = net.pair()!
+    var note = StopNote.new(theirs)
+    note.heard(String("say stop"))
+    note.heard(String(" stop"))
+    note.heard(String("restart"))
+    check(heard(net, mine, 100) == "", "a line that isn't a stop was told")
+    note.heard(String("/stop"))
+    check(heard(net, mine, 200) == "stop\n", "a stop typed wasn't told")
+    note.heard(String("stop"))
+    note.halted()
+    check(heard(net, mine, 100) == "", "a second stop was told again")
+    // The dashboard's Ctrl+C.
+    let (mine2, theirs2) = net.pair()!
+    var halted = StopNote.new(theirs2)
+    halted.halted()
+    check(heard(net, mine2, 200) == "stop\n", "Ctrl+C wasn't told")
+    println("note: a stop typed or Ctrl+C says stop once, and nothing else is told")
+    net.free()
+    println("ok")
+}
