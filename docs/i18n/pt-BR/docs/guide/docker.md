@@ -187,7 +187,7 @@ A atualização automática começa desligada num painel, porque o egg se atuali
 
 ### Reinício sem queda e atualização automática {#hot-restart-and-auto-update}
 
-Os [reinícios sem queda](../hosting.md#hot-restarts) estão ligados na imagem e nos eggs. Na imagem, o Calcite fica em `/opt/calcite` e pertence ao root, então o servidor não consegue substituí-lo: `restart`, ou `docker kill --signal USR2 calcite`, inicia o mesmo programa de novo. Para reiniciar numa build nova sem um contêiner novo, coloque-a no volume e defina `CALCITE_PROPERTY_RESTART_BINARY=/data/calcite`.
+Os [reinícios sem queda](../hosting.md#hot-restarts) estão ligados na imagem e nos eggs. Na imagem, o Calcite fica em `/opt/calcite` e pertence ao root, então o servidor não consegue substituí-lo: `restart`, ou `docker kill --signal USR2 calcite`, inicia o mesmo programa de novo. Para reiniciar numa build nova sem um contêiner novo, coloque-a no volume e defina `CALCITE_PROPERTY_RESTART_BINARY=/data/calcite`. Imagens anteriores escreviam `hot-restart=false` no `calcite.properties`, e um volume existente mantém essa linha. Para ligar ali os reinícios sem queda, remova a linha ou inicie o contêiner com `-e CALCITE_PROPERTY_HOT_RESTART=true`.
 
 A atualização automática está desligada na imagem e nos eggs: a tag da imagem ou as variáveis do egg escolhem a versão. A imagem escreve `auto-update=off` só onde o `calcite.properties` não o define, então um valor que você colocar lá permanece. As builds da 26.3 não têm atualização automática. Na imagem, `auto-update=apply` sozinho falha com "binary folder /opt/calcite isn't writable". Para deixar que ele se atualize, copie o programa para o volume uma vez e aponte os reinícios para ele:
 

@@ -187,7 +187,7 @@ egg は再インストールで更新するので、パネルでは自動更新�
 
 ### ホットリスタートと自動更新 {#hot-restart-and-auto-update}
 
-イメージと egg では[ホットリスタート](../hosting.md#hot-restarts)はオンです。イメージ内の Calcite は `/opt/calcite` にあり root の所有なので、サーバーが置き換えることはできません。`restart` または `docker kill --signal USR2 calcite` は同じプログラムをもう一度起動します。コンテナを作り直さずに新しいビルドへ再起動するには、それをボリュームに置き、`CALCITE_PROPERTY_RESTART_BINARY=/data/calcite` を設定します。
+イメージと egg では[ホットリスタート](../hosting.md#hot-restarts)はオンです。イメージ内の Calcite は `/opt/calcite` にあり root の所有なので、サーバーが置き換えることはできません。`restart` または `docker kill --signal USR2 calcite` は同じプログラムをもう一度起動します。コンテナを作り直さずに新しいビルドへ再起動するには、それをボリュームに置き、`CALCITE_PROPERTY_RESTART_BINARY=/data/calcite` を設定します。以前のイメージは `calcite.properties` に `hot-restart=false` を書き込んでいて、既存のボリュームにはその行が残ります。そこでホットリスタートをオンにするには、その行を消すか、`-e CALCITE_PROPERTY_HOT_RESTART=true` を付けてコンテナを起動します。
 
 イメージと egg では自動更新はオフです。バージョンはイメージのタグまたは egg の変数で決まります。イメージが `auto-update=off` を書き込むのは `calcite.properties` で設定されていない場合だけなので、そこで設定した値はそのまま残ります。26.3 のビルドには自動更新がありません。イメージでは `auto-update=apply` だけでは「binary folder /opt/calcite isn't writable」で失敗します。自分で更新させるには、プログラムを一度ボリュームにコピーし、再起動の対象をそこにします。
 

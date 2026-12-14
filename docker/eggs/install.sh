@@ -93,11 +93,14 @@ valid_version() {
     [[ "$1" =~ ^[0-9]{1,4}(\.[0-9]{1,4}){1,2}$ ]]
 }
 
-# The Minecraft version a release is for, from its nightly.json, or nothing.
+# The Minecraft version a release is for, from its nightly.json, or nothing. A file that isn't
+# one JSON object counts as no file: jq prints what it read before an error, so its output is
+# only used when it succeeds.
 release_version() {
     local v
     v=$(curl -fsL --retry 3 --max-time 30 "$REPO/releases/download/$1/nightly.json" |
-        jq -r '.minecraft | select(type == "string")' 2> /dev/null || true)
+        jq -rs 'if length == 1 and (.[0] | type) == "object" and (.[0].minecraft | type) == "string"
+            then .[0].minecraft else empty end' 2> /dev/null) || v=""
     if valid_version "$v"; then printf '%s\n' "$v"; fi
 }
 
@@ -174,8 +177,9 @@ if [ "$BUILD" != latest ]; then
         echo "CALCITE_BUILD is $TAG, so it is installed and the Minecraft version ($VERSION) is not used."
     fi
 elif [ "$VERSION" = latest ]; then
+    # A list that doesn't parse as a whole counts as no list.
     TAG=$(curl -fsSL --retry 3 --max-time 30 "$RELEASES" |
-        jq -r '.lines[0].tag | select(type == "string")' 2> /dev/null || true)
+        jq -r '.lines[0].tag | select(type == "string")' 2> /dev/null) || TAG=""
     if ! nightly_tag "$TAG"; then
         echo "calcitemc.com did not name the newest nightly, reading the release feed on GitHub instead."
         FEED=$(curl -fsSL --retry 3 --max-time 30 "$REPO/releases.atom" || true)

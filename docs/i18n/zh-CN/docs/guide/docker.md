@@ -187,7 +187,7 @@ auto-update=off
 
 ### 热重启与自动更新 {#hot-restart-and-auto-update}
 
-镜像和 egg 中[热重启](../hosting.md#hot-restarts)是开启的。在镜像中，Calcite 位于 `/opt/calcite`，归 root 所有，服务端无法替换它：`restart` 或 `docker kill --signal USR2 calcite` 会再次启动同一个程序。若想不换容器就重启到新构建，把它放到卷上并设置 `CALCITE_PROPERTY_RESTART_BINARY=/data/calcite`。
+镜像和 egg 中[热重启](../hosting.md#hot-restarts)是开启的。在镜像中，Calcite 位于 `/opt/calcite`，归 root 所有，服务端无法替换它：`restart` 或 `docker kill --signal USR2 calcite` 会再次启动同一个程序。若想不换容器就重启到新构建，把它放到卷上并设置 `CALCITE_PROPERTY_RESTART_BINARY=/data/calcite`。早期的镜像会把 `hot-restart=false` 写入 `calcite.properties`，已有的卷会保留这一行。要在那里开启热重启，删掉这一行，或用 `-e CALCITE_PROPERTY_HOT_RESTART=true` 启动容器。
 
 镜像和 egg 中自动更新是关闭的：版本由镜像标签或 egg 的变量决定。只有当 `calcite.properties` 中没有设置时，镜像才会写入 `auto-update=off`，因此你在那里设置的值会保留。26.3 的构建没有自动更新。在镜像中，只设置 `auto-update=apply` 会失败，并报 "binary folder /opt/calcite isn't writable"。要让它自行更新，先把程序复制到卷上一次，再让重启指向它：
 
