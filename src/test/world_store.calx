@@ -1,0 +1,758 @@
+/// Checks `storage.store`, the seam world storage goes through (CAL-1716): Anvil behind it writes
+/// the region files byte for byte as `RegionStorage` does; a store's life from open to close, an
+/// instance opened with its first call and flushed and closed once every kind's let go of it;
+/// one store open for each world and dimension; a delete only of an entity chunk and never an
+/// empty save; an instance's calls holding no key twice, a delete a call of its own, each
+/// record's result its own, and one save a call for an instance that doesn't batch; and a hot
+/// restart's seal and a stop flushing and closing an instance whose kinds' threads didn't all
+/// start, or weren't all handed a store.
+module test.world_store
+
+import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, ChunkJobs}
+import server.entity_io.{EntityJobs}
+import server.log.{Entry}
+import std.fs.{is_dir, list, read, remove_dir_all, temp_dir, write}
+import std.net.{Event, Net}
+import storage.chunk.{ChunkFormat}
+import storage.region.{Compression, encode}
+import storage.regions.{ChunkRead, RegionStorage, encode_tag}
+import storage.store.{DimensionStores, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners, WriteFailures}
+import world.chunk.{BlockStates}
+import world.pos.{ChunkPos}
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic(what)
+    }
+}
+
+// A chunk's NBT, a compound with its position and `n` longs from `seed`.
+fn root(pos: ChunkPos, n: usize, seed: i64) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("xPos"), Tag.Int(pos.x))
+    m.insert(String("zPos"), Tag.Int(pos.z))
+    var longs: List<i64> = []
+    for i in 0..n {
+        longs.push(i64.wrap(i) * 2654435761 + seed)
+    }
+    m.insert(String("data"), Tag.LongArray(longs))
+    return Tag.Compound(m)
+}
+
+fn bytes(pos: ChunkPos, n: usize, seed: i64) -> List<u8> {
+    return encode_tag(root(pos, n, seed), Compression.Deflate)
+}
+
+fn reads_as(store: mut RecordStore, pos: ChunkPos, want: Tag?, what: String) {
+    var lines = List<Entry>()
+    match store.read(pos, mut lines) {
+        ok(got) => {
+            let shown = if let g = got { g.to_snbt() } else { String("none") }
+            let wanted = if let w = want { w.to_snbt() } else { String("none") }
+            check(shown == wanted, "{what}: read {shown}, want {wanted}")
+        },
+        err(e) => panic("{what}: {e.exception}: {e.message}"),
+    }
+}
+
+fn all_written(got: WriteFailures, what: String) {
+    if not got.all_written() {
+        panic("{what}: {got.failed[0].0.x},{got.failed[0].0.z} failed: {got.failed[0].1}")
+    }
+}
+
+// Every file under `a` is under `b` with the same bytes, and no more.
+fn same_files(a: String, b: String, what: String) {
+    let names = list(a.copy())!
+    let others = list(b.copy())!
+    check(names == others, "{what}: the files: {names} and {others}")
+    check(not names.is_empty(), "{what}: no files")
+    for name in names {
+        check(read("{a}/{name}")! == read("{b}/{name}")!, "{what}: {name} differs")
+    }
+}
+
+// --- Anvil behind the seam ---
+
+// A batch with a chunk written twice, an entity chunk cleared and a chunk in a second region.
+fn batch() -> List<(ChunkPos, List<u8>?)> {
+    let a = ChunkPos { x: 3, z: 4 }
+    let b = ChunkPos { x: -1, z: -1 }
+    let c = ChunkPos { x: 5, z: 4 }
+    let d = ChunkPos { x: 40, z: 4 }
+    return [(a, some(bytes(a, 300, 1))), (b, some(bytes(b, 2000, 2))), (a, some(bytes(a, 900, 3))), (c, some(bytes(c, 5, 4))), (c, none), (d, some(bytes(d, 10, 5)))]
+}
+
+fn later() -> List<(ChunkPos, List<u8>?)> {
+    let a = ChunkPos { x: 3, z: 4 }
+    let e = ChunkPos { x: 6, z: 7 }
+    return [(a, some(bytes(a, 40, 6))), (e, some(bytes(e, 70, 7)))]
+}
+
+// Written, closed, written again and closed, by `RegionStorage` itself.
+fn raw_closed(folder: String) {
+    var lines = List<Entry>()
+    var storage = RegionStorage.new(folder, false)
+    storage.write(batch(), 1700000000, mut lines)!
+    storage.close()!
+    storage.write(later(), 1700000001, mut lines)!
+    storage.close()!
+    check(lines.is_empty(), "raw: lines")
+}
+
+// The same through the seam: drained between, as a hot restart's seal does, then closed.
+fn seam_closed(folder: String) {
+    var lines = List<Entry>()
+    var store = RecordStore.anvil(StoreId.of_folder(folder.copy()), RecordKind.Entities, folder.copy(), false)
+    all_written(store.write(batch(), 1700000000, mut lines), "seam: the batch")
+    check(store.drain() == none, "seam: drained")
+    all_written(store.write(later(), 1700000001, mut lines), "seam: the later batch")
+    check(store.close() == none, "seam: closed")
+    check(lines.is_empty(), "seam: lines")
+}
+
+// A region file cut short of a whole sector, as a crash can leave one, with a chunk at 3, 4 that
+// still reads. Reading it opens it, and only a close pads it: a write pads what it writes.
+fn short_region(folder: String) -> usize {
+    var lines = List<Entry>()
+    var storage = RegionStorage.new(folder.copy(), false)
+    let a = ChunkPos { x: 3, z: 4 }
+    let one: List<(ChunkPos, List<u8>?)> = [(a, some(bytes(a, 8, 1)))]
+    storage.write(one, 1700000000, mut lines)!
+    storage.close()!
+    let path = "{folder}/r.0.0.mca"
+    let whole = read(path.copy())!
+    let cut = whole.len() - 1000
+    write(path, whole[..cut])!
+    return cut
+}
+
+// What's done to the short region before it's let go: the chunk read, which opens the file, and
+// a chunk written in another region.
+fn elsewhere() -> List<(ChunkPos, List<u8>?)> {
+    let d = ChunkPos { x: 40, z: 4 }
+    return [(d, some(bytes(d, 10, 5)))]
+}
+
+// Read and written, then let go without being closed, as an IO thread that ends without its close
+// does.
+fn raw_dropped(folder: String) {
+    var lines = List<Entry>()
+    var storage = RegionStorage.new(folder, false)
+    check(storage.read(ChunkPos { x: 3, z: 4 }, mut lines)! != none, "raw, dropped: the short region's chunk")
+    storage.write(elsewhere(), 1700000000, mut lines)!
+}
+
+fn seam_let_go(folder: String, close: bool) {
+    var lines = List<Entry>()
+    var store = RecordStore.anvil(StoreId.of_folder(folder.copy()), RecordKind.Entities, folder.copy(), false)
+    reads_as(mut store, ChunkPos { x: 3, z: 4 }, some(root(ChunkPos { x: 3, z: 4 }, 8, 1)), "seam: the short region's chunk")
+    all_written(store.write(elsewhere(), 1700000000, mut lines), "seam: written elsewhere")
+    if close {
+        check(store.close() == none, "seam: closed")
+    }
+}
+
+fn anvil_writes_as_before(dir: String) {
+    raw_closed("{dir}/raw/entities")
+    seam_closed("{dir}/seam/entities")
+    same_files("{dir}/raw/entities", "{dir}/seam/entities", "closed")
+
+    // Let go without closing, a short region file stays short, as `RegionStorage` leaves it; one
+    // closed is padded, so a close where there should be none would show.
+    let cut = short_region("{dir}/raw_dropped/entities")
+    _ = short_region("{dir}/seam_dropped/entities")
+    _ = short_region("{dir}/seam_short_closed/entities")
+    raw_dropped("{dir}/raw_dropped/entities")
+    seam_let_go("{dir}/seam_dropped/entities", false)
+    seam_let_go("{dir}/seam_short_closed/entities", true)
+    same_files("{dir}/raw_dropped/entities", "{dir}/seam_dropped/entities", "dropped")
+    check(read("{dir}/seam_dropped/entities/r.0.0.mca")!.len() == cut, "dropped: the short region padded")
+    check(read("{dir}/seam_short_closed/entities/r.0.0.mca")!.len() == (cut + 4095) / 4096 * 4096, "closed: the short region not padded")
+
+    // What's read back is what's written, the second write of a chunk over the first, and the
+    // entity chunk cleared gone.
+    let folder = "{dir}/seam/entities"
+    var store = RecordStore.anvil(StoreId.of_folder(folder.copy()), RecordKind.Entities, folder.copy(), false)
+    reads_as(mut store, ChunkPos { x: 3, z: 4 }, some(root(ChunkPos { x: 3, z: 4 }, 40, 6)), "a, rewritten")
+    reads_as(mut store, ChunkPos { x: 5, z: 4 }, none, "c, cleared")
+    var lines = List<Entry>()
+    let here = store.presence(ChunkPos { x: 0, z: 0 }, mut lines)
+    check(((here[2] >> 3) & 1) == 1, "a's bit")
+    check(store.regions().len() == 3, "three regions")
+}
+
+// --- Deletes and empty saves ---
+
+fn refused(got: WriteFailures, pos: ChunkPos, says: str, what: String) {
+    check(got.failed.len() == 1, "{what}: {got.failed.len()} failed")
+    check(got.failed[0].0 == pos, "{what}: the one failed")
+    check(got.failed[0].1.contains(says), "{what}: {got.failed[0].1}")
+}
+
+fn deletes_only_entities(dir: String) {
+    let a = ChunkPos { x: 3, z: 4 }
+    let b = ChunkPos { x: 9, z: 4 }
+    for kind in [RecordKind.Chunk, RecordKind.Poi] {
+        let folder = "{dir}/refuse/{kind.folder()}"
+        var store = RecordStore.anvil(StoreId.of_folder(folder.copy()), kind, folder.copy(), false)
+        var lines = List<Entry>()
+        let delete: List<(ChunkPos, List<u8>?)> = [(a, none)]
+        refused(store.write(delete, 1, mut lines), a, "only an entity chunk is deleted", "a {kind.folder()} delete")
+        check(lines.len() == 1, "a {kind.folder()} delete: its line")
+        // Refused before the region file's touched: a clear would make the file.
+        check(not is_dir(folder), "a {kind.folder()} delete: the folder")
+        let empty: List<(ChunkPos, List<u8>?)> = [(a, some(List<u8>()))]
+        refused(store.write(empty, 1, mut lines), a, "empty save", "an empty {kind.folder()} save")
+        check(not is_dir(folder), "an empty {kind.folder()} save: the folder")
+        // In a batch, the rest are written.
+        let mixed: List<(ChunkPos, List<u8>?)> = [(a, some(bytes(a, 8, 1))), (b, none)]
+        refused(store.write(mixed, 1, mut lines), b, "only an entity chunk is deleted", "a {kind.folder()} batch")
+        reads_as(mut store, a, some(root(a, 8, 1)), "a {kind.folder()} batch's save")
+        check(store.close() == none, "{kind.folder()}: closed")
+    }
+
+    // An entity chunk's delete clears it, but an empty save of one is refused.
+    let folder = "{dir}/refuse/entities"
+    var store = RecordStore.anvil(StoreId.of_folder(folder.copy()), RecordKind.Entities, folder.copy(), false)
+    var lines = List<Entry>()
+    let save: List<(ChunkPos, List<u8>?)> = [(a, some(bytes(a, 8, 1)))]
+    all_written(store.write(save, 1, mut lines), "an entity chunk")
+    let empty: List<(ChunkPos, List<u8>?)> = [(a, some(List<u8>()))]
+    refused(store.write(empty, 1, mut lines), a, "empty save", "an empty entity save")
+    reads_as(mut store, a, some(root(a, 8, 1)), "an entity chunk after an empty save")
+    let delete: List<(ChunkPos, List<u8>?)> = [(a, none)]
+    all_written(store.write(delete, 1, mut lines), "an entity chunk's delete")
+    reads_as(mut store, a, none, "an entity chunk deleted")
+    check(store.close() == none, "entities: closed")
+}
+
+// Bytes a region file's reader would read nothing from: a stream with nothing in it, which vanilla
+// fails to read; a length of 0, which it takes as no chunk; and bytes short of a length and an ID.
+fn hollow() -> List<List<u8>> {
+    return [[0u8, 0, 0, 1, 3], [0u8, 0, 0, 1, 2, 120, 156], [0u8, 0, 0, 0, 2, 120, 156, 3, 0], [3u8]]
+}
+
+// Each is refused as an empty save, and the record it would have replaced still reads.
+fn hollow_saves_refused(store: mut RecordStore, what: String) {
+    let a = ChunkPos { x: 3, z: 4 }
+    var lines = List<Entry>()
+    let save: List<(ChunkPos, List<u8>?)> = [(a, some(bytes(a, 8, 1)))]
+    all_written(store.write(save, 1, mut lines), "{what}: the record")
+    for b in hollow() {
+        let empty: List<(ChunkPos, List<u8>?)> = [(a, some(b.copy()))]
+        refused(store.write(empty, 2, mut lines), a, "empty save", "{what}: {b}")
+        reads_as(mut store, a, some(root(a, 8, 1)), "{what}: the record after {b}")
+    }
+}
+
+fn hollow_saves(dir: String) {
+    for kind in kinds_each() {
+        let folder = "{dir}/hollow/{kind.folder()}"
+        var store = RecordStore.anvil(StoreId.of_folder(folder.copy()), kind, folder.copy(), false)
+        hollow_saves_refused(mut store, "Anvil's {kind.folder()}")
+        check(store.close() == none, "Anvil's {kind.folder()}: closed")
+    }
+}
+
+fn kinds_each() -> List<RecordKind> {
+    return [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi]
+}
+
+// --- An instance ---
+
+struct Record {
+    kind: RecordKind
+    pos: ChunkPos
+    nbt: List<u8>
+}
+
+// A store kept in memory, as a provider's would be on its disk, which says on `log` each call
+// it's given.
+struct MemoryInstance {
+    log: Sender<String>
+    batching: bool = true
+    // A chunk whose saves fail, and why it won't open, if it won't.
+    failing: ChunkPos? = none
+    refuse_open: String? = none
+    kept: Map<String, Record> = Map<String, Record>()
+    // Whether its saves are kept only in its memory till it's flushed, as a provider's that
+    // buffers them, so a close without a flush loses them; and those that are.
+    buffering: bool = false
+    pending: List<String> = List<String>()
+}
+
+fn key_of(kind: RecordKind, pos: ChunkPos) -> String {
+    return "{kind.folder()} {pos.x},{pos.z}"
+}
+
+impl StorageInstance for MemoryInstance {
+    fn open(mut self, id: StoreId) -> String? {
+        self.log.send("open {id.world} {id.dimension}")
+        return self.refuse_open.copy()
+    }
+
+    fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
+        self.log.send("load {key_of(kind, pos)}")
+        if let r = self.kept.find(key_of(kind, pos)) {
+            return InstanceRead.Present(r.nbt.copy())
+        }
+        return InstanceRead.Absent
+    }
+
+    fn batches(self) -> bool {
+        return self.batching
+    }
+
+    fn save(mut self, kind: RecordKind, records: List<(ChunkPos, List<u8>)>) -> List<String?> {
+        var shown = "save {kind.folder()}"
+        var out = List<String?>()
+        for (pos, nbt) in records {
+            shown.push_str(" {pos.x},{pos.z}")
+            if self.failing == some(pos) {
+                out.push(some(String("no room")))
+            } else {
+                self.kept.insert(key_of(kind, pos), Record { kind: kind, pos: pos, nbt: nbt.copy() })
+                if self.buffering and not self.pending.contains(key_of(kind, pos)) {
+                    self.pending.push(key_of(kind, pos))
+                }
+                out.push(none)
+            }
+        }
+        self.log.send(shown)
+        return out
+    }
+
+    fn delete(mut self, kind: RecordKind, pos: ChunkPos) -> String? {
+        self.log.send("delete {key_of(kind, pos)}")
+        _ = self.kept.remove(key_of(kind, pos))
+        return none
+    }
+
+    fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> {
+        var bits: List<u64> = [0u64; 16]
+        for (_, r) in self.kept {
+            if r.kind == kind and (r.pos.x >> 5) == region.x and (r.pos.z >> 5) == region.z {
+                let i = usize.wrap((r.pos.x & 31) + (r.pos.z & 31) * 32)
+                bits[i / 64] |= 1u64 << u64(i % 64)
+            }
+        }
+        return bits
+    }
+
+    fn regions(mut self, kind: RecordKind) -> List<ChunkPos> {
+        var out = List<ChunkPos>()
+        for (_, r) in self.kept {
+            let region = ChunkPos { x: r.pos.x >> 5, z: r.pos.z >> 5 }
+            if r.kind == kind and not out.contains(region) {
+                out.push(region)
+            }
+        }
+        return out
+    }
+
+    fn flush(mut self) -> String? {
+        if self.buffering {
+            self.log.send("flush {self.pending.join(", ")}")
+            self.pending.clear()
+        } else {
+            self.log.send("flush")
+        }
+        return none
+    }
+
+    fn close(mut self) {
+        // What wasn't flushed is lost with its memory.
+        if not self.pending.is_empty() {
+            for key in self.pending {
+                _ = self.kept.remove(key)
+            }
+            self.log.send("close, losing {self.pending.join(", ")}")
+            self.pending.clear()
+            return
+        }
+        self.log.send("close")
+    }
+}
+
+// What the instance's been asked since this was last asked, each call a line.
+fn calls(log: mut Receiver<String>) -> String {
+    var out = List<String>()
+    while let e = log.next() {
+        out.push(e)
+    }
+    return out.join(" | ")
+}
+
+fn said(log: mut Receiver<String>, want: str, what: str) {
+    let got = calls(mut log)
+    check(got == want, "{what}: the instance was asked `{got}`, not `{want}`")
+}
+
+fn take_kind(stores: mut DimensionStores, kind: RecordKind) -> RecordStore {
+    let store = stores.take(kind) else panic("no {kind.folder()} store")
+    return store
+}
+
+fn instance_lifetime() {
+    var log = Receiver<String>()
+    var owners = StoreOwners.new()
+    let id = StoreId { world: String("alpha"), dimension: String("minecraft:overworld") }
+    var stores = owners.open_instance(id.copy(), MemoryInstance { log: log.sender() })!
+    check(owners.is_open(id.copy()), "open once opened")
+    var chunk = take_kind(mut stores, RecordKind.Chunk)
+    var entities = take_kind(mut stores, RecordKind.Entities)
+    var poi = take_kind(mut stores, RecordKind.Poi)
+    check(stores.take(RecordKind.Chunk) == none, "a kind's store taken twice")
+    said(mut log, "", "before the first call")
+
+    // Opened with the first call, with its world's and dimension's names.
+    let a = ChunkPos { x: 3, z: 4 }
+    var lines = List<Entry>()
+    let save: List<(ChunkPos, List<u8>?)> = [(a, some(bytes(a, 8, 1)))]
+    all_written(chunk.write(save, 1, mut lines), "a chunk")
+    said(mut log, "open alpha minecraft:overworld | save region 3,4", "the first call")
+    reads_as(mut chunk, a, some(root(a, 8, 1)), "a chunk read back")
+    reads_as(mut poi, a, none, "a POI record never saved")
+    said(mut log, "load region 3,4 | load poi 3,4", "reads")
+    match chunk.read_chunk(a, mut lines) {
+        ChunkRead.Stored(_) => {},
+        _ => panic("a chunk read as a region file's"),
+    }
+    check(lines.is_empty(), "the lines")
+    _ = calls(mut log)
+
+    // Drained, as for a hot restart: flushed and closed once every kind has let go, and opened
+    // again, its memory empty, by the next call.
+    check(chunk.drain() == none, "the chunks drained")
+    check(entities.drain() == none, "the entities drained")
+    said(mut log, "", "two of three drained")
+    check(poi.drain() == none, "the POIs drained")
+    said(mut log, "flush | close", "every kind drained")
+    reads_as(mut chunk, a, some(root(a, 8, 1)), "a chunk once drained")
+    reads_as(mut entities, a, none, "no entities once drained")
+    reads_as(mut poi, a, none, "no POIs once drained")
+    said(mut log, "open alpha minecraft:overworld | load region 3,4 | load entities 3,4 | load poi 3,4", "opened again")
+
+    // Closed: the instance stays open for the rest, and the closed store takes no more calls.
+    check(chunk.close() == none, "the chunks closed")
+    check(chunk.is_closed(), "the chunks closed, as it says")
+    said(mut log, "", "one kind closed")
+    match chunk.read_chunk(a, mut lines) {
+        ChunkRead.Failed(e) => check(e.message.contains("used after it was closed"), "a read once closed: {e.message}"),
+        _ => panic("a read once closed wasn't refused"),
+    }
+    let after = chunk.write(save, 1, mut lines)
+    check(after.failed.len() == 1 and after.failed[0].1.contains("used after it was closed"), "a write once closed")
+    check(chunk.sync() != none, "a sync once closed")
+    check(chunk.close() == none, "closed twice")
+    said(mut log, "", "calls once closed")
+    check(owners.is_open(id.copy()), "open while two kinds' stores are")
+    reads_as(mut entities, a, none, "the entities, the chunks closed")
+    said(mut log, "load entities 3,4", "the entities, the chunks closed")
+
+    // The last kind closed closes the instance, and the world and dimension can be opened again.
+    check(entities.close() == none, "the entities closed")
+    said(mut log, "", "two kinds closed")
+    check(poi.close() == none, "the POIs closed")
+    said(mut log, "flush | close", "every kind closed")
+    check(not owners.is_open(id.copy()), "open once every kind's closed")
+    opened_and_let_go(mut owners, id.copy(), mut log)
+    // Its stores let go without being closed close it as well.
+    said(mut log, "flush | close", "its stores let go")
+    check(not owners.is_open(id.copy()), "open once its stores are let go")
+}
+
+// A new instance for `id`, used, its stores let go as this ends, one taken and two not.
+fn opened_and_let_go(owners: mut StoreOwners, id: StoreId, log: mut Receiver<String>) {
+    var again = owners.open_instance(id.copy(), MemoryInstance { log: log.sender() })!
+    var chunk_again = take_kind(mut again, RecordKind.Chunk)
+    reads_as(mut chunk_again, ChunkPos { x: 3, z: 4 }, none, "a new instance")
+    said(mut log, "open alpha minecraft:overworld | load region 3,4", "a new instance")
+}
+
+fn instance_that_wont_open() {
+    var log = Receiver<String>()
+    var owners = StoreOwners.new()
+    let id = StoreId { world: String("beta"), dimension: String("minecraft:the_end") }
+    var stores = owners.open_instance(id.copy(), MemoryInstance { log: log.sender(), refuse_open: some(String("no such world")) })!
+    var chunk = take_kind(mut stores, RecordKind.Chunk)
+    let a = ChunkPos { x: 0, z: 0 }
+    var lines = List<Entry>()
+    match chunk.read_chunk(a, mut lines) {
+        ChunkRead.Failed(e) => check(e.message == "no such world", "a read: {e.message}"),
+        _ => panic("a read from an instance that won't open"),
+    }
+    let save: List<(ChunkPos, List<u8>?)> = [(a, some(bytes(a, 8, 1)))]
+    let got = chunk.write(save, 1, mut lines)
+    check(got.failed.len() == 1 and got.failed[0].1 == "no such world", "a write to an instance that won't open")
+    said(mut log, "open beta minecraft:the_end | open beta minecraft:the_end", "each call tries to open it")
+    check(chunk.close() == none, "closed")
+    said(mut log, "", "closed, never opened")
+}
+
+// --- One store for each world and dimension ---
+
+fn one_store_each(dir: String) {
+    var owners = StoreOwners.new()
+    let overworld = StoreId { world: String("alpha"), dimension: String("minecraft:overworld") }
+    let nether = StoreId { world: String("alpha"), dimension: String("minecraft:the_nether") }
+    let other_world = StoreId { world: String("gamma"), dimension: String("minecraft:overworld") }
+    // A world whose name runs into its dimension's isn't another's.
+    let run_on = StoreId { world: String("alphaminecraft:"), dimension: String("overworld") }
+    check(overworld.key() != run_on.key(), "keys of names that run on")
+    var first = owners.open_anvil(overworld.copy(), "{dir}/one/a", false)!
+    match owners.open_anvil(overworld.copy(), "{dir}/one/b", false) {
+        ok(_) => panic("one world and dimension opened twice"),
+        err(e) => check(e.contains("already open"), "opened twice: {e}"),
+    }
+    match owners.open_instance(overworld.copy(), MemoryInstance { log: Receiver<String>().sender() }) {
+        ok(_) => panic("one world and dimension opened twice, the second an instance"),
+        err(e) => check(e.contains("already open"), "opened twice, the second an instance: {e}"),
+    }
+    var others: List<DimensionStores> = []
+    others.push(owners.open_anvil(nether.copy(), "{dir}/one/nether", false)!)
+    others.push(owners.open_anvil(other_world.copy(), "{dir}/one/gamma", false)!)
+    others.push(owners.open_anvil(run_on.copy(), "{dir}/one/run_on", false)!)
+
+    // Closed one kind at a time, it's open till the last; let go without closing, it's closed.
+    var chunk = take_kind(mut first, RecordKind.Chunk)
+    check(chunk.close() == none, "the chunks closed")
+    check(owners.is_open(overworld.copy()), "open with two kinds' stores")
+    var entities = take_kind(mut first, RecordKind.Entities)
+    check(entities.close() == none, "the entities closed")
+    check(owners.is_open(overworld.copy()), "open with one kind's store")
+    var held: List<DimensionStores> = []
+    held.push(first)
+    check(owners.is_open(overworld.copy()), "the POIs' store kept in its stores")
+    held.clear()
+    check(not owners.is_open(overworld.copy()), "open once its stores are let go")
+    check(owners.is_open(nether.copy()) and owners.is_open(other_world.copy()) and owners.is_open(run_on.copy()), "the others open")
+    var reopened = owners.open_anvil(overworld.copy(), "{dir}/one/a", false)!
+    check(reopened.take(RecordKind.Poi) != none, "opened again")
+    others.clear()
+    check(not owners.is_open(nether.copy()), "the others let go")
+
+    // Two dimensions' instances with the same coordinates keep their own records.
+    var log = Receiver<String>()
+    var ours = owners.open_instance(StoreId { world: String("delta"), dimension: String("minecraft:overworld") }, MemoryInstance { log: log.sender() })!
+    var theirs = owners.open_instance(StoreId { world: String("delta"), dimension: String("minecraft:the_nether") }, MemoryInstance { log: log.sender() })!
+    var here = take_kind(mut ours, RecordKind.Chunk)
+    var there = take_kind(mut theirs, RecordKind.Chunk)
+    let a = ChunkPos { x: 1, z: 1 }
+    var lines = List<Entry>()
+    let save_here: List<(ChunkPos, List<u8>?)> = [(a, some(bytes(a, 8, 10)))]
+    let save_there: List<(ChunkPos, List<u8>?)> = [(a, some(bytes(a, 8, 20)))]
+    all_written(here.write(save_here, 1, mut lines), "the Overworld's")
+    all_written(there.write(save_there, 1, mut lines), "the Nether's")
+    reads_as(mut here, a, some(root(a, 8, 10)), "the Overworld's, read back")
+    reads_as(mut there, a, some(root(a, 8, 20)), "the Nether's, read back")
+    let opened = calls(mut log)
+    check(opened.contains("open delta minecraft:overworld") and opened.contains("open delta minecraft:the_nether"), "each instance opened with its dimension: {opened}")
+}
+
+// --- An instance's calls ---
+
+fn instance_calls() {
+    var log = Receiver<String>()
+    var owners = StoreOwners.new()
+    var stores = owners.open_instance(StoreId { world: String("alpha"), dimension: String("minecraft:overworld") }, MemoryInstance { log: log.sender(), failing: some(ChunkPos { x: 2, z: 0 }) })!
+    var entities = take_kind(mut stores, RecordKind.Entities)
+    let a = ChunkPos { x: 0, z: 0 }
+    let b = ChunkPos { x: 1, z: 0 }
+    let c = ChunkPos { x: -40, z: 7 }
+    let d = ChunkPos { x: 3, z: 0 }
+    let failing = ChunkPos { x: 2, z: 0 }
+    var lines = List<Entry>()
+    let seeded: List<(ChunkPos, List<u8>?)> = [(c, some(bytes(c, 4, 1)))]
+    all_written(entities.write(seeded, 1, mut lines), "c")
+    _ = calls(mut log)
+
+    // A key twice ends a call, a delete is a call of its own, and each key's last is what's kept.
+    let mixed: List<(ChunkPos, List<u8>?)> = [(a, some(bytes(a, 4, 1))), (b, some(bytes(b, 4, 2))), (a, some(bytes(a, 4, 3))), (c, none), (d, some(bytes(d, 4, 4)))]
+    all_written(entities.write(mixed, 1, mut lines), "the batch")
+    said(mut log, "save entities 0,0 1,0 | save entities 0,0 | delete entities -40,7 | save entities 3,0", "the batch's calls")
+    reads_as(mut entities, a, some(root(a, 4, 3)), "a, its last")
+    reads_as(mut entities, c, none, "c, deleted")
+    _ = calls(mut log)
+
+    // Each record's result is its own.
+    let some_fail: List<(ChunkPos, List<u8>?)> = [(a, some(bytes(a, 4, 5))), (failing, some(bytes(failing, 4, 6))), (d, some(bytes(d, 4, 7)))]
+    let got = entities.write(some_fail, 1, mut lines)
+    check(got.failed.len() == 1 and got.failed[0].0 == failing and got.failed[0].1 == "no room", "one record failed")
+    reads_as(mut entities, a, some(root(a, 4, 5)), "a, beside one that failed")
+    reads_as(mut entities, d, some(root(d, 4, 7)), "d, beside one that failed")
+    reads_as(mut entities, failing, none, "the one that failed")
+    _ = calls(mut log)
+
+    // Which chunks and regions it has, from the instance.
+    let bits = entities.presence(ChunkPos { x: 0, z: 0 }, mut lines)
+    check(bits[0] == 0b1011, "the chunks of region 0, 0: {bits[0]}")
+    check(entities.regions().len() == 1, "the regions")
+    check(entities.sync() == none, "synced")
+    said(mut log, "flush", "a sync")
+    check(lines.is_empty(), "the lines")
+
+    // Bytes that aren't a chunk's aren't sent.
+    let garbage: List<(ChunkPos, List<u8>?)> = [(a, some([0u8, 0, 0, 2, 9, 1]))]
+    var bad_lines = List<Entry>()
+    let bad = entities.write(garbage, 1, mut bad_lines)
+    check(bad.failed.len() == 1, "bytes that aren't a chunk's")
+    said(mut log, "", "bytes that aren't a chunk's")
+
+    // Nor are bytes that hold nothing, nor a compressed stream of nothing, whose NBT unpacks to
+    // nothing: each is refused as an empty save, and what was saved before still reads.
+    let held = ChunkPos { x: 3, z: 4 }
+    hollow_saves_refused(mut entities, String("an instance"))
+    let nothing: List<(ChunkPos, List<u8>?)> = [(held, some(encode(List<u8>(), Compression.Deflate)))]
+    refused(entities.write(nothing, 2, mut bad_lines), held, "empty save", "an instance: a compressed stream of nothing")
+    reads_as(mut entities, held, some(root(held, 8, 1)), "an instance: the record after a compressed stream of nothing")
+    said(mut log, "save entities 3,4 | load entities 3,4 | load entities 3,4 | load entities 3,4 | load entities 3,4 | load entities 3,4", "hollow saves never sent")
+
+    // An instance that doesn't batch gets a save at a time.
+    var plain_log = Receiver<String>()
+    var plain = owners.open_instance(StoreId { world: String("omega"), dimension: String("minecraft:overworld") }, MemoryInstance { log: plain_log.sender(), batching: false })!
+    var poi = take_kind(mut plain, RecordKind.Poi)
+    let two: List<(ChunkPos, List<u8>?)> = [(a, some(bytes(a, 4, 1))), (b, some(bytes(b, 4, 2)))]
+    all_written(poi.write(two, 1, mut lines), "a save at a time")
+    said(mut plain_log, "open omega minecraft:overworld | save poi 0,0 | save poi 1,0", "a save at a time")
+    check(lines.is_empty(), "the lines")
+}
+
+// --- A seal and a stop, every kind let go ---
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+// What a chunk's IO thread would need to start, which it never does here.
+fn chunk_context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let format = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin, world: [] })!
+    return ChunkContext { format: format, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+// Waits till `jobs` has closed its files.
+fn closed(net: Net, jobs: mut EntityJobs, what: str) {
+    var events = List<Event>()
+    for _ in 0..500 {
+        _ = jobs.take_done()
+        if jobs.closing() == 0 {
+            return
+        }
+        net.poll(20, mut events)
+    }
+    panic("{what} never closed")
+}
+
+// A buffered instance whose entities' thread starts, whose chunks' thread never does, and whose
+// POI store no thread takes, as a dimension with no generator and no point of interest has it:
+// a hot restart's seal, which lets go of every kind, flushes and closes it before it returns, so
+// before the world's lock goes to the new process; a restart that failed opens it again with the
+// next call, and a stop flushes and closes it again.
+fn one_thread_started() {
+    let net = Net.new()!
+    var log = Receiver<String>()
+    var owners = StoreOwners.new()
+    let id = StoreId { world: String("epsilon"), dimension: String("minecraft:overworld") }
+    var stores = owners.open_instance(id.copy(), MemoryInstance { log: log.sender(), buffering: true })!
+    var chunks = ChunkJobs.with_store(take_kind(mut stores, RecordKind.Chunk), chunk_context(), none, net.waker()!, 1)
+    var entities = EntityJobs.entities_with_store(take_kind(mut stores, RecordKind.Entities), Compression.Deflate, net.waker()!, false)
+    let a = ChunkPos { x: 3, z: 4 }
+    let b = ChunkPos { x: 5, z: 4 }
+    entities.write(a, some(root(a, 8, 1)))
+    entities.flush()
+    said(mut log, "open epsilon minecraft:overworld | save entities 3,4", "one started: written")
+
+    // The seal, in `seal_world`'s order.
+    check(chunks.seal() == none, "one started: the chunks sealed")
+    check(entities.seal() == none, "one started: the entities sealed")
+    check(stores.drain_rest().is_empty(), "one started: the POIs drained")
+    said(mut log, "flush entities 3,4 | close", "one started: sealed")
+
+    // The restart failed: the server runs on.
+    chunks.unseal()
+    entities.unseal()
+    entities.write(b, some(root(b, 8, 2)))
+    entities.flush()
+    said(mut log, "open epsilon minecraft:overworld | save entities 5,4", "one started: unsealed")
+
+    // The stop, in `stop`'s order.
+    chunks.close()
+    check(chunks.closing() == 0, "one started: the chunks closed at once")
+    entities.close()
+    closed(net, mut entities, "one started: the entities")
+    check(stores.drain_rest().is_empty(), "one started: the POIs drained at the stop")
+    said(mut log, "flush entities 5,4 | close", "one started: stopped")
+}
+
+// The same with the entities' and the POIs' threads started and the chunks' not.
+fn two_threads_started() {
+    let net = Net.new()!
+    var log = Receiver<String>()
+    var owners = StoreOwners.new()
+    let id = StoreId { world: String("zeta"), dimension: String("minecraft:the_nether") }
+    var stores = owners.open_instance(id.copy(), MemoryInstance { log: log.sender(), buffering: true })!
+    var chunks = ChunkJobs.with_store(take_kind(mut stores, RecordKind.Chunk), chunk_context(), none, net.waker()!, 1)
+    var entities = EntityJobs.entities_with_store(take_kind(mut stores, RecordKind.Entities), Compression.Deflate, net.waker()!, false)
+    var pois = EntityJobs.with_store(take_kind(mut stores, RecordKind.Poi), Compression.Deflate, net.waker()!)
+    let a = ChunkPos { x: 3, z: 4 }
+    entities.write(a, some(root(a, 8, 1)))
+    entities.flush()
+    pois.write(a, some(root(a, 8, 3)))
+    pois.flush()
+    said(mut log, "open zeta minecraft:the_nether | save entities 3,4 | save poi 3,4", "two started: written")
+
+    check(chunks.seal() == none, "two started: the chunks sealed")
+    check(pois.seal() == none, "two started: the POIs sealed")
+    check(entities.seal() == none, "two started: the entities sealed")
+    check(stores.drain_rest().is_empty(), "two started: nothing left to drain")
+    said(mut log, "flush entities 3,4, poi 3,4 | close", "two started: sealed")
+
+    chunks.unseal()
+    pois.unseal()
+    entities.unseal()
+    pois.write(a, some(root(a, 8, 4)))
+    pois.flush()
+    said(mut log, "open zeta minecraft:the_nether | save poi 3,4", "two started: unsealed")
+
+    chunks.close()
+    pois.close()
+    closed(net, mut pois, "two started: the POIs")
+    entities.close()
+    closed(net, mut entities, "two started: the entities")
+    said(mut log, "flush poi 3,4 | close", "two started: stopped")
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    anvil_writes_as_before(dir.copy())
+    deletes_only_entities(dir.copy())
+    hollow_saves(dir.copy())
+    instance_lifetime()
+    instance_that_wont_open()
+    one_store_each(dir.copy())
+    instance_calls()
+    one_thread_started()
+    two_threads_started()
+    remove_dir_all(dir)!
+    println("ok")
+}

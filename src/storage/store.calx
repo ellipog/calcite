@@ -1,0 +1,826 @@
+/// World storage behind one seam (CAL-1716, `docs/plugins/STORAGE.md` P0): a world and
+/// dimension's chunk, entity and POI records, each kind read and written through a `RecordStore`
+/// on the IO thread that owns it, whatever keeps them.
+///
+/// **Anvil** is the built-in store: the dimension's `region/`, `entities/` and `poi/` folders,
+/// each a `RegionStorage` on its own thread as vanilla's three `IOWorker`s have them. Every call
+/// goes straight to it, in the order and batches the thread made, so the files are written byte
+/// for byte as they were before the seam.
+///
+/// **An instance** is one world and dimension's store kept by something else, a provider. It
+/// lives on a thread of its own, `StoreService`, which opens it with the world's and dimension's
+/// names, runs its calls one at a time and, once each kind has let go of it, flushes and closes
+/// it. The three kinds' stores send their calls there and wait for the answer, so the calls for
+/// one key keep the order their thread made them in. Nothing outside the host reaches it yet: a
+/// plugin provider is wired behind `StorageInstance` by a later part of CAL-1716.
+///
+/// The rules the seam keeps for both:
+///
+/// - Only an entity chunk is deleted, where vanilla clears it from its region file: saved with no
+///   entities while it isn't among the chunks the level knows are empty (`EntityStorage`'s
+///   `emptyChunks` and `IOWorker.STORE_EMPTY`). A chunk or POI record is rewritten whole, never
+///   deleted, so a delete of one is refused.
+/// - An empty save is refused, never taken as a delete, so a broken write can't erase a record:
+///   bytes that hold nothing a region file's reader would read, and, for an instance, NBT that
+///   unpacks to nothing.
+/// - A store closed takes no more calls. One drained (a hot restart's seal) takes them again, an
+///   instance opening anew, its memory empty. A seal or a stop drains every kind's store, those
+///   whose IO thread never started and those no thread took as well, so an instance is flushed and
+///   closed before the world's files are another process's.
+/// - An instance's calls hold no key twice and a delete is a call of its own, so whichever way a
+///   batch with a repeated key would be taken, it isn't asked.
+/// - One world and dimension has one store open at a time, `StoreOwners`.
+module storage.store
+
+import nbt.tag.{Tag}
+import server.log.{Entry}
+import std.thread.{Task, set_name as thread_name}
+import storage.region.{Compression, External, ReadError, Stored, encode, unpack}
+import storage.regions.{ChunkRead, RegionStorage, unpack_root}
+import storage.world.{join}
+import world.pos.{ChunkPos}
+
+/// A kind of record, one of a dimension's region folders.
+pub enum RecordKind {
+    /// A chunk, `region/`.
+    Chunk
+    /// A chunk's entities, `entities/`.
+    Entities
+    /// A chunk's points of interest, `poi/`.
+    Poi
+}
+
+/// Every kind, in the order a dimension's stores are made.
+pub fn kinds() -> List<RecordKind> {
+    return [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi]
+}
+
+impl RecordKind {
+    /// The folder Anvil keeps the kind in, in the dimension's folder.
+    pub fn folder(self) -> str {
+        return match self {
+            RecordKind.Chunk => "region",
+            RecordKind.Entities => "entities",
+            RecordKind.Poi => "poi",
+        }
+    }
+
+    // The kind's bit among a dimension's stores still held.
+    fn bit(self) -> u8 {
+        return match self {
+            RecordKind.Chunk => 1,
+            RecordKind.Entities => 2,
+            RecordKind.Poi => 4,
+        }
+    }
+}
+
+// Every kind's bit.
+const ALL_KINDS: u8 = 7
+
+// Why a call failed whose instance thread has ended.
+const GONE: str = "the store's thread is gone"
+
+/// Which world and dimension a store is: their names, saved with the world, never a runtime
+/// handle, so two worlds or two dimensions with the same coordinates never share a key.
+pub struct StoreId {
+    /// The world's name, its level's.
+    pub world: String
+    /// The dimension's ID, such as `minecraft:the_nether`.
+    pub dimension: String
+}
+
+impl StoreId {
+    /// The ID of a store known only by its folder, `folder`, a tool's or a test's.
+    pub fn of_folder(folder: own String) -> StoreId {
+        return StoreId { world: folder, dimension: String() }
+    }
+
+    /// A key no other world and dimension has.
+    pub fn key(self) -> String {
+        return "{self.world.len()}:{self.world}{self.dimension}"
+    }
+
+    // What a log line calls it.
+    fn name(self) -> String {
+        if self.dimension.is_empty() {
+            return self.world.copy()
+        }
+        return "{self.dimension} in {self.world}"
+    }
+}
+
+/// What an instance gives for a record it's asked to load.
+pub enum InstanceRead {
+    /// It was never stored.
+    Absent
+    /// Its NBT, as Anvil saves it, uncompressed.
+    Present(List<u8>)
+    /// What's stored doesn't read, and why: the record stays as stored.
+    Corrupt(String)
+}
+
+/// One world and dimension's store, kept by a provider, as `StoreService` runs it. Its calls run
+/// one at a time, off the tick. `open` starts it with its memory empty; `close` ends it, and
+/// nothing in its memory is kept.
+pub interface StorageInstance {
+    /// Opens the store of `id`: none, or why it can't be.
+    fn open(mut self, id: StoreId) -> String?
+    /// The record of `kind` at `pos`.
+    fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead
+    /// Whether it takes several saves in one call; one that doesn't is given one at a time.
+    fn batches(self) -> bool
+    /// Saves each record, its NBT uncompressed, no key twice: for each, none, or why it failed.
+    fn save(mut self, kind: RecordKind, records: List<(ChunkPos, List<u8>)>) -> List<String?>
+    /// Deletes the record of `kind` at `pos`: none, or why it failed.
+    fn delete(mut self, kind: RecordKind, pos: ChunkPos) -> String?
+    /// Which chunks of `region`, 32 × 32 of them, it has a record of `kind` for, a bit each by
+    /// `x + z * 32` in 16 words, as `RegionStorage.presence` gives them.
+    fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64>
+    /// The regions it has a record of `kind` in.
+    fn regions(mut self, kind: RecordKind) -> List<ChunkPos>
+    /// Makes every save so far durable: none, or why it couldn't.
+    fn flush(mut self) -> String?
+    /// Ends it.
+    fn close(mut self)
+}
+
+// The trait object erases Send. Only `StoreOwners.open_instance` makes one, from a type that's
+// Send, and only its service thread calls it.
+struct InstanceBox {
+    inner: dyn StorageInstance
+}
+
+unsafe impl Send for InstanceBox {}
+
+// A call to an instance, from a kind's store.
+enum Call {
+    Load(ChunkPos)
+    Save(List<(ChunkPos, List<u8>)>)
+    Delete(ChunkPos)
+    Presence(ChunkPos)
+    Regions
+    Flush
+    // The kind lets go of the instance for a hot restart, until it calls again.
+    Drain
+    // The kind is done with it.
+    Release
+}
+
+// What an instance answers.
+enum Answer {
+    Read(InstanceRead)
+    Saved(List<String?>)
+    Done(String?)
+    Bits(List<u64>)
+    Regions(List<ChunkPos>)
+}
+
+struct Request {
+    kind: RecordKind
+    call: Call
+    reply: Sender<Answer>
+}
+
+/// The thread a world and dimension's instance lives on.
+struct StoreService {
+    id: StoreId
+    instance: InstanceBox
+    asks: Receiver<Request>
+    released: Sender<Released>
+}
+
+impl Task for StoreService {
+    fn run(own self) {
+        thread_name("World store")
+        var asks = self.asks
+        var instance = self.instance
+        var released = self.released
+        var held: u8 = ALL_KINDS
+        var drained: u8 = 0
+        var open = false
+        var opened: String? = none
+        loop {
+            let req = asks.wait() else break
+            let kind = req.kind
+            var reply = req.reply
+            // A kind drained or released lets go of the instance; once none holds it, it's
+            // flushed and closed.
+            var letting_go = false
+            match req.call {
+                Call.Drain => {
+                    drained |= kind.bit()
+                    letting_go = true
+                },
+                Call.Release => {
+                    held &= ALL_KINDS ^ kind.bit()
+                    drained &= ALL_KINDS ^ kind.bit()
+                    letting_go = true
+                },
+                _ => {},
+            }
+            if letting_go {
+                var why: String? = none
+                if open and (drained | (ALL_KINDS ^ held)) == ALL_KINDS {
+                    why = instance.inner.flush()
+                    instance.inner.close()
+                    open = false
+                }
+                // Told before it's answered, so the kind's owner, once `close` returns, finds it
+                // released.
+                if (held & kind.bit()) == 0 {
+                    released.send(Released { key: self.id.key(), kind: kind })
+                }
+                reply.send(Answer.Done(why))
+                if held == 0 {
+                    break
+                }
+                continue
+            }
+            drained &= ALL_KINDS ^ kind.bit()
+            if not open {
+                opened = instance.inner.open(self.id.copy())
+                open = opened == none
+            }
+            if let why = opened {
+                reply.send(unopened(req.call, why.copy()))
+                continue
+            }
+            reply.send(match req.call {
+                Call.Load(pos) => Answer.Read(instance.inner.load(kind, pos)),
+                Call.Save(records) => {
+                    if instance.inner.batches() or records.len() <= 1 {
+                        Answer.Saved(instance.inner.save(kind, records))
+                    } else {
+                        var each = List<String?>()
+                        for r in records {
+                            let one = instance.inner.save(kind, [r.copy()])
+                            each.push(if one.is_empty() { some(String("no answer")) } else { one[0].copy() })
+                        }
+                        Answer.Saved(each)
+                    }
+                },
+                Call.Delete(pos) => Answer.Done(instance.inner.delete(kind, pos)),
+                Call.Presence(region) => Answer.Bits(instance.inner.presence(kind, region)),
+                Call.Regions => Answer.Regions(instance.inner.regions(kind)),
+                Call.Flush => Answer.Done(instance.inner.flush()),
+                Call.Drain | Call.Release => Answer.Done(none),
+            })
+        }
+    }
+}
+
+// What a call gets from an instance that wouldn't open, `why`.
+fn unopened(call: Call, why: own String) -> Answer {
+    return match call {
+        Call.Load(_) => Answer.Read(InstanceRead.Corrupt(why)),
+        Call.Save(records) => {
+            var each = List<String?>()
+            for _ in records {
+                each.push(some(why.copy()))
+            }
+            Answer.Saved(each)
+        },
+        Call.Presence(_) => Answer.Bits([0xFFFFFFFFFFFFFFFFu64; 16]),
+        Call.Regions => Answer.Regions(List<ChunkPos>()),
+        _ => Answer.Done(some(why)),
+    }
+}
+
+// A kind's way to its instance's thread.
+struct InstanceLink {
+    to: Sender<Request>
+    back: Receiver<Answer>
+}
+
+impl InstanceLink {
+    fn ask(mut self, kind: RecordKind, call: own Call) -> Answer? {
+        self.to.send(Request { kind: kind, call: call, reply: self.back.sender() })
+        return self.back.wait()
+    }
+}
+
+enum Backend {
+    Anvil(RegionStorage)
+    Instance(InstanceLink)
+}
+
+// Where a store is in its life.
+enum Life {
+    Open
+    Closed
+}
+
+/// A kind of record's store for one world and dimension, owned by the IO thread that reads and
+/// writes that kind.
+@handle
+pub struct RecordStore {
+    id: StoreId
+    kind: RecordKind
+    backend: Backend
+    life: Life = Life.Open
+    // Who's told when it's done with, where `StoreOwners` opened it.
+    released: Sender<Released>? = none
+}
+
+/// What a write of several records came to: each that failed, with why, in the order given.
+pub struct WriteFailures {
+    pub failed: List<(ChunkPos, String)> = List<(ChunkPos, String)>()
+}
+
+impl WriteFailures {
+    /// Whether every record was written.
+    pub fn all_written(self) -> bool {
+        return self.failed.is_empty()
+    }
+}
+
+impl RecordStore {
+    /// The Anvil store of `kind` in `folder`, its region folder, for `id`, owned by no
+    /// `StoreOwners`: a tool's or a test's. With `sync`, `sync-chunk-writes`, each write is on
+    /// the disk before it returns.
+    pub fn anvil(id: own StoreId, kind: RecordKind, folder: own String, sync: bool) -> RecordStore {
+        return RecordStore { id: id, kind: kind, backend: Backend.Anvil(RegionStorage.new(folder, sync)) }
+    }
+
+    /// Whether it's Anvil's.
+    pub fn is_anvil(self) -> bool {
+        return match self.backend {
+            Backend.Anvil(_) => true,
+            Backend.Instance(_) => false,
+        }
+    }
+
+    /// Whether it's closed, so it takes no more calls.
+    pub fn is_closed(self) -> bool {
+        return self.life == Life.Closed
+    }
+
+    /// The record at `pos` as `RegionStorage.read_chunk` gives it: an instance's NBT as Anvil
+    /// stores it uncompressed, and what doesn't read as a failed read.
+    pub fn read_chunk(mut self, pos: ChunkPos, lines: mut List<Entry>) -> ChunkRead {
+        if let why = self.after_close() {
+            lines.push(Entry.error(why.copy()))
+            return ChunkRead.Failed(ReadError { exception: String("IOException"), message: why })
+        }
+        let kind = self.kind
+        return match mut self.backend {
+            Backend.Anvil(storage) => storage.read_chunk(pos, mut lines),
+            Backend.Instance(link) => {
+                match link.ask(kind, Call.Load(pos)) {
+                    some(Answer.Read(InstanceRead.Absent)) => ChunkRead.Absent,
+                    some(Answer.Read(InstanceRead.Present(nbt))) => ChunkRead.Stored(stored_of(nbt)),
+                    some(Answer.Read(InstanceRead.Corrupt(why))) => ChunkRead.Failed(ReadError { exception: String("IOException"), message: why }),
+                    _ => ChunkRead.Failed(ReadError { exception: String("IOException"), message: String(GONE) }),
+                }
+            },
+        }
+    }
+
+    /// The record at `pos`'s NBT, a compound, as `RegionStorage.read` reads it.
+    pub fn read(mut self, pos: ChunkPos, lines: mut List<Entry>) -> Tag? ! ReadError {
+        if self.is_anvil() and self.after_close() == none {
+            if let Backend.Anvil(storage) = mut self.backend {
+                return try storage.read(pos, mut lines)
+            }
+        }
+        return match self.read_chunk(pos, mut lines) {
+            ChunkRead.Absent => none,
+            ChunkRead.Stored(stored) => try unpack_root(pos, stored, mut lines),
+            ChunkRead.Failed(e) => fail e,
+        }
+    }
+
+    /// Which chunks of `region` it has, as `RegionStorage.presence` gives them.
+    pub fn presence(mut self, region: ChunkPos, lines: mut List<Entry>) -> List<u64> {
+        if let why = self.after_close() {
+            lines.push(Entry.error(why))
+            return [0xFFFFFFFFFFFFFFFFu64; 16]
+        }
+        let kind = self.kind
+        return match mut self.backend {
+            Backend.Anvil(storage) => storage.presence(region, mut lines),
+            Backend.Instance(link) => {
+                match link.ask(kind, Call.Presence(region)) {
+                    some(Answer.Bits(bits)) => bits,
+                    _ => [0xFFFFFFFFFFFFFFFFu64; 16],
+                }
+            },
+        }
+    }
+
+    /// The regions it has records in, as `RegionStorage.regions` lists them.
+    pub fn regions(mut self) -> List<ChunkPos> {
+        if self.after_close() != none {
+            return List<ChunkPos>()
+        }
+        let kind = self.kind
+        return match mut self.backend {
+            Backend.Anvil(storage) => storage.regions(),
+            Backend.Instance(link) => {
+                match link.ask(kind, Call.Regions) {
+                    some(Answer.Regions(r)) => r,
+                    _ => List<ChunkPos>(),
+                }
+            },
+        }
+    }
+
+    /// Writes each of `records`, its position and its bytes from `encode_tag`, or none to delete
+    /// it, in order, with `now` their time, in seconds since 1970: those that failed, with why.
+    /// Anvil writes them as `RegionStorage.write` does, and where that fails, every record fails
+    /// with it, as before. A delete of anything but an entity chunk, and an empty save, are refused
+    /// and fail, and nothing is written of them.
+    pub fn write(mut self, records: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>) -> WriteFailures {
+        var out = WriteFailures()
+        if let why = self.after_close() {
+            lines.push(Entry.error(why.copy()))
+            for (pos, _) in records {
+                out.failed.push((pos, why.copy()))
+            }
+            return out
+        }
+        var any_refused = false
+        for (pos, bytes) in records {
+            if self.refusal(pos, bytes) != none {
+                any_refused = true
+            }
+        }
+        if not any_refused {
+            self.write_checked(records, now, mut lines, mut out)
+            return out
+        }
+        var kept = List<(ChunkPos, List<u8>?)>()
+        for (pos, bytes) in records {
+            if let why = self.refusal(pos, bytes) {
+                lines.push(Entry.error(why.copy()))
+                out.failed.push((pos, why))
+            } else {
+                kept.push((pos, bytes.copy()))
+            }
+        }
+        self.write_checked(kept, now, mut lines, mut out)
+        return out
+    }
+
+    /// Forces what's written to the disk, as `RegionStorage.sync_all` does, or has the instance
+    /// make its saves durable: none, or why it couldn't.
+    pub fn sync(mut self) -> String? {
+        if let why = self.after_close() {
+            return some(why)
+        }
+        let kind = self.kind
+        return match mut self.backend {
+            Backend.Anvil(storage) => {
+                match storage.sync_all() {
+                    ok => none,
+                    err(e) => some("{e}"),
+                }
+            },
+            Backend.Instance(link) => done_of(link.ask(kind, Call.Flush)),
+        }
+    }
+
+    /// Lets go of what's open, for a hot restart, whose new process has the store from here: Anvil
+    /// closes its files, each opened again as it's next used, and the instance, once each kind has
+    /// let go, flushes and closes, a new one opening at the next call. None, or why it failed.
+    pub fn drain(mut self) -> String? {
+        if self.after_close() != none {
+            return none
+        }
+        let kind = self.kind
+        return match mut self.backend {
+            Backend.Anvil(storage) => {
+                match storage.close() {
+                    ok => none,
+                    err(e) => some("{e}"),
+                }
+            },
+            Backend.Instance(link) => done_of(link.ask(kind, Call.Drain)),
+        }
+    }
+
+    /// Closes it for good: Anvil's files closed, and the instance flushed and closed once every
+    /// kind's let go of it. Nothing's read or written after. None, or why it failed.
+    pub fn close(mut self) -> String? {
+        if self.after_close() != none {
+            return none
+        }
+        self.life = Life.Closed
+        let kind = self.kind
+        let why: String? = match mut self.backend {
+            Backend.Anvil(storage) => {
+                match storage.close() {
+                    ok => none,
+                    err(e) => some("{e}"),
+                }
+            },
+            Backend.Instance(link) => done_of(link.ask(kind, Call.Release)),
+        }
+        self.release()
+        return why
+    }
+
+    /// Lets go of it wherever it ends, if it wasn't closed: the instance is closed once every
+    /// kind's let go of it, as `close` does, but Anvil's files are let go as they are, without
+    /// the padding and sync `close` gives them, as a `RegionStorage` dropped has them.
+    fn drop(mut self) {
+        if self.life == Life.Closed {
+            return
+        }
+        self.life = Life.Closed
+        let kind = self.kind
+        if let Backend.Instance(link) = mut self.backend {
+            _ = link.ask(kind, Call.Release)
+        }
+        self.release()
+    }
+
+    // Why a call now is refused: none while it's open.
+    fn after_close(self) -> String? {
+        return match self.life {
+            Life.Open => none,
+            Life.Closed => some("The {self.kind.folder()} store of {self.id.name()} was used after it was closed"),
+        }
+    }
+
+    // Why the record at `pos`, `bytes`, isn't to be written: none where it is.
+    fn refusal(self, pos: ChunkPos, bytes: List<u8>?) -> String? {
+        if let b = bytes {
+            if holds_nothing(b) {
+                return some(empty_save(self.kind, self.id.name(), pos))
+            }
+        } else if self.kind != RecordKind.Entities {
+            return some("Refused to delete the {self.kind.folder()} record [{pos.x}, {pos.z}] of {self.id.name()}: only an entity chunk is deleted")
+        }
+        return none
+    }
+
+    fn write_checked(mut self, records: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, out: mut WriteFailures) {
+        if records.is_empty() {
+            return
+        }
+        let kind = self.kind
+        let name = self.id.name()
+        match mut self.backend {
+            Backend.Anvil(storage) => {
+                match storage.write(records, now, mut lines) {
+                    ok => {},
+                    err(e) => {
+                        for (pos, _) in records {
+                            out.failed.push((pos, "{e}"))
+                        }
+                    },
+                }
+            },
+            Backend.Instance(link) => write_instance(mut link, kind, records, name, mut lines, mut out),
+        }
+    }
+
+    // Tells `StoreOwners`, once, that it's done with.
+    fn release(mut self) {
+        let key = self.id.key()
+        let kind = self.kind
+        if let to = mut self.released {
+            to.send(Released { key: key, kind: kind })
+        }
+        self.released = none
+    }
+}
+
+// Why a save of the `kind` record at `pos` of the store `name` is refused, as it holds nothing.
+fn empty_save(kind: RecordKind, name: String, pos: ChunkPos) -> String {
+    return "Refused an empty save of the {kind.folder()} record [{pos.x}, {pos.z}] of {name}"
+}
+
+// Whether a record's bytes, as `encode` lays them out, hold nothing to read: short of a length,
+// a compression's ID and a byte, or with a length that counts no byte past the ID. A region
+// file's reader, as vanilla's, takes a length of 0 as no chunk, "allocated, but stream is
+// missing", and one of 1 as a stream with nothing in it, which fails to read, so a record of
+// either written over a good one loses it. Nothing a save encodes comes to either: NBT is never
+// empty, nor is a compressed stream.
+fn holds_nothing(b: List<u8>) -> bool {
+    if b.len() < 6 {
+        return true
+    }
+    let declared = (u32(b[0]) << 24) | (u32(b[1]) << 16) | (u32(b[2]) << 8) | u32(b[3])
+    return declared <= 1
+}
+
+// Sends `records` to the instance in calls that hold no key twice, each delete a call of its own,
+// in their order; `name` is the store's, for a refusal's line. A record whose NBT unpacks to
+// nothing, a compressed stream of nothing, is refused as an empty save is.
+fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(ChunkPos, List<u8>?)>, name: String, lines: mut List<Entry>, out: mut WriteFailures) {
+    var batch = List<(ChunkPos, List<u8>)>()
+    var keys = Set<i64>()
+    for (pos, bytes) in records {
+        match bytes {
+            none => {
+                save_batch(mut link, kind, mut batch, mut keys, mut out)
+                if let why = done_of(link.ask(kind, Call.Delete(pos))) {
+                    out.failed.push((pos, why))
+                }
+            },
+            some(b) => {
+                let nbt = match unpack(pos, Stored { sectors: b.copy(), length: i64.wrap(b.len()), external: External.None }, mut lines) {
+                    ok(some(n)) => n,
+                    ok(none) => {
+                        out.failed.push((pos, String("its bytes aren't a chunk's")))
+                        continue
+                    },
+                    err(e) => {
+                        out.failed.push((pos, "{e.exception}: {e.message}"))
+                        continue
+                    },
+                }
+                if nbt.is_empty() {
+                    let why = empty_save(kind, name.copy(), pos)
+                    lines.push(Entry.error(why.copy()))
+                    out.failed.push((pos, why))
+                    continue
+                }
+                if keys.contains(pos.pack()) {
+                    save_batch(mut link, kind, mut batch, mut keys, mut out)
+                }
+                keys.insert(pos.pack())
+                batch.push((pos, nbt))
+            },
+        }
+    }
+    save_batch(mut link, kind, mut batch, mut keys, mut out)
+}
+
+fn save_batch(link: mut InstanceLink, kind: RecordKind, batch: mut List<(ChunkPos, List<u8>)>, keys: mut Set<i64>, out: mut WriteFailures) {
+    if batch.is_empty() {
+        return
+    }
+    // Moved out, not copied: a batch's NBT can be large.
+    var sent = List<(ChunkPos, List<u8>)>()
+    while let r = batch.pop() {
+        sent.push(r)
+    }
+    sent.reverse()
+    var positions = List<ChunkPos>()
+    for (pos, _) in sent {
+        positions.push(pos)
+    }
+    keys.clear()
+    match link.ask(kind, Call.Save(sent)) {
+        some(Answer.Saved(each)) => {
+            for i in 0..positions.len() {
+                let why: String? = if i < each.len() { each[i].copy() } else { some(String("no answer")) }
+                if let w = why {
+                    out.failed.push((positions[i], w))
+                }
+            }
+        },
+        _ => {
+            for pos in positions {
+                out.failed.push((pos, String(GONE)))
+            }
+        },
+    }
+}
+
+fn done_of(answer: own Answer?) -> String? {
+    return match answer {
+        some(Answer.Done(why)) => why,
+        _ => some(String(GONE)),
+    }
+}
+
+// An instance's NBT as a region file would hold it, uncompressed.
+fn stored_of(nbt: List<u8>) -> Stored {
+    let bytes = encode(nbt, Compression.Stored)
+    return Stored { sectors: bytes.copy(), length: i64.wrap(bytes.len()), external: External.None }
+}
+
+/// A kind's store done with, as each tells `StoreOwners`.
+pub struct Released {
+    key: String
+    kind: RecordKind
+}
+
+/// A world and dimension's stores, one of each kind, as `StoreOwners` opened them, until each is
+/// taken by the thread that's to own it. One not taken is closed when this is let go.
+pub struct DimensionStores {
+    chunk: RecordStore?
+    entities: RecordStore?
+    poi: RecordStore?
+}
+
+impl DimensionStores {
+    /// The store of `kind`, the first time it's asked for.
+    pub fn take(mut self, kind: RecordKind) -> RecordStore? {
+        return match kind {
+            RecordKind.Chunk => self.chunk.take(),
+            RecordKind.Entities => self.entities.take(),
+            RecordKind.Poi => self.poi.take(),
+        }
+    }
+
+    /// Drains each store no IO thread took, as a hot restart's seal and a stop have the threads
+    /// drain theirs, so an instance the dimension's kinds share is flushed and closed with the
+    /// rest rather than held open by a kind nothing uses: each that failed, with why.
+    pub fn drain_rest(mut self) -> List<(RecordKind, String)> {
+        var failed = List<(RecordKind, String)>()
+        drain_held(mut self.chunk, RecordKind.Chunk, mut failed)
+        drain_held(mut self.entities, RecordKind.Entities, mut failed)
+        drain_held(mut self.poi, RecordKind.Poi, mut failed)
+        return failed
+    }
+}
+
+fn drain_held(store: mut RecordStore?, kind: RecordKind, failed: mut List<(RecordKind, String)>) {
+    if let s = mut store {
+        if let why = s.drain() {
+            failed.push((kind, why))
+        }
+    }
+}
+
+/// Which worlds' and dimensions' stores are open, so each has one at a time: one opened again
+/// before each of its kinds' stores is closed is refused.
+pub struct StoreOwners {
+    // By `StoreId.key`, the kinds whose stores aren't closed yet.
+    open: Map<String, u8> = Map<String, u8>()
+    released: Receiver<Released>
+    to_released: Sender<Released>
+}
+
+impl StoreOwners {
+    pub fn new() -> StoreOwners {
+        let released = Receiver<Released>()
+        let to_released = released.sender()
+        return StoreOwners { released: released, to_released: to_released }
+    }
+
+    /// Whether `id`'s stores are open, any of its kinds' not closed yet.
+    pub fn is_open(mut self, id: StoreId) -> bool {
+        self.settle()
+        return self.open.contains(id.key())
+    }
+
+    /// Opens `id`'s Anvil stores, in its dimension's folder `folder`, or says why it can't. With
+    /// `sync`, `sync-chunk-writes`, each write is on the disk before it returns.
+    pub fn open_anvil(mut self, id: StoreId, folder: String, sync: bool) -> DimensionStores ! String {
+        try self.claim(id)
+        var stores = DimensionStores { chunk: none, entities: none, poi: none }
+        for kind in kinds() {
+            var store = RecordStore.anvil(id.copy(), kind, join(folder.copy(), String(kind.folder())), sync)
+            store.released = some(self.to_released.copy())
+            stores.put(kind, store)
+        }
+        return stores
+    }
+
+    /// Opens `id`'s stores kept by `instance`, on a thread of its own, or says why it can't. The
+    /// instance opens with the first call made of it.
+    pub fn open_instance<T: StorageInstance + Send>(mut self, id: StoreId, instance: own T) -> DimensionStores ! String {
+        try self.claim(id)
+        let asks = Receiver<Request>()
+        let to = asks.sender()
+        _ = unsafe { Thread.spawn(StoreService { id: id.copy(), instance: InstanceBox { inner: instance }, asks: asks, released: self.to_released.copy() }) }
+        var stores = DimensionStores { chunk: none, entities: none, poi: none }
+        for kind in kinds() {
+            // The service tells of each kind's release itself, after it's let go of the instance.
+            stores.put(kind, RecordStore { id: id.copy(), kind: kind, backend: Backend.Instance(InstanceLink { to: to.copy(), back: Receiver<Answer>() }) })
+        }
+        return stores
+    }
+
+    // Takes `id` as open, unless it is.
+    fn claim(mut self, id: StoreId) ! String {
+        self.settle()
+        let key = id.key()
+        if self.open.contains(key) {
+            fail "the {id.dimension} store of {id.world} is already open"
+        }
+        self.open.insert(key, ALL_KINDS)
+    }
+
+    // Takes in each kind's store closed since it was last asked.
+    fn settle(mut self) {
+        while let r = self.released.next() {
+            if not self.open.contains(r.key) {
+                continue
+            }
+            let left = self.open[r.key] & (ALL_KINDS ^ r.kind.bit())
+            if left == 0 {
+                _ = self.open.remove(r.key)
+            } else {
+                self.open.insert(r.key.copy(), left)
+            }
+        }
+    }
+}
+
+impl DimensionStores {
+    fn put(mut self, kind: RecordKind, store: own RecordStore) {
+        match kind {
+            RecordKind.Chunk => self.chunk = some(store),
+            RecordKind.Entities => self.entities = some(store),
+            RecordKind.Poi => self.poi = some(store),
+        }
+    }
+}

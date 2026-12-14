@@ -123,6 +123,8 @@ Para detener el servidor, escribe `stop` en su consola o pulsa Ctrl+C. SIGTERM, 
 
 ## Docker {#docker}
 
+Calcite tiene su propia imagen, `ghcr.io/ellipog/calcite`, y eggs para Pterodactyl y Pelican: consulta [Docker y paneles de alojamiento](docker.md). Para construir tu propia imagen sobre otra base:
+
 Una imagen mínima necesita añadir libcurl y los certificados CA. Este `Dockerfile` ejecuta la nightly con sus archivos en `/data`, eligiendo `calcite-linux-x64.tar.gz` o `calcite-linux-arm64.tar.gz` según `TARGETARCH` de Docker, de modo que el mismo archivo sirve para compilar en x86-64 y ARM64:
 
 ```dockerfile
@@ -151,3 +153,4 @@ El primer inicio se detiene en el EULA, como en cualquier sistema: pon `eula=tru
 - [Configuración](configuration.md): qué puedes ajustar y cómo.
 - [Pregenerar chunks](../pregen.md): genera los chunks de un mundo antes de que alguien camine por ahí.
 - [Detrás de un proxy](proxies.md): ejecútalo detrás de Velocity.
+- [Docker y paneles de alojamiento](docker.md): la imagen, Docker Compose, Pterodactyl y Pelican.

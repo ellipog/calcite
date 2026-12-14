@@ -49,11 +49,14 @@ import server.play.{World}
 import server.properties.{ServerProperties}
 import server.status.{ServerStatus}
 import std.fs.{is_dir, make_dir_all, remove_dir_all}
-import std.net.{Conn, Event, Net}
+import std.net.{Conn, Net}
+import std.time.{Instant}
 import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
 import storage.poi.{PoiChunk, PoiFormat}
 import storage.regions.{RegionStorage}
 import storage.world_gen.{WorldGenSettings}
+import test.support.loopback
+import test.support.loopback.{Peer}
 import world.advancements.{Advancements}
 import world.digging.{STAB}
 import world.pos.{BlockPos, ChunkPos}
@@ -141,9 +144,13 @@ struct TestClient {
     conn: Conn
     codec: Codec
     state: State
+    name: String = String()
+    server_conn: Conn? = none
+    closed: bool = false
     finished: bool = false
     entity_id: i32 = -1
     pending_tp: bool = false
+    accepted_tp: i32? = none
     teleport_id: i32 = 0
     at: (f64, f64, f64) = (0.5, -60.0, 0.5)
     seen_packets: List<String> = List<String>()
@@ -152,19 +159,55 @@ struct TestClient {
     motions: List<i32> = List<i32>()
     combat_enters: i32 = 0
     combat_ends: i32 = 0
+    sent_bytes: u64 = 0
 }
 
 impl TestClient {
     fn send(mut self, net: Net, payload: own List<u8>) {
-        net.write(self.conn, self.codec.encode(payload)!)
+        let wire = self.codec.encode(payload)!
+        self.sent_bytes += u64(wire.len())
+        net.write(self.conn, wire)
     }
 
-    fn drain(mut self, net: Net) {
+    fn clear_logs(mut self) {
+        self.seen_packets.clear()
+        self.added_entities.clear()
+        self.swings.clear()
+        self.motions.clear()
+        self.combat_enters = 0
+        self.combat_ends = 0
+    }
+}
+
+impl Peer for TestClient {
+    fn ends(self) -> (Conn, Conn?) {
+        return (self.conn, self.server_conn)
+    }
+
+    fn bytes_sent(self) -> u64 {
+        return self.sent_bytes
+    }
+
+    fn is_closed(self) -> bool {
+        return self.closed
+    }
+
+    fn disconnected(mut self) {
+        self.closed = true
+    }
+
+    fn server_closed(mut self) {
+        self.server_conn = none
+    }
+
+    fn receive(mut self, net: Net) -> bool {
+        _ = self.codec.read_from(net, self.conn)
         let names = packet_names(State.Play, Bound.Clientbound)
-        loop {
-            let frame = match self.codec.next() {
-                ok(some(b)) => b,
-                _ => return,
+        var fenced = false
+        while let frame = self.codec.next()! {
+            if loopback.fence(frame) {
+                fenced = true
+                continue
             }
             var r = Reader.new(frame)
             let id = r.varint()!
@@ -226,15 +269,7 @@ impl TestClient {
                 _ => {},
             }
         }
-    }
-
-    fn clear_logs(mut self) {
-        self.seen_packets.clear()
-        self.added_entities.clear()
-        self.swings.clear()
-        self.motions.clear()
-        self.combat_enters = 0
-        self.combat_ends = 0
+        return fenced
     }
 }
 
@@ -293,39 +328,7 @@ impl Harness {
     }
 
     fn settle(mut self) {
-        var quiet = 0
-        loop {
-            let busy = self.server.chunks_away() > 0 or self.server.sends_away() > 0
-            var events = List<Event>()
-            let wait_ms = if busy { 2i64 } else if quiet == 0 { 0i64 } else { 1i64 }
-            self.net.poll(wait_ms, mut events)
-            if events.is_empty() {
-                quiet += 1
-                if (not busy and quiet >= 2) or quiet >= 2000 {
-                    break
-                }
-            } else {
-                quiet = 0
-            }
-            for e in events {
-                if self.server.handle(e, self.now) {
-                    continue
-                }
-                match e {
-                    Event.Received(conn) => {
-                        for i in 0..self.clients.len() {
-                            if self.clients[i].conn == conn {
-                                _ = self.clients[i].codec.read_from(self.net, conn)
-                            }
-                        }
-                    },
-                    _ => {},
-                }
-            }
-        }
-        for i in 0..self.clients.len() {
-            self.clients[i].drain(self.net)
-        }
+        loopback.settle(self.net, mut self.server, self.now, mut self.clients)
     }
 
     fn tick(mut self) {
@@ -335,63 +338,56 @@ impl Harness {
     }
 
     fn send(mut self, idx: usize, payload: own List<u8>) {
+        assert(not self.clients[idx].closed, "connection closed before send")
+        if let peer = self.clients[idx].server_conn {
+            if let got = self.server.conn_received(peer) {
+                if got > self.clients[idx].sent_bytes {
+                    self.clients[idx].sent_bytes = got
+                }
+            }
+        }
         self.clients[idx].send(self.net, payload)
-        var first = List<Event>()
-        self.net.poll(0i64, mut first)
-        if first.is_empty() {
-            self.net.poll(1i64, mut first)
-        }
-        for e in first {
-            if self.server.handle(e, self.now) {
-                continue
-            }
-            match e {
-                Event.Received(conn) => {
-                    for i in 0..self.clients.len() {
-                        if self.clients[i].conn == conn {
-                            _ = self.clients[i].codec.read_from(self.net, conn)
-                        }
-                    }
-                },
-                _ => {},
-            }
-        }
-        self.settle()
+        loopback.settle(self.net, mut self.server, self.now, mut self.clients)
     }
 
     fn ack_tp(mut self, idx: usize) {
+        if let want = self.server.player_awaiting_teleport(self.clients[idx].name) {
+            if self.clients[idx].accepted_tp != some(want) {
+                assert(self.clients[idx].pending_tp and self.clients[idx].teleport_id == want, "missing teleport {want} at the receive fence")
+            }
+        }
         if self.clients[idx].pending_tp {
             self.clients[idx].pending_tp = false
             let (tx, ty, tz) = self.clients[idx].at
             let tid = self.clients[idx].teleport_id
+            self.clients[idx].accepted_tp = some(tid)
             self.send(idx, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+        }
+    }
+
+    fn until_finished(mut self, idx: usize) {
+        let start = unsafe { Instant.now() }
+        while not self.clients[idx].finished {
+            assert(not self.clients[idx].closed and unsafe { Instant.now() }.secs_since(start) < 30.0, "login/configuration failed for {self.clients[idx].name}")
+            self.tick()
         }
     }
 
     fn join(mut self, name: String) -> usize {
         let idx = self.clients.len()
         let conn = self.net.connect("127.0.0.1", self.port)!
-        self.clients.push(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
-        self.settle()
+        self.clients.push(TestClient { conn: conn, codec: Codec.new(), state: State.Login, name: name.copy() })
+        let peer = loopback.accept(self.net, mut self.server, self.now, mut self.clients)
+        self.clients[idx].server_conn = some(peer)
         self.send(idx, make_packet(ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
         self.send(idx, make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
-        for _ in 0..100 {
-            self.tick()
-            if self.clients[idx].finished {
-                break
-            }
-        }
+        self.until_finished(idx)
         self.send(idx, make_packet(ServerboundLoginAcknowledged {}, State.Login))
         self.clients[idx].state = State.Configuration
         self.clients[idx].finished = false
         self.send(idx, make_packet(ServerboundClientInformation { information: client_info() }, State.Configuration))
         self.send(idx, make_packet(ServerboundSelectKnownPacks { packs: [core_pack()] }, State.Configuration))
-        for _ in 0..100 {
-            self.tick()
-            if self.clients[idx].finished {
-                break
-            }
-        }
+        self.until_finished(idx)
         self.clients[idx].state = State.Play
         self.send(idx, make_packet(ServerboundFinishConfiguration {}, State.Configuration))
         self.tick()
@@ -415,14 +411,10 @@ impl Harness {
 
     fn stop(mut self) {
         self.server.halt()
-        var waits = 0
-        while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
-            var events = List<Event>()
-            self.net.poll(2i64, mut events)
-            for e in events {
-                _ = self.server.handle(e, self.now)
-            }
-            waits += 1
+        let start = unsafe { Instant.now() }
+        while self.server.saves_away() > 0 or self.server.closing() > 0 {
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "CAL-1433 shutdown timed out")
+            _ = loopback.step(self.net, mut self.server, self.now, mut self.clients, 50)
         }
         self.settle()
     }
@@ -671,6 +663,8 @@ fn run_all(v: Vanilla) {
         h.send(alice, make_packet(ServerboundPlayerAction { action: STAB, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
         h.tick()
         let hp_after = h.console(String("data get entity Alice Health"))
+        // The tick's receive fence follows all its motion packets, including any duplicate.
+        assert(not h.clients[alice].closed, "Alice disconnected before the motion check")
         var self_motions = 0
         for eid in h.clients[alice].motions {
             if eid == alice_id {

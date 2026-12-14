@@ -77,7 +77,8 @@ import plugin.notices.{entries, ops_chat}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
-import server.i18n.{log_restart_plugin_state}
+import server.i18n.{log_restart_plugin_state, log_threads}
+import server.threads.{here as thread_plan}
 import server.updater.{StagedUpdate, UpdateEvent, UpdateMsg, Updater, matches_running_build, rollback_binary}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader}
@@ -127,6 +128,7 @@ import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
 import storage.rescue.{JournalSetup, recover_in, rescue_folder}
 import storage.saved.{SavedFiles, dimension_folder, parse_failed}
+import storage.store.{DimensionStores, StoreId, StoreOwners}
 import storage.symlinks.{AllowList, read_allow_list}
 import storage.world.{WorldFolder, exception as fs_exception, file_date, join, level_path}
 import storage.upgrade.{UpgradeDimension, force_upgrade}
@@ -163,6 +165,7 @@ struct AdvancementsMaker {
 
 impl Task for AdvancementsMaker {
     fn run(own self) {
+        thread_name("Advancements")
         var out = self.out
         if self.unchecked {
             out.send((Shared(Advancements.of_unchecked(self.registries.value)), List<Entry>()))
@@ -181,6 +184,7 @@ struct RecipesMaker {
 
 impl Task for RecipesMaker {
     fn run(own self) {
+        thread_name("Recipes")
         var out = self.out
         var logs = List<Entry>()
         let recs = Shared(Recipes.of(self.registries.value, Streams.new(), mut logs))
@@ -199,6 +203,7 @@ struct Recorder {
 
 impl Task for Recorder {
     fn run(own self) {
+        thread_name("Recorder")
         let path = self.path
         var pieces = self.pieces
         var out = self.out
@@ -2270,6 +2275,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     world.settings.chunk_send_batches = config.chunk_send_batches
     world.settings.player_chunk_loads = config.player_chunk_loads
     world.settings.chunk_workers = config.chunk_workers
+    // What the pools come to here, as a container's CPU limit leaves them (CAL-1746).
+    let pools = thread_plan(config.chunk_workers)
+    out.write("ServerMain", Level.Info, log_threads(Locale.En, pools.cpus, pools.generators, pools.readers(), pools.codec, pools.pool), Look.Words(log_threads(server_locale, pools.cpus, pools.generators, pools.readers(), pools.codec, pools.pool)))
     world.settings.rig_gate = config.rig_gate
     world.settings.rig_unpaced = config.rig_unpaced
     world.settings.stage_times = flag(arguments, "--stage-times")
@@ -2478,11 +2486,17 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var entity_folders = List<String>()
     // And its points of interest from its `poi` folder's (CAL-160).
     var poi_folders = List<String>()
+    // Each through its store, one of each kind for each world and dimension, Anvil's in its
+    // folder (CAL-1716).
+    var store_owners = StoreOwners.new()
+    var stores = List<DimensionStores>()
     if let f = folder {
         for d in world.dims {
             regions.push(join(f.dimension(d.id), String("region")))
             entity_folders.push(join(f.dimension(d.id), String("entities")))
             poi_folders.push(join(f.dimension(d.id), String("poi")))
+            let id = StoreId { world: level_name.copy(), dimension: d.id.to_string() }
+            stores.push(try store_owners.open_anvil(id, f.dimension(d.id), world.settings.sync_chunk_writes))
         }
     }
     // The card names the world's preset as the create-world screen does, such as `Default` or
@@ -2614,6 +2628,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     if let f = folder {
         network.open_saving(PlayerFiles.open(f), f.path.copy())
     }
+    network.use_stores(stores)
     network.open_world(regions)
     network.open_entities(entity_folders)
     network.open_pois(poi_folders)

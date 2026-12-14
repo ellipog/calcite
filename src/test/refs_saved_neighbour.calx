@@ -1,0 +1,114 @@
+/// Checks replay parity for direct vs speculative neighbour decoration after an in-flight
+/// stage-1 structure-reference save (split from `refs_saved_staged`, CAL-1739).
+module test.refs_saved_neighbour
+
+import pack.data.{Data}
+import server.link.{Input, Link}
+import std.net.{Net}
+import storage.chunk.{ChunkRest}
+import storage.regions.{ChunkRead}
+import test.support.refs_saved.{Vanilla, chunk_job, load_overworld, references_text, same_output}
+import world.chunk.{Chunk}
+import world.pos.{ChunkPos}
+import worldgen.generator.{GenSetup, TerrainHook, Worker, decorated_chunk}
+import worldgen.scheduler.{Generator, Saved, scheduler_for}
+import worldgen.terrain_tape.{PendingTerrain, ReplayTerrain, TerrainTape}
+
+// Both runs ask for the same full chunk. Only one asks directly for its neighbour
+// before that neighbour's decoration returns, after the stage-1 read in both runs.
+fn neighbour(zip: Data, setup: GenSetup, direct: bool) -> String {
+    let pos = ChunkPos { x: 3, z: -2 }
+    var records = Receiver<(i32, i32, List<u8>)>()
+    var live = setup.copy()
+    live.terrain_hook = some(TerrainHook.new(Vanilla { records: Shared(records.share()) }))
+    var w = Worker.new(zip.copy(), live)!
+    var s = scheduler_for(zip.copy(), setup.copy())!
+    s.by_asking = true
+    s.want(4, -2)
+    var pending = PendingTerrain {}
+    var log = Link.record(Net.new()!)
+    var saved = false
+    var snapshot: (Chunk, ChunkRest)? = none
+    var full: (Chunk, ChunkRest)? = none
+    while full == none {
+        if let (x, z) = s.next_peek() {
+            s.peeked_with(x, z, Saved.Nothing, none)
+            continue
+        }
+        let job = s.next() else panic("neighbour generation stalled")
+        if chunk_job(job) == some((1u8, pos.x, pos.z)) {
+            let stage = s.refs_saved_staged(pos.x, pos.z)
+            assert(stage == 1 and not saved, "expected one in-flight save")
+            saved = true
+            log.refs_saved(0, pos, stage)
+            if direct { s.want_decorated(pos.x, pos.z, true) }
+        }
+        s.take(w.run(job))
+        while let (x, z, bytes) = records.next() {
+            pending.made(x, z, bytes)
+        }
+        for (dx, dz, kept) in s.decorations {
+            var used = pending.decorating(dx, dz)
+            while let (x, z, bytes) = used.pop() {
+                log.terrain(0, ChunkPos { x: x, z: z }, bytes)
+            }
+            log.chunk_decorated(0, ChunkPos { x: dx, z: dz }, kept)
+        }
+        s.decorations.clear()
+        while let (x, z, chunk, rest) = s.take_finished() {
+            log.chunk_read(0, ChunkPos { x: x, z: z }, [], ChunkRead.Absent)
+            if x == 4 and z == -2 {
+                assert(saved and s.is_decorated(pos.x, pos.z), "missing neighbour decoration")
+                if not direct { s.want_decorated(pos.x, pos.z, true) }
+                snapshot = some(decorated_chunk(setup.table, s.take_snapshot()!))
+                log.chunk_init(0, pos)
+                s.want(pos.x, pos.z)
+            } else {
+                assert(x == pos.x and z == pos.z, "unexpected finished chunk")
+                full = some((chunk, rest))
+            }
+        }
+    }
+    let tape = TerrainTape.new()
+    var back = setup.copy()
+    back.terrain_hook = some(TerrainHook.new(ReplayTerrain.new(tape.copy())))
+    var eager = Generator.new(zip.copy(), back)!
+    var replay = Link.replay(log.take_log())!
+    var saw_snapshot = false
+    var saw_full = false
+    while let input = replay.next_input() {
+        match input {
+            Input.RefsSaved(0, p, stage) => eager.refs_saved_at(p.x, p.z, stage),
+            Input.Terrain(0, p, bytes) => assert(tape.take_in(p.x, p.z, bytes, setup.table, 24, []) == none, "bad terrain"),
+            Input.Decorated(0, p, kept) => {
+                let expected = if p == pos { some(direct) } else { none }
+                assert(kept == expected, "incorrect retention at {p.x}, {p.z}")
+                eager.replay_decoration(p.x, p.z, kept)!
+            },
+            Input.InitRead(0, p) => {
+                let got = decorated_chunk(setup.table, eager.decorated(p.x, p.z)!)
+                same_output(got, snapshot!, "neighbour snapshot")
+                saw_snapshot = true
+            },
+            Input.Chunk(0, p, _, _) => {
+                let got = eager.full(p.x, p.z)!
+                if p == pos {
+                    same_output(got, full!, "neighbour finish")
+                    saw_full = true
+                }
+            },
+            _ => panic("unexpected input"),
+        }
+    }
+    assert(saw_snapshot and saw_full and replay.report().stopped == none, "incomplete replay")
+    assert(tape.len() == 0 and tape.problem() == none, "terrain consumed out of order")
+    return references_text(full!.1)
+}
+
+pub fn main() {
+    let env = load_overworld()
+    let direct = neighbour(env.zip, env.setup, true)
+    let speculative = neighbour(env.zip, env.setup, false)
+    assert(direct != speculative, "the stage-1 save did not change the speculative references")
+    println("ok")
+}

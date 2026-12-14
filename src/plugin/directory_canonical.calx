@@ -1,0 +1,213 @@
+/// RFC 8785 (JCS) canonical JSON for the plugin directory's signed documents (CAL-1574).
+///
+/// Only the values directory documents hold are written: `null`, bools, strings, arrays,
+/// objects and integers of magnitude up to 2^53 - 1. Any other number fails, so a signer and a
+/// verifier can never disagree on how one is written. Remove this once `std.json` writes JCS
+/// itself (CLX-661).
+///
+/// RFC 8785 also needs I-JSON, whose objects never name a member twice. `std.json` keeps the
+/// last of repeated members, so `parse_strict` refuses them before parsing, until `std.json` can
+/// (CLX-328).
+module plugin.directory_canonical
+
+import java.text.{compare_to}
+import std.json
+import std.json.{Json}
+
+/// The largest integer every JSON reader holds exactly, ECMAScript's `Number.MAX_SAFE_INTEGER`.
+pub const SAFE_INTEGER: i64 = 9007199254740991
+
+/// How deep arrays and objects in a directory document may nest. The deepest, an entry in the
+/// index, needs 7.
+pub const DEPTH_MAX: usize = 32
+
+/// `value` in its RFC 8785 form, or what in it has no such form here.
+pub fn canonical(value: Json) -> String ! String {
+    var out: List<u8> = []
+    try write(value, mut out)
+    let text = String.from_utf8(out) else fail "its RFC 8785 form isn't UTF-8"
+    return text
+}
+
+/// The JSON value in `text`, once no object in it names a member twice, by the decoded name,
+/// and nothing nests more than `DEPTH_MAX` deep.
+pub fn parse_strict(text: String) -> Json ! String {
+    try distinct_members(text)
+    return match json.parse(text) {
+        ok(v) => v,
+        err(e) => fail "it isn't JSON: {e}",
+    }
+}
+
+// An array, or an object with the names of its members so far.
+struct Frame {
+    object: bool
+    names: Set<String>
+    // Whether the next string is a member name.
+    name_next: bool
+}
+
+// Walks `text` with a stack, not recursion. Text that isn't JSON may pass, and `json.parse` then
+// refuses it; on JSON this sees exactly the members `json.parse` reads.
+fn distinct_members(text: String) ! String {
+    var frames: List<Frame> = []
+    var at: usize = 0
+    while at < text.len() {
+        let b = text.byte_at(at)
+        if b == 34 {
+            let start = at
+            var escaped = false
+            at += 1
+            while at < text.len() and text.byte_at(at) != 34 {
+                if text.byte_at(at) == 92 {
+                    escaped = true
+                    at += 1
+                }
+                at += 1
+            }
+            if at >= text.len() {
+                fail "it isn't JSON: a string doesn't end"
+            }
+            at += 1
+            let top = frames.len()
+            if top > 0 and frames[top - 1].object and frames[top - 1].name_next {
+                let name = if escaped { try member_name(text[start..at].copy()) } else { text[start + 1..at - 1].copy() }
+                if frames[top - 1].names.contains(name.copy()) {
+                    fail "an object names a member twice: {quoted(name)}"
+                }
+                frames[top - 1].names.insert(name)
+                frames[top - 1].name_next = false
+            }
+            continue
+        }
+        if b == 123 or b == 91 {
+            if frames.len() >= DEPTH_MAX {
+                fail "it nests more than {DEPTH_MAX} deep"
+            }
+            frames.push(Frame { object: b == 123, names: Set<String>(), name_next: b == 123 })
+        } else if b == 125 or b == 93 {
+            if frames.is_empty() {
+                fail "it isn't JSON: it closes more than it opens"
+            }
+            _ = frames.pop()
+        } else if b == 44 {
+            let top = frames.len()
+            if top > 0 and frames[top - 1].object {
+                frames[top - 1].name_next = true
+            }
+        }
+        at += 1
+    }
+}
+
+// A member name with escapes, from its quotes, decoded as `json.parse` decodes it.
+fn member_name(text: String) -> String ! String {
+    let value = match json.parse(text) {
+        ok(v) => v,
+        err(e) => fail "it isn't JSON: {e}",
+    }
+    let name = value.as_str() else fail "it isn't JSON: a member name isn't a string"
+    return name
+}
+
+// A name as RFC 8785 writes it, so control characters show as escapes.
+fn quoted(name: String) -> String {
+    var out: List<u8> = []
+    string(name, mut out)
+    return String.from_utf8(out) ?? String("a name that isn't UTF-8")
+}
+
+fn write(value: Json, out: mut List<u8>) ! String {
+    match value {
+        Json.Null => put(String("null"), mut out),
+        Json.Bool(b) => put(String(if b { "true" } else { "false" }), mut out),
+        Json.Int(n) => {
+            if n > SAFE_INTEGER or n < -SAFE_INTEGER {
+                fail "{n} is past 2^53 - 1"
+            }
+            put("{n}", mut out)
+        },
+        Json.UInt(n) => fail "{n} is past 2^53 - 1",
+        Json.Big(digits) => fail "{digits} is past 2^53 - 1",
+        Json.Float(f) => {
+            // ECMAScript writes an integral double as the integer, and -0 as 0.
+            if f != f.floor() or f > 9007199254740991.0 or f < -9007199254740991.0 {
+                fail "{f} isn't an integer up to 2^53 - 1"
+            }
+            put("{i64.saturate(f)}", mut out)
+        },
+        Json.Str(s) => string(s, mut out),
+        Json.Array(items) => {
+            out.push(0x5B)
+            var first = true
+            for item in items {
+                if not first {
+                    out.push(0x2C)
+                }
+                first = false
+                try write(item, mut out)
+            }
+            out.push(0x5D)
+        },
+        Json.Object(members) => {
+            // RFC 8785 3.2.3: names in the order of their UTF-16 code units, as Java's
+            // `String.compareTo` orders them.
+            var names: List<String> = []
+            for (name, _) in members {
+                names.push(name.copy())
+            }
+            names.sort_by(|a, b| compare_to(a.copy(), b.copy()))
+            out.push(0x7B)
+            var first = true
+            for name in names {
+                if not first {
+                    out.push(0x2C)
+                }
+                first = false
+                string(name.copy(), mut out)
+                out.push(0x3A)
+                try write(members[name], mut out)
+            }
+            out.push(0x7D)
+        },
+    }
+}
+
+fn put(s: String, out: mut List<u8>) {
+    for b in s.to_bytes() {
+        out.push(b)
+    }
+}
+
+// RFC 8785 3.2.2.2: `"` and `\` escaped, the controls below U+0020 as \b, \t, \n, \f, \r or a
+// lowercase \u00xx, and everything else as its own UTF-8.
+fn string(s: String, out: mut List<u8>) {
+    out.push(0x22)
+    for b in s.to_bytes() {
+        if b == 0x22 or b == 0x5C {
+            out.push(0x5C)
+            out.push(b)
+        } else if b == 0x08 {
+            put(String("\\b"), mut out)
+        } else if b == 0x09 {
+            put(String("\\t"), mut out)
+        } else if b == 0x0A {
+            put(String("\\n"), mut out)
+        } else if b == 0x0C {
+            put(String("\\f"), mut out)
+        } else if b == 0x0D {
+            put(String("\\r"), mut out)
+        } else if b < 0x20 {
+            put(String("\\u00"), mut out)
+            out.push(digit(u32(b) >> 4))
+            out.push(digit(u32(b) & 0x0F))
+        } else {
+            out.push(b)
+        }
+    }
+    out.push(0x22)
+}
+
+fn digit(n: u32) -> u8 {
+    return u8.wrap(if n < 10 { 0x30 + n } else { 0x57 + n })
+}
