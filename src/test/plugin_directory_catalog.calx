@@ -6,16 +6,17 @@ module test.plugin_directory_catalog
 
 import directory.key_lists.{signed_list}
 import directory.online_key.{OnlineKey}
+import plugin.directory_canonical.{parse_strict}
 import plugin.directory_handover.{Owner}
 import plugin.directory_index.{Directory, Seen, verify_text}
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_sign.{INDEX_LIFETIME_MAX}
-import plugin.directory_store.{CiSource, DirectoryStore, ReleasePin, Staged, StoreError}
+import plugin.directory_store.{CiSource, DirectoryStore, INDEX_ISSUED_AHEAD_MAX, ReleasePin, Staged, StoreError}
 import server.i18n.{Locale}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir}
 import std.json.{Json}
 import std.sqlite.{Database, Value}
-import test.support.directory_uploads.{DIRECTORY, NOW, ROOT_ID, account, admin, ci_run, inspected, key, key_list, loaded, native_upload, online, port_upload, refusal, root, stage_from, staged, upload}
+import test.support.directory_uploads.{DIRECTORY, NOW, ROOT_ID, account, admin, ci_run, inspected, key, key_list, loaded, native_upload, online, port_upload, refusal, root, stage_from, staged, unlisted, upload}
 
 // How long the online keys in these tests sign for.
 const MONTH: i64 = 2592000
@@ -174,6 +175,8 @@ fn signing() {
     let listed = store.listings(none, 10)!
     check(listed.len() == 2 and listed[0].owner == bob() and listed[1].owner == alice(), "one listing per ID, by ID")
     check(listed[1].order == 2 and version_of(listed[1].entry) == some(String("1.1.0")), "each ID's newest release")
+    check(listed[1].id == "sample" and listed[1].release == "1.1.0" and listed[1].published == NOW + 1, "its ID, release version and publish time")
+    check(listed[0].id == "another" and listed[0].release == "2.0.0" and listed[0].published == NOW + 2, "the other's")
     check(store.listings(some(String("another")), 10)!.len() == 1, "listings after an ID")
     let history = store.listing("sample")!
     check(history.len() == 2 and history[0].order == 2 and history[1].order == 1, "an ID's releases, newest first")
@@ -258,6 +261,77 @@ fn signing_times() {
     remove_dir_all(dir)!
 }
 
+// The store signs no entry whose members break entry-v1's rules, which clients check, even when
+// its draft matches the staged bytes (CAL-2025).
+fn entry_members_checked() {
+    let dir = temp_dir()!
+    let signer = unlisted(7, "online-1")
+    let store = DirectoryStore.open("{dir}/store")!
+    let spaced = staged(store, upload("sample", "1.0.0", "spaced"), alice())
+    let paid = staged(store, upload("sample", "1.1.0", "paid"), alice())
+    check(approve(store, spaced) and approve(store, paid), "approve")
+    store.close()!
+    let catalog = Database.open("{dir}/store/catalog.sqlite")!
+    let api = catalog.execute(##"UPDATE reviews SET draft=replace(draft,'"api_version":"1.0"','"api_version":" 1.0"') WHERE sha256=? AND instr(draft,'"api_version":"1.0"')>0"##,
+        [Value.Text(spaced.sha256.copy())])!
+    let free = catalog.execute(##"UPDATE reviews SET draft=replace(draft,'"free":true','"free":false') WHERE sha256=? AND instr(draft,'"free":true')>0"##,
+        [Value.Text(paid.sha256.copy())])!
+    catalog.close()!
+    check(api == 1 and free == 1, "the drafts edited")
+    let reopened = DirectoryStore.open("{dir}/store")!
+    match reopened.publish(spaced.sha256, signer, NOW) {
+        err(StoreError.InvalidRecord) => {},
+        _ => panic("published an entry whose API version clients refuse"),
+    }
+    match reopened.publish(paid.sha256, signer, NOW) {
+        err(StoreError.InvalidRecord) => {},
+        _ => panic("published an entry that isn't free"),
+    }
+    check(reopened.listings(none, 10)!.is_empty(), "nothing published")
+    reopened.close()!
+    remove_dir_all(dir)!
+}
+
+// The issue time an index signed at.
+fn issued_of(text: String) -> i64 {
+    let doc = match parse_strict(text) {
+        ok(d) => d,
+        err(e) => panic("index: {e}"),
+    }
+    let Json.Int(issued) = doc.get(String("issued")) ?? Json.Null else panic("an index with no issue time")
+    return issued
+}
+
+// An index is issued at the last one's time when the clock went back by up to
+// `INDEX_ISSUED_AHEAD_MAX`, and at `now` when it went back further, so one signed while the
+// clock ran far ahead doesn't hold every later one there, and a client that took the one from
+// ahead takes the next (CAL-2026). No index is issued at 0, which clients refuse.
+fn issue_times() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let year: i64 = 31536000
+    let list = key_list(1, 1, NOW - 100, 366, [online(7, "online-1", NOW + year + 86400)])
+    let signer = loaded(keys, 7, "online-1", list.copy(), NOW)
+    let store = DirectoryStore.open("{dir}/store")!
+    let ahead = match verify_text(trusting(1), list.copy(), store.sign_index(signer, NOW + year, 3600)!, NOW, Seen()) {
+        ok(i) => i,
+        err(e) => panic("index from a year ahead: {e.describe()}"),
+    }
+    check(ahead.issued == NOW + year, "an index a year ahead")
+    let next = match verify_text(trusting(1), list.copy(), store.sign_index(signer, NOW, 3600)!, NOW + 10, ahead.seen.copy()) {
+        ok(i) => i,
+        err(e) => panic("the next index: {e.describe()}"),
+    }
+    check(next.issued == NOW and next.sequence == ahead.sequence + 1, "the next one at now, taken after the one from ahead")
+    check(issued_of(store.sign_index(signer, NOW - INDEX_ISSUED_AHEAD_MAX, 3600)!) == NOW, "at the last one's time an hour back")
+    let back = NOW - INDEX_ISSUED_AHEAD_MAX - 1
+    check(issued_of(store.sign_index(signer, back, 3600)!) == back, "at now further back")
+    index_refused(store, unlisted(7, "online-1"), 0, 3600, "isn't a time", "an index at 0")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
 // The store signs an entry only when no build's badge in it is stronger than the one inspection
 // gives the staged bytes, whatever the catalog's draft says (CAL-1837).
 fn stronger_badges() {
@@ -299,6 +373,8 @@ pub fn main() {
     queue()
     signing()
     signing_times()
+    entry_members_checked()
+    issue_times()
     stronger_badges()
     println("ok")
 }
