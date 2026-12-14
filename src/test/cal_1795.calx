@@ -1,0 +1,333 @@
+/// Live `by_asking` chunk decoration produces identical chunk bytes regardless of worker count
+/// (1, 2, 4, and 8 workers) and across repeated multi-worker runs, including when saved chunks on
+/// disk are interleaved with ungenerated asks (CAL-1795, D2303).
+module test.cal_1795
+
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_FINISH, INIT_WANT, Loaded, SavedChunk, Whole}
+import server.play.{block_states}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
+import world.difficulty.{Moon}
+import world.modes.{Difficulty}
+import world.pos.{ChunkPos}
+import worldgen.generator.{GenSetup, GenTime}
+
+const MOST: u64 = 180000000000
+
+fn key(x: i32, z: i32) -> i64 {
+    return (i64(z) << 32) | (i64(x) & 0xFFFFFFFF)
+}
+
+fn fixed_time() -> GenTime {
+    return GenTime { base: Difficulty.Normal, total: 1, moon: Moon.of(1.0f32), game_time: 1 }
+}
+
+fn bytes_of(ctx: ChunkContext, pos: ChunkPos, saved: SavedChunk) -> List<u8> {
+    let rest = match saved.rest {
+        some(r) => r.unpack(),
+        none => ChunkRest.empty(24),
+    }
+    var data = match saved.part_way {
+        some(p) => p.value.copy(),
+        none => ChunkData.generated_for_save(ctx.format, pos, saved.chunk.value, rest),
+    }
+    data.light_correct = false
+    var payload = List<u8>()
+    match data.write_bytes(ctx.format, mut payload) {
+        ok => {},
+        err(_) => panic("{pos.x}, {pos.z} wasn't written"),
+    }
+    return payload
+}
+
+fn collect(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, ctx: ChunkContext, finished: Map<i64, bool>, decorated: Map<i64, bool>, last: mut Map<i64, List<u8>>, saved_full: mut Map<i64, SavedChunk>) {
+    let start = unsafe { Instant.now() }
+    var got_f = Map<i64, bool>()
+    var got_d = Map<i64, bool>()
+    var quiet: i32 = 0
+    loop {
+        assert(unsafe { Instant.now() }.nanos_since(start) < MOST, "chunks weren't made: {got_f.len()} of {finished.len()} finished, {got_d.len()} of {decorated.len()} decorated")
+        net.poll(20, mut events)
+        var pending = jobs.take_done()
+        var saw = false
+        while let done = pending.pop_first() {
+            match done {
+                Done.Chunk(pos, _, _, _, loaded) => {
+                    let Loaded.Saved(saved) = loaded else panic("no chunk at {pos.x}, {pos.z}")
+                    let k = key(pos.x, pos.z)
+                    if saved.init_only {
+                        got_d.insert(k, true)
+                    } else {
+                        got_f.insert(k, true)
+                        saved_full.insert(k, saved.copy())
+                    }
+                    last.insert(k, bytes_of(ctx, pos, saved))
+                    saw = true
+                },
+                Done.Redecorated(pos, saved) => {
+                    let k = key(pos.x, pos.z)
+                    last.insert(k, bytes_of(ctx, pos, saved))
+                    saw = true
+                },
+                Done.Logged(e) => panic("generation failed: {e}"),
+                _ => {},
+            }
+        }
+        var all = true
+        for (k, _) in finished {
+            all = all and got_f.contains(k)
+        }
+        for (k, _) in decorated {
+            all = all and got_d.contains(k)
+        }
+        if all {
+            if saw {
+                quiet = 0
+            } else {
+                quiet += 1
+                if quiet >= 5 {
+                    return
+                }
+            }
+        }
+    }
+}
+
+fn close_jobs(jobs: mut ChunkJobs, net: Net, events: mut List<Event>) {
+    jobs.close()
+    var closed = false
+    let start = unsafe { Instant.now() }
+    while not closed {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 60000000000, "the generator didn't close")
+        net.poll(50, mut events)
+        var pending = jobs.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Drained => jobs.close_io(),
+                Done.Closed(_) => closed = true,
+                _ => {},
+            }
+        }
+    }
+}
+
+fn run_view_shift(setup: own GenSetup, ctx: ChunkContext, workers: i32) -> Map<i64, List<u8>> {
+    let root = temp_dir()!
+    let dir = join(root.copy(), "world")
+    make_dir_all(dir.copy())!
+    let net = Net.new()!
+    var jobs = ChunkJobs.new(join(dir.copy(), "region"), ctx.copy(), some(setup), net.waker()!, workers, false)
+    jobs.set_gen_time(fixed_time())
+    var events = List<Event>()
+    var last = Map<i64, List<u8>>()
+    var saved_full = Map<i64, SavedChunk>()
+
+    // First view: 7x7 around (0, 0), full within 2 and decorated-only at 3.
+    var finished = Map<i64, bool>()
+    var decorated = Map<i64, bool>()
+    for z in -3..4 {
+        for x in -3..4 {
+            let pos = ChunkPos { x: x, z: z }
+            if x.abs().max(z.abs()) == 3 {
+                jobs.init_only(pos, INIT_WANT)
+                decorated.insert(key(x, z), true)
+            } else {
+                finished.insert(key(x, z), true)
+            }
+            jobs.ask_chunk(pos)
+        }
+    }
+    collect(mut jobs, net, mut events, ctx, finished, decorated, mut last, mut saved_full)
+
+    // Move view 3 east, around (3, 0): promote former edge chunks now inside, ask new edge and inner.
+    var finished2 = Map<i64, bool>()
+    var decorated2 = Map<i64, bool>()
+    for z in -3..4 {
+        for x in 0..7 {
+            let k = key(x, z)
+            let pos = ChunkPos { x: x, z: z }
+            let edge = (x - 3).abs().max(z.abs()) == 3
+            if finished.contains(k) {
+                continue
+            }
+            if decorated.contains(k) {
+                if not edge {
+                    jobs.init_only(pos, INIT_FINISH)
+                    jobs.ask_chunk(pos)
+                    finished2.insert(k, true)
+                }
+                continue
+            }
+            if edge {
+                jobs.init_only(pos, INIT_WANT)
+                decorated2.insert(k, true)
+            } else {
+                finished2.insert(k, true)
+            }
+            jobs.ask_chunk(pos)
+        }
+    }
+    collect(mut jobs, net, mut events, ctx, finished2, decorated2, mut last, mut saved_full)
+    close_jobs(mut jobs, net, mut events)
+    remove_dir_all(root)!
+    assert(last.len() == 70, "expected 70 chunks, got {last.len()}")
+    return last
+}
+
+// Pre-saves three chunks, then asks a 5x5 view mixing saved hits (which take `GenIn.AskDone` rather
+// than `GenIn.Make`) with ungenerated neighbors, checking that 1 and 4 workers complete without
+// stalling and produce identical bytes.
+fn run_mixed_saved(setup: own GenSetup, ctx: ChunkContext, workers: i32) -> Map<i64, List<u8>> {
+    let root = temp_dir()!
+    let dir = join(root.copy(), "world")
+    let region_dir = join(dir.copy(), "region")
+    make_dir_all(region_dir.copy())!
+    let net = Net.new()!
+    var events = List<Event>()
+
+    // Seed three full chunks on disk with 1 worker first so both runs start from identical saves.
+    {
+        var seed_jobs = ChunkJobs.new(region_dir.copy(), ctx.copy(), some(setup.copy()), net.waker()!, 1, false)
+        seed_jobs.set_gen_time(fixed_time())
+        let pre: List<ChunkPos> = [ChunkPos { x: -2, z: -2 }, ChunkPos { x: 0, z: 0 }, ChunkPos { x: 1, z: -1 }]
+        var fin = Map<i64, bool>()
+        let dec = Map<i64, bool>()
+        for pos in pre {
+            fin.insert(key(pos.x, pos.z), true)
+            seed_jobs.ask_chunk(pos)
+        }
+        var unused = Map<i64, List<u8>>()
+        var seeded = Map<i64, SavedChunk>()
+        collect(mut seed_jobs, net, mut events, ctx, fin, dec, mut unused, mut seeded)
+        for pos in pre {
+            let s = seeded[key(pos.x, pos.z)].copy()
+            let rest = s.rest ?? panic("seeded chunk missing rest")
+            seed_jobs.save_chunk(pos, Whole { chunk: s.chunk, rest: rest, spawn_due: false, upgrade: none }, none)
+        }
+        seed_jobs.flush()
+        close_jobs(mut seed_jobs, net, mut events)
+    }
+
+    // Reopen with `workers` and ask a 5x5 view interleaved across the saved and fresh chunks.
+    var jobs = ChunkJobs.new(region_dir.copy(), ctx.copy(), some(setup), net.waker()!, workers, false)
+    jobs.set_gen_time(fixed_time())
+    var finished = Map<i64, bool>()
+    let decorated = Map<i64, bool>()
+    for z in -2..3 {
+        for x in -2..3 {
+            let pos = ChunkPos { x: x, z: z }
+            finished.insert(key(x, z), true)
+            jobs.ask_chunk(pos)
+        }
+    }
+    var last = Map<i64, List<u8>>()
+    var saved_full = Map<i64, SavedChunk>()
+    collect(mut jobs, net, mut events, ctx, finished, decorated, mut last, mut saved_full)
+    close_jobs(mut jobs, net, mut events)
+    remove_dir_all(root)!
+    assert(last.len() == 25, "expected 25 mixed chunks, got {last.len()}")
+    return last
+}
+
+fn compare_chunks(base: Map<i64, List<u8>>, got: Map<i64, List<u8>>, label: str) {
+    assert(got.len() == base.len(), "{label}: chunk count {got.len()} != {base.len()}")
+    var diffs: usize = 0
+    var first_pos = String()
+    for (k, want) in base {
+        assert(got.contains(k), "{label}: missing chunk")
+        if got[k] != want {
+            if diffs == 0 {
+                let x = i32.wrap(k)
+                let z = i32.wrap(k >> 32)
+                first_pos = "({x}, {z}): got {got[k].len()} bytes, want {want.len()} bytes"
+            }
+            diffs += 1
+        }
+    }
+    assert(diffs == 0, "{label}: {diffs} of {base.len()} chunks differed from 1-worker baseline (first at {first_pos})")
+}
+
+// Exercises `IoState.recent` (`Ask.Chunk` answered in-memory on the IO thread) and `IoState.held`
+// (`Ask.Chunk` arriving while `Ask.Save` is encoding) interleaved with fresh asks on 4 workers so
+// both `GenIn.AskDone` and `held` sequence propagation are verified without stalling.
+fn run_recent_and_held(setup: own GenSetup, ctx: ChunkContext, workers: i32) -> Map<i64, List<u8>> {
+    let root = temp_dir()!
+    let dir = join(root.copy(), "world")
+    make_dir_all(dir.copy())!
+    let net = Net.new()!
+    var events = List<Event>()
+    var jobs = ChunkJobs.new(join(dir.copy(), "region"), ctx.copy(), some(setup), net.waker()!, workers, false)
+    jobs.set_gen_time(fixed_time())
+
+    // Generate (0, 0), save it, and immediately re-ask it alongside ungenerated neighbors (exercises
+    // `s.held` while encoding and `s.recent` once saved).
+    let p0 = ChunkPos { x: 0, z: 0 }
+    var fin0 = Map<i64, bool>()
+    let empty_dec = Map<i64, bool>()
+    fin0.insert(key(0, 0), true)
+    jobs.ask_chunk(p0)
+    var last0 = Map<i64, List<u8>>()
+    var saved0 = Map<i64, SavedChunk>()
+    collect(mut jobs, net, mut events, ctx, fin0, empty_dec, mut last0, mut saved0)
+
+    let s0 = saved0[key(0, 0)].copy()
+    let rest0 = s0.rest ?? panic("(0, 0) missing rest")
+    jobs.save_chunk(p0, Whole { chunk: s0.chunk, rest: rest0, spawn_due: false, upgrade: none }, none)
+    // Immediate ask while encoding may hit `s.recent` or `s.held`, then a flushed ask hits `s.recent`.
+    jobs.ask_chunk(p0)
+    jobs.flush()
+    jobs.ask_chunk(p0)
+
+    var fin1 = Map<i64, bool>()
+    fin1.insert(key(0, 0), true)
+    for z in -1..2 {
+        for x in -1..2 {
+            if x != 0 or z != 0 {
+                let pos = ChunkPos { x: x, z: z }
+                fin1.insert(key(x, z), true)
+                jobs.ask_chunk(pos)
+            }
+        }
+    }
+    var last = Map<i64, List<u8>>()
+    var saved1 = Map<i64, SavedChunk>()
+    collect(mut jobs, net, mut events, ctx, fin1, empty_dec, mut last, mut saved1)
+    close_jobs(mut jobs, net, mut events)
+    remove_dir_all(root)!
+    assert(last.len() == 9, "expected 9 recent/held chunks, got {last.len()}")
+    return last
+}
+
+fn main() {
+    let vanilla = load_vanilla()!
+    let regs = vanilla.registries
+    let table = block_states(regs)!
+    let blocks = regs.builtin[regs.find_builtin("block")!].copy()
+    let setup = GenSetup {
+        settings: "minecraft:overworld", seed: 1751, structures: true,
+        data: some(Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.jar")!))),
+        uncarvable: blocks.tag_values("uncarvable"), blocks: blocks, table: table.copy(),
+        fluids: regs.builtin[regs.find_builtin("fluid")!].copy(),
+        biomes: regs.synced[regs.find("worldgen/biome")!].copy(),
+    }
+    let ctx = ChunkContext { format: ChunkFormat.new(regs)!, table: table, min_section: -4, sections: 24, sky_light: true }
+
+    let base = run_view_shift(setup.copy(), ctx.copy(), 1)
+    compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 2), "workers=2")
+    compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 4), "workers=4 (run 1)")
+    compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 4), "workers=4 (run 2)")
+    compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 8), "workers=8")
+
+    let mixed_base = run_mixed_saved(setup.copy(), ctx.copy(), 1)
+    compare_chunks(mixed_base, run_mixed_saved(setup.copy(), ctx.copy(), 4), "mixed saved workers=4")
+
+    let recent_base = run_recent_and_held(setup.copy(), ctx.copy(), 1)
+    compare_chunks(recent_base, run_recent_and_held(setup.copy(), ctx.copy(), 4), "recent/held workers=4")
+    println("ok")
+}
