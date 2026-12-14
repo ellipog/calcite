@@ -1,0 +1,579 @@
+module bench.boot
+
+// Measures warm and cold startup with a JSON-heavy folder datapack under `world/datapacks/`
+// (including an overlay `data/` directory), alongside a saved vanilla baseline (CAL-1899).
+//
+//     calx bench/boot.calx [--runs 7] [--json-mib 40] [--files 1280]
+//                          [--binary PATH] [--base PATH] [--work DIR] [--out FILE]
+//
+// With `--base PATH`, runs interleaved AB/BA pairs on the same machine and reports medians,
+// min-max ranges, paired deltas, and the share of warm folder-pack overhead saved.
+
+import std.cli.{cli}
+import std.fs.{exists, is_file, make_dir_all, metadata, remove_dir_all, remove_file, write_text}
+import std.io.{flush}
+import std.json.{Json}
+import std.path
+import std.process.{Child, Command, Stdio}
+import std.time.{Instant}
+import bench.kit.{calx_info, commit, fmt_fixed, max_f64, median_f64}
+import tools.pyjson.{indented_ascii}
+import tools.repo.{die, exe, find_calx, platform, root, under}
+
+const DEFAULT_RUNS: i64 = 7
+const DEFAULT_JSON_MIB: i64 = 40
+const DEFAULT_FILES: i64 = 1280
+const BASE_PORT: i64 = 25680
+
+struct Sample {
+    boot_ms: f64
+    done_ms: f64
+    cpu_ms: f64
+    peak_mib: f64
+}
+
+fn min_f64(values: List<f64>) -> f64 {
+    if values.is_empty() {
+        return 0.0
+    }
+    var best = values[0]
+    for v in values {
+        if v < best {
+            best = v
+        }
+    }
+    return best
+}
+
+fn tail_lines(lines: List<String>, count: usize) -> String {
+    let start = if lines.len() > count { lines.len() - count } else { 0 }
+    var out = String("")
+    var i = start
+    while i < lines.len() {
+        if i > start {
+            out.push_str("\n")
+        }
+        out.push_str(lines[i])
+        i += 1
+    }
+    return out
+}
+
+fn build_server(calx: String) -> String {
+    let build_dir = under("build/bench/{platform()}")
+    match make_dir_all(build_dir.copy()) {
+        ok => {},
+        err(e) => die("boot: {build_dir}: {e}"),
+    }
+    let server = path.join(build_dir, "calcite{exe()}")
+    match Command.new(calx).args([String("build"), String("--release"), String("src/calcite.calx"), String("-o"), server.copy()]).dir(root()).run() {
+        ok => {},
+        err(e) => die("boot: building src/calcite.calx: {e}"),
+    }
+    return server
+}
+
+fn parse_done_ms(line: String) -> f64? {
+    let at = line.find("Done (") else return none
+    let rest = line[at + 6..]
+    let end = rest.find("s)!") else return none
+    let secs = f64.parse(rest[..end]) else return none
+    return some(secs * 1000.0)
+}
+
+fn wait_ready(p: Child, lines: mut List<String>, timeout_s: f64) -> (bool, f64) {
+    let start = unsafe { Instant.now() }
+    loop {
+        if let line = p.read_line(50) {
+            let trimmed = line.trim()
+            lines.push(trimmed.copy())
+            if let done_ms = parse_done_ms(trimmed) {
+                return (true, done_ms)
+            }
+            continue
+        }
+        if let _ = p.try_wait() {
+            while let line = p.read_line(1) {
+                let trimmed = line.trim()
+                lines.push(trimmed.copy())
+                if let done_ms = parse_done_ms(trimmed) {
+                    return (true, done_ms)
+                }
+            }
+            return (false, 0.0)
+        }
+        if unsafe { Instant.now() }.secs_since(start) > timeout_s {
+            return (false, 0.0)
+        }
+    }
+}
+
+fn drain_to_end(p: Child, lines: mut List<String>, timeout_s: f64) -> bool {
+    let start = unsafe { Instant.now() }
+    loop {
+        if let line = p.read_line(50) {
+            lines.push(line.trim())
+            continue
+        }
+        if let _ = p.try_wait() {
+            while let line = p.read_line(1) {
+                lines.push(line.trim())
+            }
+            return true
+        }
+        if unsafe { Instant.now() }.secs_since(start) > timeout_s {
+            return false
+        }
+    }
+}
+
+fn spline_json(file_index: i64, target_bytes: usize) -> String {
+    var out = String()
+    out.reserve(target_bytes + 256)
+    out.push_str(#"{"type":"minecraft:spline","spline":{"coordinate":"minecraft:overworld/continents","points":["#)
+    var idx: i64 = 0
+    while out.len() + 80 < target_bytes {
+        if idx > 0 {
+            out.push_str(",")
+        }
+        let loc = -1.0 + f64.nearest(idx) * 0.001
+        let val = f64.nearest((file_index * 17 + idx) % 1000) * 0.0001
+        out.push_str("\{\"location\":{loc:.3},\"derivative\":0.0,\"value\":{val:.4}\}")
+        idx += 1
+    }
+    if idx == 0 {
+        out.push_str(#"{"location":0.0,"derivative":0.0,"value":0.0}"#)
+    }
+    out.push_str(#"]}}"#)
+    out.push_str("\n")
+    return out
+}
+
+fn write_server_config(dir: String, port: i64) {
+    match make_dir_all(dir.copy()) {
+        ok => {},
+        err(e) => die("boot: creating {dir}: {e}"),
+    }
+    match write_text(path.join(dir.copy(), "eula.txt"), String("eula=true\n")) {
+        ok => {},
+        err(e) => die("boot: writing eula.txt in {dir}: {e}"),
+    }
+    let props = "online-mode=false\nserver-port={port}\nlevel-seed=114862964781274189\nview-distance=10\nsimulation-distance=10\npause-when-empty-seconds=0\nspawn-protection=0\n"
+    match write_text(path.join(dir.copy(), "server.properties"), props) {
+        ok => {},
+        err(e) => die("boot: writing server.properties in {dir}: {e}"),
+    }
+    match write_text(path.join(dir, "calcite.properties"), String("heartbeat=false\n")) {
+        ok => {},
+        err(e) => die("boot: writing calcite.properties: {e}"),
+    }
+}
+
+fn write_json_heavy_pack(dir: String, json_mib: i64, total_files: i64) -> (i64, i64, u64) {
+    let pack = path.join(dir, "world/datapacks/json_heavy")
+    let main_dir = path.join(pack.copy(), "data/bench/worldgen/density_function")
+    let ov_dir = path.join(pack.copy(), "overlay_extra/data/bench/worldgen/density_function")
+    for d in [main_dir.copy(), ov_dir.copy()] {
+        match make_dir_all(d.copy()) {
+            ok => {},
+            err(e) => die("boot: creating {d}: {e}"),
+        }
+    }
+    let mcmeta = String(#"{"pack":{"description":"JSON-heavy folder datapack benchmark","min_format":129,"max_format":129},"overlays":{"entries":[{"directory":"overlay_extra","min_format":129,"max_format":129}]}}"#)
+    match write_text(path.join(pack, "pack.mcmeta"), mcmeta) {
+        ok => {},
+        err(e) => die("boot: writing pack.mcmeta: {e}"),
+    }
+    let target_total = u64.wrap(json_mib) * 1048576
+    let target_each = usize.wrap(target_total / u64.wrap(total_files))
+    let overlay_files = if total_files >= 5 { total_files / 5 } else { 1 }
+    let main_files = total_files - overlay_files
+    var total_bytes: u64 = 0
+    var i: i64 = 0
+    while i < main_files {
+        let body = spline_json(i, target_each)
+        total_bytes += u64(body.len())
+        let name = path.join(main_dir.copy(), "df_{i:04}.json")
+        match write_text(name.copy(), body) {
+            ok => {},
+            err(e) => die("boot: writing {name}: {e}"),
+        }
+        i += 1
+    }
+    var j: i64 = 0
+    while j < overlay_files {
+        let body = spline_json(main_files + j, target_each)
+        total_bytes += u64(body.len())
+        let name = path.join(ov_dir.copy(), "ov_{j:04}.json")
+        match write_text(name.copy(), body) {
+            ok => {},
+            err(e) => die("boot: writing {name}: {e}"),
+        }
+        j += 1
+    }
+    return (main_files, overlay_files, total_bytes)
+}
+
+fn measure_start(server: String, dir: String, clear_boot_cache: bool, label: String) -> Sample {
+    let boot_bin = path.join(dir.copy(), "cache/boot.bin")
+    var before_mod: i64? = none
+    if clear_boot_cache {
+        if is_file(boot_bin.copy()) {
+            match remove_file(boot_bin.copy()) {
+                ok => {},
+                err(e) => die("boot: removing {boot_bin}: {e}"),
+            }
+        }
+    } else {
+        if not is_file(boot_bin.copy()) {
+            die("boot: expected warm cache {boot_bin} for {label}")
+        }
+        match metadata(boot_bin.copy()) {
+            ok(m) => before_mod = some(m.modified.unix_ms),
+            err(e) => die("boot: stat {boot_bin}: {e}"),
+        }
+    }
+    var lines: List<String> = []
+    let began = unsafe { Instant.now() }
+    var p = match Command.new(server).args([String("--nogui")]).dir(dir.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).measured().spawn() {
+        ok(c) => c,
+        err(e) => die("boot: starting {label}: {e}"),
+    }
+    let (ready, done_ms) = wait_ready(p, mut lines, 120.0)
+    let boot_ms = unsafe { Instant.now() }.secs_since(began) * 1000.0
+    if not ready {
+        p.kill()
+        _ = p.wait()
+        die("boot: {label} did not print Done:\n{tail_lines(lines, 25)}")
+    }
+    _ = match p.write_text("stop\n") {
+        ok => 0,
+        err(_) => 1,
+    }
+    if not drain_to_end(p, mut lines, 60.0) {
+        p.kill()
+    }
+    let ended = p.wait()
+    let usage = unsafe { ended.status.usage() }
+    if not ended.status.success() {
+        die("boot: {label} exited {ended.status}:\n{tail_lines(lines, 25)}")
+    }
+    for line in lines {
+        if line.contains("/ERROR]:") {
+            die("boot: {label} logged an error:\n{tail_lines(lines, 25)}")
+        }
+    }
+    if not is_file(boot_bin.copy()) {
+        die("boot: {label} did not produce {boot_bin}")
+    }
+    if let prev = before_mod {
+        match metadata(boot_bin.copy()) {
+            ok(m) => {
+                if m.modified.unix_ms != prev {
+                    die("boot: {label} rewrote {boot_bin} instead of hitting warm boot cache")
+                }
+            },
+            err(e) => die("boot: stat {boot_bin} after {label}: {e}"),
+        }
+    }
+    let cpu_ms = f64.nearest(usage.cpu_ns) / 1000000.0
+    let peak_mib = f64.nearest(usage.peak_memory) / 1048576.0
+    return Sample { boot_ms: boot_ms, done_ms: done_ms, cpu_ms: cpu_ms, peak_mib: peak_mib }
+}
+
+fn prepare_slot(server: String, dir: String, port: i64, with_pack: bool, json_mib: i64, total_files: i64) -> (i64, i64, u64) {
+    if exists(dir.copy()) {
+        match remove_dir_all(dir.copy()) {
+            ok => {},
+            err(e) => die("boot: removing {dir}: {e}"),
+        }
+    }
+    write_server_config(dir.copy(), port)
+    var pack_info = (0i64, 0i64, 0u64)
+    if with_pack {
+        pack_info = write_json_heavy_pack(dir.copy(), json_mib, total_files)
+    }
+    // Prime 1: creates the saved world (`level.dat`) and fetches vanilla data if absent.
+    _ = measure_start(server.copy(), dir.copy(), true, "prime-create")
+    // Prime 2: warms `cache/boot.bin` for the saved-world setup (non-init, saved enabled packs).
+    _ = measure_start(server, dir, true, "prime-saved")
+    return pack_info
+}
+
+fn stats_of(values: List<f64>) -> (f64, f64, f64) {
+    return (median_f64(values.copy()), min_f64(values.copy()), max_f64(values))
+}
+
+fn summary_json(samples: List<Sample>) -> Json {
+    var boots: List<f64> = []
+    var dones: List<f64> = []
+    var cpus: List<f64> = []
+    var peaks: List<f64> = []
+    var raw: List<Json> = []
+    for s in samples {
+        boots.push(s.boot_ms)
+        dones.push(s.done_ms)
+        cpus.push(s.cpu_ms)
+        peaks.push(s.peak_mib)
+        var row = LinkedMap<String, Json>()
+        row.insert(String("boot_ms"), Json.Float(s.boot_ms))
+        row.insert(String("done_ms"), Json.Float(s.done_ms))
+        row.insert(String("cpu_ms"), Json.Float(s.cpu_ms))
+        row.insert(String("peak_mib"), Json.Float(s.peak_mib))
+        raw.push(Json.Object(row))
+    }
+    let (bm, blo, bhi) = stats_of(boots)
+    let (dm, dlo, dhi) = stats_of(dones)
+    let (cm, clo, chi) = stats_of(cpus)
+    let (pm, plo, phi) = stats_of(peaks)
+    var m = LinkedMap<String, Json>()
+    m.insert(String("boot_ms_median"), Json.Float(bm))
+    m.insert(String("boot_ms_min"), Json.Float(blo))
+    m.insert(String("boot_ms_max"), Json.Float(bhi))
+    m.insert(String("done_ms_median"), Json.Float(dm))
+    m.insert(String("done_ms_min"), Json.Float(dlo))
+    m.insert(String("done_ms_max"), Json.Float(dhi))
+    m.insert(String("cpu_ms_median"), Json.Float(cm))
+    m.insert(String("cpu_ms_min"), Json.Float(clo))
+    m.insert(String("cpu_ms_max"), Json.Float(chi))
+    m.insert(String("peak_mib_median"), Json.Float(pm))
+    m.insert(String("peak_mib_min"), Json.Float(plo))
+    m.insert(String("peak_mib_max"), Json.Float(phi))
+    m.insert(String("runs"), Json.Array(raw))
+    return Json.Object(m)
+}
+
+fn print_row(name: String, samples: List<Sample>) {
+    var boots: List<f64> = []
+    var cpus: List<f64> = []
+    var peaks: List<f64> = []
+    for s in samples {
+        boots.push(s.boot_ms)
+        cpus.push(s.cpu_ms)
+        peaks.push(s.peak_mib)
+    }
+    let (bm, blo, bhi) = stats_of(boots)
+    let (cm, clo, chi) = stats_of(cpus)
+    let (pm, plo, phi) = stats_of(peaks)
+    println("  {name}:")
+    println("    boot_ms : {fmt_fixed(bm, 1)}  [{fmt_fixed(blo, 1)} .. {fmt_fixed(bhi, 1)}]")
+    println("    cpu_ms  : {fmt_fixed(cm, 1)}  [{fmt_fixed(clo, 1)} .. {fmt_fixed(chi, 1)}]")
+    println("    peak_mib: {fmt_fixed(pm, 1)}  [{fmt_fixed(plo, 1)} .. {fmt_fixed(phi, 1)}]")
+}
+
+fn extract_boot(samples: List<Sample>) -> List<f64> {
+    var out: List<f64> = []
+    for s in samples {
+        out.push(s.boot_ms)
+    }
+    return out
+}
+
+fn extract_cpu(samples: List<Sample>) -> List<f64> {
+    var out: List<f64> = []
+    for s in samples {
+        out.push(s.cpu_ms)
+    }
+    return out
+}
+
+fn extract_peak(samples: List<Sample>) -> List<f64> {
+    var out: List<f64> = []
+    for s in samples {
+        out.push(s.peak_mib)
+    }
+    return out
+}
+
+fn print_delta(label: String, base: List<Sample>, cand: List<Sample>) {
+    let bm = median_f64(extract_boot(base.copy()))
+    let cm = median_f64(extract_boot(cand.copy()))
+    let d_boot = cm - bm
+    let pct_boot = if bm > 0.0 { d_boot / bm * 100.0 } else { 0.0 }
+    let bc = median_f64(extract_cpu(base.copy()))
+    let cc = median_f64(extract_cpu(cand.copy()))
+    let d_cpu = cc - bc
+    let pct_cpu = if bc > 0.0 { d_cpu / bc * 100.0 } else { 0.0 }
+    let bp = median_f64(extract_peak(base))
+    let cp = median_f64(extract_peak(cand))
+    let d_peak = cp - bp
+    println("  {label} delta (cand - base):")
+    println("    boot_ms : {fmt_fixed(d_boot, 1)} ms ({fmt_fixed(pct_boot, 1)}%)")
+    println("    cpu_ms  : {fmt_fixed(d_cpu, 1)} ms ({fmt_fixed(pct_cpu, 1)}%)")
+    println("    peak_mib: {fmt_fixed(d_peak, 1)} MiB")
+}
+
+@cli(name: "boot")
+struct Args {
+    /// Measured runs (or interleaved AB/BA pairs with --base).
+    runs: i64 = DEFAULT_RUNS
+    /// Approximate MiB of .json files in the folder datapack.
+    json_mib: i64 = DEFAULT_JSON_MIB
+    /// Number of .json files in the folder datapack.
+    files: i64 = DEFAULT_FILES
+    /// Prebuilt Calcite server binary (candidate).
+    binary: String?
+    /// Optional baseline Calcite server binary for interleaved AB/BA pairs.
+    base: String?
+    /// Workspace folder.
+    work: String?
+    /// Optional JSON output path.
+    out: String?
+    /// Skip the cold-cache case.
+    no_cold: bool
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let runs = args.runs
+    let json_mib = args.json_mib
+    let files = args.files
+    if runs < 1 or json_mib < 1 or files < 2 {
+        die("boot: invalid --runs ({runs}), --json-mib ({json_mib}), or --files ({files})")
+    }
+    let with_cold = not args.no_cold
+    let work_dir = args.work ?? under("build/bench/{platform()}/boot")
+    let bin_arg = args.binary ?? String("")
+    let base_arg = args.base ?? String("")
+    let out_arg = args.out ?? String("")
+
+    let cand_bin = if bin_arg.is_empty() { build_server(find_calx()) } else { bin_arg.copy() }
+    let paired = not base_arg.is_empty()
+
+    println("boot bench: runs={runs}, target={json_mib} MiB across {files} .json files, paired={paired}")
+    flush()
+
+    let cand_van_dir = path.join(work_dir.copy(), "cand-vanilla")
+    let cand_json_dir = path.join(work_dir.copy(), "cand-json-folder")
+    _ = prepare_slot(cand_bin.copy(), cand_van_dir.copy(), BASE_PORT, false, json_mib, files)
+    let (main_files, overlay_files, total_bytes) = prepare_slot(cand_bin.copy(), cand_json_dir.copy(), BASE_PORT + 1, true, json_mib, files)
+    let actual_mib = f64.nearest(total_bytes) / 1048576.0
+    println("pack ready: {main_files} main + {overlay_files} overlay .json files ({fmt_fixed(actual_mib, 2)} MiB)")
+    flush()
+
+    let base_van_dir = path.join(work_dir.copy(), "base-vanilla")
+    let base_json_dir = path.join(work_dir.copy(), "base-json-folder")
+    if paired {
+        _ = prepare_slot(base_arg.copy(), base_van_dir.copy(), BASE_PORT + 2, false, json_mib, files)
+        _ = prepare_slot(base_arg.copy(), base_json_dir.copy(), BASE_PORT + 3, true, json_mib, files)
+        println("baseline slots primed")
+        flush()
+    }
+
+    var cand_van_warm: List<Sample> = []
+    var cand_json_warm: List<Sample> = []
+    var cand_json_cold: List<Sample> = []
+    var base_van_warm: List<Sample> = []
+    var base_json_warm: List<Sample> = []
+    var base_json_cold: List<Sample> = []
+
+    var r: i64 = 1
+    while r <= runs {
+        let base_first = paired and (r % 2 == 1)
+        if paired {
+            if base_first {
+                base_van_warm.push(measure_start(base_arg.copy(), base_van_dir.copy(), false, "base vanilla-warm #{r}"))
+                cand_van_warm.push(measure_start(cand_bin.copy(), cand_van_dir.copy(), false, "cand vanilla-warm #{r}"))
+                base_json_warm.push(measure_start(base_arg.copy(), base_json_dir.copy(), false, "base json-folder-warm #{r}"))
+                cand_json_warm.push(measure_start(cand_bin.copy(), cand_json_dir.copy(), false, "cand json-folder-warm #{r}"))
+                if with_cold {
+                    base_json_cold.push(measure_start(base_arg.copy(), base_json_dir.copy(), true, "base json-folder-cold #{r}"))
+                    cand_json_cold.push(measure_start(cand_bin.copy(), cand_json_dir.copy(), true, "cand json-folder-cold #{r}"))
+                }
+            } else {
+                cand_van_warm.push(measure_start(cand_bin.copy(), cand_van_dir.copy(), false, "cand vanilla-warm #{r}"))
+                base_van_warm.push(measure_start(base_arg.copy(), base_van_dir.copy(), false, "base vanilla-warm #{r}"))
+                cand_json_warm.push(measure_start(cand_bin.copy(), cand_json_dir.copy(), false, "cand json-folder-warm #{r}"))
+                base_json_warm.push(measure_start(base_arg.copy(), base_json_dir.copy(), false, "base json-folder-warm #{r}"))
+                if with_cold {
+                    cand_json_cold.push(measure_start(cand_bin.copy(), cand_json_dir.copy(), true, "cand json-folder-cold #{r}"))
+                    base_json_cold.push(measure_start(base_arg.copy(), base_json_dir.copy(), true, "base json-folder-cold #{r}"))
+                }
+            }
+            let bv = base_van_warm[base_van_warm.len() - 1]
+            let cv = cand_van_warm[cand_van_warm.len() - 1]
+            let bj = base_json_warm[base_json_warm.len() - 1]
+            let cj = cand_json_warm[cand_json_warm.len() - 1]
+            println("pair {r}/{runs}: van {fmt_fixed(bv.boot_ms, 1)} -> {fmt_fixed(cv.boot_ms, 1)} ms | json-warm {fmt_fixed(bj.boot_ms, 1)} -> {fmt_fixed(cj.boot_ms, 1)} ms (cpu {fmt_fixed(bj.cpu_ms, 1)} -> {fmt_fixed(cj.cpu_ms, 1)} ms, peak {fmt_fixed(bj.peak_mib, 1)} -> {fmt_fixed(cj.peak_mib, 1)} MiB)")
+        } else {
+            cand_van_warm.push(measure_start(cand_bin.copy(), cand_van_dir.copy(), false, "vanilla-warm #{r}"))
+            cand_json_warm.push(measure_start(cand_bin.copy(), cand_json_dir.copy(), false, "json-folder-warm #{r}"))
+            if with_cold {
+                cand_json_cold.push(measure_start(cand_bin.copy(), cand_json_dir.copy(), true, "json-folder-cold #{r}"))
+            }
+            let cv = cand_van_warm[cand_van_warm.len() - 1]
+            let cj = cand_json_warm[cand_json_warm.len() - 1]
+            println("run {r}/{runs}: vanilla-warm {fmt_fixed(cv.boot_ms, 1)} ms | json-warm {fmt_fixed(cj.boot_ms, 1)} ms (cpu {fmt_fixed(cj.cpu_ms, 1)} ms, peak {fmt_fixed(cj.peak_mib, 1)} MiB)")
+        }
+        flush()
+        r += 1
+    }
+
+    println("")
+    println("=== Summary ({runs} runs, {fmt_fixed(actual_mib, 2)} MiB across {files} .json files) ===")
+    if paired {
+        print_row(String("base vanilla-saved-warm"), base_van_warm.copy())
+        print_row(String("cand vanilla-saved-warm"), cand_van_warm.copy())
+        print_row(String("base json-folder-saved-warm"), base_json_warm.copy())
+        print_row(String("cand json-folder-saved-warm"), cand_json_warm.copy())
+        if with_cold {
+            print_row(String("base json-folder-saved-cold"), base_json_cold.copy())
+            print_row(String("cand json-folder-saved-cold"), cand_json_cold.copy())
+        }
+        print_delta(String("vanilla-saved-warm"), base_van_warm.copy(), cand_van_warm.copy())
+        print_delta(String("json-folder-saved-warm"), base_json_warm.copy(), cand_json_warm.copy())
+        if with_cold {
+            print_delta(String("json-folder-saved-cold"), base_json_cold.copy(), cand_json_cold.copy())
+        }
+        let base_overhead = median_f64(extract_boot(base_json_warm.copy())) - median_f64(extract_boot(base_van_warm.copy()))
+        let cand_overhead = median_f64(extract_boot(cand_json_warm.copy())) - median_f64(extract_boot(cand_van_warm.copy()))
+        let saved_ms = base_overhead - cand_overhead
+        let saved_pct = if base_overhead > 0.0 { saved_ms / base_overhead * 100.0 } else { 0.0 }
+        let base_cpu_over = median_f64(extract_cpu(base_json_warm.copy())) - median_f64(extract_cpu(base_van_warm.copy()))
+        let cand_cpu_over = median_f64(extract_cpu(cand_json_warm.copy())) - median_f64(extract_cpu(cand_van_warm.copy()))
+        let saved_cpu_ms = base_cpu_over - cand_cpu_over
+        let saved_cpu_pct = if base_cpu_over > 0.0 { saved_cpu_ms / base_cpu_over * 100.0 } else { 0.0 }
+        println("  warm folder-pack overhead (json-warm - vanilla-warm):")
+        println("    wall: base {fmt_fixed(base_overhead, 1)} ms -> cand {fmt_fixed(cand_overhead, 1)} ms (saved {fmt_fixed(saved_ms, 1)} ms, {fmt_fixed(saved_pct, 1)}%)")
+        println("    cpu : base {fmt_fixed(base_cpu_over, 1)} ms -> cand {fmt_fixed(cand_cpu_over, 1)} ms (saved {fmt_fixed(saved_cpu_ms, 1)} ms, {fmt_fixed(saved_cpu_pct, 1)}%)")
+    } else {
+        print_row(String("vanilla-saved-warm"), cand_van_warm.copy())
+        print_row(String("json-folder-saved-warm"), cand_json_warm.copy())
+        if with_cold {
+            print_row(String("json-folder-saved-cold"), cand_json_cold.copy())
+        }
+        let overhead = median_f64(extract_boot(cand_json_warm.copy())) - median_f64(extract_boot(cand_van_warm.copy()))
+        let cpu_over = median_f64(extract_cpu(cand_json_warm.copy())) - median_f64(extract_cpu(cand_van_warm.copy()))
+        println("  warm folder-pack overhead: wall {fmt_fixed(overhead, 1)} ms, cpu {fmt_fixed(cpu_over, 1)} ms")
+    }
+
+    if not out_arg.is_empty() {
+        var doc = LinkedMap<String, Json>()
+        doc.insert(String("runs"), Json.Int(runs))
+        doc.insert(String("json_files"), Json.Int(files))
+        doc.insert(String("main_files"), Json.Int(main_files))
+        doc.insert(String("overlay_files"), Json.Int(overlay_files))
+        doc.insert(String("json_bytes"), Json.Int(i64.wrap(total_bytes)))
+        doc.insert(String("json_mib"), Json.Float(actual_mib))
+        if bin_arg.is_empty() {
+            doc.insert(String("commit"), commit(root()))
+            doc.insert(String("calx"), calx_info(find_calx()))
+        }
+        doc.insert(String("candidate_vanilla_warm"), summary_json(cand_van_warm))
+        doc.insert(String("candidate_json_folder_warm"), summary_json(cand_json_warm))
+        if with_cold {
+            doc.insert(String("candidate_json_folder_cold"), summary_json(cand_json_cold))
+        }
+        if paired {
+            doc.insert(String("base_vanilla_warm"), summary_json(base_van_warm))
+            doc.insert(String("base_json_folder_warm"), summary_json(base_json_warm))
+            if with_cold {
+                doc.insert(String("base_json_folder_cold"), summary_json(base_json_cold))
+            }
+        }
+        match write_text(out_arg.copy(), "{indented_ascii(Json.Object(doc))}\n") {
+            ok => {},
+            err(e) => die("boot: writing {out_arg}: {e}"),
+        }
+    }
+}
