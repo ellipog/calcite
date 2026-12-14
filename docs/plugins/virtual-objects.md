@@ -23,7 +23,7 @@ An object is created hidden, shown to players one at a time, and destroyed for e
 
 Every call also fails with `bad_handle` for a handle that isn't one of the plugin's objects, and `stale_handle` for one already destroyed.
 
-One invocation (a handler, task or command) may make at most 16384 changes to its objects, and they may touch at most 1048576 fake blocks in all: a spec's blocks count once, and again for each player who's sent them as an object is shown, hidden, changed or destroyed. A change past either fails with `denied`.
+One invocation (a handler, task or command) may make at most 16384 changes to its objects, and they may touch at most 1048576 fake blocks in all: a spec's blocks count once, and again for each player who's sent them as an object is shown, hidden, changed or destroyed. A change past either fails with `denied`, except an invocation's first change, which goes through however many blocks it touches, so an object shown to many players can always be changed or destroyed.
 
 Not in the host yet: `inventory_open_virtual`. It returns `unsupported`.
 

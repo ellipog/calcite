@@ -8,7 +8,7 @@ module test.virtual_objects
 import java.uuid.{Uuid}
 import nbt.tag.{Tag as WireTag}
 import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_HOLOGRAM}
-import plugin.virtual.{Draft, FakeBlock, MAX_BLOCKS, MAX_OBJECTS, MAX_SEEN, MAX_STAGED, MAX_STAGED_BLOCKS, Spec, Staged, VirtualOp, VirtualTable, object_handle, object_id, read_spec}
+import plugin.virtual.{Draft, FakeBlock, Live, MAX_BLOCKS, MAX_OBJECTS, MAX_SEEN, MAX_STAGED, MAX_STAGED_BLOCKS, Spec, Staged, VirtualOp, VirtualTable, object_handle, object_id, read_spec}
 import protocol.play.{BlockEntityInfo, ChunkData, ClientboundAddTransientBlock, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ClientboundSetTime, Heightmap, LightData, LightLayer}
 import protocol.state.{State}
 import protocol.wire.{DecodeError, Reader}
@@ -210,6 +210,18 @@ fn limits() {
         flips += 1
     }
     check(flips == MAX_STAGED_BLOCKS / MAX_BLOCKS - 1, "showing and hiding a big object {flips} times wasn't bounded by its blocks")
+    // A call's first change goes through whatever it costs, so a big object shown to more players
+    // than the limit allows a change for can still be changed and destroyed.
+    var crowd = VirtualTable {}
+    let sign = crowd.allocate()
+    var shows: List<Staged> = [Staged.Create(sign, VIRTUAL_KIND_FAKE_BLOCK, row(MAX_BLOCKS, 0))]
+    for i in 0..300i64 { shows.push(Staged.Show(sign, Uuid.new(7, i))) }
+    crowd.commit("p", Draft.of(shows))
+    var change = Draft {}
+    crowd.stage_update(mut change, sign, row(MAX_BLOCKS, 1))!
+    check(match crowd.stage_destroy("p", mut change, sign) { ok => false, err(s) => s == STATUS_DENIED }, "a second change past a call's limit was staged")
+    var end = Draft {}
+    crowd.stage_destroy("p", mut end, sign)!
     // Many objects at one position: changing the oldest costs what it holds.
     var deep = FakeView {}
     for id in 1..u64(MAX_OBJECTS) + 1 { _ = deep.set(id, some(0), [block(0, 0, 0, u32.wrap(id))]) }
@@ -310,8 +322,11 @@ fn restart() {
     old.commit("kept", Draft.of([Staged.Create(gone, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Destroy(gone)]))
     let (next, objects) = old.snapshot()
     check(next == 4 and objects.len() == 2, "the snapshot isn't every object and the next ID")
+    // Decoding let go of an object Alex was shown, as over a limit: Alex is sent its real blocks.
+    let three = spec("minecraft:overworld", [block(7, 7, 7, STONE)])
+    let let_go: List<(u64, Live)> = [(gone, Live { plugin: "kept", kind: VIRTUAL_KIND_FAKE_BLOCK, spec: three.copy(), viewers: [alex] })]
     var t = VirtualTable {}
-    t.restore(next, objects)
+    t.restore(next, objects, let_go)
     check(t.allocate() == 4, "a restored table gives an ID again")
     check(t.take_ops().is_empty(), "restoring made ops")
     // The new process loads without "dropped": its object's blocks are stale for its viewers.
@@ -319,6 +334,7 @@ fn restart() {
     let (kept, stale) = t.carried_view(steve)
     check(kept.len() == 1 and kept[0].0 == a and kept[0].1 == one, "a carried player's kept object is wrong")
     check(stale == [two], "a carried player's stale blocks are wrong")
+    check(t.carried_view(alex).1 == [three], "a carried player isn't sent the real blocks of an object let go")
     check(t.seen_by(Draft {}, steve) == 1, "an unloaded plugin's blocks are still counted")
     // Alex wasn't carried.
     t.settle([steve])
