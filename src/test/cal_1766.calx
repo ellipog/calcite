@@ -1,0 +1,384 @@
+/// Regression tests for CAL-1766 (allocator trim placement and idle worker slab reclamation):
+/// 1. `Saver.flush` does not invoke `cx_alloc_idle()` on hot >= 32-entry rescue-journal batches;
+///    `Saver` trims once after becoming truly idle and shuts down cleanly without extra wakeups.
+/// 2. `AllocTrimGate` and `Network.maybe_trim_alloc` defer synchronous main-thread `cx_alloc_idle()`
+///    while any player is logging in, configuring, or playing, and trim once after `ALLOC_IDLE_TICKS`
+///    truly idle ticks once all players disconnect.
+/// 3. `CodecThread` (both small-batch and big-batch lanes) trims once on entering idle after encoding
+///    work, blocks cleanly without spinning, trims again after a subsequent burst, and exits cleanly
+///    when `Sending` closes.
+module test.cal_1766
+
+import auth.services.{Services}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import protocol.codec.{Codec}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.login.{ServerboundHello}
+import protocol.state.{State}
+import protocol.wire.{Packet, Wire, Writer, write_packet}
+import registry.registries.{Registries}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.network.{ALLOC_IDLE_TICKS, AllocTrimGate, LoginSettings, Network, StatusInfo}
+import server.play.{World}
+import server.saving.{SAVER_IDLE_NANOS, Save, Saving}
+import server.sending.{INLINE_BYTES, Outbox, SMALL_BATCH, Sending}
+import server.status.{ServerStatus}
+import std.fs.{exists, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Conn, Event, Net}
+import std.path
+import storage.players.{PlayerFiles}
+import storage.rescue.{JournalSetup}
+
+fn check(got: String, want: String, what: str) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn packet_bytes<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn accept_pair(net: Net, port: u16) -> (Conn, Conn) {
+    let client = net.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    var accepted: Conn? = none
+    while accepted == none {
+        net.poll(5000, mut events)
+        for e in events {
+            match e {
+                Event.Accepted(c) => accepted = some(c),
+                _ => {},
+            }
+        }
+    }
+    return (accepted!, client)
+}
+
+fn drain_receiver_closed(rx: mut Receiver<u32>, what: str) {
+    for _ in 0..8 {
+        let got = unsafe { rx.wait_for(500000000) }
+        if got == none {
+            return
+        }
+    }
+    panic("{what}: worker did not exit cleanly")
+}
+
+fn dummy_player_tag(i: usize) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("Score"), Tag.Int(i32.wrap(i)))
+    return Tag.Compound(m)
+}
+
+fn test_saver_hot_flush_and_idle_trim() {
+    let net = Net.new()!
+    let waker = net.waker()!
+    let root = path.join(temp_dir()!, "calcite-cal-1766-saver")
+    if exists(root.copy()) {
+        remove_dir_all(root.copy())!
+    }
+    let world_dir = path.join(root.copy(), "world")
+    let players_dir = path.join(path.join(world_dir.copy(), "players"), "data")
+    let rescue_dir = path.join(root.copy(), "rescue")
+    make_dir_all(players_dir.copy())!
+    make_dir_all(rescue_dir.copy())!
+
+    // 1a. Hot >= 32-entry journaled batch must not call cx_alloc_idle() during Saver.flush.
+    var hot_rx = Receiver<u32>()
+    {
+        var saving = Saving.start_with_idle_trim(PlayerFiles { folder: players_dir.copy() }, world_dir.copy(), waker, true, SAVER_IDLE_NANOS, some(hot_rx.sender()))
+        saving.open_journal(JournalSetup { folder: rescue_dir.copy(), level: String("world"), max_bytes: 16777216, id: String("cal1766hot"), started_ms: 1, prefix: String("saver") })
+        saving.wait()
+        _ = saving.take_done()
+        saving.tick = 5
+        saving.hold()
+        for i in 0usize..40usize {
+            saving.save(Save.Player(Uuid.new(1, i64.wrap(i + 1)), "Bot{i}", dummy_player_tag(i)))
+        }
+        saving.release()
+        saving.wait()
+        let done = saving.take_done()
+        check("{done.len()}", "40", "40 player saves completed")
+        // With a 2s idle timeout, no trim may have fired synchronously during the 40-entry flush.
+        check("{hot_rx.next() == none}", "true", "hot >= 32-entry Saver.flush must not trim allocator")
+    }
+    drain_receiver_closed(mut hot_rx, "hot Saver worker shutdown")
+
+    // 1b. With zero idle timeout, Saver trims once after finishing a save, stays blocked without
+    //     spinning, trims once more after a second save, and exits cleanly when dropped.
+    var idle_rx = Receiver<u32>()
+    {
+        var saving = Saving.start_with_idle_trim(PlayerFiles { folder: players_dir.copy() }, world_dir.copy(), waker, true, 0, some(idle_rx.sender()))
+        saving.tick = 10
+        saving.save(Save.Player(Uuid.new(2, 1), String("IdleOne"), dummy_player_tag(1)))
+        saving.wait()
+        _ = saving.take_done()
+        let t1 = unsafe { idle_rx.wait_for(500000000) } ?? panic("Saver did not trim after first save")
+        check("{t1}", "1", "Saver first idle trim count")
+        check("{idle_rx.next() == none}", "true", "Saver must not spin-trim while idle")
+
+        saving.tick = 20
+        saving.save(Save.Player(Uuid.new(2, 2), String("IdleTwo"), dummy_player_tag(2)))
+        saving.wait()
+        _ = saving.take_done()
+        let t2 = unsafe { idle_rx.wait_for(500000000) } ?? panic("Saver did not trim after second save")
+        check("{t2}", "2", "Saver second idle trim count")
+        check("{idle_rx.next() == none}", "true", "Saver must not spin-trim after second idle")
+    }
+    drain_receiver_closed(mut idle_rx, "idle Saver worker shutdown")
+
+    remove_dir_all(root)!
+}
+
+fn test_alloc_trim_gate_and_network() {
+    // 2a. Pure AllocTrimGate state transitions.
+    var gate = AllocTrimGate.new()
+    for _ in 0u32..(ALLOC_IDLE_TICKS - 1) {
+        check("{gate.step(false, false, false)}", "false", "gate must wait full ALLOC_IDLE_TICKS")
+    }
+    // One active-player tick resets quiet counter and keeps dirty.
+    check("{gate.step(false, false, true)}", "false", "active player suppresses trim")
+    for _ in 0u32..(ALLOC_IDLE_TICKS + 20) {
+        check("{gate.step(false, false, true)}", "false", "sustained active player never trims")
+    }
+    // Replay ticks never advance or clear the gate.
+    check("{gate.step(true, false, false)}", "false", "replay tick never trims")
+    for _ in 0u32..(ALLOC_IDLE_TICKS - 1) {
+        check("{gate.step(false, false, false)}", "false", "quiet countdown restarts after active player leaves")
+    }
+    // Pending async IO also resets quiet counter.
+    check("{gate.step(false, true, false)}", "false", "busy IO resets quiet counter")
+    for _ in 0u32..(ALLOC_IDLE_TICKS - 1) {
+        check("{gate.step(false, false, false)}", "false", "quiet countdown waits full ALLOC_IDLE_TICKS after IO")
+    }
+    check("{gate.step(false, false, false)}", "true", "gate fires once on ALLOC_IDLE_TICKS-th quiet tick")
+    for _ in 0u32..(ALLOC_IDLE_TICKS * 2) {
+        check("{gate.step(false, false, false)}", "false", "clean gate does not trim again")
+    }
+    gate.note_activity()
+    for _ in 0u32..(ALLOC_IDLE_TICKS - 1) {
+        check("{gate.step(false, false, false)}", "false", "note_activity rearms full countdown")
+    }
+    check("{gate.step(false, false, false)}", "true", "rearmed gate fires at ALLOC_IDLE_TICKS")
+
+    // 2b. Live Network over loopback TCP: an active player in Login/Configuration suppresses
+    //     main-thread cx_alloc_idle(), and disconnecting lets it trim once after ALLOC_IDLE_TICKS.
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-1766"), 20, none), motd: "CAL-1766" }
+    var lang = Language.empty()
+    lang.add("disconnect.genericReason", "Error: %s")
+    let config = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var world = World.defaults()
+    world.settings.max_players = 20
+    var server = Network.new(Link.live(net), status, settings, lang, Services.offline(), config, world)
+
+    let client = net.connect("127.0.0.1", port)!
+    var codec = Codec.new()
+    let hello_handshake = codec.encode(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Login }, State.Handshake))!
+    let hello_login = codec.encode(packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(1, 2) }, State.Login))!
+    net.write(client, hello_handshake)
+    net.write(client, hello_login)
+
+    var now: u64 = 1000000000
+    var events = List<Event>()
+    for _ in 0..40 {
+        net.poll(50, mut events)
+        for e in events {
+            if server.handle(e, now) {
+                continue
+            }
+            match e {
+                Event.Received(c) => {
+                    if c == client {
+                        var sink = List<u8>()
+                        _ = net.read(c, mut sink)
+                    }
+                },
+                _ => {},
+            }
+        }
+        server.tick(now)
+        now += 50000000
+        if server.open() > 0 {
+            break
+        }
+    }
+    check("{server.open()}", "1", "client accepted into active login/configuration")
+
+    // Tick well past ALLOC_IDLE_TICKS while the client is active: zero main-thread trims allowed.
+    for _ in 0u32..(ALLOC_IDLE_TICKS + 20) {
+        net.poll(0, mut events)
+        for e in events {
+            if server.handle(e, now) {
+                continue
+            }
+            match e {
+                Event.Received(c) => {
+                    if c == client {
+                        var sink = List<u8>()
+                        _ = net.read(c, mut sink)
+                    }
+                },
+                _ => {},
+            }
+        }
+        server.tick(now)
+        now += 50000000
+    }
+    check("{server.open()}", "1", "client stayed connected during active ticks")
+    check("{server.alloc_trim_count()}", "0", "active player must prevent main-thread alloc trim")
+
+    // Close the client and wait for the server to observe disconnect.
+    net.close(client)
+    for _ in 0..40 {
+        net.poll(50, mut events)
+        for e in events {
+            _ = server.handle(e, now)
+        }
+        server.tick(now)
+        now += 50000000
+        if server.open() == 0 {
+            break
+        }
+    }
+    check("{server.open()}", "0", "server observed client disconnect")
+
+    // Tick ALLOC_IDLE_TICKS quiet ticks with zero active players: exactly one trim must fire.
+    for _ in 0u32..(ALLOC_IDLE_TICKS + 5) {
+        server.tick(now)
+        now += 50000000
+    }
+    check("{server.alloc_trim_count()}", "1", "empty idle server trims main thread once")
+
+    // Further quiet ticks do not re-trim once clean.
+    for _ in 0u32..(ALLOC_IDLE_TICKS * 2) {
+        server.tick(now)
+        now += 50000000
+    }
+    check("{server.alloc_trim_count()}", "1", "clean idle server does not repeat trims")
+}
+
+fn drain_sending_until_idle(net: Net, sending: mut Sending, c1: Conn, out1: mut Outbox, cli1: Conn, rx1: mut List<u8>, c2: Conn, out2: mut Outbox, cli2: Conn, rx2: mut List<u8>, problems: mut List<String>, link: Link, want1: usize, want2: usize) {
+    var events = List<Event>()
+    var polls = 0
+    while (sending.away() > 0 or rx1.len() < want1 or rx2.len() < want2) and polls < 400 {
+        polls += 1
+        var ready = sending.take_done()
+        while let b = ready.pop() {
+            if b.conn == c1 {
+                sending.arrived(b, mut out1, mut problems, link)
+            } else if b.conn == c2 {
+                sending.arrived(b, mut out2, mut problems, link)
+            }
+        }
+        net.poll(50, mut events)
+        for e in events {
+            match e {
+                Event.Woken => {
+                    var back = sending.take_done()
+                    while let b = back.pop() {
+                        if b.conn == c1 {
+                            sending.arrived(b, mut out1, mut problems, link)
+                        } else if b.conn == c2 {
+                            sending.arrived(b, mut out2, mut problems, link)
+                        }
+                    }
+                },
+                Event.Received(c) => {
+                    if c == cli1 {
+                        _ = net.read(c, mut rx1)
+                    } else if c == cli2 {
+                        _ = net.read(c, mut rx2)
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    check("{sending.away()}", "0", "all codec batches returned")
+    check("{problems.len()}", "0", "no codec problems")
+}
+
+fn test_codec_thread_idle_trim_and_shutdown() {
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    let link = Link.live(net)
+    let (c1, cli1) = accept_pair(net, port)
+    let (c2, cli2) = accept_pair(net, port)
+
+    var trim_rx = Receiver<u32>()
+    {
+        var sending = Sending.with_idle_trim(2, 0, some(trim_rx.sender()))
+        var out1 = Outbox.new()
+        var out2 = Outbox.new()
+        var problems = List<String>()
+        var rx1 = List<u8>()
+        var rx2 = List<u8>()
+
+        let small_pkt: List<u8> = [7u8; INLINE_BYTES + 16]
+        let big_pkt: List<u8> = [9u8; SMALL_BATCH + 256]
+
+        // Burst 1: spawn both the small-lane worker and big-lane worker.
+        out1.packet(small_pkt.copy())
+        sending.dispatch(c1, mut out1, mut problems, link)
+        out2.packet(big_pkt.copy())
+        sending.dispatch(c2, mut out2, mut problems, link)
+        check("{sending.threads()}", "2", "both small and big codec lanes started")
+
+        drain_sending_until_idle(net, mut sending, c1, mut out1, cli1, mut rx1, c2, mut out2, cli2, mut rx2, mut problems, link, small_pkt.len(), big_pkt.len())
+
+        var dec1 = Codec.new()
+        dec1.push(rx1)
+        check("{dec1.next()!! == small_pkt}", "true", "burst 1 small packet exact parity")
+        var dec2 = Codec.new()
+        dec2.push(rx2)
+        check("{dec2.next()!! == big_pkt}", "true", "burst 1 big packet exact parity")
+        rx1.clear()
+        rx2.clear()
+
+        // Both workers must trim once upon entering idle (zero sleep with idle_nanos = 0).
+        let a1 = unsafe { trim_rx.wait_for(500000000) } ?? panic("first codec worker did not trim when idle")
+        let a2 = unsafe { trim_rx.wait_for(500000000) } ?? panic("second codec worker did not trim when idle")
+        check("{a1} {a2}", "1 1", "each codec worker trimmed once on idle")
+        check("{trim_rx.next() == none}", "true", "idle codec workers must not spin-trim")
+
+        // Burst 2: workers wake from blocking wait(), encode accurately, then trim a second time.
+        let small_pkt2: List<u8> = [11u8; INLINE_BYTES + 32]
+        let big_pkt2: List<u8> = [13u8; SMALL_BATCH + 512]
+        out1.packet(small_pkt2.copy())
+        sending.dispatch(c1, mut out1, mut problems, link)
+        out2.packet(big_pkt2.copy())
+        sending.dispatch(c2, mut out2, mut problems, link)
+
+        drain_sending_until_idle(net, mut sending, c1, mut out1, cli1, mut rx1, c2, mut out2, cli2, mut rx2, mut problems, link, small_pkt2.len(), big_pkt2.len())
+
+        dec1.push(rx1)
+        check("{dec1.next()!! == small_pkt2}", "true", "burst 2 small packet exact parity")
+        dec2.push(rx2)
+        check("{dec2.next()!! == big_pkt2}", "true", "burst 2 big packet exact parity")
+
+        let b1 = unsafe { trim_rx.wait_for(500000000) } ?? panic("first codec worker did not trim after second burst")
+        let b2 = unsafe { trim_rx.wait_for(500000000) } ?? panic("second codec worker did not trim after second burst")
+        check("{b1} {b2}", "2 2", "each codec worker trimmed once after second burst")
+        check("{trim_rx.next() == none}", "true", "codec workers park cleanly after second trim")
+    }
+    // Dropping Sending closes both queues; all CodecThread senders on trim_rx must close cleanly.
+    drain_receiver_closed(mut trim_rx, "CodecThread workers shutdown")
+}
+
+pub fn main() {
+    test_saver_hot_flush_and_idle_trim()
+    test_alloc_trim_gate_and_network()
+    test_codec_thread_idle_trim_and_shutdown()
+    println("ok")
+}

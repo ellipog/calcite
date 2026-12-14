@@ -456,22 +456,54 @@ pub struct Encoded {
     size: usize
 }
 
+extern "C" fn cx_alloc_idle()
+
+/// How long a codec worker waits after encoding before trimming its idle allocator slabs (CAL-1766).
+pub const CODEC_IDLE_NANOS: u64 = 2000000000
+
 // A codec thread: it encodes each batch that comes, sends it back, and wakes the poll.
 struct CodecThread {
     jobs: Receiver<Batch>
     done: Sender<Encoded>
     waker: Waker
+    idle_nanos: u64 = CODEC_IDLE_NANOS
+    trimmed: Sender<u32>? = none
 }
 
 impl Task for CodecThread {
     // The poll is woken once the queue's empty, or after a batch of more than `INLINE_BYTES`, so
     // a broadcast's small batches wake it once, not once each, and a tick's chunks go at once.
+    // Once a worker has been idle for `idle_nanos` after encoding work, it trims its allocator
+    // slabs once and then blocks on `jobs.wait()` until more work arrives or the queue closes
+    // (CAL-1766).
     fn run(own self) {
         thread_name("Codec")
         var jobs = self.jobs
         var done = self.done
-        while let first = jobs.wait() {
-            var job: Batch? = some(first)
+        var trimmed = self.trimmed
+        var trims: u32 = 0
+        var dirty_mem = false
+        loop {
+            var first: Batch? = none
+            if dirty_mem {
+                first = unsafe { jobs.wait_for(self.idle_nanos) }
+                if first == none {
+                    dirty_mem = false
+                    unsafe { cx_alloc_idle() }
+                    trims += 1
+                    if let tx = trimmed.take() {
+                        var s = tx
+                        s.send(trims)
+                        trimmed = some(s)
+                    }
+                    first = jobs.wait()
+                }
+            } else {
+                first = jobs.wait()
+            }
+            let head = first else return
+            dirty_mem = true
+            var job: Batch? = some(head)
             while let b = job.take() {
                 let conn = b.conn
                 let size = b.size
@@ -738,19 +770,27 @@ pub struct Sending {
     inline_buf: List<u8> = List<u8>()
     /// Whether `--contain-test codec` is on, for the crash rig (CAL-1046).
     pub contain_test: bool = false
+    idle_nanos: u64 = CODEC_IDLE_NANOS
+    trimmed: Sender<u32>? = none
 }
 
 impl Sending {
     /// Sending, with no codec thread started yet, capped at `most` codec threads in total
     /// (small-batch thread included, at least 1).
     pub fn with_limit(most: usize) -> Sending {
+        return Sending.with_idle_trim(most, CODEC_IDLE_NANOS, none)
+    }
+
+    /// Sending with explicit codec thread limit, idle trim timeout, and optional trim notification
+    /// channel.
+    pub fn with_idle_trim(most: usize, idle_nanos: u64, trimmed: own Sender<u32>?) -> Sending {
         let jobs = Receiver<Batch>()
         let to_jobs = jobs.sender()
         let small_jobs = Receiver<Batch>()
         let to_small = small_jobs.sender()
         let done = Receiver<Encoded>()
         let to_done = done.sender()
-        return Sending { waker: none, no_waker: false, jobs: jobs, to_jobs: to_jobs, small_jobs: small_jobs, to_small: to_small, done: done, to_done: to_done, started: 0, most: most.max(1), batches_away: 0, compressed: List<Compressed>() }
+        return Sending { waker: none, no_waker: false, jobs: jobs, to_jobs: to_jobs, small_jobs: small_jobs, to_small: to_small, done: done, to_done: to_done, started: 0, most: most.max(1), batches_away: 0, compressed: List<Compressed>(), idle_nanos: idle_nanos, trimmed: trimmed }
     }
 
     /// Sending, with no codec thread started yet.
@@ -1026,7 +1066,8 @@ impl Sending {
         if self.use_small_lane(size) {
             if not self.small_started {
                 let waker = self.waker!
-                _ = unsafe { Thread.spawn(CodecThread { jobs: self.small_jobs.share(), done: self.to_done.share(), waker: waker }) }
+                let trim_tx: Sender<u32>? = if let tx = self.trimmed { some(tx.share()) } else { none }
+                _ = unsafe { Thread.spawn(CodecThread { jobs: self.small_jobs.share(), done: self.to_done.share(), waker: waker, idle_nanos: self.idle_nanos, trimmed: trim_tx }) }
                 self.small_started = true
             }
             return true
@@ -1035,7 +1076,8 @@ impl Sending {
         let busy = self.big_away >= self.started and self.big_bytes + size > self.started * THREAD_BYTES
         if self.started < cap and (self.started == 0 or busy) {
             let waker = self.waker!
-            _ = unsafe { Thread.spawn(CodecThread { jobs: self.jobs.share(), done: self.to_done.share(), waker: waker }) }
+            let trim_tx: Sender<u32>? = if let tx = self.trimmed { some(tx.share()) } else { none }
+            _ = unsafe { Thread.spawn(CodecThread { jobs: self.jobs.share(), done: self.to_done.share(), waker: waker, idle_nanos: self.idle_nanos, trimmed: trim_tx }) }
             self.started += 1
         }
         return true
