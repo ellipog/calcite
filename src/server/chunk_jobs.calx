@@ -3910,6 +3910,7 @@ enum GenIn {
     PauseTerrain(Sender<bool>)
     ResumeTerrain
     PeekLines(Sender<List<Entry>>)
+    Diag(Sender<GenSeqDiag>)
     Drop(ChunkPos, u64)
     Locate(LocateAsk)
     /// A map's claim of the start of a structure, by its ID, in the chunk x, z (CAL-449).
@@ -4023,6 +4024,7 @@ struct GenWork {
     init: bool = false
     // Monotonic `ChunkJobs.ask_chunk` sequence, or 0 for an internal reread (CAL-1795).
     ask_seq: u64 = 0
+    queued_ns: u64 = 0
 }
 
 // What a generator worker is handed: jobs to do in order, with their scheduler's epoch, or the
@@ -4800,7 +4802,7 @@ impl GenState {
 
 fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
-        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) => false,
+        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
         _ => true,
     }
 }
@@ -4922,7 +4924,7 @@ impl GenOut {
     // Takes in what came to the generator's thread: all but a note of what was written is work.
     fn take_in(mut self, s: mut GenState, m: own GenIn) {
         let work = match m {
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.AskDone(_) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
             _ => true,
         }
         if work {
@@ -4930,7 +4932,7 @@ impl GenOut {
         }
         // What its jobs and looks bring back isn't asked of it (CAL-1751).
         let asked = match m {
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
             _ => true,
         }
         if asked {
@@ -5315,6 +5317,10 @@ impl GenOut {
             GenIn.PeekLines(to) => {
                 var reply = to
                 reply.send(s.lines.copy())
+            },
+            GenIn.Diag(to) => {
+                var reply = to
+                reply.send(gen_seq_diag(s))
             },
             GenIn.Free => {
                 s.tasks_out -= 1
@@ -5950,6 +5956,7 @@ impl GenOut {
 
     fn take_make(mut self, s: mut GenState, given: own GenWork) {
         var w = given
+        w.queued_ns = unsafe { Instant.now() }.nanos_since(s.began)
         let key = chunk_key(w.pos.x, w.pos.z)
         // For a level-34 holder, decorated and no further (CAL-901).
         w.init = s.init_asks.contains(key)
@@ -6733,6 +6740,92 @@ impl ChunkFlush {
     }
 }
 
+/// What a dimension's generator is working on, for the watchdog's and the hang guard's crash
+/// reports (CAL-1958): the chunk asked of it longest ago that it hasn't handed back, how long ago,
+/// and how many chunks it has asked of it.
+pub struct GenSeqDiag {
+    pub has_oldest: bool = false
+    pub chunk_x: i32 = 0
+    pub chunk_z: i32 = 0
+    pub age_ms: u64 = 0
+    pub asked_len: usize = 0
+}
+
+fn gen_seq_diag(s: GenState) -> GenSeqDiag {
+    let now = unsafe { Instant.now() }.nanos_since(s.began)
+    var out = GenSeqDiag { asked_len: s.asked.len() }
+    var found = false
+    var best_x: i32 = 0
+    var best_z: i32 = 0
+    var best_ns: u64 = 0
+    for (_, works) in s.asked {
+        for w in works {
+            if not found or w.queued_ns < best_ns {
+                found = true
+                best_x = w.pos.x
+                best_z = w.pos.z
+                best_ns = w.queued_ns
+            }
+        }
+    }
+    if found {
+        out.has_oldest = true
+        out.chunk_x = best_x
+        out.chunk_z = best_z
+        if now >= best_ns {
+            out.age_ms = (now - best_ns) / 1000000
+        }
+    }
+    return out
+}
+
+/// A way to ask a dimension's generator thread what it's working on (CAL-1958), which the
+/// watchdog and the hang guard's responder hold, off the server thread. Asking changes nothing of
+/// the generator's: it isn't work, and doesn't keep it from settling.
+pub struct GenDiag {
+    to_gen: Sender<GenIn>
+}
+
+impl GenDiag {
+    /// Asks without waiting, so each dimension's is asked at once and they're waited for
+    /// together. The answer comes on what's returned; none comes from a thread that's gone.
+    pub fn ask(self) -> Receiver<GenSeqDiag> {
+        let reply = Receiver<GenSeqDiag>()
+        var g = self.to_gen.copy()
+        g.send(GenIn.Diag(reply.sender()))
+        return reply
+    }
+}
+
+/// What answering a hang probe changed of a settled, renewed generator's state, for its test
+/// (CAL-1958): empty where nothing did, as a probe is to be read-only.
+pub fn check_diag_read_only(waker: Waker) -> String {
+    let io_rx = Receiver<Ask>()
+    let done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: none, to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() }, busy_at: 7, settled: true, idle_renewed: true, next_park_gen: 2 }
+    var reply = Receiver<GenSeqDiag>()
+    out.take_in(mut s, GenIn.Diag(reply.sender()))
+    var changed = List<String>()
+    if s.busy_at != 7 {
+        changed.push(String("busy_at"))
+    }
+    if not s.settled {
+        changed.push(String("settled"))
+    }
+    if not s.idle_renewed {
+        changed.push(String("idle_renewed"))
+    }
+    if s.next_park_gen != 2 {
+        changed.push(String("next_park_gen"))
+    }
+    match reply.next() {
+        some(_) => {},
+        none => changed.push(String("no answer")),
+    }
+    return changed.join(", ")
+}
+
 /// What the rescue journal's saver holds to tell a level's IO thread how far its batches are on the
 /// disk, so it writes no chunk ahead of them (CAL-1040).
 pub struct ChunkGate {
@@ -7508,6 +7601,17 @@ impl ChunkJobs {
             return none
         }
         return some(ChunkFlush { to: self.to_asks.copy() })
+    }
+
+    /// What asks the generator thread what it's working on, for the watchdog's and the hang
+    /// guard's reports (CAL-1958), or `none` before the threads start or where this dimension has
+    /// no generator.
+    pub fn gen_diag(self) -> GenDiag? {
+        if self.storage != none {
+            return none
+        }
+        let gen = self.to_gen else return none
+        return some(GenDiag { to_gen: gen.copy() })
     }
 
     /// Asks the IO thread, if it's started, to say once it's written all it's been handed, without

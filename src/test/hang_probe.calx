@@ -1,0 +1,334 @@
+/// Checks the supervisor's hang probe (CAL-1958): asking the chunk generators what they're
+/// working on changes nothing of theirs; `-Dcalcite.hangDiag=FD` is a `-D` setting a restart hands
+/// on itself; and the supervisor, watching a server played here, probes it shortly before its hang
+/// guard's SIGQUIT is due without losing anything else that comes meanwhile, sends the SIGQUIT when
+/// it would without the probe, keeps only the answer to the probe out, and never takes a server
+/// that ticks late, answering slowly or not at all, for hung. Where the guard only begins watching
+/// once the SIGQUIT's due, the SIGQUIT waits for the probe's answer.
+module test.hang_probe
+
+import server.chunk_jobs.{check_diag_read_only}
+import server.options.{split}
+import server.proxy.{Proxy}
+import server.restart.{CONSOLE_CHANNEL, HANG_DIAG_CHANNEL, Restarter}
+import server.supervisor.{Watched, watch_played}
+import std.env.{os}
+import std.net.{Conn, Event, Net}
+import std.process.{Command}
+import std.thread.{Task}
+import std.time.{Instant}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn ms_since(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+// The hang guard's limit the played servers are watched with, in seconds.
+const LIMIT_S: i32 = 3
+
+// How the played server behaves once it's beaten once: it hangs, and while the probe's out, says
+// and does what a server and its players would; it ends while the probe's out; it ticks late
+// three times, each after a probe, answering late, in part, or not at all; or, with no one
+// playing, it hangs past the limit and a stop's typed, which it answers the probe of slowly.
+enum Play {
+    Hang,
+    EndInProbe,
+    Late,
+    IdleStop,
+}
+
+// How long the idle server takes to answer the probe the stop brings, in milliseconds.
+const IDLE_ANSWER_MS: u64 = 300
+
+// The played server's ends of its channels, what came on its control and diagnostics channels
+// short of a line, and the lines of each.
+struct Ends {
+    net: Net
+    control: Conn
+    errors: Conn
+    console: Conn
+    diag: Conn
+    control_buf: List<u8> = List<u8>()
+    diag_buf: List<u8> = List<u8>()
+    control_lines: List<String> = List<String>()
+    diag_lines: List<String> = List<String>()
+}
+
+fn lines_of(buf: mut List<u8>, into: mut List<String>) {
+    loop {
+        var end: usize? = none
+        for i in 0..buf.len() {
+            if buf[i] == 10 {
+                end = some(i)
+                break
+            }
+        }
+        let at = end else return
+        into.push(String.from_utf8(buf[0..at]) ?? String("<not UTF-8>"))
+        buf = buf[at + 1..]
+    }
+}
+
+impl Ends {
+    // What came, for up to `ms` milliseconds.
+    fn pump(mut self, ms: u64) {
+        var events = List<Event>()
+        let began = unsafe { Instant.now() }
+        loop {
+            _ = self.net.read(self.control, mut self.control_buf)
+            _ = self.net.read(self.diag, mut self.diag_buf)
+            lines_of(mut self.control_buf, mut self.control_lines)
+            lines_of(mut self.diag_buf, mut self.diag_lines)
+            if ms_since(began) >= ms {
+                return
+            }
+            self.net.poll(10, mut events)
+        }
+    }
+
+    // The next probe's number, waiting up to `ms` milliseconds for it.
+    fn probe(mut self, ms: u64) -> String {
+        let began = unsafe { Instant.now() }
+        loop {
+            if not self.diag_lines.is_empty() {
+                let line = self.diag_lines.remove(0)
+                check(line.starts_with("probe "), "the supervisor sent `{line}` on the diagnostics channel")
+                return line[6..]
+            }
+            check(ms_since(began) < ms, "no probe came in {ms} ms")
+            self.pump(10)
+        }
+    }
+
+    fn say(self, c: Conn, text: String) {
+        self.net.write(c, text.to_bytes())
+        self.net.flush()
+    }
+}
+
+// A server the supervisor watches, played on the far ends of its channels: its process `pid`
+// stands in for it, and the gate's on `gate_port`. It tells the test the lines that came on its
+// control channel, and each probe's number.
+struct Played {
+    play: Play
+    control: i64
+    errors: i64
+    console: i64
+    diag: i64
+    pid: u32
+    gate_port: u16
+    seen: Sender<String>
+}
+
+impl Task for Played {
+    fn run(own self) {
+        let net = Net.new()!
+        var e = Ends { net: net, control: net.adopt(self.control)!, errors: net.adopt(self.errors)!, console: net.adopt(self.console)!, diag: net.adopt(self.diag)! }
+        var seen = self.seen
+        let players = match self.play {
+            Play.IdleStop => 0,
+            _ => 1,
+        }
+        let beat = "beat {self.pid} {players}\n"
+        e.say(e.control, beat.copy())
+        match self.play {
+            Play.Hang => {
+                let id = e.probe(5000)
+                seen.send("probe {id}")
+                // While the probe's out: a stop's typed, the server says its details and writes to
+                // standard error, a player connects to the gate, and an answer to another probe
+                // comes, before this one's, in parts.
+                e.say(e.console, String("stop\n"))
+                e.say(e.control, String("details\u{1E}Key\u{1F}Value\n"))
+                e.say(e.errors, String("a worker is stuck\n"))
+                let client = net.connect(String("127.0.0.1"), self.gate_port)!
+                e.say(e.diag, String("gen 999\u{1F}minecraft:overworld\u{1F}someone else's\n"))
+                e.say(e.diag, "gen {id}\u{1F}minecraft:overworld\u{1F}oldest=(chunk=(1, 2), age=900ms), ")
+                e.pump(100)
+                e.say(e.diag, "asked=3\ngen {id}\u{1F}minecraft:the_nether\u{1F}oldest=none, asked=0\n")
+                e.pump(100)
+                e.say(e.diag, "end {id}\n")
+                e.say(e.diag, "gen {id}\u{1F}minecraft:the_end\u{1F}after the end\n")
+                // Past the SIGQUIT and the SIGKILL after it, the channel closes, as the server's
+                // ending would close it.
+                e.pump(5000)
+                net.close(client, 0)
+            },
+            Play.EndInProbe => {
+                let id = e.probe(5000)
+                seen.send("probe {id}")
+            },
+            Play.Late => {
+                // Each tick comes as soon as the probe does, so it's as far ahead of the SIGQUIT
+                // as the probe is, a second less what the supervisor's poll and this one's take.
+                for round in 0..3 {
+                    let id = e.probe(5000)
+                    seen.send("probe {id}")
+                    if round == 0 {
+                        // Ticks, then answers.
+                        e.say(e.control, beat.copy())
+                        e.pump(100)
+                        e.say(e.diag, "gen {id}\u{1F}minecraft:overworld\u{1F}late\nend {id}\n")
+                    } else if round == 1 {
+                        // Answers in part, then ticks.
+                        e.say(e.diag, "gen {id}\u{1F}minecraft:overworld\u{1F}part\n")
+                        e.say(e.control, beat.copy())
+                    } else {
+                        // Doesn't answer.
+                        e.say(e.control, beat.copy())
+                    }
+                }
+                e.pump(500)
+            },
+            Play.IdleStop => {
+                // No one plays, so the guard doesn't watch it: past the limit, no probe's come.
+                e.pump(u64.wrap(LIMIT_S) * 1000 + 500)
+                seen.send("early probes {e.diag_lines.len()}")
+                // A stop's typed, which it doesn't run: the guard watches it from its last tick,
+                // longer ago than the limit, so the probe and the SIGQUIT are both due at once.
+                e.say(e.console, String("stop\n"))
+                let id = e.probe(5000)
+                seen.send("probe {id}")
+                e.pump(IDLE_ANSWER_MS)
+                e.say(e.diag, "gen {id}\u{1F}minecraft:overworld\u{1F}idle\nend {id}\n")
+                e.pump(5000)
+            },
+        }
+        e.pump(0)
+        for line in e.control_lines {
+            seen.send("control {line}")
+        }
+        net.free()
+    }
+}
+
+// Watches a server played as `play`, through a gate: what the supervisor saw, what the played
+// server told, and how long the watch took.
+fn watch(play: Play) -> (Watched, List<String>, u64) {
+    let net = Net.new()!
+    let (control, their_control) = net.pair()!
+    let (errors, their_errors) = net.pair()!
+    let (console, their_console) = net.pair()!
+    let (diag, their_diag) = net.pair()!
+    let gate = Proxy.open(net, String("127.0.0.1"), 0)!
+    // What the hang guard signals: a process that ignores SIGQUIT, as a hung server can, so it's
+    // ended by the SIGKILL after.
+    let server = Command.new(String("sh")).args([String("-c"), String("trap '' QUIT; exec sleep 60")]).spawn()!
+    var seen = Receiver<String>()
+    _ = unsafe { Thread.spawn(Played { play: play, control: their_control, errors: their_errors, console: their_console, diag: their_diag, pid: server.id(), gate_port: gate.port, seen: seen.sender() }) }
+    let began = unsafe { Instant.now() }
+    let w = watch_played(net, control, errors, console, diag, some(gate), server, LIMIT_S)
+    let took = ms_since(began)
+    var told = List<String>()
+    while let line = unsafe { seen.wait_for(5000000000) } {
+        told.push(line)
+    }
+    net.free()
+    return (w, told, took)
+}
+
+fn probes_told(told: List<String>) -> List<String> {
+    var ids = List<String>()
+    for t in told {
+        if t.starts_with("probe ") {
+            ids.push(t[6..])
+        }
+    }
+    return ids
+}
+
+pub fn main() {
+    // Asked what it's working on, the generator answers, and changes nothing of its own. A `Net`
+    // with a `Waker` can't be freed, so this one's left.
+    let net = Net.new()!
+    let changed = check_diag_read_only(net.waker()!)
+    check(changed.is_empty(), "the generator's probe changed its state: {changed}")
+    println("generator: answers a probe, its state unchanged")
+
+    // `-Dcalcite.hangDiag=FD` is a `-D` setting, which `split` keeps from vanilla's parser, and a
+    // restart keeps it apart and hands it on itself.
+    let given = "{HANG_DIAG_CHANNEL}9"
+    check(given == "-Dcalcite.hangDiag=9", "the channel's setting is {given}")
+    let s = split([given.copy(), String("--world"), String("w"), String("nogui")])
+    check(s.calcite.len() == 1 and s.calcite[0] == given, "split's own options: {s.calcite.len()}")
+    check(s.vanilla.len() == 3, "split's vanilla options: {s.vanilla.len()}")
+    let console = "{CONSOLE_CHANNEL}7"
+    let r = Restarter.new(String("calcite"), [console.copy(), given.copy(), String("--world"), String("w"), String("--gated"), String("5")], -1)
+    check(r.hang_diag == 9 and r.console_channel == 7, "the restarter's channels are {r.hang_diag} and {r.console_channel}")
+    let kept = r.clean_args()
+    check(not kept.contains(given.copy()) and kept.len() == 2, "a restart copies the hang diagnostics channel in its arguments")
+    let bad = Restarter.new(String("calcite"), [String("-Dcalcite.hangDiag=x"), String("--gated"), String("5")], -1)
+    check(bad.hang_diag == -1, "an unreadable channel is {bad.hang_diag}")
+    let by_hand = Restarter.new(String("calcite"), [given.copy(), String("--world"), String("w")], -1)
+    check(by_hand.hang_diag == -1, "a channel without --gated is {by_hand.hang_diag}")
+    check(not by_hand.clean_args().contains(given.copy()), "a restart copies a channel given by hand")
+    println("options: -Dcalcite.hangDiag is a -D setting, and a restart hands it on itself")
+
+    if os() == "windows" {
+        println("skipped the supervisor: its hang guard signals with the C library, on Linux and macOS")
+        println("ok")
+        return
+    }
+    let limit_ms = u64.wrap(LIMIT_S) * 1000
+
+    // A hung server: probed once, a second before the SIGQUIT's due, with nothing that came
+    // meanwhile lost, and the SIGQUIT sent when it would be without a probe.
+    let (hung, told, _) = watch(Play.Hang)
+    let ids = probes_told(told)
+    check(ids.len() == 1 and ids[0] == "1", "the hung server was probed {ids.len()} times")
+    check(hung.probes == 1, "the supervisor sent {hung.probes} probes")
+    check(hung.hung, "the hung server wasn't sent SIGQUIT")
+    check(hung.quit_after_ms >= limit_ms and hung.quit_after_ms < limit_ms + 1000, "the SIGQUIT went {hung.quit_after_ms} ms after the last tick, with crash-hang-seconds {LIMIT_S}")
+    check(hung.stop_typed, "the stop typed during the probe was lost")
+    check(hung.details.len() == 1 and hung.details[0].0 == "Key" and hung.details[0].1 == "Value", "the details said during the probe were lost")
+    check(hung.errors.contains("a worker is stuck"), "what the server wrote to standard error during the probe was lost: {hung.errors}")
+    var gate_offered = false
+    for t in told {
+        if t.starts_with("control client ") {
+            gate_offered = true
+        }
+    }
+    check(gate_offered, "the player who connected to the gate during the probe wasn't offered to the server")
+    let gen = hung.generator
+    let want = [(String("minecraft:overworld"), String("oldest=(chunk=(1, 2), age=900ms), asked=3")), (String("minecraft:the_nether"), String("oldest=none, asked=0"))]
+    check(gen.len() == want.len(), "the report's generator lines: {gen.len()}")
+    for i in 0..want.len() {
+        check(gen[i].0 == want[i].0 and gen[i].1 == want[i].1, "the report's generator line {i}: {gen[i].0}: {gen[i].1}")
+    }
+    check(hung.status != none and hung.status!.signal == some(9), "the hung server wasn't ended by SIGKILL")
+    println("hung: probed once, nothing lost, SIGQUIT {hung.quit_after_ms} ms after the last tick, the answer in the report")
+
+    // A server that ends while the probe's out: the watch ends with it, as it ends for any other.
+    let (ended, ended_told, took) = watch(Play.EndInProbe)
+    check(probes_told(ended_told).len() == 1, "the server that ended wasn't probed")
+    check(not ended.hung and ended.generator.is_empty(), "the server that ended during the probe was taken for hung")
+    check(took < limit_ms, "the watch ended {took} ms after it began, the server having ended during the probe")
+    println("ended: the watch ends with the server, {took} ms in")
+
+    // A server that ticks late, each time after a probe, answering late, in part, or not at all:
+    // never taken for hung.
+    let (late, late_told, _) = watch(Play.Late)
+    let late_ids = probes_told(late_told)
+    check(late_ids.len() == 3 and late.probes == 3, "the late server was probed {late_ids.len()} times, the supervisor says {late.probes}")
+    check(late_ids[0] == "1" and late_ids[1] == "2" and late_ids[2] == "3", "the probes' numbers: {late_ids[0]}, {late_ids[1]}, {late_ids[2]}")
+    check(not late.hung, "the late server was sent SIGQUIT")
+    check(late.generator.is_empty(), "the late server's report has generator lines")
+    println("late: probed after each slow tick, never taken for hung")
+
+    // A hung server no one plays on, a stop typed to it past the limit: the guard watches it only
+    // then, so it probes it then, and the SIGQUIT waits for the answer, a second at most.
+    let (idle, idle_told, _) = watch(Play.IdleStop)
+    check(idle_told.contains(String("early probes 0")), "the idle server was probed before the stop was typed")
+    let idle_ids = probes_told(idle_told)
+    check(idle_ids.len() == 1 and idle.probes == 1, "the idle server was probed {idle_ids.len()} times, the supervisor says {idle.probes}")
+    check(idle.hung and idle.stop_typed, "the idle server with a stop typed wasn't sent SIGQUIT")
+    check(idle.generator.len() == 1 and idle.generator[0].0 == "minecraft:overworld" and idle.generator[0].1 == "idle", "the idle server's report has {idle.generator.len()} generator lines")
+    check(idle.quit_after_probe_ms >= IDLE_ANSWER_MS and idle.quit_after_probe_ms < 1300, "the SIGQUIT went {idle.quit_after_probe_ms} ms after the probe the stop brought")
+    println("idle stop: probed as the stop was typed, SIGQUIT {idle.quit_after_probe_ms} ms after, with the answer in the report")
+    println("ok")
+}
