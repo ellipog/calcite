@@ -11011,6 +11011,11 @@ impl Network {
         self.levels[d].portals_closed = self.dim_is(d, "the_nether") and not self.world.nether_portals
         // What the level's block ticks read of it this tick, random and scheduled (D338, D339).
         self.levels[d].place = self.tick_place(d)
+        if d < self.entities.len() and self.levels[d].shared_env() != none and self.levels[d].carts_unpacked.is_empty() {
+            if let es = mut self.entities[d] {
+                es.list.place_dirty = false
+            }
+        }
         // The block ticks due, then the fluid ticks, as `ServerLevel.tick` runs them once the
         // time's moved on (D322): each block's tick as its class has it (D335), and water and
         // lava flow (D328).
@@ -11257,8 +11262,10 @@ impl Network {
             let p_be_0 = self.profiler.clock_ns()
             self.levels[d].profile_be = self.profiler.active
             let hopping = self.levels[d].ticks_hoppers()
+            var hw_gen: u64 = 0
             if hopping {
                 let es = self.take_entities(d)
+                hw_gen = es.list.hopper_gen
                 self.levels[d].lend_hopper_world(es.list)
                 self.put_entities(d, es)
             }
@@ -11273,8 +11280,10 @@ impl Network {
             self.refresh_entity_place(d)
             self.levels[d].begin_block_entities(runs)
             while let (sx, sy, sz) = self.levels[d].resume_block_entities() {
-                self.maps_back(d)
-                if hopping {
+                if self.levels[d].has_structure_reads() {
+                    self.structure_reads_in(d)
+                }
+                if hopping and self.levels[d].hopper_world_dirty() {
                     self.hopper_world_back(d)
                 }
                 // A trial spawner's and a vault's in their places too (CAL-458), and a creaking
@@ -11350,12 +11359,25 @@ impl Network {
                 // block entity reads (CAL-802).
                 self.relend_world()
                 self.refresh_entity_place(d)
-                if hopping {
-                    let es = self.take_entities(d)
-                    self.levels[d].lend_hopper_world(es.list)
-                    self.put_entities(d, es)
+                if hopping and self.levels[d].has_remaining_hoppers() {
+                    var need_hw = self.levels[d].hopper_world == none or self.levels[d].hopper_world_dirty()
+                    if not need_hw and d < self.entities.len() {
+                        if let es = self.entities[d] {
+                            if es.list.hopper_gen != hw_gen {
+                                need_hw = true
+                            }
+                        }
+                    }
+                    if need_hw {
+                        if self.levels[d].hopper_world_dirty() {
+                            self.hopper_world_back(d)
+                        }
+                        let es = self.take_entities(d)
+                        hw_gen = es.list.hopper_gen
+                        self.levels[d].lend_hopper_world(es.list)
+                        self.put_entities(d, es)
+                    }
                 }
-                self.maps_to(d, watery)
             }
             self.maps_back(d)
             if hopping {
@@ -11920,10 +11942,11 @@ impl Network {
     // removal sent.
     fn hopper_world_back(mut self, d: usize) {
         let w = self.levels[d].hopper_world.take() else return
-        if w.items.is_empty() and w.boxes.is_empty() {
+        if not w.has_changes() and self.levels[d].carts_unpacked.is_empty() {
             return
         }
         var es = self.take_entities(d)
+        let was_place_dirty = es.list.place_dirty
         var dirty_carts = List<i32>()
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             es.list.cart_unpacked(cart, slots)
@@ -11940,6 +11963,9 @@ impl Network {
         }
         if not dirty_carts.is_empty() {
             self.update_cart_outputs_from(d, es.list, dirty_carts)
+            if not was_place_dirty and self.levels[d].shared_env() != none {
+                es.list.place_dirty = false
+            }
         }
         self.put_entities(d, es)
     }
@@ -16436,15 +16462,23 @@ impl Network {
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             list.cart_unpacked(cart, slots)
         }
+        if not list.place_dirty {
+            return
+        }
+        self.levels[d].place_refreshes += 1
         if let s = self.levels[d].shared_env() {
             let (cats, carts, outputs) = list.place_snapshot(s.value.facts)
             self.levels[d].place.sitting_cats = cats
             self.levels[d].place.carts = carts
             self.levels[d].place.cart_outputs = outputs
+            list.place_dirty = false
         } else {
             let (cats, carts) = list.place_snapshot_plain()
             self.levels[d].place.sitting_cats = cats
             self.levels[d].place.carts = carts
+            if not list.has_place_entities() {
+                list.place_dirty = false
+            }
         }
     }
 
@@ -16458,11 +16492,13 @@ impl Network {
         }
         var dirty = false
         if let es = self.entities[d] {
-            dirty = es.list.place_dirty or es.list.has_place_entities()
+            dirty = es.list.place_dirty
         }
         if not dirty {
             return
         }
+        self.levels[d].place_refreshes += 1
+        var clear = false
         if let s = self.levels[d].shared_env() {
             var snap: (List<Aabb>, List<Aabb>, List<CartOutput>)? = none
             if let es = self.entities[d] {
@@ -16472,20 +16508,24 @@ impl Network {
                 self.levels[d].place.sitting_cats = cats
                 self.levels[d].place.carts = carts
                 self.levels[d].place.cart_outputs = outputs
+                clear = true
             }
         } else {
             var snap: (List<Aabb>, List<Aabb>)? = none
             if let es = self.entities[d] {
                 snap = some(es.list.place_snapshot_plain())
+                clear = not es.list.has_place_entities()
             }
             if let (cats, carts) = snap {
                 self.levels[d].place.sitting_cats = cats
                 self.levels[d].place.carts = carts
             }
         }
-        var es_done = self.take_entities(d)
-        es_done.list.place_dirty = false
-        self.put_entities(d, es_done)
+        if clear {
+            if let es = mut self.entities[d] {
+                es.list.place_dirty = false
+            }
+        }
     }
 
     // What a dispenser's tick finds of the level `d`'s entities (CAL-378): the boxes of what
@@ -17390,6 +17430,16 @@ impl Network {
 
     pub fn mob_turn_cost(self, d: usize) -> (usize, usize) {
         return (self.levels[d].terrain_builds, self.entities[d]!.list.dependency_rows)
+    }
+
+    /// Cumulative `(place_refreshes, hopper_world_rebuilds)` counters for level `d`.
+    pub fn block_entity_rebuild_counts(self, d: usize) -> (u64, u64) {
+        return (self.levels[d].place_refreshes, self.levels[d].hopper_world_rebuilds)
+    }
+
+    /// Number of sitting-cat boxes currently in level `d`'s `place` snapshot.
+    pub fn sitting_cats_count(self, d: usize) -> usize {
+        return self.levels[d].place.sitting_cats.len()
     }
 
     /// Replay a selected goal callback on the mob's next real owner turn.
@@ -34808,8 +34858,7 @@ impl Network {
         let w = all.list.hopper_world()
         // The world's maps lent for the container's loot to come, made as it's read,
         // `unpackLootTable(null)`, and taken back with the level's entities in (CAL-911).
-        let watery = self.watery_biomes()
-        self.maps_to(d, watery)
+        let lent_maps = self.maps_acquire(d)
         let (pulled, found, took) = self.levels[d].cart_pulls(x, y, z, id, w)
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             all.list.cart_unpacked(cart, slots)
@@ -34822,7 +34871,10 @@ impl Network {
             self.refresh_entity_place_from(d, mut all.list)
         }
         self.put_entities(d, all)
-        self.maps_back(d)
+        self.maps_release(d, lent_maps)
+        if not lent_maps and self.levels[d].has_structure_reads() {
+            self.structure_reads_in(d)
+        }
         all = self.take_entities(d)
         if took {
             all.list.cart_consumed(id)
@@ -35203,7 +35255,7 @@ impl Network {
         if let shared = self.levels[d].shared_env() {
             let Env { facts: f, .. } = shared.value
             let (x, y, z) = pos
-            self.lend_maps(d)
+            let lent_maps = self.maps_acquire(d)
             match self.levels[d].golem_rolls(f, x, y, z, held.copy(), all) {
                 ok => {},
                 err(thrown) => {
@@ -35215,7 +35267,10 @@ impl Network {
                     }
                 },
             }
-            self.take_back_maps(d)
+            self.maps_release(d, lent_maps)
+            if not lent_maps and self.levels[d].has_structure_reads() {
+                self.structure_reads_in(d)
+            }
         }
         self.send_level_events(d)
         return es
@@ -80326,9 +80381,12 @@ impl Network {
         if let shared = self.levels[d].world_loot() {
             self.give_context(d, shared.value, Tag.Str(table.copy()), mut params)
         }
-        self.lend_maps(d)
+        let lent_maps = self.maps_acquire(d)
         let made = vehicle_loot(f, mut self.levels[d], table, seed, at, size, params, depth)
-        self.take_back_maps(d)
+        self.maps_release(d, lent_maps)
+        if not lent_maps and self.levels[d].has_structure_reads() {
+            self.structure_reads_in(d)
+        }
         return made
     }
 
@@ -83209,9 +83267,12 @@ impl Network {
                         match self.levels[d].lend_sequence(sequence.copy()) {
                             some(lent) => {
                                 var random = lent
-                                self.lend_maps(d)
+                                let lent_maps = self.maps_acquire(d)
                                 offers = trade_exploring(shared.value, f, mut self.levels[d], mut random, params, name, mut missing)
-                                self.take_back_maps(d)
+                                self.maps_release(d, lent_maps)
+                                if not lent_maps and self.levels[d].has_structure_reads() {
+                                    self.structure_reads_in(d)
+                                }
                                 self.levels[d].give_back_sequence(sequence, random)
                             },
                             none => missing.push(String("Random sequences where a level hasn't them")),
@@ -83219,9 +83280,12 @@ impl Network {
                     },
                     none => {
                         var random = self.levels[d].lend_random()
-                        self.lend_maps(d)
+                        let lent_maps = self.maps_acquire(d)
                         offers = trade_exploring(shared.value, f, mut self.levels[d], mut random, params, name, mut missing)
-                        self.take_back_maps(d)
+                        self.maps_release(d, lent_maps)
+                        if not lent_maps and self.levels[d].has_structure_reads() {
+                            self.structure_reads_in(d)
+                        }
                         self.levels[d].give_back_random(random)
                     },
                 }
@@ -95394,19 +95458,41 @@ impl Network {
     // reads, `lent_world`, where either may have changed since (CAL-802): after a command, and
     // after what the network runs among a level's block ticks and block entities.
     fn relend_world(mut self) {
+        let scores_at = self.world.scoreboard.stamp()
+        let storage_at = self.world.storage.stamp()
         for d in 0..self.levels.len() {
-            let lent = match self.levels[d].loot_loan {
-                some(_) => true,
-                none => false,
+            let need_world = match self.levels[d].loot_loan {
+                some(loan) => match loan.world {
+                    some(cur) => cur.value.scores_at != scores_at or cur.value.storage_at != storage_at,
+                    none => true,
+                },
+                none => continue,
             }
-            if not lent {
+            var need_env = false
+            if d < self.world.dims.len() {
+                need_env = true
+                if d < self.envs_lent.len() and self.envs_lent[d] != none {
+                    if let loan = self.levels[d].loot_loan {
+                        if let cur = loan.environment {
+                            let rain = self.world.dims[d].weather.rain_level()
+                            let thunder = self.world.dims[d].weather.thunder_level()
+                            if cur.value.rain == rain and cur.value.thunder == thunder and cur.value.clocks.matches(self.world.clocks) {
+                                need_env = false
+                            }
+                        }
+                    }
+                }
+            }
+            if not need_world and not need_env {
                 continue
             }
-            let w = self.lent_world()
-            let env = if d < self.world.dims.len() { some(self.lent_environment(d)) } else { none }
+            let w = if need_world { some(self.lent_world()) } else { none }
+            let env = if need_env { some(self.lent_environment(d)) } else { none }
             if let held = self.levels[d].loot_loan.take() {
                 var loan = held
-                loan.world = some(w)
+                if let next_w = w {
+                    loan.world = some(next_w)
+                }
                 if let e = env {
                     loan.environment = some(e)
                 }
@@ -95461,6 +95547,8 @@ impl Network {
             }
         }
         made.looked = self.world.storage.looked_at()
+        made.scores_at = scores_at
+        made.storage_at = storage_at
         let out = Shared(made)
         self.world_lent = some(out.copy())
         self.lent_scores_at = scores_at
@@ -95836,7 +95924,7 @@ impl Network {
         // The scores, storages, attributes and clocks it reads (CAL-494).
         var params = given_params.copy()
         self.give_context(d, shared.value, given, mut params)
-        self.lend_maps(d)
+        let lent_maps = self.maps_acquire(d)
         var thrown: String? = none
         match sequence {
             some(s) => {
@@ -95861,7 +95949,10 @@ impl Network {
                 self.levels[d].give_back_level_random(random)
             },
         }
-        self.take_back_maps(d)
+        self.maps_release(d, lent_maps)
+        if not lent_maps and self.levels[d].has_structure_reads() {
+            self.structure_reads_in(d)
+        }
         for m in missing {
             self.levels[d].unimplemented(m)
         }

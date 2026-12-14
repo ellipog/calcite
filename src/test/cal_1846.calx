@@ -1,0 +1,239 @@
+/// Regression tests for CAL-1846: skip redundant `refresh_entity_place` and `lend_hopper_world`
+/// rebuilds per yield in `resume_block_entities` while preserving exact vanilla parity across
+/// spawners, trial spawners, vaults, hoppers, beehives, minecarts, sitting cats, and comparators.
+module test.cal_1846
+
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    test_idle_yields_skip_rebuilds(v, rsa)
+    test_spawner_and_cat_place_parity(v, rsa)
+    test_hopper_minecart_comparator_and_drop_parity(v, rsa)
+    test_piston_shove_cart_across_yields(v, rsa)
+    test_beehive_release_with_hoppers_and_carts(v, rsa)
+    println("ok")
+}
+
+// Verifies that when permanent cats and minecarts exist alongside hoppers and 30 yielding block
+// entities (mob spawners, trial spawners, vaults) placed between two hoppers, idle yields do NOT
+// rebuild `place_snapshot` or `HopperWorld` on every yield. Reverting either fix fails this test.
+fn test_idle_yields_skip_rebuilds(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1846-idle"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("tp Tester 20.5 -58 20.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // First hopper before yielding block entities.
+    rig.console(String("setblock 0 -60 0 minecraft:hopper"))
+    // 30 yielding block entities (10 mob spawners, 10 trial spawners, 10 vaults).
+    for i in 0..10 {
+        rig.console("setblock {i} -60 2 minecraft:spawner\{Delay:400s,SpawnData:\{entity:\{id:\"minecraft:pig\"\}\}\}")
+        rig.console("setblock {i} -60 4 minecraft:trial_spawner")
+        rig.console("setblock {i} -60 6 minecraft:vault")
+    }
+    // Second hopper AFTER all 30 yielding block entities so `has_remaining_hoppers()` stays true
+    // across all 30 yields.
+    rig.console(String("setblock 12 -60 0 minecraft:hopper"))
+    // Permanent place-snapshot entities so `has_place_entities()` is permanently true.
+    rig.console(String("summon minecraft:cat 2.5 -60 8.5 \{Sitting:1b,NoAI:1b\}"))
+    rig.console(String("setblock 4 -60 8 minecraft:rail"))
+    rig.console(String("summon minecraft:chest_minecart 4.5 -60 8.5 \{Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}"))
+    rig.console(String("setblock 6 -60 8 minecraft:rail"))
+    rig.console(String("summon minecraft:hopper_minecart 6.5 -60 8.5"))
+    rig.tick_n(4)
+
+    let (p0, h0) = rig.server.block_entity_rebuild_counts(0)
+    rig.tick_n(5)
+    let (p1, h1) = rig.server.block_entity_rebuild_counts(0)
+    let place_delta = p1 - p0
+    let hopper_delta = h1 - h0
+    // Without CAL-1846, 30+ yields x 5 ticks = 155+ rebuilds each.
+    // With CAL-1846, at most 1 per tick (5 total; 1 per tick for initial hopper_world lend).
+    assert(place_delta <= 10, "expected <= 10 place_refreshes over 5 idle ticks with 30 yields/tick, got {place_delta}")
+    assert(hopper_delta <= 10, "expected <= 10 hopper_world_rebuilds over 5 idle ticks with 30 yields/tick, got {hopper_delta}")
+    stopped(mut rig)
+}
+
+// Verifies that spawner-spawned minecarts and sitting-cat removal invalidate `place_dirty` live
+// across `resume_block_entities` yields so detector rails, comparators, and chest blocking match
+// vanilla on the exact tick.
+fn test_spawner_and_cat_place_parity(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1846-spawner-cat"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("tp Tester 2.5 -58 2.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // 1. Spawner spawns a chest_minecart with a full stack onto a detector rail read by a comparator.
+    rig.console(String("setblock 0 -60 0 minecraft:detector_rail"))
+    rig.console(String("setblock 1 -60 0 minecraft:comparator[facing=west]"))
+    rig.console(String("setblock 0 -60 3 minecraft:spawner\{Delay:1s,SpawnRange:0s,SpawnCount:1s,MaxNearbyEntities:6s,RequiredPlayerRange:16s,SpawnData:\{entity:\{id:\"minecraft:chest_minecart\",Pos:[0.5d,-59.9d,0.5d],Items:[\{Slot:0b,id:\"minecraft:diamond\",count:64\}]\}\}\}"))
+    rig.console(String("setblock 0 -60 5 minecraft:vault"))
+    rig.console(String("setblock 0 -60 7 minecraft:hopper"))
+
+    var cart_powered = false
+    for _ in 0..10 {
+        rig.tick()
+        let got = answer(mut rig, String("execute if block 1 -60 0 minecraft:comparator[powered=true]"))
+        if got.contains("Test passed") {
+            cart_powered = true
+            break
+        }
+    }
+    assert(cart_powered, "expected spawner-spawned chest_minecart to power comparator via place_dirty")
+
+    // 2. Sitting cat on a chest updates `sitting_cats` live on summon, `/data merge` stand/sit,
+    //    and removal after death animation.
+    rig.console(String("setblock 8 -60 0 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:gold_ingot\",count:1\}]\}"))
+    rig.console(String("summon minecraft:cat 8.5 -59 0.5 \{Sitting:1b,NoAI:1b\}"))
+    rig.tick_n(2)
+    assert(rig.server.sitting_cats_count(0) == 1, "expected 1 sitting cat in place snapshot after summon, got {rig.server.sitting_cats_count(0)}")
+    rig.console(String("data merge entity @e[type=minecraft:cat,limit=1] \{Sitting:0b\}"))
+    rig.tick()
+    assert(rig.server.sitting_cats_count(0) == 0, "expected 0 sitting cats after Sitting:0b, got {rig.server.sitting_cats_count(0)}")
+    rig.console(String("data merge entity @e[type=minecraft:cat,limit=1] \{Sitting:1b\}"))
+    rig.tick()
+    assert(rig.server.sitting_cats_count(0) == 1, "expected 1 sitting cat after Sitting:1b, got {rig.server.sitting_cats_count(0)}")
+    rig.console(String("kill @e[type=minecraft:cat]"))
+    rig.tick_n(22)
+    assert(rig.server.sitting_cats_count(0) == 0, "expected 0 sitting cats in place snapshot after kill + death animation, got {rig.server.sitting_cats_count(0)}")
+    stopped(mut rig)
+}
+
+// Verifies hopper <-> chest_minecart transfers update comparator outputs live across yields, and
+// hopper eject -> drop -> same-tick suck rebuilds `hopper_world` via `hopper_gen`.
+fn test_hopper_minecart_comparator_and_drop_parity(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1846-hopper"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("tp Tester 6.5 -58 6.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // Part A: Hopper pushes stone into a chest_minecart on a rail across spawner/vault yields,
+    // and a chest_minecart on a detector rail filled by a dropper powers a comparator live.
+    rig.console(String("setblock 0 -60 0 minecraft:rail"))
+    rig.console(String("summon minecraft:chest_minecart 0.5 -60 0.5 \{Tags:[\"hopper_cart\"]\}"))
+    rig.console(String("setblock 0 -59 0 minecraft:hopper[facing=down]\{TransferCooldown:0,Items:[\{Slot:0b,id:\"minecraft:stone\",count:16\}]\}"))
+    rig.console(String("setblock 4 -60 -1 minecraft:dropper[facing=south]\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:64\}]\}"))
+    rig.console(String("setblock 4 -60 0 minecraft:detector_rail[powered=true]"))
+    rig.console(String("setblock 4 -60 1 minecraft:comparator[facing=north]"))
+    rig.console(String("summon minecraft:chest_minecart 4.5 -59.9 0.5 \{Tags:[\"comp_cart\"]\}"))
+    for i in 0..6 {
+        rig.console("setblock {i} -60 4 minecraft:spawner\{Delay:400s,SpawnData:\{entity:\{id:\"minecraft:pig\"\}\}\}")
+        rig.console("setblock {i} -60 6 minecraft:vault")
+    }
+    rig.tick_n(3)
+    let cart_items = answer(mut rig, String("data get entity @e[tag=hopper_cart,limit=1] Items"))
+    assert(cart_items.contains("minecraft:stone"), "expected hopper to push stone into chest_minecart across yields: {cart_items}")
+
+    rig.console(String("setblock 4 -60 -2 minecraft:redstone_block"))
+    rig.tick_n(6)
+    // Neighbor-update the comparator so it reads live `cart_outputs` from the filled cart.
+    rig.console(String("setblock 5 -60 1 minecraft:stone"))
+    var powered = false
+    for _ in 0..6 {
+        rig.tick()
+        let got = answer(mut rig, String("execute if block 4 -60 1 minecraft:comparator[powered=true]"))
+        if got.contains("Test passed") {
+            powered = true
+            break
+        }
+    }
+    assert(powered, "expected dropper filling chest_minecart on detector rail to power comparator across yields")
+
+    // Part B: Same-tick hopper eject into jukebox -> TNT primes -> attached wall_torch drops ->
+    // same hopper sucks the newly dropped torch (requires `hopper_gen` bump from `make_drops`).
+    rig.console(String("setblock 10 -59 0 minecraft:hopper[facing=east]\{TransferCooldown:0,Items:[\{Slot:0b,id:\"minecraft:music_disc_13\",count:1\}]\}"))
+    rig.console(String("setblock 11 -59 0 minecraft:jukebox"))
+    rig.console(String("setblock 11 -58 0 minecraft:tnt"))
+    rig.console(String("setblock 10 -58 0 minecraft:wall_torch[facing=west]"))
+    rig.tick()
+    let items = answer(mut rig, String("data get block 10 -59 0 Items"))
+    assert(items.contains("minecraft:torch"), "expected hopper to suck torch dropped by its own eject on the same tick: {items}")
+    stopped(mut rig)
+}
+
+// Verifies piston-shoved minecart (`push_lids` yield) updates `place_dirty` and `hopper_gen` live
+// even with many idle spawners and vaults present.
+fn test_piston_shove_cart_across_yields(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1846-piston"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Tester 10.5 -60 10.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    for i in 0..8 {
+        rig.console("setblock {i} -60 5 minecraft:spawner\{Delay:400s,SpawnData:\{entity:\{id:\"minecraft:pig\"\}\}\}")
+        rig.console("setblock {i} -60 7 minecraft:vault")
+    }
+    rig.console(String("setblock 8 -60 5 minecraft:hopper"))
+    rig.console(String("setblock 0 -60 0 minecraft:piston[facing=east]"))
+    rig.console(String("setblock 2 -60 0 minecraft:detector_rail"))
+    rig.console(String("setblock 3 -60 0 minecraft:stone"))
+    rig.console(String("summon minecraft:chest_minecart 1.4 -60 0.5 \{Items:[\{Slot:0b,id:\"minecraft:emerald\",count:1\}]\}"))
+    rig.tick_n(3)
+
+    rig.console(String("setblock -1 -60 0 minecraft:redstone_block"))
+    var powered_now = false
+    for _ in 0..10 {
+        rig.tick()
+        let got = answer(mut rig, String("execute if block 2 -60 0 minecraft:detector_rail[powered=true]"))
+        if got.contains("Test passed") {
+            powered_now = true
+            break
+        }
+    }
+    assert(powered_now, "expected piston-shoved chest_minecart to power detector rail across yields")
+    stopped(mut rig)
+}
+
+// Verifies beehive release (`BEEHIVE_TICKER` yield) works cleanly alongside hoppers, spawners,
+// vaults, sitting cats, and chest minecarts without triggering per-yield rebuild explosions.
+fn test_beehive_release_with_hoppers_and_carts(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1846-hive"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("time set day"))
+    rig.console(String("weather clear"))
+    rig.console(String("tp Tester 12.5 -58 12.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    rig.console(String("setblock 0 -60 0 minecraft:hopper"))
+    for i in 0..8 {
+        rig.console("setblock {i} -60 3 minecraft:spawner\{Delay:400s,SpawnData:\{entity:\{id:\"minecraft:pig\"\}\}\}")
+        rig.console("setblock {i} -60 5 minecraft:vault")
+    }
+    rig.console(String("setblock 4 -60 0 minecraft:beehive[facing=south]\{bees:[\{entity_data:\{id:\"minecraft:bee\"\},min_ticks_in_hive:1,ticks_in_hive:10\}]\}"))
+    rig.console(String("setblock 10 -60 0 minecraft:hopper"))
+    rig.console(String("summon minecraft:cat 2.5 -60 8.5 \{Sitting:1b,NoAI:1b\}"))
+    rig.console(String("setblock 4 -60 8 minecraft:rail"))
+    rig.console(String("summon minecraft:chest_minecart 4.5 -60 8.5"))
+
+    let (p0, h0) = rig.server.block_entity_rebuild_counts(0)
+    var released = false
+    for _ in 0..10 {
+        rig.tick()
+        let got = answer(mut rig, String("execute if entity @e[type=minecraft:bee]"))
+        if got.contains("Test passed") {
+            released = true
+            break
+        }
+    }
+    let (p1, h1) = rig.server.block_entity_rebuild_counts(0)
+    assert(released, "expected beehive to release bee alongside hoppers, spawners, and vaults")
+    assert(p1 - p0 <= 30, "expected bounded place_refreshes during beehive release, got {p1 - p0}")
+    assert(h1 - h0 <= 30, "expected bounded hopper_world_rebuilds during beehive release, got {h1 - h0}")
+    stopped(mut rig)
+}
