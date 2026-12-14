@@ -8,10 +8,11 @@ module tools.check_pr
 //                              [--draft] [--summary PATH] [--changed-files PATH]
 
 import std.cli.{cli}
-import std.fs.{is_file, read_text, remove_dir_all, temp_dir, write_text}
+import std.fs.{Kind, kind, read, read_link, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.path
 import std.process.{exit}
 import std.regex.{Regex}
+import std.text.utf8.{decode_lossy}
 import tools.media_layout.{validate_media_rel_path}
 import tools.repo.{die, root}
 
@@ -362,50 +363,113 @@ fn check_performance(title: String, body: String, sections: Map<String, String>,
     return errors
 }
 
-/// The private task tracker's host. Task IDs such as CAL-163 stay as plain text, but the tracker
-/// isn't public, so nothing in the repo or a PR links to it. Built from two parts so this file
-/// doesn't hold it whole.
+// Task IDs such as CAL-163 stay as plain text, but the private task tracker isn't public, so
+// nothing in the repo or a PR names or links it. Each of its names below is built from parts so
+// this file doesn't hold it whole.
+
+/// The tracker's host.
 fn tracker_host() -> String {
     let head = "ac"
     return "{head}ta.aaenz.no"
 }
 
-/// An error for each line of `text` that names the tracker's host, in any case, with `label`, a
-/// path or "PR description", and the line's number.
-pub fn check_tracker_host(label: String, text: String) -> List<String> {
+/// The tracker's workspace.
+fn tracker_workspace() -> String {
+    let head = "aaen"
+    return "{head}-studios"
+}
+
+/// The workspace's two boards, as the tracker writes them.
+fn tracker_boards() -> List<String> {
+    let ws = tracker_workspace()
+    return ["{ws}/calcite", "{ws}/clx"]
+}
+
+/// The tracker's name as a whole word, capitalized only: the lowercase word is ordinary Spanish
+/// and Portuguese.
+fn tracker_name() -> Regex {
+    let head = "Ac"
+    return regex("\\b{head}ta\\b")
+}
+
+/// An error for each line of `text` that names or links the tracker, with `label`, a path or
+/// "PR description", the line's number and what it names: `host`, `workspace`, `board` or `name`.
+pub fn check_tracker_refs(label: String, text: String) -> List<String> {
+    var name = tracker_name()
     let host = tracker_host()
+    let workspace = tracker_workspace()
+    let boards = tracker_boards()
     var errors: List<String> = []
     var n: usize = 0
     for line in text.lines() {
         n += 1
-        if line.to_lower_root().contains(host.copy()) {
-            errors.push("{label}:{n} links the private task tracker; write the task ID, such as CAL-163, as plain text.")
+        var found: List<String> = []
+        let lower = line.to_lower_root()
+        if lower.contains(host.copy()) {
+            found.push(String("host"))
+        }
+        if lower.contains(workspace.copy()) {
+            found.push(String("workspace"))
+        }
+        if boards.any(|b| lower.contains(b.copy())) {
+            found.push(String("board"))
+        }
+        if name.is_match(line.copy()) {
+            found.push(String("name"))
+        }
+        if not found.is_empty() {
+            errors.push("{label}:{n} names the private task tracker ({found.join(", ")}); write task IDs such as CAL-163 as plain text and leave the tracker out.")
         }
     }
     return errors
 }
 
-/// `check_tracker_host` over each file `list_text` names, one path a line relative to `base`.
-/// A path that isn't a file, as a deleted one, is skipped, and so is a file that isn't UTF-8.
-pub fn check_changed_files(base: String, list_text: String) -> List<String> {
+/// `check_tracker_refs` over one path from the changed-file list, relative to `base`. A file is
+/// read as bytes, with U+FFFD for what isn't UTF-8, and a link by where it leads, as git keeps
+/// it. A directory, as a submodule is, has nothing to read. A path that isn't UTF-8 or isn't
+/// there is an error, since the list holds only files the PR adds or changes.
+fn check_listed(base: String, raw: own List<u8>) -> List<String> {
+    let shown = decode_lossy(raw.copy(), 0, raw.len())
+    let rel = String.from_utf8(raw) else return ["changed-file list: path isn't UTF-8: {shown}"]
+    let full = path.join(base, rel.copy())
+    let what = match kind(full.copy()) {
+        ok(k) => k,
+        err(e) => return ["{rel}: can't look at it: {e}"],
+    }
+    let k = what else return ["{rel}: listed as changed but not there"]
+    return match k {
+        Kind.File => match read(full.copy()) {
+            ok(bytes) => check_tracker_refs(rel, decode_lossy(bytes.copy(), 0, bytes.len())),
+            err(e) => ["{rel}: can't read it: {e}"],
+        },
+        Kind.Link => match read_link(full.copy()) {
+            ok(l) => if let link = l { check_tracker_refs(rel, link.target) } else { [] },
+            err(e) => ["{rel}: can't read the link: {e}"],
+        },
+        _ => [],
+    }
+}
+
+/// `check_listed` over each path in `manifest`, as `git diff --name-only -z` writes them: NUL
+/// after each, kept byte for byte, with nothing trimmed.
+pub fn check_changed_files(base: String, manifest: List<u8>) -> List<String> {
     var errors: List<String> = []
-    for raw in list_text.lines() {
-        let rel = raw.trim()
-        if rel.is_empty() {
-            continue
-        }
-        let full = path.join(base.copy(), rel.copy())
-        if not is_file(full.copy()) {
-            continue
-        }
-        let text = match read_text(full.copy()) {
-            ok(t) => t,
-            err(e) => die("check_pr: reading changed file {full}: {e}"),
-        }
-        if let t = text {
-            for e in check_tracker_host(rel.copy(), t) {
-                errors.push(e.copy())
+    var current: List<u8> = []
+    for b in manifest {
+        if b == 0 {
+            if not current.is_empty() {
+                for e in check_listed(base.copy(), current.copy()) {
+                    errors.push(e.copy())
+                }
             }
+            current = []
+        } else {
+            current.push(b)
+        }
+    }
+    if not current.is_empty() {
+        for e in check_listed(base.copy(), current) {
+            errors.push(e.copy())
         }
     }
     return errors
@@ -413,10 +477,10 @@ pub fn check_changed_files(base: String, list_text: String) -> List<String> {
 
 pub fn validate_pr(title: String, body: String, draft: bool) -> List<String> {
     var errors = check_title(title.copy(), draft)
-    for e in check_tracker_host(String("PR title"), title.copy()) {
+    for e in check_tracker_refs(String("PR title"), title.copy()) {
         errors.push(e.copy())
     }
-    for e in check_tracker_host(String("PR description"), body.copy()) {
+    for e in check_tracker_refs(String("PR description"), body.copy()) {
         errors.push(e.copy())
     }
     let sections = parse_sections(body.copy())
@@ -471,7 +535,7 @@ struct Args {
     draft: bool = false
     /// Optional path to append a Markdown summary (e.g. $GITHUB_STEP_SUMMARY).
     summary: String?
-    /// File listing the PR's changed files, one repo-relative path a line, to check for tracker links.
+    /// File listing the PR's changed files, repo-relative, as `git diff --name-only -z` writes them, to check for the tracker.
     changed_files: String?
 }
 
@@ -499,7 +563,11 @@ pub fn main() {
 
     var errors = validate_pr(title, body, args.draft)
     if let cf = args.changed_files {
-        for e in check_changed_files(root(), read_or_die(cf.copy(), "changed files list")) {
+        let manifest = match read(cf.copy()) {
+            ok(bytes) => bytes,
+            err(e) => die("check_pr: reading changed files list {cf}: {e}"),
+        }
+        for e in check_changed_files(root(), manifest) {
             errors.push(e.copy())
         }
     }
@@ -704,18 +772,81 @@ fn validates_media_branch_paths() {
     assert(fork_errs.is_empty(), "fork media branch and prose URLs should pass: {fork_errs}")
 }
 
-@test
-fn flags_tracker_host_in_any_case_and_keeps_plain_ids() {
-    let host = tracker_host()
-    let upper = host.to_upper_root()
-    let text = "Beacons (CAL-163, D520).\nSee [CAL-163](https://{host}/x#CAL-163).\nOr https://{upper}/x.\n"
-    let errs = check_tracker_host(String("src/world/beacon.calx"), text)
-    assert(errs.len() == 2, "expected 2 tracker errors, got: {errs}")
-    assert(errs[0].starts_with("src/world/beacon.calx:2 "), "got: {errs[0]}")
-    assert(errs[1].starts_with("src/world/beacon.calx:3 "), "got: {errs[1]}")
+/// The tracker's name, built as `tracker_name` builds its pattern.
+fn tracker_word() -> String {
+    let head = "Ac"
+    return "{head}ta"
+}
 
-    let plain = check_tracker_host(String("README.md"), String("Fixes CAL-1536, needs CLX-585.\n"))
-    assert(plain.is_empty(), "plain task IDs should pass: {plain}")
+/// A temporary folder holding each of `files`, a name and its text.
+fn temp_with(files: List<(String, String)>) -> String {
+    let dir = match temp_dir() {
+        ok(d) => d,
+        err(e) => die("temp dir: {e}"),
+    }
+    for f in files {
+        if let err(e) = write_text(path.join(dir.copy(), f.0.copy()), f.1.copy()) {
+            die("write {f.0}: {e}")
+        }
+    }
+    return dir
+}
+
+fn remove_temp(dir: String) {
+    if let err(e) = remove_dir_all(dir) {
+        die("remove temp dir: {e}")
+    }
+}
+
+/// `names` as `git diff --name-only -z` lists them.
+fn nul_list(names: List<String>) -> List<u8> {
+    var out: List<u8> = []
+    for n in names {
+        for b in n.to_bytes() {
+            out.push(b)
+        }
+        out.push(0)
+    }
+    return out
+}
+
+@test
+fn flags_each_tracker_term_with_its_line() {
+    let host = tracker_host()
+    let ws = tracker_workspace()
+    let boards = tracker_boards()
+    let word = tracker_word()
+    let cases: List<(String, String)> = [
+        ("See [CAL-163](https://{host}/x#CAL-163).", String("host")),
+        ("Or https://{host.to_upper_root()}/x.", String("host")),
+        ("The {ws} workspace.", String("workspace")),
+        ("Board: {boards[0]}.", String("board")),
+        ("Board: {boards[1].to_upper_root()}.", String("board")),
+        ("{word} board.", String("name")),
+        ("Tracked in {word}.", String("name")),
+    ]
+    for c in cases {
+        let text = "Beacons (CAL-163, D520).\n{c.0}\n"
+        let errs = check_tracker_refs(String("src/world/beacon.calx"), text)
+        assert(errs.len() == 1, "expected one error for '{c.0}', got: {errs}")
+        assert(errs[0].starts_with("src/world/beacon.calx:2 "), "got: {errs[0]}")
+        assert(errs[0].contains(c.1.copy()), "expected '{c.1}' for '{c.0}', got: {errs[0]}")
+    }
+}
+
+@test
+fn passes_plain_ids_and_ordinary_words() {
+    let lower = tracker_word().to_lower_root()
+    let ordinary = [
+        String("Fixes CAL-1536, needs CLX-585 and CAL-163."),
+        "El {lower} de la reunión. A {lower} da reunião.",
+        String("interactAt, fractal, exacta, exactamente, compacta, descompactação, AbstractArrow."),
+        String("Aaen Studios makes Calcite and Calx."),
+    ]
+    for t in ordinary {
+        let errs = check_tracker_refs(String("README.md"), t.copy())
+        assert(errs.is_empty(), "'{t}' should pass: {errs}")
+    }
 }
 
 @test
@@ -723,24 +854,60 @@ fn rejects_tracker_links_in_pr_text() {
     let body = valid_body().replace("Fixes CAL-1536", "Fixes [CAL-1536](https://{tracker_host()}/x#CAL-1536)")
     let errs = validate_pr(String("Add Brazilian Portuguese translation of the website"), body, false)
     assert(errs.len() == 1 and errs[0].starts_with("PR description:"), "expected one tracker error, got: {errs}")
+
+    let titled = validate_pr("Move docs off {tracker_word()}", valid_body(), false)
+    assert(titled.len() == 1 and titled[0].starts_with("PR title:"), "expected one title error, got: {titled}")
 }
 
 @test
-fn checks_changed_files_for_tracker_links() {
-    let dir = match temp_dir() {
-        ok(d) => d,
-        err(e) => die("temp dir: {e}"),
-    }
+fn checks_changed_files_byte_for_byte() {
     let linked = "Conduits ([CAL-465](https://{tracker_host()}/x#CAL-465)).\n"
-    if let err(e) = write_text(path.join(dir.copy(), "linked.md"), linked) {
+    let dir = temp_with([
+        (String("linked.md"), linked.copy()),
+        (String("plain.md"), String("Conduits (CAL-465).\n")),
+        (String(" lead space.md"), linked.copy()),
+    ])
+    let errs = check_changed_files(dir.copy(), nul_list([String("linked.md"), String("plain.md"), String(" lead space.md")]))
+    remove_temp(dir)
+    assert(errs.len() == 2, "expected errors for the two linked files, got: {errs}")
+    assert(errs[0].starts_with("linked.md:1 "), "got: {errs[0]}")
+    assert(errs[1].starts_with(" lead space.md:1 "), "the leading space must be kept: {errs[1]}")
+}
+
+@test
+fn fails_on_a_listed_file_that_is_missing() {
+    let dir = temp_with([(String("plain.md"), String("Conduits (CAL-465).\n"))])
+    let errs = check_changed_files(dir.copy(), nul_list([String("plain.md"), String("gone.md")]))
+    remove_temp(dir)
+    assert(errs.len() == 1 and errs[0].starts_with("gone.md: listed as changed but not there"), "got: {errs}")
+}
+
+@test
+fn a_path_that_is_not_utf8_fails_without_switching_the_check_off() {
+    let linked = "Conduits ([CAL-465](https://{tracker_host()}/x#CAL-465)).\n"
+    let dir = temp_with([(String("linked.md"), linked)])
+    var list = nul_list([String("linked.md")])
+    list.push(0x66)
+    list.push(0xff)
+    list.push(0)
+    let errs = check_changed_files(dir.copy(), list)
+    remove_temp(dir)
+    assert(errs.len() == 2, "expected the linked file and the bad path, got: {errs}")
+    assert(errs[0].starts_with("linked.md:1 "), "the rest of the list must still be checked: {errs[0]}")
+    assert(errs[1].starts_with("changed-file list: path isn't UTF-8"), "got: {errs[1]}")
+}
+
+@test
+fn reads_files_that_are_not_utf8() {
+    let dir = temp_with([])
+    var bytes: List<u8> = [0xff, 0xfe]
+    for b in "x https://{tracker_host()}/y".to_bytes() {
+        bytes.push(b)
+    }
+    if let err(e) = write(path.join(dir.copy(), "blob.bin"), bytes) {
         die("write: {e}")
     }
-    if let err(e) = write_text(path.join(dir.copy(), "plain.md"), String("Conduits (CAL-465).\n")) {
-        die("write: {e}")
-    }
-    let errs = check_changed_files(dir.copy(), String("linked.md\nplain.md\ndeleted.md\n\n"))
-    if let err(e) = remove_dir_all(dir) {
-        die("remove temp dir: {e}")
-    }
-    assert(errs.len() == 1 and errs[0].starts_with("linked.md:1 "), "expected one error for linked.md, got: {errs}")
+    let errs = check_changed_files(dir.copy(), nul_list([String("blob.bin")]))
+    remove_temp(dir)
+    assert(errs.len() == 1 and errs[0].starts_with("blob.bin:1 "), "got: {errs}")
 }
