@@ -18,14 +18,16 @@ module test.held_writes
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
-import server.chunk_jobs.{Ask, Done, HELD_GEN, IoGenReader, IoState, PendingWrites, Scanned, WRITE_HELD_BYTES, WRITE_WAIT_NS, Work, open_io_state, pending_read, step_io, writes_first_due}
+import server.chunk_jobs.{Ask, Done, HELD_GEN, IoGenReader, IoState, PendingWrites, Scanned, WRITE_HELD_BYTES, WRITE_WAIT_NS, Whole, Work, open_io_state, pending_read, step_io, writes_first_due}
 import server.log.{Entry}
 import std.fs.{exists, make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Net}
 import std.thread.{sleep}
+import storage.chunk.{ChunkRest, PackedRest}
 import storage.region.{Compression, unpack}
 import storage.regions.{ChunkRead, RegionStorage, encode_tag, unpack_root}
 import storage.store.{RecordKind, RecordStore, StoreId}
+import world.chunk.{BlockStates, Chunk}
 import world.pos.{ChunkPos}
 import worldgen.references.{chunk_key}
 
@@ -51,6 +53,19 @@ impl IoLoopHarness {
 
     fn send_write(mut self, pos: ChunkPos, bytes: own List<u8>) {
         self.to_asks.send(Ask.Write(pos, bytes))
+    }
+
+    fn send_save(mut self, pos: ChunkPos) {
+        let table = BlockStates.new(List<i32>(), List<i32>(), 1)
+        let whole = Whole {
+            chunk: Shared(Chunk.new(table, 0, 1, 0)),
+            rest: PackedRest.of(ChunkRest.empty(1)),
+            light_on: false,
+            last_update: 0,
+            inhabited: 0,
+            spawn_due: false,
+        }
+        self.to_asks.send(Ask.Save(pos, whole, none))
     }
 
     fn send_park_starts(mut self, pos: ChunkPos, gen: u64, structures: own Tag) {
@@ -79,6 +94,26 @@ impl IoLoopHarness {
 
     fn send_gate(mut self) {
         self.to_asks.send(Ask.Gate)
+    }
+
+    fn send_durable(mut self, t: u64) {
+        self.to_asks.send(Ask.Durable(t))
+    }
+
+    fn send_failed(mut self, t: u64) {
+        self.to_asks.send(Ask.Failed(t))
+    }
+
+    fn send_flush_at(mut self, need: u64) -> Receiver<bool> {
+        let reply = Receiver<bool>()
+        self.to_asks.send(Ask.FlushAt(need, reply.sender()))
+        return reply
+    }
+
+    fn send_flush_ready(mut self) -> Receiver<bool> {
+        let reply = Receiver<bool>()
+        self.to_asks.send(Ask.FlushReady(reply.sender()))
+        return reply
     }
 
     fn need_at_least(mut self, pos: ChunkPos, t: u64) {
@@ -771,7 +806,7 @@ fn io_starts_from_held() {
     var rf = h.send_flush()
     check(h.step(), String("expected overwrite p2"))
     check(h.step(), String("expected flush"))
-    check(rf.next() == some(true), String("flush did not reply"))
+    check(rf.next() == some(false), String("flush should report refused chunk clear p1"))
     check(h.writes_len() == 0, String("flush left pending writes"))
     check(exists("{dir}/r.0.0.mca") and exists("{dir}/r.1.0.mca"), String("flush did not write regions"))
 
@@ -1169,6 +1204,121 @@ fn io_failed_encode_retried_and_written() {
     remove_dir_all(dir)!
 }
 
+// Round 5 B4: When an older write is held and a newer encode for the same chunk key fails,
+// flushing the older held bytes must NOT erase the newer encode failure from `failed_writes`.
+// Subsequent flushes must keep reporting `false` until a write at `>= failed_gen` succeeds
+// (CAL-1761).
+fn io_older_held_write_does_not_clear_newer_encode_failure() {
+    let dir = temp_dir()!
+    var h = IoLoopHarness.new(dir.copy())
+    let p = ChunkPos { x: 7, z: 7 }
+
+    // Case 1: Older `Ask.Write` held, newer full-chunk `Ask.Save` encode fails.
+    h.send_write(p, chunk_with_start(p))
+    check(h.step(), String("expected older Ask.Write"))
+    h.send_save(p)
+    check(h.step(), String("expected newer Ask.Save"))
+    h.send_saved(p, 1, 0, none)
+    check(h.step(), String("expected failed Ask.Saved(1, 0, none)"))
+    _ = h.next_written()
+    // First flush writes older bytes (io_gen 1 < failed io_gen 2) and MUST still report `false`.
+    var f1 = h.send_flush()
+    check(h.step(), String("expected first flush"))
+    check(f1.next() == some(false) and h.writes_len() == 0, String("older held write erased newer encode failure"))
+    _ = h.next_written()
+    // Second flush with no newer successful write MUST continue reporting `false`.
+    var f2 = h.send_flush()
+    check(h.step(), String("expected second flush"))
+    check(f2.next() == some(false), String("unresolved newer encode failure disappeared on second flush"))
+    // A newer successful write (io_gen 3 >= failed io_gen 2) clears the failure once flushed.
+    h.send_write(p, chunk_with_start(p))
+    check(h.step(), String("expected recovery Ask.Write"))
+    var f3 = h.send_flush()
+    check(h.step(), String("expected recovery flush"))
+    check(f3.next() == some(true), String("newer successful write did not clear older encode failure"))
+    _ = h.next_written()
+
+    // Case 2: Two overlapping full-chunk saves (save #2 succeeds & held, save #3 fails encode).
+    h.send_save(p)
+    check(h.step(), String("expected save #2"))
+    h.send_save(p)
+    check(h.step(), String("expected save #3"))
+    h.send_saved(p, 2, 0, some(chunk_with_start(p)))
+    check(h.step(), String("expected successful Ask.Saved(2)"))
+    h.send_saved(p, 3, 0, none)
+    check(h.step(), String("expected failed Ask.Saved(3, 0, none)"))
+    _ = h.next_written()
+    var f4 = h.send_flush()
+    check(h.step(), String("expected flush after save #3 failure"))
+    check(f4.next() == some(false), String("held save #2 erased newer save #3 encode failure"))
+    _ = h.next_written()
+    h.send_write(p, chunk_with_start(p))
+    check(h.step(), String("expected final recovery write"))
+    var f5 = h.send_flush()
+    check(h.step(), String("expected final recovery flush"))
+    check(f5.next() == some(true), String("final recovery write did not restore clean flush"))
+    _ = h.next_written()
+
+    h.send_close()
+    check(h.step(), String("expected close"))
+    remove_dir_all(dir)!
+}
+
+// Once `Ask.Failed(t)` latches `gate_failed_from != 0`, every `FlushAt(need)` waiter whose
+// `need > durable_tick()` (even when `need < gate_failed_from`) must resolve `false` immediately
+// instead of stranding, while `need <= durable_tick()` still resolves cleanly and gated writes
+// remain blocked behind `ChunkGate` (CAL-1761).
+fn io_chunk_gate_failed_rejects_flush_at_above_durable() {
+    let dir = temp_dir()!
+    var h = IoLoopHarness.new(dir.copy())
+    let p_ready = ChunkPos { x: 2, z: 2 }
+    let p_gated = ChunkPos { x: 3, z: 2 }
+
+    h.send_gate()
+    check(h.step(), String("expected Ask.Gate"))
+    h.put_gen(p_ready, chunk_with_start(p_ready), 0)
+    h.need_at_least(p_ready, 10)
+    h.put_gen(p_gated, chunk_with_start(p_gated), 0)
+    h.need_at_least(p_gated, 15)
+    h.send_durable(10)
+    check(h.step(), String("expected Ask.Durable(10)"))
+
+    // Queue waiting probes at need=12 (below failed tick 15, above durable 10) and need=15.
+    var wait_12 = h.send_flush_at(12)
+    check(h.step(), String("expected Ask.FlushAt(12)"))
+    var wait_15 = h.send_flush_at(15)
+    check(h.step(), String("expected Ask.FlushAt(15)"))
+    check(wait_12.next() == none and wait_15.next() == none, String("FlushAt probes resolved before gate advanced or failed"))
+
+    // Fail the gate at tick 15: both waiting probes (12 and 15) must fail immediately.
+    h.send_failed(15)
+    check(h.step(), String("expected Ask.Failed(15)"))
+    check(wait_12.next() == some(false), String("Ask.Failed(15) stranded waiting FlushAt(12) above durable_tick=10"))
+    check(wait_15.next() == some(false), String("Ask.Failed(15) stranded waiting FlushAt(15)"))
+
+    // A subsequent FlushAt(12) arriving after failure must also fail immediately.
+    var late_12 = h.send_flush_at(12)
+    check(h.step(), String("expected late Ask.FlushAt(12)"))
+    check(late_12.next() == some(false), String("late FlushAt(12) above durable_tick=10 did not fail immediately after Ask.Failed(15)"))
+
+    // A probe at need=10 (<= durable_tick and < gate_failed_from) still flushes ready writes cleanly.
+    var ok_10 = h.send_flush_at(10)
+    check(h.step(), String("expected Ask.FlushAt(10)"))
+    check(ok_10.next() == some(true), String("FlushAt(10) within durable_tick failed unexpectedly"))
+
+    // Later Ask.Durable(20) must not release p_gated (need=15 >= gate_failed_from=15).
+    h.send_durable(20)
+    check(h.step(), String("expected Ask.Durable(20)"))
+    var fr = h.send_flush_ready()
+    check(h.step(), String("expected Ask.FlushReady"))
+    check(fr.next() == some(true), String("FlushReady failed unexpectedly"))
+    check(h.writes_len() == 1 and h.state.writes.has(chunk_key(p_gated.x, p_gated.z)), String("Ask.Durable(20) released gated chunk at failed tick 15"))
+
+    h.send_close()
+    check(h.step(), String("expected close"))
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
     decisions()
     pending_model()
@@ -1178,5 +1328,7 @@ pub fn main() {
     io_loop_and_seal_ordering()
     io_region_flush_reports_failed_keys()
     io_failed_encode_retried_and_written()
+    io_older_held_write_does_not_clear_newer_encode_failure()
+    io_chunk_gate_failed_rejects_flush_at_above_durable()
     println("ok")
 }

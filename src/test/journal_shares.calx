@@ -12,15 +12,27 @@
 ///   own save writes them.
 module test.journal_shares
 
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag}
+import protocol.ids.{DATA_VERSION}
+import protocol.state.{State}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
+import server.crash_keeper.{Flush, Keep}
+import server.entity_io.{EntityJobs}
 import server.log.{Entry}
-import server.network.{journal_entity_share}
+import server.network.{journal_entity_share, journal_progress_due, journal_progress_share, journal_share_due, next_journal_dim}
+import server.saving.{Save, Saving}
 import std.crypto.{RsaKey}
-import std.fs.{copy, is_dir, list, make_dir_all, read, remove_dir_all, write}
-import std.net.{Net}
+import std.fs.{copy, is_dir, is_file, list, make_dir_all, read, remove_dir_all, remove_file, write}
+import std.net.{Event, Net}
+import storage.entities.{write_entities}
 import storage.players.{PlayerFiles}
+import storage.progress.{Kind, ProgressFiles}
+import storage.region.{Compression}
 import storage.regions.{RegionStorage}
 import storage.rescue.{JournalSetup, Recovery, journal_files, read_journal, recover, spatial_key}
-import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server}
+import storage.world.{read_compressed}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server, packet}
 import world.pos.{ChunkPos}
 
 // The batches of 10 seconds at the default quarter second, and the forced square's first chunk
@@ -203,10 +215,2547 @@ fn journal_spreads_and_restores(v: Vanilla, rsa: RsaKey) {
     println("ok journal_spreads_and_restores ({per_batch.len()} batches, at most {most} chunks in one)")
 }
 
+fn progress_shares_cover_and_spread() {
+    for accepted in [0u64, 1u64, 17u64, 99u64] {
+        assert(journal_progress_share(accepted, 1) == 0 and journal_progress_share(accepted, 0) == 0, "one share holds every player")
+    }
+    // 100 players over 120 shares (default rescue-interval-ticks=5, JOURNAL_PROGRESS_TICKS=600):
+    // at most 1 player per batch, every player covered once in any 120 consecutive batches.
+    var counts120 = List<u64>()
+    for _ in 0..120 {
+        counts120.push(0)
+    }
+    for accepted in 1..101u64 {
+        let s = journal_progress_share(accepted, 120)
+        assert(s < 120, "accepted {accepted} share {s} out of range")
+        counts120[usize.wrap(s)] += 1
+    }
+    for s in 0..counts120.len() {
+        assert(counts120[s] <= 1, "share {s} holds {counts120[s]} players over 120 shares")
+    }
+    // 100 players over 30 shares (rescue-interval-ticks=20): every share holds 3 or 4 players.
+    var counts30 = List<u64>()
+    for _ in 0..30 {
+        counts30.push(0)
+    }
+    for accepted in 1..101u64 {
+        counts30[usize.wrap(journal_progress_share(accepted, 30))] += 1
+    }
+    for s in 0..counts30.len() {
+        assert(counts30[s] >= 3 and counts30[s] <= 4, "share {s} holds {counts30[s]} of 100 players over 30 shares")
+    }
+    println("ok progress_shares_cover_and_spread")
+}
+
+// `next_journal_dim` advances only when an eligible chunk-draining step ran, so alternating
+// `saver_busy` ticks cannot starve any dimension out of a 3-dimension rotation (CAL-1761).
+fn dim_cursor_under_periodic_backpressure() {
+    assert(next_journal_dim(0, 0, true) == 0, "zero dims returns 0")
+    var cur: usize = 0
+    var visits = [0, 0, 0]
+    for step in 0..18 {
+        let busy = step % 2 == 1
+        if not busy {
+            visits[cur] += 1
+            cur = next_journal_dim(cur, 3, true)
+        } else {
+            let before = cur
+            cur = next_journal_dim(cur, 3, false)
+            assert(cur == before, "cursor advanced during busy step {step}")
+        }
+    }
+    assert(visits[0] == 3 and visits[1] == 3 and visits[2] == 3, "uneven 3-dim visits: {visits[0]}, {visits[1]}, {visits[2]}")
+    println("ok dim_cursor_under_periodic_backpressure")
+}
+
+fn read_nbt_snbt(path: String) -> String {
+    assert(is_file(path.copy()), "missing nbt file: {path}")
+    var acc = Accounter.unlimited()
+    let tag = read_compressed(path, mut acc)!
+    return Tag.Compound(tag).to_snbt()
+}
+
+fn copy_dir_files(src: String, dst: String) {
+    fresh(dst.copy())
+    for name in list(src.copy())! {
+        if name.ends_with(".tmp") {
+            continue
+        }
+        let from = "{src}/{name}"
+        if not is_file(from.copy()) {
+            continue
+        }
+        let to = "{dst}/{name}"
+        match copy(from.copy(), to.copy()) {
+            ok => {},
+            err(_) => {
+                // Background IO threads (such as EntityIoThread rotating/clearing an entity WAL)
+                // can delete a file between `list()` and `copy()`, especially on Windows where a
+                // pending-delete handle briefly rejects opens before disappearing.
+                if not is_file(from.copy()) {
+                    continue
+                }
+                match read(from.copy()) {
+                    ok(bytes) => write(to.copy(), bytes)!,
+                    err(e) => {
+                        if not is_file(from.copy()) {
+                            continue
+                        }
+                        if name.starts_with("journal-") or name.ends_with(".mca") {
+                            panic("copy_dir_files failed for {from}: {e}")
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+fn copy_main_journals(rescue: String, dst: String) {
+    fresh(dst.copy())
+    var copied = 0
+    for name in list(rescue.copy())! {
+        if name.starts_with("journal-") and name.ends_with(".bin") {
+            copy("{rescue}/{name}", "{dst}/{name}")!
+            copied += 1
+        }
+    }
+    assert(copied > 0, "expected main saver journal file in {rescue}")
+}
+
+fn wait_saves(rig: mut Rig) {
+    var waits = 0
+    while rig.server.saves_away() > 0 and waits < 2000 {
+        rig.wait_step()
+        waits += 1
+    }
+    assert(rig.server.saves_away() == 0, "saves did not finish in time")
+}
+
+fn stop_rig(rig: mut Rig) {
+    rig.server.halt()
+    var waits = 0
+    while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and waits < 2000 {
+        rig.wait_step()
+        rig.server.settle_journal()
+        waits += 1
+    }
+    assert(rig.server.saves_away() == 0, "stop saves did not finish in time")
+}
+
+// Atomic crash recovery across the 16-chunk live budget boundary (CAL-1761): moving a diamond out
+// of a chest in the 20th dirty chunk into Alice's inventory in the same tick must never commit
+// Alice's new inventory without the 20th chunk. Recovering after the first partial staging tick
+// restores the consistent pre-transfer state (diamond in chest, not in inventory); recovering
+// after staging finishes restores the consistent post-transfer state (diamond in inventory, chest
+// empty).
+fn journal_atomic_chunk_and_player_transfer(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-atomic-transfer"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed_mid = "{base}/crashed-mid"
+    let restored_mid = "{base}/restored-mid"
+    let crashed_after = "{base}/crashed-after"
+    let restored_after = "{base}/restored-after"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    // Force-load 5x4 = 20 chunks at cx = 10..15, cz = 10..14.
+    rig.console(String("forceload add 160 160 239 223"))
+    rig.tick_n(30)
+    // Open the journal first, then place the chest holding 1 diamond in the 20th chunk
+    // (cx = 14, cz = 13 -> x = 228, y = -60, z = 212) so the baseline journal batch captures both
+    // the chest with the diamond and Alice with an empty inventory.
+    let chest_pos = ChunkPos { x: 14, z: 13 }
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5c"), started_ms: 0, prefix: String("journal") }, 5)
+    wait_saves(mut rig)
+    rig.console(String("setblock 228 -60 212 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    // Now dirty 19 chunks before the chest chunk, then in the same tick take the diamond out of
+    // the chest (20th chunk, past the 16-chunk live budget) and give it to Alice.
+    for cx in 10..15 {
+        for cz in 10..14 {
+            if cx == 14 and cz == 13 {
+                continue
+            }
+            rig.console("setblock {cx * 16 + 4} -60 {cz * 16 + 4} minecraft:stone")
+        }
+    }
+    rig.console(String("setblock 228 -60 212 minecraft:chest\{Items:[]\}"))
+    rig.console(String("item replace entity Alice hotbar.0 with minecraft:diamond 1"))
+    // Advance until the first live staging step runs (1..=16 chunks staged, remaining still dirty -> NO commit).
+    var staged_mid = false
+    for _ in 0..10 {
+        rig.tick()
+        if rig.server.journal_staged_chunks() > 0 {
+            staged_mid = true
+            break
+        }
+    }
+    assert(staged_mid, "expected partial chunk staging before atomic commit")
+    let mid_staged = rig.server.journal_staged_chunks()
+    assert(mid_staged >= 1usize and mid_staged <= 16usize, "expected 1..=16 staged chunks on first step, got {mid_staged}")
+    wait_saves(mut rig)
+    copy_dir_files(rescue.copy(), crashed_mid.copy())
+    fresh(restored_mid.copy())
+    write("{restored_mid}/level.dat", [1u8, 2u8, 3u8])!
+    var lines_mid = List<Entry>()
+    match recover(crashed_mid.copy(), restored_mid.copy(), String("world"), String("test"), none, mut lines_mid) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("mid-stage recovery refused: {why}"),
+        _ => panic("mid-stage recovery returned nothing"),
+    }
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    let mid_player = read_nbt_snbt("{restored_mid}/players/data/{alice_id}.dat")
+    let mid_chunk = saved_snbt("{restored_mid}/dimensions/minecraft/overworld/region", chest_pos)
+    assert(not mid_player.contains("minecraft:diamond"), "mid-stage recovery split state: player already has diamond before chest chunk committed: {mid_player}")
+    assert(mid_chunk.contains("minecraft:diamond"), "mid-stage recovery lost baseline diamond in chest: {mid_chunk}")
+    // Drain the remaining chunks in a bounded loop (handles the 2 ms time budget firing on busy runners)
+    // and verify ONE atomic commit.
+    var committed = false
+    for _ in 0..30 {
+        rig.tick()
+        if rig.server.journal_staged_chunks() == 0usize {
+            committed = true
+            break
+        }
+    }
+    assert(committed, "staged chunks should be cleared after atomic commit")
+    wait_saves(mut rig)
+    copy_dir_files(rescue.copy(), crashed_after.copy())
+    fresh(restored_after.copy())
+    write("{restored_after}/level.dat", [1u8, 2u8, 3u8])!
+    var lines_after = List<Entry>()
+    match recover(crashed_after.copy(), restored_after.copy(), String("world"), String("test"), none, mut lines_after) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("post-commit recovery refused: {why}"),
+        _ => panic("post-commit recovery returned nothing"),
+    }
+    let after_player = read_nbt_snbt("{restored_after}/players/data/{alice_id}.dat")
+    let after_chunk = saved_snbt("{restored_after}/dimensions/minecraft/overworld/region", chest_pos)
+    assert(after_player.contains("minecraft:diamond"), "post-commit recovery missing diamond in Alice's inventory: {after_player}")
+    assert(not after_chunk.contains("minecraft:diamond"), "post-commit recovery duplicated diamond in chest: {after_chunk}")
+    stop_rig(mut rig)
+    println("ok journal_atomic_chunk_and_player_transfer")
+}
+
+// Disconnecting a player while >16 chunks are dirty in the journal backlog must drain all dirty
+// chunks atomically with the departing player's save (CAL-1761).
+fn journal_disconnect_drains_backlog(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-disconnect-backlog"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let alice = rig.join(String("Alice"))
+    // Force-load 6x4 = 24 chunks (>16 budget).
+    rig.console(String("forceload add 160 160 255 223"))
+    rig.tick_n(35)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    // Large cadence so no periodic tick fires; only Alice's disconnect triggers the journal commit.
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5d"), started_ms: 0, prefix: String("journal") }, 10000)
+    wait_saves(mut rig)
+    for cx in 10..16 {
+        for cz in 10..14 {
+            let block = if cx == 15 and cz == 13 { "minecraft:emerald_block" } else { "minecraft:stone" }
+            rig.console("setblock {cx * 16 + 4} -60 {cz * 16 + 4} {block}")
+        }
+    }
+    rig.console(String("item replace entity Alice hotbar.0 with minecraft:emerald 1"))
+    rig.tick()
+    // Disconnect Alice immediately while all 24 chunks are dirty.
+    rig.net.close(rig.clients[alice].conn)
+    rig.clients[alice].closed = true
+    for _ in 0..10 {
+        rig.wait_step()
+    }
+    rig.tick()
+    wait_saves(mut rig)
+    assert(rig.server.journal_staged_chunks() == 0usize, "disconnect left staged chunks uncommitted")
+    copy_dir_files(rescue.copy(), crashed.copy())
+    fresh(restored.copy())
+    write("{restored}/level.dat", [1u8, 2u8, 3u8])!
+    var lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut lines) {
+        Recovery.Done(d) => assert(d.chunks >= 24usize, "disconnect recovery brought back only {d.chunks} of 24 chunks"),
+        Recovery.Refused(why) => panic("disconnect recovery refused: {why}"),
+        _ => panic("disconnect recovery returned nothing"),
+    }
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    let player_snbt = read_nbt_snbt("{restored}/players/data/{alice_id}.dat")
+    let last_chunk = saved_snbt("{restored}/dimensions/minecraft/overworld/region", ChunkPos { x: 15, z: 13 })
+    assert(player_snbt.contains("minecraft:emerald"), "disconnect recovery missing Alice's emerald: {player_snbt}")
+    assert(last_chunk.contains("minecraft:emerald_block"), "disconnect recovery missing 24th chunk's emerald_block: {last_chunk}")
+    stop_rig(mut rig)
+    println("ok journal_disconnect_drains_backlog")
+}
+
+// Respawning reassigns `player.serial` without saving progress, so progress share scheduling is
+// keyed by connection `accepted` instead: respawning repeatedly before a share across two
+// consecutive 600-tick windows still journals Alice's stats and advancements in both windows.
+// Also verifies max configurable `rescue-interval-ticks` (1200) saves progress on every batch
+// (CAL-1761).
+fn journal_progress_stable_across_respawns(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-progress-respawn"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    make_dir_all("{folder}/players/data")!
+    make_dir_all("{folder}/players/stats")!
+    make_dir_all("{folder}/players/advancements")!
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.set_progress(some(ProgressFiles { kind: Kind.Advancements, folder: "{folder}/players/advancements" }))
+    server.set_stats(some(ProgressFiles { kind: Kind.Stats, folder: "{folder}/players/stats" }))
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let alice = rig.join(String("Alice"))
+    _ = rig.join(String("Bob"))
+    rig.console(String("advancement grant Alice only minecraft:story/root"))
+    rig.console(String("advancement grant Bob only minecraft:story/root"))
+    rig.tick_n(5)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    let opened = game_time(mut rig)
+    // 100-tick cadence -> 6 shares over 600 ticks. Run 2 full windows (1200 ticks), killing and
+    // respawning Alice every 150 ticks so `player.serial` changes repeatedly before her share.
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5e"), started_ms: 0, prefix: String("journal") }, 100)
+    wait_saves(mut rig)
+    for round in 0..8 {
+        if round == 4 {
+            // Mutate Alice's advancements in window 2 so the saver's CRC deduplication writes a
+            // fresh advancements record alongside her updated stats.
+            rig.console(String("advancement grant Alice only minecraft:story/mine_stone"))
+        }
+        rig.tick_n(50)
+        rig.console(String("kill Alice"))
+        rig.tick_n(2)
+        rig.send(alice, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+        rig.tick_n(98)
+    }
+    wait_saves(mut rig)
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    let sk = "players/stats/{alice_id}.json"
+    let ak = "players/advancements/{alice_id}.json"
+    var stats_w1 = false
+    var stats_w2 = false
+    var adv_w1 = false
+    var adv_w2 = false
+    for (_, file) in journal_files(rescue.copy(), String("journal")) {
+        let r = read_journal(read(file.copy())!)
+        assert(r.problem == none, "respawn journal read error: {r.problem}")
+        for b in r.batches {
+            for rec in b.records {
+                if rec.key == sk {
+                    if rec.tick > opened and rec.tick <= opened + 600 {
+                        stats_w1 = true
+                    } else if rec.tick > opened + 600 and rec.tick <= opened + 1200 {
+                        stats_w2 = true
+                    }
+                } else if rec.key == ak {
+                    if rec.tick > opened and rec.tick <= opened + 600 {
+                        adv_w1 = true
+                    } else if rec.tick > opened + 600 and rec.tick <= opened + 1200 {
+                        adv_w2 = true
+                    }
+                }
+            }
+        }
+    }
+    assert(stats_w1 and stats_w2, "Alice stats missed a 600-tick window across respawns (w1={stats_w1}, w2={stats_w2})")
+    assert(adv_w1 and adv_w2, "Alice advancements missed a 600-tick window across respawns (w1={adv_w1}, w2={adv_w2})")
+    // Verify max configurable rescue-interval-ticks (1200 -> 1 share): progress saves on the very
+    // first batch at +1200 ticks.
+    let rescue1200 = "{base}/rescue-1200"
+    fresh(rescue1200.copy())
+    let opened1200 = game_time(mut rig)
+    rig.server.open_journal(JournalSetup { folder: rescue1200.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5f"), started_ms: 0, prefix: String("journal") }, 1200)
+    wait_saves(mut rig)
+    rig.tick_n(1202)
+    wait_saves(mut rig)
+    var seen_1200 = false
+    for (_, file) in journal_files(rescue1200.copy(), String("journal")) {
+        let r = read_journal(read(file.copy())!)
+        assert(r.problem == none, "1200-tick journal read error: {r.problem}")
+        for b in r.batches {
+            for rec in b.records {
+                if rec.key == sk and rec.tick > opened1200 and rec.tick <= opened1200 + 1200 {
+                    seen_1200 = true
+                }
+            }
+        }
+    }
+    assert(seen_1200, "progress save missing on 1200-tick interval batch")
+    stop_rig(mut rig)
+    println("ok journal_progress_stable_across_respawns")
+}
+
+// Across 3 dimensions (overworld, nether, end), periodic `saver_busy` backpressure must not
+// advance the dimension rotation cursor or starve any dimension (CAL-1761).
+fn journal_three_dims_backpressure(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-3dim-backpressure"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    // Force-load 4x5 = 20 chunks (>16 budget) in each of the 3 dimensions.
+    let dims: List<str> = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"]
+    for dim in dims {
+        rig.console("execute in {dim} run forceload add 160 160 223 239")
+    }
+    rig.tick_n(45)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5g"), started_ms: 0, prefix: String("journal") }, 5)
+    // Wait for journal setup replies and initial empty batch so saver is idle.
+    wait_saves(mut rig)
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    // Run 3 rounds with periodic `saver_busy` backpressure before every round:
+    // cursor must stay pinned during every busy window and rotate 0 -> 1 -> 2 -> 0 across
+    // eligible chunk-draining steps, giving each dimension an equal turn with zero starvation.
+    var led = [0, 0, 0]
+    for round in 0..3 {
+        // Hold saver and let 2 empty batches queue so `saving_busy()` becomes true.
+        rig.server.hold_saving()
+        rig.tick_n(11)
+        assert(rig.server.saving_busy(), "expected saver_busy in round {round}")
+        let pinned = rig.server.journal_dim_cursor()
+        // Dirty 20 chunks (>16 budget) in every dimension while saver is busy.
+        let bx = 4 + round
+        for dim in dims {
+            for cx in 10..14 {
+                for cz in 10..15 {
+                    rig.console("execute in {dim} run setblock {cx * 16 + bx} 50 {cz * 16 + 4} minecraft:gold_block")
+                }
+            }
+        }
+        // Advance several ticks under backpressure: cursor MUST NOT advance and nothing stages.
+        rig.tick_n(5)
+        assert(rig.server.journal_dim_cursor() == pinned, "cursor advanced under saver_busy in round {round}")
+        assert(rig.server.journal_staged_chunks() == 0usize, "chunks staged while saver was busy in round {round}")
+        // Release backpressure: the first eligible step starts at `pinned`, stages 1..=16 chunks
+        // (respecting the 2 ms time budget on busy runners), and advances cursor to `(pinned + 1) % 3`.
+        rig.server.release_saving()
+        wait_saves(mut rig)
+        led[pinned % 3] += 1
+        rig.tick()
+        let first_staged = rig.server.journal_staged_chunks()
+        assert(first_staged >= 1usize and first_staged <= 16usize, "round {round} first eligible step staged {first_staged} chunks (expected 1..=16)")
+        assert(rig.server.journal_dim_cursor() == (pinned + 1) % 3, "round {round} cursor should advance from {pinned} to {(pinned + 1) % 3}, got {rig.server.journal_dim_cursor()}")
+        // Drain all remaining chunks from all 3 dimensions in a bounded loop, asserting strict
+        // cursor rotation on every eligible chunk-draining step regardless of 1..=16 chunk steps.
+        var drained = false
+        for _ in 0..80 {
+            let prev_cur = rig.server.journal_dim_cursor()
+            led[prev_cur % 3] += 1
+            rig.tick()
+            assert(rig.server.journal_dim_cursor() == (prev_cur + 1) % 3, "round {round} cursor should rotate from {prev_cur} to {(prev_cur + 1) % 3}, got {rig.server.journal_dim_cursor()}")
+            if rig.server.journal_staged_chunks() == 0usize {
+                drained = true
+                break
+            }
+        }
+        assert(drained, "round {round} left staged chunks uncommitted")
+        wait_saves(mut rig)
+    }
+    assert(led[0] >= 4 and led[1] >= 4 and led[2] >= 4, "starved dimension under backpressure: {led[0]}, {led[1]}, {led[2]}")
+    let min_led = if led[0] < led[1] { if led[0] < led[2] { led[0] } else { led[2] } } else { if led[1] < led[2] { led[1] } else { led[2] } }
+    let max_led = if led[0] > led[1] { if led[0] > led[2] { led[0] } else { led[2] } } else { if led[1] > led[2] { led[1] } else { led[2] } }
+    assert(max_led - min_led <= 1, "uneven 3-dim lead counts under backpressure: {led[0]}, {led[1]}, {led[2]}")
+    copy_dir_files(rescue.copy(), crashed.copy())
+    fresh(restored.copy())
+    write("{restored}/level.dat", [1u8, 2u8, 3u8])!
+    var lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut lines) {
+        Recovery.Done(d) => assert(d.chunks >= 60usize, "3-dim recovery brought back only {d.chunks} of 60 chunks"),
+        Recovery.Refused(why) => panic("3-dim recovery refused: {why}"),
+        _ => panic("3-dim recovery returned nothing"),
+    }
+    stop_rig(mut rig)
+    println("ok journal_three_dims_backpressure")
+}
+
+// Staggered progress saves still journal every connected player's stats and advancements within
+// the `JOURNAL_PROGRESS_TICKS` (600 ticks) window, spread across distinct batches rather than all
+// players in one tick (CAL-1761).
+fn journal_progress_staggered_within_window(v: Vanilla, rsa: RsaKey) {
+    let folder = "{WORLDS}/journal-progress-stagger"
+    let rescue = "{WORLDS}/journal-progress-stagger-rescue"
+    fresh(rescue.copy())
+    make_dir_all("{folder}/players/data")!
+    make_dir_all("{folder}/players/stats")!
+    make_dir_all("{folder}/players/advancements")!
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.set_progress(some(ProgressFiles { kind: Kind.Advancements, folder: "{folder}/players/advancements" }))
+    server.set_stats(some(ProgressFiles { kind: Kind.Stats, folder: "{folder}/players/stats" }))
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let names: List<str> = ["Alice", "Bob", "Carol", "Dave", "Eve", "Frank"]
+    for name in names {
+        _ = rig.join(String(name))
+        rig.console("advancement grant {name} only minecraft:story/root")
+    }
+    rig.tick_n(5)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    let opened = game_time(mut rig)
+    // 100-tick cadence -> 6 shares over the 600-tick JOURNAL_PROGRESS_TICKS window (1 player/batch).
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5b"), started_ms: 0, prefix: String("journal") }, 100)
+    rig.tick_n(602)
+    var waits = 0
+    while rig.server.saves_away() > 0 and waits < 2000 {
+        rig.wait_step()
+        waits += 1
+    }
+    var stats_tick = Map<String, u64>()
+    var adv_tick = Map<String, u64>()
+    var stats_per_batch = Map<u64, i32>()
+    for (_, file) in journal_files(rescue.copy(), String("journal")) {
+        let r = read_journal(read(file.copy())!)
+        assert(r.problem == none, "the journal reads back: {r.problem}")
+        for b in r.batches {
+            for rec in b.records {
+                if rec.key.starts_with("players/stats/") {
+                    if not stats_tick.contains(rec.key) {
+                        stats_tick.insert(rec.key.copy(), rec.tick)
+                    }
+                    stats_per_batch.insert(rec.tick, (stats_per_batch.get(rec.tick) ?? 0) + 1)
+                } else if rec.key.starts_with("players/advancements/") {
+                    if not adv_tick.contains(rec.key) {
+                        adv_tick.insert(rec.key.copy(), rec.tick)
+                    }
+                }
+            }
+        }
+    }
+    for name in names {
+        let id = Uuid.name_based("OfflinePlayer:{name}".to_bytes()).to_string()
+        let sk = "players/stats/{id}.json"
+        let ak = "players/advancements/{id}.json"
+        let st = stats_tick.get(sk.copy()) ?? panic("{name} stats missing from journal")
+        let at = adv_tick.get(ak.copy()) ?? panic("{name} advancements missing from journal")
+        assert(st > opened and st <= opened + 600, "{name} stats journaled at {st}, outside ({opened}, {opened + 600}]")
+        assert(at > opened and at <= opened + 600, "{name} advancements journaled at {at}, outside ({opened}, {opened + 600}]")
+    }
+    var most_in_one = 0
+    for (_, c) in stats_per_batch {
+        if c > most_in_one {
+            most_in_one = c
+        }
+    }
+    assert(stats_per_batch.len() == 6, "progress saves ran in {stats_per_batch.len()} batches, expected 6")
+    assert(most_in_one == 1, "one batch held {most_in_one} of {names.len()} players' progress, expected 1")
+    rig.server.halt()
+    waits = 0
+    while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and waits < 2000 {
+        rig.wait_step()
+        waits += 1
+    }
+    println("ok journal_progress_staggered_within_window ({stats_per_batch.len()} batches, at most {most_in_one} per batch)")
+}
+
+// Pure unit check for `journal_progress_due`: single-slot, overdue multi-slot catch-up,
+// wrap-around across the share ring, full-window catch-up, and empty ranges (CAL-1761).
+fn progress_due_catches_overdue_shares() {
+    // Empty or backwards range never fires.
+    assert(not journal_progress_due(0, 5, 5, 120), "empty range should be false")
+    assert(not journal_progress_due(0, 6, 5, 120), "backwards range should be false")
+    // Single slot `[4, 5)` fires only for share 4.
+    assert(journal_progress_due(4, 4, 5, 120), "single slot should fire for share 4")
+    assert(not journal_progress_due(5, 4, 5, 120), "single slot should not fire for share 5")
+    // Overdue multi-slot `[4, 7)` fires for shares 4, 5, 6.
+    assert(journal_progress_due(4, 4, 7, 120) and journal_progress_due(5, 4, 7, 120) and journal_progress_due(6, 4, 7, 120), "overdue range [4, 7) must cover 4, 5, 6")
+    assert(not journal_progress_due(3, 4, 7, 120) and not journal_progress_due(7, 4, 7, 120), "overdue range [4, 7) must exclude 3 and 7")
+    // Wrap-around `[118, 122)` of 120 shares fires for 118, 119, 0, 1.
+    assert(journal_progress_due(118, 118, 122, 120) and journal_progress_due(119, 118, 122, 120), "wrap-around must cover 118, 119")
+    assert(journal_progress_due(0, 118, 122, 120) and journal_progress_due(1, 118, 122, 120), "wrap-around must cover 0, 1")
+    assert(not journal_progress_due(117, 118, 122, 120) and not journal_progress_due(2, 118, 122, 120), "wrap-around must exclude 117 and 2")
+    // Full-window catch-up (`to - from >= shares`) fires for every player.
+    for acc in 0u64..120u64 {
+        assert(journal_progress_due(acc, 10, 130, 120), "full-window catch-up missed accepted={acc}")
+    }
+    // Single share (`every >= 600`) fires on every advancing slot.
+    assert(journal_progress_due(42, 0, 1, 1), "single share must fire on advancing slot")
+    println("ok progress_due_catches_overdue_shares")
+}
+
+// Staged -> modified -> unloaded dirty chunk must NOT be replaced with a premature tombstone
+// before region durability: both live atomic commit and disconnect full drain must commit the
+// chunk's latest unload snapshot so crash recovery never duplicates or loses transferred items
+// when region files still hold the pre-transfer baseline (CAL-1761).
+fn journal_unloaded_dirty_chunk_atomic(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-unloaded-atomic"
+    let folder = "{base}/world"
+    let rescue_live = "{base}/rescue-live"
+    let crashed_live = "{base}/crashed-live"
+    let restored_live = "{base}/restored-live"
+    let rescue_disc = "{base}/rescue-disc"
+    let crashed_disc = "{base}/crashed-disc"
+    let restored_disc = "{base}/restored-disc"
+    fresh(base.copy())
+    fresh(rescue_live.copy())
+    make_dir_all("{folder}/players/data")!
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let alice = rig.join(String("Alice"))
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    // Force-load 50 chunks at cx = 10..20, cz = 10..15 plus isolated chest chunks (30,30) and
+    // (45,45) (far outside each other's and spawn's ticket radii so `forceload remove` unloads
+    // them completely mid-stage).
+    let chest_live = ChunkPos { x: 30, z: 30 }
+    let chest_disc = ChunkPos { x: 45, z: 45 }
+    rig.console(String("forceload add 160 160 319 239"))
+    rig.console(String("forceload add 480 480"))
+    rig.console(String("forceload add 720 720"))
+    rig.tick_n(50)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue_live.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5h"), started_ms: 0, prefix: String("journal") }, 5)
+    wait_saves(mut rig)
+    // Baseline: diamond in chest_live (484, -60, 484) and emerald in chest_disc (724, -60, 724).
+    rig.console(String("setblock 484 -60 484 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.console(String("setblock 724 -60 724 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:emerald\",count:1\}]\}"))
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    // Materialize the pre-transfer baseline into `restored_live` and `restored_disc` to simulate
+    // region files on disk that have the baseline chests while the new unload saves haven't landed.
+    let base_snap_live = "{base}/base-snap-live"
+    let base_snap_disc = "{base}/base-snap-disc"
+    copy_dir_files(rescue_live.copy(), base_snap_live.copy())
+    copy_dir_files(rescue_live.copy(), base_snap_disc.copy())
+    fresh(restored_live.copy())
+    write("{restored_live}/level.dat", [1u8, 2u8, 3u8])!
+    var base_lines = List<Entry>()
+    match recover(base_snap_live.copy(), restored_live.copy(), String("world"), String("test"), none, mut base_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("baseline live recovery refused: {why}"),
+        _ => panic("baseline live recovery returned nothing"),
+    }
+    assert(saved_snbt("{restored_live}/dimensions/minecraft/overworld/region", chest_live).contains("minecraft:diamond"), "baseline restored_live missing diamond in chest")
+    fresh(restored_disc.copy())
+    write("{restored_disc}/level.dat", [1u8, 2u8, 3u8])!
+    var base_disc_lines = List<Entry>()
+    match recover(base_snap_disc.copy(), restored_disc.copy(), String("world"), String("test"), none, mut base_disc_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("baseline disc recovery refused: {why}"),
+        _ => panic("baseline disc recovery returned nothing"),
+    }
+    assert(saved_snbt("{restored_disc}/dimensions/minecraft/overworld/region", chest_disc).contains("minecraft:emerald"), "baseline restored_disc missing emerald in chest")
+    // Sub-scenario A (live atomic commit): dirty `chest_live` FIRST (keeping the diamond in it) so
+    // it is staged in step 1, plus 50 other chunks ahead of any re-dirty entry.
+    rig.console(String("setblock 485 -60 484 minecraft:stone"))
+    for cx in 10..20 {
+        for cz in 10..15 {
+            rig.console("setblock {cx * 16 + 4} -60 {cz * 16 + 4} minecraft:stone")
+        }
+    }
+    var staged_mid = false
+    for _ in 0..10 {
+        rig.tick()
+        if rig.server.journal_staged_chunks() > 0 {
+            staged_mid = true
+            break
+        }
+    }
+    assert(staged_mid, "expected partial chunk staging with chest_live staged")
+    // Now modify `chest_live` (take diamond out -> re-queued behind remaining dirty chunks), give
+    // diamond to Alice, AND remove its forceload ticket so it unloads before its re-dirtied entry
+    // is popped from `journal_order`.
+    rig.console(String("setblock 484 -60 484 minecraft:chest\{Items:[]\}"))
+    rig.console(String("item replace entity Alice hotbar.0 with minecraft:diamond 1"))
+    rig.console(String("forceload remove 480 480"))
+    // Wait 2 ticks before probing so any 1-tick `Unknown` ticket from `setblock` expires without
+    // being renewed by `execute if block`.
+    rig.tick_n(2)
+    let probe_live = answer(mut rig, String("execute if block 484 -60 484 minecraft:chest"))
+    assert(probe_live.contains("not loaded"), "chest_live did not unload after forceload remove: {probe_live}")
+    assert(rig.server.journal_staged_chunks() > 0usize, "staging finished before chest_live unloaded")
+    var committed_live = false
+    for _ in 0..60 {
+        rig.tick()
+        if rig.server.journal_staged_chunks() == 0usize {
+            committed_live = true
+            break
+        }
+    }
+    assert(committed_live, "live unload staging did not commit in time")
+    wait_saves(mut rig)
+    copy_main_journals(rescue_live.copy(), crashed_live.copy())
+    var live_lines = List<Entry>()
+    match recover(crashed_live.copy(), restored_live.copy(), String("world"), String("test"), none, mut live_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("live unload recovery refused: {why}"),
+        _ => panic("live unload recovery returned nothing"),
+    }
+    let live_player = read_nbt_snbt("{restored_live}/players/data/{alice_id}.dat")
+    let live_chunk = saved_snbt("{restored_live}/dimensions/minecraft/overworld/region", chest_live)
+    assert(live_player.contains("minecraft:diamond"), "live unload recovery missing Alice's diamond: {live_player}")
+    assert(not live_chunk.contains("minecraft:diamond"), "live unload recovery duplicated diamond in unloaded chest: {live_chunk}")
+    // Sub-scenario B (disconnect full drain): open a fresh journal with large cadence so only
+    // Alice's disconnect commits; modify `chest_disc` (take emerald out), give emerald to Alice,
+    // unload `chest_disc` completely, then disconnect Alice.
+    fresh(rescue_disc.copy())
+    rig.server.open_journal(JournalSetup { folder: rescue_disc.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5i"), started_ms: 0, prefix: String("journal") }, 10000)
+    wait_saves(mut rig)
+    for cx in 10..15 {
+        for cz in 10..14 {
+            rig.console("setblock {cx * 16 + 5} -60 {cz * 16 + 4} minecraft:cobblestone")
+        }
+    }
+    rig.console(String("setblock 724 -60 724 minecraft:chest\{Items:[]\}"))
+    rig.console(String("item replace entity Alice hotbar.1 with minecraft:emerald 1"))
+    rig.console(String("forceload remove 720 720"))
+    rig.tick_n(2)
+    let probe_disc = answer(mut rig, String("execute if block 724 -60 724 minecraft:chest"))
+    assert(probe_disc.contains("not loaded"), "chest_disc did not unload before disconnect: {probe_disc}")
+    rig.net.close(rig.clients[alice].conn)
+    rig.clients[alice].closed = true
+    for _ in 0..10 {
+        rig.wait_step()
+    }
+    rig.tick()
+    wait_saves(mut rig)
+    assert(rig.server.journal_staged_chunks() == 0usize, "disconnect after unload left staged chunks uncommitted")
+    copy_main_journals(rescue_disc.copy(), crashed_disc.copy())
+    var disc_lines = List<Entry>()
+    match recover(crashed_disc.copy(), restored_disc.copy(), String("world"), String("test"), none, mut disc_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("disconnect unload recovery refused: {why}"),
+        _ => panic("disconnect unload recovery returned nothing"),
+    }
+    let disc_player = read_nbt_snbt("{restored_disc}/players/data/{alice_id}.dat")
+    let disc_chunk = saved_snbt("{restored_disc}/dimensions/minecraft/overworld/region", chest_disc)
+    assert(disc_player.contains("minecraft:emerald"), "disconnect unload recovery missing Alice's emerald: {disc_player}")
+    assert(not disc_chunk.contains("minecraft:emerald"), "disconnect unload recovery duplicated emerald in unloaded chest: {disc_chunk}")
+    stop_rig(mut rig)
+    println("ok journal_unloaded_dirty_chunk_atomic")
+}
+
+// Recurring multi-step chunk staging at interval 5 (1 commit every >=6 ticks) must not drift
+// player progress saves past the 600-tick `JOURNAL_PROGRESS_TICKS` bound, and the 60-tick staging
+// safety cap must measure elapsed ticks (not eligible attempts) across `saver_busy` windows
+// (CAL-1761).
+fn journal_progress_no_drift_under_multistep_staging(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-progress-no-drift"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    make_dir_all("{folder}/players/data")!
+    make_dir_all("{folder}/players/stats")!
+    make_dir_all("{folder}/players/advancements")!
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.set_progress(some(ProgressFiles { kind: Kind.Advancements, folder: "{folder}/players/advancements" }))
+    server.set_stats(some(ProgressFiles { kind: Kind.Stats, folder: "{folder}/players/stats" }))
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    rig.console(String("advancement grant Alice only minecraft:story/root"))
+    // Force-load 5x4 = 20 chunks (>16 budget) so dirtying all 20 forces multi-step staging.
+    rig.console(String("forceload add 160 160 239 223"))
+    rig.tick_n(30)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    let opened = game_time(mut rig)
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5j"), started_ms: 0, prefix: String("journal") }, 5)
+    wait_saves(mut rig)
+    var dirtied_cycle = false
+    var granted_w2 = false
+    var cycle: i32 = 0
+    while game_time(mut rig) < opened + 630 {
+        if rig.server.journal_staged_chunks() == 0usize and not dirtied_cycle {
+            let block = if cycle % 2 == 0 { "minecraft:stone" } else { "minecraft:cobblestone" }
+            for cx in 10..15 {
+                for cz in 10..14 {
+                    rig.console("setblock {cx * 16 + 4} -60 {cz * 16 + 4} {block}")
+                }
+            }
+            dirtied_cycle = true
+            cycle += 1
+        }
+        if rig.server.saving_busy() {
+            wait_saves(mut rig)
+        }
+        rig.tick()
+        if rig.server.journal_staged_chunks() > 0usize {
+            // Once staging is underway, allow the next commit completion to dirty the next cycle.
+            dirtied_cycle = false
+        }
+        if not granted_w2 and game_time(mut rig) >= opened + 40 {
+            rig.console(String("advancement grant Alice only minecraft:story/mine_stone"))
+            granted_w2 = true
+        }
+    }
+    wait_saves(mut rig)
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    let ak = "players/advancements/{alice_id}.json"
+    var adv_ticks = List<u64>()
+    var batch_count: usize = 0
+    for (_, file) in journal_files(rescue.copy(), String("journal")) {
+        let r = read_journal(read(file.copy())!)
+        assert(r.problem == none, "no-drift journal read error: {r.problem}")
+        for b in r.batches {
+            batch_count += 1
+            for rec in b.records {
+                if rec.key == ak {
+                    adv_ticks.push(rec.tick)
+                }
+            }
+        }
+    }
+    assert(batch_count < 115usize, "expected multi-step staging to produce <115 commits in 630 ticks, got {batch_count}")
+    assert(adv_ticks.len() >= 2usize, "Alice advancements drifted past 600 ticks under multi-step staging (only {adv_ticks.len()} saves in 630 ticks across {batch_count} commits)")
+    let gap = adv_ticks[1] - adv_ticks[0]
+    assert(gap <= 610u64, "Alice advancements drifted to {gap}-tick gap ({adv_ticks[0]} -> {adv_ticks[1]}) under multi-step staging")
+    // Also verify `JOURNAL_STAGE_MAX_TICKS` (60) counts elapsed ticks across `saver_busy`:
+    // first finish any active staging cycle so backpressure starts from a clean idle boundary,
+    // explicitly establish `saver_busy`, hold for >60 ticks with dirty chunks, then verify the
+    // first eligible tick after release forces an immediate full atomic drain that produces a
+    // durable journal record on disk.
+    var drained_before_hold = false
+    for _ in 0..40 {
+        if rig.server.journal_staged_chunks() == 0usize {
+            drained_before_hold = true
+            break
+        }
+        rig.tick()
+    }
+    assert(drained_before_hold, "failed to finish active staging cycle before saver hold")
+    wait_saves(mut rig)
+    var batches_before_force: usize = 0
+    for (_, file) in journal_files(rescue.copy(), String("journal")) {
+        let r = read_journal(read(file.copy())!)
+        assert(r.problem == none, "pre-force journal read error: {r.problem}")
+        batches_before_force += r.batches.len()
+    }
+    rig.server.hold_saving()
+    var became_busy = false
+    for _ in 0..40 {
+        rig.tick()
+        if rig.server.saving_busy() {
+            became_busy = true
+            break
+        }
+    }
+    assert(became_busy, "expected saver_busy to be established while saver is held")
+    for cx in 10..15 {
+        for cz in 10..14 {
+            rig.console("setblock {cx * 16 + 6} -60 {cz * 16 + 4} minecraft:emerald_block")
+        }
+    }
+    rig.tick_n(66)
+    assert(rig.server.journal_staged_chunks() == 0usize, "no chunks should stage while saver is busy")
+    rig.server.release_saving()
+    wait_saves(mut rig)
+    rig.tick()
+    assert(rig.server.journal_staged_chunks() == 0usize, "elapsed 60-tick staging cap should force immediate full atomic drain on first tick after saver clears, left {rig.server.journal_staged_chunks()} staged")
+    wait_saves(mut rig)
+    var batches_after_force: usize = 0
+    for (_, file) in journal_files(rescue.copy(), String("journal")) {
+        let r = read_journal(read(file.copy())!)
+        assert(r.problem == none, "post-force journal read error: {r.problem}")
+        batches_after_force += r.batches.len()
+    }
+    assert(batches_after_force > batches_before_force, "forced drain did not write a new durable journal batch (before={batches_before_force}, after={batches_after_force})")
+    let crashed_force = "{base}/crashed-force"
+    let restored_force = "{base}/restored-force"
+    copy_dir_files(rescue.copy(), crashed_force.copy())
+    fresh(restored_force.copy())
+    write("{restored_force}/level.dat", [1u8, 2u8, 3u8])!
+    var force_lines = List<Entry>()
+    match recover(crashed_force.copy(), restored_force.copy(), String("world"), String("test"), none, mut force_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("post-force recovery refused: {why}"),
+        _ => panic("post-force recovery returned nothing"),
+    }
+    let forced_chunk = saved_snbt("{restored_force}/dimensions/minecraft/overworld/region", ChunkPos { x: 10, z: 10 })
+    assert(forced_chunk.contains("minecraft:emerald_block"), "forced drain did not durably journal dirty chunk (10,10): {forced_chunk}")
+    stop_rig(mut rig)
+    println("ok journal_progress_no_drift_under_multistep_staging (commits={batch_count}, gap={gap})")
+}
+
+// Breaking a journaled chest containing a diamond, leaving the diamond as a dropped item entity,
+// and unloading that area while a multi-step chunk staging backlog is in progress must NOT let
+// entity journal or entity region writes overtake the in-progress atomic recovery point. Crashing
+// before commit must keep the pre-transfer recovery point (no duplicated diamond across chest and
+// dropped entity), while crashing after commit must recover the broken chest + dropped diamond
+// atomically (CAL-1761).
+fn journal_entity_unload_gated_during_staging(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-entity-unload-gate"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let restored_pre = "{base}/restored-pre"
+    let restored_post = "{base}/restored-post"
+    let crashed_pre = "{base}/crashed-pre"
+    let crashed_post = "{base}/crashed-post"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    let chest_pos = ChunkPos { x: 30, z: 30 }
+    // Force-load 50 staging chunks plus isolated chest chunk (30, 30).
+    rig.console(String("forceload add 160 160 319 239"))
+    rig.console(String("forceload add 480 480"))
+    rig.tick_n(50)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5k"), started_ms: 0, prefix: String("journal") }, 5)
+    wait_saves(mut rig)
+    // Baseline: chest with diamond at (484, -60, 484), no dropped item entity in (30, 30).
+    rig.console(String("setblock 484 -60 484 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    // Materialize baseline world for both pre-commit and post-commit crash cuts.
+    let base_snap_1 = "{base}/base-snap-1"
+    let base_snap_2 = "{base}/base-snap-2"
+    copy_dir_files(rescue.copy(), base_snap_1.copy())
+    copy_dir_files(rescue.copy(), base_snap_2.copy())
+    fresh(restored_pre.copy())
+    write("{restored_pre}/level.dat", [1u8, 2u8, 3u8])!
+    var b1_lines = List<Entry>()
+    match recover(base_snap_1.copy(), restored_pre.copy(), String("world"), String("test"), none, mut b1_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("b1 pre baseline refused: {why}"),
+        _ => panic("b1 pre baseline returned nothing"),
+    }
+    fresh(restored_post.copy())
+    write("{restored_post}/level.dat", [1u8, 2u8, 3u8])!
+    var b2_lines = List<Entry>()
+    match recover(base_snap_2.copy(), restored_post.copy(), String("world"), String("test"), none, mut b2_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("b1 post baseline refused: {why}"),
+        _ => panic("b1 post baseline returned nothing"),
+    }
+    assert(saved_snbt("{restored_pre}/dimensions/minecraft/overworld/region", chest_pos).contains("minecraft:diamond"), "baseline missing diamond chest")
+    // Start a multi-step staging backlog (50 dirty chunks) and stop mid-stage before atomic commit.
+    for cx in 10..20 {
+        for cz in 10..15 {
+            rig.console("setblock {cx * 16 + 4} -60 {cz * 16 + 4} minecraft:stone")
+        }
+    }
+    var staging_active = false
+    for _ in 0..10 {
+        rig.tick()
+        if rig.server.journal_staged_chunks() > 0usize {
+            staging_active = true
+            break
+        }
+    }
+    assert(staging_active, "expected active chunk staging backlog")
+    // Break the chest, leave the diamond as a dropped item entity in (30, 30), and unload the area
+    // while chunk staging is still in progress.
+    rig.console(String("setblock 484 -60 484 minecraft:air"))
+    rig.console(String("summon minecraft:item 484.5 -59.5 484.5 \{Item:\{id:\"minecraft:diamond\",count:1\}\}"))
+    rig.console(String("forceload remove 480 480"))
+    rig.tick_n(2)
+    let probe = answer(mut rig, String("execute if block 484 -60 484 minecraft:air"))
+    assert(probe.contains("not loaded"), "chest chunk did not unload during staging: {probe}")
+    assert(rig.server.journal_staged_chunks() > 0usize, "chunk staging already committed before pre-commit crash cut")
+    // Exercise the actual crash-keeper panic flush path (`EntityFlush.ask()`) while chunk staging
+    // is active: gated entity unloads must NOT be flushed ahead of the uncommitted atomic batch.
+    var keep_rx = Receiver<Keep>()
+    rig.server.keep_crashes(keep_rx.sender())
+    rig.server.tell_keeper()
+    var asked_entity_flush = false
+    while let msg = keep_rx.next() {
+        match msg {
+            Keep.Flusher(name, Flush.Entities(ef)) => {
+                if name.starts_with("entities of ") {
+                    var flusher = ef
+                    var r = flusher.ask()
+                    assert(r.wait() ?? false, "crash-keeper entity flush_ready failed unexpectedly")
+                    asked_entity_flush = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert(asked_entity_flush, "expected crash keeper to receive overworld EntityFlush")
+    // Crash cut #1 (before atomic commit): copy rescue dir (including any entity journal) and any
+    // entity region files written by the live server onto restored_pre, then recover.
+    copy_dir_files(rescue.copy(), crashed_pre.copy())
+    let live_ent_dir = "{folder}/dim0/entities"
+    if is_dir(live_ent_dir.copy()) {
+        copy_dir_files(live_ent_dir.copy(), "{restored_pre}/dimensions/minecraft/overworld/entities")
+    }
+    var pre_lines = List<Entry>()
+    match recover(crashed_pre.copy(), restored_pre.copy(), String("world"), String("test"), none, mut pre_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("pre-commit crash recovery refused: {why}"),
+        _ => panic("pre-commit crash recovery returned nothing"),
+    }
+    let pre_chunk = saved_snbt("{restored_pre}/dimensions/minecraft/overworld/region", chest_pos)
+    let pre_ent_dir = "{restored_pre}/dimensions/minecraft/overworld/entities"
+    let pre_ent = if is_dir(pre_ent_dir.copy()) { saved_snbt(pre_ent_dir.copy(), chest_pos) } else { String("none") }
+    assert(pre_chunk.contains("minecraft:diamond"), "pre-commit recovery lost baseline diamond chest: {pre_chunk}")
+    assert(not pre_ent.contains("minecraft:diamond"), "pre-commit recovery split recovery point and duplicated diamond into entity log/region: {pre_ent}")
+    // Now allow the atomic commit to complete, then take crash cut #2 from the MAIN saver journal
+    // ALONE (excluding `entities-*.bin` and live entity region files) so we verify the preserved
+    // unloaded entity snapshot was emitted into the atomic batch despite `journal_moved` (CAL-1761).
+    var committed = false
+    for _ in 0..60 {
+        rig.tick()
+        if rig.server.journal_staged_chunks() == 0usize {
+            committed = true
+            break
+        }
+    }
+    assert(committed, "staging backlog did not commit")
+    wait_saves(mut rig)
+    copy_main_journals(rescue.copy(), crashed_post.copy())
+    var post_lines = List<Entry>()
+    match recover(crashed_post.copy(), restored_post.copy(), String("world"), String("test"), none, mut post_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("post-commit crash recovery refused: {why}"),
+        _ => panic("post-commit crash recovery returned nothing"),
+    }
+    let post_chunk = saved_snbt("{restored_post}/dimensions/minecraft/overworld/region", chest_pos)
+    let post_ent = saved_snbt("{restored_post}/dimensions/minecraft/overworld/entities", chest_pos)
+    assert(not post_chunk.contains("minecraft:diamond"), "post-commit recovery left old diamond chest: {post_chunk}")
+    assert(post_ent.contains("minecraft:diamond"), "post-commit recovery from main journal alone lost unloaded dropped diamond entity: {post_ent}")
+    stop_rig(mut rig)
+    println("ok journal_entity_unload_gated_during_staging")
+}
+
+// A failed pre-flush region write/sync must NOT report success or allow
+// `preflush_mark_journal_saved` to discard preserved `journal_unloaded` snapshots and commit
+// `none` tombstones while the region file still holds the old chest (CAL-1761).
+fn journal_preflush_failure_retains_unloaded_snapshot(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-preflush-fail"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    // Isolated chunk (64, 0) lives in region file `r.2.0.mca`, completely separate from spawn.
+    // Force `r.2.0.mca` writes to fail deterministically by placing a directory at its path
+    // before the region file is opened.
+    let chest_pos = ChunkPos { x: 64, z: 0 }
+    let blocking_region = "{folder}/dim0/region/r.2.0.mca"
+    make_dir_all(blocking_region.copy())!
+    rig.console(String("forceload add 1024 0"))
+    rig.tick_n(30)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5l"), started_ms: 0, prefix: String("journal") }, 50)
+    wait_saves(mut rig)
+    // Baseline: diamond in chest at (1028, -60, 4).
+    rig.console(String("setblock 1028 -60 4 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.tick_n(52)
+    wait_saves(mut rig)
+    // Materialize baseline world into `restored` (which has a real r.2.0.mca with the diamond chest).
+    let base_snap = "{base}/base-snap"
+    copy_dir_files(rescue.copy(), base_snap.copy())
+    fresh(restored.copy())
+    write("{restored}/level.dat", [1u8, 2u8, 3u8])!
+    var base_lines = List<Entry>()
+    match recover(base_snap.copy(), restored.copy(), String("world"), String("test"), none, mut base_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("preflush fail baseline refused: {why}"),
+        _ => panic("preflush fail baseline returned nothing"),
+    }
+    assert(saved_snbt("{restored}/dimensions/minecraft/overworld/region", chest_pos).contains("minecraft:diamond"), "baseline missing diamond chest")
+    // Transfer diamond from chest to Alice, queue pre-flush, wait for lighting, and unload (64, 0)
+    // so its empty-chest snapshot is preserved in `journal_unloaded`.
+    rig.console(String("setblock 1028 -60 4 minecraft:chest\{Items:[]\}"))
+    rig.console(String("item replace entity Alice hotbar.0 with minecraft:diamond 1"))
+    var dims = rig.server.preflush_dirty_keys()
+    while not dims.is_empty() {
+        _ = rig.server.preflush_chunk_batch(mut dims, 64)
+    }
+    rig.server.preflush_finish_queuing()
+    var lit = false
+    for _ in 0..60 {
+        rig.tick()
+        if rig.server.preflush_lighting_done() {
+            lit = true
+            break
+        }
+    }
+    assert(lit, "preflush lighting did not finish")
+    rig.console(String("forceload remove 1024 0"))
+    rig.tick_n(2)
+    let probe_txt = answer(mut rig, String("execute if block 1028 -60 4 minecraft:chest"))
+    assert(probe_txt.contains("not loaded"), "chest chunk (64,0) did not unload: {probe_txt}")
+    // Poll pre-flush IO probes just as `step_preflush` does: overworld (dim 0) MUST fail.
+    var probes = rig.server.preflush_io_probes()
+    var good_dims = Set<usize>()
+    var failed_dims = Set<usize>()
+    while let (dim, p) = probes.pop() {
+        var r = p
+        let ans = r.wait() ?? false
+        if ans {
+            if not failed_dims.contains(dim) {
+                good_dims.insert(dim)
+            }
+        } else {
+            good_dims.remove(dim)
+            failed_dims.insert(dim)
+        }
+    }
+    assert(failed_dims.contains(0usize) and not good_dims.contains(0usize), "expected overworld pre-flush probe to report failure when r.2.0.mca write fails")
+    if let b = rig.server.preflush_mark_journal_saved(good_dims) {
+        var br = b
+        _ = br.wait()
+    }
+    // Commit journal on the next periodic batch and recover onto the baseline `restored` world:
+    // preserved unloaded snapshot must still have been journaled rather than tombstoned.
+    rig.tick_n(52)
+    wait_saves(mut rig)
+    copy_dir_files(rescue.copy(), crashed.copy())
+    var rec_lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut rec_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("preflush fail recovery refused: {why}"),
+        _ => panic("preflush fail recovery returned nothing"),
+    }
+    let rec_player = read_nbt_snbt("{restored}/players/data/{alice_id}.dat")
+    let rec_chunk = saved_snbt("{restored}/dimensions/minecraft/overworld/region", chest_pos)
+    assert(rec_player.contains("minecraft:diamond"), "recovery missing Alice's diamond: {rec_player}")
+    assert(not rec_chunk.contains("minecraft:diamond"), "failed pre-flush discarded unloaded snapshot and duplicated diamond in chest: {rec_chunk}")
+    remove_dir_all(blocking_region.copy())!
+    stop_rig(mut rig)
+    println("ok journal_preflush_failure_retains_unloaded_snapshot")
+}
+
+// Under `/tick freeze`, `world.game_time` stops advancing while server ticks and player/command
+// mutations continue: both the 60-server-tick staging safety cap and progress slot advancement
+// must still advance on server ticks (CAL-1761).
+fn journal_tick_freeze_cap_and_progress(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-tick-freeze"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    make_dir_all("{folder}/players/data")!
+    make_dir_all("{folder}/players/stats")!
+    make_dir_all("{folder}/players/advancements")!
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.set_progress(some(ProgressFiles { kind: Kind.Advancements, folder: "{folder}/players/advancements" }))
+    server.set_stats(some(ProgressFiles { kind: Kind.Stats, folder: "{folder}/players/stats" }))
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    rig.console(String("advancement grant Alice only minecraft:story/root"))
+    rig.console(String("forceload add 160 160 239 223"))
+    rig.tick_n(30)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5m"), started_ms: 0, prefix: String("journal") }, 5)
+    wait_saves(mut rig)
+    // Freeze world game time.
+    rig.console(String("tick freeze"))
+    rig.tick_n(2)
+    let frozen_gt = game_time(mut rig)
+    rig.tick_n(5)
+    assert(game_time(mut rig) == frozen_gt, "expected game_time to stay frozen under /tick freeze")
+    wait_saves(mut rig)
+    var batches_before: usize = 0
+    for (_, file) in journal_files(rescue.copy(), String("journal")) {
+        let r = read_journal(read(file.copy())!)
+        assert(r.problem == none, "freeze pre read error: {r.problem}")
+        batches_before += r.batches.len()
+    }
+    // Continuously dirty 20 chunks (>16 budget) on every server tick for 75 frozen ticks:
+    // the 60-server-tick staging safety cap MUST force a periodic atomic commit despite frozen
+    // `world.game_time`.
+    var saw_forced_commit = false
+    for step in 0..75 {
+        let block = if step % 2 == 0 { "minecraft:stone" } else { "minecraft:cobblestone" }
+        for cx in 10..15 {
+            for cz in 10..14 {
+                rig.console("setblock {cx * 16 + 4} -60 {cz * 16 + 4} {block}")
+            }
+        }
+        let had_staged = rig.server.journal_staged_chunks() > 0usize
+        rig.tick()
+        if had_staged and rig.server.journal_staged_chunks() == 0usize {
+            saw_forced_commit = true
+        }
+    }
+    wait_saves(mut rig)
+    assert(game_time(mut rig) == frozen_gt, "game_time should still be frozen during cap test")
+    var batches_after_cap: usize = 0
+    for (_, file) in journal_files(rescue.copy(), String("journal")) {
+        let r = read_journal(read(file.copy())!)
+        assert(r.problem == none, "freeze cap read error: {r.problem}")
+        batches_after_cap += r.batches.len()
+    }
+    assert(saw_forced_commit and batches_after_cap > batches_before, "60-server-tick staging cap did not force commit under /tick freeze (before={batches_before}, after={batches_after_cap})")
+    // Now grant a new advancement while STILL frozen and tick 610 frozen server ticks: progress
+    // slots must advance on server ticks and journal the updated advancement.
+    rig.console(String("advancement grant Alice only minecraft:story/mine_stone"))
+    rig.tick_n(610)
+    wait_saves(mut rig)
+    assert(game_time(mut rig) == frozen_gt, "game_time should remain frozen through progress test")
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    let ak = "players/advancements/{alice_id}.json"
+    var found_mine_stone = false
+    for (_, file) in journal_files(rescue.copy(), String("journal")) {
+        let r = read_journal(read(file.copy())!)
+        assert(r.problem == none, "freeze progress read error: {r.problem}")
+        for b in r.batches {
+            for rec in b.records {
+                if rec.key == ak {
+                    let text = String.from_utf8(rec.payload.copy()) ?? String()
+                    if text.contains("story/mine_stone") {
+                        found_mine_stone = true
+                    }
+                }
+            }
+        }
+    }
+    assert(found_mine_stone, "progress slot did not advance to journal Alice's new advancement under /tick freeze")
+    stop_rig(mut rig)
+    println("ok journal_tick_freeze_cap_and_progress")
+}
+
+// Quiet entity chunks must still be covered within D2270's 200-tick (10-second) sweep bound even
+// when recurring multi-step chunk staging reduces the number of committed batches below 40 in 200
+// ticks (CAL-1761).
+fn journal_entity_sweep_no_drift_under_multistep_staging(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-entity-sweep-no-drift"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    // 20 staging chunks (cx=10..15, cz=10..14) plus 6x6 = 36 quiet entity chunks far from spawn
+    // and Alice (cx=30..36, cz=30..36).
+    rig.console(String("forceload add 160 160 239 223"))
+    rig.console(String("forceload add 480 480 575 575"))
+    rig.tick_n(50)
+    for cx in 30..36 {
+        for cz in 30..36 {
+            rig.console("summon minecraft:sheep {cx * 16 + 8} -59 {cz * 16 + 8} \{NoAI:1b\}")
+        }
+    }
+    rig.tick_n(5)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5n"), started_ms: 0, prefix: String("journal") }, 5)
+    wait_saves(mut rig)
+    var dirtied_cycle = false
+    var cycle: i32 = 0
+    for _ in 0..205 {
+        if rig.server.journal_staged_chunks() == 0usize and not dirtied_cycle {
+            let block = if cycle % 2 == 0 { "minecraft:stone" } else { "minecraft:cobblestone" }
+            for cx in 10..15 {
+                for cz in 10..14 {
+                    rig.console("setblock {cx * 16 + 4} -60 {cz * 16 + 4} {block}")
+                }
+            }
+            dirtied_cycle = true
+            cycle += 1
+        }
+        if rig.server.saving_busy() {
+            wait_saves(mut rig)
+        }
+        rig.tick()
+        if rig.server.journal_staged_chunks() > 0usize {
+            dirtied_cycle = false
+        }
+    }
+    // Finish any active staging step that began before tick 205 so the final 200-tick slot commits.
+    var finish_guard = 0
+    while rig.server.journal_staged_chunks() > 0usize and finish_guard < 10 {
+        if rig.server.saving_busy() {
+            wait_saves(mut rig)
+        }
+        rig.tick()
+        finish_guard += 1
+    }
+    wait_saves(mut rig)
+    var wanted_keys = Set<String>()
+    for cx in 30..36 {
+        for cz in 30..36 {
+            wanted_keys.insert(spatial_key(String(ENTITIES), ChunkPos { x: cx, z: cz }))
+        }
+    }
+    var seen_keys = Set<String>()
+    var batch_count: usize = 0
+    for (_, file) in journal_files(rescue.copy(), String("journal")) {
+        let r = read_journal(read(file.copy())!)
+        assert(r.problem == none, "entity sweep journal read error: {r.problem}")
+        for b in r.batches {
+            batch_count += 1
+            for rec in b.records {
+                if wanted_keys.contains(rec.key) {
+                    seen_keys.insert(rec.key.copy())
+                }
+            }
+        }
+    }
+    assert(batch_count < 38usize, "expected multi-step staging to produce <38 commits in 205 ticks, got {batch_count}")
+    assert(seen_keys.len() == wanted_keys.len(), "quiet entity sweep drifted past 200-tick bound under multi-step staging: covered {seen_keys.len()}/{wanted_keys.len()} in {batch_count} commits")
+    stop_rig(mut rig)
+    println("ok journal_entity_sweep_no_drift_under_multistep_staging (commits={batch_count}, covered={seen_keys.len()}/36)")
+}
+
+// B2: A chunk originally loaded empty stays in `es.empty` even after a spawned item is captured by
+// a periodic journal batch. Picking up that item and unloading before the next batch must still
+// preserve an empty unload tombstone in `journal_unloaded`, or recovery resurrects the item
+// (CAL-1761).
+fn journal_empty_entity_unload_tombstones_spawned_item(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-empty-entity-tombstone"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    let item_pos = ChunkPos { x: 32, z: 32 }
+    // Load (32, 32) empty so `es.empty` tracks it.
+    rig.console(String("forceload add 512 512"))
+    rig.tick_n(30)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5o"), started_ms: 0, prefix: String("journal") }, 5)
+    wait_saves(mut rig)
+    // Spawn a diamond item entity in (32, 32) and let a periodic journal batch capture it.
+    rig.console(String("summon minecraft:item 516.5 -59.5 516.5 \{Item:\{id:\"minecraft:diamond\",count:1\}\}"))
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    // Verify the journal actually captured the dropped diamond before pickup.
+    let pre_snap = "{base}/pre-snap"
+    let pre_world = "{base}/pre-world"
+    copy_dir_files(rescue.copy(), pre_snap.copy())
+    fresh(pre_world.copy())
+    write("{pre_world}/level.dat", [1u8, 2u8, 3u8])!
+    var pre_lines = List<Entry>()
+    match recover(pre_snap.copy(), pre_world.copy(), String("world"), String("test"), none, mut pre_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("b2 pre-pickup recovery refused: {why}"),
+        _ => panic("b2 pre-pickup recovery returned nothing"),
+    }
+    assert(saved_snbt("{pre_world}/dimensions/minecraft/overworld/entities", item_pos).contains("minecraft:diamond"), "expected periodic journal to capture spawned diamond in empty-loaded chunk")
+    // Pick up the diamond into Alice's inventory and unload (32, 32) before the next batch.
+    rig.console(String("kill @e[type=minecraft:item,x=512,y=-64,z=512,dx=16,dy=32,dz=16]"))
+    rig.console(String("item replace entity Alice hotbar.0 with minecraft:diamond 1"))
+    rig.console(String("forceload remove 512 512"))
+    rig.tick_n(2)
+    let probe = answer(mut rig, String("execute if block 516 -60 516 minecraft:air"))
+    assert(probe.contains("not loaded"), "chunk (32,32) did not unload: {probe}")
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    // Recover from the main saver journal alone onto a fresh world: Alice has the diamond, and
+    // chunk (32, 32) must have been tombstoned empty (no resurrected diamond).
+    copy_main_journals(rescue.copy(), crashed.copy())
+    fresh(restored.copy())
+    write("{restored}/level.dat", [1u8, 2u8, 3u8])!
+    var rec_lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut rec_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("b2 post-unload recovery refused: {why}"),
+        _ => panic("b2 post-unload recovery returned nothing"),
+    }
+    let rec_player = read_nbt_snbt("{restored}/players/data/{alice_id}.dat")
+    let rec_ent_dir = "{restored}/dimensions/minecraft/overworld/entities"
+    let rec_ent = if is_dir(rec_ent_dir.copy()) { saved_snbt(rec_ent_dir.copy(), item_pos) } else { String("none") }
+    assert(rec_player.contains("minecraft:diamond"), "b2 recovery missing Alice's picked-up diamond: {rec_player}")
+    assert(not rec_ent.contains("minecraft:diamond"), "empty unload suppressed journal tombstone and duplicated picked-up diamond: {rec_ent}")
+    stop_rig(mut rig)
+    println("ok journal_empty_entity_unload_tombstones_spawned_item")
+}
+
+// `Ask.Close` on a gated `EntityJobs` must flush all held gated writes to storage (mirroring
+// `ChunkJobs`'s `write_out()` on close) rather than silently dropping them (CAL-1761).
+fn nbt_compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries {
+        m.insert(String(k), v.copy())
+    }
+    return Tag.Compound(m)
+}
+
+fn entity_close_flushes_held_gated_writes() {
+    let base = "{WORLDS}/entity-close-gate"
+    let ent_dir = "{base}/entities"
+    let rescue = "{base}/rescue"
+    fresh(base.copy())
+    fresh(ent_dir.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var jobs = EntityJobs.new(ent_dir.copy(), Compression.Deflate, net.waker()!, false)
+    jobs.journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5p"), started_ms: 0, prefix: String("entities-overworld") }, String(ENTITIES))
+    _ = jobs.gate()
+    let pos = ChunkPos { x: 2, z: 3 }
+    let tag = write_entities(pos, some([nbt_compound([("id", Tag.Str(String("minecraft:item")))])]))
+    jobs.write_gated(pos, tag, 50u64, 2u64)
+    jobs.close()
+    var events = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 {
+            net.poll(5, mut events)
+        }
+    }
+    let stored = saved_snbt(ent_dir.copy(), pos)
+    assert(stored.contains("minecraft:item"), "Ask.Close dropped held gated entity write instead of flushing it: {stored}")
+    let wal_files = journal_files(rescue.copy(), String("entities-overworld"))
+    assert(not wal_files.is_empty(), "Ask.Close did not journal held gated entity write")
+    let r = read_journal(read(wal_files[0].1.copy())!)
+    assert(r.batches.len() == 1, "expected 1 WAL batch on Ask.Close, got {r.batches.len()}")
+    println("ok entity_close_flushes_held_gated_writes")
+}
+
+// B4: When `Journal.add` fails inside `Saver.flush`, `Saver` must NOT advance entity durability
+// gates and must resolve waiting `FlushAt` probes with `false` rather than hanging or reporting
+// success (CAL-1761).
+fn saver_failed_journal_does_not_advance_entity_gate() {
+    let base = "{WORLDS}/saver-failed-journal-gate"
+    let world = "{base}/world"
+    let players = "{world}/players/data"
+    let ent_dir = "{base}/entities"
+    let bad_rescue = "{base}/rescue-is-a-file"
+    fresh(base.copy())
+    make_dir_all(players.copy())!
+    fresh(ent_dir.copy())
+    // Blocking file at the rescue folder path forces `Journal.add` open/write to fail.
+    write(bad_rescue.copy(), [1u8, 2u8, 3u8])!
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: players.copy() }, world.copy(), net.waker()!, false)
+    saving.open_journal(JournalSetup { folder: bad_rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5q"), started_ms: 0, prefix: String("journal") })
+    var jobs = EntityJobs.new(ent_dir.copy(), Compression.Deflate, net.waker()!, false)
+    let gate = jobs.gate()
+    saving.entity_gate(gate)
+    let pos = ChunkPos { x: 4, z: 5 }
+    let tag = write_entities(pos, some([nbt_compound([("id", Tag.Str(String("minecraft:item")))])]))
+    jobs.write_gated(pos, tag, 100u64, 1u64)
+    let probe = jobs.flush_probe_at(1u64) else panic("expected entity FlushAt probe")
+    saving.snapshot(100u64, [Save.Level(nbt_compound([("Time", Tag.Long(100))]))], List<Save>(), 1u64)
+    var flusher = saving.flusher()
+    var barrier = flusher.ask()
+    let barrier_ok = barrier.wait() ?? true
+    assert(not barrier_ok, "expected Saver barrier to report false after failed Journal.add")
+    var p = probe
+    let probe_ok = p.wait() ?? true
+    assert(not probe_ok, "expected EntityJobs FlushAt(1) to resolve false when Journal.add failed")
+    // Verify durable did NOT advance: a ready flush must leave the gated chunk unwritten.
+    let ready = jobs.flush_ready_probe() else panic("expected entity FlushReady probe")
+    var r = ready
+    _ = r.wait()
+    let stored = saved_snbt(ent_dir.copy(), pos)
+    assert(stored == "none", "failed Journal.add advanced entity gate and wrote gated chunk to disk: {stored}")
+    // A subsequent FlushAt(1) after failure must also resolve false immediately instead of hanging.
+    let probe2 = jobs.flush_probe_at(1u64) else panic("expected second entity FlushAt probe")
+    var p2 = probe2
+    let probe2_ok = p2.wait() ?? true
+    assert(not probe2_ok, "expected late FlushAt(1) after failed batch to resolve false immediately")
+    saving.wait()
+    jobs.close()
+    var events = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 {
+            net.poll(5, mut events)
+        }
+    }
+    println("ok saver_failed_journal_does_not_advance_entity_gate")
+}
+
+// B5: Full hot-restart preflush -> freeze -> settle -> seal sequence with a failing region file:
+// `restart_settled` must detect the failed chunk write, abort settlement (`restart_failed`), leave
+// the rescue journal intact, restore failed pre-flush chunks (both loaded and unloaded copies),
+// and succeed on retry once the region failure clears (CAL-1761).
+fn journal_restart_freeze_settle_aborts_on_failed_write(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-restart-freeze-fail"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    let loaded_pos = ChunkPos { x: 64, z: 0 }
+    let unloaded_pos = ChunkPos { x: 70, z: 0 }
+    let blocking_region = "{folder}/dim0/region/r.2.0.mca"
+    make_dir_all(blocking_region.copy())!
+    rig.console(String("forceload add 1024 0"))
+    rig.console(String("forceload add 1120 0"))
+    rig.tick_n(30)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5r"), started_ms: 0, prefix: String("journal") }, 50)
+    wait_saves(mut rig)
+    // Baseline: two chests with diamonds in (64,0) and (70,0), both inside r.2.0.mca, journaled.
+    rig.console(String("setblock 1028 -60 4 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.console(String("setblock 1124 -60 4 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.tick_n(52)
+    wait_saves(mut rig)
+    let base_snap = "{base}/base-snap"
+    copy_dir_files(rescue.copy(), base_snap.copy())
+    fresh(restored.copy())
+    write("{restored}/level.dat", [1u8, 2u8, 3u8])!
+    var base_lines = List<Entry>()
+    match recover(base_snap.copy(), restored.copy(), String("world"), String("test"), none, mut base_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("b5 baseline refused: {why}"),
+        _ => panic("b5 baseline returned nothing"),
+    }
+    assert(saved_snbt("{restored}/dimensions/minecraft/overworld/region", loaded_pos).contains("minecraft:diamond"), "b5 baseline missing loaded chest")
+    assert(saved_snbt("{restored}/dimensions/minecraft/overworld/region", unloaded_pos).contains("minecraft:diamond"), "b5 baseline missing unloaded chest")
+    // Empty both chests into Alice's inventory, pre-flush (fails on r.2.0.mca), and unload (70,0).
+    rig.console(String("setblock 1028 -60 4 minecraft:chest\{Items:[]\}"))
+    rig.console(String("setblock 1124 -60 4 minecraft:chest\{Items:[]\}"))
+    rig.console(String("item replace entity Alice hotbar.0 with minecraft:diamond 2"))
+    var dims = rig.server.preflush_dirty_keys()
+    while not dims.is_empty() {
+        _ = rig.server.preflush_chunk_batch(mut dims, 64)
+    }
+    rig.server.preflush_finish_queuing()
+    var lit = false
+    for _ in 0..60 {
+        rig.tick()
+        if rig.server.preflush_lighting_done() {
+            lit = true
+            break
+        }
+    }
+    assert(lit, "b5 preflush lighting did not finish")
+    rig.console(String("forceload remove 1120 0"))
+    rig.tick_n(2)
+    assert(answer(mut rig, String("execute if block 1124 -60 4 minecraft:chest")).contains("not loaded"), "b5 chunk (70,0) did not unload")
+    var probes = rig.server.preflush_io_probes()
+    var good_dims = Set<usize>()
+    var failed_dims = Set<usize>()
+    while let (dim, p) = probes.pop() {
+        var r = p
+        if r.wait() ?? false {
+            if not failed_dims.contains(dim) {
+                good_dims.insert(dim)
+            }
+        } else {
+            good_dims.remove(dim)
+            failed_dims.insert(dim)
+        }
+    }
+    assert(failed_dims.contains(0usize) and not good_dims.contains(0usize), "b5 expected overworld preflush probe to fail")
+    if let b = rig.server.preflush_mark_journal_saved(good_dims) {
+        var br = b
+        _ = br.wait()
+    }
+    // Phase A: run freeze_for_restart + restart_settled while r.2.0.mca is still blocked.
+    rig.server.freeze_for_restart(rig.now)
+    var settled_a = false
+    var failed_a = false
+    var events_a = List<Event>()
+    for _ in 0..200 {
+        if rig.server.restart_settled() {
+            settled_a = true
+            break
+        }
+        if rig.server.restart_failed() {
+            failed_a = true
+            break
+        }
+        rig.net.poll(5, mut events_a)
+        for e in events_a {
+            _ = rig.server.handle(e, rig.now)
+        }
+    }
+    assert(not settled_a and failed_a, "expected restart_settled to fail and set restart_failed when r.2.0.mca write fails")
+    // Calling seal_world after restart_failed must NOT clean the rescue journal: invoke it
+    // explicitly and verify rescue journal files are still intact and recoverable.
+    rig.server.seal_world()
+    assert(not journal_files(rescue.copy(), String("journal")).is_empty(), "failed restart unexpectedly removed rescue journal")
+    copy_dir_files(rescue.copy(), crashed.copy())
+    var rec_lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut rec_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("b5 recovery after failed restart refused: {why}"),
+        _ => panic("b5 recovery after failed restart returned nothing"),
+    }
+    let rec_player = read_nbt_snbt("{restored}/players/data/{alice_id}.dat")
+    assert(rec_player.contains("minecraft:diamond"), "b5 recovery missing Alice's diamonds")
+    assert(not saved_snbt("{restored}/dimensions/minecraft/overworld/region", loaded_pos).contains("minecraft:diamond"), "b5 recovery left diamond in loaded chest")
+    assert(not saved_snbt("{restored}/dimensions/minecraft/overworld/region", unloaded_pos).contains("minecraft:diamond"), "b5 recovery left diamond in unloaded chest")
+    // Phase B: clear the region failure and retry freeze_for_restart + restart_settled + seal_world:
+    // both restored loaded chunk (64,0) and preserved unloaded chunk (65,0) must now persist to
+    // r.2.0.mca cleanly.
+    remove_dir_all(blocking_region.copy())!
+    rig.server.freeze_for_restart(rig.now)
+    var settled_b = false
+    var events_b = List<Event>()
+    for _ in 0..200 {
+        if rig.server.restart_settled() {
+            settled_b = true
+            break
+        }
+        assert(not rig.server.restart_failed(), "b5 retry freeze unexpectedly failed after clearing blocking dir")
+        rig.net.poll(5, mut events_b)
+        for e in events_b {
+            _ = rig.server.handle(e, rig.now)
+        }
+    }
+    assert(settled_b, "b5 retry restart_settled did not settle after clearing region failure")
+    rig.server.seal_world()
+    assert(journal_files(rescue.copy(), String("journal")).is_empty(), "successful seal_world should clean rescue journal")
+    let live_loaded = saved_snbt("{folder}/dim0/region", loaded_pos)
+    let live_unloaded = saved_snbt("{folder}/dim0/region", unloaded_pos)
+    assert(live_loaded.contains("minecraft:chest") and not live_loaded.contains("minecraft:diamond"), "b5 retry lost restored loaded chest write in r.2.0.mca: {live_loaded}")
+    assert(live_unloaded.contains("minecraft:chest") and not live_unloaded.contains("minecraft:diamond"), "b5 retry lost preserved unloaded chest write in r.2.0.mca: {live_unloaded}")
+    rig.server.unseal_world()
+    stop_rig(mut rig)
+    println("ok journal_restart_freeze_settle_aborts_on_failed_write")
+}
+
+// B6: An unrelated flush (`/save-all flush` on ChunkJobs or `FlushReady` on EntityJobs) must NOT
+// consume/clear an unresolved per-key write failure before a subsequent probe sees it; and once
+// the failing key is later written cleanly, the failure clears (CAL-1761).
+fn chunk_and_entity_io_failure_non_destructive_and_recovers(v: Vanilla, rsa: RsaKey) {
+    // Part 1: EntityJobs overlapping FlushReady + Flush + transient recovery.
+    let ebase = "{WORLDS}/b6-entity-latch"
+    let ent_dir = "{ebase}/entities"
+    let bad_ent_region = "{ent_dir}/r.2.0.mca"
+    fresh(ebase.copy())
+    fresh(ent_dir.copy())
+    make_dir_all(bad_ent_region.copy())!
+    let enet = Net.new()!
+    var ejobs = EntityJobs.new(ent_dir.copy(), Compression.Deflate, enet.waker()!, false)
+    let epos = ChunkPos { x: 64, z: 0 }
+    let etag = write_entities(epos, some([nbt_compound([("id", Tag.Str(String("minecraft:item")))])]))
+    ejobs.write_gated(epos, etag.copy(), 10u64, 0u64)
+    // First unrelated flush observes failure.
+    let ef1 = ejobs.flush_ready_probe() else panic("expected first entity flush_ready_probe")
+    var er1 = ef1
+    assert(not (er1.wait() ?? true), "expected first entity flush to report write failure")
+    // Second subsequent probe MUST still report failure (first flush must not have cleared it).
+    let ef2 = ejobs.flush_probe() else panic("expected second entity flush_probe")
+    var er2 = ef2
+    assert(not (er2.wait() ?? true), "unrelated FlushReady consumed EntityJobs write failure before subsequent probe")
+    // Transient recovery: remove blocking dir, rewrite key cleanly -> subsequent probe returns true.
+    remove_dir_all(bad_ent_region.copy())!
+    ejobs.write_gated(epos, etag, 20u64, 0u64)
+    let ef3 = ejobs.flush_probe() else panic("expected recovery entity flush_probe")
+    var er3 = ef3
+    assert(er3.wait() ?? false, "EntityJobs did not clear failed key after subsequent successful write")
+    ejobs.close()
+    var eevents = List<Event>()
+    while ejobs.closing() > 0 {
+        _ = ejobs.take_done()
+        if ejobs.closing() > 0 {
+            enet.poll(5, mut eevents)
+        }
+    }
+    // Part 2: ChunkJobs overlapping `/save-all flush` + preflush probe + transient recovery.
+    let base = "{WORLDS}/b6-chunk-latch"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    let blocking_region = "{folder}/dim0/region/r.2.0.mca"
+    make_dir_all(blocking_region.copy())!
+    rig.console(String("forceload add 1024 0"))
+    rig.tick_n(30)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5s"), started_ms: 0, prefix: String("journal") }, 50)
+    wait_saves(mut rig)
+    rig.console(String("setblock 1028 -60 4 minecraft:emerald_block"))
+    // Unrelated `/save-all flush` runs ChunkJobs.sync() (ignoring false return).
+    rig.console(String("save-all flush"))
+    rig.tick_n(4)
+    wait_saves(mut rig)
+    // Subsequent preflush probe MUST still see the unresolved failed write on (64,0).
+    var probes1 = rig.server.preflush_io_probes()
+    var dim0_ok1 = true
+    while let (dim, p) = probes1.pop() {
+        var r = p
+        let ans = r.wait() ?? false
+        if dim == 0usize and not ans {
+            dim0_ok1 = false
+        }
+    }
+    assert(not dim0_ok1, "unrelated /save-all flush swallowed ChunkJobs write failure before subsequent probe")
+    // Transient recovery: remove blocking dir, dirty & save (64,0) cleanly -> probe returns true.
+    remove_dir_all(blocking_region.copy())!
+    rig.console(String("setblock 1028 -60 4 minecraft:diamond_block"))
+    rig.console(String("save-all flush"))
+    rig.tick_n(4)
+    wait_saves(mut rig)
+    var probes2 = rig.server.preflush_io_probes()
+    var dim0_ok2 = true
+    while let (dim, p) = probes2.pop() {
+        var r = p
+        let ans = r.wait() ?? false
+        if dim == 0usize and not ans {
+            dim0_ok2 = false
+        }
+    }
+    assert(dim0_ok2, "ChunkJobs did not recover clean probe status after transient failure resolved")
+    stop_rig(mut rig)
+    println("ok chunk_and_entity_io_failure_non_destructive_and_recovers")
+}
+
+// Round 5 B1: When a snapshot and barrier/base are coalesced in one Saver group and the
+// intermediate journal write fails, neither ChunkGate nor EntityGate may advance on the final
+// empty flush (CAL-1761).
+fn saver_coalesced_failure_does_not_advance_chunk_or_entity_gate(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/r5-b1-coalesced-gate"
+    let folder = "{base}/world"
+    let players = "{folder}/players/data"
+    let bad_rescue = "{base}/rescue-is-a-file"
+    fresh(base.copy())
+    make_dir_all(players.copy())!
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.open_saving(PlayerFiles { folder: players.copy() }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    let target_pos = ChunkPos { x: 64, z: 0 }
+    rig.console(String("forceload add 1024 0"))
+    rig.tick_n(30)
+    // Persist clean baseline (no diamond_block, no emerald) to region first.
+    rig.console(String("save-all flush"))
+    rig.tick_n(2)
+    wait_saves(mut rig)
+    assert(not saved_snbt("{folder}/dim0/region", target_pos).contains("minecraft:diamond_block"), "baseline unexpectedly had diamond_block")
+    // Blocking file forces `Journal.add` to fail inside the coalesced Saver group.
+    write(bad_rescue.copy(), [1u8, 2u8, 3u8])!
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: bad_rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("r5b1"), started_ms: 0, prefix: String("journal") }, 5)
+    wait_saves(mut rig)
+    // Capture real crash-keeper SaverFlush, ChunkFlush, and EntityFlush handles.
+    var keep_rx = Receiver<Keep>()
+    rig.server.keep_crashes(keep_rx.sender())
+    rig.server.tell_keeper()
+    var saver_flush_opt = List<Flush>()
+    var chunk_flush_opt = List<Flush>()
+    var entity_flush_opt = List<Flush>()
+    while let msg = keep_rx.next() {
+        match msg {
+            Keep.Flusher(name, Flush.Saver(sf)) => {
+                _ = name
+                saver_flush_opt.push(Flush.Saver(sf))
+            },
+            Keep.Flusher(name, Flush.Chunks(cf)) => {
+                if name.starts_with("chunks of ") {
+                    chunk_flush_opt.push(Flush.Chunks(cf))
+                }
+            },
+            Keep.Flusher(name, Flush.Entities(ef)) => {
+                if name.starts_with("entities of ") {
+                    entity_flush_opt.push(Flush.Entities(ef))
+                }
+            },
+            _ => {},
+        }
+    }
+    assert(not saver_flush_opt.is_empty() and not chunk_flush_opt.is_empty() and not entity_flush_opt.is_empty(), "expected crash keeper SaverFlush, ChunkFlush, and EntityFlush")
+    // Hold Saver, then modify + spawn entity + unload (64,0) so both ChunkJobs (need = last_update
+    // + 1 > 0) and EntityJobs (need_seq = 1 > 0) hold gated writes.
+    rig.server.hold_saving()
+    rig.console(String("setblock 1028 -60 4 minecraft:diamond_block"))
+    rig.console(String("summon minecraft:item 1028.5 -59.5 4.5 \{Item:\{id:\"minecraft:emerald\",count:1\}\}"))
+    rig.console(String("forceload remove 1024 0"))
+    rig.tick_n(4)
+    let probe = answer(mut rig, String("execute if block 1028 -60 4 minecraft:diamond_block"))
+    assert(probe.contains("not loaded"), "target chunk did not unload: {probe}")
+    // Coalesce Ask.Snapshot + Ask.Barrier into one Saver `run_group`: Snapshot fails `Journal.add`
+    // inside `Ask.Barrier`, then `run_group` runs its trailing flush with empty entries.
+    rig.tick_n(5)
+    var sbar: Receiver<bool>? = none
+    if let Flush.Saver(sf) = saver_flush_opt.pop() {
+        var f = sf
+        sbar = some(f.ask())
+    }
+    rig.server.release_saving()
+    var bar_rx = sbar else panic("missing SaverFlush barrier")
+    assert(not (bar_rx.wait() ?? true), "expected coalesced Saver barrier to return false after failed Journal.add")
+    wait_saves(mut rig)
+    // Ready-only flushes on all ChunkJobs and EntityJobs must NOT release either gated write.
+    while let item = chunk_flush_opt.pop() {
+        if let Flush.Chunks(cf) = item {
+            var f = cf
+            var r = f.ask()
+            assert(r.wait() ?? false, "chunk FlushReady failed unexpectedly")
+        }
+    }
+    while let item = entity_flush_opt.pop() {
+        if let Flush.Entities(ef) = item {
+            var f = ef
+            var r = f.ask()
+            assert(r.wait() ?? false, "entity FlushReady failed unexpectedly")
+        }
+    }
+    let disk_chunk = saved_snbt("{folder}/dim0/region", target_pos)
+    assert(not disk_chunk.contains("minecraft:diamond_block"), "failed coalesced journal batch advanced ChunkGate and flushed gated chunk to region")
+    let ent_dir = "{folder}/dim0/entities"
+    let disk_ent = if is_dir(ent_dir.copy()) { saved_snbt(ent_dir.copy(), target_pos) } else { String("none") }
+    assert(not disk_ent.contains("minecraft:emerald"), "failed coalesced journal batch advanced EntityGate and flushed gated entities: {disk_ent}")
+    stop_rig(mut rig)
+    println("ok saver_coalesced_failure_does_not_advance_chunk_or_entity_gate")
+}
+
+// Round 5 B2: Once sequence 1 fails, neither a later unrelated successful snapshot (seq 2) on
+// Saver nor a direct `Durable(2)` on EntityGate may release seq-1 entity writes or let FlushAt(1)
+// succeed (CAL-1761).
+fn entity_gate_failed_seq_not_released_by_later_durable() {
+    let base = "{WORLDS}/r5-b2-failed-seq-latch"
+    let world = "{base}/world"
+    let players = "{world}/players/data"
+    let ent_dir = "{base}/entities"
+    let rescue_path = "{base}/rescue"
+    fresh(base.copy())
+    make_dir_all(players.copy())!
+    fresh(ent_dir.copy())
+    // Part 1: Saver seq 1 fails (rescue path is a file), then rescue path becomes writable and
+    // unrelated seq 2 succeeds.
+    write(rescue_path.copy(), [1u8, 2u8, 3u8])!
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: players.copy() }, world.copy(), net.waker()!, false)
+    saving.open_journal(JournalSetup { folder: rescue_path.copy(), level: String("world"), max_bytes: 1 << 30, id: String("r5b2"), started_ms: 0, prefix: String("journal") })
+    var jobs = EntityJobs.new(ent_dir.copy(), Compression.Deflate, net.waker()!, false)
+    let gate = jobs.gate()
+    saving.entity_gate(gate)
+    let pos = ChunkPos { x: 4, z: 5 }
+    let tag = write_entities(pos, some([nbt_compound([("id", Tag.Str(String("minecraft:item")))])]))
+    jobs.write_gated(pos, tag.copy(), 100u64, 1u64)
+    saving.snapshot(100u64, [Save.Level(nbt_compound([("Time", Tag.Long(100))]))], List<Save>(), 1u64)
+    var sf1 = saving.flusher()
+    var sb1 = sf1.ask()
+    assert(not (sb1.wait() ?? true), "expected seq 1 Saver barrier to report false")
+    // Clear the file obstacle so a subsequent journal open/write could succeed, then submit seq 2.
+    remove_file(rescue_path.copy())!
+    make_dir_all(rescue_path.copy())!
+    saving.snapshot(200u64, [Save.Level(nbt_compound([("Time", Tag.Long(200))]))], List<Save>(), 2u64)
+    var sf2 = saving.flusher()
+    var sb2 = sf2.ask()
+    assert(not (sb2.wait() ?? true), "expected seq 2 Saver barrier after seq 1 failure to report false")
+    let ready1 = jobs.flush_ready_probe() else panic("expected entity FlushReady after seq 2")
+    var r1 = ready1
+    assert(r1.wait() ?? false, "entity FlushReady failed unexpectedly")
+    assert(saved_snbt(ent_dir.copy(), pos) == "none", "later seq 2 snapshot released seq-1 entity write after seq 1 failed")
+    let p1_opt = jobs.flush_probe_at(1u64) else panic("expected FlushAt(1) probe")
+    var p1 = p1_opt
+    assert(not (p1.wait() ?? true), "FlushAt(1) unexpectedly succeeded after later seq 2 snapshot")
+    saving.wait()
+    jobs.close()
+    var events1 = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 {
+            net.poll(5, mut events1)
+        }
+    }
+    // Part 2: Direct EntityIoThread latch check: `Failed(1)` followed by `Durable(2)` must NOT
+    // advance `durable` past 0, release seq-1 writes, or let `FlushAt(1)` / `FlushAt(2)` succeed.
+    let ent_dir2 = "{base}/entities-direct"
+    fresh(ent_dir2.copy())
+    var jobs2 = EntityJobs.new(ent_dir2.copy(), Compression.Deflate, net.waker()!, false)
+    var direct_gate = jobs2.gate()
+    jobs2.write_gated(pos, tag, 100u64, 1u64)
+    direct_gate.failed(1u64)
+    direct_gate.durable(2u64)
+    let ready2 = jobs2.flush_ready_probe() else panic("expected direct FlushReady")
+    var r2 = ready2
+    assert(r2.wait() ?? false, "direct FlushReady failed unexpectedly")
+    assert(saved_snbt(ent_dir2.copy(), pos) == "none", "direct Durable(2) after Failed(1) released seq-1 entity write")
+    let dp1_opt = jobs2.flush_probe_at(1u64) else panic("expected direct FlushAt(1)")
+    var dp1 = dp1_opt
+    assert(not (dp1.wait() ?? true), "direct FlushAt(1) succeeded after Durable(2) following Failed(1)")
+    let dp2_opt = jobs2.flush_probe_at(2u64) else panic("expected direct FlushAt(2)")
+    var dp2 = dp2_opt
+    assert(not (dp2.wait() ?? true), "direct FlushAt(2) succeeded after Failed(1)")
+    jobs2.close()
+    var events2 = List<Event>()
+    while jobs2.closing() > 0 {
+        _ = jobs2.take_done()
+        if jobs2.closing() > 0 {
+            net.poll(5, mut events2)
+        }
+    }
+    println("ok entity_gate_failed_seq_not_released_by_later_durable")
+}
+
+// Round 5 B3: `restart_by_transfer` (reachable target branch) must drain and barrier Saver before
+// closing entity IO so delayed saver durability cannot cause `Ask.Close` to skip gated entity
+// writes and lose them once the rescue journal is cleaned (CAL-1761).
+fn journal_restart_by_transfer_flushes_gated_entities_before_close(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/r5-b3-transfer-entities"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    let elsewhere = Net.new()!
+    let target_port = elsewhere.listen("127.0.0.1", 0)!
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.set_restart_transfer_address("127.0.0.1:{target_port}")
+    server.set_restart_secret_path("{base}/calcite-restart.secret")
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    let ent_pos = ChunkPos { x: 64, z: 0 }
+    rig.console(String("forceload add 1024 0"))
+    rig.tick_n(30)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("r5b3"), started_ms: 0, prefix: String("journal") }, 50)
+    wait_saves(mut rig)
+    // Spawn a dropped emerald entity in (64,0) and hold Saver so the snapshot queued inside
+    // `restart_by_transfer` stays pending until a real `wait_saves()` barrier releases it.
+    rig.console(String("summon minecraft:item 1028.5 -59.5 4.5 \{Item:\{id:\"minecraft:emerald\",count:1\}\}"))
+    rig.tick_n(2)
+    rig.server.hold_saving()
+    rig.server.restart_by_transfer(String("r5-b3"))
+    var waits = 0
+    var events = List<Event>()
+    while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and waits < 2000 {
+        rig.net.poll(5, mut events)
+        for e in events {
+            _ = rig.server.handle(e, rig.now)
+        }
+        rig.server.tick(rig.now)
+        rig.now += 50
+        waits += 1
+    }
+    _ = elsewhere.stop_listening(target_port)
+    let saved = saved_snbt("{folder}/dim0/entities", ent_pos)
+    assert(saved.contains("minecraft:emerald"), "restart_by_transfer closed entity IO before Saver durability and lost gated emerald entity: {saved}")
+    println("ok journal_restart_by_transfer_flushes_gated_entities_before_close")
+}
+
+// Round 5 B5: Crash-keeper `ChunkFlush.ask()` must respect `ChunkGate` (Ask.FlushReady) during
+// partial staging so a panic flush cannot write an uncommitted chest chunk to region while the
+// rescue journal still holds the player's pre-transfer inventory (CAL-1761).
+fn journal_crash_keeper_chunk_flush_respects_chunk_gate(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/r5-b5-chunk-flush-gate"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    fresh(crashed.copy())
+    fresh(restored.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    let chest_pos = ChunkPos { x: 30, z: 30 }
+    // Force-load 50 staging chunks (10..20 x 10..15) plus chest chunk (30,30).
+    rig.console(String("forceload add 160 160 319 239"))
+    rig.console(String("forceload add 480 480"))
+    rig.tick_n(30)
+    // Baseline: Alice holds 1 diamond, chest at (484,-60,484) is empty; flush to region AND journal.
+    rig.console(String("clear Alice"))
+    rig.console(String("give Alice minecraft:diamond 1"))
+    rig.console(String("setblock 484 -60 484 minecraft:chest"))
+    rig.console(String("save-all flush"))
+    rig.tick_n(2)
+    wait_saves(mut rig)
+    let baseline_chest = saved_snbt("{folder}/dim0/region", chest_pos)
+    assert(baseline_chest.contains("minecraft:chest") and not baseline_chest.contains("minecraft:diamond"), "expected empty baseline chest on disk: {baseline_chest}")
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    copy("{folder}/level.dat", "{restored}/level.dat")!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("r5b5"), started_ms: 0, prefix: String("journal") }, 5)
+    rig.tick_n(5)
+    wait_saves(mut rig)
+    // Start a multi-tick budgeted staging cycle by dirtying 50 chunks.
+    for cx in 10..20 {
+        for cz in 10..15 {
+            rig.console("setblock {cx * 16 + 4} -60 {cz * 16 + 4} minecraft:stone")
+        }
+    }
+    var staging_active = false
+    for _ in 0..10 {
+        rig.tick()
+        if rig.server.journal_staged_chunks() > 0usize {
+            staging_active = true
+            break
+        }
+    }
+    assert(staging_active, "expected active chunk staging backlog")
+    // Move Alice's diamond into the chest and unload (30,30) while staging is still in progress so
+    // the updated chest chunk sits gated inside ChunkJobs (need = last_update + 1 > durable).
+    rig.console(String("clear Alice minecraft:diamond 1"))
+    rig.console(String("data merge block 484 -60 484 \{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.console(String("forceload remove 480 480"))
+    rig.tick_n(2)
+    let unload_probe = answer(mut rig, String("execute if block 484 -60 484 minecraft:chest"))
+    assert(unload_probe.contains("not loaded"), "chest chunk did not unload during staging: {unload_probe}")
+    assert(rig.server.journal_staged_chunks() > 0usize, "chunk staging committed before crash-keeper chunk flush")
+    // Invoke the real crash-keeper `ChunkFlush.ask()` path during partial staging.
+    var keep_rx = Receiver<Keep>()
+    rig.server.keep_crashes(keep_rx.sender())
+    rig.server.tell_keeper()
+    var asked_chunk_flush = false
+    while let msg = keep_rx.next() {
+        match msg {
+            Keep.Flusher(name, Flush.Chunks(cf)) => {
+                if name.starts_with("chunks of ") {
+                    var flusher = cf
+                    var r = flusher.ask()
+                    assert(r.wait() ?? false, "crash-keeper chunk FlushReady failed unexpectedly")
+                    asked_chunk_flush = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert(asked_chunk_flush, "expected crash keeper to receive overworld ChunkFlush")
+    // Copy LIVE region files + LIVE rescue journal into `restored` (as after a panic) and recover.
+    copy_dir_files("{folder}/dim0/region", "{restored}/dimensions/minecraft/overworld/region")
+    copy_dir_files(rescue.copy(), crashed.copy())
+    var rec_lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut rec_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("r5-b5 crash recovery refused: {why}"),
+        _ => panic("r5-b5 crash recovery returned nothing"),
+    }
+    let rec_player = read_nbt_snbt("{restored}/players/data/{alice_id}.dat")
+    let rec_chest = saved_snbt("{restored}/dimensions/minecraft/overworld/region", chest_pos)
+    assert(rec_player.contains("minecraft:diamond"), "r5-b5 recovery missing Alice's baseline diamond")
+    assert(not rec_chest.contains("minecraft:diamond"), "crash-keeper ChunkFlush bypassed ChunkGate and duplicated diamond into chest region: {rec_chest}")
+    stop_rig(mut rig)
+    println("ok journal_crash_keeper_chunk_flush_respects_chunk_gate")
+}
+
+// Round 6 B1: Both pre-flush (`preflush_io_probes`) and autosave (`journal_snapshot_with`
+// `journal_probe_due`) chunk probes must respect `ChunkGate` so uncommitted chest chunks are never
+// flushed to region files ahead of an atomic rescue-journal batch (CAL-1761).
+fn journal_preflush_and_autosave_probes_respect_chunk_gate(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/r6-b1-probes-chunk-gate"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    fresh(crashed.copy())
+    fresh(restored.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    let chest_a = ChunkPos { x: 30, z: 30 }
+    let chest_b = ChunkPos { x: 40, z: 30 }
+    rig.console(String("forceload add 480 480"))
+    rig.console(String("forceload add 640 480"))
+    rig.tick_n(30)
+    // Baseline: Alice holds 1 diamond and 1 emerald; both chests are empty on disk and in journal.
+    rig.console(String("clear Alice"))
+    rig.console(String("give Alice minecraft:diamond 1"))
+    rig.console(String("give Alice minecraft:emerald 1"))
+    rig.console(String("setblock 484 -60 484 minecraft:chest"))
+    rig.console(String("setblock 644 -60 484 minecraft:chest"))
+    rig.console(String("save-all flush"))
+    rig.tick_n(2)
+    wait_saves(mut rig)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    copy("{folder}/level.dat", "{restored}/level.dat")!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("r6b1"), started_ms: 0, prefix: String("journal") }, 50)
+    rig.tick_n(50)
+    wait_saves(mut rig)
+    // Part A: Transfer Alice's diamond into chest A and run pre-flush BEFORE any journal batch
+    // covers the transfer. `preflush_io_probes()` must NOT write gated chest A to region and must
+    // report dim 0 as not ready.
+    rig.console(String("clear Alice minecraft:diamond 1"))
+    rig.console(String("data merge block 484 -60 484 \{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    var dims = rig.server.preflush_dirty_keys()
+    while not dims.is_empty() {
+        _ = rig.server.preflush_chunk_batch(mut dims, 64)
+    }
+    rig.server.preflush_finish_queuing()
+    var lit = false
+    for _ in 0..20 {
+        rig.tick()
+        if rig.server.preflush_lighting_done() {
+            lit = true
+            break
+        }
+    }
+    assert(lit, "r6-b1 preflush lighting did not finish")
+    var probes = rig.server.preflush_io_probes()
+    var dim0_ok = true
+    while let (dim, p) = probes.pop() {
+        var r = p
+        if dim == 0usize and not (r.wait() ?? false) {
+            dim0_ok = false
+        }
+    }
+    assert(not dim0_ok, "preflush_io_probes succeeded despite uncommitted gated chest chunk")
+    copy_dir_files("{folder}/dim0/region", "{restored}/dimensions/minecraft/overworld/region")
+    copy_dir_files(rescue.copy(), crashed.copy())
+    var rec_lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut rec_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("r6-b1 recovery refused: {why}"),
+        _ => panic("r6-b1 recovery returned nothing"),
+    }
+    let rec_player = read_nbt_snbt("{restored}/players/data/{alice_id}.dat")
+    let rec_chest_a = saved_snbt("{restored}/dimensions/minecraft/overworld/region", chest_a)
+    assert(rec_player.contains("minecraft:diamond"), "r6-b1 recovery missing Alice's baseline diamond")
+    assert(not rec_chest_a.contains("minecraft:diamond"), "preflush_io_probes bypassed ChunkGate and duplicated diamond into chest A: {rec_chest_a}")
+    // Commit Part A cleanly, then run Part B: trigger `journal_probe_due` via `save-all`, hold
+    // Saver, move Alice's emerald into chest B, unload chest B so its save sits gated in
+    // ChunkJobs, and trigger the next journal batch while Saver is STILL held. The autosave chunk
+    // probe must wait for `ChunkGate` durability instead of flushing chest B ahead of Saver.
+    rig.tick_n(50)
+    wait_saves(mut rig)
+    rig.console(String("save-all"))
+    rig.tick_n(2)
+    wait_saves(mut rig)
+    rig.server.hold_saving()
+    rig.console(String("clear Alice minecraft:emerald 1"))
+    rig.console(String("data merge block 644 -60 484 \{Items:[\{Slot:0b,id:\"minecraft:emerald\",count:1\}]\}"))
+    rig.console(String("forceload remove 640 480"))
+    rig.tick_n(2)
+    assert(answer(mut rig, String("execute if block 644 -60 484 minecraft:chest")).contains("not loaded"), "r6-b1 chest B did not unload")
+    rig.tick_n(50)
+    // Fence ChunkIoThread with crash-keeper `FlushReady` so any queued `Ask.Flush` (if B1 were
+    // reverted) has already executed before we inspect the region file.
+    var keep_rx = Receiver<Keep>()
+    rig.server.keep_crashes(keep_rx.sender())
+    rig.server.tell_keeper()
+    var fenced = false
+    while let msg = keep_rx.next() {
+        match msg {
+            Keep.Flusher(name, Flush.Chunks(cf)) => {
+                if name.starts_with("chunks of ") {
+                    var flusher = cf
+                    var r = flusher.ask()
+                    assert(r.wait() ?? false, "r6-b1 fence FlushReady failed")
+                    fenced = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert(fenced, "r6-b1 expected ChunkFlush fence")
+    let live_chest_b = saved_snbt("{folder}/dim0/region", chest_b)
+    assert(not live_chest_b.contains("minecraft:emerald"), "autosave chunk_flush_probe bypassed ChunkGate while Saver was held: {live_chest_b}")
+    rig.server.release_saving()
+    wait_saves(mut rig)
+    stop_rig(mut rig)
+    println("ok journal_preflush_and_autosave_probes_respect_chunk_gate")
+}
+
+// Round 6 B2: When snapshots 1 and 2 coalesce into one Saver group and `Journal.add` fails, Saver
+// must notify `EntityGate.failed(1)` (earliest nonzero seq) so both an already-waiting and a
+// subsequent `FlushAt(1)` resolve `false` instead of stranding (CAL-1761).
+fn saver_coalesced_two_snapshots_failure_unblocks_earlier_flush_at() {
+    let base = "{WORLDS}/r6-b2-coalesced-two-snapshots"
+    let world = "{base}/world"
+    let players = "{world}/players/data"
+    let ent_dir = "{base}/entities"
+    let bad_rescue = "{base}/rescue-is-file"
+    fresh(base.copy())
+    make_dir_all(players.copy())!
+    fresh(ent_dir.copy())
+    write(bad_rescue.copy(), [1u8, 2u8, 3u8])!
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: players.copy() }, world.copy(), net.waker()!, true)
+    saving.open_journal(JournalSetup { folder: bad_rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("r6b2"), started_ms: 0, prefix: String("journal") })
+    var jobs = EntityJobs.new(ent_dir.copy(), Compression.Deflate, net.waker()!, false)
+    let gate = jobs.gate()
+    saving.entity_gate(gate)
+    let pos = ChunkPos { x: 8, z: 9 }
+    let tag = write_entities(pos, some([nbt_compound([("id", Tag.Str(String("minecraft:item")))])]))
+    jobs.write_gated(pos, tag, 100u64, 1u64)
+    let pre_opt = jobs.flush_probe_at(1u64) else panic("r6-b2 expected pre FlushAt(1)")
+    var pre_p1 = pre_opt
+    // Coalesce snapshot seq 1 and snapshot seq 2 in a single Saver group.
+    saving.hold()
+    saving.snapshot(100u64, [Save.Level(nbt_compound([("Time", Tag.Long(100))]))], List<Save>(), 1u64)
+    saving.snapshot(105u64, [Save.Level(nbt_compound([("Time", Tag.Long(105))]))], List<Save>(), 2u64)
+    saving.release()
+    var sf = saving.flusher()
+    var sb = sf.ask()
+    assert(not (sb.wait() ?? true), "r6-b2 expected coalesced failure barrier to return false")
+    // Fence EntityIoThread in FIFO order so Ask.Failed has definitely been processed before
+    // checking `pre_p1.next()` (zero hang if B2 were reverted).
+    let f1_opt = jobs.flush_ready_probe() else panic("r6-b2 expected fence 1")
+    var f1 = f1_opt
+    assert(f1.wait() ?? false, "r6-b2 fence 1 failed")
+    assert(pre_p1.next() == some(false), "coalesced failed snapshots 1+2 stranded already-waiting FlushAt(1)")
+    let post_opt = jobs.flush_probe_at(1u64) else panic("r6-b2 expected post FlushAt(1)")
+    var post_p1 = post_opt
+    let f2_opt = jobs.flush_ready_probe() else panic("r6-b2 expected fence 2")
+    var f2 = f2_opt
+    assert(f2.wait() ?? false, "r6-b2 fence 2 failed")
+    assert(post_p1.next() == some(false), "coalesced failed snapshots 1+2 stranded subsequent FlushAt(1)")
+    assert(saved_snbt(ent_dir.copy(), pos) == "none", "r6-b2 failed coalesced snapshots wrote gated entity")
+    saving.wait()
+    jobs.close()
+    var events = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 {
+            net.poll(5, mut events)
+        }
+    }
+    println("ok saver_coalesced_two_snapshots_failure_unblocks_earlier_flush_at")
+}
+
+// Round 6 B3: A transient rescue-journal failure must not discard an unloaded entity snapshot at
+// submission; once journal availability returns, the next atomic checkpoint / shutdown must retry
+// the retained unloaded snapshot so recovery still restores the dropped item (CAL-1761).
+fn journal_transient_failure_retains_unloaded_entity_on_shutdown(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/r6-b3-transient-unloaded-entity"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    fresh(crashed.copy())
+    fresh(restored.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    let ent_pos = ChunkPos { x: 64, z: 0 }
+    rig.console(String("forceload add 1024 0"))
+    rig.tick_n(30)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    copy("{folder}/level.dat", "{restored}/level.dat")!
+    // Replace rescue directory with a regular file so the first journal batch (which carries the
+    // unloaded diamond snapshot) deterministically fails `Journal.add` on both Linux and Windows.
+    remove_dir_all(rescue.copy())!
+    write(rescue.copy(), [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("r6b3"), started_ms: 0, prefix: String("journal") }, 5)
+    wait_saves(mut rig)
+    // Spawn a dropped diamond in (64,0) and unload it before the failing journal batch runs.
+    rig.console(String("summon minecraft:item 1028.5 -59.5 4.5 \{Item:\{id:\"minecraft:diamond\",count:1\}\}"))
+    rig.tick()
+    rig.console(String("forceload remove 1024 0"))
+    rig.tick_n(2)
+    assert(answer(mut rig, String("execute if block 1028 -60 4 minecraft:bedrock")).contains("not loaded"), "r6-b3 chunk (64,0) did not unload")
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    // Restore journal directory availability, then shut down cleanly.
+    remove_file(rescue.copy())!
+    make_dir_all(rescue.copy())!
+    stop_rig(mut rig)
+    // Because an earlier batch failed, the rescue journal must be preserved and contain the
+    // retried unloaded diamond entity; recover onto live world files and verify diamond exists.
+    assert(not journal_files(rescue.copy(), String("journal")).is_empty(), "r6-b3 expected rescue journal preserved after transient failure")
+    if is_dir("{folder}/dim0/entities") {
+        copy_dir_files("{folder}/dim0/entities", "{restored}/dimensions/minecraft/overworld/entities")
+    }
+    copy_dir_files(rescue.copy(), crashed.copy())
+    var rec_lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut rec_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("r6-b3 recovery refused: {why}"),
+        _ => panic("r6-b3 recovery returned nothing"),
+    }
+    let rec_ent = saved_snbt("{restored}/dimensions/minecraft/overworld/entities", ent_pos)
+    assert(rec_ent.contains("minecraft:diamond"), "transient journal failure permanently lost unloaded diamond entity on shutdown: {rec_ent}")
+    println("ok journal_transient_failure_retains_unloaded_entity_on_shutdown")
+}
+
+// Round 6 B4: Saver must inspect `write_all` errors on journaled live files BEFORE advancing
+// ChunkGate/EntityGate, and `Ask.Prune` must respect `self.failed` so it never drops the rescue
+// journal's only durable copy of a failed player file (CAL-1761).
+fn saver_live_write_failure_blocks_gates_and_suppresses_prune() {
+    let base = "{WORLDS}/r6-b4-live-write-fail-prune"
+    let world = "{base}/world"
+    let bad_players = "{world}/players/data"
+    let ent_dir = "{base}/entities"
+    let rescue = "{base}/rescue"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    make_dir_all("{world}/players")!
+    // Regular file at `players/data` guarantees `PlayerFiles.save` fails inside `write_all` while
+    // `Journal.add` succeeds and records `players/data/<uuid>.dat` in the rescue journal.
+    write(bad_players.copy(), [1u8, 2u8, 3u8])!
+    fresh(ent_dir.copy())
+    fresh(rescue.copy())
+    fresh(restored.copy())
+    write("{world}/level.dat", [1u8, 2u8, 3u8])!
+    copy("{world}/level.dat", "{restored}/level.dat")!
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: bad_players.copy() }, world.copy(), net.waker()!, false)
+    saving.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("r6b4"), started_ms: 0, prefix: String("journal") })
+    var jobs = EntityJobs.new(ent_dir.copy(), Compression.Deflate, net.waker()!, false)
+    let gate = jobs.gate()
+    saving.entity_gate(gate)
+    let pos = ChunkPos { x: 3, z: 7 }
+    let tag = write_entities(pos, some([nbt_compound([("id", Tag.Str(String("minecraft:item")))])]))
+    jobs.write_gated(pos, tag, 100u64, 1u64)
+    let alice_uuid = Uuid.name_based("OfflinePlayer:Alice".to_bytes())
+    let alice_id = alice_uuid.to_string()
+    let level_tag = nbt_compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(100))])
+    let player_tag = nbt_compound([("UUID", Tag.IntArray(alice_uuid.ints())), ("DataVersion", Tag.Int(DATA_VERSION)), ("XpLevel", Tag.Int(42))])
+    saving.snapshot(100u64, [Save.Level(level_tag)], [Save.Player(alice_uuid, String("Alice"), player_tag)], 1u64)
+    var sf1 = saving.flusher()
+    var sb1 = sf1.ask()
+    assert(not (sb1.wait() ?? true), "r6-b4 expected Saver barrier to fail on live player write error")
+    // Gate must NOT have advanced despite Journal.add succeeding.
+    let f_opt = jobs.flush_ready_probe() else panic("r6-b4 expected FlushReady")
+    var f = f_opt
+    assert(f.wait() ?? false, "r6-b4 FlushReady failed")
+    assert(saved_snbt(ent_dir.copy(), pos) == "none", "Saver advanced EntityGate before checking write_all errors")
+    let p1_opt = jobs.flush_probe_at(1u64) else panic("r6-b4 expected FlushAt(1)")
+    var p1 = p1_opt
+    assert(not (p1.wait() ?? true), "r6-b4 FlushAt(1) succeeded after live write failure")
+    // `Ask.Prune` must NOT rotate with Keep.Spatial while `self.failed` is latched.
+    let pr_opt = saving.prune(100u64) else panic("r6-b4 expected prune reply")
+    var pr = pr_opt
+    assert(pr.wait() == some(false), "r6-b4 Ask.Prune replied true while Saver.failed was latched")
+    saving.wait()
+    jobs.close()
+    var events = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 {
+            net.poll(5, mut events)
+        }
+    }
+    var rec_lines = List<Entry>()
+    match recover(rescue.copy(), restored.copy(), String("world"), String("test"), none, mut rec_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("r6-b4 recovery refused: {why}"),
+        _ => panic("r6-b4 recovery returned nothing"),
+    }
+    let rec_player_path = "{restored}/players/data/{alice_id}.dat"
+    assert(is_file(rec_player_path.copy()), "Ask.Prune discarded journaled player file while Saver.failed was latched")
+    assert(read_nbt_snbt(rec_player_path).contains("42"), "r6-b4 recovered player data missing XpLevel 42")
+    println("ok saver_live_write_failure_blocks_gates_and_suppresses_prune")
+}
+
+// Round 6 B5: Ordinary entity `Ask.Flush`, `Ask.Seal`, and sealed `Ask.FlushAt` must respect
+// `EntityGate` / `gate_failed_from` and propagate failure instead of writing gated entries or
+// replying unconditional `true` (CAL-1761).
+fn entity_flush_and_seal_respect_gate_failure_semantics() {
+    let base = "{WORLDS}/r6-b5-entity-flush-seal"
+    let ent_dir = "{base}/entities"
+    fresh(base.copy())
+    fresh(ent_dir.copy())
+    let net = Net.new()!
+    var jobs = EntityJobs.new(ent_dir.copy(), Compression.Deflate, net.waker()!, false)
+    var gate = jobs.gate()
+    let pos = ChunkPos { x: 11, z: 12 }
+    let tag = write_entities(pos, some([nbt_compound([("id", Tag.Str(String("minecraft:item")))])]))
+    jobs.write_gated(pos, tag, 100u64, 1u64)
+    gate.failed(1u64)
+    // Ordinary `Ask.Flush` must NOT bypass EntityGate / gate_failed_from and must reply `false`.
+    let fl_opt = jobs.flush_probe() else panic("r6-b5 expected Flush probe")
+    var fl = fl_opt
+    assert(not (fl.wait() ?? true), "ordinary entity Ask.Flush returned true despite failed gate and blocked write")
+    assert(saved_snbt(ent_dir.copy(), pos) == "none", "ordinary entity Ask.Flush bypassed EntityGate and wrote gated entity")
+    // `Ask.Seal` must report failure when gate failed / blocked writes remain.
+    assert(jobs.seal() != none, "entity Ask.Seal reported success despite failed gate and remaining blocked write")
+    assert(saved_snbt(ent_dir.copy(), pos) == "none", "entity Ask.Seal bypassed EntityGate and wrote gated entity")
+    // Sealed `FlushAt`, `Flush`, and `Seal` must preserve failure semantics.
+    let sfa_opt = jobs.flush_probe_at(1u64) else panic("r6-b5 expected sealed FlushAt(1)")
+    var sfa = sfa_opt
+    assert(not (sfa.wait() ?? true), "sealed entity FlushAt(1) returned unconditional true after gate failure")
+    let sf_opt = jobs.flush_probe() else panic("r6-b5 expected sealed Flush")
+    var sf = sf_opt
+    assert(not (sf.wait() ?? true), "sealed entity Flush returned unconditional true after gate failure")
+    assert(jobs.seal() != none, "repeated sealed entity Seal returned success after gate failure")
+    jobs.unseal()
+    jobs.close()
+    var events = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 {
+            net.poll(5, mut events)
+        }
+    }
+    println("ok entity_flush_and_seal_respect_gate_failure_semantics")
+}
+
+// Registering `EntityGate`s on `Saving` must increment `issued` so `wait_player` does not observe
+// `completed >= issued` early and return before a subsequent disconnect `Ask.Snapshot` player
+// write actually finishes on disk.
+fn entity_gate_preserves_wait_player_sequence() {
+    let base = "{WORLDS}/entity-gate-wait-player"
+    let world = "{base}/world"
+    let players = "{world}/players/data"
+    let rescue = "{base}/rescue"
+    let ent_dir = "{world}/entities"
+    fresh(base.copy())
+    make_dir_all(players.copy())!
+    make_dir_all(rescue.copy())!
+    make_dir_all(ent_dir.copy())!
+    write("{world}/level.dat", [1u8, 2u8, 3u8])!
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: players.copy() }, world.copy(), net.waker()!, false)
+    saving.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 20, id: String("egwp"), started_ms: 1, prefix: String("journal") })
+    var ejobs = EntityJobs.new(ent_dir.copy(), Compression.Deflate, net.waker()!, false)
+    for _ in 0..3 {
+        saving.entity_gate(ejobs.gate())
+    }
+    saving.wait()
+    _ = saving.take_done()
+    let id = Uuid.name_based("OfflinePlayer:Dan".to_bytes())
+    let dat = "{players}/{id.to_string()}.dat"
+    saving.hold()
+    saving.snapshot(10u64, [], [Save.Player(id, String("Dan"), nbt_compound([("x", Tag.Int(1))]))], 1u64)
+    assert(saving.has_pending_player_save(id), "EntityGate replies shifted completed past issued so has_pending_player_save returned false")
+    saving.wait_player(id)
+    assert(is_file(dat.copy()), "wait_player returned before disconnect snapshot wrote Dan.dat")
+    _ = saving.take_done()
+    ejobs.close()
+    var events = List<Event>()
+    while ejobs.closing() > 0 {
+        _ = ejobs.take_done()
+        if ejobs.closing() > 0 {
+            net.poll(5, mut events)
+        }
+    }
+    println("ok entity_gate_preserves_wait_player_sequence")
+}
+
+// Reopening a journal with a non-default prefix (as cal_1766's "saver" prefix does) must discover
+// existing `<prefix>-<n>.bin` files and increment to `<n+1>` instead of colliding on `<prefix>-1.bin`,
+// which fails `rename_synced` on Windows and latches `Saver.failed`.
+fn custom_prefix_journal_files_increment_without_collision() {
+    let base = "{WORLDS}/journal-custom-prefix"
+    if is_dir(base.copy()) {
+        remove_dir_all(base.copy())!
+    }
+    let world = "{base}/world"
+    let players = "{world}/players/data"
+    let rescue = "{base}/rescue"
+    make_dir_all(players.copy())!
+    make_dir_all(rescue.copy())!
+    let net = Net.new()!
+    {
+        var saving = Saving.start(PlayerFiles { folder: players.copy() }, world.copy(), net.waker()!, true)
+        saving.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 20, id: String("p1"), started_ms: 1, prefix: String("saver") })
+        saving.wait()
+        let lines = saving.take_done()
+        assert(lines.len() == 1 and lines[0].is_empty(), "first custom-prefix open_journal logged error: {lines}")
+        var flusher = saving.flusher()
+        var b1 = flusher.ask()
+        assert(b1.wait() == some(true), "first custom-prefix barrier failed")
+    }
+    {
+        var saving = Saving.start(PlayerFiles { folder: players.copy() }, world.copy(), net.waker()!, true)
+        saving.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 20, id: String("p2"), started_ms: 2, prefix: String("saver") })
+        saving.wait()
+        let lines = saving.take_done()
+        assert(lines.len() == 1 and lines[0].is_empty(), "second custom-prefix open_journal logged error: {lines}")
+        var flusher = saving.flusher()
+        var b2 = flusher.ask()
+        assert(b2.wait() == some(true), "second custom-prefix barrier failed")
+    }
+    let files = journal_files(rescue.copy(), String("saver"))
+    assert(files.len() == 2 and files[0].0 == 1u64 and files[1].0 == 2u64, "expected saver-1.bin and saver-2.bin, got {files}")
+    remove_dir_all(base.copy())!
+    println("ok custom_prefix_journal_files_increment_without_collision")
+}
+
 pub fn main() {
     shares_cover_and_spread()
+    progress_shares_cover_and_spread()
+    progress_due_catches_overdue_shares()
+    assert(journal_share_due(4u64, 4u64, 6u64, 40u64) and journal_share_due(5u64, 4u64, 6u64, 40u64) and not journal_share_due(6u64, 4u64, 6u64, 40u64), "journal_share_due slot range")
+    dim_cursor_under_periodic_backpressure()
+    entity_close_flushes_held_gated_writes()
+    saver_failed_journal_does_not_advance_entity_gate()
+    entity_gate_failed_seq_not_released_by_later_durable()
+    saver_coalesced_two_snapshots_failure_unblocks_earlier_flush_at()
+    saver_live_write_failure_blocks_gates_and_suppresses_prune()
+    entity_flush_and_seal_respect_gate_failure_semantics()
+    entity_gate_preserves_wait_player_sequence()
+    custom_prefix_journal_files_increment_without_collision()
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
+    saver_coalesced_failure_does_not_advance_chunk_or_entity_gate(v, rsa)
     journal_spreads_and_restores(v, rsa)
+    journal_progress_staggered_within_window(v, rsa)
+    journal_atomic_chunk_and_player_transfer(v, rsa)
+    journal_unloaded_dirty_chunk_atomic(v, rsa)
+    journal_entity_unload_gated_during_staging(v, rsa)
+    journal_crash_keeper_chunk_flush_respects_chunk_gate(v, rsa)
+    journal_preflush_and_autosave_probes_respect_chunk_gate(v, rsa)
+    journal_transient_failure_retains_unloaded_entity_on_shutdown(v, rsa)
+    journal_empty_entity_unload_tombstones_spawned_item(v, rsa)
+    journal_preflush_failure_retains_unloaded_snapshot(v, rsa)
+    journal_restart_freeze_settle_aborts_on_failed_write(v, rsa)
+    journal_restart_by_transfer_flushes_gated_entities_before_close(v, rsa)
+    chunk_and_entity_io_failure_non_destructive_and_recovers(v, rsa)
+    journal_disconnect_drains_backlog(v, rsa)
+    journal_progress_stable_across_respawns(v, rsa)
+    journal_progress_no_drift_under_multistep_staging(v, rsa)
+    journal_tick_freeze_cap_and_progress(v, rsa)
+    journal_entity_sweep_no_drift_under_multistep_staging(v, rsa)
+    journal_three_dims_backpressure(v, rsa)
     println("ok")
 }
