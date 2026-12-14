@@ -316,7 +316,7 @@ import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
 import world.environment.{Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
-import world.natural.{spawn_creaking, MobMaker, SpawnPlace, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in}
+import world.natural.{spawn_creaking, MobMaker, MobSettings, SpawnPlace, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in}
 import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
@@ -4414,6 +4414,9 @@ pub struct Network {
     // tick (CAL-156).
     spawn_state: SpawnState? = none
     making: MobMaking? = none
+    force_unhoisted_spawning: bool = false
+    record_spawn_state_for_test: bool = false
+    saved_spawn_state_for_test: SpawnState? = none
     // Whether the levels' randoms are taped, `tape_levels`, those made after it too.
     taping_levels: bool = false
     // The vaults whose shared data a key changed, by their level and place, sent with their next
@@ -15454,15 +15457,16 @@ impl Network {
         let p_sp_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
         let can_thunder = self.world.dims[d].weathered and self.world.dims[d].weather.raining() and self.world.dims[d].weather.thundering()
         if let p = place {
-            if self.spawn_state != none and self.making != none and self.world.natural != none {
+            if not self.force_unhoisted_spawning and self.spawn_state != none and self.making != none and self.world.natural != none {
                 var state = self.spawn_state.take()!
                 var maker = self.making.take()!
-                let natural = self.world.natural.take()!
+                var natural = self.world.natural.take()!
                 _ = self.mob_facts_ready()
                 maker.ids = self.lend_ids()
                 maker.seeds = self.lend_seeds()
                 maker.lf = self.living_facts.take()
                 maker.facts = self.mob_facts.take()
+                maker.entities = some(self.take_entities(d))
                 var random = self.levels[d].lend_random()
                 for pos in chunks {
                     let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
@@ -15470,16 +15474,22 @@ impl Network {
                     if can_thunder and self.levels[d].entity_ticking(pos) {
                         if random.next_int_below(100000) == 0 {
                             self.levels[d].give_back_random(random)
+                            self.world.natural = some(natural)
+                            if let es = maker.entities.take() {
+                                self.put_entities(d, es)
+                            }
                             self.give_back_ids(maker.ids)
                             self.give_back_seeds(maker.seeds)
                             self.living_facts = maker.lf.take()
                             self.mob_facts = maker.facts.take()
                             self.thunder_strike(d, pos)
                             self.flush_level_work(d)
+                            natural = self.world.natural.take()!
                             maker.ids = self.lend_ids()
                             maker.seeds = self.lend_seeds()
                             maker.lf = self.living_facts.take()
                             maker.facts = self.mob_facts.take()
+                            maker.entities = some(self.take_entities(d))
                             random = self.levels[d].lend_random()
                         }
                     }
@@ -15489,7 +15499,9 @@ impl Network {
                         has_cats = not spawning.is_empty()
                     } else {
                         let actor = self.regions.entity_owners.of(d, pos.x, pos.z)
-                        mk_idx = self.entities[d]!.regions!.value.slot(actor)
+                        if let es = maker.entities {
+                            mk_idx = es.regions!.value.slot(actor)
+                        }
                         has_cats = not masks[mk_idx].is_empty()
                     }
                     if has_cats and spawns_in(p, self.levels[d], pos.x, pos.z) {
@@ -15511,6 +15523,10 @@ impl Network {
                         }
                         if not maker.made.is_empty() or not maker.boarded.is_empty() or not maker.events.is_empty() {
                             self.levels[d].give_back_random(random)
+                            self.world.natural = some(natural)
+                            if let es = maker.entities.take() {
+                                self.put_entities(d, es)
+                            }
                             self.give_back_ids(maker.ids)
                             self.give_back_seeds(maker.seeds)
                             self.living_facts = maker.lf.take()
@@ -15519,22 +15535,14 @@ impl Network {
                             maker.made = List<Mob>()
                             self.seat_boarded(d, mut maker)
                             for m in made {
-                                let (id, chicken) = (m.living.body.id, m.species == CHICKEN)
                                 self.add_mob(d, m.copy())
-                                // A chicken spawned here a baby zombie spawned in a chunk after may ride (D709).
-                                if chicken {
-                                    let es = self.take_entities(d)
-                                    let free = es.list.free_chicken(id)
-                                    self.put_entities(d, es)
-                                    if let c = free {
-                                        maker.chickens.push(c)
-                                    }
-                                }
                             }
+                            natural = self.world.natural.take()!
                             maker.ids = self.lend_ids()
                             maker.seeds = self.lend_seeds()
                             maker.lf = self.living_facts.take()
                             maker.facts = self.mob_facts.take()
+                            maker.entities = some(self.take_entities(d))
                             random = self.levels[d].lend_random()
                         }
                     }
@@ -15544,10 +15552,16 @@ impl Network {
                 }
                 self.levels[d].give_back_random(random)
                 self.world.natural = some(natural)
+                if let es = maker.entities.take() {
+                    self.put_entities(d, es)
+                }
                 self.give_back_ids(maker.ids)
                 self.give_back_seeds(maker.seeds)
                 self.living_facts = maker.lf.take()
                 self.mob_facts = maker.facts.take()
+                if self.record_spawn_state_for_test {
+                    self.saved_spawn_state_for_test = some(state)
+                }
             } else {
                 for pos in chunks {
                     let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
@@ -15580,6 +15594,9 @@ impl Network {
         }
         if self.profiler.active {
             self.profiler.add_chunk_sub_since(d, CHUNK_SUB_SPAWNING, p_sp_0)
+        }
+        if self.record_spawn_state_for_test and self.spawn_state != none {
+            self.saved_spawn_state_for_test = self.spawn_state.take()
         }
         self.spawn_state = none
         self.making = none
@@ -16187,6 +16204,111 @@ impl Network {
         for m in made {
             self.add_mob(d, m.copy())
         }
+    }
+
+    pub fn set_force_unhoisted_spawning_for_test(mut self, force: bool) {
+        self.force_unhoisted_spawning = force
+    }
+
+    pub fn set_record_spawn_state_for_test(mut self, record: bool) {
+        self.record_spawn_state_for_test = record
+        if not record {
+            self.saved_spawn_state_for_test = none
+        }
+    }
+
+    pub fn last_spawn_state_for_test(self) -> SpawnState? {
+        return self.saved_spawn_state_for_test.copy()
+    }
+
+    pub fn tick_chunks_for_test(mut self, d: usize) {
+        self.tick_chunks(d)
+    }
+
+    pub fn set_level_random_for_test(mut self, d: usize, seed: i64) {
+        self.levels[d].set_seed(seed)
+    }
+
+    pub fn peek_level_random_for_test(mut self, d: usize) -> (i64, i64) {
+        return (self.levels[d].next_long(), self.levels[d].next_long())
+    }
+
+    pub fn set_game_time_for_test(mut self, d: usize, t: i64) {
+        self.world.game_time = t
+        self.levels[d].game_time = t
+    }
+
+    pub fn set_mobs_for_test(mut self, d: usize, settings: MobSettings) {
+        var list = List<MobSettings>()
+        let n = self.world.mobs[d].by_biome.len()
+        for _ in 0..n {
+            list.push(MobSettings { lists: settings.lists.copy(), costs: settings.costs.copy() })
+        }
+        self.world.mobs[d].by_biome = list.copy()
+        self.world.mobs[d].fixed = list
+        self.world.mobs[d].timed = List<Tag>()
+        self.world.mobs[d].settle_costs()
+    }
+
+    pub fn entity_type_for_test(mut self, name: str) -> i32 {
+        return self.entity_type(name)
+    }
+
+    pub fn mob_rows_for_test(mut self, d: usize) -> List<(i32, i32, f64, f64, f64, i32?, bool)> {
+        let es = self.take_entities(d)
+        var out = List<(i32, i32, f64, f64, f64, i32?, bool)>()
+        for s in es.list.mob_sights() {
+            let m = es.list.mob(s.id)
+            let b = m.living.body
+            out.push((b.id, m.species, b.x, b.y, b.z, b.vehicle, m.jockey))
+        }
+        self.put_entities(d, es)
+        return out
+    }
+
+    pub fn mob_snapshot_for_test(mut self, d: usize) -> List<String> {
+        let es = self.take_entities(d)
+        var out = List<String>()
+        for s in es.list.mob_sights() {
+            let m = es.list.mob(s.id)
+            let b = m.living.body
+            let v = match b.vehicle {
+                some(vid) => "{vid}",
+                none => "none",
+            }
+            out.push("{b.id}:{m.species}:{b.x},{b.y},{b.z}:v={v}:p={b.passengers}:j={m.jockey}")
+        }
+        self.put_entities(d, es)
+        return out
+    }
+
+    pub fn bolt_count_for_test(mut self, d: usize) -> usize {
+        let es = self.take_entities(d)
+        var n: usize = 0
+        for id in es.list.ids() {
+            if es.list.is_bolt(id) {
+                n += 1
+            }
+        }
+        self.put_entities(d, es)
+        return n
+    }
+
+    pub fn force_thunder_for_test(mut self, d: usize) {
+        self.world.dims[d].weather.rain = 1.0f32
+        self.world.dims[d].weather.o_rain = 1.0f32
+        self.world.dims[d].weather.thunder = 1.0f32
+        self.world.dims[d].weather.o_thunder = 1.0f32
+    }
+
+    pub fn inhabited_total_for_test(self, d: usize, radius: i32) -> i64 {
+        var total: i64 = 0
+        for cx in -radius..=radius {
+            for cz in -radius..=radius {
+                total += self.levels[d].inhabited_time(ChunkPos { x: cx, z: cz })
+            }
+        }
+        return total
     }
 
     // `createState` for the level `d` (CAL-156), for `chunks` chunks and its `players`: each mob
