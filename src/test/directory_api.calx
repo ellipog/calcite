@@ -1,42 +1,33 @@
 module test.directory_api
 
-// The directory service's API (CAL-1990): its routes and their answers, the CI key set and when
-// it's fetched, and the service itself on this machine against a fake GitHub, from signing in to
-// the checks each write and each CI upload goes through. Routes the store doesn't serve yet
-// answer `not_open` once those checks pass.
+// The directory service's API (CAL-1990, CAL-2037): its routes, the bodies its writes take and
+// their answers, the CI key set and when it's fetched, and the service itself on this machine
+// against a fake GitHub, from signing in to the checks each write and each CI upload goes
+// through, and the store's answers to a directory with nothing in it. directory_e2e takes
+// releases through it.
 
 import directory.ci_gate.{FETCH_GAP, KEYS_TRUSTED_FOR, KeyRing, KeyStep, key_set, trigger_ok}
 import directory.ci_token.{verify_ci_token}
 import directory.limits.{Over}
-import directory.routes.{FORM_TOKEN_HEADER, Route, SESSION_COOKIE, SIGN_IN_COOKIE, bearer, locale_of, origin_of, over_limit, path_of, route, same_site}
-import directory.service.{Service}
-import directory.settings.{Settings, parse_settings}
+import directory.routes.{BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, bearer, body_json, decision_in, forced_in, locale_of, origin_of, over_limit, owner_in, page_of, path_of, refused_upload, repositories_in, route, same_site, state_name}
 import server.i18n.{Locale, directory_signed_out}
 import std.bytes.{base64_url}
 import std.crypto.{RsaKey}
-import std.fs.{make_dir_all, remove_dir_all, set_mode, temp_dir, write_text}
+import std.fs.{read, remove_dir_all, temp_dir}
 import std.http
 import std.http.{Header}
 import std.json
 import std.json.{Json}
 import std.sqlite.{Database, Value}
-import std.time.{Timestamp}
+import test.support.directory_web.{AUDIENCE, DISK_BLOBS, PUBLIC, REVIEWED, WORKFLOW, h, header, json_of, refused, send, service_settings, session_of, set_cookie_of, sign_in_as, started, unix_now, write_headers}
 import test.support.fake_github.{FakeGitHub, key_set_of, mint_with, tag_push, with}
 
 const NOW: i64 = 1797206400
-const AUDIENCE: str = "plugins.example.org"
-const PUBLIC: str = "https://plugins.example.org"
-const WORKFLOW: str = "example-org/directory-ci/.github/workflows/publish.yml"
-const REVIEWED: str = "0123456789abcdef0123456789abcdef01234567"
 
 fn check(good: bool, what: String) {
     if not good {
         panic(what)
     }
-}
-
-fn unix_now() -> i64 {
-    return unsafe { Timestamp.now() }.unix_ms / 1000
 }
 
 fn get(path: String) -> Route {
@@ -80,7 +71,8 @@ fn routes() {
     // Which routes need the form token, and which an admin.
     check(Route.SignOut.writes() and Route.Upload.writes() and Route.Decide(d.copy()).writes() and Route.CiRepositories(String("x")).writes(), "writes")
     check(not Route.Session.writes() and not Route.CiUpload.writes() and not Route.Pending.writes(), "reads, and CI's bearer token")
-    check(Route.Pending.admins_only() and Route.Revoke(d.copy()).admins_only() and Route.ForceHandover(String("x")).admins_only(), "admin routes")
+    check(Route.Pending.admins_only() and Route.Decide(d.copy()).admins_only() and Route.Publish(d.copy()).admins_only(), "admin routes")
+    check(Route.Revoke(d.copy()).admins_only() and Route.ForceHandover(String("x")).admins_only(), "admin writes")
     check(not Route.Upload.admins_only() and not Route.Handover(String("x")).admins_only(), "an owner's routes")
 
     check(path_of(String("https://plugins.example.org/auth/callback?x=1")) == "/auth/callback" and path_of(String("https://a.example")) == "/", "path_of")
@@ -112,16 +104,55 @@ fn routes() {
     let large = over_limit(Over.TooLarge(100), Locale.En)
     check(large.status == 413 and header(large.headers, "Retry-After") == none, "waiting doesn't help a large upload")
     check(over_limit(Over.Storage(100), Locale.En).status == 403 and over_limit(Over.AccountBusy(1), Locale.En).status == 429, "storage and the account's inspections")
+    let refused_one = refused_upload([String("one"), String("two")])
+    check(refused_one.status == 409 and String.from_utf8(refused_one.body.copy()) == some(String(#"{"error":"refused","message":"one; two","reasons":["one","two"]}"#)), "a refused upload says each reason")
     println("ok routes")
 }
 
-fn header(headers: List<Header>, name: str) -> String? {
-    for hd in headers {
-        if hd.name.to_lower_root() == String(name).to_lower_root() {
-            return some(hd.value.copy())
-        }
+fn parsed(text: str) -> Json {
+    return json.parse(String(text))!
+}
+
+// The bodies writes take, and the pages lists give.
+fn bodies() {
+    check(body_json(String(#"{"a":1}"#).to_bytes()) == some(parsed(#"{"a":1}"#)), "a JSON object")
+    check(body_json(String("[1]").to_bytes()) == none and body_json(String("\{").to_bytes()) == none and body_json(List<u8>()) == none, "only a JSON object")
+    check(body_json([0x7Bu8, 0xFF, 0x7D].to_list()) == none, "not UTF-8")
+    let padded = "\{\"a\":\"{"x".repeat(BODY_MAX - 8)}\"\}"
+    check(padded.len() == BODY_MAX and body_json(padded.to_bytes()) != none and body_json("{padded} ".to_bytes()) == none, "at most BODY_MAX bytes")
+
+    let to = owner_in(parsed(#"{"to":{"provider":"github","account_id":"77"}}"#), "to") ?? panic("an account")
+    check(to.provider == "github" and to.account == "77", "the account named")
+    for bad in [#"{"to":{"provider":"gitlab","account_id":"77"}}"#, #"{"to":{"provider":"github","account_id":"077"}}"#, #"{"to":{"provider":"github","account_id":77}}"#, #"{"to":"77"}"#, #"{}"#] {
+        check(owner_in(parsed(bad), "to") == none, "not a publisher: {bad}")
     }
-    return none
+
+    let approve = decision_in(parsed(#"{"decision":"approve"}"#)) ?? panic("approve")
+    check(state_name(approve.0) == "approved" and not approve.1, "an approval, official only when said")
+    let reject = decision_in(parsed(#"{"decision":"reject","official":true}"#)) ?? panic("reject")
+    check(state_name(reject.0) == "rejected" and reject.1, "a rejection")
+    for bad in [#"{"decision":"maybe"}"#, #"{"decision":"approve","official":"yes"}"#, #"{"official":true}"#, #"{"decision":"pending"}"#] {
+        check(decision_in(parsed(bad)) == none, "not a decision: {bad}")
+    }
+
+    check(repositories_in(parsed(#"{"repositories":[12,34]}"#)) == some([12i64, 34].to_list()) and repositories_in(parsed(#"{"repositories":[]}"#)) == some(List<i64>()), "repository IDs")
+    check(repositories_in(parsed(#"{"repositories":[12,"34"]}"#)) == none and repositories_in(parsed(#"{"repositories":12}"#)) == none and repositories_in(parsed("\{\}")) == none, "only a list of IDs")
+
+    let forced = forced_in(parsed(#"{"to":{"provider":"github","account_id":"88"},"reason":"account_lost"}"#)) ?? panic("forced")
+    check(forced.0.account == "88", "a forced hand-over")
+    check(forced_in(parsed(#"{"to":{"provider":"github","account_id":"88"},"reason":"bored"}"#)) == none and forced_in(parsed(#"{"reason":"bad_faith"}"#)) == none, "a reason and an account")
+
+    let d = "ab".repeat(32)
+    let first = page_of(String(), false, 100, 1000) ?? panic("no query")
+    check(first.after == none and first.limit == 100, "the first page, at the standard size")
+    let next = page_of(String("after=my-plugin&limit=5"), false, 100, 1000) ?? panic("a page")
+    check(next.after == some(String("my-plugin")) and next.limit == 5, "after an ID")
+    check((page_of("after={d}", true, 500, 500) ?? panic("a digest page")).after == some(d.copy()), "after a digest")
+    for bad in ["limit=0", "limit=1001", "limit=x", "limit=-1", "after=My-Plugin", "after="] {
+        check(page_of(String(bad), false, 100, 1000) == none, "not a page: {bad}")
+    }
+    check(page_of(String("after=my-plugin"), true, 500, 500) == none, "a digest page after an ID")
+    println("ok bodies")
 }
 
 fn job_ref() -> String {
@@ -217,117 +248,43 @@ fn key_ring() {
     println("ok key_ring")
 }
 
-// The service's files in `dir`, with its sign-in and key set at `gh`, and CI uploads taken when
-// `ci`.
-fn service_settings(dir: String, gh: FakeGitHub, ci: bool) -> Settings {
-    make_dir_all("{dir}/store")!
-    make_dir_all("{dir}/secrets")!
-    write_text("{dir}/keys.json", String(#"{"keys":"as the key tool wrote them"}"#))!
-    for (name, text) in [("client-id", "test-client\n"), ("client-secret", "test-secret\n")] {
-        write_text("{dir}/secrets/{name}", String(text))!
-        set_mode("{dir}/secrets/{name}", 0o600)!
-    }
-    var text = "directory = \"test\"\nlisten = \"127.0.0.1:8640\"\npublic_url = \"{PUBLIC}/\"\nstore = \"store\"\nadmins = [\"github:4242\"]\n"
-    text = "{text}[keys]\nkeys_json = \"keys.json\"\nonline_key = \"secrets/online.pem\"\nonline_key_id = \"online-1\"\nindex_lifetime = 3600\n"
-    text = "{text}[blobs]\nbackend = \"disk\"\nroot = \"blobs\"\n"
-    text = "{text}[sign_in]\nclient_id_file = \"secrets/client-id\"\nclient_secret_file = \"secrets/client-secret\"\nredirect_url = \"{PUBLIC}/auth/callback\"\n{gh.sign_in_endpoints()}"
-    text = "{text}[limits]\nupload_bytes = 4096\nuploads_per_hour = 3\n"
-    if ci {
-        text = "{text}[ci]\naudience = \"{AUDIENCE}\"\nkeys_url = \"{gh.keys_url()}\"\nworkflow = \"{WORKFLOW}\"\nworkflow_refs = [\"refs/tags/v1\"]\nworkflow_shas = [\"{REVIEWED}\"]\n"
-    }
-    var s = parse_settings(text, dir)!
-    // The settings file can't ask for any port, but a test can.
-    s.listen_port = 0
-    return s
-}
-
-// The service started with `settings`, or a panic that says why it couldn't be.
-fn started(settings: own Settings) -> Service {
-    return match Service.start(settings) {
-        ok(s) => s,
-        err(e) => panic("the service didn't start: {e}"),
-    }
-}
-
-fn send(method: str, port: u16, path: String, headers: List<Header>, body: List<u8>) -> http.Response {
-    var r = http.request(String(method), "http://127.0.0.1:{port}{path}", headers, body, 10000, 1 << 20, http.Version.Http1, 0)
-    return r.wait()!
-}
-
-fn json_of(resp: http.Response) -> Json {
-    return json.parse(String.from_utf8(resp.body.copy()) ?? panic("not UTF-8"))!
-}
-
-// The `error` an API refusal gives, after checking it's JSON with a message.
-fn error_of(resp: http.Response) -> String {
-    let doc = json_of(resp)
-    check((doc.get(String("message"))?.as_str() ?? String()) != "", "a refusal says why")
-    check(header(resp.headers.copy(), "Cache-Control") == some(String("no-store")), "API answers aren't cached")
-    return doc.get(String("error"))?.as_str() ?? String()
-}
-
-fn refused(resp: http.Response, status: u32, code: str, what: str) {
-    check(resp.status == status, "{what}: HTTP {resp.status}, {String.from_utf8(resp.body.copy()) ?? String()}")
-    check(error_of(resp) == code, "{what}: {code}")
-}
-
-// The value of the cookie `name` an answer sets.
-fn set_cookie_of(resp: http.Response, name: str) -> String? {
-    for hd in resp.headers {
-        if hd.name.to_lower_root() == "set-cookie" and hd.value.starts_with("{name}=") {
-            let end = hd.value.find(";") ?? hd.value.len()
-            return some(hd.value[name.len() + 1..end].copy())
-        }
-    }
-    return none
-}
-
-fn h(name: str, value: own String) -> Header {
-    return Header { name: String(name), value: value }
-}
-
-// Signs in as `who` through the fake provider, as a browser would, and gives the session cookie.
-fn sign_in_as(port: u16, who: str) -> String {
-    let start = send("GET", port, String("/api/v1/sign-in"), [], [])
-    check(start.status == 302, "sign-in: {start.status}")
-    let state = set_cookie_of(start, SIGN_IN_COOKIE) ?? panic("no sign-in cookie")
-    let location = start.header(String("Location")) ?? panic("no Location")
-    var at_provider = http.get("{location}&as={who}", List<Header>(), 10000, 65536, http.Version.Http1, 0)
-    let back = at_provider.wait()!.header(String("Location")) ?? panic("the provider didn't send the browser back")
-    check(back.starts_with("{PUBLIC}/auth/callback?"), "back to the callback: {back}")
-    let done = send("GET", port, back[PUBLIC.len()..].copy(), [h("Cookie", "{SIGN_IN_COOKIE}={state}")], [])
-    check(done.status == 302 and done.header(String("Location")) == some("{PUBLIC}/"), "signed in: {done.status}")
-    check(set_cookie_of(done, SIGN_IN_COOKIE) == some(String()), "the sign-in cookie is dropped")
-    return set_cookie_of(done, SESSION_COOKIE) ?? panic("no session cookie")
-}
-
-// A write from the directory's own page, with the session's form token.
-fn write_headers(session: String, form: String) -> List<Header> {
-    return [h("Cookie", "{SESSION_COOKIE}={session}"), h("Origin", String(PUBLIC)), h("Sec-Fetch-Site", String("same-origin")), h(FORM_TOKEN_HEADER, form.copy())]
-}
-
-fn session_of(port: u16, session: String) -> Json {
-    let resp = send("GET", port, String("/api/v1/session"), [h("Cookie", "{SESSION_COOKIE}={session}")], [])
-    check(resp.status == 200, "session: {resp.status}")
-    return json_of(resp)
+// Blobs on disk, and limits low enough to reach.
+fn limits() -> String {
+    return "{DISK_BLOBS}[limits]\nupload_bytes = 4096\nuploads_per_hour = 3\n"
 }
 
 fn service() {
     var gh = FakeGitHub.start("kid-1")
     let dir = temp_dir()!
-    let svc = started(service_settings(dir.copy(), gh, true))
+    let svc = started(service_settings(dir.copy(), gh, true, limits()))
     let port = svc.port
 
-    // keys.json as the key tool wrote it, for caches to keep a minute.
+    // keys.json as the key tool wrote it, and the index the store signed at start, for caches to
+    // keep a minute.
     let keys = send("GET", port, String("/keys.json"), [], [])
-    check(keys.status == 200 and String.from_utf8(keys.body.copy()) == some(String(#"{"keys":"as the key tool wrote them"}"#)), "keys.json")
+    check(keys.status == 200 and keys.body == read("{dir}/keys.json")!, "keys.json")
     check(header(keys.headers.copy(), "Cache-Control") == some(String("public, max-age=60")), "keys.json is cached a minute")
+    let index = send("GET", port, String("/index.json"), [], [])
+    check(index.status == 200 and header(index.headers.copy(), "Cache-Control") == some(String("public, max-age=60")), "index.json: {index.status}")
+    let index_doc = json_of(index)
+    check(index_doc.get(String("sequence")) == some(Json.Int(1)) and index_doc.get(String("releases")) == some(Json.Array(List<Json>())), "the first index, with nothing in it")
+    check(index_doc.pointer(String("/signature/key_id")) == some(Json.Str(String("online-1"))), "signed by the online key")
+    let Json.Int(issued) = index_doc.get(String("issued")) ?? Json.Null else panic("the index has no issue time")
+    check(index_doc.get(String("expires")) == some(Json.Int(issued + 3600)), "for index_lifetime")
     refused(send("GET", port, "/blobs/{"ab".repeat(32)}.calcite", [], []), 404, "not_found", "a blob nothing is published under")
     refused(send("GET", port, String("/nowhere"), [], []), 404, "not_found", "an unknown path")
     let wrong = send("POST", port, String("/keys.json"), [], [])
     refused(wrong, 405, "wrong_method", "POST to keys.json")
     check(header(wrong.headers.copy(), "Allow") == some(String("GET, HEAD")), "Allow")
-    refused(send("GET", port, String("/index.json"), [], []), 503, "not_open", "the index, before the store signs one")
+
+    // Listings, of a directory with nothing published.
+    let listings = send("GET", port, String("/api/v1/listings"), [], [])
+    check(listings.status == 200 and header(listings.headers.copy(), "Cache-Control") == some(String("no-store")), "listings: {listings.status}")
+    let listed = json_of(listings)
+    check(listed.get(String("listings")) == some(Json.Array(List<Json>())) and listed.get(String("next")) == some(Json.Null) and listed.get(String("as_of")) == some(Json.Int(issued)), "no listings, as of the index served")
+    refused(send("GET", port, String("/api/v1/listings?limit=0"), [], []), 400, "bad_request", "a page of none")
+    refused(send("GET", port, String("/api/v1/listings?after=Not-An-ID"), [], []), 400, "bad_request", "a page after what isn't an ID")
+    refused(send("GET", port, String("/api/v1/listings/nothing-here"), [], []), 404, "not_found", "an ID with no release")
 
     // Signed out, in the language the browser asks for.
     let out = send("GET", port, String("/api/v1/session"), [h("Accept-Language", String("ja"))], [])
@@ -367,8 +324,36 @@ fn service() {
     refused(send("POST", port, String("/api/v1/sign-out"), elsewhere, []), 403, "cross_site", "another origin")
     refused(send("POST", port, String("/api/v1/sign-out"), write_headers(user.copy(), form.copy()), []), 403, "cross_site", "another session's form token")
     refused(send("GET", port, String(pending), [h("Cookie", "{SESSION_COOKIE}={user}")], []), 403, "admins_only", "a review list for someone who isn't an admin")
-    refused(send("GET", port, String(pending), [h("Cookie", "{SESSION_COOKIE}={admin}")], []), 503, "not_open", "the review list, before the store has one")
-    refused(send("POST", port, "/api/v1/admin/publish/{"ab".repeat(32)}", write_headers(admin.copy(), form.copy()), []), 503, "not_open", "publishing")
+    let none_pending = send("GET", port, String(pending), [h("Cookie", "{SESSION_COOKIE}={admin}")], [])
+    check(none_pending.status == 200 and json_of(none_pending) == parsed(#"{"pending":[],"next":null}"#), "no reviews pending")
+    refused(send("GET", port, "{pending}?after=my-plugin", [h("Cookie", "{SESSION_COOKIE}={admin}")], []), 400, "bad_request", "reviews after what isn't a digest")
+
+    // Writes the store takes, on a directory with nothing in it: a body that isn't one is a bad
+    // request, a digest nothing has isn't found, and the rest change nothing.
+    let d = "ab".repeat(32)
+    let as_admin = write_headers(admin.copy(), form.copy())
+    let as_user = write_headers(user.copy(), user_form.copy())
+    let to_88 = String(#"{"to":{"provider":"github","account_id":"88"}}"#).to_bytes()
+    // Only an admin decides, publishes, revokes or forces a hand-over, whatever the body says.
+    let approve = String(#"{"decision":"approve"}"#).to_bytes()
+    refused(send("POST", port, "/api/v1/admin/reviews/{d}", as_user.copy(), approve), 403, "admins_only", "a decision by someone who isn't an admin")
+    refused(send("POST", port, "/api/v1/admin/publish/{d}", as_user.copy(), []), 403, "admins_only", "publishing by someone who isn't an admin")
+    refused(send("POST", port, "/api/v1/admin/revoke/{d}", as_user.copy(), []), 403, "admins_only", "revoking by someone who isn't an admin")
+    let to_77 = String(#"{"to":{"provider":"github","account_id":"77"},"reason":"bad_faith"}"#).to_bytes()
+    refused(send("POST", port, String("/api/v1/admin/ids/my-plugin/force-handover"), as_user.copy(), to_77), 403, "admins_only", "a hand-over forced by someone who isn't an admin")
+    refused(send("POST", port, "/api/v1/admin/publish/{d}", as_admin.copy(), []), 409, "unchanged", "publishing what isn't approved")
+    refused(send("POST", port, "/api/v1/admin/revoke/{d}", as_admin.copy(), []), 409, "unchanged", "revoking what isn't approved")
+    refused(send("POST", port, "/api/v1/admin/reviews/{d}", as_admin.copy(), String(#"{"decision":"maybe"}"#).to_bytes()), 400, "bad_request", "a decision that isn't one")
+    refused(send("POST", port, "/api/v1/admin/reviews/{d}", as_admin.copy(), String(#"{"decision":"approve"}"#).to_bytes()), 404, "not_found", "a decision on no upload")
+    refused(send("POST", port, String("/api/v1/admin/ids/my-plugin/force-handover"), as_admin.copy(), to_88.copy()), 400, "bad_request", "a forced hand-over without a reason")
+    let forced = String(#"{"to":{"provider":"github","account_id":"88"},"reason":"bad_faith"}"#).to_bytes()
+    refused(send("POST", port, String("/api/v1/admin/ids/my-plugin/force-handover"), as_admin.copy(), forced), 409, "unchanged", "forcing an ID no one owns")
+    refused(send("GET", port, "/api/v1/uploads/{d}", [h("Cookie", "{SESSION_COOKIE}={user}")], []), 404, "not_found", "an upload that isn't there")
+    refused(send("POST", port, String("/api/v1/ids/my-plugin/handover"), as_user.copy(), String("not JSON").to_bytes()), 400, "bad_request", "a hand-over to no one")
+    refused(send("POST", port, String("/api/v1/ids/my-plugin/handover"), as_user.copy(), to_88), 409, "unchanged", "offering an ID one doesn't own")
+    refused(send("POST", port, String("/api/v1/ids/my-plugin/handover/accept"), as_user.copy(), []), 409, "unchanged", "taking an ID not offered")
+    refused(send("PUT", port, String("/api/v1/ids/my-plugin/ci-repositories"), as_user.copy(), String(#"{"repositories":"all"}"#).to_bytes()), 400, "bad_request", "repositories that aren't IDs")
+    refused(send("PUT", port, String("/api/v1/ids/my-plugin/ci-repositories"), as_user.copy(), String(#"{"repositories":[12]}"#).to_bytes()), 409, "unchanged", "repositories for an ID one doesn't own")
 
     // Uploads are refused over the limits, and inspected before the store sees them.
     let uploads = String("/api/v1/uploads")
@@ -423,7 +408,7 @@ fn service() {
 
     // Without [ci], CI uploads aren't taken.
     let off_dir = temp_dir()!
-    let off = started(service_settings(off_dir.copy(), gh, false))
+    let off = started(service_settings(off_dir.copy(), gh, false, limits()))
     refused(send("POST", off.port, ci.copy(), [h("Authorization", "Bearer {token}")], []), 403, "ci_off", "no [ci]")
     off.stop()
 
@@ -431,7 +416,7 @@ fn service() {
     // again for a few minutes.
     gh.serve_keys(String("<html>"))
     let down_dir = temp_dir()!
-    let down = started(service_settings(down_dir.copy(), gh, true))
+    let down = started(service_settings(down_dir.copy(), gh, true, limits()))
     _ = gh.served()
     let fresh = gh.mint(tag_push(unix_now(), AUDIENCE, "jti-6", job_ref(), REVIEWED))
     let failed = send("POST", down.port, ci.copy(), [h("Authorization", "Bearer {fresh}")], [])
@@ -458,6 +443,7 @@ fn service() {
 
 pub fn main() {
     routes()
+    bodies()
     ci_keys()
     key_ring()
     service()

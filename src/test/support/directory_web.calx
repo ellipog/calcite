@@ -1,0 +1,158 @@
+module test.support.directory_web
+
+// The directory service on this machine as its tests drive it (CAL-1990, CAL-2037): its settings,
+// with the throwaway root, online key and sign-in secrets the tests make up, requests to it, and
+// signing in through the fake provider as a browser would.
+
+import directory.online_key.{pem_text}
+import directory.routes.{FORM_TOKEN_HEADER, SESSION_COOKIE, SIGN_IN_COOKIE}
+import directory.service.{Service}
+import directory.settings.{Settings, parse_settings}
+import std.fs.{make_dir_all, set_mode, write_text}
+import std.http
+import std.http.{Header}
+import std.json
+import std.json.{Json}
+import std.time.{Timestamp}
+import test.support.directory_uploads.{key, key_list, online}
+import test.support.fake_github.{FakeGitHub}
+
+/// The audience CI tokens are minted for, and the directory's public URL.
+pub const AUDIENCE: str = "plugins.example.org"
+pub const PUBLIC: str = "https://plugins.example.org"
+/// The directory's own CI workflow, and the commit of it that was reviewed.
+pub const WORKFLOW: str = "example-org/directory-ci/.github/workflows/publish.yml"
+pub const REVIEWED: str = "0123456789abcdef0123456789abcdef01234567"
+/// The account the service takes as its admin.
+pub const ADMIN: str = "4242"
+/// Blobs on disk in the service's folder.
+pub const DISK_BLOBS: str = "[blobs]\nbackend = \"disk\"\nroot = \"blobs\"\n"
+
+const DAY: i64 = 86400
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+pub fn unix_now() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms / 1000
+}
+
+/// The settings of a service with its files in `dir`, its sign-in and CI key set at `gh`, CI
+/// uploads taken when `ci`, and `tables` as its `[blobs]` and `[limits]`. The key list is signed
+/// by the throwaway root `key(1)` and names the online key `key(7)` for a month from now; the
+/// sign-in secrets are made up.
+pub fn service_settings(dir: String, gh: FakeGitHub, ci: bool, tables: String) -> Settings {
+    make_dir_all("{dir}/store")!
+    make_dir_all("{dir}/secrets")!
+    let now = unix_now()
+    write_text("{dir}/keys.json", key_list(1, 1, now - DAY, 90, [online(7, "online-1", now + 30 * DAY)]))!
+    for (name, text) in [("client-id", String("test-client\n")), ("client-secret", String("test-secret\n")), ("online.pem", pem_text(key(7)))] {
+        write_text("{dir}/secrets/{name}", text)!
+        set_mode("{dir}/secrets/{name}", 0o600)!
+    }
+    var text = "directory = \"test\"\nlisten = \"127.0.0.1:8640\"\npublic_url = \"{PUBLIC}/\"\nstore = \"store\"\nadmins = [\"github:{ADMIN}\"]\n"
+    text = "{text}[keys]\nkeys_json = \"keys.json\"\nonline_key = \"secrets/online.pem\"\nonline_key_id = \"online-1\"\nindex_lifetime = 3600\n"
+    text = "{text}[sign_in]\nclient_id_file = \"secrets/client-id\"\nclient_secret_file = \"secrets/client-secret\"\nredirect_url = \"{PUBLIC}/auth/callback\"\n{gh.sign_in_endpoints()}"
+    text = "{text}{tables}"
+    if ci {
+        text = "{text}[ci]\naudience = \"{AUDIENCE}\"\nkeys_url = \"{gh.keys_url()}\"\nworkflow = \"{WORKFLOW}\"\nworkflow_refs = [\"refs/tags/v1\"]\nworkflow_shas = [\"{REVIEWED}\"]\n"
+    }
+    var s = parse_settings(text, dir)!
+    // The settings file can't ask for any port, but a test can.
+    s.listen_port = 0
+    return s
+}
+
+/// The service started with `settings`, or a panic that says why it couldn't be.
+pub fn started(settings: own Settings) -> Service {
+    return match Service.start(settings) {
+        ok(s) => s,
+        err(e) => panic("the service didn't start: {e}"),
+    }
+}
+
+/// The header `name` in `headers`, by any case.
+pub fn header(headers: List<Header>, name: str) -> String? {
+    for hd in headers {
+        if hd.name.to_lower_root() == String(name).to_lower_root() {
+            return some(hd.value.copy())
+        }
+    }
+    return none
+}
+
+pub fn h(name: str, value: own String) -> Header {
+    return Header { name: String(name), value: value }
+}
+
+/// The service's answer on `port` to `method` `path`.
+pub fn send(method: str, port: u16, path: String, headers: List<Header>, body: List<u8>) -> http.Response {
+    var r = http.request(String(method), "http://127.0.0.1:{port}{path}", headers, body, 10000, 1 << 20, http.Version.Http1, 0)
+    return r.wait()!
+}
+
+pub fn json_of(resp: http.Response) -> Json {
+    return json.parse(String.from_utf8(resp.body.copy()) ?? panic("not UTF-8"))!
+}
+
+/// The `error` an API refusal gives, after checking it's JSON with a message.
+pub fn error_of(resp: http.Response) -> String {
+    let doc = json_of(resp)
+    check((doc.get(String("message"))?.as_str() ?? String()) != "", "a refusal says why")
+    check(header(resp.headers.copy(), "Cache-Control") == some(String("no-store")), "API answers aren't cached")
+    return doc.get(String("error"))?.as_str() ?? String()
+}
+
+/// Checks `resp` refuses with `status` and `code`, `what` naming the request.
+pub fn refused(resp: http.Response, status: u32, code: str, what: str) {
+    check(resp.status == status, "{what}: HTTP {resp.status}, {String.from_utf8(resp.body.copy()) ?? String()}")
+    check(error_of(resp) == code, "{what}: {code}")
+}
+
+/// The value of the cookie `name` an answer sets.
+pub fn set_cookie_of(resp: http.Response, name: str) -> String? {
+    for hd in resp.headers {
+        if hd.name.to_lower_root() == "set-cookie" and hd.value.starts_with("{name}=") {
+            let end = hd.value.find(";") ?? hd.value.len()
+            return some(hd.value[name.len() + 1..end].copy())
+        }
+    }
+    return none
+}
+
+/// Signs in as `who` through the fake provider, as a browser would, and gives the session cookie.
+pub fn sign_in_as(port: u16, who: str) -> String {
+    let start = send("GET", port, String("/api/v1/sign-in"), [], [])
+    check(start.status == 302, "sign-in: {start.status}")
+    let state = set_cookie_of(start, SIGN_IN_COOKIE) ?? panic("no sign-in cookie")
+    let location = start.header(String("Location")) ?? panic("no Location")
+    var at_provider = http.get("{location}&as={who}", List<Header>(), 10000, 65536, http.Version.Http1, 0)
+    let back = at_provider.wait()!.header(String("Location")) ?? panic("the provider didn't send the browser back")
+    check(back.starts_with("{PUBLIC}/auth/callback?"), "back to the callback: {back}")
+    let done = send("GET", port, back[PUBLIC.len()..].copy(), [h("Cookie", "{SIGN_IN_COOKIE}={state}")], [])
+    check(done.status == 302 and done.header(String("Location")) == some("{PUBLIC}/"), "signed in: {done.status}")
+    check(set_cookie_of(done, SIGN_IN_COOKIE) == some(String()), "the sign-in cookie is dropped")
+    return set_cookie_of(done, SESSION_COOKIE) ?? panic("no session cookie")
+}
+
+/// A write from the directory's own page, with the session's form token.
+pub fn write_headers(session: String, form: String) -> List<Header> {
+    return [h("Cookie", "{SESSION_COOKIE}={session}"), h("Origin", String(PUBLIC)), h("Sec-Fetch-Site", String("same-origin")), h(FORM_TOKEN_HEADER, form.copy())]
+}
+
+/// What `GET /api/v1/session` says of `session`.
+pub fn session_of(port: u16, session: String) -> Json {
+    let resp = send("GET", port, String("/api/v1/session"), [h("Cookie", "{SESSION_COOKIE}={session}")], [])
+    check(resp.status == 200, "session: {resp.status}")
+    return json_of(resp)
+}
+
+/// Signs in as `who` and gives the session cookie and its form token.
+pub fn signed_in(port: u16, who: str) -> (String, String) {
+    let session = sign_in_as(port, who)
+    let form = session_of(port, session.copy()).get(String("form_token"))?.as_str() ?? panic("no form token")
+    return (session, form)
+}
