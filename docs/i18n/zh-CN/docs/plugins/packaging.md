@@ -19,6 +19,36 @@ api_version = "1.0"
 
 插件 ID、清单中的版本字符串（包括 `+build` 等后缀）和 `.calcite` 压缩包的 SHA-256 必须与审批通过时的值完全一致。如果清单写的是 `v1.2.3`，请在打包前修改。如果压缩包已经通过审批，请重新打包并再次提交审批。不要只删除目录条目中的 `v`。
 
+## 插件目录中的展示信息 {#directory-listing}
+
+发布到插件目录的版本还需要在 `plugin.toml` 中包含 `[directory]` 表。加载器不读取这个表。插件目录只根据这个表和压缩包中的其余内容生成该版本的公开条目，不使用随上传一起发送的任何其他信息。
+
+```toml
+[directory]
+summary = "Set homes and go back to them"
+category = "utility"
+tags = ["homes", "teleport"]
+homepage = "https://example.org/homes"
+source = "https://example.org/homes/src"
+issues = "https://example.org/homes/issues"
+
+[[directory.compatibility]]
+mc_version = "26.4"
+protocol = 778
+calcite_version = "0.1.0"
+players = "no_client_install"
+```
+
+- `summary`（必填）：不超过 256 个字符的文本。
+- `category`（必填）：`admin`、`chat`、`economy`、`gameplay`、`library`、`minigames`、`protection`、`utility`、`world` 或 `other` 之一。
+- `tags`：最多 5 个，每个由 1 到 24 个 `a` 到 `z`、`0` 到 `9` 和 `-` 组成，不能重复。
+- `homepage`、`source`、`issues`：不超过 256 字节的 `https://` 链接，包含主机名和路径，不能包含端口、用户、查询或片段。
+- `[[directory.compatibility]]`（至少一行）：该版本支持的 Minecraft 版本和协议，以及它运行所需的 Calcite 版本。如果 `plugin.toml` 设置了 `mc_version` 或 `protocol`，每一行都必须与之一致。`players` 为 `no_client_install`，或者是一个 `[directory.compatibility.players]` 表，写明玩家需要安装的模组：`mod`、`mod_version`、`loader`、`loader_version`，以及可选的 `dependencies` 表（模组名称和版本）。条目中的每一行都会带上 `[dependencies]` 中的硬依赖。
+
+模组移植版需要添加 `[directory.port]` 表，包含 `upstream`、`project_page`（带路径的 `https://` 页面，不能是 `.jar` 或 `.zip` 下载）、`authors`、`maintainers` 和 `license_or_permission`，并且每一行都要写明 `players`。
+
+表中的文本和清单中的 `name` 不能包含控制字符、不可见字符或改变文字方向的字符。表中不写发布者、移植状态、提交途径、徽章或媒体：发布者取自上传该版本的账号，其余由插件目录设置。
+
 ## 创建并检查压缩包 {#create-and-inspect-the-archive}
 
 在新建的 `package/` 目录中按压缩包内的结构放好文件，然后用 Calcite 程序的 `--pack-plugin` 选项打包。该选项会在目录旁写出 `package.calcite` 后退出。如果 `mkdir` 失败，请停止操作，换用新目录。

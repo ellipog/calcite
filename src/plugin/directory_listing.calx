@@ -1,0 +1,677 @@
+/// A plugin's `[directory]` table in plugin.toml (CAL-1927): what the plugin directory lists about
+/// a release beyond what the rest of plugin.toml and the bundle say. The loader doesn't read it.
+///
+/// ```toml
+/// [directory]
+/// summary = "Set homes and go back to them"
+/// category = "utility"
+/// tags = ["homes", "teleport"]
+/// homepage = "https://example.org/homes"
+/// source = "https://example.org/homes/src"
+/// issues = "https://example.org/homes/issues"
+///
+/// [[directory.compatibility]]
+/// mc_version = "26.4"
+/// protocol = 778
+/// calcite_version = "0.1.0"
+/// players = "no_client_install"
+/// ```
+///
+/// A mod port adds a `[directory.port]` table, and each of its rows says what players install:
+/// `no_client_install`, or a `[directory.compatibility.players]` table naming the mod.
+///
+/// The table names no publisher, port status, submission route, badge or media. The directory
+/// takes the publisher from the account that uploads the release, the route and badge from how
+/// it arrived, and a port's status from its review, so plugin.toml can't claim them.
+///
+/// Every value is checked as `entry-v1.schema.json` checks it, and more strictly: text has no
+/// character `hidden` names, so it reads the same in a terminal as on a page, and a link is
+/// `https` with a plain host and path. Each problem starts with `plugin.toml:` and the key it's
+/// about, and quotes the upload's text escaped.
+module plugin.directory_listing
+
+import plugin.escape.{clipped, escaped, hidden}
+import plugin.manifest.{Manifest, UpgradeProblem, UpgradeTarget}
+import server.i18n.{DIRECTORY_CATEGORIES}
+import std.json.{Json}
+import std.toml
+import std.toml.{Toml}
+
+/// The most tags a listing has.
+pub const TAGS_MAX: usize = 5
+/// The longest tag, in bytes.
+pub const TAG_MAX: usize = 24
+/// The longest text a listing gives, in characters, as `entry-v1.schema.json` counts them.
+pub const TEXT_MAX: usize = 256
+/// The longest link a listing gives, in bytes.
+pub const LINK_MAX: usize = 256
+/// `players` when they install nothing.
+pub const NO_CLIENT_INSTALL: str = "no_client_install"
+/// The provenance badge of a release sent by CI from a build the directory verified. It's set by
+/// the directory, never by plugin.toml.
+pub const VERIFIED_CI_BUILD: str = "Verified CI Build"
+
+const KEYS: [str; 8] = ["summary", "category", "tags", "homepage", "source", "issues", "compatibility", "port"]
+const ROW_KEYS: [str; 4] = ["mc_version", "protocol", "calcite_version", "players"]
+const MOD_KEYS: [str; 5] = ["mod", "mod_version", "loader", "loader_version", "dependencies"]
+const PORT_KEYS: [str; 5] = ["upstream", "project_page", "authors", "maintainers", "license_or_permission"]
+
+/// The mod players install to join a server running the release.
+pub struct ClientMod {
+    pub name: String
+    pub version: String
+    pub loader: String
+    pub loader_version: String
+    /// The other mods it needs, by name, with the version each takes.
+    pub dependencies: LinkedMap<String, String> = LinkedMap<String, String>()
+}
+
+/// One Minecraft version and protocol the release supports, with the Calcite it runs on.
+pub struct Row {
+    pub mc_version: String
+    pub protocol: i64
+    pub calcite_version: String
+    /// What players install, or none when they install nothing.
+    pub players: ClientMod? = none
+}
+
+/// The project a mod port is a port of.
+pub struct Port {
+    pub upstream: String
+    /// The upstream project's page: an `https` link, never a download.
+    pub project_page: String
+    pub authors: List<String>
+    pub maintainers: List<String>
+    pub license_or_permission: String
+}
+
+/// A `[directory]` table that has no problems.
+pub struct Listing {
+    pub summary: String
+    /// One of `DIRECTORY_CATEGORIES`' values.
+    pub category: String
+    pub tags: List<String> = List<String>()
+    pub homepage: String? = none
+    pub source: String? = none
+    pub issues: String? = none
+    /// At least one row, no two the same.
+    pub compatibility: List<Row> = List<Row>()
+    pub port: Port? = none
+}
+
+/// The `[directory]` table of `text`, a plugin.toml that `Manifest.parse` read as `manifest`, and
+/// its problems: the table's own, as `read_listing` finds them, then where its rows disagree with
+/// the Minecraft version and protocols plugin.toml is pinned to, and where the name or a
+/// dependency's requirement isn't text a listing can show. None when there's any problem.
+pub fn listing_of(text: String, manifest: Manifest) -> (Listing?, List<String>) {
+    var problems: List<String> = []
+    if let why = text_problem(manifest.name.copy()) {
+        problems.push("plugin.toml: name: {why}")
+    }
+    for d in manifest.depends {
+        if d.soft {
+            continue
+        }
+        if let why = text_problem(d.req.text.copy()) {
+            problems.push("plugin.toml: [dependencies] {d.id}: {why}")
+        }
+    }
+    let (read, found) = read_listing(text)
+    for p in found {
+        problems.push(p.copy())
+    }
+    let listing = read else return (none, problems)
+    for (i, row) in listing.compatibility.enumerate() {
+        let target = UpgradeTarget { api_major: some(manifest.api_major), mc_version: some(row.mc_version.copy()), protocol: some(row.protocol) }
+        let at = "plugin.toml: directory.compatibility[{i}]"
+        for p in manifest.upgrade_problems(target) {
+            match p {
+                UpgradeProblem.McVersionMismatch => problems.push("{at}.mc_version: `{escaped(clipped(row.mc_version.copy()))}` isn't {manifest.mc_version}, the Minecraft version plugin.toml is pinned to"),
+                UpgradeProblem.ProtocolMismatch => problems.push("{at}.protocol: {row.protocol} isn't among the protocols plugin.toml is pinned to"),
+                _ => {},
+            }
+        }
+    }
+    if not problems.is_empty() {
+        return (none, problems)
+    }
+    return (some(listing), problems)
+}
+
+/// The `[directory]` table of `text`, a plugin.toml, checked on its own, and its problems. None
+/// when there's any problem, or no table.
+pub fn read_listing(text: String) -> (Listing?, List<String>) {
+    var problems: List<String> = []
+    let doc = match toml.parse(text) {
+        ok(d) => d,
+        err(e) => return (none, [escaped("plugin.toml: {e}")]),
+    }
+    let table = doc.get(String("directory")) else return (none, [String("plugin.toml: there's no [directory] table, which a directory release needs")])
+    let at = String("plugin.toml: directory")
+    if not table_of(table, at.copy(), KEYS.to_list(), mut problems) {
+        return (none, problems)
+    }
+    let summary = text_at(table, "summary", at.copy(), mut problems)
+    let category = category_at(table, at.copy(), mut problems)
+    let tags = tags_at(table, at.copy(), mut problems)
+    let homepage = link_at(table, "homepage", at.copy(), false, mut problems)
+    let source = link_at(table, "source", at.copy(), false, mut problems)
+    let issues = link_at(table, "issues", at.copy(), false, mut problems)
+    let port = port_at(table, at.copy(), mut problems)
+    let rows = rows_at(table, port != none, at.copy(), mut problems)
+    if not problems.is_empty() {
+        return (none, problems)
+    }
+    let s = summary else return (none, problems)
+    let c = category else return (none, problems)
+    return (some(Listing { summary: s, category: c, tags: tags, homepage: homepage, source: source, issues: issues, compatibility: rows, port: port }), problems)
+}
+
+/// The entry members `listing` gives, for a release whose plugin.toml `manifest` read: `summary`,
+/// `category`, `tags` and `links` when it has them, `compatibility` with each row's `server`
+/// naming plugin.toml's dependencies, and `port`, with `status` as its status if given. The
+/// status isn't the listing's: the review sets it.
+pub fn listed_members(listing: Listing, manifest: Manifest, status: String?) -> LinkedMap<String, Json> {
+    var m = LinkedMap<String, Json>()
+    m.insert(String("summary"), Json.Str(listing.summary.copy()))
+    m.insert(String("category"), Json.Str(listing.category.copy()))
+    if not listing.tags.is_empty() {
+        m.insert(String("tags"), strings_json(listing.tags))
+    }
+    var links = LinkedMap<String, Json>()
+    if let l = listing.homepage {
+        links.insert(String("homepage"), Json.Str(l.copy()))
+    }
+    if let l = listing.source {
+        links.insert(String("source"), Json.Str(l.copy()))
+    }
+    if let l = listing.issues {
+        links.insert(String("issues"), Json.Str(l.copy()))
+    }
+    if not links.is_empty() {
+        m.insert(String("links"), Json.Object(links))
+    }
+    var deps = LinkedMap<String, Json>()
+    for d in manifest.depends {
+        if not d.soft {
+            deps.insert(d.id.copy(), Json.Str(d.req.text.copy()))
+        }
+    }
+    var rows: List<Json> = []
+    for r in listing.compatibility {
+        rows.push(row_json(r, deps))
+    }
+    m.insert(String("compatibility"), Json.Array(rows))
+    if let p = listing.port {
+        var port = LinkedMap<String, Json>()
+        port.insert(String("upstream"), Json.Str(p.upstream.copy()))
+        port.insert(String("project_page"), Json.Str(p.project_page.copy()))
+        port.insert(String("authors"), strings_json(p.authors))
+        port.insert(String("maintainers"), strings_json(p.maintainers))
+        port.insert(String("license_or_permission"), Json.Str(p.license_or_permission.copy()))
+        if let s = status {
+            port.insert(String("status"), Json.Str(s.copy()))
+        }
+        m.insert(String("port"), Json.Object(port))
+    }
+    return m
+}
+
+/// Why `value` can't be text a listing shows, or none: it has a character that isn't a space,
+/// at most `TEXT_MAX` characters, and none that `hidden` names.
+pub fn text_problem(value: String) -> String? {
+    var count: usize = 0
+    var shown = false
+    for r in value.runes() {
+        let c = u32(r)
+        if hidden(c) {
+            return some(String("it has a control, invisible or direction-changing character"))
+        }
+        if not blank(c) {
+            shown = true
+        }
+        count += 1
+    }
+    if not shown {
+        return some(String("it's blank"))
+    }
+    if count > TEXT_MAX {
+        return some("it's over {TEXT_MAX} characters")
+    }
+    return none
+}
+
+/// Why `link` can't be a link a listing gives, or none: `https://`, a host of two or more
+/// dot-separated labels of ASCII letters, digits and `-`, then optionally `/` and a path of
+/// RFC 3986's path characters with `%` only before two hex digits, at most `LINK_MAX` bytes. So
+/// no port, user, query or fragment.
+pub fn link_problem(link: String) -> String? {
+    if link.len() > LINK_MAX {
+        return some("it's over {LINK_MAX} bytes")
+    }
+    if not link.starts_with("https://") {
+        return some(String("it doesn't start with https://"))
+    }
+    let b = link.to_bytes()
+    var i: usize = 8
+    var labels: usize = 0
+    var label: usize = 0
+    while i < b.len() and b[i] != b'/' {
+        let c = b[i]
+        if c == b'.' {
+            if label == 0 {
+                return some(String("its host has an empty part"))
+            }
+            labels += 1
+            label = 0
+        } else if ascii_alnum(c) or c == b'-' {
+            label += 1
+        } else {
+            return some(String("its host has only letters, digits, `-` and `.`, with no port, user, query or fragment"))
+        }
+        i += 1
+    }
+    if label == 0 {
+        return some(String("its host has an empty part"))
+    }
+    if labels == 0 {
+        return some(String("its host isn't a domain name"))
+    }
+    while i < b.len() {
+        let c = b[i]
+        if c == b'%' {
+            if i + 2 >= b.len() or not hex_digit(b[i + 1]) or not hex_digit(b[i + 2]) {
+                return some(String("its path has a `%` that isn't before two hex digits"))
+            }
+            i += 3
+            continue
+        }
+        if c == b'?' or c == b'#' {
+            return some(String("it has a query or a fragment"))
+        }
+        if not path_byte(c) {
+            return some(String("its path has a character a link doesn't"))
+        }
+        i += 1
+    }
+    return none
+}
+
+// The values `DIRECTORY_CATEGORIES` lists.
+fn categories() -> List<String> {
+    var out: List<String> = []
+    for (value, _, _, _, _, _) in DIRECTORY_CATEGORIES {
+        out.push(String(value))
+    }
+    return out
+}
+
+// Whether `table` is a table whose keys are all in `keys`. A port's `status` gets its own problem.
+fn table_of(table: Toml, at: String, keys: List<str>, problems: mut List<String>) -> bool {
+    match table {
+        Toml.Table(_) => {},
+        _ => {
+            problems.push("{at}: it's {table.kind()}, not a table")
+            return false
+        },
+    }
+    var all: List<String> = []
+    for key in keys {
+        all.push(String(key))
+    }
+    for k in table.keys() {
+        if all.contains(k.copy()) {
+            continue
+        }
+        if k == "status" and at.ends_with(".port") {
+            problems.push("{at}.status: only the directory's review confirms a port official, so plugin.toml doesn't give a status")
+        } else {
+            problems.push("{at}: `{escaped(clipped(k.copy()))}` isn't one of its keys: {all.join(", ")}")
+        }
+    }
+    return true
+}
+
+// `table`'s `key` as text, pushing a problem if it's missing or isn't text a listing shows.
+fn text_at(table: Toml, key: str, at: String, problems: mut List<String>) -> String? {
+    let v = table.get(String(key)) else {
+        problems.push("{at}.{key}: it's missing")
+        return none
+    }
+    return checked_text(v, "{at}.{key}", mut problems)
+}
+
+fn checked_text(v: Toml, at: String, problems: mut List<String>) -> String? {
+    let s = v.as_str() else {
+        problems.push("{at}: it's {v.kind()}, not text")
+        return none
+    }
+    if let why = text_problem(s.copy()) {
+        problems.push("{at}: {why}")
+        return none
+    }
+    return some(s)
+}
+
+fn category_at(table: Toml, at: String, problems: mut List<String>) -> String? {
+    let v = table.get(String("category")) else {
+        problems.push("{at}.category: it's missing, and it's one of {categories().join(", ")}")
+        return none
+    }
+    let s = v.as_str() else {
+        problems.push("{at}.category: it's {v.kind()}, not text")
+        return none
+    }
+    let all = categories()
+    if not all.contains(s.copy()) {
+        problems.push("{at}.category: `{escaped(clipped(s))}` isn't a category, which is one of {all.join(", ")}")
+        return none
+    }
+    return some(s)
+}
+
+fn tags_at(table: Toml, at: String, problems: mut List<String>) -> List<String> {
+    var tags: List<String> = []
+    let v = table.get(String("tags")) else return tags
+    let items = match v {
+        Toml.Array(items) => items,
+        _ => {
+            problems.push("{at}.tags: it's {v.kind()}, not a list")
+            return tags
+        },
+    }
+    if items.len() > TAGS_MAX {
+        problems.push("{at}.tags: it has {items.len()}, and a listing has at most {TAGS_MAX}")
+        return tags
+    }
+    for (i, item) in items.enumerate() {
+        let s = item.as_str() else {
+            problems.push("{at}.tags[{i}]: it's {item.kind()}, not text")
+            continue
+        }
+        if not tag_ok(s.copy()) {
+            problems.push("{at}.tags[{i}]: `{escaped(clipped(s))}` isn't a tag, which is 1 to {TAG_MAX} of a to z, 0 to 9 and -")
+            continue
+        }
+        if tags.contains(s.copy()) {
+            problems.push("{at}.tags[{i}]: `{s}` is there twice")
+            continue
+        }
+        tags.push(s)
+    }
+    return tags
+}
+
+fn tag_ok(tag: String) -> bool {
+    if tag.is_empty() or tag.len() > TAG_MAX {
+        return false
+    }
+    for c in tag.to_bytes() {
+        if not ((c >= b'a' and c <= b'z') or (c >= b'0' and c <= b'9') or c == b'-') {
+            return false
+        }
+    }
+    return true
+}
+
+// `table`'s `key` as a link, if it has one. `page`: a project page, which has a path and isn't a
+// `.jar` or `.zip` file.
+fn link_at(table: Toml, key: str, at: String, page: bool, problems: mut List<String>) -> String? {
+    let v = table.get(String(key)) else return none
+    let s = v.as_str() else {
+        problems.push("{at}.{key}: it's {v.kind()}, not a link")
+        return none
+    }
+    var why = link_problem(s.copy())
+    if why == none and page {
+        let lower = s.to_lower_root()
+        if lower.ends_with(".jar") or lower.ends_with(".zip") {
+            why = some(String("it's a download, and a project page isn't"))
+        } else if not s[8..].contains("/") {
+            why = some(String("it has no path, and a project page does"))
+        }
+    }
+    if let w = why {
+        problems.push("{at}.{key}: `{escaped(clipped(s))}` isn't a link a listing gives: {w}")
+        return none
+    }
+    return some(s)
+}
+
+// The text list at `key`: at least one item, no two the same.
+fn credits_at(table: Toml, key: str, at: String, problems: mut List<String>) -> List<String> {
+    var out: List<String> = []
+    let v = table.get(String(key)) else {
+        problems.push("{at}.{key}: it's missing")
+        return out
+    }
+    let items = match v {
+        Toml.Array(items) => items,
+        _ => {
+            problems.push("{at}.{key}: it's {v.kind()}, not a list")
+            return out
+        },
+    }
+    if items.is_empty() {
+        problems.push("{at}.{key}: it's empty")
+    }
+    for (i, item) in items.enumerate() {
+        let s = checked_text(item, "{at}.{key}[{i}]", mut problems) else continue
+        if out.contains(s.copy()) {
+            problems.push("{at}.{key}[{i}]: `{s}` is there twice")
+            continue
+        }
+        out.push(s)
+    }
+    return out
+}
+
+fn port_at(table: Toml, at: String, problems: mut List<String>) -> Port? {
+    let v = table.get(String("port")) else return none
+    let here = "{at}.port"
+    if not table_of(v, here.copy(), PORT_KEYS.to_list(), mut problems) {
+        return none
+    }
+    let upstream = text_at(v, "upstream", here.copy(), mut problems)
+    if v.get(String("project_page")) == none {
+        problems.push("{here}.project_page: it's missing")
+    }
+    let page = link_at(v, "project_page", here.copy(), true, mut problems)
+    let authors = credits_at(v, "authors", here.copy(), mut problems)
+    let maintainers = credits_at(v, "maintainers", here.copy(), mut problems)
+    let license = text_at(v, "license_or_permission", here.copy(), mut problems)
+    let u = upstream else return none
+    let p = page else return none
+    let l = license else return none
+    return some(Port { upstream: u, project_page: p, authors: authors, maintainers: maintainers, license_or_permission: l })
+}
+
+// The rows. `port`: the listing is a port's, so every row says what players install.
+fn rows_at(table: Toml, port: bool, at: String, problems: mut List<String>) -> List<Row> {
+    var rows: List<Row> = []
+    let here = "{at}.compatibility"
+    let v = table.get(String("compatibility")) else {
+        problems.push("{here}: it's missing, and a [[directory.compatibility]] row gives each Minecraft version and protocol the release supports")
+        return rows
+    }
+    let items = match v {
+        Toml.Array(items) => items,
+        _ => {
+            problems.push("{here}: it's {v.kind()}, not a list of [[directory.compatibility]] rows")
+            return rows
+        },
+    }
+    if items.is_empty() {
+        problems.push("{here}: it has no rows")
+    }
+    var seen: List<Json> = []
+    for (i, item) in items.enumerate() {
+        let row_at = "{here}[{i}]"
+        let r = row_of(item, port, row_at.copy(), mut problems) else continue
+        let shown = row_json(r, LinkedMap<String, Json>())
+        var same: usize? = none
+        for (j, s) in seen.enumerate() {
+            if s == shown {
+                same = some(j)
+                break
+            }
+        }
+        if let j = same {
+            problems.push("{row_at}: it's the same as row {j}")
+            continue
+        }
+        seen.push(shown)
+        rows.push(r)
+    }
+    return rows
+}
+
+fn row_of(item: Toml, port: bool, at: String, problems: mut List<String>) -> Row? {
+    if not table_of(item, at.copy(), ROW_KEYS.to_list(), mut problems) {
+        return none
+    }
+    let mc = text_at(item, "mc_version", at.copy(), mut problems)
+    var protocol: i64? = none
+    if let p = item.get(String("protocol")) {
+        if let n = p.as_i64() {
+            if n >= 0 and n <= i64(i32.MAX) {
+                protocol = some(n)
+            } else {
+                problems.push("{at}.protocol: {n} isn't a protocol number, which is 0 to {i32.MAX}")
+            }
+        } else {
+            problems.push("{at}.protocol: it's {p.kind()}, not a protocol number")
+        }
+    } else {
+        problems.push("{at}.protocol: it's missing")
+    }
+    let calcite = text_at(item, "calcite_version", at.copy(), mut problems)
+    var players: ClientMod? = none
+    var told = true
+    if let p = item.get(String("players")) {
+        if let s = p.as_str() {
+            if s != NO_CLIENT_INSTALL {
+                problems.push("{at}.players: `{escaped(clipped(s))}` isn't {NO_CLIENT_INSTALL} or a table naming the mod")
+                told = false
+            }
+        } else {
+            players = client_mod(p, "{at}.players", mut problems)
+            told = players != none
+        }
+    } else if port {
+        problems.push("{at}.players: it's missing, and a port says what players install: {NO_CLIENT_INSTALL} or a table naming the mod")
+        told = false
+    }
+    let m = mc else return none
+    let n = protocol else return none
+    let c = calcite else return none
+    if not told {
+        return none
+    }
+    return some(Row { mc_version: m, protocol: n, calcite_version: c, players: players })
+}
+
+fn client_mod(v: Toml, at: String, problems: mut List<String>) -> ClientMod? {
+    if not table_of(v, at.copy(), MOD_KEYS.to_list(), mut problems) {
+        return none
+    }
+    let name = text_at(v, "mod", at.copy(), mut problems)
+    let version = text_at(v, "mod_version", at.copy(), mut problems)
+    let loader = text_at(v, "loader", at.copy(), mut problems)
+    let loader_version = text_at(v, "loader_version", at.copy(), mut problems)
+    var deps = LinkedMap<String, String>()
+    var whole = true
+    if let d = v.get(String("dependencies")) {
+        match d {
+            Toml.Table(t) => {
+                for (k, req) in t {
+                    let here = "{at}.dependencies"
+                    if let why = text_problem(k.copy()) {
+                        problems.push("{here}: a mod's name: {why}")
+                        whole = false
+                        continue
+                    }
+                    let r = checked_text(req, "{here}.{k}", mut problems) else {
+                        whole = false
+                        continue
+                    }
+                    deps.insert(k.copy(), r)
+                }
+            },
+            _ => {
+                problems.push("{at}.dependencies: it's {d.kind()}, not a table of mods and versions")
+                whole = false
+            },
+        }
+    }
+    let n = name else return none
+    let ver = version else return none
+    let l = loader else return none
+    let lv = loader_version else return none
+    if not whole {
+        return none
+    }
+    return some(ClientMod { name: n, version: ver, loader: l, loader_version: lv, dependencies: deps })
+}
+
+// A row as an entry gives it, its server needing `deps`.
+fn row_json(r: Row, deps: LinkedMap<String, Json>) -> Json {
+    var row = LinkedMap<String, Json>()
+    row.insert(String("mc_version"), Json.Str(r.mc_version.copy()))
+    row.insert(String("protocol"), Json.Int(r.protocol))
+    var server = LinkedMap<String, Json>()
+    server.insert(String("calcite_version"), Json.Str(r.calcite_version.copy()))
+    server.insert(String("dependencies"), Json.Object(deps.copy()))
+    row.insert(String("server"), Json.Object(server))
+    if let p = r.players {
+        var m = LinkedMap<String, Json>()
+        m.insert(String("mod"), Json.Str(p.name.copy()))
+        m.insert(String("mod_version"), Json.Str(p.version.copy()))
+        m.insert(String("loader"), Json.Str(p.loader.copy()))
+        m.insert(String("loader_version"), Json.Str(p.loader_version.copy()))
+        var d = LinkedMap<String, Json>()
+        for (k, req) in p.dependencies {
+            d.insert(k.copy(), Json.Str(req.copy()))
+        }
+        m.insert(String("dependencies"), Json.Object(d))
+        row.insert(String("players"), Json.Object(m))
+    } else {
+        row.insert(String("players"), Json.Str(String(NO_CLIENT_INSTALL)))
+    }
+    return Json.Object(row)
+}
+
+fn strings_json(items: List<String>) -> Json {
+    var out: List<Json> = []
+    for s in items {
+        out.push(Json.Str(s.copy()))
+    }
+    return Json.Array(out)
+}
+
+// Whether `c` is white space as the entry schema's `\S` reads it, beyond the characters `hidden`
+// names: the space, the no-break space and Unicode's other space separators.
+fn blank(c: u32) -> bool {
+    return c == 0x20 or c == 0xA0 or c == 0x1680 or (c >= 0x2000 and c <= 0x200A) or c == 0x202F or c == 0x205F or c == 0x3000
+}
+
+fn ascii_alnum(c: u8) -> bool {
+    return (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9')
+}
+
+fn hex_digit(c: u8) -> bool {
+    return (c >= b'0' and c <= b'9') or (c >= b'a' and c <= b'f') or (c >= b'A' and c <= b'F')
+}
+
+// RFC 3986's unreserved and sub-delims characters, `:`, `@` and `/`.
+fn path_byte(c: u8) -> bool {
+    if ascii_alnum(c) {
+        return true
+    }
+    for p in "-._~!$&'()*+,;=:@/".to_bytes() {
+        if c == p {
+            return true
+        }
+    }
+    return false
+}
