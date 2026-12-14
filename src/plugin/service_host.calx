@@ -198,6 +198,8 @@ pub struct Call {
     messages: List<Message> = []
     config: PluginConfig? = none
     commands: List<String> = []
+    // For a service's call (CAL-1760), the slot of the outermost call it ran in.
+    root: u32? = none
 }
 
 /// The services, behind `HostV1`.
@@ -231,6 +233,9 @@ pub struct ServiceHost {
     queues: SortedMap<u32, IoQueue>
     caches: Map<u32, RegionCache>
     features: u64
+    // The services' calls that returned within each outermost call, by its slot, in the order
+    // they returned (CAL-1760). They end as it does, kept if it succeeds.
+    nested: Map<u32, List<CtxToken>> = Map<u32, List<CtxToken>>()
 }
 
 // The region key the global phase's permission answers are cached under.
@@ -323,6 +328,7 @@ impl ServiceHost {
             if let call = self.calls.remove(slot) {
                 if let staged = call.staged { self.io.discard(staged) }
             }
+            self.rewind_root(slot, 0)
         }
     }
 
@@ -476,11 +482,113 @@ impl ServiceHost {
         _ = self.finish(token, false)
     }
 
+    /// The plugin that exports `service` now, if one does (CAL-1760).
+    pub fn service_owner(self, service: AbiHandle) -> String? {
+        for (id, p) in self.plugins {
+            for s in p.services {
+                if s.pending == none and s.handle.raw == service.raw { return some(id.copy()) }
+            }
+        }
+        return none
+    }
+
+    /// Whether any plugin exports a service now.
+    pub fn exports_services(self) -> bool {
+        for (_, p) in self.plugins {
+            for s in p.services {
+                if s.pending == none { return true }
+            }
+        }
+        return false
+    }
+
+    /// Starts a call of plugin `plugin`'s service from the live call `parent`, in its scope,
+    /// region and player session, handed `input` (CAL-1760): the call's token, or none for a
+    /// parent that has ended.
+    pub fn begin_service(mut self, parent: CtxToken, plugin: String, input: List<u8>) -> CtxToken? {
+        var root = parent.slot()
+        var region: u32? = none
+        var player: u64? = none
+        if let caller = self.calls.find(parent.slot()) {
+            if caller.token.raw != parent.raw { return none }
+            root = caller.root ?? root
+            region = caller.region
+            player = caller.guarded_player
+        } else {
+            return none
+        }
+        let token = self.begin(plugin, parent.scope(), region, false, input, player)
+        if let c = mut self.calls.find(token.slot()) { c.root = some(root) }
+        return some(token)
+    }
+
+    /// How many services' calls the outermost call of the live call `token` has kept so far, for
+    /// `rewind`.
+    pub fn service_mark(self, token: CtxToken) -> usize {
+        let root = self.root_of(token)
+        let kept = self.nested.find(root) else return 0
+        return kept.len()
+    }
+
+    /// Ends a service's call begun with `begin_service` that was handed `mark` from its parent: kept
+    /// until its outermost call ends if it succeeded, else dropped with the calls it made.
+    pub fn end_service(mut self, token: CtxToken, mark: usize, success: bool) {
+        let root = self.root_of(token)
+        if success {
+            if not self.nested.contains(root) { self.nested.insert(root, []) }
+            self.nested[root].push(token)
+            return
+        }
+        self.abort(token)
+        self.rewind_root(root, mark)
+    }
+
+    /// Drops the services' calls kept within the outermost call of the live call `token` since
+    /// `mark`, as a caller that can't take their effects does.
+    pub fn rewind(mut self, token: CtxToken, mark: usize) {
+        let root = self.root_of(token)
+        self.rewind_root(root, mark)
+    }
+
+    fn root_of(self, token: CtxToken) -> u32 {
+        let call = self.calls.find(token.slot()) else return token.slot()
+        return call.root ?? token.slot()
+    }
+
+    fn rewind_root(mut self, root: u32, mark: usize) {
+        var dropped = List<CtxToken>()
+        if let kept = mut self.nested.find(root) {
+            while kept.len() > mark { dropped.push(kept.pop()!) }
+        }
+        if mark == 0 { _ = self.nested.remove(root) }
+        for t in dropped { self.abort(t) }
+    }
+
+    // The newest write plugin `plugin`'s services' calls kept within the outermost call `root`
+    // made to the record, which its later calls read (CAL-1760).
+    fn kept_write(self, root: u32, plugin: String, owner: Owner, lifetime: u32, name: String) -> List<u8>? {
+        let kept = self.nested.find(root) else return none
+        var i = kept.len()
+        while i > 0 {
+            i -= 1
+            let call = self.calls.find(kept[i].slot()) else continue
+            if call.plugin != plugin { continue }
+            if let writes = call.writes {
+                if let bytes = writes.lookup(plugin, owner, lifetime, name) { return some(bytes) }
+            }
+        }
+        return none
+    }
+
     fn finish(mut self, token: CtxToken, success: bool) -> Call? {
         var call = self.calls.remove(token.slot()) else return none
         if call.token.raw != token.raw {
             self.calls.insert(token.slot(), call)
             return none
+        }
+        // The services' calls made within it end with it, in the order they returned.
+        if let kept = self.nested.remove(token.slot()) {
+            for t in kept { _ = self.finish(t, success) }
         }
         if success {
             if let staged = call.staged.take() {
@@ -956,6 +1064,12 @@ impl HostV1 for ServiceHost {
         let plugin = self.plugin_of(ctx)
         if let writes = self.calls[ctx.slot()].writes {
             if let bytes = writes.lookup(plugin, o, lifetime, name) {
+                out = bytes
+                return i32.wrap(u64(out.len()))
+            }
+        }
+        if let root = self.calls[ctx.slot()].root {
+            if let bytes = self.kept_write(root, plugin, o, lifetime, name) {
                 out = bytes
                 return i32.wrap(u64(out.len()))
             }

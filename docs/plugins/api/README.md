@@ -83,6 +83,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | `io_error` | -17 | An async operation failed outside the plugin: the network, the disk or the database. |
 | `pending` | -18 | An async operation hasn't completed yet. |
 | `internal` | -19 | The host failed in a way the plugin can't fix. The host logs the details. |
+| `service_failed` | -20 | The service a `service_call` reached faulted: it panicked, trapped or ran past its own budget. Nothing it did stands. |
 
 ## Scopes
 

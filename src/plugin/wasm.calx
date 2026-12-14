@@ -26,7 +26,7 @@ import plugin.abi_v1.{
     SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_STALE_CONTEXT,
     STATUS_UNSUPPORTED, check_call, dispatch, fn_by_name, fn_info,
 }
-import plugin.isolation.{native_heap}
+import plugin.isolation.{clock_ns, native_heap, own_ns}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_capi.{
     Api, EXTERN_WORDS, INSTANCE_WORDS, Raw, TRAP_INTERRUPT, TRAP_OUT_OF_FUEL, Trapped, UPDATE_DEADLINE_CONTINUE,
@@ -86,6 +86,8 @@ pub struct WasmLimits {
     /// The most linear memory each store (the global store and each worker store) may have, in
     /// bytes.
     pub memory_bytes: u64 = 67108864
+    /// The address of the service clock of the call running, whose time isn't the call's own, or 0.
+    pub clock: u64 = 0
 }
 
 impl WasmLimits {
@@ -183,6 +185,9 @@ struct StoreState {
     host_panicked: (String, String)?
     call_start: Instant
     call_budget_ns: u64
+    // The service clock and what it held as the call started.
+    clock: u64
+    clock_before: u64
     timed_out: bool
     output: String
     rng: u64
@@ -498,7 +503,7 @@ fn epoch_callback(ctx: *u8, data: *u8, epoch_deadline_delta: *u64, update_kind: 
     let api = unsafe { data.cast<Api>().read() }
     let at_ctx = unsafe { Raw { p: ctx } }
     var state = unsafe { api.get_data(at_ctx).p.cast<StoreState>().to_box() }
-    let elapsed = unsafe { Instant.now() }.nanos_since(state.value.call_start)
+    let elapsed = own_ns(unsafe { Instant.now() }.nanos_since(state.value.call_start), state.value.clock, state.value.clock_before)
     if elapsed < state.value.call_budget_ns {
         let rem_ns = state.value.call_budget_ns - elapsed
         let rem_ms = rem_ns / 1000000
@@ -887,10 +892,12 @@ impl WasmPlugin {
 
     fn global_call(mut self, host: mut (dyn HostV1)?, export: u32, args: List<u64>, budget_ms: u32) -> i32 ! PluginFault {
         var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
+        g.limits.clock = self.limits.clock
         let got = match g.invoke(mut host, export, args, budget_ms) {
             ok(v) => Outcome.Done(v),
             err(f) => Outcome.Faulted(f),
         }
+        g.limits.clock = 0
         if let Outcome.Done(status) = got {
             if export == EXPORT_ON_LOAD and status >= 0 { self.publish(mut g) }
             if export == EXPORT_ON_UNLOAD { self.publish(mut g, unloading: true) }
@@ -918,6 +925,7 @@ impl WasmPlugin {
     pub fn unload_for_reload(mut self, host: mut (dyn HostV1)?, ctx: CtxToken) -> List<u8> ! PluginFault {
         let budget = self.limits.budget_ms(ctx)
         var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
+        g.limits.clock = 0
         g.set_capture(true)
         let got = match g.invoke(mut host, EXPORT_ON_UNLOAD, [ctx.raw], budget) {
             ok(v) => Outcome.Done(v),
@@ -936,6 +944,7 @@ impl WasmPlugin {
     pub fn load_after_reload(mut self, host: mut (dyn HostV1)?, ctx: CtxToken, state: List<u8>) -> i32 ! PluginFault {
         let budget = self.limits.budget_ms(ctx)
         var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
+        g.limits.clock = 0
         g.set_handoff(some(state.copy()))
         let got = match g.invoke(mut host, EXPORT_ON_LOAD, [ctx.raw], budget) {
             ok(v) => Outcome.Done(v),
@@ -1032,6 +1041,8 @@ impl WasmInstance {
             host_panicked: none,
             call_start: unsafe { Instant.now() },
             call_budget_ns: 0,
+            clock: 0,
+            clock_before: 0,
             timed_out: false,
             output: String(),
             rng: seed,
@@ -1052,6 +1063,8 @@ impl WasmInstance {
             calls: 0,
             last_fuel: 0,
         }
+        // A clock belongs to the call that set it, not to an instance made during that call.
+        inst.limits.clock = 0
         inst.arm(plugin.limits.load_ms)
         var instance = words(INSTANCE_WORDS)
         match unsafe { api.instantiate(plugin.linker, inst.ctx, plugin.compiled, mut instance) } {
@@ -1092,6 +1105,8 @@ impl WasmInstance {
         var s = self.take_state()
         s.value.call_start = unsafe { Instant.now() }
         s.value.call_budget_ns = ms * 1000000
+        s.value.clock = self.limits.clock
+        s.value.clock_before = clock_ns(self.limits.clock)
         s.value.timed_out = false
         self.put_state(s)
         unsafe { self.api.arm(self.ctx, fuel, ms) }

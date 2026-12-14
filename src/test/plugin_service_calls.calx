@@ -1,0 +1,353 @@
+/// One plugin calls another's service through the live loader, native and WASM alike (CAL-1760).
+/// What a service does stands only if the outermost call succeeds, a later call in the same outer
+/// call reads what an earlier one wrote, and a service that faults counts the fault as its own.
+module test.plugin_service_calls
+
+import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL}
+import plugin.bundle.{native_ext}
+import plugin.isolation.{Budget, FaultKind}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command, current_exe, which}
+
+// Counters are session records {n: count}, whose int's four bytes, big-endian, are 5 to 8.
+const COUNTER: str = #"
+fn count(ctx: GlobalCtx, name: str) -> u32 {
+    let was = ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, String(name))!
+    var n: u32 = 0
+    if was.len() == 10 {
+        for b in was[5..9] { n = n * 256 + u32(b) }
+    }
+    return n
+}
+
+fn put(ctx: GlobalCtx, name: str, n: u32) {
+    let record: List<u8> = [10, 3, 0, 1, 110, u8.wrap(n >> 24), u8.wrap(n >> 16), u8.wrap(n >> 8), u8.wrap(n), 0]
+    ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, String(name), record)!
+}
+"#
+
+const ASK: str = #"
+// A call's result, or its status as a positive byte.
+fn ask(ctx: GlobalCtx, owner: str, name: str, input: List<u8>, function: u32) -> List<u8> {
+    let s = match ctx.service_lookup(String(owner), String(name), String("1")) {
+        ok(s) => s,
+        err(e) => return [0, u8.wrap(0 - e.code)],
+    }
+    return match ctx.service_call(s, function, input) {
+        ok(out) => out,
+        err(e) => [u8.wrap(0 - e.code)],
+    }
+}
+"#
+
+// The service `bank`, raw: the function index picks what it does.
+const BANK: str = #"
+import calcite.{CALL_KIND_SERVICE, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    _ = GlobalCtx { token: token }.service_export(String("bank"), String("1.2.0"))!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = target
+    let ctx = GlobalCtx { token: token }
+    let data = ctx.invocation_input()!
+    if kind != CALL_KIND_SERVICE or data.len() != usize(len) or data.len() < 4 { return -1 }
+    let f = data[0]
+    let args = data[4..]
+    if f == 0 {
+        let n = count(ctx, "n") + 1
+        put(ctx, "n", n)
+        ctx.invocation_output([u8.wrap(n)])!
+    } else if f == 1 {
+        ctx.invocation_output([u8.wrap(count(ctx, "n"))])!
+    } else if f == 2 {
+        put(ctx, "n", count(ctx, "n") + 100)
+        panic("bank broke")
+    } else if f == 3 {
+        put(ctx, "n", count(ctx, "n") + 100)
+        return -100
+    } else if f == 4 {
+        // Deposit here, then ask the vault. args: the vault's input, then whether its failure fails this.
+        let n = count(ctx, "n") + 1
+        put(ctx, "n", n)
+        let got = ask(ctx, "vault", "vault", [args[0]], 0)
+        if got.len() == 1 and got[0] >= 20 and args[1] == 1 { return -101 }
+        var out: List<u8> = [u8.wrap(n)]
+        out.extend(got)
+        ctx.invocation_output(out)!
+    } else if f == 5 {
+        ctx.invocation_output(ask(ctx, "bank", "bank", [], 1))!
+    } else if f == 6 {
+        ctx.invocation_output(ask(ctx, "desk", "desk", [], 0))!
+    } else if f == 7 {
+        var out = List<u8>()
+        for _ in 0..1000 { out.push(7) }
+        ctx.invocation_output(out)!
+    } else {
+        return -1
+    }
+    return 0
+}
+"#
+
+// The service `vault`, through the SDK: the input's first byte picks what it does.
+const VAULT: str = #"
+import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION}
+import calcite.attrs.{export_service, plugin}
+
+@plugin(id: "vault")
+pub struct Vaults {
+    vault: Vault
+}
+
+@export_service("vault", version: "1.0.0")
+pub fn vault(ctx: GlobalCtx, input: List<u8>) -> List<u8> ! AbiError {
+    if input.is_empty() { fail AbiError { code: -1 } }
+    if input[0] == 0 {
+        let n = count(ctx, "v") + 1
+        put(ctx, "v", n)
+        return [u8.wrap(n)]
+    }
+    if input[0] == 1 { return [u8.wrap(count(ctx, "v"))] }
+    if input[0] == 2 {
+        put(ctx, "v", count(ctx, "v") + 50)
+        panic("vault broke")
+    }
+    // Back to desk through bank: desk is still running.
+    return ask(ctx, "bank", "bank", [], 6)
+}
+"#
+
+// The caller. Each task is one scenario, and logs what each call answered.
+const DESK: str = #"
+import calcite.{CALL_KIND_SERVICE, CALL_KIND_TASK, GlobalCtx, LOG_LEVEL_INFO}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    _ = GlobalCtx { token: token }.service_export(String("desk"), String("1.0.0"))!
+    return 0
+}
+
+fn bank(ctx: GlobalCtx, function: u32, input: List<u8>) -> List<u8> {
+    return ask(ctx, "bank", "bank", input, function)
+}
+
+fn vault(ctx: GlobalCtx, op: u8) -> List<u8> {
+    return ask(ctx, "vault", "vault", [op], 0)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = len
+    let ctx = GlobalCtx { token: token }
+    if kind == CALL_KIND_SERVICE {
+        ctx.invocation_output([99])!
+        return 0
+    }
+    if kind != CALL_KIND_TASK { return -1 }
+    let line = if target == 1 {
+        "add {bank(ctx, 0, [])}"
+    } else if target == 2 {
+        "twice {bank(ctx, 0, [])} {bank(ctx, 0, [])}"
+    } else if target == 3 {
+        ctx.log(LOG_LEVEL_INFO, "add then fail {bank(ctx, 0, [])}")!
+        return -3
+    } else if target == 4 {
+        "bank {bank(ctx, 1, [])} vault {vault(ctx, 1)}"
+    } else if target == 5 {
+        "panic {bank(ctx, 2, [])}"
+    } else if target == 6 {
+        "refuse {bank(ctx, 3, [])}"
+    } else if target == 7 {
+        "relay {bank(ctx, 4, [2, 0])}"
+    } else if target == 8 {
+        "relay {bank(ctx, 4, [2, 1])}"
+    } else if target == 9 {
+        ctx.log(LOG_LEVEL_INFO, "relay then fail {bank(ctx, 4, [0, 0])}")!
+        return -3
+    } else if target == 10 {
+        "relay {bank(ctx, 4, [0, 0])}"
+    } else if target == 11 {
+        "self {bank(ctx, 5, [])} cycle {bank(ctx, 6, [])} loop {vault(ctx, 3)}"
+    } else if target == 12 {
+        "big {bank(ctx, 7, []).len()}"
+    } else if target == 13 {
+        // The vault's fourth fault disables it, so the last call finds its handle stale.
+        "wreck {vault(ctx, 2)} {vault(ctx, 2)} {vault(ctx, 2)}"
+    } else if target == 15 {
+        "bank {bank(ctx, 1, [])}"
+    } else {
+        "after {vault(ctx, 1)}"
+    }
+    ctx.log(LOG_LEVEL_INFO, line)!
+    return 0
+}
+"#
+
+fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: bool) {
+    let src = join(dir.copy(), String(id))
+    make_dir_all(src.copy())!
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    // The helpers go after the plugin's own imports. Desk keeps no counter.
+    let counter = if id == "desk" { "" } else { COUNTER }
+    write_text(join(src.copy(), "{id}.calx"), "{code}\n{counter}\n{ASK}")!
+    let ext = if wasm { "wasm" } else { native_ext() }
+    var args: List<String> = ["build"]
+    if wasm {
+        args.push("--target")
+        args.push("wasm32")
+    } else {
+        args.push("--plugin")
+    }
+    args.extend(["{id}.calx", String("-o"), join(dir.copy(), "plugins/{id}.{ext}")])
+    let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
+    assert(result.status.success(), "{id}: {result.text()}{result.error_text()}")
+    let events = if sdk_plugin { "\"events\", " } else { "" }
+    write_text(join(dir.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{events}\"messaging\", \"persistence\"]\n")!
+}
+
+// What each scenario logs, and the faults it leaves, in order. Byte lists are a call's output, or
+// its status as a positive byte: 20 is `service_failed`, 10 `denied`, 9 `not_found` and 3
+// `stale_handle`.
+const EXPECTED: str = #"
+add [1]
+twice [2] [3]
+desk failed: add then fail [4]
+bank [3] vault [0]
+refuse [100]
+bank [3] vault [0]
+desk failed: relay then fail [4, 1]
+bank [3] vault [0]
+relay [4, 1]
+bank [4] vault [1]
+self [10] cycle [10] loop [10]
+big 1000
+vault faulted: Panicked
+relay [101]
+bank [4]
+vault faulted: Panicked
+relay [5, 20]
+bank [5]
+bank faulted: Panicked
+panic [20]
+vault faulted: Panicked
+vault faulted: Panicked
+wreck [20] [20] [3]
+after [0, 9]
+"#
+
+// The scenarios in order, each followed by a check of the counters it changes. The ones where a
+// service faults come last: a WASM plugin's trap poisons its instance, which refuses every later
+// call, so after one the checks leave that plugin alone, and native and WASM answer alike.
+fn scenarios() -> List<u64> {
+    return [1, 2, 3, 4, 6, 4, 9, 4, 10, 4, 11, 12, 8, 15, 7, 15, 5, 13, 14]
+}
+
+fn run(host: mut PluginHost) -> List<String> {
+    let desk = host.find("desk")!
+    var out = List<String>()
+    for target in scenarios() {
+        host.new_tick()
+        let result = host.call(desk, String("task"), SCOPE_GLOBAL, Budget.Tick, CALL_KIND_TASK, target, [])
+        for n in host.take_notices() {
+            match n {
+                Notice.Log(_, _, text) => {
+                    if result.status == some(-3) { out.push("desk failed: {text}") } else { out.push(text.copy()) }
+                },
+                Notice.Faulted(f) => {
+                    let kind = match f.kind { FaultKind.Panicked => "Panicked", FaultKind.OutOfFuel => "OutOfFuel", FaultKind.OverBudget => "OverBudget", FaultKind.Failed => "Failed" }
+                    if f.plugin != "desk" { out.push("{f.plugin} faulted: {kind}") }
+                },
+                _ => {},
+            }
+        }
+        assert(result.fault == none or target == 3 or target == 9, "scenario {target}: desk faulted: {result.fault}")
+    }
+    return out
+}
+
+// One server from scratch, which must give exactly the expected answers. A second one, in its own
+// process for native plugins, then answers as the first did: nothing depends on timing or order.
+fn exercise(dir: String) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["bank", "desk", "vault"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.budgets.tick_ms = 500
+    // The vault's fourth fault disables it, in the middle of `wreck`.
+    settings.fault_limit = 4
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+        if let Notice.Faulted(f) = n { panic("{f.plugin} faulted loading: {f.message}") }
+    }
+    let lines = run(mut host)
+    let want = EXPECTED.trim().split("\n")
+    assert(lines == want, "service calls:\n{lines.join("\n")}")
+    let bank = host.find("bank")!
+    let vault = host.find("vault")!
+    let desk = host.find("desk")!
+    // Each fault counts on the service that had it, never on its caller.
+    assert(host.plugins[bank].guard.faults == 1 and host.plugins[vault].guard.faults == 4, "fault accounting: bank {host.plugins[bank].guard.faults} vault {host.plugins[vault].guard.faults}")
+    assert(host.plugins[desk].guard.faults == 2 and host.plugins[desk].enabled and host.plugins[bank].enabled and not host.plugins[vault].enabled, "who is still enabled")
+    host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_SERVICE_NATIVE_DIR") {
+        exercise(dir)
+        return
+    }
+    // Release workers receive the suite and its fixtures, not the compiler.
+    let prebuilt = variable("CALCITE_SERVICE_FIXTURES")
+    let publish = variable("CALCITE_BUILD_SERVICE_FIXTURES")
+    for wasm in [false, true] {
+        let kind = if wasm { String("wasm") } else { String("native") }
+        if let root = prebuilt {
+            if wasm and not is_dir(join(root.copy(), kind.copy())) {
+                println("WASM service checks skipped: no prebuilt WASM fixtures")
+                continue
+            }
+        } else if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) {
+            println("WASM service checks skipped: need wasm-ld and Wasmtime")
+            continue
+        }
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root.copy(), kind.copy()), plugins.copy())!
+        } else {
+            let calx = variable("CALX") ?? which("calx") else panic("plugin service fixtures require calx")
+            make_dir_all(plugins.copy())!
+            copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+            build(dir.copy(), calx.copy(), "bank", BANK, false, wasm)
+            build(dir.copy(), calx.copy(), "vault", VAULT, true, wasm)
+            build(dir.copy(), calx, "desk", DESK, false, wasm)
+        }
+        if let root = publish {
+            copy_dir_all(plugins, join(root.copy(), kind))!
+            remove_dir_all(dir)!
+            continue
+        }
+        for _ in 0..2 {
+            if wasm {
+                exercise(dir.copy())
+            } else {
+                // A library binds to one process once. The child also releases it before the
+                // parent removes the fixtures.
+                let child = Command.new(current_exe()).arg("plugin_service_calls").env("CALCITE_SERVICE_NATIVE_DIR", dir.copy()).output()!
+                assert(child.status.success(), "{child.text()}{child.error_text()}")
+            }
+        }
+        remove_dir_all(dir)!
+        println(if wasm { "WASM service calls ok" } else { "native service calls ok" })
+    }
+    println("ok")
+}

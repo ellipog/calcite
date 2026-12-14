@@ -342,6 +342,24 @@ pub struct PermissionSubject {
     pub dimension: String
 }
 
+/// The most a service's call takes in or gives back, in bytes (CAL-1760).
+pub const MAX_SERVICE_BYTES: usize = 1048576
+
+/// What a service's call came to (CAL-1760): its status, its result, and what it changed, which
+/// the caller's call takes on.
+pub struct Routed {
+    pub status: i32
+    pub output: List<u8> = []
+    pub effects: Effects = Effects()
+}
+
+/// Where a plugin's `service_call` goes: the loader's other plugins, lent for the call (CAL-1760).
+pub interface ServiceRouter {
+    /// Calls function `function` of plugin `owner`'s `service` with `input`, in `scope`, from the
+    /// call whose token with the services is `parent`.
+    fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, parent: CtxToken) -> Routed
+}
+
 pub struct Bindings {
     pub generation: Shared<Generation>? = none
     pub online: Shared<List<OnlinePlayer>>? = none
@@ -356,6 +374,9 @@ pub struct Bindings {
     pub region_player: u64 = 0
     pub permissions: u32? = none
     pub voter: dyn PermissionProvider? = none
+    pub router: dyn ServiceRouter? = none
+    /// The address of the service clock of the call running, 0 outside a call that routes services.
+    pub service_clock: u64 = 0
     pub subject: PermissionSubject? = none
     pub permission_version: u64 = 0
     pub before_packs: bool = false
@@ -725,6 +746,25 @@ fn leave(s: own Box<CoreState>, e: own Box<Effects>, status: i32) -> i32 {
         _ = s.into_ptr()
     }
     return status
+}
+
+// What a service's effects cost the call that takes them on, in effect bytes: none for none.
+fn weigh(e: Effects) -> usize {
+    var bytes = (e.players.len() + e.inventory.len()) * EFFECT_OVERHEAD
+    for (_, channel, payload) in e.posts {
+        bytes += EFFECT_OVERHEAD + channel.len() + payload.len()
+    }
+    if e.invalidate { bytes += EFFECT_OVERHEAD }
+    return bytes
+}
+
+// A service's effects, after the caller's own so far. A service gets no event, packet or command
+// of its caller's, so it has none of those effects.
+fn absorb(into: mut Effects, from: Effects) {
+    into.players.extend(from.players)
+    into.inventory.extend(from.inventory)
+    into.posts.extend(from.posts)
+    if from.invalidate { into.invalidate = true }
 }
 
 /// The core functions for one plugin: its ID, grants and features, and the address of its
@@ -1711,6 +1751,59 @@ impl HostV1 for CoreHost {
         let status = h.value.message_send_plugin(token, plugin, channel, payload)
         unsafe { _ = h.into_ptr() }
         return status
+    }
+
+    fn service_export(mut self, ctx: CtxToken, name: String, version: String, out: mut AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.service_export(token, name, version, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn service_lookup(mut self, ctx: CtxToken, plugin: String, name: String, version: String, out: mut AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.service_lookup(token, plugin, name, version, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    // The service runs as its plugin's own call, with the loader's other plugins lent to the
+    // router (CAL-1760). Its effects join this call's and stand only if this call does.
+    fn service_call(mut self, ctx: CtxToken, service: AbiHandle, function: u32, input: List<u8>, out: mut List<u8>) -> i32 {
+        if input.len() > MAX_SERVICE_BYTES { return STATUS_BAD_ARGUMENT }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let h = unsafe { services_at(at) }
+        let owner = h.value.service_owner(service)
+        let mark = h.value.service_mark(token)
+        unsafe { _ = h.into_ptr() }
+        let id = owner else return STATUS_STALE_HANDLE
+        if id == self.id { return STATUS_DENIED }
+        let s = unsafe { state_at(self.state) }
+        var router = if let b = s.value.bindings { b.router.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        var routed = Routed { status: STATUS_DENIED }
+        if let r = mut router {
+            routed = r.route(ctx.scope(), id, service, function, input, token)
+        }
+        if routed.status < 0 { return routed.status }
+        let cost = weigh(routed.effects)
+        if cost > 0 {
+            var st = unsafe { state_at(self.state) }
+            if not st.value.reserve(cost) {
+                unsafe { _ = st.into_ptr() }
+                var back = unsafe { services_at(at) }
+                back.value.rewind(token, mark)
+                unsafe { _ = back.into_ptr() }
+                return STATUS_BUDGET_EXCEEDED
+            }
+            var e = st.value.changes()
+            absorb(mut e.value, routed.effects)
+            _ = leave(st, e, STATUS_OK)
+        }
+        out = routed.output
+        return STATUS_OK
     }
 
     fn async_http(mut self, ctx: CtxToken, request: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {

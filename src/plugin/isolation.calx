@@ -410,6 +410,32 @@ fn record_load(at: u64, status: i32) -> bool {
     return status >= 0
 }
 
+/// The nanoseconds the service clock at `at` holds, 0 without one. A routed service call adds the
+/// time its service ran, so its caller's own time leaves it out (CAL-1760).
+pub fn clock_ns(at: u64) -> u64 {
+    if at == 0 { return 0 }
+    return unsafe {
+        let cell: [u64; 1] = [at]
+        cell.as_ptr().cast<*u64>().read().read()
+    }
+}
+
+/// Sets the service clock at `at`, if there's one.
+pub fn set_clock(at: u64, ns: u64) {
+    if at == 0 { return }
+    unsafe {
+        let cell: [u64; 1] = [at]
+        cell.as_ptr().cast<*u64>().read().write(ns)
+    }
+}
+
+/// `ns` of a call less the time its services ran: what the clock at `at` gained since it read
+/// `before`.
+pub fn own_ns(ns: u64, at: u64, before: u64) -> u64 {
+    let nested = clock_ns(at) - before
+    return if nested >= ns { 0 } else { ns - nested }
+}
+
 impl Guard {
     pub fn fault_limit(self) -> usize {
         return self.window.limit
@@ -630,8 +656,9 @@ impl Guard {
     }
 
     /// Runs `f`, a call into the plugin named `handler`, in its heap on `budget`. With
-    /// `status_faults`, a negative status it returns is a fault too, as `on_call`'s is.
-    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false) -> Outcome {
+    /// `status_faults`, a negative status it returns is a fault too, as `on_call`'s is. The time the
+    /// services it calls run, which they add to the service clock at `clock`, isn't its own.
+    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false, clock: u64 = 0) -> Outcome {
         if self.disabled {
             return Outcome { status: none, fault: none, micros: 0 }
         }
@@ -641,6 +668,7 @@ impl Guard {
         }
         push_plugin_context(self.id, handler)
         let start = unsafe { Instant.now() }
+        let nested = clock_ns(clock)
         var returned: i32? = none
         var stop: Stop? = none
         var fresh: Slots? = none
@@ -683,7 +711,7 @@ impl Guard {
         }
         let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
         if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
-        let ns = unsafe { Instant.now() }.nanos_since(start)
+        let ns = own_ns(unsafe { Instant.now() }.nanos_since(start), clock, nested)
         pop_context()
         var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns)
         if out.fault == none and out.code() >= 0 {
