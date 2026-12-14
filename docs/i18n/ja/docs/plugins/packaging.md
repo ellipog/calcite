@@ -19,6 +19,36 @@ api_version = "1.0"
 
 プラグイン ID、マニフェストのバージョン文字列（`+build` などの接尾辞を含む）、`.calcite` アーカイブの SHA-256 がすべて承認時の値と完全に一致する必要があります。マニフェストが `v1.2.3` なら、パッケージ化の前に修正してください。すでに承認済みの場合は、パッケージを作り直して再承認を受けてください。ディレクトリの登録情報だけから `v` を削除してはいけません。
 
+## ディレクトリの掲載情報 {#directory-listing}
+
+ディレクトリに公開するリリースには、`plugin.toml` の `[directory]` テーブルも必要です。ローダーはこのテーブルを読みません。ディレクトリはリリースの公開エントリを、このテーブルとアーカイブの残りの内容だけから作成し、アップロードと一緒に送られた情報は使いません。
+
+```toml
+[directory]
+summary = "Set homes and go back to them"
+category = "utility"
+tags = ["homes", "teleport"]
+homepage = "https://example.org/homes"
+source = "https://example.org/homes/src"
+issues = "https://example.org/homes/issues"
+
+[[directory.compatibility]]
+mc_version = "26.4"
+protocol = 778
+calcite_version = "0.1.0"
+players = "no_client_install"
+```
+
+- `summary`（必須）: 256 文字以内のテキスト。
+- `category`（必須）: `admin`、`chat`、`economy`、`gameplay`、`library`、`minigames`、`protection`、`utility`、`world`、`other` のいずれか。
+- `tags`: 最大 5 個。それぞれ `a` から `z`、`0` から `9`、`-` の 1 から 24 文字で、重複は不可。
+- `homepage`、`source`、`issues`: 256 バイト以内の `https://` リンク。`example.org` のようなドメイン名を指し、パスは任意で、ポート、ユーザー、クエリ、フラグメントは含められません。
+- `[[directory.compatibility]]`（1 行以上）: リリースが対応する Minecraft のバージョンとプロトコル、および動作する Calcite のバージョン。`plugin.toml` で `mc_version` や `protocol` を指定している場合、すべての行がそれに一致する必要があります。`players` は `no_client_install` か、プレイヤーが導入する Mod を示す `[directory.compatibility.players]` テーブルです。このテーブルには `mod`、`mod_version`、`loader`、`loader_version` と、Mod 名とバージョンを並べた省略可能な `dependencies` テーブルを書きます。エントリの各行には `[dependencies]` の必須依存関係が入ります。
+
+Mod の移植版は、`upstream`、`project_page`（パスを持つ `https://` のページで、`.jar` や `.zip` のダウンロードは不可）、`authors`、`maintainers`、`license_or_permission` を含む `[directory.port]` テーブルを追加し、すべての行に `players` を書きます。
+
+テーブル内のテキストとマニフェストの `name` には、制御文字、不可視文字、文字の向きを変える文字を含められません。テーブルには公開者、移植版のステータス、提出経路、バッジ、メディアは書きません。公開者はリリースをアップロードしたアカウントから決まり、それ以外はディレクトリが設定します。
+
 ## アーカイブの作成と検査 {#create-and-inspect-the-archive}
 
 新しく作成した `package/` に、アーカイブ内と同じ構成でファイルを配置し、Calcite バイナリの `--pack-plugin` オプションでパッケージ化します。このオプションはディレクトリの隣に `package.calcite` を書き出して終了します。`mkdir` が失敗した場合は作業を止め、別の新しいディレクトリを使ってください。

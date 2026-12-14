@@ -19,6 +19,36 @@ For a directory release, use `version = "1.2.3"` in `plugin.toml`, not `version 
 
 Approval covers the exact plugin ID, manifest version string (including any `+build` suffix) and SHA-256 of the `.calcite` archive. If the manifest says `v1.2.3`, change it before packaging. If the archive was already approved, repackage it and get fresh approval. Do not strip `v` only from the directory entry.
 
+## Directory listing
+
+A directory release also needs a `[directory]` table in `plugin.toml`. The loader doesn't read it. The directory builds the release's public entry from this table and the rest of the archive, never from anything sent beside the upload.
+
+```toml
+[directory]
+summary = "Set homes and go back to them"
+category = "utility"
+tags = ["homes", "teleport"]
+homepage = "https://example.org/homes"
+source = "https://example.org/homes/src"
+issues = "https://example.org/homes/issues"
+
+[[directory.compatibility]]
+mc_version = "26.4"
+protocol = 778
+calcite_version = "0.1.0"
+players = "no_client_install"
+```
+
+- `summary` (required): text of at most 256 characters.
+- `category` (required): one of `admin`, `chat`, `economy`, `gameplay`, `library`, `minigames`, `protection`, `utility`, `world` and `other`.
+- `tags`: at most 5, each 1 to 24 of `a` to `z`, `0` to `9` and `-`, none twice.
+- `homepage`, `source`, `issues`: `https://` links of at most 256 bytes, to a domain name such as `example.org` with an optional path, and no port, user, query or fragment.
+- `[[directory.compatibility]]` (at least one): a Minecraft version and protocol the release supports, and the Calcite version it runs on. If `plugin.toml` sets `mc_version` or `protocol`, every row must match it. `players` is `no_client_install`, or a `[directory.compatibility.players]` table naming the mod players install: `mod`, `mod_version`, `loader`, `loader_version` and an optional `dependencies` table of mod names and versions. The entry gives each row the hard dependencies from `[dependencies]`.
+
+A mod port adds a `[directory.port]` table with `upstream`, `project_page` (an `https://` page with a path, not a `.jar` or `.zip` download), `authors`, `maintainers` and `license_or_permission`, and every row of a port gives `players`.
+
+Text in the table and the manifest's `name` can't contain a control, invisible or direction-changing character. The table has no publisher, port status, submission route, badge or media: the directory takes the publisher from the account that uploads the release, and sets the rest itself.
+
 ## Create and inspect the archive
 
 Lay the files out in a new `package/` directory as the archive holds them, then pack it with the Calcite binary's `--pack-plugin` option, which writes `package.calcite` beside the directory and exits. If `mkdir` fails, stop and choose a fresh directory.
