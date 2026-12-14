@@ -2,17 +2,24 @@
 # - Runs after `rig.yml` finishes on every `push` to `main` and `26.*` (via `workflow_run`) so
 #   slow non-gating jobs never compete with `Rig gate` for free runners and a failure here never
 #   causes `rig.yml` to conclude failure or freeze PR scoping.
-# - Caps background concurrency (`max-parallel: 2`, with `Stack depth` running after `Debug`) so
-#   deep checks use at most 2 of the 20 free runner slots while still covering every code commit
-#   reaching `main` and `26.*` with zero dropped commits.
-# - Reports `debug` and `stack-depth` outcomes on `main` through `tools/ci_red_main.calx` (one
-#   open `ci-red-main` issue per family naming the first bad commit and PR, auto-closing only
-#   when green on a strictly later `main` commit).
+# - Enforces a shared repository-wide concurrency group (`rig-deep-post-gate`, `max-parallel: 2`,
+#   with `Debug`, `Stack depth`, and `finalize` running sequentially) so overlapping pushes across
+#   `main` and `26.*` never exceed 2 runners in aggregate.
+# - Self-drains via `tools/ci_plan.calx --next-deep-rig-run` (FIFO oldest-first) so intermediate
+#   commits canceled as pending by GitHub concurrency are never dropped, while legacy inline-deep
+#   branches (such as `26.3`) and docs-only `mode=skip` pushes are skipped cleanly.
+# - Reports `debug` and `stack-depth` outcomes on `main` through `tools/ci_red_main.calx`, then
+#   dispatches `nightly.yml` with the exact target branch once both families pass.
 # - Runs on pull requests only when files that directly affect Debug, Stack depth, the test
 #   runner, or the Calx compiler pin change (zero runner overhead on ordinary PRs), and can be
 #   triggered manually on any branch via `workflow_dispatch`.
 name: rig-deep
-run-name: ${{ github.event_name == 'workflow_run' && format('rig-deep {0} ({1})', github.event.workflow_run.head_sha, github.event.workflow_run.head_branch) || format('rig-deep ({0})', github.ref_name) }}
+run-name: >-
+  ${{
+    (github.event_name == 'workflow_dispatch' && inputs.rig_run_id != '' && format('rig-deep queue rig:{0}', inputs.rig_run_id)) ||
+    (github.event_name == 'workflow_run' && format('rig-deep {0} ({1})', github.event.workflow_run.head_sha, github.event.workflow_run.head_branch)) ||
+    format('rig-deep ({0})', github.ref_name)
+  }}
 
 on:
   workflow_run:
@@ -44,9 +51,16 @@ on:
         description: Optional Calx git ref (branch, tag, or SHA) to test
         type: string
         default: ""
+      rig_run_id:
+        description: Internal FIFO queue-drain hint from a completed rig-deep run
+        type: string
+        default: ""
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('rig-deep-{0}', github.ref) || format('rig-deep-{0}-{1}', github.event.workflow_run.head_branch || github.ref_name, github.run_id) }}
+  group: ${{ github.event_name == 'pull_request' && format('rig-deep-pr-{0}', github.ref) || 'rig-deep-post-gate' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -71,8 +85,11 @@ jobs:
       contents: read
       actions: read
     outputs:
-      target_sha: ${{ steps.target.outputs.sha || steps.target-sha.outputs.sha }}
-      target_ref: ${{ steps.target.outputs.ref }}
+      target_sha: ${{ steps.select.outputs.target_sha || steps.manual-target.outputs.target_sha }}
+      target_branch: ${{ steps.select.outputs.target_branch || steps.manual-target.outputs.target_branch }}
+      target_ref: ${{ steps.select.outputs.target_ref || steps.manual-target.outputs.target_ref }}
+      trigger_rig_run: ${{ steps.select.outputs.trigger_rig_run }}
+      trigger_event: ${{ steps.select.outputs.trigger_event }}
       calx_sha: ${{ steps.calx.outputs.sha }}
       calx_release: ${{ steps.calx.outputs.release }}
       calx_version: ${{ steps.calx.outputs.version }}
@@ -91,44 +108,11 @@ jobs:
       need_jar: ${{ steps.plan.outputs.need_jar }}
       need_wasmtime: ${{ steps.plan.outputs.need_wasmtime }}
     steps:
-      - name: Determine checkout target
-        id: target
-        env:
-          EVENT: ${{ github.event_name }}
-          WR_SHA: ${{ github.event.workflow_run.head_sha }}
-          WR_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          INPUT_REF: ${{ inputs.ref || '' }}
-          DEFAULT_SHA: ${{ github.sha }}
-          DEFAULT_REF: ${{ github.ref }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT" = "workflow_run" ]; then
-            echo "checkout_ref=$WR_SHA" >> "$GITHUB_OUTPUT"
-            echo "sha=$WR_SHA" >> "$GITHUB_OUTPUT"
-            echo "ref=refs/heads/$WR_BRANCH" >> "$GITHUB_OUTPUT"
-          elif [ "$EVENT" = "workflow_dispatch" ] && [ -n "$INPUT_REF" ]; then
-            echo "checkout_ref=$INPUT_REF" >> "$GITHUB_OUTPUT"
-            echo "sha=" >> "$GITHUB_OUTPUT"
-            echo "ref=$DEFAULT_REF" >> "$GITHUB_OUTPUT"
-          else
-            echo "checkout_ref=" >> "$GITHUB_OUTPUT"
-            echo "sha=$DEFAULT_SHA" >> "$GITHUB_OUTPUT"
-            echo "ref=$DEFAULT_REF" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@v4
+        if: github.event_name != 'pull_request'
         with:
-          path: calcite
-          ref: ${{ steps.target.outputs.checkout_ref }}
-          fetch-depth: 2
-
-      - name: Resolve target SHA
-        id: target-sha
-        if: steps.target.outputs.sha == ''
-        working-directory: calcite
-        run: |
-          set -euo pipefail
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          path: control
+          fetch-depth: 1
 
       - name: Put LLVM and bootstrap Calx on PATH
         env:
@@ -171,44 +155,162 @@ jobs:
           tar -xzf "$archive"
           echo "$dir/calx/bin" >> "$GITHUB_PATH"
 
-      - name: Inspect triggering rig run
-        id: trigger
-        if: github.event_name == 'workflow_run'
-        working-directory: calcite
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
-          TRIGGER_RUN_ID: ${{ github.event.workflow_run.id }}
-        run: |
-          set -euo pipefail
-          calx tools/ci_plan.calx --inspect-rig-run \
-            --repo "$GITHUB_REPOSITORY" \
-            --run-id "$TRIGGER_RUN_ID" \
-            --github-output "$GITHUB_OUTPUT"
-
-      - name: Resolve Calx commit and release
-        id: calx
-        working-directory: calcite
+      - name: Select deep check target
+        id: select
         env:
           GH_TOKEN: ${{ github.token }}
           CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
           EVENT: ${{ github.event_name }}
-          TRIGGER_CALX_SHA: ${{ steps.trigger.outputs.calx_sha || '' }}
-          TRIGGER_CREATED_AT: ${{ github.event.workflow_run.created_at || '' }}
+          INPUT_REF: ${{ inputs.ref || '' }}
+          INPUT_RIG_RUN_ID: ${{ inputs.rig_run_id || '' }}
+          DEFAULT_SHA: ${{ github.sha }}
+          DEFAULT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_run" ] || { [ "$EVENT" = "workflow_dispatch" ] && [ -n "$INPUT_RIG_RUN_ID" ]; }; then
+            choice_file="$RUNNER_TEMP/next-deep.env"
+            rm -f "$choice_file"
+            (cd control && calx tools/ci_plan.calx --next-deep-rig-run \
+              --repo "$GITHUB_REPOSITORY" \
+              --exclude-deep-run-id "$GITHUB_RUN_ID" \
+              --github-output "$choice_file")
+            found=$(grep -E '^found=' "$choice_file" | head -1 | cut -d= -f2-)
+            if [ "$found" != "true" ]; then
+              echo "No pending split rig.yml push runs need deep checks (legacy inline or docs-only skip)."
+              {
+                echo "skip_all=true"
+                echo "checkout_ref="
+                echo "target_sha="
+                echo "target_branch="
+                echo "target_ref="
+                echo "trigger_rig_run="
+                echo "trigger_event=workflow_run"
+                echo "trigger_calx_sha="
+                echo "trigger_created_at="
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            rig_run_id=$(grep -E '^rig_run_id=' "$choice_file" | head -1 | cut -d= -f2-)
+            target_sha=$(grep -E '^target_sha=' "$choice_file" | head -1 | cut -d= -f2-)
+            target_branch=$(grep -E '^target_branch=' "$choice_file" | head -1 | cut -d= -f2-)
+            target_ref=$(grep -E '^target_ref=' "$choice_file" | head -1 | cut -d= -f2-)
+            calx_sha=$(grep -E '^calx_sha=' "$choice_file" | head -1 | cut -d= -f2-)
+            created_at=$(grep -E '^created_at=' "$choice_file" | head -1 | cut -d= -f2-)
+            echo "trigger-rig-run=$rig_run_id"
+            echo "target-branch=$target_branch"
+            echo "target-sha=$target_sha"
+            echo "trigger-event=workflow_run"
+            {
+              echo "skip_all=false"
+              echo "checkout_ref=$target_sha"
+              echo "target_sha=$target_sha"
+              echo "target_branch=$target_branch"
+              echo "target_ref=$target_ref"
+              echo "trigger_rig_run=$rig_run_id"
+              echo "trigger_event=workflow_run"
+              echo "trigger_calx_sha=$calx_sha"
+              echo "trigger_created_at=$created_at"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            {
+              echo "skip_all=false"
+              echo "checkout_ref=$INPUT_REF"
+              echo "target_sha="
+              echo "target_branch="
+              echo "target_ref="
+              echo "trigger_rig_run="
+              echo "trigger_event=workflow_dispatch"
+              echo "trigger_calx_sha="
+              echo "trigger_created_at="
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "trigger-event=pull_request"
+          echo "trigger-rig-run="
+          echo "target-branch="
+          echo "target-sha=$DEFAULT_SHA"
+          {
+            echo "skip_all=false"
+            echo "checkout_ref="
+            echo "target_sha=$DEFAULT_SHA"
+            echo "target_branch="
+            echo "target_ref=$DEFAULT_REF"
+            echo "trigger_rig_run="
+            echo "trigger_event=pull_request"
+            echo "trigger_calx_sha="
+            echo "trigger_created_at="
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.select.outputs.skip_all != 'true'
+        with:
+          path: calcite
+          ref: ${{ steps.select.outputs.checkout_ref }}
+          fetch-depth: 2
+
+      - name: Resolve manual dispatch target
+        id: manual-target
+        if: steps.select.outputs.skip_all != 'true' && steps.select.outputs.target_sha == ''
+        working-directory: calcite
+        env:
+          INPUT_REF: ${{ inputs.ref || '' }}
+          DEFAULT_REF_NAME: ${{ github.ref_name }}
+          DEFAULT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          branch=""
+          tref="$DEFAULT_REF"
+          if [ -z "$INPUT_REF" ]; then
+            branch="$DEFAULT_REF_NAME"
+            tref="refs/heads/$DEFAULT_REF_NAME"
+          elif git ls-remote --exit-code --heads origin "$INPUT_REF" >/dev/null 2>&1; then
+            branch="$INPUT_REF"
+            tref="refs/heads/$INPUT_REF"
+          fi
+          echo "trigger-event=workflow_dispatch"
+          echo "trigger-rig-run="
+          echo "target-branch=$branch"
+          echo "target-sha=$sha"
+          {
+            echo "target_sha=$sha"
+            echo "target_branch=$branch"
+            echo "target_ref=$tref"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Resolve Calx commit and release
+        id: calx
+        if: steps.select.outputs.skip_all != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
+          EVENT: ${{ github.event_name }}
+          TRIGGER_EVENT: ${{ steps.select.outputs.trigger_event }}
+          TRIGGER_CALX_SHA: ${{ steps.select.outputs.trigger_calx_sha || '' }}
+          TRIGGER_CREATED_AT: ${{ steps.select.outputs.trigger_created_at || '' }}
           INPUT_CALX_REF: ${{ inputs.calx_ref || '' }}
         run: |
           set -euo pipefail
           choice_file="$RUNNER_TEMP/calx-choice.env"
           rm -f "$choice_file"
-          args=(tools/ci_plan.calx --resolve-calx --releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file .github/calx-min-commit --github-output "$choice_file")
+          if [ "$EVENT" = "pull_request" ]; then
+            plan_dir="calcite"
+            min_file=".github/calx-min-commit"
+          else
+            plan_dir="control"
+            min_file="$GITHUB_WORKSPACE/calcite/.github/calx-min-commit"
+          fi
+          args=(tools/ci_plan.calx --resolve-calx --releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file "$min_file" --github-output "$choice_file")
           if [ -n "$INPUT_CALX_REF" ]; then
             args+=(--calx-ref "$INPUT_CALX_REF")
-          elif [ "$EVENT" = "workflow_run" ] && [[ "$TRIGGER_CALX_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+          elif [ "$TRIGGER_EVENT" = "workflow_run" ] && [[ "$TRIGGER_CALX_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             args+=(--calx-ref "$TRIGGER_CALX_SHA")
-          elif [ "$EVENT" = "workflow_run" ] && [ -n "$TRIGGER_CREATED_AT" ]; then
+          elif [ "$TRIGGER_EVENT" = "workflow_run" ] && [ -n "$TRIGGER_CREATED_AT" ]; then
             args+=(--as-of "$TRIGGER_CREATED_AT")
           fi
-          calx "${args[@]}"
+          (cd "$plan_dir" && calx "${args[@]}")
           sha=$(grep -E '^sha=' "$choice_file" | head -1 | cut -d= -f2-)
           release=$(grep -E '^release=' "$choice_file" | head -1 | cut -d= -f2-)
           version=$(grep -E '^version=' "$choice_file" | head -1 | cut -d= -f2-)
@@ -225,40 +327,35 @@ jobs:
 
       - name: Compute deep check plan
         id: plan
-        working-directory: calcite
         env:
           CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
           EVENT: ${{ github.event_name }}
-          TRIGGER_MODE: ${{ steps.trigger.outputs.mode || '' }}
+          SKIP_ALL: ${{ steps.select.outputs.skip_all }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = "workflow_run" ]; then
-            if [ "$TRIGGER_MODE" = "skip" ]; then
-              echo "Triggering rig run skipped (docs/site/docker only); skipping Debug and Stack depth."
-              {
-                echo "run_ci=false"
-                echo "mode=skip"
-                echo "run_tests=false"
-                echo "test_scope=none"
-                echo "tests="
-                echo "run_docs=false"
-                echo "run_oracle_tests=false"
-                echo "run_rig_tests=false"
-                echo "run_bot_build=false"
-                echo "run_debug=false"
-                echo "run_stack=false"
-                echo "stack_scope=none"
-                echo "need_jar=false"
-                echo "need_wasmtime=false"
-              } >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            calx tools/ci_plan.calx --full --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+          if [ "$SKIP_ALL" = "true" ]; then
+            {
+              echo "run_ci=false"
+              echo "mode=skip"
+              echo "run_tests=false"
+              echo "test_scope=none"
+              echo "tests="
+              echo "run_docs=false"
+              echo "run_oracle_tests=false"
+              echo "run_rig_tests=false"
+              echo "run_bot_build=false"
+              echo "run_debug=false"
+              echo "run_stack=false"
+              echo "stack_scope=none"
+              echo "need_jar=false"
+              echo "need_wasmtime=false"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          args=(tools/ci_plan.calx --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY")
           if [ "$EVENT" = "pull_request" ]; then
+            cd calcite
+            args=(tools/ci_plan.calx --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY")
             if git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
               args+=(--pr --base HEAD^1 --head HEAD)
             elif [ -n "$PR_BASE" ] && git fetch --no-tags --depth=1 origin "$PR_BASE"; then
@@ -266,16 +363,10 @@ jobs:
             else
               args+=(--full)
             fi
-          else
-            args+=(--full)
+            calx "${args[@]}"
+            exit 0
           fi
-          calx "${args[@]}"
-
-      - name: Finalize target outputs
-        env:
-          TARGET_SHA: ${{ steps.target.outputs.sha || steps.target-sha.outputs.sha }}
-        run: |
-          echo "target-sha=$TARGET_SHA"
+          (cd control && calx tools/ci_plan.calx --full --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY")
 
   calx-compiler:
     name: Build Calx (${{ matrix.platform }})
@@ -599,7 +690,7 @@ jobs:
           key: calx-objects-${{ matrix.platform }}-debug-${{ needs.plan.outputs.calx_sha }}-${{ needs.plan.outputs.target_sha || github.sha }}
 
       - name: Prune superseded object caches
-        if: matrix.primary && github.event_name == 'workflow_run' && needs.plan.outputs.target_ref == 'refs/heads/main' && github.run_attempt == '1'
+        if: matrix.primary && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_ref == 'refs/heads/main' && github.run_attempt == '1'
         continue-on-error: true
         shell: bash
         env:
@@ -798,7 +889,7 @@ jobs:
           key: calx-objects-linux-stack-${{ needs.plan.outputs.calx_sha }}-${{ needs.plan.outputs.target_sha || github.sha }}
 
       - name: Prune superseded object caches
-        if: matrix.shard == '1/3' && github.event_name == 'workflow_run' && needs.plan.outputs.target_ref == 'refs/heads/main' && github.run_attempt == '1'
+        if: matrix.shard == '1/3' && needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_ref == 'refs/heads/main' && github.run_attempt == '1'
         continue-on-error: true
         shell: bash
         env:
@@ -823,24 +914,52 @@ jobs:
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
           done <<< "$candidates"
 
-  report-debug:
-    name: Report main Debug status
-    needs: [plan, debug]
-    if: always() && !cancelled() && github.event_name == 'workflow_run' && needs.plan.outputs.target_ref == 'refs/heads/main' && needs.plan.outputs.run_debug == 'true' && needs.debug.result != 'skipped'
+  finalize:
+    name: Report deep status and drain queue
+    needs: [plan, debug, stack]
+    if: always() && !cancelled() && needs.plan.result == 'success' && github.event_name != 'pull_request' && needs.plan.outputs.run_ci == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       issues: write
-      actions: read
+      actions: write
       pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
+          path: control
+          fetch-depth: 1
+
+      - uses: actions/checkout@v4
+        if: needs.plan.outputs.target_branch == 'main'
+        with:
           path: calcite
           ref: ${{ needs.plan.outputs.target_sha }}
+          fetch-depth: 0
+
+      - name: Put LLVM and bootstrap Calx on PATH
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          llvm=""
+          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
+            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then llvm="$d"; fi
+          done
+          if [ -n "$llvm" ]; then echo "$llvm" >> "$GITHUB_PATH"; fi
+          gh api "repos/ellipog/calx/releases?per_page=30" > "$RUNNER_TEMP/calx-releases.json"
+          rel=$(jq -r '[ .[] | select((.tag_name | startswith("v")) and (.draft | not)) | (.tag_name | ltrimstr("v")) as $v | (.assets | map(.name)) as $n | select(($n | index("calx-" + $v + "-linux-x64.tar.gz")) != null and ($n | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null) | .tag_name ][0] // ""' "$RUNNER_TEMP/calx-releases.json")
+          ver=${rel#v}
+          dir="$RUNNER_TEMP/calx-report"
+          mkdir -p "$dir"
+          archive="calx-$ver-linux-x64.tar.gz"
+          gh release download "$rel" -R ellipog/calx -D "$dir" -p "$archive" -p "$archive.sha256"
+          (cd "$dir" && sha256sum -c "$archive.sha256" && tar -xzf "$archive")
+          echo "$dir/calx/bin" >> "$GITHUB_PATH"
 
       - name: Report main Debug status
+        if: needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_branch == 'main' && needs.plan.outputs.run_debug == 'true' && needs.debug.result != 'skipped'
         continue-on-error: true
         working-directory: calcite
         env:
@@ -850,43 +969,13 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          llvm=""
-          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
-            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then llvm="$d"; fi
-          done
-          if [ -n "$llvm" ]; then export PATH="$llvm:$PATH"; fi
-          gh api "repos/ellipog/calx/releases?per_page=30" > "$RUNNER_TEMP/calx-releases.json"
-          rel=$(jq -r '[ .[] | select((.tag_name | startswith("v")) and (.draft | not)) | (.tag_name | ltrimstr("v")) as $v | (.assets | map(.name)) as $n | select(($n | index("calx-" + $v + "-linux-x64.tar.gz")) != null and ($n | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null) | .tag_name ][0] // ""' "$RUNNER_TEMP/calx-releases.json")
-          ver=${rel#v}
-          dir="$RUNNER_TEMP/calx-report"
-          mkdir -p "$dir"
-          archive="calx-$ver-linux-x64.tar.gz"
-          gh release download "$rel" -R ellipog/calx -D "$dir" -p "$archive" -p "$archive.sha256"
-          (cd "$dir" && sha256sum -c "$archive.sha256" && tar -xzf "$archive")
-          export PATH="$dir/calx/bin:$PATH"
           CALX_CACHE="$RUNNER_TEMP/ci-red-main-cache" calx tools/ci_red_main.calx \
             --family debug --outcome "$OUTCOME" \
             --repo "$GITHUB_REPOSITORY" --sha "$TARGET_SHA" \
             --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL"
 
-  report-stack:
-    name: Report main Stack depth status
-    needs: [plan, stack]
-    if: always() && !cancelled() && github.event_name == 'workflow_run' && needs.plan.outputs.target_ref == 'refs/heads/main' && needs.plan.outputs.run_stack == 'true' && needs.stack.result != 'skipped'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      issues: write
-      actions: read
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: calcite
-          ref: ${{ needs.plan.outputs.target_sha }}
-
       - name: Report main Stack depth status
+        if: needs.plan.outputs.trigger_event == 'workflow_run' && needs.plan.outputs.target_branch == 'main' && needs.plan.outputs.run_stack == 'true' && needs.stack.result != 'skipped'
         continue-on-error: true
         working-directory: calcite
         env:
@@ -896,21 +985,53 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          llvm=""
-          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
-            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then llvm="$d"; fi
-          done
-          if [ -n "$llvm" ]; then export PATH="$llvm:$PATH"; fi
-          gh api "repos/ellipog/calx/releases?per_page=30" > "$RUNNER_TEMP/calx-releases.json"
-          rel=$(jq -r '[ .[] | select((.tag_name | startswith("v")) and (.draft | not)) | (.tag_name | ltrimstr("v")) as $v | (.assets | map(.name)) as $n | select(($n | index("calx-" + $v + "-linux-x64.tar.gz")) != null and ($n | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null) | .tag_name ][0] // ""' "$RUNNER_TEMP/calx-releases.json")
-          ver=${rel#v}
-          dir="$RUNNER_TEMP/calx-report"
-          mkdir -p "$dir"
-          archive="calx-$ver-linux-x64.tar.gz"
-          gh release download "$rel" -R ellipog/calx -D "$dir" -p "$archive" -p "$archive.sha256"
-          (cd "$dir" && sha256sum -c "$archive.sha256" && tar -xzf "$archive")
-          export PATH="$dir/calx/bin:$PATH"
           CALX_CACHE="$RUNNER_TEMP/ci-red-main-cache" calx tools/ci_red_main.calx \
             --family stack-depth --outcome "$OUTCOME" \
             --repo "$GITHUB_REPOSITORY" --sha "$TARGET_SHA" \
             --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL"
+
+      - name: Drain next pending rig.yml push run
+        continue-on-error: true
+        working-directory: control
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
+          CURRENT_RIG_RUN: ${{ needs.plan.outputs.trigger_rig_run }}
+        run: |
+          set -euo pipefail
+          next_file="$RUNNER_TEMP/next-deep.env"
+          rm -f "$next_file"
+          args=(tools/ci_plan.calx --next-deep-rig-run --repo "$GITHUB_REPOSITORY" --exclude-deep-run-id "$GITHUB_RUN_ID" --github-output "$next_file")
+          if [[ "$CURRENT_RIG_RUN" =~ ^[0-9]+$ ]]; then
+            args+=(--exclude-run-id "$CURRENT_RIG_RUN")
+          fi
+          calx "${args[@]}"
+          found=$(grep -E '^found=' "$next_file" | head -1 | cut -d= -f2-)
+          next_id=$(grep -E '^rig_run_id=' "$next_file" | head -1 | cut -d= -f2-)
+          if [ "$found" = "true" ] && [[ "$next_id" =~ ^[0-9]+$ ]]; then
+            echo "Dispatching next queued rig-deep run for rig.yml run $next_id"
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/rig-deep.yml/dispatches" \
+              -f ref="main" \
+              -f "inputs[rig_run_id]=$next_id"
+          else
+            echo "No further pending rig.yml push runs in queue."
+          fi
+
+      - name: Trigger nightly build for target branch
+        if: >-
+          needs.debug.result == 'success' &&
+          needs.stack.result == 'success' &&
+          (needs.plan.outputs.target_branch == 'main' || startsWith(needs.plan.outputs.target_branch, '26.')) &&
+          (needs.plan.outputs.trigger_rig_run != '' || inputs.calx_ref == '')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_BRANCH: ${{ needs.plan.outputs.target_branch }}
+        run: |
+          set -euo pipefail
+          echo "Dispatching nightly.yml for branch $TARGET_BRANCH (deep run $GITHUB_RUN_ID)"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/dispatches" \
+            -f ref="main" \
+            -f "inputs[branch]=$TARGET_BRANCH" \
+            -f "inputs[auto]=true" \
+            -f "inputs[deep_run_id]=$GITHUB_RUN_ID"

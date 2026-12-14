@@ -1455,8 +1455,13 @@ fn gh_api_job_log(repo: String, job_id: i64) -> ApiValue {
 struct WorkflowRunSummary {
     id: i64
     head_sha: String
+    head_branch: String
+    conclusion: String
+    event: String
     created_at: String
     created_ms: i64
+    updated_at: String
+    updated_ms: i64
 }
 
 struct RigRunGateInfo {
@@ -1469,6 +1474,50 @@ struct RigRunGateInfo {
 struct PlanLogSummary {
     mode: String
     calx_sha: String
+}
+
+struct DeepQueueCandidate {
+    id: i64
+    head_sha: String
+    branch: String
+    conclusion: String
+    created_at: String
+    created_ms: i64
+    has_inline_deep: bool
+    mode: String
+    calx_sha: String
+}
+
+fn is_deep_target_branch(branch: String) -> bool {
+    if branch == "main" {
+        return true
+    }
+    if not branch.starts_with("26.") {
+        return false
+    }
+    let rest = branch[3..].copy()
+    if rest.is_empty() {
+        return false
+    }
+    var saw_digit = false
+    var prev_dot = false
+    var i: usize = 0
+    while i < rest.len() {
+        let b = rest.byte_at(i)
+        if b >= 48 and b <= 57 {
+            saw_digit = true
+            prev_dot = false
+        } else if b == 46 {
+            if not saw_digit or prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else {
+            return false
+        }
+        i += 1
+    }
+    return saw_digit and not prev_dot
 }
 
 fn parse_workflow_runs_json(raw_json: String, before_as_of: String?) -> List<WorkflowRunSummary> ! String {
@@ -1497,17 +1546,42 @@ fn parse_workflow_runs_json(raw_json: String, before_as_of: String?) -> List<Wor
             ok(ms) => ms,
             err(_) => continue,
         }
+        let updated = json_str_field(obj.copy(), String("updated_at")) ?? String()
+        var updated_ms = created_ms
+        if updated.is_empty() {
+            if cutoff_ms != none {
+                continue
+            }
+        } else {
+            updated_ms = match parse_iso_utc(updated.copy()) {
+                ok(ms) => ms,
+                err(_) => {
+                    if cutoff_ms != none {
+                        continue
+                    }
+                    created_ms
+                }
+            }
+        }
         if let limit_ms = cutoff_ms {
-            if created_ms >= limit_ms {
+            if created_ms >= limit_ms or updated_ms >= limit_ms {
                 continue
             }
         }
-        let head_sha = json_str_field(obj, String("head_sha")) ?? String()
+        let head_sha = json_str_field(obj.copy(), String("head_sha")) ?? String()
+        let head_branch = json_str_field(obj.copy(), String("head_branch")) ?? String()
+        let conclusion = json_str_field(obj.copy(), String("conclusion")) ?? String()
+        let event = json_str_field(obj, String("event")) ?? String()
         out.push(WorkflowRunSummary {
             id: id,
             head_sha: head_sha,
+            head_branch: head_branch,
+            conclusion: conclusion,
+            event: event,
             created_at: created,
             created_ms: created_ms,
+            updated_at: updated,
+            updated_ms: updated_ms,
         })
     }
     return out
@@ -1827,6 +1901,283 @@ fn run_inspect_rig_run(args: Args) {
     write_kv_output(kv, args.github_output)
 }
 
+fn parse_pos_i64(s: String) -> i64? {
+    if not is_digits(s.copy()) {
+        return none
+    }
+    var acc: i64 = 0
+    var i: usize = 0
+    while i < s.len() {
+        let d = i64(s.byte_at(i) - 48)
+        if acc > (9223372036854775807i64 - d) / 10i64 {
+            return none
+        }
+        acc = acc * 10i64 + d
+        i += 1
+    }
+    if acc <= 0 {
+        return none
+    }
+    return some(acc)
+}
+
+fn has_i64(items: List<i64>, needle: i64) -> bool {
+    for v in items {
+        if v == needle {
+            return true
+        }
+    }
+    return false
+}
+
+fn parse_deep_log_rig_run_id(log: String) -> i64? {
+    for raw_line in log.lines() {
+        let line = strip_gh_timestamp(raw_line.copy()).trim().copy()
+        if line.starts_with("trigger-rig-run=") {
+            let val = line[16..].copy()
+            if let id = parse_pos_i64(val) {
+                return some(id)
+            }
+        }
+    }
+    return none
+}
+
+fn find_deep_plan_job_id(jobs_json: String) -> i64? {
+    let parsed = match parse_json(jobs_json) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    let Json.Object(root_obj) = parsed else return none
+    let jobs_val = root_obj.find(String("jobs")) else return none
+    let Json.Array(items) = jobs_val else return none
+    for item in items {
+        let Json.Object(obj) = item else continue
+        let name = json_str_field(obj.copy(), String("name")) else continue
+        if name == "Plan deep checks" {
+            let id = json_int_field(obj, String("id")) else continue
+            if id > 0 {
+                return some(id)
+            }
+        }
+    }
+    return none
+}
+
+fn select_next_deep_rig_run(candidates: List<DeepQueueCandidate>, processed_rig_runs: List<i64>, exclude_rig_run: i64?) -> DeepQueueCandidate? {
+    var best: DeepQueueCandidate? = none
+    for cand in candidates {
+        if not is_deep_target_branch(cand.branch.copy()) {
+            continue
+        }
+        if cand.conclusion == "cancelled" {
+            continue
+        }
+        if cand.has_inline_deep {
+            continue
+        }
+        if cand.mode == "skip" {
+            continue
+        }
+        if has_i64(processed_rig_runs.copy(), cand.id) {
+            continue
+        }
+        if let ex = exclude_rig_run {
+            if cand.id == ex {
+                continue
+            }
+        }
+        let is_older = match best.copy() {
+            none => true,
+            some(cur) => cand.created_ms < cur.created_ms or (cand.created_ms == cur.created_ms and cand.id < cur.id),
+        }
+        if is_older {
+            best = some(cand.copy())
+        }
+    }
+    return best
+}
+
+fn run_next_deep_rig_run(args: Args) {
+    let repo = args.repo.copy() else fail_plan(String("ci_plan: --next-deep-rig-run requires --repo OWNER/NAME"))
+    var exclude_rig: i64? = none
+    if let ex_str = args.exclude_run_id.copy() {
+        if not ex_str.is_empty() {
+            let v = parse_pos_i64(ex_str.copy()) else fail_plan("ci_plan: --exclude-run-id must be numeric: '{ex_str}'")
+            exclude_rig = some(v)
+        }
+    }
+    var exclude_deep: i64? = none
+    if let exd_str = args.exclude_deep_run_id.copy() {
+        if not exd_str.is_empty() {
+            let v = parse_pos_i64(exd_str.copy()) else fail_plan("ci_plan: --exclude-deep-run-id must be numeric: '{exd_str}'")
+            exclude_deep = some(v)
+        }
+    }
+
+    let raw_rig = match gh_api_raw("repos/{repo}/actions/workflows/rig.yml/runs?event=push&status=completed&per_page=20") {
+        ApiValue.Ok(s) => s,
+        ApiValue.Err(e) => fail_plan("ci_plan: listing rig.yml runs: {e}"),
+    }
+    let rig_runs = match parse_workflow_runs_json(raw_rig, none) {
+        ok(r) => r,
+        err(e) => fail_plan("ci_plan: parsing rig.yml runs: {e}"),
+    }
+
+    var filtered: List<WorkflowRunSummary> = []
+    var oldest_ms: i64? = none
+    for r in rig_runs {
+        if not is_deep_target_branch(r.head_branch.copy()) {
+            continue
+        }
+        if r.conclusion == "cancelled" {
+            continue
+        }
+        if let ex = exclude_rig {
+            if r.id == ex {
+                continue
+            }
+        }
+        filtered.push(r.copy())
+        let upd = match oldest_ms {
+            none => true,
+            some(cur) => r.created_ms < cur,
+        }
+        if upd {
+            oldest_ms = some(r.created_ms)
+        }
+    }
+
+    var processed: List<i64> = []
+    if let min_ms = oldest_ms {
+        if let ApiValue.Ok(raw_deep) = gh_api_raw("repos/{repo}/actions/workflows/rig-deep.yml/runs?status=completed&per_page=100") {
+            if let ok(deep_runs) = parse_workflow_runs_json(raw_deep, none) {
+                var logs_checked: i64 = 0
+                for dr in deep_runs {
+                    if dr.conclusion == "cancelled" or dr.event == "pull_request" {
+                        continue
+                    }
+                    if let exd = exclude_deep {
+                        if dr.id == exd {
+                            continue
+                        }
+                    }
+                    if dr.created_ms < min_ms {
+                        continue
+                    }
+                    if logs_checked >= 25 {
+                        break
+                    }
+                    let raw_jobs = match gh_api_raw("repos/{repo}/actions/runs/{dr.id}/jobs?per_page=100") {
+                        ApiValue.Ok(s) => s,
+                        ApiValue.Err(_) => continue,
+                    }
+                    let plan_jid = find_deep_plan_job_id(raw_jobs) else continue
+                    logs_checked += 1
+                    let log = match gh_api_job_log(repo.copy(), plan_jid) {
+                        ApiValue.Ok(s) => s,
+                        ApiValue.Err(_) => continue,
+                    }
+                    if let rid = parse_deep_log_rig_run_id(log) {
+                        if not has_i64(processed.copy(), rid) {
+                            processed.push(rid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort unprocessed candidates oldest-first (FIFO) so we stop at the first eligible split run.
+    var pending: List<WorkflowRunSummary> = []
+    for r in filtered {
+        if not has_i64(processed.copy(), r.id) {
+            pending.push(r.copy())
+        }
+    }
+    var i: usize = 0
+    while i < pending.len() {
+        var j: usize = i + 1
+        while j < pending.len() {
+            if pending[j].created_ms < pending[i].created_ms or (pending[j].created_ms == pending[i].created_ms and pending[j].id < pending[i].id) {
+                let tmp = pending[i].copy()
+                pending[i] = pending[j].copy()
+                pending[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    var candidates: List<DeepQueueCandidate> = []
+    var picked: DeepQueueCandidate? = none
+    for r in pending {
+        let raw_jobs = match gh_api_raw("repos/{repo}/actions/runs/{r.id}/jobs?per_page=100") {
+            ApiValue.Ok(s) => s,
+            ApiValue.Err(_) => continue,
+        }
+        let info = match inspect_rig_run_jobs(raw_jobs) {
+            ok(v) => v,
+            err(_) => continue,
+        }
+        if info.has_inline_deep {
+            continue
+        }
+        var mode = String("unknown")
+        var calx_sha = String()
+        if let pid = info.plan_job_id {
+            if let ApiValue.Ok(log) = gh_api_job_log(repo.copy(), pid) {
+                let summary = parse_plan_log_summary(log)
+                if not summary.mode.is_empty() {
+                    mode = summary.mode
+                }
+                calx_sha = summary.calx_sha
+            }
+        }
+        candidates.push(DeepQueueCandidate {
+            id: r.id,
+            head_sha: r.head_sha.copy(),
+            branch: r.head_branch.copy(),
+            conclusion: r.conclusion.copy(),
+            created_at: r.created_at.copy(),
+            created_ms: r.created_ms,
+            has_inline_deep: info.has_inline_deep,
+            mode: mode,
+            calx_sha: calx_sha,
+        })
+        picked = select_next_deep_rig_run(candidates.copy(), processed.copy(), exclude_rig)
+        if picked != none {
+            break
+        }
+    }
+
+    if let c = picked {
+        let kv: List<String> = [
+            "found=true",
+            "rig_run_id={c.id}",
+            "target_sha={c.head_sha}",
+            "target_branch={c.branch}",
+            "target_ref=refs/heads/{c.branch}",
+            "mode={c.mode}",
+            "calx_sha={c.calx_sha}",
+            "created_at={c.created_at}",
+        ]
+        write_kv_output(kv, args.github_output)
+    } else {
+        let kv: List<String> = [
+            "found=false",
+            "rig_run_id=",
+            "target_sha=",
+            "target_branch=",
+            "target_ref=",
+            "mode=skip",
+            "calx_sha=",
+            "created_at=",
+        ]
+        write_kv_output(kv, args.github_output)
+    }
+}
+
 fn gh_api_jq(endpoint: String, jq_expr: String) -> ApiValue {
     let out = match Command.new("gh").args(["api", endpoint.copy(), "--jq", jq_expr.copy()]).output() {
         ok(o) => o,
@@ -2008,11 +2359,13 @@ struct Args {
     resolve_calx_baseline: bool = false
     /// Inspect a rig.yml workflow run's Rig gate status, plan mode, and Calx commit.
     inspect_rig_run: bool = false
+    /// Find the oldest untested split rig.yml push run on main/26.* for rig-deep.yml FIFO draining.
+    next_deep_rig_run: bool = false
     /// Path to GitHub releases JSON for ellipog/calx (used with --resolve-calx).
     releases_json: String?
     /// Optional ISO-8601 UTC cutoff timestamp (YYYY-MM-DDTHH:MM:SSZ) for deterministic resolution.
     as_of: String?
-    /// GitHub repository (owner/name) for --resolve-calx-baseline / --inspect-rig-run.
+    /// GitHub repository (owner/name) for --resolve-calx-baseline / --inspect-rig-run / --next-deep-rig-run.
     repo: String?
     /// Branch name for --resolve-calx-baseline.
     branch: String?
@@ -2022,6 +2375,10 @@ struct Args {
     base_sha: String?
     /// Workflow run ID for --inspect-rig-run.
     run_id: String?
+    /// Optional rig.yml run ID to exclude in --next-deep-rig-run (e.g. currently finalizing run).
+    exclude_run_id: String?
+    /// Optional rig-deep.yml run ID to exclude in --next-deep-rig-run (e.g. current GITHUB_RUN_ID).
+    exclude_deep_run_id: String?
     /// Optional workflow_dispatch Calx ref override (used with --resolve-calx).
     calx_ref: String?
     /// Path to the optional minimum Calx commit floor file (defaults to .github/calx-min-commit).
@@ -2093,6 +2450,10 @@ pub fn main() {
     }
     if args.inspect_rig_run {
         run_inspect_rig_run(args)
+        return
+    }
+    if args.next_deep_rig_run {
+        run_next_deep_rig_run(args)
         return
     }
     let plan = plan_from_args(args)
@@ -2612,6 +2973,7 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         resolve_calx: false,
         resolve_calx_baseline: false,
         inspect_rig_run: false,
+        next_deep_rig_run: false,
         releases_json: none,
         as_of: none,
         repo: none,
@@ -2619,6 +2981,8 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         sha: none,
         base_sha: none,
         run_id: none,
+        exclude_run_id: none,
+        exclude_deep_run_id: none,
         calx_ref: none,
         min_commit_file: none,
         base: String("HEAD"),
@@ -2959,7 +3323,7 @@ fn pr_policy_defers_debug_and_stack_by_default_and_main_push_runs_full() {
     let wf = compute_pr_plan([String(".github/workflows/rig.yml")], false)
     assert(wf.run_ci and wf.mode == "full" and wf.test_scope == "all" and wf.score_scope == "all", "rig.yml runs full release checks on PR")
     assert(wf.release_shards == [String("1/2"), String("2/2")], "full release tests use 2 shards")
-    assert(not wf.run_debug and not wf.run_stack, "rig.yml PR defers Debug and Stack depth unless full-ci label")
+    assert(not wf.run_debug and not wf.run_stack, "rig.yml PR defers Debug and Stack depth to rig-deep.yml")
 
     // PR touching tools/ci_red_main.calx runs rig tests only.
     let red_tool = compute_pr_plan([String("tools/ci_red_main.calx")], false)
@@ -3065,15 +3429,19 @@ fn as_of_cutoff_and_rig_gate_baseline_inspection() {
     assert(match inspect_rig_run_jobs(String(#"{"jobs":[{"name":"Plan"}]}"#)) { err(_) => true, ok(_) => false }, "missing id fails loud")
     assert(match inspect_rig_run_jobs(String(#"{"jobs":[{"id":0,"name":"Plan","conclusion":"success"}]}"#)) { err(_) => true, ok(_) => false }, "non-positive id fails loud")
 
-    // Workflow runs cutoff strictly excludes runs at or after as_of.
+    // Workflow runs cutoff strictly excludes runs created or completed (updated_at) at or after as_of,
+    // as well as runs missing updated_at when a cutoff is requested.
     let runs_json = String(#"
       {"workflow_runs":[
-        {"id":200,"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","created_at":"2026-12-14T01:00:00Z"},
-        {"id":199,"head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","created_at":"2026-12-14T00:59:59Z"}
+        {"id":203,"head_sha":"dddddddddddddddddddddddddddddddddddddddd","created_at":"2026-12-14T00:45:00Z"},
+        {"id":202,"head_sha":"cccccccccccccccccccccccccccccccccccccccc","created_at":"2026-12-14T00:50:00Z","updated_at":"2026-12-14T01:05:00Z"},
+        {"id":201,"head_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","created_at":"2026-12-14T00:55:00Z","updated_at":"2026-12-14T01:00:00Z"},
+        {"id":200,"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","created_at":"2026-12-14T01:00:00Z","updated_at":"2026-12-14T01:02:00Z"},
+        {"id":199,"head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","created_at":"2026-12-14T00:50:00Z","updated_at":"2026-12-14T00:59:59Z"}
       ]}
     "#)
     let runs = parse_workflow_runs_json(runs_json, some(String("2026-12-14T01:00:00Z")))!
-    assert(runs.len() == 1 and runs[0].id == 199i64, "runs at or after current run creation time must be excluded")
+    assert(runs.len() == 1 and runs[0].id == 199i64, "runs created before but completed at/after cutoff (or missing updated_at) must be excluded")
 
     // Plan log parser ignores echoed script lines and extracts exact line-anchored mode and calx-commit.
     let log = String("2026-12-14T01:07:36.1736689Z [36;1m  if grep mode=full; then echo calx-commit=$sha; fi[0m\n2026-12-14T01:07:44.9356134Z calx-commit=411ba4fce5b222b721fbfb8cbfaf5f6fd0f78b26\n2026-12-14T01:07:45.0259512Z mode=skip\n")
@@ -3085,4 +3453,108 @@ fn as_of_cutoff_and_rig_gate_baseline_inspection() {
     assert(decide_calx_changed(String("411ba4fce5b222b721fbfb8cbfaf5f6fd0f78b26"), some(String("1111111111111111111111111111111111111111")), false), "different baseline SHA means changed")
     assert(not decide_calx_changed(String("411ba4fce5b222b721fbfb8cbfaf5f6fd0f78b26"), some(String("1111111111111111111111111111111111111111")), true), "matching workflow_dispatch override clears changed")
     assert(not decide_calx_changed(String("411ba4fce5b222b721fbfb8cbfaf5f6fd0f78b26"), none, false), "no baseline means unchanged")
+}
+
+@test
+fn deep_queue_fifo_selection_and_branch_filters() {
+    assert(is_deep_target_branch(String("main")), "main is eligible")
+    assert(is_deep_target_branch(String("26.3")), "26.3 is eligible")
+    assert(is_deep_target_branch(String("26.4.1")), "26.4.1 is eligible")
+    assert(not is_deep_target_branch(String("26.")), "trailing dot rejected")
+    assert(not is_deep_target_branch(String("26.3.")), "trailing dot rejected")
+    assert(not is_deep_target_branch(String("26..3")), "double dot rejected")
+    assert(not is_deep_target_branch(String("26.3-dev")), "non-numeric suffix rejected")
+    assert(not is_deep_target_branch(String("feature/test")), "feature branch rejected")
+
+    let deep_log = String("2026-12-14T02:00:00.123Z echo trigger-rig-run=999\n2026-12-14T02:00:01.456Z trigger-rig-run=123456\n")
+    assert(parse_deep_log_rig_run_id(deep_log) == some(123456i64), "exact anchored trigger-rig-run parsed")
+    assert(parse_deep_log_rig_run_id(String("2026-12-14T02:00:01.456Z trigger-rig-run=\n")) == none, "empty trigger-rig-run ignored")
+
+    let cands: List<DeepQueueCandidate> = [
+        DeepQueueCandidate {
+            id: 100i64,
+            head_sha: String("1111111111111111111111111111111111111111"),
+            branch: String("26.3"),
+            conclusion: String("success"),
+            created_at: String("2026-12-14T01:00:00Z"),
+            created_ms: 1000i64,
+            has_inline_deep: true,
+            mode: String("full"),
+            calx_sha: String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        },
+        DeepQueueCandidate {
+            id: 101i64,
+            head_sha: String("2222222222222222222222222222222222222222"),
+            branch: String("main"),
+            conclusion: String("success"),
+            created_at: String("2026-12-14T01:05:00Z"),
+            created_ms: 2000i64,
+            has_inline_deep: false,
+            mode: String("skip"),
+            calx_sha: String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        },
+        DeepQueueCandidate {
+            id: 102i64,
+            head_sha: String("3333333333333333333333333333333333333333"),
+            branch: String("main"),
+            conclusion: String("cancelled"),
+            created_at: String("2026-12-14T01:06:00Z"),
+            created_ms: 2500i64,
+            has_inline_deep: false,
+            mode: String("full"),
+            calx_sha: String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        },
+        DeepQueueCandidate {
+            id: 103i64,
+            head_sha: String("4444444444444444444444444444444444444444"),
+            branch: String("main"),
+            conclusion: String("success"),
+            created_at: String("2026-12-14T01:10:00Z"),
+            created_ms: 3000i64,
+            has_inline_deep: false,
+            mode: String("full"),
+            calx_sha: String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        },
+        DeepQueueCandidate {
+            id: 104i64,
+            head_sha: String("5555555555555555555555555555555555555555"),
+            branch: String("26.4"),
+            conclusion: String("failure"),
+            created_at: String("2026-12-14T01:15:00Z"),
+            created_ms: 4000i64,
+            has_inline_deep: false,
+            mode: String("full"),
+            calx_sha: String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        },
+        DeepQueueCandidate {
+            id: 105i64,
+            head_sha: String("6666666666666666666666666666666666666666"),
+            branch: String("main"),
+            conclusion: String("success"),
+            created_at: String("2026-12-14T01:20:00Z"),
+            created_ms: 5000i64,
+            has_inline_deep: false,
+            mode: String("full"),
+            calx_sha: String("cccccccccccccccccccccccccccccccccccccccc"),
+        },
+    ]
+
+    var processed: List<i64> = []
+    // First pick skips 100 (legacy inline), 101 (docs skip), 102 (cancelled) and picks oldest split run 103.
+    let first = select_next_deep_rig_run(cands.copy(), processed.copy(), none)
+    assert(match first { some(c) => c.id == 103i64, none => false }, "FIFO selects oldest untested split run 103")
+
+    // Excluding 103 (currently finalizing) advances to 104 (26.4, even if rig gate failed).
+    let second = select_next_deep_rig_run(cands.copy(), processed.copy(), some(103i64))
+    assert(match second { some(c) => c.id == 104i64 and c.branch == "26.4", none => false }, "FIFO advances to 26.4 run 104")
+
+    // Once 103 and 104 are recorded processed, FIFO picks 105.
+    processed.push(103i64)
+    processed.push(104i64)
+    let third = select_next_deep_rig_run(cands.copy(), processed.copy(), none)
+    assert(match third { some(c) => c.id == 105i64, none => false }, "FIFO picks 105 after 103/104 complete")
+
+    // Once 105 is also excluded, queue is empty.
+    let empty = select_next_deep_rig_run(cands, processed, some(105i64))
+    assert(empty == none, "empty queue returns none")
 }
