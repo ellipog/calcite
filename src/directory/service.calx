@@ -25,16 +25,18 @@ import directory.limits.{Inspections}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, Route, SESSION_COOKIE, SIGN_IN_COOKIE, answer, bearer, blob, body_json, decision_in, document, forced_in, listed_json, locale_of, over_limit, owner_in, page_of, path_of, refusal, refused_upload, repositories_in, review_json, route, same_site, wrapped}
+import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, answer, bearer, blob, body_json, decision_in, details_json, document, event_in, forced_in, hook_in, listed_json, locale_of, long_body_json, over_limit, owner_in, page_of, path_of, refusal, refused_upload, repositories_in, review_json, route, same_site, wrapped}
 import directory.sessions.{SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, Settings, read_credentials, read_settings}
 import directory.sign_in.{SignIn, account_of_user, token_of, unanswered}
+import directory.webhooks.{ANSWER_MAX, CONNECT_TIMEOUT_MS, EventKind, LIST_MAX, SEND_TIMEOUT_MS, Saved, WebhookDb, delivery_json, event_json, hook_json, project_data, review_data, revoked_data}
+import plugin.directory_featured.{Shelf, ShelfProblem, shelves_of}
 import plugin.directory_handover.{ForcedReason, Owner}
 import plugin.directory_inspect.{Inspection, inspect_upload}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{CiSource, DirectoryStore, LISTINGS_MAX, Listed, PAGE_MAX, Staged, StoreError}
+import plugin.directory_store.{CiSource, DECIDED_MAX, DirectoryStore, FEEDBACK_MAX, LISTINGS_MAX, Listed, PAGE_MAX, ReviewDetails, Staged, StoreError, feedback_problem}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, directory_admins_only, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_sign_in, directory_not_found, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_unchanged, directory_wrong_method}
+import server.i18n.{Locale, directory_admins_only, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_sign_in, directory_not_found, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_unchanged, directory_wrong_method}
 import std.crypto.{compare_digest}
 import std.env.{args}
 import std.fs.{read}
@@ -46,6 +48,7 @@ import std.json.{Json}
 import std.net.{Waker}
 import std.process.{exit}
 import std.signal.{handle, pending}
+import std.sqlite.{SqliteError}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Timestamp}
 import std.url.{form_decode}
@@ -65,6 +68,8 @@ const SHUTDOWN_MS: i64 = 5000
 const SIGN_RETRY_SECONDS: i64 = 60
 // How many reviews or listings a page gives unless it asks for another number.
 const PAGE_SIZE: usize = 100
+// The most webhook attempts on their way at once.
+const SENDS_MAX: usize = 8
 
 fn unix_now() -> i64 {
     return unsafe { Timestamp.now() }.unix_ms / 1000
@@ -80,9 +85,12 @@ enum StoreAsk {
     Stage(u64, Inspection, List<u8>, Owner, CiSource?, i64, Locale)
     // The review of this digest, for the publisher who uploaded it.
     UploadState(u64, String, Owner)
+    // The admins' queue, and the reviews decided last.
     Pending(u64, String?, usize)
-    // An admin's decision on the review of this digest, and whether it confirms a port official.
-    Decide(u64, String, Decision, bool, Owner, i64)
+    Decisions(u64)
+    // An admin's decision on the review of this digest, whether it confirms a port official, and
+    // its feedback.
+    Decide(u64, String, Decision, bool, String, Owner, i64)
     Publish(u64, String, i64)
     Revoke(u64, String, Owner, i64)
     // A hand-over of the plugin ID offered by its owner to another publisher, taken by the one
@@ -94,27 +102,36 @@ enum StoreAsk {
     CiRepositories(u64, String, Owner, List<i64>)
     Listings(u64, String?, usize)
     Listing(u64, String)
+    // The featured shelves, and new ones on an admin's say.
+    Featured(u64)
+    SetFeatured(u64, List<Shelf>, Owner, i64)
     // A new index, the one served being halfway to its end.
     Sign(i64)
     Stop
 }
 
-// What the store thread answers, each with the ticket it was asked with but `Index` and
-// `Unsigned`.
+// What the store thread answers, each with the ticket it was asked with but `Index`, `Unsigned`
+// and `Event`.
 enum StoreAnswer {
     // The blob's bytes, or none when nothing is published under its digest.
     Blob(u64, List<u8>?)
     Staged(u64, Staged)
     // The review asked for, or none when there's none the asker may see.
     Review(u64, Review?)
-    Reviews(u64, List<Review>)
+    Details(u64, List<ReviewDetails>)
     // Whether the call changed anything, or none when nothing has the digest it named.
     Changed(u64, bool?)
     Listed(u64, List<Listed>)
+    // The featured shelves' text, or none before an admin sets any; and whether new ones were
+    // set, or why not.
+    Featured(u64, String?)
+    Shelved(u64, ShelfProblem?)
     // A new index: its text, and when it was issued and expires.
     Index(String, i64, i64)
     // Signing an index failed: why, in English, for the operator's log.
     Unsigned(String)
+    // Something the webhooks are sent happened: sent before the answer to the ask that did it.
+    Event(EventKind, Json)
     // The store failed: why, in English, for the operator's log.
     Failed(u64, String)
 }
@@ -126,9 +143,11 @@ impl StoreAnswer {
             StoreAnswer.Blob(t, _) => t,
             StoreAnswer.Staged(t, _) => t,
             StoreAnswer.Review(t, _) => t,
-            StoreAnswer.Reviews(t, _) => t,
+            StoreAnswer.Details(t, _) => t,
             StoreAnswer.Changed(t, _) => t,
             StoreAnswer.Listed(t, _) => t,
+            StoreAnswer.Featured(t, _) => t,
+            StoreAnswer.Shelved(t, _) => t,
             StoreAnswer.Failed(t, _) => t,
             _ => 0,
         }
@@ -218,46 +237,94 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
             ok(none) => [StoreAnswer.Blob(t, none)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Stage(t, inspection, bytes, uploader, ci, now, loc) => match store.stage(inspection, bytes, uploader, ci, now, loc) {
-            ok(s) => [StoreAnswer.Staged(t, s)],
-            err(e) => [failed(t, e)],
+        StoreAsk.Stage(t, inspection, bytes, uploader, ci, now, loc) => {
+            let digest = inspection.sha256.copy()
+            let before = match store.details(digest.copy()) {
+                ok(d) => d,
+                err(e) => return [failed(t, e)],
+            }
+            match store.stage(inspection, bytes, uploader, ci, now, loc) {
+                ok(s) => staged_answers(store, t, s, digest, before),
+                err(e) => [failed(t, e)],
+            }
         },
         StoreAsk.UploadState(t, digest, asker) => match store.upload_state(digest, asker) {
             ok(r) => [StoreAnswer.Review(t, r)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Pending(t, after, limit) => match store.pending(after, limit) {
-            ok(list) => [StoreAnswer.Reviews(t, list)],
+        StoreAsk.Pending(t, after, limit) => match store.queue(after, limit) {
+            ok(list) => [StoreAnswer.Details(t, list)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Decide(t, digest, decision, confirms, admin, now) => match store.review(digest) {
-            ok(some(key)) => match store.decide(key, decision, confirms, admin, now) {
-                ok(b) => [StoreAnswer.Changed(t, some(b))],
+        StoreAsk.Decisions(t) => match store.decided(DECIDED_MAX) {
+            ok(list) => [StoreAnswer.Details(t, list)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Decide(t, digest, decision, confirms, feedback, admin, now) => {
+            let d = match store.details(digest) {
+                ok(some(d)) => d,
+                ok(none) => return [StoreAnswer.Changed(t, none)],
+                err(e) => return [failed(t, e)],
+            }
+            // An ID's first approval makes its owner.
+            let owned = match store.owner(d.review.id.copy()) {
+                ok(o) => o != none,
+                err(e) => return [failed(t, e)],
+            }
+            match store.decide_with_feedback(d.review.copy(), decision, confirms, feedback, admin, now) {
+                ok(true) => decided_answers(t, d, decision, owned),
+                ok(false) => [StoreAnswer.Changed(t, some(false))],
                 err(e) => [failed(t, e)],
-            },
-            ok(none) => [StoreAnswer.Changed(t, none)],
-            err(e) => [failed(t, e)],
+            }
         },
-        StoreAsk.Publish(t, digest, now) => match store.publish(digest, signer, now) {
-            ok(true) => [next_index(store, signer, now, lifetime, mut resigned), StoreAnswer.Changed(t, some(true))],
-            ok(false) => [StoreAnswer.Changed(t, some(false))],
-            err(e) => [failed(t, e)],
+        StoreAsk.Publish(t, digest, now) => {
+            let event = match release_event(store, digest.copy()) {
+                ok(e) => e,
+                err(e) => return [failed(t, e)],
+            }
+            match store.publish(digest, signer, now) {
+                ok(true) => changed_with(t, [next_index(store, signer, now, lifetime, mut resigned)].to_list(), event),
+                ok(false) => [StoreAnswer.Changed(t, some(false))],
+                err(e) => [failed(t, e)],
+            }
         },
-        StoreAsk.Revoke(t, digest, admin, now) => match store.revoke(digest, admin, now) {
-            ok(true) => [next_index(store, signer, now, lifetime, mut resigned), StoreAnswer.Changed(t, some(true))],
-            ok(false) => [StoreAnswer.Changed(t, some(false))],
-            err(e) => [failed(t, e)],
+        StoreAsk.Revoke(t, digest, admin, now) => {
+            let event = match revoke_event(store, digest.copy()) {
+                ok(e) => e,
+                err(e) => return [failed(t, e)],
+            }
+            match store.revoke(digest, admin, now) {
+                ok(true) => changed_with(t, [next_index(store, signer, now, lifetime, mut resigned)].to_list(), event),
+                ok(false) => [StoreAnswer.Changed(t, some(false))],
+                err(e) => [failed(t, e)],
+            }
         },
         StoreAsk.Offer(t, id, from, to, now) => match store.offer_handover(id, from, to, now) {
             ok(b) => [StoreAnswer.Changed(t, some(b))],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Accept(t, id, to, now) => match store.accept_handover(id, to, signer, now) {
-            ok(b) => [StoreAnswer.Changed(t, some(b))],
+        StoreAsk.Accept(t, id, to, now) => {
+            let event = StoreAnswer.Event(EventKind.ProjectUpdated, project_data(id.copy(), to.copy(), some("owner")))
+            match store.accept_handover(id, to, signer, now) {
+                ok(true) => changed_with(t, List<StoreAnswer>(), some(event)),
+                ok(false) => [StoreAnswer.Changed(t, some(false))],
+                err(e) => [failed(t, e)],
+            }
+        },
+        StoreAsk.Force(t, id, to, reason, admin, now) => {
+            let event = StoreAnswer.Event(EventKind.ProjectUpdated, project_data(id.copy(), to.copy(), some("owner")))
+            match store.force_handover(id, to, reason, admin, signer, now) {
+                ok(true) => changed_with(t, List<StoreAnswer>(), some(event)),
+                ok(false) => [StoreAnswer.Changed(t, some(false))],
+                err(e) => [failed(t, e)],
+            }
+        },
+        StoreAsk.Featured(t) => match store.featured() {
+            ok(text) => [StoreAnswer.Featured(t, text)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Force(t, id, to, reason, admin, now) => match store.force_handover(id, to, reason, admin, signer, now) {
-            ok(b) => [StoreAnswer.Changed(t, some(b))],
+        StoreAsk.SetFeatured(t, shelves, admin, now) => match store.set_featured(shelves, admin, now) {
+            ok(problem) => [StoreAnswer.Shelved(t, problem)],
             err(e) => [failed(t, e)],
         },
         StoreAsk.CiRepositories(t, id, owner, repositories) => match store.set_ci_repositories(id, owner, repositories) {
@@ -279,6 +346,81 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
 
 fn failed(t: u64, e: StoreError) -> StoreAnswer {
     return StoreAnswer.Failed(t, store_problem(e))
+}
+
+// The events below are found from what the catalog held before the change, so a change that
+// was made always has its event. Each comes before the answer it goes with.
+
+// `first`, then `event` when there's one, then that ask `t` changed something.
+fn changed_with(t: u64, first: own List<StoreAnswer>, event: own StoreAnswer?) -> List<StoreAnswer> {
+    var out = first
+    if let e = event {
+        out.push(e)
+    }
+    out.push(StoreAnswer.Changed(t, some(true)))
+    return out
+}
+
+// The answers to the staging of `digest`, which `before` describes as it was: an upload waiting
+// for an admin is news to them when nothing had its bytes, or they were staged for another
+// publisher, whose review it now is.
+fn staged_answers(store: DirectoryStore, t: u64, s: own Staged, digest: String, before: ReviewDetails?) -> List<StoreAnswer> {
+    var out: List<StoreAnswer> = []
+    if let Staged.Accepted(r) = s.copy() {
+        if r.decision == Decision.Pending {
+            match store.details(digest) {
+                ok(some(now)) => {
+                    let fresh = if let b = before { b.publisher != now.publisher } else { true }
+                    if fresh {
+                        out.push(StoreAnswer.Event(EventKind.ReviewRequested, review_data(now.review.copy(), now.publisher.copy())))
+                    }
+                },
+                ok(none) => {},
+                // It's staged: the uploader hears so, and the operator why admins didn't.
+                err(e) => out.push(failed(0, e)),
+            }
+        }
+    }
+    out.push(StoreAnswer.Staged(t, s))
+    return out
+}
+
+// The answers to a decision `d` was before it was made, when it changed something: approved
+// or rejected, and for an ID with no owner before, which the approval made its publisher, a
+// new project.
+fn decided_answers(t: u64, d: ReviewDetails, decision: Decision, owned: bool) -> List<StoreAnswer> {
+    var out: List<StoreAnswer> = []
+    let data = review_data(d.review.copy(), d.publisher.copy())
+    if decision == Decision.Rejected {
+        out.push(StoreAnswer.Event(EventKind.ReviewRejected, data))
+    } else {
+        out.push(StoreAnswer.Event(EventKind.ReviewApproved, data))
+        if not owned {
+            out.push(StoreAnswer.Event(EventKind.ProjectCreated, project_data(d.review.id.copy(), d.publisher.copy(), none)))
+        }
+    }
+    out.push(StoreAnswer.Changed(t, some(true)))
+    return out
+}
+
+// The event a publish of `digest` makes if it changes anything: none when it's published
+// already, a new release for an ID with none published before, else an update.
+fn release_event(store: DirectoryStore, digest: String) -> StoreAnswer? ! StoreError {
+    let d = try store.details(digest) else return none
+    if d.published_at != none {
+        return none
+    }
+    let earlier = try store.published_count(d.review.id.copy())
+    let kind = if earlier == 0 { EventKind.ReleaseCreated } else { EventKind.ReleaseUpdated }
+    return some(StoreAnswer.Event(kind, review_data(d.review.copy(), d.publisher.copy())))
+}
+
+// The event a revoke of `digest` makes if it changes anything: its project is updated.
+fn revoke_event(store: DirectoryStore, digest: String) -> StoreAnswer? ! StoreError {
+    let d = try store.details(digest) else return none
+    let owned = try store.owner(d.review.id.copy())
+    let owner = owned ?? d.publisher.copy()
+    return some(StoreAnswer.Event(EventKind.ProjectUpdated, revoked_data(d.review.id.copy(), owner, d.review.version.copy())))
 }
 
 // The store under `root`, with its public blobs where the settings put them.
@@ -401,8 +543,17 @@ enum Then {
     // A page of pending reviews or of listings, of at most this many.
     Pending(usize)
     Listings(usize)
+    // The reviews decided last.
+    Decisions
     // The releases of this plugin ID.
     Listing(String)
+}
+
+// A webhook attempt on its way: the webhook, the event, and the call.
+struct Outgoing {
+    hook: i64
+    event: String
+    call: http.Request
 }
 
 // A request waiting for the store's answer to the ask with its ticket.
@@ -449,6 +600,9 @@ struct Loop {
     swept_max: i64 = 0
     // The operator's language, for the log.
     log: Locale
+    // The webhooks, and the attempts on their way.
+    hooks: WebhookDb
+    sends: List<Outgoing> = List<Outgoing>()
 }
 
 impl Loop {
@@ -473,8 +627,9 @@ impl Loop {
             err(e) => fail "{settings.listen_host}:{settings.listen_port}: {e}",
         }
         server.log = false
-        // The limits keep an upload under 4 GiB, so this loses nothing.
-        server.max_body = usize.wrap(settings.limits.upload_bytes)
+        // The limits keep an upload under 4 GiB, so this loses nothing. An admin's longest write
+        // fits too, however low the limit is set: the upload route checks its own.
+        server.max_body = usize.wrap(settings.limits.upload_bytes).max(LONG_BODY_MAX)
         let waker = match server.waker() {
             ok(w) => w,
             err(e) => fail "{e}",
@@ -483,6 +638,16 @@ impl Loop {
             ok(d) => d,
             err(e) => fail "{settings.store}/service.sqlite: {e}",
         }
+        let hooks = match WebhookDb.open("{settings.store}/webhooks.sqlite") {
+            ok(w) => w,
+            err(e) => {
+                let why = "{settings.store}/webhooks.sqlite: {e}"
+                if let err(e2) = db.close() {
+                    fail "{why}; {e2}"
+                }
+                fail why
+            },
+        }
         let asks = Receiver<StoreAsk>()
         let store_asks = asks.sender()
         var store_answers = Receiver<StoreAnswer>()
@@ -490,10 +655,14 @@ impl Loop {
         let store_thread = unsafe { Thread.spawn(StoreTask { root: settings.store.copy(), blobs: settings.blobs.copy(), signer: signer, lifetime: settings.index_lifetime, asks: asks, answers: store_answers.sender(), opened: opened.sender(), waker: waker }) }
         if let why = opened.wait() ?? some(String("the store's thread ended")) {
             store_thread.join()
-            if let err(e) = db.close() {
-                fail "{why}; {e}"
+            var all = why
+            if let err(e) = hooks.close() {
+                all = "{all}; {e}"
             }
-            fail why
+            if let err(e) = db.close() {
+                all = "{all}; {e}"
+            }
+            fail all
         }
         // The first index, or why it couldn't be signed: the store's thread signs it before it
         // takes an ask, so the service serves one from its first request.
@@ -518,6 +687,7 @@ impl Loop {
             store_answers: store_answers,
             store_thread: store_thread,
             log: Locale.detect_system(),
+            hooks: hooks,
         }
         l.signed(first, unix_now())
         return l
@@ -538,6 +708,8 @@ impl Loop {
             self.inspections_done(now)
             self.calls_done(now)
             self.keys_done(now)
+            self.sends_done(now)
+            self.send_due(now)
             if not self.signing and now >= self.sign_at {
                 self.signing = true
                 self.store_asks.send(StoreAsk.Sign(now))
@@ -546,6 +718,9 @@ impl Loop {
                 self.swept_at = now
                 self.swept_max = self.swept_max.max(now)
                 if let err(e) = self.db.sweep(now) {
+                    self.note("{e}")
+                }
+                if let err(e) = self.hooks.prune(now) {
                     self.note("{e}")
                 }
             }
@@ -575,10 +750,23 @@ impl Loop {
         }
         l.server.shutdown(SHUTDOWN_MS)
         l.store_thread.join()
+        let now = unix_now()
         while let a = l.store_answers.next() {
-            if let StoreAnswer.Failed(_, why) = a {
-                eprintln(directory_log_error(l.log, why))
+            match a {
+                StoreAnswer.Failed(_, why) => eprintln(directory_log_error(l.log, why)),
+                // A change made as the service stopped still has its event.
+                StoreAnswer.Event(kind, data) => {
+                    if let err(e) = l.hooks.emit(kind, data, now) {
+                        eprintln(directory_log_error(l.log, "{e}"))
+                    }
+                },
+                _ => {},
             }
+        }
+        // An attempt on its way is made again after the next start, as it's still due then.
+        l.sends.clear()
+        if let err(e) = l.hooks.close() {
+            eprintln(directory_log_error(l.log, "{e}"))
         }
         if let err(e) = l.db.close() {
             eprintln(directory_log_error(l.log, "{e}"))
@@ -643,6 +831,11 @@ impl Loop {
             Route.SignIn => self.start_sign_in(at, now),
             Route.Callback => self.finish_sign_in(at, now),
             Route.CiUpload => self.ci_upload(at, now),
+            Route.Featured => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Featured(t))
+                self.park(t, at, Then.Plain)
+            },
             _ => self.signed_in_route(at, r, now),
         }
     }
@@ -739,17 +932,21 @@ impl Loop {
                 self.park(t, at, Then.Pending(page.limit))
             },
             Route.Decide(digest) => {
-                let given = decision_in(body_json(at.req.body) ?? Json.Null) else {
+                let given = decision_in(long_body_json(at.req.body, LONG_BODY_MAX) ?? Json.Null) else {
                     self.bad_request(at)
                     return
                 }
-                let (decision, confirms) = given
+                let (decision, confirms, feedback) = given
+                if feedback_problem(feedback.copy()) != none {
+                    self.send(at, refusal(400, "bad_feedback", directory_feedback(loc, FEEDBACK_MAX)))
+                    return
+                }
                 let rejects = match decision {
                     Decision.Rejected => true,
                     _ => false,
                 }
                 let t = self.ticket()
-                self.store_asks.send(StoreAsk.Decide(t, digest.copy(), decision, confirms, owner_of(session.account), now))
+                self.store_asks.send(StoreAsk.Decide(t, digest.copy(), decision, confirms, feedback, owner_of(session.account), now))
                 self.park(t, at, Then.Decided(digest.copy(), rejects))
             },
             Route.Publish(digest) => {
@@ -772,8 +969,208 @@ impl Loop {
                 self.store_asks.send(StoreAsk.Force(t, id.copy(), to, reason, owner_of(session.account), now))
                 self.park(t, at, Then.Plain)
             },
+            Route.Decisions => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Decisions(t))
+                self.park(t, at, Then.Decisions)
+            },
+            Route.SetFeatured => {
+                let doc = long_body_json(at.req.body, LONG_BODY_MAX) else {
+                    self.bad_request(at)
+                    return
+                }
+                let shelves = match shelves_of(doc) {
+                    ok(s) => s,
+                    err(p) => {
+                        self.send(at, refusal(400, "bad_shelves", p.describe(loc)))
+                        return
+                    },
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.SetFeatured(t, shelves, owner_of(session.account), now))
+                self.park(t, at, Then.Plain)
+            },
+            Route.Webhooks => self.webhooks(at),
+            Route.AddWebhook => self.add_webhook(at, now),
+            Route.DeleteWebhook(id) => match self.hooks.delete(id) {
+                ok(true) => self.send(at, answer(200, wrapped("changed", Json.Bool(true)))),
+                ok(false) => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
+                err(e) => {
+                    self.note("{e}")
+                    self.unavailable(at)
+                },
+            },
+            Route.PauseWebhook(id) => self.pause_webhook(at, id, true),
+            Route.ResumeWebhook(id) => self.pause_webhook(at, id, false),
+            Route.RotateWebhook(id) => match self.hooks.rotate(id) {
+                ok(some(secret)) => self.send(at, answer(200, wrapped("secret", Json.Str(secret)))),
+                ok(none) => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
+                err(e) => {
+                    self.note("{e}")
+                    self.unavailable(at)
+                },
+            },
+            Route.RetryWebhook(id) => self.retry_webhook(at, id, now),
             // The routes signing in isn't needed for were taken before.
             _ => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
+        }
+    }
+
+    // `GET /api/v1/admin/webhooks`: every webhook, and the last deliveries and events.
+    fn webhooks(mut self, at: own Parked) {
+        match self.webhooks_json() {
+            ok(body) => self.send(at, answer(200, body)),
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+            },
+        }
+    }
+
+    fn webhooks_json(self) -> Json ! SqliteError {
+        var hooks: List<Json> = []
+        for h in try self.hooks.hooks() {
+            hooks.push(hook_json(h))
+        }
+        var deliveries: List<Json> = []
+        for d in try self.hooks.deliveries(LIST_MAX) {
+            deliveries.push(delivery_json(d))
+        }
+        var events: List<Json> = []
+        for e in try self.hooks.events(LIST_MAX) {
+            events.push(event_json(e))
+        }
+        var body = LinkedMap<String, Json>()
+        body.insert(String("hooks"), Json.Array(hooks))
+        body.insert(String("deliveries"), Json.Array(deliveries))
+        body.insert(String("events"), Json.Array(events))
+        return Json.Object(body)
+    }
+
+    // `POST /api/v1/admin/webhooks`: the webhook and its secret, which isn't given again.
+    fn add_webhook(mut self, at: own Parked, now: i64) {
+        let loc = at.loc
+        let given = hook_in(body_json(at.req.body) ?? Json.Null) else {
+            self.bad_request(at)
+            return
+        }
+        let (name, url, kinds) = given
+        match self.hooks.add(name, url, kinds, now) {
+            ok(Saved.Added(h, secret)) => {
+                var body = LinkedMap<String, Json>()
+                body.insert(String("hook"), hook_json(h))
+                body.insert(String("secret"), Json.Str(secret))
+                self.send(at, answer(201, Json.Object(body)))
+            },
+            ok(Saved.Refused(p)) => self.send(at, refusal(400, "bad_webhook", p.describe(loc))),
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+            },
+        }
+    }
+
+    // Pauses or resumes the webhook `id`: unchanged when it's that way already.
+    fn pause_webhook(mut self, at: own Parked, id: i64, pause: bool) {
+        let loc = at.loc
+        let found = match self.hooks.hook(id) {
+            ok(h) => h,
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+                return
+            },
+        }
+        let h = found else {
+            self.send(at, refusal(404, "not_found", directory_not_found(loc)))
+            return
+        }
+        if h.paused == pause {
+            self.send(at, refusal(409, "unchanged", directory_unchanged(loc)))
+            return
+        }
+        match self.hooks.set_paused(id, pause) {
+            ok(_) => self.send(at, answer(200, wrapped("changed", Json.Bool(true)))),
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+            },
+        }
+    }
+
+    // One more attempt of a delivery of the webhook `id` that's waiting for a Retry.
+    fn retry_webhook(mut self, at: own Parked, id: i64, now: i64) {
+        let loc = at.loc
+        let event = event_in(body_json(at.req.body) ?? Json.Null) else {
+            self.bad_request(at)
+            return
+        }
+        match self.hooks.hook(id) {
+            ok(some(_)) => {},
+            ok(none) => {
+                self.send(at, refusal(404, "not_found", directory_not_found(loc)))
+                return
+            },
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+                return
+            },
+        }
+        match self.hooks.retry(id, event, now) {
+            ok(true) => self.send(at, answer(200, wrapped("changed", Json.Bool(true)))),
+            ok(false) => self.send(at, refusal(409, "unchanged", directory_unchanged(loc))),
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+            },
+        }
+    }
+
+    // Keeps an event the store reported, for the webhooks sent its kind.
+    fn emit(self, kind: EventKind, data: own Json, now: i64) {
+        if let err(e) = self.hooks.emit(kind, data, now) {
+            self.note("{e}")
+        }
+    }
+
+    // Starts the webhook attempts that are due, up to `SENDS_MAX` on their way at once. Each
+    // goes to its destination with no redirect, and the HTTP client refuses to connect to a
+    // loopback, private or link-local address, whatever the name resolved to.
+    fn send_due(mut self, now: i64) {
+        if self.sends.len() >= SENDS_MAX {
+            return
+        }
+        let due = match self.hooks.take_due(now, SENDS_MAX - self.sends.len()) {
+            ok(d) => d,
+            err(e) => {
+                self.note("{e}")
+                return
+            },
+        }
+        for a in due {
+            let call = http.post(a.url.copy(), a.headers(), a.body.to_bytes(), SEND_TIMEOUT_MS, ANSWER_MAX, http.Version.Http1, 0, CONNECT_TIMEOUT_MS)
+            call.wake_on(self.waker)
+            self.sends.push(Outgoing { hook: a.hook, event: a.event.copy(), call: call })
+        }
+    }
+
+    // Keeps each answer that came back: its status, or none when none came.
+    fn sends_done(mut self, now: i64) {
+        var i: usize = 0
+        while i < self.sends.len() {
+            if not self.sends[i].call.done() {
+                i += 1
+                continue
+            }
+            var s = self.sends.remove(i)
+            let status: u32? = match s.call.wait() {
+                ok(r) => some(r.status),
+                err(_) => none,
+            }
+            if let err(e) = self.hooks.finish(s.hook, s.event, status, now) {
+                self.note("{e}")
+            }
         }
     }
 
@@ -1085,6 +1482,7 @@ impl Loop {
                 self.signing = false
             },
             StoreAnswer.Failed(_, why) => self.note(why),
+            StoreAnswer.Event(kind, data) => self.emit(kind, data, now),
             _ => {},
         }
     }
@@ -1128,21 +1526,41 @@ impl Loop {
                 self.staged(at, account, size, s, now)
             },
             StoreAnswer.Review(_, some(r)) => self.send(at, answer(200, wrapped("upload", review_json(r)))),
-            StoreAnswer.Reviews(_, list) => {
-                let limit = match then {
-                    Then.Pending(n) => n,
-                    _ => PAGE_MAX,
-                }
+            StoreAnswer.Details(_, list) => {
                 var items: List<Json> = []
-                for r in list {
-                    items.push(review_json(r))
+                for d in list {
+                    items.push(details_json(d))
                 }
-                let next = if list.len() == limit { Json.Str(list[limit - 1].sha256.copy()) } else { Json.Null }
                 var body = LinkedMap<String, Json>()
-                body.insert(String("pending"), Json.Array(items))
-                body.insert(String("next"), next)
+                match then {
+                    Then.Pending(limit) => {
+                        let next = if list.len() == limit { Json.Str(list[limit - 1].review.sha256.copy()) } else { Json.Null }
+                        body.insert(String("pending"), Json.Array(items))
+                        body.insert(String("next"), next)
+                    },
+                    _ => {
+                        body.insert(String("decided"), Json.Array(items))
+                    },
+                }
                 self.send(at, answer(200, Json.Object(body)))
             },
+            StoreAnswer.Featured(_, text) => {
+                // The store keeps them as `{"shelves": [...]}`, in canonical form.
+                var shelves = Json.Array(List<Json>())
+                if let t = text {
+                    match json.parse(t.copy()) {
+                        ok(doc) => {
+                            if let s = doc.get(String("shelves")) {
+                                shelves = s
+                            }
+                        },
+                        err(e) => self.note("the featured shelves: {e}"),
+                    }
+                }
+                self.send(at, answer(200, wrapped("shelves", shelves)))
+            },
+            StoreAnswer.Shelved(_, none) => self.send(at, answer(200, wrapped("changed", Json.Bool(true)))),
+            StoreAnswer.Shelved(_, some(p)) => self.send(at, refusal(400, "bad_shelves", p.describe(loc))),
             StoreAnswer.Changed(_, some(true)) => {
                 if let Then.Decided(digest, true) = then {
                     // A rejected upload stops counting against its uploader's storage.

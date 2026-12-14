@@ -138,6 +138,13 @@ fn round(dir: String, tables: String, blob_dir: String) {
     let admin = write_headers(admin_session.copy(), admin_form.copy())
     let mine = write_headers(me.copy(), my_form.copy())
     let theirs = write_headers(other.copy(), other_form.copy())
+    let admin_cookie = [h("Cookie", "calcite_directory_session={admin_session}")].to_list()
+
+    // A webhook sent every event, paused so nothing leaves this machine: its deliveries wait.
+    let hook = send("POST", port, String("/api/v1/admin/webhooks"), admin.copy(), String(#"{"name":"All","url":"https://hooks.example.com/calcite","events":["project.created","project.updated","release.created","release.updated","review.requested","review.approved","review.rejected"]}"#).to_bytes())
+    check(hook.status == 201, "a webhook: HTTP {hook.status}")
+    let Json.Int(hook_id) = json_of(hook).pointer(String("/hook/id")) ?? Json.Null else panic("no webhook ID")
+    changed(port, admin.copy(), "/api/v1/admin/webhooks/{hook_id}/pause", "")
 
     // An upload waits for review, seen by its uploader and the admins only, and is nowhere
     // public.
@@ -145,16 +152,27 @@ fn round(dir: String, tables: String, blob_dir: String) {
     let first_sha = staged(port, mine.copy(), first.copy(), "the first upload")
     check(state_of(port, me.copy(), first_sha.copy()) == "pending", "its uploader sees it pending")
     refused(send("GET", port, "/api/v1/uploads/{first_sha}", [h("Cookie", "calcite_directory_session={other}")], []), 404, "not_found", "another account's upload")
-    let pending = send("GET", port, String("/api/v1/admin/pending"), [h("Cookie", "calcite_directory_session={admin_session}")], [])
-    check(pending.status == 200 and items(json_of(pending).get(String("pending"))).len() == 1, "pending for review")
+    let pending = send("GET", port, String("/api/v1/admin/pending"), admin_cookie.copy(), [])
+    let queue = items(json_of(pending).get(String("pending")))
+    check(pending.status == 200 and queue.len() == 1, "pending for review")
+    // With what the admin reviews it by (CAL-1955, CAL-2044).
+    let waiting = queue[0].copy()
+    check(waiting.get(String("sha256")) == some(Json.Str(first_sha.copy())) and waiting.get(String("state")) == some(Json.Str(String("pending"))), "its review")
+    check(waiting.pointer(String("/publisher/account_id")) == some(Json.Str(String(PUBLISHER))) and waiting.get(String("route")) == some(Json.Str(String("manual"))), "its publisher and route")
+    check(waiting.get(String("size")) == some(Json.Int(i64.wrap(u64(first.len())))) and waiting.get(String("ci")) == some(Json.Null), "its size, and no CI run")
+    check(waiting.pointer(String("/entry/name")) != none and waiting.get(String("notes")) != none and waiting.get(String("decided_at")) == some(Json.Null), "its draft entry and notes")
     refused(send("GET", port, "/blobs/{first_sha}.calcite", [], []), 404, "not_found", "a pending blob")
     check(indexed(port).is_empty(), "nothing indexed while pending")
 
     // A rejected upload stays out for good.
     let bad = upload("sample", "1.0.1", "rejected")
     let bad_sha = staged(port, mine.copy(), bad, "an upload to reject")
-    changed(port, admin.copy(), "/api/v1/admin/reviews/{bad_sha}", #"{"decision":"reject"}"#)
+    changed(port, admin.copy(), "/api/v1/admin/reviews/{bad_sha}", #"{"decision":"reject","feedback":"Fix the name.\nThen send it again."}"#)
     check(state_of(port, me.copy(), bad_sha.copy()) == "rejected", "its uploader sees it rejected")
+    let decided = items(json_of(send("GET", port, String("/api/v1/admin/decisions"), admin_cookie.copy(), [])).get(String("decided")))
+    check(decided.len() == 1 and decided[0].get(String("sha256")) == some(Json.Str(bad_sha.copy())), "the decision listed")
+    check(decided[0].get(String("feedback")) == some(Json.Str(String("Fix the name.\nThen send it again."))), "with its feedback")
+    check(decided[0].pointer(String("/decided_by/account_id")) == some(Json.Str(String(ADMIN))) and decided[0].get(String("decided_at")) != some(Json.Null), "who decided it, and when")
     refused(send("POST", port, "/api/v1/admin/reviews/{bad_sha}", admin.copy(), String(#"{"decision":"reject"}"#).to_bytes()), 409, "unchanged", "rejected twice")
     refused(send("POST", port, "/api/v1/admin/publish/{bad_sha}", admin.copy(), []), 409, "unchanged", "publishing a rejected upload")
 
@@ -182,6 +200,15 @@ fn round(dir: String, tables: String, blob_dir: String) {
     let client = temp_dir()!
     check(installed(client.copy(), port, "sample")! == first, "the client installs it")
     let seen = checked(client.copy(), port).sequence
+
+    // Listed, it can be featured on its tab, and the store's pages read the shelf.
+    let shelf = #"{"shelves":[{"id":"picks","tab":"plugins","title":{"en":"Picks","zh":"精选","ja":"おすすめ","es":"Destacados","pt":"Destaques"},"items":["sample"],"ranked":true}]}"#
+    let on_ports = String(shelf).replace("\"plugins\"", "\"ports\"")
+    refused(send("PUT", port, String("/api/v1/admin/featured"), admin.copy(), on_ports.to_bytes()), 400, "bad_shelves", "a plugin on the ports tab")
+    let featured = send("PUT", port, String("/api/v1/admin/featured"), admin.copy(), String(shelf).to_bytes())
+    check(featured.status == 200, "featured: HTTP {featured.status}, {String.from_utf8(featured.body.copy()) ?? String()}")
+    let shelves = json_of(send("GET", port, String("/api/v1/featured"), [], []))
+    check(shelves.pointer(String("/shelves/0/items/0")) == some(Json.Str(String("sample"))) and shelves.pointer(String("/shelves/0/title/ja")) == some(Json.Str(String("おすすめ"))), "the shelf as set: {shelves}")
 
     // A restart signs a new index from where the store was; the store kept now is restored later.
     svc.stop()
@@ -227,6 +254,31 @@ fn round(dir: String, tables: String, blob_dir: String) {
     check(kept_out, "a changed blob isn't installed")
     write(stored, third.copy())!
     check(installed(client.copy(), port, "sample")! == third, "the blob put back is")
+
+    // Each change made one event, kept across the restart, and queued for the paused webhook
+    // (CAL-1955). Publishing again and the refused upload made none.
+    let hooks = json_of(send("GET", port, String("/api/v1/admin/webhooks"), admin_cookie.copy(), []))
+    var kinds: List<String> = []
+    let events = items(hooks.get(String("events")))
+    for e in events {
+        kinds.insert(0, e.get(String("type"))?.as_str() ?? String())
+    }
+    let expected = ["review.requested", "review.requested", "review.rejected", "review.approved", "project.created", "release.created",
+        "review.requested", "review.approved", "release.updated", "project.updated", "review.requested", "review.approved", "release.updated"]
+    check(kinds.len() == expected.len(), "the events: {kinds}")
+    for i in 0usize..expected.len() {
+        check(kinds[i] == expected[i], "event {i}: {kinds[i]}, not {expected[i]}")
+    }
+    let created = events[events.len() - 5].copy()
+    check(created.pointer(String("/data/plugin")) == some(Json.Str(String("sample"))) and created.pointer(String("/data/owner")) == some(Json.Str("github:{PUBLISHER}")), "the project created: {created}")
+    let revoked = events[3].copy()
+    check(revoked.pointer(String("/data/change")) == some(Json.Str(String("revoked"))) and revoked.pointer(String("/data/version")) == some(Json.Str(String("1.0.0"))), "the release revoked: {revoked}")
+    check(events[0].pointer(String("/data/sha256")) == some(Json.Str(third_sha.copy())), "the newest first")
+    let deliveries = items(hooks.get(String("deliveries")))
+    check(deliveries.len() == expected.len(), "a delivery of each: {deliveries.len()}")
+    for d in deliveries {
+        check(d.get(String("attempts")) == some(Json.Int(0)) and d.get(String("due")) != some(Json.Null) and d.get(String("hook")) == some(Json.Int(hook_id)), "waiting for the paused webhook: {d}")
+    }
 
     // A store restored from before: its index is older than one the client saw, and refused.
     svc.stop()

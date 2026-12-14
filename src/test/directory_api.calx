@@ -1,15 +1,16 @@
 module test.directory_api
 
-// The directory service's API (CAL-1990, CAL-2037): its routes, the bodies its writes take and
-// their answers, the CI key set and when it's fetched, and the service itself on this machine
-// against a fake GitHub, from signing in to the checks each write and each CI upload goes
-// through, and the store's answers to a directory with nothing in it. directory_e2e takes
-// releases through it.
+// The directory service's API (CAL-1990, CAL-2037, CAL-1955): its routes, the bodies its
+// writes take and their answers, the CI key set and when it's fetched, and the service itself
+// on this machine against a fake GitHub, from signing in to the checks each write and each CI
+// upload goes through, and the store's answers to a directory with nothing in it, the admins'
+// webhooks and featured shelves included. directory_e2e takes releases through it.
 
 import directory.ci_gate.{FETCH_GAP, KEYS_TRUSTED_FOR, KeyRing, KeyStep, key_set, trigger_ok}
 import directory.ci_token.{verify_ci_token}
 import directory.limits.{Over}
-import directory.routes.{BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, bearer, body_json, decision_in, forced_in, locale_of, origin_of, over_limit, owner_in, page_of, path_of, refused_upload, repositories_in, route, same_site, state_name}
+import directory.routes.{BODY_MAX, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, bearer, body_json, decision_in, event_in, forced_in, hook_in, locale_of, long_body_json, origin_of, over_limit, owner_in, page_of, path_of, refused_upload, repositories_in, route, same_site, state_name}
+import directory.webhooks.{EventKind}
 import server.i18n.{Locale, directory_signed_out}
 import std.bytes.{base64_url}
 import std.crypto.{RsaKey}
@@ -59,6 +60,17 @@ fn routes() {
     check(get("/api/v1/admin/pending") == Route.Pending and post("/api/v1/admin/reviews/{d}") == Route.Decide(d.copy()), "admin reads and reviews")
     check(post("/api/v1/admin/publish/{d}") == Route.Publish(d.copy()) and post("/api/v1/admin/revoke/{d}") == Route.Revoke(d.copy()), "publish and revoke")
     check(post(String("/api/v1/admin/ids/my-plugin/force-handover")) == Route.ForceHandover(String("my-plugin")), "force handover")
+    check(get("/api/v1/featured") == Route.Featured and get("/api/v1/admin/decisions") == Route.Decisions, "the featured shelves and the decisions")
+    check(route(String("PUT"), String("/api/v1/admin/featured"), String("/auth/callback")) == Route.SetFeatured and get("/api/v1/admin/featured") == Route.WrongMethod("PUT"), "setting the featured shelves")
+    check(get("/api/v1/admin/webhooks") == Route.Webhooks and post(String("/api/v1/admin/webhooks")) == Route.AddWebhook, "webhooks, by method")
+    check(route(String("DELETE"), String("/api/v1/admin/webhooks"), String("/auth/callback")) == Route.WrongMethod("GET, POST") and head("/api/v1/admin/webhooks") == Route.WrongMethod("GET, POST"), "only GET and POST there")
+    check(route(String("DELETE"), String("/api/v1/admin/webhooks/12"), String("/auth/callback")) == Route.DeleteWebhook(12) and post(String("/api/v1/admin/webhooks/12")) == Route.WrongMethod("DELETE"), "deleting a webhook")
+    check(post(String("/api/v1/admin/webhooks/12/pause")) == Route.PauseWebhook(12) and post(String("/api/v1/admin/webhooks/12/resume")) == Route.ResumeWebhook(12), "pause and resume")
+    check(post(String("/api/v1/admin/webhooks/12/rotate")) == Route.RotateWebhook(12) and post(String("/api/v1/admin/webhooks/12/retry")) == Route.RetryWebhook(12), "rotate and retry")
+    for bad in ["0", "012", "-1", "1x", "x", "1234567890123456789", ""] {
+        check(post("/api/v1/admin/webhooks/{bad}/pause") == Route.Unknown, "not a webhook ID: `{bad}`")
+    }
+    check(post(String("/api/v1/admin/webhooks/12/stop")) == Route.Unknown and post(String("/api/v1/admin/webhooks/12/pause/x")) == Route.Unknown, "unknown webhook actions")
 
     // The wrong method names the right ones, and an unknown path is unknown.
     check(post(String("/keys.json")) == Route.WrongMethod("GET, HEAD") and get("/api/v1/uploads") == Route.WrongMethod("POST"), "wrong methods")
@@ -74,6 +86,11 @@ fn routes() {
     check(Route.Pending.admins_only() and Route.Decide(d.copy()).admins_only() and Route.Publish(d.copy()).admins_only(), "admin routes")
     check(Route.Revoke(d.copy()).admins_only() and Route.ForceHandover(String("x")).admins_only(), "admin writes")
     check(not Route.Upload.admins_only() and not Route.Handover(String("x")).admins_only(), "an owner's routes")
+    for admin_write in [Route.SetFeatured, Route.AddWebhook, Route.DeleteWebhook(1), Route.PauseWebhook(1), Route.ResumeWebhook(1), Route.RotateWebhook(1), Route.RetryWebhook(1)] {
+        check(admin_write.writes() and admin_write.admins_only(), "an admin's write")
+    }
+    check(Route.Decisions.admins_only() and Route.Webhooks.admins_only() and not Route.Decisions.writes() and not Route.Webhooks.writes(), "an admin's reads")
+    check(not Route.Featured.admins_only() and not Route.Featured.writes(), "the featured shelves are public")
 
     check(path_of(String("https://plugins.example.org/auth/callback?x=1")) == "/auth/callback" and path_of(String("https://a.example")) == "/", "path_of")
     check(origin_of(String("HTTPS://Plugins.Example.org:8443/x")) == "https://plugins.example.org:8443", "origin_of")
@@ -130,10 +147,23 @@ fn bodies() {
     let approve = decision_in(parsed(#"{"decision":"approve"}"#)) ?? panic("approve")
     check(state_name(approve.0) == "approved" and not approve.1, "an approval, official only when said")
     let reject = decision_in(parsed(#"{"decision":"reject","official":true}"#)) ?? panic("reject")
-    check(state_name(reject.0) == "rejected" and reject.1, "a rejection")
-    for bad in [#"{"decision":"maybe"}"#, #"{"decision":"approve","official":"yes"}"#, #"{"official":true}"#, #"{"decision":"pending"}"#] {
+    check(state_name(reject.0) == "rejected" and reject.1 and reject.2.is_empty(), "a rejection, with no feedback")
+    let said = decision_in(parsed(#"{"decision":"reject","feedback":"Bump the version.\nThanks"}"#)) ?? panic("feedback")
+    check(said.2 == "Bump the version.\nThanks", "its feedback")
+    check((decision_in(parsed(#"{"decision":"approve","feedback":null}"#)) ?? panic("null feedback")).2.is_empty(), "null feedback is none")
+    for bad in [#"{"decision":"maybe"}"#, #"{"decision":"approve","official":"yes"}"#, #"{"official":true}"#, #"{"decision":"pending"}"#, #"{"decision":"approve","feedback":3}"#] {
         check(decision_in(parsed(bad)) == none, "not a decision: {bad}")
     }
+    let long = "\{\"decision\":\"reject\",\"feedback\":\"{"𝐀".repeat(4096)}\"\}"
+    check(long.len() > BODY_MAX and long_body_json(long.to_bytes(), LONG_BODY_MAX) != none and body_json(long.to_bytes()) == none, "a decision with long feedback fits LONG_BODY_MAX")
+
+    let hook = hook_in(parsed(#"{"name":"Reviews","url":"https://hooks.example.com/x","events":["review.requested","project.created"]}"#)) ?? panic("a webhook")
+    check(hook.0 == "Reviews" and hook.1 == "https://hooks.example.com/x" and hook.2 == [EventKind.ReviewRequested, EventKind.ProjectCreated].to_list(), "a webhook's name, destination and events")
+    check((hook_in(parsed(#"{"name":"x","url":"y","events":[]}"#)) ?? panic("no events")).2.is_empty(), "no events is the store's to refuse")
+    for bad in [#"{"name":"x","url":"y","events":["review.maybe"]}"#, #"{"name":"x","url":"y","events":"review.requested"}"#, #"{"name":"x","events":[]}"#, #"{"url":"y","events":[]}"#, #"{"name":1,"url":"y","events":[]}"#] {
+        check(hook_in(parsed(bad)) == none, "not a webhook: {bad}")
+    }
+    check(event_in(parsed(#"{"event":"evt_1"}"#)) == some(String("evt_1")) and event_in(parsed(#"{"event":1}"#)) == none and event_in(parsed("\{\}")) == none, "a Retry's event")
 
     check(repositories_in(parsed(#"{"repositories":[12,34]}"#)) == some([12i64, 34].to_list()) and repositories_in(parsed(#"{"repositories":[]}"#)) == some(List<i64>()), "repository IDs")
     check(repositories_in(parsed(#"{"repositories":[12,"34"]}"#)) == none and repositories_in(parsed(#"{"repositories":12}"#)) == none and repositories_in(parsed("\{\}")) == none, "only a list of IDs")
@@ -153,6 +183,75 @@ fn bodies() {
     }
     check(page_of(String("after=my-plugin"), true, 500, 500) == none, "a digest page after an ID")
     println("ok bodies")
+}
+
+// The admin pages' reads and writes that need nothing in the directory (CAL-1955): decisions,
+// the featured shelves, and webhooks, which are saved, paused, resumed, rotated and deleted, and
+// only by an admin from the directory's own pages.
+fn admin_pages(port: u16, admin: String, form: String, user: String, user_form: String) {
+    let as_admin = write_headers(admin.copy(), form.copy())
+    let as_user = write_headers(user.copy(), user_form.copy())
+    let admin_cookie = [h("Cookie", "{SESSION_COOKIE}={admin}")].to_list()
+    let user_cookie = [h("Cookie", "{SESSION_COOKIE}={user}")].to_list()
+
+    let decided = send("GET", port, String("/api/v1/admin/decisions"), admin_cookie.copy(), [])
+    check(decided.status == 200 and json_of(decided) == parsed(#"{"decided":[]}"#), "no decisions")
+    refused(send("GET", port, String("/api/v1/admin/decisions"), user_cookie.copy(), []), 403, "admins_only", "decisions for someone who isn't an admin")
+    let long = "\{\"decision\":\"reject\",\"feedback\":\"{"x".repeat(4097)}\"\}"
+    refused(send("POST", port, "/api/v1/admin/reviews/{"ab".repeat(32)}", as_admin.copy(), long.to_bytes()), 400, "bad_feedback", "feedback over FEEDBACK_MAX")
+    refused(send("POST", port, "/api/v1/admin/reviews/{"ab".repeat(32)}", as_admin.copy(), String(#"{"decision":"reject","feedback":"a\u202eb"}"#).to_bytes()), 400, "bad_feedback", "feedback that turns text around")
+
+    // The featured shelves are public; only an admin sets them, and only with listed IDs.
+    let featured = send("GET", port, String("/api/v1/featured"), [], [])
+    check(featured.status == 200 and json_of(featured) == parsed(#"{"shelves":[]}"#), "no shelves before any are set")
+    let shelf = String(#"{"shelves":[{"id":"new","tab":"plugins","title":{"en":"New","zh":"新","ja":"新着","es":"Nuevos","pt":"Novos"},"items":["my-plugin"],"ranked":false}]}"#)
+    refused(send("PUT", port, String("/api/v1/admin/featured"), as_user.copy(), shelf.to_bytes()), 403, "admins_only", "shelves set by someone who isn't an admin")
+    refused(send("PUT", port, String("/api/v1/admin/featured"), admin_cookie.copy(), shelf.to_bytes()), 403, "cross_site", "shelves without the form token")
+    refused(send("PUT", port, String("/api/v1/admin/featured"), as_admin.copy(), shelf.to_bytes()), 400, "bad_shelves", "a shelf of what isn't listed")
+    refused(send("PUT", port, String("/api/v1/admin/featured"), as_admin.copy(), String(#"{"shelves":{}}"#).to_bytes()), 400, "bad_shelves", "shelves that aren't a list")
+    let none_set = send("PUT", port, String("/api/v1/admin/featured"), as_admin.copy(), String(#"{"shelves":[]}"#).to_bytes())
+    check(none_set.status == 200 and json_of(none_set) == parsed(#"{"changed":true}"#), "no shelves, set")
+
+    // Webhooks.
+    let hooks = String("/api/v1/admin/webhooks")
+    let empty = send("GET", port, hooks.copy(), admin_cookie.copy(), [])
+    check(empty.status == 200 and json_of(empty) == parsed(#"{"hooks":[],"deliveries":[],"events":[]}"#), "no webhooks")
+    refused(send("GET", port, hooks.copy(), user_cookie.copy(), []), 403, "admins_only", "webhooks for someone who isn't an admin")
+    let body = String(#"{"name":"Reviews","url":"https://hooks.example.com/calcite","events":["review.requested"]}"#)
+    refused(send("POST", port, hooks.copy(), as_user.copy(), body.to_bytes()), 403, "admins_only", "a webhook saved by someone who isn't an admin")
+    refused(send("POST", port, hooks.copy(), admin_cookie.copy(), body.to_bytes()), 403, "cross_site", "a webhook without the form token")
+    refused(send("POST", port, hooks.copy(), as_admin.copy(), String(#"{"name":"x","url":"http://hooks.example.com/","events":["review.requested"]}"#).to_bytes()), 400, "bad_webhook", "a destination that isn't HTTPS")
+    refused(send("POST", port, hooks.copy(), as_admin.copy(), String(#"{"name":"x","url":"https://192.168.1.4/","events":["review.requested"]}"#).to_bytes()), 400, "bad_webhook", "a private address")
+    refused(send("POST", port, hooks.copy(), as_admin.copy(), String(#"{"name":"x","url":"https://hooks.example.com/","events":[]}"#).to_bytes()), 400, "bad_webhook", "no events")
+    refused(send("POST", port, hooks.copy(), as_admin.copy(), String(#"{"name":"x","url":"https://hooks.example.com/","events":["review.maybe"]}"#).to_bytes()), 400, "bad_request", "an event there's none of")
+    let saved = send("POST", port, hooks.copy(), as_admin.copy(), body.to_bytes())
+    check(saved.status == 201, "a webhook saved: {saved.status}")
+    let added = json_of(saved)
+    let Json.Int(id) = added.pointer(String("/hook/id")) ?? Json.Null else panic("no webhook ID")
+    let Json.Str(secret) = added.get(String("secret")) ?? Json.Null else panic("no secret")
+    check(secret.len() == 64 and added.pointer(String("/hook/events")) == some(parsed(#"["review.requested"]"#)) and added.pointer(String("/hook/paused")) == some(Json.Bool(false)), "the webhook and its secret, once")
+    let listed = json_of(send("GET", port, hooks.copy(), admin_cookie.copy(), []))
+    check(listed.pointer(String("/hooks/0/name")) == some(Json.Str(String("Reviews"))) and not "{listed}".contains(secret.copy()), "listed without its secret")
+
+    let one = "{hooks}/{id}"
+    refused(send("POST", port, "{one}/pause", admin_cookie.copy(), []), 403, "cross_site", "a pause without the form token")
+    check(send("POST", port, "{one}/pause", as_admin.copy(), []).status == 200, "paused")
+    refused(send("POST", port, "{one}/pause", as_admin.copy(), []), 409, "unchanged", "paused twice")
+    check(json_of(send("GET", port, hooks.copy(), admin_cookie.copy(), [])).pointer(String("/hooks/0/paused")) == some(Json.Bool(true)), "listed as paused")
+    check(send("POST", port, "{one}/resume", as_admin.copy(), []).status == 200, "resumed")
+    refused(send("POST", port, "{one}/resume", as_admin.copy(), []), 409, "unchanged", "resumed twice")
+    let rotated = send("POST", port, "{one}/rotate", as_admin.copy(), [])
+    let Json.Str(fresh) = json_of(rotated).get(String("secret")) ?? Json.Null else panic("no new secret")
+    check(rotated.status == 200 and fresh.len() == 64 and fresh != secret, "a new secret")
+    refused(send("POST", port, "{one}/retry", as_admin.copy(), String(#"{"event":"evt_none"}"#).to_bytes()), 409, "unchanged", "a retry of no delivery")
+    refused(send("POST", port, "{one}/retry", as_admin.copy(), []), 400, "bad_request", "a retry of no event")
+    refused(send("POST", port, "{hooks}/{id + 1}/pause", as_admin.copy(), []), 404, "not_found", "pausing no webhook")
+    refused(send("POST", port, "{hooks}/{id + 1}/rotate", as_admin.copy(), []), 404, "not_found", "rotating no webhook")
+    refused(send("POST", port, "{hooks}/{id + 1}/retry", as_admin.copy(), String(#"{"event":"evt_none"}"#).to_bytes()), 404, "not_found", "retrying no webhook")
+    refused(send("DELETE", port, one.copy(), as_user.copy(), []), 403, "admins_only", "a webhook deleted by someone who isn't an admin")
+    check(send("DELETE", port, one.copy(), as_admin.copy(), []).status == 200, "deleted")
+    refused(send("DELETE", port, one.copy(), as_admin.copy(), []), 404, "not_found", "deleted twice")
+    check(json_of(send("GET", port, hooks.copy(), admin_cookie.copy(), [])) == parsed(#"{"hooks":[],"deliveries":[],"events":[]}"#), "no webhooks again")
 }
 
 fn job_ref() -> String {
@@ -327,6 +426,7 @@ fn service() {
     let none_pending = send("GET", port, String(pending), [h("Cookie", "{SESSION_COOKIE}={admin}")], [])
     check(none_pending.status == 200 and json_of(none_pending) == parsed(#"{"pending":[],"next":null}"#), "no reviews pending")
     refused(send("GET", port, "{pending}?after=my-plugin", [h("Cookie", "{SESSION_COOKIE}={admin}")], []), 400, "bad_request", "reviews after what isn't a digest")
+    admin_pages(port, admin.copy(), form.copy(), user.copy(), user_form.copy())
 
     // Writes the store takes, on a directory with nothing in it: a body that isn't one is a bad
     // request, a digest nothing has isn't found, and the rest change nothing.
