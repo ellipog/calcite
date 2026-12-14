@@ -18,6 +18,7 @@ import std.path
 import std.process.{Command}
 import std.regex.{Regex}
 import std.time.{Timestamp}
+import tools.ci_suite_groups.{classify_all_test_groups, packet_check_tests, parse_module_source, plugin_fixture_tests, test_group}
 import tools.repo.{die, root, under}
 
 struct Graph {
@@ -29,6 +30,8 @@ struct Graph {
     imports: Map<String, List<String>>
     // module name -> direct dependent module names (reverse edges)
     dependents: Map<String, List<String>>
+    // test/support modules that read or publish prebuilt CALCITE_*_FIXTURES directories
+    fixture_seeds: Set<String>
 }
 
 fn regex(pattern: String) -> Regex {
@@ -51,12 +54,12 @@ fn rel_path(abs: String, repo_root: String) -> String {
 /// Builds the module dependency graph across src/, rig/, oracle/, and tools/.
 fn build_graph() -> Graph {
     let repo_root = root()
-    var mod_re = regex(#"(?m)^module\s+([A-Za-z_][\w.]*)"#)
-    var imp_re = regex(#"(?m)^import\s+([A-Za-z_][\w.]*?)(?:\.\{|\s*$)"#)
+    var fx_re = regex(#"CALCITE_[A-Z0-9_]*FIXTURES"#)
     var file_to_mod = Map<String, String>()
     var mod_to_file = Map<String, String>()
     var imports = Map<String, List<String>>()
     var dependents = Map<String, List<String>>()
+    var fixture_seeds = Set<String>()
 
     for dir in ["src", "rig", "oracle", "tools"] {
         let pattern = "{under(String(dir))}/**/*.calx"
@@ -66,38 +69,32 @@ fn build_graph() -> Graph {
         }
         for f in files {
             let rel = rel_path(f.copy(), repo_root.copy())
-            if rel.starts_with("src/test/doc_") or rel.starts_with("src/test/_suite") or rel.starts_with("src/test/_ci_all") {
+            if rel.starts_with("src/test/doc_") or rel.starts_with("src/test/_suite") or rel.starts_with("src/test/_ci_") {
                 continue
             }
             let text = match read_text(f) {
                 ok(t) => t ?? String(),
                 err(_) => continue,
             }
-            let mod_name = if let m = mod_re.captures(text.copy()) {
-                m.get(1) ?? String()
-            } else {
-                String()
-            }
+            let (mod_name, imps) = parse_module_source(text.copy())
             if mod_name.is_empty() {
                 continue
             }
             file_to_mod.insert(rel.copy(), mod_name.copy())
-            mod_to_file.insert(mod_name.copy(), rel)
-            var imps: List<String> = []
-            for c in imp_re.captures_all(text) {
-                let target = c.get(1) ?? String()
-                if not target.is_empty() and not target.starts_with("std.") and target != "std" {
-                    imps.push(target.copy())
-                    if not dependents.contains(target) {
-                        dependents.insert(target.copy(), [])
-                    }
-                    dependents[target].push(mod_name.copy())
+            mod_to_file.insert(mod_name.copy(), rel.copy())
+            if rel.starts_with("src/test/") and fx_re.is_match(text) {
+                fixture_seeds.insert(mod_name.copy())
+            }
+            for target in imps {
+                if not dependents.contains(target) {
+                    dependents.insert(target.copy(), [])
                 }
+                dependents[target].push(mod_name.copy())
             }
             imports.insert(mod_name, imps)
         }
     }
-    return Graph { file_to_mod: file_to_mod, mod_to_file: mod_to_file, imports: imports, dependents: dependents }
+    return Graph { file_to_mod: file_to_mod, mod_to_file: mod_to_file, imports: imports, dependents: dependents, fixture_seeds: fixture_seeds }
 }
 
 /// All modules transitively reachable from `seeds` following reverse dependency edges.
@@ -179,7 +176,7 @@ fn is_non_code_path(p: String) -> bool {
 }
 
 fn is_global_trigger(p: String) -> bool {
-    return p == ".github/workflows/rig.yml" or p == ".github/workflows/rig-deep.yml" or p == ".github/calx-min-commit" or p == "tools/ci_plan.calx" or p == "tools/ci_cc.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx"
+    return p == ".github/workflows/rig.yml" or p == ".github/workflows/rig-deep.yml" or p == ".github/calx-min-commit" or p == "tools/ci_plan.calx" or p == "tools/ci_suite_groups.calx" or p == "tools/ci_cc.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx"
 }
 
 fn is_plugin_directory_path(p: String) -> bool {
@@ -341,7 +338,7 @@ fn discover_test_stems() -> List<String> {
     var stems: List<String> = []
     for f in files {
         let name = path.file_name(f) ?? String()
-        if name.starts_with("doc_") or name.starts_with("_suite") or name.starts_with("_ci_all") or name == "run.calx" {
+        if name.starts_with("doc_") or name.starts_with("_suite") or name.starts_with("_ci_") or name == "run.calx" {
             continue
         }
         stems.push(path.file_stem(f) ?? String())
@@ -496,14 +493,15 @@ fn plan_inline_release(run_ci: bool, mode: String, release_shards: List<String>)
     return run_ci and mode == "smart" and release_shards.len() == 1
 }
 
-fn plan_need_plugin_fixtures(run_tests: bool, test_scope: String, tests: List<String>) -> bool {
+fn plan_need_plugin_fixtures(g: Graph, run_tests: bool, test_scope: String, tests: List<String>) -> bool {
     if not run_tests {
         return false
     }
     if test_scope == "all" {
         return true
     }
-    return tests.any(|t| t.starts_with("plugin_"))
+    let fixture_mods = affected_modules(g, g.fixture_seeds)
+    return tests.any(|t| fixture_mods.contains("test.{t}"))
 }
 
 fn is_compiler_dependent_test(stem: String) -> bool {
@@ -520,6 +518,67 @@ fn plan_need_compiler_tests(run_tests: bool, test_scope: String, tests: List<Str
     return tests.any(|t| is_compiler_dependent_test(t.copy()))
 }
 
+/// Whether a run builds release binaries at all.
+fn plan_need_release_bin(plan: Plan) -> bool {
+    return plan.run_tests or plan.run_packets or plan.run_score or plan.run_lockstep or plan.run_signals or plan.run_build_checks or plan.run_bot_build
+}
+
+/// Which CI release suites a run builds, (server, unit), by the tests it runs on them (CAL-1883).
+/// `groups` comes from tools.ci_suite_groups.classify_all_test_groups(), and is read only for
+/// smart runs. Full runs build both, so main keeps both object caches warm.
+fn plan_suite_builds(plan: Plan, groups: Map<String, String>) -> (bool, bool) {
+    if not plan.run_ci or not plan_need_release_bin(plan) {
+        return (false, false)
+    }
+    if plan.mode == "full" {
+        return (true, true)
+    }
+    var run: List<String> = []
+    if plan.run_tests {
+        if plan.test_scope == "all" {
+            for (stem, _) in groups {
+                run.push(stem.copy())
+            }
+        } else {
+            for t in plan.tests {
+                run.push(t.copy())
+            }
+        }
+    }
+    if plan.run_packets {
+        for t in packet_check_tests() {
+            if plan.test_scope == "all" or plan.tests.contains(t) {
+                run.push(t.copy())
+            }
+        }
+    }
+    if plan.need_plugin_fixtures {
+        for t in plugin_fixture_tests() {
+            run.push(t.copy())
+        }
+    }
+    var server = plan.run_score or plan.run_lockstep or plan.run_signals or plan.run_build_checks or plan.need_plugin_fixtures
+    var unit = false
+    for t in run {
+        if let g = test_group(t.copy(), groups) {
+            if g == "server" {
+                server = true
+            } else {
+                unit = true
+            }
+        }
+    }
+    return (server, unit)
+}
+
+/// The suite groups, read from src/ only when a smart run needs them.
+fn plan_suite_builds_here(plan: Plan) -> (bool, bool) {
+    if plan.mode == "smart" and plan.run_ci and plan_need_release_bin(plan) {
+        return plan_suite_builds(plan, classify_all_test_groups())
+    }
+    return plan_suite_builds(plan, Map<String, String>())
+}
+
 fn json_string_array(items: List<String>) -> String {
     var parts: List<String> = []
     for item in items {
@@ -529,7 +588,7 @@ fn json_string_array(items: List<String>) -> String {
 }
 
 fn is_pr_debug_trigger(p: String) -> bool {
-    return p == "src/test/run.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/ci_cc.calx" or p == ".github/calx-min-commit" or p == ".github/workflows/rig-deep.yml"
+    return p == "src/test/run.calx" or p == "tools/ci_suite_groups.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/ci_cc.calx" or p == ".github/calx-min-commit" or p == ".github/workflows/rig-deep.yml"
 }
 
 fn is_pr_stack_tools_trigger(p: String) -> bool {
@@ -1047,7 +1106,7 @@ fn compute_plan_with_revisions_in(repo_dir: String, changed: List<String>, calx_
     }
 
     let run_debug = run_tests or run_docs or run_rig_tests or run_oracle_tests or run_bot_build
-    let need_plugin_fixtures = plan_need_plugin_fixtures(run_tests, test_scope.copy(), selected_tests.copy())
+    let need_plugin_fixtures = plan_need_plugin_fixtures(g, run_tests, test_scope.copy(), selected_tests.copy())
     let need_compiler_tests = plan_need_compiler_tests(run_tests, test_scope.copy(), selected_tests.copy())
     let release_shards = plan_release_shards(run_tests, test_scope.copy(), selected_tests.len())
 
@@ -3100,7 +3159,8 @@ pub fn main() {
         }
     }
 
-    let need_release_bin = plan.run_tests or plan.run_packets or plan.run_score or plan.run_lockstep or plan.run_signals or plan.run_build_checks or plan.run_bot_build
+    let need_release_bin = plan_need_release_bin(plan)
+    let (build_server_suite, build_unit_suite) = plan_suite_builds_here(plan)
     let inline_release = plan_inline_release(plan.run_ci, plan.mode.copy(), plan.release_shards.copy())
     let kv = [
         "run_ci={bstr(plan.run_ci)}",
@@ -3130,6 +3190,8 @@ pub fn main() {
         "need_plugin_fixtures={bstr(plan.need_plugin_fixtures)}",
         "need_compiler_tests={bstr(plan.need_compiler_tests)}",
         "need_release_bin={bstr(need_release_bin)}",
+        "build_server_suite={bstr(build_server_suite)}",
+        "build_unit_suite={bstr(build_unit_suite)}",
         "inline_release={bstr(inline_release)}",
         "release_shards={json_string_array(plan.release_shards.copy())}",
     ]
@@ -3156,7 +3218,7 @@ pub fn main() {
         }
         let tests_cell = if not plan.run_tests { String("skip") } else if plan.test_scope == "all" { String("all") } else { "{plan.tests.len()} affected" }
         let score_cell = if not plan.run_score { String("skip") } else if plan.score_scope == "all" { String("all") } else { plan.score_probes.join(", ") }
-        let md = "{existing}### CI Plan ({plan.mode})\n\n| Check | Scope |\n|---|---|\n| Reason | {plan.reason} |\n| Unit tests | {tests_cell} (shards={plan.release_shards.join(",")}) |\n| Doc examples | {bstr(plan.run_docs)} |\n| Packet codecs | {bstr(plan.run_packets)} |\n| Rig score | {score_cell} |\n| Rig & oracle tests | rig={bstr(plan.run_rig_tests)}, oracle={bstr(plan.run_oracle_tests)} |\n| Protocol bot build | {bstr(plan.run_bot_build)} |\n| Lockstep & signals | lockstep={bstr(plan.run_lockstep)}, signals={bstr(plan.run_signals)} |\n| Debug | {bstr(plan.run_debug)} |\n| Stack depth | {if plan.run_stack { plan.stack_scope.copy() } else { String("skip") }} |\n\n"
+        let md = "{existing}### CI Plan ({plan.mode})\n\n| Check | Scope |\n|---|---|\n| Reason | {plan.reason} |\n| Unit tests | {tests_cell} (shards={plan.release_shards.join(",")}) |\n| Doc examples | {bstr(plan.run_docs)} |\n| Packet codecs | {bstr(plan.run_packets)} |\n| Rig score | {score_cell} |\n| Rig & oracle tests | rig={bstr(plan.run_rig_tests)}, oracle={bstr(plan.run_oracle_tests)} |\n| Protocol bot build | {bstr(plan.run_bot_build)} |\n| Lockstep & signals | lockstep={bstr(plan.run_lockstep)}, signals={bstr(plan.run_signals)} |\n| Release suites | server={bstr(build_server_suite)}, unit={bstr(build_unit_suite)} |\n| Debug | {bstr(plan.run_debug)} |\n| Stack depth | {if plan.run_stack { plan.stack_scope.copy() } else { String("skip") }} |\n\n"
         if let err(e) = write_text(sum_path.copy(), md) {
             die("ci_plan: writing {sum_path}: {e}")
         }
@@ -3383,6 +3445,53 @@ fn calx_changed_skips_docs_only_and_escalates_code() {
     assert(code.run_ci and code.mode == "full", "code PR with --calx-changed should run full: {code.mode}")
     assert(code.test_scope == "all" and code.score_scope == "all", "{code.test_scope}/{code.score_scope}")
     assert(code.need_jar and code.need_wasmtime, "full run needs jar and wasmtime")
+}
+
+fn suites_of(changed: List<String>) -> (bool, bool) {
+    return plan_suite_builds(compute_pr_plan(changed, false), classify_all_test_groups())
+}
+
+@test
+fn full_runs_build_both_release_suites() {
+    let groups = classify_all_test_groups()
+    let main_push = compute_main_push_plan([String("src/world/anvil.calx")])
+    assert(main_push.mode == "full" and plan_suite_builds(main_push, groups.copy()) == (true, true), "main push builds both suites")
+    assert(plan_suite_builds(compute_plan([String(".github/workflows/rig.yml")]), groups.copy()) == (true, true), "rig.yml builds both suites")
+    let calx = compute_plan_with_calx([String("src/test/anvil.calx")], true)
+    assert(calx.mode == "full" and plan_suite_builds(calx, groups.copy()) == (true, true), "calx bump builds both suites")
+    // Full mode needs no groups: main must build both even if the classifier finds nothing.
+    assert(plan_suite_builds(full_plan(String("x")), Map<String, String>()) == (true, true))
+    let groups_edit = compute_plan([String("tools/ci_suite_groups.calx")])
+    assert(groups_edit.mode == "full", "tools/ci_suite_groups.calx forces full CI, got {groups_edit.mode}")
+    assert(compute_pr_plan([String("tools/ci_suite_groups.calx")], false).run_debug, "tools/ci_suite_groups.calx runs Debug on PRs")
+    let deep_yml = read_text(under(String(".github/workflows/rig-deep.yml")))! ?? String()
+    assert(deep_yml.contains("'tools/ci_suite_groups.calx'"), "rig-deep.yml PR paths must include tools/ci_suite_groups.calx")
+}
+
+@test
+fn smart_runs_build_only_the_suites_they_use() {
+    assert(suites_of([String("src/server/level.calx")]) == (true, false), "server module builds the server suite only")
+    assert(suites_of([String("src/test/restart_transfer.calx")]) == (true, false), "server test builds the server suite only")
+    assert(suites_of([String("src/test/anvil.calx")]) == (false, true), "unit test builds the unit suite only")
+    assert(suites_of([String("src/test/play_updates.calx")]) == (false, true), "play_updates is a unit test")
+    assert(suites_of([String("src/test/anvil.calx"), String("src/test/play.calx")]) == (true, true), "mixed tests build both")
+    assert(suites_of([String("src/server/waypoints.calx"), String("src/server/network.calx")]) == (true, true), "waypoints reaches unit tests")
+    assert(suites_of([String("src/test/plugin_homes.calx")]) == (true, false), "plugin fixtures need the server suite")
+    let dir_entry = compute_pr_plan([String("src/test/plugin_directory_entry.calx")], false)
+    assert(not dir_entry.need_plugin_fixtures and plan_suite_builds(dir_entry, classify_all_test_groups()) == (false, true), "standalone plugin unit test builds unit suite only")
+    for standalone in ["src/test/plugin_abi.calx", "src/test/plugin_sdk.calx", "src/test/plugin_manifest_digest.calx"] {
+        let sp = compute_pr_plan([String(standalone)], false)
+        assert(not sp.need_plugin_fixtures and plan_suite_builds(sp, classify_all_test_groups()) == (false, true), "{standalone} builds unit suite only without plugin fixtures")
+    }
+    for fx_test in ["src/test/plugin_events.calx", "src/test/plugin_block_break_aborts.calx", "src/test/plugin_homes_wasm.calx", "src/test/plugin_terrain_replay_worlds.calx"] {
+        let fp = compute_pr_plan([String(fx_test)], false)
+        assert(fp.need_plugin_fixtures and plan_suite_builds(fp, classify_all_test_groups()) == (true, false), "{fx_test} needs plugin fixtures and server suite only")
+    }
+    assert(suites_of([String("docs/decisions.md")]) == (false, false), "docs build nothing")
+    let bot = compute_plan([String("src/rig/session.calx")])
+    assert(plan_need_release_bin(bot) and plan_suite_builds(bot, classify_all_test_groups()) == (false, false), "a bot-only build needs no suite")
+    let probe = compute_plan([String("cases/features/orders.json")])
+    assert(plan_suite_builds(probe, classify_all_test_groups()) == (true, false), "score runs on the server suite")
 }
 
 @test
