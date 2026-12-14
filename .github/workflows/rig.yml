@@ -35,6 +35,7 @@ on:
   push:
     branches: [main, '26.*']
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
     inputs:
       full:
@@ -47,8 +48,8 @@ on:
         default: ""
 
 concurrency:
-  group: rig-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/26.') }}
+  group: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.')) && format('rig-{0}-{1}', github.ref, github.run_id) || ((github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') && format('rig-noop-{0}', github.run_id) || format('rig-{0}', github.ref)) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/26.') && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
 
 env:
   CXX: clang++
@@ -60,6 +61,7 @@ env:
 jobs:
   plan:
     name: Plan
+    if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -90,6 +92,7 @@ jobs:
       need_jar: ${{ steps.plan.outputs.need_jar }}
       need_wasmtime: ${{ steps.plan.outputs.need_wasmtime }}
       need_plugin_fixtures: ${{ steps.plan.outputs.need_plugin_fixtures }}
+      need_compiler_tests: ${{ steps.plan.outputs.need_compiler_tests }}
       need_release_bin: ${{ steps.plan.outputs.need_release_bin }}
       release_shards: ${{ steps.plan.outputs.release_shards }}
     steps:
@@ -242,14 +245,14 @@ jobs:
             else
               args+=(--full)
             fi
-          elif [ "$CALX_CHANGED" = "true" ]; then
-            args+=(--full)
           elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
             if git fetch --no-tags --depth=1 origin "$PUSH_BEFORE"; then
               args+=(--main-push --base "$PUSH_BEFORE" --head "$GITHUB_SHA")
             else
               args+=(--full)
             fi
+          elif [ "$CALX_CHANGED" = "true" ]; then
+            args+=(--full)
           else
             args+=(--full)
           fi
@@ -378,7 +381,7 @@ jobs:
       # neither restores nor saves compiler objects, so it builds them fresh
       # (CAL-1704).
       - uses: actions/cache/restore@v4
-        if: github.run_attempt == '1'
+        if: (matrix.platform != 'windows' || matrix.primary) && github.run_attempt == '1'
         id: obj-cache
         with:
           path: calx-cache/obj
@@ -1384,6 +1387,60 @@ jobs:
       - name: Mark downloaded binaries executable
         run: chmod +x calcite/build/ci-bin/*
 
+      - name: Put LLVM on PATH
+        if: needs.plan.outputs.need_compiler_tests == 'true'
+        run: |
+          llvm=""
+          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
+            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
+              llvm="$d"
+            fi
+          done
+          if [ -n "$llvm" ]; then
+            echo "$llvm" >> "$GITHUB_PATH"
+            exit 0
+          fi
+          for try in 1 2 3; do
+            if sudo timeout 300 apt-get update && sudo timeout 300 apt-get install -y clang lld; then
+              exit 0
+            fi
+            sleep 15
+          done
+          exit 1
+
+      - name: Install prebuilt calx
+        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.plan.outputs.calx_release }}
+          ARCHIVE: calx-${{ needs.plan.outputs.calx_version }}-linux-x64.tar.gz
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/calx-release"
+          mkdir -p "$dir"
+          cd "$dir"
+          gh release download "$RELEASE" -R ellipog/calx -p "$ARCHIVE" -p "$ARCHIVE.sha256"
+          sha256sum -c "$ARCHIVE.sha256"
+          tar -xzf "$ARCHIVE"
+          echo "$dir/calx/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
+        with:
+          repository: ellipog/calx
+          ref: ${{ needs.plan.outputs.calx_sha }}
+          path: calx
+
+      - uses: actions/cache/restore@v4
+        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
+        with:
+          path: calx/build/compiler/linux
+          key: calx-build-linux-${{ needs.plan.outputs.calx_sha }}
+
+      - name: Put built calx on PATH
+        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
+        run: echo "${{ github.workspace }}/calx/build/compiler/linux" >> "$GITHUB_PATH"
+
       - uses: actions/cache@v4
         id: jar-cache
         if: needs.plan.outputs.need_jar == 'true'
@@ -1429,6 +1486,7 @@ jobs:
         working-directory: calcite
         env:
           CALX_LEAKS: "1"
+          CALX_CACHE: ${{ runner.temp }}/calx-test-cache
           RUN_TESTS: ${{ needs.plan.outputs.run_tests }}
           TEST_SCOPE: ${{ needs.plan.outputs.test_scope }}
           TESTS: ${{ needs.plan.outputs.tests }}
@@ -1495,6 +1553,44 @@ jobs:
           name: ci-bin-windows
           path: calcite/build/ci-bin
 
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: needs.plan.outputs.need_compiler_tests == 'true'
+
+      - name: Install prebuilt calx
+        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.plan.outputs.calx_release }}
+          ARCHIVE: calx-${{ needs.plan.outputs.calx_version }}-windows-x64.zip
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/calx-release"
+          mkdir -p "$dir"
+          cd "$dir"
+          gh release download "$RELEASE" -R ellipog/calx -p "$ARCHIVE" -p "$ARCHIVE.sha256"
+          sha256sum -c "$ARCHIVE.sha256"
+          7z x "$ARCHIVE" > /dev/null
+          echo "$dir/calx/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
+        with:
+          repository: ellipog/calx
+          ref: ${{ needs.plan.outputs.calx_sha }}
+          path: calx
+
+      - uses: actions/cache/restore@v4
+        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
+        with:
+          path: calx/build/compiler/windows
+          key: calx-build-windows-${{ needs.plan.outputs.calx_sha }}
+
+      - name: Put built calx on PATH
+        if: needs.plan.outputs.need_compiler_tests == 'true' && needs.plan.outputs.calx_release == ''
+        shell: bash
+        run: echo "${{ github.workspace }}/calx/build/compiler/windows" >> "$GITHUB_PATH"
+
       - uses: actions/cache@v4
         id: jar-cache
         if: needs.plan.outputs.need_jar == 'true'
@@ -1544,6 +1640,7 @@ jobs:
         env:
           # Windows CALX_LEAKS=1 unwinds PE .pdata tables on every malloc (~10x slower; CLX-590).
           CALX_LEAKS: "0"
+          CALX_CACHE: ${{ runner.temp }}/calx-test-cache
           RUN_TESTS: ${{ needs.plan.outputs.run_tests }}
           TEST_SCOPE: ${{ needs.plan.outputs.test_scope }}
           TESTS: ${{ needs.plan.outputs.tests }}
@@ -1752,13 +1849,14 @@ jobs:
   gate:
     name: Rig gate
     needs: [plan, calx-compiler, release-build-linux, release-build-windows, release-tests-linux, release-tests-windows, release-checks-linux, release-checks-windows]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       issues: write
       actions: read
+      pull-requests: read
     steps:
       - name: Verify rig workflow result
         id: verify
@@ -1821,6 +1919,7 @@ jobs:
       contents: read
       issues: write
       actions: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1864,6 +1963,7 @@ jobs:
       contents: read
       issues: write
       actions: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:

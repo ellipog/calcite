@@ -3,12 +3,16 @@ module tools.ci_red_main
 // Tracks main-branch CI failures via GitHub Issues labeled `ci-red-main` (CAL-1721).
 //
 // Keeps at most one open issue per job family (`release`, `debug`, `stack-depth`):
+// - Stores machine metadata in a strictly parsed single-line JSON header on line 1
+//   (`<!-- ci-red-main-meta:{...} -->`) with escaped text and validated 40-hex SHAs.
+// - Ignores issues not authored by `github-actions[bot]` (when author info is present)
+//   and paginates both open issues and workflow run jobs.
 // - On failure: opens one issue naming the first bad commit, PR, author, and failed jobs;
-//   if an open issue already exists for that family, updates it in place without creating
-//   a duplicate issue or comment spam, preserving the original first bad commit and PR.
-// - On success: closes the family's open issue only when the green commit is strictly ahead
-//   of the first bad commit on main (so older runs finishing late or reruns of the bad
-//   commit cannot close it).
+//   if one or more open issues already exist for that family, updates the oldest in place,
+//   preserves the original first bad commit/PR, advances `latest_bad_sha`, and closes any
+//   duplicate open issues with a link to the canonical one.
+// - On success: closes open issue(s) for that family only when the green commit is strictly
+//   ahead of both `first_bad_sha` and `latest_bad_sha` on main.
 //
 //     calx tools/ci_red_main.calx --family release|debug|stack-depth
 //                                 --outcome success|failure
@@ -21,12 +25,25 @@ import std.process.{Command}
 import tools.repo.{die}
 
 const LABEL: str = "ci-red-main"
+const META_PREFIX: str = "<!-- ci-red-main-meta:"
+const META_SUFFIX: str = " -->"
+const BOT_LOGIN: str = "github-actions[bot]"
+
+struct Meta {
+    family: String
+    first_bad_sha: String
+    latest_bad_sha: String
+    first_bad_pr: String
+    first_bad_author: String
+    first_bad_subject: String
+    first_bad_run: String
+}
 
 struct OpenIssue {
     number: i64
     title: String
     body: String
-    first_bad_sha: String
+    meta: Meta
 }
 
 struct FailedJob {
@@ -46,12 +63,29 @@ struct CommitInfo {
 enum Action {
     Noop(String),
     Open,
-    Update(i64, String),
-    Close(i64, String),
+    Update(i64, List<i64>),
+    Close(List<i64>, String),
 }
 
 fn valid_family(family: String) -> bool {
     return family == "release" or family == "debug" or family == "stack-depth"
+}
+
+fn is_valid_sha(sha: String) -> bool {
+    if sha.len() != 40 {
+        return false
+    }
+    var i: usize = 0
+    while i < 40 {
+        let b = sha.byte_at(i)
+        let digit = b >= 48 and b <= 57
+        let lower_hex = b >= 97 and b <= 102
+        if not digit and not lower_hex {
+            return false
+        }
+        i += 1
+    }
+    return true
 }
 
 fn family_label(family: String) -> String {
@@ -67,28 +101,125 @@ fn family_label(family: String) -> String {
     return family.copy()
 }
 
-fn marker_line(key: String, value: String) -> String {
-    return "<!-- ci-red-main:{key}={value} -->"
-}
-
-fn extract_marker(body: String, key: String) -> String? {
-    let prefix = "<!-- ci-red-main:{key}="
-    let start = body.find(prefix) else return none
-    let after = start + prefix.len()
-    let rest = body[after..].copy()
-    let end = rest.find(" -->") else return none
-    let val = rest[..end].trim().copy()
-    if val.is_empty() {
-        return none
-    }
-    return some(val)
-}
-
 fn short_sha(sha: String) -> String {
     if sha.len() > 9 {
         return sha[..9].copy()
     }
     return sha.copy()
+}
+
+fn json_escape(s: String) -> String {
+    var out = String()
+    var i: usize = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b == 60 {
+            out.push_str("\\u003c")
+        } else if b == 62 {
+            out.push_str("\\u003e")
+        } else if b < 32 {
+            out.push_str(" ")
+        } else {
+            out.push_str(s[i..i + 1])
+        }
+        i += 1
+    }
+    return out
+}
+
+fn escape_md(s: String) -> String {
+    var out = String()
+    var i: usize = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b == 10 or b == 13 or b == 9 {
+            out.push_str(" ")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 91 {
+            out.push_str("\\[")
+        } else if b == 93 {
+            out.push_str("\\]")
+        } else if b == 40 {
+            out.push_str("\\(")
+        } else if b == 41 {
+            out.push_str("\\)")
+        } else if b == 96 {
+            out.push_str("\\`")
+        } else if b == 60 {
+            out.push_str("&lt;")
+        } else if b == 62 {
+            out.push_str("&gt;")
+        } else if b == 38 {
+            out.push_str("&amp;")
+        } else {
+            out.push_str(s[i..i + 1])
+        }
+        i += 1
+    }
+    return out.trim().copy()
+}
+
+fn encode_meta_header(m: Meta) -> String {
+    let f = json_escape(m.family.copy())
+    let first = json_escape(m.first_bad_sha.copy())
+    let latest = json_escape(m.latest_bad_sha.copy())
+    let pr = json_escape(m.first_bad_pr.copy())
+    let author = json_escape(m.first_bad_author.copy())
+    let subj = json_escape(m.first_bad_subject.copy())
+    let run = json_escape(m.first_bad_run.copy())
+    return "{META_PREFIX}\{\"v\":1,\"family\":\"{f}\",\"first_bad_sha\":\"{first}\",\"latest_bad_sha\":\"{latest}\",\"first_bad_pr\":\"{pr}\",\"first_bad_author\":\"{author}\",\"first_bad_subject\":\"{subj}\",\"first_bad_run\":\"{run}\"\}{META_SUFFIX}"
+}
+
+fn parse_meta_header(body: String) -> Meta? {
+    let lines = body.lines()
+    if lines.is_empty() {
+        return none
+    }
+    let first_line = lines[0].trim()
+    if not first_line.starts_with(META_PREFIX) or not first_line.ends_with(META_SUFFIX) {
+        return none
+    }
+    let start = META_PREFIX.len()
+    let end = first_line.len() - META_SUFFIX.len()
+    if end <= start {
+        return none
+    }
+    let payload = first_line[start..end].copy()
+    let parsed = match parse(payload) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    let Json.Object(obj) = parsed else return none
+    let family = json_str(obj.copy(), String("family")) else return none
+    if not valid_family(family.copy()) {
+        return none
+    }
+    let first_sha = json_str(obj.copy(), String("first_bad_sha")) else return none
+    if not is_valid_sha(first_sha.copy()) {
+        return none
+    }
+    let raw_latest = json_str(obj.copy(), String("latest_bad_sha")) ?? first_sha.copy()
+    let latest_sha = if is_valid_sha(raw_latest.copy()) { raw_latest } else { first_sha.copy() }
+    return some(Meta {
+        family: family,
+        first_bad_sha: first_sha,
+        latest_bad_sha: latest_sha,
+        first_bad_pr: json_str(obj.copy(), String("first_bad_pr")) ?? String("none detected"),
+        first_bad_author: json_str(obj.copy(), String("first_bad_author")) ?? String("unknown"),
+        first_bad_subject: json_str(obj.copy(), String("first_bad_subject")) ?? String(),
+        first_bad_run: json_str(obj.copy(), String("first_bad_run")) ?? String(),
+    })
 }
 
 fn pr_number_from_subject(subject: String) -> i64? {
@@ -143,44 +274,73 @@ fn json_int(obj: LinkedMap<String, Json>, key: String) -> i64? {
     return none
 }
 
-fn find_family_issue(issues_json: String, family: String) -> OpenIssue? ! String {
+fn is_trusted_issue_author(obj: LinkedMap<String, Json>) -> bool {
+    let user_val = obj.find(String("user")) else return false
+    let Json.Object(user_obj) = user_val else return false
+    let login = json_str(user_obj, String("login")) else return false
+    return login == BOT_LOGIN
+}
+
+fn collect_issue_item(item: Json, family: String, out: mut List<OpenIssue>) {
+    let Json.Object(obj) = item else return
+    if let _ = obj.find(String("pull_request")) {
+        return
+    }
+    if not is_trusted_issue_author(obj.copy()) {
+        return
+    }
+    let body = json_str(obj.copy(), String("body")) ?? String()
+    let meta = parse_meta_header(body.copy()) else return
+    if meta.family != family {
+        return
+    }
+    let num = json_int(obj.copy(), String("number")) else return
+    let title = json_str(obj.copy(), String("title")) ?? String()
+    out.push(OpenIssue {
+        number: num,
+        title: title,
+        body: body,
+        meta: meta,
+    })
+}
+
+fn find_family_issues(issues_json: String, family: String) -> List<OpenIssue> ! String {
     let parsed = match parse(issues_json) {
         ok(v) => v,
         err(e) => fail "parsing open issues JSON: {e}",
     }
     let Json.Array(items) = parsed else fail "open issues JSON is not an array"
-    let want_marker = marker_line(String("family"), family.copy())
+    var out: List<OpenIssue> = []
     for item in items {
-        let Json.Object(obj) = item else continue
-        if let _ = obj.find(String("pull_request")) {
-            continue
+        match item {
+            Json.Array(page) => {
+                for sub in page {
+                    collect_issue_item(sub, family.copy(), mut out)
+                }
+            },
+            _ => collect_issue_item(item, family.copy(), mut out),
         }
-        let body = json_str(obj.copy(), String("body")) ?? String()
-        if not body.contains(want_marker) {
-            continue
-        }
-        let num = json_int(obj.copy(), String("number")) else continue
-        let title = json_str(obj.copy(), String("title")) ?? String()
-        let first_bad = extract_marker(body.copy(), String("first-bad-sha")) ?? String()
-        return some(OpenIssue {
-            number: num,
-            title: title,
-            body: body,
-            first_bad_sha: first_bad,
-        })
     }
-    return none
+    // Sort ascending by issue number so the oldest issue is canonical.
+    var i: usize = 0
+    while i < out.len() {
+        var j = i + 1
+        while j < out.len() {
+            if out[j].number < out[i].number {
+                let tmp = out[i].copy()
+                out[i] = out[j].copy()
+                out[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return out
 }
 
-fn parse_failed_jobs(jobs_json: String, family: String) -> List<FailedJob> ! String {
-    let parsed = match parse(jobs_json) {
-        ok(v) => v,
-        err(e) => fail "parsing run jobs JSON: {e}",
-    }
-    let Json.Object(root_obj) = parsed else fail "run jobs JSON is not an object"
-    let jobs_val = root_obj.find(String("jobs")) else return []
-    let Json.Array(items) = jobs_val else return []
-    var out: List<FailedJob> = []
+fn collect_jobs_from_obj(root_obj: LinkedMap<String, Json>, family: String, out: mut List<FailedJob>) {
+    let jobs_val = root_obj.find(String("jobs")) else return
+    let Json.Array(items) = jobs_val else return
     for item in items {
         let Json.Object(obj) = item else continue
         let name = json_str(obj.copy(), String("name")) ?? String()
@@ -192,6 +352,25 @@ fn parse_failed_jobs(jobs_json: String, family: String) -> List<FailedJob> ! Str
             let url = json_str(obj.copy(), String("html_url")) ?? String()
             out.push(FailedJob { name: name, conclusion: conclusion, html_url: url })
         }
+    }
+}
+
+fn parse_failed_jobs(jobs_json: String, family: String) -> List<FailedJob> ! String {
+    let parsed = match parse(jobs_json) {
+        ok(v) => v,
+        err(e) => fail "parsing run jobs JSON: {e}",
+    }
+    var out: List<FailedJob> = []
+    match parsed {
+        Json.Object(root_obj) => collect_jobs_from_obj(root_obj, family, mut out),
+        Json.Array(pages) => {
+            for p in pages {
+                if let Json.Object(root_obj) = p {
+                    collect_jobs_from_obj(root_obj, family.copy(), mut out)
+                }
+            }
+        },
+        _ => fail "run jobs JSON is not an object or paginated array",
     }
     return out
 }
@@ -211,26 +390,46 @@ fn parse_pr_from_pulls_json(pulls_json: String) -> (i64, String)? {
     return none
 }
 
-fn decide_action(outcome: String, existing: OpenIssue?, sha: String, compare_status: String?) -> Action {
+fn decide_action(outcome: String, existing: List<OpenIssue>, sha: String, compare_first: String?, compare_latest: String?) -> Action {
     if outcome == "failure" {
-        if let issue = existing {
-            return Action.Update(issue.number, issue.first_bad_sha.copy())
+        if existing.is_empty() {
+            return Action.Open
         }
-        return Action.Open
+        let canonical = existing[0].number
+        var dups: List<i64> = []
+        var i: usize = 1
+        while i < existing.len() {
+            dups.push(existing[i].number)
+            i += 1
+        }
+        return Action.Update(canonical, dups)
     }
     if outcome == "success" {
-        let issue = existing else return Action.Noop(String("no open issue for family"))
-        if issue.first_bad_sha.is_empty() {
-            return Action.Noop(String("existing issue missing first-bad-sha marker; refusing to close"))
+        if existing.is_empty() {
+            return Action.Noop(String("no open issue for family"))
         }
-        if sha == issue.first_bad_sha {
-            return Action.Noop(String("green run is on the same failing commit; refusing to close"))
+        let canonical = existing[0].copy()
+        if not is_valid_sha(canonical.meta.first_bad_sha.copy()) {
+            return Action.Noop(String("existing issue missing valid first_bad_sha; refusing to close"))
         }
-        let st = compare_status.copy() ?? String()
-        if st == "ahead" {
-            return Action.Close(issue.number, issue.first_bad_sha.copy())
+        if sha == canonical.meta.first_bad_sha or sha == canonical.meta.latest_bad_sha {
+            return Action.Noop(String("green run is on a failing commit; refusing to close"))
         }
-        return Action.Noop("green commit is not ahead of first bad commit (compare: {st}); keeping issue open")
+        let st_first = compare_first.copy() ?? String()
+        if st_first != "ahead" {
+            return Action.Noop("green commit is not ahead of first bad commit (compare: {st_first}); keeping issue open")
+        }
+        if canonical.meta.latest_bad_sha != canonical.meta.first_bad_sha {
+            let st_latest = compare_latest.copy() ?? String()
+            if st_latest != "ahead" {
+                return Action.Noop("green commit is not ahead of latest bad commit (compare: {st_latest}); keeping issue open")
+            }
+        }
+        var nums: List<i64> = []
+        for issue in existing {
+            nums.push(issue.number)
+        }
+        return Action.Close(nums, canonical.meta.first_bad_sha.copy())
     }
     return Action.Noop("ignored outcome: {outcome}")
 }
@@ -249,10 +448,12 @@ fn format_failed_jobs(jobs: List<FailedJob>, run_url: String) -> String {
     }
     var lines: List<String> = []
     for j in jobs {
+        let safe_name = escape_md(j.name.copy())
+        let safe_conc = escape_md(j.conclusion.copy())
         if j.html_url.is_empty() {
-            lines.push("- `{j.name}` ({j.conclusion})")
+            lines.push("- `{safe_name}` ({safe_conc})")
         } else {
-            lines.push("- [`{j.name}`]({j.html_url}) ({j.conclusion})")
+            lines.push("- [`{safe_name}`]({j.html_url}) ({safe_conc})")
         }
     }
     return lines.join("\n")
@@ -271,32 +472,39 @@ fn build_open_body(family: String, repo: String, info: CommitInfo, run_url: Stri
     let pr_ref = format_pr_ref(repo.copy(), info.copy())
     let commit_url = "https://github.com/{repo}/commit/{info.sha}"
     let failed_list = format_failed_jobs(jobs, run_url.copy())
-    let m_family = marker_line(String("family"), family.copy())
-    let m_sha = marker_line(String("first-bad-sha"), info.sha.copy())
-    let m_pr = marker_line(String("first-bad-pr"), pr_ref.copy())
-    let m_author = marker_line(String("first-bad-author"), info.author.copy())
-    let m_subject = marker_line(String("first-bad-subject"), info.subject.copy())
-    let m_run = marker_line(String("first-bad-run"), run_url.copy())
-    return "{m_family}\n{m_sha}\n{m_pr}\n{m_author}\n{m_subject}\n{m_run}\n\n## {family_label(family)} failed on `main`\n\n- **Job family:** `{family}`\n- **First bad commit:** [`{short_sha(info.sha.copy())}`]({commit_url}) ({info.subject})\n- **PR:** {pr_ref}\n- **Author:** {info.author}\n- **First failing run:** {run_url}\n\n### Failed jobs (latest run)\n\n{failed_list}\n"
+    let safe_subj = escape_md(info.subject.copy())
+    let safe_author = escape_md(info.author.copy())
+    let meta = Meta {
+        family: family.copy(),
+        first_bad_sha: info.sha.copy(),
+        latest_bad_sha: info.sha.copy(),
+        first_bad_pr: pr_ref.copy(),
+        first_bad_author: safe_author.copy(),
+        first_bad_subject: safe_subj.copy(),
+        first_bad_run: run_url.copy(),
+    }
+    let header = encode_meta_header(meta)
+    return "{header}\n\n## {family_label(family)} failed on `main`\n\n- **Job family:** `{family}`\n- **First bad commit:** [`{short_sha(info.sha.copy())}`]({commit_url}) ({safe_subj})\n- **PR:** {pr_ref}\n- **Author:** {safe_author}\n- **First failing run:** {run_url}\n\n### Failed jobs (latest run)\n\n{failed_list}\n"
 }
 
-fn build_updated_body(existing_body: String, family: String, repo: String, latest: CommitInfo, run_url: String, jobs: List<FailedJob>) -> String {
-    let first_sha = extract_marker(existing_body.copy(), String("first-bad-sha")) ?? latest.sha.copy()
-    let first_pr = extract_marker(existing_body.copy(), String("first-bad-pr")) ?? format_pr_ref(repo.copy(), latest.copy())
-    let first_author = extract_marker(existing_body.copy(), String("first-bad-author")) ?? latest.author.copy()
-    let first_subject = extract_marker(existing_body.copy(), String("first-bad-subject")) ?? latest.subject.copy()
-    let first_run = extract_marker(existing_body.copy(), String("first-bad-run")) ?? run_url.copy()
-    let first_commit_url = "https://github.com/{repo}/commit/{first_sha}"
+fn build_updated_body(prev: Meta, family: String, repo: String, latest: CommitInfo, run_url: String, jobs: List<FailedJob>, advance_latest: bool) -> String {
+    let next_latest_sha = if advance_latest { latest.sha.copy() } else { prev.latest_bad_sha.copy() }
+    let meta = Meta {
+        family: family.copy(),
+        first_bad_sha: prev.first_bad_sha.copy(),
+        latest_bad_sha: next_latest_sha,
+        first_bad_pr: prev.first_bad_pr.copy(),
+        first_bad_author: prev.first_bad_author.copy(),
+        first_bad_subject: prev.first_bad_subject.copy(),
+        first_bad_run: prev.first_bad_run.copy(),
+    }
+    let header = encode_meta_header(meta)
+    let first_commit_url = "https://github.com/{repo}/commit/{prev.first_bad_sha}"
     let latest_commit_url = "https://github.com/{repo}/commit/{latest.sha}"
     let latest_pr = format_pr_ref(repo.copy(), latest.copy())
+    let safe_latest_subj = escape_md(latest.subject.copy())
     let failed_list = format_failed_jobs(jobs, run_url.copy())
-    let m_family = marker_line(String("family"), family.copy())
-    let m_sha = marker_line(String("first-bad-sha"), first_sha.copy())
-    let m_pr = marker_line(String("first-bad-pr"), first_pr.copy())
-    let m_author = marker_line(String("first-bad-author"), first_author.copy())
-    let m_subject = marker_line(String("first-bad-subject"), first_subject.copy())
-    let m_run = marker_line(String("first-bad-run"), first_run.copy())
-    return "{m_family}\n{m_sha}\n{m_pr}\n{m_author}\n{m_subject}\n{m_run}\n\n## {family_label(family)} failed on `main`\n\n- **Job family:** `{family}`\n- **First bad commit:** [`{short_sha(first_sha)}`]({first_commit_url}) ({first_subject})\n- **First bad PR:** {first_pr}\n- **Author:** {first_author}\n- **First failing run:** {first_run}\n- **Latest failing commit:** [`{short_sha(latest.sha.copy())}`]({latest_commit_url}) ({latest.subject}, PR: {latest_pr})\n- **Latest failing run:** {run_url}\n\n### Failed jobs (latest run)\n\n{failed_list}\n"
+    return "{header}\n\n## {family_label(family)} failed on `main`\n\n- **Job family:** `{family}`\n- **First bad commit:** [`{short_sha(prev.first_bad_sha.copy())}`]({first_commit_url}) ({prev.first_bad_subject})\n- **First bad PR:** {prev.first_bad_pr}\n- **Author:** {prev.first_bad_author}\n- **First failing run:** {prev.first_bad_run}\n- **Latest failing commit:** [`{short_sha(latest.sha.copy())}`]({latest_commit_url}) ({safe_latest_subj}, PR: {latest_pr})\n- **Latest failing run:** {run_url}\n\n### Failed jobs (latest run)\n\n{failed_list}\n"
 }
 
 fn gh_output(argv: List<String>) -> String ! String {
@@ -311,6 +519,24 @@ fn gh_output(argv: List<String>) -> String ! String {
         fail "gh {argv.join(" ")} failed: {detail}"
     }
     return out.text().copy()
+}
+
+fn compare_commits(repo: String, base_sha: String, head_sha: String) -> String? {
+    if not is_valid_sha(base_sha.copy()) or not is_valid_sha(head_sha.copy()) {
+        return none
+    }
+    if base_sha == head_sha {
+        return some(String("identical"))
+    }
+    if let ok(st) = gh_output([
+        String("api"),
+        "repos/{repo}/compare/{base_sha}...{head_sha}",
+        String("--jq"),
+        String(".status"),
+    ]) {
+        return some(st.trim().copy())
+    }
+    return none
 }
 
 fn lookup_commit_info(repo: String, sha: String) -> CommitInfo {
@@ -385,43 +611,47 @@ pub fn main() {
     if args.outcome != "success" and args.outcome != "failure" {
         die("ci_red_main: invalid --outcome '{args.outcome}' (expected success or failure)")
     }
+    if not is_valid_sha(args.sha.copy()) {
+        die("ci_red_main: invalid --sha '{args.sha}' (expected 40 lowercase hex chars)")
+    }
 
     let issues_raw = match gh_output([
         String("api"),
+        String("--paginate"),
+        String("--slurp"),
         "repos/{args.repo}/issues?state=open&labels={LABEL}&per_page=100",
     ]) {
         ok(s) => s,
         err(e) => die("ci_red_main: listing open issues: {e}"),
     }
-    let existing = match find_family_issue(issues_raw, args.family.copy()) {
+    let existing = match find_family_issues(issues_raw, args.family.copy()) {
         ok(v) => v,
         err(e) => die("ci_red_main: {e}"),
     }
 
-    var compare_status: String? = none
-    if args.outcome == "success" {
-        if let issue = existing.copy() {
-            if not issue.first_bad_sha.is_empty() and args.sha != issue.first_bad_sha {
-                if let ok(st) = gh_output([
-                    String("api"),
-                    "repos/{args.repo}/compare/{issue.first_bad_sha}...{args.sha}",
-                    String("--jq"),
-                    String(".status"),
-                ]) {
-                    compare_status = some(st.trim().copy())
-                }
-            }
+    var compare_first: String? = none
+    var compare_latest: String? = none
+    if args.outcome == "success" and not existing.is_empty() {
+        let canonical = existing[0].copy()
+        compare_first = compare_commits(args.repo.copy(), canonical.meta.first_bad_sha.copy(), args.sha.copy())
+        if canonical.meta.latest_bad_sha != canonical.meta.first_bad_sha {
+            compare_latest = compare_commits(args.repo.copy(), canonical.meta.latest_bad_sha.copy(), args.sha.copy())
         }
     }
 
-    let action = decide_action(args.outcome.copy(), existing.copy(), args.sha.copy(), compare_status)
+    let action = decide_action(args.outcome.copy(), existing.copy(), args.sha.copy(), compare_first, compare_latest)
     match action {
         Action.Noop(why) => {
             println("ci_red_main ({args.family}): no action ({why})")
         },
         Action.Open => {
             let info = lookup_commit_info(args.repo.copy(), args.sha.copy())
-            let jobs_raw = match gh_output([String("api"), "repos/{args.repo}/actions/runs/{args.run_id}/jobs?per_page=100"]) {
+            let jobs_raw = match gh_output([
+                String("api"),
+                String("--paginate"),
+                String("--slurp"),
+                "repos/{args.repo}/actions/runs/{args.run_id}/jobs?per_page=100",
+            ]) {
                 ok(s) => s,
                 err(_) => String(#"{"jobs":[]}"#),
             }
@@ -467,10 +697,15 @@ pub fn main() {
             }
             println("ci_red_main ({args.family}): opened {created}")
         },
-        Action.Update(num, _) => {
-            let issue = existing!
+        Action.Update(num, dups) => {
+            let canonical = existing[0].copy()
             let info = lookup_commit_info(args.repo.copy(), args.sha.copy())
-            let jobs_raw = match gh_output([String("api"), "repos/{args.repo}/actions/runs/{args.run_id}/jobs?per_page=100"]) {
+            let jobs_raw = match gh_output([
+                String("api"),
+                String("--paginate"),
+                String("--slurp"),
+                "repos/{args.repo}/actions/runs/{args.run_id}/jobs?per_page=100",
+            ]) {
                 ok(s) => s,
                 err(_) => String(#"{"jobs":[]}"#),
             }
@@ -478,9 +713,14 @@ pub fn main() {
                 ok(v) => v,
                 err(_) => [],
             }
-            let body = build_updated_body(issue.body.copy(), args.family.copy(), args.repo.copy(), info, args.run_url.copy(), failed_jobs)
+            let cmp_latest = compare_commits(args.repo.copy(), canonical.meta.latest_bad_sha.copy(), args.sha.copy())
+            let advance = match cmp_latest {
+                some(st) => st != "behind",
+                none => true,
+            }
+            let body = build_updated_body(canonical.meta, args.family.copy(), args.repo.copy(), info, args.run_url.copy(), failed_jobs, advance)
             if args.dry_run {
-                println("ci_red_main ({args.family}): dry-run UPDATE #{num}")
+                println("ci_red_main ({args.family}): dry-run UPDATE #{num} (close {dups.len()} duplicates)")
                 return
             }
             if let err(e) = gh_output([
@@ -494,82 +734,148 @@ pub fn main() {
             ]) {
                 die("ci_red_main: updating issue #{num}: {e}")
             }
+            for dup in dups {
+                match gh_output([
+                    String("issue"),
+                    String("close"),
+                    "{dup}",
+                    String("--repo"),
+                    args.repo.copy(),
+                    String("--comment"),
+                    "Consolidated into canonical `{args.family}` tracker #{num}.",
+                ]) {
+                    ok(_) => {},
+                    err(_) => {},
+                }
+            }
             println("ci_red_main ({args.family}): updated #{num}")
         },
-        Action.Close(num, first_bad_sha) => {
+        Action.Close(nums, first_bad_sha) => {
             let info = lookup_commit_info(args.repo.copy(), args.sha.copy())
             let pr_ref = format_pr_ref(args.repo.copy(), info.copy())
             let commit_url = "https://github.com/{args.repo}/commit/{args.sha}"
-            let note = "{family_label(args.family.copy())} recovered on later `main` commit [`{short_sha(args.sha.copy())}`]({commit_url}) ({info.subject}, PR: {pr_ref}; first bad commit was `{short_sha(first_bad_sha)}`).\n\nGreen run: {args.run_url}"
+            let safe_subj = escape_md(info.subject.copy())
+            let note = "{family_label(args.family.copy())} recovered on later `main` commit [`{short_sha(args.sha.copy())}`]({commit_url}) ({safe_subj}, PR: {pr_ref}; first bad commit was `{short_sha(first_bad_sha)}`).\n\nGreen run: {args.run_url}"
             if args.dry_run {
-                println("ci_red_main ({args.family}): dry-run CLOSE #{num}")
+                println("ci_red_main ({args.family}): dry-run CLOSE {nums.len()} issue(s)")
                 return
             }
-            if let err(e) = gh_output([
-                String("issue"),
-                String("close"),
-                "{num}",
-                String("--repo"),
-                args.repo.copy(),
-                String("--comment"),
-                note,
-            ]) {
-                die("ci_red_main: closing issue #{num}: {e}")
+            for num in nums {
+                if let err(e) = gh_output([
+                    String("issue"),
+                    String("close"),
+                    "{num}",
+                    String("--repo"),
+                    args.repo.copy(),
+                    String("--comment"),
+                    note.copy(),
+                ]) {
+                    die("ci_red_main: closing issue #{num}: {e}")
+                }
+                println("ci_red_main ({args.family}): closed #{num}")
             }
-            println("ci_red_main ({args.family}): closed #{num}")
         },
     }
 }
 
 @test
-fn marker_roundtrip_and_pr_fallback() {
-    let body = "{marker_line(String("family"), String("debug"))}\n{marker_line(String("first-bad-sha"), String("1111111111111111111111111111111111111111"))}\nhello"
-    assert(extract_marker(body.copy(), String("family")) == some(String("debug")), "extract family")
-    assert(extract_marker(body.copy(), String("first-bad-sha")) == some(String("1111111111111111111111111111111111111111")), "extract sha")
-    assert(extract_marker(body, String("missing")) == none, "missing marker")
+fn metadata_header_validation_and_escaping() {
+    let sha = String("1111111111111111111111111111111111111111")
+    assert(is_valid_sha(sha.copy()), "valid 40-hex sha")
+    assert(not is_valid_sha(String("1111")), "short sha rejected")
+    assert(not is_valid_sha(String("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")), "uppercase sha rejected")
+    assert(not is_valid_sha(String("111111111111111111111111111111111111111g")), "non-hex rejected")
+
+    let tricky = CommitInfo {
+        sha: sha.copy(),
+        subject: String(#"Fix --> <!-- ci-red-main-meta:{"family":"debug"} --> [link](http://x) (#250)"#),
+        author: String("@evil<script>"),
+        pr_number: some(250i64),
+        pr_url: String("https://github.com/ellipog/calcite/pull/250"),
+    }
+    let body = build_open_body(String("release"), String("ellipog/calcite"), tricky, String("https://example/run/1"), [])
+    let parsed = parse_meta_header(body.copy())!
+    assert(parsed.family == "release", "family parsed strictly from line-1 header")
+    assert(parsed.first_bad_sha == sha, "first_bad_sha roundtrips")
+    assert(parsed.latest_bad_sha == sha, "latest_bad_sha roundtrips")
+    assert(not body.lines()[0].contains("--> <!--"), "raw comment terminator cannot appear inside header")
+    assert(not body.contains("<script>"), "HTML tags escaped in body")
+
+    // Marker embedded after line 1 must be ignored.
+    let spoofed = "User text\n{encode_meta_header(parsed)}"
+    assert(parse_meta_header(spoofed) == none, "marker outside line 1 rejected")
     assert(pr_number_from_subject(String("Fix chunk tick (#245)")) == some(245i64), "pr number from subject")
     assert(pr_number_from_subject(String("Direct push without PR")) == none, "no pr number")
 }
 
 @test
 fn decision_matrix_prevents_spam_and_premature_close() {
-    let bad_sha = String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-    let newer_sha = String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    let first_sha = String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mid_sha = String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    let latest_sha = String("cccccccccccccccccccccccccccccccccccccccc")
+    let fix_sha = String("dddddddddddddddddddddddddddddddddddddddd")
+    let meta = Meta {
+        family: String("debug"),
+        first_bad_sha: first_sha.copy(),
+        latest_bad_sha: latest_sha.copy(),
+        first_bad_pr: String("[#10](https://example/10)"),
+        first_bad_author: String("@ellipog"),
+        first_bad_subject: String("Break"),
+        first_bad_run: String("https://example/run/1"),
+    }
     let open = OpenIssue {
         number: 42,
         title: String("[ci-red-main] Debug failed on main"),
         body: String(),
-        first_bad_sha: bad_sha.copy(),
+        meta: meta,
+    }
+    let dup = OpenIssue {
+        number: 99,
+        title: String("[ci-red-main] Debug failed on main"),
+        body: String(),
+        meta: open.meta.copy(),
     }
 
-    // Failure with no open issue -> Open
-    assert(match decide_action(String("failure"), none, bad_sha.copy(), none) { Action.Open => true, _ => false }, "open on first failure")
-    // Failure with existing open issue -> Update (never open a second issue)
-    assert(match decide_action(String("failure"), some(open.copy()), newer_sha.copy(), none) { Action.Update(42, _) => true, _ => false }, "update existing issue")
-    // Success with no open issue -> Noop
-    assert(match decide_action(String("success"), none, newer_sha.copy(), none) { Action.Noop(_) => true, _ => false }, "noop when already green")
-    // Success on same bad commit -> Noop (never close on rerun of same bad commit)
-    assert(match decide_action(String("success"), some(open.copy()), bad_sha.copy(), some(String("identical"))) { Action.Noop(_) => true, _ => false }, "do not close on same commit")
-    // Success on older commit finishing late -> Noop
-    assert(match decide_action(String("success"), some(open.copy()), newer_sha.copy(), some(String("behind"))) { Action.Noop(_) => true, _ => false }, "do not close on older commit")
-    // Success on strictly later commit -> Close
-    assert(match decide_action(String("success"), some(open), newer_sha, some(String("ahead"))) { Action.Close(42, _) => true, _ => false }, "close on later green commit")
+    assert(match decide_action(String("failure"), [], first_sha.copy(), none, none) { Action.Open => true, _ => false }, "open on first failure")
+    assert(match decide_action(String("failure"), [open.copy(), dup.copy()], latest_sha.copy(), none, none) { Action.Update(42, dups) => dups == [99i64], _ => false }, "update canonical and close duplicates")
+    assert(match decide_action(String("success"), [], fix_sha.copy(), none, none) { Action.Noop(_) => true, _ => false }, "noop when already green")
+    assert(match decide_action(String("success"), [open.copy()], first_sha.copy(), some(String("identical")), some(String("behind"))) { Action.Noop(_) => true, _ => false }, "do not close on first bad commit")
+    assert(match decide_action(String("success"), [open.copy()], latest_sha.copy(), some(String("ahead")), some(String("identical"))) { Action.Noop(_) => true, _ => false }, "do not close on latest bad commit")
+    assert(match decide_action(String("success"), [open.copy()], mid_sha.copy(), some(String("ahead")), some(String("behind"))) { Action.Noop(_) => true, _ => false }, "do not close on intermediate commit behind latest failure")
+    assert(match decide_action(String("success"), [open.copy(), dup], fix_sha, some(String("ahead")), some(String("ahead"))) { Action.Close(nums, _) => nums == [42i64, 99i64], _ => false }, "close canonical and duplicates when ahead of both first and latest bad commits")
 }
 
 @test
-fn family_filtering_and_body_preserves_first_bad_commit() {
-    let issues_raw = String(#"
-      [
-        {"number": 10, "title": "other", "body": "<!-- ci-red-main:family=release -->\n<!-- ci-red-main:first-bad-sha=1111111111111111111111111111111111111111 -->"},
-        {"number": 11, "title": "stack", "body": "<!-- ci-red-main:family=stack-depth -->\n<!-- ci-red-main:first-bad-sha=2222222222222222222222222222222222222222 -->"}
-      ]
-    "#)
-    let rel = find_family_issue(issues_raw.copy(), String("release"))!
-    assert(rel != none and rel!.number == 10, "found release issue")
-    let stk = find_family_issue(issues_raw.copy(), String("stack-depth"))!
-    assert(stk != none and stk!.number == 11 and stk!.first_bad_sha == "2222222222222222222222222222222222222222", "found stack issue")
-    let dbg = find_family_issue(issues_raw, String("debug"))!
-    assert(dbg == none, "no debug issue")
+fn pagination_author_trust_and_first_bad_preservation() {
+    let hdr_rel = encode_meta_header(Meta {
+        family: String("release"),
+        first_bad_sha: String("1111111111111111111111111111111111111111"),
+        latest_bad_sha: String("1111111111111111111111111111111111111111"),
+        first_bad_pr: String("[#1](https://example/1)"),
+        first_bad_author: String("@ellipog"),
+        first_bad_subject: String("s"),
+        first_bad_run: String("https://example/r1"),
+    })
+    let hdr_stk = encode_meta_header(Meta {
+        family: String("stack-depth"),
+        first_bad_sha: String("2222222222222222222222222222222222222222"),
+        latest_bad_sha: String("2222222222222222222222222222222222222222"),
+        first_bad_pr: String("[#2](https://example/2)"),
+        first_bad_author: String("@ellipog"),
+        first_bad_subject: String("s"),
+        first_bad_run: String("https://example/r2"),
+    })
+    // Slurped two-page response with an untrusted user issue and a duplicate bot issue on page 2.
+    let e_rel = json_escape(hdr_rel.copy())
+    let e_stk = json_escape(hdr_stk)
+    let pages = "[[\{\"number\":15,\"title\":\"rel-dup\",\"user\":\{\"login\":\"github-actions[bot]\"\},\"body\":\"{e_rel}\"\},\{\"number\":9,\"title\":\"spoof\",\"user\":\{\"login\":\"random-user\"\},\"body\":\"{e_rel}\"\}],[\{\"number\":10,\"title\":\"rel-orig\",\"user\":\{\"login\":\"github-actions[bot]\"\},\"body\":\"{e_rel}\"\},\{\"number\":11,\"title\":\"stack\",\"user\":\{\"login\":\"github-actions[bot]\"\},\"body\":\"{e_stk}\"\}]]"
+
+    let rels = find_family_issues(pages.copy(), String("release"))!
+    assert(rels.len() == 2 and rels[0].number == 10 and rels[1].number == 15, "finds paginated bot issues sorted oldest first and ignores spoofed user issue")
+    let stks = find_family_issues(pages.copy(), String("stack-depth"))!
+    assert(stks.len() == 1 and stks[0].number == 11, "finds stack issue on page 2")
+    let dbgs = find_family_issues(pages, String("debug"))!
+    assert(dbgs.is_empty(), "no debug issue")
 
     let first = CommitInfo {
         sha: String("1111111111111111111111111111111111111111"),
@@ -588,25 +894,32 @@ fn family_filtering_and_body_preserves_first_bad_commit() {
     let opened = build_open_body(String("debug"), String("ellipog/calcite"), first, String("https://example/run/1"), [
         FailedJob { name: String("Debug (ubuntu-latest 1/2)"), conclusion: String("failure"), html_url: String("https://example/job/1") },
     ])
-    let updated = build_updated_body(opened, String("debug"), String("ellipog/calcite"), later, String("https://example/run/2"), [
+    let meta1 = parse_meta_header(opened)!
+    let updated = build_updated_body(meta1, String("debug"), String("ellipog/calcite"), later, String("https://example/run/2"), [
         FailedJob { name: String("Debug (ubuntu-latest 2/2)"), conclusion: String("failure"), html_url: String("https://example/job/2") },
-    ])
-    assert(extract_marker(updated.copy(), String("first-bad-sha")) == some(String("1111111111111111111111111111111111111111")), "preserves first bad sha")
+    ], true)
+    let meta2 = parse_meta_header(updated.copy())!
+    assert(meta2.first_bad_sha == "1111111111111111111111111111111111111111", "preserves first bad sha")
+    assert(meta2.latest_bad_sha == "3333333333333333333333333333333333333333", "advances latest bad sha")
     assert(updated.contains("#250"), "preserves first bad PR")
     assert(updated.contains("#251"), "records latest failing PR")
 
-    let jobs_raw = String(#"
-      {"jobs":[
-        {"name":"Debug (ubuntu-latest 1/2)","conclusion":"failure","html_url":"https://example/1"},
-        {"name":"Stack depth (1/3)","conclusion":"failure","html_url":"https://example/2"},
-        {"name":"Release tests (windows-latest 1/2)","conclusion":"failure","html_url":"https://example/3"},
-        {"name":"Release tests (ubuntu-latest 1/2)","conclusion":"success","html_url":"https://example/4"}
-      ]}
+    let jobs_pages = String(#"
+      [
+        {"jobs":[
+          {"name":"Debug (ubuntu-latest 1/2)","conclusion":"failure","html_url":"https://example/1"},
+          {"name":"Release tests (ubuntu-latest 1/2)","conclusion":"success","html_url":"https://example/4"}
+        ]},
+        {"jobs":[
+          {"name":"Stack depth (1/3)","conclusion":"failure","html_url":"https://example/2"},
+          {"name":"Release tests (windows-latest 1/2)","conclusion":"failure","html_url":"https://example/3"}
+        ]}
+      ]
     "#)
-    let dbg_jobs = parse_failed_jobs(jobs_raw.copy(), String("debug"))!
-    assert(dbg_jobs.len() == 1 and dbg_jobs[0].name == "Debug (ubuntu-latest 1/2)", "debug job filter")
-    let stk_jobs = parse_failed_jobs(jobs_raw.copy(), String("stack-depth"))!
-    assert(stk_jobs.len() == 1 and stk_jobs[0].name == "Stack depth (1/3)", "stack job filter")
-    let rel_jobs = parse_failed_jobs(jobs_raw, String("release"))!
-    assert(rel_jobs.len() == 1 and rel_jobs[0].name == "Release tests (windows-latest 1/2)", "release job filter")
+    let dbg_jobs = parse_failed_jobs(jobs_pages.copy(), String("debug"))!
+    assert(dbg_jobs.len() == 1 and dbg_jobs[0].name == "Debug (ubuntu-latest 1/2)", "paginated debug job filter")
+    let stk_jobs = parse_failed_jobs(jobs_pages.copy(), String("stack-depth"))!
+    assert(stk_jobs.len() == 1 and stk_jobs[0].name == "Stack depth (1/3)", "paginated stack job filter")
+    let rel_jobs = parse_failed_jobs(jobs_pages, String("release"))!
+    assert(rel_jobs.len() == 1 and rel_jobs[0].name == "Release tests (windows-latest 1/2)", "paginated release job filter")
 }

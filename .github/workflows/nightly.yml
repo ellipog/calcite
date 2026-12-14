@@ -160,12 +160,33 @@ jobs:
               skip "A nightly ($latest_tag) was already made at $latest_published, since 03:00 UTC."
             fi
           fi
-          latest=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch "$BRANCH" --event push --status success --limit 1 --json databaseId,headSha --jq '.[0] // empty | "\(.databaseId) \(.headSha)"')
-          if [ -z "$latest" ]; then
-            skip "No commit on $BRANCH has a passing rig run, so there's nothing to build."
+          runs_json=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch "$BRANCH" --event push --status success --limit 20 --json databaseId,headSha)
+          run=""
+          sha=""
+          plan_job=""
+          plan_log=""
+          while IFS=$'\t' read -r cand_run cand_sha; do
+            [ -n "$cand_run" ] || continue
+            cand_plan_job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$cand_run/jobs?per_page=100" --jq '.jobs[] | select(.name == "Plan") | .id' | head -1) || cand_plan_job=""
+            if [ -n "$cand_plan_job" ]; then
+              cand_plan_log=$(curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$cand_plan_job/logs" | tr -d '\r\0') || cand_plan_log=""
+              if ! grep -a -q -E '(^|[[:space:]])mode=full([[:space:]]|$)' <<< "$cand_plan_log"; then
+                continue
+              fi
+              run="$cand_run"
+              sha="$cand_sha"
+              plan_job="$cand_plan_job"
+              plan_log="$cand_plan_log"
+              break
+            else
+              run="$cand_run"
+              sha="$cand_sha"
+              break
+            fi
+          done < <(jq -r '.[] | "\(.databaseId)\t\(.headSha)"' <<< "$runs_json")
+          if [ -z "$run" ]; then
+            skip "No commit on $BRANCH has a passing full rig run, so there's nothing to build."
           fi
-          run=${latest%% *}
-          sha=${latest##* }
           # The release's tag is made on the commit built, which GitHub refused this workflow's
           # token for 865b8b4, whose workflows weren't the branch's, as it guards workflow files,
           # so a commit from before the branch's workflows last changed waits for a newer one.
@@ -197,9 +218,8 @@ jobs:
           # rig's `Plan` job pins one Calx commit for the whole run and logs `calx-commit=<sha>`.
           # Fall back to the older `calx-build-<system>-<sha>` pattern across non-skipped jobs for
           # runs from before `Plan` existed.
-          plan_job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[] | select(.name == "Plan") | .id' | head -1)
           if [ -n "$plan_job" ]; then
-            calx=$(curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$plan_job/logs" | grep -a -o -E 'calx-commit=[0-9a-f]{40}' | head -1 | cut -d= -f2) || calx=""
+            calx=$(grep -a -o -E 'calx-commit=[0-9a-f]{40}' <<< "$plan_log" | head -1 | cut -d= -f2) || calx=""
           else
             calx=$(
               for job in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[] | select(.conclusion != "skipped") | .id'); do
