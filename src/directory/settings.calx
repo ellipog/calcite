@@ -1,0 +1,517 @@
+/// The directory service's settings file (CAL-1990), in TOML.
+///
+/// It holds where the service listens and how browsers and clients reach it, the store's folder,
+/// the public blob backend, the admin accounts, the limits, and the paths of the files that hold
+/// secrets: keys.json as the key tool wrote it, the online key, the sign-in app's client ID and
+/// secret, and the remote store's credentials. No value in it is a secret, so it can be read,
+/// shared and kept in version control. Each secret is read from its own file at start, and on
+/// Linux and macOS a secret file anyone but its owner may read is refused.
+///
+/// A key the service doesn't know is refused, so a misspelt limit or admin list is never read as
+/// the default. Relative paths are from the settings file's folder.
+///
+/// ```toml
+/// directory = "official"
+/// listen = "127.0.0.1:8640"
+/// public_url = "https://plugins.example.org/"
+/// store = "store"
+/// admins = ["github:1234567"]
+///
+/// [keys]
+/// keys_json = "keys.json"
+/// online_key = "secrets/online.pem"
+/// online_key_id = "online-1"
+/// index_lifetime = 86400
+///
+/// [blobs]
+/// backend = "disk"
+/// root = "blobs"
+///
+/// [sign_in]
+/// client_id_file = "secrets/client-id"
+/// client_secret_file = "secrets/client-secret"
+/// redirect_url = "https://plugins.example.org/auth/callback/directory"
+///
+/// [limits]
+/// uploads_per_hour = 10
+///
+/// [ci]
+/// audience = "plugins.example.org"
+/// workflow = "example-org/directory-ci/.github/workflows/publish.yml"
+/// workflow_refs = ["refs/tags/v1"]
+/// workflow_shas = ["0123456789abcdef0123456789abcdef01234567"]
+/// ```
+///
+/// Without `[ci]`, CI uploads aren't taken.
+module directory.settings
+
+import directory.ci_token.{OfficialWorkflow}
+import directory.limits.{Limits}
+import directory.remote_blobs.{Credentials, base_problem}
+import std.env.{os}
+import std.fs.{Kind, metadata, read_text}
+import std.path.{join, parent_dir}
+import std.toml
+import std.toml.{Toml}
+
+// Far more than a settings file, keys.json or a secret file needs.
+const SETTINGS_BYTES_MAX: u64 = 65536
+const SECRET_BYTES_MAX: u64 = 16384
+// The longest an index may stay good, in seconds: 30 days.
+const LIFETIME_MAX: i64 = 2592000
+
+/// An account that signed in: the sign-in provider, `github` for now, and the account's numeric
+/// ID there, as decimal text.
+pub struct Account {
+    pub provider: String
+    pub account: String
+}
+
+impl Account {
+    /// `provider:account`, as the settings file and logs write it.
+    pub fn label(self) -> String {
+        return "{self.provider}:{self.account}"
+    }
+}
+
+/// A remote public blob store, read through a cache on this machine.
+pub struct RemoteSettings {
+    /// The store's base URL, ending in `/`.
+    pub url: String
+    /// The file holding its credentials, or none for a store that needs none.
+    pub credentials: String?
+    /// The cache's folder, and the most bytes it keeps.
+    pub cache: String
+    pub cache_bytes: u64
+}
+
+/// Where the service keeps published blobs.
+pub enum Backend {
+    /// In this folder.
+    Disk(String)
+    /// On a remote store, through a cache.
+    Remote(RemoteSettings)
+}
+
+/// How accounts sign in: the OAuth app's files and the provider's endpoints. The endpoints are
+/// GitHub's unless set, so a test can point them at a fake.
+pub struct SignInSettings {
+    pub client_id_file: String
+    pub client_secret_file: String
+    /// Where the provider sends the browser back: a path under the OAuth app's callback URL.
+    pub redirect_url: String
+    pub authorize_url: String
+    pub token_url: String
+    pub user_url: String
+}
+
+// GitHub's public OAuth endpoints, the sign-in default.
+const GITHUB_AUTHORIZE: str = "https://github.com/login/oauth/authorize"
+const GITHUB_TOKEN: str = "https://github.com/login/oauth/access_token"
+const GITHUB_USER: str = "https://api.github.com/user"
+// Where GitHub Actions publishes the keys its OIDC tokens are signed with.
+const GITHUB_CI_KEYS: str = "https://token.actions.githubusercontent.com/.well-known/jwks"
+
+/// How CI uploads are checked: the audience their tokens must name, where the token signing keys
+/// are fetched from (GitHub's unless set, so a test can point it at a fake), and the official
+/// workflow that earns the `Verified CI Build` badge.
+pub struct CiSettings {
+    pub audience: String
+    pub keys_url: String
+    pub workflow: OfficialWorkflow
+}
+
+/// The service's settings.
+pub struct Settings {
+    /// The directory's ID, as its signed documents name it.
+    pub directory: String
+    /// The address and port the service listens on, behind the TLS proxy that serves `public_url`.
+    pub listen_host: String
+    pub listen_port: u16
+    /// The base URL browsers and clients reach the service at, ending in `/`.
+    pub public_url: String
+    /// The store's folder: its catalog, private staging and the service's own database.
+    pub store: String
+    /// keys.json as the key tool wrote it, served as it is.
+    pub keys_json: String
+    /// The online key's file, and its ID in keys.json.
+    pub online_key: String
+    pub online_key_id: String
+    /// How long each signed index stays good, in seconds.
+    pub index_lifetime: i64
+    pub blobs: Backend
+    pub sign_in: SignInSettings
+    /// The accounts that review uploads.
+    pub admins: List<Account>
+    pub limits: Limits
+    /// None: CI uploads aren't taken.
+    pub ci: CiSettings?
+}
+
+impl Settings {
+    /// Whether `who` is an admin.
+    pub fn is_admin(self, who: Account) -> bool {
+        for a in self.admins {
+            if a.provider == who.provider and a.account == who.account {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// The settings in `file`, or why they can't be used.
+pub fn read_settings(file: String) -> Settings ! String {
+    let size = match metadata(file.copy()) {
+        ok(m) => m.size,
+        err(e) => fail "{file}: {e}",
+    }
+    if size > SETTINGS_BYTES_MAX {
+        fail "{file} is longer than {SETTINGS_BYTES_MAX} bytes"
+    }
+    let text = match read_text(file.copy()) {
+        ok(some(t)) => t,
+        ok(none) => fail "{file} isn't UTF-8 text",
+        err(e) => fail "{file}: {e}",
+    }
+    return match parse_settings(text, parent_dir(file.copy()) ?? String(".")) {
+        ok(s) => s,
+        err(why) => fail "{file}: {why}",
+    }
+}
+
+/// The settings in `text`, with relative paths from the folder `base`.
+pub fn parse_settings(text: String, base: String) -> Settings ! String {
+    let doc = match toml.parse(text) {
+        ok(d) => d,
+        err(e) => fail "{e}",
+    }
+    try only(doc.copy(), "", ["directory", "listen", "public_url", "store", "admins", "keys", "blobs", "sign_in", "limits", "ci"])
+    let directory = try text_of(doc.copy(), "", "directory")
+    if not printable(directory.copy()) or directory.len() > 64 {
+        fail "directory must be printable ASCII, at most 64 characters"
+    }
+    let (host, port) = try listen_of(try text_of(doc.copy(), "", "listen"))
+    let public_url = try url_of(doc.copy(), "", "public_url")
+    let store = join(base.copy(), try text_of(doc.copy(), "", "store"))
+
+    let keys = try table_of(doc.copy(), "keys")
+    try only(keys.copy(), "keys", ["keys_json", "online_key", "online_key_id", "index_lifetime"])
+    let lifetime = try int_of(keys.copy(), "keys", "index_lifetime", 86400, 60, LIFETIME_MAX)
+    let key_id = try text_of(keys.copy(), "keys", "online_key_id")
+    if not printable(key_id.copy()) {
+        fail "keys.online_key_id must be printable ASCII"
+    }
+
+    let blobs = try table_of(doc.copy(), "blobs")
+    let backend = match try text_of(blobs.copy(), "blobs", "backend") {
+        "disk" => {
+            try only(blobs.copy(), "blobs", ["backend", "root"])
+            Backend.Disk(join(base.copy(), try text_of(blobs.copy(), "blobs", "root")))
+        },
+        "remote" => {
+            try only(blobs.copy(), "blobs", ["backend", "url", "credentials", "cache", "cache_bytes"])
+            var credentials: String? = none
+            if blobs.get(String("credentials")) != none {
+                credentials = some(join(base.copy(), try text_of(blobs.copy(), "blobs", "credentials")))
+            }
+            Backend.Remote(RemoteSettings {
+                url: try url_of(blobs.copy(), "blobs", "url"),
+                credentials: credentials,
+                cache: join(base.copy(), try text_of(blobs.copy(), "blobs", "cache")),
+                cache_bytes: u64.wrap(try int_of(blobs.copy(), "blobs", "cache_bytes", 10737418240, 1048576, 9007199254740991)),
+            })
+        },
+        other => fail "blobs.backend must be \"disk\" or \"remote\", not \"{other}\"",
+    }
+
+    let sign = try table_of(doc.copy(), "sign_in")
+    try only(sign.copy(), "sign_in", ["client_id_file", "client_secret_file", "redirect_url", "authorize_url", "token_url", "user_url"])
+    let sign_in = SignInSettings {
+        client_id_file: join(base.copy(), try text_of(sign.copy(), "sign_in", "client_id_file")),
+        client_secret_file: join(base.copy(), try text_of(sign.copy(), "sign_in", "client_secret_file")),
+        redirect_url: try endpoint_of(sign.copy(), "sign_in", "redirect_url"),
+        authorize_url: try endpoint_or(sign.copy(), "authorize_url", GITHUB_AUTHORIZE),
+        token_url: try endpoint_or(sign.copy(), "token_url", GITHUB_TOKEN),
+        user_url: try endpoint_or(sign.copy(), "user_url", GITHUB_USER),
+    }
+    if let why = callback_problem(sign_in.redirect_url.copy()) {
+        fail "sign_in.redirect_url: {why}"
+    }
+
+    var limits = Limits {}
+    if doc.get(String("limits")) != none {
+        let l = try table_of(doc.copy(), "limits")
+        try only(l.copy(), "limits", ["upload_bytes", "uploads_per_hour", "uploads_per_day", "account_bytes", "inspections", "account_inspections"])
+        limits.upload_bytes = u64.wrap(try int_of(l.copy(), "limits", "upload_bytes", i64.wrap(limits.upload_bytes), 1, i64.wrap(limits.upload_bytes)))
+        limits.uploads_per_hour = u32.wrap(try int_of(l.copy(), "limits", "uploads_per_hour", i64(limits.uploads_per_hour), 1, 100000))
+        limits.uploads_per_day = u32.wrap(try int_of(l.copy(), "limits", "uploads_per_day", i64(limits.uploads_per_day), 1, 100000))
+        limits.account_bytes = u64.wrap(try int_of(l.copy(), "limits", "account_bytes", i64.wrap(limits.account_bytes), 1, 9007199254740991))
+        limits.inspections = u32.wrap(try int_of(l.copy(), "limits", "inspections", i64(limits.inspections), 1, 64))
+        limits.account_inspections = u32.wrap(try int_of(l.copy(), "limits", "account_inspections", i64(limits.account_inspections), 1, 64))
+    }
+    if let why = limits.problem() {
+        fail "limits: {why}"
+    }
+
+    var ci: CiSettings? = none
+    if doc.get(String("ci")) != none {
+        ci = some(try ci_of(try table_of(doc.copy(), "ci")))
+    }
+
+    return Settings {
+        directory: directory,
+        listen_host: host,
+        listen_port: port,
+        public_url: public_url,
+        store: store,
+        keys_json: join(base.copy(), try text_of(keys.copy(), "keys", "keys_json")),
+        online_key: join(base.copy(), try text_of(keys.copy(), "keys", "online_key")),
+        online_key_id: key_id,
+        index_lifetime: lifetime,
+        blobs: backend,
+        sign_in: sign_in,
+        admins: try admins_of(doc),
+        limits: limits,
+        ci: ci,
+    }
+}
+
+fn ci_of(t: Toml) -> CiSettings ! String {
+    try only(t.copy(), "ci", ["audience", "keys_url", "workflow", "workflow_refs", "workflow_shas"])
+    let audience = try text_of(t.copy(), "ci", "audience")
+    if not printable(audience.copy()) or audience.len() > 128 {
+        fail "ci.audience must be printable ASCII, at most 128 characters"
+    }
+    let keys_url = if t.get(String("keys_url")) == none { String(GITHUB_CI_KEYS) } else { try endpoint_of(t.copy(), "ci", "keys_url") }
+    let path = try text_of(t.copy(), "ci", "workflow")
+    let parts = path.split("/")
+    if not printable(path.copy()) or path.contains(" ") or path.contains("@") or parts.len() != 5 or parts[2] != ".github" or parts[3] != "workflows" or parts[0].is_empty() or parts[1].is_empty() or not (parts[4].ends_with(".yml") or parts[4].ends_with(".yaml")) {
+        fail "ci.workflow must be OWNER/REPO/.github/workflows/FILE.yml"
+    }
+    let refs = try texts_of(t.copy(), "workflow_refs")
+    for r in refs {
+        if not r.starts_with("refs/") or r.contains(" ") or not printable(r.copy()) {
+            fail "ci.workflow_refs: \"{r}\" isn't a ref such as refs/tags/v1"
+        }
+    }
+    let shas = try texts_of(t.copy(), "workflow_shas")
+    for s in shas {
+        if not commit(s.copy()) {
+            fail "ci.workflow_shas: \"{s}\" isn't a commit, 40 lowercase hex digits"
+        }
+    }
+    return CiSettings { audience: audience, keys_url: keys_url, workflow: OfficialWorkflow { path: path, refs: refs, shas: shas } }
+}
+
+// A non-empty array of non-empty strings.
+fn texts_of(t: Toml, key: str) -> List<String> ! String {
+    let list = t.get(String(key)) else fail "ci.{key} is missing"
+    if list.kind() != "an array" or list.len() == 0 {
+        fail "ci.{key} must be an array of strings with at least one in it"
+    }
+    var out = List<String>()
+    var i: usize = 0
+    while i < list.len() {
+        let item = (list.at(i) ?? Toml.Bool(false)).as_str() else fail "ci.{key} must be an array of strings with at least one in it"
+        if item.is_empty() {
+            fail "ci.{key} has an empty string"
+        }
+        out.push(item)
+        i += 1
+    }
+    return out
+}
+
+fn commit(s: String) -> bool {
+    if s.len() != 40 {
+        return false
+    }
+    for b in s.to_bytes() {
+        if not (b >= 48u8 and b <= 57u8) and not (b >= 97u8 and b <= 102u8) {
+            return false
+        }
+    }
+    return true
+}
+
+// Printable ASCII only, so no value can start a header or a log line of its own.
+fn printable(text: String) -> bool {
+    for b in text.to_bytes() {
+        if b < 0x20u8 or b > 0x7Eu8 {
+            return false
+        }
+    }
+    return true
+}
+
+fn named(table: str, key: str) -> String {
+    return if table.is_empty() { String(key) } else { "{table}.{key}" }
+}
+
+fn only(t: Toml, table: str, known: List<str>) ! String {
+    for k in t.keys() {
+        var found = false
+        for n in known {
+            if k == n {
+                found = true
+            }
+        }
+        if not found {
+            let where = if table.is_empty() { k.copy() } else { "{table}.{k}" }
+            fail "{where} isn't a setting"
+        }
+    }
+}
+
+fn table_of(doc: Toml, key: str) -> Toml ! String {
+    let t = doc.get(String(key)) else fail "[{key}] is missing"
+    if t.kind() != "a table" {
+        fail "{key} must be a table, not {t.kind()}"
+    }
+    return t
+}
+
+fn text_of(t: Toml, table: str, key: str) -> String ! String {
+    let v = t.get(String(key)) else fail "{named(table, key)} is missing"
+    let s = v.as_str() else fail "{named(table, key)} must be a string, not {v.kind()}"
+    if s.is_empty() {
+        fail "{named(table, key)} is empty"
+    }
+    return s
+}
+
+fn int_of(t: Toml, table: str, key: str, default: i64, min: i64, max: i64) -> i64 ! String {
+    let v = t.get(String(key)) else return default
+    let n = v.as_i64() else fail "{named(table, key)} must be an integer, not {v.kind()}"
+    if n < min or n > max {
+        fail "{named(table, key)} must be from {min} to {max}"
+    }
+    return n
+}
+
+fn url_of(t: Toml, table: str, key: str) -> String ! String {
+    let u = try text_of(t, table, key)
+    if let why = base_problem(u.copy()) {
+        fail "{named(table, key)}: {why}"
+    }
+    return u
+}
+
+// An endpoint is a URL under a base, so it needn't end in `/`, but takes the same scheme rule.
+fn endpoint_of(t: Toml, table: str, key: str) -> String ! String {
+    let u = try text_of(t, table, key)
+    let check = if u.ends_with("/") { u.copy() } else { "{u}/" }
+    if let why = base_problem(check) {
+        fail "{named(table, key)}: {why}"
+    }
+    return u
+}
+
+// Why the sign-in's redirect URL, checked as an endpoint already, can't be the callback: the
+// callback is matched before every other route, so its path can't be one the service answers.
+fn callback_problem(url: String) -> String? {
+    let scheme = url.find("://") else return none
+    let rest = url[scheme + 3..].copy()
+    let path = if let slash = rest.find("/") { rest[slash..].copy() } else { String("/") }
+    let taken = path == "/" or path == "/keys.json" or path == "/index.json" or path.starts_with("/blobs/") or path.starts_with("/api/")
+    return if taken { some("its path `{path}` is one the service answers itself") } else { none }
+}
+
+fn endpoint_or(t: Toml, key: str, default: str) -> String ! String {
+    if t.get(String(key)) == none {
+        return String(default)
+    }
+    return try endpoint_of(t, "sign_in", key)
+}
+
+fn listen_of(text: String) -> (String, u16) ! String {
+    let colon = text.find_last(":") else fail "listen must be an address and a port, such as 127.0.0.1:8640"
+    var host = text[..colon].copy()
+    if host.starts_with("[") and host.ends_with("]") {
+        host = host[1..host.len() - 1].copy()
+    }
+    let port = u16.parse(text[colon + 1..].copy()) else fail "listen's port must be a number from 1 to 65535"
+    if port == 0 or host.is_empty() or not printable(host.copy()) or host.contains(" ") {
+        fail "listen must be an address and a port, such as 127.0.0.1:8640"
+    }
+    return (host, port)
+}
+
+fn admins_of(doc: Toml) -> List<Account> ! String {
+    let list = doc.get(String("admins")) else fail "admins is missing"
+    if list.kind() != "an array" {
+        fail "admins must be an array of \"github:<numeric ID>\", not {list.kind()}"
+    }
+    var admins = List<Account>()
+    var i: usize = 0
+    while i < list.len() {
+        let item = (list.at(i) ?? Toml.Bool(false)).as_str() ?? String()
+        let a = account_of(item.copy()) else fail "admins: \"{item}\" isn't \"github:<numeric ID>\""
+        admins.push(a)
+        i += 1
+    }
+    return admins
+}
+
+/// The account `text` names as `github:<numeric ID>`, or none. The ID is decimal digits with no
+/// leading zero, as GitHub's API gives it.
+pub fn account_of(text: String) -> Account? {
+    if not text.starts_with("github:") {
+        return none
+    }
+    let id = text[7..].copy()
+    if id.is_empty() or id.len() > 19 or id.starts_with("0") {
+        return none
+    }
+    for b in id.to_bytes() {
+        if b < 48u8 or b > 57u8 {
+            return none
+        }
+    }
+    return some(Account { provider: String("github"), account: id })
+}
+
+/// The secret in the file at `path`, without the line break after it: a client ID or secret, or
+/// a remote store's credentials. On Linux and macOS the file must be a regular file only its
+/// owner may read or write.
+pub fn read_secret(file: String) -> String ! String {
+    let m = match metadata(file.copy()) {
+        ok(m) => m,
+        err(e) => fail "{file}: {e}",
+    }
+    if m.kind != Kind.File {
+        fail "{file} isn't a file"
+    }
+    if os() != "windows" and (m.mode & 0o077u32) != 0 {
+        fail "{file} can be read by others; make it readable only by its owner (chmod 600)"
+    }
+    if m.size > SECRET_BYTES_MAX {
+        fail "{file} is longer than {SECRET_BYTES_MAX} bytes"
+    }
+    let text = match read_text(file.copy()) {
+        ok(some(t)) => t,
+        ok(none) => fail "{file} isn't UTF-8 text",
+        err(e) => fail "{file}: {e}",
+    }
+    let secret = text.trim_suffix("\n").trim_suffix("\r").copy()
+    if secret.is_empty() or not printable(secret.copy()) {
+        fail "{file} must hold one line of printable ASCII"
+    }
+    return secret
+}
+
+/// The remote store's credentials from the file at `path`: `basic <user>:<password>` or
+/// `bearer <token>`, on one line.
+pub fn read_credentials(file: String) -> Credentials ! String {
+    let line = try read_secret(file.copy())
+    if line.starts_with("basic ") {
+        let pair = line[6..].copy()
+        let colon = pair.find(":") else fail "{file}: basic credentials are <user>:<password>"
+        return Credentials.Basic(pair[..colon].copy(), pair[colon + 1..].copy())
+    }
+    if line.starts_with("bearer ") {
+        return Credentials.Bearer(line[7..].copy())
+    }
+    fail "{file} must hold \"basic <user>:<password>\" or \"bearer <token>\""
+}

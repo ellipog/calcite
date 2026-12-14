@@ -1,7 +1,7 @@
 // Searching, filtering and ordering the browse page. Pure, so the page and the tests share it.
 
 import type { Project } from './catalogue';
-import { buildFor, mcVersions, type Badge, type Target } from './directory';
+import { buildFor, loadedBadges, mcVersions, runsOn, type Badge, type Entry, type Target } from './directory';
 
 export interface Filters {
 	category?: string;
@@ -32,9 +32,15 @@ export function matches(p: Project, f: Filters, saved: ReadonlySet<string>): boo
 	if (f.category && p.listing.directory.category !== f.category) return false;
 	if (f.tag && !tagsOf(p).includes(f.tag)) return false;
 	if (f.mc && !mcVersions(latest).includes(f.mc)) return false;
-	// A server loads a native build for its platform if there is one, else the WASM build.
-	const builds = f.target ? [buildFor(latest, f.target)] : (Object.values(latest.targets) as Badge[]);
-	return builds.some((b) => b !== undefined && (!f.trust || f.trust === b));
+	return loaded(latest, f.target).some((b) => b !== undefined && (!f.trust || f.trust === b));
+}
+
+// The badges of the builds servers on `target` load: a native build for its platform if there is
+// one, else the WASM build. For `plugin.wasm`, the WASM build when some platform loads it.
+function loaded(entry: Entry, target: Target | undefined): (Badge | undefined)[] {
+	if (target === undefined) return loadedBadges(entry);
+	if (target === 'plugin.wasm') return runsOn(entry, 'WASM Sandboxed').length > 0 ? ['WASM Sandboxed'] : [];
+	return [buildFor(entry, target)];
 }
 
 export const normalize = (text: string) =>
