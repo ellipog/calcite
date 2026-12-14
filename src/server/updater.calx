@@ -9,13 +9,31 @@
 /// extracting or swapping the binary.
 module server.updater
 
+import plugin.bundle.{discover}
 import plugin.directory_client.{FetchProblem, Source, build_time, check_directory}
 import plugin.directory_index.{Directory, Index, official_directory}
+import plugin.loader.{made_manifest}
+import plugin.manifest.{Manifest, UpgradeProblem, UpgradeTarget}
 import plugin.wasm_sidecar.{library_name}
 import protocol.ids.{game_version}
 import server.build_info.{BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, current_target, is_release_build, short_commit}
-import server.i18n.{Locale, upgrade_rejoin, updater_already_latest_build, updater_already_newest_mc, updater_available, updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_check_failed, updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_library_kept, updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_release_for_mc, updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip, updater_plugins_checked, updater_plugins_stopped, updater_refuse_downgrade, updater_rollback_failed, updater_rollback_ok, updater_same_mc_use_update, updater_staged, updater_staged_upgrade, updater_swap_unsettled, updater_up_to_date, updater_update_failed, updater_upgrade_check_failed, updater_upgrade_failed}
-import server.log.{Level}
+import server.i18n.{
+    Locale, upgrade_forced_plugins, upgrade_plugin_incompatible, upgrade_plugin_unchecked, upgrade_reason_api, upgrade_reason_mc,
+    upgrade_reason_protocol, upgrade_reason_unknown_api, upgrade_reason_unknown_mc, upgrade_reason_unknown_protocol,
+    upgrade_refused_plugins, upgrade_rejoin, updater_already_latest_build, updater_already_newest_mc, updater_available,
+    updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_check_failed,
+    updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_library_kept,
+    updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_release_for_mc,
+    updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip,
+    updater_plugins_backing_up, updater_plugins_backup_failed, updater_plugins_backup_saved, updater_plugins_checked,
+    updater_plugins_rollback_failed, updater_plugins_rollback_marked, updater_plugins_rollback_restart,
+    updater_plugins_stopped, updater_refuse_downgrade, updater_rollback_failed, updater_rollback_ok, updater_same_mc_use_update,
+    updater_staged, updater_staged_upgrade, updater_swap_finished, updater_swap_mixed_restart, updater_swap_mixed_stop,
+    updater_swap_settle_failed, updater_swap_undone, updater_swap_unsettled, updater_up_to_date, updater_update_failed,
+    updater_upgrade_check_failed, updater_upgrade_failed,
+}
+import server.plugin_set.{BACKUPS, PluginPaths, free_path, mark_restore, rollback_point, snapshot, unmark_restore}
+import server.log.{Level, Log, Look}
 import std.bytes.{hex}
 import std.env.{os}
 import std.fs.{copy, is_dir, is_file, make_dir_all, read, read_text, remove_file, rename, rename_synced, set_mode, walk, write_parts, write_text}
@@ -844,6 +862,40 @@ pub fn settle_swap(exe_path: String) -> Settled? ! String {
     return some(Settled.Finished)
 }
 
+/// Settles `exe` and its Wasmtime library at boot, before any plugin is restored or loaded, saying
+/// what it did. False when the program may not match the library beside it, and the server must
+/// stop before it touches plugins. A cold start finishes or undoes an update's swap that was cut
+/// short (CAL-1915); one that fails but leaves the pair matching lets the server start. A hot
+/// restart's new process (`handed_over`) leaves the swap to the old server, whose updater may still
+/// be running, and stops where the pair may be mixed, so the old server runs on (CAL-1732).
+pub fn settle_update(exe: String, handed_over: bool, loc: Locale, out: mut Log) -> bool {
+    if handed_over {
+        if swap_mixed(exe.copy()) {
+            out.write("Server thread", Level.Error, updater_swap_mixed_restart(loc, exe), Look.Plain)
+            return false
+        }
+        return true
+    }
+    match settle_swap(exe.copy()) {
+        ok(found) => {
+            if let s = found {
+                match s {
+                    Settled.Undone => out.write("Server thread", Level.Warn, updater_swap_undone(loc, exe), Look.Plain),
+                    Settled.Finished => out.write("Server thread", Level.Info, updater_swap_finished(loc, exe), Look.Plain),
+                }
+            }
+        },
+        err(e) => {
+            out.write("Server thread", Level.Error, updater_swap_settle_failed(loc, exe.copy(), e), Look.Plain)
+            if swap_mixed(exe.copy()) {
+                out.write("Server thread", Level.Error, updater_swap_mixed_stop(loc, exe), Look.Plain)
+                return false
+            }
+        },
+    }
+    return true
+}
+
 /// Swaps the program staged at `staging_binary_path(exe_path)` into place and, when `library`,
 /// the Wasmtime library staged at `staging_library_path(exe_path)` too, saving the program and
 /// library they replace as `.prev` for `rollback_binary`. A failure part way puts the old pair
@@ -1006,6 +1058,58 @@ pub fn download_verify_and_swap(release_base: String, tag: String, target: Strin
     return try swap_in_release(exe_path, library)
 }
 
+/// How the server restarts for an update that's ready.
+pub enum RestartWay {
+    /// A hot restart: a new process takes the players over.
+    Hot
+    /// Stop, then start the binary again with no old process left.
+    Cold
+    /// Wait till no player is on (`auto-update-when=empty`), then take `restart_after_wait`.
+    WaitEmpty
+    /// Wait till the restart already under way is over, then take `restart_after_wait`.
+    WaitRestart
+}
+
+/// How an update that's ready restarts the server. Windows always restarts cold. So does a
+/// plugin rollback waiting for the next boot (CAL-1732): during a hot restart the old process can
+/// take the server back and run on with the folders the rollback swapped under it.
+pub fn restart_way(windows: bool, auto_when_empty: bool, players_on: bool, restart_busy: bool, plugin_restore: bool) -> RestartWay {
+    if auto_when_empty and players_on {
+        return RestartWay.WaitEmpty
+    }
+    if windows {
+        return RestartWay.Cold
+    }
+    if restart_busy {
+        return RestartWay.WaitRestart
+    }
+    return if plugin_restore { RestartWay.Cold } else { RestartWay.Hot }
+}
+
+/// Whether `way` is a hot restart.
+pub fn is_hot(way: RestartWay) -> bool {
+    return match way {
+        RestartWay.Hot => true,
+        RestartWay.Cold => false,
+        RestartWay.WaitEmpty => false,
+        RestartWay.WaitRestart => false,
+    }
+}
+
+/// How an update that waited restarts once its wait is over: `Cold` or `Hot`.
+pub fn restart_after_wait(windows: bool, plugin_restore: bool) -> RestartWay {
+    return if windows or plugin_restore { RestartWay.Cold } else { RestartWay.Hot }
+}
+
+/// The server's plugin directory state: `plugin-directory/` beside `world_dir`, like
+/// `plugins-data/`. A plugin snapshot copies `plugins/` and `plugins-data/` whole and a rollback
+/// puts them back, so the state lives in neither: a rollback never brings back an older index.
+pub fn plugin_state_beside(world_dir: String) -> String {
+    let parent = path.parent_dir(world_dir) ?? String(".")
+    let base = if parent.is_empty() { String(".") } else { parent }
+    return path.join(base, String("plugin-directory"))
+}
+
 /// Future Phase 7 hook for upgrading plugins from the official Calcite plugin store: `upgrade`
 /// includes plugins by default unless `--no-plugins` is passed. `update` leaves plugins pinned
 /// unless `--plugins` is passed, which checks the plugin directory first (`check_plugins`).
@@ -1014,6 +1118,72 @@ fn plugin_sync_note(loc: Locale, include_plugins: bool) -> String? {
         return some(updater_plugin_skip(loc))
     }
     return none
+}
+
+/// The plugin API major version a release line advertises (`1.4.0` -> 1), or none where it
+/// doesn't say.
+pub fn advertised_api_major(advertised: String?) -> u32? {
+    let text = advertised else return none
+    let parts = text.split(".")
+    if parts.is_empty() {
+        return none
+    }
+    return u32.parse(parts[0].copy())
+}
+
+/// The manifest of each plugin in `dir` that the loader would read, as it reads them: a loose
+/// library without `plugin.toml` as the loader makes one up. One whose manifest doesn't parse is
+/// left out, as it doesn't load on either version.
+pub fn installed_manifests(dir: String) -> List<Manifest> {
+    var out = List<Manifest>()
+    let (found, _) = discover(dir)
+    for a in found {
+        if let text = a.manifest.copy() {
+            match Manifest.parse(text) {
+                ok(m) => out.push(m),
+                err(_) => {},
+            }
+        } else {
+            out.push(made_manifest(a))
+        }
+    }
+    return out
+}
+
+/// The lines `/upgrade` says for plugins that don't fit `target`, the Minecraft version
+/// `target_version`: one for what's known not to fit, and one for what can't be checked, per
+/// plugin, the second naming `command`, which goes ahead without the check. Empty when every
+/// plugin fits.
+pub fn plugin_upgrade_lines(loc: Locale, manifests: List<Manifest>, target: UpgradeTarget, target_version: String, command: String) -> List<String> {
+    var lines = List<String>()
+    for m in manifests {
+        var known = List<String>()
+        var unknown = List<String>()
+        for problem in m.upgrade_problems(target.copy()) {
+            match problem {
+                UpgradeProblem.ApiMajorMismatch => known.push(upgrade_reason_api(loc, m.api_major, target.api_major ?? 0)),
+                UpgradeProblem.McVersionMismatch => known.push(upgrade_reason_mc(loc, m.mc_version.copy())),
+                UpgradeProblem.ProtocolMismatch => {
+                    var pins = List<String>()
+                    for p in m.protocol {
+                        pins.push("{p}")
+                    }
+                    known.push(upgrade_reason_protocol(loc, pins.join(", "), target.protocol ?? 0))
+                },
+                UpgradeProblem.UnknownApiMajor => unknown.push(upgrade_reason_unknown_api(loc)),
+                UpgradeProblem.UnknownMcVersion => unknown.push(upgrade_reason_unknown_mc(loc)),
+                UpgradeProblem.UnknownProtocol => unknown.push(upgrade_reason_unknown_protocol(loc)),
+            }
+        }
+        let version = "{m.version}"
+        if not known.is_empty() {
+            lines.push(upgrade_plugin_incompatible(loc, m.id.copy(), version.copy(), target_version.copy(), known.join("; ")))
+        }
+        if not unknown.is_empty() {
+            lines.push(upgrade_plugin_unchecked(loc, m.id.copy(), version, target_version.copy(), unknown.join("; "), command.copy()))
+        }
+    }
+    return lines
 }
 
 fn find_line(manifest: ReleaseManifest, mc_version: String) -> VersionLine? {
@@ -1166,7 +1336,10 @@ pub struct UpdaterSetup {
     pub current_tag: String
     pub target: String
     pub locale: Locale = Locale.En
-    /// The folder that keeps what was seen of the plugin directory (CAL-1990). Empty: plugin
+    /// `plugins/`. Plugins' data is in `plugins-data/` beside `world_dir`.
+    pub plugins_dir: String = "plugins"
+    /// The folder that keeps what was seen of the plugin directory (CAL-1990), outside `plugins/`
+    /// and `plugins-data/` so a plugin rollback never puts an older index back. Empty: plugin
     /// updates aren't set up, and `update --plugins` updates the binary only.
     pub plugin_state_dir: String = String()
     /// The plugin directory's base URL, and the directory: none is the official one.
@@ -1407,17 +1580,48 @@ impl UpdaterWorker {
             self.log(Level.Info, updater_same_mc_use_update(loc, self.setup.current_version.copy()))
             return
         }
+        // Installed plugins are checked against the target before anything is backed up or
+        // downloaded. Only `--force` goes past what doesn't fit or can't be checked.
+        let paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        let has_plugins = paths.installed()
+        if has_plugins {
+            let target = UpgradeTarget { api_major: advertised_api_major(line.plugin_api.copy()), mc_version: some(line.version.copy()), protocol: none }
+            let command = "upgrade {line.version} --force"
+            let lines = plugin_upgrade_lines(loc, installed_manifests(paths.plugins.copy()), target, line.version.copy(), command.copy())
+            if not lines.is_empty() {
+                let level = if force { Level.Warn } else { Level.Error }
+                for l in lines {
+                    self.log(level, l)
+                }
+                if not force {
+                    self.log(Level.Error, upgrade_refused_plugins(loc, line.version.copy(), command))
+                    return
+                }
+                self.log(Level.Warn, upgrade_forced_plugins(loc))
+            }
+        }
         if let note = plugin_sync_note(loc, include_plugins) {
             self.log(Level.Info, note)
         }
         if do_backup {
             self.log(Level.Info, updater_backing_up(loc, self.setup.world_dir.copy(), line.version.copy()))
-            match backup_world(self.setup.world_dir.copy(), self.setup.current_version.copy(), self.setup.backups_dir.copy()) {
-                ok(dest) => self.log(Level.Info, updater_backup_saved(loc, dest)),
+            let world_backup = match backup_world(self.setup.world_dir.copy(), self.setup.current_version.copy(), self.setup.backups_dir.copy()) {
+                ok(dest) => dest,
                 err(e) => {
                     self.log(Level.Error, updater_backup_failed(loc, e))
                     return
                 },
+            }
+            self.log(Level.Info, updater_backup_saved(loc, world_backup.copy()))
+            if has_plugins {
+                self.log(Level.Info, updater_plugins_backing_up(loc, paths.plugins.copy(), paths.data.copy()))
+                match snapshot(paths, free_path("{world_backup}-plugins")) {
+                    ok(s) => self.log(Level.Info, updater_plugins_backup_saved(loc, s.dir, s.files, world_backup.copy())),
+                    err(e) => {
+                        self.log(Level.Error, updater_plugins_backup_failed(loc, e.describe(loc)))
+                        return
+                    },
+                }
             }
         }
         self.log(Level.Info, updater_downloading_upgrade(loc, line.version.copy(), line.tag.copy(), self.setup.target.copy()))
@@ -1432,20 +1636,59 @@ impl UpdaterWorker {
         }
     }
 
+    // The binary goes back as before. Where the last plugin update left a rollback point, the
+    // plugins and their data go back too, at the restart's boot, before any plugin loads: the
+    // record of that goes first, and is taken back if the binary's rollback fails.
     fn handle_rollback(mut self) {
         let loc = self.setup.locale
-        match rollback_binary(self.setup.exe_path.copy()) {
-            ok(unsettled) => {
-                self.staged_tag = String()
-                self.staged_commit = String()
-                self.log(Level.Info, updater_rollback_ok(loc))
-                if let why = unsettled {
-                    self.log(Level.Warn, updater_swap_unsettled(loc, self.setup.exe_path.copy(), why))
-                }
-                self.out.send(UpdateEvent.ReadyHotRestart { tag: String("previous"), commit: String(), auto: false })
+        // An update's swap of the program and its Wasmtime library cut short is settled first, as
+        // finishing it makes the `.prev` files looked for below; nothing is marked before then.
+        match settle_swap(self.setup.exe_path.copy()) {
+            ok(_) => {},
+            err(e) => {
+                self.log(Level.Error, updater_rollback_failed(loc, e))
+                return
             },
-            err(e) => self.log(Level.Error, updater_rollback_failed(loc, e)),
         }
+        let backups = self.setup.backups_dir.copy()
+        var plugins_from: String? = none
+        if rollback_point(backups.copy()) != none {
+            match mark_restore(backups.copy()) {
+                ok(from) => plugins_from = from,
+                err(e) => {
+                    self.log(Level.Error, updater_plugins_rollback_failed(loc, e.describe(loc)))
+                    return
+                },
+            }
+        }
+        let has_prev = is_file(prev_binary_path(self.setup.exe_path.copy()))
+        var unsettled: String? = none
+        if has_prev or plugins_from == none {
+            match rollback_binary(self.setup.exe_path.copy()) {
+                ok(why) => unsettled = why,
+                err(e) => {
+                    if plugins_from != none {
+                        if let err(_) = unmark_restore(backups) {}
+                    }
+                    self.log(Level.Error, updater_rollback_failed(loc, e))
+                    return
+                },
+            }
+        }
+        self.staged_tag = String()
+        self.staged_commit = String()
+        if let from = plugins_from {
+            self.log(Level.Info, updater_plugins_rollback_marked(loc, from))
+        }
+        if has_prev or plugins_from == none {
+            self.log(Level.Info, updater_rollback_ok(loc))
+            if let why = unsettled {
+                self.log(Level.Warn, updater_swap_unsettled(loc, self.setup.exe_path.copy(), why))
+            }
+        } else {
+            self.log(Level.Info, updater_plugins_rollback_restart(loc))
+        }
+        self.out.send(UpdateEvent.ReadyHotRestart { tag: String("previous"), commit: String(), auto: false })
     }
 
     fn run_auto_tick(mut self) {
@@ -1523,7 +1766,7 @@ impl Updater {
             release_base: String(DEFAULT_RELEASE_BASE),
             exe_path: exe_path.copy(),
             world_dir: world_dir.copy(),
-            backups_dir: String("backups"),
+            backups_dir: String(BACKUPS),
             auto_update: auto_update.copy(),
             auto_upgrade: auto_upgrade,
             initial_delay_ms: AUTO_CHECK_INITIAL_MS,
@@ -1533,9 +1776,9 @@ impl Updater {
             current_tag: String(BUILD_TAG),
             target: current_target() ?? String(),
             locale: locale,
-            // The loader passes over names starting with a dot. The official directory's address
-            // comes with its root keys; until then `update --plugins` updates the binary only.
-            plugin_state_dir: String("plugins/.directory"),
+            // The official directory's address comes with its root keys; until then
+            // `update --plugins` updates the binary only.
+            plugin_state_dir: plugin_state_beside(world_dir),
         })
     }
 
