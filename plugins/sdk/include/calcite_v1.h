@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 147u
+#define CALCITE_V1_FN_COUNT 150u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -57,8 +57,9 @@ extern "C" {
  * from a worldgen worker.
  */
 #define CALCITE_V1_STATUS_WRONG_SCOPE (-5)
-/* The function is only valid while the plugin loads, before the world does, and the load has
- * finished.
+/* The function isn't valid at this point: it's only valid while the plugin loads, before the world
+ * does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s
+ * `sense` does.
  */
 #define CALCITE_V1_STATUS_WRONG_PHASE (-6)
 /* The plugin wasn't granted the capability the function needs. */
@@ -715,6 +716,9 @@ typedef struct CalciteHostV1 {
     int32_t (*player_entity)(void* host, uint64_t ctx, uint64_t player, uint64_t* out);
     int32_t (*player_abilities)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_set_abilities)(void* host, uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
+    int32_t (*mob_navigate)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len, double speed);
+    int32_t (*mob_stop)(void* host, uint64_t ctx, uint64_t entity);
+    int32_t (*mob_look_at)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -817,7 +821,10 @@ CALCITE_V1_IMPORT("player_inventory") int32_t calcite_v1_player_inventory(uint64
 CALCITE_V1_IMPORT("player_connection") int32_t calcite_v1_player_connection(uint64_t ctx, uint64_t player, uint64_t* out);
 /* Sends a player to another server, as `/transfer` does. (ID 39) */
 CALCITE_V1_IMPORT("player_transfer") int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len, uint32_t port);
-/* An entity's position, motion, health and flags. (ID 40) */
+/* An entity's position, motion, health and flags. Players are served everywhere. Mobs are served
+ * in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's `sense`
+ * calls began. A mob's handle outside them returns `unsupported`. (ID 40)
+ */
 CALCITE_V1_IMPORT("entity_snapshot") int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 /* Spawns an entity, as `/summon` does. (ID 41) */
 CALCITE_V1_IMPORT("entity_spawn") int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
@@ -825,7 +832,9 @@ CALCITE_V1_IMPORT("entity_spawn") int32_t calcite_v1_entity_spawn(uint64_t ctx, 
 CALCITE_V1_IMPORT("entity_remove") int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
 /* Asks to teleport an entity, handed over at the barrier when it leaves the region. (ID 43) */
 CALCITE_V1_IMPORT("entity_teleport") int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len);
-/* Sets an entity's velocity. (ID 44) */
+/* Sets an entity's velocity. Served in `mob_ai`'s `act` for the acting mob, applied with its other
+ * orders before it moves. Elsewhere it returns `unsupported`. (ID 44)
+ */
 CALCITE_V1_IMPORT("entity_set_velocity") int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
 /* Damages an entity, running vanilla's damage rules and any combat provider. (ID 45) */
 CALCITE_V1_IMPORT("entity_damage") int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
@@ -837,7 +846,10 @@ CALCITE_V1_IMPORT("entity_add_effect") int32_t calcite_v1_entity_add_effect(uint
 CALCITE_V1_IMPORT("entity_nbt_read") int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 /* Merges NBT into an entity, as `/data merge entity` does. (ID 49) */
 CALCITE_V1_IMPORT("entity_nbt_merge") int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
-/* Snapshots of every entity whose position is in a box, in one call. (ID 50) */
+/* Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls:
+ * players first, then mobs in tick order, as they were when the tick's `sense` calls began.
+ * Elsewhere it returns `unsupported`. (ID 50)
+ */
 CALCITE_V1_IMPORT("entities_in_box") int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
 /* A loaded world by its dimension's ID. (ID 51) */
 CALCITE_V1_IMPORT("world_by_name") int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -1103,6 +1115,19 @@ CALCITE_V1_IMPORT("player_abilities") int32_t calcite_v1_player_abilities(uint64
  * 146)
  */
 CALCITE_V1_IMPORT("player_set_abilities") int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
+/* Orders the acting mob in `mob_ai`'s `act` to walk to a point, as a goal's `moveTo` does: its
+ * navigation finds the path and moves it. Returns `wrong_phase` in `sense` and `denied` elsewhere
+ * or for another mob. (ID 147)
+ */
+CALCITE_V1_IMPORT("mob_navigate") int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len, double speed);
+/* Orders the acting mob in `mob_ai`'s `act` to drop its path. Returns `wrong_phase` in `sense` and
+ * `denied` elsewhere or for another mob. (ID 148)
+ */
+CALCITE_V1_IMPORT("mob_stop") int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
+/* Orders the acting mob in `mob_ai`'s `act` to turn its head toward a point at its usual speed.
+ * Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob. (ID 149)
+ */
+CALCITE_V1_IMPORT("mob_look_at") int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
