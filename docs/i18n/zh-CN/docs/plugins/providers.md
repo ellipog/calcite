@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:)` 用于 `fn(ctx, op: u32, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。`op` 是下表中的操作 ID，`input` 是其余的输入。`target` 是声明覆盖的范围，如 `minecraft:overworld`，默认为 `*`，即全部。`replace: true` 表示替换该系统。宿主目前只接受替换：不带 `replace: true` 的声明是包装，会以 `bad_argument` 失败，插件因此无法加载。
+`@override("name", target:, replace:, priority:)` 用于 `fn(ctx, op: u32, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。`op` 是下表中的操作 ID，`input` 是其余的输入。`target` 是声明覆盖的范围，如 `minecraft:overworld`，默认为 `*`，即全部。`replace: true` 表示替换该系统。宿主目前只接受替换：不带 `replace: true` 的声明是包装，会失败，插件因此无法加载。
 
 声明提供者需要 `providers` 能力，该能力只能由管理员授予：
 
@@ -56,7 +56,7 @@ permissions = "ranks"
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者，或没有 `worldgen` 功能时的 `"worldgen"`，返回 `unsupported`。包装、目标不是全部的 `"permissions"`，或目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"`，返回 `bad_argument`。对同一目标的第二个声明返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，或 `"mob_ai"` 的包装、`*` 以及不由 goal 驱动的生物类型，返回 `unsupported`。`"permissions"` 或 `"worldgen"` 的包装、目标不是全部的 `"permissions"`、目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"`，或目标不是命名空间 ID 的 `"mob_ai"`，返回 `bad_argument`。对同一目标的第二个声明返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `provider_call_next(provider, input)` | 下一个提供者对当前操作的输出。 | `unsupported`。 |
 | `provider_call_vanilla(provider, input)` | 原版对当前操作的输出。 | `unsupported`。 |
 | `permission_invalidate()` | 无。所有缓存的权限答复失效，在线玩家会收到新的命令树。在玩家的等级变化后调用。 | 除非本插件是正在使用的权限提供者，否则返回 `denied`；在权限检查期间调用也返回 `denied`。 |
@@ -68,6 +68,44 @@ permissions = "ranks"
 `"permissions"` 提供者负责答复每一次 `permission_check`，无论来自插件还是原版命令。操作 0（`check`）先收到以小端序 `u64` 表示的玩家句柄，然后是 UTF-8 编码的节点。它返回一个字节：1 表示授予，0 表示拒绝，2 表示无意见，此时使用该节点的默认值。
 
 检查期间，提供者只能读取被检查的玩家：`player_location` 和 `player_game_mode` 只对该玩家作答，其他玩家的句柄为 `stale_handle`。检查结果会在该区域中缓存到本游戏刻结束。
+
+## 生物 AI {#mob-ai}
+
+`"mob_ai"` 提供者替换一种生物的 AI goal。目标是该类型的 ID，如 `minecraft:zombie`。原版仍负责移动该生物、操控它的载具并运行它的感知器。AI 不由 goal 驱动的类型，如村民、猪灵和末影龙，目前还不能声明。
+
+```calx
+import calcite.{AbiError, ENTITY_SNAPSHOT_SIZE, Entity, EntitySnapshot, RegionCtx, Vec3}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "homing")
+pub struct Homing {
+    zombies: Zombies
+}
+
+// Zombies walk to the middle of the world and wait there, looking at it.
+@override("mob_ai", target: "minecraft:zombie", replace: true)
+pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    if op != 1 or input.len() < ENTITY_SNAPSHOT_SIZE { return [] }
+    let me = EntitySnapshot.read(input, 0)
+    let mob = Entity { raw: me.entity }
+    let dx = me.x - 0.5
+    let dz = me.z - 0.5
+    if dx * dx + dz * dz < 4.0 {
+        try ctx.mob_stop(mob)
+    } else {
+        try ctx.mob_navigate(mob, Vec3 { x: 0.5, y: me.y, z: 0.5 }, 1.0)
+    }
+    try ctx.mob_look_at(mob, Vec3 { x: 0.5, y: me.y + 1.5, z: 0.5 })
+    return []
+}
+```
+
+每个游戏刻，提供者会为它声明的每个生物收到两次调用：
+
+- `sense`，op 0，在任何实体移动之前调用，传入该生物的 `EntitySnapshot`。它只读取：它看到的生物是本游戏刻的 `sense` 调用开始时的状态，任何会改变内容的函数都返回 `wrong_phase`。它返回的数据（最多 4 KiB）会交给 `act`。
+- `act`，op 1，在该生物自己的回合开始时调用，传入它此刻的快照，后接 `sense` 返回的数据。它的命令，即 `mob_navigate`、`mob_stop`、`mob_look_at` 以及对该生物自身的 `entity_set_velocity`，在它的 goal 原本运行的时机生效，并且只在调用成功时生效。每种命令只有最后一次生效：最后一次 `mob_navigate` 或 `mob_stop`、最后一次 `mob_look_at` 和最后一次 `entity_set_velocity`。
+
+`sense` 失败、被跳过、返回超过 4 KiB，或在那之后死亡的生物，在该游戏刻不会收到 `act`。在两种调用中，`entity_snapshot` 和 `entities_in_box` 都能读取生物，`random_u64` 从插件自己的随机流取值，与原版的随机数分开，因此录制会以相同方式重放。`plugins/overrides.toml` 中的 `[mob_ai]` 可把一种类型指定给某个插件，如 `"minecraft:zombie" = "homing"`。当前使用的插件被禁用时，由下一个声明接管该类型，否则这些生物回到它们原本的 goal。
 
 ## 提供者 {#providers}
 
@@ -92,6 +130,6 @@ permissions = "ranks"
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"permissions"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。
+当前已路由：`"mob_ai"`、`"permissions"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。
 
 参考文档（英文）：[provider](../../../../../docs/plugins/api/provider.md)、[providers](../../../../../docs/plugins/api/providers.md)。

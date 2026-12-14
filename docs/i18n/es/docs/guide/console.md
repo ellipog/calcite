@@ -43,7 +43,7 @@ Dónde difiere Calcite:
 
 - **`locate`** encuentra la estructura, el bioma o el punto de interés más cercano en cualquier lugar, y en la dimensión que lo tiene, mientras que vanilla se detiene en el primero que encuentra ([locate structure](../../rig/differences/locate-nearest.md), [locate biome](../../rig/differences/locate-biome-nearest.md), [locate poi](../../rig/differences/locate-poi-anywhere.md)). Una búsqueda larga responde cuando termina sin frenar el tick.
 - **`jfr`** falla como en una JVM sin Flight Recorder, porque Calcite no es una JVM ([jfr](../../rig/differences/no-flight-recorder.md)). `perf` y `debug` registran lo que Calcite soporta.
-- **`test`** ejecuta pruebas de funciones. Las pruebas basadas en bloques fallan como pruebas que Calcite todavía no ejecuta ([CAL-376](https://acta.aaenz.no/aaen-studios/calcite#CAL-376)).
+- **`test`** ejecuta pruebas de funciones. Las pruebas basadas en bloques fallan como pruebas que Calcite todavía no ejecuta (CAL-376).
 
 Los comandos propios de Calcite vienen además de los de vanilla:
 

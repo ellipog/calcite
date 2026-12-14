@@ -29,7 +29,7 @@ Estas [mediciones](../../bench/README.md) se hicieron en un i9-13900K. Para comp
 - **Memoria:** el servidor consume 176 MiB en reposo, 791 MiB con un jugador quieto a distancia de visión 32, y como máximo 1,365 MiB mientras ese jugador vuela a 25×.
 - **Iluminación:** es de 1.4 a 1.6 veces más rápida que el motor de vanilla en las cargas de terreno del banco de pruebas, con exactamente la misma luz hasta el último nibble.
 
-Tablero de Acta: aaen-studios/calcite ([abrir](https://acta.aaenz.no/aaen-studios/calcite)). Calx tiene su propio tablero, aaen-studios/clx ([abrir](https://acta.aaenz.no/aaen-studios/clx)). Allí se siguen los hitos de cada fase.
+Los números de tarea de la documentación y los commits, como CAL-163 para Calcite y CLX-580 para Calx, son internos. Los errores y las peticiones van a las [issues de GitHub](https://github.com/ellipog/calcite/issues). Los hitos de cada fase están en el [plan de desarrollo](../PLAN.md).
 
 ## Descarga
 
