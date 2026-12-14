@@ -1,0 +1,137 @@
+/// Ed25519 signatures on the plugin directory's JSON documents (CAL-1574): release entries,
+/// the index and the key list.
+///
+/// A document is an object with a `signature` member, `{"algorithm": "Ed25519", "key_id": ...,
+/// "hex": ...}`. The signature covers the document's RFC 8785 form with only `signature.hex`
+/// left out, so `algorithm` and `key_id` are signed too. Nothing here reads a clock: callers
+/// pass the time they checked against.
+module plugin.directory_sign
+
+import plugin.directory_canonical.{canonical}
+import std.bytes.{from_hex, hex}
+import std.crypto.{Ed25519Key, Ed25519PublicKey}
+import std.json.{Json}
+
+pub const ALGORITHM: str = "Ed25519"
+
+/// A public key a verifier trusts, by the ID documents name it with.
+pub struct TrustedKey {
+    pub key_id: String
+    /// The 32-byte Ed25519 public key.
+    pub public: List<u8>
+    /// The last second, in Unix time, it signs anything, or none for no end.
+    pub not_after: i64? = none
+}
+
+/// Whether `id` can name a key: 1 to 64 ASCII letters, digits, `_` and `-`.
+pub fn key_id_ok(id: String) -> bool {
+    if id.is_empty() or id.len() > 64 {
+        return false
+    }
+    for b in id.to_bytes() {
+        let allowed = (b >= 0x30 and b <= 0x39) or (b >= 0x41 and b <= 0x5A) or (b >= 0x61 and b <= 0x7A) or b == 0x5F or b == 0x2D
+        if not allowed {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether `text` is `len` bytes written as lowercase hex, the one form the documents use.
+pub fn lower_hex(text: String, len: usize) -> List<u8>? {
+    if text.len() != len * 2 {
+        return none
+    }
+    let bytes = from_hex(text.copy()) else return none
+    if hex(bytes.copy()) != text {
+        return none
+    }
+    return some(bytes)
+}
+
+/// The bytes `doc`'s signature covers: its RFC 8785 form without `signature.hex`.
+pub fn signed_bytes(doc: Json) -> List<u8> ! String {
+    let Json.Object(members) = doc else fail "a signed document is an object"
+    let found = members.find("signature") else fail "it has no signature"
+    let Json.Object(sig) = found else fail "its signature isn't an object"
+    var head = sig.copy()
+    _ = head.remove("hex")
+    var body = members.copy()
+    body.insert(String("signature"), Json.Object(head))
+    let text = try canonical(Json.Object(body))
+    return text.to_bytes()
+}
+
+/// `doc`, an object, signed by `key` under `key_id`, replacing any signature it had.
+pub fn sign(doc: Json, key: Ed25519Key, key_id: String) -> Json ! String {
+    if not key_id_ok(key_id.copy()) {
+        fail "`{key_id}` can't name a key"
+    }
+    let Json.Object(members) = doc else fail "a signed document is an object"
+    var body = members.copy()
+    var head = LinkedMap<String, Json>()
+    head.insert(String("algorithm"), Json.Str(String(ALGORITHM)))
+    head.insert(String("key_id"), Json.Str(key_id.copy()))
+    body.insert(String("signature"), Json.Object(head.copy()))
+    let message = try signed_bytes(Json.Object(body.copy()))
+    head.insert(String("hex"), Json.Str(hex(key.sign(message))))
+    body.insert(String("signature"), Json.Object(head))
+    return Json.Object(body)
+}
+
+/// The key ID `doc`'s signature names, if it has one.
+pub fn signer(doc: Json) -> String? {
+    let found = doc.pointer(String("/signature/key_id")) else return none
+    return found.as_str()
+}
+
+/// What's wrong with `doc`'s signature, or none when exactly one of `keys` has `key_id`, its
+/// `not_after` hasn't passed at `now`, and its signature over `signed_bytes(doc)` holds.
+pub fn signature_problem(doc: Json, keys: List<TrustedKey>, now: i64) -> String? {
+    let sig = doc.get(String("signature")) else return some(String("it has no signature"))
+    let Json.Object(fields) = sig else return some(String("its signature isn't an object"))
+    for name in ["algorithm", "key_id", "hex"] {
+        if not fields.contains(name) {
+            return some("its signature has no `{name}`")
+        }
+    }
+    if fields.len() != 3 {
+        return some(String("its signature has fields other than algorithm, key_id and hex"))
+    }
+    if (fields["algorithm"].as_str() ?? String()) != ALGORITHM {
+        return some(String("its signature isn't Ed25519"))
+    }
+    let id = fields["key_id"].as_str() ?? String()
+    if not key_id_ok(id.copy()) {
+        return some(String("its signature's key_id isn't a key ID"))
+    }
+    let signature = lower_hex(fields["hex"].as_str() ?? String(), 64) else {
+        return some(String("its signature isn't 128 lowercase hex digits"))
+    }
+    var found: TrustedKey? = none
+    for k in keys {
+        if k.key_id == id {
+            if found != none {
+                return some("two trusted keys are named `{id}`")
+            }
+            found = some(k.copy())
+        }
+    }
+    let key = found else return some("it's signed by `{id}`, which isn't a trusted key")
+    if let end = key.not_after {
+        if now > end {
+            return some("it's signed by `{id}`, which expired")
+        }
+    }
+    let public = Ed25519PublicKey.from_bytes(key.public.copy()) else {
+        return some("the trusted key `{id}` isn't an Ed25519 public key")
+    }
+    let message = match signed_bytes(doc) {
+        ok(m) => m,
+        err(e) => return some(e),
+    }
+    if not public.verify(message, signature) {
+        return some("its signature by `{id}` doesn't match its contents")
+    }
+    return none
+}

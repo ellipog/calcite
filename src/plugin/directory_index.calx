@@ -1,0 +1,382 @@
+/// The plugin directory's signed key list and index (CAL-1574), and the checks Calcite runs
+/// before it trusts a release from them.
+///
+/// Trust has two tiers. An offline root key signs the key list, `keys.json`
+/// (`plugins/directory/keys-v1.schema.json`), which names the online keys the directory signs
+/// with and until when. An online key signs the index, `index.json`
+/// (`plugins/directory/index-v1.schema.json`), and each release entry in it
+/// (`entry-v1.schema.json`). The index lists every published release with its publication order,
+/// and every withdrawn one, so an update only ever moves forward from a release the index knows.
+///
+/// Nothing here reads a clock or the network: callers pass the documents, the time to check
+/// expiry against, and the sequences they saw last, and keep all of it off the tick thread.
+module plugin.directory_index
+
+import plugin.bundle.{read_bundle_bytes}
+import plugin.directory_review.{Review, submission}
+import plugin.directory_sign.{TrustedKey, key_id_ok, lower_hex, signature_problem}
+import plugin.directory_store.{ReleasePin}
+import plugin.manifest.{id_problem}
+import std.bytes.{hex}
+import std.json
+import std.json.{Json}
+
+/// The root keys Calcite trusts for the official directory. Empty until the directory's offline
+/// root key exists, and with none Calcite refuses the official directory.
+pub fn official_roots() -> List<TrustedKey> {
+    return []
+}
+
+/// Why a key list and index weren't trusted.
+pub enum IndexProblem {
+    /// No root key is trusted, so nothing signed can be.
+    NoRoots
+    /// A document isn't the documented shape: what's wrong.
+    Malformed(String)
+    /// A signature doesn't hold: what's wrong.
+    Untrusted(String)
+    /// The document, `keys.json` or `index.json`, expired at this Unix time.
+    Expired(String, i64)
+    /// The document's sequence is below the one seen before: the document, its sequence and
+    /// the one seen.
+    Rollback(String, i64, i64)
+}
+
+impl IndexProblem {
+    /// In English, for logs and tests. Operators get the translated line the updater picks.
+    pub fn describe(self) -> String {
+        return match self {
+            IndexProblem.NoRoots => String("no root key is trusted"),
+            IndexProblem.Malformed(m) => m.copy(),
+            IndexProblem.Untrusted(m) => m.copy(),
+            IndexProblem.Expired(doc, at) => "{doc} expired at {at}",
+            IndexProblem.Rollback(doc, got, seen) => "{doc} has sequence {got}, below {seen} seen before",
+        }
+    }
+}
+
+/// The sequences of the last key list and index trusted, 0 before any.
+pub struct Seen {
+    pub keys: i64 = 0
+    pub index: i64 = 0
+}
+
+/// A published release, as a trusted index lists it.
+pub struct Release {
+    /// Its place in publication order, unique across the index's releases and withdrawals.
+    pub order: i64
+    pub id: String
+    /// The literal `version` from its plugin.toml.
+    pub version: String
+    pub sha256: String
+    /// Its signed public entry.
+    pub entry: Json
+}
+
+/// A release the directory published, then withdrew.
+pub struct Withdrawn {
+    pub order: i64
+    pub id: String
+    pub version: String
+    pub sha256: String
+}
+
+/// A trusted index.
+pub struct Index {
+    pub sequence: i64
+    pub keys_sequence: i64
+    pub issued: i64
+    pub expires: i64
+    pub releases: List<Release>
+    pub withdrawn: List<Withdrawn>
+}
+
+/// What an index says about an installed release.
+pub struct UpdateCheck {
+    /// The installed release's place in publication order, or none when the index doesn't know
+    /// it: installed from elsewhere, or changed since. Nothing is offered then.
+    pub order: i64? = none
+    /// Whether the directory withdrew it.
+    pub withdrawn: bool = false
+    /// The newest release of the same plugin published after it that the pin allows.
+    pub next: Release? = none
+}
+
+impl Index {
+    /// The newest release of `id` the pin allows.
+    pub fn install_candidate(self, id: String, pin: ReleasePin) -> Release? {
+        var best: Release? = none
+        for r in self.releases {
+            if r.id == id and allows(pin, r) and (best == none or r.order > (best?.order ?? 0)) {
+                best = some(r.copy())
+            }
+        }
+        return best
+    }
+
+    /// Where `installed` stands, and the newest release after it the pin allows. Only moves
+    /// forward: a release published before the installed one is never offered, even when the
+    /// installed one was withdrawn.
+    pub fn update_check(self, installed: Review, pin: ReleasePin) -> UpdateCheck {
+        var check = UpdateCheck {}
+        for r in self.releases {
+            if r.id == installed.id and r.version == installed.version and r.sha256 == installed.sha256 {
+                check.order = some(r.order)
+            }
+        }
+        for w in self.withdrawn {
+            if w.id == installed.id and w.version == installed.version and w.sha256 == installed.sha256 {
+                check.order = some(w.order)
+                check.withdrawn = true
+            }
+        }
+        let from = check.order else return check
+        var best: Release? = none
+        for r in self.releases {
+            if r.id == installed.id and r.order > from and allows(pin, r) and (best == none or r.order > (best?.order ?? 0)) {
+                best = some(r.copy())
+            }
+        }
+        check.next = best
+        return check
+    }
+}
+
+fn allows(pin: ReleasePin, r: Release) -> bool {
+    return match pin {
+        ReleasePin.Latest => true,
+        ReleasePin.Version(v) => r.version == v,
+        ReleasePin.Exact(v, h) => r.version == v and r.sha256 == h,
+    }
+}
+
+/// Whether `bytes` are `release`: their SHA-256 is the signed one, and their plugin.toml gives
+/// the same ID and literal version. Never run or load bytes for which this is false.
+pub fn blob_matches(release: Release, bytes: own List<u8>) -> bool {
+    let bundle = match read_bundle_bytes("{release.sha256}.calcite", bytes) {
+        ok(b) => b,
+        err(_) => return false,
+    }
+    let key = submission(bundle) else return false
+    return key.sha256 == release.sha256 and key.id == release.id and key.version == release.version
+}
+
+/// The key list and index in `keys` and `index` as text, trusted as `verify` trusts them.
+pub fn verify_text(roots: List<TrustedKey>, keys: String, index: String, now: i64, seen: Seen) -> Index ! IndexProblem {
+    if roots.is_empty() {
+        fail IndexProblem.NoRoots
+    }
+    let k = match json.parse(keys) {
+        ok(v) => v,
+        err(e) => fail IndexProblem.Malformed("keys.json isn't JSON: {e}"),
+    }
+    let i = match json.parse(index) {
+        ok(v) => v,
+        err(e) => fail IndexProblem.Malformed("index.json isn't JSON: {e}"),
+    }
+    return try verify(roots, k, i, now, seen)
+}
+
+/// The index, once each of these holds, in this order:
+///
+/// 1. `roots` isn't empty.
+/// 2. One of `roots` signed `keys`, which is a v1 key list, hasn't expired at `now`, and has a
+///    sequence no lower than `seen.keys`.
+/// 3. One of the keys it lists, unexpired at `now`, signed `index`, which is a v1 index, hasn't
+///    expired, and has a sequence no lower than `seen.index`.
+/// 4. Every release entry in it is a manually approved entry one of those keys signed, and no
+///    order or SHA-256 appears twice among releases and withdrawals.
+///
+/// Anything else fails, and nothing from either document should be used.
+pub fn verify(roots: List<TrustedKey>, keys: Json, index: Json, now: i64, seen: Seen) -> Index ! IndexProblem {
+    if roots.is_empty() {
+        fail IndexProblem.NoRoots
+    }
+    if let p = signature_problem(keys, roots, now) {
+        fail IndexProblem.Untrusted("keys.json: {p}")
+    }
+    let (keys_sequence, _, keys_expire) = try header(keys, "keys.json")
+    if now > keys_expire {
+        fail IndexProblem.Expired(String("keys.json"), keys_expire)
+    }
+    if keys_sequence < seen.keys {
+        fail IndexProblem.Rollback(String("keys.json"), keys_sequence, seen.keys)
+    }
+    let online = try listed_keys(keys)
+
+    if let p = signature_problem(index, online, now) {
+        fail IndexProblem.Untrusted("index.json: {p}")
+    }
+    let (sequence, issued, expires) = try header(index, "index.json")
+    if now > expires {
+        fail IndexProblem.Expired(String("index.json"), expires)
+    }
+    if sequence < seen.index {
+        fail IndexProblem.Rollback(String("index.json"), sequence, seen.index)
+    }
+
+    var orders = Set<i64>()
+    var digests = Set<String>()
+    var releases: List<Release> = []
+    let listed = index.get(String("releases")) else fail malformed("index.json has no releases")
+    let Json.Array(items) = listed else fail malformed("index.json's releases aren't a list")
+    for item in items {
+        let order = positive(item, "order") else fail malformed("a release has no order")
+        let entry = item.get(String("entry")) else fail malformed("release {order} has no entry")
+        if let p = signature_problem(entry, online, now) {
+            fail IndexProblem.Untrusted("release {order}: {p}")
+        }
+        let (id, version, sha) = try approval(entry, order)
+        if orders.contains(order) or digests.contains(sha.copy()) {
+            fail malformed("release {order} repeats an order or a SHA-256")
+        }
+        orders.insert(order)
+        digests.insert(sha.copy())
+        releases.push(Release { order: order, id: id, version: version, sha256: sha, entry: entry })
+    }
+    var withdrawn: List<Withdrawn> = []
+    let gone = index.get(String("withdrawn")) else fail malformed("index.json has no withdrawn list")
+    let Json.Array(pulled) = gone else fail malformed("index.json's withdrawn releases aren't a list")
+    for item in pulled {
+        let order = positive(item, "order") else fail malformed("a withdrawn release has no order")
+        let (id, version, sha) = try identity(item, "withdrawn release {order}")
+        if orders.contains(order) or digests.contains(sha.copy()) {
+            fail malformed("withdrawn release {order} repeats an order or a SHA-256")
+        }
+        orders.insert(order)
+        digests.insert(sha.copy())
+        withdrawn.push(Withdrawn { order: order, id: id, version: version, sha256: sha })
+    }
+    return Index { sequence: sequence, keys_sequence: keys_sequence, issued: issued, expires: expires, releases: releases, withdrawn: withdrawn }
+}
+
+fn malformed(m: own String) -> IndexProblem {
+    return IndexProblem.Malformed(m)
+}
+
+// schema_version 1, and the sequence, issued and expiry times, as (sequence, issued, expires).
+fn header(doc: Json, name: str) -> (i64, i64, i64) ! IndexProblem {
+    let version = doc.get(String("schema_version")) ?? Json.Null
+    if version != Json.Int(1) {
+        fail malformed("{name} isn't schema version 1")
+    }
+    let sequence = positive(doc, "sequence") else fail malformed("{name} has no sequence")
+    let issued = positive(doc, "issued") else fail malformed("{name} has no issued time")
+    let expires = positive(doc, "expires") else fail malformed("{name} has no expiry time")
+    if expires <= issued {
+        fail malformed("{name} expires before it was issued")
+    }
+    return (sequence, issued, expires)
+}
+
+// A member that's a JSON integer from 1 up to 2^53 - 1.
+fn positive(doc: Json, name: str) -> i64? {
+    let value = doc.get(String(name)) else return none
+    let Json.Int(n) = value else return none
+    if n < 1 or n > 9007199254740991 {
+        return none
+    }
+    return some(n)
+}
+
+fn listed_keys(keys: Json) -> List<TrustedKey> ! IndexProblem {
+    let listed = keys.get(String("keys")) else fail malformed("keys.json has no keys")
+    let Json.Array(items) = listed else fail malformed("keys.json's keys aren't a list")
+    var out: List<TrustedKey> = []
+    for item in items {
+        let id = (item.get(String("key_id")) ?? Json.Null).as_str() ?? String()
+        if not key_id_ok(id.copy()) {
+            fail malformed("keys.json lists a key without a key ID")
+        }
+        let public = lower_hex((item.get(String("public")) ?? Json.Null).as_str() ?? String(), 32) else {
+            fail malformed("keys.json's key `{id}` has no 64-digit lowercase hex public key")
+        }
+        let end = positive(item, "not_after") else fail malformed("keys.json's key `{id}` has no not_after")
+        for k in out {
+            if k.key_id == id {
+                fail malformed("keys.json lists `{id}` twice")
+            }
+        }
+        out.push(TrustedKey { key_id: id, public: public, not_after: some(end) })
+    }
+    if out.is_empty() {
+        fail malformed("keys.json lists no keys")
+    }
+    return out
+}
+
+// A release entry's approval: (id, version, sha256), checked as entry-v1 shapes them.
+fn approval(entry: Json, order: i64) -> (String, String, String) ! IndexProblem {
+    let place = "release {order}"
+    if entry.get(String("schema_version")) != some(Json.Int(1)) or entry.get(String("free")) != some(Json.Bool(true)) {
+        fail malformed("{place} isn't a free v1 entry")
+    }
+    let block = entry.get(String("approval")) else fail malformed("{place} has no approval")
+    if (block.get(String("decision")) ?? Json.Null).as_str() != some(String("manually_approved")) {
+        fail malformed("{place} isn't manually approved")
+    }
+    return try identity(block, place)
+}
+
+fn identity(block: Json, place: String) -> (String, String, String) ! IndexProblem {
+    let id = (block.get(String("id")) ?? Json.Null).as_str() ?? String()
+    if id_problem(id.copy()) != none {
+        fail malformed("{place} has no plugin ID")
+    }
+    let version = (block.get(String("version")) ?? Json.Null).as_str() ?? String()
+    if version.is_empty() or version.len() > 128 {
+        fail malformed("{place} has no version")
+    }
+    let sha = (block.get(String("sha256")) ?? Json.Null).as_str() ?? String()
+    if lower_hex(sha.copy(), 32) == none {
+        fail malformed("{place} has no 64-digit lowercase hex SHA-256")
+    }
+    return (id, version, sha)
+}
+
+/// A v1 key list naming `keys`, unsigned. Every key needs `not_after`.
+pub fn key_list(sequence: i64, issued: i64, expires: i64, keys: List<TrustedKey>) -> Json {
+    var items: List<Json> = []
+    for k in keys {
+        var m = LinkedMap<String, Json>()
+        m.insert(String("key_id"), Json.Str(k.key_id.copy()))
+        m.insert(String("public"), Json.Str(hex(k.public.copy())))
+        m.insert(String("not_after"), Json.Int(k.not_after ?? 0))
+        items.push(Json.Object(m))
+    }
+    var doc = LinkedMap<String, Json>()
+    doc.insert(String("schema_version"), Json.Int(1))
+    doc.insert(String("sequence"), Json.Int(sequence))
+    doc.insert(String("issued"), Json.Int(issued))
+    doc.insert(String("expires"), Json.Int(expires))
+    doc.insert(String("keys"), Json.Array(items))
+    return Json.Object(doc)
+}
+
+/// A v1 index of `releases`, each with its signed entry, and `withdrawn`, unsigned.
+pub fn index_document(sequence: i64, issued: i64, expires: i64, releases: List<Release>, withdrawn: List<Withdrawn>) -> Json {
+    var listed: List<Json> = []
+    for r in releases {
+        var m = LinkedMap<String, Json>()
+        m.insert(String("order"), Json.Int(r.order))
+        m.insert(String("entry"), r.entry.copy())
+        listed.push(Json.Object(m))
+    }
+    var pulled: List<Json> = []
+    for w in withdrawn {
+        var m = LinkedMap<String, Json>()
+        m.insert(String("order"), Json.Int(w.order))
+        m.insert(String("id"), Json.Str(w.id.copy()))
+        m.insert(String("version"), Json.Str(w.version.copy()))
+        m.insert(String("sha256"), Json.Str(w.sha256.copy()))
+        pulled.push(Json.Object(m))
+    }
+    var doc = LinkedMap<String, Json>()
+    doc.insert(String("schema_version"), Json.Int(1))
+    doc.insert(String("sequence"), Json.Int(sequence))
+    doc.insert(String("issued"), Json.Int(issued))
+    doc.insert(String("expires"), Json.Int(expires))
+    doc.insert(String("releases"), Json.Array(listed))
+    doc.insert(String("withdrawn"), Json.Array(pulled))
+    return Json.Object(doc)
+}
