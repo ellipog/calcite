@@ -1,0 +1,125 @@
+/// Each plugin's own time per handler: the slot every call kind and event lands in, what a call
+/// adds, what a tick's close keeps, and the peaks a profile starts again. The host's nesting is
+/// checked on real plugins in plugin_service_calls (part `timings`).
+module test.plugin_timings
+
+import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_CONFIG_TASK, CALL_KIND_EVENT, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, CALL_KIND_SERVICE, CALL_KIND_TASK, EVENT_COUNT, event_info}
+import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, SLOT_ASYNC, SLOT_COMMAND, SLOT_CONFIG_TASK, SLOT_COUNT, SLOT_EVENTS, SLOT_MESSAGE, SLOT_NET, SLOT_OTHER, SLOT_RELOAD, SLOT_SERVICE, SLOT_TASK, handlers_since, slot_name, slot_of, total_of}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// Every call kind has its slot, every event its own, and every slot a name no other has.
+fn slots() {
+    check(SLOT_COUNT == SLOT_EVENTS + usize(EVENT_COUNT), "a slot for each event: {SLOT_COUNT} slots, {EVENT_COUNT} events")
+    let kinds: List<(u32, usize)> = [(CALL_KIND_TASK, SLOT_TASK), (CALL_KIND_COMMAND, SLOT_COMMAND), (CALL_KIND_MESSAGE, SLOT_MESSAGE), (CALL_KIND_ASYNC, SLOT_ASYNC), (CALL_KIND_PACKET, SLOT_NET), (CALL_KIND_CONFIG_TASK, SLOT_CONFIG_TASK), (CALL_KIND_SERVICE, SLOT_SERVICE), (CALL_KIND_RELOAD, SLOT_RELOAD), (CALL_KIND_PROVIDER, SLOT_OTHER), (99, SLOT_OTHER)]
+    for (kind, slot) in kinds {
+        check(slot_of(kind, 7) == slot, "kind {kind}: slot {slot_of(kind, 7)}, not {slot}")
+    }
+    for e in 0u32..EVENT_COUNT {
+        // The event is the subject's low word; the high one is the event's own.
+        let subject = (0xabcdu64 << 32) | u64(e)
+        check(slot_of(CALL_KIND_EVENT, subject) == SLOT_EVENTS + usize(e), "event {e}: slot {slot_of(CALL_KIND_EVENT, subject)}")
+        check(slot_name(SLOT_EVENTS + usize(e)) == event_info(e)!.name, "event {e} is named {slot_name(SLOT_EVENTS + usize(e))}")
+    }
+    check(slot_of(CALL_KIND_EVENT, u64(EVENT_COUNT)) == SLOT_OTHER, "an unknown event counts as other")
+    var names = List<String>()
+    for s in 0..SLOT_COUNT {
+        let name = String(slot_name(s))
+        check(not name.is_empty() and not names.contains(name.copy()), "slot {s}'s name {name} is empty or taken")
+        names.push(name)
+    }
+    check(slot_name(SLOT_COUNT) == "other", "past the table is other")
+}
+
+// What calls add, faults included, and what a slot past the table counts as.
+fn records() {
+    var s = PluginStats.new()
+    check(s.handlers.len() == SLOT_COUNT, "a table of {s.handlers.len()} slots")
+    s.record(SLOT_TASK, 300, FAULT_NONE)
+    s.record(SLOT_TASK, 500, FAULT_BUDGET)
+    s.record(SLOT_TASK, 100, FAULT_OTHER)
+    s.record(SLOT_EVENTS + 3, 700, FAULT_NONE)
+    s.record(SLOT_COUNT + 5, 40, FAULT_NONE)
+    let task = s.handlers[SLOT_TASK]
+    check(task.calls == 3 and task.self_ns == 900 and task.max_ns == 500 and task.peak_ns == 500, "task row: {task.calls} calls, {task.self_ns} ns, max {task.max_ns}, peak {task.peak_ns}")
+    check(task.budget_hits == 1 and task.faults == 2, "a budget hit is a fault too: {task.budget_hits} hits, {task.faults} faults")
+    check(s.handlers[SLOT_OTHER].calls == 1 and s.handlers[SLOT_OTHER].self_ns == 40, "a slot past the table counts as other")
+    let total = s.total()
+    check(total.calls == 5 and total.self_ns == 1640 and total.max_ns == 700 and total.faults == 2 and total.budget_hits == 1, "totals: {total.calls} calls, {total.self_ns} ns, max {total.max_ns}")
+    check(s.tick_ns == 1640 and s.tick_top_ns == 700 and s.tick_top_slot == SLOT_EVENTS + 3, "the tick: {s.tick_ns} ns, longest {s.tick_top_ns} in {s.tick_top_slot}")
+
+    // A profile starts each peak again; the lifetime longest stays.
+    s.reset_peaks()
+    s.record(SLOT_TASK, 200, FAULT_NONE)
+    check(s.handlers[SLOT_TASK].peak_ns == 200 and s.handlers[SLOT_TASK].max_ns == 500, "peak {s.handlers[SLOT_TASK].peak_ns}, max {s.handlers[SLOT_TASK].max_ns}")
+    check(s.handlers[SLOT_EVENTS + 3].peak_ns == 0, "an idle handler's peak starts at zero")
+}
+
+// A tick's close clears it into an average over about the last 1024 ticks.
+fn ticks() {
+    var s = PluginStats.new()
+    s.record(SLOT_TASK, 1000, FAULT_NONE)
+    s.close_tick()
+    check(s.tick_ns == 0 and s.tick_top_ns == 0 and s.tick_top_slot == SLOT_OTHER, "the close clears the tick")
+    check(s.recent_ns() == 0, "one tick of 1000 ns is under a nanosecond over 1024: {s.recent_ns()}")
+    for _ in 0..1023 {
+        s.close_tick()
+    }
+    // The first tick has faded to 1000 (1 - 1/1024)^1023, about 368 ns, which is 0 over 1024.
+    check(s.recent_ns() == 0, "an old tick fades: {s.recent_ns()}")
+    for _ in 0..20000 {
+        s.record(SLOT_TASK, 50000, FAULT_NONE)
+        s.close_tick()
+    }
+    let steady = s.recent_ns()
+    check(steady >= 49900 and steady <= 50000, "a steady 50000 ns a tick averages {steady}")
+    for _ in 0..20000 {
+        s.close_tick()
+    }
+    check(s.recent_ns() == 0, "idle ticks bring it back to zero: {s.recent_ns()}")
+    check(s.handlers[SLOT_TASK].calls == 20001, "the close keeps the rows: {s.handlers[SLOT_TASK].calls}")
+
+    // A host's start forgets the tick its loads ran in: the rows keep them, the average doesn't.
+    s.record(SLOT_TASK, 9000000, FAULT_NONE)
+    s.forget_tick()
+    check(s.tick_ns == 0 and s.tick_top_ns == 0 and s.tick_top_slot == SLOT_OTHER, "the forgotten tick is cleared")
+    s.close_tick()
+    check(s.recent_ns() == 0 and s.handlers[SLOT_TASK].calls == 20002, "the forgotten tick isn't averaged: {s.recent_ns()}")
+}
+
+// A profile's rows: each handler's counts since its start, the peak since then as its longest,
+// a table shorter than now's counting from nothing, and the handlers that ran, most time first.
+fn since() {
+    var before = PluginStats.new()
+    before.record(SLOT_TASK, 400, FAULT_NONE)
+    before.record(SLOT_COMMAND, 900, FAULT_BUDGET)
+    var now = before.copy()
+    now.reset_peaks()
+    now.record(SLOT_TASK, 300, FAULT_NONE)
+    now.record(SLOT_TASK, 200, FAULT_OTHER)
+    now.record(SLOT_EVENTS, 50, FAULT_NONE)
+    let diff = handlers_since(now.handlers, before.handlers)
+    let task = diff[SLOT_TASK]
+    check(task.calls == 2 and task.self_ns == 500 and task.max_ns == 300 and task.faults == 1 and task.budget_hits == 0, "task since: {task.calls} calls, {task.self_ns} ns, max {task.max_ns}")
+    check(diff[SLOT_COMMAND].calls == 0 and diff[SLOT_COMMAND].budget_hits == 0 and diff[SLOT_COMMAND].max_ns == 0, "a handler idle since shows nothing")
+    let fresh = handlers_since(now.handlers, [])
+    check(fresh[SLOT_TASK].calls == 3 and fresh[SLOT_COMMAND].calls == 1, "a plugin loaded since counts from nothing")
+    let total = total_of(diff)
+    check(total.calls == 3 and total.self_ns == 550 and total.faults == 1, "since totals: {total.calls} calls, {total.self_ns} ns")
+    let row = PluginRow { id: String("p"), version: String("1"), runtime: String("native"), enabled: true, handlers: diff }
+    let ranked = row.ranked()
+    check(ranked.len() == 2 and ranked[0].0 == SLOT_TASK and ranked[1].0 == SLOT_EVENTS, "ranked: {ranked.len()} handlers")
+    check(row.total().self_ns == 550, "a row's total is its handlers'")
+}
+
+pub fn main() {
+    slots()
+    records()
+    ticks()
+    since()
+    println("ok")
+}
