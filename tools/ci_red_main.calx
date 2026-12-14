@@ -37,6 +37,9 @@ struct Meta {
     first_bad_author: String
     first_bad_subject: String
     first_bad_run: String
+    first_bad_calx_sha: String = ""
+    latest_bad_calx_sha: String = ""
+    latest_bad_run_id: String = ""
 }
 
 struct OpenIssue {
@@ -164,6 +167,35 @@ fn escape_md(s: String) -> String {
     return out.trim().copy()
 }
 
+fn is_digits(s: String) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    var i: usize = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b < 48 or b > 57 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn max_run_id(a: String, b: String) -> String {
+    let a_ok = is_digits(a.copy())
+    let b_ok = is_digits(b.copy())
+    if not a_ok {
+        return if b_ok { b.copy() } else { String() }
+    }
+    if not b_ok {
+        return a.copy()
+    }
+    let av = i64.parse(a.copy()) ?? 0i64
+    let bv = i64.parse(b.copy()) ?? 0i64
+    return if bv > av { b.copy() } else { a.copy() }
+}
+
 fn encode_meta_header(m: Meta) -> String {
     let f = json_escape(m.family.copy())
     let first = json_escape(m.first_bad_sha.copy())
@@ -172,7 +204,17 @@ fn encode_meta_header(m: Meta) -> String {
     let author = json_escape(m.first_bad_author.copy())
     let subj = json_escape(m.first_bad_subject.copy())
     let run = json_escape(m.first_bad_run.copy())
-    return "{META_PREFIX}\{\"v\":1,\"family\":\"{f}\",\"first_bad_sha\":\"{first}\",\"latest_bad_sha\":\"{latest}\",\"first_bad_pr\":\"{pr}\",\"first_bad_author\":\"{author}\",\"first_bad_subject\":\"{subj}\",\"first_bad_run\":\"{run}\"\}{META_SUFFIX}"
+    var extra = String()
+    if is_valid_sha(m.first_bad_calx_sha.copy()) {
+        extra = "{extra},\"first_bad_calx_sha\":\"{m.first_bad_calx_sha}\""
+    }
+    if is_valid_sha(m.latest_bad_calx_sha.copy()) {
+        extra = "{extra},\"latest_bad_calx_sha\":\"{m.latest_bad_calx_sha}\""
+    }
+    if is_digits(m.latest_bad_run_id.copy()) {
+        extra = "{extra},\"latest_bad_run_id\":\"{m.latest_bad_run_id}\""
+    }
+    return "{META_PREFIX}\{\"v\":1,\"family\":\"{f}\",\"first_bad_sha\":\"{first}\",\"latest_bad_sha\":\"{latest}\",\"first_bad_pr\":\"{pr}\",\"first_bad_author\":\"{author}\",\"first_bad_subject\":\"{subj}\",\"first_bad_run\":\"{run}\"{extra}\}{META_SUFFIX}"
 }
 
 fn parse_meta_header(body: String) -> Meta? {
@@ -207,6 +249,18 @@ fn parse_meta_header(body: String) -> Meta? {
     if not is_valid_sha(latest_sha.copy()) {
         return none
     }
+    let first_calx = json_str(obj.copy(), String("first_bad_calx_sha")) ?? String()
+    if not first_calx.is_empty() and not is_valid_sha(first_calx.copy()) {
+        return none
+    }
+    let latest_calx = json_str(obj.copy(), String("latest_bad_calx_sha")) ?? String()
+    if not latest_calx.is_empty() and not is_valid_sha(latest_calx.copy()) {
+        return none
+    }
+    let latest_run_id = json_str(obj.copy(), String("latest_bad_run_id")) ?? String()
+    if not latest_run_id.is_empty() and not is_digits(latest_run_id.copy()) {
+        return none
+    }
     return some(Meta {
         family: family,
         first_bad_sha: first_sha,
@@ -215,6 +269,9 @@ fn parse_meta_header(body: String) -> Meta? {
         first_bad_author: json_str(obj.copy(), String("first_bad_author")) ?? String("unknown"),
         first_bad_subject: json_str(obj.copy(), String("first_bad_subject")) ?? String(),
         first_bad_run: json_str(obj.copy(), String("first_bad_run")) ?? String(),
+        first_bad_calx_sha: first_calx,
+        latest_bad_calx_sha: latest_calx,
+        latest_bad_run_id: latest_run_id,
     })
 }
 
@@ -458,7 +515,87 @@ fn reconcile_update(existing: List<OpenIssue>, failing_sha: String, pairs: Linke
     return ReconcileResult { newest_bad_sha: newest, closable_dups: closable }
 }
 
-fn decide_action(outcome: String, existing: List<OpenIssue>, sha: String, compare_statuses: LinkedMap<String, String>) -> Action {
+fn collect_tracked_calx_shas(existing: List<OpenIssue>) -> List<String> {
+    var out: List<String> = []
+    var seen = LinkedMap<String, bool>()
+    for issue in existing {
+        let shas = [issue.meta.first_bad_calx_sha.copy(), issue.meta.latest_bad_calx_sha.copy()]
+        for s in shas {
+            if is_valid_sha(s.copy()) and not seen.contains(s.copy()) {
+                seen.insert(s.copy(), true)
+                out.push(s.copy())
+            }
+        }
+    }
+    return out
+}
+
+fn issue_recovered_by_calx_refresh(
+    issue: OpenIssue,
+    calx_sha: String,
+    calx_compare: LinkedMap<String, String>,
+    run_id: String,
+) -> bool {
+    if not is_valid_sha(calx_sha.copy()) {
+        return false
+    }
+    if not is_valid_sha(issue.meta.first_bad_calx_sha.copy()) or not is_valid_sha(issue.meta.latest_bad_calx_sha.copy()) {
+        return false
+    }
+    if not issue.meta.latest_bad_run_id.is_empty() {
+        if not is_digits(run_id.copy()) or not is_digits(issue.meta.latest_bad_run_id.copy()) {
+            return false
+        }
+        let cur_id = i64.parse(run_id.copy()) ?? 0i64
+        let bad_id = i64.parse(issue.meta.latest_bad_run_id.copy()) ?? 0i64
+        if cur_id <= bad_id {
+            return false
+        }
+    }
+    let tracked = [issue.meta.first_bad_calx_sha.copy(), issue.meta.latest_bad_calx_sha.copy()]
+    for bad_c in tracked {
+        if bad_c == calx_sha {
+            return false
+        }
+        var st = String()
+        if let v = calx_compare.find(bad_c) {
+            st = v.copy()
+        }
+        if st != "ahead" {
+            return false
+        }
+    }
+    return true
+}
+
+fn decide_action(
+    outcome: String,
+    existing: List<OpenIssue>,
+    sha: String,
+    compare_statuses: LinkedMap<String, String>,
+) -> Action {
+    return decide_action_with_calx(
+        outcome,
+        existing,
+        sha,
+        compare_statuses,
+        String(),
+        LinkedMap<String, String>(),
+        false,
+        String(),
+    )
+}
+
+fn decide_action_with_calx(
+    outcome: String,
+    existing: List<OpenIssue>,
+    sha: String,
+    compare_statuses: LinkedMap<String, String>,
+    calx_sha: String,
+    calx_compare_statuses: LinkedMap<String, String>,
+    is_baseline_refresh: bool,
+    run_id: String,
+) -> Action {
     if outcome == "failure" {
         if existing.is_empty() {
             return Action.Open
@@ -481,19 +618,25 @@ fn decide_action(outcome: String, existing: List<OpenIssue>, sha: String, compar
         if tracked.is_empty() {
             return Action.Noop(String("existing issues missing tracked SHAs; refusing to close"))
         }
-        for bad_sha in tracked {
-            if not is_valid_sha(bad_sha.copy()) {
-                return Action.Noop("invalid tracked SHA '{bad_sha}'; refusing to close")
-            }
-            if sha == bad_sha {
-                return Action.Noop("green run is on failing commit {short_sha(bad_sha)}; refusing to close")
-            }
-            var st = String()
-            if let v = compare_statuses.find(bad_sha.copy()) {
-                st = v.copy()
-            }
-            if st != "ahead" {
-                return Action.Noop("green commit is not ahead of failing commit {short_sha(bad_sha)} (compare: {st}); keeping issue open")
+        for issue in existing {
+            let issue_shas = [issue.meta.first_bad_sha.copy(), issue.meta.latest_bad_sha.copy()]
+            for bad_sha in issue_shas {
+                if not is_valid_sha(bad_sha.copy()) {
+                    return Action.Noop("invalid tracked SHA '{bad_sha}'; refusing to close")
+                }
+                if sha == bad_sha {
+                    if is_baseline_refresh and issue_recovered_by_calx_refresh(issue.copy(), calx_sha.copy(), calx_compare_statuses.copy(), run_id.copy()) {
+                        continue
+                    }
+                    return Action.Noop("green run is on failing commit {short_sha(bad_sha)}; refusing to close")
+                }
+                var st = String()
+                if let v = compare_statuses.find(bad_sha.copy()) {
+                    st = v.copy()
+                }
+                if st != "ahead" {
+                    return Action.Noop("green commit is not ahead of failing commit {short_sha(bad_sha)} (compare: {st}); keeping issue open")
+                }
             }
         }
         var nums: List<i64> = []
@@ -539,12 +682,14 @@ fn issue_title(family: String, info: CommitInfo) -> String {
     return "[ci-red-main] {tag} failed on main ({short})"
 }
 
-fn build_open_body(family: String, repo: String, info: CommitInfo, run_url: String, jobs: List<FailedJob>, calx_sha: String = "") -> String {
+fn build_open_body(family: String, repo: String, info: CommitInfo, run_url: String, jobs: List<FailedJob>, calx_sha: String = "", run_id: String = "") -> String {
     let pr_ref = format_pr_ref(repo.copy(), info.copy())
     let commit_url = "https://github.com/{repo}/commit/{info.sha}"
     let failed_list = format_failed_jobs(jobs, run_url.copy())
     let safe_subj = escape_md(info.subject.copy())
     let safe_author = escape_md(info.author.copy())
+    let valid_calx = if is_valid_sha(calx_sha.copy()) { calx_sha.copy() } else { String() }
+    let valid_run = if is_digits(run_id.copy()) { run_id.copy() } else { String() }
     let meta = Meta {
         family: family.copy(),
         first_bad_sha: info.sha.copy(),
@@ -553,6 +698,9 @@ fn build_open_body(family: String, repo: String, info: CommitInfo, run_url: Stri
         first_bad_author: safe_author.copy(),
         first_bad_subject: safe_subj.copy(),
         first_bad_run: run_url.copy(),
+        first_bad_calx_sha: valid_calx.copy(),
+        latest_bad_calx_sha: valid_calx,
+        latest_bad_run_id: valid_run,
     }
     let header = encode_meta_header(meta)
     let calx_line = if is_valid_sha(calx_sha.copy()) {
@@ -563,8 +711,14 @@ fn build_open_body(family: String, repo: String, info: CommitInfo, run_url: Stri
     return "{header}\n\n## {family_label(family)} failed on `main`\n\n- **Job family:** `{family}`\n- **First bad commit:** [`{short_sha(info.sha.copy())}`]({commit_url}) ({safe_subj})\n- **PR:** {pr_ref}\n- **Author:** {safe_author}\n{calx_line}- **First failing run:** {run_url}\n\n### Failed jobs (latest run)\n\n{failed_list}\n"
 }
 
-fn build_updated_body(prev: Meta, family: String, repo: String, latest: CommitInfo, run_url: String, jobs: List<FailedJob>, advance_latest: bool, calx_sha: String = "") -> String {
+fn build_updated_body(prev: Meta, family: String, repo: String, latest: CommitInfo, run_url: String, jobs: List<FailedJob>, advance_latest: bool, calx_sha: String = "", run_id: String = "") -> String {
     let next_latest_sha = if advance_latest { latest.sha.copy() } else { prev.latest_bad_sha.copy() }
+    let next_latest_run = max_run_id(prev.latest_bad_run_id.copy(), run_id.copy())
+    let next_latest_calx = if is_valid_sha(calx_sha.copy()) and (next_latest_run == run_id or prev.latest_bad_calx_sha.is_empty()) {
+        calx_sha.copy()
+    } else {
+        prev.latest_bad_calx_sha.copy()
+    }
     let meta = Meta {
         family: family.copy(),
         first_bad_sha: prev.first_bad_sha.copy(),
@@ -573,6 +727,9 @@ fn build_updated_body(prev: Meta, family: String, repo: String, latest: CommitIn
         first_bad_author: prev.first_bad_author.copy(),
         first_bad_subject: prev.first_bad_subject.copy(),
         first_bad_run: prev.first_bad_run.copy(),
+        first_bad_calx_sha: prev.first_bad_calx_sha.copy(),
+        latest_bad_calx_sha: next_latest_calx,
+        latest_bad_run_id: next_latest_run,
     }
     let header = encode_meta_header(meta)
     let first_commit_url = "https://github.com/{repo}/commit/{prev.first_bad_sha}"
@@ -682,6 +839,8 @@ struct Args {
     run_url: String
     /// Optional 40-hex Calx commit SHA used by the run.
     calx_sha: String = ""
+    /// True when invoked from an explicit workflow_dispatch Calx baseline refresh.
+    baseline_refresh: bool = false
     /// Print planned action without calling mutating GitHub APIs.
     dry_run: bool = false
 }
@@ -713,15 +872,32 @@ pub fn main() {
     }
 
     var compare_statuses = LinkedMap<String, String>()
+    var calx_compare_statuses = LinkedMap<String, String>()
     if args.outcome == "success" and not existing.is_empty() {
         for bad_sha in collect_tracked_shas(existing.copy()) {
             if let st = compare_commits(args.repo.copy(), bad_sha.copy(), args.sha.copy()) {
                 compare_statuses.insert(bad_sha.copy(), st)
             }
         }
+        if args.baseline_refresh and is_valid_sha(args.calx_sha.copy()) {
+            for bad_c in collect_tracked_calx_shas(existing.copy()) {
+                if let st = compare_commits(String("ellipog/calx"), bad_c.copy(), args.calx_sha.copy()) {
+                    calx_compare_statuses.insert(bad_c.copy(), st)
+                }
+            }
+        }
     }
 
-    let action = decide_action(args.outcome.copy(), existing.copy(), args.sha.copy(), compare_statuses)
+    let action = decide_action_with_calx(
+        args.outcome.copy(),
+        existing.copy(),
+        args.sha.copy(),
+        compare_statuses,
+        args.calx_sha.copy(),
+        calx_compare_statuses,
+        args.baseline_refresh,
+        args.run_id.copy(),
+    )
     match action {
         Action.Noop(why) => {
             println("ci_red_main ({args.family}): no action ({why})")
@@ -742,7 +918,7 @@ pub fn main() {
                 err(_) => [],
             }
             let title = issue_title(args.family.copy(), info.copy())
-            let body = build_open_body(args.family.copy(), args.repo.copy(), info, args.run_url.copy(), failed_jobs, args.calx_sha.copy())
+            let body = build_open_body(args.family.copy(), args.repo.copy(), info, args.run_url.copy(), failed_jobs, args.calx_sha.copy(), args.run_id.copy())
             if args.dry_run {
                 println("ci_red_main ({args.family}): dry-run OPEN: {title}")
                 return
@@ -821,6 +997,15 @@ pub fn main() {
                 pairs.insert(pair_key(cur.copy(), args.sha.copy()), st_new)
             }
             let rec = reconcile_update(existing.copy(), args.sha.copy(), pairs)
+            var max_bad_run = canonical.meta.latest_bad_run_id.copy()
+            var max_bad_calx = canonical.meta.latest_bad_calx_sha.copy()
+            for dup in existing {
+                let prev_max = max_bad_run.copy()
+                max_bad_run = max_run_id(max_bad_run, dup.meta.latest_bad_run_id.copy())
+                if max_bad_run != prev_max {
+                    max_bad_calx = dup.meta.latest_bad_calx_sha.copy()
+                }
+            }
             let reconciled_meta = Meta {
                 family: canonical.meta.family.copy(),
                 first_bad_sha: canonical.meta.first_bad_sha.copy(),
@@ -829,8 +1014,11 @@ pub fn main() {
                 first_bad_author: canonical.meta.first_bad_author.copy(),
                 first_bad_subject: canonical.meta.first_bad_subject.copy(),
                 first_bad_run: canonical.meta.first_bad_run.copy(),
+                first_bad_calx_sha: canonical.meta.first_bad_calx_sha.copy(),
+                latest_bad_calx_sha: max_bad_calx,
+                latest_bad_run_id: max_bad_run,
             }
-            let body = build_updated_body(reconciled_meta, args.family.copy(), args.repo.copy(), info, args.run_url.copy(), failed_jobs, false, args.calx_sha.copy())
+            let body = build_updated_body(reconciled_meta, args.family.copy(), args.repo.copy(), info, args.run_url.copy(), failed_jobs, false, args.calx_sha.copy(), args.run_id.copy())
             if args.dry_run {
                 println("ci_red_main ({args.family}): dry-run UPDATE #{num} (close {rec.closable_dups.len()} duplicates)")
                 return
@@ -867,7 +1055,11 @@ pub fn main() {
             let pr_ref = format_pr_ref(args.repo.copy(), info.copy())
             let commit_url = "https://github.com/{args.repo}/commit/{args.sha}"
             let safe_subj = escape_md(info.subject.copy())
-            let note = "{family_label(args.family.copy())} recovered on later `main` commit [`{short_sha(args.sha.copy())}`]({commit_url}) ({safe_subj}, PR: {pr_ref}; first bad commit was `{short_sha(first_bad_sha)}`).\n\nGreen run: {args.run_url}"
+            let note = if args.sha == first_bad_sha and is_valid_sha(args.calx_sha.copy()) {
+                "{family_label(args.family.copy())} recovered on `main` commit [`{short_sha(args.sha.copy())}`]({commit_url}) ({safe_subj}, PR: {pr_ref}) with newer Calx commit [`{short_sha(args.calx_sha.copy())}`](https://github.com/ellipog/calx/commit/{args.calx_sha}).\n\nGreen run: {args.run_url}"
+            } else {
+                "{family_label(args.family.copy())} recovered on later `main` commit [`{short_sha(args.sha.copy())}`]({commit_url}) ({safe_subj}, PR: {pr_ref}; first bad commit was `{short_sha(first_bad_sha)}`).\n\nGreen run: {args.run_url}"
+            }
             if args.dry_run {
                 println("ci_red_main ({args.family}): dry-run CLOSE {nums.len()} issue(s)")
                 return
@@ -1080,4 +1272,191 @@ fn pagination_author_trust_and_first_bad_preservation() {
     assert(stk_jobs.len() == 1 and stk_jobs[0].name == "Stack depth (1/3)", "paginated stack job filter")
     let rel_jobs = parse_failed_jobs(jobs_pages, String("release"))!
     assert(rel_jobs.len() == 1 and rel_jobs[0].name == "Release tests (windows-latest 1/2)", "paginated release job filter")
+}
+
+@test
+fn same_commit_calx_baseline_recovery_and_guards() {
+    let main_m = String("1111111111111111111111111111111111111111")
+    let main_older = String("0000000000000000000000000000000000000000")
+    let main_newer = String("2222222222222222222222222222222222222222")
+    let calx_a = String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let calx_b = String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    let calx_c = String("cccccccccccccccccccccccccccccccccccccccc")
+
+    let info = CommitInfo {
+        sha: main_m.copy(),
+        subject: String("Main commit (#301)"),
+        author: String("@ellipog"),
+        pr_number: some(301i64),
+        pr_url: String("https://github.com/ellipog/calcite/pull/301"),
+    }
+    let body = build_open_body(String("release"), String("ellipog/calcite"), info.copy(), String("https://example/run/100"), [], calx_a.copy(), String("100"))
+    let meta = parse_meta_header(body)!
+    assert(meta.first_bad_calx_sha == calx_a and meta.latest_bad_calx_sha == calx_a and meta.latest_bad_run_id == "100", "calx SHA and run id roundtrip in metadata")
+
+    // Legacy header without calx/run_id fields parses cleanly and defaults optional fields to empty.
+    let legacy_hdr = String(#"<!-- ci-red-main-meta:{"v":1,"family":"release","first_bad_sha":"1111111111111111111111111111111111111111","latest_bad_sha":"1111111111111111111111111111111111111111","first_bad_pr":"none","first_bad_author":"@a","first_bad_subject":"s","first_bad_run":"u"} -->"#)
+    let legacy_meta = parse_meta_header(legacy_hdr)!
+    assert(legacy_meta.first_bad_calx_sha.is_empty() and legacy_meta.latest_bad_run_id.is_empty(), "legacy header parses backwards-compatibly")
+    let bad_calx_hdr = String(#"<!-- ci-red-main-meta:{"v":1,"family":"release","first_bad_sha":"1111111111111111111111111111111111111111","latest_bad_sha":"1111111111111111111111111111111111111111","first_bad_calx_sha":"bad"} -->"#)
+    assert(parse_meta_header(bad_calx_hdr) == none, "malformed optional calx sha rejected")
+
+    let issue_a = OpenIssue {
+        number: 313,
+        title: String("[ci-red-main] Release failed on main"),
+        body: String(),
+        meta: meta,
+    }
+    let legacy_issue = OpenIssue {
+        number: 314,
+        title: String("[ci-red-main] Release failed on main"),
+        body: String(),
+        meta: legacy_meta,
+    }
+
+    var calx_ahead = LinkedMap<String, String>()
+    calx_ahead.insert(calx_a.copy(), String("ahead"))
+    var calx_behind = LinkedMap<String, String>()
+    calx_behind.insert(calx_a.copy(), String("behind"))
+    var calx_diverged = LinkedMap<String, String>()
+    calx_diverged.insert(calx_a.copy(), String("diverged"))
+
+    // 1. Verified newer baseline refresh on SAME main commit closes issue.
+    assert(
+        match decide_action_with_calx(String("success"), [issue_a.copy()], main_m.copy(), LinkedMap<String, String>(), calx_b.copy(), calx_ahead.copy(), true, String("200")) {
+            Action.Close(nums, _) => nums == [313i64],
+            _ => false,
+        },
+        "newer Calx nightly baseline refresh closes same-commit release issue",
+    )
+
+    // 2. Ordinary same-commit rerun (not baseline_refresh) does NOT close.
+    assert(
+        match decide_action_with_calx(String("success"), [issue_a.copy()], main_m.copy(), LinkedMap<String, String>(), calx_b.copy(), calx_ahead.copy(), false, String("200")) {
+            Action.Noop(_) => true,
+            _ => false,
+        },
+        "ordinary push rerun on same commit refuses to close",
+    )
+
+    // 3. Same Calx SHA rerun (even with baseline_refresh=true) does NOT close.
+    assert(
+        match decide_action_with_calx(String("success"), [issue_a.copy()], main_m.copy(), LinkedMap<String, String>(), calx_a.copy(), calx_ahead.copy(), true, String("200")) {
+            Action.Noop(_) => true,
+            _ => false,
+        },
+        "same Calx SHA rerun refuses to close",
+    )
+
+    // 4. Stale/behind, diverged, or older run_id refuses to close.
+    assert(
+        match decide_action_with_calx(String("success"), [issue_a.copy()], main_m.copy(), LinkedMap<String, String>(), calx_b.copy(), calx_behind, true, String("200")) {
+            Action.Noop(_) => true,
+            _ => false,
+        },
+        "behind Calx commit refuses to close",
+    )
+    assert(
+        match decide_action_with_calx(String("success"), [issue_a.copy()], main_m.copy(), LinkedMap<String, String>(), calx_b.copy(), calx_diverged, true, String("200")) {
+            Action.Noop(_) => true,
+            _ => false,
+        },
+        "diverged Calx commit refuses to close",
+    )
+    assert(
+        match decide_action_with_calx(String("success"), [issue_a.copy()], main_m.copy(), LinkedMap<String, String>(), calx_b.copy(), calx_ahead.copy(), true, String("90")) {
+            Action.Noop(_) => true,
+            _ => false,
+        },
+        "older run_id refuses to close",
+    )
+
+    // 5. Legacy issue without Calx metadata cannot close on same commit (waits for newer main commit).
+    assert(
+        match decide_action_with_calx(String("success"), [legacy_issue], main_m.copy(), LinkedMap<String, String>(), calx_b.copy(), calx_ahead.copy(), true, String("200")) {
+            Action.Noop(_) => true,
+            _ => false,
+        },
+        "legacy issue without bad_calx_sha refuses same-commit close",
+    )
+
+    // 6. Updated issue with two bad Calx SHAs (calx_a, calx_b) requires calx_c ahead of BOTH.
+    let updated_body = build_updated_body(issue_a.meta.copy(), String("release"), String("ellipog/calcite"), info, String("https://example/run/150"), [], false, calx_b.copy(), String("150"))
+    let updated_meta = parse_meta_header(updated_body)!
+    assert(updated_meta.first_bad_calx_sha == calx_a and updated_meta.latest_bad_calx_sha == calx_b and updated_meta.latest_bad_run_id == "150", "update preserves first_bad_calx_sha and advances latest")
+    let updated_issue = OpenIssue {
+        number: 313,
+        title: String("[ci-red-main] Release failed on main"),
+        body: String(),
+        meta: updated_meta,
+    }
+    var only_a_ahead = LinkedMap<String, String>()
+    only_a_ahead.insert(calx_a.copy(), String("ahead"))
+    only_a_ahead.insert(calx_b.copy(), String("identical"))
+    assert(
+        match decide_action_with_calx(String("success"), [updated_issue.copy()], main_m.copy(), LinkedMap<String, String>(), calx_b.copy(), only_a_ahead, true, String("250")) {
+            Action.Noop(_) => true,
+            _ => false,
+        },
+        "refuses close when green Calx is not ahead of latest_bad_calx_sha",
+    )
+    var both_ahead = LinkedMap<String, String>()
+    both_ahead.insert(calx_a.copy(), String("ahead"))
+    both_ahead.insert(calx_b.copy(), String("ahead"))
+    assert(
+        match decide_action_with_calx(String("success"), [updated_issue], main_m.copy(), LinkedMap<String, String>(), calx_c.copy(), both_ahead, true, String("250")) {
+            Action.Close(nums, _) => nums == [313i64],
+            _ => false,
+        },
+        "closes once green Calx is strictly ahead of both first and latest bad Calx SHAs",
+    )
+
+    // 7. Mixed duplicate issues: older main commit M0 + same main commit M both covered -> closes both;
+    // later main commit M2 NOT covered -> keeps open.
+    let older_issue = OpenIssue {
+        number: 310,
+        title: String("[ci-red-main] Release failed on main"),
+        body: String(),
+        meta: Meta {
+            family: String("release"),
+            first_bad_sha: main_older.copy(),
+            latest_bad_sha: main_older.copy(),
+            first_bad_pr: String("none"),
+            first_bad_author: String("@a"),
+            first_bad_subject: String("old"),
+            first_bad_run: String("u"),
+        },
+    }
+    var main_cmp_ok = LinkedMap<String, String>()
+    main_cmp_ok.insert(main_older.copy(), String("ahead"))
+    assert(
+        match decide_action_with_calx(String("success"), [older_issue, issue_a.copy()], main_m.copy(), main_cmp_ok, calx_b.copy(), calx_ahead.copy(), true, String("200")) {
+            Action.Close(nums, _) => nums == [310i64, 313i64],
+            _ => false,
+        },
+        "closes both older main issue and same-commit Calx issue when both are covered",
+    )
+    let newer_issue = OpenIssue {
+        number: 320,
+        title: String("[ci-red-main] Release failed on main"),
+        body: String(),
+        meta: Meta {
+            family: String("release"),
+            first_bad_sha: main_newer.copy(),
+            latest_bad_sha: main_newer.copy(),
+            first_bad_pr: String("none"),
+            first_bad_author: String("@a"),
+            first_bad_subject: String("new"),
+            first_bad_run: String("u"),
+        },
+    }
+    var main_cmp_behind = LinkedMap<String, String>()
+    main_cmp_behind.insert(main_newer, String("behind"))
+    assert(
+        match decide_action_with_calx(String("success"), [issue_a, newer_issue], main_m, main_cmp_behind, calx_b, calx_ahead, true, String("200")) {
+            Action.Noop(_) => true,
+            _ => false,
+        },
+        "refuses close when a duplicate issue is on a newer main commit",
+    )
 }

@@ -1267,11 +1267,6 @@ fn complete_releases_from_json_as_of(raw_json: String, as_of: String?) -> List<C
             if not rts.is_empty() {
                 if let ok(rel_ms) = parse_iso_utc(rts) {
                     rel_ready_ms = some(rel_ms)
-                    if let limit_ms = cutoff_ms {
-                        if rel_ms > limit_ms {
-                            continue
-                        }
-                    }
                 } else if cutoff_ms != none {
                     continue
                 }
@@ -1286,15 +1281,23 @@ fn complete_releases_from_json_as_of(raw_json: String, as_of: String?) -> List<C
         let Json.Array(assets) = assets_val else continue
         var names = Set<String>()
         var asset_times = Map<String, i64>()
+        var asset_bad_time = Set<String>()
         for a in assets {
             if let Json.Object(ao) = a {
                 if let name = json_str_field(ao.copy(), String("name")) {
+                    if let st = json_str_field(ao.copy(), String("state")) {
+                        if not st.is_empty() and st != "uploaded" {
+                            continue
+                        }
+                    }
                     names.insert(name.copy())
                     let ats = json_str_field(ao.copy(), String("updated_at")) ?? json_str_field(ao, String("created_at"))
                     if let ts_str = ats {
                         if not ts_str.is_empty() {
                             if let ok(ams) = parse_iso_utc(ts_str) {
                                 asset_times.insert(name, ams)
+                            } else {
+                                asset_bad_time.insert(name)
                             }
                         }
                     }
@@ -1306,8 +1309,12 @@ fn complete_releases_from_json_as_of(raw_json: String, as_of: String?) -> List<C
         let win = "calx-{version}-windows-x64.zip"
         let win_sum = "{win}.sha256"
         if names.contains(lin.copy()) and names.contains(lin_sum.copy()) and names.contains(win.copy()) and names.contains(win_sum.copy()) {
+            var bad_req_ts = false
             let req = [lin, lin_sum, win, win_sum]
             for rname in req {
+                if asset_bad_time.contains(rname.copy()) {
+                    bad_req_ts = true
+                }
                 if let ams = asset_times.find(rname) {
                     if let cur = rel_ready_ms {
                         if ams > cur {
@@ -1316,6 +1323,15 @@ fn complete_releases_from_json_as_of(raw_json: String, as_of: String?) -> List<C
                     } else {
                         rel_ready_ms = some(ams)
                     }
+                }
+            }
+            if let limit_ms = cutoff_ms {
+                if bad_req_ts {
+                    continue
+                }
+                let rms = rel_ready_ms else continue
+                if rms > limit_ms {
+                    continue
                 }
             }
             let target = json_str_field(obj, String("target_commitish")) ?? String()
@@ -1556,11 +1572,20 @@ struct RigRunGateInfo {
     plan_job_id: i64?
     has_inline_deep: bool
     inline_deep_passed: bool
+    has_jobs: bool
+    plan_job_status: String
+    plan_job_conclusion: String
+    plan_job_started: bool
+    has_baseline_refresh_step: bool
+    is_skip_run: bool
 }
 
 struct PlanLogSummary {
     mode: String
     calx_sha: String
+    calx_release: String
+    calx_dispatch_override: bool
+    calx_baseline_refresh: bool
 }
 
 struct DeepQueueCandidate {
@@ -1697,7 +1722,36 @@ fn is_digits(s: String) -> bool {
     return true
 }
 
-fn inspect_rig_run_jobs(jobs_json: String) -> RigRunGateInfo ! String {
+fn job_has_baseline_refresh_step(obj: LinkedMap<String, Json>) -> bool {
+    let steps_val = obj.find(String("steps")) else return false
+    let Json.Array(steps) = steps_val else return false
+    for s in steps {
+        if let Json.Object(so) = s {
+            if let sname = json_str_field(so.copy(), String("name")) {
+                if sname == "Calx baseline refresh" {
+                    let sconc = json_str_field(so, String("conclusion")) ?? String()
+                    if sconc != "skipped" {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn job_has_started_steps(obj: LinkedMap<String, Json>) -> bool {
+    if let sa = json_str_field(obj.copy(), String("started_at")) {
+        if not sa.is_empty() {
+            return true
+        }
+    }
+    let steps_val = obj.find(String("steps")) else return false
+    let Json.Array(steps) = steps_val else return false
+    return not steps.is_empty()
+}
+
+fn inspect_rig_run_jobs_checked(jobs_json: String, allow_empty_jobs: bool) -> RigRunGateInfo ! String {
     let parsed = match parse_json(jobs_json) {
         ok(v) => v,
         err(e) => fail "failed to parse jobs JSON: {e}",
@@ -1706,6 +1760,20 @@ fn inspect_rig_run_jobs(jobs_json: String) -> RigRunGateInfo ! String {
     let jobs_val = root_obj.find(String("jobs")) else fail "jobs JSON missing jobs array"
     let Json.Array(items) = jobs_val else fail "jobs is not an array"
     if items.is_empty() {
+        if allow_empty_jobs {
+            return RigRunGateInfo {
+                gate_passed: false,
+                plan_job_id: none,
+                has_inline_deep: false,
+                inline_deep_passed: false,
+                has_jobs: false,
+                plan_job_status: String(),
+                plan_job_conclusion: String(),
+                plan_job_started: false,
+                has_baseline_refresh_step: false,
+                is_skip_run: false,
+            }
+        }
         fail "jobs array is empty"
     }
 
@@ -1715,10 +1783,20 @@ fn inspect_rig_run_jobs(jobs_json: String) -> RigRunGateInfo ! String {
     var windows_build_ok = false
     var any_bad = false
     var plan_job: i64? = none
+    var plan_job_status = String()
+    var plan_job_conclusion = String()
+    var plan_job_started = false
+    var plan_job_has_refresh = false
     var linux_build_job: i64? = none
+    var linux_build_status = String()
+    var linux_build_conclusion = String()
+    var linux_build_started = false
+    var linux_build_has_refresh = false
     var debug_count: i64 = 0
     var stack_count: i64 = 0
     var deep_all_ok = true
+    var saw_score_or_tests = false
+    var all_score_and_tests_skipped = true
 
     for item in items {
         let Json.Object(obj) = item else fail "malformed job entry: not an object"
@@ -1727,7 +1805,16 @@ fn inspect_rig_run_jobs(jobs_json: String) -> RigRunGateInfo ! String {
         if id <= 0 {
             fail "malformed job entry: non-positive id"
         }
-        let conclusion = json_str_field(obj, String("conclusion")) ?? String()
+        let status = json_str_field(obj.copy(), String("status")) ?? String()
+        let conclusion = json_str_field(obj.copy(), String("conclusion")) ?? String()
+        let effective_status = if not status.is_empty() {
+            status.copy()
+        } else if not conclusion.is_empty() {
+            String("completed")
+        } else {
+            String()
+        }
+        let started = job_has_started_steps(obj.copy()) or not conclusion.is_empty()
         if not is_ok_job_conclusion(conclusion.copy()) {
             any_bad = true
         }
@@ -1740,6 +1827,10 @@ fn inspect_rig_run_jobs(jobs_json: String) -> RigRunGateInfo ! String {
         if name == "Plan" {
             if plan_job == none {
                 plan_job = some(id)
+                plan_job_status = effective_status.copy()
+                plan_job_conclusion = conclusion.copy()
+                plan_job_started = started
+                plan_job_has_refresh = job_has_baseline_refresh_step(obj.copy())
             }
         }
         if name == "Build release (ubuntu-latest)" {
@@ -1748,11 +1839,21 @@ fn inspect_rig_run_jobs(jobs_json: String) -> RigRunGateInfo ! String {
             }
             if linux_build_job == none {
                 linux_build_job = some(id)
+                linux_build_status = effective_status.copy()
+                linux_build_conclusion = conclusion.copy()
+                linux_build_started = started
+                linux_build_has_refresh = job_has_baseline_refresh_step(obj.copy())
             }
         }
         if name == "Build release (windows-latest)" {
             if conclusion == "success" {
                 windows_build_ok = true
+            }
+        }
+        if name.starts_with("Score & lockstep (") or name.starts_with("Release tests (") {
+            saw_score_or_tests = true
+            if conclusion != "skipped" {
+                all_score_and_tests_skipped = false
             }
         }
         if name.starts_with("Debug (") {
@@ -1770,18 +1871,31 @@ fn inspect_rig_run_jobs(jobs_json: String) -> RigRunGateInfo ! String {
     }
 
     let gate_passed = if gate_count > 0 { gate_all_ok } else { linux_build_ok and windows_build_ok and not any_bad }
-    let chosen_plan_job = match plan_job {
-        some(id) => some(id),
-        none => linux_build_job,
-    }
+    let use_plan_job = plan_job != none
+    let chosen_plan_job = if use_plan_job { plan_job } else { linux_build_job }
+    let chosen_status = if use_plan_job { plan_job_status } else { linux_build_status }
+    let chosen_conclusion = if use_plan_job { plan_job_conclusion } else { linux_build_conclusion }
+    let chosen_started = if use_plan_job { plan_job_started } else { linux_build_started }
+    let chosen_has_refresh = plan_job_has_refresh or linux_build_has_refresh
     let has_inline_deep = debug_count > 0 or stack_count > 0
     let inline_deep_passed = debug_count > 0 and stack_count > 0 and deep_all_ok
+    let is_skip_run = saw_score_or_tests and all_score_and_tests_skipped
     return RigRunGateInfo {
         gate_passed: gate_passed,
         plan_job_id: chosen_plan_job,
         has_inline_deep: has_inline_deep,
         inline_deep_passed: inline_deep_passed,
+        has_jobs: true,
+        plan_job_status: chosen_status,
+        plan_job_conclusion: chosen_conclusion,
+        plan_job_started: chosen_started,
+        has_baseline_refresh_step: chosen_has_refresh,
+        is_skip_run: is_skip_run,
     }
+}
+
+fn inspect_rig_run_jobs(jobs_json: String) -> RigRunGateInfo ! String {
+    return try inspect_rig_run_jobs_checked(jobs_json, false)
 }
 
 fn strip_gh_timestamp(line: String) -> String {
@@ -1801,6 +1915,9 @@ fn strip_gh_timestamp(line: String) -> String {
 fn parse_plan_log_summary(log: String) -> PlanLogSummary {
     var mode = String()
     var calx_sha = String()
+    var calx_release = String()
+    var calx_dispatch_override = false
+    var calx_baseline_refresh = false
     for raw_line in log.lines() {
         let rest = strip_gh_timestamp(raw_line.copy()).trim().copy()
         if mode.is_empty() and (rest == "mode=full" or rest == "mode=smart" or rest == "mode=skip") {
@@ -1812,8 +1929,42 @@ fn parse_plan_log_summary(log: String) -> PlanLogSummary {
                 calx_sha = cand
             }
         }
+        if calx_release.is_empty() and rest.starts_with("calx-release=") and rest.len() > 13 {
+            let cand = rest[13..].copy()
+            if cand.starts_with("v") and is_valid_calx_ref(cand.copy()) {
+                calx_release = cand
+            }
+        }
+        if rest == "calx-dispatch-override=true" {
+            calx_dispatch_override = true
+        }
+        if rest == "calx-baseline-refresh=true" {
+            calx_baseline_refresh = true
+        }
     }
-    return PlanLogSummary { mode: mode, calx_sha: calx_sha }
+    return PlanLogSummary {
+        mode: mode,
+        calx_sha: calx_sha,
+        calx_release: calx_release,
+        calx_dispatch_override: calx_dispatch_override,
+        calx_baseline_refresh: calx_baseline_refresh,
+    }
+}
+
+fn parse_strict_green_plan_summary(run_id: i64, plan_job_id: i64?, log_opt: String?) -> PlanLogSummary ! String {
+    if plan_job_id == none {
+        fail "green rig.yml run {run_id} has no recognizable plan job"
+    }
+    let log = log_opt else fail "green rig.yml run {run_id} plan log is missing"
+    if log.trim().is_empty() {
+        fail "green rig.yml run {run_id} plan log is empty"
+    }
+    let summary = parse_plan_log_summary(log)
+    let valid_mode = summary.mode == "full" or summary.mode == "smart" or summary.mode == "skip"
+    if not valid_mode or not is_hex_sha(summary.calx_sha.copy()) {
+        fail "green rig.yml run {run_id} plan log missing valid mode/calx-commit (mode='{summary.mode}', calx_sha='{summary.calx_sha}')"
+    }
+    return summary
 }
 
 fn decide_calx_changed(resolved_sha: String, baseline_calx_sha: String?, wd_matched_sha: bool) -> bool {
@@ -1831,6 +1982,7 @@ fn wd_run_matches_calx_baseline(
     min_created_ms: i64?,
     gate_passed: bool,
     summary: PlanLogSummary,
+    has_refresh_step: bool = false,
 ) -> bool {
     if run.head_branch != branch or run.conclusion == "cancelled" {
         return false
@@ -1839,6 +1991,13 @@ fn wd_run_matches_calx_baseline(
         if run.created_ms < floor_ms {
             return false
         }
+    }
+    if summary.calx_dispatch_override {
+        return false
+    }
+    let is_refresh = summary.calx_baseline_refresh or has_refresh_step
+    if not is_refresh {
+        return false
     }
     return gate_passed and summary.mode == "full" and summary.calx_sha == resolved_sha
 }
@@ -1888,17 +2047,30 @@ fn find_last_full_rig_push_checked(repo: String, branch: String, before_as_of: S
         if not info.gate_passed {
             continue
         }
-        let pid = info.plan_job_id else continue
-        let log = match gh_api_job_log(repo.copy(), pid) {
-            ApiValue.Ok(s) => s,
-            ApiValue.Err(e) => {
-                if strict {
-                    fail e
-                }
-                continue
-            },
+        if info.is_skip_run {
+            continue
         }
-        let summary = parse_plan_log_summary(log)
+        let pid_opt = info.plan_job_id
+        var log_opt: String? = none
+        if let pid = pid_opt {
+            match gh_api_job_log(repo.copy(), pid) {
+                ApiValue.Ok(s) => {
+                    log_opt = some(s)
+                },
+                ApiValue.Err(e) => {
+                    if strict {
+                        fail e
+                    }
+                    continue
+                },
+            }
+        }
+        let summary = if strict {
+            try parse_strict_green_plan_summary(run.id, pid_opt, log_opt)
+        } else {
+            let log = log_opt else continue
+            parse_plan_log_summary(log)
+        }
         if summary.mode == "full" and is_hex_sha(summary.calx_sha.copy()) {
             return some((run.id, run.created_ms, summary.calx_sha))
         }
@@ -1970,18 +2142,39 @@ fn find_wd_calx_baseline_checked(
         if not info.gate_passed {
             continue
         }
-        let pid = info.plan_job_id else continue
-        let log = match gh_api_job_log(repo.copy(), pid) {
-            ApiValue.Ok(s) => s,
-            ApiValue.Err(e) => {
-                if strict {
-                    fail e
-                }
-                continue
-            },
+        if info.is_skip_run {
+            continue
         }
-        let summary = parse_plan_log_summary(log)
-        if wd_run_matches_calx_baseline(run, branch.copy(), resolved_sha.copy(), min_created_ms, info.gate_passed, summary.copy()) {
+        let pid_opt = info.plan_job_id
+        var log_opt: String? = none
+        if let pid = pid_opt {
+            match gh_api_job_log(repo.copy(), pid) {
+                ApiValue.Ok(s) => {
+                    log_opt = some(s)
+                },
+                ApiValue.Err(e) => {
+                    if strict {
+                        fail e
+                    }
+                    continue
+                },
+            }
+        }
+        let summary = if strict {
+            try parse_strict_green_plan_summary(run.id, pid_opt, log_opt)
+        } else {
+            let log = log_opt else continue
+            parse_plan_log_summary(log)
+        }
+        if wd_run_matches_calx_baseline(
+            run,
+            branch.copy(),
+            resolved_sha.copy(),
+            min_created_ms,
+            info.gate_passed,
+            summary.copy(),
+            info.has_baseline_refresh_step,
+        ) {
             return some((run.id, run.created_ms, summary.calx_sha))
         }
     }
@@ -2005,6 +2198,9 @@ struct CalxRefreshRun {
     gate_passed: bool
     plan_mode: String
     plan_calx_sha: String
+    calx_dispatch_override: bool
+    is_baseline_refresh: bool
+    has_jobs: bool
 }
 
 struct CalxRefreshDecision {
@@ -2021,7 +2217,13 @@ fn is_active_run_covering_calx(r: CalxRefreshRun, resolved_sha: String, release_
     if r.event != "push" and r.event != "workflow_dispatch" {
         return false
     }
-    if r.plan_mode == "skip" {
+    if r.calx_dispatch_override {
+        return false
+    }
+    if r.event == "workflow_dispatch" and r.has_jobs and not r.is_baseline_refresh {
+        return false
+    }
+    if not r.plan_mode.is_empty() and r.plan_mode != "full" {
         return false
     }
     if not r.plan_calx_sha.is_empty() {
@@ -2030,7 +2232,7 @@ fn is_active_run_covering_calx(r: CalxRefreshRun, resolved_sha: String, release_
     if let ready_ms = release_ready_ms {
         return r.created_ms >= ready_ms
     }
-    return r.event == "workflow_dispatch"
+    return r.event == "workflow_dispatch" and (r.is_baseline_refresh or not r.has_jobs)
 }
 
 fn decide_calx_refresh(
@@ -2088,20 +2290,26 @@ fn decide_calx_refresh(
             if r.event != "push" and r.event != "workflow_dispatch" {
                 continue
             }
+            if r.calx_dispatch_override {
+                continue
+            }
+            if r.event == "workflow_dispatch" and r.has_jobs and not r.is_baseline_refresh {
+                continue
+            }
             if r.head_sha != main_head_sha {
                 continue
             }
             if not r.plan_calx_sha.is_empty() {
-                if r.plan_calx_sha == resolved_sha and r.plan_mode != "skip" {
-                    if r.gate_passed {
-                        return CalxRefreshDecision {
-                            should_dispatch: false,
-                            reason: "main commit {main_head_sha} already passed Rig gate with Calx {resolved_sha} (run {r.id})",
-                            baseline_run: "{r.id}",
-                            baseline_calx_sha: resolved_sha.copy(),
-                        }
-                    }
+                if r.plan_calx_sha == resolved_sha {
                     if r.plan_mode == "full" {
+                        if r.gate_passed {
+                            return CalxRefreshDecision {
+                                should_dispatch: false,
+                                reason: "main commit {main_head_sha} already passed Rig gate with Calx {resolved_sha} (run {r.id})",
+                                baseline_run: "{r.id}",
+                                baseline_calx_sha: resolved_sha.copy(),
+                            }
+                        }
                         return CalxRefreshDecision {
                             should_dispatch: false,
                             reason: "main commit {main_head_sha} already failed Rig gate with Calx {resolved_sha} (run {r.id}); waiting for a new main commit or Calx release",
@@ -2109,11 +2317,11 @@ fn decide_calx_refresh(
                             baseline_calx_sha: base_sha_str,
                         }
                     }
-                    if r.event == "workflow_dispatch" {
+                    if r.event == "workflow_dispatch" and r.is_baseline_refresh and not r.gate_passed and r.plan_mode.is_empty() {
                         pre_plan_fails += 1
                     }
                 }
-            } else if r.event == "workflow_dispatch" and not r.gate_passed {
+            } else if r.event == "workflow_dispatch" and not r.gate_passed and (r.is_baseline_refresh or (not r.has_jobs and r.conclusion == "startup_failure")) {
                 let after_ready = match release_ready_ms {
                     some(rms) => r.created_ms >= rms,
                     none => true,
@@ -2140,6 +2348,114 @@ fn decide_calx_refresh(
         reason: "dispatching main baseline refresh for Calx {resolved_sha} ({rel_label}) on {main_head_sha} (previous baseline: {prev_label})",
         baseline_run: base_run_str,
         baseline_calx_sha: base_sha_str,
+    }
+}
+
+struct RefreshReceiverDecision {
+    should_run: bool
+    reason: String
+}
+
+fn is_commit_non_code_only_json(commit_json: String) -> bool {
+    let parsed = match parse_json(commit_json) {
+        ok(v) => v,
+        err(_) => return false,
+    }
+    let Json.Object(obj) = parsed else return false
+    let files_val = obj.find(String("files")) else return false
+    let Json.Array(files) = files_val else return false
+    if files.is_empty() or files.len() >= 300 {
+        return false
+    }
+    for item in files {
+        let Json.Object(fo) = item else return false
+        let name = json_str_field(fo, String("filename")) else return false
+        if not is_non_code_path(name) {
+            return false
+        }
+    }
+    return true
+}
+
+fn decide_refresh_receiver(
+    expected_main_sha: String?,
+    expected_calx_sha: String?,
+    current_main_sha: String,
+    resolved_calx_sha: String,
+    release_ready_ms: i64?,
+    current_run_id: i64,
+    run_created_ms: i64,
+    earlier_pushes: List<WorkflowRunSummary>,
+    current_commit_non_code_only: bool,
+    earlier_wd_runs: List<CalxRefreshRun>,
+    force_refresh: bool,
+) -> RefreshReceiverDecision {
+    if let exp_main = expected_main_sha {
+        if not exp_main.is_empty() and current_main_sha != exp_main {
+            return RefreshReceiverDecision {
+                should_run: false,
+                reason: "skipping stale baseline refresh: main moved from {exp_main} to {current_main_sha}",
+            }
+        }
+    }
+    if let exp_calx = expected_calx_sha {
+        if not exp_calx.is_empty() and resolved_calx_sha != exp_calx {
+            return RefreshReceiverDecision {
+                should_run: false,
+                reason: "skipping stale baseline refresh: resolved Calx changed from {exp_calx} to {resolved_calx_sha}",
+            }
+        }
+    }
+    if not force_refresh {
+        for r in earlier_wd_runs {
+            if r.id == current_run_id or r.conclusion == "cancelled" {
+                continue
+            }
+            if r.created_ms > run_created_ms or (r.created_ms == run_created_ms and r.id >= current_run_id) {
+                continue
+            }
+            if r.calx_dispatch_override or not r.is_baseline_refresh {
+                continue
+            }
+            if r.gate_passed and r.plan_mode == "full" and r.plan_calx_sha == resolved_calx_sha {
+                return RefreshReceiverDecision {
+                    should_run: false,
+                    reason: "skipping duplicate baseline refresh: earlier refresh run {r.id} already passed Rig gate for Calx {resolved_calx_sha}",
+                }
+            }
+            if r.head_sha == current_main_sha and not r.gate_passed and r.plan_mode == "full" and r.plan_calx_sha == resolved_calx_sha {
+                return RefreshReceiverDecision {
+                    should_run: false,
+                    reason: "skipping duplicate baseline refresh: earlier refresh run {r.id} already failed Rig gate for ({current_main_sha}, {resolved_calx_sha})",
+                }
+            }
+        }
+        if not current_commit_non_code_only {
+            if let ready_ms = release_ready_ms {
+                for p in earlier_pushes {
+                    if p.id == current_run_id or p.conclusion == "cancelled" {
+                        continue
+                    }
+                    if p.head_sha != current_main_sha {
+                        continue
+                    }
+                    if p.created_ms < ready_ms {
+                        continue
+                    }
+                    if p.created_ms > run_created_ms or (p.created_ms == run_created_ms and p.id >= current_run_id) {
+                        continue
+                    }
+                    return RefreshReceiverDecision {
+                        should_run: false,
+                        reason: "skipping duplicate baseline refresh: main push run {p.id} on {current_main_sha} already covers Calx {resolved_calx_sha}",
+                    }
+                }
+            }
+        }
+    }
+    return RefreshReceiverDecision {
+        should_run: true,
+        reason: "baseline refresh target verified for ({current_main_sha}, {resolved_calx_sha})",
     }
 }
 
@@ -3278,14 +3594,25 @@ fn resolve_default_calx(releases: List<CalxRelease>, min_file: String) -> (CalxC
 fn inspect_completed_refresh_runs(
     repo: String,
     branch: String,
-    main_head_sha: String,
+    main_head_sha: String?,
     runs: List<WorkflowRunSummary>,
+    exclude_run_id: i64? = none,
 ) -> List<CalxRefreshRun> ! String {
     var out: List<CalxRefreshRun> = []
     var checked: usize = 0
     for run in runs {
-        if run.head_branch != branch or run.head_sha != main_head_sha or run.conclusion == "cancelled" {
+        if let ex = exclude_run_id {
+            if run.id == ex {
+                continue
+            }
+        }
+        if run.head_branch != branch or run.conclusion == "cancelled" {
             continue
+        }
+        if let msha = main_head_sha {
+            if run.head_sha != msha {
+                continue
+            }
         }
         if checked >= 10 {
             break
@@ -3295,24 +3622,36 @@ fn inspect_completed_refresh_runs(
             ApiValue.Ok(s) => s,
             ApiValue.Err(e) => fail e,
         }
-        var gate_passed = false
+        let info = try inspect_rig_run_jobs_checked(raw_jobs, true)
         var plan_mode = String()
         var plan_calx_sha = String()
-        if let ok(info) = inspect_rig_run_jobs(raw_jobs) {
-            gate_passed = info.gate_passed
-            if let pid = info.plan_job_id {
-                match gh_api_job_log(repo.copy(), pid) {
-                    ApiValue.Ok(log) => {
-                        let summary = parse_plan_log_summary(log)
-                        plan_mode = summary.mode
-                        plan_calx_sha = summary.calx_sha
-                    },
-                    ApiValue.Err(e) => {
-                        if gate_passed {
-                            fail e
-                        }
-                    },
+        var calx_dispatch_override = false
+        var is_baseline_refresh = info.has_baseline_refresh_step
+        if info.is_skip_run {
+            plan_mode = String("skip")
+        } else {
+            let should_read_log = info.plan_job_id != none and info.plan_job_status == "completed" and info.plan_job_started and info.plan_job_conclusion != "skipped" and info.plan_job_conclusion != "cancelled"
+            var log_opt: String? = none
+            if should_read_log {
+                let pid = info.plan_job_id!
+                let log = match gh_api_job_log(repo.copy(), pid) {
+                    ApiValue.Ok(s) => s,
+                    ApiValue.Err(e) => fail e,
                 }
+                log_opt = some(log)
+            }
+            if info.gate_passed {
+                let summary = try parse_strict_green_plan_summary(run.id, info.plan_job_id, log_opt)
+                plan_mode = summary.mode
+                plan_calx_sha = summary.calx_sha
+                calx_dispatch_override = summary.calx_dispatch_override
+                is_baseline_refresh = is_baseline_refresh or summary.calx_baseline_refresh
+            } else if let log = log_opt {
+                let summary = parse_plan_log_summary(log)
+                plan_mode = summary.mode
+                plan_calx_sha = summary.calx_sha
+                calx_dispatch_override = summary.calx_dispatch_override
+                is_baseline_refresh = is_baseline_refresh or summary.calx_baseline_refresh
             }
         }
         out.push(CalxRefreshRun {
@@ -3322,9 +3661,12 @@ fn inspect_completed_refresh_runs(
             conclusion: run.conclusion.copy(),
             head_sha: run.head_sha.copy(),
             created_ms: run.created_ms,
-            gate_passed: gate_passed,
+            gate_passed: info.gate_passed,
             plan_mode: plan_mode,
             plan_calx_sha: plan_calx_sha,
+            calx_dispatch_override: calx_dispatch_override,
+            is_baseline_refresh: is_baseline_refresh,
+            has_jobs: info.has_jobs,
         })
     }
     return out
@@ -3401,18 +3743,30 @@ fn run_check_calx_refresh(args: Args) {
             }
             var plan_mode = String()
             var plan_calx_sha = String()
+            var calx_dispatch_override = false
+            var is_baseline_refresh = false
             let raw_jobs = match gh_api_raw("repos/{repo}/actions/runs/{run.id}/jobs?per_page=100") {
                 ApiValue.Ok(s) => s,
                 ApiValue.Err(e) => fail_plan("ci_plan: listing jobs for active run {run.id}: {e}"),
             }
-            if let ok(info) = inspect_rig_run_jobs(raw_jobs) {
-                if let pid = info.plan_job_id {
-                    if let ApiValue.Ok(log) = gh_api_job_log(repo.copy(), pid) {
-                        let summary = parse_plan_log_summary(log)
-                        plan_mode = summary.mode
-                        plan_calx_sha = summary.calx_sha
-                    }
+            let info = match inspect_rig_run_jobs_checked(raw_jobs, true) {
+                ok(i) => i,
+                err(e) => fail_plan("ci_plan: inspecting jobs for active run {run.id}: {e}"),
+            }
+            is_baseline_refresh = info.has_baseline_refresh_step
+            if info.is_skip_run {
+                plan_mode = String("skip")
+            } else if info.plan_job_id != none and info.plan_job_status == "completed" and info.plan_job_started and info.plan_job_conclusion != "skipped" and info.plan_job_conclusion != "cancelled" {
+                let pid = info.plan_job_id!
+                let log = match gh_api_job_log(repo.copy(), pid) {
+                    ApiValue.Ok(s) => s,
+                    ApiValue.Err(e) => fail_plan("ci_plan: reading plan log for active run {run.id}: {e}"),
                 }
+                let summary = parse_plan_log_summary(log)
+                plan_mode = summary.mode
+                plan_calx_sha = summary.calx_sha
+                calx_dispatch_override = summary.calx_dispatch_override
+                is_baseline_refresh = is_baseline_refresh or summary.calx_baseline_refresh
             }
             active_runs.push(CalxRefreshRun {
                 id: run.id,
@@ -3424,6 +3778,9 @@ fn run_check_calx_refresh(args: Args) {
                 gate_passed: false,
                 plan_mode: plan_mode,
                 plan_calx_sha: plan_calx_sha,
+                calx_dispatch_override: calx_dispatch_override,
+                is_baseline_refresh: is_baseline_refresh,
+                has_jobs: info.has_jobs,
             })
         }
 
@@ -3436,7 +3793,7 @@ fn run_check_calx_refresh(args: Args) {
                 ok(r) => r,
                 err(e) => fail_plan("ci_plan: parsing completed {branch} push runs: {e}"),
             }
-            let checked_push = match inspect_completed_refresh_runs(repo.copy(), branch.copy(), main_head_sha.copy(), push_runs) {
+            let checked_push = match inspect_completed_refresh_runs(repo.copy(), branch.copy(), some(main_head_sha.copy()), push_runs) {
                 ok(v) => v,
                 err(e) => fail_plan("ci_plan: inspecting completed {branch} push runs: {e}"),
             }
@@ -3452,7 +3809,7 @@ fn run_check_calx_refresh(args: Args) {
                 ok(r) => r,
                 err(e) => fail_plan("ci_plan: parsing completed {branch} workflow_dispatch runs: {e}"),
             }
-            let checked_wd = match inspect_completed_refresh_runs(repo.copy(), branch.copy(), main_head_sha.copy(), wd_runs) {
+            let checked_wd = match inspect_completed_refresh_runs(repo.copy(), branch.copy(), some(main_head_sha.copy()), wd_runs) {
                 ok(v) => v,
                 err(e) => fail_plan("ci_plan: inspecting completed {branch} workflow_dispatch runs: {e}"),
             }
@@ -3484,6 +3841,117 @@ fn run_check_calx_refresh(args: Args) {
         "main_sha={main_head_sha}",
         "baseline_run={decision.baseline_run}",
         "baseline_calx_sha={decision.baseline_calx_sha}",
+    ]
+    write_kv_output(kv, args.github_output)
+}
+
+fn run_verify_refresh_target(args: Args) {
+    let repo = args.repo.copy() else fail_plan(String("ci_plan: --verify-refresh-target requires --repo OWNER/NAME"))
+    let branch = args.branch.copy() else fail_plan(String("ci_plan: --verify-refresh-target requires --branch NAME"))
+    let resolved_sha = args.sha.copy() else fail_plan(String("ci_plan: --verify-refresh-target requires --sha 40HEX"))
+    let current_main_sha = args.head.copy() else fail_plan(String("ci_plan: --verify-refresh-target requires --head 40HEX"))
+    let run_id_str = args.run_id.copy() else fail_plan(String("ci_plan: --verify-refresh-target requires --run-id ID"))
+    let as_of_str = args.as_of.copy() else fail_plan(String("ci_plan: --verify-refresh-target requires --as-of ISO_UTC"))
+    let rel_path_opt = args.releases_json.copy() else fail_plan(String("ci_plan: --verify-refresh-target requires --releases-json PATH"))
+
+    if not is_hex_sha(resolved_sha.copy()) {
+        fail_plan("ci_plan: --sha must be 40 lowercase hex chars: '{resolved_sha}'")
+    }
+    if not is_hex_sha(current_main_sha.copy()) {
+        fail_plan("ci_plan: --head must be 40 lowercase hex chars: '{current_main_sha}'")
+    }
+    if not is_digits(run_id_str.copy()) {
+        fail_plan("ci_plan: --run-id must be numeric: '{run_id_str}'")
+    }
+    let current_run_id = i64.parse(run_id_str) ?? 0i64
+    let run_created_ms = match parse_iso_utc(as_of_str.copy()) {
+        ok(ms) => ms,
+        err(e) => fail_plan("ci_plan: {e}"),
+    }
+    if let exp_main = args.expected_main_sha.copy() {
+        if not exp_main.is_empty() and not is_hex_sha(exp_main.copy()) {
+            fail_plan("ci_plan: --expected-main-sha must be 40 lowercase hex chars: '{exp_main}'")
+        }
+    }
+    if let exp_calx = args.expected_calx_sha.copy() {
+        if not exp_calx.is_empty() and not is_hex_sha(exp_calx.copy()) {
+            fail_plan("ci_plan: --expected-calx-sha must be 40 lowercase hex chars: '{exp_calx}'")
+        }
+    }
+
+    let raw_json = match read_text(rel_path_opt.copy()) {
+        ok(some(t)) => t,
+        ok(none) => fail_plan("ci_plan: releases JSON is not valid UTF-8: {rel_path_opt}"),
+        err(e) => fail_plan("ci_plan: reading {rel_path_opt}: {e}"),
+    }
+    let releases = match complete_releases_from_json_as_of(raw_json, some(as_of_str.copy())) {
+        ok(r) => r,
+        err(e) => fail_plan(e),
+    }
+    let min_file = args.min_commit_file.copy() ?? String(".github/calx-min-commit")
+    let (_, ready_ms) = match resolve_default_calx(releases, min_file) {
+        ok(pair) => pair,
+        err(e) => fail_plan(e),
+    }
+
+    var earlier_pushes: List<WorkflowRunSummary> = []
+    var earlier_wd_runs: List<CalxRefreshRun> = []
+    var current_commit_non_code_only = false
+
+    let main_matches = match args.expected_main_sha.copy() {
+        some(exp) => exp.is_empty() or current_main_sha == exp,
+        none => true,
+    }
+    let calx_matches = match args.expected_calx_sha.copy() {
+        some(exp) => exp.is_empty() or resolved_sha == exp,
+        none => true,
+    }
+    if not args.force and main_matches and calx_matches {
+        let commit_raw = match gh_api_raw("repos/{repo}/commits/{current_main_sha}") {
+            ApiValue.Ok(s) => s,
+            ApiValue.Err(e) => fail_plan("ci_plan: fetching commit {current_main_sha}: {e}"),
+        }
+        current_commit_non_code_only = is_commit_non_code_only_json(commit_raw)
+        let raw_pushes = match gh_api_raw("repos/{repo}/actions/workflows/rig.yml/runs?branch={branch}&event=push&per_page=20") {
+            ApiValue.Ok(s) => s,
+            ApiValue.Err(e) => fail_plan("ci_plan: listing earlier {branch} push runs: {e}"),
+        }
+        earlier_pushes = match parse_workflow_runs_json(raw_pushes, some(as_of_str.copy())) {
+            ok(r) => r,
+            err(e) => fail_plan("ci_plan: parsing earlier {branch} push runs: {e}"),
+        }
+
+        let raw_wd = match gh_api_raw("repos/{repo}/actions/workflows/rig.yml/runs?branch={branch}&event=workflow_dispatch&status=completed&per_page=20") {
+            ApiValue.Ok(s) => s,
+            ApiValue.Err(e) => fail_plan("ci_plan: listing earlier {branch} workflow_dispatch runs: {e}"),
+        }
+        let wd_runs = match parse_workflow_runs_json(raw_wd, some(as_of_str.copy())) {
+            ok(r) => r,
+            err(e) => fail_plan("ci_plan: parsing earlier {branch} workflow_dispatch runs: {e}"),
+        }
+        earlier_wd_runs = match inspect_completed_refresh_runs(repo.copy(), branch.copy(), none, wd_runs, some(current_run_id)) {
+            ok(v) => v,
+            err(e) => fail_plan("ci_plan: inspecting earlier {branch} workflow_dispatch runs: {e}"),
+        }
+    }
+
+    let decision = decide_refresh_receiver(
+        args.expected_main_sha.copy(),
+        args.expected_calx_sha.copy(),
+        current_main_sha,
+        resolved_sha,
+        ready_ms,
+        current_run_id,
+        run_created_ms,
+        earlier_pushes,
+        current_commit_non_code_only,
+        earlier_wd_runs,
+        args.force,
+    )
+    println(decision.reason)
+    let kv: List<String> = [
+        "should_run={bstr(decision.should_run)}",
+        "reason={decision.reason}",
     ]
     write_kv_output(kv, args.github_output)
 }
@@ -3555,11 +4023,13 @@ struct Args {
     resolve_calx_baseline: bool = false
     /// Decide whether main needs an automatic Rig baseline refresh for a newly published Calx release.
     check_calx_refresh: bool = false
+    /// Verify at rig.yml receiver time that a refresh_baseline dispatch is still current and non-duplicate.
+    verify_refresh_target: bool = false
     /// Inspect a rig.yml workflow run's Rig gate status, plan mode, and Calx commit.
     inspect_rig_run: bool = false
     /// Find the oldest untested split rig.yml push run on main/26.* for rig-deep.yml FIFO draining.
     next_deep_rig_run: bool = false
-    /// Force baseline refresh dispatch (used with --check-calx-refresh).
+    /// Force baseline refresh dispatch or bypass receiver completed-run suppression.
     force: bool = false
     /// Path to GitHub releases JSON for ellipog/calx (used with --resolve-calx).
     releases_json: String?
@@ -3569,10 +4039,16 @@ struct Args {
     repo: String?
     /// Branch name for --resolve-calx-baseline.
     branch: String?
-    /// Resolved 40-hex Calx commit SHA for --resolve-calx-baseline.
+    /// Resolved 40-hex Calx commit SHA for --resolve-calx-baseline / --verify-refresh-target.
     sha: String?
-    /// Optional base git commit SHA for workflow_dispatch baseline override.
+    /// Deprecated CLI compatibility no-op (baseline lookup now uses branch + created_at floor).
     base_sha: String?
+    /// Expected 40-hex Calx commit SHA bound at dispatch time for --verify-refresh-target.
+    expected_calx_sha: String?
+    /// Expected 40-hex main commit SHA bound at dispatch time for --verify-refresh-target.
+    expected_main_sha: String?
+    /// Emit a canonical mode=skip plan with the given reason without inspecting git diffs.
+    skip_reason: String?
     /// Workflow run ID for --inspect-rig-run.
     run_id: String?
     /// Optional rig.yml run ID to exclude in --next-deep-rig-run (e.g. currently finalizing run).
@@ -3608,6 +4084,11 @@ struct Args {
 }
 
 fn plan_from_args(args: Args) -> Plan {
+    if let sr = args.skip_reason {
+        if not sr.is_empty() {
+            return empty_plan(sr.copy())
+        }
+    }
     if args.full {
         return full_plan(String("full run requested"))
     }
@@ -3652,6 +4133,10 @@ pub fn main() {
     }
     if args.check_calx_refresh {
         run_check_calx_refresh(args)
+        return
+    }
+    if args.verify_refresh_target {
+        run_verify_refresh_target(args)
         return
     }
     if args.inspect_rig_run {
@@ -4231,6 +4716,7 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         resolve_calx: false,
         resolve_calx_baseline: false,
         check_calx_refresh: false,
+        verify_refresh_target: false,
         inspect_rig_run: false,
         next_deep_rig_run: false,
         force: false,
@@ -4240,6 +4726,9 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         branch: none,
         sha: none,
         base_sha: none,
+        expected_calx_sha: none,
+        expected_main_sha: none,
+        skip_reason: none,
         run_id: none,
         exclude_run_id: none,
         exclude_deep_run_id: none,
@@ -4256,6 +4745,39 @@ fn difference_scoping_uses_explicit_base_and_head_revisions() {
         tests_out: none,
     })
     assert(empty_head_cli.run_score and empty_head_cli.score_scope == "all", "explicit empty --head must fail closed: {empty_head_cli.score_scope}")
+    let skip_cli = plan_from_args(Args {
+        resolve_calx: false,
+        resolve_calx_baseline: false,
+        check_calx_refresh: false,
+        verify_refresh_target: false,
+        inspect_rig_run: false,
+        next_deep_rig_run: false,
+        force: false,
+        releases_json: none,
+        as_of: none,
+        repo: none,
+        branch: none,
+        sha: none,
+        base_sha: none,
+        expected_calx_sha: none,
+        expected_main_sha: none,
+        skip_reason: some(String("stale baseline refresh")),
+        run_id: none,
+        exclude_run_id: none,
+        exclude_deep_run_id: none,
+        current_deep_run_id: none,
+        calx_ref: none,
+        min_commit_file: none,
+        base: String("HEAD"),
+        head: none,
+        changed_file: none,
+        full: true,
+        calx_changed: false,
+        github_output: none,
+        summary: none,
+        tests_out: none,
+    })
+    assert(skip_cli.mode == "skip" and not skip_cli.run_ci and skip_cli.reason == "stale baseline refresh", "--skip-reason overrides --full and emits canonical mode=skip")
 
     // Non-revision path name in --head must not fall back to a git diff pathspec.
     let bad_head = git_changed_files_in(dir.copy(), c1.copy(), String("rig"))
@@ -4988,32 +5510,99 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
     assert(is_non_code_path(String(".github/workflows/refresh-calx-baseline.yml")), "refresh workflow alone is non-code")
 
     // Release ready_ms takes the max of published_at and the 4 required Linux/Windows assets,
-    // ignoring unrelated slower assets (such as macOS or toolchains).
+    // ignoring unrelated slower assets (such as macOS or toolchains). --as-of filters on ready_ms
+    // and rejects required assets whose state is not "uploaded" (B1).
     let rel_json = String(#"
       [
+        {
+          "tag_name": "v0.1.0-nightly.100",
+          "draft": false,
+          "published_at": "2026-12-14T12:00:00Z",
+          "target_commitish": "dddddddddddddddddddddddddddddddddddddddd",
+          "assets": [
+            {"name": "calx-0.1.0-nightly.100-linux-x64.tar.gz", "state": "uploaded", "updated_at": "2026-12-14T12:00:05Z"},
+            {"name": "calx-0.1.0-nightly.100-linux-x64.tar.gz.sha256", "state": "uploaded", "updated_at": "2026-12-14T12:00:06Z"},
+            {"name": "calx-0.1.0-nightly.100-windows-x64.zip", "state": "starter", "updated_at": "2026-12-14T12:00:07Z"},
+            {"name": "calx-0.1.0-nightly.100-windows-x64.zip.sha256", "state": "uploaded", "updated_at": "2026-12-14T12:00:08Z"}
+          ]
+        },
         {
           "tag_name": "v0.1.0-nightly.99",
           "draft": false,
           "published_at": "2026-12-14T12:00:00Z",
           "target_commitish": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "assets": [
-            {"name": "calx-0.1.0-nightly.99-linux-x64.tar.gz", "updated_at": "2026-12-14T12:00:10Z"},
-            {"name": "calx-0.1.0-nightly.99-linux-x64.tar.gz.sha256", "updated_at": "2026-12-14T12:00:11Z"},
-            {"name": "calx-0.1.0-nightly.99-windows-x64.zip", "updated_at": "2026-12-14T12:00:25Z"},
-            {"name": "calx-0.1.0-nightly.99-windows-x64.zip.sha256", "updated_at": "2026-12-14T12:00:20Z"},
-            {"name": "calx-0.1.0-nightly.99-macos-arm64.tar.gz", "updated_at": "2026-12-14T12:05:00Z"}
+            {"name": "calx-0.1.0-nightly.99-linux-x64.tar.gz", "state": "uploaded", "updated_at": "2026-12-14T12:00:10Z"},
+            {"name": "calx-0.1.0-nightly.99-linux-x64.tar.gz.sha256", "state": "uploaded", "updated_at": "2026-12-14T12:00:11Z"},
+            {"name": "calx-0.1.0-nightly.99-windows-x64.zip", "state": "uploaded", "updated_at": "2026-12-14T12:00:25Z"},
+            {"name": "calx-0.1.0-nightly.99-windows-x64.zip.sha256", "state": "uploaded", "updated_at": "2026-12-14T12:00:20Z"},
+            {"name": "calx-0.1.0-nightly.99-macos-arm64.tar.gz", "state": "uploaded", "updated_at": "2026-12-14T12:05:00Z"}
+          ]
+        },
+        {
+          "tag_name": "v0.1.0-nightly.98",
+          "draft": false,
+          "published_at": "2026-12-14T11:00:00Z",
+          "target_commitish": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "assets": [
+            {"name": "calx-0.1.0-nightly.98-linux-x64.tar.gz", "state": "uploaded", "updated_at": "2026-12-14T11:00:05Z"},
+            {"name": "calx-0.1.0-nightly.98-linux-x64.tar.gz.sha256", "state": "uploaded", "updated_at": "2026-12-14T11:00:06Z"},
+            {"name": "calx-0.1.0-nightly.98-windows-x64.zip", "state": "uploaded", "updated_at": "2026-12-14T11:00:07Z"},
+            {"name": "calx-0.1.0-nightly.98-windows-x64.zip.sha256", "state": "uploaded", "updated_at": "2026-12-14T11:00:08Z"}
           ]
         }
       ]
     "#)
-    let rels = complete_releases_from_json_as_of(rel_json, none)!
-    assert(rels.len() == 1, "one complete release parsed")
+    let rels = complete_releases_from_json_as_of(rel_json.copy(), none)!
+    assert(rels.len() == 2 and rels[0].tag == "v0.1.0-nightly.99", "release with starter/uploading required asset excluded")
     let expected_ready = parse_iso_utc(String("2026-12-14T12:00:25Z"))!
     assert(rels[0].ready_ms == some(expected_ready), "ready_ms equals max of published_at and the 4 required assets")
+    let rels_mid_upload = complete_releases_from_json_as_of(rel_json.copy(), some(String("2026-12-14T12:00:10Z")))!
+    assert(rels_mid_upload.len() == 1 and rels_mid_upload[0].tag == "v0.1.0-nightly.98", "as_of at 12:00:10Z excludes release whose windows asset finished at 12:00:25Z")
+    let rels_after_ready = complete_releases_from_json_as_of(rel_json, some(String("2026-12-14T12:00:25Z")))!
+    assert(rels_after_ready.len() == 2 and rels_after_ready[0].tag == "v0.1.0-nightly.99", "as_of at exact ready_ms 12:00:25Z includes release even though macOS uploaded at 12:05:00Z")
 
-    // workflow_dispatch baseline matching: accepts green mode=full runs on the target branch
-    // at or after last_push_ms even if head_sha differs from a later docs-only commit, while
-    // rejecting wrong branch, older created_ms, cancelled, non-full, failed gate, or wrong SHA.
+    // B2: Strict green plan summary parser fails closed on missing plan job, empty log, truncated log, or missing markers.
+    assert(match parse_strict_green_plan_summary(1i64, none, some(String("mode=full\ncalx-commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))) { err(_) => true, ok(_) => false }, "strict green summary rejects missing plan job")
+    assert(match parse_strict_green_plan_summary(1i64, some(10i64), none) { err(_) => true, ok(_) => false }, "strict green summary rejects missing log")
+    assert(match parse_strict_green_plan_summary(1i64, some(10i64), some(String("   \n"))) { err(_) => true, ok(_) => false }, "strict green summary rejects empty HTTP-200 log")
+    assert(match parse_strict_green_plan_summary(1i64, some(10i64), some(String("2026-12-14T12:00:00Z mode=full\n"))) { err(_) => true, ok(_) => false }, "strict green summary rejects missing calx-commit")
+    assert(match parse_strict_green_plan_summary(1i64, some(10i64), some(String("2026-12-14T12:00:00Z calx-commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"))) { err(_) => true, ok(_) => false }, "strict green summary rejects missing mode")
+    let strict_ok = parse_strict_green_plan_summary(
+        1i64,
+        some(10i64),
+        some(String("2026-12-14T12:00:00Z calx-commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n2026-12-14T12:00:01Z calx-release=v0.1.0-nightly.99\n2026-12-14T12:00:02Z calx-dispatch-override=false\n2026-12-14T12:00:03Z calx-baseline-refresh=true\n2026-12-14T12:00:04Z mode=full\n")),
+    )!
+    assert(strict_ok.mode == "full" and strict_ok.calx_release == "v0.1.0-nightly.99" and not strict_ok.calx_dispatch_override and strict_ok.calx_baseline_refresh, "strict green summary parses provenance markers")
+
+    // B3 + B5 + N2: inspect_rig_run_jobs_checked distinguishes empty jobs, malformed JSON, refresh step, and skip runs.
+    let empty_info = inspect_rig_run_jobs_checked(String(#"{"jobs":[]}"#), true)!
+    assert(not empty_info.has_jobs and empty_info.plan_job_id == none, "allow_empty_jobs accepts queued empty jobs")
+    assert(match inspect_rig_run_jobs_checked(String("not json"), true) { err(_) => true, ok(_) => false }, "malformed jobs JSON fails closed even when allow_empty_jobs=true")
+    let refresh_step_jobs = String(#"
+      {"jobs":[
+        {"id":42,"name":"Build release (ubuntu-latest)","status":"in_progress","conclusion":"","started_at":"2026-12-14T12:01:00Z","steps":[
+          {"name":"Calx baseline refresh","status":"completed","conclusion":"success"}
+        ]}
+      ]}
+    "#)
+    let rs_info = inspect_rig_run_jobs_checked(refresh_step_jobs, true)!
+    assert(rs_info.has_baseline_refresh_step and rs_info.plan_job_status == "in_progress" and rs_info.plan_job_started, "refresh marker step detected before job completes")
+    let skip_jobs = String(#"
+      {"jobs":[
+        {"id":43,"name":"Build release (ubuntu-latest)","status":"completed","conclusion":"success","steps":[{"name":"Calx baseline refresh","conclusion":"skipped"}]},
+        {"id":44,"name":"Release tests (ubuntu-latest 1/2)","status":"completed","conclusion":"skipped"},
+        {"id":45,"name":"Score & lockstep (ubuntu-latest)","status":"completed","conclusion":"skipped"},
+        {"id":46,"name":"Rig gate","status":"completed","conclusion":"success"}
+      ]}
+    "#)
+    let sk_info = inspect_rig_run_jobs_checked(skip_jobs, true)!
+    assert(sk_info.is_skip_run and not sk_info.has_baseline_refresh_step, "skipped tests/score marks docs-only skip run and skipped marker step is false")
+
+    // workflow_dispatch baseline matching: accepts green mode=full baseline-refresh runs on the target
+    // branch at or after last_push_ms even if head_sha differs from a later docs-only commit, while
+    // rejecting manual calx_ref overrides (even with the SAME SHA!), non-refresh dispatches, wrong
+    // branch, older created_ms, cancelled, non-full, failed gate, or wrong SHA (B5).
     let sha_x = String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     let sha_y = String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     let sha_z = String("cccccccccccccccccccccccccccccccccccccccc")
@@ -5033,16 +5622,50 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
         updated_at: String("2026-12-14T12:07:00Z"),
         updated_ms: 2900i64,
     }
-    let sum_x = PlanLogSummary { mode: String("full"), calx_sha: sha_x.copy() }
-    let sum_z = PlanLogSummary { mode: String("full"), calx_sha: sha_z.copy() }
-    let sum_smart = PlanLogSummary { mode: String("smart"), calx_sha: sha_x.copy() }
-    assert(wd_run_matches_calx_baseline(wd_ok.copy(), String("main"), sha_x.copy(), some(1000i64), true, sum_x.copy()), "green full workflow_dispatch on main after last push matches")
+    let sum_x = PlanLogSummary {
+        mode: String("full"),
+        calx_sha: sha_x.copy(),
+        calx_release: String("v0.1.0-nightly.99"),
+        calx_dispatch_override: false,
+        calx_baseline_refresh: true,
+    }
+    let sum_override_same_sha = PlanLogSummary {
+        mode: String("full"),
+        calx_sha: sha_x.copy(),
+        calx_release: String(),
+        calx_dispatch_override: true,
+        calx_baseline_refresh: false,
+    }
+    let sum_manual_non_refresh = PlanLogSummary {
+        mode: String("full"),
+        calx_sha: sha_x.copy(),
+        calx_release: String("v0.1.0-nightly.99"),
+        calx_dispatch_override: false,
+        calx_baseline_refresh: false,
+    }
+    let sum_z = PlanLogSummary {
+        mode: String("full"),
+        calx_sha: sha_z.copy(),
+        calx_release: String("v0.1.0-nightly.100"),
+        calx_dispatch_override: false,
+        calx_baseline_refresh: true,
+    }
+    let sum_smart = PlanLogSummary {
+        mode: String("smart"),
+        calx_sha: sha_x.copy(),
+        calx_release: String("v0.1.0-nightly.99"),
+        calx_dispatch_override: false,
+        calx_baseline_refresh: true,
+    }
+    assert(wd_run_matches_calx_baseline(wd_ok.copy(), String("main"), sha_x.copy(), some(1000i64), true, sum_x.copy()), "green full baseline refresh workflow_dispatch on main after last push matches")
     assert(wd_run_matches_calx_baseline(wd_ok.copy(), String("main"), sha_x.copy(), none, true, sum_x.copy()), "matches when no prior push baseline exists")
+    assert(not wd_run_matches_calx_baseline(wd_ok.copy(), String("main"), sha_x.copy(), some(1000i64), true, sum_override_same_sha), "manual calx_ref override rejected even when its SHA later matches nightly")
+    assert(not wd_run_matches_calx_baseline(wd_ok.copy(), String("main"), sha_x.copy(), some(1000i64), true, sum_manual_non_refresh), "non-refresh manual workflow_dispatch rejected without refresh provenance")
     assert(not wd_run_matches_calx_baseline(wd_ok.copy(), String("main"), sha_x.copy(), some(3000i64), true, sum_x.copy()), "older than last_push_ms rejected")
     assert(not wd_run_matches_calx_baseline(wd_ok.copy(), String("26.4"), sha_x.copy(), some(1000i64), true, sum_x.copy()), "wrong branch rejected")
     assert(not wd_run_matches_calx_baseline(wd_ok.copy(), String("main"), sha_x.copy(), some(1000i64), false, sum_x.copy()), "failed Rig gate rejected")
     assert(not wd_run_matches_calx_baseline(wd_ok.copy(), String("main"), sha_x.copy(), some(1000i64), true, sum_smart), "non-full mode rejected")
-    assert(not wd_run_matches_calx_baseline(wd_ok.copy(), String("main"), sha_x.copy(), some(1000i64), true, sum_z), "experimental calx_ref SHA never matches normal resolved SHA")
+    assert(not wd_run_matches_calx_baseline(wd_ok.copy(), String("main"), sha_x.copy(), some(1000i64), true, sum_z), "wrong SHA rejected")
     var wd_cancelled = wd_ok.copy()
     wd_cancelled.conclusion = String("cancelled")
     assert(not wd_run_matches_calx_baseline(wd_cancelled, String("main"), sha_x.copy(), some(1000i64), true, sum_x), "cancelled run rejected")
@@ -5061,7 +5684,7 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
     let d3_force = decide_calx_refresh(sha_x.copy(), String(), none, m1.copy(), some(100i64), some(sha_y.copy()), [], [], true)
     assert(d3_force.should_dispatch, "force overrides unreleased guard")
 
-    // 4. Active queued workflow_dispatch created at/after ready_ms -> skip.
+    // 4. Active queued workflow_dispatch (no jobs yet or refresh marker present) at/after ready_ms -> skip.
     let active_wd_queued = CalxRefreshRun {
         id: 601i64,
         event: String("workflow_dispatch"),
@@ -5072,11 +5695,32 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
         gate_passed: false,
         plan_mode: String(),
         plan_calx_sha: String(),
+        calx_dispatch_override: false,
+        is_baseline_refresh: false,
+        has_jobs: false,
     }
     let d4 = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [active_wd_queued.copy()], [], false)
-    assert(not d4.should_dispatch, "active queued refresh at/after ready_ms blocks duplicate dispatch")
+    assert(not d4.should_dispatch, "active queued refresh before jobs exist at/after ready_ms blocks duplicate dispatch")
     let d4_force = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [active_wd_queued], [], true)
     assert(not d4_force.should_dispatch, "even force does not start a duplicate concurrent run for same Calx SHA")
+
+    // Active manual non-refresh workflow_dispatch (has_jobs=true, is_baseline_refresh=false) -> does NOT block!
+    let active_manual_wd = CalxRefreshRun {
+        id: 609i64,
+        event: String("workflow_dispatch"),
+        status: String("in_progress"),
+        conclusion: String(),
+        head_sha: m1.copy(),
+        created_ms: 2060i64,
+        gate_passed: false,
+        plan_mode: String("full"),
+        plan_calx_sha: sha_x.copy(),
+        calx_dispatch_override: true,
+        is_baseline_refresh: false,
+        has_jobs: true,
+    }
+    let d4_manual = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [active_manual_wd], [], false)
+    assert(d4_manual.should_dispatch, "active manual calx_ref override does not block automatic baseline refresh")
 
     // 5. Active push created BEFORE ready_ms (old nightly or mid-upload) -> still dispatch.
     let active_old_push = CalxRefreshRun {
@@ -5089,6 +5733,9 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
         gate_passed: false,
         plan_mode: String(),
         plan_calx_sha: String(),
+        calx_dispatch_override: false,
+        is_baseline_refresh: false,
+        has_jobs: true,
     }
     let d5 = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [active_old_push], [], false)
     assert(d5.should_dispatch, "active push created before ready_ms does not block refresh")
@@ -5104,6 +5751,9 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
         gate_passed: false,
         plan_mode: String(),
         plan_calx_sha: String(),
+        calx_dispatch_override: false,
+        is_baseline_refresh: false,
+        has_jobs: false,
     }
     let d6a = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [active_new_push.copy()], [], false)
     assert(not d6a.should_dispatch, "active push at/after ready_ms covers new release")
@@ -5111,10 +5761,11 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
     active_docs_skip.status = String("in_progress")
     active_docs_skip.plan_mode = String("skip")
     active_docs_skip.plan_calx_sha = sha_x.copy()
+    active_docs_skip.has_jobs = true
     let d6b = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [active_docs_skip], [], false)
     assert(d6b.should_dispatch, "active docs-only mode=skip push does not block refresh")
 
-    // 7. Active manual workflow_dispatch with a DIFFERENT observed calx_sha -> dispatch.
+    // 7. Active refresh workflow_dispatch with a DIFFERENT observed calx_sha -> dispatch.
     let active_other_calx = CalxRefreshRun {
         id: 604i64,
         event: String("workflow_dispatch"),
@@ -5125,6 +5776,9 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
         gate_passed: false,
         plan_mode: String("full"),
         plan_calx_sha: sha_z.copy(),
+        calx_dispatch_override: false,
+        is_baseline_refresh: true,
+        has_jobs: true,
     }
     let d7 = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [active_other_calx], [], false)
     assert(d7.should_dispatch, "active run observed on a different calx_sha does not block refresh")
@@ -5140,11 +5794,37 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
         gate_passed: false,
         plan_mode: String("full"),
         plan_calx_sha: sha_x.copy(),
+        calx_dispatch_override: false,
+        is_baseline_refresh: false,
+        has_jobs: true,
     }
     let d8 = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [active_early_match], [], false)
     assert(not d8.should_dispatch, "observed matching calx_sha in active run blocks duplicate dispatch")
 
-    // 9. Loop prevention: completed failed full run on (m1, sha_x) stops retries (push or workflow_dispatch).
+    // B4: Green completed run with mode=smart or empty mode does NOT satisfy baseline coverage.
+    let green_smart = CalxRefreshRun {
+        id: 699i64,
+        event: String("workflow_dispatch"),
+        status: String("completed"),
+        conclusion: String("success"),
+        head_sha: m1.copy(),
+        created_ms: 2150i64,
+        gate_passed: true,
+        plan_mode: String("smart"),
+        plan_calx_sha: sha_x.copy(),
+        calx_dispatch_override: false,
+        is_baseline_refresh: true,
+        has_jobs: true,
+    }
+    var green_empty_mode = green_smart.copy()
+    green_empty_mode.id = 700i64
+    green_empty_mode.plan_mode = String()
+    let d_b4_smart = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [], [green_smart], false)
+    assert(d_b4_smart.should_dispatch, "green mode=smart run never satisfies full baseline coverage")
+    let d_b4_empty = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [], [green_empty_mode], false)
+    assert(d_b4_empty.should_dispatch, "green run with missing plan mode never satisfies full baseline coverage")
+
+    // 9. Loop prevention: completed failed full run on (m1, sha_x) stops retries (push or refresh workflow_dispatch).
     let failed_wd = CalxRefreshRun {
         id: 701i64,
         event: String("workflow_dispatch"),
@@ -5155,13 +5835,17 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
         gate_passed: false,
         plan_mode: String("full"),
         plan_calx_sha: sha_x.copy(),
+        calx_dispatch_override: false,
+        is_baseline_refresh: true,
+        has_jobs: true,
     }
     let d9a = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [], [failed_wd.copy()], false)
-    assert(not d9a.should_dispatch, "failed workflow_dispatch on (m1, sha_x) prevents 15m retry loop")
+    assert(not d9a.should_dispatch, "failed baseline refresh workflow_dispatch on (m1, sha_x) prevents 15m retry loop")
     let d9_force = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [], [failed_wd.copy()], true)
     assert(d9_force.should_dispatch, "force retries a prior failure")
     var failed_push = failed_wd.copy()
     failed_push.event = String("push")
+    failed_push.is_baseline_refresh = false
     let d9b = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [], [failed_push], false)
     assert(not d9b.should_dispatch, "failed push on (m1, sha_x) also prevents duplicate refresh")
 
@@ -5173,7 +5857,27 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
     let d10 = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [], [cancelled_wd, older_fail], false)
     assert(d10.should_dispatch, "cancelled run and failure on older commit do not block refresh")
 
-    // 11. Pre-plan infra failure on workflow_dispatch allows 1 retry, suppresses at >= 2.
+    // 11. Pre-plan infra failure on baseline refresh allows 1 retry, suppresses at >= 2;
+    // manual non-refresh experiments never exhaust automatic refresh retry budget (B5).
+    let manual_exp_fail_1 = CalxRefreshRun {
+        id: 708i64,
+        event: String("workflow_dispatch"),
+        status: String("completed"),
+        conclusion: String("failure"),
+        head_sha: m1.copy(),
+        created_ms: 2250i64,
+        gate_passed: false,
+        plan_mode: String(),
+        plan_calx_sha: String(),
+        calx_dispatch_override: false,
+        is_baseline_refresh: false,
+        has_jobs: true,
+    }
+    var manual_exp_fail_2 = manual_exp_fail_1.copy()
+    manual_exp_fail_2.id = 709i64
+    let d_b5_manual = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [], [manual_exp_fail_1, manual_exp_fail_2], false)
+    assert(d_b5_manual.should_dispatch, "two failed manual non-refresh experiments do not exhaust automatic refresh retry budget")
+
     let pre_fail_1 = CalxRefreshRun {
         id: 710i64,
         event: String("workflow_dispatch"),
@@ -5184,6 +5888,9 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
         gate_passed: false,
         plan_mode: String(),
         plan_calx_sha: String(),
+        calx_dispatch_override: false,
+        is_baseline_refresh: true,
+        has_jobs: true,
     }
     let pre_fail_2 = CalxRefreshRun {
         id: 711i64,
@@ -5195,9 +5902,49 @@ fn calx_baseline_refresh_decision_and_wd_matching() {
         gate_passed: false,
         plan_mode: String(),
         plan_calx_sha: sha_x.copy(),
+        calx_dispatch_override: false,
+        is_baseline_refresh: true,
+        has_jobs: true,
     }
     let d11a = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [], [pre_fail_1.copy()], false)
     assert(d11a.should_dispatch, "first pre-plan infra failure allows one retry")
     let d11b = decide_calx_refresh(sha_x.copy(), String("v0.1.0-nightly.99"), some(2000i64), m1.copy(), some(100i64), some(sha_y.copy()), [], [pre_fail_1, pre_fail_2], false)
-    assert(not d11b.should_dispatch, "two pre-plan failures suppress further retries")
+    assert(not d11b.should_dispatch, "two pre-plan refresh failures suppress further retries")
+
+    // B6: Receiver-side target verification catches moved main, changed Calx, racing code push,
+    // and earlier completed baseline refresh while still running when the racing push is docs-only.
+    assert(is_commit_non_code_only_json(String(#"{"files":[{"filename":"README.md"},{"filename":"docs/guide.md"}]}"#)), "docs-only commit recognized")
+    assert(not is_commit_non_code_only_json(String(#"{"files":[{"filename":"README.md"},{"filename":"src/server/level.calx"}]}"#)), "mixed code commit is not non-code-only")
+    assert(not is_commit_non_code_only_json(String(#"{"files":[]}"#)), "empty files fails conservative as code")
+
+    let racing_push = WorkflowRunSummary {
+        id: 899i64,
+        head_sha: m1.copy(),
+        head_branch: String("main"),
+        status: String("in_progress"),
+        conclusion: String(),
+        event: String("push"),
+        display_title: String("Merge PR"),
+        created_at: String("2026-12-14T12:01:00Z"),
+        created_ms: 2100i64,
+        updated_at: String("2026-12-14T12:01:05Z"),
+        updated_ms: 2105i64,
+    }
+    let rec_moved_main = decide_refresh_receiver(some(m0.copy()), some(sha_x.copy()), m1.copy(), sha_x.copy(), some(2000i64), 900i64, 2200i64, [], false, [], false)
+    assert(not rec_moved_main.should_run, "receiver skips when main moved between check and dispatch")
+    let rec_moved_calx = decide_refresh_receiver(some(m1.copy()), some(sha_y.copy()), m1.copy(), sha_x.copy(), some(2000i64), 900i64, 2200i64, [], false, [], false)
+    assert(not rec_moved_calx.should_run, "receiver skips when resolved Calx changed between check and dispatch")
+    let rec_racing_code = decide_refresh_receiver(some(m1.copy()), some(sha_x.copy()), m1.copy(), sha_x.copy(), some(2000i64), 900i64, 2200i64, [racing_push.copy()], false, [], false)
+    assert(not rec_racing_code.should_run, "receiver skips when an earlier code push at/after ready_ms already covers (m1, sha_x)")
+    let rec_racing_docs = decide_refresh_receiver(some(m1.copy()), some(sha_x.copy()), m1.copy(), sha_x.copy(), some(2000i64), 900i64, 2200i64, [racing_push.copy()], true, [], false)
+    assert(rec_racing_docs.should_run, "receiver still runs when the racing push on m1 is docs-only")
+    var earlier_green_wd = failed_wd.copy()
+    earlier_green_wd.id = 895i64
+    earlier_green_wd.created_ms = 2150i64
+    earlier_green_wd.conclusion = String("success")
+    earlier_green_wd.gate_passed = true
+    let rec_earlier_wd = decide_refresh_receiver(some(m1.copy()), some(sha_x.copy()), m1.copy(), sha_x.copy(), some(2000i64), 900i64, 2200i64, [], false, [earlier_green_wd.copy()], false)
+    assert(not rec_earlier_wd.should_run, "receiver skips when an earlier serialized refresh run already passed")
+    let rec_force = decide_refresh_receiver(some(m1.copy()), some(sha_x.copy()), m1.copy(), sha_x.copy(), some(2000i64), 900i64, 2200i64, [racing_push], false, [earlier_green_wd], true)
+    assert(rec_force.should_run, "force_refresh bypasses earlier-run receiver suppression when targets still match")
 }

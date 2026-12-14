@@ -36,9 +36,21 @@ on:
         description: Refresh main CI baseline caches and ci-red-main status for a new Calx release
         type: boolean
         default: false
+      target_calx_sha:
+        description: Optional expected 40-hex Calx commit SHA bound when refresh_baseline is true
+        type: string
+        default: ""
+      target_main_sha:
+        description: Optional expected 40-hex main commit SHA bound when refresh_baseline is true
+        type: string
+        default: ""
+      force_refresh:
+        description: Bypass receiver completed-run suppression when refresh_baseline is true
+        type: boolean
+        default: false
 
 concurrency:
-  group: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.')) && format('rig-{0}-{1}', github.ref, github.run_id) || ((github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') && format('rig-noop-{0}', github.run_id) || format('rig-{0}', github.ref)) }}
+  group: ${{ (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '') && format('rig-refresh-{0}', github.ref) || ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.')) && format('rig-{0}-{1}', github.ref, github.run_id) || ((github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') && format('rig-noop-{0}', github.run_id) || format('rig-{0}', github.ref))) }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/26.') && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
 
 env:
@@ -80,6 +92,10 @@ jobs:
       build_server_suite: ${{ steps.plan.outputs.build_server_suite }}
       build_unit_suite: ${{ steps.plan.outputs.build_unit_suite }}
     steps:
+      - name: Calx baseline refresh
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == ''
+        run: echo "calx-baseline-refresh=true"
+
       - uses: actions/checkout@v4
         with:
           path: calcite
@@ -117,7 +133,7 @@ jobs:
             [ .[]
               | select((.tag_name | startswith("v")) and (.draft | not))
               | (.tag_name | ltrimstr("v")) as $v
-              | (.assets | map(.name)) as $names
+              | (.assets | map(select((.state // "uploaded") == "uploaded") | .name)) as $names
               | select(
                   ($names | index("calx-" + $v + "-linux-x64.tar.gz")) != null
                   and ($names | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null
@@ -148,10 +164,17 @@ jobs:
           CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
           REF_BRANCH: ${{ github.base_ref || github.ref_name }}
           CALX_REF: ${{ inputs.calx_ref || '' }}
+          REFRESH_BASELINE: ${{ inputs.refresh_baseline || false }}
+          TARGET_CALX_SHA: ${{ inputs.target_calx_sha || '' }}
+          TARGET_MAIN_SHA: ${{ inputs.target_main_sha || '' }}
+          FORCE_REFRESH: ${{ inputs.force_refresh || false }}
           EVENT: ${{ github.event_name }}
-          PUSH_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
+          if [ "$REFRESH_BASELINE" = "true" ] && [ -n "$CALX_REF" ]; then
+            echo "::error::refresh_baseline cannot be combined with calx_ref ($CALX_REF)."
+            exit 1
+          fi
           run_created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
           choice_file="$RUNNER_TEMP/calx-choice.env"
           rm -f "$choice_file"
@@ -167,22 +190,47 @@ jobs:
             echo "::error::Could not resolve 40-hex Calx commit SHA: $sha"
             exit 1
           fi
-          base_sha=""
-          if [ "$EVENT" = "pull_request" ] && git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
-            base_sha=$(git rev-parse HEAD^1)
-          elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            base_sha="$PUSH_BEFORE"
-          fi
           baseline_file="$RUNNER_TEMP/calx-baseline.env"
           rm -f "$baseline_file"
-          bargs=(tools/ci_plan.calx --resolve-calx-baseline --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$sha" --as-of "$run_created_at" --github-output "$baseline_file")
-          if [ -n "$base_sha" ]; then
-            bargs+=(--base-sha "$base_sha")
-          fi
-          calx "${bargs[@]}"
+          calx tools/ci_plan.calx --resolve-calx-baseline --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$sha" --as-of "$run_created_at" --github-output "$baseline_file"
           calx_changed=$(grep -E '^changed=' "$baseline_file" | head -1 | cut -d= -f2-)
           baseline_run=$(grep -E '^baseline_run=' "$baseline_file" | head -1 | cut -d= -f2-)
+          skip_refresh="false"
+          skip_reason=""
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$REFRESH_BASELINE" = "true" ] && [ -z "$CALX_REF" ]; then
+            verify_file="$RUNNER_TEMP/calx-verify-refresh.env"
+            rm -f "$verify_file"
+            vargs=(tools/ci_plan.calx --verify-refresh-target --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$sha" --head "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --as-of "$run_created_at" --releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file .github/calx-min-commit --github-output "$verify_file")
+            if [ -n "$TARGET_CALX_SHA" ]; then
+              vargs+=(--expected-calx-sha "$TARGET_CALX_SHA")
+            fi
+            if [ -n "$TARGET_MAIN_SHA" ]; then
+              vargs+=(--expected-main-sha "$TARGET_MAIN_SHA")
+            fi
+            if [ "$FORCE_REFRESH" = "true" ]; then
+              vargs+=(--force)
+            fi
+            calx "${vargs[@]}"
+            should_run=$(grep -E '^should_run=' "$verify_file" | head -1 | cut -d= -f2-)
+            if [ "$should_run" != "true" ]; then
+              skip_refresh="true"
+              skip_reason=$(grep -E '^reason=' "$verify_file" | head -1 | cut -d= -f2-)
+            fi
+          fi
           echo "calx-commit=$sha"
+          if [ -n "$release" ]; then
+            echo "calx-release=$release"
+          fi
+          if [ -n "$CALX_REF" ]; then
+            echo "calx-dispatch-override=true"
+          else
+            echo "calx-dispatch-override=false"
+          fi
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$REFRESH_BASELINE" = "true" ] && [ -z "$CALX_REF" ]; then
+            echo "calx-baseline-refresh=true"
+          else
+            echo "calx-baseline-refresh=false"
+          fi
           echo "calx-build-linux-$sha"
           echo "Calx HEAD: $sha (release: ${release:-none, will build from source}; baseline run: ${baseline_run:-none}; changed since last Rig-gate-green $REF_BRANCH: $calx_changed)"
           {
@@ -190,6 +238,8 @@ jobs:
             echo "release=$release"
             echo "version=$version"
             echo "changed=$calx_changed"
+            echo "skip_refresh=$skip_refresh"
+            echo "skip_reason=$skip_reason"
           } >> "$GITHUB_OUTPUT"
 
       - name: Compute smart CI plan
@@ -201,12 +251,16 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_FULL_LABEL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           PUSH_BEFORE: ${{ github.event.before }}
-          FORCE_FULL: ${{ inputs.full || inputs.refresh_baseline || false }}
+          FORCE_FULL: ${{ inputs.full || (inputs.refresh_baseline && inputs.calx_ref == '') || false }}
           CALX_CHANGED: ${{ steps.calx.outputs.changed }}
+          SKIP_REFRESH: ${{ steps.calx.outputs.skip_refresh }}
+          SKIP_REASON: ${{ steps.calx.outputs.skip_reason }}
         run: |
           set -euo pipefail
           args=(tools/ci_plan.calx --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY")
-          if [ "$FORCE_FULL" = "true" ] || [ "$PR_FULL_LABEL" = "true" ]; then
+          if [ "$SKIP_REFRESH" = "true" ]; then
+            args+=(--skip-reason "${SKIP_REASON:-stale or duplicate baseline refresh}")
+          elif [ "$FORCE_FULL" = "true" ] || [ "$PR_FULL_LABEL" = "true" ]; then
             args+=(--full)
           elif [ "$EVENT" = "pull_request" ]; then
             if git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
@@ -524,7 +578,7 @@ jobs:
           key: calx-objects-linux-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
 
       - name: Prune superseded object caches
-        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline)) && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && github.run_attempt == '1'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -771,7 +825,7 @@ jobs:
             [ .[]
               | select((.tag_name | startswith("v")) and (.draft | not))
               | (.tag_name | ltrimstr("v")) as $v
-              | (.assets | map(.name)) as $names
+              | (.assets | map(select((.state // "uploaded") == "uploaded") | .name)) as $names
               | select(
                   ($names | index("calx-" + $v + "-windows-x64.zip")) != null
                   and ($names | index("calx-" + $v + "-windows-x64.zip.sha256")) != null
@@ -803,10 +857,17 @@ jobs:
           CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
           REF_BRANCH: ${{ github.base_ref || github.ref_name }}
           CALX_REF: ${{ inputs.calx_ref || '' }}
+          REFRESH_BASELINE: ${{ inputs.refresh_baseline || false }}
+          TARGET_CALX_SHA: ${{ inputs.target_calx_sha || '' }}
+          TARGET_MAIN_SHA: ${{ inputs.target_main_sha || '' }}
+          FORCE_REFRESH: ${{ inputs.force_refresh || false }}
           EVENT: ${{ github.event_name }}
-          PUSH_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
+          if [ "$REFRESH_BASELINE" = "true" ] && [ -n "$CALX_REF" ]; then
+            echo "::error::refresh_baseline cannot be combined with calx_ref ($CALX_REF)."
+            exit 1
+          fi
           run_created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at | tr -d '\r')
           choice_file="$RUNNER_TEMP/calx-choice.env"
           rm -f "$choice_file"
@@ -822,22 +883,47 @@ jobs:
             echo "::error::Could not resolve 40-hex Calx commit SHA: $sha"
             exit 1
           fi
-          base_sha=""
-          if [ "$EVENT" = "pull_request" ] && git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
-            base_sha=$(git rev-parse HEAD^1 | tr -d '\r')
-          elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            base_sha="$PUSH_BEFORE"
-          fi
           baseline_file="$RUNNER_TEMP/calx-baseline.env"
           rm -f "$baseline_file"
-          bargs=(tools/ci_plan.calx --resolve-calx-baseline --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$sha" --as-of "$run_created_at" --github-output "$baseline_file")
-          if [ -n "$base_sha" ]; then
-            bargs+=(--base-sha "$base_sha")
-          fi
-          calx "${bargs[@]}"
+          calx tools/ci_plan.calx --resolve-calx-baseline --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$sha" --as-of "$run_created_at" --github-output "$baseline_file"
           calx_changed=$(grep -E '^changed=' "$baseline_file" | head -1 | cut -d= -f2- | tr -d '\r')
           baseline_run=$(grep -E '^baseline_run=' "$baseline_file" | head -1 | cut -d= -f2- | tr -d '\r')
+          skip_refresh="false"
+          skip_reason=""
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$REFRESH_BASELINE" = "true" ] && [ -z "$CALX_REF" ]; then
+            verify_file="$RUNNER_TEMP/calx-verify-refresh.env"
+            rm -f "$verify_file"
+            vargs=(tools/ci_plan.calx --verify-refresh-target --repo "$GITHUB_REPOSITORY" --branch "$REF_BRANCH" --sha "$sha" --head "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --as-of "$run_created_at" --releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file .github/calx-min-commit --github-output "$verify_file")
+            if [ -n "$TARGET_CALX_SHA" ]; then
+              vargs+=(--expected-calx-sha "$TARGET_CALX_SHA")
+            fi
+            if [ -n "$TARGET_MAIN_SHA" ]; then
+              vargs+=(--expected-main-sha "$TARGET_MAIN_SHA")
+            fi
+            if [ "$FORCE_REFRESH" = "true" ]; then
+              vargs+=(--force)
+            fi
+            calx "${vargs[@]}"
+            should_run=$(grep -E '^should_run=' "$verify_file" | head -1 | cut -d= -f2- | tr -d '\r')
+            if [ "$should_run" != "true" ]; then
+              skip_refresh="true"
+              skip_reason=$(grep -E '^reason=' "$verify_file" | head -1 | cut -d= -f2- | tr -d '\r')
+            fi
+          fi
           echo "calx-commit=$sha"
+          if [ -n "$release" ]; then
+            echo "calx-release=$release"
+          fi
+          if [ -n "$CALX_REF" ]; then
+            echo "calx-dispatch-override=true"
+          else
+            echo "calx-dispatch-override=false"
+          fi
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$REFRESH_BASELINE" = "true" ] && [ -z "$CALX_REF" ]; then
+            echo "calx-baseline-refresh=true"
+          else
+            echo "calx-baseline-refresh=false"
+          fi
           echo "calx-build-windows-$sha"
           echo "Calx HEAD: $sha (release: ${release:-none, will build from source}; baseline run: ${baseline_run:-none}; changed since last Rig-gate-green $REF_BRANCH: $calx_changed)"
           {
@@ -845,6 +931,8 @@ jobs:
             echo "release=$release"
             echo "version=$version"
             echo "changed=$calx_changed"
+            echo "skip_refresh=$skip_refresh"
+            echo "skip_reason=$skip_reason"
           } >> "$GITHUB_OUTPUT"
 
       - name: Compute smart CI plan
@@ -857,12 +945,16 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_FULL_LABEL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           PUSH_BEFORE: ${{ github.event.before }}
-          FORCE_FULL: ${{ inputs.full || inputs.refresh_baseline || false }}
+          FORCE_FULL: ${{ inputs.full || (inputs.refresh_baseline && inputs.calx_ref == '') || false }}
           CALX_CHANGED: ${{ steps.calx.outputs.changed }}
+          SKIP_REFRESH: ${{ steps.calx.outputs.skip_refresh }}
+          SKIP_REASON: ${{ steps.calx.outputs.skip_reason }}
         run: |
           set -euo pipefail
           args=(tools/ci_plan.calx --github-output "$GITHUB_OUTPUT")
-          if [ "$FORCE_FULL" = "true" ] || [ "$PR_FULL_LABEL" = "true" ]; then
+          if [ "$SKIP_REFRESH" = "true" ]; then
+            args+=(--skip-reason "${SKIP_REASON:-stale or duplicate baseline refresh}")
+          elif [ "$FORCE_FULL" = "true" ] || [ "$PR_FULL_LABEL" = "true" ]; then
             args+=(--full)
           elif [ "$EVENT" = "pull_request" ]; then
             if git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
@@ -1187,7 +1279,7 @@ jobs:
           key: calx-objects-windows-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
 
       - name: Prune superseded object caches
-        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline)) && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && github.run_attempt == '1'
         continue-on-error: true
         shell: bash
         env:
@@ -1967,19 +2059,26 @@ jobs:
           fi
 
       - uses: actions/checkout@v4
-        if: always() && !cancelled() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline)) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
+        if: always() && !cancelled() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
         with:
           path: calcite
 
-      - name: Report main release status
-        if: always() && !cancelled() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline)) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
+      - uses: actions/cache@v4
+        id: ci-red-main-cache
+        if: always() && !cancelled() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
+        continue-on-error: true
+        with:
+          path: calcite/build/ci-red-main
+          key: ci-red-main-bin-v2-linux-${{ hashFiles('calcite/calx.toml', 'calcite/tools/ci_red_main.calx', 'calcite/tools/repo.calx', 'calcite/.github/workflows/rig.yml') }}
+
+      - name: Build ci-red-main binary
+        if: always() && !cancelled() && steps.ci-red-main-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
         continue-on-error: true
         working-directory: calcite
         env:
           GH_TOKEN: ${{ github.token }}
-          OUTCOME: ${{ steps.verify.outcome == 'success' && 'success' || 'failure' }}
-          CALX_SHA: ${{ needs.release-build-linux.outputs.calx_sha || needs.release-build-windows.outputs.calx_sha || '' }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CALX_CACHE: ${{ runner.temp }}/ci-red-main-cache
+          CALX_LTO: "0"
         run: |
           set -euo pipefail
           llvm=""
@@ -1988,16 +2087,55 @@ jobs:
           done
           if [ -n "$llvm" ]; then export PATH="$llvm:$PATH"; fi
           gh api "repos/ellipog/calx/releases?per_page=30" > "$RUNNER_TEMP/calx-releases.json"
-          rel=$(jq -r '[ .[] | select((.tag_name | startswith("v")) and (.draft | not)) | (.tag_name | ltrimstr("v")) as $v | (.assets | map(.name)) as $n | select(($n | index("calx-" + $v + "-linux-x64.tar.gz")) != null and ($n | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null) | .tag_name ][0] // ""' "$RUNNER_TEMP/calx-releases.json")
-          ver=${rel#v}
-          dir="$RUNNER_TEMP/calx-report"
-          mkdir -p "$dir"
-          archive="calx-$ver-linux-x64.tar.gz"
-          gh release download "$rel" -R ellipog/calx -D "$dir" -p "$archive" -p "$archive.sha256"
-          (cd "$dir" && sha256sum -c "$archive.sha256" && tar -xzf "$archive")
-          export PATH="$dir/calx/bin:$PATH"
-          args=(tools/ci_red_main.calx --family release --outcome "$OUTCOME" --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL")
+          mapfile -t report_releases < <(jq -r '
+            [ .[]
+              | select((.tag_name | startswith("v")) and (.draft | not))
+              | (.tag_name | ltrimstr("v")) as $v
+              | (.assets | map(select((.state // "uploaded") == "uploaded") | .name)) as $n
+              | select(($n | index("calx-" + $v + "-linux-x64.tar.gz")) != null and ($n | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null)
+              | .tag_name
+            ][:3][]
+          ' "$RUNNER_TEMP/calx-releases.json")
+          mkdir -p build
+          built="false"
+          for rel in "${report_releases[@]}"; do
+            ver=${rel#v}
+            dir="$RUNNER_TEMP/calx-report-$ver"
+            rm -rf -- "$dir"
+            mkdir -p "$dir"
+            archive="calx-$ver-linux-x64.tar.gz"
+            if gh release download "$rel" -R ellipog/calx -D "$dir" -p "$archive" -p "$archive.sha256" \
+              && (cd "$dir" && sha256sum -c "$archive.sha256" && tar -xzf "$archive") \
+              && PATH="$dir/calx/bin:$PATH" calx build --release tools/ci_red_main.calx -o "$dir/ci-red-main" \
+              && cp "$dir/ci-red-main" build/ci-red-main; then
+              built="true"
+              break
+            fi
+            echo "::warning::Calx release $rel failed to build tools/ci_red_main.calx; trying previous release."
+          done
+          if [ "$built" != "true" ]; then
+            echo "::error::Failed to build tools/ci_red_main.calx with any of the 3 newest Linux Calx releases."
+            exit 1
+          fi
+
+      - name: Report main release status
+        if: always() && !cancelled() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && (needs.release-build-linux.outputs.run_ci == 'true' || needs.release-build-windows.outputs.run_ci == 'true' || needs.release-build-linux.result != 'success' || needs.release-build-windows.result != 'success')
+        continue-on-error: true
+        working-directory: calcite
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.verify.outcome == 'success' && 'success' || 'failure' }}
+          CALX_SHA: ${{ needs.release-build-linux.outputs.calx_sha || needs.release-build-windows.outputs.calx_sha || inputs.target_calx_sha || '' }}
+          IS_BASELINE_REFRESH: ${{ github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          chmod +x build/ci-red-main
+          args=(--family release --outcome "$OUTCOME" --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL")
           if [ -n "$CALX_SHA" ]; then
             args+=(--calx-sha "$CALX_SHA")
           fi
-          CALX_CACHE="$RUNNER_TEMP/ci-red-main-cache" calx "${args[@]}"
+          if [ "$IS_BASELINE_REFRESH" = "true" ]; then
+            args+=(--baseline-refresh)
+          fi
+          ./build/ci-red-main "${args[@]}"
