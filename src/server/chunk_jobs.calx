@@ -71,7 +71,7 @@ import registry.registries.{Registries}
 import worldgen.biome_manager.{upscale_single_chunk}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
-import worldgen.pieces.{read_structures, start_ids_read}
+import worldgen.pieces.{Start, read_structures, start_ids_read}
 import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_data, started_data}
 import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
 import worldgen.terrain_tape.{PendingTerrain, biome_snapshot, encode_terrain}
@@ -4706,12 +4706,15 @@ impl Task for GenThread {
                             let now2 = unsafe { Instant.now() }.nanos_since(s.began)
                             _ = retry_due_waiting_peeks(mut s, mut out, now2)
                             let settle_due = not s.settled and now2 - s.busy_at >= SETTLE_NANOS
-                            if settle_due or not s.parked_failed.is_empty() {
+                            if settle_due {
                                 settle(mut s, mut out, now2)
-                                if settle_due {
-                                    s.settled = true
-                                    write_stages(mut s)
-                                }
+                                s.settled = true
+                                write_stages(mut s)
+                            } else if not s.parked_failed.is_empty() and can_settle(s) {
+                                _ = retry_failed_parks(mut s, mut out, false, now2)
+                            }
+                            if not s.settled or next_park_retry_wait(s, now2) != none {
+                                continue
                             }
                         }
                     }
@@ -5104,7 +5107,6 @@ impl GenOut {
                         }
                     } else {
                         _ = s.full_unwritten.remove(k)
-                        _ = s.init_saved.remove(k)
                         if not s.parked_pending.contains(k) {
                             _ = s.parking.remove(k)
                         }
@@ -8131,6 +8133,17 @@ pub fn check_look_and_peeked_honor_retry_backoff(sched: mut Scheduler, waker: Wa
     gs.parking.insert(key, true)
     gs.parked_pending.insert(key, PendingPark { gen: 1, save: ParkedSave.Starts(pos, Shared(start_structures_tag(pos, 7))) })
 
+    // Subcase 0 (R11): while gen=1 is still IN FLIGHT (not in parked_failed), a stale
+    // GenIn.Peeked (read_gen=0 != 1) must be rejected and trigger an immediate re-peek.
+    gs.record_looks = true
+    out.take_in(mut gs, GenIn.Peeked(pos.x, pos.z, Saved.Nothing, none, none, none, none, 0))
+    assert(not gs.looked.contains(key), "stale peek during in-flight park was accepted")
+    let repeek = io_rx.next() else panic("stale peek during in-flight park did not re-send Ask.Peek")
+    match repeek {
+        Ask.Peek(p) => assert(p.x == pos.x and p.z == pos.z, "in-flight stale peek re-peeked wrong chunk"),
+        _ => panic("expected Ask.Peek for in-flight stale peek"),
+    }
+
     // Initial failure schedules retry #1 after 2 s.
     out.take_in(mut gs, GenIn.Written(List<(i64, u64)>(), [(key, 1u64)], List<Entry>()))
     let due = gs.parked_pending[key].retry_at
@@ -8163,11 +8176,13 @@ pub fn check_look_and_peeked_honor_retry_backoff(sched: mut Scheduler, waker: Wa
     }
 }
 
-/// Deterministic test for S3: `maybe_finish_drain` emits `Done.Drained` when `parked_pending`
-/// empties outside `GenIn.Written` (via `GenIn.Finished`, `InitOnly(INIT_GONE)`, or a second
-/// close failure when `retried_on_close` is already set).
-pub fn check_drain_finishes_when_parked_pending_empties_outside_written(context: ChunkContext, waker: Waker) {
-    // Subcase A: `GenIn.Finished` empties `parked_pending` during drain.
+/// Deterministic test for S3, R7, and R12: `maybe_finish_drain` emits `Done.Drained` when
+/// `parked_pending` empties outside `GenIn.Written` (via `GenIn.Finished`, which also drops
+/// `parking`, `InitOnly(INIT_GONE)`, or a second close failure when `retried_on_close` is already
+/// set), and `begin_drain` emits `Ask.Flush` so a journal-gated held partial save reaches disk
+/// before `Done.Drained`.
+pub fn check_drain_finishes_when_parked_pending_empties_outside_written(region_dir: String, context: ChunkContext, waker: Waker) {
+    // Subcase A: `GenIn.Finished` empties `parked_pending` and clears `parking` during drain.
     let pos_a = ChunkPos { x: 21, z: 4 }
     let key_a = chunk_key(pos_a.x, pos_a.z)
     let io_a = Receiver<Ask>()
@@ -8184,6 +8199,7 @@ pub fn check_drain_finishes_when_parked_pending_empties_outside_written(context:
     }
     let empty_saved = SavedChunk { chunk: Shared(Chunk.of(context.min_section * 16, secs)), sources: none, sky: [], block: [], lighted: false, whole: true, fresh: true, rest: some(PackedRest.of(ChunkRest.empty(usize.wrap(context.sections)))) }
     out_a.take_in(mut gs_a, GenIn.Finished(0, pos_a.x, pos_a.z, empty_saved, 0, List<Entry>()))
+    assert(not gs_a.parking.contains(key_a), "GenIn.Finished did not clear parking")
     let drained_a = done_a.next() else panic("GenIn.Finished emptying parked_pending did not emit Done.Drained")
     match drained_a {
         Done.Drained => {},
@@ -8231,6 +8247,134 @@ pub fn check_drain_finishes_when_parked_pending_empties_outside_written(context:
         }
     }
     assert(saw_log and saw_drained_c, "retried_on_close give-up did not log and emit Done.Drained")
+
+    // Subcase D (R7): a journal-gated held partial save needs `begin_drain`'s `Ask.Flush` to
+    // reach disk and acknowledge before `Done.Drained` (no manual Flush or Ask.Close sent).
+    let pos_d = ChunkPos { x: 25, z: 4 }
+    let key_d = chunk_key(pos_d.x, pos_d.z)
+    var cache_d = SaveCache.new()
+    let bytes_d = encoded_cached(context, started_data(context.format, context.table, pos_d.x, pos_d.z, context.min_section, context.sections, start_structures_tag(pos_d, 11)), mut cache_d) else panic("encode d failed")
+    let storage_d = RecordStore.anvil(StoreId.of_folder(region_dir.copy()), RecordKind.Chunk, region_dir.copy(), false)
+    var io_asks_d = Receiver<Ask>()
+    var to_io_d = io_asks_d.sender()
+    let work_rx_d = Receiver<Work>()
+    let saves_rx_d = Receiver<Work>()
+    var done_d = Receiver<Done>()
+    var gen_rx_d = Receiver<GenIn>()
+    var io_d = IoState { storage: storage_d, report: none, work: work_rx_d.sender(), saves: saves_rx_d.sender(), done: done_d.sender(), gen: gen_rx_d.sender(), waker: waker, began: unsafe { Instant.now() } }
+    var out_d = GenOut { done: done_d.sender(), waker: waker }
+    var gs_d = GenState { sched: none, to_tasks: none, to_io: to_io_d.share(), workers: 1, began: unsafe { Instant.now() }, idle_renewed: true, settled: true }
+    io_d.writes.gate(0)
+    io_d.write_gen(pos_d, some(bytes_d), 1)
+    io_d.writes.need_at_least(key_d, 10)
+    gs_d.parking.insert(key_d, true)
+    gs_d.parked_pending.insert(key_d, PendingPark { gen: 1, save: ParkedSave.Starts(pos_d, Shared(start_structures_tag(pos_d, 11))) })
+    out_d.take_in(mut gs_d, GenIn.Close)
+    assert(done_d.next() == none, "Done.Drained fired before gated held park flushed")
+    while step_io(mut io_d, mut io_asks_d, false) {}
+    while let msg = gen_rx_d.next() {
+        out_d.take_in(mut gs_d, msg)
+    }
+    var saw_drained_d = false
+    while let d = done_d.next() {
+        match d {
+            Done.Drained => saw_drained_d = true,
+            _ => {},
+        }
+    }
+    assert(saw_drained_d, "begin_drain did not flush gated held park to emit Done.Drained")
+    to_io_d.send(Ask.Close)
+    while step_io(mut io_d, mut io_asks_d, false) {}
+    var check_store_d = RecordStore.anvil(StoreId.of_folder(region_dir.copy()), RecordKind.Chunk, region_dir.copy(), false)
+    var read_lines_d = List<Entry>()
+    let read_d = check_store_d.read_chunk(pos_d, mut read_lines_d)
+    if let e = check_store_d.close() {
+        panic("close check_store_d failed: {e}")
+    }
+    let ChunkRead.Stored(stored_d) = read_d else panic("gated held park was not written to disk by begin_drain")
+    let (_, starts_d, _, _) = peeked(context, pos_d, stored_d)
+    assert(starts_d != none, "gated held park missing structures on disk")
+}
+
+/// Deterministic test for B1: a successful level-save ack (`gen == 0`) must NOT clear
+/// `init_saved` for a chunk the server let go (`INIT_GONE`); otherwise a subsequent `park()`
+/// overwrites the server's lit save with the generator's unlit proto.
+pub fn check_init_gone_gen0_ack_preserves_init_saved_during_park(sched_a: own Scheduler, sched_b: own Scheduler, made_a: own RegionChunk, made_b: own RegionChunk, waker: Waker) {
+    let pos = ChunkPos { x: 0, z: 0 }
+    let key = chunk_key(pos.x, pos.z)
+    var sched_list = [sched_a, sched_b].to_list()
+    var made_list = [made_a, made_b].to_list()
+    for mode in 0..2 {
+        var sched = sched_list.remove(0)
+        sched.want(pos.x, pos.z)
+        let chunk_made = made_list.remove(0)
+        var fed_terrain = false
+        while not fed_terrain {
+            while let (lx, lz) = sched.next_peek() {
+                sched.peeked(lx, lz, Saved.Nothing)
+            }
+            let job = sched.next() else panic("scheduler stalled before emitting terrain job")
+            match job {
+                Job.Starts(bx, bz, _, _, _) => {
+                    var starts_block = List<List<Start>>()
+                    for _ in 0..16 {
+                        starts_block.push(List<Start>())
+                    }
+                    sched.take(Made.Starts(bx, bz, starts_block, List<Entry>(), List<(i64, List<Start>)>()))
+                },
+                Job.Biomes(bx, bz, _) => {
+                    var biomes_block = List<List<i32>>()
+                    for _ in 0..16 {
+                        biomes_block.push([0i32; 1536].to_list())
+                    }
+                    sched.take(Made.Biomes(bx, bz, biomes_block, List<Entry>()))
+                },
+                Job.Terrain(t) => {
+                    sched.take(Made.Terrain(t.x, t.z, chunk_made.copy(), List<Entry>()))
+                    if t.x == pos.x and t.z == pos.z {
+                        fed_terrain = true
+                    }
+                },
+                _ => panic("unexpected job in B1 test"),
+            }
+        }
+        var io_rx = Receiver<Ask>()
+        let done_rx = Receiver<Done>()
+        var out = GenOut { done: done_rx.sender(), waker: waker }
+        var gs = GenState { sched: none, to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() }, idle_renewed: true, settled: true }
+        if mode == 0 {
+            // Mode 0: INIT_GONE followed by a successful gen=0 level-save ack must keep init_saved
+            // set so `park()` does NOT send `Ask.Park` for `pos`.
+            out.take_in(mut gs, GenIn.InitOnly(pos, INIT_GONE))
+            assert(gs.init_saved.contains(key), "INIT_GONE did not mark init_saved")
+            out.take_in(mut gs, GenIn.Written([(key, 0u64)], List<(i64, u64)>(), List<Entry>()))
+            assert(gs.init_saved.contains(key), "successful gen=0 ack wrongly cleared init_saved")
+            _ = park(mut gs, mut out, mut sched)
+            while let ask = io_rx.next() {
+                match ask {
+                    Ask.Park(p, _, _) => assert(p.x != pos.x or p.z != pos.z, "park() overwrote server save after INIT_GONE + gen=0 ack"),
+                    Ask.ParkBiomes(p, _, _, _) => assert(p.x != pos.x or p.z != pos.z, "park() sent ParkBiomes after INIT_GONE + gen=0 ack"),
+                    Ask.ParkStarts(p, _, _) => assert(p.x != pos.x or p.z != pos.z, "park() sent ParkStarts after INIT_GONE + gen=0 ack"),
+                    _ => {},
+                }
+            }
+        } else {
+            // Mode 1 (control): without init_saved, the exact same scheduler DOES emit Ask.Park(pos).
+            _ = park(mut gs, mut out, mut sched)
+            var saw_park = false
+            while let ask = io_rx.next() {
+                match ask {
+                    Ask.Park(p, _, _) => {
+                        if p.x == pos.x and p.z == pos.z {
+                            saw_park = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            assert(saw_park, "control failed: scheduler without init_saved did not emit Ask.Park")
+        }
+    }
 }
 
 /// Deterministic test for ML: a stale failure carrying an older generation (`gen < parked_pending.gen`)
