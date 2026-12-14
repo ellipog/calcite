@@ -299,6 +299,10 @@ Recovered from an unclean stop with the rescue journal: 3 players, level.dat, 7 
 
 A chunk saved after the last batch is put back to that batch, so it matches the players. When the [supervisor](#starting-again-after-a-crash) starts the server again, the line names the crash report.
 
+Where a plugin keeps the world's chunks or entities in a storage of its own, the journal is written back through that storage in steps a later start can finish. Before the first change, the server writes `rescue/<level-name>/recovering-<id>/attempt.bin`, which names the level and each journal being applied with its size and SHA-256, and what each change replaces is copied first to `replaced/` beside it. If the storage can't be opened, or a write, a flush or a read-back fails, nothing is put back: the journal and the copies stay, the log says the journal couldn't be applied in full and why, and the server doesn't start, on purpose, so the world is never played part way between its last save and the journal's. Check that the plugin is installed and loads and that its storage can be reached, then start the server again: the next start applies the journal again. Once everything reads back, `recovering-<id>/` becomes `applied-<time>/`. A rescue folder that's there but can't be listed stops the start too, with or without such a plugin, so a journal is never taken for gone.
+
+If a start before this one had begun changing the world and the journal can't be applied now, because one of its journals is gone or changed, the world's `level.dat` isn't one the journal saw, or the server's data version changed, nothing is moved or set aside either, and the log says what's wrong. To start the server, put back the journals that start was applying, unchanged, or restore the world's folder, the plugin's storage and `rescue/<level-name>/` together from one backup. Leave `recovering-<id>/` where it is: it's how the next start knows the world is part way to the journal's.
+
 | Setting (calcite.properties) | Default | What it does |
 | --- | --- | --- |
 | `rescue-journal` | `true` | `false` turns the journal off, and a crash loses what vanilla's does |
