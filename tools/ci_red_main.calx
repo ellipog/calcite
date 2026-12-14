@@ -542,15 +542,13 @@ fn issue_recovered_by_calx_refresh(
     if not is_valid_sha(issue.meta.first_bad_calx_sha.copy()) or not is_valid_sha(issue.meta.latest_bad_calx_sha.copy()) {
         return false
     }
-    if not issue.meta.latest_bad_run_id.is_empty() {
-        if not is_digits(run_id.copy()) or not is_digits(issue.meta.latest_bad_run_id.copy()) {
-            return false
-        }
-        let cur_id = i64.parse(run_id.copy()) ?? 0i64
-        let bad_id = i64.parse(issue.meta.latest_bad_run_id.copy()) ?? 0i64
-        if cur_id <= bad_id {
-            return false
-        }
+    if not is_digits(run_id.copy()) or not is_digits(issue.meta.latest_bad_run_id.copy()) {
+        return false
+    }
+    let cur_id = i64.parse(run_id.copy()) ?? 0i64
+    let bad_id = i64.parse(issue.meta.latest_bad_run_id.copy()) ?? 0i64
+    if cur_id <= bad_id {
+        return false
     }
     let tracked = [issue.meta.first_bad_calx_sha.copy(), issue.meta.latest_bad_calx_sha.copy()]
     for bad_c in tracked {
@@ -714,8 +712,14 @@ fn build_open_body(family: String, repo: String, info: CommitInfo, run_url: Stri
 fn build_updated_body(prev: Meta, family: String, repo: String, latest: CommitInfo, run_url: String, jobs: List<FailedJob>, advance_latest: bool, calx_sha: String = "", run_id: String = "") -> String {
     let next_latest_sha = if advance_latest { latest.sha.copy() } else { prev.latest_bad_sha.copy() }
     let next_latest_run = max_run_id(prev.latest_bad_run_id.copy(), run_id.copy())
-    let next_latest_calx = if is_valid_sha(calx_sha.copy()) and (next_latest_run == run_id or prev.latest_bad_calx_sha.is_empty()) {
-        calx_sha.copy()
+    let run_advanced = is_digits(run_id.copy()) and (not is_digits(prev.latest_bad_run_id.copy()) or (i64.parse(run_id.copy()) ?? 0i64) > (i64.parse(prev.latest_bad_run_id.copy()) ?? 0i64))
+    let same_run = is_digits(run_id.copy()) and run_id == prev.latest_bad_run_id
+    let next_latest_calx = if run_advanced {
+        if is_valid_sha(calx_sha.copy()) { calx_sha.copy() } else { String() }
+    } else if same_run {
+        if is_valid_sha(calx_sha.copy()) { calx_sha.copy() } else { prev.latest_bad_calx_sha.copy() }
+    } else if not is_digits(run_id.copy()) and not is_digits(prev.latest_bad_run_id.copy()) {
+        if is_valid_sha(calx_sha.copy()) { calx_sha.copy() } else if advance_latest { String() } else { prev.latest_bad_calx_sha.copy() }
     } else {
         prev.latest_bad_calx_sha.copy()
     }
@@ -1004,6 +1008,8 @@ pub fn main() {
                 max_bad_run = max_run_id(max_bad_run, dup.meta.latest_bad_run_id.copy())
                 if max_bad_run != prev_max {
                     max_bad_calx = dup.meta.latest_bad_calx_sha.copy()
+                } else if not max_bad_run.is_empty() and max_bad_run == dup.meta.latest_bad_run_id and dup.meta.latest_bad_calx_sha.is_empty() {
+                    max_bad_calx = String()
                 }
             }
             let reconciled_meta = Meta {
@@ -1452,6 +1458,42 @@ fn same_commit_calx_baseline_recovery_and_guards() {
     }
     var main_cmp_behind = LinkedMap<String, String>()
     main_cmp_behind.insert(main_newer, String("behind"))
+    // 8. Newer failure with unknown compiler SHA clears latest_bad_calx_sha while advancing latest_bad_run_id,
+    // refusing same-commit recovery until a verified Calx identity is recorded or a newer main commit passes.
+    let unknown_body = build_updated_body(issue_a.meta.copy(), String("release"), String("ellipog/calcite"), info.copy(), String("https://example/run/180"), [], false, String(), String("180"))
+    let unknown_meta = parse_meta_header(unknown_body)!
+    assert(unknown_meta.first_bad_calx_sha == calx_a and unknown_meta.latest_bad_calx_sha.is_empty() and unknown_meta.latest_bad_run_id == "180", "advancing to unknown compiler clears latest_bad_calx_sha")
+    let unknown_issue = OpenIssue {
+        number: 313,
+        title: String("[ci-red-main] Release failed on main"),
+        body: String(),
+        meta: unknown_meta,
+    }
+    assert(
+        match decide_action_with_calx(String("success"), [unknown_issue], main_m.copy(), LinkedMap<String, String>(), calx_b.copy(), calx_ahead.copy(), true, String("200")) {
+            Action.Noop(_) => true,
+            _ => false,
+        },
+        "unknown latest compiler refuses same-commit close even when green run_id is newer",
+    )
+
+    // 9. Issue missing latest_bad_run_id refuses same-commit recovery (both compiler identity and run ordering required).
+    var missing_run_id_meta = issue_a.meta.copy()
+    missing_run_id_meta.latest_bad_run_id = String()
+    let missing_run_id_issue = OpenIssue {
+        number: 314,
+        title: String("[ci-red-main] Release failed on main"),
+        body: String(),
+        meta: missing_run_id_meta,
+    }
+    assert(
+        match decide_action_with_calx(String("success"), [missing_run_id_issue], main_m.copy(), LinkedMap<String, String>(), calx_b.copy(), calx_ahead.copy(), true, String("200")) {
+            Action.Noop(_) => true,
+            _ => false,
+        },
+        "missing latest_bad_run_id refuses same-commit close",
+    )
+
     assert(
         match decide_action_with_calx(String("success"), [issue_a, newer_issue], main_m, main_cmp_behind, calx_b, calx_ahead, true, String("200")) {
             Action.Noop(_) => true,
