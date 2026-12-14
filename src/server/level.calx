@@ -230,6 +230,11 @@ const MOST_TICKS: usize = 65536
 // (CAL-145).
 const EAGER_SAVES: usize = 20
 const EAGER_COOLDOWN_MS: i64 = 10000
+// Background trickle-save for lit, settled generated chunks during live play so long flights and
+// idle walkers don't accumulate thousands of unsaved chunks for shutdown (CAL-1791).
+pub const SETTLED_SAVES: usize = 20
+pub const SETTLED_SAVE_DELAY_MS: i64 = 3000
+pub const SETTLED_LIGHT_CAP: usize = 64
 // `LevelEvent.END_GATEWAY_SPAWN`, which a dragon fight's new gateway makes heard (D627).
 const GATEWAY_SPAWNED: i32 = 3000
 
@@ -1897,6 +1902,11 @@ pub struct Level {
     // Those marked since the last eager save, which join `eager_order` as the next starts
     // (CAL-1292).
     eager_soon: List<i64> = List<i64>()
+    // Generated/lit chunks queued for background settled saving once they stay loaded past
+    // `SETTLED_SAVE_DELAY_MS` during live play (CAL-1791).
+    settled: OpenHashSet<i64> = OpenHashSet<i64>()
+    settled_order: Deque<(i64, i64)> = Deque<(i64, i64)>()
+    settled_soon: List<i64> = List<i64>()
     // With the rescue journal, the chunks changed in play since its last batch, in the order they
     // changed first (CAL-1040).
     journaling: bool = false
@@ -13021,6 +13031,7 @@ impl Level {
             let whole = self.snapshot(k) else continue
             self.unsaved.remove(k)
             self.eager.remove(k)
+            self.settled.remove(k)
             _ = self.next_save.remove(k)
             self.preflushed.insert(k)
             self.save_lit(k, whole, false)
@@ -13061,6 +13072,7 @@ impl Level {
                 let whole = self.snapshot(k) else continue
                 self.unsaved.remove(k)
                 self.eager.remove(k)
+                self.settled.remove(k)
                 _ = self.next_save.remove(k)
                 self.save_lit(k, whole, false)
             }
@@ -13091,6 +13103,7 @@ impl Level {
                 let whole = snapped else continue
                 self.unsaved.remove(k)
                 self.eager.remove(k)
+                self.settled.remove(k)
                 _ = self.next_save.remove(k)
                 self.save_lit(k, whole, false)
             }
@@ -15630,6 +15643,7 @@ impl Level {
         }
         self.unsaved.remove(k)
         self.eager.remove(k)
+        self.settled.remove(k)
         _ = self.next_save.remove(k)
         match gone {
             Body.Saved(s) => {
@@ -16088,11 +16102,82 @@ impl Level {
     // listener only once it's made full, `setUnsavedListener`, so the chunks are saved in the
     // order they came to be full, not that they were lit (CAL-560). Otherwise it's saved as it
     // unloads and as the server stops (D258).
+    fn queue_settled(mut self, k: i64) {
+        if not self.eager_all and not self.settled.contains(k) and (not self.lighting or self.lit.contains(k)) {
+            self.settled.insert(k)
+            self.settled_soon.push(k)
+        }
+    }
+
     fn marked_unsaved(mut self, k: i64) {
         self.unsaved.insert(k)
         self.preflushed.remove(k)
         if self.eager_all and (self.full_told.contains(k) or self.full_hidden.contains(k)) {
             self.save_soon(k)
+        } else {
+            self.queue_settled(k)
+        }
+    }
+
+    // Whether the level's chunk jobs currently report save-encoding pressure (CAL-1791).
+    fn jobs_save_pressured(self) -> bool {
+        let jobs = self.jobs else return false
+        return jobs.save_pressured()
+    }
+
+    /// Background-saves generated/lit chunks that have stayed loaded for `SETTLED_SAVE_DELAY_MS`
+    /// while light and chunk savers have headroom, so long sessions and fast flights do not carry
+    /// thousands of unsaved loaded chunks into shutdown (CAL-1791). Skipped in vanilla-tick-save
+    /// mode (`eager_all`), and callers skip it while recording or replaying lockstep sessions.
+    pub fn save_settled(mut self, now: i64) {
+        if not self.settled_soon.is_empty() {
+            let ready_at = now + SETTLED_SAVE_DELAY_MS
+            for k in self.settled_soon {
+                if self.settled.contains(k) {
+                    self.settled_order.push_last((k, ready_at))
+                }
+            }
+            self.settled_soon.clear()
+        }
+        if not self.opened or self.eager_all or self.settled_order.is_empty() {
+            return
+        }
+        if self.saving.len() >= SETTLED_LIGHT_CAP or self.jobs_save_pressured() {
+            return
+        }
+        var saved: usize = 0
+        while saved < SETTLED_SAVES {
+            let front = self.settled_order.first() else break
+            if front.1 > now {
+                break
+            }
+            let (k, _) = self.settled_order.pop_first() else break
+            if not self.settled.contains(k) {
+                continue
+            }
+            self.settled.remove(k)
+            if not self.unsaved.contains(k) or self.eager.contains(k) or not self.saves_whole(k) {
+                continue
+            }
+            if self.lighting and not self.lit.contains(k) {
+                continue
+            }
+            if self.spawn_due.contains(k) {
+                self.settled.insert(k)
+                self.settled_order.push_last((k, now + SETTLED_SAVE_DELAY_MS))
+                continue
+            }
+            if not self.waiting_places(k).is_empty() {
+                continue
+            }
+            self.flush_pois(k)
+            let snapped = self.snapshot(k)
+            _ = self.columns.save_orders.remove(k)
+            let whole = snapped else continue
+            self.unsaved.remove(k)
+            self.save_lit(k, whole, false)
+            self.drop_packed_at(k)
+            saved += 1
         }
     }
 
@@ -16161,6 +16246,7 @@ impl Level {
             _ = self.columns.save_orders.remove(k)
             let whole = snapped else continue
             self.unsaved.remove(k)
+            self.settled.remove(k)
             self.next_save.insert(k, now + EAGER_COOLDOWN_MS)
             self.save_lit(k, whole, false)
             self.drop_packed_at(k)
@@ -17108,6 +17194,9 @@ impl Level {
                 self.marked_unsaved(k)
             }
             self.lit.insert(k)
+            if self.unsaved.contains(k) {
+                self.queue_settled(k)
+            }
             self.sync_loaded(k)
             self.spawn_maybe(k)
             self.came_loaded(k)
