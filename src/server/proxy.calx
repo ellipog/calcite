@@ -62,8 +62,21 @@ pub const MOST_RECORD: usize = 8388608
 pub const DATA_SPLIT: usize = 262144
 
 /// The largest backing buffer a drained `Records` or proxy read scratch keeps for reuse;
-/// larger burst buffers are released once drained so idle connections don't pin peak capacity.
+/// larger burst buffers are released once they stay small/idle past the hysteresis window so
+/// sustained chunk streaming never frees and regrows on every drain while idle connections don't
+/// pin peak capacity.
 pub const RECORDS_KEEP_CAP: usize = 16384
+
+/// How many consecutive small (`<= RECORDS_KEEP_CAP`) drains an oversized `Records` or read
+/// scratch buffer sees before releasing its backing allocation.
+pub const RECORDS_SHRINK_DRAINS: u32 = 32
+
+/// How long without a large (`> RECORDS_KEEP_CAP`) drain before an oversized `Records` or read
+/// scratch buffer is released on drain or idle tick, in ms.
+pub const RECORDS_SHRINK_MS: u64 = 2000
+
+/// How often `Proxy.tick()` checks idle oversized buffers for time-based shrink, in ms.
+const SHRINK_CHECK_MS: u64 = 500
 
 /// What a resume's blob starts with, and its format.
 pub const RESUME_MAGIC: str = "calcite-resume"
@@ -106,6 +119,11 @@ pub fn phase_of(b: u8) -> State {
 pub struct Records {
     data: List<u8> = List<u8>()
     at: usize = 0
+    // Consecutive drains whose peak buffered bytes stayed within `RECORDS_KEEP_CAP` while
+    // `data.capacity() > RECORDS_KEEP_CAP`.
+    quiet_drains: u32 = 0
+    // When `data` last drained a buffer larger than `RECORDS_KEEP_CAP`.
+    last_large: Instant? = none
 }
 
 impl Records {
@@ -138,6 +156,28 @@ impl Records {
     pub fn clear(mut self) {
         self.data = List<u8>()
         self.at = 0
+        self.quiet_drains = 0
+        self.last_large = none
+    }
+
+    /// Releases an empty oversized backing buffer once `RECORDS_SHRINK_MS` has passed since its
+    /// last large drain, returning whether the buffer was released.
+    pub fn shrink_if_idle(mut self, now: Instant) -> bool {
+        if self.at != self.data.len() or self.data.capacity() <= RECORDS_KEEP_CAP {
+            return false
+        }
+        let stale = match self.last_large {
+            some(at) => now.nanos_since(at) / 1000000 >= RECORDS_SHRINK_MS,
+            none => true,
+        }
+        if not stale {
+            return false
+        }
+        self.data = List<u8>()
+        self.at = 0
+        self.quiet_drains = 0
+        self.last_large = none
+        return true
     }
 
     /// The next whole record, its kind and its body, or none till it's all arrived. A length of 0
@@ -160,12 +200,32 @@ impl Records {
         let body = self.data[self.at + 5..self.at + 4 + n]
         self.at += 4 + n
         if self.at == self.data.len() {
+            let used = self.data.len()
+            self.at = 0
             if self.data.capacity() > RECORDS_KEEP_CAP {
-                self.data = List<u8>()
+                if used > RECORDS_KEEP_CAP {
+                    self.data.clear()
+                    self.quiet_drains = 0
+                    self.last_large = some(unsafe { Instant.now() })
+                } else {
+                    self.quiet_drains += 1
+                    let stale = match self.last_large {
+                        some(at) => ms_since(at) >= RECORDS_SHRINK_MS,
+                        none => true,
+                    }
+                    if self.quiet_drains >= RECORDS_SHRINK_DRAINS or stale {
+                        self.data = List<u8>()
+                        self.quiet_drains = 0
+                        self.last_large = none
+                    } else {
+                        self.data.clear()
+                    }
+                }
             } else {
                 self.data.clear()
+                self.quiet_drains = 0
+                self.last_large = none
             }
-            self.at = 0
         }
         return some((kind, body))
     }
@@ -653,9 +713,15 @@ pub struct Proxy {
     pub crashed_at: Instant? = none
     // The next keep-alive challenge.
     challenge: i64 = 1
-    // Shared scratch buffer for client socket reads.
+    // Shared scratch buffer for client socket reads and its shrink-hysteresis state.
     read_buf: List<u8> = List<u8>()
-    // Set when a large (> RECORDS_KEEP_CAP) proxy buffer was used since the last check.
+    read_quiet: u32 = 0
+    read_last_large: Instant? = none
+    // Whether any local server connection may currently hold an oversized `Records` buffer,
+    // and when `tick()` last scanned them for time-based shrink.
+    has_oversized_records: bool = false
+    last_shrink_check: Instant? = none
+    // Set when an oversized (> RECORDS_KEEP_CAP) proxy buffer was released since the last check.
     large_burst: bool = false
 }
 
@@ -798,13 +864,34 @@ impl Proxy {
         self.gated[slot] = some(g)
     }
 
-    // Releases the scratch read buffer if it grew past `RECORDS_KEEP_CAP`, else clears it.
+    // Keeps an oversized scratch read buffer while large reads keep arriving, releasing it once
+    // `RECORDS_SHRINK_DRAINS` small reads or `RECORDS_SHRINK_MS` quiet time has elapsed.
     fn trim_read_buf(mut self) {
+        let used = self.read_buf.len()
         if self.read_buf.capacity() > RECORDS_KEEP_CAP {
-            self.large_burst = true
-            self.read_buf = List<u8>()
+            if used > RECORDS_KEEP_CAP {
+                self.read_buf.clear()
+                self.read_quiet = 0
+                self.read_last_large = some(unsafe { Instant.now() })
+            } else {
+                self.read_quiet += 1
+                let stale = match self.read_last_large {
+                    some(at) => ms_since(at) >= RECORDS_SHRINK_MS,
+                    none => true,
+                }
+                if self.read_quiet >= RECORDS_SHRINK_DRAINS or stale {
+                    self.large_burst = true
+                    self.read_buf = List<u8>()
+                    self.read_quiet = 0
+                    self.read_last_large = none
+                } else {
+                    self.read_buf.clear()
+                }
+            }
         } else {
             self.read_buf.clear()
+            self.read_quiet = 0
+            self.read_last_large = none
         }
     }
 
@@ -898,9 +985,7 @@ impl Proxy {
         let (conn, id, kept) = self.locals[slot].take() else return
         var records = kept
         _ = records.read_from(self.net, conn)
-        if records.capacity() > RECORDS_KEEP_CAP {
-            self.large_burst = true
-        }
+        let had_oversized = records.capacity() > RECORDS_KEEP_CAP
         var bound = id
         loop {
             let (kind, body) = match records.next() {
@@ -929,6 +1014,11 @@ impl Proxy {
                 },
                 some(cid) => self.apply(cid, kind, body),
             }
+        }
+        if records.capacity() > RECORDS_KEEP_CAP {
+            self.has_oversized_records = true
+        } else if had_oversized {
+            self.large_burst = true
         }
         self.locals[slot] = some((conn, bound, records))
     }
@@ -1359,6 +1449,45 @@ impl Proxy {
                 self.crashed_at = none
             }
         }
+        // Periodically release idle oversized buffers whose quiet window has elapsed even if no
+        // further small packets arrive to trigger drain-based shrink.
+        if self.has_oversized_records or self.read_buf.capacity() > RECORDS_KEEP_CAP {
+            let now = unsafe { Instant.now() }
+            let due = match self.last_shrink_check {
+                some(at) => now.nanos_since(at) / 1000000 >= SHRINK_CHECK_MS,
+                none => true,
+            }
+            if due {
+                self.last_shrink_check = some(now)
+                if self.has_oversized_records {
+                    var any_left = false
+                    for slot in 0..self.locals.len() {
+                        let (conn, bound, kept) = self.locals[slot].take() else continue
+                        var records = kept
+                        if records.shrink_if_idle(now) {
+                            self.large_burst = true
+                        }
+                        if records.capacity() > RECORDS_KEEP_CAP {
+                            any_left = true
+                        }
+                        self.locals[slot] = some((conn, bound, records))
+                    }
+                    self.has_oversized_records = any_left
+                }
+                if self.read_buf.capacity() > RECORDS_KEEP_CAP {
+                    let stale = match self.read_last_large {
+                        some(at) => now.nanos_since(at) / 1000000 >= RECORDS_SHRINK_MS,
+                        none => true,
+                    }
+                    if stale {
+                        self.read_buf = List<u8>()
+                        self.read_quiet = 0
+                        self.read_last_large = none
+                        self.large_burst = true
+                    }
+                }
+            }
+        }
     }
 
     // Offers a held client to the server that's up, with where its streams are.
@@ -1425,6 +1554,10 @@ impl Proxy {
         self.gated = List<Gated?>()
         self.locals = List<(Conn, u32?, Records)?>()
         self.read_buf = List<u8>()
+        self.read_quiet = 0
+        self.read_last_large = none
+        self.has_oversized_records = false
+        self.last_shrink_check = none
         self.large_burst = false
         self.held_count = 0
         self.crashed_at = none

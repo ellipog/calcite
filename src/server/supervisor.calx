@@ -62,6 +62,7 @@ import std.process.{Child, Command, Status, exit, processors, reap}
 import std.signal.{Signal, handle, take}
 import std.text.utf8.{decode_lossy}
 import std.thread
+import std.thread.{Task}
 import std.time.{Instant, Timestamp}
 
 /// The thread name the supervisor's lines are logged under.
@@ -91,6 +92,31 @@ const ALLOC_IDLE_MS: u64 = 2000
 const ALLOC_CLOSE_MS: u64 = 500
 
 extern "C" fn cx_alloc_idle()
+
+// Runs `cx_alloc_idle()` off the supervisor's packet-forwarding loop while connections remain
+// open so OS `munmap`/TLB-shootdown latency (measured up to 6-8 ms at 100 connections) cannot
+// stall client forwarding. Coalesces back-to-back trim requests; `false` stops the worker.
+struct TrimWorker {
+    rx: Receiver<bool>
+}
+
+impl Task for TrimWorker {
+    fn run(own self) {
+        var rx = self.rx
+        while let req = rx.wait() {
+            var keep = req
+            while let more = rx.next() {
+                if not more {
+                    keep = false
+                }
+            }
+            if not keep {
+                break
+            }
+            unsafe { cx_alloc_idle() }
+        }
+    }
+}
 
 /// Whether this start is the supervisor's: `crash-guard` on in calcite.properties, which a
 /// server that has none has on, on Linux or macOS, and not a server a supervisor or a hot
@@ -422,6 +448,8 @@ impl Supervisor {
         var last_burst: Instant? = none
         var last_close: Instant? = none
         var last_trim: Instant? = none
+        var trim_tx: Sender<bool>? = none
+        var trim_thread: Thread? = none
         loop {
             self.net.poll(250, mut events)
             var ended = false
@@ -457,7 +485,7 @@ impl Supervisor {
                 }
             }
             self.gate_tick()
-            let (has_conns, burst) = self.gate_alloc_state()
+            let burst = self.gate_take_large_burst()
             if gate_active or gate_closed or burst {
                 let now = unsafe { Instant.now() }
                 alloc_dirty = true
@@ -471,7 +499,7 @@ impl Supervisor {
                     last_close = some(now)
                 }
             }
-            if gate_closed and not has_conns {
+            if gate_closed and not self.gate_has_connections() {
                 unsafe { cx_alloc_idle() }
                 alloc_dirty = false
                 last_burst = none
@@ -495,7 +523,16 @@ impl Supervisor {
                     none => true,
                 }
                 if trim_ready and burst_quiet and (last_burst != none or close_settled or gate_idle) {
-                    unsafe { cx_alloc_idle() }
+                    if trim_tx == none {
+                        let inbox = Receiver<bool>()
+                        trim_tx = some(inbox.sender())
+                        trim_thread = some(unsafe { Thread.spawn(TrimWorker { rx: inbox }) })
+                    }
+                    if let tx = trim_tx.take() {
+                        var s = tx
+                        s.send(true)
+                        trim_tx = some(s)
+                    }
                     alloc_dirty = false
                     last_burst = none
                     last_close = none
@@ -551,6 +588,13 @@ impl Supervisor {
         if not self.partial.is_empty() {
             eprintln(decode_lossy(self.partial, 0, self.partial.len()))
             self.partial.clear()
+        }
+        if let tx = trim_tx.take() {
+            var s = tx
+            s.send(false)
+        }
+        if let worker = trim_thread.take() {
+            worker.join()
         }
         unsafe { cx_alloc_idle() }
     }
@@ -898,13 +942,20 @@ impl Supervisor {
         return handled
     }
 
-    // Whether the gate holds any open connections and whether it saw a large buffer burst.
-    fn gate_alloc_state(mut self) -> (bool, bool) {
-        var g = self.proxy.take() else return (false, false)
-        let has = g.has_connections()
+    // Whether the gate released an oversized (> RECORDS_KEEP_CAP) buffer since the last check.
+    fn gate_take_large_burst(mut self) -> bool {
+        var g = self.proxy.take() else return false
         let burst = g.take_large_burst()
         self.proxy = some(g)
-        return (has, burst)
+        return burst
+    }
+
+    // Whether the gate still holds any open client or server connection (only called on close).
+    fn gate_has_connections(mut self) -> bool {
+        let g = self.proxy.take() else return false
+        let has = g.has_connections()
+        self.proxy = some(g)
+        return has
     }
 
     // What the gate tells clients, as calcite.properties says now (CAL-1042).

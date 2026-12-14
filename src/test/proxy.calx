@@ -19,7 +19,7 @@ import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, Serv
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
 import chat.component.{Component}
-import server.proxy.{CIPHER, DATA, DATA_SPLIT, Enveloped, Inbound, MOST_RECORD, Offer, Outbound, PHASE, PROFILE, Proxy, RECORDS_KEEP_CAP, Records, Resume, THRESHOLD, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, threshold_body}
+import server.proxy.{CIPHER, DATA, DATA_SPLIT, Enveloped, Inbound, MOST_RECORD, Offer, Outbound, PHASE, PROFILE, Proxy, RECORDS_KEEP_CAP, RECORDS_SHRINK_DRAINS, Records, Resume, THRESHOLD, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, threshold_body}
 import std.bytes.{put_u32_be}
 import std.crypto.{random_bytes}
 import std.net.{Conn, Event, Net}
@@ -104,8 +104,10 @@ fn patterned_bytes(len: usize, seed: u8) -> List<u8> {
     return out
 }
 
-// Records release oversized backing buffers when drained or cleared while keeping small buffers
-// for reuse, and preserve partial-record framing across chunked reads and MOST_RECORD bounds.
+// Records keep oversized buffers across sustained large bursts (hysteresis), release them once
+// `RECORDS_SHRINK_DRAINS` consecutive small drains occur or on `clear()`, keep small buffers
+// (`<= RECORDS_KEEP_CAP`) for reuse, and preserve partial-record framing across chunked reads
+// and MOST_RECORD bounds.
 fn records_shrink() {
     // 1. Small record stays within RECORDS_KEEP_CAP and keeps its buffer on drain.
     var small = Records.new()
@@ -117,7 +119,9 @@ fn records_shrink() {
         panic("small record should keep a reusable buffer <= {RECORDS_KEEP_CAP}, got {small.capacity()}")
     }
 
-    // 2. Large DATA_SPLIT record pushed in pieces releases its backing buffer once drained.
+    // 2. Large DATA_SPLIT record pushed in pieces keeps its capacity on drain (no thrash during
+    //    sustained chunk streaming), reuses it across 10 successive fragmented batches without
+    //    shrinking, then releases after RECORDS_SHRINK_DRAINS consecutive small drains.
     var large = Records.new()
     let big_body = patterned_bytes(DATA_SPLIT, 19)
     let big_wire = record(DATA, big_body)
@@ -132,10 +136,40 @@ fn records_shrink() {
     }
     large.push(big_wire[c2..])
     let (bk, bb) = large.next()!!
-    check("{bk} {bb.len()} {bb == big_body} {large.waiting()} {large.capacity()}", "{DATA} {DATA_SPLIT} true 0 0", "large record drained and released")
+    let retained_cap = large.capacity()
+    check("{bk} {bb.len()} {bb == big_body} {large.waiting()} {retained_cap > RECORDS_KEEP_CAP}", "{DATA} {DATA_SPLIT} true 0 true", "large record drained and retained by hysteresis")
+    // Immediate shrink_if_idle must NOT release a freshly used large buffer.
+    check("{large.shrink_if_idle(unsafe { Instant.now() })}", "false", "fresh large buffer kept by shrink_if_idle")
+    // Sustained fragmented chunk streaming: 10 successive 256 KiB batches reuse exact capacity.
+    for batch in 0..10 {
+        let piece: usize = 16384
+        var off: usize = 0
+        while off < big_wire.len() {
+            let end = if off + piece < big_wire.len() { off + piece } else { big_wire.len() }
+            large.push(big_wire[off..end])
+            off = end
+            if off < big_wire.len() {
+                check("{large.next()! == none}", "true", "fragmented batch {batch} partial")
+            }
+        }
+        let (rk, rb) = large.next()!!
+        check("{rk} {rb == big_body} {large.capacity()}", "{DATA} true {retained_cap}", "sustained batch {batch} reused exact capacity")
+    }
+    // Small drains below RECORDS_SHRINK_DRAINS keep the buffer; the RECORDS_SHRINK_DRAINS-th releases it.
+    let tiny_wire = record(PHASE, [phase_byte(State.Play)])
+    for i in 0u32..RECORDS_SHRINK_DRAINS {
+        large.push(tiny_wire.copy())
+        let (tk, tb) = large.next()!!
+        check("{tk} {tb}", "{PHASE} [{phase_byte(State.Play)}]", "quiet drain {i}")
+        if i + 1 < RECORDS_SHRINK_DRAINS {
+            check("{large.capacity()}", "{retained_cap}", "buffer retained before drain {RECORDS_SHRINK_DRAINS}")
+        } else {
+            check("{large.capacity()}", "0", "buffer released on drain {RECORDS_SHRINK_DRAINS}")
+        }
+    }
 
     // 3. Multi-record burst with partial tail: large record + half of a second large record +
-    //    rest of second record + trailing small PHASE record.
+    //    rest of second record + trailing small PHASE records.
     var multi = Records.new()
     let body_a = patterned_bytes(65536, 3)
     let body_b = patterned_bytes(40960, 11)
@@ -156,9 +190,14 @@ fn records_shrink() {
     let (kb, bb2) = multi.next()!!
     check("{kb} {bb2 == body_b} {multi.waiting()}", "{DATA} true {wire_c.len()}", "multi second record")
     let (kc, bc) = multi.next()!!
-    check("{kc} {bc} {multi.waiting()} {multi.capacity()}", "{PHASE} [{phase_byte(State.Play)}] 0 0", "multi trailing small record drains and releases")
+    check("{kc} {bc} {multi.waiting()} {multi.capacity() > RECORDS_KEEP_CAP}", "{PHASE} [{phase_byte(State.Play)}] 0 true", "multi trailing small record kept during hysteresis")
+    for _ in 0u32..RECORDS_SHRINK_DRAINS {
+        multi.push(wire_c.copy())
+        _ = multi.next()!!
+    }
+    check("{multi.waiting()} {multi.capacity()}", "0 0", "multi releases after quiet drains")
 
-    // 4. clear() releases an oversized partial buffer and allows clean reuse.
+    // 4. clear() releases an oversized partial buffer immediately and allows clean reuse.
     var cleared = Records.new()
     cleared.push(big_wire[..100000])
     if cleared.capacity() <= RECORDS_KEEP_CAP {
@@ -195,8 +234,9 @@ fn records_shrink() {
     exact.clear()
     check("{exact.waiting()} {exact.capacity()}", "0 0", "exact MOST_RECORD cleared")
 
-    // 6. Direct Net read via read_from drains a DATA_SPLIT record and releases its buffer.
-    //    Use loopback TCP rather than net.pair() so this test runs on Windows as well as Unix.
+    // 6. Direct Net read via read_from drains two DATA_SPLIT records reusing capacity, then
+    //    releases after RECORDS_SHRINK_DRAINS small drains. Uses loopback TCP so it runs on
+    //    Windows as well as Unix.
     let net = Net.new()!
     let listen_port = net.listen(String("127.0.0.1"), 0)!
     let side_b = net.connect(String("127.0.0.1"), listen_port)!
@@ -212,25 +252,57 @@ fn records_shrink() {
         }
     }
     let side_a = side_a_opt ?? panic("loopback accept timed out")
-    net.write(side_b, big_wire)
-    net.flush()
     var streamed = Records.new()
-    var got_streamed: List<u8>? = none
-    let started = unsafe { Instant.now() }
-    while got_streamed == none and unsafe { Instant.now() }.nanos_since(started) / 1000000 < 5000 {
-        net.poll(5, mut events)
-        for e in events {
-            if e == Event.Received(side_a) {
-                _ = streamed.read_from(net, side_a)
-                if let ok(some((k, b))) = streamed.next() {
-                    check("{k}", "{DATA}", "read_from record kind")
-                    got_streamed = some(b)
+    var streamed_cap: usize = 0
+    for round in 0..2 {
+        net.write(side_b, big_wire.copy())
+        net.flush()
+        var got_streamed: List<u8>? = none
+        let started = unsafe { Instant.now() }
+        while got_streamed == none and unsafe { Instant.now() }.nanos_since(started) / 1000000 < 5000 {
+            net.poll(5, mut events)
+            for e in events {
+                if e == Event.Received(side_a) {
+                    _ = streamed.read_from(net, side_a)
+                    if let ok(some((k, b))) = streamed.next() {
+                        check("{k}", "{DATA}", "read_from record kind")
+                        got_streamed = some(b)
+                    }
                 }
             }
         }
+        let received = got_streamed ?? panic("read_from did not receive record in time")
+        check("{received == big_body} {streamed.waiting()}", "true 0", "read_from round {round}")
+        if round == 0 {
+            streamed_cap = streamed.capacity()
+            if streamed_cap <= RECORDS_KEEP_CAP {
+                panic("read_from should retain oversized capacity on round 0, got {streamed_cap}")
+            }
+        } else {
+            check("{streamed.capacity()}", "{streamed_cap}", "read_from round 1 reused exact capacity")
+        }
     }
-    let received = got_streamed ?? panic("read_from did not receive record in time")
-    check("{received == big_body} {streamed.waiting()} {streamed.capacity()}", "true 0 0", "read_from drained and released")
+    for _ in 0u32..RECORDS_SHRINK_DRAINS {
+        net.write(side_b, tiny_wire.copy())
+        net.flush()
+        var got_small = false
+        let started = unsafe { Instant.now() }
+        while not got_small and unsafe { Instant.now() }.nanos_since(started) / 1000000 < 5000 {
+            net.poll(5, mut events)
+            for e in events {
+                if e == Event.Received(side_a) {
+                    _ = streamed.read_from(net, side_a)
+                    if let ok(some(_)) = streamed.next() {
+                        got_small = true
+                    }
+                }
+            }
+        }
+        if not got_small {
+            panic("read_from small record timed out")
+        }
+    }
+    check("{streamed.waiting()} {streamed.capacity()}", "0 0", "read_from released after quiet drains")
     net.close(side_a)
     net.close(side_b)
     _ = net.stop_listening(listen_port)
@@ -665,10 +737,10 @@ fn bytes_across_shrink_and_handoff() {
     server.read_bodies.clear()
     _ = run.gate.take_large_burst()
 
-    // 1. Server -> client large burst (> RECORDS_KEEP_CAP on the wire), then small packet after shrink.
+    // 1. Server -> client large burst (> RECORDS_KEEP_CAP on the wire), kept during hysteresis,
+    //    then shrunk after RECORDS_SHRINK_DRAINS small records, followed by another packet.
     let s2c_big_1 = packet_bytes(ClientboundSystemChat { content: Component.literal(incompressible_text(28000, 101)), overlay: false }, State.Play)
     let s2c_big_2 = packet_bytes(ClientboundSystemChat { content: Component.literal(incompressible_text(24000, 202)), overlay: false }, State.Play)
-    let s2c_small = packet_bytes(ClientboundSystemChat { content: Component.literal("after-shrink-1"), overlay: false }, State.Play)
     var s2c_env = Enveloped.new(true)
     let enc_big_1 = server.encoder.encode(s2c_big_1.copy())!
     let enc_big_2 = server.encoder.encode(s2c_big_2.copy())!
@@ -680,12 +752,26 @@ fn bytes_across_shrink_and_handoff() {
     other.write(conn, s2c_env.finish())
     other.flush()
     run.pump(250)
-    server.data(other, s2c_small.copy())
-    other.flush()
-    run.pump(150)
-    check("{run.gate.take_large_burst()}", "true", "s2c burst triggered large_burst flag")
-    check("{run.got_bodies.len()}", "3", "s2c packet count across shrink")
-    check("{run.got_bodies[0] == s2c_big_1} {run.got_bodies[1] == s2c_big_2} {run.got_bodies[2] == s2c_small}", "true true true", "s2c bytes-in == bytes-out across shrink")
+    // Hysteresis keeps the oversized buffer immediately after a large burst (no thrash).
+    check("{run.gate.take_large_burst()}", "false", "s2c buffer retained immediately after large burst")
+    var s2c_want: List<List<u8>> = [s2c_big_1, s2c_big_2]
+    for i in 0u32..RECORDS_SHRINK_DRAINS + 1 {
+        let small_pkt = packet_bytes(ClientboundSystemChat { content: Component.literal("after-shrink-{i}"), overlay: false }, State.Play)
+        s2c_want.push(small_pkt.copy())
+        server.data(other, small_pkt)
+        other.flush()
+        let wait_started = unsafe { Instant.now() }
+        while run.got_bodies.len() < s2c_want.len() and unsafe { Instant.now() }.nanos_since(wait_started) / 1000000 < 2000 {
+            run.pump(5)
+        }
+    }
+    check("{run.gate.take_large_burst()}", "true", "s2c oversized buffer shrunk after quiet drains")
+    check("{run.got_bodies.len()}", "{s2c_want.len()}", "s2c packet count across shrink")
+    for i in 0..s2c_want.len() {
+        if run.got_bodies[i] != s2c_want[i] {
+            panic("s2c packet {i} differed across shrink")
+        }
+    }
 
     // 2. Client -> server large burst (> RECORDS_KEEP_CAP on the wire), then small packet after.
     var c2s_want = List<List<u8>>()
@@ -757,7 +843,6 @@ fn bytes_across_shrink_and_handoff() {
         run.pump(10)
         server_hot.take(other, State.Play)
     }
-    check("{run.gate.take_large_burst()}", "true", "post-hot-handoff s2c burst triggered large_burst flag")
     check("{run.got_bodies.len()} {run.got_bodies[0] == s2c_hot_big}", "1 true", "s2c bytes-in == bytes-out across hot-restart handoff")
     check("{server_hot.read_bodies.len()} {server_hot.read_bodies[0] == c2s_split_pkt} {server_hot.read_bodies[1] == c2s_after_hot}", "2 true true", "c2s bytes-in == bytes-out across hot-restart handoff")
 
@@ -818,7 +903,6 @@ fn bytes_across_shrink_and_handoff() {
         run.pump(10)
         server2.take(other, State.Configuration)
     }
-    check("{run.gate.take_large_burst()}", "true", "post-resume s2c burst triggered large_burst flag")
     check("{run.got_bodies.len()} {run.got_bodies[0] == s2c_res_1} {run.got_bodies[1] == s2c_res_big} {run.got_bodies[2] == s2c_res_tail}", "3 true true true", "s2c bytes-in == bytes-out across crash-recovery resume")
     check("{server2.read_bodies.len()} {server2.read_bodies[0] == c2s_resume_split} {server2.read_bodies[1] == c2s_res_2}", "2 true true", "c2s bytes-in == bytes-out across crash-recovery resume")
     other.close(conn2)
