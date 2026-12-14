@@ -17883,6 +17883,18 @@ impl Network {
         return count
     }
 
+    /// Acquires an outer map loan on level `d`, invokes `shown_destroyed` at `(x, y, z)`, returns
+    /// whether the outer map loan remains active afterward, then releases the outer loan.
+    pub fn run_shown_destroyed_under_map_loan(mut self, d: usize, x: i32, y: i32, z: i32) -> bool {
+        let lent = self.maps_acquire(d)
+        var es = self.take_entities(d)
+        es = self.shown_destroyed(es, d, 0, ((x, y, z), true, false))
+        self.put_entities(d, es)
+        let still_lent = self.levels[d].map_loan != none
+        self.maps_release(d, lent)
+        return still_lent
+    }
+
     /// Replay a selected goal callback on the mob's next real owner turn.
     pub fn stage_mob_callback(mut self, d: usize, id: i32, what: own Shown) {
         let es = mut self.entities[d] else return
@@ -23907,6 +23919,11 @@ impl Network {
     fn reward(mut self, con: mut Connection, a: Advancements, at: usize) {
         let adv = a.all[at].copy()
         self.give_experience(mut con, adv.rewards.experience)
+        let suspended_maps = if adv.rewards.loot != none or adv.rewards.function != none {
+            self.suspend_map_loans()
+        } else {
+            List<usize>()
+        }
         if let loot = adv.rewards.loot {
             let tables = self.reward_tables(loot)
             if let batch = self.roll_rewards(con, tables) {
@@ -23935,6 +23952,7 @@ impl Network {
                 }
             }
         }
+        self.resume_map_loans(suspended_maps)
     }
 
     // The loot of an advancement's tables, as `AdvancementRewards.grant` gives it
@@ -24831,6 +24849,31 @@ impl Network {
         } else if not self.levels[d].mining_view and self.levels[d].has_structure_reads() {
             self.levels[d].nested_map_structure_read_flushes += 1
             self.structure_reads_in(d)
+        }
+    }
+
+    // Returns any active level map loans to `self.world.maps` (empty on the common path when no
+    // loan is active) so synchronous rewards, commands, or functions see whole `self.world.maps`
+    // and map-ID state (CAL-1846).
+    fn suspend_map_loans(mut self) -> List<usize> {
+        var held = List<usize>()
+        for d in 0..self.levels.len() {
+            if self.levels[d].map_loan != none {
+                self.maps_back(d)
+                held.push(d)
+            }
+        }
+        return held
+    }
+
+    // Re-lends maps to any dimensions suspended by `suspend_map_loans`.
+    fn resume_map_loans(mut self, held: List<usize>) {
+        if held.is_empty() {
+            return
+        }
+        let watery = self.watery_biomes()
+        for d in held {
+            self.maps_to(d, watery)
         }
     }
 
@@ -89692,6 +89735,7 @@ impl Network {
             return
         }
         self.queue_running = true
+        let suspended_maps = self.suspend_map_loans()
         // Command selectors and their effects see the committed directory,
         // even when an entity callback started this queue.
         for held in mut self.entities {
@@ -89731,6 +89775,7 @@ impl Network {
         }
         self.queue_depth = 0
         self.queue_running = false
+        self.resume_map_loans(suspended_maps)
         for held in mut self.entities {
             if let es = mut held {
                 es.list.commanding = false

@@ -7,11 +7,13 @@ import nbt.snbt.{parse}
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
 import resources.identifier.{Identifier}
+import server.log.{Entry}
 import server.play.{World}
 import server.properties.{ServerProperties}
 import std.crypto.{RsaKey}
 import storage.world_gen.{WorldGenSettings}
 import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped, with_registries}
+import world.advancements.{Advancement, Advancements}
 import world.entities.{Entities}
 import world.pos.{ChunkPos}
 
@@ -29,6 +31,8 @@ pub fn main() {
     test_b3_initial_set_accessible_false_bumps_hopper_gen()
     test_b4_piston_breaks_map_frame_removes_marker(v_struct, rsa)
     test_b5_piston_shown_destroyed_preserves_outer_map_loan(v_struct, rsa)
+    test_b6_trial_omen_reward_function_unframes_map(v_struct, rsa)
+    test_b7_shown_destroyed_preserves_preexisting_map_loan(v, rsa)
     test_relend_world_invalidates_scoreboard_storage_and_clocks(v, rsa)
     println("ok")
 }
@@ -343,14 +347,19 @@ fn flat_structure_map_vanilla(v: Vanilla) -> Vanilla {
     var world = World.load(props, seed, v_reg.registries.copy(), v_reg.chat_types.copy(), gen.dimensions, some(data.copy()), v_reg.lang.copy())!
     world.set_data(data)
     world.generate_flat(true)
-    world.advancements = some(v_reg.advancements.copy())
+    var all_advs = v_reg.advancements.value.all.copy()
+    all_advs.push(Advancement.of("test:trial_omen_kill_frame", parse(#"{criteria:{omen:{trigger:"minecraft:effects_changed",conditions:{effects:{"minecraft:trial_omen":{}}}}},requirements:[["omen"]],rewards:{function:"test:kill_map_frame"}}"#)!))
+    var adv_lines = List<Entry>()
+    let advs = Shared(Advancements.made(all_advs, mut adv_lines))
+    world.functions.files.push((Identifier.parse("test:kill_map_frame")!, String("kill @e[type=minecraft:item_frame]")))
+    world.advancements = some(advs.copy())
     world.recipes = some(v_reg.recipes.copy())
     return Vanilla {
         registries: v_reg.registries.copy(),
         lang: v_reg.lang.copy(),
         resources: v_reg.resources.copy(),
         chat_types: v_reg.chat_types.copy(),
-        advancements: v_reg.advancements.copy(),
+        advancements: advs,
         recipes: v_reg.recipes.copy(),
         configuration: v_reg.configuration.copy(),
         world: world,
@@ -487,6 +496,70 @@ fn test_b5_piston_shown_destroyed_preserves_outer_map_loan(v_struct: Vanilla, rs
     assert(not lily_gone.contains("Test passed"), "B5 setup: expected piston-pushed boat to break lily_pad via shown_destroyed: {lily_gone}")
     let hopper_items = answer(mut rig, String("data get block 6 -60 0 Items"))
     assert(hopper_items.contains("minecraft:filled_map") and hopper_items.contains("minecraft:map_id"), "B5 regression: expected hopper after shown_destroyed in same pass to resolve exploration map with map_id, got: {hopper_items}")
+    stopped(mut rig)
+}
+
+// B6 regression: a synchronous advancement reward function triggered during a non-push
+// block-entity yield (`trial_spawner_tick` converting Bad Omen -> Trial Omen -> `effects_changed`
+// -> `reward_function` running `kill @e[type=minecraft:item_frame]`) must see whole `world.maps`
+// so `unframe_map` removes the broken item frame's map marker cleanly.
+fn test_b6_trial_omen_reward_function_unframes_map(v_struct: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v_struct, rsa, String("cal1846-b6"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("tp Tester 2.5 -60 4.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // Roll map 0 via `test:vault_village_map` and mount it on an item frame so map 0 tracks 1
+    // item-frame marker.
+    rig.console(String("loot give Tester loot test:vault_village_map"))
+    rig.tick_n(2)
+    rig.console(String("setblock 2 -60 0 minecraft:stone"))
+    rig.console(String("summon minecraft:item_frame 2.5 -59.5 1.5 \{Facing:3b,Item:\{id:\"minecraft:filled_map\",count:1,components:\{\"minecraft:map_id\":0\}\}\}"))
+    rig.tick_n(3)
+    let markers_before = rig.server.map_frame_marker_count(0)
+    assert(markers_before == 1, "B6 setup: expected map 0 to track 1 item-frame marker before trial omen reward, got {markers_before}")
+
+    // Switch Tester to survival with Bad Omen next to a trial spawner (with clear line of sight
+    // and spawning enabled). During `resume_block_entities` (while the outer `maps_to` loan is
+    // active), `trial_spawner_tick` converts Bad Omen -> Trial Omen and synchronously grants
+    // `test:trial_omen_kill_frame`, whose reward function runs `kill @e[type=minecraft:item_frame]`.
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamerule spawn_mobs true"))
+    rig.console(String("gamemode survival Tester"))
+    rig.console(String("effect give Tester minecraft:bad_omen 60 0"))
+    rig.console(String("setblock 2 -60 6 minecraft:trial_spawner[trial_spawner_state=waiting_for_players]\{normal_config:\{spawn_potentials:[\{data:\{entity:\{id:\"minecraft:zombie\"\}\},weight:1\}]\},ominous_config:\{spawn_potentials:[\{data:\{entity:\{id:\"minecraft:zombie\"\}\},weight:1\}]\}\}"))
+    rig.tick_n(25)
+
+    let frame_left = answer(mut rig, String("execute if entity @e[type=minecraft:item_frame]"))
+    assert(not frame_left.contains("Test passed"), "B6 setup: expected trial omen advancement reward function to kill item_frame: {frame_left}")
+    let markers_after = rig.server.map_frame_marker_count(0)
+    assert(markers_after == 0, "B6 regression: expected map 0 frame marker to be removed when reward function kills item_frame during trial_spawner yield, got {markers_after}")
+    stopped(mut rig)
+}
+
+// B7/B5 isolated regression: calling `shown_destroyed` while a pre-existing outer map loan is
+// actively held must preserve that outer loan (fails if `shown_destroyed` is reverted to raw
+// `maps_to` / `maps_back`, independently of B4's `push_lids` map return).
+fn test_b7_shown_destroyed_preserves_preexisting_map_loan(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1846-b7"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("tp Tester 2.5 -58 6.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    rig.console(String("setblock 3 -60 0 minecraft:water"))
+    rig.console(String("setblock 3 -59 0 minecraft:lily_pad"))
+    rig.tick()
+
+    let kept = rig.server.run_shown_destroyed_under_map_loan(0, 3, -59, 0)
+    let lily_gone = answer(mut rig, String("execute if block 3 -59 0 minecraft:lily_pad"))
+    assert(not lily_gone.contains("Test passed"), "B7 setup: expected shown_destroyed to destroy lily_pad: {lily_gone}")
+    assert(kept, "B7/B5 regression: shown_destroyed stripped a pre-existing outer map loan")
     stopped(mut rig)
 }
 
