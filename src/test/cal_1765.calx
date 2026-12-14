@@ -1,27 +1,39 @@
 /// Regression tests for CAL-1765: `GenThread` must not run `init_gen_state` on
 /// `GenIn.Close`, `GenIn.Drop`, `GenIn.RefsSaved`, or `GenIn.InitOnly` when worldgen is
-/// still uninitialized, while preserving immediate `Done.Drained` on close, drop-before-make
-/// withdrawal, and normal `Done.RefsSaved` / drain behavior once initialized.
+/// still uninitialized, while preserving:
+/// - exact once-only `Done.Drained` and `Done.Closed` through both dispatch loops;
+/// - pre-init `RefsSaved` stage-0 replay notifications and structure reference ordering
+///   (including repeated `RefsSaved` for the same chunk);
+/// - pre-init `Time` preservation across newly exempt messages (`InitOnly`, `Drop`);
+/// - byte-for-byte identical saved-world disk output when closing without a `Make`.
 module test.cal_1765
 
 import json.tree.{parse}
-import pack.data.{Data, Place}
+import nbt.tag.{Tag}
+import pack.data.{Data, DataPack, Place}
+import pack.vanilla.{vanilla_jar}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag as RegTag}
 import resources.identifier.{Identifier}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, SavedChunk, Whole}
 import server.play.{block_states}
-import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{is_dir, list, make_dir_all, read, remove_dir_all, temp_dir, write}
 import std.net.{Event, Net}
 import std.path.{join}
+import std.thread.{sleep}
 import std.time.{Instant}
-import storage.chunk.{ChunkFormat}
+import storage.chunk.{ChunkFormat, ChunkRest}
+import world.difficulty.{Moon}
+import world.modes.{Difficulty}
 import world.pos.{ChunkPos}
 import worldgen.flat_gen.{FlatGen}
-import worldgen.generator.{GenSetup, Worker}
+import worldgen.generator.{GenSetup, GenTime, Worker}
 
-fn check(cond: bool, what: str) {
+const MINESHAFT_SEED: i64 = 20261103
+
+fn check(cond: bool, what: String) {
     if not cond {
         panic(what)
     }
@@ -34,7 +46,7 @@ fn full_id(name: String) -> Identifier {
     return Identifier { namespace: "minecraft", path: name.copy() }
 }
 
-fn make_setup() -> (ChunkContext, GenSetup) {
+fn make_fast_setup() -> (ChunkContext, GenSetup) {
     var builtin = List<Registry>()
     let names = builtin_names()
     var b_idx: usize = 0
@@ -105,6 +117,68 @@ fn make_setup() -> (ChunkContext, GenSetup) {
     return (ctx, setup)
 }
 
+fn make_vanilla_setups() -> (ChunkContext, GenSetup, GenSetup) {
+    let loaded = load_vanilla()!
+    let jar = vanilla_jar(String("oracle/jars/server-26.4.jar"))!
+    let zip = Data.of_zip(jar)
+    let b = loaded.registries.find_builtin(String("block")) ?? panic("no block registry")
+    let f = loaded.registries.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let bi = loaded.registries.find(String("worldgen/biome")) ?? panic("no biome registry")
+    let table = block_states(loaded.registries)!
+    let fmt = ChunkFormat.new(loaded.registries)!
+    let ctx = ChunkContext { format: fmt, table: table.copy(), min_section: -4, sections: 24, sky_light: true }
+    let uncarvable = loaded.registries.builtin[b].tag_values(String("uncarvable"))
+
+    // Vanilla Overworld on MINESHAFT_SEED: chunk (3, -3) has multiple mineshaft references
+    // whose order changes on stage-0 `RefsSaved` (see `src/test/refs_saved_staged.calx`).
+    let overworld = GenSetup {
+        settings: String("minecraft:overworld"),
+        blocks: loaded.registries.builtin[b].copy(),
+        fluids: loaded.registries.builtin[f].copy(),
+        biomes: loaded.registries.synced[bi].copy(),
+        table: table.copy(),
+        uncarvable: uncarvable.copy(),
+        seed: MINESHAFT_SEED,
+        data: some(Shared(zip.copy())),
+        registries: some(Shared(loaded.registries.copy())),
+    }
+
+    // Flat world with a single `minecraft:dimension_origin` jigsaw structure at chunk (0, 0)
+    // spawning a desert village camel whose `LastPoseTick` reflects `GenTime.game_time`.
+    let jar2 = vanilla_jar(String("oracle/jars/server-26.4.jar"))!
+    var files = List<(String, Place)>()
+    for i in 0..jar2.len() {
+        let name = jar2.name(i)
+        if not name.ends_with("/") {
+            files.push((name, Place.Archive(0, i)))
+        }
+    }
+    let set_json = String(#"{"structures":[{"structure":"cal1765:camel_jigsaw","weight":1}],"placement":{"type":"minecraft:dimension_origin"}}"#)
+    let struct_json = String(#"{"type":"minecraft:jigsaw","biomes":"minecraft:plains","step":"surface_structures","spawn_overrides":{},"size":1,"start_height":{"absolute":-60},"max_distance_from_center":80,"use_expansion_hack":false,"start_pool":"minecraft:village/desert/camel"}"#)
+    files.push((String("data/cal1765/worldgen/structure_set/camels.json"), Place.Bytes(set_json.to_bytes())))
+    files.push((String("data/cal1765/worldgen/structure/camel_jigsaw.json"), Place.Bytes(struct_json.to_bytes())))
+    let camel_data = Data.new([jar2], files).from_packs([
+        DataPack { id: String("vanilla"), namespaces: [String("minecraft"), String("cal1765")], decomposes: true, filter: none },
+    ])
+    let source_json = parse(String(#"{"type":"minecraft:fixed","biome":"minecraft:plains"}"#))!
+    let overrides_json = parse(String(#"["cal1765:camels"]"#))!
+    let camel_setup = GenSetup {
+        settings: String("minecraft:overworld"),
+        blocks: loaded.registries.builtin[b].copy(),
+        fluids: loaded.registries.builtin[f].copy(),
+        biomes: loaded.registries.synced[bi].copy(),
+        table: table,
+        uncarvable: uncarvable,
+        seed: 1765,
+        source: some(source_json),
+        data: some(Shared(camel_data)),
+        registries: some(Shared(loaded.registries.copy())),
+        flat: some(FlatGen { layers: [1, 1, 1, 1], overrides: some(overrides_json) }),
+        structures: true,
+    }
+    return (ctx, overworld, camel_setup)
+}
+
 fn fresh_dir(root: String, name: str) -> String {
     let dir = join(root, name)
     if is_dir(dir.copy()) {
@@ -114,140 +188,481 @@ fn fresh_dir(root: String, name: str) -> String {
     return dir
 }
 
-fn wait_drained(net: Net, jobs: mut ChunkJobs) -> bool {
+struct CloseCounts {
+    drained: usize = 0
+    closed: usize = 0
+    refs_saved: List<(ChunkPos, u8)> = List<(ChunkPos, u8)>()
+}
+
+fn drain_for(net: Net, jobs: mut ChunkJobs, counts: mut CloseCounts, wait_ms: i64) {
+    let end = unsafe { Instant.now() }.nanos_since(unsafe { Instant.now() })
+    _ = end
     let start = unsafe { Instant.now() }
     var events = List<Event>()
-    var saw_refs = false
-    loop {
-        check(unsafe { Instant.now() }.nanos_since(start) < 15000000000, "timed out waiting for Done.Drained")
-        net.poll(50, mut events)
+    while unsafe { Instant.now() }.nanos_since(start) < u64.wrap(wait_ms) * 1000000u64 {
+        net.poll(10, mut events)
         var pending = jobs.take_done()
         while let d = pending.pop_first() {
             match d {
-                Done.RefsSaved(_, _) => saw_refs = true,
-                Done.Drained => return saw_refs,
+                Done.Drained => counts.drained += 1,
+                Done.Closed(_) => counts.closed += 1,
+                Done.RefsSaved(pos, stage) => counts.refs_saved.push((pos, stage)),
                 _ => {},
             }
         }
     }
 }
 
-fn wait_closed(net: Net, jobs: mut ChunkJobs) -> bool {
+fn wait_for_drained(net: Net, jobs: mut ChunkJobs, counts: mut CloseCounts) {
     let start = unsafe { Instant.now() }
     var events = List<Event>()
-    var saw_refs = false
-    loop {
-        check(unsafe { Instant.now() }.nanos_since(start) < 15000000000, "timed out waiting for Done.Closed")
+    while counts.drained == 0 {
+        check(unsafe { Instant.now() }.nanos_since(start) < 15000000000, String("timed out waiting for Done.Drained"))
         net.poll(50, mut events)
         var pending = jobs.take_done()
         while let d = pending.pop_first() {
             match d {
-                Done.RefsSaved(_, _) => saw_refs = true,
-                Done.Closed(_) => return saw_refs,
+                Done.Drained => counts.drained += 1,
+                Done.Closed(_) => counts.closed += 1,
+                Done.RefsSaved(pos, stage) => counts.refs_saved.push((pos, stage)),
                 _ => {},
             }
         }
     }
 }
 
-fn test_close_uninitialized(root: String, ctx: ChunkContext, setup: GenSetup) {
-    let dir = fresh_dir(root, "close")
-    let net = Net.new()!
-    var jobs = ChunkJobs.new(dir, ctx.copy(), some(setup.copy()), net.waker()!, 1, false)
-    _ = jobs.gate()
-    check(jobs.drains(), "started ChunkJobs with GenSetup should drain")
-    jobs.close()
-    check(not wait_drained(net, mut jobs), "unexpected Done.RefsSaved before Done.Drained")
-    // Send RefsSaved followed by a synchronous Sample fence: if Close had initialized
-    // `s.sched`, RefsSaved would emit Done.RefsSaved before Sample is processed.
-    jobs.refs_saved(ChunkPos { x: 6, z: 0 })
-    _ = jobs.noise_biomes([])
-    var after = jobs.take_done()
-    while let d = after.pop_first() {
-        if let Done.RefsSaved(_, _) = d {
-            panic("GenIn.Close initialized worldgen")
+fn wait_for_closed(net: Net, jobs: mut ChunkJobs, counts: mut CloseCounts) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    while counts.closed == 0 {
+        check(unsafe { Instant.now() }.nanos_since(start) < 15000000000, String("timed out waiting for Done.Closed"))
+        net.poll(50, mut events)
+        var pending = jobs.take_done()
+        while let d = pending.pop_first() {
+            match d {
+                Done.Drained => counts.drained += 1,
+                Done.Closed(_) => counts.closed += 1,
+                Done.RefsSaved(pos, stage) => counts.refs_saved.push((pos, stage)),
+                _ => {},
+            }
         }
     }
-    jobs.close_io()
-    check(not wait_closed(net, mut jobs), "unexpected Done.RefsSaved during close_io")
-    check(jobs.closing() == 0, "closing counter should reach 0")
-    println("ok close_uninitialized")
 }
 
-fn test_drop_uninitialized(root: String, ctx: ChunkContext, setup: GenSetup) {
-    let dir = fresh_dir(root, "drop")
+fn wait_for_refs_saved(net: Net, jobs: mut ChunkJobs, want: usize, out: mut List<(ChunkPos, u8)>) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    while out.len() < want {
+        check(unsafe { Instant.now() }.nanos_since(start) < 15000000000, String("timed out waiting for Done.RefsSaved"))
+        net.poll(50, mut events)
+        var pending = jobs.take_done()
+        while let d = pending.pop_first() {
+            if let Done.RefsSaved(pos, stage) = d {
+                out.push((pos, stage))
+            }
+        }
+    }
+}
+
+fn wait_for_chunk(net: Net, jobs: mut ChunkJobs, target: ChunkPos) -> SavedChunk {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    loop {
+        check(unsafe { Instant.now() }.nanos_since(start) < 60000000000, "timed out waiting for chunk {target.x}, {target.z}")
+        net.poll(50, mut events)
+        var pending = jobs.take_done()
+        while let d = pending.pop_first() {
+            match d {
+                Done.Chunk(pos, _, _, _, loaded) => {
+                    if pos == target {
+                        if let Loaded.Saved(sc) = loaded {
+                            return sc
+                        }
+                        panic("expected Loaded.Saved for chunk {target.x}, {target.z}")
+                    }
+                },
+                Done.Redecorated(pos, sc) => {
+                    if pos == target {
+                        return sc
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+fn close_and_assert_once(net: Net, jobs: mut ChunkJobs, want_inits: usize, label: str) {
+    var counts = CloseCounts {}
+    jobs.close()
+    wait_for_drained(net, mut jobs, mut counts)
+    drain_for(net, mut jobs, mut counts, 30)
+    check(counts.drained == 1, "{label}: expected exactly 1 Done.Drained, got {counts.drained}")
+    check(counts.closed == 0, "{label}: unexpected Done.Closed before close_io, got {counts.closed}")
+    check(jobs.gen_inits() == want_inits, "{label}: expected {want_inits} gen_inits after close, got {jobs.gen_inits()}")
+    jobs.close_io()
+    wait_for_closed(net, mut jobs, mut counts)
+    drain_for(net, mut jobs, mut counts, 30)
+    check(counts.drained == 1, "{label}: expected exactly 1 Done.Drained total, got {counts.drained}")
+    check(counts.closed == 1, "{label}: expected exactly 1 Done.Closed total, got {counts.closed}")
+    check(jobs.closing() == 0, "{label}: closing counter should reach 0, got {jobs.closing()}")
+    check(jobs.gen_inits() == want_inits, "{label}: expected {want_inits} gen_inits after close_io, got {jobs.gen_inits()}")
+}
+
+fn references_text(rest: ChunkRest) -> String {
+    let Tag.Compound(m) = rest.structures else return String()
+    let refs = m.find("References") else return String()
+    return "{refs}"
+}
+
+fn find_camel_last_pose_tick(rest: ChunkRest) -> i64? {
+    for e in rest.entities {
+        if let Tag.Compound(m) = e {
+            if let Tag.Str(id) = m.find("id") {
+                if id == "minecraft:camel" {
+                    if let Tag.Long(v) = m["LastPoseTick"] {
+                        return some(v)
+                    }
+                    panic("camel LastPoseTick is not a Long: {m["LastPoseTick"]}")
+                }
+            }
+        }
+    }
+    return none
+}
+
+// 1. Uninitialized Close delivered via the blocking `inbox.wait()` loop.
+fn test_close_uninitialized_blocking_loop(root: String, ctx: ChunkContext, setup: GenSetup) {
+    let dir = fresh_dir(root, "close_blocking")
     let net = Net.new()!
     var jobs = ChunkJobs.new(dir, ctx.copy(), some(setup.copy()), net.waker()!, 1, false)
     _ = jobs.gate()
-    jobs.drop_chunk(ChunkPos { x: 0, z: 0 })
-    jobs.refs_saved(ChunkPos { x: 1, z: 0 })
+    check(jobs.drains(), String("started ChunkJobs with GenSetup should drain"))
+
+    // Synchronize with GenThread via a pre-init RefsSaved, then sleep briefly so GenThread
+    // finishes its non-blocking drain pass and parks on `inbox.wait()`.
+    let probe = ChunkPos { x: 1, z: 0 }
+    jobs.refs_saved(probe)
+    var refs = List<(ChunkPos, u8)>()
+    wait_for_refs_saved(net, mut jobs, 1, mut refs)
+    check(refs[0].0 == probe and refs[0].1 == 0u8, String("pre-init RefsSaved should emit stage 0"))
+    check(jobs.gen_inits() == 0, "RefsSaved must not initialize worldgen, got {jobs.gen_inits()}")
+    unsafe { sleep(30) }
+
+    var counts = CloseCounts {}
     jobs.close()
-    check(not wait_drained(net, mut jobs), "GenIn.Drop initialized worldgen")
+    wait_for_drained(net, mut jobs, mut counts)
+    drain_for(net, mut jobs, mut counts, 30)
+    check(counts.drained == 1, "blocking close: expected 1 Done.Drained, got {counts.drained}")
+    check(counts.closed == 0, "blocking close: unexpected Done.Closed before close_io")
+    check(jobs.gen_inits() == 0, "blocking close initialized worldgen: {jobs.gen_inits()}")
+
+    // A further pre-init RefsSaved after Close must still emit stage 0, must not initialize,
+    // and must not emit a second Done.Drained.
+    let probe2 = ChunkPos { x: 2, z: 0 }
+    jobs.refs_saved(probe2)
+    wait_for_refs_saved(net, mut jobs, 2, mut refs)
+    check(refs[1].0 == probe2 and refs[1].1 == 0u8, String("post-close pre-init RefsSaved should emit stage 0"))
+    drain_for(net, mut jobs, mut counts, 30)
+    check(counts.drained == 1, "post-close activity must not emit duplicate Done.Drained, got {counts.drained}")
+    check(jobs.gen_inits() == 0, "post-close RefsSaved initialized worldgen: {jobs.gen_inits()}")
+
     jobs.close_io()
-    check(not wait_closed(net, mut jobs), "unexpected Done.RefsSaved after Drop")
-    println("ok drop_uninitialized")
+    wait_for_closed(net, mut jobs, mut counts)
+    drain_for(net, mut jobs, mut counts, 30)
+    check(counts.drained == 1, "blocking close final: expected 1 Done.Drained, got {counts.drained}")
+    check(counts.closed == 1, "blocking close final: expected 1 Done.Closed, got {counts.closed}")
+    check(jobs.closing() == 0, String("blocking close: closing counter should reach 0"))
+    check(jobs.gen_inits() == 0, String("blocking close final: worldgen should stay uninitialized"))
+    println("ok close_uninitialized_blocking_loop")
 }
 
-fn test_refs_saved_uninitialized(root: String, ctx: ChunkContext, setup: GenSetup) {
-    let dir = fresh_dir(root, "refs_saved")
+// 2. Uninitialized Close delivered via the non-blocking `while let m = inbox.next()` loop.
+fn test_close_uninitialized_nonblocking_loop(root: String, ctx: ChunkContext, setup: GenSetup) {
+    let dir = fresh_dir(root, "close_nonblocking")
     let net = Net.new()!
     var jobs = ChunkJobs.new(dir, ctx.copy(), some(setup.copy()), net.waker()!, 1, false)
     _ = jobs.gate()
-    jobs.refs_saved(ChunkPos { x: 2, z: 0 })
-    jobs.close()
-    check(not wait_drained(net, mut jobs), "GenIn.RefsSaved initialized worldgen")
-    jobs.close_io()
-    check(not wait_closed(net, mut jobs), "unexpected Done.RefsSaved after RefsSaved")
-    println("ok refs_saved_uninitialized")
+
+    // Park GenThread on `inbox.wait()` first, then enqueue a burst of exempt messages
+    // followed immediately by `Close`: message #1 wakes `inbox.wait()`, and the rest of the
+    // burst including `Close` is drained by `while let m = inbox.next()`.
+    jobs.refs_saved(ChunkPos { x: 10, z: 0 })
+    var refs = List<(ChunkPos, u8)>()
+    wait_for_refs_saved(net, mut jobs, 1, mut refs)
+    unsafe { sleep(30) }
+
+    // PauseTerrain blocks GenThread inside `out.take_in` until `PauseTerrain` finishes sending
+    // its ack, then the queued burst + Close are already buffered for `while let m = inbox.next()`.
+    for i in 0..32 {
+        jobs.set_gen_bulk(i % 2 == 0)
+    }
+    jobs.drop_chunk(ChunkPos { x: 11, z: 0 })
+    jobs.init_only(ChunkPos { x: 12, z: 0 }, INIT_WANT)
+    jobs.init_only(ChunkPos { x: 12, z: 0 }, INIT_FINISH)
+    jobs.init_only(ChunkPos { x: 13, z: 0 }, INIT_GONE)
+    jobs.refs_saved(ChunkPos { x: 14, z: 0 })
+    close_and_assert_once(net, mut jobs, 0, "nonblocking_loop")
+    println("ok close_uninitialized_nonblocking_loop")
 }
 
-fn test_init_only_uninitialized(root: String, ctx: ChunkContext, setup: GenSetup) {
-    let dir = fresh_dir(root, "init_only")
-    let net = Net.new()!
-    var jobs = ChunkJobs.new(dir, ctx.copy(), some(setup.copy()), net.waker()!, 1, false)
-    _ = jobs.gate()
-    jobs.init_only(ChunkPos { x: 3, z: 0 }, INIT_WANT)
-    jobs.init_only(ChunkPos { x: 3, z: 0 }, INIT_FINISH)
-    jobs.init_only(ChunkPos { x: 4, z: 0 }, INIT_GONE)
-    jobs.refs_saved(ChunkPos { x: 5, z: 0 })
-    jobs.close()
-    check(not wait_drained(net, mut jobs), "GenIn.InitOnly initialized worldgen")
-    jobs.close_io()
-    check(not wait_closed(net, mut jobs), "unexpected Done.RefsSaved after InitOnly")
-    println("ok init_only_uninitialized")
-}
-
-fn test_drop_before_make_and_initialized_drain(root: String, ctx: ChunkContext, setup: GenSetup) {
-    let dir = fresh_dir(root, "initialized")
+// 3. Drop and InitOnly stay uninitialized; Drop before Make still withdraws once initialized.
+fn test_drop_and_init_only(root: String, ctx: ChunkContext, setup: GenSetup) {
+    let dir = fresh_dir(root, "drop_init_only")
     let net = Net.new()!
     var jobs = ChunkJobs.new(dir, ctx.copy(), some(setup.copy()), net.waker()!, 1, false)
     _ = jobs.gate()
     let target = ChunkPos { x: 7, z: 0 }
+    jobs.init_only(target, INIT_WANT)
     jobs.drop_chunk(target)
+    check(jobs.gen_inits() == 0, String("Drop and InitOnly must not initialize worldgen"))
     jobs.ask_chunk(target)
     let start = unsafe { Instant.now() }
     var events = List<Event>()
     var withdrawn = false
     while not withdrawn {
-        check(unsafe { Instant.now() }.nanos_since(start) < 15000000000, "timed out waiting for Done.Withdrawn")
+        check(unsafe { Instant.now() }.nanos_since(start) < 15000000000, String("timed out waiting for Done.Withdrawn"))
         net.poll(50, mut events)
         var pending = jobs.take_done()
         while let d = pending.pop_first() {
             if let Done.Withdrawn(pos, _, _) = d {
-                check(pos == target, "withdrawn wrong chunk")
+                check(pos == target, String("withdrawn wrong chunk"))
                 withdrawn = true
             }
         }
     }
-    // Positive control: once GenIn.Make initialized `s.sched`, RefsSaved must emit Done.RefsSaved.
-    let marker = ChunkPos { x: 8, z: 0 }
-    jobs.refs_saved(marker)
-    jobs.close()
-    check(wait_drained(net, mut jobs), "initialized GenThread should emit Done.RefsSaved before Done.Drained")
-    jobs.close_io()
-    _ = wait_closed(net, mut jobs)
-    check(jobs.closing() == 0, "initialized closing counter should reach 0")
-    println("ok drop_before_make_and_initialized_drain")
+    check(jobs.gen_inits() == 1, "ask_chunk should initialize worldgen exactly once, got {jobs.gen_inits()}")
+    close_and_assert_once(net, mut jobs, 1, "drop_before_make")
+    println("ok drop_and_init_only")
+}
+
+// 4. B1: Pre-init `RefsSaved` (including repeats) preserves stage-0 replay notifications and
+// produces identical structure reference ordering to an eagerly-initialized generator.
+fn run_refs_saved_case(root: String, name: str, ctx: ChunkContext, setup: GenSetup, init_first: bool, times: usize) -> String {
+    let dir = fresh_dir(root, name)
+    let net = Net.new()!
+    var jobs = ChunkJobs.new(dir, ctx.copy(), some(setup.copy()), net.waker()!, 1, false)
+    _ = jobs.gate()
+    let pos = ChunkPos { x: 3, z: -3 }
+    if init_first {
+        _ = jobs.noise_biomes([])
+        check(jobs.gen_inits() == 1, "{name}: noise_biomes should initialize worldgen")
+    }
+    for _ in 0..times {
+        jobs.refs_saved(pos)
+    }
+    if times > 0 {
+        var got = List<(ChunkPos, u8)>()
+        wait_for_refs_saved(net, mut jobs, times, mut got)
+        for i in 0..times {
+            check(got[i].0 == pos and got[i].1 == 0u8, "{name}: expected Done.RefsSaved(({pos.x},{pos.z}), 0) at #{i}")
+        }
+    }
+    let want_before_make: usize = if init_first { 1 } else { 0 }
+    check(jobs.gen_inits() == want_before_make, "{name}: expected {want_before_make} gen_inits before Make, got {jobs.gen_inits()}")
+    jobs.ask_chunk(pos)
+    let sc = wait_for_chunk(net, mut jobs, pos)
+    check(jobs.gen_inits() == 1, "{name}: expected 1 gen_inits after Make, got {jobs.gen_inits()}")
+    let refs = references_text(sc.rest!.unpack())
+    close_and_assert_once(net, mut jobs, 1, name)
+    return refs
+}
+
+fn test_pre_init_refs_saved_reference_order(root: String, ctx: ChunkContext, overworld: GenSetup) {
+    let refs_none = run_refs_saved_case(root.copy(), "refs_none", ctx.copy(), overworld.copy(), false, 0)
+    let refs_init_1 = run_refs_saved_case(root.copy(), "refs_init_1", ctx.copy(), overworld.copy(), true, 1)
+    let refs_lazy_1 = run_refs_saved_case(root.copy(), "refs_lazy_1", ctx.copy(), overworld.copy(), false, 1)
+    check(refs_init_1 != refs_none, "control failed: stage-0 RefsSaved on (3, -3) must change reference order: {refs_init_1}")
+    check(refs_lazy_1 == refs_init_1, "B1 regression: pre-init RefsSaved reference order differed:\n  lazy: {refs_lazy_1}\n  init: {refs_init_1}")
+
+    let refs_init_2 = run_refs_saved_case(root.copy(), "refs_init_2", ctx.copy(), overworld.copy(), true, 2)
+    let refs_lazy_2 = run_refs_saved_case(root.copy(), "refs_lazy_2", ctx.copy(), overworld.copy(), false, 2)
+    check(refs_lazy_2 == refs_init_2, "B1 regression: repeated pre-init RefsSaved reference order differed:\n  lazy: {refs_lazy_2}\n  init: {refs_init_2}")
+    println("ok pre_init_refs_saved_reference_order")
+}
+
+// 5. B2: Pre-init `Time` after a newly exempt message (`InitOnly(INIT_WANT)` or `Drop`)
+// must reach the scheduler before decoration and produce the same camel `LastPoseTick`
+// as an eagerly-initialized generator.
+fn run_time_case(root: String, name: str, ctx: ChunkContext, camel_setup: GenSetup, init_first: bool, use_init_only: bool, use_drop: bool, send_time: bool) -> i64 {
+    let dir = fresh_dir(root, name)
+    let net = Net.new()!
+    var jobs = ChunkJobs.new(dir, ctx.copy(), some(camel_setup.copy()), net.waker()!, 1, false)
+    _ = jobs.gate()
+    let corners = [
+        ChunkPos { x: 0, z: 0 },
+        ChunkPos { x: -1, z: 0 },
+        ChunkPos { x: 0, z: -1 },
+        ChunkPos { x: -1, z: -1 },
+    ]
+    if init_first {
+        _ = jobs.noise_biomes([])
+        check(jobs.gen_inits() == 1, "{name}: noise_biomes should initialize worldgen")
+    }
+    if use_init_only {
+        jobs.init_only(ChunkPos { x: 0, z: 0 }, INIT_WANT)
+    }
+    if use_drop {
+        jobs.drop_chunk(ChunkPos { x: 99, z: 99 })
+    }
+    if send_time {
+        jobs.set_gen_time(GenTime {
+            base: Difficulty.Normal,
+            total: 500,
+            moon: Moon { dimension: 1.0f32 },
+            halloween: false,
+            game_time: 500,
+        })
+    }
+    // Synchronize via pre-init RefsSaved on an unrelated chunk so all preceding messages have
+    // been processed by GenThread before checking gen_inits.
+    jobs.refs_saved(ChunkPos { x: 50, z: 50 })
+    var ack = List<(ChunkPos, u8)>()
+    wait_for_refs_saved(net, mut jobs, 1, mut ack)
+    let want_before_make: usize = if init_first { 1 } else { 0 }
+    check(jobs.gen_inits() == want_before_make, "{name}: expected {want_before_make} gen_inits before Make, got {jobs.gen_inits()}")
+
+    for p in corners {
+        jobs.ask_chunk(p)
+    }
+    var found: i64? = none
+    var got_chunks: usize = 0
+    var struct_dbg = String()
+    var log_dbg = List<String>()
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    while got_chunks < corners.len() {
+        check(unsafe { Instant.now() }.nanos_since(start) < 60000000000, "{name}: timed out waiting for origin chunks")
+        net.poll(50, mut events)
+        var pending = jobs.take_done()
+        while let d = pending.pop_first() {
+            match d {
+                Done.Chunk(pos, _, _, wlogs, loaded) => {
+                    got_chunks += 1
+                    for e in wlogs {
+                        log_dbg.push(e.message.copy())
+                    }
+                    if let Loaded.Saved(sc) = loaded {
+                        let rest = sc.rest!.unpack()
+                        if pos.x == 0 and pos.z == 0 {
+                            struct_dbg = "{rest.structures} entities={rest.entities.len()}"
+                        }
+                        if let tick = find_camel_last_pose_tick(rest) {
+                            found = some(tick)
+                        }
+                    }
+                },
+                Done.Redecorated(_, sc) => {
+                    let rest = sc.rest!.unpack()
+                    if let tick = find_camel_last_pose_tick(rest) {
+                        found = some(tick)
+                    }
+                },
+                Done.Logged(e) => {
+                    log_dbg.push(e.message.copy())
+                },
+                _ => {},
+            }
+        }
+    }
+    check(jobs.gen_inits() == 1, "{name}: expected 1 gen_inits after Make, got {jobs.gen_inits()}")
+    let tick = found ?? panic("{name}: expected minecraft:camel in origin corners, (0,0)={struct_dbg}, logs={log_dbg}")
+    close_and_assert_once(net, mut jobs, 1, name)
+    return tick
+}
+
+fn test_pre_init_time_preserved(root: String, ctx: ChunkContext, camel_setup: GenSetup) {
+    let tick_no_time = run_time_case(root.copy(), "time_none", ctx.copy(), camel_setup.copy(), false, true, false, false)
+    let tick_init = run_time_case(root.copy(), "time_init", ctx.copy(), camel_setup.copy(), true, true, false, true)
+    let tick_lazy_init_only = run_time_case(root.copy(), "time_lazy_init_only", ctx.copy(), camel_setup.copy(), false, true, false, true)
+    let tick_lazy_drop = run_time_case(root.copy(), "time_lazy_drop", ctx.copy(), camel_setup.copy(), false, false, true, true)
+    check(tick_no_time == 0i64, "control failed: camel without GenTime should have LastPoseTick 0, got {tick_no_time}")
+    check(tick_init == 447i64, "control failed: initialized camel at game_time 500 should have LastPoseTick 447, got {tick_init}")
+    check(tick_lazy_init_only == tick_init, "B2 regression (InitOnly -> Time -> Make): got {tick_lazy_init_only}, want {tick_init}")
+    check(tick_lazy_drop == tick_init, "B2 regression (Drop -> Time -> Make): got {tick_lazy_drop}, want {tick_init}")
+    println("ok pre_init_time_preserved")
+}
+
+fn collect_files(base: String, rel: String, out: mut List<String>) {
+    let full = if rel.is_empty() { base.copy() } else { join(base.copy(), rel.copy()) }
+    for entry in list(full)! {
+        let child_rel = if rel.is_empty() { entry.copy() } else { join(rel.copy(), entry.copy()) }
+        let child_full = join(base.copy(), child_rel.copy())
+        if is_dir(child_full) {
+            collect_files(base.copy(), child_rel, mut out)
+        } else {
+            out.push(child_rel)
+        }
+    }
+}
+
+fn copy_tree(src: String, dst: String) {
+    make_dir_all(dst.copy())!
+    var files = List<String>()
+    collect_files(src.copy(), String(), mut files)
+    files.sort()
+    for rel in files {
+        let src_path = join(src.copy(), rel.copy())
+        let dst_path = join(dst.copy(), rel.copy())
+        if let slash = rel.find_last("/") {
+            make_dir_all(join(dst.copy(), rel[..slash]))!
+        }
+        write(dst_path, read(src_path)!)!
+    }
+}
+
+// 6. Saved-world fixture closed without a `Make`: bytes on disk must match the initialized
+// close path byte-for-byte.
+fn test_saved_world_close_byte_identical(root: String, ctx: ChunkContext, setup: GenSetup) {
+    let seed_dir = fresh_dir(root.copy(), "saved_seed")
+    let net0 = Net.new()!
+    var gen_jobs = ChunkJobs.new(seed_dir.copy(), ctx.copy(), some(setup.copy()), net0.waker()!, 1, false)
+    let p0 = ChunkPos { x: 0, z: 0 }
+    let p1 = ChunkPos { x: 1, z: 0 }
+    gen_jobs.ask_chunk(p0)
+    let sc0 = wait_for_chunk(net0, mut gen_jobs, p0)
+    gen_jobs.ask_chunk(p1)
+    let sc1 = wait_for_chunk(net0, mut gen_jobs, p1)
+    gen_jobs.save_chunk(p0, Whole { chunk: sc0.chunk.copy(), rest: sc0.rest!.copy(), light_on: true }, none)
+    gen_jobs.save_chunk(p1, Whole { chunk: sc1.chunk.copy(), rest: sc1.rest!.copy(), light_on: true }, none)
+    close_and_assert_once(net0, mut gen_jobs, 1, "saved_seed")
+
+    let dir_lazy = fresh_dir(root.copy(), "saved_lazy")
+    let dir_init = fresh_dir(root.copy(), "saved_init")
+    copy_tree(seed_dir.copy(), dir_lazy.copy())
+    copy_tree(seed_dir.copy(), dir_init.copy())
+
+    // Reopen saved world without Make (CAL-1765 lazy close).
+    let net_lazy = Net.new()!
+    var lazy_jobs = ChunkJobs.new(dir_lazy.copy(), ctx.copy(), some(setup.copy()), net_lazy.waker()!, 1, false)
+    lazy_jobs.ask_chunk(p0)
+    _ = wait_for_chunk(net_lazy, mut lazy_jobs, p0)
+    check(lazy_jobs.gen_inits() == 0, "reading saved chunk must not initialize worldgen, got {lazy_jobs.gen_inits()}")
+    close_and_assert_once(net_lazy, mut lazy_jobs, 0, "saved_lazy")
+
+    // Reopen identical saved world and force initialization before close (main behavior).
+    let net_init = Net.new()!
+    var init_jobs = ChunkJobs.new(dir_init.copy(), ctx.copy(), some(setup.copy()), net_init.waker()!, 1, false)
+    init_jobs.ask_chunk(p0)
+    _ = wait_for_chunk(net_init, mut init_jobs, p0)
+    _ = init_jobs.noise_biomes([])
+    check(init_jobs.gen_inits() == 1, String("control failed: noise_biomes must initialize worldgen"))
+    close_and_assert_once(net_init, mut init_jobs, 1, "saved_init")
+
+    var lazy_files = List<String>()
+    var init_files = List<String>()
+    collect_files(dir_lazy.copy(), String(), mut lazy_files)
+    collect_files(dir_init.copy(), String(), mut init_files)
+    lazy_files.sort()
+    init_files.sort()
+    check(lazy_files.len() > 0, String("saved world fixture should contain region files"))
+    check(lazy_files == init_files, "saved world file lists differed: lazy={lazy_files}, init={init_files}")
+    for rel in lazy_files {
+        let b_lazy = read(join(dir_lazy.copy(), rel.copy()))!
+        let b_init = read(join(dir_init.copy(), rel.copy()))!
+        check(b_lazy == b_init, "saved world bytes differed for {rel}: lazy={b_lazy.len()} bytes, init={b_init.len()} bytes")
+    }
+    println("ok saved_world_close_byte_identical ({lazy_files.len()} files)")
 }
 
 pub fn main() {
@@ -256,12 +671,16 @@ pub fn main() {
         remove_dir_all(root.copy())!
     }
     make_dir_all(root.copy())!
-    let (ctx, setup) = make_setup()
-    test_close_uninitialized(root.copy(), ctx, setup)
-    test_drop_uninitialized(root.copy(), ctx, setup)
-    test_refs_saved_uninitialized(root.copy(), ctx, setup)
-    test_init_only_uninitialized(root.copy(), ctx, setup)
-    test_drop_before_make_and_initialized_drain(root.copy(), ctx, setup)
+    let (fast_ctx, fast_setup) = make_fast_setup()
+    test_close_uninitialized_blocking_loop(root.copy(), fast_ctx.copy(), fast_setup.copy())
+    test_close_uninitialized_nonblocking_loop(root.copy(), fast_ctx.copy(), fast_setup.copy())
+    test_drop_and_init_only(root.copy(), fast_ctx.copy(), fast_setup.copy())
+    test_saved_world_close_byte_identical(root.copy(), fast_ctx, fast_setup)
+
+    let (v_ctx, overworld, camel_setup) = make_vanilla_setups()
+    test_pre_init_refs_saved_reference_order(root.copy(), v_ctx.copy(), overworld)
+    test_pre_init_time_preserved(root.copy(), v_ctx, camel_setup)
+
     remove_dir_all(root)!
     println("ok")
 }
