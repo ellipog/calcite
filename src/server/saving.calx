@@ -103,6 +103,11 @@ enum Ask {
     // and the files, for the crash keeper, which waits for it (CAL-1044). It isn't counted among
     // the saves handed over.
     Barrier(Sender<bool>)
+    // After flushing what came before, forwards `FlushUpTo(limit, to)` to each chunk gate if the
+    // journal synced without failure (or replies `false` if failed), for frozen-tick autosave
+    // probes where `world.game_time` cannot advance to `at + 1` (CAL-1761, CAL-1945). Not counted
+    // among the saves handed over.
+    FlushGates(u64, List<Sender<bool>>)
     // How the chunks of the region folder named are saved, for the journal's chunks; and the
     // chunks' records of the tick given and before to let go of, as they're on the disk, with
     // whether the journal holds no file but its own after (CAL-1945).
@@ -336,6 +341,28 @@ impl Saver {
                     first_entity_seq = 0
                     var reply = to
                     reply.send(flushed_ok and not self.failed)
+                },
+                Ask.FlushGates(limit, senders) => {
+                    let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+                    entries = []
+                    held = Deque<(Ask, bool)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
+                    let good = flushed_ok and not self.failed
+                    var out = senders
+                    out.reverse()
+                    var idx: usize = 0
+                    while let to = out.pop() {
+                        if good and idx < self.gates.len() {
+                            self.gates[idx].flush_up_to(limit, to)
+                        } else {
+                            var reply = to
+                            reply.send(good)
+                        }
+                        idx += 1
+                    }
                 },
                 Ask.Gate(g) => {
                     self.gates.push(g)
@@ -664,6 +691,11 @@ fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
             held = false
             return true
         },
+        Ask.FlushGates(limit, senders) => {
+            group.push_last(Ask.FlushGates(limit, senders))
+            held = false
+            return true
+        },
         Ask.StopGate(t) => {
             group.push_last(Ask.StopGate(t))
             held = false
@@ -935,6 +967,8 @@ pub struct Saving {
     pub journaling: bool = false
     // Whether the saver's told to hold what's handed over, `hold`, till `release`.
     holding: bool = false
+    // Number of chunk gates registered via `gate(...)`.
+    gate_count: usize = 0
 }
 
 impl Saving {
@@ -1057,8 +1091,27 @@ impl Saving {
             return
         }
         self.to.send(Ask.Gate(g))
+        self.gate_count += 1
         self.issued += 1
         self.pending += 1
+    }
+
+    /// Once the preceding journal snapshot has durably synced without failure, asks every
+    /// registered chunk gate to flush held chunks with `need <= limit` without advancing
+    /// `ChunkGate.durable` (CAL-1761, CAL-1945).
+    pub fn flush_gates_after(mut self, limit: u64) -> List<Receiver<bool>> {
+        var probes = List<Receiver<bool>>()
+        if not self.journaling or self.gate_count == 0 {
+            return probes
+        }
+        var senders = List<Sender<bool>>()
+        for _ in 0..self.gate_count {
+            let reply = Receiver<bool>()
+            senders.push(reply.sender())
+            probes.push(reply)
+        }
+        self.to.send(Ask.FlushGates(limit, senders))
+        return probes
     }
 
     /// A level's entity IO thread, to be told after each atomic batch how far the journal is on

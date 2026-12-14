@@ -526,6 +526,40 @@ impl PendingWrites {
         return (go, gens)
     }
 
+    /// Takes every held write whose gate requirement is at most `limit` along with its save
+    /// generation, without advancing `self.durable` (CAL-1761).
+    pub fn take_up_to_with_gens(mut self, limit: u64) -> (List<(ChunkPos, List<u8>?)>, List<u64>) {
+        var go = List<(ChunkPos, List<u8>?)>()
+        var gens = List<u64>()
+        var wait = List<(ChunkPos, List<u8>?)>()
+        while let w = self.list.pop() {
+            let key = chunk_key(w.0.x, w.0.z)
+            let need = self.need.get(key) ?? 0
+            if need <= limit {
+                _ = self.need.remove(key)
+                if self.ready.remove(key) != none {
+                    self.ready_byte_count -= byte_count(w.1)
+                }
+                gens.push(self.gens.remove(key) ?? 0)
+                go.push(w)
+            } else {
+                wait.push(w)
+            }
+        }
+        go.reverse()
+        gens.reverse()
+        wait.reverse()
+        self.list = wait
+        self.at.clear()
+        self.total_bytes = 0
+        for i in 0..self.list.len() {
+            self.at.insert(chunk_key(self.list[i].0.x, self.list[i].0.z), i)
+            self.total_bytes += byte_count(self.list[i].1)
+        }
+        self.refresh_since()
+        return (go, gens)
+    }
+
     /// Lets go of what's held of the chunk at `key`, at `now`, without writing it.
     pub fn remove(mut self, key: i64, now: u64) {
         _ = self.need.remove(key)
@@ -1777,6 +1811,10 @@ pub enum Ask {
     /// Waits until `ChunkGate` durability reaches at least the given tick (or fails if a gate
     /// failure covers it), then writes only ready chunks without bypassing `ChunkGate` (CAL-1761).
     FlushAt(u64, Sender<bool>)
+    /// Sent by `Saver` after a frozen-tick atomic snapshot is durably synced: writes held chunks
+    /// with `need <= limit` without advancing `ChunkGate.durable`, then replies with write/sync
+    /// status (CAL-1761, CAL-1945).
+    FlushUpTo(u64, Sender<bool>)
     /// As `Flush`, then each region file open forced to the disk before `true` is sent back, as
     /// `IOWorker.synchronize(true)` does for `save-all flush` (CAL-1130).
     Sync(Sender<bool>)
@@ -1942,6 +1980,7 @@ pub struct IoState {
     ready_flushes: List<Sender<bool>> = List<Sender<bool>>()
     ready_syncs: List<Sender<bool>> = List<Sender<bool>>()
     waiting_flushes: List<(u64, Sender<bool>)> = List<(u64, Sender<bool>)>()
+    up_to_flushes: List<(u64, Sender<bool>)> = List<(u64, Sender<bool>)>()
     gate_failed_from: u64 = 0
     // Monotonic write generation across `Ask.Write` and encoded saves, the generation of each
     // currently held write, the generation assigned to each in-flight encode `n`, and the highest
@@ -2223,6 +2262,9 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             if s.encoding.is_empty() and not s.waiting_flushes.is_empty() {
                 s.drain_waiting_flushes()
             }
+            if s.encoding.is_empty() and not s.up_to_flushes.is_empty() {
+                s.flush_up_to()
+            }
             if s.encoding.is_empty() and not s.ready_syncs.is_empty() {
                 s.sync_ready()
             }
@@ -2277,6 +2319,12 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 s.waiting_flushes.push((need, to))
             }
         },
+        Ask.FlushUpTo(limit, to) => {
+            s.up_to_flushes.push((limit, to))
+            if s.encoding.is_empty() {
+                s.flush_up_to()
+            }
+        },
         Ask.Sync(to) => {
             s.flushes.push((to, true))
             if s.encoding.is_empty() {
@@ -2302,6 +2350,9 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             s.writes.advance(allowed, s.now_ns())
             if s.encoding.is_empty() and not s.waiting_flushes.is_empty() {
                 s.drain_waiting_flushes()
+            }
+            if s.encoding.is_empty() and not s.up_to_flushes.is_empty() {
+                s.flush_up_to()
             }
         },
         Ask.Failed(t) => {
@@ -2724,6 +2775,31 @@ impl IoState {
         self.waiting_flushes = still
     }
 
+    // Writes held chunks with `need <= limit` after a frozen-tick atomic snapshot synced in
+    // `Saver`, without advancing `ChunkGate.durable` (CAL-1761, CAL-1945).
+    fn flush_up_to(mut self) {
+        var pending = List<(u64, Sender<bool>)>()
+        while let item = self.up_to_flushes.pop() {
+            pending.push(item)
+        }
+        while let (limit, to) = pending.pop() {
+            if self.writes.gated() and self.gate_failed_from > 0 {
+                var reply = to
+                reply.send(false)
+                continue
+            }
+            let (taken, gens) = self.writes.take_up_to_with_gens(limit)
+            var batch = taken
+            if not batch.is_empty() {
+                self.flush_batch(mut batch, gens)
+            }
+            self.sync_instance()
+            let good = self.failed_writes.is_empty() and not self.sync_failed
+            var reply = to
+            reply.send(good)
+        }
+    }
+
     // Writes only ready chunks permitted by `ChunkGate`, syncs region files, and replies `true`
     // only when writes and sync succeeded and no uncommitted gated chunks remain (CAL-1761).
     fn sync_ready(mut self) {
@@ -3134,6 +3210,12 @@ impl IoState {
             Ask.FlushAt(need, to) => {
                 let base_good = self.failed_writes.is_empty() and not self.sync_failed
                 let allowed = not self.writes.gated() or (need <= self.writes.durable_tick() and (self.gate_failed_from == 0 or need < self.gate_failed_from))
+                var reply = to
+                reply.send(base_good and allowed)
+            },
+            Ask.FlushUpTo(limit, to) => {
+                let base_good = self.failed_writes.is_empty() and not self.sync_failed
+                let allowed = not self.writes.gated() or self.gate_failed_from == 0 or limit < self.gate_failed_from
                 var reply = to
                 reply.send(base_good and allowed)
             },
@@ -7144,6 +7226,12 @@ impl ChunkGate {
     /// durably synced to the rescue journal and disk without write failures (CAL-1791).
     pub fn stop_durable(mut self, tick: u64) {
         self.to.send(Ask.StopDurable(tick))
+    }
+
+    /// Asks the IO thread to flush held chunks with `need <= limit` after a frozen-tick atomic
+    /// snapshot has durably synced, without advancing `ChunkGate.durable` (CAL-1761, CAL-1945).
+    pub fn flush_up_to(mut self, limit: u64, to: own Sender<bool>) {
+        self.to.send(Ask.FlushUpTo(limit, to))
     }
 }
 

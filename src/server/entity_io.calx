@@ -510,87 +510,64 @@ impl EntityIoState {
         return entity_writes_first_due(self.read_waiting(), held, self.writes.waited_ready(self.now_ns(), self.gated, self.durable))
     }
 
-    // Journals every unjournaled ready pending write across all regions as one atomic
-    // rescue-journal batch (preserving FIFO ordering with `Ask.Repeat` for held gated writes)
-    // before any region file is written, so an entity move split across regions recovers
-    // atomically and coalesced A-B-A overwrites preserve their latest logical tick. Returns
-    // `false` if a configured rescue journal failed to commit (in which case all pending writes
-    // are invalidated for re-journaling while preserving coalescing metadata).
+    // Journals every matching unjournaled pending write across all regions as ONE atomic
+    // rescue-journal batch (`journal.repeat_through(max_repeat)` once, then a single
+    // `journal.add`) before any region file is written, so an entity move split across regions
+    // recovers atomically even when coalesced writes carry mixed `repeat` watermarks (CAL-1761,
+    // CAL-1945).
     fn journal_pending(mut self) -> bool {
+        return self.journal_pending_with(false)
+    }
+
+    fn journal_pending_with(mut self, ignore_gate: bool) -> bool {
         let j = self.wal.take() else return true
         var journal = j
         if not journal.active() {
             self.invalidate_journaled()
         }
-        var any_ready_unjournaled = false
+        var max_repeat: u64? = none
+        var entries = List<(String, u64, List<u8>)>()
+        var force = List<bool>()
+        var most: u64 = 0
         for i in 0..self.writes.list.len() {
             if self.writes.list[i].journaled {
                 continue
             }
-            if self.gated and self.writes.list[i].need > self.durable {
+            if not ignore_gate and self.gated and self.writes.list[i].need > self.durable {
                 continue
             }
-            any_ready_unjournaled = true
-            break
+            if let rep = self.writes.list[i].repeat {
+                match max_repeat {
+                    none => max_repeat = some(rep),
+                    some(prev) => if rep > prev {
+                        max_repeat = some(rep)
+                    },
+                }
+            }
+            let pos = self.writes.list[i].pos
+            let t = self.writes.list[i].tick
+            if t > most {
+                most = t
+            }
+            let bytes: List<u8> = match self.writes.list[i].tag {
+                some(tag) => encode_tag(tag.copy(), self.compression),
+                none => List<u8>(),
+            }
+            entries.push((spatial_key(self.folder_key, pos), t, bytes))
+            force.push(self.writes.list[i].coalesced)
         }
         var durable = journal.active()
-        if any_ready_unjournaled {
+        if not entries.is_empty() {
             var logged = List<Entry>()
-            var group_entries = List<(String, u64, List<u8>)>()
-            var group_force = List<bool>()
-            var group_most: u64 = 0
-            var group_rep: u64? = none
-            var has_group = false
-            var all_ok = true
-            for i in 0..self.writes.list.len() {
-                if self.writes.list[i].journaled {
-                    continue
-                }
-                if self.gated and self.writes.list[i].need > self.durable {
-                    continue
-                }
-                let rep = self.writes.list[i].repeat
-                if has_group and rep != group_rep and not group_entries.is_empty() {
-                    if let r = group_rep {
-                        journal.repeat_through(r)
-                    }
-                    journal.add(group_most, group_entries, mut logged, group_force)
-                    if not journal.active() {
-                        all_ok = false
-                        break
-                    }
-                    group_entries = List<(String, u64, List<u8>)>()
-                    group_force = List<bool>()
-                    group_most = 0
-                }
-                if not has_group or rep != group_rep {
-                    has_group = true
-                    group_rep = rep
-                }
-                let pos = self.writes.list[i].pos
-                let t = self.writes.list[i].tick
-                if t > group_most {
-                    group_most = t
-                }
-                let bytes: List<u8> = match self.writes.list[i].tag {
-                    some(tag) => encode_tag(tag.copy(), self.compression),
-                    none => List<u8>(),
-                }
-                group_entries.push((spatial_key(self.folder_key, pos), t, bytes))
-                group_force.push(self.writes.list[i].coalesced)
+            if let r = max_repeat {
+                journal.repeat_through(r)
             }
-            if all_ok and not group_entries.is_empty() {
-                if let r = group_rep {
-                    journal.repeat_through(r)
-                }
-                journal.add(group_most, group_entries, mut logged, group_force)
-                all_ok = journal.active()
-            }
-            durable = all_ok and journal.active()
+            journal.add(most, entries, mut logged, force)
+            durable = journal.active()
             self.wal_failed = not durable
             if durable {
                 for i in 0..self.writes.list.len() {
-                    if not self.gated or self.writes.list[i].need <= self.durable {
+                    if ignore_gate or not self.gated or self.writes.list[i].need <= self.durable {
                         self.writes.list[i].journaled = true
                         self.writes.list[i].coalesced = false
                     }
@@ -752,6 +729,41 @@ impl EntityIoState {
         }
         self.apply_deferred_repeat()
         return true
+    }
+
+    // Drains every pending write (including held gated entries) on `Ask.Close`, mirroring
+    // `ChunkJobs`'s `write_out()` so shutdown never drops entity saves (CAL-1761).
+    fn write_all_unconditional(mut self) -> bool {
+        while self.flush_one_pending_region() {}
+        if self.writes.is_empty() {
+            self.apply_deferred_repeat()
+            return true
+        }
+        let wal_ok = self.journal_pending_with(true)
+        let batch = self.writes.take_all()
+        if not batch.is_empty() {
+            self.flush_batch(batch)
+        }
+        self.apply_deferred_repeat()
+        return wal_ok
+    }
+
+    // Caps `self.writes` at `WRITE_HARD_CAP` while `EntityGate` is in a latched failure state
+    // (`gate_failed_from > 0`) by flushing the oldest held region to storage without clearing
+    // `gate_failed_from`, preventing unbounded memory growth after a saver failure (CAL-1761).
+    fn flush_overflow_while_failed(mut self) {
+        if not self.gated or self.gate_failed_from == 0 or self.writes.len() <= WRITE_HARD_CAP {
+            return
+        }
+        while self.writes.len() > WRITE_HARD_CAP {
+            _ = self.journal_pending_with(true)
+            let batch = self.writes.take_region(false)
+            if batch.is_empty() {
+                break
+            }
+            self.flush_batch(batch)
+        }
+        self.apply_deferred_repeat()
     }
 
     fn flush_batch(mut self, batch: own List<PendingEntityWrite>) {
@@ -1316,6 +1328,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                     return if wait_for_ask { true } else { flushed }
                 }
                 s.writes.put_gated(pos, tag, tick, s.now_ns(), 0, s.repeat_upto)
+                s.flush_overflow_while_failed()
             }
         },
         Ask.WriteGated(pos, tag, tick, need_seq) => {
@@ -1332,6 +1345,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                     return if wait_for_ask { true } else { flushed }
                 }
                 s.writes.put_gated(pos, tag, tick, s.now_ns(), need_seq, s.repeat_upto)
+                s.flush_overflow_while_failed()
             }
         },
         Ask.WriteBatch(items) => {
@@ -1393,6 +1407,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                         }
                     }
                 }
+                s.flush_overflow_while_failed()
             }
         },
         Ask.WriteBatchGated(items) => {
@@ -1420,6 +1435,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 while let (pos, tag, tick, need_seq) = queue.pop() {
                     s.writes.put_gated(pos, tag, tick, now, need_seq, s.repeat_upto)
                 }
+                s.flush_overflow_while_failed()
             }
         },
         Ask.Journal(setup, key) => {
@@ -1491,6 +1507,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 still.reverse()
                 s.waiting_flushes = still
             }
+            s.flush_overflow_while_failed()
         },
         Ask.Prune(tick) => {
             if let j = s.wal.take() {
@@ -1535,7 +1552,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             }
         },
         Ask.Close => {
-            let wrote = s.write_all()
+            let wrote = s.write_all_unconditional()
             let good = wrote and s.base_good()
             while let (need, wto) = s.waiting_flushes.pop() {
                 var wreply = wto

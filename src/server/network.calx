@@ -5001,6 +5001,37 @@ fn journal_batches_in(ticks: i32, every: i32) -> u64 {
     return if n < 1 { 1 } else { u64.wrap(n) }
 }
 
+/// Maximum retained unloaded entity chunk snapshots per dimension while `Saver.failed` keeps
+/// `journal_unloaded` from draining (CAL-1761).
+pub const JOURNAL_UNLOADED_MAX: usize = 512
+
+/// Caps retained unloaded entity chunk snapshots (evicting oldest entries first) so a latched
+/// `Saver.failed` state cannot grow `journal_unloaded` without bound (CAL-1761).
+pub fn cap_journal_unloaded(map: mut Map<i64, (ChunkPos, Tag?, u64)>, limit: usize) {
+    while map.len() > limit {
+        var drop_key: i64? = none
+        var drop_seq: u64 = 0
+        for (k, entry) in map {
+            let seq = entry.2
+            match drop_key {
+                none => {
+                    drop_key = some(k)
+                    drop_seq = seq
+                },
+                some(prev_k) => if seq < drop_seq or (seq == drop_seq and k < prev_k) {
+                    drop_key = some(k)
+                    drop_seq = seq
+                },
+            }
+        }
+        if let k = drop_key {
+            _ = map.remove(k)
+        } else {
+            break
+        }
+    }
+}
+
 /// The share of the rescue journal's player progress saves (statistics and advancements) that
 /// connection `accepted` belongs to, of `shares`: elapsed slot `s` saves progress for connections
 /// whose share equals `s % shares`, spreading progress serialization evenly across
@@ -9758,11 +9789,23 @@ impl Network {
         // after durability arrives, so the journal can let go of its chunks of then without
         // bypassing ChunkGate or EntityGate (CAL-1040, CAL-1761, CAL-1975).
         if let at = self.journal_probe_ready() {
-            let probe_tick = if tick > at { tick } else { at }
+            let min_probe = at + 1
+            let probe_tick = if tick > min_probe { tick } else { min_probe }
             var probes = List<Receiver<bool>>()
-            for d in self.all_levels() {
-                if let p = self.levels[d].chunk_flush_probe_at(probe_tick) {
-                    probes.push(p)
+            if self.tick_rate.frozen and tick == at {
+                if let held = self.saving.take() {
+                    var s = held
+                    var frozen_probes = s.flush_gates_after(probe_tick)
+                    while let p = frozen_probes.pop() {
+                        probes.push(p)
+                    }
+                    self.saving = some(s)
+                }
+            } else {
+                for d in self.all_levels() {
+                    if let p = self.levels[d].chunk_flush_probe_at(probe_tick) {
+                        probes.push(p)
+                    }
                 }
             }
             for d in 0..self.entities.len() {
@@ -9920,6 +9963,7 @@ impl Network {
                 es.journal_unloaded.insert(k, (pos, tag, keep_seq))
             }
         }
+        cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
         self.put_entities(d, es)
     }
 
@@ -62773,6 +62817,7 @@ impl Network {
             if not fresh {
                 if unloading and self.journal_every > 0 {
                     es.journal_unloaded.insert(k, (pos, none, 0u64))
+                    cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
                 }
                 if not es.empty.contains(k) {
                     es.empty.insert(k)
@@ -62792,6 +62837,7 @@ impl Network {
         let encoded = write_entities(pos, some(tags))
         if unloading and self.journal_every > 0 {
             es.journal_unloaded.insert(k, (pos, encoded.copy(), 0u64))
+            cap_journal_unloaded(mut es.journal_unloaded, JOURNAL_UNLOADED_MAX)
         }
         if let held = es.jobs.take() {
             var jobs = held
@@ -131550,6 +131596,11 @@ impl Network {
     pub fn set_restart_transfer_address(mut self, target: String) {
         self.settings.accepts_transfers = not target.is_empty()
         self.settings.restart_transfer_address = target.copy()
+    }
+
+    /// Sets the autosave countdown in ticks for tests that trigger `autosave()` inside `tick()`.
+    pub fn set_autosave_in(mut self, ticks: i32) {
+        self.autosave_in = ticks
     }
 
     /// Closes what each player has open, as their client's close closes it, and wakes those
