@@ -131,8 +131,9 @@ pub enum EntityDone {
     Decoded(ChunkPos, List<Entry>, DecodedEntityChunk, ChunkRead?)
     /// What writing logged, which it hands back only if it logged something.
     Wrote(List<Entry>)
-    /// That it's closed the files, with what closing logged.
-    Closed(List<Entry>)
+    /// That it's closed the files, with what closing logged, and whether what it wrote is
+    /// durable: false only where an instance's store failed its last flush (CAL-1882).
+    Closed(List<Entry>, bool)
 }
 
 fn is_read_ask(ask: Ask) -> bool {
@@ -1564,13 +1565,17 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 wreply.send(good and allowed)
             }
             var logged = List<Entry>()
+            // An instance's last flush failing loses what it was handed; Anvil's writes are the
+            // system's once written (CAL-1882).
+            var flushed = true
             if let e = s.storage.drain() {
                 logged.push(Entry.error("Failed to close the entity region files: {e}"))
+                flushed = s.storage.is_anvil()
             }
             var lines = List<Entry>()
             on_io(logged, mut lines)
             s.closed = true
-            s.done.send(EntityDone.Closed(lines))
+            s.done.send(EntityDone.Closed(lines, flushed))
             s.waker.wake()
         },
     }
@@ -2024,7 +2029,7 @@ impl EntityJobs {
                 // Told as the thread tells its close, so the stop waits for it and logs it.
                 self.closing_away += 1
                 let lines: List<Entry> = [Entry.error("Failed to close the entity region files: {why}").on(io_thread())]
-                self.to_done.send(EntityDone.Closed(lines))
+                self.to_done.send(EntityDone.Closed(lines, self.unstarted_anvil()))
                 self.waker.wake()
             }
             return
@@ -2104,6 +2109,16 @@ impl EntityJobs {
         return why
     }
 
+    // Whether the store the thread would have had is Anvil's, or there's none: a close of
+    // Anvil's that failed lost nothing written, as its writes are the system's once written
+    // (CAL-1882).
+    fn unstarted_anvil(self) -> bool {
+        if let s = self.storage {
+            return s.is_anvil()
+        }
+        return true
+    }
+
     /// Has the thread read and write again, what was asked since `seal` first, each file's
     /// header read again, for a restart that failed, whose new process may have written them
     /// (CAL-1054).
@@ -2131,7 +2146,7 @@ impl EntityJobs {
             match d {
                 EntityDone.Read(_, _, _) | EntityDone.Decoded(_, _, _, _) => self.away -= 1,
                 EntityDone.Wrote(_) => {},
-                EntityDone.Closed(_) => self.closing_away -= 1,
+                EntityDone.Closed(_, _) => self.closing_away -= 1,
             }
             back.push_last(d)
         }
