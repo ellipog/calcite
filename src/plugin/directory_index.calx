@@ -14,7 +14,7 @@
 /// expiry against, and what they saw last, and keep all of it off the tick thread.
 module plugin.directory_index
 
-import plugin.bundle.{read_bundle_bytes}
+import plugin.bundle.{Artifact, BUNDLE_MAX, read_bundle_bytes}
 import plugin.directory_canonical.{canonical, parse_strict}
 import plugin.directory_review.{Review, submission}
 import plugin.directory_sign.{Context, DocType, KeySet, SignatureProblem, TrustedKey, check_signature, key_id_ok, lower_hex}
@@ -181,22 +181,62 @@ fn allows(pin: ReleasePin, r: Release) -> bool {
     }
 }
 
-/// Whether `bytes` are `release`: its signed size, then its signed SHA-256, then a plugin.toml
-/// giving the same ID and literal version. Nothing reads the archive before the length and
-/// digest match. Never run or load bytes for which this is false.
-pub fn blob_matches(release: Release, bytes: own List<u8>) -> bool {
-    if release.size < 1 or u64(bytes.len()) != u64.wrap(release.size) {
-        return false
+/// The most bytes a download of `release` reads: its signed size, where the download stops, or
+/// none for a size no bundle has, below 1 or over `BUNDLE_MAX`, which isn't downloaded at all.
+/// A signed size alone goes up to 2^53 - 1.
+pub fn download_limit(release: Release) -> u64? {
+    if release.size < 1 or u64.wrap(release.size) > BUNDLE_MAX {
+        return none
+    }
+    return some(u64.wrap(release.size))
+}
+
+/// A downloaded bundle that `verified_blob` found to be a release. Only `verified_blob` makes
+/// one, so the bytes an installer takes from it are the bytes that were checked.
+pub struct VerifiedBlob {
+    checked_release: Release
+    checked_bundle: Artifact
+    checked_bytes: List<u8>
+}
+
+impl VerifiedBlob {
+    /// The release the bytes are.
+    pub fn release(self) -> Release {
+        return self.checked_release.copy()
+    }
+
+    /// What reading the bytes as a bundle found.
+    pub fn bundle(self) -> Artifact {
+        return self.checked_bundle.copy()
+    }
+
+    /// The checked bytes, to install.
+    pub fn into_bytes(own self) -> List<u8> {
+        return self.checked_bytes
+    }
+}
+
+/// `bytes` as `release`, once they have its signed size, then its signed SHA-256, then a
+/// plugin.toml giving the same ID and literal version, or why not. Nothing reads the archive
+/// before the length and digest match. Install only the bytes this gives back. While it reads
+/// the archive it holds a second copy of the bytes.
+pub fn verified_blob(release: own Release, bytes: own List<u8>) -> VerifiedBlob ! String {
+    let limit = download_limit(release.copy()) else fail "the release's size, {release.size}, isn't one a bundle can have"
+    if u64(bytes.len()) != limit {
+        fail "{bytes.len()} bytes, and the release is {limit}"
     }
     if hex(sha256(bytes)) != release.sha256 {
-        return false
+        fail "the bytes' SHA-256 isn't the release's"
     }
-    let bundle = match read_bundle_bytes("{release.sha256}.calcite", bytes) {
+    let bundle = match read_bundle_bytes("{release.sha256}.calcite", bytes.copy()) {
         ok(b) => b,
-        err(_) => return false,
+        err(e) => fail "bundle: {e}",
     }
-    let key = submission(bundle) else return false
-    return key.sha256 == release.sha256 and key.id == release.id and key.version == release.version
+    let key = submission(bundle.copy()) else fail "bundle: plugin.toml has no text version"
+    if key.sha256 != release.sha256 or key.id != release.id or key.version != release.version {
+        fail "bundle: plugin.toml says {key.id} {key.version}, and the release is {release.id} {release.version}"
+    }
+    return VerifiedBlob { checked_release: release, checked_bundle: bundle, checked_bytes: bytes }
 }
 
 /// The index in `index`, `index.json` as downloaded, once each of these holds, in this order:
@@ -226,24 +266,7 @@ pub fn blob_matches(release: Release, bytes: own List<u8>) -> bool {
 ///
 /// Anything else fails, and nothing from either document should be used.
 pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, seen: Seen) -> Index ! IndexProblem {
-    if directory.roots.is_empty() {
-        fail IndexProblem.NoRoots
-    }
-    let roots = match KeySet.of(directory.roots.copy()) {
-        ok(s) => s,
-        err(e) => fail IndexProblem.Untrusted("root keys: {e}"),
-    }
-
-    let k = try document(keys, KEYS_BYTES_MAX, "keys.json")
-    try signed_by(k, roots, expect(directory, DocType.Keys), now, String("keys.json"))
-    try members(k, ["schema_version", "sequence", "issued", "expires", "keys", "signature"].to_list(), String("keys.json"))
-    let (keys_sequence, _, keys_expire) = try header(k, "keys.json")
-    if now > keys_expire {
-        fail IndexProblem.Expired(String("keys.json"), keys_expire)
-    }
-    let keys_sha = try digest(k, "keys.json")
-    try forward("keys.json", keys_sequence, keys_sha.copy(), seen.keys, seen.keys_sha256.copy())
-    let online = try listed_keys(k, directory.roots)
+    let (keys_sequence, keys_sha, online) = try checked_keys(directory.copy(), keys, now, true, seen.copy())
 
     let i = try document(index, INDEX_BYTES_MAX, "index.json")
     try signed_by(i, online, expect(directory, DocType.Index), now, String("index.json"))
@@ -297,6 +320,37 @@ pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, 
     }
     let now_seen = Seen { keys: keys_sequence, keys_sha256: keys_sha, index: sequence, index_sha256: index_sha }
     return Index { sequence: sequence, keys_sequence: keys_sequence, issued: issued, expires: expires, releases: releases, withdrawn: withdrawn, seen: now_seen }
+}
+
+/// The sequence of `keys`, a key list as `directory` published it, once steps 1 to 4 of
+/// `verify_text` hold for it with nothing seen before, but for its expiry: a key tool reads the
+/// last list it published, which may have expired, to number the next one.
+pub fn published_keys_sequence(directory: Directory, keys: String, now: i64) -> i64 ! IndexProblem {
+    let (sequence, _, _) = try checked_keys(directory, keys, now, false, Seen {})
+    return sequence
+}
+
+// Steps 1 to 4 of `verify_text`, the list's expiry only when `expiry`: its sequence, the
+// SHA-256 of its RFC 8785 form and its online keys.
+fn checked_keys(directory: Directory, keys: String, now: i64, expiry: bool, seen: Seen) -> (i64, String, KeySet) ! IndexProblem {
+    if directory.roots.is_empty() {
+        fail IndexProblem.NoRoots
+    }
+    let roots = match KeySet.of(directory.roots.copy()) {
+        ok(s) => s,
+        err(e) => fail IndexProblem.Untrusted("root keys: {e}"),
+    }
+    let k = try document(keys, KEYS_BYTES_MAX, "keys.json")
+    try signed_by(k, roots, expect(directory.copy(), DocType.Keys), now, String("keys.json"))
+    try members(k, ["schema_version", "sequence", "issued", "expires", "keys", "signature"].to_list(), String("keys.json"))
+    let (sequence, _, expires) = try header(k, "keys.json")
+    if expiry and now > expires {
+        fail IndexProblem.Expired(String("keys.json"), expires)
+    }
+    let sha = try digest(k, "keys.json")
+    try forward("keys.json", sequence, sha.copy(), seen.keys, seen.keys_sha256.copy())
+    let online = try listed_keys(k, directory.roots)
+    return (sequence, sha, online)
 }
 
 fn malformed(m: own String) -> IndexProblem {

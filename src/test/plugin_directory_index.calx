@@ -5,8 +5,9 @@ module test.plugin_directory_index
 // type and directory, the trust chain from pinned root keys to each release, and updates that
 // only move forward. Every refusal is checked by its reason.
 
+import plugin.bundle.{BUNDLE_MAX}
 import plugin.directory_canonical.{DEPTH_MAX, canonical, parse_strict}
-import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, KEYS_MAX, RELEASES_MAX, Release, Seen, Withdrawn, blob_matches, index_document, key_list, official_directory, verify_text}
+import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, KEYS_MAX, RELEASES_MAX, Release, Seen, Withdrawn, download_limit, index_document, key_list, official_directory, published_keys_sequence, verified_blob, verify_text}
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_sign.{Context, DocType, KeySet, TrustedKey, check_signature, sign, signed_bytes}
 import plugin.directory_store.{ReleasePin}
@@ -85,7 +86,8 @@ fn sig(doc: Json, keys: List<TrustedKey>, context: Context) -> String {
     return String()
 }
 
-// The eight Ed25519 points of small order, as public keys.
+// The eight Ed25519 points of small order as public keys, in their one encoding and the others
+// a reader might take.
 fn small_order() -> List<List<u8>> {
     var out = List<List<u8>>()
     for text in [
@@ -97,6 +99,14 @@ fn small_order() -> List<List<u8>> {
         "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
         "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
         "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        // Second encodings: x = 0 with its sign set, and y = p and p + 1 for y = 0 and 1, each
+        // with either sign.
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
     ] {
         out.push(from_hex(String(text)) ?? panic("hex"))
     }
@@ -152,10 +162,12 @@ fn canonical_form() {
 
     check(jcs(parse(String(#"[null, true, false, {}, []]"#))) == #"[null,true,false,{},[]]"#, "literals")
     check(jcs(parse(String(#"{"b": [1, {"z": 2, "a": -3}], "a": 778}"#))) == #"{"a":778,"b":[1,{"a":-3,"z":2}]}"#, "nesting")
-    check(jcs(parse(String("[1e3, -0.0, 9007199254740991, -9007199254740991]"))) == "[1000,0,9007199254740991,-9007199254740991]", "integral numbers")
+    check(jcs(parse(String("[0, -0, 778, 9007199254740991, -9007199254740991]"))) == "[0,0,778,9007199254740991,-9007199254740991]", "integers")
     let controls = String(#"["~u0001~u001f\b\f\t<7F><2028>"]"#).replace("~", "\\").replace("<7F>", "\u{7F}").replace("<2028>", "\u{2028}")
     check(jcs(parse(String(#"["~u0001~u001f\b\f\t~u007f~u2028"]"#).replace("~", "\\"))) == controls, "control characters only")
-    for bad in ["[0.5]", "[9007199254740992]", "[-9007199254740992]", "[18446744073709551615]", "[123456789012345678901234567890]", "[1e300]"] {
+    // A fraction or an exponent fails even on an integer: RFC 8785 writes `778.0` as `778`, so
+    // one signature would cover both.
+    for bad in ["[0.5]", "[778.0]", "[7.78e2]", "[1E3]", "[-0.0]", "[0e0]", "[100e-2]", #"{"protocol": 778.0}"#, "[9007199254740992]", "[-9007199254740992]", "[18446744073709551615]", "[123456789012345678901234567890]", "[1e300]"] {
         check(no_form(bad), "{bad} has no exact form here")
     }
 }
@@ -195,8 +207,10 @@ fn signatures() {
     // The same document, reordered and spaced out, is the same signed bytes.
     let text = "{doc}"
     let hex_sig = (doc.pointer(String("/signature/hex")) ?? Json.Null).as_str() ?? panic("hex")
-    let spaced = parse(String(#"{ "list" : [ "a", "b" ], "signature": {"hex": "HEX", "directory": "test", "type": "entry", "key_id": "online-1", "algorithm": "Ed25519"}, "n": 3.0, "name": "Example" }"#).replace("HEX", hex_sig.copy()))
-    check(sig(spaced, keys.copy(), entry.copy()) == "", "order, spacing and integral floats don't change what's signed")
+    let spaced = parse(String(#"{ "list" : [ "a", "b" ], "signature": {"hex": "HEX", "directory": "test", "type": "entry", "key_id": "online-1", "algorithm": "Ed25519"}, "n": 3, "name": "Example" }"#).replace("HEX", hex_sig.copy()))
+    check(sig(spaced, keys.copy(), entry.copy()) == "", "order and spacing don't change what's signed")
+    let as_float = parse(text.replace("\"n\":3", "\"n\":3.0"))
+    check(sig(as_float, keys.copy(), entry.copy()).contains("has a fraction or an exponent"), "3.0 in place of a signed 3 is refused")
 
     for (before, after, want, what) in [
         ("Example", "Exampl3", "doesn't match its contents", "a changed value"),
@@ -233,6 +247,10 @@ fn signatures() {
     says(sig(doc.copy(), List<TrustedKey>(), entry.copy()), "`online-1`, which isn't a trusted key", "no trusted keys")
     for small in small_order() {
         says(sig(doc.copy(), [TrustedKey { key_id: String("online-1"), public: small.copy(), not_after: none }], entry.copy()), "it's a point of small order", "the small-order key {hex(small.copy())}")
+    }
+    // Other y from p up encode no point in its one encoding.
+    for odd in ["efffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"] {
+        says(sig(doc.copy(), [TrustedKey { key_id: String("online-1"), public: from_hex(String(odd)) ?? panic("hex"), not_after: none }], entry.copy()), "it isn't a point in its one encoding", "the second encoding {odd}")
     }
     var short = k.public_key().bytes()
     _ = short.pop()
@@ -458,6 +476,19 @@ fn key_lists(c: Chain, keys: Json, good: Json, seen: Seen) {
     // Its own fields.
     let expired = refusal(c, keys_doc(c, 3, NOW - 9 * DAY, NOW - DAY), good.copy(), Seen {}, "keys.json expired at {NOW - DAY}", "an expired key list")
     check(expired == IndexProblem.Expired(String("keys.json"), NOW - DAY), "expired key list")
+    // The key tool numbers the next list from the last one published, which may have expired,
+    // once every other check holds.
+    let published = "{keys_doc(c, 3, NOW - 9 * DAY, NOW - DAY)}"
+    let found = published_text(trusting(c), published.copy())
+    check(found == "sequence 3", "an expired list's sequence: {found}")
+    var elsewhere = trusting(c)
+    elsewhere.id = String("elsewhere")
+    let other_dir = published_text(elsewhere, published.copy())
+    check(other_dir.contains("isn't signed for the directory `elsewhere`"), "a list for another directory: {other_dir}")
+    let renumbered = published_text(trusting(c), published.replace("\"sequence\":3", "\"sequence\":4"))
+    check(renumbered.contains("doesn't match its contents"), "a list changed after signing: {renumbered}")
+    let twice = published_text(trusting(c), published.replace("\"sequence\":3", "\"sequence\":3,\"sequence\":3"))
+    check(twice.contains("names a member twice"), "a list naming a member twice: {twice}")
     let older = refusal(c, keys.copy(), good.copy(), Seen { keys: 4 }, "keys.json has sequence 3, below 4 seen before", "an older key list")
     check(older == IndexProblem.Rollback(String("keys.json"), 3, 4), "key list rollback")
     let forked = refusal(c, keys_doc(c, 3, NOW - DAY, NOW + 300 * DAY), good.copy(), seen.copy(), "keys.json has sequence 3, as one seen before with other contents", "another key list under a seen sequence")
@@ -737,23 +768,57 @@ fn selection() {
     let unknown = idx.update_check(stranger, ReleasePin.Latest)
     check(unknown.order == none and not unknown.withdrawn and unknown.next == none, "an unknown install updates")
 
-    // Downloads match only the exact signed bytes: length, then SHA-256, then plugin.toml.
-    check(blob_matches(one.copy(), c.bundles[0].copy()), "the signed bundle")
-    check(not blob_matches(one.copy(), c.bundles[1].copy()), "another release's bundle")
-    check(not blob_matches(one.copy(), bundle("sample", "1.0.0", "replacement")), "changed bytes under the same version")
-    check(not blob_matches(one.copy(), String("not a zip").to_bytes()), "not a bundle")
+    // Downloads stop at the signed size, and match only the exact signed bytes: length, then
+    // SHA-256, then plugin.toml. What matches comes back with the bytes it checked.
+    let verified = match verified_blob(one.copy(), c.bundles[0].copy()) {
+        ok(v) => v,
+        err(e) => panic("the signed bundle: {e}"),
+    }
+    check(verified.release().order == 1 and verified.bundle().hash == one.sha256, "the signed bundle")
+    check(verified.into_bytes() == c.bundles[0], "the checked bytes come back")
+    check(download_limit(one.copy()) == some(u64(c.bundles[0].len())), "a download stops at the signed size")
+    check(blob_refusal(one.copy(), c.bundles[1].copy()) != "", "another release's bundle")
+    check(blob_refusal(one.copy(), bundle("sample", "1.0.0", "replacement")) != "", "changed bytes under the same version")
     var longer = c.bundles[0].copy()
     longer.push(0)
-    check(not blob_matches(one.copy(), longer), "a byte appended")
+    check(blob_refusal(one.copy(), longer).contains("bytes, and the release is"), "a byte appended")
     var resized = one.copy()
     resized.size = one.size + 1
-    check(not blob_matches(resized, c.bundles[0].copy()), "a release whose size isn't the bundle's")
-    var unsized = one.copy()
-    unsized.size = 0
-    check(not blob_matches(unsized, c.bundles[0].copy()), "a release without a size")
+    check(blob_refusal(resized, c.bundles[0].copy()).contains("bytes, and the release is"), "a release whose size isn't the bundle's")
+    var other_digest = one.copy()
+    other_digest.sha256 = hex(sha256(String("other").to_bytes()))
+    check(blob_refusal(other_digest, c.bundles[0].copy()).contains("SHA-256 isn't the release's"), "a release with another SHA-256")
     var misnamed = one.copy()
     misnamed.version = String("1.0.1")
-    check(not blob_matches(misnamed, c.bundles[0].copy()), "a release whose version isn't the bundle's")
+    check(blob_refusal(misnamed, c.bundles[0].copy()).contains("plugin.toml says sample 1.0.0, and the release is sample 1.0.1"), "a release whose version isn't the bundle's")
+    let junk = String("not a zip").to_bytes()
+    var signed_junk = one.copy()
+    signed_junk.size = i64.wrap(junk.len())
+    signed_junk.sha256 = hex(sha256(junk))
+    check(blob_refusal(signed_junk, junk).starts_with("bundle: "), "signed bytes that aren't a bundle")
+    for (size, what) in [(0i64, "no size"), (-1i64, "a negative size"), (i64.wrap(BUNDLE_MAX) + 1, "past the bundle limit"), (9007199254740991i64, "2^53 - 1")] {
+        var odd = one.copy()
+        odd.size = size
+        check(download_limit(odd.copy()) == none, "{what} isn't downloaded")
+        check(blob_refusal(odd, c.bundles[0].copy()).contains("isn't one a bundle can have"), "{what} is refused")
+    }
+    var largest = one.copy()
+    largest.size = i64.wrap(BUNDLE_MAX)
+    check(download_limit(largest) == some(BUNDLE_MAX), "a bundle of the largest size")
+}
+
+fn published_text(d: own Directory, keys: own String) -> String {
+    return match published_keys_sequence(d, keys, NOW) {
+        ok(n) => "sequence {n}",
+        err(p) => p.describe(),
+    }
+}
+
+fn blob_refusal(r: own Release, bytes: own List<u8>) -> String {
+    return match verified_blob(r, bytes) {
+        ok(_) => String(),
+        err(e) => e,
+    }
 }
 
 pub fn main() {
