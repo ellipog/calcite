@@ -59,7 +59,7 @@ Calcite solo carga un paquete si todas sus rutas cumplen estas reglas:
 - Cada parte tiene como máximo 100 bytes y cada ruta 200.
 - No hay dos rutas ni dos carpetas que solo se diferencien en mayúsculas y minúsculas, y ningún archivo tiene el nombre de una carpeta, sin distinguir mayúsculas y minúsculas.
 
-El directorio de plugins solo acepta archivos con la forma que escribe `--pack-plugin`. Rechaza un archivo creado con otra herramienta zip, aunque contenga los mismos archivos. Allí, la `version` de `plugin.toml` puede tener como máximo 128 bytes. Acepta como máximo 4096 archivos, 128 MiB (134217728 bytes) tanto empaquetado como sin comprimir, y un `plugin.toml` de como máximo 16 KiB (16384 bytes). `--pack-plugin` empaqueta hasta 65534 archivos y 512 MiB, que Calcite carga, y muestra un aviso por cada uno de estos límites del directorio que el paquete supere.
+El directorio de plugins solo acepta archivos con la forma que escribe `--pack-plugin`. Rechaza un archivo creado con otra herramienta zip, aunque contenga los mismos archivos. Allí, la `version` de `plugin.toml` puede tener como máximo 128 bytes. Acepta como máximo 4096 archivos, 128 MiB (134217728 bytes) tanto empaquetado como sin comprimir, y un `plugin.toml` de como máximo 16 KiB (16384 bytes). `--pack-plugin` empaqueta hasta 65534 archivos, 128 MiB (134217728 bytes) por archivo, un `plugin.toml` de como máximo 1 MiB (1048576 bytes) y 512 MiB tanto empaquetado como sin comprimir, que Calcite carga, y muestra un aviso por cada uno de estos límites del directorio que el paquete supere.
 
 ## Instalar y comprobar la confianza {#install-and-check-trust}
 

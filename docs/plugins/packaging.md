@@ -59,7 +59,7 @@ Calcite loads a bundle only if every path in it follows these rules:
 - A part is at most 100 bytes and a path at most 200.
 - No two paths or directories differ only in case, and no file has the name of a directory in any case.
 
-The plugin directory accepts only archives in the form `--pack-plugin` writes. It refuses an archive made with another zip tool, even one holding the same files. The `version` in `plugin.toml` can be at most 128 bytes there. It takes at most 4,096 files, 128 MiB (134,217,728 bytes) both packed and unpacked, and a `plugin.toml` of at most 16 KiB (16,384 bytes). `--pack-plugin` packs up to 65,534 files and 512 MiB, which Calcite loads, and prints a warning for each of these directory limits a bundle is over.
+The plugin directory accepts only archives in the form `--pack-plugin` writes. It refuses an archive made with another zip tool, even one holding the same files. The `version` in `plugin.toml` can be at most 128 bytes there. It takes at most 4,096 files, 128 MiB (134,217,728 bytes) both packed and unpacked, and a `plugin.toml` of at most 16 KiB (16,384 bytes). `--pack-plugin` packs up to 65,534 files, 128 MiB (134,217,728 bytes) a file, a `plugin.toml` of at most 1 MiB (1,048,576 bytes) and 512 MiB both packed and unpacked, which Calcite loads, and prints a warning for each of these directory limits a bundle is over.
 
 ## Install and check trust
 

@@ -4,7 +4,7 @@ module test.plugin_pack
 // that the same files pack to the same bytes, that the plugin directory inspects the result with
 // no problems and the loader reads it, and what stops the packing.
 
-import plugin.bundle.{BUNDLE_MAX, find_clash, name_fault, name_problem, read_bundle}
+import plugin.bundle.{BUNDLE_MAX, ENTRY_MAX, MANIFEST_MAX, ReadError, find_clash, name_fault, name_problem, read_bundle, read_bundle_bytes}
 import plugin.directory_inspect.{UPLOAD_ENTRIES_MAX, UPLOAD_MANIFEST_MAX, UPLOAD_MAX, inspect_upload}
 import plugin.escape.{escaped}
 import plugin.pack.{OverLimit, PackError, describe, over_limits, pack_folder, pack_plugin, warning}
@@ -12,7 +12,7 @@ import server.i18n.{Locale}
 import std.env.{os}
 import std.fs.{FsError, Kind, exists, kind, make_dir_all, make_link, open, read, remove_dir_all, temp_dir, write}
 import std.path.{join}
-import std.zip.{Zip}
+import std.zip.{Writer, Zip}
 
 const TOML: str = #"
 id = "packed"
@@ -92,9 +92,9 @@ fn packed(root: String) -> List<u8> {
     }
 }
 
-// Why packing `root` stops, in English.
-fn stopped(root: String, what: str) -> String {
-    return match pack_folder(root) {
+// Why packing `root` within `limit` stops, in English.
+fn stopped(root: String, what: str, limit: u64 = BUNDLE_MAX) -> String {
+    return match pack_folder(root, limit) {
         ok(_) => panic("packed {what}"),
         err(e) => describe(Locale.En, e),
     }
@@ -200,7 +200,7 @@ fn stops(scratch: String) {
         err(e) => panic("making a link: {e}"),
     }
     check(describe(Locale.En, PackError.TooMany) == "it has more than 65534 files", "the file cap's message")
-    check(describe(Locale.En, PackError.TooLarge) == "its files are over 536870912 bytes", "the size cap's message")
+    check(describe(Locale.En, PackError.TooLarge(BUNDLE_MAX)) == "its files are over 536870912 bytes", "the size cap's message")
     if ignores_case(scratch.copy()) {
         println("skipped: this file system ignores case, so names that differ only in case are one file or folder")
         return
@@ -264,21 +264,70 @@ fn stale_parts(scratch: String) {
     check(read(out)! == packed(root.copy()) and not exists(part), "a stale .part file is replaced")
 }
 
-// A file over BUNDLE_MAX stops the packing by its size, before it's read: a sparse one, which
-// takes no room on the disk, would otherwise be read whole into memory first.
+// A file over the loader's ENTRY_MAX stops the packing by its size, before it's read: a sparse
+// one, which takes no room on the disk, would otherwise be read whole into memory first. One over
+// BUNDLE_MAX stops at the same cap.
 fn sparse(scratch: String) {
     if os() == "windows" {
         println("skipped: a file can't be made sparse here without asking the system to")
         return
     }
-    let root = join(scratch.copy(), "sparse")
+    for last in [ENTRY_MAX, BUNDLE_MAX] {
+        let root = join(scratch.copy(), "sparse-{last}")
+        put(root.copy(), "plugin.toml", String(TOML).to_bytes())
+        put(root.copy(), "data/big.bin", List<u8>())
+        let big = open(join(root.copy(), "data/big.bin"))!
+        big.write_parts([(last, [1u8].to_list())].to_list(), false)!
+        big.close()!
+        let got = stopped(root, "a sparse file over the file cap")
+        check(got == "`data/big.bin` is over 134217728 bytes, the most Calcite loads for that file", "sparse to {last}: {got}")
+    }
+}
+
+// The loader's limits stop the packing where the loader would refuse the bundle: a plugin.toml
+// over MANIFEST_MAX, files over the limit together, and a bundle over it with its headers.
+fn caps(scratch: String) {
+    let manifest = join(scratch.copy(), "manifest-cap")
+    let at_cap = "{TOML}#{String("x").repeat(usize.wrap(MANIFEST_MAX) - TOML.len() - 2)}\n"
+    check(u64(at_cap.len()) == MANIFEST_MAX, "a plugin.toml of {MANIFEST_MAX} bytes: {at_cap.len()}")
+    put(manifest.copy(), "plugin.toml", at_cap.to_bytes())
+    let p = match pack_folder(manifest.copy()) {
+        ok(r) => r,
+        err(e) => panic("packing a plugin.toml of {MANIFEST_MAX} bytes: {describe(Locale.En, e)}"),
+    }
+    match read_bundle_bytes(String("cap.calcite"), p.bytes.copy()) {
+        ok(_) => {},
+        err(e) => panic("the loader refused a plugin.toml of {MANIFEST_MAX} bytes: {e}"),
+    }
+    let over = "{at_cap}#".to_bytes()
+    put(manifest.copy(), "plugin.toml", over.copy())
+    let got = stopped(manifest, "a plugin.toml over the loader's cap")
+    check(got == "`plugin.toml` is over 1048576 bytes, the most Calcite loads for that file", "plugin.toml cap: {got}")
+    var w = Writer.new()
+    w.add(String("plugin.toml"), over)
+    match read_bundle_bytes(String("over.calcite"), w.finish()) {
+        ok(_) => panic("the loader took a plugin.toml over {MANIFEST_MAX} bytes"),
+        err(ReadError.TooLarge(path, cap)) => check(path == "over.calcite/plugin.toml" and cap == MANIFEST_MAX, "the loader's plugin.toml cap: {path} {cap}"),
+        err(e) => panic("the loader refused a plugin.toml over {MANIFEST_MAX} bytes for another reason: {e}"),
+    }
+
+    let root = join(scratch.copy(), "bundle-cap")
     put(root.copy(), "plugin.toml", String(TOML).to_bytes())
-    put(root.copy(), "data/big.bin", List<u8>())
-    let big = open(join(root.copy(), "data/big.bin"))!
-    big.write_parts([(BUNDLE_MAX, [1u8].to_list())].to_list(), false)!
-    big.close()!
-    let got = stopped(root, "a sparse file over the size cap")
-    check(got == "its files are over 536870912 bytes", "sparse: {got}")
+    put(root.copy(), "data/a.bin", [1u8, 2u8, 3u8].to_list())
+    let files = u64(TOML.len() + 3)
+    let whole = packed(root.copy())
+    let size = u64(whole.len())
+    check(files < size, "the headers make the bundle larger than its files: {files} and {size}")
+    match pack_folder(root.copy(), size) {
+        ok(r) => check(r.bytes == whole, "a bundle at the limit packs as it does under BUNDLE_MAX"),
+        err(e) => panic("packing a bundle at the limit: {describe(Locale.En, e)}"),
+    }
+    let over_bundle = stopped(root.copy(), "a bundle over the limit", size - 1)
+    check(over_bundle == "the bundle would be over {size - 1} bytes", "bundle cap: {over_bundle}")
+    let at_files = stopped(root.copy(), "files at the limit in a bundle over it", files)
+    check(at_files == "the bundle would be over {files} bytes", "files at the cap: {at_files}")
+    let over_files = stopped(root, "files over the limit", files - 1)
+    check(over_files == "its files are over {files - 1} bytes", "files cap: {over_files}")
 }
 
 // A bundle over the plugin directory's limits still packs, and gives a warning for each, with
@@ -350,7 +399,7 @@ fn faults() -> List<(String, PackError)> {
         long_part = "{long_part}a"
     }
     var out = List<(String, PackError)>()
-    for name in [String(""), long, String("data//x"), long_part, String("data/a b"), String("data/.x"), String("data/con.txt")] {
+    for name in [String(""), long, String("data//x"), long_part, String("data/a b"), String("data/.x"), String("data/con.txt"), String("data/com0"), String("data/LPT0.txt")] {
         let fault = name_fault(name.copy()) ?? panic("`{name}` passes the name rule")
         out.push((name.copy(), PackError.Name(name.copy(), fault)))
     }
@@ -361,7 +410,7 @@ fn faults() -> List<(String, PackError)> {
 // it, and names are escaped.
 fn words() {
     let cases = faults()
-    check(cases.len() == 7, "a name for each fault")
+    check(cases.len() == 9, "a name for each fault, and devices numbered 0")
     for (name, e) in cases {
         let english = describe(Locale.En, e.copy())
         let want = name_problem(name.copy()) ?? panic("`{name}` passes name_problem")
@@ -394,6 +443,13 @@ fn words() {
     let gone = describe(Locale.En, PackError.Gone(String("data/x")))
     check(gone == "data/x was removed while it was being packed", "gone: {gone}")
     check(describe(Locale.Es, PackError.Gone(String("data/x"))) != gone, "gone in Spanish")
+    for (e, cap) in [(PackError.FileTooLarge(String("data/x"), ENTRY_MAX), ENTRY_MAX), (PackError.TooLarge(BUNDLE_MAX), BUNDLE_MAX), (PackError.BundleTooLarge(BUNDLE_MAX), BUNDLE_MAX)] {
+        let english = describe(Locale.En, e.copy())
+        for loc in [Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt] {
+            let got = describe(loc, e.copy())
+            check(got != english and got.contains("{cap}"), "{loc.code()}: the cap's message is in English or has no cap: {got}")
+        }
+    }
     let control = describe(Locale.En, PackError.NotAFile(String("data/x\u{1B}[2Jy")))
     check(control == "`data/x\\u\{1B\}[2Jy` isn't the plain file or folder a .calcite archive can hold there", "escaped: {control}")
 
@@ -401,7 +457,7 @@ fn words() {
     let title = String("plug/x\u{1B}]0;owned\u{7}y")
     let gone_title = describe(Locale.En, PackError.Gone(title.copy()))
     check(gone_title == "plug/x\\u\{1B\}]0;owned\\u\{7\}y was removed while it was being packed", "escaped path: {gone_title}")
-    for e in [PackError.NotAFolder(title.copy()), PackError.Gone(title.copy()), PackError.Changed(title.copy()), PackError.Read(title.copy(), title.copy()), PackError.Write(title.copy(), title.copy())] {
+    for e in [PackError.NotAFolder(title.copy()), PackError.Gone(title.copy()), PackError.Changed(title.copy()), PackError.Read(title.copy(), title.copy()), PackError.Write(title.copy(), title.copy()), PackError.FileTooLarge(title.copy(), ENTRY_MAX)] {
         for loc in [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt] {
             let got = describe(loc, e.copy())
             check(got.contains("owned\\u\{7\}y"), "{loc.code()}: the path isn't in it escaped: {got}")
@@ -418,6 +474,7 @@ pub fn main() {
     stops(scratch.copy())
     stale_parts(scratch.copy())
     sparse(scratch.copy())
+    caps(scratch.copy())
     limits(scratch.copy())
     words()
     remove_dir_all(scratch)!

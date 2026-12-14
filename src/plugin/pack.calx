@@ -8,14 +8,16 @@
 /// `name_fault` refuses and names `find_clash` refuses stop the packing, so the bundle loads the
 /// same on every system.
 ///
-/// The limits here are the loader's. The plugin directory's are lower, and a bundle over them is
-/// packed with an `OverLimit` for each, which `--pack-plugin` prints as a warning.
+/// The packing stops at the loader's limits: `entry_max` bytes a file, and `BUNDLE_MAX` bytes for
+/// the files together and for the bundle. It also stops at `PACK_FILES_MAX` files. The plugin
+/// directory's limits are lower, and a bundle over them is packed with an `OverLimit` for each,
+/// which `--pack-plugin` prints as a warning.
 module plugin.pack
 
-import plugin.bundle.{BUNDLE_EXT, BUNDLE_MAX, MANIFEST, NAME_MAX, NAME_PART_MAX, NameClash, NameFault, WASM_ENTRY, find_clash, name_fault}
+import plugin.bundle.{BUNDLE_EXT, BUNDLE_MAX, MANIFEST, NAME_MAX, NAME_PART_MAX, NameClash, NameFault, WASM_ENTRY, entry_max, find_clash, name_fault}
 import plugin.directory_inspect.{UPLOAD_ENTRIES_MAX, UPLOAD_MANIFEST_MAX, UPLOAD_MAX}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, pack_changed, pack_clash, pack_clash_case, pack_clash_folder, pack_clash_folder_case, pack_directory_refuses, pack_gone, pack_name, pack_name_character, pack_name_device, pack_name_dot, pack_name_empty, pack_name_empty_part, pack_name_long, pack_name_long_part, pack_no_manifest, pack_not_a_file, pack_not_a_folder, pack_over_files, pack_over_manifest, pack_over_size, pack_over_unpacked, pack_read, pack_too_large, pack_too_many, pack_write}
+import server.i18n.{Locale, pack_bundle_too_large, pack_changed, pack_clash, pack_clash_case, pack_clash_folder, pack_clash_folder_case, pack_directory_refuses, pack_file_too_large, pack_gone, pack_name, pack_name_character, pack_name_device, pack_name_dot, pack_name_empty, pack_name_empty_part, pack_name_long, pack_name_long_part, pack_no_manifest, pack_not_a_file, pack_not_a_folder, pack_over_files, pack_over_manifest, pack_over_size, pack_over_unpacked, pack_read, pack_too_large, pack_too_many, pack_write}
 import std.fs.{File, FsError, Kind, create_new, kind, list, open_read, real_path, remove_file, rename_synced}
 import std.path.{file_name, join}
 import std.zip.{Writer}
@@ -46,8 +48,14 @@ pub enum PackError {
     Changed(String)
     /// The folder has more than `PACK_FILES_MAX` files to pack.
     TooMany
-    /// The files to pack are over `BUNDLE_MAX` bytes.
-    TooLarge
+    /// The file the bundle would name so is over this many bytes, the most the loader takes for it
+    /// (`entry_max`).
+    FileTooLarge(String, u64)
+    /// The files to pack are over this many bytes, `BUNDLE_MAX` unless `pack_folder` was given
+    /// less.
+    TooLarge(u64)
+    /// The bundle would be over this many bytes, `BUNDLE_MAX` unless `pack_folder` was given less.
+    BundleTooLarge(u64)
     /// A file or folder, by its path, can't be read, and the system's reason.
     Read(String, String)
     /// The bundle, by its path, can't be written, and the system's reason.
@@ -91,7 +99,9 @@ pub fn describe(loc: Locale, e: PackError) -> String {
         PackError.Gone(path) => pack_gone(loc, escaped(path.copy())),
         PackError.Changed(path) => pack_changed(loc, escaped(path.copy())),
         PackError.TooMany => pack_too_many(loc, PACK_FILES_MAX),
-        PackError.TooLarge => pack_too_large(loc, BUNDLE_MAX),
+        PackError.FileTooLarge(name, max) => pack_file_too_large(loc, escaped(name.copy()), max),
+        PackError.TooLarge(max) => pack_too_large(loc, max),
+        PackError.BundleTooLarge(max) => pack_bundle_too_large(loc, max),
         PackError.Read(path, why) => pack_read(loc, escaped(path.copy()), escaped(why.copy())),
         PackError.Write(path, why) => pack_write(loc, escaped(path.copy()), escaped(why.copy())),
     }
@@ -141,8 +151,10 @@ fn fault_words(loc: Locale, fault: NameFault) -> String {
     }
 }
 
-/// The bundle of the plugin in `folder`.
-pub fn pack_folder(folder: String) -> Packed ! PackError {
+/// The bundle of the plugin in `folder`. `limit` lowers `BUNDLE_MAX`, the most bytes its files may
+/// come to and the bundle may be.
+pub fn pack_folder(folder: String, limit: u64 = BUNDLE_MAX) -> Packed ! PackError {
+    let max = limit.min(BUNDLE_MAX)
     match kind(folder.copy()) {
         ok(some(Kind.Dir)) => {},
         _ => fail PackError.NotAFolder(folder.copy()),
@@ -180,7 +192,7 @@ pub fn pack_folder(folder: String) -> Packed ! PackError {
         for part in name.split("/") {
             disk = join(disk, part)
         }
-        let bytes = try read_within(disk, BUNDLE_MAX - total)
+        let bytes = try read_within(disk, name, max - total, max)
         total += u64(bytes.len())
         if name == MANIFEST {
             manifest = u64(bytes.len())
@@ -188,20 +200,25 @@ pub fn pack_folder(folder: String) -> Packed ! PackError {
         w.add(name.copy(), bytes)
     }
     let bytes = w.finish()
+    // A stored file's headers can take a bundle of files just under `max` over it.
+    if u64(bytes.len()) > max {
+        fail PackError.BundleTooLarge(max)
+    }
     let over = over_limits(names.len(), u64(bytes.len()), total, manifest)
     return Packed { bytes: bytes, files: names.len(), over: over }
 }
 
-// The bytes of the file at `disk`, if there are at most `left`. Its size is taken from the open
-// file before anything is read, so a file over `left`, such as a large sparse one, is never read,
-// and no more than that size and one byte are read.
-fn read_within(disk: own String, left: u64) -> List<u8> ! PackError {
+// The bytes of the file at `disk`, which the bundle names `name`, if there are at most
+// `entry_max(name)` and at most `left`, of the `max` the files may come to. Its size is taken from
+// the open file before anything is read, so a file over either, such as a large sparse one, is
+// never read, and no more than that size and one byte are read.
+fn read_within(disk: own String, name: String, left: u64, max: u64) -> List<u8> ! PackError {
     let file = match open_read(disk.copy()) {
         ok(f) => f,
         err(FsError.NotFound) => fail PackError.Gone(disk),
         err(e) => fail PackError.Read(disk, "{e}"),
     }
-    let (bytes, fault) = read_open(file, disk.copy(), left)
+    let (bytes, fault) = read_open(file, disk.copy(), name, left, max)
     if let err(e) = file.close() {
         fail fault ?? PackError.Read(disk, "{e}")
     }
@@ -212,13 +229,17 @@ fn read_within(disk: own String, left: u64) -> List<u8> ! PackError {
 }
 
 // `read_within` on `file`, open at `disk`, leaving it open: its bytes, or why they can't be packed.
-fn read_open(file: File, disk: own String, left: u64) -> (List<u8>, PackError?) {
+fn read_open(file: File, disk: own String, name: String, left: u64, max: u64) -> (List<u8>, PackError?) {
     let size = match file.size() {
         ok(n) => n,
         err(e) => return (List<u8>(), some(PackError.Read(disk, "{e}"))),
     }
+    let cap = entry_max(name)
+    if size > cap {
+        return (List<u8>(), some(PackError.FileTooLarge(name.copy(), cap)))
+    }
     if size > left {
-        return (List<u8>(), some(PackError.TooLarge))
+        return (List<u8>(), some(PackError.TooLarge(max)))
     }
     // A byte past its size, so a file that grew since it was opened isn't cut short.
     let bytes = match file.read_part(0, usize.wrap(size) + 1) {
