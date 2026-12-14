@@ -1,41 +1,51 @@
 /// Regression tests for CAL-1791:
-/// 1. Overlapped region writes during `Ask.Close` (`PendingWrites.begin_close` + `IoState`):
-///    chunks saved at stop tick `T` (`need == T + 1`) stay gated until `Ask.Durable(T)` arrives,
-///    then flush largest-region-first while savers are still encoding (`encoding` non-empty),
-///    while any chunk with `need > T + 1` stays gated until `s.close()` drains all writes.
-/// 2. Save-encoding backlog hysteresis (`SAVE_BACKLOG_HIGH` / `SAVE_BACKLOG_LOW`):
-///    `IoState` signals `GenIn.SavePressure(true)` and `Done.SavePressure(true)` once at
-///    `SAVE_BACKLOG_HIGH` and clears both once at `SAVE_BACKLOG_LOW`.
-/// 3. Full-budget saver expansion on stop (`ChunkJobs.close` / `Threads.stop_savers`):
-///    a dimension with `workers_wanted = 1` keeps 1 saver during play and expands to
-///    `here(1).stop_savers()` on `close()`, persisting every queued chunk intact.
-/// 4. Background settled-chunk saving (`Level.save_settled`):
-///    generated/lit chunks stay unsaved before `SETTLED_SAVE_DELAY_MS`, are saved once settled,
-///    and `save_like_vanilla()` (`eager_all`) leaves `save_settled` as a no-op.
+/// 1. Close-time region-write overlap via the real `Saver` stop-batch acknowledgement path
+///    (`Saving.stop_gate` -> `Ask.StopDurable`):
+///    earlier same-tick `Ask.Durable(T)` does NOT unlock stop-tick chunks, explicit `stop_gate(T)`
+///    after `Save.Level` unlocks stop-tick overlap while keeping `need > T + 1` gated, and a
+///    failed journal sync never unlocks the gate.
+/// 2. Save-encoding backlog hysteresis (`SAVE_BACKLOG_HIGH` / `SAVE_BACKLOG_LOW`), real
+///    `GenOut.step` dispatch suppression + bounded `JoinUrgent` progress under pressure, real
+///    `Level` `PlayerSpawn`/`SpawnSearch` join urgency tracking, and settled-save suppression
+///    while save pressure is asserted.
+/// 3. Full-budget saver expansion on stop (`ChunkJobs.close` / `Threads.stop_savers`) with bounded
+///    close polling and newest-version NBT marker verification on disk.
+/// 4. Background settled-chunk saving (`Level.save_settled`) through real `ChunkJobs`:
+///    persists settled chunks, preserves post-settled `InhabitedTime` and scheduled/consumed block
+///    and fluid ticks through shutdown `.mca` NBT, keeps queue length at 0 when disabled
+///    (`save_like_vanilla`, recording/replay, `save-off`), and rejects stale unload/reload
+///    entries via monotonic generation tokens.
 module test.cal_1791
 
 import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
-import server.chunk_jobs.{Ask, CLOSE_WRITE_BATCH, ChunkContext, ChunkJobs, Done, Loaded, SAVE_BACKLOG_HIGH, SAVE_BACKLOG_LOW, SavedChunk, Whole, open_io_state, step_io}
+import server.chunk_jobs.{Ask, CLOSE_WRITE_BATCH, ChunkContext, ChunkGate, ChunkJobs, Done, Loaded, SAVE_BACKLOG_HIGH, SAVE_BACKLOG_LOW, SavedChunk, Whole, check_gen_save_pressure_dispatch, open_io_state, step_io}
 import server.level.{Level, SETTLED_SAVE_DELAY_MS}
 import server.log.{Entry}
+import server.saving.{Save, Saving}
 import server.threads.{here}
-import std.fs.{exists, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{exists, make_dir_all, remove_dir_all, temp_dir, write}
 import std.net.{Event, Net}
 import std.path.{join}
+import std.time.{Instant}
 import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
+import storage.players.{PlayerFiles}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
+import storage.rescue.{JournalSetup}
 import storage.store.{RecordKind, RecordStore, StoreId}
 import world.chunk.{BlockStates, Chunk}
 import world.flat.{FlatBlocks, FlatWorld}
 import world.light.{LightStates, SkySources}
 import world.pos.{ChunkPos}
 import worldgen.references.{chunk_key}
+
+const POLL_DEADLINE_NS: u64 = 15000000000
 
 fn check(cond: bool, what: String) {
     if not cond {
@@ -92,20 +102,140 @@ fn empty_rest() -> PackedRest {
     return PackedRest.of(ChunkRest { block_entities: [], block_ticks: [], fluid_ticks: [], post_processing: [], structures: empty_structures })
 }
 
-fn chunk_saved_on_disk(storage: mut RegionStorage, pos: ChunkPos) -> bool {
+fn fresh_saved_body(table: BlockStates, states: LightStates) -> SavedChunk {
+    let chunk = sample_chunk(table, 1)
+    var sources = SkySources.new(-64)
+    sources.fill_from(chunk, states)
+    var sky = List<List<u8>?>()
+    var block = List<List<u8>?>()
+    for _ in 0..26 {
+        sky.push(none)
+        block.push(none)
+    }
+    return SavedChunk { chunk: Shared(chunk), sources: some(sources), sky: sky, block: block, lighted: false, whole: true, fresh: true, rest: some(empty_rest()) }
+}
+
+fn read_chunk_nbt(storage: mut RegionStorage, pos: ChunkPos) -> Tag {
     var lines = List<Entry>()
     return match storage.read(pos, mut lines) {
-        ok(some(_)) => true,
-        _ => false,
+        ok(some(root)) => root,
+        _ => panic("missing persisted chunk ({pos.x}, {pos.z})"),
     }
 }
 
-// 1. Close-time region-write overlap preserves the rescue-journal stop-tick durability gate.
-fn test_close_overlap_and_journal_gate() {
-    let dir = fresh_dir(String("close_overlap"))
+fn tag_i64(root: Tag, key: str) -> i64 {
+    let Tag.Compound(m) = root else panic("expected compound root")
+    let v = m.find(String(key)) else panic("missing i64 key {key}")
+    let Tag.Long(n) = v else panic("key {key} is not Long")
+    return n
+}
+
+fn tag_i32(root: Tag, key: str) -> i32 {
+    let Tag.Compound(m) = root else panic("expected compound root")
+    let v = m.find(String(key)) else panic("missing i32 key {key}")
+    let Tag.Int(n) = v else panic("key {key} is not Int")
+    return n
+}
+
+fn tag_list_len(root: Tag, key: str) -> usize {
+    let Tag.Compound(m) = root else panic("expected compound root")
+    let v = m.find(String(key)) else panic("missing list key {key}")
+    let Tag.List(items) = v else panic("key {key} is not List")
+    return items.len()
+}
+
+fn tag_first_tick_coords(root: Tag, key: str) -> (i32, i32, i32) {
+    let Tag.Compound(m) = root else panic("expected compound root")
+    let v = m.find(String(key)) else panic("missing tick list key {key}")
+    let Tag.List(items) = v else panic("key {key} is not List")
+    check(items.len() > 0, "empty tick list {key}")
+    return (tag_i32(items[0], "x"), tag_i32(items[0], "y"), tag_i32(items[0], "z"))
+}
+
+fn pump_level_events(level: mut Level, fresh: List<ChunkPos>, saved_body: SavedChunk?) -> bool {
+    level.dispatch()
+    var progressed = false
+    while let ld = level.take_light() {
+        level.light_done(ld)
+        progressed = true
+    }
+    var done = level.take_done()
+    while let d = done.pop_first() {
+        progressed = true
+        match d {
+            Done.Region(r, lines, bits) => _ = level.read_region(r, lines, bits),
+            Done.Chunk(pos, lines, _, parse_lines, loaded) => {
+                var is_fresh = false
+                for f in fresh {
+                    if f.x == pos.x and f.z == pos.z {
+                        is_fresh = true
+                    }
+                }
+                if is_fresh {
+                    if let body = saved_body {
+                        _ = level.read_chunk(pos, lines, Loaded.Saved(body.copy()), parse_lines)
+                        continue
+                    }
+                }
+                _ = level.read_chunk(pos, lines, loaded, parse_lines)
+            },
+            _ => {},
+        }
+    }
+    if progressed {
+        level.pump()
+    }
+    return progressed
+}
+
+fn wait_level_full(net: Net, level: mut Level, pos: ChunkPos, fresh: List<ChunkPos>, saved_body: SavedChunk?) {
+    let started = unsafe { Instant.now() }
+    var events = List<Event>()
+    while not level.full(pos) {
+        check(unsafe { Instant.now() }.nanos_since(started) < POLL_DEADLINE_NS, "chunk ({pos.x}, {pos.z}) did not become full")
+        if not pump_level_events(mut level, fresh, saved_body) {
+            net.poll(50, mut events)
+        }
+    }
+}
+
+fn wait_level_full_around(net: Net, level: mut Level, center: ChunkPos, radius: i32, fresh: List<ChunkPos>, saved_body: SavedChunk?) {
+    let started = unsafe { Instant.now() }
+    var events = List<Event>()
+    while not level.full_around(center, radius) {
+        check(unsafe { Instant.now() }.nanos_since(started) < POLL_DEADLINE_NS, "chunks around ({center.x}, {center.z}) did not become full")
+        if not pump_level_events(mut level, fresh, saved_body) {
+            net.poll(50, mut events)
+        }
+    }
+}
+
+fn drain_level_close(net: Net, level: mut Level) {
+    let started = unsafe { Instant.now() }
+    var events = List<Event>()
+    while level.chunks_closing() != 0 {
+        check(unsafe { Instant.now() }.nanos_since(started) < POLL_DEADLINE_NS, String("level chunk close timed out"))
+        while let ld = level.take_light() {
+            level.light_done(ld)
+        }
+        _ = level.take_done()
+        if level.chunks_closing() != 0 {
+            net.poll(50, mut events)
+        }
+    }
+}
+
+// 1. Close-time region-write overlap via the real `Saver` stop-batch acknowledgement path,
+//    rejecting earlier same-tick notifications and failed journal syncs (B2 + B5).
+fn test_close_overlap_and_saver_stop_ack() {
+    let root = fresh_dir(String("close_overlap"))
+    let world_dir = join(root.copy(), "world")
+    let region_dir = join(world_dir.copy(), "region")
+    let rescue_dir = join(root.copy(), "rescue")
+    make_dir_all(region_dir.copy())!
     let net = Net.new()!
     let waker = net.waker()!
-    let store = RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Chunk, dir.copy(), true)
+    let store = RecordStore.anvil(StoreId.of_folder(region_dir.copy()), RecordKind.Chunk, region_dir.copy(), true)
     let (s0, a0, to0, _work, _saves, d0, g0) = open_io_state(store, waker)
     var state = s0
     var asks = a0
@@ -114,7 +244,15 @@ fn test_close_overlap_and_journal_gate() {
     var gen = g0
     let empty_starts = parse_compound("\{\}")!
 
-    // Enable rescue-journal gating (durable starts at 0).
+    // Start a real `Saving` thread with rescue journal enabled and register this IO thread's gate.
+    let players = PlayerFiles { folder: join(world_dir.copy(), "players/data") }
+    var saving = Saving.start(players, world_dir.copy(), waker, false)
+    saving.open_journal(JournalSetup { folder: rescue_dir.copy(), level: String("world"), max_bytes: 1 << 30, id: String("1791"), started_ms: 1, prefix: String("journal") })
+    saving.gate(ChunkGate.of(to_asks.share()))
+    saving.wait()
+    _ = saving.take_done()
+
+    // Enable rescue-journal gating on IoState (durable starts at 0).
     to_asks.send(Ask.Gate)
     check(step_io(mut state, mut asks, false), String("gate step"))
 
@@ -145,20 +283,32 @@ fn test_close_overlap_and_journal_gate() {
     to_asks.send(Ask.Close)
     check(step_io(mut state, mut asks, false), String("ask close"))
     check(not state.closed, String("closed while sentinel still encoding"))
-    check(state.writes.ready_len() == 0, "stop chunks ready before Ask.Durable(500): {state.writes.ready_len()}")
+    check(state.writes.ready_len() == 0, "stop chunks ready before saver ack: {state.writes.ready_len()}")
 
-    // Durable at 499 is still behind stop tick 500: nothing may flush yet.
-    to_asks.send(Ask.Durable(499))
-    check(step_io(mut state, mut asks, false), String("durable 499"))
-    check(state.writes.ready_len() == 0, "stop chunks ready at durable=499: {state.writes.ready_len()}")
+    // Earlier same-tick ordinary save through real `Saving`: Saver journals & writes tick 500
+    // and emits `Ask.Durable(500)`, which MUST NOT unlock stop-tick overlap before `level.dat`
+    // and `stop_gate(500)`.
+    saving.tick = 500
+    let early_data = parse_compound("\{flag: 1\}")!
+    saving.save(Save.Data(Identifier { namespace: "minecraft", path: "early_tick_500" }, early_data))
+    saving.wait()
+    _ = saving.take_done()
+    while step_io(mut state, mut asks, false) {}
+    check(state.writes.ready_len() == 0, "earlier same-tick Ask.Durable(500) prematurely unlocked {state.writes.ready_len()} stop chunks")
 
-    // Durable reaches stop tick 500: all 256 tick-500 chunks (`need == 501`) become ready, while
-    // `future_pos` (`need == 502`) stays gated.
-    to_asks.send(Ask.Durable(500))
-    check(step_io(mut state, mut asks, false), String("durable 500"))
-    check(state.writes.ready_len() == CLOSE_WRITE_BATCH, "expected {CLOSE_WRITE_BATCH} ready at durable=500, got {state.writes.ready_len()}")
+    // Now persist `level.dat` and explicitly acknowledge the stop batch at tick 500.
+    let level_tag = parse_compound("\{LevelName: \"world\", Time: 500L, DataVersion: {DATA_VERSION}\}")!
+    saving.save(Save.Level(level_tag))
+    saving.stop_gate(500)
+    saving.wait()
+    _ = saving.take_done()
 
-    // Next step must proactively overlap writing the largest ready region (region 0,0 = 200 chunks)
+    // Processing `Ask.StopDurable(500)` promotes all 256 tick-500 chunks while keeping
+    // `future_pos` (`need = 502`) gated.
+    check(step_io(mut state, mut asks, false), String("stop durable 500"))
+    check(state.writes.ready_len() == CLOSE_WRITE_BATCH, "expected {CLOSE_WRITE_BATCH} ready after stop_gate(500), got {state.writes.ready_len()}")
+
+    // Next step proactively overlaps writing the largest ready region (region 0,0 = 200 chunks)
     // BEFORE sentinel finishes encoding and while `state.closed` is still false.
     check(step_io(mut state, mut asks, false), String("overlap write largest region"))
     check(not state.closed, String("closed prematurely during overlapped write"))
@@ -184,19 +334,78 @@ fn test_close_overlap_and_journal_gate() {
     }
     check(got_closed, String("missing Done.Closed"))
     while let _ = gen.next_event() {}
+    saving.clean()
+    saving.wait()
+    _ = saving.take_done()
 
-    // Verify persisted chunks on disk from both overlapped and final writes.
-    var check_store = RegionStorage.new(dir.copy(), false)
-    for spot in [ChunkPos { x: 0, z: 0 }, ChunkPos { x: 31, z: 5 }, ChunkPos { x: 32, z: 0 }, future_pos, sentinel] {
-        check(chunk_saved_on_disk(mut check_store, spot), "missing persisted chunk ({spot.x}, {spot.z})")
-    }
+    // Verify persisted chunk NBT markers on disk from both overlapped and final writes.
+    var check_store = RegionStorage.new(region_dir.copy(), false)
+    check(tag_i32(read_chunk_nbt(mut check_store, ChunkPos { x: 0, z: 0 }), "tag") == 0, String("wrong marker for (0, 0)"))
+    check(tag_i32(read_chunk_nbt(mut check_store, ChunkPos { x: 31, z: 5 }), "tag") == 191, String("wrong marker for (31, 5)"))
+    check(tag_i32(read_chunk_nbt(mut check_store, ChunkPos { x: 32, z: 0 }), "tag") == 200, String("wrong marker for (32, 0)"))
+    check(tag_i32(read_chunk_nbt(mut check_store, future_pos), "tag") == 9999, String("wrong marker for future_pos"))
+    check(tag_i32(read_chunk_nbt(mut check_store, sentinel), "tag") == 7777, String("wrong marker for sentinel"))
     check_store.close()!
-    remove_dir_all(dir)!
-    println("ok close_overlap_and_journal_gate")
+
+    // Failed journal sync through real `Saving`: point the journal folder at a regular file so
+    // `Journal.add()` deterministically fails to write/sync; neither `Durable` nor `StopDurable`
+    // may unlock stop-overlap writes.
+    let fail_world = join(root.copy(), "fail_world")
+    let fail_region = join(fail_world.copy(), "region")
+    make_dir_all(fail_region.copy())!
+    let blocked_rescue = join(root.copy(), "blocked_rescue_file")
+    write(blocked_rescue.copy(), "blocked".to_bytes())!
+    let fail_store = RecordStore.anvil(StoreId.of_folder(fail_region.copy()), RecordKind.Chunk, fail_region.copy(), true)
+    let (fs0, fa0, fto0, _fw, _fs, _fd, _fg) = open_io_state(fail_store, waker)
+    var fstate = fs0
+    var fasks = fa0
+    var fto = fto0
+    var fail_saving = Saving.start(PlayerFiles { folder: join(fail_world.copy(), "players/data") }, fail_world.copy(), waker, false)
+    fail_saving.open_journal(JournalSetup { folder: blocked_rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("1791f"), started_ms: 1, prefix: String("journal") })
+    fail_saving.gate(ChunkGate.of(fto.share()))
+    fail_saving.wait()
+    var fail_log_count: usize = 0
+    for batch in fail_saving.take_done() {
+        fail_log_count += batch.len()
+    }
+
+    fto.send(Ask.Gate)
+    check(step_io(mut fstate, mut fasks, false), String("fail gate"))
+    fto.send(Ask.ParkStarts(sentinel, empty_starts.copy()))
+    check(step_io(mut fstate, mut fasks, false), String("fail sentinel"))
+    for i in 0..CLOSE_WRITE_BATCH {
+        let pos = ChunkPos { x: i32.wrap(i % 32), z: i32.wrap(i / 32) }
+        fstate.writes.need_at_least(chunk_key(pos.x, pos.z), 501)
+        fto.send(Ask.Write(pos, chunk_bytes(pos, i32.wrap(i))))
+        check(step_io(mut fstate, mut fasks, false), String("fail queue stop chunk"))
+    }
+    fto.send(Ask.Close)
+    check(step_io(mut fstate, mut fasks, false), String("fail ask close"))
+
+    fail_saving.tick = 500
+    fail_saving.save(Save.Level(parse_compound("\{LevelName: \"world\", Time: 500L, DataVersion: {DATA_VERSION}\}")!))
+    fail_saving.stop_gate(500)
+    fail_saving.wait()
+    for batch in fail_saving.take_done() {
+        fail_log_count += batch.len()
+    }
+    check(fail_log_count > 0, String("expected journal failure log entry on blocked rescue path"))
+    while step_io(mut fstate, mut fasks, false) {}
+    check(fstate.writes.ready_len() == 0, "failed journal sync unlocked {fstate.writes.ready_len()} stop chunks")
+    check(fstate.writes.len() == CLOSE_WRITE_BATCH, "failed journal sync flushed writes early: {fstate.writes.len()}")
+
+    // Finish sentinel cleanly so no resources leak.
+    fto.send(Ask.Saved(sentinel, 1, some(chunk_bytes(sentinel, 1))))
+    check(step_io(mut fstate, mut fasks, false), String("fail sentinel saved"))
+    check(fstate.closed, String("fail state did not close"))
+
+    remove_dir_all(root)!
+    println("ok close_overlap_and_saver_stop_ack")
 }
 
-// 2. Save-encoding pressure hysteresis signals worldgen and ChunkJobs cleanly without duplicates.
-fn test_save_pressure_hysteresis() {
+// 2. Save-encoding pressure hysteresis, real `GenOut.step` suppression + urgent join progress,
+//    real `Level` `PlayerSpawn`/`SpawnSearch` urgency, and settled-save suppression (B4 + B5).
+fn test_save_pressure_and_join_progress() {
     let dir = fresh_dir(String("save_pressure"))
     let net = Net.new()!
     let waker = net.waker()!
@@ -209,7 +418,7 @@ fn test_save_pressure_hysteresis() {
     var gen = g0
     let empty_starts = parse_compound("\{\}")!
 
-    // Queue SAVE_BACKLOG_HIGH - 1 encodes: must NOT trigger pressure yet.
+    // Part A: Hysteresis watermarks on IoState.
     for i in 0..SAVE_BACKLOG_HIGH - 1 {
         to_asks.send(Ask.ParkStarts(ChunkPos { x: i32.wrap(i), z: 0 }, empty_starts.copy()))
         check(step_io(mut state, mut asks, false), String("park below high"))
@@ -217,18 +426,15 @@ fn test_save_pressure_hysteresis() {
     check(gen.next_event() == none, String("SavePressure(true) fired before SAVE_BACKLOG_HIGH"))
     check(done.next() == none, String("Done.SavePressure(true) fired before SAVE_BACKLOG_HIGH"))
 
-    // Crossing SAVE_BACKLOG_HIGH fires exactly once to both GenThread and Done.
     to_asks.send(Ask.ParkStarts(ChunkPos { x: i32.wrap(SAVE_BACKLOG_HIGH - 1), z: 0 }, empty_starts.copy()))
     check(step_io(mut state, mut asks, false), String("park at high"))
     check(gen.next_event() == some(String("save_pressure:true")), String("expected GenIn.SavePressure(true) at SAVE_BACKLOG_HIGH"))
-    let d_hi = done.next()
-    let got_done_hi = match d_hi {
+    let got_done_hi = match done.next() {
         some(Done.SavePressure(true)) => true,
         _ => false,
     }
     check(got_done_hi, String("expected Done.SavePressure(true) at SAVE_BACKLOG_HIGH"))
 
-    // Additional encodes above high watermark must NOT emit duplicate signals.
     for i in SAVE_BACKLOG_HIGH..SAVE_BACKLOG_HIGH + 8 {
         to_asks.send(Ask.ParkStarts(ChunkPos { x: i32.wrap(i), z: 0 }, empty_starts.copy()))
         check(step_io(mut state, mut asks, false), String("park above high"))
@@ -236,7 +442,6 @@ fn test_save_pressure_hysteresis() {
     check(gen.next_event() == none, String("duplicate SavePressure(true) above high watermark"))
     check(done.next() == none, String("duplicate Done.SavePressure(true) above high watermark"))
 
-    // Drain down to SAVE_BACKLOG_LOW + 1: hysteresis keeps pressure asserted.
     let total = SAVE_BACKLOG_HIGH + 8
     let to_drain_above_low = total - (SAVE_BACKLOG_LOW + 1)
     for i in 0..to_drain_above_low {
@@ -248,7 +453,6 @@ fn test_save_pressure_hysteresis() {
     }
     check(done.next() == none, String("Done.SavePressure(false) fired before SAVE_BACKLOG_LOW"))
 
-    // One more completion reaches SAVE_BACKLOG_LOW and clears pressure once.
     let idx = to_drain_above_low
     to_asks.send(Ask.Saved(ChunkPos { x: i32.wrap(idx), z: 0 }, u64(idx + 1), none))
     check(step_io(mut state, mut asks, false), String("saved at low"))
@@ -260,14 +464,12 @@ fn test_save_pressure_hysteresis() {
         }
     }
     check(saw_gen_low, String("missing GenIn.SavePressure(false) at SAVE_BACKLOG_LOW"))
-    let d_lo = done.next()
-    let got_done_lo = match d_lo {
+    let got_done_lo = match done.next() {
         some(Done.SavePressure(false)) => true,
         _ => false,
     }
     check(got_done_lo, String("missing Done.SavePressure(false) at SAVE_BACKLOG_LOW"))
 
-    // Drain remaining encodes and close cleanly.
     for i in idx + 1..total {
         to_asks.send(Ask.Saved(ChunkPos { x: i32.wrap(i), z: 0 }, u64(i + 1), none))
         check(step_io(mut state, mut asks, false), String("saved tail"))
@@ -275,11 +477,65 @@ fn test_save_pressure_hysteresis() {
     to_asks.send(Ask.Close)
     check(step_io(mut state, mut asks, false), String("close"))
     check(state.closed, String("state did not close"))
+
+    // Part B: Real `GenOut.step` dispatch under save pressure + bounded `JoinUrgent` progress.
+    let (p1, p2, p3, p4) = check_gen_save_pressure_dispatch(4, waker)
+    check(p1 == 0, "ordinary generation dispatched {p1} tasks under save pressure")
+    check(p2 == 2, "expected 2 bounded join-urgent tasks under save pressure with 4 workers, got {p2}")
+    check(p3 == 0, "ordinary generation dispatched {p3} tasks after join urgency cleared while still pressured")
+    check(p4 > 0, "generation failed to resume after save pressure cleared: {p4}")
+
+    // Part C + D: Real `Level` + `ChunkJobs` `SpawnSearch`/`PlayerSpawn` urgency tracking and
+    // settled-save suppression while `Done.SavePressure(true)` is asserted.
+    let ctx = test_context()
+    let blocks = FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }
+    var flat_world = FlatWorld.new(blocks, ctx.table.copy())
+    let flat_c = flat_world.take_chunk() else panic("no flat chunk")
+    let states = LightStates.new()
+    let level_dir = fresh_dir(String("save_pressure_level"))
+    let jobs = ChunkJobs.new(level_dir.copy(), ctx.copy(), none, waker, 1, false)
+    var level = Level.new(4, 4)
+    level.ground(flat_c)
+    level.open(some(jobs), ctx.copy(), none)
+    check(not level.join_urgent_active(), String("join_urgent active before any join ticket"))
+
+    // `SpawnSearch` asserts join urgency until its candidate chunk becomes full.
+    let search_pos = ChunkPos { x: 10, z: 10 }
+    level.search_spawn(search_pos)
+    check(level.join_urgent_active(), String("SpawnSearch ticket did not assert join_urgent"))
+    wait_level_full(net, mut level, search_pos, [], none)
+    check(not level.join_urgent_active(), String("join_urgent stayed asserted after SpawnSearch chunk became full"))
+
+    // `PlayerSpawn` asserts join urgency until the full 7x7 spawn square loads.
+    let spawn_pos = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn_pos)
+    check(level.join_urgent_active(), String("PlayerSpawn ticket did not assert join_urgent"))
+    let saved_body = fresh_saved_body(ctx.table, states)
+    wait_level_full_around(net, mut level, spawn_pos, 3, [spawn_pos], some(saved_body.copy()))
+    check(not level.join_urgent_active(), String("join_urgent stayed asserted after PlayerSpawn square loaded"))
+    check(level.is_unsaved(spawn_pos), String("spawn_pos should start unsaved"))
+
+    // Schedule settled save for `spawn_pos`, then assert `Done.SavePressure(true)` through real
+    // `ChunkJobs.take_done()`: `save_settled` must be suppressed while pressured and run once clear.
+    level.save_settled(1000)
+    level.send_save_pressure_done(true)
+    _ = level.take_done()
+    level.save_settled(1000 + SETTLED_SAVE_DELAY_MS)
+    check(level.is_unsaved(spawn_pos), String("save_settled ran despite SavePressure(true)"))
+    level.send_save_pressure_done(false)
+    _ = level.take_done()
+    level.save_settled(1000 + SETTLED_SAVE_DELAY_MS)
+    check(not level.is_unsaved(spawn_pos), String("save_settled did not resume after SavePressure(false)"))
+
+    level.close_chunks(false)
+    drain_level_close(net, mut level)
+    remove_dir_all(level_dir)!
     remove_dir_all(dir)!
-    println("ok save_pressure_hysteresis")
+    println("ok save_pressure_and_join_progress")
 }
 
-// 3. `ChunkJobs.close` expands savers from `workers_wanted` (1) to full `stop_savers` budget.
+// 3. `ChunkJobs.close` expands savers from `workers_wanted` (1) to full `stop_savers` budget,
+//    uses bounded close polling, and persists the newest written version/marker on disk (B5).
 fn test_stop_expands_savers() {
     let dir = fresh_dir(String("stop_savers"))
     let net = Net.new()!
@@ -292,9 +548,14 @@ fn test_stop_expands_savers() {
     for i in 0..count {
         let pos = ChunkPos { x: i32.wrap(i), z: 0 }
         let chunk = sample_chunk(ctx.table, 1)
-        let whole = Whole { chunk: Shared(chunk), rest: empty_rest(), last_update: 100, inhabited: 0 }
+        let whole = Whole { chunk: Shared(chunk), rest: empty_rest(), last_update: 100, inhabited: i64.wrap(i) + 1 }
         jobs.save_chunk(pos, whole, none)
     }
+    // Queue a newer version of chunk (0, 0) to prove expanded savers preserve newest-version order.
+    let newest_pos = ChunkPos { x: 0, z: 0 }
+    let newest_whole = Whole { chunk: Shared(sample_chunk(ctx.table, 1)), rest: empty_rest(), last_update: 250, inhabited: 999 }
+    jobs.save_chunk(newest_pos, newest_whole, none)
+
     // During play, savers stay capped at `workers_wanted = 1`.
     check(jobs.saver_count() == 1, "expected 1 saver in play with workers_wanted=1, got {jobs.saver_count()}")
 
@@ -302,9 +563,11 @@ fn test_stop_expands_savers() {
     jobs.close()
     check(jobs.saver_count() == want_stop, "expected {want_stop} savers on stop, got {jobs.saver_count()}")
 
+    let started = unsafe { Instant.now() }
     var closed = false
     var events = List<Event>()
     while not closed {
+        check(unsafe { Instant.now() }.nanos_since(started) < POLL_DEADLINE_NS, String("expanded-saver close timed out"))
         for d in jobs.take_done() {
             match d {
                 Done.Closed(_) => closed = true,
@@ -312,94 +575,198 @@ fn test_stop_expands_savers() {
             }
         }
         if not closed {
-            net.poll(100, mut events)
+            net.poll(50, mut events)
         }
     }
 
-    // Every saved chunk must read back intact.
+    // Verify exact persisted markers and newest version for chunk (0, 0).
     var check_store = RegionStorage.new(dir.copy(), false)
-    for i in 0..count {
+    let root0 = read_chunk_nbt(mut check_store, newest_pos)
+    let lu0 = tag_i64(root0, "LastUpdate")
+    let inh0 = tag_i64(root0, "InhabitedTime")
+    check(lu0 == 250, "chunk (0, 0) persisted stale LastUpdate {lu0}")
+    check(inh0 == 999, "chunk (0, 0) persisted stale InhabitedTime {inh0}")
+    for i in 1..count {
         let pos = ChunkPos { x: i32.wrap(i), z: 0 }
-        check(chunk_saved_on_disk(mut check_store, pos), "missing chunk ({pos.x}, {pos.z}) after expanded-saver stop")
+        let root_i = read_chunk_nbt(mut check_store, pos)
+        check(tag_i64(root_i, "LastUpdate") == 100, "wrong LastUpdate for ({pos.x}, {pos.z})")
+        check(tag_i64(root_i, "InhabitedTime") == i64.wrap(i) + 1, "wrong InhabitedTime for ({pos.x}, {pos.z})")
     }
     check_store.close()!
     remove_dir_all(dir)!
     println("ok stop_expands_savers")
 }
 
-// 4. `Level.save_settled` drains settled lit generated chunks after `SETTLED_SAVE_DELAY_MS`
-//    and stays a no-op under `save_like_vanilla()` (`eager_all`).
-fn test_save_settled() {
+// 4. Real `ChunkJobs` settled saving, post-settled `inhabit`/block-tick/fluid-tick persistence
+//    through shutdown `.mca`, zero queue accumulation when disabled, and unload/reload
+//    generation-token protection (B1 + B3 + B5).
+fn test_save_settled_persistence_and_queue_bounds() {
+    let dir = fresh_dir(String("save_settled"))
+    let net = Net.new()!
+    let waker = net.waker()!
     let ctx = test_context()
     let blocks = FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }
     var flat_world = FlatWorld.new(blocks, ctx.table.copy())
     let flat_c = flat_world.take_chunk() else panic("no flat chunk")
     let states = LightStates.new()
-    let pos = ChunkPos { x: 0, z: 0 }
+    let saved_body = fresh_saved_body(ctx.table, states)
 
-    let chunk = sample_chunk(ctx.table, 1)
-    var sources = SkySources.new(-64)
-    sources.fill_from(chunk, states)
-    var sky = List<List<u8>?>()
-    var block = List<List<u8>?>()
-    for _ in 0..26 {
-        sky.push(none)
-        block.push(none)
-    }
-    let saved_body = SavedChunk { chunk: Shared(chunk), sources: some(sources), sky: sky, block: block, lighted: false, whole: true, fresh: true, rest: some(empty_rest()) }
+    let pos0 = ChunkPos { x: 0, z: 0 }
+    let pos1 = ChunkPos { x: 1, z: 0 }
+    let pos_clean = ChunkPos { x: -1, z: 0 }
 
-    // Live mode (`eager_all == false`): settled generated chunk saves after SETTLED_SAVE_DELAY_MS.
+    // Part A: Real `ChunkJobs` settled saving + post-settled world state persistence.
+    let jobs = ChunkJobs.new(dir.copy(), ctx.copy(), none, waker, 1, false)
     var live = Level.new(4, 4)
     live.ground(flat_c.copy())
-    live.open(none, ctx.copy(), none)
-    live.load_spawn(pos)
-    for dx in -3..4 {
-        for dz in -3..4 {
-            let p = ChunkPos { x: dx, z: dz }
-            let loaded = if dx == 0 and dz == 0 { Loaded.Saved(saved_body.copy()) } else { Loaded.Generate }
-            check(live.read_chunk(p, [], loaded, []), "live read_chunk ({dx}, {dz}) failed")
-        }
-    }
-    live.pump()
-    check(live.light_of(pos) != none, String("fresh generated chunk was not lit"))
-    check(live.is_unsaved(pos), String("fresh generated chunk should start unsaved"))
+    live.open(some(jobs), ctx.copy(), none)
+    live.load_spawn(pos0)
+    live.add_player(pos0, 1)
+    wait_level_full_around(net, mut live, pos0, 3, [pos0, pos1, pos_clean], some(saved_body.copy()))
+    check(live.light_of(pos0) != none and live.light_of(pos1) != none, String("fresh chunks were not lit"))
+    check(live.is_unsaved(pos0) and live.is_unsaved(pos1) and live.is_unsaved(pos_clean), String("fresh chunks should start unsaved"))
 
-    // First tick schedules ready_at = 1000 + SETTLED_SAVE_DELAY_MS; not saved yet.
+    // Schedule a block tick on `pos1` BEFORE its settled save so we can verify consuming it later
+    // marks `pos1` dirty again and clears the stale tick on disk.
+    live.schedule_block_tick(1, 16, -64, 0, 10, 0)
+
+    // Before SETTLED_SAVE_DELAY_MS: not saved yet.
     live.save_settled(1000)
-    check(live.is_unsaved(pos), String("chunk saved before SETTLED_SAVE_DELAY_MS elapsed"))
+    check(live.is_unsaved(pos0) and live.is_unsaved(pos1), String("chunks saved before SETTLED_SAVE_DELAY_MS"))
     live.save_settled(1000 + SETTLED_SAVE_DELAY_MS - 1)
-    check(live.is_unsaved(pos), String("chunk saved 1 ms before SETTLED_SAVE_DELAY_MS"))
+    check(live.is_unsaved(pos0) and live.is_unsaved(pos1), String("chunks saved 1 ms early"))
 
-    // At exactly 1000 + SETTLED_SAVE_DELAY_MS, the chunk is background-saved.
+    // At SETTLED_SAVE_DELAY_MS: settled chunks background-save through real `ChunkJobs`.
     live.save_settled(1000 + SETTLED_SAVE_DELAY_MS)
-    check(not live.is_unsaved(pos), String("settled generated chunk was not saved at SETTLED_SAVE_DELAY_MS"))
+    check(not live.is_unsaved(pos0), String("pos0 was not settled-saved"))
+    check(not live.is_unsaved(pos1), String("pos1 was not settled-saved"))
+    check(not live.is_unsaved(pos_clean), String("pos_clean was not settled-saved"))
 
-    // Vanilla-tick-save mode (`eager_all == true`): `save_settled` is a complete no-op.
-    var vanilla = Level.new(4, 4)
-    vanilla.ground(flat_c)
-    vanilla.save_like_vanilla()
-    vanilla.open(none, ctx, none)
-    vanilla.load_spawn(pos)
+    // Post-settled mutations on `pos0`: `inhabit` + scheduled block & fluid ticks MUST restore dirty state.
+    for _ in 0..5 {
+        live.inhabit(pos0)
+    }
+    check(live.is_unsaved(pos0), String("inhabit() after settled save failed to mark pos0 unsaved"))
+    live.schedule_block_tick(1, 2, -64, 3, 20, 0)
+    live.schedule_fluid_tick(1, 4, -64, 5, 30, 0)
+
+    // Post-settled tick consumption on `pos1` MUST restore dirty state so consumed tick is not stale on disk.
+    live.game_time = 10
+    let taken = live.take_block_ticks()
+    check(taken.len() == 1, "expected 1 due block tick on pos1, got {taken.len()}")
+    check(live.is_unsaved(pos1), String("take_block_ticks() after settled save failed to mark pos1 unsaved"))
+
+    // Shutdown & inspect persisted `.mca` NBT directly on disk.
+    live.close_chunks(false)
+    drain_level_close(net, mut live)
+
+    var check_store = RegionStorage.new(dir.copy(), false)
+    let root_clean = read_chunk_nbt(mut check_store, pos_clean)
+    check(tag_i64(root_clean, "InhabitedTime") == 0, String("settled-saved clean chunk missing or corrupt"))
+
+    let root0 = read_chunk_nbt(mut check_store, pos0)
+    let got_inh = tag_i64(root0, "InhabitedTime")
+    let got_bt = tag_list_len(root0, "block_ticks")
+    let got_ft = tag_list_len(root0, "fluid_ticks")
+    check(got_inh == 5, "post-settled InhabitedTime lost on disk: got {got_inh}")
+    check(got_bt == 1, "post-settled block_ticks lost on disk: len={got_bt}")
+    check(tag_first_tick_coords(root0, "block_ticks") == (2, -64, 3), String("wrong persisted block_tick coords"))
+    check(got_ft == 1, "post-settled fluid_ticks lost on disk: len={got_ft}")
+    check(tag_first_tick_coords(root0, "fluid_ticks") == (4, -64, 5), String("wrong persisted fluid_tick coords"))
+
+    let root1 = read_chunk_nbt(mut check_store, pos1)
+    let got_bt1 = tag_list_len(root1, "block_ticks")
+    check(got_bt1 == 0, "consumed block tick remained stale on disk: len={got_bt1}")
+    check_store.close()!
+
+    // Part B: Disabled settled saving (`save_like_vanilla`, recording/replay, `save-off`) keeps
+    // `settled_queue_len() == 0` so long flights never accumulate unbounded stale entries.
+    for mode in 0..3 {
+        var disabled = Level.new(4, 4)
+        disabled.ground(flat_c.copy())
+        if mode == 0 {
+            disabled.save_like_vanilla()
+        } else if mode == 1 {
+            disabled.set_settled_saving(false)
+        } else {
+            disabled.no_save = true
+        }
+        disabled.open(none, ctx.copy(), none)
+        disabled.load_spawn(pos0)
+        for dx in -3..4 {
+            for dz in -3..4 {
+                let p = ChunkPos { x: dx, z: dz }
+                let loaded = if dx == 0 and dz == 0 { Loaded.Saved(saved_body.copy()) } else { Loaded.Generate }
+                check(disabled.read_chunk(p, [], loaded, []), "disabled mode {mode} read_chunk failed")
+            }
+        }
+        disabled.pump()
+        check(disabled.is_unsaved(pos0), "disabled mode {mode} should start unsaved")
+        check(disabled.settled_queue_len() == 0, "disabled mode {mode} accumulated {disabled.settled_queue_len()} settled entries")
+        disabled.save_settled(1000)
+        disabled.save_settled(1000 + SETTLED_SAVE_DELAY_MS + 10000)
+        check(disabled.is_unsaved(pos0), "disabled mode {mode} unexpectedly saved via save_settled")
+        check(disabled.settled_queue_len() == 0, "disabled mode {mode} non-empty queue after save_settled")
+    }
+
+    // Part C: Unload + reload before previous deadline cannot let the stale entry consume the
+    // new membership prematurely (monotonic generation token).
+    let reload_pos = ChunkPos { x: 20, z: 0 }
+    var gen_level = Level.new(2, 2)
+    gen_level.ground(flat_c)
+    gen_level.open(none, ctx, none)
+    gen_level.add_player(reload_pos, 1)
+    gen_level.pump()
     for dx in -3..4 {
         for dz in -3..4 {
-            let p = ChunkPos { x: dx, z: dz }
+            let p = ChunkPos { x: reload_pos.x + dx, z: reload_pos.z + dz }
             let loaded = if dx == 0 and dz == 0 { Loaded.Saved(saved_body.copy()) } else { Loaded.Generate }
-            check(vanilla.read_chunk(p, [], loaded, []), "vanilla read_chunk ({dx}, {dz}) failed")
+            _ = gen_level.read_chunk(p, [], loaded, [])
         }
     }
-    vanilla.pump()
-    check(vanilla.light_of(pos) != none, String("vanilla-mode generated chunk was not lit"))
-    check(vanilla.is_unsaved(pos), String("vanilla-mode generated chunk should start unsaved"))
-    vanilla.save_settled(1000)
-    vanilla.save_settled(1000 + SETTLED_SAVE_DELAY_MS + 10000)
-    check(vanilla.is_unsaved(pos), String("save_settled must be a no-op when save_like_vanilla() is active"))
-    println("ok save_settled")
+    gen_level.pump()
+    check(gen_level.light_of(reload_pos) != none, String("reload_pos gen1 not lit"))
+    gen_level.save_settled(1000)
+    check(gen_level.is_unsaved(reload_pos), String("reload_pos gen1 saved too early"))
+
+    // Unload `reload_pos` before its t=4000 deadline, then reload a fresh generation at t=3500.
+    gen_level.remove_player(reload_pos, 1)
+    gen_level.pump()
+    gen_level.tick_unload()
+    gen_level.pump()
+    check(not gen_level.full(reload_pos), String("reload_pos failed to unload"))
+
+    gen_level.add_player(reload_pos, 1)
+    gen_level.pump()
+    for dx in -3..4 {
+        for dz in -3..4 {
+            let p = ChunkPos { x: reload_pos.x + dx, z: reload_pos.z + dz }
+            let loaded = if dx == 0 and dz == 0 { Loaded.Saved(saved_body.copy()) } else { Loaded.Generate }
+            _ = gen_level.read_chunk(p, [], loaded, [])
+        }
+    }
+    gen_level.pump()
+    check(gen_level.is_unsaved(reload_pos), String("reload_pos gen2 should start unsaved"))
+    gen_level.save_settled(3500)
+
+    // At the OLD deadline (1000 + SETTLED_SAVE_DELAY_MS), stale gen1 entry must be ignored.
+    gen_level.save_settled(1000 + SETTLED_SAVE_DELAY_MS)
+    check(gen_level.is_unsaved(reload_pos), String("stale settled entry prematurely saved reloaded chunk"))
+    gen_level.save_settled(3500 + SETTLED_SAVE_DELAY_MS - 1)
+    check(gen_level.is_unsaved(reload_pos), String("reloaded chunk saved 1 ms before new deadline"))
+
+    // At the NEW deadline (3500 + SETTLED_SAVE_DELAY_MS), gen2 saves normally.
+    gen_level.save_settled(3500 + SETTLED_SAVE_DELAY_MS)
+    check(not gen_level.is_unsaved(reload_pos), String("reloaded chunk failed to save at new deadline"))
+
+    remove_dir_all(dir)!
+    println("ok save_settled_persistence_and_queue_bounds")
 }
 
 pub fn main() {
-    test_close_overlap_and_journal_gate()
-    test_save_pressure_hysteresis()
+    test_close_overlap_and_saver_stop_ack()
+    test_save_pressure_and_join_progress()
     test_stop_expands_savers()
-    test_save_settled()
+    test_save_settled_persistence_and_queue_bounds()
     println("ok")
 }

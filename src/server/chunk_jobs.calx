@@ -78,7 +78,7 @@ import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSo
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange}
 import worldgen.scheduler.{Retro, Saved, Scheduler, WholeChunk}
-import worldgen.structures.{Rings}
+import worldgen.structures.{Rings, Structures}
 import worldgen.template.{Template, TemplateAsk}
 
 /// The thread vanilla's region files log on, `Util.ioPool`'s first.
@@ -170,6 +170,7 @@ pub struct PendingWrites {
     is_gated: bool = false
     closing: bool = false
     durable: u64 = 0
+    stop_durable: u64? = none
     need: Map<i64, u64> = Map<i64, u64>()
 }
 
@@ -229,8 +230,9 @@ impl PendingWrites {
     }
 
     /// Whether the chunk at `key`'s write may go. During a clean stop (`closing`), once the
-    /// saver has synced the stop tick `T` (`durable >= T`, with players and `level.dat` on disk),
-    /// chunks saved at `T` (`need == T + 1`) may overlap with saver encoding (CAL-1791).
+    /// saver explicitly confirms the stop batch at tick `T` (players, dimensions, and `level.dat`)
+    /// is durably synced to the rescue journal and disk without write failures (`stop_durable`),
+    /// chunks saved at `T` (`need <= T + 1`) may overlap with saver encoding (CAL-1791).
     pub fn may_go(self, key: i64) -> bool {
         if not self.is_gated {
             return true
@@ -239,7 +241,12 @@ impl PendingWrites {
         if need <= self.durable {
             return true
         }
-        return self.closing and need == self.durable + 1
+        if self.closing {
+            if let stop_t = self.stop_durable {
+                return need <= stop_t + 1
+            }
+        }
+        return false
     }
 
     /// Holds `bytes` to write at `pos`, `none` to clear it, in place of what's held of it, at
@@ -290,19 +297,41 @@ impl PendingWrites {
     /// Gated by the rescue journal from its first batch, at `now` (CAL-1040, CAL-1054).
     pub fn gate(mut self, now: u64) {
         self.is_gated = true
+        self.closing = false
         self.durable = 0
+        self.stop_durable = none
         self.recount(now)
     }
 
     /// Marks the pending writes as closing during a clean stop, promoting any held chunk whose
-    /// stop tick is already durable in the rescue journal so region writes overlap encoding
-    /// (CAL-1791).
+    /// stop batch has already been explicitly acknowledged by the saver so region writes overlap
+    /// encoding (CAL-1791).
     pub fn begin_close(mut self, now: u64) {
         if self.closing {
             return
         }
         self.closing = true
         if not self.is_gated or self.ready.len() == self.list.len() {
+            return
+        }
+        for i in 0..self.list.len() {
+            let key = chunk_key(self.list[i].0.x, self.list[i].0.z)
+            if not self.ready.contains(key) and self.may_go(key) {
+                let size = byte_count(self.list[i].1)
+                self.mark_ready(key, size, now)
+            }
+        }
+    }
+
+    /// Records the saver's explicit confirmation that the clean stop's final snapshot batch at
+    /// game time `t` (including `level.dat`) is durably on disk without write failures (CAL-1791).
+    pub fn allow_stop_at(mut self, t: u64, now: u64) {
+        let next = match self.stop_durable {
+            some(prev) => prev.max(t),
+            none => t,
+        }
+        self.stop_durable = some(next)
+        if not self.closing or self.ready.len() == self.list.len() {
             return
         }
         for i in 0..self.list.len() {
@@ -1723,6 +1752,9 @@ pub enum Ask {
     Gate
     /// The rescue journal's batches up to this game time are on the disk.
     Durable(u64)
+    /// The clean stop's final snapshot batch at this game time (after `level.dat`) is durably
+    /// synced to the rescue journal and disk without failures (CAL-1791).
+    StopDurable(u64)
 }
 
 // What a chunk worker is handed: a chunk the IO thread read, with what it logged, or a chunk to
@@ -2098,6 +2130,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         // What waited for the journal may go, written with the rest that may by the
         // IO thread's loop (CAL-1750, CAL-1796).
         Ask.Durable(t) => s.writes.advance(t, s.now_ns()),
+        Ask.StopDurable(t) => s.writes.allow_stop_at(t, s.now_ns()),
         Ask.Region(region) => {
             var logged = List<Entry>()
             var presence = s.storage.presence(region, mut logged)
@@ -3699,6 +3732,9 @@ enum GenIn {
     /// Whether the IO thread's save-encoding queue is backlogged above `SAVE_BACKLOG_HIGH`
     /// (CAL-1791).
     SavePressure(bool)
+    /// Whether a joining player has pending `PlayerSpawn` or `SpawnSearch` chunk tickets that
+    /// must keep making bounded progress even while `SavePressure` is asserted (CAL-1791).
+    JoinUrgent(bool)
     // A feature to place into the running level (CAL-362).
     Place(PlaceAsk)
     // A chunk's starts to give their boxes with the templates (CAL-1213).
@@ -4184,6 +4220,8 @@ struct GenState {
     bulk: bool = false
     // Whether the IO thread's save-encoding backlog is above `SAVE_BACKLOG_HIGH` (CAL-1791).
     save_pressured: bool = false
+    // Whether a joining player has pending `PlayerSpawn`/`SpawnSearch` tickets (CAL-1791).
+    join_urgent: bool = false
     pack_lut: List<u8> = List<u8>()
     // The scheduler's epoch, which each job it hands out carries: what jobs of earlier ones
     // make is let go, but for a finished chunk, which is what it is whichever scheduler made it.
@@ -4375,7 +4413,7 @@ impl GenState {
 
 fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
-        GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.SavePressure(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_) | GenIn.RefsSaved(_) | GenIn.InitOnly(_, _) | GenIn.PeekLines(_) => false,
+        GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_) | GenIn.RefsSaved(_) | GenIn.InitOnly(_, _) | GenIn.PeekLines(_) => false,
         _ => true,
     }
 }
@@ -4474,7 +4512,7 @@ impl GenOut {
     // Takes in what came to the generator's thread: all but a note of what was written is work.
     fn take_in(mut self, s: mut GenState, m: own GenIn) {
         let work = match m {
-            GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) => false,
+            GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) => false,
             _ => true,
         }
         if work {
@@ -4599,6 +4637,9 @@ impl GenOut {
             },
             GenIn.SavePressure(pressured) => {
                 s.save_pressured = pressured
+            },
+            GenIn.JoinUrgent(urgent) => {
+                s.join_urgent = urgent
             },
             // A worker places it as soon as one's free; where nothing generates, nothing's placed.
             GenIn.Place(ask) => {
@@ -5146,9 +5187,10 @@ impl GenOut {
             // neighbours ask for again, as the aquifers' surface levels (D297), is that worker's
             // own (D298). Otherwise jobs go out one a task, so a few urgent ones spread over the
             // workers.
-            let batch = if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > s.workers * 2 { TERRAIN_BATCH } else { 1usize }
-            let task_cap = if bulk { s.workers * 3 } else { s.workers * 2 }
-            let save_throttled = s.save_pressured and not bulk and not s.spawn_wanted and s.spawn == none and s.locates.is_empty() and s.protos.is_empty() and s.protos_now.is_empty()
+            let urgent_gen = s.spawn_wanted or s.spawn != none or s.join_urgent or not s.locates.is_empty() or not s.protos.is_empty() or not s.protos_now.is_empty()
+            let batch = if s.save_pressured { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > s.workers * 2 { TERRAIN_BATCH } else { 1usize }
+            let task_cap = if bulk { s.workers * 3 } else if s.save_pressured and s.join_urgent { 1usize.max(s.workers / 2) } else { s.workers * 2 }
+            let save_throttled = s.save_pressured and not bulk and not urgent_gen
             while s.tasks_out < task_cap and not s.renew_due and not s.closing and not s.paused and not save_throttled and s.withdrawals.is_empty() {
                 let job = sched.next() else break
                 var spots = List<(i32, i32)>()
@@ -6002,9 +6044,20 @@ pub struct ChunkGate {
 }
 
 impl ChunkGate {
+    /// Builds a gate talking to the IO ask queue `to` directly.
+    pub fn of(to: own Sender<Ask>) -> ChunkGate {
+        return ChunkGate { to: to }
+    }
+
     /// The journal's batches up to the game time `tick` are on the disk.
     pub fn durable(mut self, tick: u64) {
         self.to.send(Ask.Durable(tick))
+    }
+
+    /// The clean stop's final snapshot batch (players, dimensions, and `level.dat`) at `tick` is
+    /// durably synced to the rescue journal and disk without write failures (CAL-1791).
+    pub fn stop_durable(mut self, tick: u64) {
+        self.to.send(Ask.StopDurable(tick))
     }
 }
 
@@ -6083,6 +6136,7 @@ pub struct ChunkJobs {
     stop_savers: usize = 1
     saves_sent: usize = 0
     save_pressured_flag: bool = false
+    join_urgent_flag: bool = false
     done: Receiver<Done>
     to_done: Sender<Done>
     started: usize
@@ -6347,6 +6401,20 @@ impl ChunkJobs {
         self.to_gen = some(g)
     }
 
+    /// Tells the generator whether any joining player currently has pending `PlayerSpawn` or
+    /// `SpawnSearch` chunk tickets so join generation keeps bounded progress even while save
+    /// backpressure is asserted (CAL-1791).
+    pub fn set_join_urgent(mut self, urgent: bool) {
+        if self.join_urgent_flag == urgent {
+            return
+        }
+        self.join_urgent_flag = urgent
+        let held = self.to_gen.take() else return
+        var g = held
+        g.send(GenIn.JoinUrgent(urgent))
+        self.to_gen = some(g)
+    }
+
     /// What the job says placed into the running level by a worker, waited for, as vanilla's
     /// commands place it on their tick (CAL-362); none where there's no generator, or it went
     /// away.
@@ -6497,6 +6565,12 @@ impl ChunkJobs {
     /// Whether the IO thread's save-encoding queue is currently under backpressure (CAL-1791).
     pub fn save_pressured(self) -> bool {
         return self.save_pressured_flag
+    }
+
+    /// Enqueues a `Done.SavePressure(pressured)` message on `to_done` so `take_done()` processes
+    /// the real pressure state transition deterministically in tests (CAL-1791).
+    pub fn send_save_pressure_done(mut self, pressured: bool) {
+        self.to_done.send(Done.SavePressure(pressured))
     }
 
     // Starts another chunk worker.
@@ -6884,4 +6958,60 @@ pub fn check_partial_batch_park_read(region_dir: String, context: ChunkContext, 
     let ChunkRead.Stored(stored) = read else panic("region A chunk was not committed to disk")
     let (saved, _, _, _) = saved_of(context, pos_a, stored)
     return saved
+}
+
+/// Exercises the real `GenOut.take_in` and `GenOut.step` dispatch loop under save backpressure
+/// (`GenIn.SavePressure`) and joining-player urgency (`GenIn.JoinUrgent`), returning the number
+/// of task dispatches emitted in each phase:
+/// `(while_pressured, with_join_urgent, after_join_clears, after_pressure_clears)` (CAL-1791).
+pub fn check_gen_save_pressure_dispatch(workers: usize, waker: Waker) -> (usize, usize, usize, usize) {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, [])
+    for x in 0..16i32 {
+        sched.want(x, 0)
+        while let (px, pz) = sched.next_peek() {
+            sched.peeked(px, pz, Saved.Nothing)
+        }
+    }
+    var tasks_rx = Receiver<GenGiven>()
+    var io_rx = Receiver<Ask>()
+    let done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: some(sched), to_tasks: some(tasks_rx.sender()), to_io: io_rx.sender(), workers: workers, workers_spawned: workers, began: unsafe { Instant.now() } }
+
+    // Phase 1: SavePressure(true) without join urgency suppresses ordinary dispatch.
+    out.take_in(mut s, GenIn.SavePressure(true))
+    _ = out.step(mut s)
+    var p1: usize = 0
+    while let _ = tasks_rx.next() {
+        p1 += 1
+    }
+
+    // Phase 2: JoinUrgent(true) while SavePressure(true) stays asserted gets bounded progress.
+    out.take_in(mut s, GenIn.JoinUrgent(true))
+    _ = out.step(mut s)
+    var p2: usize = 0
+    while let _ = tasks_rx.next() {
+        p2 += 1
+    }
+
+    // Phase 3: JoinUrgent(false) while SavePressure(true) remains asserted suspends ordinary
+    // dispatch again once the urgent tasks finish.
+    s.tasks_out = 0
+    out.take_in(mut s, GenIn.JoinUrgent(false))
+    _ = out.step(mut s)
+    var p3: usize = 0
+    while let _ = tasks_rx.next() {
+        p3 += 1
+    }
+
+    // Phase 4: Clearing SavePressure resumes ordinary dispatch.
+    out.take_in(mut s, GenIn.SavePressure(false))
+    _ = out.step(mut s)
+    var p4: usize = 0
+    while let _ = tasks_rx.next() {
+        p4 += 1
+    }
+    while let _ = io_rx.next() {}
+    return (p1, p2, p3, p4)
 }
