@@ -5,9 +5,10 @@
 module test.plugin_goals
 
 import plugin.abi_v1.{STATUS_CONFLICT}
-import plugin.isolation.{FaultKind}
+import plugin.isolation.{CLOCK_NONE, FaultKind}
 import plugin.loader.{Notice, PluginHost}
 import plugin.notices.{why}
+import protocol.wire.{Reader, Writer}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.network.{Network}
@@ -17,7 +18,7 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
-import test.plugin_mob_ai.{build_goals, faults_of, logs_of, mob_host, mob_server, recorded_scene, replayed_scene, same_lines, tagged_id, ticks_of}
+import test.plugin_mob_ai.{Scene, build_goals, faults_of, logs_of, mob_host, mob_server, recorded_scene, replayed_scene, same_lines, scene_of, tagged_id, ticks_of}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, stopped}
 import world.goal_names.{edit_name}
 import world.goals.{FLAG_MOVED, FLAG_REMOVED, GoalSelector}
@@ -705,6 +706,59 @@ fn attacking(species: i32, goals: GoalSelector) -> bool {
     return false
 }
 
+// The tags of a goal turn's own clock record and of the plugin clock tape in the input log,
+// `MOB_AI_SETTLED` and `PLUGIN_CLOCKS` in `server.link`.
+const OWN_CLOCKS: u8 = 58
+const CLOCK_TAPE: u8 = 60
+
+// `log` with each goal turn's own clock record saying every call ran clean, and without the plugin
+// clock tape with `untaped`: how many of each it had, and the log.
+fn rewritten(log: List<u8>, untaped: bool) -> (usize, usize, List<u8>) {
+    var r = Reader.new(log.copy())
+    _ = r.bytes("Calcite input log".len())!
+    _ = r.varint()!
+    _ = r.byte_array(256)!
+    var w = Writer.new()
+    for i in 0..r.position() { w.u8(log[i]) }
+    var turn_records: usize = 0
+    var tapes: usize = 0
+    while r.left() > 0 {
+        let t = r.u8()!
+        var body = r.byte_array_in_left()!
+        if t == CLOCK_TAPE {
+            tapes += 1
+            if untaped { continue }
+        }
+        if t == OWN_CLOCKS {
+            turn_records += 1
+            var calls = Reader.new(body.copy())
+            let n = calls.count(1048576)!
+            var clean = Writer.new()
+            clean.count(n)
+            for _ in 0..n {
+                clean.i64(5000)
+                clean.u8(CLOCK_NONE)
+            }
+            body = clean.into_bytes()
+        }
+        w.u8(t)
+        w.byte_array(body)
+    }
+    return (turn_records, tapes, w.into_bytes())
+}
+
+// What `log` replayed with the plugins in `plugins`, 5 seconds a tick, came to, whether or not
+// the replay found it the same: with no player on, it compares no mob's moves.
+fn replayed_anyhow(v: Vanilla, dir: String, plugins: String, name: str, log: own List<u8>) -> Scene {
+    var server = mob_server(v, Link.replay(log)!, join(dir.copy(), "world-{name}"))
+    var host = mob_host(dir, plugins, String(name), 5000, 1000, true, true)
+    host.bind_registries(v.registries.copy())
+    _ = host.take_notices()
+    server.install_plugins(host)
+    _ = server.replay_all()
+    return scene_of(mut server)
+}
+
 // Goal calls recorded over a 1 ms budget replay the same where it's 5 seconds, a `can_use` over
 // it answering no as it did; and ones recorded with 5 seconds replay the same over 1 ms.
 fn clocks(v: Vanilla, dir: String, plugins: String) {
@@ -712,11 +766,23 @@ fn clocks(v: Vanilla, dir: String, plugins: String) {
     let tight = recorded_scene(v, dir.copy(), stall.copy(), "goal-tight", 1, true)
     let tight_faults = faults_of(tight.notices, "goals")
     assert(tight.over > 0 and tight_faults.len() == tight.over, "the goal faults with a 1 ms budget, {tight.over} of them over it: {tight_faults}")
-    let loose = replayed_scene(v, dir.copy(), stall.copy(), "goal-tight-back", 5000, tight.log, true)
+    let loose = replayed_scene(v, dir.copy(), stall.copy(), "goal-tight-back", 5000, tight.log.copy(), true)
     assert(loose.over == tight.over and loose.plugins == tight.plugins, "replayed with time to spare: {loose.plugins}, {loose.over} over, against {tight.plugins}, {tight.over} over")
     same_lines(tight.zombie, loose.zombie, String("the zombie replayed with time to spare"))
     same_lines(tight.skeleton, loose.skeleton, String("the skeleton replayed with time to spare"))
     assert(tight.tape == loose.tape, "the levels' draws replayed otherwise with time to spare")
+    // The goal calls' verdicts, over time or skipped for a spent budget among them, are on the
+    // plugin clock tape: with each goal turn's own record saying its calls ran clean, the tape
+    // alone replays the tight recording, and without the tape the replay differs.
+    let (turn_records, tapes, cleaned) = rewritten(tight.log.copy(), false)
+    assert(turn_records > 0 and tapes > 0, "the tight recording kept {turn_records} goal turn records and {tapes} clock tapes")
+    let taped = replayed_scene(v, dir.copy(), stall.copy(), "goal-tape-only", 5000, cleaned, true)
+    assert(taped.over == tight.over and taped.plugins == tight.plugins, "replayed from the tape alone: {taped.plugins}, {taped.over} over, against {tight.plugins}, {tight.over} over")
+    same_lines(tight.zombie, taped.zombie, String("the zombie replayed from the tape alone"))
+    assert(tight.tape == taped.tape, "the levels' draws replayed otherwise from the tape alone")
+    let (_, _, untaped) = rewritten(tight.log.copy(), true)
+    let unforced = replayed_anyhow(v, dir.copy(), stall.copy(), "goal-untaped", untaped)
+    assert(unforced.over == 0 and unforced.zombie != tight.zombie, "replayed with neither the tape nor the goal turns' own verdicts: {unforced.over} over, the zombie the same {unforced.zombie == tight.zombie}")
     let easy = recorded_scene(v, dir.copy(), stall.copy(), "goal-easy", 5000, true)
     let easy_faults = faults_of(easy.notices, "goals")
     assert(easy.over == 0 and easy_faults.is_empty(), "the goals plugin faulted with 5 seconds a tick: {easy_faults}")
