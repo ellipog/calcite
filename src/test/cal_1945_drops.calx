@@ -1,0 +1,87 @@
+/// Checks that what ends the server's wait on the saver's reply before the entity threads' logs
+/// let go of a full save's records lets nothing go on a reply read later (CAL-1945, D2322): the
+/// wait's there from the full save's prune till a tick reads the reply, and a stop, a hot
+/// restart's seal or the journal opened again drops it, as each ends or starts the journals
+/// afresh.
+///
+/// - `waits_till_read`: the wait stays after the saver's replied till a tick reads it.
+/// - `dropped_at_stop`, `dropped_at_seal`, `dropped_at_reopen`: each drops it at once, and the
+///   ticks after it read nothing.
+module test.cal_1945_drops
+
+import std.crypto.{RsaKey}
+import storage.rescue.{JournalSetup}
+import test.cal_1945_order.{finish, start, wait_saves}
+import test.support.hostile.{Vanilla, load_vanilla_data}
+
+fn waits_till_read(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
+    let (started, folder, rescue, at) = start(v, rsa, String("waits"))
+    var rig = started
+    rig.server.save_everything()
+    wait_saves(mut rig)
+    for _ in 0..50 {
+        rig.wait_step()
+    }
+    let waiting = rig.server.journal_logs_waiting()
+    if waiting != some(at) {
+        failures.push("waits_till_read: the logs wait on {waiting ?? 0} with the saver replied, not on {at}")
+    }
+    rig.tick_n(1)
+    if let w = rig.server.journal_logs_waiting() {
+        failures.push("waits_till_read: the logs still wait on {w} after a tick read the reply")
+    }
+    finish(mut rig, folder, rescue)
+}
+
+fn dropped(v: Vanilla, rsa: RsaKey, how: str, failures: mut List<String>) {
+    let (started, folder, rescue, at) = start(v, rsa, "drop-{how}")
+    var rig = started
+    rig.server.save_everything()
+    if rig.server.journal_logs_waiting() != some(at) {
+        failures.push("dropped_at_{how}: the full save's prune left the logs waiting on nothing")
+    }
+    if how == "stop" {
+        rig.server.halt()
+        var waits = 0
+        while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and waits < 2000 {
+            rig.wait_step()
+            rig.server.settle_journal()
+            waits += 1
+        }
+    } else if how == "seal" {
+        rig.server.seal_world()
+    } else {
+        rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("1945"), started_ms: 0, prefix: String("journal") }, 5)
+    }
+    if let w = rig.server.journal_logs_waiting() {
+        failures.push("dropped_at_{how}: the logs still wait on {w}")
+    }
+    if how == "seal" {
+        rig.server.unseal_world()
+    }
+    if how != "stop" {
+        rig.tick_n(20)
+        wait_saves(mut rig)
+        if let w = rig.server.journal_logs_waiting() {
+            failures.push("dropped_at_{how}: the logs wait on {w} again with no full save since")
+        }
+    }
+    finish(mut rig, folder, rescue)
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    var failures = List<String>()
+    waits_till_read(v, rsa, mut failures)
+    for how in ["stop", "seal", "reopen"] {
+        dropped(v, rsa, how, mut failures)
+    }
+    for f in failures {
+        eprintln("cal_1945_drops: {f}")
+    }
+    if not failures.is_empty() {
+        panic("cal_1945_drops: {failures.len()} failures: {failures.join("; ")}")
+    }
+    println("ok")
+}

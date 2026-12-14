@@ -1,20 +1,31 @@
-/// Checks that the rescue journal's prune after a full save leaves, wherever a crash comes, what
-/// the next start recovers no older than the world for any entity chunk (CAL-1945). The saver's
-/// journal snapshotted E1 at tick 50 and the Overworld's entity thread wrote it at 60 as it
-/// unloaded, which the world holds; E2, still loaded, the saver snapshotted again at 90 and the
-/// full save at 100 wrote. After that full save each journal lets go of the records of tick 80
-/// and before, the full save before's, on a thread of its own. A crash before either, after
-/// either alone, or after both must leave E1 as the entity thread wrote it and E2 as the full
-/// save did. Every state is checked and each failure listed.
+/// Checks that the rescue journals' prune after a full save leaves, wherever a crash comes in the
+/// order the server takes it in, what the next start recovers no older than the world for any
+/// entity chunk (CAL-1945, D2322). The saver's journal snapshotted E1 at tick 50 and the
+/// Overworld's entity thread wrote it at 60 as it unloaded, which the world holds; E2, still
+/// loaded, the saver snapshotted again at 90 and the full save at 100 wrote. After that full save
+/// each journal lets go of the records of tick 80 and before, the full save before's: the
+/// saver's first, then, once it says its journal holds no file but its new one, the entity log.
+///
+/// - `each_step`: a crash after each step of the two prunes, each file written, put in place and
+///   the old one removed, leaves E1 as the entity thread wrote it and E2 as the full save did.
+/// - `log_first`: the states only an entity log that let go before the saver's journal did
+///   reaches, which the order keeps out, bring E1 back as the saver's older snapshot; in each
+///   the saver's file before is still there, which its reply says, as `left_behind` checks.
+/// - `left_behind`: what the saver's journal says it leaves: nothing after a prune, a file before
+///   that can't be removed, the file before where the new one can't be started, and why not
+///   where its folder can't be listed.
+///
+/// Every state is checked and each failure listed.
 module test.cal_1945
 
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import server.log.{Entry}
-import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.fs.{list, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.path.{file_name}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
-import storage.rescue.{Journal, JournalSetup, Recovery, recover, spatial_key}
+import storage.rescue.{Journal, JournalSetup, Recovery, journal_files, recover, spatial_key}
 import storage.store.{RecordKind, RecordStore, StoreId}
 import storage.world.{gzipped}
 import world.pos.{ChunkPos}
@@ -54,6 +65,14 @@ fn entity_store(case: String) -> RecordStore {
     return RecordStore.anvil(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, RecordKind.Entities, "{case}/world/entities", true)
 }
 
+fn saver_setup(folder: own String) -> JournalSetup {
+    return JournalSetup { folder: folder, level: String("world"), max_bytes: 1 << 30, id: String("0011"), started_ms: 5, prefix: String("journal") }
+}
+
+fn log_setup(folder: own String) -> JournalSetup {
+    return JournalSetup { folder: folder, level: String("world"), max_bytes: 1 << 30, id: String("0022"), started_ms: 5, prefix: String(LOG_PREFIX) }
+}
+
 // The entity thread's write of `records` at `tick`: its log first, then the world's region file.
 fn thread_writes(case: String, log: mut Journal, tick: u64, records: List<(ChunkPos, str)>, lines: mut List<Entry>) {
     var logged = List<(String, u64, List<u8>)>()
@@ -85,15 +104,30 @@ fn name_in(case: String, pos: ChunkPos) -> String {
     return name.copy()
 }
 
-// The world in `case` and its two journals up to the full save at tick 100, then the saver's
-// journal pruned with `saver_pruned`, the entity log with `log_pruned`, and the process ended,
-// as a crash then would: each journal's file left as it is.
-fn crash_after(case: String, saver_pruned: bool, log_pruned: bool) {
+// The newest file of `prefix` in `folder`, by its name, and its bytes.
+fn newest(folder: String, prefix: str) -> (String, List<u8>) {
+    let all = journal_files(folder, String(prefix))
+    let (_, file) = all[all.len() - 1]
+    let name = file_name(file.copy()) ?? panic("cal_1945: {file} has no name")
+    return (name, read(file.copy())!)
+}
+
+// The files of each journal before and after its prune, as the server's run leaves them.
+struct Files {
+    s1: (String, List<u8>)
+    s2: (String, List<u8>)
+    l1: (String, List<u8>)
+    l2: (String, List<u8>)
+}
+
+// The world in `case` and its two journals up to the full save at tick 100, then each journal
+// pruned: the files it holds before and after.
+fn run(case: String) -> Files {
     make_dir_all("{case}/world")!
     write("{case}/world/level.dat", level(0))!
     var lines = List<Entry>()
-    var saver = Journal.open(JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("0011"), started_ms: 5, prefix: String("journal") }, "{case}/world", mut lines)
-    var log = Journal.open(JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("0022"), started_ms: 5, prefix: String(LOG_PREFIX) }, String(), mut lines)
+    var saver = Journal.open(saver_setup("{case}/rescue"), "{case}/world", mut lines)
+    var log = Journal.open(log_setup("{case}/rescue"), String(), mut lines)
     // The saver's snapshots of both while a player was by them.
     saver.add(50, [(key(E1), 50u64, entities(E1, "saver-50")), (key(E2), 50u64, entities(E2, "saver-50"))], mut lines)
     // E1 unloads as the player leaves, and E2 is saved, both written at 60.
@@ -105,24 +139,37 @@ fn crash_after(case: String, saver_pruned: bool, log_pruned: bool) {
     thread_writes(case.copy(), mut log, 100, [(E2, "log-100")], mut lines)
     write("{case}/world/level.dat", level(100))!
     saver.base(mut lines)
-    // Each journal let go of the full save before's records, on its own thread.
-    if saver_pruned {
-        saver.prune(AT, mut lines)
-    }
-    if log_pruned {
-        log.prune(AT, mut lines)
-    }
-    assert(lines.is_empty(), "cal_1945: {case}: the journals written: {lines}")
+    let s1 = newest("{case}/rescue", "journal")
+    let l1 = newest("{case}/rescue", LOG_PREFIX)
+    saver.prune(AT, mut lines)
+    let s2 = newest("{case}/rescue", "journal")
+    log.prune(AT, mut lines)
+    let l2 = newest("{case}/rescue", LOG_PREFIX)
+    assert(lines.is_empty(), "cal_1945: the journals written: {lines}")
+    assert(s1.0 != s2.0 and l1.0 != l2.0, "cal_1945: each prune starts a new file")
     saver.close()
     log.close()
+    return Files { s1: s1, s2: s2, l1: l1, l2: l2 }
 }
 
-// The next start after a crash with each journal pruned or not, and what it gets wrong, if
-// anything.
-fn state(dir: String, saver_pruned: bool, log_pruned: bool) -> String? {
-    let what = "the saver's journal {if saver_pruned { "pruned" } else { "not pruned" }}, the entity log {if log_pruned { "pruned" } else { "not pruned" }}"
-    let case = "{dir}/{if saver_pruned { "s" } else { "-" }}{if log_pruned { "l" } else { "-" }}"
-    crash_after(case.copy(), saver_pruned, log_pruned)
+// The world as the full save at 100 left it, from `from` to `to`.
+fn copy_world(from: String, to: String) {
+    make_dir_all("{to}/world/entities")!
+    write("{to}/world/level.dat", read("{from}/world/level.dat")!)!
+    for name in list("{from}/world/entities")! {
+        write("{to}/world/entities/{name}", read("{from}/world/entities/{name}")!)!
+    }
+}
+
+// The next start after a crash that left `files` in the rescue folder, each by its name, and
+// what it gets wrong of E1 and E2, if anything.
+fn state(dir: String, n: usize, what: str, files: List<(String, List<u8>)>) -> String? {
+    let case = "{dir}/{n}"
+    copy_world("{dir}/run", case.copy())
+    make_dir_all("{case}/rescue")!
+    for (name, bytes) in files {
+        write("{case}/rescue/{name}", bytes.copy())!
+    }
     var lines = List<Entry>()
     let r = recover("{case}/rescue", "{case}/world", String("world"), String("2026-12-14_16-00-00"), none, mut lines)
     var problem: String? = none
@@ -143,22 +190,118 @@ fn state(dir: String, saver_pruned: bool, log_pruned: bool) -> String? {
     return problem
 }
 
+// A file as it's written before it's put in place, its name's.
+fn tmp(file: (String, List<u8>)) -> (String, List<u8>) {
+    let (name, bytes) = file
+    return ("{name}.tmp", bytes.copy())
+}
+
+fn each_step(dir: String, f: Files, failures: mut List<String>) {
+    let steps: List<(str, List<(String, List<u8>)>)> = [
+        ("before either prune", [f.s1.copy(), f.l1.copy()]),
+        ("the saver's new file written", [f.s1.copy(), tmp(f.s2.copy()), f.l1.copy()]),
+        ("the saver's new file in place", [f.s1.copy(), f.s2.copy(), f.l1.copy()]),
+        ("the saver's file before removed", [f.s2.copy(), f.l1.copy()]),
+        ("the log's new file written", [f.s2.copy(), f.l1.copy(), tmp(f.l2.copy())]),
+        ("the log's new file in place", [f.s2.copy(), f.l1.copy(), f.l2.copy()]),
+        ("the log's file before removed", [f.s2.copy(), f.l2.copy()]),
+    ]
+    for i in 0..steps.len() {
+        let (what, files) = steps[i]
+        if let p = state(dir.copy(), i, what, files.copy()) {
+            failures.push("each_step: {p}")
+        }
+    }
+}
+
+fn log_first(dir: String, f: Files, failures: mut List<String>) {
+    let states: List<(str, List<(String, List<u8>)>)> = [
+        ("the log pruned, the saver's journal not", [f.s1.copy(), f.l2.copy()]),
+        ("the log pruned, the saver's file before not removed", [f.s1.copy(), f.s2.copy(), f.l2.copy()]),
+    ]
+    for i in 0..states.len() {
+        let (what, files) = states[i]
+        let p = state(dir.copy(), 100 + i, what, files.copy()) ?? String("nothing wrong")
+        if not p.contains("E1 holds saver-50") {
+            failures.push("log_first: {what}, then a crash: {p}, not E1 back as the saver had it at 50")
+        }
+    }
+}
+
+// A saver's journal in `folder`, its full save's base and its prune done, with `fault` before the
+// prune: what it says it leaves behind, as names, or why it can't say.
+fn saver_leaves(folder: String, fault: Fault) -> String {
+    var lines = List<Entry>()
+    var saver = Journal.open(saver_setup(folder.copy()), String(), mut lines)
+    saver.add(50, [(key(E1), 50u64, entities(E1, "saver-50"))], mut lines)
+    saver.base(mut lines)
+    match fault {
+        Fault.None => {},
+        // A file of the saver's journal before that can't be removed: a folder by its name.
+        Fault.Stays => make_dir_all("{folder}/journal-0.bin")!,
+        // The prune's new file can't be started: a folder where it's written first. The base made
+        // the second file, so the prune makes the third.
+        Fault.Blocked => make_dir_all("{folder}/journal-3.bin.tmp")!,
+    }
+    saver.prune(AT, mut lines)
+    let said = match saver.left_behind() {
+        ok(files) => {
+            var names = List<String>()
+            for file in files {
+                names.push(file_name(file.copy()) ?? file.copy())
+            }
+            "[{names.join(", ")}]"
+        },
+        err(why) => "can't say: {why}",
+    }
+    saver.close()
+    return said
+}
+
+enum Fault {
+    None
+    Stays
+    Blocked
+}
+
+fn left_behind(dir: String, failures: mut List<String>) {
+    let cases: List<(str, Fault, str)> = [
+        ("a prune", Fault.None, "[]"),
+        ("a file before that can't be removed", Fault.Stays, "[journal-0.bin]"),
+        ("a new file that can't be started", Fault.Blocked, "[journal-2.bin]"),
+    ]
+    for i in 0..cases.len() {
+        let (what, fault, want) = cases[i]
+        let said = saver_leaves("{dir}/left-{i}", fault)
+        if said != want {
+            failures.push("left_behind: after {what}, the saver's journal says it leaves {said}, not {want}")
+        }
+    }
+    // A folder that can't be listed: a file where it would be.
+    let folder = "{dir}/left-file"
+    write(folder.copy(), [1u8])!
+    var lines = List<Entry>()
+    var saver = Journal.open(saver_setup(folder), String(), mut lines)
+    match saver.left_behind() {
+        ok(files) => failures.push("left_behind: with no folder to list, the saver's journal says it leaves {files.len()} files"),
+        err(_) => {},
+    }
+    saver.close()
+}
+
 pub fn main() {
     let dir = temp_dir()!
     var failures = List<String>()
-    for saver_pruned in [false, true] {
-        for log_pruned in [false, true] {
-            if let p = state(dir.copy(), saver_pruned, log_pruned) {
-                failures.push(p)
-            }
-        }
-    }
+    let f = run("{dir}/run")
+    each_step(dir.copy(), f, mut failures)
+    log_first(dir.copy(), f, mut failures)
+    left_behind(dir.copy(), mut failures)
     remove_dir_all(dir)!
-    for f in failures {
-        eprintln("cal_1945: {f}")
+    for p in failures {
+        eprintln("cal_1945: {p}")
     }
     if not failures.is_empty() {
-        panic("cal_1945: {failures.len()} of 4 states fail: {failures.join("; ")}")
+        panic("cal_1945: {failures.len()} failures: {failures.join("; ")}")
     }
     println("ok")
 }
