@@ -10,7 +10,7 @@ import plugin.bundle.{native_ext, target}
 import server.build_info.{current_target}
 import server.i18n.{
     Locale, updater_plugins_backup_saved, updater_plugins_rollback_marked, updater_rollback_ok, upgrade_forced_plugins, upgrade_plugin_incompatible,
-    upgrade_plugin_unchecked, upgrade_reason_api, upgrade_reason_mc, upgrade_reason_unknown_api,
+    upgrade_plugin_unchecked, upgrade_reason_api, upgrade_reason_mc, upgrade_reason_protocol, upgrade_reason_unknown_api,
     upgrade_reason_unknown_protocol, upgrade_refused_plugins,
 }
 import server.plugin_set.{
@@ -133,9 +133,11 @@ fn archive() -> (String, List<u8>) {
     return (name, tw.finish_gz(6))
 }
 
-// releases.json with 26.5 on `api`, the plugin API its build advertises, or none where empty.
-fn releases(api: str) -> String {
-    let field = if api.is_empty() { String() } else { ",\"plugin_api\":\"{api}\"" }
+// releases.json with 26.5 on `api`, the plugin API its build advertises, and `protocol`, the JSON its
+// build gives as its protocol, each left out where empty.
+fn releases(api: str, protocol: str) -> String {
+    let api_field = if api.is_empty() { String() } else { ",\"plugin_api\":\"{api}\"" }
+    let field = if protocol.is_empty() { api_field } else { "{api_field},\"protocol\":{protocol}" }
     let build = "\{\"tag\":\"nightly-2026-12-12\",\"commit\":\"bbbbbbb1234567\",\"built\":\"2026-12-12T04:00:00Z\",\"changes\":3{field}\}"
     return "\{\"latest_version\":\"26.5\",\"lines\":[\{\"version\":\"26.5\",\"kind\":\"nightly\",\"tag\":\"nightly-2026-12-12\",\"commit\":\"bbbbbbb1234567\",\"built\":\"2026-12-12T04:00:00Z\",\"changes\":3{field},\"builds\":[{build}]\},\{\"version\":\"26.4\",\"kind\":\"nightly\",\"tag\":\"nightly-2026-12-11\",\"commit\":\"aaaaaaa1234567\",\"built\":\"2026-12-11T04:00:00Z\",\"changes\":2,\"builds\":[]\}]\}"
 }
@@ -162,9 +164,13 @@ fn starts(o: Outcome, prefix: str) -> bool {
 // Asks the updater for `msg` against the loopback release server, till it's ready to restart or
 // says the upgrade stopped.
 fn ask(dir: String, api: str, msg: own UpdateMsg) -> Outcome {
+    return ask_with(dir, api, "", msg)
+}
+
+fn ask_with(dir: String, api: str, protocol: str, msg: own UpdateMsg) -> Outcome {
     let (arch, payload) = archive()
     let sums = "{hex(sha256(payload))}  {arch}\n"
-    let manifest = releases(api)
+    let manifest = releases(api, protocol)
     let refused = upgrade_refused_plugins(Locale.En, String(TARGET), String(FORCE))
     var srv = Server.listen(0)!
     srv.log = false
@@ -228,7 +234,12 @@ fn ask(dir: String, api: str, msg: own UpdateMsg) -> Outcome {
 }
 
 fn upgrade(dir: String, api: str, force: bool, plugins: bool) -> Outcome {
-    return ask(dir, api, UpdateMsg.ApplyUpgrade { target_version: String(TARGET), backup: true, include_plugins: plugins, force: force })
+    return upgrade_with(dir, api, "", force, plugins)
+}
+
+// An upgrade against a release whose build gives `protocol`.
+fn upgrade_with(dir: String, api: str, protocol: str, force: bool, plugins: bool) -> Outcome {
+    return ask_with(dir, api, protocol, UpdateMsg.ApplyUpgrade { target_version: String(TARGET), backup: true, include_plugins: plugins, force: force })
 }
 
 // The plugin snapshots the upgrades left, by name.
@@ -303,12 +314,21 @@ fn exercise(dir: String) {
     check(has(mc.copy(), incompatible(upgrade_reason_mc(Locale.En, String("26.4")))), "no Minecraft line: {mc.logs.join(" | ")}")
     stopped_by_plugins(dir.copy(), mc, "pinned to 26.4")
 
-    // Pinned to a protocol, which releases.json doesn't give: a line of its own, not "doesn't fit".
+    // Pinned to a protocol the release's build doesn't use.
     write(file.copy(), bundle(lib, "1.0.0", "protocol = 775\n"))!
-    let proto = upgrade(dir.copy(), "1.0.0", false, true)
-    check(has(proto.copy(), unchecked(upgrade_reason_unknown_protocol(Locale.En))), "no protocol line: {proto.logs.join(" | ")}")
-    check(not starts(proto.copy(), "Plugin keeper 1.0.0 doesn't fit"), "an unknown protocol called incompatible")
-    stopped_by_plugins(dir.copy(), proto, "pinned protocol")
+    let other = upgrade_with(dir.copy(), "1.0.0", "778", false, true)
+    check(has(other.copy(), incompatible(upgrade_reason_protocol(Locale.En, String("775"), 778))), "no protocol mismatch line: {other.logs.join(" | ")}")
+    check(not starts(other.copy(), "Plugin keeper 1.0.0 can't be checked"), "a known protocol read as unknown")
+    stopped_by_plugins(dir.copy(), other, "protocol 775 against 778")
+
+    // An older release, with a plugin API but no protocol: a line of its own, not "doesn't fit".
+    // So is a protocol that isn't a positive i32.
+    for given in ["", "0", "-778", "2147483648", "\"775\""] {
+        let proto = upgrade_with(dir.copy(), "1.0.0", given, false, true)
+        check(has(proto.copy(), unchecked(upgrade_reason_unknown_protocol(Locale.En))), "protocol {given}: no unknown protocol line: {proto.logs.join(" | ")}")
+        check(not starts(proto.copy(), "Plugin keeper 1.0.0 doesn't fit"), "protocol {given}: called incompatible")
+        stopped_by_plugins(dir.copy(), proto, "pinned protocol against an unknown one")
+    }
 
     // No plugin API in releases.json: unknown too.
     write(file.copy(), v1.copy())!
@@ -339,10 +359,10 @@ fn exercise(dir: String) {
     same(read_text(join(dir.copy(), exe_name()))! ?? String(), "NEW", "--force's binary")
     rig.tick_n(2)
 
-    // A set that fits upgrades, with no plugin lines.
-    write(file.copy(), v1.copy())!
+    // A set that fits upgrades, with no plugin lines: here pinned to the protocol the release uses.
+    write(file.copy(), bundle(lib, "1.0.0", "protocol = [775, 778]\n"))!
     let fits_set = state(paths.copy())
-    let fits = upgrade(dir.copy(), "1.0.0", false, true)
+    let fits = upgrade_with(dir.copy(), "1.0.0", "778", false, true)
     check(fits.upgraded and not starts(fits.copy(), "Plugin keeper"), "a set that fits: {fits.logs.join(" | ")}")
     let second = plugin_backups(dir.copy())
     check(second.len() == 2, "{second.len()} plugin backups after a second upgrade")
