@@ -74,20 +74,78 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 
 Cancelar `"player_move"` ou `"player_move_block"` rejeita o movimento do mesmo jeito que o servidor rejeita um por conta própria: o jogador volta para onde estava e sua velocidade é zerada. Cancelar `"player_move"` também o vira de volta para onde olhava. O que o movimento já causou antes disso, como sons de passos ou o reinício da queda, permanece.
 
+## Eventos próprios de um plugin {#a-plugins-own-events}
+
+Uma struct com `@event` e um nome é um evento que o plugin define ao carregar. Cada campo é enviado aos inscritos; um com `@mutable` pode ser alterado por eles, e o resto é somente leitura. Um campo não pode ser opcional. `fire` roda os inscritos antes de retornar, com a ordem e o cancelamento descritos acima, e devolve se o evento terminou cancelado e seus campos como eles os deixaram.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{event, plugin}
+
+@plugin(id: "homes", name: "Homes", version: "1.0.0")
+pub struct Homes {
+    teleport: Teleport
+}
+
+@event("teleport")
+pub struct Teleport {
+    pub player: u64 = 0
+    pub home: String = ""
+    @mutable
+    pub delay: i32 = 0
+}
+
+// The ticks to wait before the teleport, or none where a subscriber cancelled it.
+pub fn delay(ctx: GlobalCtx, player: u64, home: own String) -> i32? ! AbiError {
+    let sent = Teleport { player: player, home: home, delay: 60 }
+    let fired = try sent.fire(ctx)
+    if fired.cancelled {
+        return none
+    }
+    return some(fired.event.delay)
+}
+```
+
+Outro plugin se inscreve com `@on` e o plugin e o nome do evento, e depende desse plugin para que ele carregue antes. O carregamento falha se o evento não existir; com `optional: true`, o handler fica de fora em vez disso.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "quick", name: "Quick", version: "1.0.0")
+pub struct Quick {
+    faster: Faster
+}
+
+// Nobody waits more than a second.
+@on("homes:teleport", priority: Priority.Early, optional: true)
+pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
+    let delay: i32? = e.get("delay")
+    if (delay ?? 0) > 20 {
+        try ctx.event_set_field(String("delay"), to_bytes(Tag.Int(20)))
+    }
+}
+```
+
+Os handlers rodam no escopo de quem dispara o evento, e só aqueles cujo contexto combina com ele: `RegionCtx` numa região, `GlobalCtx` na fase global e `u64` em qualquer um dos dois. Cada um roda como uma chamada de serviço, com o que resta da chamada de quem dispara, e junto com os serviços que chamam chegam a no máximo 4 chamadas de profundidade. Um handler que falha ou fica sem tempo não altera nada, e um plugin não recebe os próprios eventos.
+
+Uma recarga ao vivo mantém o ID do evento e seus inscritos. A nova versão pode adicionar campos, mas uma que remove um campo ou muda seu tipo ou se ele é mutável não é recarregada.
+
 ## Chamadas {#calls}
 
 Os atributos fazem estas chamadas. Um plugin sem o SDK as faz por conta própria.
 
 | Chamada | Retorna | Falha com |
 | --- | --- | --- |
-| `event_subscribe` | Inscreve-se em um evento com uma prioridade, no carregamento. `@on` a chama. | `conflict` para uma segunda inscrição com a mesma prioridade, `wrong_phase` depois do carregamento. |
+| `event_subscribe` | Inscreve-se em um evento com uma prioridade, no carregamento. `@on` a chama. | `conflict` para uma segunda inscrição com a mesma prioridade, `denied` para um evento do próprio plugin, `wrong_phase` depois do carregamento. |
 | `event_cancel` | Cancela o evento atual ou desfaz o cancelamento. | `denied` em um handler `Observe` ou onde o evento não pode ser cancelado, `wrong_phase` fora de um handler de evento. |
 | `event_cancelled` | Se o evento atual está cancelado até o momento. | `wrong_phase` fora de um handler de evento. |
 | `event_set_field` | Altera um dos campos mutáveis do evento atual, em NBT. Bytes vazios omitem um campo opcional. | `not_found` para um campo que o evento não tem, `denied` para um que não é mutável ou que já não pode ser alterado, ou em um handler `Observe`, `bad_argument` para um valor do tipo errado. |
-| `event_define` | Define um evento do próprio plugin, no carregamento, a partir de uma struct `@event`. | |
-| `event_fire` | Dispara um dos eventos do plugin, executando seus inscritos neste escopo. | |
-
-Ainda não estão no host: `event_define`, `event_fire`. Um plugin com uma parte `@event` falha ao carregar com `unsupported` até que estejam.
+| `event_define` | Define um evento do próprio plugin, no carregamento, a partir de uma struct `@event`, e devolve seu ID. | `bad_argument` para um nome ou esquema inválido, `conflict` para um nome definido duas vezes num carregamento, `budget_exceeded` depois de 256 eventos. |
+| `event_lookup` | Procura um evento de outro plugin pelo ID do plugin e pelo nome do evento, no carregamento. `@on` a chama. | `not_found` quando o plugin não está carregado ou não tem esse evento. |
+| `event_fire` | Dispara um dos eventos do plugin, executando seus inscritos neste escopo, e devolve se ele terminou cancelado e seus campos. | `denied` para um evento de outro plugin, `not_found` para um desconhecido, `bad_argument` para uma carga sem exatamente os campos do evento, `wrong_phase` no carregamento. |
 
 ## Eventos {#events}
 

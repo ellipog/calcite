@@ -74,20 +74,78 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 
 取消 `"player_move"` 或 `"player_move_block"` 会像服务器自己拒绝移动那样拒绝这次移动：玩家被放回原处，速度归零。取消 `"player_move"` 还会让玩家转回原来的朝向。移动在此之前已造成的效果（如脚步声或摔落距离重置）会保留。
 
+## 插件自己的事件 {#a-plugins-own-events}
+
+带有 `@event` 和名称的结构体是插件在加载时定义的事件。每个字段都会发给订阅者；带 `@mutable` 的字段订阅者可以修改，其余字段只读。字段不能是可选的。`fire` 在返回之前运行订阅者，顺序和取消规则与上文相同，并返回事件最终是否被取消，以及订阅者留下的字段。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{event, plugin}
+
+@plugin(id: "homes", name: "Homes", version: "1.0.0")
+pub struct Homes {
+    teleport: Teleport
+}
+
+@event("teleport")
+pub struct Teleport {
+    pub player: u64 = 0
+    pub home: String = ""
+    @mutable
+    pub delay: i32 = 0
+}
+
+// The ticks to wait before the teleport, or none where a subscriber cancelled it.
+pub fn delay(ctx: GlobalCtx, player: u64, home: own String) -> i32? ! AbiError {
+    let sent = Teleport { player: player, home: home, delay: 60 }
+    let fired = try sent.fire(ctx)
+    if fired.cancelled {
+        return none
+    }
+    return some(fired.event.delay)
+}
+```
+
+另一个插件用 `@on` 加上事件所属的插件和事件名来订阅，并依赖该插件，使其先加载。事件不存在时加载失败；带上 `optional: true` 时，则改为不注册该处理函数。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "quick", name: "Quick", version: "1.0.0")
+pub struct Quick {
+    faster: Faster
+}
+
+// Nobody waits more than a second.
+@on("homes:teleport", priority: Priority.Early, optional: true)
+pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
+    let delay: i32? = e.get("delay")
+    if (delay ?? 0) > 20 {
+        try ctx.event_set_field(String("delay"), to_bytes(Tag.Int(20)))
+    }
+}
+```
+
+处理函数在触发者的作用域中运行，并且只运行上下文与之相符的：`RegionCtx` 在区域中，`GlobalCtx` 在全局阶段，`u64` 两者皆可。每个处理函数都像服务调用一样运行，使用触发者的调用剩下的时间，连同它们调用的服务在内，最多嵌套 4 层调用。失败或超时的处理函数不会改变任何东西，插件也不会收到自己的事件。
+
+热重载会保留事件的 ID 和订阅者。新版本可以添加字段，但删除字段、改变字段类型或改变其是否可变的新版本不会被重载。
+
 ## 调用 {#calls}
 
 属性会发起这些调用。不使用 SDK 的插件需要自己调用。
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `event_subscribe` | 在加载时以某个优先级订阅事件。`@on` 会调用它。 | 在同一优先级第二次订阅时返回 `conflict`，加载之后调用返回 `wrong_phase`。 |
+| `event_subscribe` | 在加载时以某个优先级订阅事件。`@on` 会调用它。 | 在同一优先级第二次订阅时返回 `conflict`，订阅插件自己的事件返回 `denied`，加载之后调用返回 `wrong_phase`。 |
 | `event_cancel` | 取消或撤销取消当前事件。 | 在 `Observe` 处理函数中或事件无法取消时返回 `denied`，在事件处理函数之外返回 `wrong_phase`。 |
 | `event_cancelled` | 当前事件到目前为止是否已被取消。 | 在事件处理函数之外返回 `wrong_phase`。 |
 | `event_set_field` | 以 NBT 形式修改当前事件的一个可变字段。传入空字节会省略可选字段。 | 事件没有该字段时返回 `not_found`，字段不可变或已无法更改，或在 `Observe` 处理函数中返回 `denied`，值的类型错误时返回 `bad_argument`。 |
-| `event_define` | 在加载时根据 `@event` 结构体定义插件自己的事件。 | |
-| `event_fire` | 触发插件自己的某个事件，在当前作用域中运行其订阅者。 | |
-
-宿主尚未实现：`event_define`、`event_fire`。在实现之前，带有 `@event` 组件的插件会以 `unsupported` 加载失败。
+| `event_define` | 在加载时根据 `@event` 结构体定义插件自己的事件，并返回其 ID。 | 名称或结构无效时返回 `bad_argument`，同一次加载中重复定义同一名称返回 `conflict`，超过 256 个事件返回 `budget_exceeded`。 |
+| `event_lookup` | 在加载时按插件 ID 和事件名查找另一个插件的事件。`@on` 会调用它。 | 该插件未加载或没有该事件时返回 `not_found`。 |
+| `event_fire` | 触发插件自己的某个事件，在当前作用域中运行其订阅者，并返回它最终是否被取消以及它的字段。 | 其他插件的事件返回 `denied`，未知事件返回 `not_found`，载荷的字段与事件的字段不完全一致时返回 `bad_argument`，加载时调用返回 `wrong_phase`。 |
 
 ## 事件 {#events}
 

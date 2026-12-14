@@ -74,20 +74,78 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 
 `"player_move"` または `"player_move_block"` をキャンセルすると、サーバー自身が移動を拒否するときと同じように移動が拒否されます。プレイヤーは元の位置に戻され、速度は 0 になります。`"player_move"` をキャンセルした場合は、向きも元に戻ります。それまでに移動が引き起こしたこと（足音や落下距離のリセットなど）はそのまま残ります。
 
+## プラグイン独自のイベント {#a-plugins-own-events}
+
+`@event` と名前を付けた構造体は、プラグインが読み込み時に定義するイベントです。各フィールドは購読者に送られます。`@mutable` を付けたフィールドは購読者が変更でき、それ以外は読み取り専用です。フィールドを省略可能にはできません。`fire` は戻る前に購読者を実行し、順序とキャンセルは上記のとおりです。イベントが最終的にキャンセルされたかどうかと、購読者が残したフィールドを返します。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{event, plugin}
+
+@plugin(id: "homes", name: "Homes", version: "1.0.0")
+pub struct Homes {
+    teleport: Teleport
+}
+
+@event("teleport")
+pub struct Teleport {
+    pub player: u64 = 0
+    pub home: String = ""
+    @mutable
+    pub delay: i32 = 0
+}
+
+// The ticks to wait before the teleport, or none where a subscriber cancelled it.
+pub fn delay(ctx: GlobalCtx, player: u64, home: own String) -> i32? ! AbiError {
+    let sent = Teleport { player: player, home: home, delay: 60 }
+    let fired = try sent.fire(ctx)
+    if fired.cancelled {
+        return none
+    }
+    return some(fired.event.delay)
+}
+```
+
+別のプラグインは `@on` にイベントのプラグインと名前を指定して購読し、そのプラグインに依存して先に読み込まれるようにします。イベントがなければ読み込みは失敗します。`optional: true` を付けると、代わりにそのハンドラーが外されます。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "quick", name: "Quick", version: "1.0.0")
+pub struct Quick {
+    faster: Faster
+}
+
+// Nobody waits more than a second.
+@on("homes:teleport", priority: Priority.Early, optional: true)
+pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
+    let delay: i32? = e.get("delay")
+    if (delay ?? 0) > 20 {
+        try ctx.event_set_field(String("delay"), to_bytes(Tag.Int(20)))
+    }
+}
+```
+
+ハンドラーは発火した側のスコープで実行され、コンテキストが合うものだけが実行されます：`RegionCtx` はリージョン、`GlobalCtx` はグローバルフェーズ、`u64` はどちらでも実行されます。各ハンドラーはサービス呼び出しと同じように、発火した側の呼び出しの残り時間で実行され、呼び出すサービスと合わせて最大 4 段の呼び出しまでです。失敗したハンドラーや時間切れになったハンドラーは何も変更せず、プラグインは自分のイベントを受け取りません。
+
+ライブリロードはイベントの ID と購読者を保ちます。新しいバージョンはフィールドを追加できますが、フィールドを削除したり、型や変更可能かどうかを変えたりするバージョンはリロードされません。
+
 ## 呼び出し {#calls}
 
 これらの呼び出しは属性が行います。SDK を使わないプラグインは自分で呼び出します。
 
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
-| `event_subscribe` | 読み込み時に、ある優先度でイベントを購読します。`@on` がこれを呼び出します。 | 同じ優先度での 2 回目の購読は `conflict`、読み込み後は `wrong_phase`。 |
+| `event_subscribe` | 読み込み時に、ある優先度でイベントを購読します。`@on` がこれを呼び出します。 | 同じ優先度での 2 回目の購読は `conflict`、プラグイン自身のイベントは `denied`、読み込み後は `wrong_phase`。 |
 | `event_cancel` | 現在のイベントをキャンセル、またはキャンセルを取り消します。 | `Observe` ハンドラー内やイベントをキャンセルできない場合は `denied`、イベントハンドラーの外では `wrong_phase`。 |
 | `event_cancelled` | 現在のイベントがこの時点でキャンセルされているかどうか。 | イベントハンドラーの外では `wrong_phase`。 |
 | `event_set_field` | 現在のイベントの変更可能なフィールドを 1 つ、NBT で変更します。空のバイト列を渡すと、省略可能なフィールドを省きます。 | イベントにないフィールドは `not_found`、変更可能でないフィールドやもう変更できないフィールド、`Observe` ハンドラー内では `denied`、型の違う値は `bad_argument`。 |
-| `event_define` | 読み込み時に、`@event` 構造体からプラグイン独自のイベントを定義します。 | |
-| `event_fire` | プラグインのイベントを発火し、このスコープでその購読者を実行します。 | |
-
-まだホストにないもの：`event_define`、`event_fire`。実装されるまで、`@event` の部品を持つプラグインは `unsupported` で読み込みに失敗します。
+| `event_define` | 読み込み時に、`@event` 構造体からプラグイン独自のイベントを定義し、その ID を返します。 | 不正な名前やスキーマは `bad_argument`、1 回の読み込みで同じ名前を 2 回定義すると `conflict`、256 個を超えると `budget_exceeded`。 |
+| `event_lookup` | 読み込み時に、プラグイン ID とイベント名で別のプラグインのイベントを探します。`@on` がこれを呼び出します。 | そのプラグインが読み込まれていないか、そのイベントがない場合は `not_found`。 |
+| `event_fire` | プラグインのイベントを発火し、このスコープでその購読者を実行して、最終的にキャンセルされたかどうかとフィールドを返します。 | 別のプラグインのイベントは `denied`、不明なイベントは `not_found`、イベントのフィールドとちょうど一致しないペイロードは `bad_argument`、読み込み時は `wrong_phase`。 |
 
 ## イベント {#events}
 
