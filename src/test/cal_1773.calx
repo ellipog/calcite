@@ -4,14 +4,16 @@
 /// 2. Production `Network.tick_chunks` multi-chunk parity (hoisted fast path vs unhoisted
 ///    `tick_spawning_chunk`):
 ///    - Existing blocking mob (`cow`) and hard collider (`oak_boat`) prevent a natural spawn at
-///      the exact target coordinate via lent `maker.entities` (fails if B1 lending is removed).
+///      the exact target coordinate via lent `maker.entities`.
 ///    - Newly spawned chicken in one chunk is mounted by a baby zombie spawned in a later chunk
-///      within the same `tick_chunks` pass (fails if B1 lending is removed).
+///      within the same `tick_chunks` pass.
 ///    - `SpawnState` global counts, local cap counts, and `PotentialCalculator` charges update
 ///      identically and throttle subsequent spawns.
 ///    - Forced thunder strike during a spawning pass returns/re-lends shared state cleanly.
 ///    - Pass with no eligible category (`spawn_mobs false` and caps-full empty categories) still
 ///      advances inhabited time, executes thunder draws, and preserves final random state.
+///    - Split-region pass (`masks` path with two far-apart players) reads `mk_idx` from lent
+///      `maker.entities.regions` across thunder strikes and spawns with exact parity.
 module test.cal_1773
 
 import pack.data.{Data}
@@ -443,6 +445,64 @@ fn test_forced_thunder_and_no_eligible_category(v: Vanilla, rsa: RsaKey) {
     println("ok 4 forced thunder strike and empty-category passes")
 }
 
+fn prepare_split_region_rig(v: Vanilla, rsa: RsaKey, folder: String, unhoisted: bool) -> Rig {
+    var rig = prepare_rig(v, rsa, folder, unhoisted, true)
+    let c2 = rig.join(String("tester2"))
+    rig.console(String("tp tester2 320 -60 0"))
+    rig.accept_pending(c2)
+    for _ in 0..8 {
+        rig.tick()
+    }
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick()
+    return rig
+}
+
+fn test_split_region_masks_and_thunder_parity(v: Vanilla, rsa: RsaKey) {
+    // Two players 320 blocks apart (20 chunks, simulation_distance=4) split the overworld into two
+    // entity regions so `tick_chunks` runs the non-empty `masks` path and reads `mk_idx` from lent
+    // `maker.entities.regions` before and after thunder strikes and mob spawns.
+    var h = prepare_split_region_rig(v, rsa, String("cal_1773_h_split"), false)
+    var r = prepare_split_region_rig(v, rsa, String("cal_1773_r_split"), true)
+    let zombie = h.server.entity_type_for_test("minecraft:zombie")
+    let settings = make_settings(some([Spawner { type_id: zombie, count: IntProvider.Constant(2), weight: 10 }]), none, List<SpawnCost>())
+    h.server.set_mobs_for_test(0, settings.copy())
+    r.server.set_mobs_for_test(0, settings)
+    h.console(String("weather thunder 6000"))
+    r.console(String("weather thunder 6000"))
+    h.server.force_thunder_for_test(0)
+    r.server.force_thunder_for_test(0)
+    h.tick()
+    r.tick()
+    enable_spawning(mut h)
+    enable_spawning(mut r)
+    h.server.set_game_time_for_test(0, 1)
+    r.server.set_game_time_for_test(0, 1)
+    // Deterministic seed 28270 triggers thunder on chunk 0 and then spawns across both split regions.
+    let split_seed = 28270i64
+    h.server.set_level_random_for_test(0, split_seed)
+    r.server.set_level_random_for_test(0, split_seed)
+    h.server.tick_chunks_for_test(0)
+    r.server.tick_chunks_for_test(0)
+    assert(h.server.entity_region_count_for_test(0) >= 2, "expected split regions (>=2), got {h.server.entity_region_count_for_test(0)}")
+    assert(r.server.entity_region_count_for_test(0) >= 2, "expected unhoisted split regions (>=2), got {r.server.entity_region_count_for_test(0)}")
+    assert(h.server.bolt_count_for_test(0) >= 1, "expected thunder strike in split-region spawning pass")
+    var near_zero = 0
+    var near_far = 0
+    for (_, _, x, _, _, _, _) in h.server.mob_rows_for_test(0) {
+        if x < 160.0 {
+            near_zero += 1
+        } else {
+            near_far += 1
+        }
+    }
+    assert(near_zero >= 1 and near_far >= 1, "expected mobs in both split regions, got near_zero={near_zero} near_far={near_far}")
+    assert_pass_parity(mut h, mut r, "split-region masks + thunder spawning pass")
+    stopped(mut h)
+    stopped(mut r)
+    println("ok 5 split-region masks path and thunder parity")
+}
+
 pub fn main() {
     test_natural_nether_bricks_and_hoisted_rng_parity()
     let v = load_spawning_vanilla()
@@ -450,5 +510,6 @@ pub fn main() {
     test_blocking_entity_local_cap_charge_and_rng(v, rsa)
     test_newly_spawned_chicken_seen_by_later_chunk(v, rsa)
     test_forced_thunder_and_no_eligible_category(v, rsa)
+    test_split_region_masks_and_thunder_parity(v, rsa)
     println("ok")
 }
