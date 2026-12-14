@@ -47,6 +47,7 @@ Un programa subido sin permiso de ejecución lo recupera antes de que el reinici
 |---|---|
 | `EACCES` | El archivo no tiene un permiso de ejecución que el servidor pueda darle, el usuario del servidor no puede abrir alguna carpeta de la ruta, o su unidad está montada con `noexec` |
 | `ENOEXEC` | No es un programa que este sistema ejecute: una compilación para otro sistema o CPU, un script sin línea `#!`, o una subida que no terminó |
+| `ENOENT` | El archivo está, pero falta algo que necesita para ejecutarse: el intérprete de la línea `#!` de un script, o el cargador o la biblioteca de C que necesita una compilación para otro sistema |
 | `EPERM` | Una política de seguridad como SELinux, AppArmor o el perfil seccomp de un contenedor, o los atributos del archivo, impiden ejecutarlo |
 | `ETXTBSY` | El archivo aún está abierto para escritura, como durante una subida |
 

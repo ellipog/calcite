@@ -47,6 +47,7 @@ A program uploaded without its execute bit gets it back before the restart start
 |---|---|
 | `EACCES` | The file has no execute bit the server could give it, a folder on its path can't be opened by the server's user, or its drive is mounted `noexec` |
 | `ENOEXEC` | It isn't a program this system runs: a build for another system or CPU, a script without a `#!` line, or an upload that didn't finish |
+| `ENOENT` | The file is there, but something it needs to run isn't: the interpreter on a script's `#!` line, or the loader or C library a build for another system needs |
 | `EPERM` | A security policy such as SELinux, AppArmor or a container's seccomp profile, or the file's attributes, forbid running it |
 | `ETXTBSY` | The file is still open for writing, as during an upload |
 

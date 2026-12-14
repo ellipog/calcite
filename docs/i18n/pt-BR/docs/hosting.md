@@ -47,6 +47,7 @@ Um programa enviado sem permissão de execução a recebe de volta antes que o r
 |---|---|
 | `EACCES` | O arquivo não tem uma permissão de execução que o servidor consiga dar, o usuário do servidor não consegue abrir alguma pasta do caminho, ou a unidade está montada com `noexec` |
 | `ENOEXEC` | Não é um programa que este sistema execute: uma build para outro sistema ou CPU, um script sem a linha `#!`, ou um envio que não terminou |
+| `ENOENT` | O arquivo está lá, mas falta algo de que ele precisa para rodar: o interpretador da linha `#!` de um script, ou o carregador ou a biblioteca C de que uma build para outro sistema precisa |
 | `EPERM` | Uma política de segurança como SELinux, AppArmor ou o perfil seccomp de um contêiner, ou os atributos do arquivo, impedem executá-lo |
 | `ETXTBSY` | O arquivo ainda está aberto para escrita, como durante um envio |
 
