@@ -9113,9 +9113,11 @@ impl Network {
             let (at, probes) = held
             var all = true
             var waiting = probes
+            // One that answered it couldn't make them durable, an instance whose flush failed,
+            // keeps the journal as one that hasn't answered does (CAL-1877).
             while let p = waiting.pop() {
                 var r = p
-                if r.next() == none {
+                if r.next() != some(true) {
                     all = false
                 }
             }
@@ -15945,21 +15947,44 @@ impl Network {
     // `ChunkHolder.broadcastChanges` (CAL-872). A chunk's blocks are read only where a player in
     // the level has it, `getPlayers` (CAL-1392).
     fn broadcast_changes(mut self, d: usize) {
-        let order = self.levels[d].take_broadcast_order()
-        let lights = self.broadcast_light(d)
-        let has_blocks = self.levels[d].has_broadcast_chunks()
-        if order.is_empty() and lights.is_empty() and not has_blocks {
+        let has_lights = self.levels[d].has_light_changes()
+        if not has_lights and not self.levels[d].has_broadcast_chunks() {
+            self.levels[d].clear_broadcast_order()
             return
         }
-        var watched = OpenHashSet<i64>()
-        if has_blocks {
-            for pos in self.levels[d].broadcast_chunks() {
-                for i in 0..self.connections.len() {
-                    if not self.playing(i) {
-                        continue
-                    }
+        let order = self.levels[d].take_broadcast_order()
+        var players = List<usize>()
+        for i in 0..self.connections.len() {
+            if not self.playing(i) {
+                continue
+            }
+            if let c = self.connections[i] {
+                if c.player.dim == d {
+                    players.push(i)
+                }
+            }
+        }
+        var light_watched = OpenHashSet<i64>()
+        if has_lights and not players.is_empty() {
+            for pos in self.levels[d].sendable_light_chunks() {
+                for i in players {
                     if let c = self.connections[i] {
-                        if c.player.dim == d and self.chunk_tracked(c, pos) {
+                        if self.on_tracked_border(c, pos) {
+                            light_watched.insert(pos.pack())
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        var lights = if has_lights { self.broadcast_light(d, light_watched) } else { List<LightChanges>() }
+        let has_blocks = self.levels[d].has_broadcast_chunks()
+        var watched = OpenHashSet<i64>()
+        if has_blocks and not players.is_empty() {
+            for pos in self.levels[d].sendable_broadcast_chunks() {
+                for i in players {
+                    if let c = self.connections[i] {
+                        if self.chunk_tracked(c, pos) {
                             watched.insert(pos.pack())
                             break
                         }
@@ -15968,9 +15993,16 @@ impl Network {
             }
         }
         let changes = if has_blocks { self.levels[d].take_watched_changes(watched) } else { List<SectionChanges>() }
+        if lights.is_empty() and changes.is_empty() {
+            return
+        }
+        var light_slots = List<LightChanges?>()
         var light_of = OpenHashMap<i64, usize>()
-        for i in 0..lights.len() {
-            light_of.insert(lights[i].chunk.pack(), i)
+        while let lc = lights.pop() {
+            let k = lc.chunk.pack()
+            let idx = light_slots.len()
+            light_slots.push(some(lc))
+            light_of.insert(k, idx)
         }
         var changes_of = OpenHashMap<i64, List<usize>>()
         for i in 0..changes.len() {
@@ -15981,12 +16013,14 @@ impl Network {
             changes_of[k].push(i)
         }
         for k in order {
-            if let i = light_of.get(k) {
-                self.broadcast_light_change(d, lights[i])
+            if let idx = light_of.get(k) {
+                if let lc = light_slots[idx].take() {
+                    self.broadcast_light_change(lc, players)
+                }
             }
             if let at = changes_of.find(k) {
                 for i in at {
-                    self.broadcast_block_change(d, changes[i])
+                    self.broadcast_block_change(changes[i], players)
                 }
             }
         }
@@ -15994,15 +16028,16 @@ impl Network {
 
     // A chunk's light that changed, `ClientboundLightUpdatePacket`, to each player in the level
     // at `d` with it on the edge of their view (D342).
-    fn broadcast_light_change(mut self, d: usize, c: LightChanges) {
-        let packet = encode_play(ClientboundLightUpdate { x: c.chunk.x, z: c.chunk.z, light: c.light.copy() })
+    fn broadcast_light_change(mut self, c: own LightChanges, players: List<usize>) {
+        let chunk = c.chunk
+        let packet = encode_play(ClientboundLightUpdate { x: chunk.x, z: chunk.z, light: c.light })
         var fan = self.fanout_of(packet)
-        for i in 0..self.connections.len() {
+        for i in players {
             if not self.playing(i) {
                 continue
             }
             let send = match self.connections[i] {
-                some(other) => other.player.dim == d and self.on_tracked_border(other, c.chunk),
+                some(other) => self.on_tracked_border(other, chunk),
                 none => false,
             }
             if send {
@@ -16012,7 +16047,7 @@ impl Network {
     }
 
     // A section's blocks set, to each player in the level at `d` who has its chunk (D321).
-    fn broadcast_block_change(mut self, d: usize, c: SectionChanges) {
+    fn broadcast_block_change(mut self, c: SectionChanges, players: List<usize>) {
         let packet = change_packet(c)
         var fan = self.fanout_of(packet)
         // Then each block's block entity's update packet, `broadcastBlockEntityIfNeeded`,
@@ -16024,12 +16059,12 @@ impl Network {
             entity_fans.push(self.fanout_of(ep))
             entity_packets.push(ep)
         }
-        for i in 0..self.connections.len() {
+        for i in players {
             if not self.playing(i) {
                 continue
             }
             let send = match self.connections[i] {
-                some(other) => other.player.dim == d and self.chunk_tracked(other, c.chunk),
+                some(other) => self.chunk_tracked(other, c.chunk),
                 none => false,
             }
             if send {
@@ -55861,6 +55896,12 @@ impl Network {
         if not con.player.sender.has(pos) {
             return false
         }
+        if not con.player.sender.neighbors_in_view(pos) {
+            return true
+        }
+        if con.player.sender.all_sent() {
+            return false
+        }
         for dx in -1..2 {
             for dz in -1..2 {
                 if (dx != 0 or dz != 0) and not self.chunk_tracked(con, ChunkPos { x: pos.x + dx, z: pos.z + dz }) {
@@ -78521,10 +78562,10 @@ impl Network {
     // it is. As `send_chunks` waits: its steps come with the random sequences; replaying, the
     // waits it made as it was recorded, recorded after it as the broadcast's, `BROADCAST_WAITS`;
     // and what the steps logged, and the spawns their light lets happen, follow.
-    fn broadcast_light(mut self, d: usize) -> List<LightChanges> {
+    fn broadcast_light(mut self, d: usize, watched: OpenHashSet<i64>) -> List<LightChanges> {
         self.sequences_to(d)
         self.light_waits_from_log(d, BROADCAST_WAITS)
-        let changes = self.levels[d].take_light_changes()
+        let changes = self.levels[d].take_watched_light_changes(watched)
         let (waited, lost) = self.levels[d].take_light_waited()
         self.light_waits_back(d)
         if lost {
