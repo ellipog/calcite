@@ -32,7 +32,7 @@ module tools.main_compat
 
 import std.cli.{cli}
 import std.env.{variable}
-import std.fs.{Kind, copy_dir_all, glob, is_dir, is_file, make_dir_all, make_link, read_text, real_path, remove_dir_all, remove_file, set_mode, temp_dir, walk, write_text}
+import std.fs.{Kind, copy_dir_all, glob, is_dir, is_file, make_dir_all, make_link, read_text, real_path, remove_dir_all, remove_file, rename, set_mode, temp_dir, walk, write_text}
 import std.json.{Json, parse}
 import std.path
 import std.process.{Command, Output, exit, which}
@@ -47,6 +47,7 @@ const EXTERNAL_ID_PREFIX: str = "main-compat:"
 const GITHUB_ACTIONS_APP_ID: i64 = 15368
 const SANDBOX_UID: str = "65534"
 const CHECK_TIMEOUT_MS: u64 = 90000
+const EXIT_MAIN_MOVED: u8 = 75
 
 struct PullEntry {
     number: i64
@@ -57,6 +58,7 @@ struct PullEntry {
 
 struct SweepManifest {
     main_sha: String
+    run_id: String
     prs: List<PullEntry>
 }
 
@@ -87,9 +89,14 @@ struct ExistingCheckRun {
     app_id: i64
 }
 
-enum StaleAction {
-    PostNew,
-    PatchExisting(i64),
+struct MarkStalePlan {
+    supersede_ids: List<i64>
+}
+
+enum MainFreshness {
+    Fresh,
+    Moved(String),
+    Error(String),
 }
 
 enum PublishAction {
@@ -337,7 +344,38 @@ fn has_git_dependency_in_toml(text: String) -> bool {
     return false
 }
 
-fn check_no_git_deps(tree_dir: String) -> String? {
+fn find_escaping_path_dep_in_toml(toml_file: String, tree_real: String, text: String) -> String? {
+    let toml_dir = path.parent_dir(toml_file) ?? tree_real.copy()
+    let tree_prefix = "{tree_real}/"
+    var re = regex(String(#"(^|[\s,{])path\s*=\s*"([^"]*)""#))
+    for raw in text.lines() {
+        let clean = strip_toml_comment(raw.copy())
+        for cap in re.captures_all(clean) {
+            let dep_path = cap.get(2) ?? String()
+            if dep_path.is_empty() {
+                continue
+            }
+            if dep_path.starts_with("/") or dep_path.starts_with("\\") or dep_path.starts_with("~") or dep_path.contains(":") {
+                return some(dep_path)
+            }
+            let joined = path.join(toml_dir.copy(), dep_path.copy())
+            let resolved = match real_path(joined.copy()) {
+                ok(p) => normalize_slashes(p),
+                err(_) => if dep_path.contains("..") { return some(dep_path) } else { continue },
+            }
+            if resolved != tree_real and not resolved.starts_with(tree_prefix.copy()) {
+                return some(dep_path)
+            }
+        }
+    }
+    return none
+}
+
+fn check_calx_toml_deps(tree_dir: String) -> String? {
+    let tree_real = match real_path(tree_dir.copy()) {
+        ok(p) => normalize_slashes(p),
+        err(e) => return some("cannot resolve tree path '{tree_dir}': {e}"),
+    }
     let entries = match walk(tree_dir.copy()) {
         ok(es) => es,
         err(e) => return some("cannot walk '{tree_dir}' for calx.toml: {e}"),
@@ -358,8 +396,11 @@ fn check_no_git_deps(tree_dir: String) -> String? {
             ok(t) => t ?? String(),
             err(e) => return some("cannot read '{entry.path}': {e}"),
         }
-        if has_git_dependency_in_toml(text) {
+        if has_git_dependency_in_toml(text.copy()) {
             return some("git dependency in '{entry.path}' is blocked during compatibility checks")
+        }
+        if let bad_path = find_escaping_path_dep_in_toml(entry.path.copy(), tree_real.copy(), text) {
+            return some("escaping path dependency '{bad_path}' in '{entry.path}' is blocked during compatibility checks")
         }
     }
     return none
@@ -410,8 +451,8 @@ fn run_static_guards(tree_dir: String) -> String? {
     if let sym_err = check_no_escaping_symlinks(tree_dir.copy()) {
         return some(sym_err)
     }
-    if let git_err = check_no_git_deps(tree_dir.copy()) {
-        return some(git_err)
+    if let dep_err = check_calx_toml_deps(tree_dir.copy()) {
+        return some(dep_err)
     }
     if let emb_err = check_no_escaping_embeds(tree_dir) {
         return some(emb_err)
@@ -464,6 +505,7 @@ fn probe_sandbox() -> String? {
     let args: List<String> = [
         String("-n"), String("unshare"), String("--kill-child=SIGKILL"), String("--net"), String("--pid"), String("--fork"), String("--mount-proc"), String("--"),
         String("setpriv"), "--reuid={SANDBOX_UID}", "--regid={SANDBOX_UID}", String("--clear-groups"), String("--no-new-privs"),
+        String("prlimit"), String("--nproc=256"), String("--fsize=536870912"), String("--"),
         String("env"), String("-i"), String("PATH=/usr/bin:/bin"), String("true"),
     ]
     return match Command.new(String("sudo")).env_clear().env(String("PATH"), String("/usr/bin:/bin")).args(args).timeout(15000).output() {
@@ -536,7 +578,7 @@ fn make_public_temp_dir(prefix: String) -> String {
     }
 }
 
-fn run_checked_command(
+fn try_run_checked_command(
     work_dir: String,
     program: String,
     prog_args: List<String>,
@@ -544,42 +586,45 @@ fn run_checked_command(
     seed_cache: String,
     sandbox: bool,
     timeout_ms: u64,
-) -> Output {
+) -> (Output?, String?) {
     let sb_root = if sandbox { make_public_temp_dir(String("calcite-compat-sb")) } else { match temp_dir() {
         ok(d) => d,
-        err(e) => die("main_compat: temp_dir: {e}"),
+        err(e) => return (none, some("temp_dir: {e}")),
     } }
     let safe_bin = path.join(sb_root.copy(), "bin")
     let sb_home = path.join(sb_root.copy(), "home")
     let sb_tmp = path.join(sb_root.copy(), "tmp")
     let sb_cache = path.join(sb_root.copy(), "cache")
     if let err(e) = make_dir_all(sb_home.copy()) {
-        die("main_compat: mkdir {sb_home}: {e}")
+        remove_sandbox_dir(sb_root, sandbox)
+        return (none, some("mkdir {sb_home}: {e}"))
     }
     if let err(e) = make_dir_all(sb_tmp.copy()) {
-        die("main_compat: mkdir {sb_tmp}: {e}")
+        remove_sandbox_dir(sb_root, sandbox)
+        return (none, some("mkdir {sb_tmp}: {e}"))
     }
     if not seed_cache.is_empty() and is_dir(seed_cache.copy()) {
         if let err(e) = copy_dir_all(seed_cache.copy(), sb_cache.copy()) {
-            die("main_compat: copying seed cache: {e}")
+            remove_sandbox_dir(sb_root, sandbox)
+            return (none, some("copying seed cache: {e}"))
         }
     } else {
         if let err(e) = make_dir_all(sb_cache.copy()) {
-            die("main_compat: mkdir {sb_cache}: {e}")
+            remove_sandbox_dir(sb_root, sandbox)
+            return (none, some("mkdir {sb_cache}: {e}"))
         }
     }
-    populate_safe_bin(safe_bin.copy(), calx_bin.copy())
-
     if sandbox {
+        populate_safe_bin(safe_bin.copy(), calx_bin.copy())
         try_set_mode(sb_root.copy(), 0o755)
         match Command.new(String("sudo")).env_clear().env(String("PATH"), String("/usr/bin:/bin")).args(["-n", "chown", "-R", "{SANDBOX_UID}:{SANDBOX_UID}", "--", sb_home.copy(), sb_tmp.copy(), sb_cache.copy()]).timeout(30000).output() {
             ok(o) => if not o.status.success() {
                 remove_sandbox_dir(sb_root, true)
-                die("main_compat: sandbox chown failed: {o.error_text()}")
+                return (none, some("sandbox chown failed: {o.error_text()}"))
             },
             err(e) => {
                 remove_sandbox_dir(sb_root, true)
-                die("main_compat: sandbox chown could not start: {e}")
+                return (none, some("sandbox chown could not start: {e}"))
             },
         }
 
@@ -597,6 +642,10 @@ fn run_checked_command(
             "--regid={SANDBOX_UID}",
             String("--clear-groups"),
             String("--no-new-privs"),
+            String("prlimit"),
+            String("--nproc=256"),
+            String("--fsize=536870912"),
+            String("--"),
             String("env"),
             String("-i"),
             "PATH={safe_bin}",
@@ -610,30 +659,56 @@ fn run_checked_command(
         for a in prog_args {
             full_args.push(a.copy())
         }
-        let out = match Command.new(String("sudo")).env_clear().env(String("PATH"), String("/usr/bin:/bin")).args(full_args).dir(work_dir).timeout(timeout_ms).output() {
-            ok(o) => o,
+        match Command.new(String("sudo")).env_clear().env(String("PATH"), String("/usr/bin:/bin")).args(full_args).dir(work_dir).timeout(timeout_ms).output() {
+            ok(o) => {
+                remove_sandbox_dir(sb_root, true)
+                return (some(o), none)
+            },
             err(e) => {
                 remove_sandbox_dir(sb_root, true)
-                die("main_compat: running sandboxed command: {e}")
+                return (none, some("running sandboxed command: {e}"))
             },
         }
-        remove_sandbox_dir(sb_root, true)
-        return out
     }
 
     let cmd = Command.new(program).env_remove(String("GITHUB_TOKEN")).env_remove(String("GH_TOKEN")).env(String("CALX_CACHE"), sb_cache).env(String("CALX"), calx_bin)
-    let out = match cmd.args(prog_args).dir(work_dir).timeout(timeout_ms).output() {
-        ok(o) => o,
+    match cmd.args(prog_args).dir(work_dir).timeout(timeout_ms).output() {
+        ok(o) => {
+            remove_sandbox_dir(sb_root, false)
+            return (some(o), none)
+        },
         err(e) => {
             remove_sandbox_dir(sb_root, false)
-            die("main_compat: running command: {e}")
+            return (none, some("running command: {e}"))
         },
     }
-    remove_sandbox_dir(sb_root, false)
-    return out
 }
 
 // --- Tree compatibility check ---
+
+fn has_any_main(text: String) -> bool {
+    var re = regex(String(#"(?m)^(pub\s+)?fn\s+main\s*\("#))
+    return re.is_match(text)
+}
+
+fn is_valid_module_rel(rel: String) -> (bool, String) {
+    if not rel.starts_with("src/") or not rel.ends_with(".calx") {
+        return (false, String())
+    }
+    let body = rel[4..rel.len() - 5].copy()
+    if body.is_empty() {
+        return (false, String())
+    }
+    var parts: List<String> = []
+    for seg in body.split("/") {
+        let s = seg.copy()
+        if not is_valid_ident(s.copy()) {
+            return (false, String())
+        }
+        parts.push(s)
+    }
+    return (true, parts.join("."))
+}
 
 fn build_unified_check_driver(tree_dir: String) -> (String, List<String>, String?) {
     let pattern = path.join(tree_dir.copy(), "src/test/*.calx")
@@ -643,8 +718,16 @@ fn build_unified_check_driver(tree_dir: String) -> (String, List<String>, String
     }
     var pub_stems: List<String> = []
     var priv_rels: List<String> = []
+    var handled_rels = Set<String>()
+    handled_rels.insert(String("src/calcite.calx"))
+    handled_rels.insert(String("src/rig/adapter.calx"))
+    handled_rels.insert(String("src/rig/swarm.calx"))
+    handled_rels.insert(String("src/test/run.calx"))
+
     for f in files {
         let fname = path.file_name(f.copy()) ?? String()
+        let rel = "src/test/{fname}"
+        handled_rels.insert(rel.copy())
         if fname == "run.calx" or fname.starts_with("doc_") or fname.starts_with("_suite") or fname.starts_with("_ci_") {
             continue
         }
@@ -659,10 +742,56 @@ fn build_unified_check_driver(tree_dir: String) -> (String, List<String>, String
         if has_public_main(text) {
             pub_stems.push(stem)
         } else {
-            priv_rels.push("src/test/{fname}")
+            priv_rels.push(rel)
         }
     }
+
+    // Also cover every standalone entry point under src/ (for example src/directory/keys.calx,
+    // src/rig/*.calx, src/test/models/*.calx, src/test/support/*.calx) so signature changes in
+    // shared modules cannot silently break callers outside src/calcite.calx and src/test/*.calx.
+    var standalone_pub_mods: List<String> = []
+    let src_dir = path.join(tree_dir.copy(), "src")
+    let tree_norm = normalize_slashes(tree_dir.copy())
+    let tree_prefix = "{tree_norm}/"
+    if is_dir(src_dir.copy()) {
+        let walked = match walk(src_dir) {
+            ok(es) => es,
+            err(e) => return (String(), [], some("walking src/ failed: {e}")),
+        }
+        for entry in walked {
+            if entry.kind != Kind.File or not entry.path.ends_with(".calx") {
+                continue
+            }
+            let ep = normalize_slashes(entry.path.copy())
+            if not ep.starts_with(tree_prefix.copy()) {
+                continue
+            }
+            let rel = ep[tree_prefix.len()..].copy()
+            if handled_rels.contains(rel.copy()) {
+                continue
+            }
+            let fname = path.file_name(entry.path.copy()) ?? String()
+            if fname.starts_with("doc_") or fname.starts_with("_suite") or fname.starts_with("_ci_") {
+                continue
+            }
+            let text = match read_text(entry.path.copy()) {
+                ok(t) => t ?? String(),
+                err(e) => return (String(), [], some("reading {rel}: {e}")),
+            }
+            if not has_any_main(text.copy()) {
+                continue
+            }
+            let (valid_mod, mod_path) = is_valid_module_rel(rel.copy())
+            if has_public_main(text) and valid_mod {
+                standalone_pub_mods.push(mod_path)
+            } else {
+                priv_rels.push(rel)
+            }
+        }
+    }
+
     pub_stems.sort()
+    standalone_pub_mods.sort()
     priv_rels.sort()
 
     var lines: List<String> = [
@@ -677,6 +806,11 @@ fn build_unified_check_driver(tree_dir: String) -> (String, List<String>, String
     for stem in pub_stems {
         lines.push("import test.{stem} as t_{stem}")
     }
+    var si: usize = 0
+    while si < standalone_pub_mods.len() {
+        lines.push("import {standalone_pub_mods[si]} as s_{si}")
+        si += 1
+    }
     lines.push(String(""))
     lines.push(String(#"pub fn main() {"#))
     lines.push(String("    let a = args()"))
@@ -689,6 +823,11 @@ fn build_unified_check_driver(tree_dir: String) -> (String, List<String>, String
     lines.push(String(#"        "__swarm" => ci_swarm_main(),"#))
     for stem in pub_stems {
         lines.push("        \"{stem}\" => t_{stem}.main(),")
+    }
+    si = 0
+    while si < standalone_pub_mods.len() {
+        lines.push("        \"__s_{si}\" => s_{si}.main(),")
+        si += 1
     }
     lines.push(String(#"        _ => {}"#))
     lines.push(String(#"    }"#))
@@ -773,6 +912,19 @@ fn check_merged_tree(
 ) -> CheckOutcome {
     let began = unsafe { Instant.now() }
     let short_m = if main_sha.is_empty() { String("HEAD") } else { short_sha(main_sha.copy()) }
+    var executed_checks: List<String> = []
+    var expected_checks: List<String> = [String("static_guards"), String("unified_calx_check")]
+
+    let has_abi_schema = is_file(path.join(tree_dir.copy(), "plugins/api/v1/calcite_v1.toml"))
+    let has_i18n_tool = is_file(path.join(tree_dir.copy(), "tools/check_i18n.calx"))
+    if not is_fork {
+        if has_abi_schema {
+            expected_checks.push(String("gen_plugin_abi --check"))
+        }
+        if has_i18n_tool {
+            expected_checks.push(String("check_i18n"))
+        }
+    }
 
     if let guard_err = run_static_guards(tree_dir.copy()) {
         let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
@@ -783,6 +935,7 @@ fn check_merged_tree(
             elapsed_ms: ms,
         }
     }
+    executed_checks.push(String("static_guards"))
 
     let (driver_src, priv_rels, driver_err) = build_unified_check_driver(tree_dir.copy())
     if let err_msg = driver_err {
@@ -808,7 +961,7 @@ fn check_merged_tree(
     }
     try_set_mode(driver_abs.copy(), 0o644)
 
-    let unified_out = run_checked_command(
+    let (unified_maybe, unified_err) = try_run_checked_command(
         tree_dir.copy(),
         calx_bin.copy(),
         [String("check"), driver_rel],
@@ -819,16 +972,27 @@ fn check_merged_tree(
     )
     try_remove_file(driver_abs)
 
+    if let run_err = unified_err {
+        let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+        return CheckOutcome {
+            ok: false,
+            title: "Unified calx check could not run against main {short_m}",
+            summary: run_err,
+            elapsed_ms: ms,
+        }
+    }
+    let unified_out = unified_maybe!
     if not unified_out.status.success() {
         let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
         let diag = truncate_text("{unified_out.error_text()}{unified_out.text()}".trim().copy(), 3200)
         return CheckOutcome {
             ok: false,
             title: "Type-check failed against main {short_m}",
-            summary: "Unified `calx check` over `src/` and `src/test/*.calx` failed against `main` (`{short_m}`):\n\n```\n{diag}\n```",
+            summary: "Unified `calx check` over `src/`, standalone `src/` entry points, and `src/test/*.calx` failed against `main` (`{short_m}`):\n\n```\n{diag}\n```",
             elapsed_ms: ms,
         }
     }
+    executed_checks.push(String("unified_calx_check"))
 
     var all_changed: List<String> = []
     for f in pr_files {
@@ -842,11 +1006,13 @@ fn check_merged_tree(
         extra_targets.push(f.copy())
     }
     for f in collect_extra_calx_targets(tree_dir.copy(), all_changed) {
-        extra_targets.push(f.copy())
+        if not extra_targets.contains(f.copy()) {
+            extra_targets.push(f.copy())
+        }
     }
 
     for target in extra_targets {
-        let out = run_checked_command(
+        let (out_maybe, run_err) = try_run_checked_command(
             tree_dir.copy(),
             calx_bin.copy(),
             [String("check"), target.copy()],
@@ -855,6 +1021,16 @@ fn check_merged_tree(
             sandbox,
             CHECK_TIMEOUT_MS,
         )
+        if let err_msg = run_err {
+            let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+            return CheckOutcome {
+                ok: false,
+                title: "Type-check could not run for {target} against main {short_m}",
+                summary: err_msg,
+                elapsed_ms: ms,
+            }
+        }
+        let out = out_maybe!
         if not out.status.success() {
             let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
             let diag = truncate_text("{out.error_text()}{out.text()}".trim().copy(), 3200)
@@ -867,33 +1043,18 @@ fn check_merged_tree(
         }
     }
 
-    if is_fork {
-        let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
-        return CheckOutcome {
-            ok: true,
-            title: "Compatible with main {short_m} (static check, fork PR)",
-            summary: "Sandboxed static `calx check` passed against `main` (`{short_m}`) in {ms} ms (fork PR: static check only).",
-            elapsed_ms: ms,
-        }
-    }
-
-    let pr_touched_gen_abi = pr_files.contains(String("tools/gen_plugin_abi.calx"))
-    let main_touched_abi_schema = main_files.contains(String("plugins/api/v1/calcite_v1.toml"))
-    let pr_touched_i18n = pr_files.contains(String("tools/check_i18n.calx"))
-
-    if not gen_abi_bin.is_empty() {
-        if pr_touched_gen_abi {
-            if main_touched_abi_schema {
+    if not is_fork {
+        if has_abi_schema {
+            if gen_abi_bin.is_empty() or not is_file(gen_abi_bin.copy()) {
                 let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
                 return CheckOutcome {
                     ok: false,
-                    title: "Plugin ABI schema changed on main {short_m}",
-                    summary: "`main` (`{short_m}`) modified `plugins/api/v1/calcite_v1.toml` while this PR modifies `tools/gen_plugin_abi.calx`. Merge `main` and re-run `calx tools/gen_plugin_abi.calx`.",
+                    title: "Required check gen_plugin_abi --check did not run against main {short_m}",
+                    summary: "Plugin ABI schema exists in the tree, but `gen_plugin_abi` binary (`{gen_abi_bin}`) was missing; failing closed rather than skipping.",
                     elapsed_ms: ms,
                 }
             }
-        } else {
-            let abi_out = run_checked_command(
+            let (abi_maybe, abi_err) = try_run_checked_command(
                 tree_dir.copy(),
                 gen_abi_bin,
                 [String("--check")],
@@ -902,9 +1063,21 @@ fn check_merged_tree(
                 sandbox,
                 CHECK_TIMEOUT_MS,
             )
+            if let err_msg = abi_err {
+                let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+                return CheckOutcome {
+                    ok: false,
+                    title: "Required check gen_plugin_abi --check could not run against main {short_m}",
+                    summary: err_msg,
+                    elapsed_ms: ms,
+                }
+            }
+            let abi_out = abi_maybe!
+            let abi_stdout = abi_out.text()
+            let abi_combined = "{abi_out.error_text()}{abi_stdout}".trim().copy()
             if not abi_out.status.success() {
                 let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
-                let diag = truncate_text("{abi_out.error_text()}{abi_out.text()}".trim().copy(), 3200)
+                let diag = truncate_text(abi_combined, 3200)
                 return CheckOutcome {
                     ok: false,
                     title: "Generated plugin ABI drift against main {short_m}",
@@ -912,44 +1085,128 @@ fn check_merged_tree(
                     elapsed_ms: ms,
                 }
             }
+            if not abi_stdout.contains("match the schema") or abi_combined.to_lower_root().contains("skipped") {
+                let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+                let diag = truncate_text(abi_combined, 3200)
+                return CheckOutcome {
+                    ok: false,
+                    title: "Required check gen_plugin_abi --check did not confirm schema match",
+                    summary: "`gen_plugin_abi --check` exited 0 without confirming generated files match the schema (skipping is treated as failure):\n\n```\n{diag}\n```",
+                    elapsed_ms: ms,
+                }
+            }
+            executed_checks.push(String("gen_plugin_abi --check"))
+        }
+
+        if has_i18n_tool {
+            if check_i18n_bin.is_empty() or not is_file(check_i18n_bin.copy()) {
+                let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+                return CheckOutcome {
+                    ok: false,
+                    title: "Required check check_i18n did not run against main {short_m}",
+                    summary: "`tools/check_i18n.calx` exists in the tree, but `check_i18n` binary (`{check_i18n_bin}`) was missing; failing closed rather than skipping.",
+                    elapsed_ms: ms,
+                }
+            }
+            let (i18n_maybe, i18n_err) = try_run_checked_command(
+                tree_dir.copy(),
+                check_i18n_bin,
+                [],
+                calx_bin.copy(),
+                seed_cache.copy(),
+                sandbox,
+                CHECK_TIMEOUT_MS,
+            )
+            if let err_msg = i18n_err {
+                let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+                return CheckOutcome {
+                    ok: false,
+                    title: "Required check check_i18n could not run against main {short_m}",
+                    summary: err_msg,
+                    elapsed_ms: ms,
+                }
+            }
+            let i18n_out = i18n_maybe!
+            let i18n_stdout = i18n_out.text()
+            let i18n_combined = "{i18n_out.error_text()}{i18n_stdout}".trim().copy()
+            if not i18n_out.status.success() {
+                let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+                let diag = truncate_text(i18n_combined, 3200)
+                return CheckOutcome {
+                    ok: false,
+                    title: "i18n parity drift against main {short_m}",
+                    summary: "`main`'s `check_i18n` failed against `main` (`{short_m}`):\n\n```\n{diag}\n```",
+                    elapsed_ms: ms,
+                }
+            }
+            if not i18n_stdout.contains("i18n parity check passed.") or i18n_combined.to_lower_root().contains("skipped") {
+                let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+                let diag = truncate_text(i18n_combined, 3200)
+                return CheckOutcome {
+                    ok: false,
+                    title: "Required check check_i18n did not confirm parity pass",
+                    summary: "`check_i18n` exited 0 without printing its pass confirmation (skipping is treated as failure):\n\n```\n{diag}\n```",
+                    elapsed_ms: ms,
+                }
+            }
+            executed_checks.push(String("check_i18n"))
         }
     }
 
-    if not check_i18n_bin.is_empty() and not pr_touched_i18n {
-        let i18n_out = run_checked_command(
-            tree_dir.copy(),
-            check_i18n_bin,
-            [],
-            calx_bin.copy(),
-            seed_cache.copy(),
-            sandbox,
-            CHECK_TIMEOUT_MS,
-        )
-        if not i18n_out.status.success() {
+    // Fail closed if any expected check did not execute.
+    let checks_list = executed_checks.join(", ")
+    for req in expected_checks {
+        if not executed_checks.contains(req.copy()) {
             let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
-            let diag = truncate_text("{i18n_out.error_text()}{i18n_out.text()}".trim().copy(), 3200)
             return CheckOutcome {
                 ok: false,
-                title: "i18n parity drift against main {short_m}",
-                summary: "`main`'s `check_i18n` failed against `main` (`{short_m}`):\n\n```\n{diag}\n```",
+                title: "Required check '{req}' did not run against main {short_m}",
+                summary: "Expected check `{req}` was not recorded in executed checks (`{checks_list}`); failing closed.",
                 elapsed_ms: ms,
             }
         }
     }
 
     let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+    if is_fork {
+        return CheckOutcome {
+            ok: true,
+            title: "Compatible with main {short_m} (static check, fork PR)",
+            summary: "Checks run: {checks_list} against `main` (`{short_m}`) in {ms} ms (fork PR: sandboxed static check only).",
+            elapsed_ms: ms,
+        }
+    }
     return CheckOutcome {
         ok: true,
         title: "Compatible with main {short_m}",
-        summary: "Merged cleanly and passed sandboxed `calx check`, `gen_plugin_abi --check`, and `check_i18n` against `main` (`{short_m}`) in {ms} ms.",
+        summary: "Checks run: {checks_list} against `main` (`{short_m}`) in {ms} ms.",
         elapsed_ms: ms,
     }
 }
 
 // --- Pure planning functions (unit-tested) ---
 
-fn plan_mark_stale_action(existing: List<ExistingCheckRun>) -> StaleAction {
-    var best_id: i64 = -1
+fn should_run_mark_stale(event_main_sha: String, live_main_sha: String) -> bool {
+    return is_valid_sha(event_main_sha.copy()) and is_valid_sha(live_main_sha.copy()) and event_main_sha == live_main_sha
+}
+
+fn verify_fresh_main_sha(tested_sha: String, ls_remote_ok: bool, ls_remote_stdout: String) -> MainFreshness {
+    if not ls_remote_ok {
+        return MainFreshness.Error(String("git ls-remote origin refs/heads/main failed"))
+    }
+    let line = ls_remote_stdout.trim().copy()
+    let live_sha = if line.len() >= 40 { line[..40].copy() } else { String() }
+    if not is_valid_sha(live_sha.copy()) {
+        return MainFreshness.Error("git ls-remote returned invalid SHA: '{truncate_text(line, 80)}'")
+    }
+    if live_sha != tested_sha {
+        return MainFreshness.Moved(live_sha)
+    }
+    return MainFreshness.Fresh
+}
+
+fn plan_mark_stale(existing: List<ExistingCheckRun>) -> MarkStalePlan {
+    var supersede: List<i64> = []
     for cr in existing {
         if cr.name != CHECK_NAME {
             continue
@@ -958,15 +1215,18 @@ fn plan_mark_stale_action(existing: List<ExistingCheckRun>) -> StaleAction {
             continue
         }
         if cr.status != "completed" and cr.external_id.starts_with(EXTERNAL_ID_PREFIX) {
-            if cr.id > best_id {
-                best_id = cr.id
-            }
+            supersede.push(cr.id)
         }
     }
-    if best_id > 0 {
-        return StaleAction.PatchExisting(best_id)
+    supersede.sort()
+    return MarkStalePlan { supersede_ids: supersede }
+}
+
+fn can_publish_conclusion_for_live_main(manifest_main_sha: String, live_main_now: String, conclusion: String) -> bool {
+    if live_main_now == manifest_main_sha {
+        return true
     }
-    return StaleAction.PostNew
+    return conclusion != "success" and conclusion != "neutral"
 }
 
 fn plan_publish_actions(
@@ -1053,7 +1313,7 @@ fn encode_manifest(m: SweepManifest) -> String {
         items.push("\{\"number\":{p.number},\"head_sha\":\"{json_escape(p.head_sha.copy())}\",\"is_fork\":{fork_s},\"check_run_id\":{p.check_run_id}\}")
     }
     let arr = items.join(",")
-    return "\{\"main_sha\":\"{json_escape(m.main_sha)}\",\"prs\":[{arr}]\}\n"
+    return "\{\"main_sha\":\"{json_escape(m.main_sha)}\",\"run_id\":\"{json_escape(m.run_id)}\",\"prs\":[{arr}]\}\n"
 }
 
 fn decode_manifest(text: String) -> SweepManifest? {
@@ -1066,6 +1326,7 @@ fn decode_manifest(text: String) -> SweepManifest? {
     if not is_valid_sha(main_sha.copy()) {
         return none
     }
+    let run_id = json_str(obj.copy(), String("run_id")) ?? String("local")
     let prs_json = json_array(obj, String("prs")) else return none
     var prs: List<PullEntry> = []
     for item in prs_json {
@@ -1079,7 +1340,20 @@ fn decode_manifest(text: String) -> SweepManifest? {
         }
         prs.push(PullEntry { number: num, head_sha: head, is_fork: is_fork, check_run_id: cr_id })
     }
-    return some(SweepManifest { main_sha: main_sha, prs: prs })
+    return some(SweepManifest { main_sha: main_sha, run_id: run_id, prs: prs })
+}
+
+fn write_results_atomic(results_out: String, main_sha: String, results: List<SweepResult>) -> String? {
+    let tmp_path = "{results_out}.tmp"
+    let payload = encode_results(main_sha, results)
+    if let err(e) = write_text(tmp_path.copy(), payload) {
+        return some("writing '{tmp_path}': {e}")
+    }
+    if let err(e) = rename(tmp_path.copy(), results_out.copy()) {
+        try_remove_file(tmp_path)
+        return some("renaming '{tmp_path}' to '{results_out}': {e}")
+    }
+    return none
 }
 
 fn encode_results(main_sha: String, results: List<SweepResult>) -> String {
@@ -1256,10 +1530,10 @@ fn fetch_live_pr_head(repo: String, number: i64) -> String {
     return json_str(head_obj, String("sha")) ?? String()
 }
 
-fn post_in_progress_check_run(repo: String, head_sha: String, main_sha: String, run_url: String) -> i64 {
+fn post_in_progress_check_run(repo: String, head_sha: String, main_sha: String, run_id: String, run_url: String) -> i64 {
     let short_m = short_sha(main_sha.copy())
     let now = now_iso_utc()
-    let ext = "{EXTERNAL_ID_PREFIX}{main_sha}"
+    let ext = "{EXTERNAL_ID_PREFIX}{main_sha}:{run_id}"
     let title = "Checking compatibility with main {short_m}"
     let summary = "`main` moved to `{short_m}`; previous compatibility result is stale until this sweep completes."
     let body = "\{\"name\":\"{CHECK_NAME}\",\"head_sha\":\"{head_sha}\",\"status\":\"in_progress\",\"started_at\":\"{now}\",\"details_url\":\"{json_escape(run_url)}\",\"external_id\":\"{json_escape(ext)}\",\"output\":\{\"title\":\"{json_escape(title)}\",\"summary\":\"{json_escape(summary)}\"\}\}"
@@ -1278,21 +1552,6 @@ fn post_in_progress_check_run(repo: String, head_sha: String, main_sha: String, 
     return id
 }
 
-fn patch_in_progress_check_run(repo: String, check_run_id: i64, main_sha: String, run_url: String) {
-    let short_m = short_sha(main_sha.copy())
-    let now = now_iso_utc()
-    let ext = "{EXTERNAL_ID_PREFIX}{main_sha}"
-    let title = "Checking compatibility with main {short_m}"
-    let summary = "`main` moved to `{short_m}`; superseding earlier sweep check."
-    let body = "\{\"status\":\"in_progress\",\"started_at\":\"{now}\",\"details_url\":\"{json_escape(run_url)}\",\"external_id\":\"{json_escape(ext)}\",\"output\":\{\"title\":\"{json_escape(title)}\",\"summary\":\"{json_escape(summary)}\"\}\}"
-    _ = gh_api_retry([
-        String("api"),
-        String("--method"), String("PATCH"),
-        "repos/{repo}/check-runs/{check_run_id}",
-        String("--input"), String("-"),
-    ], some(body))
-}
-
 fn patch_completed_check_run(repo: String, check_run_id: i64, conclusion: String, title: String, summary: String, run_url: String) {
     let now = now_iso_utc()
     let body = "\{\"status\":\"completed\",\"conclusion\":\"{json_escape(conclusion)}\",\"completed_at\":\"{now}\",\"details_url\":\"{json_escape(run_url)}\",\"output\":\{\"title\":\"{json_escape(title)}\",\"summary\":\"{json_escape(summary)}\"\}\}"
@@ -1306,19 +1565,31 @@ fn patch_completed_check_run(repo: String, check_run_id: i64, conclusion: String
 
 // --- Git helpers ---
 
-fn git_run(repo_dir: String, args: List<String>) -> Output {
+fn try_git_run(repo_dir: String, args: List<String>) -> (Output?, String?) {
     var safe_args: List<String> = [
         String("-c"), String("core.hooksPath=/dev/null"),
         String("-c"), String("core.fsmonitor=false"),
         String("-c"), String("protocol.file.allow=never"),
+        String("-c"), String("submodule.recurse=false"),
+        String("-c"), String("filter.lfs.smudge="),
+        String("-c"), String("filter.lfs.clean="),
+        String("-c"), String("filter.lfs.process="),
     ]
     for a in args {
         safe_args.push(a.copy())
     }
     return match Command.new(String("git")).args(safe_args).dir(repo_dir).timeout(60000).output() {
-        ok(o) => o,
-        err(e) => die("main_compat: running git: {e}"),
+        ok(o) => (some(o), none),
+        err(e) => (none, some("running git: {e}")),
     }
+}
+
+fn git_run(repo_dir: String, args: List<String>) -> Output {
+    let (out, err_msg) = try_git_run(repo_dir, args)
+    if let e = err_msg {
+        die("main_compat: {e}")
+    }
+    return out!
 }
 
 fn git_changed_files(repo_dir: String, base_sha: String, tip_sha: String) -> List<String> {
@@ -1426,37 +1697,62 @@ fn check_pr_against_main_in_worktree(
 
 // --- Subcommand implementations ---
 
-fn cmd_mark_stale(repo: String, main_sha: String, run_url: String, manifest_out: String, dry_run: bool) {
+fn resolve_calx_bin(given: String) -> String {
+    if not given.is_empty() {
+        return given.copy()
+    }
+    return find_calx()
+}
+
+fn cmd_mark_stale(repo: String, main_sha: String, run_id: String, run_url: String, manifest_out: String, dry_run: bool) {
     if not is_valid_repo(repo.copy()) {
         die("main_compat: invalid --repo '{repo}'")
     }
     if not is_valid_sha(main_sha.copy()) {
         die("main_compat: invalid --main-sha '{main_sha}'")
     }
+    let effective_run_id = if run_id.is_empty() { String("local") } else { run_id.copy() }
+    let live_main_sha = fetch_live_main_sha(repo.copy())
+    if not should_run_mark_stale(main_sha.copy(), live_main_sha.copy()) {
+        println("skipping obsolete sweep: event main {short_sha(main_sha.copy())} != live main {short_sha(live_main_sha)}")
+        let empty_manifest = SweepManifest { main_sha: main_sha.copy(), run_id: effective_run_id, prs: [] }
+        if let err(e) = write_text(manifest_out.copy(), encode_manifest(empty_manifest)) {
+            die("main_compat: writing empty manifest '{manifest_out}': {e}")
+        }
+        return
+    }
+
     let open_prs = fetch_open_main_prs(repo.copy())
     var entries: List<PullEntry> = []
+    let short_m = short_sha(main_sha.copy())
     for (num, head_sha, is_fork) in open_prs {
         let existing = fetch_existing_check_runs(repo.copy(), head_sha.copy())
-        let action = plan_mark_stale_action(existing)
+        let plan = plan_mark_stale(existing)
         var cr_id: i64 = 1
         if dry_run {
-            match action {
-                StaleAction.PostNew => println("[dry-run] POST in_progress check run on PR #{num} ({short_sha(head_sha.copy())})"),
-                StaleAction.PatchExisting(id) => println("[dry-run] PATCH in_progress check run {id} on PR #{num} ({short_sha(head_sha.copy())})"),
-            }
+            println("[dry-run] POST new in_progress check run on PR #{num} ({short_sha(head_sha.copy())}, run_id={effective_run_id}); supersede={plan.supersede_ids.len()}")
         } else {
-            cr_id = match action {
-                StaleAction.PostNew => post_in_progress_check_run(repo.copy(), head_sha.copy(), main_sha.copy(), run_url.copy()),
-                StaleAction.PatchExisting(id) => {
-                    patch_in_progress_check_run(repo.copy(), id, main_sha.copy(), run_url.copy())
-                    id
-                },
+            // Always create a distinct check run for this sweep generation FIRST so the PR never
+            // briefly falls back to an older completed green check run, then supersede older
+            // in_progress check runs from previous sweeps.
+            cr_id = post_in_progress_check_run(repo.copy(), head_sha.copy(), main_sha.copy(), effective_run_id.copy(), run_url.copy())
+            for old_id in plan.supersede_ids {
+                if old_id != cr_id {
+                    patch_completed_check_run(
+                        repo.copy(),
+                        old_id,
+                        String("neutral"),
+                        "Superseded by main {short_m}",
+                        "Superseded by a newer Main compatibility sweep for `main` `{short_m}` (check run {cr_id}).",
+                        run_url.copy(),
+                    )
+                }
             }
-            println("marked PR #{num} ({short_sha(head_sha.copy())}, fork={is_fork}) in_progress as check_run {cr_id}")
+            println("marked PR #{num} ({short_sha(head_sha.copy())}, fork={is_fork}) in_progress as check_run {cr_id} (superseded {plan.supersede_ids.len()} older pending check(s))")
         }
         entries.push(PullEntry { number: num, head_sha: head_sha.copy(), is_fork: is_fork, check_run_id: cr_id })
     }
-    let manifest = SweepManifest { main_sha: main_sha.copy(), prs: entries }
+    let manifest = SweepManifest { main_sha: main_sha.copy(), run_id: effective_run_id, prs: entries }
     if let err(e) = write_text(manifest_out.copy(), encode_manifest(manifest)) {
         die("main_compat: writing manifest '{manifest_out}': {e}")
     }
@@ -1490,14 +1786,37 @@ fn cmd_sweep_check(
     let remote_url = "https://github.com/{repo}.git"
     var results: List<SweepResult> = []
 
+    // Persist an initial empty results file and update atomically after every PR so a late
+    // timeout or error cannot discard already-completed sibling results.
+    if let err_msg = write_results_atomic(results_out.copy(), manifest.main_sha.copy(), results.copy()) {
+        die("main_compat: initializing results '{results_out}': {err_msg}")
+    }
+
     for entry in manifest.prs {
         let local_ref = "refs/compat/pr-{entry.number}"
-        let fetch_out = git_run(repo_dir.copy(), [
+        let (fetch_maybe, fetch_err) = try_git_run(repo_dir.copy(), [
             String("-c"), String("credential.helper="),
             String("fetch"), String("--no-tags"), String("--force"),
             remote_url.copy(),
             "refs/pull/{entry.number}/head:{local_ref}",
         ])
+        if let err_msg = fetch_err {
+            results.push(SweepResult {
+                number: entry.number,
+                head_sha: entry.head_sha.copy(),
+                check_run_id: entry.check_run_id,
+                conclusion: String("failure"),
+                title: "Could not fetch PR #{entry.number} head",
+                summary: truncate_text(err_msg, 2000),
+                skipped_superseded: false,
+                elapsed_ms: 0,
+            })
+            if let werr = write_results_atomic(results_out.copy(), manifest.main_sha.copy(), results.copy()) {
+                eprintln("main_compat: warning: persisting results failed: {werr}")
+            }
+            continue
+        }
+        let fetch_out = fetch_maybe!
         if not fetch_out.status.success() {
             results.push(SweepResult {
                 number: entry.number,
@@ -1509,11 +1828,32 @@ fn cmd_sweep_check(
                 skipped_superseded: false,
                 elapsed_ms: 0,
             })
+            if let werr = write_results_atomic(results_out.copy(), manifest.main_sha.copy(), results.copy()) {
+                eprintln("main_compat: warning: persisting results failed: {werr}")
+            }
             continue
         }
-        let fetched_sha = git_run(repo_dir.copy(), [String("rev-parse"), local_ref.copy()]).text().trim().copy()
+        let (rev_maybe, rev_err) = try_git_run(repo_dir.copy(), [String("rev-parse"), local_ref.copy()])
+        if let err_msg = rev_err {
+            _ = try_git_run(repo_dir.copy(), [String("update-ref"), String("-d"), local_ref])
+            results.push(SweepResult {
+                number: entry.number,
+                head_sha: entry.head_sha.copy(),
+                check_run_id: entry.check_run_id,
+                conclusion: String("failure"),
+                title: "Could not resolve PR #{entry.number} head",
+                summary: truncate_text(err_msg, 2000),
+                skipped_superseded: false,
+                elapsed_ms: 0,
+            })
+            if let werr = write_results_atomic(results_out.copy(), manifest.main_sha.copy(), results.copy()) {
+                eprintln("main_compat: warning: persisting results failed: {werr}")
+            }
+            continue
+        }
+        let fetched_sha = rev_maybe!.text().trim().copy()
         if fetched_sha != entry.head_sha {
-            _ = git_run(repo_dir.copy(), [String("update-ref"), String("-d"), local_ref])
+            _ = try_git_run(repo_dir.copy(), [String("update-ref"), String("-d"), local_ref])
             println("PR #{entry.number} moved from {short_sha(entry.head_sha.copy())} to {short_sha(fetched_sha)}; marking superseded")
             results.push(SweepResult {
                 number: entry.number,
@@ -1525,6 +1865,9 @@ fn cmd_sweep_check(
                 skipped_superseded: true,
                 elapsed_ms: 0,
             })
+            if let werr = write_results_atomic(results_out.copy(), manifest.main_sha.copy(), results.copy()) {
+                eprintln("main_compat: warning: persisting results failed: {werr}")
+            }
             continue
         }
 
@@ -1539,7 +1882,7 @@ fn cmd_sweep_check(
             seed_cache.copy(),
             sandbox,
         )
-        _ = git_run(repo_dir.copy(), [String("update-ref"), String("-d"), local_ref])
+        _ = try_git_run(repo_dir.copy(), [String("update-ref"), String("-d"), local_ref])
         let conc = if outcome.ok { String("success") } else { String("failure") }
         println("PR #{entry.number} ({short_sha(entry.head_sha.copy())}, fork={entry.is_fork}): {conc} [{outcome.elapsed_ms} ms] - {outcome.title}")
         results.push(SweepResult {
@@ -1552,11 +1895,11 @@ fn cmd_sweep_check(
             skipped_superseded: false,
             elapsed_ms: outcome.elapsed_ms,
         })
+        if let werr = write_results_atomic(results_out.copy(), manifest.main_sha.copy(), results.copy()) {
+            die("main_compat: writing results '{results_out}': {werr}")
+        }
     }
 
-    if let err(e) = write_text(results_out.copy(), encode_results(manifest.main_sha, results)) {
-        die("main_compat: writing results '{results_out}': {e}")
-    }
     println("wrote {results.len()} result(s) to {results_out}")
 }
 
@@ -1587,6 +1930,7 @@ fn cmd_publish_results(repo: String, manifest_path: String, results_path: String
         }
     }
 
+    let manifest_main_sha = manifest.main_sha.copy()
     let actions = plan_publish_actions(manifest, results, live_main_sha, live_pr_heads)
     for act in actions {
         match act {
@@ -1595,6 +1939,15 @@ fn cmd_publish_results(repo: String, manifest_path: String, results_path: String
                 return
             },
             PublishAction.PatchCheck(cr_id, conclusion, title, summary) => {
+                // Re-verify live main immediately before publishing each success or neutral result
+                // so a concurrent merge during publication can never receive a stale green.
+                if conclusion == "success" or conclusion == "neutral" {
+                    let current_main = fetch_live_main_sha(repo.copy())
+                    if not can_publish_conclusion_for_live_main(manifest_main_sha.copy(), current_main.copy(), conclusion.copy()) {
+                        println("main advanced from {short_sha(manifest_main_sha)} to {short_sha(current_main)} during publication; aborting remaining check-run updates")
+                        return
+                    }
+                }
                 if dry_run {
                     println("[dry-run] PATCH check_run {cr_id} -> {conclusion}: {title}")
                 } else {
@@ -1609,6 +1962,7 @@ fn cmd_publish_results(repo: String, manifest_path: String, results_path: String
 fn cmd_check_pr(
     repo_dir: String,
     head_sha: String,
+    expected_main_sha: String,
     is_fork: bool,
     calx_bin: String,
     gen_abi_bin: String,
@@ -1618,6 +1972,9 @@ fn cmd_check_pr(
 ) {
     if not is_valid_sha(head_sha.copy()) {
         die("main_compat: invalid --head-sha '{head_sha}'")
+    }
+    if not expected_main_sha.is_empty() and not is_valid_sha(expected_main_sha.copy()) {
+        die("main_compat: invalid --expected-main-sha '{expected_main_sha}'")
     }
     if sandbox {
         if let err_msg = probe_sandbox() {
@@ -1632,6 +1989,10 @@ fn cmd_check_pr(
         let main_sha = git_run(repo_dir.copy(), [String("rev-parse"), String("FETCH_HEAD")]).text().trim().copy()
         if not is_valid_sha(main_sha.copy()) {
             die("main_compat: could not resolve origin/main SHA: '{main_sha}'")
+        }
+        if not expected_main_sha.is_empty() and main_sha != expected_main_sha {
+            eprintln("origin/main moved from {short_sha(expected_main_sha)} to {short_sha(main_sha)} before check; rebuild main checkers for the new main SHA")
+            exit(EXIT_MAIN_MOVED)
         }
         let outcome = check_pr_against_main_in_worktree(
             repo_dir.copy(),
@@ -1648,18 +2009,39 @@ fn cmd_check_pr(
             eprintln("FAIL: {outcome.title}\n\n{outcome.summary}")
             exit(1)
         }
-        // Re-check origin/main so this job never completes green against a stale main.
-        let ls_out = git_run(repo_dir.copy(), [String("ls-remote"), String("origin"), String("refs/heads/main")])
-        if ls_out.status.success() {
-            let line = ls_out.text().trim().copy()
-            let live_sha = if line.len() >= 40 { line[..40].copy() } else { String() }
-            if is_valid_sha(live_sha.copy()) and live_sha != main_sha {
+        // Fail-closed freshness verification: never report green unless origin/main is verified
+        // to still match the exact main SHA we just tested against.
+        let (ls_maybe, ls_err) = try_git_run(repo_dir.copy(), [String("ls-remote"), String("origin"), String("refs/heads/main")])
+        let ls_ok = ls_err == none and match ls_maybe.copy() {
+            some(o) => o.status.success(),
+            none => false,
+        }
+        let ls_text = match ls_maybe {
+            some(o) => o.text(),
+            none => String(),
+        }
+        match verify_fresh_main_sha(main_sha.copy(), ls_ok, ls_text) {
+            MainFreshness.Fresh => {
+                println("OK: {outcome.title} [{outcome.elapsed_ms} ms]\n{outcome.summary}")
+                return
+            },
+            MainFreshness.Moved(live_sha) => {
+                if not expected_main_sha.is_empty() {
+                    eprintln("origin/main moved from {short_sha(main_sha)} to {short_sha(live_sha)} during check; rebuild main checkers for the new main SHA")
+                    exit(EXIT_MAIN_MOVED)
+                }
                 println("origin/main moved from {short_sha(main_sha)} to {short_sha(live_sha)} during check (attempt {attempt + 1}/3); re-checking...")
                 continue
-            }
+            },
+            MainFreshness.Error(reason) => {
+                eprintln("origin/main freshness check failed (attempt {attempt + 1}/3): {reason}")
+                if attempt < 2 {
+                    unsafe { thread.sleep(2000000000) }
+                    continue
+                }
+                die("main_compat: could not verify origin/main freshness after 3 attempts (failing closed): {reason}")
+            },
         }
-        println("OK: {outcome.title} [{outcome.elapsed_ms} ms]")
-        return
     }
     die("main_compat: origin/main moved on every retry; failing closed rather than reporting a stale green")
 }
@@ -1685,8 +2067,12 @@ struct Args {
     repo_dir: String = "."
     /// 40-hex main commit SHA.
     main_sha: String = ""
+    /// Exact 40-hex main SHA that prebuilt checker binaries belong to (exits 75 if main moved).
+    expected_main_sha: String = ""
     /// 40-hex PR head commit SHA.
     head_sha: String = ""
+    /// Unique workflow run identifier for distinct check-run generations.
+    run_id: String = ""
     /// Workflow run URL linked from GitHub Check Runs.
     run_url: String = ""
     /// Path to sweep manifest JSON.
@@ -1715,13 +2101,17 @@ struct Args {
 
 pub fn main() {
     let args = Args.parse()
-    let calx_bin = if not args.calx.is_empty() { args.calx.copy() } else { find_calx() }
 
     if args.mark_stale {
-        cmd_mark_stale(args.repo, args.main_sha, args.run_url, args.manifest_out, args.dry_run)
+        cmd_mark_stale(args.repo, args.main_sha, args.run_id, args.run_url, args.manifest_out, args.dry_run)
+        return
+    }
+    if args.publish_results {
+        cmd_publish_results(args.repo, args.manifest, args.results, args.run_url, args.dry_run)
         return
     }
     if args.sweep_check {
+        let calx_bin = resolve_calx_bin(args.calx)
         cmd_sweep_check(
             args.repo,
             args.repo_dir,
@@ -1735,14 +2125,12 @@ pub fn main() {
         )
         return
     }
-    if args.publish_results {
-        cmd_publish_results(args.repo, args.manifest, args.results, args.run_url, args.dry_run)
-        return
-    }
     if args.check_pr {
+        let calx_bin = resolve_calx_bin(args.calx)
         cmd_check_pr(
             args.repo_dir,
             args.head_sha,
+            args.expected_main_sha,
             args.is_fork,
             calx_bin,
             args.gen_abi_bin,
@@ -1753,6 +2141,7 @@ pub fn main() {
         return
     }
     if args.check_head {
+        let calx_bin = resolve_calx_bin(args.calx)
         if not is_valid_sha(args.main_sha.copy()) {
             die("main_compat: invalid --main-sha '{args.main_sha}'")
         }
@@ -1776,13 +2165,14 @@ pub fn main() {
             args.sandbox,
         )
         if outcome.ok {
-            println("OK: {outcome.title} [{outcome.elapsed_ms} ms]")
+            println("OK: {outcome.title} [{outcome.elapsed_ms} ms]\n{outcome.summary}")
             return
         }
         eprintln("FAIL: {outcome.title}\n\n{outcome.summary}")
         exit(1)
     }
     if not args.check_tree.is_empty() {
+        let calx_bin = resolve_calx_bin(args.calx)
         if args.sandbox {
             if let err_msg = probe_sandbox() {
                 die("main_compat: --sandbox requested but unavailable (failing closed): {err_msg}")
@@ -1801,7 +2191,7 @@ pub fn main() {
             args.main_sha,
         )
         if outcome.ok {
-            println("OK: {outcome.title} [{outcome.elapsed_ms} ms]")
+            println("OK: {outcome.title} [{outcome.elapsed_ms} ms]\n{outcome.summary}")
             return
         }
         eprintln("FAIL: {outcome.title}\n\n{outcome.summary}")
@@ -1813,21 +2203,27 @@ pub fn main() {
 // --- Unit tests ---
 
 @test
-fn mark_stale_supersedes_completed_green_and_reuses_in_progress() {
+fn mark_stale_creates_distinct_generation_and_rejects_obsolete_main() {
+    let m1 = String("1111111111111111111111111111111111111111")
+    let m2 = String("2222222222222222222222222222222222222222")
+    assert(should_run_mark_stale(m2.copy(), m2.copy()), "live main push must proceed")
+    assert(not should_run_mark_stale(m1.copy(), m2.copy()), "obsolete push rerun must be rejected before marking")
+    assert(not should_run_mark_stale(String("bad"), m2), "invalid SHA must be rejected")
+
     let old_green: List<ExistingCheckRun> = [
         ExistingCheckRun {
             id: 1001,
             name: String("Main compatibility"),
             status: String("completed"),
             conclusion: String("success"),
-            external_id: String("main-compat:1111111111111111111111111111111111111111"),
+            external_id: String("main-compat:1111111111111111111111111111111111111111:10"),
             app_id: GITHUB_ACTIONS_APP_ID,
         },
     ]
-    let act1 = plan_mark_stale_action(old_green)
-    assert(match act1 { StaleAction.PostNew => true, _ => false }, "completed green must be superseded by a fresh in_progress check run")
+    let p1 = plan_mark_stale(old_green)
+    assert(p1.supersede_ids.is_empty(), "completed check run is not superseded, new run is posted")
 
-    let already_pending: List<ExistingCheckRun> = [
+    let with_pending: List<ExistingCheckRun> = [
         ExistingCheckRun {
             id: 1001,
             name: String("Main compatibility"),
@@ -1841,29 +2237,36 @@ fn mark_stale_supersedes_completed_green_and_reuses_in_progress() {
             name: String("Main compatibility"),
             status: String("in_progress"),
             conclusion: String(),
-            external_id: String("main-compat:1111111111111111111111111111111111111111"),
+            external_id: String("main-compat:1111111111111111111111111111111111111111:10"),
             app_id: GITHUB_ACTIONS_APP_ID,
         },
-    ]
-    let act2 = plan_mark_stale_action(already_pending)
-    assert(match act2 { StaleAction.PatchExisting(id) => id == 1002, _ => false }, "existing in_progress sweep check run must be patched in place")
-
-    let foreign_app_pending: List<ExistingCheckRun> = [
         ExistingCheckRun {
             id: 2001,
             name: String("Main compatibility"),
             status: String("in_progress"),
             conclusion: String(),
-            external_id: String("main-compat:1111111111111111111111111111111111111111"),
+            external_id: String("main-compat:1111111111111111111111111111111111111111:10"),
             app_id: 99999,
         },
     ]
-    let act3 = plan_mark_stale_action(foreign_app_pending)
-    assert(match act3 { StaleAction.PostNew => true, _ => false }, "foreign app check run must not be reused")
+    let p2 = plan_mark_stale(with_pending)
+    assert(p2.supersede_ids == [1002], "only our own older in_progress sweep check runs are superseded after posting a distinct new run")
 }
 
 @test
-fn publish_plan_fails_closed_on_missing_tampered_and_stale_main() {
+fn freshness_verification_fails_closed_on_errors_and_detects_moved_main() {
+    let m1 = String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let m2 = String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+    assert(match verify_fresh_main_sha(m1.copy(), true, "{m1}\trefs/heads/main\n") { MainFreshness.Fresh => true, _ => false }, "matching SHA is fresh")
+    assert(match verify_fresh_main_sha(m1.copy(), true, "{m2}\trefs/heads/main\n") { MainFreshness.Moved(s) => s == m2, _ => false }, "different SHA is detected as moved")
+    assert(match verify_fresh_main_sha(m1.copy(), false, String()) { MainFreshness.Error(_) => true, _ => false }, "failed ls-remote must fail closed")
+    assert(match verify_fresh_main_sha(m1.copy(), true, String()) { MainFreshness.Error(_) => true, _ => false }, "empty ls-remote output must fail closed")
+    assert(match verify_fresh_main_sha(m1, true, String("not-a-sha\trefs/heads/main")) { MainFreshness.Error(_) => true, _ => false }, "invalid ls-remote SHA must fail closed")
+}
+
+@test
+fn publish_plan_fails_closed_on_missing_tampered_stale_and_mid_publish_advance() {
     let m1 = String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     let m2 = String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     let h1 = String("1111111111111111111111111111111111111111")
@@ -1873,6 +2276,7 @@ fn publish_plan_fails_closed_on_missing_tampered_and_stale_main() {
 
     let manifest = SweepManifest {
         main_sha: m1.copy(),
+        run_id: String("42"),
         prs: [
             PullEntry { number: 10, head_sha: h1.copy(), is_fork: false, check_run_id: 100 },
             PullEntry { number: 11, head_sha: h2.copy(), is_fork: false, check_run_id: 101 },
@@ -1884,11 +2288,16 @@ fn publish_plan_fails_closed_on_missing_tampered_and_stale_main() {
     // 1. Stale main: refuses to publish any green check runs.
     let stale_actions = plan_publish_actions(manifest.copy(), [
         SweepResult { number: 10, head_sha: h1.copy(), check_run_id: 100, conclusion: String("success"), title: String("ok"), summary: String("ok"), skipped_superseded: false, elapsed_ms: 10 },
-    ], m2, Map<i64, String>())
+    ], m2.copy(), Map<i64, String>())
     assert(stale_actions.len() == 1, "stale main must yield one SkipStaleMain action")
     assert(match stale_actions[0] { PublishAction.SkipStaleMain(_) => true, _ => false }, "stale main must skip publishing")
 
-    // 2. Same main: valid success, bogus conclusion ("neutral"), bogus skipped_superseded, omitted PR #13, plus extra unmanifested PR #99.
+    // 2. Per-PR mid-publish main advance guard refuses to publish success or neutral once main moves.
+    assert(can_publish_conclusion_for_live_main(m1.copy(), m1.copy(), String("success")), "same main allows success")
+    assert(not can_publish_conclusion_for_live_main(m1.copy(), m2.copy(), String("success")), "advanced main blocks success")
+    assert(not can_publish_conclusion_for_live_main(m1.copy(), m2.copy(), String("neutral")), "advanced main blocks neutral")
+
+    // 3. Same main: valid success, bogus conclusion ("neutral"), bogus skipped_superseded, omitted PR #13, plus extra unmanifested PR #99.
     var live_heads = Map<i64, String>()
     live_heads.insert(12, h3.copy())
     let actions = plan_publish_actions(manifest, [
@@ -1905,7 +2314,49 @@ fn publish_plan_fails_closed_on_missing_tampered_and_stale_main() {
 }
 
 @test
-fn static_security_guards_block_git_deps_escaping_embeds_symlinks_and_bad_stems() {
+fn incremental_results_persist_completed_prs_when_interrupted() {
+    let dir = match temp_dir() {
+        ok(d) => d,
+        err(e) => die("temp_dir: {e}"),
+    }
+    let out_path = path.join(dir.copy(), "results.json")
+    let m1 = String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let h1 = String("1111111111111111111111111111111111111111")
+    let h2 = String("2222222222222222222222222222222222222222")
+
+    let manifest = SweepManifest {
+        main_sha: m1.copy(),
+        run_id: String("77"),
+        prs: [
+            PullEntry { number: 1, head_sha: h1.copy(), is_fork: false, check_run_id: 501 },
+            PullEntry { number: 2, head_sha: h2.copy(), is_fork: false, check_run_id: 502 },
+        ],
+    }
+
+    // Persist after PR #1 completes; simulate interruption before PR #2 finishes.
+    let partial: List<SweepResult> = [
+        SweepResult {
+            number: 1,
+            head_sha: h1,
+            check_run_id: 501,
+            conclusion: String("success"),
+            title: String("Compatible"),
+            summary: String("Checks run: static_guards, unified_calx_check"),
+            skipped_superseded: false,
+            elapsed_ms: 420,
+        },
+    ]
+    assert(write_results_atomic(out_path.copy(), m1.copy(), partial) == none, "atomic write succeeds")
+    let loaded = decode_results(read_text(out_path)! ?? String())!
+    let actions = plan_publish_actions(manifest, loaded, m1, Map<i64, String>())
+    assert(actions.len() == 2)
+    assert(match actions[0] { PublishAction.PatchCheck(id, c, _, _) => id == 501 and c == "success", _ => false }, "completed PR #1 is preserved")
+    assert(match actions[1] { PublishAction.PatchCheck(id, c, _, _) => id == 502 and c == "failure", _ => false }, "interrupted PR #2 fails closed")
+    remove_dir_all(dir)!
+}
+
+@test
+fn static_security_guards_block_git_deps_escaping_paths_embeds_symlinks_and_bad_stems() {
     assert(has_git_dependency_in_toml(String("[dependencies]\nfoo = \{ git = \"https://evil.example/x.git\" \}\n")), "inline git dep blocked")
     assert(has_git_dependency_in_toml(String("[dependencies.foo]\ngit = \"https://evil.example/x.git\"\n")), "table git dep blocked")
     assert(not has_git_dependency_in_toml(String("# git = \"comment\"\n[dependencies]\nfoo = \{ path = \"../sdk\" \}\n")), "commented git dep allowed")
@@ -1928,6 +2379,11 @@ fn static_security_guards_block_git_deps_escaping_embeds_symlinks_and_bad_stems(
     write_text(path.join(src_dir.copy(), "ok.calx"), String("module ok\n"))!
     assert(run_static_guards(dir.copy()) == none, "clean tree passes static guards")
 
+    let escaping_toml = path.join(dir.copy(), "calx.toml")
+    write_text(escaping_toml.copy(), String("[dependencies]\nevil = \{ path = \"../../outside\" \}\n"))!
+    assert(check_calx_toml_deps(dir.copy()) != none, "escaping path dep in calx.toml must be blocked")
+    remove_file(escaping_toml)!
+
     let outside = match temp_dir() {
         ok(d) => d,
         err(e) => die("temp_dir: {e}"),
@@ -1946,13 +2402,14 @@ fn static_security_guards_block_git_deps_escaping_embeds_symlinks_and_bad_stems(
 fn manifest_and_results_json_roundtrip() {
     let m = SweepManifest {
         main_sha: String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        run_id: String("987654"),
         prs: [
             PullEntry { number: 326, head_sha: String("1111111111111111111111111111111111111111"), is_fork: false, check_run_id: 42 },
             PullEntry { number: 280, head_sha: String("2222222222222222222222222222222222222222"), is_fork: true, check_run_id: 43 },
         ],
     }
     let decoded_m = decode_manifest(encode_manifest(m.copy()))!
-    assert(decoded_m.main_sha == m.main_sha and decoded_m.prs.len() == 2)
+    assert(decoded_m.main_sha == m.main_sha and decoded_m.run_id == "987654" and decoded_m.prs.len() == 2)
     assert(decoded_m.prs[0].number == 326 and not decoded_m.prs[0].is_fork and decoded_m.prs[0].check_run_id == 42)
     assert(decoded_m.prs[1].number == 280 and decoded_m.prs[1].is_fork and decoded_m.prs[1].check_run_id == 43)
 
@@ -1973,13 +2430,14 @@ fn manifest_and_results_json_roundtrip() {
 }
 
 @test
-fn replay_merge_skew_in_temp_git_repo() {
+fn replay_merge_skew_covers_tests_and_standalone_src_entry_points() {
     let repo = match temp_dir() {
         ok(d) => d,
         err(e) => die("temp_dir: {e}"),
     }
     make_dir_all(path.join(repo.copy(), "src/rig"))!
     make_dir_all(path.join(repo.copy(), "src/test"))!
+    make_dir_all(path.join(repo.copy(), "src/directory"))!
 
     write_text(path.join(repo.copy(), "src/calcite.calx"), String("module calcite\npub fn main() ! String \{\n    return\n\}\n"))!
     write_text(path.join(repo.copy(), "src/rig/adapter.calx"), String("module rig.adapter\npub fn main() \{\n\}\n"))!
@@ -1994,12 +2452,19 @@ fn replay_merge_skew_in_temp_git_repo() {
     assert(git_run(repo.copy(), [String("commit"), String("-m"), String("base")]).status.success(), "git commit base")
     let base_sha = git_run(repo.copy(), [String("rev-parse"), String("HEAD")]).text().trim().copy()
 
-    // Branch PR2 (analogous to #326): adds a new test calling helper.greet(1).
+    // Branch PR2 (analogous to #326): adds a new test calling helper.greet(5).
     assert(git_run(repo.copy(), [String("checkout"), String("-b"), String("pr2"), base_sha.copy()]).status.success(), "checkout pr2")
     write_text(path.join(repo.copy(), "src/test/new_caller.calx"), String("module test.new_caller\nimport helper.\{greet\}\npub fn main() \{\n    assert(greet(5) == 6)\n\}\n"))!
     assert(git_run(repo.copy(), [String("add"), String(".")]).status.success(), "git add pr2")
     assert(git_run(repo.copy(), [String("commit"), String("-m"), String("pr2 caller")]).status.success(), "git commit pr2")
     let pr2_sha = git_run(repo.copy(), [String("rev-parse"), String("HEAD")]).text().trim().copy()
+
+    // Branch PR3 (standalone src/ entry point like src/directory/keys.calx, NOT imported by calcite or tests).
+    assert(git_run(repo.copy(), [String("checkout"), String("-b"), String("pr3"), base_sha.copy()]).status.success(), "checkout pr3")
+    write_text(path.join(repo.copy(), "src/directory/keys_tool.calx"), String("module directory.keys_tool\nimport helper.\{greet\}\npub fn main() \{\n    assert(greet(9) == 10)\n\}\n"))!
+    assert(git_run(repo.copy(), [String("add"), String(".")]).status.success(), "git add pr3")
+    assert(git_run(repo.copy(), [String("commit"), String("-m"), String("pr3 standalone caller")]).status.success(), "git commit pr3")
+    let pr3_sha = git_run(repo.copy(), [String("rev-parse"), String("HEAD")]).text().trim().copy()
 
     // Advance main with PR1 (analogous to #322): gives helper.greet a second parameter and updates existing callers.
     assert(git_run(repo.copy(), [String("checkout"), String("main")]).status.success(), "checkout main")
@@ -2010,12 +2475,134 @@ fn replay_merge_skew_in_temp_git_repo() {
     let after_pr1_sha = git_run(repo.copy(), [String("rev-parse"), String("HEAD")]).text().trim().copy()
 
     let calx = find_calx()
-    let before_out = check_pr_against_main_in_worktree(repo.copy(), base_sha, pr2_sha.copy(), false, calx.copy(), String(), String(), String(), false)
+    let before_out = check_pr_against_main_in_worktree(repo.copy(), base_sha.copy(), pr2_sha.copy(), false, calx.copy(), String(), String(), String(), false)
     assert(before_out.ok, "PR2 must pass against main before PR1 merges: {before_out.title}\n{before_out.summary}")
 
-    let after_out = check_pr_against_main_in_worktree(repo.copy(), after_pr1_sha, pr2_sha, false, calx, String(), String(), String(), false)
+    let after_out = check_pr_against_main_in_worktree(repo.copy(), after_pr1_sha.copy(), pr2_sha, false, calx.copy(), String(), String(), String(), false)
     assert(not after_out.ok, "PR2 must go red against main after PR1 merges")
-    assert(after_out.summary.contains("new_caller.calx"), "failure must name the broken caller file: {after_out.summary}")
+    assert(after_out.summary.contains("new_caller.calx"), "failure must name the broken test caller: {after_out.summary}")
+
+    let standalone_before = check_pr_against_main_in_worktree(repo.copy(), base_sha, pr3_sha.copy(), false, calx.copy(), String(), String(), String(), false)
+    assert(standalone_before.ok, "standalone src/ entry point PR3 must pass before PR1 merges: {standalone_before.title}\n{standalone_before.summary}")
+
+    let standalone_after = check_pr_against_main_in_worktree(repo.copy(), after_pr1_sha, pr3_sha, false, calx, String(), String(), String(), false)
+    assert(not standalone_after.ok, "standalone src/ entry point PR3 must go red after PR1 merges")
+    assert(standalone_after.summary.contains("keys_tool.calx"), "failure must name the broken standalone entry point: {standalone_after.summary}")
 
     remove_dir_all(repo)!
+}
+
+@test
+fn abi_drift_replay_and_no_silent_skip_enforcement() {
+    let calx = find_calx()
+    let scratch = match temp_dir() {
+        ok(d) => d,
+        err(e) => die("temp_dir: {e}"),
+    }
+    let repo = path.join(scratch.copy(), "repo")
+    make_dir_all(path.join(repo.copy(), "src/rig"))!
+    make_dir_all(path.join(repo.copy(), "src/test"))!
+    make_dir_all(path.join(repo.copy(), "plugins/api/v1"))!
+    make_dir_all(path.join(repo.copy(), "docs/plugins/api"))!
+    make_dir_all(path.join(repo.copy(), "tools"))!
+
+    write_text(path.join(repo.copy(), "src/calcite.calx"), String("module calcite\npub fn main() ! String \{\n    return\n\}\n"))!
+    write_text(path.join(repo.copy(), "src/rig/adapter.calx"), String("module rig.adapter\npub fn main() \{\n\}\n"))!
+    write_text(path.join(repo.copy(), "src/rig/swarm.calx"), String("module rig.swarm\npub fn main() \{\n\}\n"))!
+    write_text(path.join(repo.copy(), "src/test/smoke.calx"), String("module test.smoke\npub fn main() \{\n\}\n"))!
+    write_text(path.join(repo.copy(), "plugins/api/v1/calcite_v1.toml"), String("version = 1\n"))!
+    write_text(path.join(repo.copy(), "docs/plugins/api/README.md"), String("doc: version = 1\n"))!
+    write_text(path.join(repo.copy(), "tools/gen_plugin_abi.calx"), String("module tools.gen_plugin_abi\nimport std.fs.\{read_text\}\nimport std.process.\{exit\}\npub fn main() \{\n    let s = (read_text(String(\"plugins/api/v1/calcite_v1.toml\"))! ?? String()).trim().copy()\n    let d = (read_text(String(\"docs/plugins/api/README.md\"))! ?? String()).trim().copy()\n    if d != \"doc: \{s\}\" \{\n        eprintln(\"gen_plugin_abi: docs/plugins/api/README.md doesn't match the schema\")\n        exit(1)\n    \}\n    println(\"generated files match the schema\")\n\}\n"))!
+
+    assert(git_run(repo.copy(), [String("init"), String("-b"), String("main")]).status.success(), "git init")
+    assert(git_run(repo.copy(), [String("config"), String("user.name"), String("test")]).status.success(), "git config name")
+    assert(git_run(repo.copy(), [String("config"), String("user.email"), String("test@local")]).status.success(), "git config email")
+    assert(git_run(repo.copy(), [String("add"), String(".")]).status.success(), "git add base")
+    assert(git_run(repo.copy(), [String("commit"), String("-m"), String("base")]).status.success(), "git commit base")
+    let base_sha = git_run(repo.copy(), [String("rev-parse"), String("HEAD")]).text().trim().copy()
+
+    // Compile the mock gen_plugin_abi binary plus a bogus "skip-and-exit-0" binary.
+    let bin_ext = if calx.to_lower_root().ends_with(".exe") { String(".exe") } else { String() }
+    let abi_bin = path.join(scratch.copy(), "gen_plugin_abi{bin_ext}")
+    let skip_src = path.join(scratch.copy(), "skip_abi.calx")
+    let skip_bin = path.join(scratch.copy(), "skip_abi{bin_ext}")
+    write_text(skip_src.copy(), String("module skip_abi\npub fn main() \{\n    println(\"no calx, so the generator check is skipped\")\n\}\n"))!
+    let build_abi = Command.new(calx.copy()).args([String("build"), path.join(repo.copy(), "tools/gen_plugin_abi.calx"), String("-o"), abi_bin.copy()]).timeout(60000).output()!
+    assert(build_abi.status.success(), "build mock gen_plugin_abi: {build_abi.error_text()}")
+    let build_skip = Command.new(calx.copy()).args([String("build"), skip_src, String("-o"), skip_bin.copy()]).timeout(60000).output()!
+    assert(build_skip.status.success(), "build mock skip_abi: {build_skip.error_text()}")
+
+    // 1. Missing binary on non-fork PR MUST fail closed (never silently skip).
+    let missing_out = check_pr_against_main_in_worktree(repo.copy(), base_sha.copy(), base_sha.copy(), false, calx.copy(), String(), String(), String(), false)
+    assert(not missing_out.ok and missing_out.title.contains("gen_plugin_abi --check"), "missing gen_plugin_abi binary must fail closed: {missing_out.title}")
+
+    // 2. Fake binary that prints a skip line and exits 0 MUST fail closed.
+    let skipped_out = check_pr_against_main_in_worktree(repo.copy(), base_sha.copy(), base_sha.copy(), false, calx.copy(), skip_bin, String(), String(), false)
+    assert(not skipped_out.ok and skipped_out.title.contains("gen_plugin_abi --check"), "skip-and-exit-0 binary must fail closed: {skipped_out.title}")
+
+    // 3. Compatible generator-only PR: modifies tools/gen_plugin_abi.calx without schema drift -> STILL runs gen_plugin_abi --check and passes.
+    assert(git_run(repo.copy(), [String("checkout"), String("-b"), String("pr_gen_only"), base_sha.copy()]).status.success(), "checkout pr_gen_only")
+    write_text(path.join(repo.copy(), "tools/gen_plugin_abi.calx"), String("// refactor comment\nmodule tools.gen_plugin_abi\nimport std.fs.\{read_text\}\nimport std.process.\{exit\}\npub fn main() \{\n    let s = (read_text(String(\"plugins/api/v1/calcite_v1.toml\"))! ?? String()).trim().copy()\n    let d = (read_text(String(\"docs/plugins/api/README.md\"))! ?? String()).trim().copy()\n    if d != \"doc: \{s\}\" \{\n        exit(1)\n    \}\n    println(\"generated files match the schema\")\n\}\n"))!
+    assert(git_run(repo.copy(), [String("add"), String(".")]).status.success(), "git add pr_gen_only")
+    assert(git_run(repo.copy(), [String("commit"), String("-m"), String("generator refactor")]).status.success(), "git commit pr_gen_only")
+    let pr_gen_sha = git_run(repo.copy(), [String("rev-parse"), String("HEAD")]).text().trim().copy()
+
+    let gen_only_out = check_pr_against_main_in_worktree(repo.copy(), base_sha.copy(), pr_gen_sha, false, calx.copy(), abi_bin.copy(), String(), String(), false)
+    assert(gen_only_out.ok and gen_only_out.summary.contains("gen_plugin_abi --check"), "compatible generator-only change must execute and report gen_plugin_abi --check: {gen_only_out.title}\n{gen_only_out.summary}")
+
+    // 4. Historical #274/#280 ordering (clean merge -> ABI drift) and reverse ordering:
+    //    - PR_A (like #274) adds a new entry to the schema + regenerates docs/plugins/api/README.md.
+    //    - PR_B (like #280) edits a separate schema file (calcite_v1.toml) or generated file cleanly.
+    //    Using two independent schema keys so `git merge` succeeds cleanly and `gen_plugin_abi --check`
+    //    catches the stale generated doc in both forward and reverse orderings.
+    assert(git_run(repo.copy(), [String("checkout"), String("main")]).status.success(), "checkout main for drift base")
+    write_text(path.join(repo.copy(), "plugins/api/v1/extra.toml"), String("extra = 1\n"))!
+    write_text(path.join(repo.copy(), "docs/plugins/api/README.md"), String("doc: version = 1 | extra = 1\n"))!
+    write_text(path.join(repo.copy(), "tools/gen_plugin_abi.calx"), String("module tools.gen_plugin_abi\nimport std.fs.\{read_text\}\nimport std.process.\{exit\}\npub fn main() \{\n    let s1 = (read_text(String(\"plugins/api/v1/calcite_v1.toml\"))! ?? String()).trim().copy()\n    let s2 = (read_text(String(\"plugins/api/v1/extra.toml\"))! ?? String()).trim().copy()\n    let d = (read_text(String(\"docs/plugins/api/README.md\"))! ?? String()).trim().copy()\n    if d != \"doc: \{s1\} | \{s2\}\" \{\n        eprintln(\"gen_plugin_abi: docs/plugins/api/README.md doesn't match the schema\")\n        exit(1)\n    \}\n    println(\"generated files match the schema\")\n\}\n"))!
+    assert(git_run(repo.copy(), [String("add"), String(".")]).status.success(), "git add drift base")
+    assert(git_run(repo.copy(), [String("commit"), String("-m"), String("drift base")]).status.success(), "git commit drift base")
+    let drift_base_sha = git_run(repo.copy(), [String("rev-parse"), String("HEAD")]).text().trim().copy()
+
+    let abi_bin2 = path.join(scratch.copy(), "gen_plugin_abi_v2{bin_ext}")
+    let build_abi2 = Command.new(calx.copy()).args([String("build"), path.join(repo.copy(), "tools/gen_plugin_abi.calx"), String("-o"), abi_bin2.copy()]).timeout(60000).output()!
+    assert(build_abi2.status.success(), "build mock gen_plugin_abi_v2: {build_abi2.error_text()}")
+
+    // PR_A: changes extra.toml (1 -> 2) and updates README.md to `version = 1 | extra = 2`.
+    assert(git_run(repo.copy(), [String("checkout"), String("-b"), String("pr_a"), drift_base_sha.copy()]).status.success(), "checkout pr_a")
+    write_text(path.join(repo.copy(), "plugins/api/v1/extra.toml"), String("extra = 2\n"))!
+    write_text(path.join(repo.copy(), "docs/plugins/api/README.md"), String("doc: version = 1 | extra = 2\n"))!
+    assert(git_run(repo.copy(), [String("add"), String(".")]).status.success(), "git add pr_a")
+    assert(git_run(repo.copy(), [String("commit"), String("-m"), String("pr_a extra v2")]).status.success(), "git commit pr_a")
+    let pr_a_sha = git_run(repo.copy(), [String("rev-parse"), String("HEAD")]).text().trim().copy()
+
+    // PR_B: changes calcite_v1.toml (1 -> 2) and leaves README untouched (clean merge with PR_A).
+    assert(git_run(repo.copy(), [String("checkout"), String("-b"), String("pr_b"), drift_base_sha.copy()]).status.success(), "checkout pr_b")
+    write_text(path.join(repo.copy(), "plugins/api/v1/calcite_v1.toml"), String("version = 2\n"))!
+    write_text(path.join(repo.copy(), "docs/plugins/api/README.md"), String("doc: version = 2 | extra = 1\n"))!
+    assert(git_run(repo.copy(), [String("add"), String(".")]).status.success(), "git add pr_b")
+    assert(git_run(repo.copy(), [String("commit"), String("-m"), String("pr_b version v2")]).status.success(), "git commit pr_b")
+    let pr_b_sha = git_run(repo.copy(), [String("rev-parse"), String("HEAD")]).text().trim().copy()
+
+    // PR_C: touches only extra.toml (1 -> 2) cleanly without touching README.md when PR_B already touched README.md.
+    assert(git_run(repo.copy(), [String("checkout"), String("-b"), String("pr_c"), drift_base_sha.copy()]).status.success(), "checkout pr_c")
+    write_text(path.join(repo.copy(), "plugins/api/v1/extra.toml"), String("extra = 2\n"))!
+    assert(git_run(repo.copy(), [String("add"), String(".")]).status.success(), "git add pr_c")
+    assert(git_run(repo.copy(), [String("commit"), String("-m"), String("pr_c extra v2 stale doc")]).status.success(), "git commit pr_c")
+    let pr_c_sha = git_run(repo.copy(), [String("rev-parse"), String("HEAD")]).text().trim().copy()
+
+    // Forward order (#274 then #280): PR_B passes against base, fails after PR_A merges.
+    let fwd_before = check_pr_against_main_in_worktree(repo.copy(), drift_base_sha.copy(), pr_b_sha.copy(), false, calx.copy(), abi_bin2.copy(), String(), String(), false)
+    assert(fwd_before.ok and fwd_before.summary.contains("gen_plugin_abi --check"), "PR_B passes before PR_A merges: {fwd_before.title}\n{fwd_before.summary}")
+    let fwd_after = check_pr_against_main_in_worktree(repo.copy(), pr_a_sha.copy(), pr_b_sha.copy(), false, calx.copy(), abi_bin2.copy(), String(), String(), false)
+    assert(not fwd_after.ok, "PR_B must fail after PR_A merges")
+
+    // Reverse order (#280 then #274): PR_A passes against base, fails after PR_B merges; clean-merge PR_C fails specifically with ABI drift.
+    let rev_before = check_pr_against_main_in_worktree(repo.copy(), drift_base_sha, pr_a_sha.copy(), false, calx.copy(), abi_bin2.copy(), String(), String(), false)
+    assert(rev_before.ok and rev_before.summary.contains("gen_plugin_abi --check"), "PR_A passes before PR_B merges: {rev_before.title}\n{rev_before.summary}")
+    let rev_after = check_pr_against_main_in_worktree(repo.copy(), pr_b_sha.copy(), pr_a_sha, false, calx.copy(), abi_bin2.copy(), String(), String(), false)
+    assert(not rev_after.ok, "PR_A must fail after PR_B merges")
+    let clean_merge_drift = check_pr_against_main_in_worktree(repo.copy(), pr_b_sha, pr_c_sha, false, calx, abi_bin2, String(), String(), false)
+    assert(not clean_merge_drift.ok and clean_merge_drift.title.contains("plugin ABI drift"), "clean-merge schema drift must fail with ABI drift: {clean_merge_drift.title}")
+
+    remove_dir_all(scratch)!
 }

@@ -3,25 +3,28 @@
 # Security boundary:
 # - `push: main` splits into three jobs so PR code is never touched by a token that can write
 #   check runs:
-#   1. `sweep-mark-stale` (`checks: write`, `main` checkout only): builds/restores `main`'s
-#      checker binaries (`main_compat`, `gen_plugin_abi`, `check_i18n`) and marks every open
-#      non-draft PR targeting `main` as `Main compatibility = in_progress` immediately so a
-#      stale PR never displays an old green result while waiting for the sweep.
+#   1. `sweep-mark-stale` (`checks: write`, `main` checkout only): resolves Calx using Rig's
+#      `.github/calx-min-commit` policy, builds/restores `main`'s checker binaries
+#      (`main_compat`, `gen_plugin_abi`, `check_i18n`), rejects obsolete reruns whose event SHA
+#      no longer matches live `main`, and posts a distinct `in_progress` check run per sweep
+#      generation on every open non-draft PR targeting `main` so stale greens never persist.
 #   2. `sweep-check` (`contents: read` only, zero write tokens, `persist-credentials: false`,
 #      read-only cache restore): uses only `main`'s prebuilt checker binaries, merges each PR
 #      onto `main` in an isolated worktree, runs static guards (escaping symlinks, `calx.toml`
-#      git dependencies, escaping `embed()`, test stem identifier validation), and runs
-#      `calx check` + static tools inside a fail-closed Linux sandbox (`unshare
-#      --kill-child=SIGKILL --net --pid --fork --mount-proc` + `setpriv --reuid=65534
-#      --regid=65534 --clear-groups --no-new-privs` + `env -i` with `git` removed from PATH
-#      and a fresh per-PR `CALX_CACHE`). Fork PRs run sandboxed static `calx check` only.
-#   3. `sweep-publish` (`checks: write`, no PR checkout): re-checks live `main` SHA against
-#      Job 1's trusted manifest, strictly validates Job 2's results against the manifest (failing
-#      closed on missing, mismatched, or invalid entries), and patches final `completed` check
-#      runs.
-# - `pull_request` runs `Main compatibility` (`contents: read` only) against fresh
-#   `origin/main` inside the same sandbox, and re-checks `origin/main` before exiting 0 so a
-#   run never finishes green against a stale `main`.
+#      git and escaping path dependencies, escaping `embed()`, test stem identifier validation),
+#      and runs `calx check`, `gen_plugin_abi --check`, and `check_i18n` inside a fail-closed
+#      Linux sandbox (`unshare --kill-child=SIGKILL --net --pid --fork --mount-proc` + `setpriv
+#      --reuid=65534 --regid=65534 --clear-groups --no-new-privs` + `prlimit` + `env -i` with
+#      `git` removed from PATH and a fresh per-PR `CALX_CACHE`). Persists results incrementally
+#      after each PR. Fork PRs run sandboxed static `calx check` only.
+#   3. `sweep-publish` (`checks: write`, no PR checkout): re-checks live `main` SHA up front
+#      and again immediately before publishing each `success`/`neutral` check run, strictly
+#      validates Job 2's results against Job 1's trusted manifest (failing closed on missing,
+#      mismatched, or invalid entries), and patches final `completed` check runs.
+# - `pull_request` runs `Main compatibility` (`contents: read` only) with checker binaries and
+#   Calx bound to the exact tested `origin/main` SHA inside the same sandbox; if `origin/main`
+#   moves mid-run (exit 75), the loop fetches the new `main`, rebuilds checkers from that exact
+#   SHA, and re-checks (failing closed if freshness cannot be verified).
 name: main-compat
 
 on:
@@ -32,8 +35,8 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
-  group: main-compat-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main-sweep' }}
-  cancel-in-progress: true
+  group: main-compat-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('main-{0}', github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -62,8 +65,8 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Put LLVM on PATH and resolve Calx release
-        id: calx
+      - name: Put LLVM on PATH and resolve bootstrap Calx release
+        id: bootstrap
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -77,13 +80,19 @@ jobs:
           if [ -n "$llvm" ]; then
             echo "$llvm" >> "$GITHUB_PATH"
           fi
-          release=$(gh api "repos/ellipog/calx/releases?per_page=20" --jq '
-            [ .[] | select((.tag_name | startswith("v")) and (.draft | not)) as $r
-              | ($r.tag_name | ltrimstr("v")) as $v
-              | select(($r.assets | map(.name) | index("calx-" + $v + "-linux-x64.tar.gz")) != null
-                   and ($r.assets | map(.name) | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null)
-              | $r.tag_name
-            ][0] // ""')
+          gh api "repos/ellipog/calx/releases?per_page=100" > "$RUNNER_TEMP/calx-releases.json"
+          release=$(jq -r '
+            [ .[]
+              | select((.tag_name | startswith("v")) and (.draft | not))
+              | (.tag_name | ltrimstr("v")) as $v
+              | (.assets | map(select(.state == "uploaded") | .name)) as $names
+              | select(
+                  ($names | index("calx-" + $v + "-linux-x64.tar.gz")) != null
+                  and ($names | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null
+                )
+              | .tag_name
+            ][0] // ""
+          ' "$RUNNER_TEMP/calx-releases.json")
           if [ -z "$release" ]; then
             echo "::error::Could not find a published Calx Linux release."
             exit 1
@@ -91,22 +100,22 @@ jobs:
           echo "release=$release" >> "$GITHUB_OUTPUT"
           echo "version=${release#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Restore cached Calx binary
-        id: calx-cache
+      - name: Restore cached bootstrap Calx binary
+        id: bootstrap-cache
         uses: actions/cache/restore@v4
         with:
-          path: /tmp/calcite-compat-ro-${{ github.run_id }}/calx-release
-          key: main-compat-calx-linux-${{ steps.calx.outputs.release }}
+          path: /tmp/calcite-compat-ro-${{ github.run_id }}/calx-bootstrap
+          key: main-compat-calx-linux-${{ steps.bootstrap.outputs.release }}
 
-      - name: Download Calx release on cache miss
-        if: steps.calx-cache.outputs.cache-hit != 'true'
+      - name: Download bootstrap Calx release on cache miss
+        if: steps.bootstrap-cache.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE: ${{ steps.calx.outputs.release }}
-          VERSION: ${{ steps.calx.outputs.version }}
+          RELEASE: ${{ steps.bootstrap.outputs.release }}
+          VERSION: ${{ steps.bootstrap.outputs.version }}
         run: |
           set -euo pipefail
-          dir="/tmp/calcite-compat-ro-${GITHUB_RUN_ID}/calx-release"
+          dir="/tmp/calcite-compat-ro-${GITHUB_RUN_ID}/calx-bootstrap"
           mkdir -p "$dir"
           cd "$dir"
           archive="calx-$VERSION-linux-x64.tar.gz"
@@ -115,61 +124,117 @@ jobs:
           tar -xzf "$archive"
           rm -f "$archive" "$archive.sha256"
 
-      - name: Build checker binaries from main
+      - name: Build exact-main checkers and run sandboxed compatibility check
         env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+          BOOTSTRAP_RELEASE: ${{ steps.bootstrap.outputs.release }}
         run: |
           set -euo pipefail
           ro="/tmp/calcite-compat-ro-${GITHUB_RUN_ID}"
-          calx="$ro/calx-release/calx/bin/calx"
+          bootstrap_calx="$ro/calx-bootstrap/calx/bin/calx"
           mkdir -p "$ro/bin" "$RUNNER_TEMP/compat-private"
           chmod 0755 "$ro" "$ro/bin"
           chmod 0700 "$RUNNER_TEMP/compat-private"
 
-          # Always use main's main_compat for fork PRs (once present on main) and for same-repo PRs
-          # that do not modify tools/main_compat.calx.
-          use_pr_compat="false"
-          if [ ! -f main-ref/tools/main_compat.calx ]; then
-            use_pr_compat="true"
-          elif [ "$IS_FORK" != "true" ] && ! cmp -s main-ref/tools/main_compat.calx pr-head/tools/main_compat.calx; then
-            use_pr_compat="true"
-          fi
-          if [ "$use_pr_compat" = "true" ]; then
-            (cd pr-head && "$calx" build --release tools/main_compat.calx -o "$RUNNER_TEMP/compat-private/main_compat")
-          else
-            (cd main-ref && "$calx" build --release tools/main_compat.calx -o "$RUNNER_TEMP/compat-private/main_compat")
-          fi
+          run_created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
 
-          if [ "$IS_FORK" != "true" ]; then
-            (cd main-ref && "$calx" build --release tools/gen_plugin_abi.calx -o "$ro/bin/gen_plugin_abi")
-            (cd main-ref && "$calx" build --release tools/check_i18n.calx -o "$ro/bin/check_i18n")
-          fi
-          chmod -R a+rX,go-w "$ro"
+          for attempt in 1 2 3; do
+            if [ "$attempt" -gt 1 ]; then
+              git -C main-ref -c core.hooksPath=/dev/null -c core.fsmonitor=false fetch --no-tags --depth=1 origin main
+              git -C main-ref -c core.hooksPath=/dev/null -c core.fsmonitor=false checkout --detach FETCH_HEAD
+              gh api "repos/ellipog/calx/releases?per_page=100" > "$RUNNER_TEMP/calx-releases.json"
+            fi
+            main_sha=$(git -C main-ref rev-parse HEAD)
+            echo "Attempt $attempt/3: checking PR against exact main $main_sha"
 
-      - name: Check PR compatibility against fresh origin/main (sandboxed)
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
-        run: |
-          set -euo pipefail
-          ro="/tmp/calcite-compat-ro-${GITHUB_RUN_ID}"
-          calx="$ro/calx-release/calx/bin/calx"
-          args=(
-            --check-pr
-            --repo-dir pr-head
-            --head-sha "$HEAD_SHA"
-            --calx "$calx"
-            --sandbox
-          )
-          if [ "$IS_FORK" = "true" ]; then
-            args+=(--is-fork)
-          else
-            args+=(
-              --gen-abi-bin "$ro/bin/gen_plugin_abi"
-              --check-i18n-bin "$ro/bin/check_i18n"
+            # Resolve Calx using main's Rig policy (honoring .github/calx-min-commit).
+            choice_file="$RUNNER_TEMP/calx-choice.env"
+            rm -f "$choice_file"
+            (cd main-ref && CALX_CACHE="$RUNNER_TEMP/calx-plan-cache" "$bootstrap_calx" tools/ci_plan.calx --resolve-calx --releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file .github/calx-min-commit --as-of "$run_created_at" --github-output "$choice_file")
+            calx_sha=$(grep -E '^sha=' "$choice_file" | head -1 | cut -d= -f2-)
+            calx_rel=$(grep -E '^release=' "$choice_file" | head -1 | cut -d= -f2-)
+            calx_ver=$(grep -E '^version=' "$choice_file" | head -1 | cut -d= -f2-)
+
+            if [ -n "$calx_rel" ] && [ "$calx_rel" = "$BOOTSTRAP_RELEASE" ]; then
+              calx="$bootstrap_calx"
+            elif [ -n "$calx_rel" ]; then
+              calx_dir="$ro/calx-$calx_rel"
+              if [ ! -x "$calx_dir/calx/bin/calx" ]; then
+                mkdir -p "$calx_dir"
+                archive="calx-$calx_ver-linux-x64.tar.gz"
+                (cd "$calx_dir" && gh release download "$calx_rel" -R ellipog/calx -p "$archive" -p "$archive.sha256" && sha256sum -c "$archive.sha256" && tar -xzf "$archive" && rm -f "$archive" "$archive.sha256")
+              fi
+              calx="$calx_dir/calx/bin/calx"
+            else
+              calx_dir="$ro/calx-src-$calx_sha"
+              if [ ! -x "$calx_dir/bin/calx" ]; then
+                echo "Resolved Calx commit $calx_sha is newer than published releases; building from source..."
+                src_dir="$RUNNER_TEMP/calx-src-$calx_sha"
+                rm -rf "$src_dir"
+                git clone --filter=blob:none https://github.com/ellipog/calx.git "$src_dir"
+                git -C "$src_dir" checkout --detach "$calx_sha"
+                cmake -S "$src_dir/compiler" -B "$src_dir/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+                cmake --build "$src_dir/build"
+                mkdir -p "$calx_dir/bin"
+                cp "$src_dir/build/calx" "$calx_dir/bin/calx"
+                cp -r "$src_dir/std" "$calx_dir/std"
+                rm -rf "$src_dir"
+              fi
+              calx="$calx_dir/bin/calx"
+            fi
+
+            # Always use main's main_compat for fork PRs (once present on main) and for same-repo PRs
+            # that do not modify tools/main_compat.calx.
+            use_pr_compat="false"
+            if [ ! -f main-ref/tools/main_compat.calx ]; then
+              use_pr_compat="true"
+            elif [ "$IS_FORK" != "true" ] && ! cmp -s main-ref/tools/main_compat.calx pr-head/tools/main_compat.calx; then
+              use_pr_compat="true"
+            fi
+            if [ "$use_pr_compat" = "true" ]; then
+              (cd pr-head && "$calx" build --release tools/main_compat.calx -o "$RUNNER_TEMP/compat-private/main_compat")
+            else
+              (cd main-ref && "$calx" build --release tools/main_compat.calx -o "$RUNNER_TEMP/compat-private/main_compat")
+            fi
+
+            if [ "$IS_FORK" != "true" ]; then
+              (cd main-ref && "$calx" build --release tools/gen_plugin_abi.calx -o "$ro/bin/gen_plugin_abi")
+              (cd main-ref && "$calx" build --release tools/check_i18n.calx -o "$ro/bin/check_i18n")
+            fi
+            chmod -R a+rX,go-w "$ro"
+
+            args=(
+              --check-pr
+              --repo-dir pr-head
+              --head-sha "$HEAD_SHA"
+              --expected-main-sha "$main_sha"
+              --calx "$calx"
+              --sandbox
             )
-          fi
-          "$RUNNER_TEMP/compat-private/main_compat" "${args[@]}"
+            if [ "$IS_FORK" = "true" ]; then
+              args+=(--is-fork)
+            else
+              args+=(
+                --gen-abi-bin "$ro/bin/gen_plugin_abi"
+                --check-i18n-bin "$ro/bin/check_i18n"
+              )
+            fi
+
+            rc=0
+            "$RUNNER_TEMP/compat-private/main_compat" "${args[@]}" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$rc" -eq 75 ]; then
+              echo "origin/main moved past $main_sha (attempt $attempt/3); rebuilding main checkers..."
+              continue
+            fi
+            exit "$rc"
+          done
+          echo "::error::origin/main moved on every retry; failing closed rather than reporting a stale green."
+          exit 1
 
   sweep-mark-stale:
     name: Sweep (mark stale PRs)
@@ -181,8 +246,10 @@ jobs:
       checks: write
     outputs:
       has_prs: ${{ steps.mark.outputs.has_prs }}
+      calx_sha: ${{ steps.calx.outputs.sha }}
       calx_release: ${{ steps.calx.outputs.release }}
       calx_version: ${{ steps.calx.outputs.version }}
+      calx_from_source: ${{ steps.calx.outputs.from_source }}
     steps:
       - name: Checkout main only
         uses: actions/checkout@v4
@@ -190,8 +257,8 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Put LLVM on PATH and resolve Calx release
-        id: calx
+      - name: Put LLVM on PATH and resolve bootstrap Calx release
+        id: bootstrap
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -205,13 +272,19 @@ jobs:
           if [ -n "$llvm" ]; then
             echo "$llvm" >> "$GITHUB_PATH"
           fi
-          release=$(gh api "repos/ellipog/calx/releases?per_page=20" --jq '
-            [ .[] | select((.tag_name | startswith("v")) and (.draft | not)) as $r
-              | ($r.tag_name | ltrimstr("v")) as $v
-              | select(($r.assets | map(.name) | index("calx-" + $v + "-linux-x64.tar.gz")) != null
-                   and ($r.assets | map(.name) | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null)
-              | $r.tag_name
-            ][0] // ""')
+          gh api "repos/ellipog/calx/releases?per_page=100" > "$RUNNER_TEMP/calx-releases.json"
+          release=$(jq -r '
+            [ .[]
+              | select((.tag_name | startswith("v")) and (.draft | not))
+              | (.tag_name | ltrimstr("v")) as $v
+              | (.assets | map(select(.state == "uploaded") | .name)) as $names
+              | select(
+                  ($names | index("calx-" + $v + "-linux-x64.tar.gz")) != null
+                  and ($names | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null
+                )
+              | .tag_name
+            ][0] // ""
+          ' "$RUNNER_TEMP/calx-releases.json")
           if [ -z "$release" ]; then
             echo "::error::Could not find a published Calx Linux release."
             exit 1
@@ -219,22 +292,22 @@ jobs:
           echo "release=$release" >> "$GITHUB_OUTPUT"
           echo "version=${release#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Cache Calx release binary (trusted main job)
-        id: calx-cache
+      - name: Cache bootstrap Calx binary (trusted main job)
+        id: bootstrap-cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/compat-ro/calx-release
-          key: main-compat-calx-linux-${{ steps.calx.outputs.release }}
+          path: ${{ runner.temp }}/compat-ro/calx-bootstrap
+          key: main-compat-calx-linux-${{ steps.bootstrap.outputs.release }}
 
-      - name: Download Calx release on cache miss
-        if: steps.calx-cache.outputs.cache-hit != 'true'
+      - name: Download bootstrap Calx release on cache miss
+        if: steps.bootstrap-cache.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE: ${{ steps.calx.outputs.release }}
-          VERSION: ${{ steps.calx.outputs.version }}
+          RELEASE: ${{ steps.bootstrap.outputs.release }}
+          VERSION: ${{ steps.bootstrap.outputs.version }}
         run: |
           set -euo pipefail
-          dir="$RUNNER_TEMP/compat-ro/calx-release"
+          dir="$RUNNER_TEMP/compat-ro/calx-bootstrap"
           mkdir -p "$dir"
           cd "$dir"
           archive="calx-$VERSION-linux-x64.tar.gz"
@@ -243,18 +316,85 @@ jobs:
           tar -xzf "$archive"
           rm -f "$archive" "$archive.sha256"
 
+      - name: Resolve Calx with Rig policy (.github/calx-min-commit)
+        id: calx
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOOTSTRAP_RELEASE: ${{ steps.bootstrap.outputs.release }}
+        run: |
+          set -euo pipefail
+          bootstrap_calx="$RUNNER_TEMP/compat-ro/calx-bootstrap/calx/bin/calx"
+          run_created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          choice_file="$RUNNER_TEMP/calx-choice.env"
+          rm -f "$choice_file"
+          CALX_CACHE="$RUNNER_TEMP/calx-plan-cache" "$bootstrap_calx" tools/ci_plan.calx --resolve-calx --releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file .github/calx-min-commit --as-of "$run_created_at" --github-output "$choice_file"
+          sha=$(grep -E '^sha=' "$choice_file" | head -1 | cut -d= -f2-)
+          release=$(grep -E '^release=' "$choice_file" | head -1 | cut -d= -f2-)
+          version=$(grep -E '^version=' "$choice_file" | head -1 | cut -d= -f2-)
+          from_source="false"
+          if [ -z "$release" ]; then
+            from_source="true"
+          fi
+          {
+            echo "sha=$sha"
+            echo "release=$release"
+            echo "version=$version"
+            echo "from_source=$from_source"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cache source-built Calx when floor exceeds latest release
+        if: steps.calx.outputs.from_source == 'true'
+        id: calx-src-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/compat-ro/calx-resolved
+          key: main-compat-calx-src-linux-${{ steps.calx.outputs.sha }}
+
+      - name: Prepare resolved Calx binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOOTSTRAP_RELEASE: ${{ steps.bootstrap.outputs.release }}
+          CALX_SHA: ${{ steps.calx.outputs.sha }}
+          CALX_RELEASE: ${{ steps.calx.outputs.release }}
+          CALX_VERSION: ${{ steps.calx.outputs.version }}
+          FROM_SOURCE: ${{ steps.calx.outputs.from_source }}
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/compat-ro/calx-resolved"
+          if [ "$FROM_SOURCE" = "true" ]; then
+            if [ ! -x "$out_dir/calx/bin/calx" ]; then
+              src_dir="$RUNNER_TEMP/calx-src-$CALX_SHA"
+              rm -rf "$src_dir"
+              git clone --filter=blob:none https://github.com/ellipog/calx.git "$src_dir"
+              git -C "$src_dir" checkout --detach "$CALX_SHA"
+              cmake -S "$src_dir/compiler" -B "$src_dir/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+              cmake --build "$src_dir/build"
+              mkdir -p "$out_dir/calx/bin"
+              cp "$src_dir/build/calx" "$out_dir/calx/bin/calx"
+              cp -r "$src_dir/std" "$out_dir/calx/std"
+              rm -rf "$src_dir"
+            fi
+          elif [ "$CALX_RELEASE" = "$BOOTSTRAP_RELEASE" ]; then
+            rm -rf "$out_dir"
+            ln -s "$RUNNER_TEMP/compat-ro/calx-bootstrap" "$out_dir"
+          else
+            mkdir -p "$out_dir"
+            archive="calx-$CALX_VERSION-linux-x64.tar.gz"
+            (cd "$out_dir" && gh release download "$CALX_RELEASE" -R ellipog/calx -p "$archive" -p "$archive.sha256" && sha256sum -c "$archive.sha256" && tar -xzf "$archive" && rm -f "$archive" "$archive.sha256")
+          fi
+
       - name: Cache prebuilt main checker binaries (trusted main job)
         id: tools-cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/main-tools
-          key: main-compat-tools-linux-${{ steps.calx.outputs.release }}-${{ hashFiles('tools/*.calx') }}
+          key: main-compat-tools-linux-${{ steps.calx.outputs.sha }}-${{ hashFiles('tools/*.calx') }}
 
       - name: Build main checker binaries on cache miss
         if: steps.tools-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          calx="$RUNNER_TEMP/compat-ro/calx-release/calx/bin/calx"
+          calx="$RUNNER_TEMP/compat-ro/calx-resolved/calx/bin/calx"
           mkdir -p "$RUNNER_TEMP/main-tools"
           "$calx" build --release tools/main_compat.calx -o "$RUNNER_TEMP/main-tools/main_compat"
           "$calx" build --release tools/gen_plugin_abi.calx -o "$RUNNER_TEMP/main-tools/gen_plugin_abi"
@@ -266,6 +406,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           MAIN_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -274,6 +415,7 @@ jobs:
             --mark-stale \
             --repo "$REPO" \
             --main-sha "$MAIN_SHA" \
+            --run-id "$RUN_ID" \
             --run-url "$RUN_URL" \
             --manifest-out "$RUNNER_TEMP/sweep-manifest/manifest.json"
           if grep -q '"prs":\[\]' "$RUNNER_TEMP/sweep-manifest/manifest.json"; then
@@ -286,7 +428,7 @@ jobs:
         if: steps.mark.outputs.has_prs == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: sweep-manifest-${{ github.run_id }}
+          name: sweep-manifest-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sweep-manifest/manifest.json
           retention-days: 1
 
@@ -294,8 +436,16 @@ jobs:
         if: steps.mark.outputs.has_prs == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: sweep-main-tools-${{ github.run_id }}
+          name: sweep-main-tools-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/main-tools
+          retention-days: 1
+
+      - name: Upload source-built Calx artifact (if needed)
+        if: steps.mark.outputs.has_prs == 'true' && steps.calx.outputs.from_source == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-calx-src-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/compat-ro/calx-resolved/calx
           retention-days: 1
 
   sweep-check:
@@ -328,6 +478,7 @@ jobs:
           fi
 
       - name: Restore cached Calx binary (read-only)
+        if: needs.sweep-mark-stale.outputs.calx_from_source != 'true'
         id: calx-cache
         uses: actions/cache/restore@v4
         with:
@@ -335,7 +486,7 @@ jobs:
           key: main-compat-calx-linux-${{ needs.sweep-mark-stale.outputs.calx_release }}
 
       - name: Download Calx release on cache miss
-        if: steps.calx-cache.outputs.cache-hit != 'true'
+        if: needs.sweep-mark-stale.outputs.calx_from_source != 'true' && steps.calx-cache.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ needs.sweep-mark-stale.outputs.calx_release }}
@@ -351,16 +502,23 @@ jobs:
           tar -xzf "$archive"
           rm -f "$archive" "$archive.sha256"
 
+      - name: Download source-built Calx artifact (if needed)
+        if: needs.sweep-mark-stale.outputs.calx_from_source == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: sweep-calx-src-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/calcite-compat-ro-${{ github.run_id }}/calx-release/calx
+
       - name: Download trusted manifest
         uses: actions/download-artifact@v4
         with:
-          name: sweep-manifest-${{ github.run_id }}
+          name: sweep-manifest-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/compat-private
 
       - name: Download trusted main checker binaries
         uses: actions/download-artifact@v4
         with:
-          name: sweep-main-tools-${{ github.run_id }}
+          name: sweep-main-tools-${{ github.run_id }}-${{ github.run_attempt }}
           path: /tmp/calcite-compat-ro-${{ github.run_id }}/bin
 
       - name: Run sandboxed compatibility sweep
@@ -373,7 +531,7 @@ jobs:
           chmod 0700 "$RUNNER_TEMP/compat-private"
           mv "$ro/bin/main_compat" "$RUNNER_TEMP/compat-private/main_compat"
           chmod 0700 "$RUNNER_TEMP/compat-private/main_compat"
-          chmod +x "$ro/bin/gen_plugin_abi" "$ro/bin/check_i18n"
+          chmod +x "$ro/bin/gen_plugin_abi" "$ro/bin/check_i18n" "$ro/calx-release/calx/bin/calx"
           chmod -R a+rX,go-w "$ro"
 
           "$RUNNER_TEMP/compat-private/main_compat" \
@@ -391,7 +549,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sweep-results-${{ github.run_id }}
+          name: sweep-results-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/compat-private/results.json
           if-no-files-found: ignore
           retention-days: 1
@@ -409,20 +567,20 @@ jobs:
       - name: Download trusted manifest
         uses: actions/download-artifact@v4
         with:
-          name: sweep-manifest-${{ github.run_id }}
+          name: sweep-manifest-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/publish
 
       - name: Download trusted main_compat binary
         uses: actions/download-artifact@v4
         with:
-          name: sweep-main-tools-${{ github.run_id }}
+          name: sweep-main-tools-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/publish-bin
 
       - name: Download sweep results (if produced)
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: sweep-results-${{ github.run_id }}
+          name: sweep-results-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/publish-results
 
       - name: Validate and publish check runs (fail-closed)
