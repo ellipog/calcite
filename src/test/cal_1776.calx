@@ -10,17 +10,25 @@
 /// 4. Production `Network.fill_command` parity across `destroy`, block entities + NBT, POIs,
 ///    `keep`, `hollow`, `outline`, `strict`, `replace <filter>`, unloaded neighbour chunks
 ///    (`ensure_neighbour_chunks` + row reset), and a section Y-boundary crossing.
+/// 5. Production `Network.fill_command` invoked from a `minecraft:entity_hurt_player` advancement
+///    reward function during a live TNT explosion (`exp_cache.valid == true`), verifying filled
+///    area, advancement grant, crater blocks, and client packets.
+/// 6. Navigation sphere boundary (`+1`/`-1`) and same-shape swap (`stone` -> `dirt`) gate parity,
+///    plus chunk-edge (`lx == 15`) neighbor `UNKNOWN`-ticket parity in test 1.
 module test.cal_1776
 
+import nbt.snbt.{parse}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, Loaded}
 import server.level.{FillRow, Level}
+import server.log.{Entry}
 import std.crypto.{RsaKey}
 import storage.chunk.{ChunkFormat}
 import test.support.hostile.{Rig, Vanilla, answer_fast, load_vanilla_data, one_player, stopped}
+import world.advancements.{Advancement, Advancements}
 import world.block_updates.{after_removal}
 import world.blocks.{default_offsets, first_states}
 import world.chunk.{BlockStates}
@@ -96,7 +104,7 @@ fn test_fill_row_cache_parity() {
     let env_b = env_a.copy()
 
     var ref_lvl = make_test_level(table.copy(), reg_a, env_a)
-    var opt_lvl = make_test_level(table, reg_b, env_b)
+    var opt_lvl = make_test_level(table.copy(), reg_b, env_b)
     let env = ref_lvl.shared_env()!
 
     let stone = block_state("stone")
@@ -187,7 +195,59 @@ fn test_fill_row_cache_parity() {
             }
         }
     }
-    println("ok 1 fill row cache + level audit parity")
+
+    // Item #4: box ending at local x = 15 beside already-loaded chunk (1, 0) must still touch
+    // neighbor (16, -60, 2) in fill_touch_neighbours_6 and record the UNKNOWN ticket on (1, 0).
+    // Pre-seed (15, -60, 2) with stone so fill_set_block is a no-op there and only
+    // fill_touch_neighbours_6 (not post-placement shape updates) touches chunk (1, 0).
+    let reg_c = make_registries()
+    let reg_d = make_registries()
+    var ref_edge = make_test_level(table.copy(), reg_c, env.value.copy())
+    var opt_edge = make_test_level(table, reg_d, env.value.copy())
+    _ = ref_edge.set_block_limited(15, -60, 2, stone, flags, UPDATE_LIMIT)
+    _ = opt_edge.set_block_limited(15, -60, 2, stone, flags, UPDATE_LIMIT)
+    for lvl_i in 0..2 {
+        if lvl_i == 0 {
+            ref_edge.tick_tickets()
+            ref_edge.tick_tickets()
+            ref_edge.clear_reads()
+            _ = ref_edge.state(facts, -16, -60, 0)!
+            _ = ref_edge.state(facts, 0, -60, -16)!
+            _ = ref_edge.state(facts, -16, -60, -16)!
+            ref_edge.take_reads()
+            ref_edge.tick_tickets()
+            ref_edge.tick_tickets()
+        } else {
+            opt_edge.tick_tickets()
+            opt_edge.tick_tickets()
+            opt_edge.clear_reads()
+            _ = opt_edge.state(facts, -16, -60, 0)!
+            _ = opt_edge.state(facts, 0, -60, -16)!
+            _ = opt_edge.state(facts, -16, -60, -16)!
+            opt_edge.take_reads()
+            opt_edge.tick_tickets()
+            opt_edge.tick_tickets()
+        }
+    }
+    var edge_row = FillRow {}
+    for x in 13..16 {
+        let old_r = ref_edge.state(facts, x, -60, 2)!
+        let old_o = opt_edge.fill_read_block(facts, x, -60, 2, edge_row)!
+        assert(old_r == old_o, "edge old state mismatch at x={x}")
+        let sr = update_from_neighbours(env.value, mut ref_edge, stone, x, -60, 2)!
+        opt_edge.fill_touch_neighbours_6(x, -60, 2, mut edge_row)
+        assert(sr == stone, "stone shape mismatch at edge x={x}")
+        let pr = ref_edge.set_block_limited(x, -60, 2, sr, flags, UPDATE_LIMIT)
+        let po = opt_edge.fill_set_block(env.value, x, -60, 2, stone, flags, UPDATE_LIMIT, mut edge_row)
+        assert(pr == po, "edge placed mismatch at x={x}")
+    }
+    let edge_chunks: List<ChunkPos> = [ChunkPos { x: 0, z: 0 }, ChunkPos { x: 1, z: 0 }]
+    let edge_ref = ref_edge.fill_audit_for_test(edge_chunks.copy())
+    let edge_opt = opt_edge.fill_audit_for_test(edge_chunks)
+    assert(edge_ref == edge_opt, "chunk-edge (local x=15) fill audit mismatch:\nref={edge_ref}\nopt={edge_opt}")
+    let k10 = ChunkPos { x: 1, z: 0 }.pack()
+    assert(edge_opt.contains("|unk=") and edge_opt.contains("{k10}:33,"), "expected UNKNOWN ticket on neighbor chunk (1,0): {edge_opt}")
+    println("ok 1 fill row cache + chunk-edge (x=15) + level audit parity")
 }
 
 fn run_cmd(rig: mut Rig, cmd: str) -> String {
@@ -419,6 +479,175 @@ fn test_fill_modes_and_level_audit_item6(v: Vanilla, rsa: RsaKey) {
     println("ok 4 fill modes, block entities, POIs, section Y-boundary, unloaded chunks, full Level audit")
 }
 
+fn vanilla_with_hurt_fill(base: Vanilla) -> Vanilla {
+    var v = base.copy()
+    var all = v.advancements.value.all.copy()
+    let adv = parse(#"{criteria:{hurt:{trigger:"minecraft:entity_hurt_player"}},requirements:[["hurt"]],rewards:{function:"test:hurt_fill"}}"#)!
+    all.push(Advancement.of("test:hurt_fill", adv))
+    var lines = List<Entry>()
+    v.advancements = Shared(Advancements.made(all, mut lines))
+    v.world.advancements = some(v.advancements.copy())
+    v.world.functions.files.push((
+        Identifier.parse("test:hurt_fill")!,
+        String("fill 2 -60 -1 4 -59 1 minecraft:obsidian\nfill 10 -60 10 12 -60 12 minecraft:gold_block"),
+    ))
+    return v
+}
+
+fn test_fill_during_explosion_reward(base: Vanilla, rsa: RsaKey) {
+    let v = vanilla_with_hurt_fill(base)
+    let (r_ref, c_ref) = one_player(v, rsa, String("cal1776-exp-ref"), String("Tester"))
+    let (r_opt, c_opt) = one_player(v, rsa, String("cal1776-exp-opt"), String("Tester"))
+    var ref_r = r_ref
+    var opt_r = r_opt
+    ref_r.server.set_fill_unoptimized_for_test(true)
+    opt_r.server.set_fill_unoptimized_for_test(false)
+    ref_r.server.set_function_level(2)
+    opt_r.server.set_function_level(2)
+
+    for cmd in [
+        "gamerule spawn_mobs false",
+        "fill -4 -61 -4 8 -61 4 minecraft:stone",
+        "fill -4 -60 -4 8 -57 4 minecraft:air",
+        "fill 1 -60 -2 5 -59 2 minecraft:stone",
+        "fill 3 -60 0 3 -59 0 minecraft:air",
+        "fill 10 -60 10 12 -60 12 minecraft:air",
+        "tp Tester 0.5 -60 0.5",
+        "gamemode survival Tester",
+        "effect give Tester minecraft:resistance 10 1",
+    ] {
+        _ = run_cmd(mut ref_r, cmd)
+        _ = run_cmd(mut opt_r, cmd)
+    }
+
+    ref_r.clients[c_ref].listening = true
+    opt_r.clients[c_opt].listening = true
+
+    _ = run_cmd(mut ref_r, "summon minecraft:tnt 3 -60 0 \{fuse:2\}")
+    _ = run_cmd(mut opt_r, "summon minecraft:tnt 3 -60 0 \{fuse:2\}")
+
+    for _ in 0..6 {
+        ref_r.tick()
+        opt_r.tick()
+    }
+
+    let adv_ref = run_cmd(mut ref_r, "execute if entity @a[name=Tester,advancements=\{test:hurt_fill=true\}]")
+    let adv_opt = run_cmd(mut opt_r, "execute if entity @a[name=Tester,advancements=\{test:hurt_fill=true\}]")
+    assert(adv_ref.contains("Test passed"), "ref advancement test:hurt_fill must be granted: {adv_ref}")
+    assert(adv_ref == adv_opt, "advancement grant mismatch: ref={adv_ref} opt={adv_opt}")
+
+    let gold = block_state("gold_block")
+    let air = block_state("air")
+    for z in 10..13 {
+        for x in 10..13 {
+            let sr = ref_r.server.block_state_for_test(0, x, -60, z)
+            let so = opt_r.server.block_state_for_test(0, x, -60, z)
+            assert(sr == gold and so == gold, "filled area mismatch at ({x},-60,{z}): ref={sr} opt={so}")
+        }
+    }
+
+    var crater_air = 0
+    for z in -4..5 {
+        for y in -62..-56 {
+            for x in -4..9 {
+                let sr = ref_r.server.block_state_for_test(0, x, y, z)
+                let so = opt_r.server.block_state_for_test(0, x, y, z)
+                assert(sr == so, "crater state mismatch at ({x},{y},{z}): ref={sr} opt={so}")
+                if y == -60 and x >= 1 and x <= 5 and z >= -2 and z <= 2 and so == air {
+                    crater_air += 1
+                }
+            }
+        }
+    }
+    assert(crater_air > 0, "expected TNT blast to carve crater blocks")
+
+    assert(ref_r.clients[c_ref].heard == opt_r.clients[c_opt].heard, "explosion packets heard mismatch")
+    assert(ref_r.clients[c_ref].block_updates == opt_r.clients[c_opt].block_updates, "explosion block_updates mismatch")
+    assert(ref_r.clients[c_ref].sound_ids == opt_r.clients[c_opt].sound_ids, "explosion sound_ids mismatch")
+    assert(ref_r.clients[c_ref].level_event_ids == opt_r.clients[c_opt].level_event_ids, "explosion level_event_ids mismatch")
+    assert(ref_r.clients[c_ref].self_motions == opt_r.clients[c_opt].self_motions, "explosion self_motions mismatch")
+    assert(ref_r.clients[c_ref].entity_events == opt_r.clients[c_opt].entity_events, "explosion entity_events mismatch")
+
+    stopped(mut ref_r)
+    stopped(mut opt_r)
+    println("ok 5 fill during TNT explosion entity_hurt_player reward function parity")
+}
+
+fn test_fill_nav_sphere_edge_and_same_shape_item3(v: Vanilla, rsa: RsaKey) {
+    let (r_ref, _) = one_player(v, rsa, String("cal1776-i3-ref"), String("Tester"))
+    let (r_opt, _) = one_player(v, rsa, String("cal1776-i3-opt"), String("Tester"))
+    var ref_r = r_ref
+    var opt_r = r_opt
+    ref_r.server.set_fill_unoptimized_for_test(true)
+    opt_r.server.set_fill_unoptimized_for_test(false)
+
+    // Flat stone floor and a 2-high wall at x=2 (z=-3..-1, z=1..3) with a low-ceiling doorway at
+    // (2,-60..-59,0) and a stone cap at (2,-59,-4) so `keep` over z=-4..0 places only (2,-60,-4),
+    // (2,-60,0), and (2,-59,0).
+    for cmd in [
+        "gamerule spawn_mobs false",
+        "fill -5 -61 -10 10 -61 10 minecraft:stone",
+        "fill -5 -60 -10 10 -57 10 minecraft:air",
+        "fill 2 -60 -3 2 -59 -1 minecraft:stone",
+        "fill 2 -60 1 2 -59 3 minecraft:stone",
+        "setblock 2 -58 0 minecraft:stone",
+        "setblock 2 -59 -4 minecraft:stone",
+        "summon minecraft:zombie 0 -60 0 \{NoAI:1b,PersistenceRequired:1b\}",
+    ] {
+        _ = run_cmd(mut ref_r, cmd)
+        _ = run_cmd(mut opt_r, cmd)
+    }
+
+    let ref_ids = ref_r.server.mob_ids_for_test(0)
+    let opt_ids = opt_r.server.mob_ids_for_test(0)
+    assert(ref_ids.len() == 1 and opt_ids.len() == 1, "expected 1 mob")
+
+    ref_r.server.set_level_game_time_for_test(0, 100)
+    opt_r.server.set_level_game_time_for_test(0, 100)
+    // 4-node straight path (0,-60,0)..(3,-60,0): left=4, r^2=16 (shrunk by 1 -> r^2=9),
+    // midpoint (1.75, -60.0, 0.25).
+    assert(ref_r.server.setup_mob_nav_for_test(0, ref_ids[0], 4.0, -60.0, 0.0, 0, false), "ref edge path")
+    assert(opt_r.server.setup_mob_nav_for_test(0, opt_ids[0], 4.0, -60.0, 0.0, 0, false), "opt edge path")
+    let init_opt = opt_r.server.nav_audit_for_test(0)
+    assert(init_opt.contains("nodes=(0,-60,0)(1,-60,0)(2,-60,0)(3,-60,0)|"), "unexpected initial path: {init_opt}")
+
+    // 1. Same-shape swap (stone -> dirt) inside the sphere must not recompute and must match baseline.
+    let same_r = run_cmd(mut ref_r, "fill 2 -60 -2 2 -60 -1 minecraft:dirt replace minecraft:stone")
+    let same_o = run_cmd(mut opt_r, "fill 2 -60 -2 2 -60 -1 minecraft:dirt replace minecraft:stone")
+    assert(same_r == same_o, "same-shape fill output mismatch")
+    let after_same_r = ref_r.server.nav_audit_for_test(0)
+    let after_same_o = opt_r.server.nav_audit_for_test(0)
+    assert(after_same_r == after_same_o, "same-shape nav audit mismatch:\nref={after_same_r}\nopt={after_same_o}")
+    assert(after_same_o.contains("last=0,delayed=false"), "same-shape swap must not trigger recompute: {after_same_o}")
+
+    // 2. Block just OUTSIDE the sphere: (2,-60,4), center (2.5,-59.5,4.5), d^2 = 18.875 >= 16.0.
+    let out_r = run_cmd(mut ref_r, "fill 2 -60 4 2 -60 4 minecraft:stone")
+    let out_o = run_cmd(mut opt_r, "fill 2 -60 4 2 -60 4 minecraft:stone")
+    assert(out_r == out_o, "just-outside fill output mismatch")
+    let after_out_r = ref_r.server.nav_audit_for_test(0)
+    let after_out_o = opt_r.server.nav_audit_for_test(0)
+    assert(after_out_r == after_out_o, "just-outside nav audit mismatch:\nref={after_out_r}\nopt={after_out_o}")
+    assert(after_out_o.contains("last=0,delayed=false"), "just-outside block must not trigger recompute: {after_out_o}")
+
+    // 3. Block just INSIDE the sphere: (2,-60,-4), center (2.5,-59.5,-3.5), d^2 = 14.875 < 16.0
+    //    (but >= 9.0 if left is shrunk by 1), followed in the same fill by sealing the doorway at
+    //    (2,-60..-59,0). First swap (2,-60,0) air -> cave_air (same shape: invalidates path_types
+    //    at the doorway without recomputing) so a delayed recompute observes the newly placed stone.
+    _ = run_cmd(mut ref_r, "setblock 2 -60 0 minecraft:cave_air")
+    _ = run_cmd(mut opt_r, "setblock 2 -60 0 minecraft:cave_air")
+    let in_r = run_cmd(mut ref_r, "fill 2 -60 -4 2 -59 0 minecraft:stone keep")
+    let in_o = run_cmd(mut opt_r, "fill 2 -60 -4 2 -59 0 minecraft:stone keep")
+    assert(in_r == in_o, "just-inside fill output mismatch")
+    let after_in_r = ref_r.server.nav_audit_for_test(0)
+    let after_in_o = opt_r.server.nav_audit_for_test(0)
+    assert(after_in_r == after_in_o, "sphere-edge just-inside nav audit mismatch:\nref={after_in_r}\nopt={after_in_o}")
+    assert(after_in_o.contains("last=100,delayed=true") and after_in_o.contains("(2,-60,0)"), "expected just-inside block to recompute through open doorway (2,-60,0): {after_in_o}")
+
+    stopped(mut ref_r)
+    stopped(mut opt_r)
+    println("ok 6 fill nav sphere-edge (+1/-1) and same-shape filter parity (items #2 & #3)")
+}
+
 pub fn main() {
     test_fill_row_cache_parity()
     let v = load_vanilla_data()
@@ -426,5 +655,7 @@ pub fn main() {
     test_fill_navigation_gate_b1(v, rsa)
     test_fill_pending_sent_cursor_item2(v, rsa)
     test_fill_modes_and_level_audit_item6(v, rsa)
+    test_fill_during_explosion_reward(v, rsa)
+    test_fill_nav_sphere_edge_and_same_shape_item3(v, rsa)
     println("ok")
 }
