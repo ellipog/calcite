@@ -5,7 +5,7 @@ description: Handling the server's events with @on, changing and cancelling them
 
 # Events
 
-A handler is a function with `@on` and the event's name. It runs in the event's scope, in the region where the event happened or in the global instance, and gets the event as an `Event`: `e.get` and `e.player` read its fields, `ctx.event_set_field` changes a mutable one, and `Event.cancel` cancels a cancellable one. The host only dispatches events some plugin handles, so an unused event costs nothing.
+A handler is a function with `@on` and the event's name. It runs in the event's scope, in the region where the event happened, in the global instance or, for a connection's events, on the network thread, and gets the event as an `Event`: `e.get` and `e.player` read its fields, `ctx.event_set_field` changes a mutable one, and `Event.cancel` cancels a cancellable one. The host only dispatches events an enabled plugin handles: an unused event costs one bit test.
 
 ## Example
 
@@ -103,6 +103,8 @@ These run in the net scope, with a `NetCtx`.
 | `"pre_auth"` | yes | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | no | `connection`, `player` |
 
+A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer that opens connection after connection can't have the handlers called for each. Ticks the server runs early, as when it catches up, start a new count only half a tick's time or more after the last one did, so a tick's time fires at most twice as many. A ping past that gets the server's own status, as with no plugin. A login past that waits for a later tick, in the order the connections came, and is asked then. A login whose handler didn't run, its plugin's tick budget spent, waits too, and every handler is asked again, so a `"pre_auth"` handler can see one login more than once. One login from an address waits at a time: an IPv4 address, or an IPv6 address's first 48 bits, and behind Velocity the address the proxy forwards. Another login from that address while one waits is refused as a try too soon, without asking the handlers. A peer with many addresses can still delay logins this way: each waits a tick for every 16 ahead of it, and a login times out after 30 seconds. No login goes on before every enabled plugin's handler has run. A disabled plugin's handler no longer runs, so once faults disable a plugin, for example a slow `"status_ping"` handler going over its budget, its `"pre_auth"` handler no longer checks logins.
+
 ### Players
 
 | Event | Cancellable | Fields |
@@ -180,4 +182,4 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 `"tick_start"` and `"tick_end"` are defined for each region and the global instance. The rest run in the global instance.
 
-Fired today: `"block_break"`, `"player_join"`, `"player_move_block"`, `"player_quit"`, `"tick_start"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"block_break"`, `"configuration_start"`, `"player_join"`, `"player_move_block"`, `"player_quit"`, `"pre_auth"`, `"status_ping"`, `"tick_start"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
