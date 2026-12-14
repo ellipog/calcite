@@ -231,6 +231,8 @@ const MOST_TICKS: usize = 65536
 // (CAL-145).
 const EAGER_SAVES: usize = 20
 const EAGER_COOLDOWN_MS: i64 = 10000
+// Maximum `Done.NotSaved` re-marks per loaded chunk before unload or close (CAL-1879).
+const MAX_ENCODE_RETRIES: u8 = 3
 // `LevelEvent.END_GATEWAY_SPAWN`, which a dragon fight's new gateway makes heard (D627).
 const GATEWAY_SPAWNED: i32 = 3000
 
@@ -1879,6 +1881,8 @@ pub struct Level {
     light_save_done: u64 = 0
     preflush_light_target: u64 = 0
     preflushed: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Total encode failures reported via `Done.NotSaved` per loaded chunk lifetime (CAL-1879).
+    encode_failures: OpenHashMap<i64, u8> = OpenHashMap<i64, u8>()
     parked: List<i64> = List<i64>()
     // The holders whose chunks are to tick their entities once the 5×5 around them is loaded,
     // each with its place on the level's `clock` as it came to wait; and those that may have
@@ -13255,6 +13259,7 @@ impl Level {
     // The chunk at `k`, unsaved, handed to be saved as the server stops, `close_chunks`, and no
     // longer held.
     fn close_chunk(mut self, k: i64) {
+        _ = self.encode_failures.remove(k)
         let ticks = self.ticks_now(k)
         // What waits in it promoted, as its save reads each place; nothing ticks after, so
         // nothing's registered (CAL-913).
@@ -15791,6 +15796,7 @@ impl Level {
     // hasn't begun to (D243).
     fn unloaded(mut self, k: i64) {
         self.terrain_revision += 1
+        _ = self.encode_failures.remove(k)
         if self.reading.failed.contains(k) {
             if not self.far.contains(k) { self.reading.failed.remove(k) }
             self.reading.chunks.remove(k)
@@ -16341,12 +16347,19 @@ impl Level {
         }
     }
 
-    /// The chunk at `pos`, handed to be saved, panicked as it was encoded, so it wasn't saved: one
-    /// still held is unsaved again, and saved at the next save (CAL-1046).
+    /// The chunk at `pos`, handed to be saved, failed to encode (either panicking or hitting an
+    /// ordinary encode error such as a damaged biome palette), so it wasn't saved: one still held
+    /// is marked unsaved again up to `MAX_ENCODE_RETRIES` (3) times so transient faults retry
+    /// without looping forever on a deterministic damaged chunk (CAL-1046, CAL-1879).
     pub fn not_saved(mut self, pos: ChunkPos) {
         let k = pos.pack()
         self.preflushed.remove(k)
-        if self.saves_whole(k) {
+        if not self.saves_whole(k) {
+            return
+        }
+        let tries = (self.encode_failures.get(k) ?? 0) + 1
+        self.encode_failures.insert(k, tries)
+        if tries <= MAX_ENCODE_RETRIES {
             self.unsaved.insert(k)
         }
     }
