@@ -72,7 +72,7 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Cancelling `"player_move_block"` rejects the move the way the server rejects one itself: the player is put back where they were and their velocity is zeroed. What the move caused before that, such as step sounds or a fall reset, stays.
+Cancelling `"player_move"` or `"player_move_block"` rejects the move the way the server rejects one itself: the player is put back where they were and their velocity is zeroed. What the move caused before that, such as step sounds or a fall reset, stays.
 
 ## Calls
 
@@ -102,6 +102,11 @@ These run in the net scope, with a `NetCtx`.
 | `"status_ping"` | no | `connection`, `protocol`, `motd`*, `online`*, `max_players`*, `version_name`* |
 | `"pre_auth"` | yes | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | no | `connection`, `player` |
+| `"player_login"` | yes | `connection`, `player`, `address`, `transferred`, `reason`* |
+
+`"player_login"` fires once the server has checked the player's ban, the whitelist and whether there's room. Where the server refuses the login, the event starts cancelled with the server's reason, and uncancelling it lets the player in. Cancelling a login the server let in refuses it with `reason`.
+
+A tick fires at most 16 `"player_login"` events, and a login past that, or one whose handler didn't run, waits for a later tick as at `"pre_auth"` below, one login from an address at a time.
 
 A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer that opens connection after connection can't have the handlers called for each. Ticks the server runs early, as when it catches up, start a new count only half a tick's time or more after the last one did, so a tick's time fires at most twice as many. A ping past that gets the server's own status, as with no plugin. A login past that waits for a later tick, in the order the connections came, and is asked then. A login whose handler didn't run, its plugin's tick budget spent, waits too, and every handler is asked again, so a `"pre_auth"` handler can see one login more than once. One login from an address waits at a time: an IPv4 address, or an IPv6 address's first 48 bits, and behind Velocity the address the proxy forwards. Another login from that address while one waits is refused as a try too soon, without asking the handlers. A peer with many addresses can still delay logins this way: each waits a tick for every 16 ahead of it, and a login times out after 30 seconds. No login goes on before every enabled plugin's handler has run. A disabled plugin's handler no longer runs, so once faults disable a plugin, for example a slow `"status_ping"` handler going over its budget, its `"pre_auth"` handler no longer checks logins.
 
@@ -110,9 +115,13 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | Event | Cancellable | Fields |
 | --- | --- | --- |
 | `"player_join"` | no | `player`, `message`* |
+| `"hot_restart_adopt"` | no | `player`, `how` |
 | `"player_quit"` | no | `player`, `message`* |
 | `"player_kick"` | yes | `player`, `reason`* |
+| `"player_transfer"` | yes | `player`, `host`*, `port`* |
+| `"player_move"` | yes | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | yes | `player`, `from`, `to`, `cause` |
+| `"tab_complete"` | no | `player`, `command`, `suggestions`* |
 | `"player_teleport"` | yes | `player`, `from`, `to`*, `to_world`* |
 | `"player_change_world"` | no | `player`, `from`, `to` |
 | `"player_respawn"` | no | `player`, `world`*, `at`* |
@@ -120,6 +129,14 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"command_preprocess"` | yes | `player`, `command`* |
 | `"player_interact_block"` | yes | `player`, `pos`, `face`, `hand`, `item` |
 | `"player_interact_entity"` | yes | `player`, `entity`, `hand` |
+
+A player a hot restart carried over gets `"hot_restart_adopt"` in place of `"player_join"`, never both. `how` says whether they were kept in play, sent through configuration again, or sent away by a transfer and came back. Nobody is told they joined, so there's no message.
+
+`"player_transfer"` fires before `/transfer` or a plugin's `player_transfer` call sends a player to another server. Cancelling it keeps the player here, and `/transfer` doesn't count them. A handler can change `host` and `port`; an empty host, or a port outside 1 to 65535, keeps the one before. A hot restart's own transfers don't fire it.
+
+`"player_move"` fires for each move packet that changes where the player is or which way they face, once the server has taken the move, and before `"player_move_block"`, which doesn't fire if it's cancelled. `to_yaw` and `to_pitch` are as the server keeps them, the yaw from -180 to 180 and the pitch from -90 to 90. Moves while riding or asleep, or while the server waits for a teleport's answer, don't fire it.
+
+`"tab_complete"` fires when a player asks for a command's suggestions. A handler can add, remove or reorder `suggestions`. One that was there keeps its tooltip; a new one has none. The server then sends the first 1000, each replacing the same part of the command.
 
 A chat message can be cancelled or masked, never changed, so its signature still holds. `"command_preprocess"` also runs in the global instance for console commands.
 
@@ -182,4 +199,4 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 `"tick_start"` and `"tick_end"` are defined for each region and the global instance. The rest run in the global instance.
 
-Fired today: `"block_break"`, `"configuration_start"`, `"player_join"`, `"player_move_block"`, `"player_quit"`, `"pre_auth"`, `"status_ping"`, `"tick_start"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"block_break"`, `"configuration_start"`, `"hot_restart_adopt"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.

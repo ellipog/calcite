@@ -60,7 +60,7 @@ A connection entered the configuration state, after login or when sent back to i
 
 ## player_join
 
-A player joined and is in the world.
+A player joined and is in the world. A hot restart's carried players get `hot_restart_adopt` in its place.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -650,3 +650,78 @@ Another plugin was disabled or unloaded.
 | --- | --- | --- | --- |
 | `plugin` | `str` | no | Its ID. |
 | `reason` | `str` | no | Why: `unload`, `reload`, `faults` or `budget`. |
+
+## player_login
+
+A client logged in and the server checked its ban, the whitelist and room for it. It starts cancelled, with the server's reason, where the server refuses it. Cancelling refuses it with the reason; uncancelling lets it in.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 47 | 1.0 | net | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection. |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `address` | `str` | no | The client's address, or the forwarded one behind a proxy. |
+| `transferred` | `bool` | no | Whether it came by a transfer. |
+| `reason` | `text` | yes | Why it's refused, if cancelled. |
+
+## player_transfer
+
+A player is about to be sent to another server, by `/transfer` or `player_transfer`. Cancelling keeps them here. A hot restart's own transfers don't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 48 | 1.0 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `host` | `str` | yes | The server's host name or address. An empty one keeps the one before. |
+| `port` | `i32` | yes | The server's port. One outside 1 to 65535 keeps the one before. |
+
+## hot_restart_adopt
+
+A hot restart carried a player over into this process. It comes in place of `player_join`, with no join message.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 49 | 1.0 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `how` | [`enum:Adoption`](types.md#adoption) | no | How they came over. |
+
+## player_move
+
+A player moved or turned on their own, before `player_move_block`. Cancelling sends them back.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 50 | 1.0 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `from` | `vec3` | no | Where they were. |
+| `to` | `vec3` | no | Where they're going. |
+| `from_yaw` | `f32` | no | Their yaw before. |
+| `from_pitch` | `f32` | no | Their pitch before. |
+| `to_yaw` | `f32` | no | Their yaw after. |
+| `to_pitch` | `f32` | no | Their pitch after. |
+
+## tab_complete
+
+A player asked for a command's suggestions. The host sends the first 1000 left after the handlers.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 51 | 1.0 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `command` | `str` | no | What they typed, without the slash. |
+| `suggestions` | `list:str` | yes | The suggestions, each replacing the same range of the command. |

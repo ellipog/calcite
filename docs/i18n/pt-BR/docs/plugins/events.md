@@ -72,7 +72,7 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Cancelar `"player_move_block"` rejeita o movimento do mesmo jeito que o servidor rejeita um por conta própria: o jogador volta para onde estava e sua velocidade é zerada. O que o movimento já causou antes disso, como sons de passos ou o reinício da queda, permanece.
+Cancelar `"player_move"` ou `"player_move_block"` rejeita o movimento do mesmo jeito que o servidor rejeita um por conta própria: o jogador volta para onde estava e sua velocidade é zerada. O que o movimento já causou antes disso, como sons de passos ou o reinício da queda, permanece.
 
 ## Chamadas {#calls}
 
@@ -102,6 +102,11 @@ Estes rodam no escopo net, com um `NetCtx`.
 | `"status_ping"` | não | `connection`, `protocol`, `motd`*, `online`*, `max_players`*, `version_name`* |
 | `"pre_auth"` | sim | `connection`, `name`, `address`, `reason`* |
 | `"configuration_start"` | não | `connection`, `player` |
+| `"player_login"` | sim | `connection`, `player`, `address`, `transferred`, `reason`* |
+
+`"player_login"` dispara depois que o servidor verificou o banimento do jogador, a whitelist e se ainda há vaga. Quando o servidor recusa o login, o evento já começa cancelado com o motivo do servidor, e desfazer o cancelamento deixa o jogador entrar. Cancelar um login que o servidor aceitou o recusa com `reason`.
+
+Um tick dispara no máximo 16 eventos `"player_login"`. Um login além disso, ou um cujo handler não rodou, espera um tick seguinte como em `"pre_auth"` abaixo, com um só login esperando por endereço de cada vez.
 
 Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então um cliente que abre uma conexão após a outra não consegue fazer os handlers serem chamados para cada uma. Os ticks que o servidor roda adiantados, como quando recupera o atraso, só começam uma nova contagem se tiver passado pelo menos meio tick desde a anterior, então no tempo de um tick disparam no máximo o dobro. Um ping além disso recebe o status do próprio servidor, como sem plugins. Um login além disso espera um tick posterior, na ordem em que as conexões chegaram, e é consultado então. Um login cujo handler não rodou porque o plugin esgotou o orçamento do tick também espera, e todos os handlers são consultados de novo, então um handler de `"pre_auth"` pode ver o mesmo login mais de uma vez. Só um login por endereço espera de cada vez: um endereço IPv4, ou os primeiros 48 bits de um endereço IPv6, e atrás do Velocity o endereço que o proxy encaminha. Outro login desse endereço enquanto um espera é recusado por tentar cedo demais, sem consultar os handlers. Um cliente com muitos endereços ainda consegue atrasar logins assim: cada um espera um tick para cada 16 à sua frente, e um login expira depois de 30 segundos. Nenhum login segue antes de o handler de cada plugin habilitado ter rodado. O handler de um plugin desabilitado não roda mais, então quando falhas desabilitam um plugin, por exemplo um handler de `"status_ping"` lento que passa do orçamento, o handler de `"pre_auth"` dele deixa de verificar os logins.
 
@@ -110,9 +115,13 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
 | `"player_join"` | não | `player`, `message`* |
+| `"hot_restart_adopt"` | não | `player`, `how` |
 | `"player_quit"` | não | `player`, `message`* |
 | `"player_kick"` | sim | `player`, `reason`* |
+| `"player_transfer"` | sim | `player`, `host`*, `port`* |
+| `"player_move"` | sim | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | sim | `player`, `from`, `to`, `cause` |
+| `"tab_complete"` | não | `player`, `command`, `suggestions`* |
 | `"player_teleport"` | sim | `player`, `from`, `to`*, `to_world`* |
 | `"player_change_world"` | não | `player`, `from`, `to` |
 | `"player_respawn"` | não | `player`, `world`*, `at`* |
@@ -120,6 +129,14 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"command_preprocess"` | sim | `player`, `command`* |
 | `"player_interact_block"` | sim | `player`, `pos`, `face`, `hand`, `item` |
 | `"player_interact_entity"` | sim | `player`, `entity`, `hand` |
+
+Um jogador que um hot restart trouxe junto recebe `"hot_restart_adopt"` no lugar de `"player_join"`, nunca os dois. `how` diz se ele continuou jogando, passou de novo pela configuração ou saiu por uma transferência e voltou. Ninguém é avisado de que ele entrou, então não há mensagem.
+
+`"player_transfer"` dispara antes que `/transfer` ou uma chamada `player_transfer` de um plugin envie um jogador para outro servidor. Cancelar mantém o jogador aqui, e `/transfer` não o conta. Um handler pode mudar `host` e `port`; um host vazio, ou uma porta fora de 1 a 65535, mantém o anterior. As transferências do próprio hot restart não o disparam.
+
+`"player_move"` dispara a cada pacote de movimento que muda onde o jogador está ou para onde ele olha, depois que o servidor aceitou o movimento, e antes de `"player_move_block"`, que não dispara se ele for cancelado. `to_yaw` e `to_pitch` são como o servidor os guarda, o yaw de -180 a 180 e o pitch de -90 a 90. Movimentos montado ou dormindo, ou enquanto o servidor espera a resposta de um teleporte, não o disparam.
+
+`"tab_complete"` dispara quando um jogador pede as sugestões de um comando. Um handler pode adicionar, remover ou reordenar `suggestions`. Uma que já estava mantém sua dica; uma nova não tem. Depois o servidor envia as primeiras 1000, cada uma substituindo a mesma parte do comando.
 
 Uma mensagem de chat pode ser cancelada ou mascarada, nunca alterada, para que sua assinatura continue válida. `"command_preprocess"` também roda na instância global para comandos do console.
 
@@ -182,4 +199,4 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 `"tick_start"` e `"tick_end"` são definidos para cada região e para a instância global. Os demais rodam na instância global.
 
-Disparados hoje: `"block_break"`, `"configuration_start"`, `"player_join"`, `"player_move_block"`, `"player_quit"`, `"pre_auth"`, `"status_ping"`, `"tick_start"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+Disparados hoje: `"block_break"`, `"configuration_start"`, `"hot_restart_adopt"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.

@@ -72,7 +72,7 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-取消 `"player_move_block"` 会像服务器自己拒绝移动那样拒绝这次移动：玩家被放回原处，速度归零。移动在此之前已造成的效果（如脚步声或摔落距离重置）会保留。
+取消 `"player_move"` 或 `"player_move_block"` 会像服务器自己拒绝移动那样拒绝这次移动：玩家被放回原处，速度归零。移动在此之前已造成的效果（如脚步声或摔落距离重置）会保留。
 
 ## 调用 {#calls}
 
@@ -102,6 +102,11 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 | `"status_ping"` | 否 | `connection`、`protocol`、`motd`*、`online`*、`max_players`*、`version_name`* |
 | `"pre_auth"` | 是 | `connection`、`name`、`address`、`reason`* |
 | `"configuration_start"` | 否 | `connection`、`player` |
+| `"player_login"` | 是 | `connection`、`player`、`address`、`transferred`、`reason`* |
+
+`"player_login"` 在服务器检查完玩家的封禁、白名单以及是否还有空位之后触发。服务器拒绝登录时，事件一开始就是已取消状态，并带有服务器给出的原因；撤销取消会让玩家进入。取消一个服务器已允许的登录，会以 `reason` 拒绝它。
+
+每个 tick 最多触发 16 个 `"player_login"` 事件。超出的登录，或处理函数没有运行的登录，会像下文 `"pre_auth"` 那样等到之后的 tick，同一地址一次只等一个登录。
 
 每个 tick 最多触发 16 个 `"status_ping"` 事件和 16 个 `"pre_auth"` 事件，因此不断打开新连接的对端无法让每个连接都调用处理函数。服务器提前运行的 tick（例如追赶进度时）只有在距上次重新计数至少半个 tick 的时间后才会重新计数，因此一个 tick 的时间内最多触发两倍的数量。超出的 ping 得到服务器自己的状态，与没有插件时相同。超出的登录会等到之后的 tick，按连接到来的顺序，届时再询问。某个处理函数因其插件的 tick 预算用完而没有运行的登录也会等待，之后所有处理函数都会重新询问，因此 `"pre_auth"` 处理函数可能多次看到同一个登录。同一地址同时只能有一个登录在等待：IPv4 地址，或 IPv6 地址的前 48 位；在 Velocity 后面则是代理转发的地址。已有登录在等待时，来自该地址的其他登录会被视为尝试过快而拒绝，不会询问处理函数。拥有大量地址的对端仍然可以这样拖慢登录：前面每有 16 个登录，一个登录就要多等一个 tick，而登录在 30 秒后超时。在每个已启用插件的处理函数都运行之前，任何登录都不会继续。已禁用插件的处理函数不再运行，因此插件一旦因故障被禁用（例如一个缓慢的 `"status_ping"` 处理函数超出预算），它的 `"pre_auth"` 处理函数也就不再检查登录。
 
@@ -110,9 +115,13 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 | 事件 | 可取消 | 字段 |
 | --- | --- | --- |
 | `"player_join"` | 否 | `player`、`message`* |
+| `"hot_restart_adopt"` | 否 | `player`、`how` |
 | `"player_quit"` | 否 | `player`、`message`* |
 | `"player_kick"` | 是 | `player`、`reason`* |
+| `"player_transfer"` | 是 | `player`、`host`*、`port`* |
+| `"player_move"` | 是 | `player`、`from`、`to`、`from_yaw`、`from_pitch`、`to_yaw`、`to_pitch` |
 | `"player_move_block"` | 是 | `player`、`from`、`to`、`cause` |
+| `"tab_complete"` | 否 | `player`、`command`、`suggestions`* |
 | `"player_teleport"` | 是 | `player`、`from`、`to`*、`to_world`* |
 | `"player_change_world"` | 否 | `player`、`from`、`to` |
 | `"player_respawn"` | 否 | `player`、`world`*、`at`* |
@@ -120,6 +129,14 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 | `"command_preprocess"` | 是 | `player`、`command`* |
 | `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`item` |
 | `"player_interact_entity"` | 是 | `player`、`entity`、`hand` |
+
+热重启接管过来的玩家会收到 `"hot_restart_adopt"` 而不是 `"player_join"`，两者不会同时出现。`how` 表示他们是留在游戏中、重新经过配置，还是经由转移离开后又回来。不会通知任何人他们加入了，因此没有消息。
+
+`"player_transfer"` 在 `/transfer` 或插件的 `player_transfer` 调用把玩家送往另一台服务器之前触发。取消它会让玩家留在这里，`/transfer` 也不会把他们计入。处理函数可以修改 `host` 和 `port`；空的主机名，或不在 1 到 65535 之间的端口，会保留原来的值。热重启自身的转移不会触发它。
+
+`"player_move"` 在每个改变玩家位置或朝向的移动数据包被服务器接受后触发，先于 `"player_move_block"`；若它被取消，`"player_move_block"` 就不会触发。`to_yaw` 和 `to_pitch` 是服务器保存的值，偏航角在 -180 到 180 之间，俯仰角在 -90 到 90 之间。骑乘或睡觉时的移动，以及服务器等待传送回应期间的移动，不会触发它。
+
+`"tab_complete"` 在玩家请求命令补全建议时触发。处理函数可以添加、删除或重新排序 `suggestions`。原有的建议保留其提示文字，新加的没有。服务器随后发送前 1000 条，每条都替换命令中的同一部分。
 
 聊天消息可以被取消或遮蔽，但不能被修改，因此其签名始终有效。`"command_preprocess"` 也会在全局实例中针对控制台命令运行。
 
@@ -182,4 +199,4 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 
 `"tick_start"` 和 `"tick_end"` 为每个区域和全局实例分别定义。其余事件在全局实例中运行。
 
-当前已触发：`"block_break"`、`"configuration_start"`、`"player_join"`、`"player_move_block"`、`"player_quit"`、`"pre_auth"`、`"status_ping"`、`"tick_start"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
+当前已触发：`"block_break"`、`"configuration_start"`、`"hot_restart_adopt"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
