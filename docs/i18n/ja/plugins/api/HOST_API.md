@@ -112,3 +112,4 @@ grant = ["net_http"]
 16. [生のパケットと Mod 入りクライアント](../../docs/plugins/raw-packets.md)
 17. [非同期 I/O](../../docs/plugins/async-io.md)
 18. [ネイティブプラグインのパッケージ化](../../docs/plugins/packaging.md)
+19. [ライブリロード](../../docs/plugins/reloading.md)

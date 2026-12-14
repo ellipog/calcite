@@ -1,0 +1,471 @@
+module test.directory_service
+
+// The directory service's parts that need no store (CAL-1990): its settings file, read with every
+// unknown key refused and no secret in it; secret files, refused when others may read them;
+// signing in with PKCE against a fake provider on this machine; sessions, sign-ins and the upload
+// log in the service's database, with only tokens' hashes kept; and the limits on uploads and
+// inspections, which refuse rather than queue.
+
+import directory.limits.{Inspections, Limits, Over, Usage}
+import directory.sessions.{SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, cookie, set_cookie}
+import directory.settings.{Account, Backend, account_of, parse_settings, read_credentials, read_secret, read_settings}
+import directory.remote_blobs.{Credentials}
+import directory.sign_in.{SignIn, account_of_user, token_of}
+import plugin.directory_inspect.{UPLOAD_MAX}
+import std.bytes.{base64_url, hex}
+import std.env.{os}
+import std.fs.{read_text, remove_dir_all, set_mode, temp_dir, write_text}
+import std.hash.{sha256}
+import std.http
+import std.http.{Header}
+import std.sqlite.{Database, Value}
+import std.url.{Url}
+import test.support.fake_github.{FakeGitHub}
+
+const NOW: i64 = 1797206400
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// What each wrapper below gives when the call it makes succeeds.
+const TAKEN: str = "(taken)"
+
+// `why` is a refusal that says `has`.
+fn refused(why: String, has: str, what: str) {
+    check(why != TAKEN and why.contains(has), "{what}: {why}")
+}
+
+fn bad(text: String) -> String {
+    return match parse_settings(text, String(".")) {
+        ok(_) => String(TAKEN),
+        err(why) => why,
+    }
+}
+
+fn read_err(file: String) -> String {
+    return match read_settings(file) {
+        ok(_) => String(TAKEN),
+        err(why) => why,
+    }
+}
+
+fn secret_err(file: String) -> String {
+    return match read_secret(file) {
+        ok(_) => String(TAKEN),
+        err(why) => why,
+    }
+}
+
+fn cred_err(file: String) -> String {
+    return match read_credentials(file) {
+        ok(_) => String(TAKEN),
+        err(why) => why,
+    }
+}
+
+fn finish_err(sign: SignIn, code: String, verifier: String) -> String {
+    return match sign.finish(code, verifier) {
+        ok(_) => String(TAKEN),
+        err(why) => why,
+    }
+}
+
+fn token_err(body: str, status: u16) -> String {
+    return match token_of(json(body, status)) {
+        ok(_) => String(TAKEN),
+        err(why) => why,
+    }
+}
+
+fn user_err(body: str, status: u16) -> String {
+    return match account_of_user(json(body, status)) {
+        ok(_) => String(TAKEN),
+        err(why) => why,
+    }
+}
+
+const SETTINGS: str = #"
+directory = "test"
+listen = "127.0.0.1:8640"
+public_url = "https://plugins.example.org/"
+store = "store"
+admins = ["github:1234567", "github:42"]
+
+[keys]
+keys_json = "keys.json"
+online_key = "secrets/online.pem"
+online_key_id = "online-1"
+index_lifetime = 3600
+
+[blobs]
+backend = "disk"
+root = "/srv/blobs"
+
+[sign_in]
+client_id_file = "secrets/client-id"
+client_secret_file = "secrets/client-secret"
+redirect_url = "https://plugins.example.org/auth/callback"
+
+[limits]
+uploads_per_hour = 3
+inspections = 4
+"#
+
+fn settings_text(from: str, to: String) -> String {
+    check(SETTINGS.contains(from), "settings_text: no {from}")
+    return SETTINGS.replace(from, to)
+}
+
+fn settings() {
+    let s = parse_settings(String(SETTINGS), String("/etc/dir"))!
+    check(s.directory == "test" and s.listen_host == "127.0.0.1" and s.listen_port == 8640, "listen")
+    check(s.public_url == "https://plugins.example.org/", "public_url")
+    check(s.store == "/etc/dir/store" and s.keys_json == "/etc/dir/keys.json", "relative paths are from the file's folder")
+    check(s.online_key == "/etc/dir/secrets/online.pem" and s.online_key_id == "online-1" and s.index_lifetime == 3600, "keys")
+    match s.blobs.copy() {
+        Backend.Disk(root) => check(root == "/srv/blobs", "an absolute path stays as it is: {root}"),
+        _ => panic("disk backend"),
+    }
+    check(s.sign_in.client_secret_file == "/etc/dir/secrets/client-secret", "secret file")
+    check(s.sign_in.token_url == "https://github.com/login/oauth/access_token", "the provider's endpoints default to GitHub's")
+    check(s.limits.uploads_per_hour == 3 and s.limits.inspections == 4 and s.limits.uploads_per_day == 40, "limits")
+    check(s.is_admin(Account { provider: String("github"), account: String("42") }), "admin")
+    check(not s.is_admin(Account { provider: String("github"), account: String("43") }), "not an admin")
+
+    // Each part keeps to its own keys, so a misspelt one is never read as its default.
+    refused(bad(settings_text("store = ", "stor = ")), "stor isn't a setting", "unknown top-level key")
+    refused(bad(settings_text("uploads_per_hour", "uploads_per_hr")), "limits.uploads_per_hr isn't a setting", "unknown limit")
+    refused(bad(settings_text("online_key_id", "online_key_name")), "keys.online_key_name isn't a setting", "unknown key setting")
+    refused(bad(settings_text("root = ", "url = ")), "blobs.url isn't a setting", "a disk backend has no url")
+    refused(bad(settings_text("client_secret_file = \"secrets/client-secret\"", "client_secret = \"hunter2\"")),
+        "sign_in.client_secret isn't a setting", "a secret in the settings file")
+    refused(bad(settings_text("\n[limits]", "\nclient_secret = \"x\"\n[limits]")), "isn't a setting", "a secret under sign_in")
+    refused(bad(settings_text("index_lifetime = 3600", "index_lifetime = \"3600\"")), "must be an integer", "a string lifetime")
+    refused(bad(settings_text("index_lifetime = 3600", "index_lifetime = 99999999")), "from 60 to", "a lifetime past 30 days")
+    refused(bad(settings_text("uploads_per_hour = 3", "uploads_per_hour = 0")), "from 1 to", "a zero limit")
+    refused(bad(settings_text("inspections = 4", "upload_bytes = 999999999999")), "upload_bytes must be from 1 to", "uploads past UPLOAD_MAX")
+    refused(bad(settings_text("127.0.0.1:8640", "8640")), "listen must be an address and a port", "no host")
+    refused(bad(settings_text("127.0.0.1:8640", "127.0.0.1:0")), "listen", "port 0")
+    refused(bad(settings_text("127.0.0.1:8640", "127.0.0.1:99999")), "listen's port", "a port past 65535")
+    refused(bad(settings_text("public_url = \"https://plugins.example.org/\"", "public_url = \"http://plugins.example.org/\"")),
+        "public_url", "plain HTTP off this machine")
+    refused(bad(settings_text("public_url = \"https://plugins.example.org/\"", "public_url = \"https://plugins.example.org\"")),
+        "public_url", "a base URL without a slash")
+    for path in ["/keys.json", "/index.json", "/blobs/x.calcite", "/api/v1/session", "/api/v2/x", ""] {
+        refused(bad(settings_text("plugins.example.org/auth/callback", "plugins.example.org{path}")), "redirect_url: its path", "a callback at another route")
+    }
+    refused(bad(settings_text("\"github:42\"", "\"github:042\"")), "github:042", "a leading zero")
+    refused(bad(settings_text("\"github:42\"", "\"gitlab:42\"")), "gitlab:42", "another provider")
+    refused(bad(settings_text("\"github:42\"", "\"github:4x\"")), "github:4x", "not a number")
+    refused(bad(settings_text("\"github:42\"", "42")), "admins", "not a string")
+    refused(bad(settings_text("admins = [\"github:1234567\", \"github:42\"]\n", "")), "admins is missing", "no admins")
+    refused(bad(settings_text("index_lifetime = 3600", "index_lifetime = 3600\nuploads_per_day = 5")), "keys.uploads_per_day isn't a setting", "a limit in [keys]")
+    refused(bad(settings_text("backend = \"disk\"", "backend = \"tape\"")), "blobs.backend must be", "an unknown backend")
+    refused(bad(settings_text("directory = \"test\"", "directory = \"te\\nst\"")), "printable", "a control character in the ID")
+    refused(bad(String("directory = ")), "", "not TOML")
+
+    // A remote backend, its credentials file named and never inlined.
+    let remote = settings_text("backend = \"disk\"\nroot = \"/srv/blobs\"",
+        "backend = \"remote\"\nurl = \"https://store.example.org/plugins/\"\ncredentials = \"secrets/store\"\ncache = \"cache\"\ncache_bytes = 1073741824")
+    match parse_settings(remote.copy(), String("/etc/dir"))!.blobs {
+        Backend.Remote(r) => check(r.url == "https://store.example.org/plugins/" and r.credentials == some(String("/etc/dir/secrets/store"))
+            and r.cache == "/etc/dir/cache" and r.cache_bytes == 1073741824, "remote"),
+        _ => panic("remote backend"),
+    }
+    match parse_settings(remote.replace("credentials = \"secrets/store\"\n", ""), String("/etc/dir"))!.blobs {
+        Backend.Remote(r) => check((r.credentials ?? String()) == "" and r.cache_bytes == 1073741824, "a store with no credentials"),
+        _ => panic("remote backend"),
+    }
+    refused(bad(remote.replace("cache = \"cache\"\n", "")), "blobs.cache is missing", "a remote store with no cache")
+    refused(bad(remote.replace("https://store", "http://store")), "blobs.url", "a plain HTTP store")
+
+    // A test can point the endpoints at a fake, which may be plain HTTP only on this machine.
+    let local = settings_text("[limits]", "authorize_url = \"http://127.0.0.1:9/authorize\"\ntoken_url = \"http://localhost:9/token\"\n[limits]")
+    let l = parse_settings(local.copy(), String("."))!
+    check(l.sign_in.authorize_url == "http://127.0.0.1:9/authorize" and l.sign_in.token_url == "http://localhost:9/token", "fake endpoints")
+    check(l.sign_in.user_url == "https://api.github.com/user", "one endpoint set leaves the others")
+    refused(bad(local.replace("127.0.0.1:9", "10.0.0.1:9")), "sign_in.authorize_url", "a plain HTTP endpoint off this machine")
+    refused(bad(local.replace("token\"", "token?x=1\"")), "sign_in.token_url", "an endpoint with a query")
+
+    // CI uploads are off without [ci]. With it, the official workflow is named whole, and the key
+    // set's address is GitHub's unless a test points it at a fake.
+    check(s.ci == none, "no [ci], no CI uploads")
+    let ci = "{SETTINGS}\n[ci]\naudience = \"plugins.example.org\"\nworkflow = \"example-org/directory-ci/.github/workflows/publish.yml\"\nworkflow_refs = [\"refs/tags/v1\"]\nworkflow_shas = [\"0123456789abcdef0123456789abcdef01234567\"]\n"
+    let c = parse_settings(ci.copy(), String("/etc/dir"))!.ci ?? panic("[ci]")
+    check(c.audience == "plugins.example.org" and c.keys_url == "https://token.actions.githubusercontent.com/.well-known/jwks", "ci")
+    check(c.workflow.path == "example-org/directory-ci/.github/workflows/publish.yml" and c.workflow.refs.len() == 1 and c.workflow.refs[0] == "refs/tags/v1" and c.workflow.shas.len() == 1, "official workflow")
+    let fake_keys = parse_settings(ci.replace("[ci]\n", "[ci]\nkeys_url = \"http://127.0.0.1:9/jwks\"\n"), String("/etc/dir"))!.ci ?? panic("[ci]")
+    check(fake_keys.keys_url == "http://127.0.0.1:9/jwks", "a fake key set")
+    refused(bad(ci.replace("[ci]\n", "[ci]\nkeys_url = \"http://10.0.0.1:9/jwks\"\n")), "ci.keys_url", "a plain HTTP key set off this machine")
+    refused(bad(ci.replace("audience = ", "audiance = ")), "ci.audiance isn't a setting", "an unknown CI key")
+    refused(bad(ci.replace("audience = \"plugins.example.org\"\n", "")), "ci.audience is missing", "no audience")
+    refused(bad(ci.replace("publish.yml", "publish.txt")), "ci.workflow must be", "not a workflow file")
+    refused(bad(ci.replace("example-org/directory-ci/.github", "directory-ci/.github")), "ci.workflow must be", "a workflow without its owner")
+    refused(bad(ci.replace("publish.yml\"", "publish.yml@refs/tags/v1\"")), "ci.workflow must be", "a ref in the workflow's path")
+    refused(bad(ci.replace("[\"refs/tags/v1\"]", "[\"v1\"]")), "ci.workflow_refs", "a ref without refs/")
+    refused(bad(ci.replace("[\"refs/tags/v1\"]", "[]")), "ci.workflow_refs must be", "no refs")
+    refused(bad(ci.replace("0123456789abcdef0123456789abcdef01234567", "0123")), "ci.workflow_shas", "a short commit")
+    refused(bad(ci.replace("0123456789abcdef0123456789abcdef01234567", "0123456789ABCDEF0123456789abcdef01234567")), "ci.workflow_shas", "an uppercase commit")
+
+    check(account_of(String("github:1")) != none and account_of(String("github:")) == none and account_of(String("github:12345678901234567890")) == none, "account_of")
+
+    // From a file, relative paths are from its folder. The path is read back rather than compared,
+    // as Windows joins it with `\`.
+    let dir = temp_dir()!
+    write_text("{dir}/directory.toml", String(SETTINGS))!
+    write_text("{dir}/keys.json", String("beside the settings"))!
+    let from_file = read_settings("{dir}/directory.toml")!
+    check(read_text(from_file.keys_json.copy())! == some(String("beside the settings")), "read_settings: {from_file.keys_json}")
+    refused(read_err("{dir}/none.toml"), "none.toml", "a missing file")
+    write_text("{dir}/big.toml", " ".repeat(70000))!
+    refused(read_err("{dir}/big.toml"), "longer than", "a file past the cap")
+    remove_dir_all(dir)!
+    println("ok settings")
+}
+
+fn secret_file(dir: String, name: str, text: str, mode: u32) -> String {
+    let path = "{dir}/{name}"
+    write_text(path.copy(), String(text))!
+    set_mode(path.copy(), mode)!
+    return path
+}
+
+fn secrets() {
+    let dir = temp_dir()!
+    check(read_secret(secret_file(dir.copy(), "id", "Iv1.abc\n", 0o600))! == "Iv1.abc", "a secret without its line break")
+    check(read_secret(secret_file(dir.copy(), "crlf", "s3cret\r\n", 0o400))! == "s3cret", "a CRLF line break")
+    refused(secret_err(secret_file(dir.copy(), "empty", "\n", 0o600)), "one line", "an empty secret")
+    refused(secret_err(secret_file(dir.copy(), "two", "a\nb\n", 0o600)), "one line", "two lines")
+    refused(secret_err("{dir}/none"), "none", "a missing file")
+    refused(secret_err(dir.copy()), "isn't a file", "a folder")
+    if os() != "windows" {
+        refused(secret_err(secret_file(dir.copy(), "shared", "s3cret\n", 0o640)), "can be read by others", "a group-readable secret")
+        refused(secret_err(secret_file(dir.copy(), "open", "s3cret\n", 0o604)), "chmod 600", "a world-readable secret")
+    }
+    match read_credentials(secret_file(dir.copy(), "basic", "basic user:pa:ss\n", 0o600))! {
+        Credentials.Basic(u, p) => check(u == "user" and p == "pa:ss", "basic"),
+        _ => panic("basic"),
+    }
+    match read_credentials(secret_file(dir.copy(), "bearer", "bearer t0k\n", 0o600))! {
+        Credentials.Bearer(t) => check(t == "t0k", "bearer"),
+        _ => panic("bearer"),
+    }
+    refused(cred_err(secret_file(dir.copy(), "neither", "token t0k\n", 0o600)), "must hold", "an unknown scheme")
+    refused(cred_err(secret_file(dir.copy(), "nocolon", "basic user\n", 0o600)), "<user>:<password>", "basic without a password")
+    remove_dir_all(dir)!
+    println("ok secrets")
+}
+
+fn param(pairs: List<(String, String)>, name: str) -> String {
+    for (k, v) in pairs {
+        if k == name {
+            return v.copy()
+        }
+    }
+    return String()
+}
+
+// The provider's redirect back, as a browser would follow the location `start` gave.
+fn authorize(location: String) -> (String, String) {
+    var r = http.get(location, List<Header>(), 10000, 65536, http.Version.Http1, 0)
+    let resp = r.wait()!
+    check(resp.status == 302, "authorize: {resp.status}")
+    let back = Url.parse(resp.header(String("Location")) ?? panic("no Location"))!
+    let q = back.query_pairs()
+    return (param(q.copy(), "code"), param(q.copy(), "state"))
+}
+
+fn sign_in_toml(dir: String, port: u16, secret: str) -> String {
+    _ = secret_file(dir.copy(), "client-id", "test-client\n", 0o600)
+    _ = secret_file(dir.copy(), "client-secret", secret, 0o600)
+    return "client_id_file = \"client-id\"\nclient_secret_file = \"client-secret\"\nredirect_url = \"http://127.0.0.1:8640/auth/callback\"\nauthorize_url = \"http://127.0.0.1:{port}/login/oauth/authorize\"\ntoken_url = \"http://127.0.0.1:{port}/login/oauth/access_token\"\nuser_url = \"http://127.0.0.1:{port}/user\"\n"
+}
+
+fn app(dir: String, port: u16, secret: str) -> SignIn {
+    let text = settings_text("client_id_file = \"secrets/client-id\"\nclient_secret_file = \"secrets/client-secret\"\nredirect_url = \"https://plugins.example.org/auth/callback\"\n",
+        sign_in_toml(dir.copy(), port, secret))
+    return SignIn.load(parse_settings(text, dir)!.sign_in)!
+}
+
+// A provider's answer of `body`, with each `~` a backslash, so JSON escapes need none in the source.
+fn json(body: str, status: u16) -> http.Response {
+    return http.Response { status: u32(status), reason: String(), headers: List<Header>(), body: body.replace("~", "\\").to_bytes(), version: String("HTTP/1.1"), reused: false, timings: http.Timings { resolve_ns: 0, connect_ns: 0, tls_ns: 0, first_byte_ns: 0, total_ns: 0 } }
+}
+
+fn sign_in() {
+    let gh = FakeGitHub.start("kid-1")
+    let port = gh.port
+    let dir = temp_dir()!
+    let signin = app(dir.copy(), port, "test-secret\n")
+
+    let started = signin.start()
+    check(started.location.starts_with("http://127.0.0.1:{port}/login/oauth/authorize?"), "location")
+    let asked = Url.parse(started.location.copy())!.query_pairs()
+    check(param(asked.copy(), "state") == started.state and param(asked.copy(), "code_challenge") == base64_url(sha256(started.verifier.to_bytes())), "PKCE S256")
+    check(param(asked.copy(), "redirect_uri") == "http://127.0.0.1:8640/auth/callback" and param(asked.copy(), "scope") == "", "no scope asked")
+    check(not started.location.contains("test-secret") and not started.location.contains(started.verifier.copy()), "neither the secret nor the verifier leaves in the URL")
+    check(signin.start().state != started.state, "each sign-in has its own state")
+
+    let (code, state) = authorize(started.location.copy())
+    check(state == started.state, "the state comes back")
+    let who = signin.finish(code.copy(), started.verifier.copy())!
+    check(who.provider == "github" and who.account == "4242" and who.label() == "github:4242", "the account's numeric ID")
+    refused(finish_err(signin, code.copy(), started.verifier.copy()), "refused the code (bad_verification_code)", "a code used twice")
+
+    // Another sign-in's verifier doesn't fit this code.
+    let second = signin.start()
+    let (code2, _) = authorize(second.location.copy())
+    refused(finish_err(signin, code2, started.verifier.copy()), "refused the code", "the wrong verifier")
+
+    // A wrong secret on file.
+    let wrong = app(dir.copy(), port, "other-secret\n")
+    let third = wrong.start()
+    let (code3, _) = authorize(third.location.copy())
+    refused(finish_err(wrong, code3, third.verifier.copy()), "incorrect_client_credentials", "the wrong client secret")
+
+    // Answers that aren't what's expected.
+    refused(token_err(#"{"error":"x~u0007y"}"#, 200), "(x?y)", "a control character in the error is not printed")
+    refused(token_err(#"{"access_token":""}"#, 200), "a token that can't be sent", "an empty token")
+    refused(token_err(#"{"access_token":"a~nb"}"#, 200), "a token that can't be sent", "a token with a line break")
+    refused(token_err(#"{}"#, 200), "gave no token", "no token")
+    refused(token_err("<html>", 200), "isn't JSON", "not JSON")
+    refused(token_err("[]", 200), "isn't a JSON object", "an array")
+    refused(token_err(#"{}"#, 502), "HTTP 502", "a gateway error")
+    refused(user_err(#"{"id":"4242"}"#, 200), "no numeric account ID", "an ID as text")
+    refused(user_err(#"{"id":0}"#, 200), "no numeric account ID", "ID 0")
+    refused(user_err(#"{"id":-5}"#, 200), "no numeric account ID", "a negative ID")
+    refused(user_err(#"{"login":"someone"}"#, 200), "no numeric account ID", "a login and no ID")
+    check(account_of_user(json(#"{"id":9007199254740993}"#, 200))!.account == "9007199254740993", "a large ID stays exact")
+
+    gh.stop()
+
+    // Nothing answering. Port 1 is closed, so this fails at once (CLX-688).
+    let gone = app(dir.copy(), 1, "test-secret\n")
+    refused(finish_err(gone, String("c"), String("v")), "token endpoint didn't answer", "an unreachable provider")
+    remove_dir_all(dir)!
+    println("ok sign_in")
+}
+
+fn sessions() {
+    let dir = temp_dir()!
+    let path = "{dir}/service.sqlite"
+    let db = ServiceDb.open(path.copy())!
+    let alice = Account { provider: String("github"), account: String("4242") }
+    let bob = Account { provider: String("github"), account: String("77") }
+
+    // A sign-in is taken once, from its state, within ten minutes.
+    db.begin_sign_in(String("state-1"), String("verifier-1"), NOW)!
+    db.begin_sign_in(String("state-2"), String("verifier-2"), NOW)!
+    check(db.take_sign_in(String("state-x"), NOW)! == none, "an unknown state")
+    check(db.take_sign_in(String("state-1"), NOW + 10)! == some(String("verifier-1")), "the sign-in's verifier")
+    check(db.take_sign_in(String("state-1"), NOW + 10)! == none, "a sign-in is taken once")
+    check(db.take_sign_in(String("state-2"), NOW + SIGN_IN_SECONDS)! == none, "a sign-in ten minutes old")
+    check(db.take_sign_in(String("state-2"), NOW)! == none, "an expired sign-in is dropped when it's tried")
+
+    // Sessions.
+    let (token, session) = db.new_session(alice.copy(), NOW)!
+    check(token.len() == 43 and session.form_token.len() == 43 and token != session.form_token, "random tokens")
+    let found = db.session(token.copy(), NOW + 60)! ?? panic("the session")
+    check(found.account.label() == "github:4242" and found.expires == NOW + SESSION_SECONDS, "the session's account")
+    check(found.form_ok(session.form_token.copy()) and not found.form_ok(String()) and not found.form_ok(token.copy()), "form tokens")
+    check(not found.form_ok(session.form_token[..42].copy()), "a form token cut short")
+    check(db.session(String("x"), NOW)! == none and db.session(String(), NOW)! == none, "an unknown session")
+    check(db.session(session.form_token.copy(), NOW)! == none, "a form token isn't a session")
+    check(db.session(token.copy(), NOW + SESSION_SECONDS)! == none, "a session a week old")
+    let (token2, _) = db.new_session(alice.copy(), NOW)!
+    let (token3, _) = db.new_session(bob.copy(), NOW)!
+    db.end_session(token.copy())!
+    check(db.session(token.copy(), NOW)! == none and db.session(token2.copy(), NOW)! != none, "signing out ends that session only")
+    db.end_sessions_of(alice.copy())!
+    check(db.session(token2.copy(), NOW)! == none and db.session(token3.copy(), NOW)! != none, "an account's sessions end together")
+
+    // The upload log.
+    db.log_upload(alice.copy(), String("aa"), 1000, NOW - 90000)!
+    db.log_upload(alice.copy(), String("bb"), 2000, NOW - 7200)!
+    db.log_upload(alice.copy(), String("cc"), 4000, NOW - 60)!
+    db.log_upload(bob.copy(), String("dd"), 8000, NOW - 60)!
+    let used = db.usage(alice.copy(), NOW)!
+    check(used.last_hour == 1 and used.last_day == 2 and used.bytes == 7000, "usage: {used.last_hour} {used.last_day} {used.bytes}")
+    db.drop_upload(String("cc"))!
+    let after = db.usage(alice.copy(), NOW)!
+    check(after.last_hour == 1 and after.last_day == 2 and after.bytes == 3000, "a rejected upload still counts against the rate, not storage")
+    db.log_unkept_upload(alice.copy(), 500, NOW - 30)!
+    let failed = db.usage(alice.copy(), NOW)!
+    check(failed.last_hour == 2 and failed.last_day == 3 and failed.bytes == 3000, "a failed upload counts against the rate, not storage")
+    let none_yet = db.usage(Account { provider: String("github"), account: String("1") }, NOW)!
+    check(none_yet.last_hour == 0 and none_yet.bytes == 0, "an account with no uploads")
+
+    db.sweep(NOW + SESSION_SECONDS)!
+    check(db.session(token3.copy(), NOW)! == none, "sweep drops ended sessions")
+    check(db.usage(alice.copy(), NOW + 86400)!.bytes == 3000, "sweep keeps kept uploads")
+
+    // A CI token's ID is taken once, and kept until the token can't be used anyway.
+    check(db.claim_token(String("jti-1"), NOW + 600)!, "a new token ID")
+    check(not db.claim_token(String("jti-1"), NOW + 600)!, "a token ID taken twice")
+    check(db.claim_token(String("jti-2"), NOW + 600)!, "another token ID")
+    db.sweep(NOW + 599)!
+    check(not db.claim_token(String("jti-1"), NOW + 600)!, "kept until it expires")
+    db.sweep(NOW + 600)!
+    check(db.claim_token(String("jti-1"), NOW + 1200)!, "an expired token ID is removed by the sweep")
+    db.close()!
+
+    // Only hashes of session tokens and sign-in states are kept, so a copy of the file signs no one in.
+    let again = ServiceDb.open(path.copy())!
+    let (kept, _) = again.new_session(bob.copy(), NOW)!
+    again.begin_sign_in(String("state-3"), String("v3"), NOW)!
+    again.close()!
+    let raw = Database.open(path.copy())!
+    let tokens = raw.query("SELECT token FROM sessions")!
+    check(tokens.len() == 1 and tokens[0][0] == Value.Text(hex_sha(kept.copy())), "a session token is kept as its hash")
+    let states = raw.query("SELECT state FROM sign_ins")!
+    check(states.len() == 1 and states[0][0] == Value.Text(hex_sha(String("state-3"))), "a sign-in's state is kept as its hash")
+    raw.close()!
+
+    // Cookies.
+    check(cookie(some(String("a=1; session=tok; b=2")), "session") == some(String("tok")), "cookie")
+    check(cookie(some(String("xsession=tok")), "session") == none and cookie(none, "session") == none, "no cookie")
+    check(set_cookie("session", String("tok"), true, 60) == "session=tok; Path=/; Max-Age=60; HttpOnly; SameSite=Lax; Secure", "set_cookie")
+    check(set_cookie("session", String(), false, 0) == "session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax", "a cookie removed")
+    remove_dir_all(dir)!
+    println("ok sessions")
+}
+
+fn hex_sha(text: String) -> String {
+    return hex(sha256(text.to_bytes()))
+}
+
+fn limits() {
+    let l = Limits { uploads_per_hour: 2, uploads_per_day: 3, account_bytes: 10000 }
+    check(l.problem() == none and Limits {}.problem() == none and Limits {}.upload_bytes == UPLOAD_MAX, "limits")
+    check(l.upload_over(5000, Usage {}) == none, "an upload within every limit")
+    check(l.upload_over(UPLOAD_MAX + 1, Usage {}) == some(Over.TooLarge(UPLOAD_MAX)), "too large")
+    check(l.upload_over(1, Usage { last_hour: 2, last_day: 2 }) == some(Over.Hourly(2)), "hourly")
+    check(l.upload_over(1, Usage { last_hour: 0, last_day: 3 }) == some(Over.Daily(3)), "daily")
+    check(l.upload_over(6000, Usage { bytes: 5000 }) == some(Over.Storage(10000)), "storage")
+    check(l.upload_over(5000, Usage { bytes: 5000 }) == none, "storage filled exactly")
+    check(l.upload_over(1, Usage { bytes: 20000 }) == some(Over.Storage(10000)), "storage already past the limit")
+    check(Over.Hourly(2).retry_after() == some(3600) and Over.TooLarge(1).retry_after() == none and Over.Busy(2).retry_after() == some(10), "retry_after")
+
+    var running = Inspections.new(Limits { inspections: 2, account_inspections: 1 })
+    check(running.take(String("github:1")) == none, "first inspection")
+    check(running.take(String("github:1")) == some(Over.AccountBusy(1)), "one account's second at once")
+    check(running.take(String("github:2")) == none and running.in_use() == 2, "a second account")
+    check(running.take(String("github:3")) == some(Over.Busy(2)), "past the service's cap: refused, not queued")
+    running.give_back(String("github:1"))
+    check(running.in_use() == 1 and running.take(String("github:3")) == none, "a slot given back is free")
+    running.give_back(String("github:9"))
+    check(running.in_use() == 2, "giving back a slot never taken changes nothing")
+    println("ok limits")
+}
+
+pub fn main() {
+    settings()
+    secrets()
+    sign_in()
+    sessions()
+    limits()
+    println("ok")
+}

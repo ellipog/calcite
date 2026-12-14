@@ -1,0 +1,169 @@
+/// The directory service's limits (CAL-1990, CAL-1896): how large an upload may be, how many
+/// uploads one account may make in an hour and in a day, how many bytes its uploads may hold,
+/// and how many inspections run at once, across the service and for one account.
+///
+/// An inspection reads up to `UPLOAD_MAX` inflated, and an upload of about 131 KB can inflate
+/// that far, so the inspections running at once bound the memory they take together. Past either
+/// cap an upload is refused at once with a time to try again, never queued, so nothing an account
+/// sends waits in memory.
+module directory.limits
+
+import plugin.directory_inspect.{UPLOAD_MAX}
+
+/// The service's limits. The settings file can lower each, never raise `upload_bytes` past
+/// `UPLOAD_MAX`.
+pub struct Limits {
+    /// The largest upload, in bytes.
+    pub upload_bytes: u64 = UPLOAD_MAX
+    /// Uploads one account may make in any hour, and in any day.
+    pub uploads_per_hour: u32 = 10
+    pub uploads_per_day: u32 = 40
+    /// The bytes one account's uploads may hold, counted from the service's upload log.
+    pub account_bytes: u64 = 2147483648
+    /// Inspections that run at once across the service, and for one account.
+    pub inspections: u32 = 2
+    pub account_inspections: u32 = 1
+}
+
+/// What the upload log says of one account.
+pub struct Usage {
+    /// Its uploads in the last hour, and in the last day.
+    pub last_hour: u32 = 0
+    pub last_day: u32 = 0
+    /// The bytes its uploads hold, without those rejected or removed.
+    pub bytes: u64 = 0
+}
+
+/// Which limit an upload is over.
+pub enum Over {
+    /// The upload is larger than this many bytes.
+    TooLarge(u64)
+    /// The account made this many uploads in the last hour already.
+    Hourly(u32)
+    /// The account made this many uploads in the last day already.
+    Daily(u32)
+    /// The upload would take the account's uploads past this many bytes.
+    Storage(u64)
+    /// This many inspections are running already.
+    Busy(u32)
+    /// This many of the account's inspections are running already.
+    AccountBusy(u32)
+}
+
+impl Over {
+    /// In English, for logs and tests.
+    pub fn describe(self) -> String {
+        return match self {
+            Over.TooLarge(max) => "the upload is larger than {max} bytes",
+            Over.Hourly(max) => "the account made {max} uploads in the last hour",
+            Over.Daily(max) => "the account made {max} uploads in the last day",
+            Over.Storage(max) => "the account's uploads would hold more than {max} bytes",
+            Over.Busy(max) => "{max} inspections are running",
+            Over.AccountBusy(max) => "{max} of the account's inspections are running",
+        }
+    }
+
+    /// Seconds to wait before trying again, for a `Retry-After` header: none for an upload that
+    /// would be refused again however long it waits.
+    pub fn retry_after(self) -> i64? {
+        return match self {
+            Over.TooLarge(_) => none,
+            Over.Storage(_) => none,
+            Over.Hourly(_) => some(3600),
+            Over.Daily(_) => some(86400),
+            Over.Busy(_) => some(10),
+            Over.AccountBusy(_) => some(10),
+        }
+    }
+}
+
+impl Limits {
+    /// The limit an upload of `size` bytes from an account with `usage` is over, or none.
+    pub fn upload_over(self, size: u64, usage: Usage) -> Over? {
+        if size > self.upload_bytes {
+            return some(Over.TooLarge(self.upload_bytes))
+        }
+        if usage.last_hour >= self.uploads_per_hour {
+            return some(Over.Hourly(self.uploads_per_hour))
+        }
+        if usage.last_day >= self.uploads_per_day {
+            return some(Over.Daily(self.uploads_per_day))
+        }
+        if usage.bytes > self.account_bytes or size > self.account_bytes - usage.bytes {
+            return some(Over.Storage(self.account_bytes))
+        }
+        return none
+    }
+
+    /// Why these limits can't be used, or none: each must be at least 1, and `upload_bytes` at
+    /// most `UPLOAD_MAX`.
+    pub fn problem(self) -> String? {
+        if self.upload_bytes < 1 or self.upload_bytes > UPLOAD_MAX {
+            return some("upload_bytes must be from 1 to {UPLOAD_MAX}")
+        }
+        if self.uploads_per_hour < 1 or self.uploads_per_day < 1 or self.account_bytes < 1 or self.inspections < 1 or self.account_inspections < 1 {
+            return some(String("every limit must be at least 1"))
+        }
+        return none
+    }
+}
+
+/// The inspections running now, across the service and per account. The service takes a slot
+/// before it hands an upload to an inspector and gives it back when the inspection ends, however
+/// it ends.
+pub struct Inspections {
+    limits: Limits
+    running: u32
+    // Each account with an inspection running, and how many.
+    accounts: List<(String, u32)>
+}
+
+impl Inspections {
+    pub fn new(limits: Limits) -> Inspections {
+        return Inspections { limits: limits, running: 0, accounts: List<(String, u32)>() }
+    }
+
+    /// Inspections running now.
+    pub fn in_use(self) -> u32 {
+        return self.running
+    }
+
+    /// A slot for an inspection for `account`, or the limit that leaves none.
+    pub fn take(mut self, account: String) -> Over? {
+        if self.running >= self.limits.inspections {
+            return some(Over.Busy(self.limits.inspections))
+        }
+        var i: usize = 0
+        while i < self.accounts.len() {
+            if self.accounts[i].0 == account {
+                if self.accounts[i].1 >= self.limits.account_inspections {
+                    return some(Over.AccountBusy(self.limits.account_inspections))
+                }
+                self.accounts[i].1 += 1
+                self.running += 1
+                return none
+            }
+            i += 1
+        }
+        self.accounts.push((account.copy(), 1u32))
+        self.running += 1
+        return none
+    }
+
+    /// Gives back a slot `take` gave `account`.
+    pub fn give_back(mut self, account: String) {
+        var i: usize = 0
+        while i < self.accounts.len() {
+            if self.accounts[i].0 == account {
+                self.running -= 1
+                if self.accounts[i].1 <= 1 {
+                    _ = self.accounts.remove(i)
+                } else {
+                    self.accounts[i].1 -= 1
+                }
+                return
+            }
+            i += 1
+        }
+    }
+}
