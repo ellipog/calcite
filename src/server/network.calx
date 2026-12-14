@@ -9155,6 +9155,49 @@ impl Network {
         self.saving = some(saving)
     }
 
+    fn wait_player_saves(mut self, id: Uuid) {
+        var saving = self.saving.take() else return
+        saving.wait_player(id)
+        self.saving = some(saving)
+    }
+
+    pub fn has_pending_player_save(mut self, id: Uuid) -> bool {
+        var saving = self.saving.take() else return false
+        let pending = saving.has_pending_player_save(id)
+        self.saving = some(saving)
+        return pending
+    }
+
+    pub fn hold_saves(mut self) {
+        var saving = self.saving.take() else return
+        saving.hold()
+        self.saving = some(saving)
+    }
+
+    pub fn release_saves(mut self) {
+        var saving = self.saving.take() else return
+        saving.release()
+        self.saving = some(saving)
+    }
+
+    pub fn prepare_step(mut self, events: List<Event>, now: u64, next: mut u64) -> bool {
+        var woken = false
+        for e in events {
+            match e {
+                Event.Woken => woken = true,
+                _ => {},
+            }
+            _ = self.handle(e, now)
+        }
+        if now >= next or woken {
+            next = now + self.tick_nanos()
+            self.tick(now)
+            self.sweep(now)
+            return true
+        }
+        return false
+    }
+
     /// Replays the rest of the log, taking the logs after each input, and says what it found.
     pub fn replay_all(mut self) -> Report {
         while self.replay_step() {
@@ -19569,7 +19612,7 @@ impl Network {
         var lines = List<Entry>()
         var found = FileRead.Absent
         if self.players != none {
-            self.wait_saves()
+            self.wait_player_saves(profile.id)
         }
         if let files = self.players {
             let now = self.clock.date_time(unsafe { self.clock.local_offset() })
@@ -59316,18 +59359,38 @@ impl Network {
     // saved, so it has none.
     // The entities of the chunk at `pos` of the level `d`, which came hidden, asked for where
     // they aren't yet, and it no longer waits for that, `hidden` (CAL-1247).
-    fn ask_hidden(mut self, d: usize, pos: ChunkPos) {
-        let k = pos.pack()
+    fn ask_hidden_batch(mut self, d: usize, positions: own List<ChunkPos>) {
         var es = self.take_entities(d)
-        let fresh = not es.loads.contains(k)
-        es.hidden_set.remove(k)
+        var fresh = List<ChunkPos>()
+        for pos in positions {
+            let k = pos.pack()
+            let is_fresh = not es.loads.contains(k)
+            es.hidden_set.remove(k)
+            if is_fresh {
+                es.loads.insert(k, false)
+                self.levels[d].entities_loaded(k, false)
+                if es.jobs != none {
+                    fresh.push(pos)
+                    es.reading += 1
+                } else if not self.entities_logged {
+                    es.empty.insert(k)
+                    es.inbox.push(ReadEntities { pos: pos, entities: List<ReadEntity>() })
+                } else {
+                    es.reading += 1
+                }
+            }
+        }
         if es.hidden.len() > es.hidden_set.len() * 2 + 64 {
             es.hidden = es.hidden.filter(|h| es.hidden_set.contains(h))
         }
-        self.put_entities(d, es)
-        if fresh {
-            self.ask_entities(d, pos)
+        if not fresh.is_empty() {
+            if let held = es.jobs.take() {
+                var jobs = held
+                jobs.read_batch(fresh)
+                es.jobs = some(jobs)
+            }
         }
+        self.put_entities(d, es)
     }
 
     fn ask_entities(mut self, d: usize, pos: ChunkPos) {
@@ -60087,11 +60150,15 @@ impl Network {
             }
         }
         self.put_entities(d, held)
+        var to_ask = List<ChunkPos>()
         for k in waiting {
             let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
             if (pos.x - center.x).abs() <= radius and (pos.z - center.z).abs() <= radius and self.levels[d].full(pos) {
-                self.ask_hidden(d, pos)
+                to_ask.push(pos)
             }
+        }
+        if not to_ask.is_empty() {
+            self.ask_hidden_batch(d, to_ask)
         }
         _ = self.take_in_entities(d)
         let es = self.take_entities(d)

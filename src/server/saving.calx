@@ -624,6 +624,30 @@ fn inside(world: String, file: String) -> String? {
     return some(rel)
 }
 
+pub fn progress_player_id(file: String) -> Uuid? {
+    let raw = file.to_bytes()
+    var start: usize = 0
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == 47u8 or b == 92u8 {
+            start = i + 1
+        }
+    }
+    let name = file[start..]
+    if not name.ends_with(".json") or name.len() <= 5 {
+        return none
+    }
+    return Uuid.parse(name[..name.len() - 5].copy())
+}
+
+fn save_player_id(save: Save) -> Uuid? {
+    return match save {
+        Save.Player(id, _, _) => some(id),
+        Save.Progress(_, file, _) => progress_player_id(file),
+        _ => none,
+    }
+}
+
 /// The saver, and the queues to and from it.
 pub struct Saving {
     to: Sender<Ask>
@@ -632,6 +656,9 @@ pub struct Saving {
     // over whose lines haven't been taken.
     held: Deque<List<Entry>>
     pending: usize
+    issued: u64 = 0
+    completed: u64 = 0
+    player_seq: Map<Uuid, u64> = Map<Uuid, u64>()
     /// The world's folder, whose disk's room `warnOnLowDiskSpace` reads (CAL-505).
     pub world: String = String()
     /// The tick the saves handed over now are of, for the journal's batches.
@@ -680,6 +707,10 @@ impl Saving {
 
     /// Hands `save` to the saver.
     pub fn save(mut self, save: own Save) {
+        self.issued += 1
+        if let id = save_player_id(save) {
+            self.player_seq.insert(id, self.issued)
+        }
         self.to.send(Ask.Live(save, self.tick))
         self.pending += 1
     }
@@ -687,6 +718,7 @@ impl Saving {
     /// Opens the rescue journal as `setup` says, from now on (CAL-1039).
     pub fn open_journal(mut self, setup: own JournalSetup) {
         self.to.send(Ask.Open(setup))
+        self.issued += 1
         self.pending += 1
         self.journaling = true
     }
@@ -703,6 +735,26 @@ impl Saving {
         if not self.journaling {
             return
         }
+        self.issued += 1
+        var last_player: Uuid? = none
+        for s in live {
+            self.issued += 1
+            match s {
+                Save.Player(id, _, _) => {
+                    last_player = some(id)
+                    self.player_seq.insert(id, self.issued)
+                },
+                Save.Progress(_, file, _) => {
+                    let target = progress_player_id(file) ?? last_player
+                    if let id = target {
+                        self.player_seq.insert(id, self.issued)
+                    }
+                },
+                _ => {
+                    last_player = none
+                },
+            }
+        }
         self.pending += 1 + live.len()
         self.to.send(Ask.Snapshot(tick, saves, live))
     }
@@ -714,6 +766,7 @@ impl Saving {
             return
         }
         self.to.send(Ask.Context(key, context))
+        self.issued += 1
         self.pending += 1
     }
 
@@ -724,6 +777,7 @@ impl Saving {
             return
         }
         self.to.send(Ask.Gate(g))
+        self.issued += 1
         self.pending += 1
     }
 
@@ -733,6 +787,7 @@ impl Saving {
             return
         }
         self.to.send(Ask.Prune(tick))
+        self.issued += 1
         self.pending += 1
     }
 
@@ -743,6 +798,7 @@ impl Saving {
             return
         }
         self.to.send(Ask.Base)
+        self.issued += 1
         self.pending += 1
     }
 
@@ -752,16 +808,71 @@ impl Saving {
             return
         }
         self.to.send(Ask.Clean)
+        self.issued += 1
         self.pending += 1
+    }
+
+    fn drain_done(mut self) {
+        while let lines = self.done.next() {
+            self.held.push_last(lines)
+            self.completed += 1
+        }
+    }
+
+    fn prune_completed_players(mut self) {
+        if self.player_seq.is_empty() {
+            return
+        }
+        if self.completed >= self.issued {
+            self.player_seq.clear()
+            return
+        }
+        var done_ids = List<Uuid>()
+        for (id, seq) in self.player_seq {
+            if seq <= self.completed {
+                done_ids.push(id)
+            }
+        }
+        for id in done_ids {
+            _ = self.player_seq.remove(id)
+        }
+    }
+
+    /// Whether a file save for player `id` is still in flight on the saver.
+    pub fn has_pending_player_save(mut self, id: Uuid) -> bool {
+        self.drain_done()
+        let need = self.player_seq.get(id) else return false
+        if self.completed >= need {
+            _ = self.player_seq.remove(id)
+            return false
+        }
+        return true
+    }
+
+    /// Waits only until any in-flight save for player `id` is written, without blocking on
+    /// unrelated saves when `id` has none pending.
+    pub fn wait_player(mut self, id: Uuid) {
+        self.drain_done()
+        let need = self.player_seq.get(id) else return
+        if self.completed >= need {
+            _ = self.player_seq.remove(id)
+            return
+        }
+        self.release()
+        while self.completed < need {
+            let lines = self.done.wait() else return
+            self.held.push_last(lines)
+            self.completed += 1
+        }
+        self.prune_completed_players()
     }
 
     /// What each save logged since this was last asked, in the order they were handed over, an
     /// empty list for one that logged nothing.
     pub fn take_done(mut self) -> Deque<List<Entry>> {
-        while let lines = self.done.next() {
-            self.held.push_last(lines)
-        }
+        self.drain_done()
         self.pending -= self.held.len()
+        self.prune_completed_players()
         var back = Deque<List<Entry>>()
         while let lines = self.held.pop_first() {
             back.push_last(lines)
@@ -775,7 +886,9 @@ impl Saving {
         while self.held.len() < self.pending {
             let lines = self.done.wait() else return
             self.held.push_last(lines)
+            self.completed += 1
         }
+        self.player_seq.clear()
     }
 
     /// How many saves were handed over whose lines haven't been taken.
