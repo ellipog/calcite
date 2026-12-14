@@ -609,6 +609,48 @@ pub fn wasmtime_version() -> str {
     return WASMTIME_VERSION
 }
 
+/// What compiles modules for a `WasmRuntime`'s engine: Wasmtime lets any thread compile with an
+/// engine, and the engine lives for the rest of the process, so a compiler can be used off the
+/// tick while plugins run (CAL-1734).
+pub struct WasmCompiler {
+    api: Api
+    engine: Raw
+}
+
+impl WasmCompiler {
+    /// Compiles `bytes` into a module, or gives Wasmtime's words.
+    pub fn compile(self, bytes: List<u8>) -> WasmModule ! String {
+        let compiled = match unsafe { self.api.compile(self.engine, bytes) } {
+            ok(m) => m,
+            err(why) => fail why,
+        }
+        return WasmModule { api: self.api, compiled: compiled }
+    }
+}
+
+/// A module a `WasmCompiler` compiled, not yet linked: `WasmRuntime.load_compiled` makes a plugin
+/// of it, and dropping it deletes it.
+@handle
+pub struct WasmModule {
+    api: Api
+    compiled: Raw
+}
+
+impl WasmModule {
+    // Hands the module over to whatever deletes it next, leaving this one empty.
+    fn take(mut self) -> Raw {
+        let compiled = self.compiled
+        self.compiled = null()
+        return compiled
+    }
+
+    fn drop(mut self) {
+        if not self.compiled.is_null() {
+            unsafe { self.api.delete_module(self.compiled) }
+        }
+    }
+}
+
 /// Wasmtime, opened and ready to load plugins. Make one when the first WASM plugin loads. Its
 /// engine and epoch ticker live for the rest of the process, so plugins loaded from it may
 /// outlive the `WasmRuntime` value safely.
@@ -645,15 +687,28 @@ impl WasmRuntime {
         return WasmRuntime { wasmtime: wasmtime, engine: engine, ticker: some(ticker), config: config, library: path, downloads: downloads }
     }
 
+    /// What compiles modules for this runtime on another thread.
+    pub fn compiler(self) -> WasmCompiler {
+        return WasmCompiler { api: self.wasmtime.api, engine: self.engine }
+    }
+
     /// Compiles and links plugin `id` from its module's bytes, a standalone `.wasm` file's or a
     /// `.calcite` bundle's `plugin.wasm`, with the capabilities it was granted (`CAP_` bits) and
     /// its limits, and makes its global instance, checking the ABI version it was built for.
     pub fn load(self, id: String, bytes: List<u8>, granted: u64, limits: WasmLimits) -> WasmPlugin ! WasmError {
-        let api = self.wasmtime.api
-        let compiled = match unsafe { api.compile(self.engine, bytes) } {
+        let precompiled = match self.compiler().compile(bytes) {
             ok(m) => m,
             err(why) => fail WasmError.Invalid(id.copy(), why),
         }
+        return try self.load_compiled(id, precompiled, granted, limits)
+    }
+
+    /// `load` from a module this runtime's `compiler` compiled, so only the linking and the
+    /// global instance are left to do.
+    pub fn load_compiled(self, id: String, precompiled: own WasmModule, granted: u64, limits: WasmLimits) -> WasmPlugin ! WasmError {
+        let api = self.wasmtime.api
+        var held = precompiled
+        let compiled = held.take()
         var plugin = WasmPlugin {
             generation: Uuid.random(),
             api: api,

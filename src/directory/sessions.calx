@@ -1,0 +1,243 @@
+/// The directory service's own records (CAL-1990), in `service.sqlite` beside the store's
+/// catalog: sign-ins in progress, sessions, and the log of uploads the limits count.
+///
+/// A browser holds a session as a random token in a cookie. The database keeps only the token's
+/// SHA-256, so a copy of it signs no one in. Each session has its own random form token, which
+/// every request that changes something must send back, compared in constant time. A sign-in's
+/// state is kept the same way, taken once, and dropped after ten minutes.
+///
+/// The upload log has one row an upload: who sent it, when, its length, and whether its blob is
+/// still kept. Uploads in the last hour and day count against the rate limits whatever became of
+/// them; only kept ones count against an account's storage.
+///
+/// The ID of each CI token that was taken is kept until the token can't be taken anyway, so a
+/// token sent twice is refused the second time, also when its first upload failed (D2324, D2331).
+module directory.sessions
+
+import directory.limits.{Usage}
+import directory.settings.{Account}
+import directory.sign_in.{random_token}
+import std.bytes.{hex}
+import std.crypto.{compare_digest}
+import std.env.{os}
+import std.hash.{sha256}
+import std.sqlite.{Database, SqliteError, Value}
+
+/// How long a session lasts, in seconds: a week from signing in.
+pub const SESSION_SECONDS: i64 = 604800
+/// How long a sign-in may take, in seconds, from leaving for the provider to coming back.
+pub const SIGN_IN_SECONDS: i64 = 600
+
+/// A signed-in browser's session.
+pub struct Session {
+    pub account: Account
+    /// The form token that requests which change something must send.
+    pub form_token: String
+    /// When it ends, in Unix seconds.
+    pub expires: i64
+}
+
+impl Session {
+    /// Whether `token` is the session's form token.
+    pub fn form_ok(self, token: String) -> bool {
+        return not token.is_empty() and compare_digest(token.to_bytes(), self.form_token.to_bytes())
+    }
+}
+
+/// The service's database.
+pub struct ServiceDb {
+    db: Database
+}
+
+fn hashed(token: String) -> String {
+    return hex(sha256(token.to_bytes()))
+}
+
+impl ServiceDb {
+    /// The database at `path`, made if nothing is there.
+    pub fn open(path: String) -> ServiceDb ! SqliteError {
+        // A symlink isn't followed to the file, but Windows' SQLite can't refuse one: there the
+        // store's folder is the operator's to keep.
+        let db = try Database.open(path, os() != "windows")
+        if let err(e) = db.execute_script(#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = FULL;
+            CREATE TABLE IF NOT EXISTS sign_ins (
+                state TEXT PRIMARY KEY NOT NULL,
+                verifier TEXT NOT NULL,
+                expires INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY NOT NULL,
+                provider TEXT NOT NULL,
+                account TEXT NOT NULL,
+                form_token TEXT NOT NULL,
+                expires INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS uploads (
+                sha256 TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                account TEXT NOT NULL,
+                at INTEGER NOT NULL,
+                bytes INTEGER NOT NULL CHECK(bytes >= 0),
+                kept INTEGER NOT NULL DEFAULT 1 CHECK(kept IN (0, 1))
+            );
+            CREATE INDEX IF NOT EXISTS uploads_by_account ON uploads (provider, account, at);
+            CREATE TABLE IF NOT EXISTS ci_tokens (
+                token_id TEXT PRIMARY KEY NOT NULL,
+                until INTEGER NOT NULL
+            );
+            "#) {
+            if let err(_) = db.close() {}
+            fail e
+        }
+        return ServiceDb { db: db }
+    }
+
+    /// Closes it.
+    pub fn close(own self) ! SqliteError {
+        try self.db.close()
+    }
+
+    /// Keeps the sign-in `state` names until `SIGN_IN_SECONDS` from `now`.
+    pub fn begin_sign_in(self, state: String, verifier: String, now: i64) ! SqliteError {
+        _ = try self.db.execute("INSERT INTO sign_ins (state, verifier, expires) VALUES (?, ?, ?)",
+            [Value.Text(hashed(state)), Value.Text(verifier.copy()), Value.Int(now + SIGN_IN_SECONDS)])
+    }
+
+    /// The verifier of the sign-in `state` names, which is dropped: none if there's no such
+    /// sign-in, it was taken already, or it's too old.
+    pub fn take_sign_in(self, state: String, now: i64) -> String? ! SqliteError {
+        let key = hashed(state)
+        let row = try self.db.query_one("SELECT verifier, expires FROM sign_ins WHERE state = ?", [Value.Text(key.copy())]) else return none
+        _ = try self.db.execute("DELETE FROM sign_ins WHERE state = ?", [Value.Text(key)])
+        let expires = match row[1] {
+            Value.Int(n) => n,
+            _ => return none,
+        }
+        if expires <= now {
+            return none
+        }
+        return match row[0].copy() {
+            Value.Text(v) => some(v),
+            _ => none,
+        }
+    }
+
+    /// A new session for `account`, and the token for its cookie.
+    pub fn new_session(self, account: Account, now: i64) -> (String, Session) ! SqliteError {
+        let token = random_token()
+        let session = Session { account: account.copy(), form_token: random_token(), expires: now + SESSION_SECONDS }
+        _ = try self.db.execute("INSERT INTO sessions (token, provider, account, form_token, expires) VALUES (?, ?, ?, ?, ?)", [
+            Value.Text(hashed(token.copy())),
+            Value.Text(session.account.provider.copy()),
+            Value.Text(session.account.account.copy()),
+            Value.Text(session.form_token.copy()),
+            Value.Int(session.expires),
+        ])
+        return (token, session)
+    }
+
+    /// The session a cookie's `token` names, if it hasn't ended.
+    pub fn session(self, token: String, now: i64) -> Session? ! SqliteError {
+        if token.is_empty() or token.len() > 128 {
+            return none
+        }
+        let row = try self.db.query_one("SELECT provider, account, form_token, expires FROM sessions WHERE token = ? AND expires > ?",
+            [Value.Text(hashed(token)), Value.Int(now)]) else return none
+        return match (row[0].copy(), row[1].copy(), row[2].copy(), row[3].copy()) {
+            (Value.Text(p), Value.Text(a), Value.Text(f), Value.Int(e)) => some(Session { account: Account { provider: p, account: a }, form_token: f, expires: e }),
+            _ => none,
+        }
+    }
+
+    /// Ends the session a cookie's `token` names, if there is one.
+    pub fn end_session(self, token: String) ! SqliteError {
+        _ = try self.db.execute("DELETE FROM sessions WHERE token = ?", [Value.Text(hashed(token))])
+    }
+
+    /// Ends every session `account` has, as when an admin bans it.
+    pub fn end_sessions_of(self, account: Account) ! SqliteError {
+        _ = try self.db.execute("DELETE FROM sessions WHERE provider = ? AND account = ?", [Value.Text(account.provider.copy()), Value.Text(account.account.copy())])
+    }
+
+    /// Drops ended sessions and sign-ins, and log rows too old to count for anything but storage.
+    pub fn sweep(self, now: i64) ! SqliteError {
+        _ = try self.db.execute("DELETE FROM sessions WHERE expires <= ?", [Value.Int(now)])
+        _ = try self.db.execute("DELETE FROM sign_ins WHERE expires <= ?", [Value.Int(now)])
+        _ = try self.db.execute("DELETE FROM uploads WHERE kept = 0 AND at <= ?", [Value.Int(now - 86400)])
+        _ = try self.db.execute("DELETE FROM ci_tokens WHERE until <= ?", [Value.Int(now)])
+    }
+
+    /// Takes the CI token `token_id` names, to keep until `until`: false if it was taken before.
+    /// A token is taken before its upload is read, so one sent twice at once is refused once, and
+    /// one whose upload failed isn't taken again.
+    pub fn claim_token(self, token_id: String, until: i64) -> bool ! SqliteError {
+        let added = try self.db.execute("INSERT OR IGNORE INTO ci_tokens (token_id, until) VALUES (?, ?)", [Value.Text(token_id.copy()), Value.Int(until)])
+        return added == 1
+    }
+
+    /// Logs an upload of `bytes` bytes by `account`, whose blob has the SHA-256 `digest`.
+    pub fn log_upload(self, account: Account, digest: String, bytes: u64, now: i64) ! SqliteError {
+        _ = try self.db.execute("INSERT INTO uploads (sha256, provider, account, at, bytes) VALUES (?, ?, ?, ?, ?)", [
+            Value.Text(digest.copy()),
+            Value.Text(account.provider.copy()),
+            Value.Text(account.account.copy()),
+            Value.Int(now),
+            Value.Int(i64.wrap(bytes)),
+        ])
+    }
+
+    /// Logs an upload of `bytes` bytes by `account` that nothing is kept of, as one that failed
+    /// inspection: it counts against the rate limits and not storage.
+    pub fn log_unkept_upload(self, account: Account, bytes: u64, now: i64) ! SqliteError {
+        _ = try self.db.execute("INSERT INTO uploads (sha256, provider, account, at, bytes, kept) VALUES ('', ?, ?, ?, ?, 0)", [
+            Value.Text(account.provider.copy()),
+            Value.Text(account.account.copy()),
+            Value.Int(now),
+            Value.Int(i64.wrap(bytes)),
+        ])
+    }
+
+    /// Stops counting the blob `digest` names against its uploader's storage, once it's rejected or
+    /// removed. Its upload still counts against the rate limits.
+    pub fn drop_upload(self, digest: String) ! SqliteError {
+        _ = try self.db.execute("UPDATE uploads SET kept = 0 WHERE sha256 = ?", [Value.Text(digest.copy())])
+    }
+
+    /// What `account` has used at `now`: uploads in the last hour and day, and bytes kept.
+    pub fn usage(self, account: Account, now: i64) -> Usage ! SqliteError {
+        let row = try self.db.query_one(#"
+            SELECT
+                coalesce(sum(CASE WHEN at > ? THEN 1 ELSE 0 END), 0),
+                coalesce(sum(CASE WHEN at > ? THEN 1 ELSE 0 END), 0),
+                coalesce(sum(CASE WHEN kept = 1 THEN bytes ELSE 0 END), 0)
+            FROM uploads WHERE provider = ? AND account = ?
+            "#, [Value.Int(now - 3600), Value.Int(now - 86400), Value.Text(account.provider.copy()), Value.Text(account.account.copy())]) else return Usage {}
+        return match (row[0].copy(), row[1].copy(), row[2].copy()) {
+            (Value.Int(h), Value.Int(d), Value.Int(b)) => Usage { last_hour: u32.wrap(h), last_day: u32.wrap(d), bytes: u64.wrap(b) },
+            _ => Usage {},
+        }
+    }
+}
+
+/// The value of the cookie `name` in a request's `Cookie` header, if it has one.
+pub fn cookie(header: String?, name: str) -> String? {
+    let text = header else return none
+    for part in text.split(";") {
+        let pair = part.trim()
+        let eq = pair.find("=") else continue
+        if pair[..eq] == name {
+            return some(pair[eq + 1..].copy())
+        }
+    }
+    return none
+}
+
+/// A `Set-Cookie` value for the cookie `name`, sent only over HTTPS when `secure`, never to
+/// scripts, and kept for `max_age` seconds: 0 removes it. `lax` lets a link from another site,
+/// the provider's redirect among them, carry it.
+pub fn set_cookie(name: str, value: String, secure: bool, max_age: i64) -> String {
+    let https = if secure { "; Secure" } else { "" }
+    return "{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{https}"
+}

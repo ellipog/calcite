@@ -28,7 +28,7 @@ module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PROVIDERS, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
-import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_TASK, CtxToken, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
+import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_TASK, CtxToken, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
 import plugin.service_host.{LiveInputs, ServiceHost, Snapshot}
@@ -52,6 +52,7 @@ import plugin.isolation.{Budget, CLOCK_FUEL, Clocked, FUEL_PER_MS, Fault, FaultK
 import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
+import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, prune_copies, run_name}
 import plugin.abi_v1.{FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
 import plugin.native_v1.{table as native_table}
@@ -60,7 +61,7 @@ import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_ca
 import plugin.net_hooks.{NetActions, NetPlugins}
 import plugin.source_compiler.{Request, calx_version, compile}
 import nbt.tag.{Accounter, Tag, read_any}
-import plugin.wasm.{WasmConfig, WasmLimits, WasmPlugin, WasmRuntime}
+import plugin.wasm.{WasmCompiler, WasmConfig, WasmError, WasmLimits, WasmModule, WasmPlugin, WasmRuntime}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
@@ -76,6 +77,7 @@ import std.fs.{kind as file_kind, list, read_text}
 import std.panic.{Panic, isolate, pop_context}
 import std.path.{join}
 import std.plugin.{Stop, memory}
+import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import std.toml
 import world.chunk.{BlockStates, Chunk}
@@ -201,6 +203,34 @@ pub enum Problem {
     Quarantined
     /// `plugins/capabilities.toml` couldn't be read or parsed, in words.
     Policy(String)
+    /// A live reload's (CAL-1734): it isn't loaded and running.
+    NotRunning
+    /// A live reload's: no file in `plugins/` has its ID now.
+    Gone
+    /// A live reload's: these files in `plugins/` all have its ID.
+    Ambiguous(List<String>)
+    /// A live reload's: it generates terrain, which only a restart swaps.
+    ReloadWorldgen
+    /// A live reload's: it exports services other plugins call, which only a restart swaps.
+    ReloadServices
+    /// A live reload's: it added registry entries, channels, configuration tasks or a handshake
+    /// interception, which clients were set up with, or its new version asks to.
+    ReloadRegistries
+    /// A live reload's: the capabilities it's granted would change.
+    ReloadCapabilities
+    /// A live reload's: its bundle's data pack or resource pack changed.
+    ReloadPacks
+    /// A live reload's: its runtime, by name, doesn't reload live.
+    ReloadRuntime(String)
+    /// A live reload's: its native library was mapped anew this many times this run, the most.
+    ReloadLimit(u32)
+    /// A live reload's: a plugin, by ID, needs it at a requirement the new version, this, doesn't
+    /// meet.
+    ReloadDependent(String, String, String)
+    /// A live reload's: its configuration doesn't read, in words.
+    ReloadConfig(String)
+    /// A live reload's: a hot restart is under way.
+    ReloadBusy
 }
 
 /// What the loader has to say: what the server logs, and tells the operators.
@@ -233,6 +263,12 @@ pub enum Notice {
     Faulted(Fault)
     /// Deferred work ran after the server started listening: its name and microseconds.
     Deferred(String, u64)
+    /// A live reload put a plugin's new version in place (CAL-1734): its ID, the version before,
+    /// the version now, its runtime and the microseconds the swap took.
+    Reloaded(String, String, String, String, u64)
+    /// A live reload of a plugin, by ID, didn't happen, and the version running, if any, runs on:
+    /// that version, empty where none runs, and why.
+    NotReloaded(String, String, Problem)
 }
 
 /// Work put off until the server is listening.
@@ -1633,6 +1669,8 @@ pub struct PluginHost {
     clocks: Box<ClockTape>? = none
     // The last tick's time, as `tick_time` was given it.
     tick_ns: u64 = 0
+    // Live reloads (CAL-1734).
+    reloads: Reloads = Reloads()
 }
 
 impl PluginHost {
@@ -1866,15 +1904,8 @@ impl PluginHost {
                     c.foreign = true
                 }
             }
-            let bundle_source = c.artifact.kind == Kind.Bundle and c.artifact.native_entry.is_empty() and not c.foreign and c.artifact.source
-            if c.problem == none and (c.artifact.kind == Kind.Source or bundle_source) {
-                if not self.settings.compile_source {
-                    c.problem = some(Problem.CompileDisabled)
-                } else if not c.trusted and not self.settings.trusted_source.contains(c.manifest.id.copy()) {
-                    c.problem = some(Problem.UntrustedSource)
-                } else {
-                    needs_compiler = true
-                }
+            if builds(mut c, self.settings) {
+                needs_compiler = true
             }
         }
         let s = self.settings.copy()
@@ -2076,15 +2107,36 @@ impl PluginHost {
                 err(e) => fail e.message(self.settings.locale),
             })
         }
+        let limits = self.wasm_limits(budgets)
         let engine = self.wasm else fail id.copy()
         let bytes = try wasm_bytes(a)
-        // The fuel a millisecond is the configured limits', which tests lower to run a store down.
-        let rate = if let c = self.settings.wasm { c.limits.fuel_per_ms } else { WasmLimits {}.fuel_per_ms }
-        let limits = WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate }
         return match engine.load(id.copy(), bytes, granted, limits) {
             ok(instance) => instance,
             err(e) => fail e.message(self.settings.locale),
         }
+    }
+
+    // Opens plugin `id`'s new version for a live reload, from the module compiled while it was
+    // made ready where there's one, so only the linking is left for the tick.
+    fn open_reloaded(mut self, a: Artifact, id: String, precompiled: own WasmModule?, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
+        match precompiled {
+            some(compiled) => {
+                let limits = self.wasm_limits(budgets)
+                let engine = self.wasm else fail id.copy()
+                return match engine.load_compiled(id.copy(), compiled, granted, limits) {
+                    ok(instance) => instance,
+                    err(e) => fail e.message(self.settings.locale),
+                }
+            },
+            none => return try self.open_wasm(a, id, granted, budgets),
+        }
+    }
+
+    // A WASM plugin's limits from its budgets. The fuel a millisecond is the configured limits',
+    // which tests lower to run a store down.
+    fn wasm_limits(self, budgets: Budgets) -> WasmLimits {
+        let rate = if let c = self.settings.wasm { c.limits.fuel_per_ms } else { WasmLimits {}.fuel_per_ms }
+        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate }
     }
 
     /// The plugin with ID `id`, by its place, or none.
@@ -2865,6 +2917,7 @@ impl PluginHost {
         if self.settings.cache.is_empty() {
             return
         }
+        prune_copies(self.settings.cache.copy(), self.reloads.run.copy())
         var keep = Set<String>()
         for p in self.plugins {
             if not p.cache_entry.is_empty() {
@@ -3745,10 +3798,37 @@ impl Candidate {
     }
 }
 
+// Whether candidate `c` is source to build, which `s` lets it be, or its problem where it isn't.
+fn builds(c: mut Candidate, s: Settings) -> bool {
+    let bundle_source = c.artifact.kind == Kind.Bundle and c.artifact.native_entry.is_empty() and not c.foreign and c.artifact.source
+    if c.problem != none or (c.artifact.kind != Kind.Source and not bundle_source) {
+        return false
+    }
+    if not s.compile_source {
+        c.problem = some(Problem.CompileDisabled)
+        return false
+    }
+    if not c.trusted and not s.trusted_source.contains(c.manifest.id.copy()) {
+        c.problem = some(Problem.UntrustedSource)
+        return false
+    }
+    return true
+}
+
 // Step 4 for one candidate: its library extracted, built or opened, or its problem.
 fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
-    let a = c.artifact.copy()
+    let input = ready_input(mut c, s, calx_text) else return
     let id = c.manifest.id.copy()
+    match MappedLib.open(input, id, c.trusted, s.trusted_source.contains(id.copy())) {
+        ok(lib) => c.mapped = some(lib),
+        err(e) => c.problem = some(open_problem(e)),
+    }
+}
+
+// Step 4 for one candidate, short of mapping it: its native library extracted or built, or none
+// where a runtime loads it or it has a problem, which it's given.
+fn ready_input(c: mut Candidate, s: Settings, calx_text: String) -> NativeInput? {
+    let a = c.artifact.copy()
     var input = NativeInput.Prebuilt(a.path.copy())
     match a.kind {
         Kind.Native => {},
@@ -3756,7 +3836,7 @@ fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
             if not c.foreign {
                 c.problem = some(Problem.NoRuntime(String("wasm")))
             }
-            return
+            return none
         },
         Kind.Bundle => {
             if not a.native_entry.is_empty() {
@@ -3766,12 +3846,12 @@ fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
                         ExtractError.Changed => Problem.BundleChanged(a.path.copy()),
                         ExtractError.Failed(detail) => Problem.LoadFailed(detail),
                     })
-                    return
+                    return none
                 }
                 c.cache_entry = a.hash.copy()
                 input = NativeInput.Prebuilt(to)
             } else if c.foreign {
-                return
+                return none
             } else if a.source {
                 let src = join(join(s.cache.copy(), "src"), a.hash.copy())
                 if let err(e) = extract_tree(a.copy(), "src/", src.copy()) {
@@ -3779,28 +3859,25 @@ fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
                         ExtractError.Changed => Problem.BundleChanged(a.path.copy()),
                         ExtractError.Failed(detail) => Problem.CompileFailed(detail),
                     })
-                    return
+                    return none
                 }
                 match build(mut c, s, calx_text, src) {
                     some(p) => input = p,
-                    none => return,
+                    none => return none,
                 }
             } else {
                 c.problem = some(Problem.NoRuntime("{a.targets.join(", ")}"))
-                return
+                return none
             }
         },
         Kind.Source => {
             match build(mut c, s, calx_text, a.path.copy()) {
                 some(p) => input = p,
-                none => return,
+                none => return none,
             }
         },
     }
-    match MappedLib.open(input, id, c.trusted, s.trusted_source.contains(id.copy())) {
-        ok(lib) => c.mapped = some(lib),
-        err(e) => c.problem = some(open_problem(e)),
-    }
+    return some(input)
 }
 
 fn open_problem(e: own OpenError) -> Problem {
@@ -4011,6 +4088,633 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
         p.stats.value.record(slot, if out.wall > inner { out.wall - inner } else { 0 }, fault)
     }
     return out
+}
+
+// --- live reloads (CAL-1734) ---------------------------------------------------------------------
+
+/// What `ask_reload` made of a live reload asked for.
+pub enum ReloadAsked {
+    /// The plugins, by ID, whose new versions are being made ready, to swap at a barrier.
+    Readying(List<String>)
+    /// A reload is being made ready already.
+    Busy
+    /// No plugin with this ID is loaded and running.
+    Unknown(String)
+    /// No plugin is loaded and running, for all of them.
+    Nothing
+}
+
+// Live reloads: the new versions being made ready off the tick, and what this run mapped.
+struct Reloads {
+    ready: Receiver<List<Readied>>? = none
+    // This run's folder of library copies, named at the first reload.
+    run: String = String()
+    serial: u32 = 0
+    // How many times each native plugin's library was mapped anew.
+    mapped: Map<String, u32> = Map<String, u32>()
+    // Old versions' native libraries, which stay mapped as every native library does, kept with
+    // the host tables their code was bound to.
+    retired: List<NativeLib> = []
+}
+
+// A plugin's new version, made ready off the tick: what a start's check and prepare steps make of
+// it, short of mapping its library, or its problem.
+struct Readied {
+    id: String
+    manifest: Manifest? = none
+    artifact: Artifact? = none
+    trusted: bool = false
+    granted: u64 = 0
+    budgets: Budgets = Budgets {}
+    // The copy of its native library to map, or none for one a runtime loads.
+    input: NativeInput? = none
+    foreign: bool = false
+    // Its WASM module, compiled, or none where no runtime was open to compile it with.
+    precompiled: WasmModule? = none
+    cache_entry: String = String()
+    problem: Problem? = none
+    micros: u64 = 0
+}
+
+// Makes the new versions of the plugins `ids` ready on a thread of its own, so a build, an
+// extraction or a WASM compile doesn't hold up a tick.
+struct Readying {
+    settings: Settings
+    ids: List<String>
+    folder: String
+    serial: u32
+    compiler: WasmCompiler?
+    out: Sender<List<Readied>>
+}
+
+impl Task for Readying {
+    fn run(own self) {
+        thread_name("Plugin reload")
+        var out = self.out
+        let settings = self.settings
+        let ids = self.ids
+        let folder = self.folder
+        let serial = self.serial
+        let compiler = self.compiler
+        // A panic on this thread would end the server, so it ends only the reloads asked for.
+        let readied = match isolate(|| ready_versions(settings, ids, folder, serial, compiler)) {
+            ok(r) => r,
+            err(p) => {
+                var refused = List<Readied>()
+                for id in ids {
+                    refused.push(Readied { id: id.copy(), problem: some(Problem.LoadFailed(p.message.copy())) })
+                }
+                refused
+            },
+        }
+        out.send(readied)
+    }
+}
+
+// Finds each plugin's file in `s.dir` by its ID, checks it and decides its capabilities as a
+// start does, extracts or builds its native library and copies it for mapping, and compiles its
+// WASM module with `compiler`, where one's given.
+fn ready_versions(s: Settings, ids: List<String>, run: String, serial: u32, compiler: WasmCompiler?) -> List<Readied> {
+    var out = List<Readied>()
+    let (found, _) = discover(s.dir.copy())
+    let policy = match Policy.load(join(s.dir.copy(), CAPABILITIES_FILE), s.trusted.copy(), s.budgets) {
+        ok(p) => p,
+        err(e) => {
+            for id in ids {
+                out.push(Readied { id: id.copy(), problem: some(Problem.Policy(e.copy())) })
+            }
+            return out
+        },
+    }
+    var calx_text: String? = none
+    var n = serial
+    for id in ids {
+        n += 1
+        let asked = calx_text.copy()
+        // A panic ends only this plugin's reload. What it held then stays held: a module it
+        // compiled until the server stops, a library it copied until the next start.
+        match isolate(|| ready_one(s, id.copy(), found, policy, run, compiler, asked, n)) {
+            ok(made) => {
+                let (r, text) = made
+                calx_text = text
+                out.push(r)
+            },
+            err(p) => out.push(Readied { id: id.copy(), problem: some(Problem.LoadFailed(p.message.copy())) }),
+        }
+    }
+    return out
+}
+
+// Makes plugin `id`'s new version ready for `ready_versions`, numbering its native library's copy
+// `n`. Gives back the calx version text as well, asked for here when a build needs it and
+// `known` is none.
+fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run: String, compiler: WasmCompiler?, known: String?, n: u32) -> (Readied, String?) {
+    var calx_text = known.copy()
+    let began = unsafe { Instant.now() }
+    var r = Readied { id: id.copy() }
+    var paths = List<String>()
+    var chosen: Candidate? = none
+    for a in found {
+        let m = match a.manifest.copy() {
+            some(text) => match Manifest.parse(text) {
+                ok(m) => m,
+                err(_) => continue,
+            },
+            none => made_manifest(a.copy()),
+        }
+        if m.id != id {
+            continue
+        }
+        paths.push(a.path.copy())
+        if chosen == none {
+            let trusted = policy.is_trusted(id.copy())
+            chosen = some(Candidate { manifest: m, artifact: a.copy(), trusted: trusted, granted: 0 })
+        }
+    }
+    if paths.len() != 1 {
+        r.problem = some(if paths.is_empty() { Problem.Gone } else { Problem.Ambiguous(paths) })
+        return (r, calx_text)
+    }
+    var c = chosen!
+    if not c.trusted and (c.artifact.kind == Kind.Native or not c.artifact.native_entry.is_empty()) {
+        r.problem = some(Problem.UntrustedBinary)
+        return (r, calx_text)
+    }
+    c.foreign = s.wasm != none and (c.artifact.kind == Kind.Wasm or c.artifact.wasm)
+    if builds(mut c, s) and calx_text == none {
+        calx_text = some(calx_version(s.calx.copy()) ?? String())
+    }
+    var input: NativeInput? = none
+    if c.problem == none {
+        input = ready_input(mut c, s, calx_text.copy() ?? String())
+    }
+    if let built = input {
+        let from = match built {
+            NativeInput.Prebuilt(path) => path.copy(),
+            NativeInput.Local(b) => b.library_path(),
+        }
+        match copy_library(s.cache.copy(), run.copy(), id.copy(), n, from) {
+            ok(to) => {
+                r.input = some(match built {
+                    NativeInput.Prebuilt(_) => NativeInput.Prebuilt(to.copy()),
+                    NativeInput.Local(b) => NativeInput.Local(b.copied_to(to.copy())),
+                })
+                // A loose library without a manifest says its version itself.
+                if c.artifact.kind == Kind.Native and c.artifact.manifest == none {
+                    if let ok(some(d)) = peek(to, id.copy(), c.trusted) {
+                        if let ok(v) = Version.parse(d.version.copy()) {
+                            c.manifest.version = v
+                        }
+                    }
+                }
+            },
+            err(e) => c.problem = some(Problem.LoadFailed(e)),
+        }
+    } else if c.problem == none and c.foreign {
+        if let w = compiler {
+            match wasm_bytes(c.artifact) {
+                ok(bytes) => match w.compile(bytes) {
+                    ok(m) => r.precompiled = some(m),
+                    err(why) => c.problem = some(Problem.LoadFailed(WasmError.Invalid(id.copy(), why).message(s.locale))),
+                },
+                err(e) => c.problem = some(Problem.LoadFailed(e)),
+            }
+        }
+    }
+    let d = policy.decide(id.copy(), c.manifest.capabilities.copy())
+    r.granted = d.granted
+    r.trusted = c.trusted
+    r.budgets = policy.budgets(id.copy())
+    r.foreign = c.foreign
+    r.cache_entry = c.cache_entry.copy()
+    r.problem = c.problem.copy()
+    r.manifest = some(c.manifest.copy())
+    r.artifact = some(c.artifact.copy())
+    r.micros = unsafe { Instant.now() }.nanos_since(began) / 1000
+    return (r, calx_text)
+}
+
+impl PluginHost {
+    /// Starts making the new versions of plugins `ids` ready off the tick, each one loaded and
+    /// running where none (`/calcite plugin reload`, CAL-1734). `finish_reloads` puts them in
+    /// place at a barrier.
+    pub fn ask_reload(mut self, ids: List<String>?) -> ReloadAsked {
+        if self.reloads.ready != none {
+            return ReloadAsked.Busy
+        }
+        var chosen = List<String>()
+        match ids {
+            some(asked) => {
+                for id in asked {
+                    let i = self.find(id.copy()) else return ReloadAsked.Unknown(id.copy())
+                    if not self.plugins[i].enabled {
+                        return ReloadAsked.Unknown(id.copy())
+                    }
+                    if not chosen.contains(id.copy()) {
+                        chosen.push(id.copy())
+                    }
+                }
+            },
+            none => {
+                for id in self.load_order {
+                    if let i = self.find(id.copy()) {
+                        if self.plugins[i].enabled { chosen.push(id.copy()) }
+                    }
+                }
+            },
+        }
+        if chosen.is_empty() {
+            return ReloadAsked.Nothing
+        }
+        if self.reloads.run.is_empty() {
+            self.reloads.run = run_name()
+        }
+        let queue = Receiver<List<Readied>>()
+        let compiler = if let w = self.wasm { some(w.compiler()) } else { none }
+        let job = Readying { settings: self.settings.copy(), ids: chosen.copy(), folder: self.reloads.run.copy(), serial: self.reloads.serial, compiler: compiler, out: queue.sender() }
+        self.reloads.serial += u32.wrap(chosen.len())
+        _ = unsafe { Thread.spawn(job) }
+        self.reloads.ready = some(queue)
+        return ReloadAsked.Readying(chosen)
+    }
+
+    /// Whether a live reload is being made ready.
+    pub fn reloading(self) -> bool {
+        return self.reloads.ready != none
+    }
+
+    /// The name of this run's folder of native library copies, empty before its first reload.
+    pub fn reload_run(self) -> String {
+        return self.reloads.run.copy()
+    }
+
+    /// At the barrier: puts each new version made ready since in place, in the order asked.
+    /// Whether any took over.
+    pub fn finish_reloads(mut self) -> bool {
+        var queue = self.reloads.ready.take() else return false
+        let readied = queue.next() else {
+            self.reloads.ready = some(queue)
+            return false
+        }
+        return self.swap_all(readied)
+    }
+
+    /// At a barrier while the server stops or restarts: tells of each new version made ready
+    /// since that it wasn't put in place.
+    pub fn refuse_reloads(mut self) {
+        var queue = self.reloads.ready.take() else return
+        var readied = queue.next() else {
+            self.reloads.ready = some(queue)
+            return
+        }
+        while not readied.is_empty() {
+            let r = readied.remove(0)
+            var from = String()
+            if let i = self.find(r.id.copy()) {
+                from = "{self.plugins[i].manifest.version}"
+            }
+            _ = self.refused(r, from, Problem.ReloadBusy)
+        }
+    }
+
+    fn swap_all(mut self, versions: own List<Readied>) -> bool {
+        var readied = versions
+        var swapped = false
+        while not readied.is_empty() {
+            var r = readied.remove(0)
+            let precompiled = r.precompiled.take()
+            if self.swap_in(r, precompiled) {
+                swapped = true
+            }
+        }
+        return swapped
+    }
+
+    // Says why `r` wasn't put in place and removes the copy made for mapping it. The copy may be
+    // mapped already, by the version check of a loose library or by a `MappedLib.open` that
+    // failed part way: removing it leaves that mapping as it is on Linux, and fails on Windows,
+    // where the copy then goes at the next start.
+    fn refused(mut self, r: own Readied, from: String, why: Problem) -> bool {
+        if let input = r.input {
+            let copied = match input {
+                NativeInput.Prebuilt(path) => path.copy(),
+                NativeInput.Local(b) => b.library_path(),
+            }
+            forget_copy(self.settings.cache.copy(), self.reloads.run.copy(), copied)
+        }
+        return self.not_reloaded(r.id.copy(), from, why)
+    }
+
+    // Puts the new version `r` in place of plugin `r.id`'s, at its place in the load order, or
+    // leaves the version running as it was and says why. Nothing of the version running is
+    // touched until the new one is mapped and has a guard; from its `on_unload` on, what the host
+    // keeps of it is set aside, and set back if the new version's `on_load` fails.
+    fn swap_in(mut self, r: own Readied, precompiled: own WasmModule?) -> bool {
+        let began = unsafe { Instant.now() }
+        let id = r.id.copy()
+        let at = self.find(id.copy())
+        var from = String()
+        if let i = at {
+            if self.plugins[i].enabled { from = "{self.plugins[i].manifest.version}" }
+        }
+        let i = at else return self.refused(r, from, Problem.NotRunning)
+        if from.is_empty() {
+            return self.refused(r, from, Problem.NotRunning)
+        }
+        if let p = r.problem.copy() {
+            return self.refused(r, from, p)
+        }
+        if let p = self.reload_problem(i, r) {
+            return self.refused(r, from, p)
+        }
+        let m = r.manifest.copy()!
+        let a = r.artifact.copy()!
+        var features = if m.protocol.is_empty() { self.settings.features & ~(1u64 << FEATURE_RAW_PACKETS) } else { self.settings.features }
+        var backend = Backend.None
+        var runtime = String("native")
+        var native = false
+        if let input = r.input.copy() {
+            let mapped = match MappedLib.open(input, id.copy(), r.trusted, self.settings.trusted_source.contains(id.copy())) {
+                ok(lib) => lib,
+                err(e) => return self.refused(r, from, open_problem(e)),
+            }
+            if self.settings.live_terrain and mapped.supports_terrain() { features |= 1u64 << FEATURE_WORLDGEN }
+            match mapped.start(r.granted, features) {
+                ok(lib) => backend = Backend.Native(lib),
+                err(e) => return self.not_reloaded(id, from, open_problem(e)),
+            }
+            native = true
+        } else if r.foreign and self.settings.wasm != none {
+            runtime = String("wasm")
+            match self.open_reloaded(a, id, precompiled, r.granted, r.budgets) {
+                ok(instance) => backend = Backend.Wasm(instance, HostBox.new(id.copy(), r.granted, features)),
+                err(e) => return self.not_reloaded(id, from, Problem.LoadFailed(e)),
+            }
+        } else {
+            return self.not_reloaded(id, from, Problem.NoRuntime(String(a.kind.name())))
+        }
+        var guard = Guard.new(id.copy(), r.budgets, self.settings.fault_limit, self.settings.fault_window_seconds, native) else {
+            self.retire(backend)
+            return self.not_reloaded(id, from, Problem.HeapUnavailable)
+        }
+        guard.reports = self.settings.reports.copy()
+        if native {
+            let times = self.reloads.mapped.get(id.copy()) ?? 0u32
+            self.reloads.mapped.insert(id.copy(), times + 1)
+        }
+
+        // The old version's region writes land, it unloads, and what the host keeps of it is set
+        // aside.
+        if let s = mut self.services { s.value.commit_writes() }
+        self.unload_for_reload(i)
+        let aside = match mut self.services {
+            some(s) => s.value.set_aside(id.copy()),
+            none => none,
+        }
+        let held = aside else {
+            self.retire(backend)
+            guard.disable()
+            return self.not_reloaded(id, from, Problem.ReloadBusy)
+        }
+        let events = self.events.copy()
+        let custom = self.bindings.custom.copy()
+        let hooks = self.bindings.hooks.copy()
+        let subscription = self.bindings.next_subscription
+        let late = self.bindings.custom.value.late + self.bindings.hooks.value.late
+        self.unsubscribe(i)
+
+        // The new version loads at the old one's place.
+        var old = self.plugins.remove(i)
+        self.plugins.insert(i, Plugin {
+            manifest: m.copy(),
+            artifact: a.copy(),
+            runtime: runtime.copy(),
+            trusted: r.trusted,
+            granted: r.granted,
+            enabled: false,
+            ready_micros: r.micros,
+            load_micros: 0,
+            guard: guard,
+            // A plugin's time is counted across its versions, its unload's and the new version's
+            // load's included (CAL-1733).
+            stats: old.stats.copy(),
+            backend: backend,
+            cache_entry: r.cache_entry.copy(),
+        })
+        self.bindings.plugin = u32.wrap(i)
+        let token = self.begin_service_call(id.copy(), SCOPE_GLOBAL, true, [])
+        var out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
+        self.end_service_call(token, mut out)
+        var fresh = self.plugins.remove(i)
+        fresh.load_micros = out.micros
+        self.drain_logs(mut fresh)
+        var problem: Problem? = none
+        if let f = out.fault {
+            self.notices.push(Notice.Faulted(f.copy()))
+            problem = some(Problem.OnLoadFault(f.message.copy()))
+        } else if out.code() < 0 {
+            problem = some(Problem.OnLoad(out.code()))
+        }
+        let registration = out.effects.load.take()
+        if problem == none {
+            if let reg = registration {
+                if reg.custom.late + reg.hooks.late != late {
+                    problem = some(Problem.ReloadRegistries)
+                } else if not reg.worldgen.is_empty() {
+                    problem = some(Problem.ReloadWorldgen)
+                }
+            }
+        }
+        if problem == none {
+            if let s = self.services {
+                if s.value.exports(id.copy()) { problem = some(Problem.ReloadServices) }
+            }
+        }
+
+        if let why = problem {
+            // The old version runs on as it was, without another `on_load`, as a hot restart
+            // that fails resumes it.
+            fresh.guard.disable()
+            old.stats.value = fresh.stats.value.copy()
+            self.retire(fresh.backend)
+            self.plugins.insert(i, old)
+            self.events = events
+            self.rebuild_hooks()
+            self.bindings.custom = custom
+            self.bindings.hooks = hooks
+            self.bindings.next_subscription = subscription
+            if let s = mut self.services { s.value.put_back(id.copy(), held) }
+            self.notices.push(Notice.NotReloaded(id.copy(), from, why))
+            if self.plugins[i].guard.disabled {
+                let claims = self.generation_policy.claims.len()
+                self.disable_plugin(i)
+                self.resolve_after_disables(claims)
+            }
+            return false
+        }
+
+        // The new version took over.
+        fresh.enabled = true
+        let to = "{fresh.manifest.version}"
+        let was_mob = old.mob_ai
+        let was_provider = self.bindings.permissions == some(u32.wrap(i))
+        let claimed = old.permission_priority != none
+        if was_mob { self.mob_policy.remove(i) }
+        if let reg = registration {
+            fresh.permission_priority = reg.permission_priority
+            fresh.mob_ai = not reg.mob_ai.is_empty()
+            if fresh.mob_ai {
+                var place = 0usize
+                while place < self.mob_policy.claims.len() and self.mob_policy.claims[place].index < i {
+                    place += 1
+                }
+                self.mob_policy.claims.insert(place, Claimant { index: i, id: id.copy(), targets: reg.mob_ai.copy() })
+            }
+            for (event, mask) in reg.events {
+                self.subscribe_at(i, event, mask)
+            }
+            self.bindings.commit(reg)
+        }
+        self.posts.extend(out.effects.posts)
+        let is_mob = fresh.mob_ai
+        let claims_now = fresh.permission_priority != none
+        old.enabled = false
+        old.guard.disable()
+        self.retire(old.backend)
+        self.plugins.insert(i, fresh)
+        // The events the old version heard and the new one doesn't go as if no plugin heard them,
+        // and the ones it adds are heard.
+        self.rebuild_hooks()
+        if let s = mut self.services { s.value.let_go(id.copy(), held) }
+        if was_provider and not claims_now { self.drop_permissions() }
+        if claimed or claims_now { self.select_permissions() }
+        if was_mob or is_mob { self.resolve_mob_ai(true) }
+        let took = unsafe { Instant.now() }.nanos_since(began) / 1000
+        self.notices.push(Notice.Reloaded(id.copy(), from.copy(), to, runtime, took))
+        _ = self.call(i, String("on_reload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, from.to_bytes())
+        return true
+    }
+
+    // Why the new version `r` can't take plugin `i`'s place live, or none.
+    fn reload_problem(self, i: usize, r: Readied) -> Problem? {
+        if self.unload_prepared {
+            return some(Problem.ReloadBusy)
+        }
+        if let s = self.services {
+            if s.value.holds_io() { return some(Problem.ReloadBusy) }
+        }
+        let m = r.manifest.copy() else return some(Problem.Gone)
+        let a = r.artifact.copy() else return some(Problem.Gone)
+        let id = self.plugins[i].manifest.id.copy()
+        if self.settings.quarantined.contains(id.copy()) {
+            return some(Problem.Quarantined)
+        }
+        if let (major, minor) = m.api_problem() {
+            return some(Problem.Api(major, minor))
+        }
+        if not m.protocol.is_empty() and not m.protocol.contains(i64(PROTOCOL_VERSION)) {
+            return some(Problem.Protocol(m.protocol.copy()))
+        }
+        if let Backend.Foreign(_, _) = self.plugins[i].backend {
+            return some(Problem.ReloadRuntime(self.plugins[i].runtime.copy()))
+        }
+        if self.plugins[i].worldgen or self.plugins[i].pool != none {
+            return some(Problem.ReloadWorldgen)
+        }
+        if let s = self.services {
+            if s.value.exports(id.copy()) { return some(Problem.ReloadServices) }
+        }
+        if self.bindings.custom.value.owns(u32.wrap(i)) or self.bindings.hooks.value.owns(u32.wrap(i)) {
+            return some(Problem.ReloadRegistries)
+        }
+        if r.granted != self.plugins[i].granted or r.trusted != self.plugins[i].trusted {
+            return some(Problem.ReloadCapabilities)
+        }
+        if a.packs_hash != self.plugins[i].artifact.packs_hash {
+            return some(Problem.ReloadPacks)
+        }
+        if r.input != none and (self.reloads.mapped.get(id.copy()) ?? 0u32) >= MOST_NATIVE_RELOADS {
+            return some(Problem.ReloadLimit(MOST_NATIVE_RELOADS))
+        }
+        for d in m.depends {
+            if d.soft {
+                continue
+            }
+            let j = self.find(d.id.copy()) else return some(Problem.Missing(d.id.copy(), d.req.text.copy()))
+            if not self.plugins[j].enabled {
+                return some(Problem.Missing(d.id.copy(), d.req.text.copy()))
+            }
+            if not d.req.matches(self.plugins[j].manifest.version.copy()) {
+                return some(Problem.Version(d.id.copy(), d.req.text.copy(), "{self.plugins[j].manifest.version}"))
+            }
+        }
+        for q in self.plugins {
+            if not q.enabled or q.manifest.id == id {
+                continue
+            }
+            for d in q.manifest.depends {
+                if not d.soft and d.id == id and not d.req.matches(m.version.copy()) {
+                    return some(Problem.ReloadDependent(q.manifest.id.copy(), d.req.text.copy(), "{m.version}"))
+                }
+            }
+        }
+        if let s = self.services {
+            if let problem = s.value.config_problem(id) { return some(Problem.ReloadConfig(problem)) }
+        }
+        return none
+    }
+
+    // Runs plugin `i`'s `on_unload` as a live reload takes it out.
+    fn unload_for_reload(mut self, i: usize) {
+        self.bindings.plugin = u32.wrap(i)
+        let id = self.plugins[i].manifest.id.copy()
+        let token = self.begin_service_call(id, SCOPE_GLOBAL, false, [])
+        var bindings = self.bindings.copy()
+        if not self.dimensions.is_empty() { bindings.worlds = some(Shared(self.dimensions.copy())) }
+        var out = invoke(mut self.plugins[i], mut self.runtimes, bindings, String("on_unload"), SLOT_UNLOAD, Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
+        self.end_service_call(token, mut out)
+        self.posts.extend(out.effects.posts)
+        if let f = out.fault {
+            if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
+        }
+        var p = self.plugins.remove(i)
+        self.drain_logs(mut p)
+        self.plugins.insert(i, p)
+    }
+
+    // Takes plugin `i` off every event it listens to. The hook set is left to `rebuild_hooks`.
+    fn unsubscribe(mut self, i: usize) {
+        for listeners in mut self.events {
+            listeners.retain(|e| e.0 != i)
+        }
+    }
+
+    // Subscribes plugin `i` to `event` at `mask`, in its place by load order among the others.
+    // The hook set is left to `rebuild_hooks`.
+    fn subscribe_at(mut self, i: usize, event: u32, mask: u32) {
+        let at = usize(event)
+        while self.events.len() <= at { self.events.push([]) }
+        var place = 0usize
+        for (j, _) in self.events[at] {
+            if j < i { place += 1 }
+        }
+        self.events[at].insert(place, (i, mask))
+    }
+
+    // Lets go of a backend that won't run again. A native library stays mapped.
+    fn retire(mut self, backend: own Backend) {
+        match backend {
+            Backend.Native(lib) => self.reloads.retired.push(lib),
+            Backend.Foreign(r, handle) => self.runtimes[r].unload(handle),
+            _ => {},
+        }
+    }
+
+    // Says a live reload of `id` didn't happen, `from` running on, and why: false.
+    fn not_reloaded(mut self, id: String, from: String, why: Problem) -> bool {
+        self.notices.push(Notice.NotReloaded(id.copy(), from.copy(), why.copy()))
+        return false
+    }
 }
 
 /// The network borrows the same loader that runs global callbacks and owns the guards.
