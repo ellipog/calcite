@@ -2,6 +2,10 @@
 /// Java's `int` arithmetic worked out by hand from the same values.
 module test.random_ticks
 
+import random.legacy.{LegacyRandom}
+import random.taped.{TapedRandom}
+import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
+import world.chunk.{AIR_STATE, BlockStates, Chunk}
 import world.random_ticks.{BlockRandom}
 
 fn check(got: String, want: String) {
@@ -29,7 +33,170 @@ fn block_random() {
     check(places(7, 0, 0, 0, 255, 3), "13,27,12 14,110,3 4,104,7 295853200")
 }
 
+fn find_state(table: BlockStates, bit: u32) -> u32 {
+    for s in 1u32..table.len() {
+        if (table.flags(s) & bit) != 0u32 {
+            return s
+        }
+    }
+    panic("no state with flag bit {bit}")
+}
+
+// Verifies `Chunk.scan_random_ticks` matches the reference `BlockRandom.next_pos` +
+// `Chunk.ticking_mask` + `Chunk.section_block` loop bit-for-bit across constant and
+// multi-palette sections, block and fluid random ticks, and multiple seeds/speeds.
+fn scan_random_ticks_parity() {
+    let table = BlockStates.new([1, 2], [1, 2], 1u32)
+    let stone = 1u32
+    let grass = find_state(table, RANDOMLY_TICKING)
+    let lava = find_state(table, FLUID_RANDOMLY_TICKING)
+    var chunk = Chunk.new(table, 0, 6, 0u32)
+    // Section 0 (y=0..15): sparse grass + stone (multi-palette).
+    _ = chunk.set_block(table, 3, 2, 5, stone)
+    _ = chunk.set_block(table, 7, 11, 12, grass)
+    _ = chunk.set_block(table, 15, 0, 1, lava)
+    // Section 1 (y=16..31): non-ticking stone only (mask bit 1 must be 0).
+    _ = chunk.set_block(table, 1, 18, 1, stone)
+    // Section 2 (y=32..47): dense grass + lava across many positions.
+    for x in 0..16 {
+        for z in 0..16 {
+            let st: u32 = if (x + z) % 3 == 0 { grass } else if (x * 5 + z) % 7 == 0 { lava } else { stone }
+            _ = chunk.set_block(table, x, 32 + ((x + z) & 15), z, st)
+        }
+    }
+    // Section 4 (y=64..79): uniform ticking section (all grass, bits == 0 fast path after fill).
+    for y in 64..80 {
+        for z in 0..16 {
+            for x in 0..16 {
+                _ = chunk.set_block(table, x, y, z, grass)
+            }
+        }
+    }
+
+    let seeds: List<i32> = [0, -123456789, 2147483647, 42, 999991]
+    let speeds: List<i32> = [1, 3, 7]
+    for seed in seeds {
+        for speed in speeds {
+            // Reference loop matching `ServerLevel.tickChunk`.
+            var ref_rng = BlockRandom { value: seed }
+            var ref_hits = String()
+            let mask = chunk.ticking_mask()
+            for sec in 0usize..chunk.section_count() {
+                if (mask & (1u64 << u64(sec))) == 0u64 {
+                    continue
+                }
+                for roll in 0..speed {
+                    let (lx, ly, lz) = ref_rng.next_pos(0, 0, 0, 15)
+                    let st = chunk.section_block(sec, lx, ly, lz)
+                    if st != AIR_STATE {
+                        let fl = table.flags(st)
+                        if (fl & (RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING)) != 0u32 {
+                            ref_hits.push_str("{sec}:{roll}:{lx},{ly},{lz}:{st}:{fl} ")
+                        }
+                    }
+                }
+            }
+            ref_hits.push_str("end={ref_rng.value}")
+
+            // Fast `Chunk.scan_random_ticks` loop with resume cursor.
+            var got_rv = seed
+            var got_hits = String()
+            var cur_sec: usize = 0
+            var cur_roll = 0
+            while cur_sec < chunk.section_count() {
+                let (next_rv, hit_sec, hit_roll, lx, ly, lz, st, fl) = chunk.scan_random_ticks(table, cur_sec, cur_roll, speed, got_rv)
+                got_rv = next_rv
+                if hit_roll < 0 {
+                    break
+                }
+                got_hits.push_str("{hit_sec}:{hit_roll}:{lx},{ly},{lz}:{st}:{fl} ")
+                if hit_roll + 1 < speed {
+                    cur_sec = hit_sec
+                    cur_roll = hit_roll + 1
+                } else {
+                    cur_sec = hit_sec + 1
+                    cur_roll = 0
+                }
+            }
+            got_hits.push_str("end={got_rv}")
+            check(got_hits, ref_hits)
+        }
+    }
+}
+
+// Verifies mid-pass section mutations preserve exact vanilla semantics:
+// 1. If roll 0 clears the last ticking block in section `s`, remaining rolls `1..speed` in `s`
+//    still advance `BlockRandom`.
+// 2. If a tick grows a ticking block into a higher section `s + 1` (CAL-1394), `s + 1` ticks in
+//    the same pass.
+fn scan_random_ticks_dynamic_mask() {
+    let table = BlockStates.new([1, 2], [1, 2], 1u32)
+    let stone = 1u32
+    let grass = find_state(table, RANDOMLY_TICKING)
+    var chunk = Chunk.new(table, 0, 4, 0u32)
+    // Seed 0 roll 0 hits (7, 11, 12) in section 0.
+    _ = chunk.set_block(table, 7, 11, 12, grass)
+    let speed = 3
+    let (rv1, hit_sec, hit_roll, lx, ly, lz, st, _) = chunk.scan_random_ticks(table, 0usize, 0, speed, 0)
+    if hit_sec != 0usize or hit_roll != 0 or lx != 7 or ly != 11 or lz != 12 or st != grass {
+        panic("expected first hit at (0, 0, 7, 11, 12)")
+    }
+    // Clear the only ticking block in section 0 AND grow a ticking block into section 1 at roll 0 of sec 1.
+    _ = chunk.set_block(table, 7, 11, 12, stone)
+    if (chunk.ticking_mask() & 1u64) != 0u64 {
+        panic("section 0 should no longer be randomly ticking")
+    }
+    // Predict roll 0 of section 1 after finishing rolls 1..3 of section 0:
+    var expected_rng = BlockRandom { value: 0 }
+    _ = expected_rng.next_pos(0, 0, 0, 15)
+    _ = expected_rng.next_pos(0, 0, 0, 15)
+    _ = expected_rng.next_pos(0, 0, 0, 15)
+    let (s1x, s1y, s1z) = expected_rng.next_pos(0, 0, 0, 15)
+    let rv_after_s1_r0 = expected_rng.value
+    _ = expected_rng.next_pos(0, 0, 0, 15)
+    _ = expected_rng.next_pos(0, 0, 0, 15)
+    let rv_final = expected_rng.value
+
+    _ = chunk.set_block(table, s1x, 16 + s1y, s1z, grass)
+    // Resume at (0, 1): must still finish rolls 1 and 2 of section 0, then hit section 1 roll 0!
+    let (rv2, hs2, hr2, lx2, ly2, lz2, st2, _) = chunk.scan_random_ticks(table, 0usize, 1, speed, rv1)
+    if hs2 != 1usize or hr2 != 0 or lx2 != s1x or ly2 != s1y or lz2 != s1z or st2 != grass or rv2 != rv_after_s1_r0 {
+        panic("expected CAL-1394 hit in newly ticking section 1 after finishing section 0 rolls: got sec={hs2} roll={hr2} rv={rv2} want_rv={rv_after_s1_r0}")
+    }
+    let (rv3, _, hr3, _, _, _, _, _) = chunk.scan_random_ticks(table, 1usize, 1, speed, rv2)
+    if hr3 != -1 or rv3 != rv_final {
+        panic("expected remaining section 1 rolls to finish cleanly: got hr={hr3} rv={rv3} want_rv={rv_final}")
+    }
+}
+
+// Verifies `TapedRandom.next_int_below_48` matches `LegacyRandom.next_int_below(48)` on every
+// draw and preserves identical seed state (both untaped and taped), including rejection-sampling
+// edge seeds.
+fn next_int_below_48_parity() {
+    let seeds: List<i64> = [0, 1, 20261103, -987654321, 0x7FFFFFFF0000]
+    for s in seeds {
+        var legacy = LegacyRandom.new(s)
+        var untaped = TapedRandom.new(s)
+        var taped = TapedRandom.new(s)
+        taped.tape(String("test"))
+        for i in 0..5000 {
+            let a = legacy.next_int_below(48)
+            let b = untaped.next_int_below_48()
+            let c = taped.next_int_below_48()
+            if a != b or a != c {
+                panic("seed {s} draw {i}: legacy={a} untaped={b} taped={c}")
+            }
+        }
+        if untaped.raw_seed_if_untaped() != some(legacy.raw_seed()) {
+            panic("seed {s}: final raw_seed mismatch")
+        }
+    }
+}
+
 pub fn main() {
     block_random()
+    scan_random_ticks_parity()
+    scan_random_ticks_dynamic_mask()
+    next_int_below_48_parity()
     println("ok")
 }
