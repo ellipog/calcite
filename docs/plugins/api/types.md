@@ -243,6 +243,7 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 | `async` | 6 | An async operation completed. The target is the callback number; read the result with `async_result`. |
 | `packet` | 7 | An intercepted packet. The target is the subscription handle; read it with `packet_read`. |
 | `config_task` | 8 | A configuration task step. The target is the task handle. At start, input is the client's NUL-separated channel list (possibly empty). On reply it is the channel as a protocol string followed by the payload. |
+| `reload` | 9 | The plugin was reloaded live, after its new version's `calcite_v1_on_load` succeeded and it took over. The target is 0 and the input the version it replaced, as UTF-8. |
 
 ### MoveCause
 

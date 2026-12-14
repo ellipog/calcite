@@ -26,7 +26,7 @@ import plugin.config.{PluginConfig}
 import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, valid_node}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
-import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, Store}
+import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
 import plugin.text.{checked_wire, component_bytes, markup as parse_markup, plain, read_component}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
@@ -200,6 +200,19 @@ pub struct Call {
     commands: List<String> = []
 }
 
+/// What `ServiceHost.set_aside` kept of a plugin as a live reload swaps its versions.
+pub struct Aside {
+    commands: CommandRegistry
+    permissions: Permissions
+    scheduler: Scheduler
+    post: Post
+    randoms: Randoms
+    store: SetAside
+    io: Set<u64>
+    config: PluginConfig? = none
+    targets: List<u8> = []
+}
+
 /// The services, behind `HostV1`.
 pub struct ServiceHost {
     pub store: Store
@@ -340,6 +353,82 @@ impl ServiceHost {
         }
         self.io.drop_plugin(id)
         self.randoms.forget(id)
+    }
+
+    /// Whether plugin `id` exports services other plugins may call.
+    pub fn exports(self, id: String) -> bool {
+        let p = self.plugins.find(id) else return false
+        return not p.services.is_empty()
+    }
+
+    /// Whether async I/O is held, as on a hot restart's probation, when no reload may run.
+    pub fn holds_io(self) -> bool {
+        return self.io.is_holding()
+    }
+
+    /// Why plugin `id`'s configuration, as its file is now, doesn't read, or none.
+    pub fn config_problem(self, id: String) -> String? {
+        if self.files.replay { return none }
+        let p = self.plugins.find(id) else return some("there's no plugin {id}")
+        var config = p.config.copy()
+        return config.reread()
+    }
+
+    /// Sets plugin `id`'s registrations aside as a live reload swaps its versions, the old one's
+    /// `on_unload` done (CAL-1734): its commands, permission nodes and tasks go, its configuration
+    /// is read again, and what the new version starts of async I/O is held. Its data, sessions,
+    /// mail and random streams stay. None where I/O is held already, as on a hot restart's
+    /// probation. `put_back` sets it all back where the new version fails to load; `let_go`
+    /// keeps the new version's where it took over.
+    pub fn set_aside(mut self, id: String) -> Aside? {
+        if not self.io.hold_reload() { return none }
+        self.invalidate_calls(id)
+        var aside = Aside {
+            commands: self.commands.copy(),
+            permissions: self.permissions.copy(),
+            scheduler: self.scheduler.copy(),
+            post: self.post.copy(),
+            randoms: self.randoms.copy(),
+            store: self.store.set_aside(id),
+            io: self.io.handles_of(id),
+        }
+        if let p = mut self.plugins.find(id) {
+            aside.config = some(p.config.copy())
+            aside.targets = p.targets.copy()
+            _ = p.config.reread()
+            p.targets = []
+        }
+        self.commands.unregister(id)
+        self.permissions.unregister(id)
+        self.scheduler.drop_plugin(id)
+        return some(aside)
+    }
+
+    /// Sets plugin `id` back as `set_aside` found it, the new version's registrations, tasks,
+    /// mail, data, random draws and held I/O dropped.
+    pub fn put_back(mut self, id: String, aside: own Aside) {
+        self.invalidate_calls(id)
+        self.io.end_reload(id, aside.io, false)
+        self.commands.restore(aside.commands)
+        self.permissions.restore(aside.permissions)
+        self.scheduler = aside.scheduler
+        self.post = aside.post
+        self.randoms = aside.randoms
+        self.store.put_back(id, aside.store)
+        if let p = mut self.plugins.find(id) {
+            if let c = aside.config { p.config = c.copy() }
+            p.targets = aside.targets
+            p.services.clear()
+        }
+    }
+
+    /// Keeps the new version of plugin `id` that took over: what it started of async I/O goes
+    /// out, and the old version's operations are cancelled.
+    pub fn let_go(mut self, id: String, aside: own Aside) {
+        self.io.end_reload(id, aside.io, true)
+        for queue in mut self.queues.values() {
+            queue.drop_plugin(id)
+        }
     }
 
     /// Loads what every plugin keeps for `owner`, as a player joins or a chunk loads: why a file
