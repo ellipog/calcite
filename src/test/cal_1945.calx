@@ -1,0 +1,164 @@
+/// Checks that the rescue journal's prune after a full save leaves, wherever a crash comes, what
+/// the next start recovers no older than the world for any entity chunk (CAL-1945). The saver's
+/// journal snapshotted E1 at tick 50 and the Overworld's entity thread wrote it at 60 as it
+/// unloaded, which the world holds; E2, still loaded, the saver snapshotted again at 90 and the
+/// full save at 100 wrote. After that full save each journal lets go of the records of tick 80
+/// and before, the full save before's, on a thread of its own. A crash before either, after
+/// either alone, or after both must leave E1 as the entity thread wrote it and E2 as the full
+/// save did. Every state is checked and each failure listed.
+module test.cal_1945
+
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.log.{Entry}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import storage.region.{Compression}
+import storage.regions.{encode_tag}
+import storage.rescue.{Journal, JournalSetup, Recovery, recover, spatial_key}
+import storage.store.{RecordKind, RecordStore, StoreId}
+import storage.world.{gzipped}
+import world.pos.{ChunkPos}
+
+// The entity thread's log's prefix, the Overworld's.
+const LOG_PREFIX: str = "entities-minecraft_overworld"
+
+// What the full save before wrote, which each journal lets go of after the next.
+const AT: u64 = 80
+
+const E1: ChunkPos = ChunkPos { x: 1, z: 1 }
+const E2: ChunkPos = ChunkPos { x: 2, z: 2 }
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries {
+        m.insert(String(k), v.copy())
+    }
+    return Tag.Compound(m)
+}
+
+fn level(time: i64) -> List<u8> {
+    return gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(time))]))]))
+}
+
+// An entity chunk at `pos` with one entity named `name`.
+fn entities(pos: ChunkPos, name: str) -> List<u8> {
+    let at: List<i32> = [pos.x, pos.z]
+    return encode_tag(compound([("Position", Tag.IntArray(at)), ("DataVersion", Tag.Int(DATA_VERSION)), ("Entities", Tag.List([compound([("CustomName", Tag.Str(String(name)))])]))]), Compression.Deflate)
+}
+
+fn key(pos: ChunkPos) -> String {
+    return spatial_key(String("entities"), pos)
+}
+
+fn entity_store(case: String) -> RecordStore {
+    return RecordStore.anvil(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, RecordKind.Entities, "{case}/world/entities", true)
+}
+
+// The entity thread's write of `records` at `tick`: its log first, then the world's region file.
+fn thread_writes(case: String, log: mut Journal, tick: u64, records: List<(ChunkPos, str)>, lines: mut List<Entry>) {
+    var logged = List<(String, u64, List<u8>)>()
+    var written = List<(ChunkPos, List<u8>?)>()
+    for (pos, name) in records {
+        logged.push((key(pos), tick, entities(pos, name)))
+        written.push((pos, some(entities(pos, name))))
+    }
+    log.add(tick, logged, mut lines)
+    var store = entity_store(case)
+    assert(store.write(written, 1, mut lines).all_written(), "cal_1945: the entity thread's write")
+    assert(store.close() == none, "cal_1945: the entity store let go")
+}
+
+// The name of the entity in the world's entity chunk at `pos`, "none" where there's none.
+fn name_in(case: String, pos: ChunkPos) -> String {
+    var store = entity_store(case.copy())
+    var lines = List<Entry>()
+    let found = match store.read(pos, mut lines) {
+        ok(t) => t,
+        err(_) => panic("cal_1945: {case}: {pos.x},{pos.z} doesn't read"),
+    }
+    _ = store.close()
+    let t = found else return String("none")
+    let Tag.Compound(m) = t else return String("?")
+    let Tag.List(all) = m["Entities"] else return String("?")
+    let Tag.Compound(e) = all[0] else return String("?")
+    let Tag.Str(name) = e["CustomName"] else return String("?")
+    return name.copy()
+}
+
+// The world in `case` and its two journals up to the full save at tick 100, then the saver's
+// journal pruned with `saver_pruned`, the entity log with `log_pruned`, and the process ended,
+// as a crash then would: each journal's file left as it is.
+fn crash_after(case: String, saver_pruned: bool, log_pruned: bool) {
+    make_dir_all("{case}/world")!
+    write("{case}/world/level.dat", level(0))!
+    var lines = List<Entry>()
+    var saver = Journal.open(JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("0011"), started_ms: 5, prefix: String("journal") }, "{case}/world", mut lines)
+    var log = Journal.open(JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("0022"), started_ms: 5, prefix: String(LOG_PREFIX) }, String(), mut lines)
+    // The saver's snapshots of both while a player was by them.
+    saver.add(50, [(key(E1), 50u64, entities(E1, "saver-50")), (key(E2), 50u64, entities(E2, "saver-50"))], mut lines)
+    // E1 unloads as the player leaves, and E2 is saved, both written at 60.
+    thread_writes(case.copy(), mut log, 60, [(E1, "log-60"), (E2, "log-60")], mut lines)
+    // E2, still loaded, snapshotted again; E1 isn't, as it's unloaded.
+    saver.add(90, [(key(E2), 90u64, entities(E2, "saver-90"))], mut lines)
+    // The full save at 100: E2 written again, level.dat saved, and the saver's journal started
+    // again from it, keeping the chunks' records.
+    thread_writes(case.copy(), mut log, 100, [(E2, "log-100")], mut lines)
+    write("{case}/world/level.dat", level(100))!
+    saver.base(mut lines)
+    // Each journal let go of the full save before's records, on its own thread.
+    if saver_pruned {
+        saver.prune(AT, mut lines)
+    }
+    if log_pruned {
+        log.prune(AT, mut lines)
+    }
+    assert(lines.is_empty(), "cal_1945: {case}: the journals written: {lines}")
+    saver.close()
+    log.close()
+}
+
+// The next start after a crash with each journal pruned or not, and what it gets wrong, if
+// anything.
+fn state(dir: String, saver_pruned: bool, log_pruned: bool) -> String? {
+    let what = "the saver's journal {if saver_pruned { "pruned" } else { "not pruned" }}, the entity log {if log_pruned { "pruned" } else { "not pruned" }}"
+    let case = "{dir}/{if saver_pruned { "s" } else { "-" }}{if log_pruned { "l" } else { "-" }}"
+    crash_after(case.copy(), saver_pruned, log_pruned)
+    var lines = List<Entry>()
+    let r = recover("{case}/rescue", "{case}/world", String("world"), String("2026-12-14_16-00-00"), none, mut lines)
+    var problem: String? = none
+    match r {
+        Recovery.Done(_) | Recovery.Matched | Recovery.Nothing => {
+            let e1 = name_in(case.copy(), E1)
+            let e2 = name_in(case.copy(), E2)
+            if e1 != "log-60" {
+                problem = some("{what}, then a crash: E1 holds {e1}, not log-60, as the world held it")
+            } else if e2 != "log-100" {
+                problem = some("{what}, then a crash: E2 holds {e2}, not log-100, as the full save wrote it")
+            }
+        },
+        Recovery.Refused(why) => problem = some("{what}, then a crash: refused: {why}"),
+        Recovery.Retry(why) => problem = some("{what}, then a crash: retry: {why}"),
+    }
+    remove_dir_all(case)!
+    return problem
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    var failures = List<String>()
+    for saver_pruned in [false, true] {
+        for log_pruned in [false, true] {
+            if let p = state(dir.copy(), saver_pruned, log_pruned) {
+                failures.push(p)
+            }
+        }
+    }
+    remove_dir_all(dir)!
+    for f in failures {
+        eprintln("cal_1945: {f}")
+    }
+    if not failures.is_empty() {
+        panic("cal_1945: {failures.len()} of 4 states fail: {failures.join("; ")}")
+    }
+    println("ok")
+}
