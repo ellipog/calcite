@@ -9,7 +9,35 @@ description: プラグインの読み込み時にブロック、アイテム、�
 
 ## 例 {#example}
 
-レッドストーンランプと同じように動作し、点灯時にレベル 12 の明るさで光るランプのブロックと、それを設置するアイテムです。
+レッドストーンランプと同じように動作し、`lit` プロパティを持つランプのブロックと、それを設置するアイテムです。
+
+```calx
+import calcite.attrs.{block, item, plugin}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    lamp: Lamp
+    lamp_item: LampItem
+}
+
+@block("lamps:lamp", template: "minecraft:redstone_lamp")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+@item("lamps:lamp")
+pub struct LampItem {
+    pub block: String = "lamps:lamp"
+}
+```
+
+| アトリビュート | 登録するもの |
+| --- | --- |
+| `@block(id, template:)` | `template`（既定は `minecraft:stone`）と同じように動作するブロック。各フィールドがそのプロパティになります：`bool` の値は `false` と `true`、整数の値は `@range(min, max)` から、`String` の値は `@values("a", "b")` から取ります。フィールドの既定値がデフォルトのステートになります。 |
+| `@item(id)` | フィールドとその既定値を定義のキーとするアイテム。`max_stack` や `block` など。 |
+| `@entity(id)` | フィールドとその既定値を定義のキーとするエンティティの種類。`width`、`height`、`category` など。 |
+
+ブロックの `hardness` や一部のステートでの明るさなど、フィールドでは指定できないキーは、専用のパーツで `registry_register` と `block_states_register` を使って登録します。同じランプを、点灯時にレベル 12 の明るさで光るようにしたものです：
 
 ```calx
 import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT}

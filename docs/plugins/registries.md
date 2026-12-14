@@ -9,7 +9,35 @@ A plugin adds entries to the game's registries while it loads, before the world 
 
 ## Example
 
-A lamp block that behaves as a redstone lamp and glows at level 12 when lit, and the item that places it.
+A lamp block that behaves as a redstone lamp, with a `lit` property, and the item that places it.
+
+```calx
+import calcite.attrs.{block, item, plugin}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    lamp: Lamp
+    lamp_item: LampItem
+}
+
+@block("lamps:lamp", template: "minecraft:redstone_lamp")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+@item("lamps:lamp")
+pub struct LampItem {
+    pub block: String = "lamps:lamp"
+}
+```
+
+| Attribute | Registers |
+| --- | --- |
+| `@block(id, template:)` | A block that behaves as `template` (default `minecraft:stone`). Each field is one of its properties: a `bool` has the values `false` and `true`, an integer takes its values from `@range(min, max)` and a `String` from `@values("a", "b")`. The fields' defaults are its default state. |
+| `@item(id)` | An item whose definition keys are its fields at their defaults, such as `max_stack` and `block`. |
+| `@entity(id)` | An entity type whose definition keys are its fields at their defaults, such as `width`, `height` and `category`. |
+
+Keys a field can't give, such as a block's `hardness` or its light in some states, go through `registry_register` and `block_states_register` in a part of their own. The same lamp, glowing at level 12 when lit:
 
 ```calx
 import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT}

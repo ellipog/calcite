@@ -9,7 +9,35 @@ Um plugin adiciona entradas aos registros do jogo enquanto carrega, antes de o m
 
 ## Exemplo {#example}
 
-Um bloco de lâmpada que se comporta como uma lâmpada de redstone e brilha no nível 12 quando acesa, e o item que o coloca.
+Um bloco de lâmpada que se comporta como uma lâmpada de redstone, com uma propriedade `lit`, e o item que o coloca.
+
+```calx
+import calcite.attrs.{block, item, plugin}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    lamp: Lamp
+    lamp_item: LampItem
+}
+
+@block("lamps:lamp", template: "minecraft:redstone_lamp")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+@item("lamps:lamp")
+pub struct LampItem {
+    pub block: String = "lamps:lamp"
+}
+```
+
+| Atributo | Registra |
+| --- | --- |
+| `@block(id, template:)` | Um bloco que se comporta como `template` (padrão `minecraft:stone`). Cada campo é uma das suas propriedades: um `bool` tem os valores `false` e `true`, um inteiro pega seus valores de `@range(min, max)` e uma `String` de `@values("a", "b")`. Os valores padrão dos campos formam o seu estado padrão. |
+| `@item(id)` | Um item cujas chaves de definição são os seus campos com os valores padrão, como `max_stack` e `block`. |
+| `@entity(id)` | Um tipo de entidade cujas chaves de definição são os seus campos com os valores padrão, como `width`, `height` e `category`. |
+
+As chaves que um campo não consegue dar, como a `hardness` de um bloco ou a luz dele em alguns estados, são registradas com `registry_register` e `block_states_register` numa parte própria. A mesma lâmpada, brilhando no nível 12 quando acesa:
 
 ```calx
 import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT}

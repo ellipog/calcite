@@ -11,8 +11,9 @@
 //   `@permission` go on structs; `@command`, `@on`, `@override`, `@every`, `@task`, `@io`,
 //   `@export_service` and `@migrate` on functions. Each attributed declaration is a part, and a
 //   function's part is a struct named after it in UpperCamelCase, `sethome` making `Sethome`.
-// - On fields: `@was("old")` reads a stored field under an older name, and `@derived` keeps a
-//   config field out of its TOML, set by the config's own `derive(mut self)`.
+// - On fields: `@was("old")` reads a stored field under an older name, `@derived` keeps a
+//   config field out of its TOML, set by the config's own `derive(mut self)`, and `@range(min, max)`
+//   and `@values("a", "b")` give a `@block` property's values.
 //
 // Attributes can't keep state between declarations, so every part is listed in the `@plugin`
 // struct. The host retains the load result for later calls to match their targets.
@@ -1474,11 +1475,27 @@ pub fn event(decl: StructDecl, name: String) -> Generated ! String {
 
 // --- @item, @entity, @block ----------------------------------------------------------------------
 
-fn content(decl: StructDecl, what: str, registry: str, id: String, base: String) -> Generated ! String {
+fn check_content(decl: StructDecl, what: str, id: String) ! String {
     try check_fields(decl, what, false)
     if not id.contains(":") {
         fail "`{what}` needs a namespaced ID, such as `myplugin:thing`"
     }
+}
+
+fn content_id(n: String, id: String) -> String {
+    return #"
+        impl #{n} {
+            /// The content's namespaced ID.
+            pub fn id() -> str {
+                return #{quote(id)}
+            }
+        }
+        "#
+}
+
+// An item or entity type whose definition is the struct's fields at their defaults.
+fn content(decl: StructDecl, what: str, registry: str, id: String) -> Generated ! String {
+    try check_content(decl, what, id)
     var g = Gen.new(decl.name)
     let body = try nbt_impl(mut g, decl)
     for k in ["Nbt", "Part", "to_bytes"] {
@@ -1488,24 +1505,14 @@ fn content(decl: StructDecl, what: str, registry: str, id: String, base: String)
         g.use_sdk(String(s))
     }
     let n = decl.name.copy()
-    let base_line = if base.is_empty() { String() } else { "        d.insert(String(\"base\"), Tag.String(String({quote(base)})))\n" }
     var out = Generated.new()
     out.add(g.imports())
     out.add(body)
+    out.add(content_id(n.copy(), id.copy()))
     out.add(#"
-        impl #{n} {
-            /// The content's namespaced ID.
-            pub fn id() -> str {
-                return #{quote(id)}
-            }
-        }
-
         impl Part for #{n} {
             fn part_load(ctx: GlobalCtx) ! AbiError {
-                var d = LinkedMap<String, Tag>()
-        #{base_line}
-                d.insert(String("properties"), #{n}().to_nbt())
-                _ = try ctx.registry_register(#{registry}, String(#{quote(id)}), to_bytes(Tag.Compound(d)))
+                _ = try ctx.registry_register(#{registry}, String(#{quote(id)}), to_bytes(#{n}().to_nbt()))
             }
         }
         "#)
@@ -1513,25 +1520,182 @@ fn content(decl: StructDecl, what: str, registry: str, id: String, base: String)
     return out
 }
 
-/// A custom item, `id`, shown to vanilla clients as `base` with the struct's fields, at their
-/// defaults, as its properties.
-@attribute("was")
-pub fn item(decl: StructDecl, id: String, base: String = "minecraft:paper") -> Generated ! String {
-    return try content(decl, "@item", "REGISTRY_ITEM", id, base)
+// The integer types a block property can be.
+fn is_integer(t: TypeRef) -> bool {
+    if t.kind != TypeKind.Named or not t.args.is_empty() {
+        return false
+    }
+    for name in ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"] {
+        if t.name == name {
+            return true
+        }
+    }
+    return false
 }
 
-/// A custom entity type, `id`, shown to vanilla clients as `base`, with the struct's fields as its
-/// properties.
-@attribute("was")
-pub fn entity(decl: StructDecl, id: String, base: String = "minecraft:zombie") -> Generated ! String {
-    return try content(decl, "@entity", "REGISTRY_ENTITY_TYPE", id, base)
+// An integer literal argument of a field's attribute, as written: `0` or `-3`.
+fn int_literal(arg: String, what: String) -> i64 ! String {
+    let v = i64.parse(arg) else fail "{what} takes integer literals, not `{arg}`"
+    return v
 }
 
-/// A custom block, `id`, shown to vanilla clients as `base`, with the struct's fields as its
-/// properties.
-@attribute("was")
-pub fn block(decl: StructDecl, id: String, base: String = "minecraft:stone") -> Generated ! String {
-    return try content(decl, "@block", "REGISTRY_BLOCK", id, base)
+// The statements that put the block property `f` in `props`, its values as a list of strings, and
+// its default, from `v`, in `defaults`: `false` and `true` for a `bool`, the integers `@range`
+// gives for an integer and the strings `@values` gives for a `String`.
+fn block_property(g: mut Gen, f: Field) -> String ! String {
+    let key = quote(f.name)
+    var range = List<String>()
+    var named = List<String>()
+    var ranged = false
+    var listed = false
+    for a in f.attributes {
+        if a.name == "range" {
+            ranged = true
+            range = a.args.copy()
+        } else if a.name == "values" {
+            listed = true
+            named = a.args.copy()
+        }
+    }
+    var values = String()
+    var default = String()
+    if f.ty.kind == TypeKind.Named and f.ty.args.is_empty() and f.ty.name == "bool" {
+        if ranged or listed {
+            fail "the property `{f.name}` is a `bool`, whose values are `false` and `true`, so it takes no `@range` or `@values`"
+        }
+        values = String("Tag.List([Tag.String(String(\"false\")), Tag.String(String(\"true\"))])")
+        default = "Tag.String(\"\{v.{f.name}\}\")"
+    } else if is_integer(f.ty) {
+        if listed or not ranged {
+            fail "the property `{f.name}` is an integer, so it needs its values as `@range(min, max)`, such as `@range(0, 15)`"
+        }
+        if range.len() != 2 {
+            fail "`@range` on `{f.name}` takes two integers, `min` and `max`"
+        }
+        let low = try int_literal(range[0], "`@range` on `{f.name}`")
+        let high = try int_literal(range[1], "`@range` on `{f.name}`")
+        if low > high or high - low >= 65536 {
+            fail "`@range({low}, {high})` on `{f.name}` needs `min` at most `max` and at most 65,536 values"
+        }
+        if let d = i64.parse(f.default) {
+            if d < low or d > high {
+                fail "`{f.name}` defaults to {d}, outside `@range({low}, {high})`"
+            }
+        }
+        let helper = g.helper_name("block_range")
+        g.helpers.push_str(#"
+            fn #{helper}() -> Tag {
+                var values = List<Tag>()
+                var i: i64 = #{low}
+                while i <= #{high} {
+                    values.push(Tag.String("{i}"))
+                    i += 1
+                }
+                return Tag.List(values)
+            }
+            "#)
+        g.helpers.push('\n')
+        values = "{helper}()"
+        default = "Tag.String(\"\{v.{f.name}\}\")"
+    } else if f.ty.kind == TypeKind.Named and f.ty.args.is_empty() and f.ty.name == "String" {
+        if ranged or not listed or named.is_empty() {
+            fail "the property `{f.name}` is a `String`, so it needs its values as `@values(\"a\", \"b\")`"
+        }
+        var items = List<String>()
+        var texts = List<String>()
+        for arg in named {
+            let text = try literal(arg, "`@values` on `{f.name}`")
+            if texts.contains(text) {
+                fail "`@values` on `{f.name}` has `{text}` twice"
+            }
+            items.push("Tag.String(String({quote(text)}))")
+            texts.push(text)
+        }
+        if f.default.starts_with("\"") {
+            let d = try literal(f.default, "`{f.name}`'s default")
+            if not texts.contains(d) {
+                fail "`{f.name}` defaults to `{d}`, which isn't one of its `@values`"
+            }
+        }
+        values = "Tag.List([{items.join(", ")}])"
+        default = "Tag.String(v.{f.name}.copy())"
+    } else {
+        fail "a block property is a `bool`, an integer with `@range(min, max)` or a `String` with `@values(...)`, not `{f.ty.text}` as `{f.name}` is"
+    }
+    return #"
+        props.insert(String(#{key}), #{values})
+        defaults.insert(String(#{key}), #{default})
+        "#
+}
+
+/// A custom item, `id`, registered with the struct's fields at their defaults as its definition's
+/// keys: `max_stack` and `block`, the block it places, as `registry_register` reads them. Fields with names the host doesn't read are kept in the definition. Vanilla clients don't
+/// know custom items, so only clients with a mod that adds `id` can show it.
+@attribute
+pub fn item(decl: StructDecl, id: String) -> Generated ! String {
+    return try content(decl, "@item", "REGISTRY_ITEM", id)
+}
+
+/// A custom entity type, `id`, registered with the struct's fields at their defaults as its
+/// definition's keys: `width`, `height`, `eye_height`, `category`, `tracking_range`,
+/// `update_interval`, `fire_immune` and `summonable`, as `registry_register` reads them. Fields
+/// with names the host doesn't read are kept in the definition. Vanilla clients don't know custom
+/// entity types, so only clients with a mod that adds `id` can show it.
+@attribute
+pub fn entity(decl: StructDecl, id: String) -> Generated ! String {
+    return try content(decl, "@entity", "REGISTRY_ENTITY_TYPE", id)
+}
+
+/// A custom block, `id`, that behaves as the vanilla block `template`, with a state for each
+/// combination of its properties, one for each field: a `bool` field's values are `false` and
+/// `true`, an integer field's are the integers `@range(min, max)` gives, and a `String` field's
+/// the strings `@values("a", "b")` gives. The fields' defaults are its default state. Vanilla
+/// clients don't know custom blocks, so only clients with a mod that adds `id` can show it.
+@attribute("range", "values")
+pub fn block(decl: StructDecl, id: String, template: String = "minecraft:stone") -> Generated ! String {
+    try check_content(decl, "@block", id)
+    if not template.contains(":") {
+        fail "`@block`'s template is a vanilla block's namespaced ID, such as `minecraft:stone`"
+    }
+    var g = Gen.new(decl.name)
+    for k in ["Part", "to_bytes"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AbiError", "GlobalCtx", "REGISTRY_BLOCK"] {
+        g.use_sdk(String(s))
+    }
+    let n = decl.name.copy()
+    var states = String()
+    if not decl.fields.is_empty() {
+        var lines = String()
+        for f in decl.fields {
+            lines.push_str(try block_property(mut g, f))
+            lines.push('\n')
+        }
+        states = #"
+            let v = #{n}()
+            var props = LinkedMap<String, Tag>()
+            var defaults = LinkedMap<String, Tag>()
+            #{lines}
+            d.insert(String("properties"), Tag.Compound(props))
+            d.insert(String("default"), Tag.Compound(defaults))
+            "#
+    }
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(content_id(n.copy(), id.copy()))
+    out.add(#"
+        impl Part for #{n} {
+            fn part_load(ctx: GlobalCtx) ! AbiError {
+                var d = LinkedMap<String, Tag>()
+                d.insert(String("template"), Tag.String(String(#{quote(template)})))
+        #{states}
+                _ = try ctx.registry_register(REGISTRY_BLOCK, String(#{quote(id)}), to_bytes(Tag.Compound(d)))
+            }
+        }
+        "#)
+    out.add(g.helpers.copy())
+    return out
 }
 
 // --- @plugin -------------------------------------------------------------------------------------

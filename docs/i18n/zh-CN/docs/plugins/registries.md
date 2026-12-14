@@ -9,7 +9,35 @@ description: 在插件加载时添加方块、物品、实体类型和其他注�
 
 ## 示例 {#example}
 
-一个行为与红石灯相同、点亮时发出 12 级光的灯方块，以及放置它的物品。
+一个行为与红石灯相同、带有 `lit` 属性的灯方块，以及放置它的物品。
+
+```calx
+import calcite.attrs.{block, item, plugin}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    lamp: Lamp
+    lamp_item: LampItem
+}
+
+@block("lamps:lamp", template: "minecraft:redstone_lamp")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+@item("lamps:lamp")
+pub struct LampItem {
+    pub block: String = "lamps:lamp"
+}
+```
+
+| 属性 | 注册的内容 |
+| --- | --- |
+| `@block(id, template:)` | 一个行为与 `template`（默认 `minecraft:stone`）相同的方块。每个字段是它的一个属性：`bool` 的取值是 `false` 和 `true`，整数的取值来自 `@range(min, max)`，`String` 的取值来自 `@values("a", "b")`。各字段的默认值构成它的默认状态。 |
+| `@item(id)` | 一个物品，其定义的键就是各字段及其默认值，例如 `max_stack` 和 `block`。 |
+| `@entity(id)` | 一个实体类型，其定义的键就是各字段及其默认值，例如 `width`、`height` 和 `category`。 |
+
+字段无法给出的键，例如方块的 `hardness` 或它在某些状态下的光照，要在单独的部件中通过 `registry_register` 和 `block_states_register` 注册。下面是同一盏灯，点亮时发出 12 级光：
 
 ```calx
 import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT}
