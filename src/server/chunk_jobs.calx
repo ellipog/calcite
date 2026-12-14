@@ -76,7 +76,7 @@ import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
 import worldgen.terrain_tape.{PendingTerrain, biome_snapshot, encode_terrain}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
-import worldgen.region.{Placing, PoiChange}
+import worldgen.region.{Placing, PoiChange, RegionChunk}
 import worldgen.scheduler.{Retro, Saved, Scheduler, WholeChunk}
 import worldgen.structures.{Rings}
 import worldgen.template.{Template, TemplateAsk}
@@ -1775,6 +1775,11 @@ pub struct IoState {
     // `IOWorker` keeps the last it was asked of each (CAL-1049).
     asked_saves: u64 = 0
     written: Map<i64, u64> = Map<i64, u64>()
+    // Highest failed encode sequence per chunk while encodes are in flight, and keys whose held
+    // bytes in `writes` are older than a newer failed encode so flushing them cannot acknowledge
+    // the newer update in `GenIn.Written` (CAL-1879).
+    failed_encode: Map<i64, u64> = Map<i64, u64>()
+    unacked_older: Set<i64> = Set<i64>()
     held: List<ChunkPos> = List<ChunkPos>()
     held_protos: List<(ChunkPos, bool)> = List<(ChunkPos, bool)>()
     held_protos_now: List<(ChunkPos, Sender<Proto>)> = List<(ChunkPos, Sender<Proto>)>()
@@ -1871,6 +1876,8 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             let key = chunk_key(pos.x, pos.z)
             _ = s.recent.remove(key)
             _ = s.recent_proto.remove(key)
+            s.unacked_older.remove(key)
+            _ = s.failed_encode.remove(key)
             s.write(pos, some(bytes))
         },
         Ask.Save(pos, whole, light) => {
@@ -1987,20 +1994,31 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         },
         Ask.Saved(pos, n, bytes) => {
             let key = chunk_key(pos.x, pos.z)
-            // One older than a save of the chunk written already isn't written over it.
-            let encode_failed = bytes == none
-            if (s.written.get(key) ?? 0) < n {
-                if let b = bytes {
+            // One older than a save of the chunk written or failed already isn't written over it
+            // (CAL-1049, CAL-1879).
+            let hi_ok = s.written.get(key) ?? 0
+            let hi_fail = s.failed_encode.get(key) ?? 0
+            if let b = bytes {
+                if n > hi_ok and n > hi_fail {
+                    s.unacked_older.remove(key)
+                    _ = s.failed_encode.remove(key)
                     s.write(pos, some(b))
                     s.written.insert(key, n)
                 }
+            } else if n > hi_ok and n > hi_fail {
+                s.failed_encode.insert(key, n)
             }
             let left = (s.encoding.get(key) ?? 1) - 1
             if left == 0 {
                 _ = s.encoding.remove(key)
                 _ = s.written.remove(key)
-                if encode_failed and s.parking.contains(key) and not s.writes.has(key) {
-                    s.gen.send(GenIn.Written(List<i64>(), [key], List<Entry>()))
+                if s.failed_encode.remove(key) != none {
+                    if s.writes.has(key) {
+                        s.unacked_older.insert(key)
+                    }
+                    if s.parking.contains(key) {
+                        s.gen.send(GenIn.Written(List<i64>(), [key], List<Entry>()))
+                    }
                 }
                 s.read_held(key)
             } else {
@@ -2308,6 +2326,8 @@ impl IoState {
     fn hold(mut self, pos: ChunkPos) {
         let key = chunk_key(pos.x, pos.z)
         self.kept.insert(key)
+        self.unacked_older.remove(key)
+        _ = self.failed_encode.remove(key)
         self.writes.remove(key, self.now_ns())
     }
 
@@ -2365,14 +2385,21 @@ impl IoState {
     }
 
     fn flush_batch(mut self, batch: mut List<(ChunkPos, List<u8>?)>) {
-        // What's parked and not being saved again is on the disk after this (CAL-114).
+        // An older held write flushed while a newer save is still encoding or after a newer
+        // encode failed must not acknowledge the key in `GenIn.Written` (CAL-1879).
+        var suppressed = Set<i64>()
         for (pos, _) in batch {
             let key = chunk_key(pos.x, pos.z)
-            if not self.encoding.contains(key) {
+            if self.encoding.contains(key) or self.unacked_older.contains(key) {
+                suppressed.insert(key)
+            }
+            self.unacked_older.remove(key)
+            // What's parked and not being saved again or awaiting retry is on the disk after this (CAL-114).
+            if not suppressed.contains(key) {
                 self.parking.remove(key)
             }
         }
-        write_out(mut self.storage, mut batch, mut self.gen, self.report)
+        write_out(mut self.storage, mut batch, mut self.gen, self.report, suppressed)
     }
 
     fn read_starts_tag(mut self, pos: ChunkPos, logged: mut List<Entry>) -> Tag? ! ReadError {
@@ -2753,7 +2780,9 @@ fn byte_count(bytes: List<u8>?) -> usize {
 // Writes the chunks waiting, then tells the generator's thread which are on the disk and which
 // failed: not those whose write failed, when each logs vanilla's `IOWorker` line, and they're
 // kept to hand back. Anvil's write fails every chunk of it at once, as a region file's write does.
-fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gen: mut Sender<GenIn>, report: IoReport?) {
+// Keys in `suppressed` are older held writes flushed under a newer in-flight or failed save and
+// must not be acknowledged in `keys` (CAL-1879).
+fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gen: mut Sender<GenIn>, report: IoReport?, suppressed: Set<i64>) {
     var logged = List<Entry>()
     var keys = List<i64>()
     let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
@@ -2771,7 +2800,7 @@ fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, 
     }
     for w in writes {
         let key = chunk_key(w.0.x, w.0.z)
-        if not failed_set.contains(key) {
+        if not failed_set.contains(key) and not suppressed.contains(key) {
             keys.push(key)
         }
     }
@@ -2834,6 +2863,10 @@ impl Task for ChunkWorker {
                     let bytes = match isolate_owned(SaveJob { context: shared.copy(), pos: pos, whole: whole, light: light, cache: save_cache }, saved_job) {
                         ok((b, returned)) => {
                             save_cache = returned
+                            if b == none {
+                                done.send(Done.NotSaved(pos))
+                                self.waker.wake()
+                            }
                             b
                         },
                         err(p) => {
@@ -4090,6 +4123,50 @@ struct GenOut {
     waker: Waker
 }
 
+// Unacknowledged partial-save payload kept on the generator thread until its write is confirmed
+// on disk, so a failed encode or write is retried on settle, peek, or clean stop (CAL-1879).
+enum ParkedSave {
+    Starts(ChunkPos, Tag)
+    Biomes(ChunkPos, List<i32>, Tag)
+    Chunk(ChunkPos, Parked)
+}
+
+fn send_parked(to_io: mut Sender<Ask>, save: ParkedSave) {
+    match save {
+        ParkedSave.Starts(pos, structures) => to_io.send(Ask.ParkStarts(pos, structures.copy())),
+        ParkedSave.Biomes(pos, biomes, structures) => to_io.send(Ask.ParkBiomes(pos, biomes.copy(), structures.copy())),
+        ParkedSave.Chunk(pos, parked) => to_io.send(Ask.Park(pos, parked.copy())),
+    }
+}
+
+fn retry_failed_parks(s: mut GenState, on_close: bool) -> bool {
+    if s.parked_failed.is_empty() {
+        return false
+    }
+    var keys = List<i64>()
+    for k in s.parked_failed {
+        keys.push(k)
+    }
+    keys.sort()
+    s.parked_failed.clear()
+    var sent = false
+    for k in keys {
+        if on_close and s.retried_on_close.contains(k) {
+            continue
+        }
+        if s.parked_pending.contains(k) {
+            let save = s.parked_pending[k].copy()
+            if on_close {
+                s.retried_on_close.insert(k)
+            }
+            s.parking.insert(k, true)
+            send_parked(mut s.to_io, save)
+            sent = true
+        }
+    }
+    return sent
+}
+
 // What the generator's thread keeps as it goes.
 struct GenState {
     // The jobs' scheduler and the queue to the workers, none where nothing generates, and the
@@ -4212,6 +4289,9 @@ struct GenState {
     closing: bool = false
     close_sent: bool = false
     parking: Map<i64, bool> = Map<i64, bool>()
+    parked_pending: Map<i64, ParkedSave> = Map<i64, ParkedSave>()
+    parked_failed: Set<i64> = Set<i64>()
+    retried_on_close: Set<i64> = Set<i64>()
     full_unwritten: Map<i64, bool> = Map<i64, bool>()
     // The chunks the server wants decorated and no further, as its level-34 holders hold them
     // (CAL-901), as their reads come; those it holds so, each handed back again as a decoration
@@ -4632,7 +4712,11 @@ impl GenOut {
                     s.lines.push(e.copy())
                 }
                 // Full, wherever it goes, till it's written (CAL-114).
-                s.full_unwritten.insert(chunk_key(x, z), true)
+                let fkey = chunk_key(x, z)
+                s.full_unwritten.insert(fkey, true)
+                _ = s.parked_pending.remove(fkey)
+                s.parked_failed.remove(fkey)
+                s.retried_on_close.remove(fkey)
                 self.finished(mut s, epoch, x, z, saved)
             },
             GenIn.Close => {
@@ -4667,7 +4751,10 @@ impl GenOut {
                 for k in failed {
                     if s.parking.contains(k) {
                         park_failed = true
-                        break
+                        _ = s.init_saved.remove(k)
+                        if s.parked_pending.contains(k) {
+                            s.parked_failed.insert(k)
+                        }
                     }
                 }
                 if park_failed {
@@ -4677,6 +4764,9 @@ impl GenOut {
                 }
                 for k in keys {
                     _ = s.parking.remove(k)
+                    _ = s.parked_pending.remove(k)
+                    s.parked_failed.remove(k)
+                    s.retried_on_close.remove(k)
                     _ = s.full_unwritten.remove(k)
                     // On the disk now, for the scheduler's looks (D334).
                     let x = i32.wrap(k)
@@ -4691,6 +4781,9 @@ impl GenOut {
                     } else {
                         _ = s.finished.remove(k)
                     }
+                }
+                if s.closing and s.close_sent and not s.parked_failed.is_empty() {
+                    _ = retry_failed_parks(mut s, true)
                 }
                 if s.parking.is_empty() {
                     s.park_retry = 0
@@ -5408,6 +5501,9 @@ impl GenOut {
         _ = s.init_held.remove(key)
         s.init_saved.insert(key, true)
         s.parking.insert(key, true)
+        _ = s.parked_pending.remove(key)
+        s.parked_failed.remove(key)
+        s.retried_on_close.remove(key)
         if let g = s.sched.take() {
             var sched = g
             sched.unwant_decorated(pos.x, pos.z)
@@ -5435,6 +5531,9 @@ impl GenOut {
             }
             if handed {
                 s.init_held.insert(key, true)
+                _ = s.parked_pending.remove(key)
+                s.parked_failed.remove(key)
+                s.retried_on_close.remove(key)
                 return
             }
         }
@@ -5483,6 +5582,7 @@ impl GenOut {
     // `Redecorated`, that no decoration changes what it holds any more, and it has the IO thread
     // close once it's saved those (CAL-1066).
     fn drained(mut self, s: mut GenState) {
+        _ = retry_failed_parks(mut s, true)
         s.close_sent = true
         s.spawn_retry = none
         self.done.send(Done.Drained)
@@ -5751,6 +5851,17 @@ fn settle(s: mut GenState, out: mut GenOut) {
             }
         } else {
             s.sched = some(g)
+            if not s.parked_failed.is_empty() {
+                _ = retry_failed_parks(mut s, false)
+                if s.park_retry > 0 {
+                    s.park_retry -= 1
+                }
+            }
+        }
+    } else if not s.parked_failed.is_empty() {
+        _ = retry_failed_parks(mut s, false)
+        if s.park_retry > 0 {
+            s.park_retry -= 1
         }
     }
     s.to_io.send(Ask.Trim)
@@ -5766,16 +5877,24 @@ fn park(s: mut GenState, sched: mut Scheduler) -> List<Parked> {
     // The chunks beside those whose terrain was made, with their biomes, as vanilla's pyramid takes
     // them (CAL-903).
     for (x, z, biomes, structures) in sched.parked_biomes() {
-        s.parking.insert(chunk_key(x, z), true)
-        s.own_parked.insert(chunk_key(x, z), true)
-        s.to_io.send(Ask.ParkBiomes(ChunkPos { x: x, z: z }, biomes.copy(), structures.copy()))
+        let key = chunk_key(x, z)
+        let pos = ChunkPos { x: x, z: z }
+        s.parking.insert(key, true)
+        s.own_parked.insert(key, true)
+        s.parked_pending.insert(key, ParkedSave.Biomes(pos, biomes.copy(), structures.copy()))
+        s.parked_failed.remove(key)
+        s.to_io.send(Ask.ParkBiomes(pos, biomes.copy(), structures.copy()))
     }
     // The chunks with only their starts, whose starts a decoration changed (CAL-271) or which a
     // holder past 36 had made (CAL-832).
     for (x, z, structures) in sched.parked_starts() {
-        s.parking.insert(chunk_key(x, z), true)
-        s.own_parked.insert(chunk_key(x, z), true)
-        s.to_io.send(Ask.ParkStarts(ChunkPos { x: x, z: z }, structures.copy()))
+        let key = chunk_key(x, z)
+        let pos = ChunkPos { x: x, z: z }
+        s.parking.insert(key, true)
+        s.own_parked.insert(key, true)
+        s.parked_pending.insert(key, ParkedSave.Starts(pos, structures.copy()))
+        s.parked_failed.remove(key)
+        s.to_io.send(Ask.ParkStarts(pos, structures.copy()))
     }
     var parked = sched.parked()
     while let p = parked.pop() {
@@ -5797,10 +5916,15 @@ fn park(s: mut GenState, sched: mut Scheduler) -> List<Parked> {
                 _ = s.looked.remove(key)
             }
         }
+        let pos = ChunkPos { x: p.x, z: p.z }
         s.parking.insert(key, true)
         s.own_parked.insert(key, true)
-        s.to_io.send(Ask.Park(ChunkPos { x: p.x, z: p.z }, p))
+        s.parked_pending.insert(key, ParkedSave.Chunk(pos, p.copy()))
+        s.parked_failed.remove(key)
+        s.to_io.send(Ask.Park(pos, p))
     }
+    let closing = s.closing
+    _ = retry_failed_parks(mut s, closing)
     return held
 }
 
@@ -5819,8 +5943,18 @@ fn forget(s: mut GenState) {
 // region's file doesn't have it, as the IO thread found it and has written since, told at once;
 // else the IO thread reads it. A region not yet known is asked for, and the look waits for it.
 fn look(s: mut GenState, sched: mut Scheduler, x: i32, z: i32) {
-    // One saved part-way and not yet written: the IO thread looks once it is (CAL-114).
-    if s.parking.contains(chunk_key(x, z)) {
+    // One saved part-way and not yet written: the IO thread looks once it is (CAL-114). If its
+    // prior encode or write failed, re-send the retained payload first so the peek waits for and
+    // reads the newer bytes (CAL-1879).
+    let key = chunk_key(x, z)
+    if s.parking.contains(key) {
+        if s.parked_failed.contains(key) {
+            s.parked_failed.remove(key)
+            if s.parked_pending.contains(key) {
+                let save = s.parked_pending[key].copy()
+                send_parked(mut s.to_io, save)
+            }
+        }
         s.to_io.send(Ask.Peek(ChunkPos { x: x, z: z }))
         return
     }
@@ -6732,7 +6866,7 @@ pub fn check_partial_batch_park_read(region_dir: String, context: ChunkContext, 
     s.parking.insert(key_a, true)
     s.parking.insert(key_b, true)
     var writes: List<(ChunkPos, List<u8>?)> = [(pos_a, some(bytes_a)), (pos_b, some(bytes_b))]
-    write_out(mut storage, mut writes, mut to_gen, none)
+    write_out(mut storage, mut writes, mut to_gen, none, Set<i64>())
     let msg = gen_rx.next() else panic("write_out did not send GenIn.Written")
     out.take_in(mut s, msg)
     assert(not s.idle_renewed and not s.settled, "failed parking write did not rearm idle settlement")
@@ -6757,4 +6891,219 @@ pub fn check_partial_batch_park_read(region_dir: String, context: ChunkContext, 
     let ChunkRead.Stored(stored) = read else panic("region A chunk was not committed to disk")
     let (saved, _, _, _) = saved_of(context, pos_a, stored)
     return saved
+}
+
+/// End-to-end regression check for CAL-1879: an older held write in `PendingWrites` must never
+/// acknowledge a newer failed parking encode (`ParkStarts`, `ParkBiomes`, `Park`). After the
+/// older writes flush to disk and the generator/IO threads perform a clean stop (`GenIn.Close` ->
+/// `Done.Drained` -> `Ask.Close`), reading the region back from disk must return the newer starts
+/// for all three partial-save kinds.
+pub fn check_failed_park_encode_retried_on_stop(region_dir: String, context: ChunkContext, sched: mut Scheduler, made_old: own RegionChunk, made_new: own RegionChunk, waker: Waker) {
+    let pos_starts = ChunkPos { x: 4, z: 4 }
+    let pos_biomes = ChunkPos { x: 5, z: 4 }
+    let pos_chunk = ChunkPos { x: 6, z: 4 }
+    let key_starts = chunk_key(pos_starts.x, pos_starts.z)
+    let key_biomes = chunk_key(pos_biomes.x, pos_biomes.z)
+    let key_chunk = chunk_key(pos_chunk.x, pos_chunk.z)
+
+    let old_starts = start_structures_tag(pos_starts, 1)
+    let new_starts = start_structures_tag(pos_starts, 7)
+    let old_biomes_st = start_structures_tag(pos_biomes, 2)
+    let new_biomes_st = start_structures_tag(pos_biomes, 9)
+    let old_chunk_st = start_structures_tag(pos_chunk, 3)
+    let new_chunk_st = start_structures_tag(pos_chunk, 11)
+
+    var biomes: List<i32> = []
+    let biome_count = usize.wrap(context.sections) * 64
+    biomes.reserve(biome_count)
+    for _ in 0..biome_count {
+        biomes.push(i32.wrap(context.format.plains))
+    }
+    let old_parked = Parked { x: pos_chunk.x, z: pos_chunk.z, made: made_old, biomes: biomes.copy(), structures: old_chunk_st, decorated: false, blending: none }
+    let new_parked = Parked { x: pos_chunk.x, z: pos_chunk.z, made: made_new, biomes: biomes.copy(), structures: new_chunk_st, decorated: false, blending: none }
+
+    var cache = SaveCache.new()
+    let old_starts_bytes = encoded_cached(context, started_data(context.format, context.table, pos_starts.x, pos_starts.z, context.min_section, context.sections, old_starts), mut cache) else panic("encode old_starts failed")
+    let old_biomes_bytes = encoded_cached(context, biomes_data(context.format, context.table, pos_biomes.x, pos_biomes.z, context.min_section, context.sections, biomes.copy(), old_biomes_st), mut cache) else panic("encode old_biomes failed")
+    let old_chunk_bytes = encoded_cached(context, parked_data(context.format, context.table, old_parked), mut cache) else panic("encode old_chunk failed")
+
+    let storage = RecordStore.anvil(StoreId.of_folder(region_dir.copy()), RecordKind.Chunk, region_dir.copy(), false)
+    var io_asks = Receiver<Ask>()
+    var to_io = io_asks.sender()
+    let work_rx = Receiver<Work>()
+    var saves_rx = Receiver<Work>()
+    var done_rx = Receiver<Done>()
+    var gen_rx = Receiver<GenIn>()
+    var io = IoState { storage: storage, report: none, work: work_rx.sender(), saves: saves_rx.sender(), done: done_rx.sender(), gen: gen_rx.sender(), waker: waker, began: unsafe { Instant.now() } }
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var gs = GenState { sched: none, to_tasks: none, to_io: to_io.share(), workers: 1, began: unsafe { Instant.now() }, idle_renewed: true, settled: true }
+
+    // 1. Hold older writes for all three chunks in `PendingWrites`.
+    io.write(pos_starts, some(old_starts_bytes))
+    io.write(pos_biomes, some(old_biomes_bytes))
+    io.write(pos_chunk, some(old_chunk_bytes))
+    assert(io.writes.len() == 3, "expected 3 older held writes")
+
+    // 2. Hand off newer partial saves from the generator (matching `park()` after `renewed()`
+    // resolved changed-start bookkeeping and dropped the old scheduler).
+    gs.parking.insert(key_starts, true)
+    gs.parked_pending.insert(key_starts, ParkedSave.Starts(pos_starts, new_starts.copy()))
+    to_io.send(Ask.ParkStarts(pos_starts, new_starts))
+
+    gs.parking.insert(key_biomes, true)
+    gs.parked_pending.insert(key_biomes, ParkedSave.Biomes(pos_biomes, biomes.copy(), new_biomes_st.copy()))
+    to_io.send(Ask.ParkBiomes(pos_biomes, biomes, new_biomes_st))
+
+    gs.parking.insert(key_chunk, true)
+    gs.parked_pending.insert(key_chunk, ParkedSave.Chunk(pos_chunk, new_parked.copy()))
+    to_io.send(Ask.Park(pos_chunk, new_parked))
+
+    while step_io(mut io, mut io_asks, false) {}
+
+    // 3. Fail all three newer encodes (`Ask.Saved(..., none)`), then flush the older held writes.
+    var failed_ns = List<(ChunkPos, u64)>()
+    while let w = saves_rx.next() {
+        match w {
+            Work.ParkStarts(p, n, _) => failed_ns.push((p, n)),
+            Work.ParkBiomes(p, n, _, _) => failed_ns.push((p, n)),
+            Work.Park(p, n, _) => failed_ns.push((p, n)),
+            _ => panic("unexpected initial Work variant"),
+        }
+    }
+    assert(failed_ns.len() == 3, "expected 3 in-flight parking encodes")
+    for (p, n) in failed_ns {
+        to_io.send(Ask.Saved(p, n, none))
+    }
+    var flush_rx = Receiver<bool>()
+    to_io.send(Ask.Flush(flush_rx.sender()))
+    while step_io(mut io, mut io_asks, false) {}
+    assert(flush_rx.next() == some(true), "older flush did not complete")
+
+    // 4. Feed `GenIn.Written` messages into `GenOut`: all 3 keys must be failed, and the older
+    // held write flush must NOT have acknowledged any of them.
+    var saw_written = 0
+    while let msg = gen_rx.next() {
+        match msg {
+            GenIn.Written(keys, _, _) => {
+                assert(keys.is_empty(), "older held write falsely acknowledged a newer failed encode")
+                saw_written += 1
+            },
+            _ => {},
+        }
+        out.take_in(mut gs, msg)
+    }
+    assert(saw_written == 4, "expected 3 failed-encode reports plus 1 suppressed older flush")
+    assert(gs.parking.contains(key_starts) and gs.parking.contains(key_biomes) and gs.parking.contains(key_chunk), "parking markers cleared after failed encodes")
+    assert(gs.parked_failed.contains(key_starts) and gs.parked_failed.contains(key_biomes) and gs.parked_failed.contains(key_chunk), "parked_failed missing failed partial saves")
+    assert(not gs.idle_renewed and gs.park_retry == 1, "failed parking encodes did not rearm idle retry")
+
+    // Verify `look()` re-sends a failed partial save before `Ask.Peek`.
+    var look_probe_rx = Receiver<Ask>()
+    var probe_state = GenState { sched: none, to_tasks: none, to_io: look_probe_rx.sender(), workers: 1, began: unsafe { Instant.now() } }
+    probe_state.parking.insert(key_starts, true)
+    probe_state.parked_pending.insert(key_starts, ParkedSave.Starts(pos_starts, start_structures_tag(pos_starts, 7)))
+    probe_state.parked_failed.insert(key_starts)
+    look(mut probe_state, mut sched, pos_starts.x, pos_starts.z)
+    let first_ask = look_probe_rx.next() else panic("look() sent no retry ask")
+    match first_ask {
+        Ask.ParkStarts(p, _) => assert(p.x == pos_starts.x and p.z == pos_starts.z, "look() retried wrong chunk"),
+        _ => panic("look() did not re-send Ask.ParkStarts before Ask.Peek"),
+    }
+    let second_ask = look_probe_rx.next() else panic("look() sent no Ask.Peek")
+    match second_ask {
+        Ask.Peek(p) => assert(p.x == pos_starts.x and p.z == pos_starts.z, "look() peeked wrong chunk"),
+        _ => panic("expected Ask.Peek after retry"),
+    }
+
+    // 5. Clean stop: `GenIn.Close` retries all three failed partial saves before `Done.Drained`,
+    // the savers encode the retries, and `Ask.Close` flushes and closes the region store.
+    out.take_in(mut gs, GenIn.Close)
+    let drained_msg = done_rx.next() else panic("GenIn.Close did not emit Done.Drained")
+    match drained_msg {
+        Done.Drained => {},
+        _ => panic("expected Done.Drained on GenIn.Close"),
+    }
+    to_io.send(Ask.Close)
+    while step_io(mut io, mut io_asks, false) {}
+
+    let shared_ctx = Shared(context.copy())
+    var retried = 0
+    while let w = saves_rx.next() {
+        match w {
+            Work.ParkStarts(p, n, st) => {
+                let (b, next_cache) = park_starts_job(ParkStartsJob { context: shared_ctx.copy(), pos: p, structures: st, cache: cache })
+                cache = next_cache
+                assert(b != none, "retried park_starts_job returned none")
+                to_io.send(Ask.Saved(p, n, b))
+                retried += 1
+            },
+            Work.ParkBiomes(p, n, bm, st) => {
+                let (b, next_cache) = park_biomes_job(ParkBiomesJob { context: shared_ctx.copy(), pos: p, biomes: bm, structures: st, cache: cache })
+                cache = next_cache
+                assert(b != none, "retried park_biomes_job returned none")
+                to_io.send(Ask.Saved(p, n, b))
+                retried += 1
+            },
+            Work.Park(p, n, pk) => {
+                let (b, next_cache) = parked_job(ParkJob { context: shared_ctx.copy(), pos: p, parked: pk, cache: cache })
+                cache = next_cache
+                assert(b != none, "retried parked_job returned none")
+                to_io.send(Ask.Saved(p, n, b))
+                retried += 1
+            },
+            _ => panic("unexpected retry Work variant"),
+        }
+    }
+    assert(retried == 3, "expected all 3 failed partial saves to retry on clean stop, got {retried}")
+    while step_io(mut io, mut io_asks, false) {}
+    assert(io.closed, "IoState did not close after retried saves finished")
+    let closed_msg = done_rx.next() else panic("Ask.Close did not emit Done.Closed")
+    match closed_msg {
+        Done.Closed(_) => {},
+        _ => panic("expected Done.Closed"),
+    }
+    while let msg = gen_rx.next() {
+        out.take_in(mut gs, msg)
+    }
+    assert(gs.parking.is_empty() and gs.parked_pending.is_empty() and gs.parked_failed.is_empty(), "retried partial saves were not acknowledged after stop")
+
+    // 6. Read the region file back from disk and assert the NEWER starts landed for all three.
+    var check_store = RecordStore.anvil(StoreId.of_folder(region_dir.copy()), RecordKind.Chunk, region_dir.copy(), false)
+    var read_lines = List<Entry>()
+    assert(read_village_refs(mut check_store, pos_starts, mut read_lines) == 7, "ParkStarts chunk on disk did not have newer starts (refs=7)")
+    assert(read_village_refs(mut check_store, pos_biomes, mut read_lines) == 9, "ParkBiomes chunk on disk did not have newer starts (refs=9)")
+    assert(read_village_refs(mut check_store, pos_chunk, mut read_lines) == 11, "Park chunk on disk did not have newer starts (refs=11)")
+    if let e = check_store.close() {
+        panic("check_store close failed: {e}")
+    }
+}
+
+fn start_structures_tag(pos: ChunkPos, refs: i32) -> Tag {
+    var start = JavaHashMap<String, Tag>()
+    start.insert(String("id"), Tag.Str(String("minecraft:village")))
+    start.insert(String("ChunkX"), Tag.Int(pos.x))
+    start.insert(String("ChunkZ"), Tag.Int(pos.z))
+    start.insert(String("references"), Tag.Int(refs))
+    var starts = JavaHashMap<String, Tag>()
+    starts.insert(String("minecraft:village"), Tag.Compound(start))
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("starts"), Tag.Compound(starts))
+    root.insert(String("References"), Tag.Compound(JavaHashMap<String, Tag>()))
+    return Tag.Compound(root)
+}
+
+fn read_village_refs(store: mut RecordStore, pos: ChunkPos, lines: mut List<Entry>) -> i32 {
+    let read = store.read_chunk(pos, mut lines)
+    let ChunkRead.Stored(stored) = read else panic("chunk {pos.x},{pos.z} missing from region file after stop")
+    let ok(some(root)) = unpack_root(pos, stored, mut lines) else panic("could not unpack chunk {pos.x},{pos.z}")
+    let Tag.Compound(m) = root else panic("chunk root was not compound")
+    let structures_tag = m.find("structures") else panic("missing structures compound")
+    let Tag.Compound(structures) = structures_tag else panic("structures was not compound")
+    let starts_tag = structures.find("starts") else panic("missing starts compound")
+    let Tag.Compound(starts) = starts_tag else panic("starts was not compound")
+    let village_tag = starts.find("minecraft:village") else panic("missing village start")
+    let Tag.Compound(village) = village_tag else panic("village was not compound")
+    let refs_tag = village.find("references") else panic("missing references")
+    let Tag.Int(refs) = refs_tag else panic("references was not int")
+    return refs
 }
