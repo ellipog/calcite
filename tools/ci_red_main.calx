@@ -399,6 +399,65 @@ fn collect_tracked_shas(existing: List<OpenIssue>) -> List<String> {
     return out
 }
 
+struct ReconcileResult {
+    newest_bad_sha: String
+    closable_dups: List<i64>
+}
+
+fn is_linear_compare(st: String?) -> bool {
+    let s = st else return false
+    return s == "ahead" or s == "behind" or s == "identical"
+}
+
+fn pair_key(base_sha: String, head_sha: String) -> String {
+    return "{base_sha}...{head_sha}"
+}
+
+fn lookup_pair(pairs: LinkedMap<String, String>, base_sha: String, head_sha: String) -> String? {
+    if base_sha == head_sha {
+        return some(String("identical"))
+    }
+    if let v = pairs.find(pair_key(base_sha, head_sha)) {
+        return some(v.copy())
+    }
+    return none
+}
+
+fn reconcile_update(existing: List<OpenIssue>, failing_sha: String, pairs: LinkedMap<String, String>) -> ReconcileResult {
+    let canonical = existing[0].copy()
+    var newest = canonical.meta.latest_bad_sha.copy()
+    var closable: List<i64> = []
+    var i: usize = 1
+    while i < existing.len() {
+        let dup = existing[i].copy()
+        let st_first = lookup_pair(pairs.copy(), newest.copy(), dup.meta.first_bad_sha.copy())
+        if not is_linear_compare(st_first.copy()) {
+            i += 1
+            continue
+        }
+        var candidate_newest = newest.copy()
+        if st_first == some(String("ahead")) {
+            candidate_newest = dup.meta.first_bad_sha.copy()
+        }
+        let st_latest = lookup_pair(pairs.copy(), candidate_newest.copy(), dup.meta.latest_bad_sha.copy())
+        if not is_linear_compare(st_latest.copy()) {
+            i += 1
+            continue
+        }
+        if st_latest == some(String("ahead")) {
+            candidate_newest = dup.meta.latest_bad_sha.copy()
+        }
+        newest = candidate_newest
+        closable.push(dup.number)
+        i += 1
+    }
+    let st_new = lookup_pair(pairs, newest.copy(), failing_sha.copy())
+    if st_new == some(String("ahead")) {
+        newest = failing_sha.copy()
+    }
+    return ReconcileResult { newest_bad_sha: newest, closable_dups: closable }
+}
+
 fn decide_action(outcome: String, existing: List<OpenIssue>, sha: String, compare_statuses: LinkedMap<String, String>) -> Action {
     if outcome == "failure" {
         if existing.is_empty() {
@@ -708,7 +767,7 @@ pub fn main() {
             }
             println("ci_red_main ({args.family}): opened {created}")
         },
-        Action.Update(num, dups) => {
+        Action.Update(num, _) => {
             let canonical = existing[0].copy()
             let info = lookup_commit_info(args.repo.copy(), args.sha.copy())
             let jobs_raw = match gh_output([
@@ -724,35 +783,44 @@ pub fn main() {
                 ok(v) => v,
                 err(_) => [],
             }
-            var newest_bad = canonical.meta.latest_bad_sha.copy()
-            for issue in existing {
-                for cand in [issue.meta.first_bad_sha.copy(), issue.meta.latest_bad_sha.copy()] {
-                    if cand != newest_bad {
-                        if let st = compare_commits(args.repo.copy(), newest_bad.copy(), cand.copy()) {
-                            if st == "ahead" {
-                                newest_bad = cand.copy()
+            var pairs = LinkedMap<String, String>()
+            var cur = canonical.meta.latest_bad_sha.copy()
+            var di: usize = 1
+            while di < existing.len() {
+                let dup = existing[di].copy()
+                if let st1 = compare_commits(args.repo.copy(), cur.copy(), dup.meta.first_bad_sha.copy()) {
+                    pairs.insert(pair_key(cur.copy(), dup.meta.first_bad_sha.copy()), st1.copy())
+                    var step = cur.copy()
+                    if st1 == "ahead" {
+                        step = dup.meta.first_bad_sha.copy()
+                    }
+                    if is_linear_compare(some(st1)) {
+                        if let st2 = compare_commits(args.repo.copy(), step.copy(), dup.meta.latest_bad_sha.copy()) {
+                            pairs.insert(pair_key(step.copy(), dup.meta.latest_bad_sha.copy()), st2.copy())
+                            if is_linear_compare(some(st2.copy())) {
+                                cur = if st2 == "ahead" { dup.meta.latest_bad_sha.copy() } else { step }
                             }
                         }
                     }
                 }
+                di += 1
             }
-            let cmp_latest = compare_commits(args.repo.copy(), newest_bad.copy(), args.sha.copy())
-            let advance = match cmp_latest {
-                some(st) => st != "behind",
-                none => true,
+            if let st_new = compare_commits(args.repo.copy(), cur.copy(), args.sha.copy()) {
+                pairs.insert(pair_key(cur.copy(), args.sha.copy()), st_new)
             }
+            let rec = reconcile_update(existing.copy(), args.sha.copy(), pairs)
             let reconciled_meta = Meta {
                 family: canonical.meta.family.copy(),
                 first_bad_sha: canonical.meta.first_bad_sha.copy(),
-                latest_bad_sha: newest_bad,
+                latest_bad_sha: rec.newest_bad_sha.copy(),
                 first_bad_pr: canonical.meta.first_bad_pr.copy(),
                 first_bad_author: canonical.meta.first_bad_author.copy(),
                 first_bad_subject: canonical.meta.first_bad_subject.copy(),
                 first_bad_run: canonical.meta.first_bad_run.copy(),
             }
-            let body = build_updated_body(reconciled_meta, args.family.copy(), args.repo.copy(), info, args.run_url.copy(), failed_jobs, advance)
+            let body = build_updated_body(reconciled_meta, args.family.copy(), args.repo.copy(), info, args.run_url.copy(), failed_jobs, false)
             if args.dry_run {
-                println("ci_red_main ({args.family}): dry-run UPDATE #{num} (close {dups.len()} duplicates)")
+                println("ci_red_main ({args.family}): dry-run UPDATE #{num} (close {rec.closable_dups.len()} duplicates)")
                 return
             }
             if let err(e) = gh_output([
@@ -766,7 +834,7 @@ pub fn main() {
             ]) {
                 die("ci_red_main: updating issue #{num}: {e}")
             }
-            for dup in dups {
+            for dup in rec.closable_dups {
                 match gh_output([
                     String("issue"),
                     String("close"),
@@ -895,7 +963,24 @@ fn decision_matrix_prevents_spam_and_premature_close() {
     assert(match decide_action(String("success"), [open.copy()], first_sha.copy(), empty_cmp.copy()) { Action.Noop(_) => true, _ => false }, "do not close on first bad commit")
     assert(match decide_action(String("success"), [open.copy(), dup.copy()], latest_sha.copy(), mid_cmp.copy()) { Action.Noop(_) => true, _ => false }, "do not close on latest bad commit")
     assert(match decide_action(String("success"), [open.copy(), dup.copy()], mid_sha.copy(), mid_cmp) { Action.Noop(_) => true, _ => false }, "do not close when green B is between separate failing issues A and C")
-    assert(match decide_action(String("success"), [open.copy(), dup], fix_sha, fix_cmp) { Action.Close(nums, _) => nums == [42i64, 99i64], _ => false }, "close canonical and duplicates when ahead of every tracked bad commit")
+    assert(match decide_action(String("success"), [open.copy(), dup.copy()], fix_sha, fix_cmp) { Action.Close(nums, _) => nums == [42i64, 99i64], _ => false }, "close canonical and duplicates when ahead of every tracked bad commit")
+
+    // Reconcile update: unknown or diverged comparison defers duplicate closure and never downgrades latest_bad_sha.
+    var pairs_ok = LinkedMap<String, String>()
+    pairs_ok.insert(pair_key(first_sha.copy(), latest_sha.copy()), String("ahead"))
+    // Missing compare(C...A) must preserve C and NOT rewrite latest_bad_sha to stale A.
+    let rec_preserved = reconcile_update([open.copy(), dup.copy()], first_sha.copy(), pairs_ok)
+    assert(rec_preserved.newest_bad_sha == latest_sha and rec_preserved.closable_dups == [99i64], "preserves newer C even when comparing C to stale A fails")
+
+    // Missing compare(A...C) must defer closing duplicate C rather than discarding it.
+    let rec_deferred = reconcile_update([open.copy(), dup.copy()], first_sha.copy(), LinkedMap<String, String>())
+    assert(rec_deferred.newest_bad_sha == first_sha and rec_deferred.closable_dups.is_empty(), "defers closing duplicate when ordering is unknown")
+
+    // Diverged compare(A...C) also defers closing duplicate C.
+    var pairs_div = LinkedMap<String, String>()
+    pairs_div.insert(pair_key(first_sha.copy(), latest_sha.copy()), String("diverged"))
+    let rec_div = reconcile_update([open, dup], mid_sha, pairs_div)
+    assert(rec_div.closable_dups.is_empty(), "defers closing duplicate when history is diverged")
 }
 
 @test
