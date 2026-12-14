@@ -85,6 +85,13 @@ impl ServiceDb {
                 kept INTEGER NOT NULL DEFAULT 1 CHECK(kept IN (0, 1))
             );
             CREATE INDEX IF NOT EXISTS uploads_by_account ON uploads (provider, account, at);
+            CREATE TABLE IF NOT EXISTS media_uploads (
+                provider TEXT NOT NULL,
+                account TEXT NOT NULL,
+                at INTEGER NOT NULL,
+                bytes INTEGER NOT NULL CHECK(bytes >= 0)
+            );
+            CREATE INDEX IF NOT EXISTS media_uploads_by_account ON media_uploads (provider, account, at);
             CREATE TABLE IF NOT EXISTS ci_tokens (
                 token_id TEXT PRIMARY KEY NOT NULL,
                 until INTEGER NOT NULL
@@ -193,6 +200,7 @@ impl ServiceDb {
         _ = try self.db.execute("DELETE FROM sessions WHERE expires <= ?", [Value.Int(now)])
         _ = try self.db.execute("DELETE FROM sign_ins WHERE expires <= ?", [Value.Int(now)])
         _ = try self.db.execute("DELETE FROM uploads WHERE kept = 0 AND at <= ?", [Value.Int(now - 86400)])
+        _ = try self.db.execute("DELETE FROM media_uploads WHERE at <= ?", [Value.Int(now - 86400)])
         _ = try self.db.execute("DELETE FROM ci_tokens WHERE until <= ?", [Value.Int(now)])
     }
 
@@ -257,6 +265,34 @@ impl ServiceDb {
             "#, [Value.Int(now - 3600), Value.Int(now - 86400), Value.Text(account.provider.copy()), Value.Text(account.account.copy())]) else return Usage {}
         return match (row[0].copy(), row[1].copy(), row[2].copy()) {
             (Value.Int(h), Value.Int(d), Value.Int(b)) => Usage { last_hour: u32.wrap(h), last_day: u32.wrap(d), bytes: u64.wrap(b) },
+            _ => Usage {},
+        }
+    }
+}
+
+// Image uploads (CAL-1954) are logged apart from bundles: they count against their own hourly
+// and daily limits, and never against storage.
+impl ServiceDb {
+    /// Logs an image upload of `bytes` bytes by `account` at `now`, taken or not.
+    pub fn log_media(self, account: Account, bytes: u64, now: i64) ! SqliteError {
+        _ = try self.db.execute("INSERT INTO media_uploads (provider, account, at, bytes) VALUES (?, ?, ?, ?)", [
+            Value.Text(account.provider.copy()),
+            Value.Text(account.account.copy()),
+            Value.Int(now),
+            Value.Int(i64.wrap(bytes)),
+        ])
+    }
+
+    /// The image uploads `account` made in the last hour and day before `now`.
+    pub fn media_usage(self, account: Account, now: i64) -> Usage ! SqliteError {
+        let row = try self.db.query_one(#"
+            SELECT
+                coalesce(sum(CASE WHEN at > ? THEN 1 ELSE 0 END), 0),
+                coalesce(sum(CASE WHEN at > ? THEN 1 ELSE 0 END), 0)
+            FROM media_uploads WHERE provider = ? AND account = ?
+            "#, [Value.Int(now - 3600), Value.Int(now - 86400), Value.Text(account.provider.copy()), Value.Text(account.account.copy())]) else return Usage {}
+        return match (row[0].copy(), row[1].copy()) {
+            (Value.Int(h), Value.Int(d)) => Usage { last_hour: u32.wrap(h), last_day: u32.wrap(d), bytes: 0 },
             _ => Usage {},
         }
     }
