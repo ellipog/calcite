@@ -1,0 +1,238 @@
+/// What the clock decided of plugins' calls, kept while recording and forced while replaying, so
+/// a replay decides each as its recording did on a machine of any speed (CAL-1737, D2311).
+///
+/// The tape holds one decision for each place the clock decides, in the order they began:
+///
+/// - **A call on the tick budget** (`Decision.Call`): the milliseconds it was given, 0 for one not
+///   run because its plugin's tick budget was spent, the clock's verdict on it, `CLOCK_*`, and
+///   for a WASM call the clock stopped, the fuel it had burned by then, where a replay stops it.
+///   Events, commands and their suggestions, tasks, messages, async I/O callbacks, network hooks
+///   and permission checks, a permission provider's votes inside another plugin's call among them.
+///   `mob_ai` calls keep their own record (CAL-1568).
+/// - **A gate** (`Decision.Gate`): whether a permission provider had time left in its tick to be
+///   asked at all, `Guard.tick_below_percent`.
+/// - **A routed service call** (`Decision.Route`): its router's verdict (CAL-1760).
+///
+/// A decision's slot is taken as it begins and filled in as it ends, so a call made inside
+/// another, as a vote is, comes after it, as a replay asks for them. The server keeps the tape
+/// in the input log apart from what comes in order, as `PLUGIN_CLOCKS`, and hands it whole to the
+/// plugin host a replay installs. A log without one, made before the tape was, replays as it did
+/// then: each call decided by the replay's own clock.
+module plugin.clocks
+
+import plugin.isolation.{CLOCK_FUEL, Clocked, Guard}
+import protocol.wire.{DecodeError, Reader, Writer}
+
+const KIND_CALL: u8 = 0
+const KIND_GATE: u8 = 1
+const KIND_ROUTE: u8 = 2
+
+const TAPE_LIVE: u8 = 0
+const TAPE_RECORDING: u8 = 1
+const TAPE_REPLAYING: u8 = 2
+
+/// What the clock decided of a routed service call: whether its caller's time refused it, the
+/// fuel it was capped at, what became of it, one of the router's `ROUTE_*` (0 for one that ran),
+/// and its own budget's verdict (CAL-1760).
+pub struct RouteVerdict {
+    pub refused: bool = false
+    pub fuel: i64 = -1
+    pub end: u8 = 0
+    pub clock: Clocked = Clocked()
+}
+
+/// One decision of the clock on the tape.
+pub enum Decision {
+    /// A call on the tick budget.
+    Call(Clocked)
+    /// Whether a permission provider had time left in its tick to be asked.
+    Gate(bool)
+    /// A routed service call.
+    Route(RouteVerdict)
+}
+
+impl Decision {
+    fn kind(self) -> u8 {
+        return match self {
+            Decision.Call(_) => KIND_CALL,
+            Decision.Gate(_) => KIND_GATE,
+            Decision.Route(_) => KIND_ROUTE,
+        }
+    }
+}
+
+/// The decisions of a plugin host's calls, in the order they began: kept while recording, forced
+/// while replaying, and neither live.
+pub struct ClockTape {
+    mode: u8 = TAPE_LIVE
+    kept: List<Decision> = []
+    forced: Deque<Decision> = Deque<Decision>()
+    // Replaying: the decisions the recording had none of, or another kind in their place.
+    missing: u64 = 0
+}
+
+impl ClockTape {
+    /// A tape that neither keeps nor forces decisions, till `record` or `replay`.
+    pub fn new() -> ClockTape {
+        return ClockTape {}
+    }
+
+    /// Keeps each decision from now on, for `take` to give a recording.
+    pub fn record(mut self) {
+        self.mode = TAPE_RECORDING
+    }
+
+    /// Has each decision from now on go as `bytes`, what a recording's `take` gave, says, in
+    /// order: false if they can't be read, and then none is forced.
+    pub fn replay(mut self, bytes: own List<u8>) -> bool {
+        let got = match decode(bytes) {
+            ok(d) => d,
+            err(_) => return false,
+        }
+        self.mode = TAPE_REPLAYING
+        for d in got { self.forced.push_last(d) }
+        return true
+    }
+
+    /// Recording, the decisions kept since this was last asked, encoded, empty for none. Asked
+    /// only between calls, with none under way.
+    pub fn take(mut self) -> List<u8> {
+        if self.kept.is_empty() { return [] }
+        let bytes = encode(self.kept)
+        self.kept.clear()
+        return bytes
+    }
+
+    /// Replaying, the decisions the recording had none of, and those it had that no decision
+    /// has used yet.
+    pub fn unmatched(self) -> (u64, usize) {
+        return (self.missing, self.forced.len())
+    }
+
+    // The decision beginning, `live` as this clock has it, or the recording's in its place: it,
+    // whether it's the recording's, and where `end` fills in the rest.
+    fn begin(mut self, live: Decision) -> (Decision, bool, usize) {
+        if self.mode == TAPE_REPLAYING {
+            if not self.forced.is_empty() and self.forced[0].kind() == live.kind() {
+                if let d = self.forced.pop_first() { return (d, true, 0) }
+            }
+            self.missing += 1
+        } else if self.mode == TAPE_RECORDING {
+            self.kept.push(live)
+            return (live, false, self.kept.len() - 1)
+        }
+        return (live, false, 0)
+    }
+
+    // Recording, what the decision `begin` kept at `at` came to.
+    fn end(mut self, at: usize, done: Decision) {
+        if self.mode != TAPE_RECORDING or at >= self.kept.len() { return }
+        self.kept[at] = done
+    }
+}
+
+/// The decision beginning on the tape at the address `at`, 0 for none: `live` as this clock has
+/// it, or the recording's in its place; whether it's the recording's; and the slot `end_at` fills.
+pub fn begin_at(at: u64, live: Decision) -> (Decision, bool, usize) {
+    if at == 0 { return (live, false, 0) }
+    let cell: [u64; 1] = [at]
+    var tape = unsafe { cell.as_ptr().cast<*ClockTape>().read().to_box() }
+    let got = tape.value.begin(live)
+    unsafe { _ = tape.into_ptr() }
+    return got
+}
+
+/// Recording, what the decision `begin_at` gave `slot` came to, on the tape at `at`.
+pub fn end_at(at: u64, slot: usize, done: Decision) {
+    if at == 0 { return }
+    let cell: [u64; 1] = [at]
+    var tape = unsafe { cell.as_ptr().cast<*ClockTape>().read().to_box() }
+    tape.value.end(slot, done)
+    unsafe { _ = tape.into_ptr() }
+}
+
+/// Begins a call on the tick budget that `guard` decides, on the tape at `at`: replaying, it's
+/// to decide as the recording's did. The slot `call_end` takes, none without a tape.
+pub fn call_begin(at: u64, guard: mut Guard) -> usize? {
+    if at == 0 { return none }
+    _ = guard.take_clock()
+    let (d, forced, slot) = begin_at(at, Decision.Call(Clocked()))
+    if forced {
+        if let Decision.Call(c) = d { guard.force_clock(some(c)) }
+    }
+    return some(slot)
+}
+
+/// Ends the call `call_begin` began, keeping what `guard`'s clock decided of it while recording.
+pub fn call_end(at: u64, slot: usize?, guard: mut Guard) {
+    let s = slot else return
+    let c = guard.take_clock()
+    end_at(at, s, Decision.Call(c))
+}
+
+/// Whether a plugin has time left in its tick to be asked, `live` as this clock has it, or as the
+/// recording's had it, on the tape at `at`.
+pub fn gate(at: u64, live: bool) -> bool {
+    let (d, _, _) = begin_at(at, Decision.Gate(live))
+    return match d {
+        Decision.Gate(b) => b,
+        _ => live,
+    }
+}
+
+/// The tape of `decisions`, as a recording's `take` gives it.
+pub fn encode(decisions: List<Decision>) -> List<u8> {
+    var w = Writer.new()
+    for d in decisions {
+        w.u8(d.kind())
+        match d {
+            Decision.Call(c) => {
+                w.varlong(c.ms)
+                w.u8(c.fault)
+                w.varlong(c.fuel)
+            },
+            Decision.Gate(b) => w.bool(b),
+            Decision.Route(v) => {
+                w.bool(v.refused)
+                w.i64(v.fuel)
+                w.u8(v.end)
+                w.i64(v.clock.ms)
+                w.u8(v.clock.fault)
+            },
+        }
+    }
+    return w.into_bytes()
+}
+
+fn verdict(r: mut Reader) -> u8 ! DecodeError {
+    let fault = try r.u8()
+    if fault > CLOCK_FUEL { fail DecodeError { message: "no such clock verdict as {fault}" } }
+    return fault
+}
+
+fn decode(bytes: own List<u8>) -> List<Decision> ! DecodeError {
+    var r = Reader.new(bytes)
+    var out = List<Decision>()
+    while r.left() > 0 {
+        let kind = try r.u8()
+        if kind == KIND_CALL {
+            let ms = try r.varlong()
+            if ms < 0 { fail DecodeError { message: "a call given {ms} ms" } }
+            let fault = try verdict(mut r)
+            let fuel = try r.varlong()
+            if fuel < -1 or (fuel >= 0 and fault != CLOCK_FUEL) { fail DecodeError { message: "a call stopped at {fuel} fuel" } }
+            out.push(Decision.Call(Clocked { ms: ms, fault: fault, fuel: fuel }))
+        } else if kind == KIND_GATE {
+            out.push(Decision.Gate(try r.bool()))
+        } else if kind == KIND_ROUTE {
+            let refused = try r.bool()
+            let fuel = try r.i64()
+            let end = try r.u8()
+            let ms = try r.i64()
+            out.push(Decision.Route(RouteVerdict { refused: refused, fuel: fuel, end: end, clock: Clocked { ms: ms, fault: try verdict(mut r) } }))
+        } else {
+            fail DecodeError { message: "no such clock decision as {kind}" }
+        }
+    }
+    return out
+}

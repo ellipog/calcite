@@ -298,6 +298,12 @@ const REFS_DROPPED: u8 = 57
 // verdict: one record for a dimension's `sense` calls in a tick, one for each `act`, which a
 // replay forces so it decides the same on a machine of any speed (CAL-1568).
 const MOB_AI_SETTLED: u8 = 58
+// What the clock decided of plugins' calls since the last such record, as the plugin host's
+// `ClockTape` encodes it: each call on the tick budget's milliseconds and verdict, and whether
+// each permission provider had time left to be asked, in the order they began (CAL-1737). A
+// replay takes them apart from the other records and forces each in turn; a log without one runs
+// its plugins on the replay's own clock.
+const PLUGIN_CLOCKS: u8 = 60
 
 // Staging and joining ask for files and can be separated by ordinary
 // worker inputs. Keep the calls in the stream, not in a startup snapshot.
@@ -419,6 +425,7 @@ fn kind_name(tag: u8) -> String {
         TERRAIN => String("took what a terrain call of the generator came to"),
         TERRAIN_SETTLED => String("settled terrain providers' calls"),
         MOB_AI_SETTLED => String("settled what the clock decided of mob AI calls"),
+        PLUGIN_CLOCKS => String("settled what the clock decided of plugin calls"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -462,6 +469,12 @@ pub struct Link {
     // Replaying: the records of the waits for light `waited_light` last read, in order, for
     // `waits_left` to put back those not used (CAL-1315).
     waits_read: List<Record>
+    // Replaying: what the clock decided of plugins' calls, every `PLUGIN_CLOCKS` record's in
+    // order, which the plugin host takes whole, and whether the log had any (CAL-1737).
+    clocks: List<u8> = []
+    has_clocks: bool = false
+    // Whether the end of the replay counted what the plugin host left of them, as once.
+    clocks_counted: bool = false
 }
 
 impl Link {
@@ -521,6 +534,9 @@ impl Link {
             }
             if tag == SENT {
                 link.packets.push_last(Record { tag: tag, body: body })
+            } else if tag == PLUGIN_CLOCKS {
+                link.clocks.extend(body)
+                link.has_clocks = true
             } else if tag == LOGGED {
                 link.lines.push_last(Record { tag: tag, body: body })
             } else {
@@ -1566,6 +1582,48 @@ impl Link {
             w.u8(verdict)
         }
         self.put(MOB_AI_SETTLED, w)
+    }
+
+    /// Recording, keeps `clocks`, what the clock decided of plugins' calls since they were last
+    /// kept, as the plugin host encodes them; nothing for none (CAL-1737).
+    pub fn keep_clocks(mut self, clocks: own List<u8>) {
+        if not self.recording() or clocks.is_empty() { return }
+        var w = Writer.new()
+        w.raw(clocks)
+        self.put(PLUGIN_CLOCKS, w)
+    }
+
+    /// Replaying, everything the recording kept of what the clock decided of plugins' calls, in
+    /// order, which a later call gives no more of; none for a log that kept nothing of it, made
+    /// before it was kept or with no plugin, whose plugins run on the replay's own clock
+    /// (CAL-1737).
+    pub fn take_clocks(mut self) -> List<u8>? {
+        if not self.replaying() or not self.has_clocks { return none }
+        self.has_clocks = false
+        let all = self.clocks.copy()
+        self.clocks.clear()
+        return some(all)
+    }
+
+    /// Replaying, stops: what the recording kept of its plugins' clocks can't be read (CAL-1737).
+    pub fn clocks_damaged(mut self) {
+        self.stop("the log is damaged: what the clock decided of its plugins' calls can't be read")
+    }
+
+    /// Replaying, counts what the plugin host found of the recording's clock decisions once the
+    /// replay ends: `missing` the replay made that the recording had none of, and `left` the
+    /// recording had that the replay didn't make (CAL-1737).
+    pub fn clocks_unmatched(mut self, missing: u64, left: usize) {
+        if not self.replaying() or self.clocks_counted { return }
+        self.clocks_counted = true
+        if missing > 0 {
+            self.compared += 1
+            self.differ("the replay's clock decided {missing} plugin calls the recording's didn't")
+        }
+        if left > 0 {
+            self.compared += 1
+            self.differ("the recording's clock decided {left} plugin calls the replay didn't make")
+        }
     }
 
     /// What a restart by transfer worked out with its secret or by asking an address, `live`,

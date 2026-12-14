@@ -86,6 +86,12 @@ pub struct WasmLimits {
     /// The most linear memory each store (the global store and each worker store) may have, in
     /// bytes.
     pub memory_bytes: u64 = 67108864
+    /// Whether the global instance's next call has no epoch deadline, its fuel alone stopping it,
+    /// as a replay forcing what the recording's clock decided of the call runs it (CAL-1737).
+    pub untimed: bool = false
+    /// The fuel the global instance's next call gets in place of its budget's, -1 for its
+    /// budget's: what a recording's call had burned when its clock stopped it (CAL-1737).
+    pub fuel: i64 = -1
 }
 
 impl WasmLimits {
@@ -887,10 +893,14 @@ impl WasmPlugin {
 
     fn global_call(mut self, host: mut (dyn HostV1)?, export: u32, args: List<u64>, budget_ms: u32) -> i32 ! PluginFault {
         var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
+        g.limits.untimed = self.limits.untimed
+        g.limits.fuel = self.limits.fuel
         let got = match g.invoke(mut host, export, args, budget_ms) {
             ok(v) => Outcome.Done(v),
             err(f) => Outcome.Faulted(f),
         }
+        g.limits.untimed = false
+        g.limits.fuel = -1
         if let Outcome.Done(status) = got {
             if export == EXPORT_ON_LOAD and status >= 0 { self.publish(mut g) }
             if export == EXPORT_ON_UNLOAD { self.publish(mut g, unloading: true) }
@@ -949,6 +959,20 @@ impl WasmPlugin {
         }
         self.global = some(g)
         return try got.result()
+    }
+
+    /// The fuel the global instance's last call burned.
+    pub fn global_fuel(self) -> u64 {
+        return match self.global {
+            some(g) => g.last_fuel,
+            none => 0,
+        }
+    }
+
+    /// Poisons the global instance, as a call its clock stopped does, for a replay of a recording
+    /// that has no fuel for the call to stop at (CAL-1737).
+    pub fn poison_global(mut self) {
+        if let g = mut self.global { g.poisoned = true }
     }
 
     /// Replaces the global instance with a fresh one, dropping its state, as after a fault or
@@ -1088,10 +1112,11 @@ impl WasmInstance {
     // Gives the store fuel and an epoch deadline for a call of `budget_ms`.
     fn arm(self, budget_ms: u32) {
         let ms = if budget_ms == 0 { 1u64 } else { u64(budget_ms) }
-        let fuel = if self.limits.fuel_per_ms > u64.MAX / ms { u64.MAX } else { ms * self.limits.fuel_per_ms }
+        let fuel = if self.limits.fuel >= 0 { u64.wrap(self.limits.fuel) } else if self.limits.fuel_per_ms > u64.MAX / ms { u64.MAX } else { ms * self.limits.fuel_per_ms }
         var s = self.take_state()
         s.value.call_start = unsafe { Instant.now() }
-        s.value.call_budget_ns = ms * 1000000
+        // Untimed, the deadline only ever moves on: fuel stops the call.
+        s.value.call_budget_ns = if self.limits.untimed { u64.MAX } else { ms * 1000000 }
         s.value.timed_out = false
         self.put_state(s)
         unsafe { self.api.arm(self.ctx, fuel, ms) }
