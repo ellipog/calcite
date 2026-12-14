@@ -11,17 +11,51 @@
 /// its `Origin`, when it has one, is the public URL's, its `Sec-Fetch-Site`, when it has one, is
 /// `same-origin`, and its `X-Form-Token` is the session's form token. CI uploads carry a token of
 /// their own instead of a session.
+///
+/// Writes other than uploads take a JSON object of at most `BODY_MAX` bytes. `ACCOUNT` is
+/// `{"provider": "github", "account_id": "<digits>"}`.
+///
+/// - `POST /api/v1/ids/<id>/handover`: `{"to": ACCOUNT}`.
+/// - `PUT /api/v1/ids/<id>/ci-repositories`: `{"repositories": [<repository ID>, ...]}`.
+/// - `POST /api/v1/admin/reviews/<sha256>`: `{"decision": "approve" | "reject", "official":
+///   BOOL}`, where `official` confirms a port official and is false when left out.
+/// - `POST /api/v1/admin/ids/<id>/force-handover`: `{"to": ACCOUNT, "reason": "account_lost" |
+///   "account_compromised" | "bad_faith"}`.
+///
+/// A write that changes something answers `{"changed": true}`, and one that changes nothing as
+/// the directory is now is refused with `unchanged` (409). Publishing a release that is
+/// published answers as the first publish did: it's how a publish that stopped halfway is
+/// finished. An upload answers `{"upload": REVIEW}`, with 202 while it waits for review, and
+/// `GET /api/v1/uploads/<sha256>` gives the same to its uploader. An upload the store refuses
+/// gets `refused` (409) with `"reasons"`, the list of what keeps it out. `REVIEW` is `{"id",
+/// "version", "sha256", "state"}`, `state` being `pending`, `approved` or `rejected`. Pages take
+/// `?after=<key>&limit=<n>` and give `next`, the `after` of the next page, or null on the last:
+///
+/// - `GET /api/v1/admin/pending`: `{"pending": [REVIEW, ...], "next"}`, by SHA-256.
+/// - `GET /api/v1/listings`: `{"as_of", "listings": [LISTING, ...], "next"}`, each plugin ID's
+///   newest release, by ID. `as_of` is when the index served now was issued.
+/// - `GET /api/v1/listings/<id>`: `{"as_of", "id", "releases": [LISTING, ...]}`, newest first.
+///
+/// `LISTING` is `{"id", "entry", "publisher": ACCOUNT, "order", "published": {VERSION: TIME}}`,
+/// with the signed entry as the index lists it.
 module directory.routes
 
 import directory.blobs.{canonical_digest}
 import directory.limits.{Over}
+import plugin.directory_handover.{ForcedReason, Owner, forced_reason}
+import plugin.directory_review.{Decision, Review}
+import plugin.directory_store.{Listed}
 import plugin.manifest.{id_problem}
 import server.i18n.{Locale, directory_account_busy, directory_busy, directory_daily, directory_hourly, directory_storage, directory_too_large}
 import std.http.server.{Response}
+import std.json
 import std.json.{Json}
+import std.url.{form_decode}
 
 /// How long, in seconds, a cache may keep keys.json and index.json.
 pub const DOCUMENT_MAX_AGE: i64 = 60
+/// The most bytes the JSON body of a route other than an upload may have.
+pub const BODY_MAX: usize = 16384
 /// The header that carries a session's form token.
 pub const FORM_TOKEN_HEADER: str = "X-Form-Token"
 /// The cookies a browser keeps: the session, and a sign-in on its way.
@@ -290,6 +324,21 @@ pub fn refusal(status: u16, code: str, message: own String) -> Response {
     return answer(status, Json.Object(body))
 }
 
+/// An upload the store refused: `{"error": "refused", "message", "reasons": [TEXT, ...]}`, the
+/// message being the reasons on one line. The store words them, with what came from the upload
+/// escaped.
+pub fn refused_upload(reasons: List<String>) -> Response {
+    var list: List<Json> = []
+    for r in reasons {
+        list.push(Json.Str(r.copy()))
+    }
+    var body = LinkedMap<String, Json>()
+    body.insert(String("error"), Json.Str(String("refused")))
+    body.insert(String("message"), Json.Str(reasons.join("; ")))
+    body.insert(String("reasons"), Json.Array(list))
+    return answer(409, Json.Object(body))
+}
+
 /// The answer to an upload over `over`, in `loc`, with `Retry-After` when waiting helps.
 pub fn over_limit(over: Over, loc: Locale) -> Response {
     let r = match over {
@@ -312,4 +361,139 @@ pub fn document(bytes: own List<u8>) -> Response {
 /// A published blob, which never changes, for caches to keep a year.
 pub fn blob(bytes: own List<u8>) -> Response {
     return Response.new(200, String("application/octet-stream"), bytes).with_header(String("Cache-Control"), String("public, max-age=31536000, immutable")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+}
+
+/// The JSON object in a request's `body`, or none when it isn't one or is over `BODY_MAX` bytes.
+pub fn body_json(body: List<u8>) -> Json? {
+    if body.len() > BODY_MAX {
+        return none
+    }
+    let text = String.from_utf8(body.copy()) else return none
+    let doc = match json.parse(text) {
+        ok(d) => d,
+        err(_) => return none,
+    }
+    return match doc {
+        Json.Object(_) => some(doc),
+        _ => none,
+    }
+}
+
+/// The account `doc`'s member `name` gives as `ACCOUNT`, once it can be a publisher.
+pub fn owner_in(doc: Json, name: str) -> Owner? {
+    let given = doc.get(String(name)) else return none
+    let Json.Str(provider) = given.get(String("provider")) ?? Json.Null else return none
+    let Json.Str(account) = given.get(String("account_id")) ?? Json.Null else return none
+    let owner = Owner { provider: provider, account: account }
+    return if owner.problem() == none { some(owner) } else { none }
+}
+
+/// The decision a review's body gives, and whether it confirms a port official.
+pub fn decision_in(doc: Json) -> (Decision, bool)? {
+    let Json.Str(word) = doc.get(String("decision")) ?? Json.Null else return none
+    let decision = match word {
+        "approve" => Decision.ManuallyApproved,
+        "reject" => Decision.Rejected,
+        _ => return none,
+    }
+    let official = match doc.get(String("official")) ?? Json.Bool(false) {
+        Json.Bool(b) => b,
+        _ => return none,
+    }
+    return some((decision, official))
+}
+
+/// The repository IDs a `ci-repositories` body lists.
+pub fn repositories_in(doc: Json) -> List<i64>? {
+    let Json.Array(items) = doc.get(String("repositories")) ?? Json.Null else return none
+    var out: List<i64> = []
+    for item in items {
+        let Json.Int(n) = item else return none
+        out.push(n)
+    }
+    return some(out)
+}
+
+/// Whom a forced hand-over's body moves the ID to, and why.
+pub fn forced_in(doc: Json) -> (Owner, ForcedReason)? {
+    let to = owner_in(doc.copy(), "to") else return none
+    let Json.Str(name) = doc.get(String("reason")) ?? Json.Null else return none
+    let reason = forced_reason(name) else return none
+    return some((to, reason))
+}
+
+/// A page of a list: the key it starts after, and how many it gives at most.
+pub struct Page {
+    pub after: String?
+    pub limit: usize
+}
+
+/// The page `query` asks for, with `after` a plugin ID, or a SHA-256 when `digests`, and `limit`
+/// from 1 to `max`, `standard` when it isn't given. None when either is given and isn't one.
+pub fn page_of(query: String, digests: bool, standard: usize, max: usize) -> Page? {
+    var after: String? = none
+    var limit = standard
+    for (k, v) in form_decode(query) {
+        if k == "after" {
+            let fits = if digests { canonical_digest(v.copy()) } else { id_problem(v.copy()) == none }
+            if not fits {
+                return none
+            }
+            after = some(v.copy())
+        } else if k == "limit" {
+            let n = u64.parse(v.copy()) else return none
+            if n < 1 or n > u64(max) {
+                return none
+            }
+            limit = usize.wrap(n)
+        }
+    }
+    return some(Page { after: after, limit: limit })
+}
+
+/// `{"<name>": value}`.
+pub fn wrapped(name: str, value: own Json) -> Json {
+    var m = LinkedMap<String, Json>()
+    m.insert(String(name), value)
+    return Json.Object(m)
+}
+
+/// The name a decision has in `REVIEW`.
+pub fn state_name(d: Decision) -> str {
+    return match d {
+        Decision.Pending => "pending",
+        Decision.ManuallyApproved => "approved",
+        Decision.Rejected => "rejected",
+    }
+}
+
+/// A review as `REVIEW`.
+pub fn review_json(r: Review) -> Json {
+    var m = LinkedMap<String, Json>()
+    m.insert(String("id"), Json.Str(r.id.copy()))
+    m.insert(String("version"), Json.Str(r.version.copy()))
+    m.insert(String("sha256"), Json.Str(r.sha256.copy()))
+    m.insert(String("state"), Json.Str(String(state_name(r.decision))))
+    return Json.Object(m)
+}
+
+/// An account as `ACCOUNT`.
+pub fn account_json(o: Owner) -> Json {
+    var m = LinkedMap<String, Json>()
+    m.insert(String("provider"), Json.Str(o.provider.copy()))
+    m.insert(String("account_id"), Json.Str(o.account.copy()))
+    return Json.Object(m)
+}
+
+/// A release as `LISTING`.
+pub fn listed_json(l: Listed) -> Json {
+    var published = LinkedMap<String, Json>()
+    published.insert(l.release.copy(), Json.Int(l.published))
+    var m = LinkedMap<String, Json>()
+    m.insert(String("id"), Json.Str(l.id.copy()))
+    m.insert(String("entry"), l.entry.copy())
+    m.insert(String("publisher"), account_json(l.owner.copy()))
+    m.insert(String("order"), Json.Int(l.order))
+    m.insert(String("published"), Json.Object(published))
+    return Json.Object(m)
 }
