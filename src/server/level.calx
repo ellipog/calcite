@@ -43,12 +43,9 @@
 /// Where packets are compressed, the first player's encoder compresses it on the way and the body
 /// comes back to be kept in its place, so the others are sent it as it is (D196).
 ///
-/// A view wider than vanilla's 32 has chunks the tickets don't reach: those more than 33 from
-/// the player on an axis. Each player's are loaded as their sender comes to them, at most 64 at
-/// once, and let go once they're sent, with their light as it was saved. A region's file is asked
-/// which chunks it has first, so those it hasn't are sent flat at once, in a flat world, or
-/// generated, and sent unlit, in one that generates. Two players who need the same far chunk
-/// each read it (D179).
+/// Past 33 on either axis, the player tickets no longer guarantee a lit neighbourhood. In a
+/// generating world a sender holds up to 64 such chunks for lighting, not simulation, until
+/// sent (CAL-2095). Flat worlds can send missing chunks straight from their flat body (D179).
 module server.level
 
 import world.environment.{Reading as EnvReading, find as find_attribute}
@@ -1676,9 +1673,12 @@ pub struct Level {
     // The block entities decorations changed in full chunks through an imposter before the level
     // held them, by chunk, each taken as its chunk comes (CAL-1245).
     data_waiting: OpenHashMap<i64, List<(BlockPos, Tag)>> = OpenHashMap<i64, List<(BlockPos, Tag)>>()
-    // The far chunks read for players, and how many each player has being read.
+    // Far reads on flat worlds, and the per-player limit shared with far lighting.
     far: OpenHashMap<i64, Far> = OpenHashMap<i64, Far>()
     far_loads: OpenHashMap<i32, i32> = OpenHashMap<i32, i32>()
+    // The sender holding each far light ticket, and how many of its own the current scan passed.
+    far_lighting: OpenHashMap<i64, i32> = OpenHashMap<i64, i32>()
+    far_visited: i32 = 0
     regions: OpenHashMap<i64, Region> = OpenHashMap<i64, Region>()
     // How many reads of each chunk are asked for and not back.
     asked: OpenHashMap<i64, i32> = OpenHashMap<i64, i32>()
@@ -3807,6 +3807,7 @@ impl Level {
 
     /// Lets go of the far chunks read for `player`, who left.
     pub fn forget_player(mut self, player: i32) {
+        self.reset_far_lighting(player)
         var gone = List<i64>()
         for (k, f) in self.far {
             if f.owner == player {
@@ -3823,9 +3824,29 @@ impl Level {
     /// The chunk at `pos` left `player`'s view: a far chunk read for them goes.
     pub fn forget_far(mut self, pos: ChunkPos, player: i32) {
         let k = pos.pack()
+        if self.far_lighting.get(k) == some(player) {
+            self.release_far_light(k)
+        }
         if self.far.contains(k) and self.far[k].owner == player {
             self.free_far(k)
         }
+    }
+
+    /// A move changes the sender's spiral order. Let it fill the bounded window from the new
+    /// centre, even if requests from the old spiral still fall inside the view.
+    pub fn reset_far_lighting(mut self, player: i32) {
+        if self.far_lighting.is_empty() { return }
+        var gone = List<i64>()
+        for (k, owner) in self.far_lighting {
+            if owner == player { gone.push(k) }
+        }
+        for k in gone { self.release_far_light(k) }
+    }
+
+    fn release_far_light(mut self, k: i64) {
+        let owner = self.far_lighting.remove(k) else return
+        _ = self.dm.remove_ticket(k, Ticket.with_radius(TicketType.FarView, 1))
+        self.far_loads.insert(owner, (self.far_loads.get(owner) ?? 1) - 1)
     }
 
     /// Adds a joining player's spawn ticket, `player_spawn` 3 around `chunk`, and settles what
@@ -11707,12 +11728,13 @@ impl Level {
     /// Sets the player whose sender asks next, whose far chunks are read for them.
     pub fn serve(mut self, player: i32) {
         self.serving = player
+        self.far_visited = 0
     }
 
     /// The chunk at `pos` as it's sent, `ClientboundLevelChunkWithLightPacket`'s ID and fields:
     /// as it was saved, or flat, with the light light gave for it. A flat chunk whose neighbours
-    /// are flat is the flat world's body. A far chunk read for a player has its light as it was
-    /// saved, and goes once it's sent. Each block entity in it is sent with its update tag,
+    /// are flat is the flat world's body. A far read in a flat world uses its saved light.
+    /// Each block entity in it is sent with its update tag,
     /// `BlockEntityInfo.create`.
     ///
     /// A holder's chunk sent with light's light is kept if `keep`, as another player is still to
@@ -11733,6 +11755,9 @@ impl Level {
 
     fn packet_with(mut self, pos: ChunkPos, flat: FlatWorld, keep: bool, defer_encode: bool) -> ChunkPacket {
         let k = pos.pack()
+        if not self.far_lighting.is_empty() {
+            self.release_far_light(k)
+        }
         if self.block_entity_ids.is_empty() {
             self.block_entity_ids = block_entity_ids()
         }
@@ -15784,7 +15809,9 @@ impl Level {
         if level <= FULL or was_full or self.full_told.contains(k) or self.full_hidden.contains(k) {
             self.full_maybe.push(k)
         }
-        if not self.spawns.is_empty() {
+        // A chunk demoted before its generation spawn step can return already lit. There
+        // won't be another light reply to queue it, even when no player is joining.
+        if level <= FULL and not self.spawn_due.is_empty() {
             self.spawn_maybe(k)
         }
         // A chunk told full that drops below it is demoted, `demoteFullChunk`, whatever comes
@@ -24206,13 +24233,31 @@ impl EntityTicking for Level {
 }
 
 impl Chunks for Level {
-    // A chunk the tickets reach goes once it ticks and light's given its light, which is wanted
-    // from when it's lit and the sender comes to it (D264, D266). One further goes at once if a
-    // holder has it, initialized, with its light, if chunks are read, if nothing's read, or if
-    // its region's file hasn't it, so it's flat; otherwise it's read for the player, if they've
-    // fewer than 64 being read, and goes once it's read. The sender stops at one whose region's
-    // file is still to say, or past the most reads.
+    // Generated terrain goes once the chunk and its neighbours are lit (D264, D266).
+    // In a flat world a far chunk can instead use saved light or the flat world's packet.
     fn next(mut self, pos: ChunkPos, near: bool) -> Next {
+        if not near and self.makes_terrain and self.lighting {
+            // Wait for the same 3x3 of lit chunks as a near send. An initialized border
+            // column can still be missing its own light, or light from a neighbour.
+            let k = pos.pack()
+            let owner = self.far_lighting.get(k)
+            if owner == some(self.serving) { self.far_visited += 1 }
+            if self.ready_to_send(pos) {
+                return if self.light_wanted(pos) { Next.Skip } else { Next.Send }
+            }
+            if owner != none { return Next.Skip }
+            let loads = self.far_loads.get(self.serving) ?? 0
+            if loads >= MOST_FAR_LOADS {
+                // Another sender may have released an earlier shared request. Don't stop
+                // before reaching the requests that can free this player's slots.
+                return if self.far_visited >= loads { Next.Stop } else { Next.Skip }
+            }
+            _ = self.dm.add_ticket(k, Ticket.with_radius(TicketType.FarView, 1))
+            self.far_lighting.insert(k, self.serving)
+            self.far_loads.insert(self.serving, loads + 1)
+            self.far_visited += 1
+            return Next.Skip
+        }
         if near {
             // A chunk lit is wanted with its light once the sender comes to it, so the light's here
             // by the time the chunks around it are lit too, and it can be sent (D266).
