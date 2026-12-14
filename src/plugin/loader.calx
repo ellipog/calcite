@@ -45,7 +45,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, log_lines}
-import plugin.isolation.{Budget, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, StageAccount, StageReport, StageSettled, WorkerScope, set_table}
+import plugin.isolation.{Budget, Clocked, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, StageAccount, StageReport, StageSettled, WorkerScope, set_table}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.abi_v1.{FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
@@ -216,6 +216,10 @@ pub enum Notice {
     TerrainHeapUnavailable(String)
     InvalidWorldgenOverride
     InvalidPermissionOverride
+    /// Plugins claimed one mob type's AI: the type, the plugin chosen and the others (CAL-1568).
+    MobAiConflict(String, String, List<String>)
+    /// `[mob_ai]` in `plugins/overrides.toml` is invalid or names a plugin without that claim.
+    InvalidMobAiOverride
     RestoreFailed(String)
     /// A line a plugin logged: its ID, level and text.
     Log(String, u32, String)
@@ -258,6 +262,8 @@ pub struct Plugin {
     pub guard: Guard
     permission_priority: i32? = none
     worldgen: bool = false
+    // Whether it claimed a mob type's AI (CAL-1568).
+    mob_ai: bool = false
     terrain_stops: List<TerrainLease> = []
     terrain_worlds: List<u64> = []
     pool: TerrainPool? = none
@@ -1161,6 +1167,10 @@ pub struct PluginHost {
     pub permission_conflict: Notice? = none
     pub worldgen_conflicts: List<Notice> = []
     generation_policy: Selection = Selection()
+    pub mob_ai_conflicts: List<Notice> = []
+    // Which plugin runs each claimed mob type's AI, and how many claims it last chose among.
+    mob_policy: Selection = Selection()
+    mob_resolved: usize = 0
     // Open replay dimensions have no ChunkJobs to hold their provider plans.
     replay_choices: List<TerrainChoice> = []
     terrain_scratch: TerrainScratch? = none
@@ -1292,6 +1302,7 @@ impl PluginHost {
                     }
                 }
                 host.select_worldgen()
+                host.select_mob_ai()
                 let took = unsafe { Instant.now() }.nanos_since(began) / 1000
                 host.notices.push(Notice.Summary(0, refused, took))
                 return host
@@ -1326,6 +1337,7 @@ impl PluginHost {
         host.drop_carried_unloaded()
         host.select_permissions()
         host.select_worldgen()
+        host.select_mob_ai()
         host.deferred.push(Work.PruneCache)
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         host.notices.push(Notice.Summary(host.load_order.len(), refused, took))
@@ -1574,6 +1586,10 @@ impl PluginHost {
                 if p.worldgen {
                     self.generation_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.worldgen.copy() })
                 }
+                p.mob_ai = not registration.mob_ai.is_empty()
+                if p.mob_ai {
+                    self.mob_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.mob_ai.copy() })
+                }
                 for (event, mask) in registration.events {
                     if not self.events.contains(event) { self.events.insert(event, []) }
                     self.events[event].push((self.plugins.len(), mask))
@@ -1654,6 +1670,64 @@ impl PluginHost {
             current.push(notice)
         }
         self.worldgen_conflicts = current
+    }
+
+    // Picks which plugin runs each claimed mob type's AI, as `[mob_ai]` in
+    // `plugins/overrides.toml` pins it, else by priority (CAL-1568).
+    fn select_mob_ai(mut self) {
+        let valid = match provider_override(self.settings.dir, "mob_ai") {
+            ok(some(value)) => self.mob_policy.configure(value),
+            ok(none) => true,
+            err(_) => false,
+        }
+        self.resolve_mob_ai(valid)
+    }
+
+    fn resolve_mob_ai(mut self, valid: bool) {
+        let (conflicts, found) = self.mob_policy.resolve()
+        self.mob_resolved = self.mob_policy.claims.len()
+        if (not valid or not found) and not self.mob_policy.warned_invalid {
+            self.notices.push(Notice.InvalidMobAiOverride)
+            self.mob_policy.warned_invalid = true
+        }
+        var current = List<Notice>()
+        for c in conflicts {
+            let notice = Notice.MobAiConflict(c.target.copy(), c.winner.copy(), c.others.copy())
+            if not self.mob_ai_conflicts.contains(notice.copy()) { self.notices.push(notice.copy()) }
+            current.push(notice)
+        }
+        self.mob_ai_conflicts = current
+    }
+
+    /// Whether any enabled plugin runs a mob type's AI.
+    pub fn has_mob_ai(self) -> bool {
+        for p in self.plugins {
+            if p.mob_ai and p.enabled { return true }
+        }
+        return false
+    }
+
+    /// Each mob type whose AI an enabled plugin runs, in name order: the type, the plugin's
+    /// index and its claim's handle (CAL-1568).
+    pub fn mob_ai_claims(self) -> List<(String, usize, AbiHandle)> {
+        var out = List<(String, usize, AbiHandle)>()
+        for (target, i, handle) in self.mob_policy.chosen() {
+            if i < self.plugins.len() and self.plugins[i].enabled and self.plugins[i].mob_ai { out.push((target.copy(), i, handle)) }
+        }
+        return out
+    }
+
+    /// Makes plugin `i`'s next call decide as `clocked` says whatever its clock reads, as a
+    /// replay of a recording that had it so does (CAL-1568).
+    pub fn force_clock(mut self, i: usize, clocked: Clocked?) {
+        if i < self.plugins.len() { self.plugins[i].guard.force_clock(clocked) }
+    }
+
+    /// What the clock decided of plugin `i`'s last call since this was last asked, nothing if
+    /// none ran; drops a forced verdict no call used.
+    pub fn take_clock(mut self, i: usize) -> Clocked {
+        if i >= self.plugins.len() { return Clocked() }
+        return self.plugins[i].guard.take_clock()
     }
 
     pub fn worldgen_provider(self, info: StageInfo) -> AbiHandle? {
@@ -1765,7 +1839,8 @@ impl PluginHost {
     pub fn terrain_time(mut self, now: u64) {
         if not self.settings.terrain_inputs { return }
         for p in mut self.plugins {
-            if p.pool != none { p.guard.input_time(now) }
+            // Mob AI calls run on the tick and fault by its recorded clock too (CAL-1568).
+            if p.pool != none or p.mob_ai { p.guard.input_time(now) }
         }
     }
 
@@ -1900,6 +1975,8 @@ impl PluginHost {
             self.plugins[i].stop_terrain()
             self.generation_policy.remove(i)
         }
+        // Its mob types fall to the next claim, or back to their goals (CAL-1568).
+        if self.plugins[i].mob_ai { self.mob_policy.remove(i) }
         if let Backend.Wasm(_, _) = self.plugins[i].backend { self.plugins[i].backend = Backend.None }
     }
 
@@ -1907,6 +1984,7 @@ impl PluginHost {
     // Only announce conflicts among the surviving claims.
     fn resolve_after_disables(mut self, previous_claims: usize) {
         if self.generation_policy.claims.len() != previous_claims { self.resolve_worldgen(true) }
+        if self.mob_policy.claims.len() != self.mob_resolved { self.resolve_mob_ai(true) }
     }
 
     // Queue accepted stacks for the server and show them to subsequent callbacks.
@@ -2252,6 +2330,9 @@ impl PluginHost {
         self.replay_choices.clear()
         self.generation_policy = Selection()
         self.worldgen_conflicts.clear()
+        self.mob_policy = Selection()
+        self.mob_ai_conflicts.clear()
+        self.mob_resolved = 0
         self.events.clear()
         if let s = mut self.services { s.value.stop() }
     }
@@ -3011,8 +3092,8 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
             out
         },
         Backend.Wasm(wasm, host) => {
-            let ms = p.guard.budget_ms(budget)
-            if p.guard.disabled or ms <= 0 {
+            let ms = p.guard.call_ms(budget)
+            if ms <= 0 {
                 return Outcome { status: none, fault: none, micros: 0 }
             }
             let state = host.attach(bindings)
@@ -3043,8 +3124,8 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
             out
         },
         Backend.Foreign(r, handle) => {
-            let ms = p.guard.budget_ms(budget)
-            if p.guard.disabled or ms <= 0 {
+            let ms = p.guard.call_ms(budget)
+            if ms <= 0 {
                 Outcome { status: none, fault: none, micros: 0 }
             } else {
                 push_plugin_context(p.manifest.id, handler)
