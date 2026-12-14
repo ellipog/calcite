@@ -271,11 +271,14 @@ pub fn main() {
 
     // Plugins (CAL-1733): their share of the ticks, a spike naming the plugin that took most of
     // it, a tick under the thresholds naming none, and a profile's rows as what each plugin did
-    // since it started, a plugin loaded since counting from nothing.
+    // since it started, a plugin loaded since counting from nothing. 1.5 ms of plugin time was
+    // since the last close as it started, 1 ms of it before the first tick began: neither the
+    // rows nor the session count it. The session's ticks and the time around them, 1 ms before
+    // the sixth tick and 0.25 ms after the last, add up to the rows.
     var pp = Profiler.new()
     var pnow: u64 = 1000000000
     _ = pp.start(pnow, 1700000000000, 1, ProfileOptions { local_only: true })
-    pp.plugins_at_start([plugin_row("alpha", 4, 100000, 0), plugin_row("beta", 0, 0, 0)])
+    pp.plugins_at_start([plugin_row("alpha", 4, 100000, 0), plugin_row("beta", 0, 0, 0)], 1500000)
     var named = 0
     for i in 0..20 {
         pp.begin_tick(i + 1, pnow, 1700000000000 + i64(i) * 50)
@@ -286,7 +289,7 @@ pub fn main() {
             named += 1
             top = some(PluginTop { id: String("beta"), ns: 59000000, handler: String("task"), call_ns: 45000000 })
         }
-        _ = pp.end_tick_with(total, plugin_ns, top)
+        _ = pp.end_tick_with(total, plugin_ns, if i == 0 or i == 5 { 1000000 } else { 0 }, top)
         pnow += 50000000
     }
     check("{named}", "1", "only the spike names a plugin")
@@ -304,13 +307,18 @@ pub fn main() {
         spike_text.push_str(line.get_string(Language.empty()))
     }
     check("{spike_text.contains("plugins 60.00 ms, most: beta 59.00 ms (task)")}", "true", "spike line names the plugin: {spike_text}")
-    let pres = pp.finish(pnow, ServerSnapshot { mc_version: String("26.4"), plugins: [plugin_row("alpha", 10, 400000, 1), plugin_row("beta", 6, 9000000, 0), plugin_row("gamma", 1, 50000, 0)] }, none, none) else panic("expected plugin profile")
-    check("{pres.plugin_ns}", "98000000", "profile plugin time")
+    let pres = pp.finish(pnow, ServerSnapshot { mc_version: String("26.4"), plugins: [plugin_row("alpha", 10, 400000, 1), plugin_row("beta", 6, 98400000, 0), plugin_row("gamma", 1, 50000, 0)], plugin_pending: 250000 }, none, none) else panic("expected plugin profile")
+    check("{pres.plugin_ns} {pres.plugin_between_ns}", "97500000 1250000", "profile plugin time in its ticks and around them")
     var tops = String()
     for (id, ns) in pres.top_plugins {
         tops.push_str("{id}={ns} ")
     }
-    check(tops, "beta=9000000 alpha=300000 gamma=50000 ", "profile top plugins, own time since the start")
+    check(tops, "beta=98400000 alpha=300000 gamma=50000 ", "profile top plugins, own time since the start")
+    var rows_ns = 0u64
+    for (_, ns) in pres.top_plugins {
+        rows_ns += ns
+    }
+    check("{rows_ns}", "{pres.plugin_ns + pres.plugin_between_ns}", "the rows add up to the time in the ticks and around them")
     let pjson = match parse(pres.json.copy()) {
         ok(j) => j,
         err(e) => panic("plugin profile JSON invalid: {e}"),
@@ -318,14 +326,15 @@ pub fn main() {
     check("{json_at(pjson, "/plugins").len()}", "3", "profile plugin rows")
     check(json_str(pjson, "/plugins/0/id"), "beta", "first plugin row")
     check(json_num(pjson, "/plugins/0/calls"), "6", "plugin calls since the start")
-    check(json_num(pjson, "/plugins/0/self_ns"), "9000000", "plugin time since the start")
-    check(format_fixed(json_f64(pjson, "/plugins/0/ms_per_tick"), 2), "0.45", "plugin ms a tick")
+    check(json_num(pjson, "/plugins/0/self_ns"), "98400000", "plugin time since the start")
+    check(format_fixed(json_f64(pjson, "/plugins/0/ms_per_tick"), 2), "4.92", "plugin ms a tick")
     check(json_num(pjson, "/plugins/1/calls"), "6", "alpha calls since the start")
     check(json_num(pjson, "/plugins/1/faults"), "1", "alpha faults since the start")
     check("{json_at(pjson, "/plugins/1/handlers").len()}", "1", "alpha's handlers that ran")
     check(json_str(pjson, "/plugins/2/id"), "gamma", "a plugin loaded since counts from nothing")
-    check(json_num(pjson, "/summary/plugin_ns"), "98000000", "summary plugin time")
-    check(format_fixed(json_f64(pjson, "/summary/plugin_share"), 1), "36.3", "summary plugin share")
+    check(json_num(pjson, "/summary/plugin_ns"), "97500000", "summary plugin time")
+    check(json_num(pjson, "/summary/plugin_between_ns"), "1250000", "summary plugin time around the ticks")
+    check(format_fixed(json_f64(pjson, "/summary/plugin_share"), 1), "36.1", "summary plugin share")
     if not pres.json.contains("\"plugin\":\"beta\"") or not pres.json.contains("\"handler\":\"task\"") {
         panic("profile spike doesn't name the plugin")
     }
@@ -354,12 +363,27 @@ pub fn main() {
         check("{format_mspt_plugins_in(wide, wide, wide, [], loc).len()}", "1", "mspt without a plugin that took time {loc.code()}")
         let health_line = format_health_plugins_in(2, 1, wide, 3, 4, 1048576, loc).get_string(lang)
         check("{health_line.contains("4.90 ms")} {health_line.contains("36.3%")} {health_line.contains("1")}", "true true true", "health plugin line {loc.code()}: {health_line}")
-        let listed = format_plugins_lines_in([idle.copy(), busy.copy()], loc)
+        let listed = format_plugins_lines_in([idle.copy(), busy.copy()], false, loc)
         check("{listed.len()}", "5", "plugin list lines {loc.code()}")
         let first = listed[1].get_string(lang)
-        check("{first.contains("beta")} {first.contains("2.50 ms/t")} {first.contains("1500.0 µs")}", "true true true", "busiest plugin first {loc.code()}: {first}")
-        check("{listed[2].get_string(lang).contains("task")} {listed[3].get_string(lang).contains("alpha")}", "true true", "handlers under their plugin {loc.code()}")
+        check("{first.contains("beta")} {first.contains("2.50 ms/t")} {first.contains("1500.0 µs")} {first.contains("1.50 ms")}", "true true true true", "busiest plugin first {loc.code()}: {first}")
+        let handlers = listed[2].get_string(lang)
+        check("{handlers.contains("task 9.00 ms (100%)")} {listed[3].get_string(lang).contains("alpha")}", "true true", "handlers under their plugin {loc.code()}: {handlers}")
+        // In a profile, a row is its own time in the recording and its peak since the start, in
+        // the order given.
+        var recorded = busy.copy()
+        recorded.handlers[SLOT_TASK].peak_ns = 4000000
+        recorded.heap = 2000
+        let in_profile = format_plugins_lines_in([recorded, idle.copy()], true, loc)
+        check("{in_profile.len()}", "5", "plugin lines in a profile {loc.code()}")
+        let top = in_profile[1].get_string(lang)
+        check("{top.contains("beta")} {top.contains("9.00 ms")} {top.contains("ms/t")} {top.contains("4.00 ms")} {top.contains("2 KB")}", "true true false true true", "plugin row in a profile {loc.code()}: {top}")
+        check("{in_profile[0].get_string(lang).contains("2")}", "true", "plugin header in a profile {loc.code()}")
     }
+    let en = Language.empty()
+    let one_call = format_plugins_lines_in([plugin_row("solo", 1, 3000, 1)], true, Locale.En)
+    check("{one_call[1].get_string(en).contains("1 call ")} {one_call[1].get_string(en).contains("1 fault")}", "true true", "one call and one fault: {one_call[1].get_string(en)}")
+    check("{format_plugins_lines_in([busy.copy()], false, Locale.En)[1].get_string(en).contains("6 calls")}", "true", "calls")
 
     // Default-constructed Profiler ignores end_tick when begin_tick never ran
     var bare = Profiler {}

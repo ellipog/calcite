@@ -399,8 +399,8 @@ fn with_plugins(entry: own SpikeEntry, plugin_ns: u64, top: PluginTop?) -> Spike
 }
 
 /// Each plugin's table at the end of a session, less its table at its start: the plugin's row
-/// with `handlers` what it did in the session, its own time first. A plugin that loaded since
-/// counts from nothing.
+/// with `handlers` what it did in the session, its own time first. A plugin that loaded since, or
+/// whose table started again, as a host that replaced its own would, counts from nothing.
 pub fn plugins_since(end: List<PluginRow>, start: List<PluginRow>) -> List<PluginRow> {
     var out = List<PluginRow>()
     for row in end {
@@ -408,9 +408,13 @@ pub fn plugins_since(end: List<PluginRow>, start: List<PluginRow>) -> List<Plugi
         var before = List<HandlerStat>()
         for s in start {
             if s.id == row.id {
-                before = s.handlers.copy()
-                r.stage_calls = row.stage_calls.saturating_sub(s.stage_calls)
-                r.stage_ns = row.stage_ns.saturating_sub(s.stage_ns)
+                if row.total().calls >= s.total().calls { before = s.handlers.copy() }
+                if row.stage_calls >= s.stage_calls {
+                    r.stage_calls = row.stage_calls - s.stage_calls
+                    r.stage_ns = row.stage_ns.saturating_sub(s.stage_ns)
+                    r.stage_hits = row.stage_hits.saturating_sub(s.stage_hits)
+                    r.stage_faults = row.stage_faults.saturating_sub(s.stage_faults)
+                }
                 break
             }
         }
@@ -482,8 +486,10 @@ pub struct ServerSnapshot {
     pub be_counts: Map<String, i64> = Map<String, i64>()
     pub chunk_entity_counts: Map<String, i64> = Map<String, i64>()
     pub chunk_be_counts: Map<String, i64> = Map<String, i64>()
-    /// Each plugin's row as the session ends (CAL-1733).
+    /// Each plugin's row as the session ends, and the plugins' time since the last tick closed,
+    /// which isn't in a tick the session counted (CAL-1733).
     pub plugins: List<PluginRow> = List<PluginRow>()
+    pub plugin_pending: u64 = 0
 }
 
 /// Options when starting a deep profiling session.
@@ -519,9 +525,11 @@ pub struct ProfileResult {
     pub top_chunks: List<(String, i32, i32, u64)>
     pub share: bool
     pub local_only: bool
-    /// What plugins took of the session's ticks, and each plugin's own time in it, the most
+    /// What plugins took of the session's ticks, what they took outside them, and each plugin's
+    /// own time in it, the most
     /// first (CAL-1733).
     pub plugin_ns: u64 = 0
+    pub plugin_between_ns: u64 = 0
     pub top_plugins: List<(String, u64)> = List<(String, u64)>()
 }
 
@@ -746,9 +754,25 @@ struct ActiveSession {
     timeline_next: usize = 0
     spikes: List<SpikeEntry> = List<SpikeEntry>()
     total_spikes: i32 = 0
-    // What plugins took of its ticks, and each plugin's row as it started (CAL-1733).
+    // What plugins took of its ticks; what they took outside them, between ticks, in ticks it
+    // didn't count or after the last; what they'd taken since the last tick closed as it
+    // started, which neither counts; and each plugin's row as it started. The first two add up
+    // to the rows' time (CAL-1733).
     plugin_ns: u64 = 0
+    plugin_between_ns: u64 = 0
+    plugin_skip_ns: u64 = 0
     plugins_at_start: List<PluginRow> = List<PluginRow>()
+}
+
+// Plugins took `inside` of a tick the session counts and `outside` of the time around it: what
+// they'd taken before it started goes first, from the time before the tick, then from the tick's
+// (CAL-1733).
+fn add_plugins(s: mut ActiveSession, inside: u64, outside: u64) {
+    let before = s.plugin_skip_ns.min(outside)
+    let early = (s.plugin_skip_ns - before).min(inside)
+    s.plugin_skip_ns -= before + early
+    s.plugin_between_ns += outside - before
+    s.plugin_ns += inside - early
 }
 
 fn add_entry_i64(m: mut Map<i64, EntryStat>, key: i64, ns: u64) {
@@ -883,11 +907,28 @@ impl Profiler {
     }
 
     /// Keeps each plugin's row as the session starts, which `finish` compares with its rows at
-    /// the end (CAL-1733).
-    pub fn plugins_at_start(mut self, rows: own List<PluginRow>) {
+    /// the end, and `pending`, the plugins' time since the last tick closed, which is in the next
+    /// close but not in the rows the session compares (CAL-1733).
+    pub fn plugins_at_start(mut self, rows: own List<PluginRow>, pending: u64) {
         if let s = mut self.session {
             s.plugins_at_start = rows
+            s.plugin_skip_ns = pending
         }
+    }
+
+    /// Each plugin's row in the running session, `rows` less its rows as it started, or none
+    /// without one (CAL-1733).
+    pub fn plugins_in_profile(self, rows: List<PluginRow>) -> List<PluginRow>? {
+        if let s = self.session {
+            return some(plugins_since(rows, s.plugins_at_start))
+        }
+        return none
+    }
+
+    /// Plugins took `ns` outside a tick the session counts: in a tick that isn't counted, as
+    /// while the levels are prepared (CAL-1733).
+    pub fn plugins_outside(mut self, ns: u64) {
+        if let s = mut self.session { add_plugins(mut s, 0, ns) }
     }
 
     /// Whether the tick that took `total_ns` is one `end_tick` keeps a spike or a monitor line
@@ -1042,13 +1083,15 @@ impl Profiler {
     /// Returns `some((SpikeEntry, skipped))` when `/profile monitor` should emit an alert line
     /// (rate-limited to at most once per second).
     pub fn end_tick(mut self, total_ns: u64) -> (SpikeEntry, u64)? {
-        return self.end_tick_with(total_ns, 0, none)
+        return self.end_tick_with(total_ns, 0, 0, none)
     }
 
     /// `end_tick`, where plugins took `plugin_ns` of the tick and `top` took most, which only a
-    /// tick `names_plugins` needs (CAL-1733).
-    pub fn end_tick_with(mut self, total_ns: u64, plugin_ns: u64, top: PluginTop?) -> (SpikeEntry, u64)? {
+    /// tick `names_plugins` needs, and `between_ns` since the tick before ended and before this
+    /// one began (CAL-1733).
+    pub fn end_tick_with(mut self, total_ns: u64, plugin_ns: u64, between_ns: u64, top: PluginTop?) -> (SpikeEntry, u64)? {
         if not self.cur.started {
+            self.plugins_outside(plugin_ns + between_ns)
             return none
         }
         self.cur.started = false
@@ -1064,7 +1107,7 @@ impl Profiler {
         if let s = mut self.session {
             s.ticks_total += 1
             s.total_work_ns += total_ns
-            s.plugin_ns += plugin_ns
+            add_plugins(mut s, plugin_ns, between_ns)
             s.hist.add(total_ns)
             for i in 0..PHASE_COUNT {
                 let v = self.cur.phases[i]
@@ -1168,7 +1211,10 @@ impl Profiler {
 
     /// Finishes the active profiling session and produces both JSON and vanilla dump formats.
     pub fn finish(mut self, now_ns: u64, snap: ServerSnapshot, override_share: bool?, override_local: bool?) -> ProfileResult? {
-        let s = self.session.take() else return none
+        var s = self.session.take() else return none
+        // What plugins took since the last tick closed is in the rows, after the last tick it
+        // counted (CAL-1733).
+        add_plugins(mut s, 0, snap.plugin_pending)
         self.active = false
         let cpu_pct = self.sample_cpu()
         let rss = unsafe { memory() }
@@ -1302,6 +1348,7 @@ impl Profiler {
             share: share,
             local_only: local_only,
             plugin_ns: s.plugin_ns,
+            plugin_between_ns: s.plugin_between_ns,
             top_plugins: top_plugins,
         })
     }
@@ -1626,6 +1673,8 @@ fn write_plugins(w: mut JsonWriter, plugins: List<PluginRow>, ticks: i32) {
         jf_u64(mut w, "heap_bytes", p.heap)
         jf_u64(mut w, "worker_calls", p.stage_calls)
         jf_u64(mut w, "worker_ns", p.stage_ns)
+        jf_u64(mut w, "worker_budget_hits", p.stage_hits)
+        jf_u64(mut w, "worker_faults", p.stage_faults)
         w.name(String("handlers"))
         w.begin_array()
         for (slot, h) in p.ranked() {
@@ -1716,6 +1765,7 @@ fn build_profile_json(
     jf_u64(mut w, "total_work_ns", s.total_work_ns)
     jf_u64(mut w, "plugin_ns", s.plugin_ns)
     jf_f64(mut w, "plugin_share", if s.total_work_ns > 0 { round2((f64.nearest(s.plugin_ns) * 100.0) / f64.nearest(s.total_work_ns)).min(100.0) } else { 0.0 })
+    jf_u64(mut w, "plugin_between_ns", s.plugin_between_ns)
     w.end_object()
 
     w.name(String("phases"))

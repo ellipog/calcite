@@ -4545,6 +4545,9 @@ pub struct Network {
     profile_uploads: List<(Source, i32?, ProfileUpload, String)> = List<(Source, i32?, ProfileUpload, String)>()
     perf_profile_owned: bool = false
     cli_profile_path: String? = none
+    // What plugins took between the last tick's close and this tick's start, which `tick_took`
+    // keeps apart from the tick's own (CAL-1733).
+    plugin_between: u64 = 0
     // The trace `debug function` writes as the queue runs, `ExecutionContext.tracer` (CAL-363).
     tracer: Trace? = none
     // The `fetchprofile` lookups waiting on Mojang's services (CAL-363).
@@ -7955,9 +7958,14 @@ impl Network {
             Input.Tick(now) => {
                 let t0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
                 self.tick(now)
+                // The plugins' tick closes as `tick_took` closes it live (CAL-1733).
+                let t1 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
+                let took = if t1 >= t0 { t1 - t0 } else { 0 }
+                let (plugin_ns, between, top) = self.close_plugin_tick(took)
                 if self.profiler.active and self.levels_ready {
-                    let t1 = self.profiler.clock_ns()
-                    _ = self.profiler.end_tick(if t1 >= t0 { t1 - t0 } else { 0 })
+                    _ = self.profiler.end_tick_with(took, plugin_ns, between, top)
+                } else {
+                    self.profiler.plugins_outside(plugin_ns + between)
                 }
             },
             Input.Sweep(now) => self.sweep(now),
@@ -10204,6 +10212,7 @@ impl Network {
     /// counts down. Then the levels settle, as vanilla's do while it waits for the next tick
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
     pub fn tick(mut self, now: u64) {
+        self.plugin_between = self.plugins_pending()
         if let d = mut self.driver {
             d.host.tick_time(now)
             d.host.new_tick()
@@ -10695,10 +10704,10 @@ impl Network {
         self.tick_rate.end_tick_work(now)
     }
 
-    // What plugins took of the tick that took `took`, each plugin's tick closed, and, where the
-    // profiler keeps a spike or a monitor line of it, the plugin that took most, which is only
-    // looked up then (CAL-1733).
-    fn close_plugin_tick(mut self, took: u64) -> (u64, PluginTop?) {
+    // What plugins took of the tick that took `took`, and before it began since the tick before
+    // closed, each plugin's tick closed, and, where the profiler keeps a spike or a monitor line
+    // of it, the plugin that took most, which is only looked up then (CAL-1733).
+    fn close_plugin_tick(mut self, took: u64) -> (u64, u64, PluginTop?) {
         let names = self.profiler.names_plugins(took)
         var tick = PluginTick()
         var id = String()
@@ -10706,10 +10715,28 @@ impl Network {
             tick = d.host.close_tick()
             if names and tick.top != NO_PLUGIN { id = d.host.id_at(tick.top) }
         }
+        let between = self.plugin_between.min(tick.ns)
+        self.plugin_between = 0
         if id.is_empty() {
-            return (tick.ns, none)
+            return (tick.ns - between, between, none)
         }
-        return (tick.ns, some(PluginTop { id: id, ns: tick.top_ns, handler: String(plugin_slot_name(tick.top_slot)), call_ns: tick.top_call_ns }))
+        return (tick.ns - between, between, some(PluginTop { id: id, ns: tick.top_ns, handler: String(plugin_slot_name(tick.top_slot)), call_ns: tick.top_call_ns }))
+    }
+
+    // What plugins took since the last tick closed (CAL-1733).
+    fn plugins_pending(self) -> u64 {
+        return match self.driver {
+            some(d) => d.host.pending_ns(),
+            none => 0,
+        }
+    }
+
+    // Whether any plugin loaded, disabled or not (CAL-1733).
+    fn has_plugins(self) -> bool {
+        return match self.driver {
+            some(d) => not d.host.plugins.is_empty(),
+            none => false,
+        }
     }
 
     /// The tick that ran took `took` nanoseconds, kept where it ran on past its autosave, as
@@ -10717,11 +10744,12 @@ impl Network {
     pub fn tick_took(mut self, took: u64) {
         self.perf_took(took)
         self.last_tick_took = took
-        let (plugin_ns, top) = self.close_plugin_tick(took)
+        let (plugin_ns, between, top) = self.close_plugin_tick(took)
         if not self.levels_ready {
+            self.profiler.plugins_outside(plugin_ns + between)
             return
         }
-        if let (alert, skipped) = self.profiler.end_tick_with(took, plugin_ns, top) {
+        if let (alert, skipped) = self.profiler.end_tick_with(took, plugin_ns, between, top) {
             if let (src, owner) = self.monitor_source {
                 if self.source_alive(src, owner) {
                     let mloc = self.source_locale(src)
@@ -92851,17 +92879,19 @@ impl Network {
     }
 
     // A profile started: each handler's peak starts again, and each plugin's row is kept for
-    // its end to compare with (CAL-1733).
+    // its end to compare with, beside what plugins took since the last tick closed, which the
+    // next close counts but the rows' difference won't (CAL-1733).
     fn plugins_at_profile_start(mut self) {
         if let d = mut self.driver {
             d.host.reset_peaks()
         }
         let rows = self.plugin_rows()
-        self.profiler.plugins_at_start(rows)
+        let pending = self.plugins_pending()
+        self.profiler.plugins_at_start(rows, pending)
     }
 
-    // The plugins loaded and disabled, and their summed budget hits, faults, and heap, for
-    // `/health` (CAL-1733).
+    // The plugins loaded and disabled, and their summed budget hits, faults, worldgen stages'
+    // included, and heap, for `/health` (CAL-1733).
     fn plugin_health(self) -> (usize, usize, u64, u64, u64) {
         let rows = self.plugin_rows()
         var disabled = 0usize
@@ -92873,8 +92903,8 @@ impl Network {
                 disabled += 1
             }
             let t = r.total()
-            hits += t.budget_hits
-            faults += t.faults
+            hits += t.budget_hits + r.stage_hits
+            faults += t.faults + r.stage_faults
             heap += r.heap
         }
         return (rows.len(), disabled, hits, faults, heap)
@@ -92922,6 +92952,7 @@ impl Network {
             chunk_entity_counts: chunk_e,
             chunk_be_counts: chunk_be,
             plugins: self.plugin_rows(),
+            plugin_pending: self.plugins_pending(),
         }
     }
 
@@ -92941,7 +92972,7 @@ impl Network {
         for msg in format_tps_lines_in(t5, t10, t60, t300, t900, target, self.tick_rate.frozen, self.tick_rate.sprinting(), m10, cpu, rss, limit, loc) {
             self.success(source, msg.copy(), false)
         }
-        if not self.plugin_rows().is_empty() {
+        if self.has_plugins() {
             let msg = format_tps_plugins_in(self.profiler.plugin_share(200), loc)
             self.success(source, msg, false)
         }
@@ -93077,7 +93108,13 @@ impl Network {
                 return 1
             },
             ProfileAction.Plugins => {
-                for msg in format_plugins_lines_in(self.plugin_rows(), loc) {
+                // While a profile runs, each plugin's rows in it (CAL-1733).
+                let rows = self.plugin_rows()
+                let lines = match self.profiler.plugins_in_profile(rows.copy()) {
+                    some(since) => format_plugins_lines_in(since, true, loc),
+                    none => format_plugins_lines_in(rows, false, loc),
+                }
+                for msg in lines {
                     self.success(source, msg.copy(), false)
                 }
                 return 1

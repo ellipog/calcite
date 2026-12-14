@@ -1241,9 +1241,14 @@ impl ServiceRouter for Router {
             }
             let held = clock_ns(clock)
             let routed_held = clock_ns(routed_clock(clock))
+            // The service's row is counted below, once its fault is known, as `invoke` counts
+            // other calls.
+            let outer_ns = clock_ns(b.nest)
+            set_clock(b.nest, 0)
             let called = unsafe { Instant.now() }
-            let out = invoke(mut lent.plugin, mut runtimes, b, String("service"), SLOT_SERVICE, Entry.Call, scope, false, Budget.Service, CALL_KIND_SERVICE, service.raw, given, false)
+            let out = invoke_backend(mut lent.plugin, mut runtimes, b, String("service"), Entry.Call, scope, false, Budget.Service, CALL_KIND_SERVICE, service.raw, given, false)
             let ran_ns = unsafe { Instant.now() }.nanos_since(called)
+            let nested_ns = clock_ns(b.nest)
             let clocked = lent.plugin.guard.take_clock()
             // Its time as its caller is charged it: less what its own service calls kept out.
             let inside = clock_ns(clock) - held
@@ -1276,6 +1281,10 @@ impl ServiceRouter for Router {
             // Every call's time, its own services' included once, which a calling service's own
             // time leaves out.
             set_clock(routed_clock(clock), routed_held + took)
+            // Its row: all of the call, its fault report and fresh instance included, less the
+            // plugin calls in it, with an overrun counted as running out of budget (CAL-1733).
+            set_clock(b.nest, outer_ns + took)
+            if out.ran { lent.plugin.stats.value.record(SLOT_SERVICE, if took > nested_ns { took - nested_ns } else { 0 }, fault_class(failed)) }
             let over = match failed {
                 some(f) => f.kind == FaultKind.OverBudget or f.kind == FaultKind.OutOfFuel,
                 none => false,
@@ -2818,6 +2827,15 @@ impl PluginHost {
         return t
     }
 
+    /// What its plugins took since the last tick closed, which the next close counts.
+    pub fn pending_ns(self) -> u64 {
+        var ns = 0u64
+        for p in self.plugins {
+            ns += p.stats.value.tick_ns
+        }
+        return ns
+    }
+
     /// Clears what its plugins took since the last tick closed without counting it, as the
     /// server takes the host: their loads ran before any tick.
     pub fn forget_tick(mut self) {
@@ -2867,6 +2885,8 @@ impl PluginHost {
                 heap: if p.enabled { heap } else { 0 },
                 stage_calls: m.stage_calls,
                 stage_ns: m.stage_ns,
+                stage_hits: m.stage_hits,
+                stage_faults: m.stage_faults,
             })
         }
         return out
@@ -4080,14 +4100,16 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
     let out = invoke_backend(mut p, mut runtimes, bindings, handler, entry, scope, load, budget, kind, subject, input, statuses_fault)
     let inner = clock_ns(nest)
     set_clock(nest, outer + out.wall)
-    if out.ran {
-        let fault = match out.fault {
-            none => FAULT_NONE,
-            some(f) => if f.kind == FaultKind.OutOfFuel or f.kind == FaultKind.OverBudget { FAULT_BUDGET } else { FAULT_OTHER },
-        }
-        p.stats.value.record(slot, if out.wall > inner { out.wall - inner } else { 0 }, fault)
-    }
+    if out.ran { p.stats.value.record(slot, if out.wall > inner { out.wall - inner } else { 0 }, fault_class(out.fault)) }
     return out
+}
+
+// How a plugin's stats count a call that ended with `fault`.
+fn fault_class(fault: Fault?) -> u8 {
+    return match fault {
+        none => FAULT_NONE,
+        some(f) => if f.kind == FaultKind.OutOfFuel or f.kind == FaultKind.OverBudget { FAULT_BUDGET } else { FAULT_OTHER },
+    }
 }
 
 // --- live reloads (CAL-1734) ---------------------------------------------------------------------

@@ -45,7 +45,7 @@ Other `/profile` subcommands:
 | `/profile spikes` | Lists recent automatic lag spikes captured by the always-on flight recorder (ticks at or above `profile-spike-ms`, default 50 ms) |
 | `/profile entities` | Live entity and active block entity counts by type and dimension |
 | `/profile chunks` | Densest loaded chunks with clickable `/tp` coordinates |
-| `/profile plugins` | Each plugin's time per tick, calls, mean and longest call, budget hits, faults, heap, and the handlers that took most of its time |
+| `/profile plugins` | Each plugin's time per tick, calls, mean and longest call, budget hits, faults, heap, and the handlers that took most of its time; while a profile runs, what each did since it started |
 | `/profile monitor [ms\|stop]` | Streams slow ticks above `ms` (default 50) to chat or console (at most once per second) |
 
 Vanilla `/perf start|stop` uses the same scoped profiler, writing full hierarchical breakdowns into `server/profiling.txt` and `server/profile.json` inside `debug/profiling/*.zip` (which can be dropped directly onto `calcitemc.com/profile`).
@@ -57,10 +57,11 @@ Every call into a plugin is timed, always, whether or not a profile is running. 
 Each plugin keeps a row per handler (`on_load`, `command`, `task`, each event, and the rest) with its calls, time, longest call, budget hits, and faults. Its time per tick is a moving average over about the last minute.
 
 - A lag spike or a `/profile monitor` line names the plugin that took most of that tick, and its slowest handler, when plugins took any of it.
-- A profile's report has a `plugins` list with each plugin's rows for the recording, and each tick's and spike's plugin time.
+- A profile's report has a `plugins` list with each plugin's rows for the recording, its worker stages' time, budget hits and faults among them, and each tick's and spike's plugin time. In its summary, `plugin_ns` is plugin time inside the ticks and `plugin_between_ns` the time between them, such as events from players' packets; the two add up to the rows' time.
+- A [live reload](../plugins/reloading.md) keeps a plugin's rows, so its time counts across both versions, and `on_reload` has a row of its own.
 - The console bar shows how many plugins are enabled and their time per tick.
 - With `enable-query`, the full query lists the plugins enabled and their versions, as Bukkit's does. `query-plugins=false` in `calcite.properties` lists none, as vanilla's does.
-- The management server answers `calcite:plugins` with each plugin's rows as JSON. `rpc.discover` doesn't list it, so its document stays vanilla's.
+- The management server answers `calcite:plugins` with each plugin's rows, worker stages included, as JSON. `rpc.discover` doesn't list it, so its document stays vanilla's.
 
 ## Replay profiling and A/B diffs
 
