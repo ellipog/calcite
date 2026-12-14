@@ -24,6 +24,19 @@ export const SERVER_ZH: ServerDict = {
 			title: '下载',
 			description: 'Windows、Linux 和 macOS 每夜构建。',
 		},
+		profile: {
+			title: '性能分析',
+			description: '查看 Calcite 的 tick 时间线、火焰图、实体和方块实体热点、区块热力图以及卡顿峰值。',
+			kicker: '性能报告',
+			private: {
+				title: '私有性能报告',
+				description: '一份 Calcite 服务器性能报告，只有最先打开它的浏览器能查看，关闭该标签页后即被删除。创建者可以将其分享 24 小时。',
+			},
+			gone: {
+				title: '性能报告已失效',
+				description: '这份 Calcite 服务器性能报告已过期或被删除。分享的报告保留 24 小时，私有报告在标签页关闭后删除。',
+			},
+		},
 		docs: {
 			title: '文档：运行服务端',
 			kicker: '文档',

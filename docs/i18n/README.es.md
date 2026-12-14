@@ -38,6 +38,7 @@ Todavía no hay una versión estable. Cada noche se compila el último commit cu
 ## Documentación
 
 - [Ejecutar Calcite](../guide/README.md): compilar e iniciar un servidor, configuración, proxies, consola, grabación y migración de mundos
+- [Docker y paneles de alojamiento](es/docs/guide/docker.md): la imagen, Docker Compose y los eggs de Pterodactyl y Pelican
 - [Plan de desarrollo](../PLAN.md): fases, tareas e hitos de validación
 - [Registro de decisiones](../decisions.md): todo lo que está decidido y por qué
 - [Pregeneración de chunks](../pregen.md): `/pregen`, estilo Chunky integrado
