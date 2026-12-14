@@ -36,6 +36,7 @@ import std.bytes.{hex}
 import std.fs.{FsError, Kind, create_new, is_dir, is_file, kind, list, make_dir, make_dir_all, make_link, read, read_link, read_text, remove_dir_all, remove_file, rename_synced, write_parts}
 import std.hash.{sha256}
 import std.path
+import std.thread.{sleep}
 import std.time.{Timestamp}
 
 /// The folder backups go in, as the updater makes them, from the server's folder.
@@ -591,7 +592,61 @@ pub fn restore_at_boot(paths: PluginPaths, backups: String, handed_over: bool, f
         }
         return none
     }
+    if restore_pending(backups.copy()) {
+        try wait_for_release(paths.copy(), RELEASE_WAIT_NS)
+    }
     return try apply_pending(paths, backups, fault)
+}
+
+/// How long a boot with a rollback pending waits for an exiting process to let go of the plugin
+/// folders.
+pub const RELEASE_WAIT_NS: u64 = 20000000000
+const RELEASE_STEP_NS: u64 = 250000000
+
+/// The name a folder `wait_for_release` moves aside has for that moment.
+pub fn probe_of(live: String) -> String {
+    return "{live}.rollback-probe"
+}
+
+// A cold restart starts the new process before the old one has exited, and on Windows a folder
+// holding a library the old one still has open can't be renamed. This moves each live folder
+// aside and back until that works, up to `wait_ns`, so the rollback's own moves don't fail on
+// it. A folder a stop left aside between the two moves comes back first. Where one can't come
+// back, the rollback is stuck with that folder aside, and the next start tries again.
+fn wait_for_release(paths: PluginPaths, wait_ns: u64) ! RestoreProblem {
+    for live in [paths.plugins.copy(), paths.data.copy()] {
+        let probe = probe_of(live.copy())
+        if is_dir(probe.copy()) and not exists_at(live.copy()) {
+            if let err(e) = move_waiting(probe.copy(), live.copy(), wait_ns) {
+                fail RestoreProblem.Stuck(e, probe)
+            }
+        }
+        if not is_dir(live.copy()) {
+            continue
+        }
+        if let err(_) = move_waiting(live.copy(), probe.copy(), wait_ns) {
+            continue
+        }
+        if let err(e) = move_waiting(probe.copy(), live, wait_ns) {
+            fail RestoreProblem.Stuck(e, probe)
+        }
+    }
+}
+
+fn move_waiting(from: String, to: String, wait_ns: u64) ! SetProblem {
+    var waited: u64 = 0
+    loop {
+        match rename_synced(from.copy(), to.copy()) {
+            ok => return,
+            err(e) => {
+                if waited >= wait_ns {
+                    fail SetProblem.Move(from.copy(), to.copy(), fs_words(e))
+                }
+                unsafe { sleep(RELEASE_STEP_NS) }
+                waited += RELEASE_STEP_NS
+            },
+        }
+    }
 }
 
 struct Pending {
