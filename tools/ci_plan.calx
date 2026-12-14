@@ -1948,36 +1948,34 @@ fn parse_deep_log_rig_run_id(log: String) -> i64? {
 
 struct DeepRunExecInfo {
     plan_job_id: i64?
+    plan_observed: bool
     plan_succeeded: bool
+    plan_failed: bool
     deep_tests_ran: bool
+}
+
+fn unknown_deep_run_exec_info() -> DeepRunExecInfo {
+    return DeepRunExecInfo {
+        plan_job_id: none,
+        plan_observed: false,
+        plan_succeeded: false,
+        plan_failed: false,
+        deep_tests_ran: false,
+    }
 }
 
 fn inspect_deep_run_execution(jobs_json: String) -> DeepRunExecInfo {
     let parsed = match parse_json(jobs_json) {
         ok(v) => v,
-        err(_) => return DeepRunExecInfo {
-            plan_job_id: none,
-            plan_succeeded: false,
-            deep_tests_ran: false,
-        },
+        err(_) => return unknown_deep_run_exec_info(),
     }
-    let Json.Object(root_obj) = parsed else return DeepRunExecInfo {
-        plan_job_id: none,
-        plan_succeeded: false,
-        deep_tests_ran: false,
-    }
-    let jobs_val = root_obj.find(String("jobs")) else return DeepRunExecInfo {
-        plan_job_id: none,
-        plan_succeeded: false,
-        deep_tests_ran: false,
-    }
-    let Json.Array(items) = jobs_val else return DeepRunExecInfo {
-        plan_job_id: none,
-        plan_succeeded: false,
-        deep_tests_ran: false,
-    }
+    let Json.Object(root_obj) = parsed else return unknown_deep_run_exec_info()
+    let jobs_val = root_obj.find(String("jobs")) else return unknown_deep_run_exec_info()
+    let Json.Array(items) = jobs_val else return unknown_deep_run_exec_info()
     var plan_job_id: i64? = none
+    var plan_observed = false
     var plan_succeeded = false
+    var plan_failed = false
     var deep_tests_ran = false
     for item in items {
         let Json.Object(obj) = item else continue
@@ -1989,8 +1987,13 @@ fn inspect_deep_run_execution(jobs_json: String) -> DeepRunExecInfo {
                     plan_job_id = some(id)
                 }
             }
-            if conclusion == "success" {
-                plan_succeeded = true
+            if not conclusion.is_empty() {
+                plan_observed = true
+                if conclusion == "success" {
+                    plan_succeeded = true
+                } else if conclusion == "failure" or conclusion == "timed_out" or conclusion == "startup_failure" {
+                    plan_failed = true
+                }
             }
         } else if name.starts_with("Debug (") or name.starts_with("Stack depth (") {
             if conclusion == "success" or conclusion == "failure" or conclusion == "timed_out" {
@@ -2000,7 +2003,9 @@ fn inspect_deep_run_execution(jobs_json: String) -> DeepRunExecInfo {
     }
     return DeepRunExecInfo {
         plan_job_id: plan_job_id,
+        plan_observed: plan_observed,
         plan_succeeded: plan_succeeded,
+        plan_failed: plan_failed,
         deep_tests_ran: deep_tests_ran,
     }
 }
@@ -2024,14 +2029,21 @@ fn record_deep_run_outcome(
 ) -> (List<i64>, List<i64>) {
     var next_proc = processed.copy()
     var next_fails = pre_exec_fails.copy()
+    if not exec.plan_observed {
+        return (next_proc, next_fails)
+    }
     if exec.plan_succeeded and (exec.deep_tests_ran or plan_mode == "skip") {
         if not has_i64(next_proc.copy(), rid) {
             next_proc.push(rid)
         }
         return (next_proc, next_fails)
     }
-    // Pre-execution failure (plan or compiler build failed before Debug/Stack depth ran):
-    // allow one automatic retry, then suppress at >= 2 pre-execution failures to prevent loops.
+    if not exec.plan_failed and not exec.plan_succeeded {
+        return (next_proc, next_fails)
+    }
+    // Confirmed pre-execution failure (observed failed plan, or succeeded plan whose
+    // compiler build failed before Debug/Stack depth ran): allow one automatic retry,
+    // then suppress at >= 2 confirmed pre-execution failures to prevent loops.
     next_fails.push(rid)
     if count_i64(next_fails.copy(), rid) >= 2 and not has_i64(next_proc.copy(), rid) {
         next_proc.push(rid)
@@ -2065,13 +2077,31 @@ fn parse_display_title_rig_run_id(title: String) -> i64? {
     return none
 }
 
-fn resolve_deep_run_rig_id(plan_log: String, display_title: String, plan_succeeded: bool, fallback_hint: i64?) -> i64? {
+fn parse_deep_log_watermark_ms(log: String) -> i64? {
+    let prefix = String("queue-watermark-ms=")
+    for raw_line in log.lines() {
+        let line = strip_gh_timestamp(raw_line.trim().copy())
+        if line.starts_with(prefix.copy()) {
+            let rest = line[prefix.len()..].copy().trim().copy()
+            if let v = parse_pos_i64(rest) {
+                return some(v)
+            }
+        }
+    }
+    return none
+}
+
+fn resolve_deep_run_rig_id(plan_log: String, display_title: String, exec: DeepRunExecInfo, fallback_hint: i64?) -> i64? {
+    if not exec.plan_observed {
+        return none
+    }
     if let id = parse_deep_log_rig_run_id(plan_log) {
         return some(id)
     }
-    // Only fall back to display_title / dispatch hint when planning failed BEFORE printing
-    // `trigger-rig-run=`. A successful plan without that marker was a clean skip (e.g. legacy 26.3).
-    if plan_succeeded {
+    // Only fall back to display_title / dispatch hint when we OBSERVED `Plan deep checks` fail
+    // BEFORE printing `trigger-rig-run=`. Missing job metadata (`not plan_observed`) and clean
+    // skips (`plan_succeeded` without marker) never fall back to display_title.
+    if not exec.plan_failed {
         return none
     }
     if let id = parse_display_title_rig_run_id(display_title) {
@@ -2107,16 +2137,42 @@ fn select_deep_runs_for_window(
     return ready
 }
 
-fn page_all_eligible_processed(page_eligible_ids: List<i64>, processed: List<i64>) -> bool {
-    if page_eligible_ids.is_empty() {
-        return false
+fn compute_next_queue_watermark_ms(
+    prev_watermark_ms: i64?,
+    scan_complete: bool,
+    incomplete_complete: bool,
+    earliest_incomplete_ms: i64?,
+    picked_created_ms: i64?,
+    newest_rig_ms: i64?,
+) -> i64? {
+    // Fail-closed: never advance the watermark if pagination or incomplete-run queries were
+    // truncated or hit API errors.
+    if not scan_complete or not incomplete_complete {
+        return prev_watermark_ms
     }
-    for id in page_eligible_ids {
-        if not has_i64(processed.copy(), id) {
-            return false
+    var raw_bound: i64? = match picked_created_ms {
+        some(ms) => some(ms),
+        none => newest_rig_ms,
+    }
+    if let inc = earliest_incomplete_ms {
+        raw_bound = match raw_bound {
+            none => some(inc),
+            some(cur) => if inc < cur { some(inc) } else { some(cur) },
         }
     }
-    return true
+    let bound = raw_bound else return prev_watermark_ms
+    // 10-minute safety overlap guards against webhook registration delay or clock skew.
+    let margin_ms: i64 = 600000i64
+    if bound <= margin_ms {
+        return prev_watermark_ms
+    }
+    let cand = bound - margin_ms
+    if let prev = prev_watermark_ms {
+        if cand < prev {
+            return some(prev)
+        }
+    }
+    return some(cand)
 }
 
 fn parse_single_workflow_run_json(raw_json: String) -> WorkflowRunSummary? {
@@ -2237,6 +2293,8 @@ fn run_next_deep_rig_run(args: Args) {
     var processed: List<i64> = []
     var pre_exec_fails: List<i64> = []
     var seen_deep_ids: List<i64> = []
+    var prev_watermark_ms: i64? = none
+    var deep_api_error = false
     if let cur_id = current_deep {
         seen_deep_ids.push(cur_id)
         var cur_title = String()
@@ -2245,40 +2303,55 @@ fn run_next_deep_rig_run(args: Args) {
                 cur_title = json_str_field(cur_obj, String("display_title")) ?? String()
             }
         }
-        var cur_exec = DeepRunExecInfo {
-            plan_job_id: none,
-            plan_succeeded: false,
-            deep_tests_ran: false,
-        }
+        var cur_exec = unknown_deep_run_exec_info()
         var cur_log = String()
+        var cur_log_ok = true
         if let ApiValue.Ok(raw_jobs) = gh_api_raw("repos/{repo}/actions/runs/{cur_id}/jobs?per_page=100") {
             cur_exec = inspect_deep_run_execution(raw_jobs)
             if let plan_jid = cur_exec.plan_job_id {
-                if let ApiValue.Ok(log) = gh_api_job_log(repo.copy(), plan_jid) {
-                    cur_log = log
+                match gh_api_job_log(repo.copy(), plan_jid) {
+                    ApiValue.Ok(log) => {
+                        cur_log = log
+                    }
+                    ApiValue.Err(_) => {
+                        cur_log_ok = false
+                    }
                 }
             }
         }
-        if let rid = resolve_deep_run_rig_id(cur_log.copy(), cur_title, cur_exec.plan_succeeded, hint_rig) {
-            let summary = parse_plan_log_summary(cur_log)
-            let (p2, f2) = record_deep_run_outcome(rid, cur_exec, summary.mode, processed, pre_exec_fails)
-            processed = p2
-            pre_exec_fails = f2
+        if not cur_exec.plan_observed or not cur_log_ok {
+            deep_api_error = true
+        } else {
+            if cur_exec.plan_succeeded {
+                if let wm = parse_deep_log_watermark_ms(cur_log.copy()) {
+                    prev_watermark_ms = some(wm)
+                }
+            }
+            if let rid = resolve_deep_run_rig_id(cur_log.copy(), cur_title, cur_exec, hint_rig) {
+                let summary = parse_plan_log_summary(cur_log)
+                let (p2, f2) = record_deep_run_outcome(rid, cur_exec, summary.mode, processed, pre_exec_fails)
+                processed = p2
+                pre_exec_fails = f2
+            }
         }
     }
 
-    // Paginate completed rig.yml pushes up to a durable boundary (pre-split inline-deep era on
-    // main, an entire 100-run page whose eligible runs are all processed, or end of history up
-    // to 10 pages = 1000 runs). Retain all fetched rig-deep runs across pages so extending
-    // oldest_ms never loses already-fetched deep records from short pages.
+    // Paginate completed rig.yml pushes up to a TRUE monotonic boundary:
+    //   1) end of rig.yml push history (< 100 runs on page),
+    //   2) the pre-split inline-deep migration boundary on main (`has_inline_deep == true`), or
+    //   3) a previously emitted `queue-watermark-ms` (guaranteed <= earliest pending AND <=
+    //      earliest incomplete rig.yml push run at the time it was computed).
+    // Retain all fetched rig-deep runs across pages so extending oldest_ms never loses records.
     var filtered: List<WorkflowRunSummary> = []
     var seen_rig_ids: List<i64> = []
     var oldest_ms: i64? = none
+    var newest_rig_ms: i64? = none
     var fetched_deep_runs: List<WorkflowRunSummary> = []
     var fetched_deep_ids: List<i64> = []
     var fetched_deep_oldest_ms: i64? = none
     var deep_page: i64 = 1
     var deep_exhausted = false
+    var scan_complete = false
 
     var rig_page: i64 = 1
     while rig_page <= 10 {
@@ -2291,13 +2364,28 @@ fn run_next_deep_rig_run(args: Args) {
             err(e) => fail_plan("ci_plan: parsing rig.yml runs (page {rig_page}): {e}"),
         }
         if rig_runs.is_empty() {
+            scan_complete = true
             break
         }
         var page_oldest_main: WorkflowRunSummary? = none
-        var page_eligible_ids: List<i64> = []
+        var page_oldest_any_ms: i64? = none
         for r in rig_runs {
+            let upd_any = match page_oldest_any_ms {
+                none => true,
+                some(cur) => r.created_ms < cur,
+            }
+            if upd_any {
+                page_oldest_any_ms = some(r.created_ms)
+            }
             if not is_deep_target_branch(r.head_branch.copy()) {
                 continue
+            }
+            let upd_new = match newest_rig_ms {
+                none => true,
+                some(cur) => r.created_ms > cur,
+            }
+            if upd_new {
+                newest_rig_ms = some(r.created_ms)
             }
             if r.conclusion == "cancelled" {
                 continue
@@ -2312,7 +2400,6 @@ fn run_next_deep_rig_run(args: Args) {
             }
             seen_rig_ids.push(r.id)
             filtered.push(r.copy())
-            page_eligible_ids.push(r.id)
             if r.head_branch == "main" {
                 let is_older_main = match page_oldest_main.copy() {
                     none => true,
@@ -2345,6 +2432,7 @@ fn run_next_deep_rig_run(args: Args) {
                 let raw_deep = match gh_api_raw("repos/{repo}/actions/workflows/rig-deep.yml/runs?status=completed&per_page=100&page={deep_page}") {
                     ApiValue.Ok(s) => s,
                     ApiValue.Err(_) => {
+                        deep_api_error = true
                         deep_exhausted = true
                         break
                     }
@@ -2352,6 +2440,7 @@ fn run_next_deep_rig_run(args: Args) {
                 let deep_runs = match parse_workflow_runs_json(raw_deep, none) {
                     ok(r) => r,
                     err(_) => {
+                        deep_api_error = true
                         deep_exhausted = true
                         break
                     }
@@ -2383,21 +2472,32 @@ fn run_next_deep_rig_run(args: Args) {
             let to_consume = select_deep_runs_for_window(fetched_deep_runs.copy(), min_ms, seen_deep_ids.copy(), exclude_deep)
             for dr in to_consume {
                 seen_deep_ids.push(dr.id)
-                var exec = DeepRunExecInfo {
-                    plan_job_id: none,
-                    plan_succeeded: false,
-                    deep_tests_ran: false,
-                }
+                var exec = unknown_deep_run_exec_info()
                 var log = String()
+                var log_ok = true
                 if let ApiValue.Ok(raw_jobs) = gh_api_raw("repos/{repo}/actions/runs/{dr.id}/jobs?per_page=100") {
                     exec = inspect_deep_run_execution(raw_jobs)
                     if let plan_jid = exec.plan_job_id {
-                        if let ApiValue.Ok(s) = gh_api_job_log(repo.copy(), plan_jid) {
-                            log = s
+                        match gh_api_job_log(repo.copy(), plan_jid) {
+                            ApiValue.Ok(s) => {
+                                log = s
+                            }
+                            ApiValue.Err(_) => {
+                                log_ok = false
+                            }
                         }
                     }
                 }
-                if let rid = resolve_deep_run_rig_id(log.copy(), dr.display_title.copy(), exec.plan_succeeded, none) {
+                if not exec.plan_observed or not log_ok {
+                    deep_api_error = true
+                    continue
+                }
+                if prev_watermark_ms == none and exec.plan_succeeded {
+                    if let wm = parse_deep_log_watermark_ms(log.copy()) {
+                        prev_watermark_ms = some(wm)
+                    }
+                }
+                if let rid = resolve_deep_run_rig_id(log.copy(), dr.display_title.copy(), exec, none) {
                     let summary = parse_plan_log_summary(log)
                     let (p2, f2) = record_deep_run_outcome(rid, exec, summary.mode, processed, pre_exec_fails)
                     processed = p2
@@ -2407,11 +2507,19 @@ fn run_next_deep_rig_run(args: Args) {
         }
 
         if rig_runs.len() < 100 {
+            scan_complete = true
             break
         }
-        // Durable boundary check: stop paginating only when the ENTIRE 100-run page is already
-        // processed, OR the oldest main run on this page is from the pre-split inline-deep era.
-        var hit_boundary = page_all_eligible_processed(page_eligible_ids, processed.copy())
+        // Durable monotonic boundary check: stop ONLY when we have passed the proven
+        // queue-watermark-ms, OR reached the pre-split inline-deep migration boundary on main.
+        var hit_boundary = false
+        if let wm = prev_watermark_ms {
+            if let po = page_oldest_any_ms {
+                if po < wm {
+                    hit_boundary = true
+                }
+            }
+        }
         if not hit_boundary {
             if let om = page_oldest_main {
                 if let ApiValue.Ok(raw_jobs) = gh_api_raw("repos/{repo}/actions/runs/{om.id}/jobs?per_page=100") {
@@ -2424,6 +2532,7 @@ fn run_next_deep_rig_run(args: Args) {
             }
         }
         if hit_boundary {
+            scan_complete = true
             break
         }
         rig_page += 1
@@ -2458,6 +2567,7 @@ fn run_next_deep_rig_run(args: Args) {
                                 let raw_deep = match gh_api_raw("repos/{repo}/actions/workflows/rig-deep.yml/runs?status=completed&per_page=100&page={deep_page}") {
                                     ApiValue.Ok(s) => s,
                                     ApiValue.Err(_) => {
+                                        deep_api_error = true
                                         deep_exhausted = true
                                         break
                                     }
@@ -2465,6 +2575,7 @@ fn run_next_deep_rig_run(args: Args) {
                                 let deep_runs = match parse_workflow_runs_json(raw_deep, none) {
                                     ok(r) => r,
                                     err(_) => {
+                                        deep_api_error = true
                                         deep_exhausted = true
                                         break
                                     }
@@ -2495,21 +2606,27 @@ fn run_next_deep_rig_run(args: Args) {
                             let to_consume = select_deep_runs_for_window(fetched_deep_runs.copy(), min_ms, seen_deep_ids.copy(), exclude_deep)
                             for dr in to_consume {
                                 seen_deep_ids.push(dr.id)
-                                var exec = DeepRunExecInfo {
-                                    plan_job_id: none,
-                                    plan_succeeded: false,
-                                    deep_tests_ran: false,
-                                }
+                                var exec = unknown_deep_run_exec_info()
                                 var log = String()
+                                var log_ok = true
                                 if let ApiValue.Ok(raw_jobs) = gh_api_raw("repos/{repo}/actions/runs/{dr.id}/jobs?per_page=100") {
                                     exec = inspect_deep_run_execution(raw_jobs)
                                     if let plan_jid = exec.plan_job_id {
-                                        if let ApiValue.Ok(s) = gh_api_job_log(repo.copy(), plan_jid) {
-                                            log = s
+                                        match gh_api_job_log(repo.copy(), plan_jid) {
+                                            ApiValue.Ok(s) => {
+                                                log = s
+                                            }
+                                            ApiValue.Err(_) => {
+                                                log_ok = false
+                                            }
                                         }
                                     }
                                 }
-                                if let rid = resolve_deep_run_rig_id(log.copy(), dr.display_title.copy(), exec.plan_succeeded, none) {
+                                if not exec.plan_observed or not log_ok {
+                                    deep_api_error = true
+                                    continue
+                                }
+                                if let rid = resolve_deep_run_rig_id(log.copy(), dr.display_title.copy(), exec, none) {
                                     let summary = parse_plan_log_summary(log)
                                     let (p2, f2) = record_deep_run_outcome(rid, exec, summary.mode, processed, pre_exec_fails)
                                     processed = p2
@@ -2548,15 +2665,22 @@ fn run_next_deep_rig_run(args: Args) {
         i += 1
     }
 
+    var rig_jobs_api_error = false
     var candidates: List<DeepQueueCandidate> = []
     for r in pending {
         let raw_jobs = match gh_api_raw("repos/{repo}/actions/runs/{r.id}/jobs?per_page=100") {
             ApiValue.Ok(s) => s,
-            ApiValue.Err(_) => continue,
+            ApiValue.Err(_) => {
+                rig_jobs_api_error = true
+                continue
+            }
         }
         let info = match inspect_rig_run_jobs(raw_jobs) {
             ok(v) => v,
-            err(_) => continue,
+            err(_) => {
+                rig_jobs_api_error = true
+                continue
+            }
         }
         if info.has_inline_deep {
             if r.head_branch == "main" {
@@ -2589,6 +2713,68 @@ fn run_next_deep_rig_run(args: Args) {
     }
     let picked = select_next_deep_rig_run(candidates, processed, exclude_rig)
 
+    // Query currently incomplete rig.yml push runs across all non-completed statuses so the
+    // emitted queue-watermark-ms never advances past an in-flight slow push.
+    var incomplete_complete = not deep_api_error and not rig_jobs_api_error
+    var earliest_incomplete_ms: i64? = none
+    if incomplete_complete {
+        let active_statuses: List<String> = [
+            String("queued"),
+            String("in_progress"),
+            String("waiting"),
+            String("pending"),
+            String("requested"),
+        ]
+        for st in active_statuses {
+            let raw_inc = match gh_api_raw("repos/{repo}/actions/workflows/rig.yml/runs?event=push&status={st}&per_page=100") {
+                ApiValue.Ok(s) => s,
+                ApiValue.Err(_) => {
+                    incomplete_complete = false
+                    break
+                }
+            }
+            let inc_runs = match parse_workflow_runs_json(raw_inc, none) {
+                ok(v) => v,
+                err(_) => {
+                    incomplete_complete = false
+                    break
+                }
+            }
+            if inc_runs.len() >= 100 {
+                incomplete_complete = false
+                break
+            }
+            for ir in inc_runs {
+                if not is_deep_target_branch(ir.head_branch.copy()) {
+                    continue
+                }
+                let upd = match earliest_incomplete_ms {
+                    none => true,
+                    some(cur) => ir.created_ms < cur,
+                }
+                if upd {
+                    earliest_incomplete_ms = some(ir.created_ms)
+                }
+            }
+        }
+    }
+    let picked_ms: i64? = match picked.copy() {
+        some(c) => some(c.created_ms),
+        none => none,
+    }
+    let next_wm = compute_next_queue_watermark_ms(
+        prev_watermark_ms,
+        scan_complete,
+        incomplete_complete,
+        earliest_incomplete_ms,
+        picked_ms,
+        newest_rig_ms,
+    )
+    let wm_str = match next_wm {
+        some(v) => "{v}",
+        none => String(),
+    }
+
     if let c = picked {
         let kv: List<String> = [
             "found=true",
@@ -2599,6 +2785,7 @@ fn run_next_deep_rig_run(args: Args) {
             "mode={c.mode}",
             "calx_sha={c.calx_sha}",
             "created_at={c.created_at}",
+            "watermark_ms={wm_str}",
         ]
         write_kv_output(kv, args.github_output)
     } else {
@@ -2611,6 +2798,7 @@ fn run_next_deep_rig_run(args: Args) {
             "mode=skip",
             "calx_sha=",
             "created_at=",
+            "watermark_ms={wm_str}",
         ]
         write_kv_output(kv, args.github_output)
     }
@@ -4046,17 +4234,29 @@ fn deep_queue_fifo_selection_and_branch_filters() {
     assert(parse_display_title_rig_run_id(String("rig-deep abcdef123 (26.4) rig:888")) == some(888i64), "workflow_run run-name parses rig id")
     assert(parse_display_title_rig_run_id(String("rig-deep (main)")) == none, "manual run-name without rig token returns none")
 
-    let pre_marker_rid1 = resolve_deep_run_rig_id(String("bootstrap curl failed"), String("rig-deep abc (main) rig:600"), false, none)
-    assert(pre_marker_rid1 == some(600i64), "failed plan without marker attributes via display_title")
-    let pre_marker_rid2 = resolve_deep_run_rig_id(String("bootstrap curl failed"), String("rig-deep queue rig:600"), false, some(600i64))
-    assert(pre_marker_rid2 == some(600i64), "failed queued retry without marker attributes via display_title/hint")
+    let pre_marker_rid1 = resolve_deep_run_rig_id(String("bootstrap curl failed"), String("rig-deep abc (main) rig:600"), pf_exec, none)
+    assert(pre_marker_rid1 == some(600i64), "observed failed plan without marker attributes via display_title")
+    let pre_marker_rid2 = resolve_deep_run_rig_id(String("bootstrap curl failed"), String("rig-deep queue rig:600"), pf_exec, some(600i64))
+    assert(pre_marker_rid2 == some(600i64), "observed failed queued retry without marker attributes via display_title/hint")
     let (pm_p1, pm_f1) = record_deep_run_outcome(pre_marker_rid1!, pf_exec, String(""), [], [])
     assert(not has_i64(pm_p1.copy(), 600i64), "first pre-marker bootstrap failure retries once")
     let (pm_p2, pm_f2) = record_deep_run_outcome(pre_marker_rid2!, pf_exec, String(""), pm_p1, pm_f1)
     assert(has_i64(pm_p2, 600i64) and count_i64(pm_f2, 600i64) == 2i64, "second pre-marker bootstrap failure suppresses (no loop)")
 
+    // B7: Missing/malformed job metadata (`plan_observed == false`) must NEVER attribute a
+    // failure via display_title or increment pre_exec_fails.
+    let missing_exec = inspect_deep_run_execution(String("not valid json"))
+    assert(not missing_exec.plan_observed and not missing_exec.plan_failed and not missing_exec.plan_succeeded, "malformed jobs JSON leaves plan_observed=false")
+    let empty_jobs_exec = inspect_deep_run_execution(String(#"{"jobs":[]}"#))
+    assert(not empty_jobs_exec.plan_observed, "empty jobs list leaves plan_observed=false")
+    assert(resolve_deep_run_rig_id(String(""), String("rig-deep abc (main) rig:601"), missing_exec, some(601i64)) == none, "missing metadata must NOT attribute failure via display_title or hint")
+    let (mp1, mf1) = record_deep_run_outcome(601i64, missing_exec, String(""), [], [])
+    assert(mp1.is_empty() and mf1.is_empty(), "missing metadata must leave processed and pre_exec_fails unchanged")
+
     // A successful plan without trigger-rig-run= (clean skip on legacy 26.3) must NOT blame display_title.
-    assert(resolve_deep_run_rig_id(String("No pending split rig.yml push runs"), String("rig-deep abc (26.3) rig:900"), true, some(900i64)) == none, "clean skip must not attribute failure via display_title")
+    let skip_exec = inspect_deep_run_execution(String(#"{"jobs":[{"id":20,"name":"Plan deep checks","conclusion":"success"}]}"#))
+    assert(skip_exec.plan_observed and skip_exec.plan_succeeded and not skip_exec.plan_failed, "clean skip plan observed as succeeded")
+    assert(resolve_deep_run_rig_id(String("No pending split rig.yml push runs"), String("rig-deep abc (26.3) rig:900"), skip_exec, some(900i64)) == none, "clean skip must not attribute failure via display_title")
 
     // Multi-page deep-run window retention: deep runs older than page 1's min_ms are retained
     // in fetched_deep_runs and consumed when page 2 extends min_ms backward.
@@ -4093,8 +4293,34 @@ fn deep_queue_fifo_selection_and_branch_filters() {
     let w2 = select_deep_runs_for_window(short_deep_page, 500i64, seen_d, none)
     assert(w2.len() == 1 and w2[0].id == 902i64, "page 2 extending min_ms still consumes retained older deep run 902")
 
-    // Page boundary requires EVERY eligible run on the page to be processed (5-run tail is NOT enough).
-    let page_ids: List<i64> = [301i64, 302i64, 303i64, 304i64, 305i64, 306i64]
-    assert(not page_all_eligible_processed(page_ids.copy(), [302i64, 303i64, 304i64, 305i64, 306i64]), "5 processed tail runs must NOT stop pagination when 301 is unprocessed")
-    assert(page_all_eligible_processed(page_ids, [301i64, 302i64, 303i64, 304i64, 305i64, 306i64]), "full page processed satisfies boundary")
+    // B6: Durable queue watermark stays pinned behind any in-flight slow push across >100
+    // processed newer pushes, fails closed on API errors, and advances only once cleared.
+    assert(parse_deep_log_watermark_ms(String("2026-12-14T03:00:00Z queue-watermark-ms=1765678900000\n")) == some(1765678900000i64), "parses timestamped queue-watermark-ms")
+    let wm_pinned = compute_next_queue_watermark_ms(
+        some(1000000i64),
+        true,
+        true,
+        some(2000000i64),
+        some(9000000i64),
+        some(9500000i64),
+    )
+    assert(wm_pinned == some(1400000i64), "watermark stays pinned behind earliest incomplete slow push A (2000000 - 600000)")
+    let wm_err = compute_next_queue_watermark_ms(
+        some(1400000i64),
+        true,
+        false,
+        none,
+        some(9000000i64),
+        some(9500000i64),
+    )
+    assert(wm_err == some(1400000i64), "incomplete query failure fails closed and preserves prev watermark")
+    let wm_adv = compute_next_queue_watermark_ms(
+        some(1400000i64),
+        true,
+        true,
+        none,
+        none,
+        some(9500000i64),
+    )
+    assert(wm_adv == some(8900000i64), "watermark advances once slow pushes complete and queue drains")
 }
