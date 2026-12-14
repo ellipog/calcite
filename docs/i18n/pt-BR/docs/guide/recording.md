@@ -17,6 +17,8 @@ record-inputs=true
 
 Cada início do servidor passa então a escrever um novo log de entradas em `recordings/`, com o nome do dia: `2026-10-28-1.inputs`, depois `-2` e assim por diante. Ele guarda o que a rede entregou ao servidor e quando, cada tick, o relógio, os bytes aleatórios sorteados, as respostas da Mojang, cada linha digitada no console e o que o servidor leu dos arquivos do mundo, na ordem em que pediu, com um hash de cada pacote enviado e de cada linha registrada.
 
+Com plugins carregados, ele também guarda o que o relógio decidiu das chamadas deles no tick: quais ficaram sem tempo, quais foram puladas porque o plugin já tinha gastado o tempo dele no tick e quando aconteceu cada falha. Um replay segue isso, não o próprio relógio, então para, pula e desativa plugins nas mesmas chamadas numa máquina mais rápida ou mais lenta. O que o relógio decide enquanto um plugin carrega ainda não é gravado.
+
 Uma thread própria escreve o log depois de cada volta do loop, então o tick nunca espera pelo disco. Gravar custa cerca de um microssegundo para cada chunk de 7 KB enviado, só para calcular o hash; com a gravação desligada, não custa nada.
 
 O log guarda o que os jogadores enviaram e a chave privada do servidor. Não compartilhe com ninguém.
