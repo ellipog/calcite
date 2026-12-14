@@ -118,17 +118,17 @@ do
     fi
 done
 
-# The image's version is its tag: Calcite doesn't update itself, and a restart is a container
-# restart. So auto-update and hot-restart start off, where calcite.properties doesn't set them.
+# The image's version is its tag, and its program is root's, so Calcite can't update itself:
+# auto-update starts off, where calcite.properties doesn't set it. Hot restarts keep Calcite's
+# default (on): `restart` starts the same program again, or the one restart-binary names.
 # Calcite writes its commented defaults only where there's no calcite.properties, so a new one
 # says where they are.
 if [ ! -e calcite.properties ]; then
     printf '%s\n' "# Calcite's own settings. Unset ones take their defaults, listed in https://calcitemc.com/docs/configuration" > calcite.properties
 fi
-OFF=off FALSE=false
-export OFF FALSE
+OFF=off
+export OFF
 set_property calcite.properties auto-update OFF only-new
-set_property calcite.properties hot-restart FALSE only-new
 
 # SERVER_PROPERTY_* and CALCITE_PROPERTY_* names, one a line. A name can't hold a line break.
 awk 'BEGIN { for (n in ENVIRON) if (n ~ /^(SERVER|CALCITE)_PROPERTY_[A-Z0-9][A-Z0-9_]*$/) print n }' | sort |

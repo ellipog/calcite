@@ -2371,6 +2371,8 @@ impl Mob {
         // tame, `TamableAnimal.die` (CAL-201), and logged where it's named, `LivingEntity.die`
         // (CAL-701).
         mb.living.combat = some(CombatTracker())
+        mb.living.data.shrink()
+        mb.living.attributes.shrink()
         return mb
     }
 
@@ -3307,6 +3309,8 @@ impl Mob {
             self.living.climber = true
         }
         self.register_goals()
+        self.goals.shrink()
+        self.targets.shrink()
         if self.species == BEE {
             // Then `Bee`'s fields: how long till it looks for a flower, 20 to 60 ticks.
             self.bee.flower_cooldown = self.living.body.random.next_int_between(20, 60)
@@ -37996,8 +38000,34 @@ impl Mob {
     /// Whether a block the level sent again with its shape changed is near enough to it and its
     /// path's end for its navigation to find its path again, `shouldRecomputePath`, as
     /// `sendBlockUpdated` asks it (CAL-157).
-    pub fn block_near_path(self, lf: LivingFacts, x: i32, y: i32, z: i32) -> bool {
-        return self.navigation.should_recompute(self.walker(lf), x, y, z)
+    pub fn block_near_path(self, _lf: LivingFacts, x: i32, y: i32, z: i32) -> bool {
+        if self.steered {
+            if let s = self.steering {
+                return self.navigation.should_recompute_at(s.walker.x, s.walker.y, s.walker.z, x, y, z)
+            }
+        }
+        return self.navigation.should_recompute_at(self.living.body.x, self.living.body.y, self.living.body.z, x, y, z)
+    }
+
+    /// Recompute sphere `(mx, my, mz, r_sq)` for this mob's active navigation, or `none`.
+    pub fn nav_recompute_sphere(self) -> (f64, f64, f64, f64)? {
+        if not self.navigating() {
+            return none
+        }
+        if self.steered {
+            if let s = self.steering {
+                return self.navigation.recompute_sphere(s.walker.x, s.walker.y, s.walker.z)
+            }
+        }
+        return self.navigation.recompute_sphere(self.living.body.x, self.living.body.y, self.living.body.z)
+    }
+
+    pub fn set_nav_recompute_state_for_test(mut self, last_recompute: i64, delayed: bool) {
+        self.navigation.set_recompute_state_for_test(last_recompute, delayed)
+    }
+
+    pub fn nav_snapshot_for_test(self) -> String {
+        return "{self.navigation.snapshot_for_test()}|rng={self.living.body.random.raw_seed()}"
     }
 
     /// Its navigation's path found again, `recomputePath`, as `sendBlockUpdated` has it once
@@ -42122,6 +42152,10 @@ impl Mob {
         let species = species_named(name) else return none
         var mob = Mob.made(lf, facts, species, kind, id, seed, 0.0, 0.0, 0.0)
         let turn = mob.living.y_head_rot
+        if tag.len() == 1 {
+            mob.load_empty(lf)
+            return some((mob, turn))
+        }
         if not mob.load_onto(lf, tag, mut lines) {
             return none
         }
@@ -42130,6 +42164,181 @@ impl Mob {
         mob.living.shown.clear()
         mob.living.shown_after.clear()
         return some((mob, turn))
+    }
+
+    /// Plain `/summon` with no NBT: shares `load_empty` with `loaded_turned` when `tag` carries
+    /// only `"id"`, skipping NBT map construction and deserialization probes while preserving
+    /// constructor RNG draws and all species defaults.
+    pub fn summoned_plain(lf: LivingFacts, facts: MobFacts, species: i32, kind: u32, id: i32, seed: i64) -> Mob {
+        var mob = Mob.made(lf, facts, species, kind, id, seed, 0.0, 0.0, 0.0)
+        mob.load_empty(lf)
+        return mob
+    }
+
+    /// Shared empty-tag load initialization for a freshly constructed `Mob` (equivalent to
+    /// `load_onto(lf, {"id": name}, ...)`), used by both `loaded_turned` on empty entity tags
+    /// (spawn eggs, spawners, empty NBT loads) and plain `/summon` / `execute summon`.
+    pub fn load_empty(mut self, lf: LivingFacts) {
+        let species = self.species
+        self.hand_epoch += 1
+        if species == MANNEQUIN {
+            self.living.load_empty(lf)
+            self.living.y_head_rot = 0.0f32
+            self.living.y_head_rot_o = 0.0f32
+            self.living.y_body_rot = 0.0f32
+            self.living.y_body_rot_o = 0.0f32
+            self.living.data.set(MODE_CUSTOMISATION, Value.Byte(i8.wrap(ALL_LAYERS)))
+            self.living.data.set(MAIN_HAND, Value.Number(1))
+            self.living.data.set(POSE_ID, Value.Number(STANDING))
+            self.refresh_size()
+            self.living.data.set(IMMOVABLE, Value.Bool(false))
+            self.hide_description = false
+            self.description = none
+            self.update_description()
+            self.living.shown.clear()
+            self.living.shown_after.clear()
+            self.living.attributes.shrink()
+            return
+        }
+        if cube_kind(species) {
+            self.set_slime_size(1, false)
+        }
+        self.living.load_empty(lf)
+        self.set_head_yaw(0.0f32)
+        self.living.y_head_rot_o = 0.0f32
+        self.living.y_body_rot = 0.0f32
+        self.living.y_body_rot_o = 0.0f32
+        self.can_pick_up_loot = false
+        self.persistence_required = false
+        self.set_flag(LEFT_HANDED_FLAG, false)
+        self.set_flag(NO_AI_FLAG, false)
+        if self.ageable and species != PARROT and species != ZOMBIE_NAUTILUS and species != CAMEL_HUSK and species != FROG {
+            self.set_age(0)
+        }
+        if species == MOOSHROOM {
+            self.living.data.set(MOOSHROOM_TYPE, Value.Number(0))
+        } else if self.equine() {
+            if camel_kind(species) {
+                self.set_camel_pose_tick(0i64)
+            }
+            if species == DONKEY or species == MULE or llama_kind(species) {
+                if llama_kind(species) {
+                    self.set_llama_strength(0)
+                }
+                if species == TRADER_LLAMA {
+                    self.despawn_delay = 47999
+                }
+                self.create_inventory()
+            }
+        } else if zombie_kind(species) {
+            self.set_zombie_baby(false)
+            if species == ZOMBIE_VILLAGER {
+                self.living.data.set(MONSTER_OWN + 4, Value.Bool(false))
+                self.cure_time = -1
+            } else if species == ZOMBIFIED_PIGLIN {
+                self.anger_end_time = -1
+            }
+        } else if species == CREEPER {
+            self.max_swell = 30
+            self.explosion_radius = 3
+        } else if species == SULFUR_CUBE {
+            self.sulfur.fuse = -1
+            self.living.data.set(OWN + 1, Value.Number(-1))
+        } else if species == GHAST {
+            self.ghast_power = 1
+        } else if species == PIGLIN_BRUTE {
+            self.can_pick_up_loot = true
+        } else if species == PIGLIN {
+            self.can_pick_up_loot = true
+            self.set_piglin_baby(false)
+        } else if species == SHULKER {
+            self.living.data.set(MONSTER_OWN + 2, Value.Byte(16i8))
+            self.living.body.x = 0.5
+            self.living.body.y = 0.0
+            self.living.body.z = 0.5
+            self.shulker_shape()
+        } else if species == ENDER_DRAGON {
+            self.dragon = some(self.dragon.take() ?? Dragon.made())
+        } else if species == PILLAGER {
+            self.can_pick_up_loot = true
+        } else if species == SNOW_GOLEM {
+            self.set_pumpkin(true)
+        } else if species == IRON_GOLEM or species == ENDERMAN {
+            self.anger_end_time = -1
+        } else if species == VILLAGER {
+            self.gossips.of.clear()
+            self.refresh_brain()
+        } else if species == GOAT {
+            self.living.data.set(OWN + 1, Value.Bool(true))
+            self.living.data.set(OWN + 2, Value.Bool(true))
+        } else if species == ARMADILLO {
+            self.switch_to_state(ARMADILLO_IDLE)
+        } else if species == PHANTOM {
+            self.set_phantom_size(0)
+        } else if species == COPPER_GOLEM {
+            self.next_weather_age = -1i64
+            self.set_copper_weather(0)
+        } else if species == WARDEN {
+            self.anger_draws += 1
+            var anger_rng = LegacyRandom.new(gate_seed(self.brain_seed, 1001 + i64(self.anger_draws)))
+            self.warden_anger = Anger.with_random(mut anger_rng)
+            self.living.data.set(MONSTER_OWN, Value.Number(self.warden_anger.highest))
+        } else if species == ALLAY {
+            self.set_duplication_cooldown(0i64)
+        } else if fish_kind(species) {
+            if species == SALMON {
+                self.set_salmon_size(1)
+            } else if species == TROPICAL_FISH {
+                let (p, b, o) = unpack_tropical(0)
+                self.living.data.set(TROPICAL_VARIANT, Value.Number(pack_tropical(p, b, o)))
+            } else if species == PUFFERFISH {
+                self.set_puff_size(0)
+            }
+        } else if species == DOLPHIN {
+            self.living.data.set(MOISTNESS, Value.Number(2400))
+        } else if species == BEE {
+            self.living.data.set(OWN + 1, Value.Long(-1i64))
+        } else if species != SPIDER and species != CAVE_SPIDER {
+            if species == WOLF {
+                self.set_base("minecraft:max_health", 8.0)
+                self.living.data.set(OWN + 3, Value.Number(14))
+                self.living.data.set(OWN + 4, Value.Long(-1i64))
+            } else if species == RABBIT {
+                self.set_rabbit_variant(rabbit_variant_named(0))
+            } else if species == FOX {
+                self.fox_target_goals()
+            } else if species == PANDA {
+                self.set_panda_genes(GENE_NORMAL, GENE_NORMAL)
+            } else if species == POLAR_BEAR {
+                self.anger_end_time = -1
+            } else if species == OCELOT {
+                self.reassess_tame_goals()
+            } else if species == BAT {
+                self.living.data.set(MONSTER_OWN, Value.Byte(0i8))
+            } else if species == TURTLE {
+                self.turtle.home = self.living.body.block()
+            } else if species == CAT {
+                self.reassess_tame_goals()
+                self.living.data.set(OWN + 5, Value.Number(14))
+            }
+        }
+        if species == VILLAGER or species == WANDERING_TRADER or species == PIGLIN or species == PILLAGER or species == ALLAY {
+            var slots = List<Tag?>()
+            for _ in 0..self.inventory_size() {
+                slots.push(none)
+            }
+            self.inventory = slots
+            self.inventory_read = true
+        }
+        self.living.shown.clear()
+        self.living.shown_after.clear()
+        self.living.attributes.shrink()
+    }
+
+    /// Whether `Inventory` has been initialized from a load (`inventory_read`), exposed for
+    /// empty-load parity checks.
+    pub fn is_inventory_read(self) -> bool {
+        return self.inventory_read
     }
 
     // A mannequin's `Entity.load` (CAL-485): what every living entity reads, its head and body
