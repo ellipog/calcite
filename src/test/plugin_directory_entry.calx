@@ -5,7 +5,7 @@ module test.plugin_directory_entry
 // each case is a disagreement only this check finds.
 
 import plugin.directory_entry.{entry_problems}
-import plugin.directory_inspect.{Inspection, Route, entry_for, inspect_upload}
+import plugin.directory_inspect.{Draft as EntryDraft, Inspection, Route, entry_for, finish_entry, inspect_upload, target_entry}
 import plugin.directory_review.{Decision, Review}
 import server.i18n.{DIRECTORY_CATEGORIES, Locale, directory_category}
 import std.bytes.{hex}
@@ -17,6 +17,7 @@ import std.json.{Json}
 import std.json.schema.{Draft, Validator}
 import std.path
 import std.zip.{Writer}
+import test.support.native_build.{head, library_start, native}
 
 struct Fixture {
     name: String
@@ -76,7 +77,7 @@ fn plugin() -> Fixture {
         capabilities: "[\"commands\", \"persistence\"]",
         rows: 1,
         toml: "id = 'example_homes'\nname = 'Example Homes'\nversion = '1.2.0'\napi_version = '1.0'\nmc_version = '26.4'\nprotocol = [778]\ncapabilities = ['commands', 'persistence']\n",
-        listing: "\n[directory]\nsummary = 'Set homes and go back to them'\ncategory = 'utility'\ntags = ['homes', 'teleport']\nhomepage = 'https://example.invalid/homes'\nsource = 'https://example.invalid/homes/src'\n\n[[directory.compatibility]]\nmc_version = '26.4'\nprotocol = 778\ncalcite_version = '0.1.0'\nplayers = 'no_client_install'\n",
+        listing: "\n[directory]\nsummary = 'Set homes and go back to them'\ncategory = 'utility'\ntags = ['homes', 'teleport']\nhomepage = 'https://example.invalid/homes'\nsource = 'https://example.invalid/homes/src'\nlicense = 'MIT OR Apache-2.0'\nnotes = \"Homes can have names.\\nThe home list is sorted.\"\n\n[[directory.compatibility]]\nmc_version = '26.4'\nprotocol = 778\ncalcite_version = '0.1.0'\nplayers = 'no_client_install'\n",
         files: ["plugin.wasm"],
     }
 }
@@ -105,12 +106,42 @@ fn routed(f: Fixture, route: str) -> String {
 }
 
 fn bundle(toml: String, files: List<String>, payload: str) -> List<u8> {
+    return headed(toml, files, payload, none)
+}
+
+// As `bundle`, but `bare`, a native library, has no descriptor head, so inspection gives it
+// Trusted Native.
+fn headed(toml: String, files: List<String>, payload: str, bare: String?) -> List<u8> {
     var zip = Writer.new()
     zip.add(String("plugin.toml"), toml.to_bytes())
     for f in files {
-        zip.add(f.copy(), String(payload).to_bytes())
+        zip.add(f.copy(), contents(f.copy(), payload, bare == some(f.copy())))
     }
     return zip.finish()
+}
+
+// The bytes at `file`: `payload`, after the start of a shared library and, unless `bare`, a
+// descriptor head claiming Safe Native Calx when `file` is a native library for a target the
+// directory lists, as the examples' targets say.
+fn contents(file: String, payload: str, bare: bool) -> List<u8> {
+    let data = String(payload).to_bytes()
+    if not file.starts_with("native/") {
+        return data
+    }
+    let name = file[7..].copy()
+    let dot = name.find_last(".") else return data
+    let key = name[..dot].copy()
+    if target_entry(key.copy()) != some(file.copy()) {
+        return data
+    }
+    let start = library_start(key) else return data
+    var parts: List<List<u8>> = []
+    if not bare {
+        parts.push(head(1, 0, 1))
+    }
+    var out = native(start, parts)
+    out.extend(data)
+    return out
 }
 
 // The fixture's bundle with `toml` and then the fixture's [directory] table as its plugin.toml.
@@ -364,6 +395,22 @@ fn claims(v: mut Validator, f: Fixture) {
     flags(mut v, changed(entry, sha, digest(boasting)), boasting, approved, ["approval"], "{what}: upload claims approval")
 }
 
+// Each build's badge against the one inspection gives it: the same or a weaker one passes, and a
+// stronger one doesn't (CAL-1837).
+fn trust(v: mut Validator) {
+    let f = port()
+    let bytes = headed("{f.toml}{f.listing}", f.files, "original", some(String("native/linux-x64.so")))
+    let entry = f.entry.replace(f.placeholder.copy(), digest(bytes))
+    let approved: List<Review> = [review(f.id, f.version, bytes, Decision.ManuallyApproved)]
+    let safe = #""linux-x64": "Safe Native Calx""#
+    flags(mut v, entry.copy(), bytes, approved.copy(), ["targets"], "port: Safe Native Calx for a Trusted Native build")
+    let sandboxed = changed(entry, safe, #""linux-x64": "WASM Sandboxed""#)
+    off_schema(mut v, sandboxed, bytes, approved.copy(), ["targets"], "port: WASM Sandboxed for a Trusted Native build")
+    clean(mut v, changed(entry, safe, #""linux-x64": "Trusted Native""#), bytes, approved.copy(), "port: Trusted Native for a Trusted Native build")
+    let found = problems(mut v, entry, bytes, approved)
+    assert(found.len() == 1 and found[0] == "targets: linux-x64 says `Safe Native Calx`, and inspection gives its build Trusted Native", "port: the problem names the target: {found}")
+}
+
 // The members plugin.toml's name and [directory] table give, against the entry's.
 fn listed(v: mut Validator, f: Fixture) {
     let what = f.name.copy()
@@ -392,10 +439,16 @@ fn listed(v: mut Validator, f: Fixture) {
         flags(mut v, changed(entry, #""source": "#, #""issues": "#), bytes, approved.copy(), ["links"], "{what}: link under another key")
         flags(mut v, changed(entry, #""links": { "homepage": "https://example.invalid/homes", "source": "https://example.invalid/homes/src" },"#, ""), bytes, approved.copy(), ["links"], "{what}: entry without links")
         flags(mut v, changed(entry, #""dependencies": {} }"#, #""dependencies": { "example_core": "^1.2" } }"#), bytes, approved.copy(), rows(f, "server"), "{what}: entry dependency")
+        flags(mut v, changed(entry, #""license": "MIT OR Apache-2.0""#, #""license": "MIT""#), bytes, approved.copy(), ["license"], "{what}: entry license")
+        flags(mut v, changed(entry, #""license": "MIT OR Apache-2.0","#, ""), bytes, approved.copy(), ["license"], "{what}: entry without a license")
+        flags(mut v, changed(entry, "The home list is sorted.", "The home list is sorted.\\nAnd more."), bytes, approved.copy(), ["notes"], "{what}: entry notes")
+        flags(mut v, changed(entry, #""notes": "Homes can have names.\nThe home list is sorted.","#, ""), bytes, approved.copy(), ["notes"], "{what}: entry without notes")
     } else {
         flags(mut v, changed(entry, cat, "{cat}, \"tags\": [\"light\"]"), bytes, approved.copy(), ["tags"], "{what}: entry tags the bundle doesn't give")
         flags(mut v, changed(entry, cat, "{cat}, \"links\": \{ \"source\": \"https://example.invalid/src\" \}"), bytes, approved.copy(), ["links"], "{what}: entry links the bundle doesn't give")
         flags(mut v, changed(entry, #""example_core": "^1.2""#, #""example_core": "^1.3""#), bytes, approved.copy(), rows(f, "server"), "{what}: entry dependency requirement")
+        flags(mut v, changed(entry, cat, "{cat}, \"license\": \"MIT\""), bytes, approved.copy(), ["license"], "{what}: entry license the bundle doesn't give")
+        flags(mut v, changed(entry, cat, "{cat}, \"notes\": \"New.\""), bytes, approved.copy(), ["notes"], "{what}: entry notes the bundle doesn't give")
     }
     if is_port {
         flags(mut v, changed(entry, #""upstream": "Example Lanterns""#, #""upstream": "Other Lanterns""#), bytes, approved.copy(), ["port"], "{what}: entry upstream")
@@ -426,9 +479,18 @@ fn listed(v: mut Validator, f: Fixture) {
     if f.listing.contains("tags = ") {
         relisted(mut v, f, changed(f.listing, "tags = ['homes', 'teleport']\n", ""), ["tags"], "bundle without tags")
         relisted(mut v, f, changed(f.listing, "homepage = ", "issues = "), ["links"], "bundle link under another key")
+        relisted(mut v, f, changed(f.listing, "license = 'MIT OR Apache-2.0'", "license = 'MIT'"), ["license"], "bundle license")
+        relisted(mut v, f, changed(f.listing, "license = 'MIT OR Apache-2.0'\n", ""), ["license"], "bundle without a license")
+        relisted(mut v, f, changed(f.listing, "license = 'MIT OR Apache-2.0'", "license = 'MIT OR'"), ["bundle"], "bundle license that isn't an expression")
+        relisted(mut v, f, changed(f.listing, "The home list is sorted.", "The home list is sorted.\\nAnd more."), ["notes"], "bundle notes")
+        relisted(mut v, f, changed(f.listing, "notes = ", "# notes = "), ["notes"], "bundle without notes")
+        relisted(mut v, f, changed(f.listing, "names.\\n", "names.\\r\\n"), List<String>(), "bundle notes with CR LF")
+        relisted(mut v, f, changed(f.listing, "names.\\n", "names.\\r"), ["bundle"], "bundle notes with a CR alone")
     } else {
         relisted(mut v, f, changed(f.listing, line, "{line}tags = ['light']\n"), ["tags"], "bundle tags")
         relisted(mut v, f, changed(f.listing, line, "{line}homepage = 'https://example.invalid/lanterns'\n"), ["links"], "bundle homepage")
+        relisted(mut v, f, changed(f.listing, line, "{line}license = 'MIT'\n"), ["license"], "bundle license")
+        relisted(mut v, f, changed(f.listing, line, "{line}notes = 'New.'\n"), ["notes"], "bundle notes")
     }
     let without_players = changed(f.listing, "players = 'no_client_install'\n", "")
     if is_port {
@@ -477,6 +539,19 @@ fn refusals(v: mut Validator) {
     refused(mut v, changed(entry, homepage, quoted("homepage", "https://example.invalid:8443/homes")), "link with a port")
     refused(mut v, changed(entry, homepage, quoted("homepage", "https://user@example.invalid/homes")), "link with a user")
     refused(mut v, changed(entry, homepage, quoted("wiki", "https://example.invalid/homes")), "link under a key the schema doesn't have")
+    let license = quoted("license", "MIT OR Apache-2.0")
+    refused(mut v, changed(entry, license.copy(), quoted("license", "MIT; Apache-2.0")), "license with a semicolon")
+    refused(mut v, changed(entry, license.copy(), quoted("license", "  ")), "blank license")
+    refused(mut v, changed(entry, license, quoted("license", String("A").repeat(257))), "long license")
+    let notes = #""notes": "Homes can have names.\nThe home list is sorted.""#
+    refused(mut v, changed(entry, notes, #""notes": "Homes can have names.\r\nThe home list is sorted.""#), "notes with a CR")
+    refused(mut v, changed(entry, notes, quoted("notes", "Homes{bs}u001b[31m can have names.")), "notes with ESC")
+    refused(mut v, changed(entry, notes, #""notes": "\n\t ""#), "blank notes")
+    refused(mut v, changed(entry, notes, quoted("notes", String("x").repeat(2001))), "long notes")
+    let tabbed = changed(entry, notes, #""notes": "Homes:\n\tcan have names.""#)
+    if let e = v.validate(parse(tabbed))! {
+        panic("the schema refuses notes with a tab: {e.message}")
+    }
 }
 
 // Every category the directory has: one the schema takes, listed once, with a name in each of
@@ -612,6 +687,100 @@ fn generated(v: mut Validator) {
     }
 }
 
+// `value` without `key`.
+fn without(value: Json, key: str) -> Json {
+    let Json.Object(m) = value else panic("not an object")
+    var out = LinkedMap<String, Json>()
+    for (k, v) in m {
+        if k != key {
+            out.insert(k.copy(), v.copy())
+        }
+    }
+    return Json.Object(out)
+}
+
+// Why `finish_entry` makes no entry of `d`, which it must not.
+fn unfinished(d: EntryDraft, official: bool, what: str) -> String {
+    return match finish_entry(d, Route.Manual, official) {
+        ok(_) => panic("finished {what}"),
+        err(e) => e,
+    }
+}
+
+// The draft `inspect_upload` keeps: what the bundle alone gives, which `finish_entry` makes the
+// entry of. Changing an inspection's fields changes neither (CAL-1989).
+fn drafts() {
+    var port_only_wasm = port()
+    port_only_wasm.files = [String("plugin.wasm")]
+    for f in [plugin(), port_only_wasm] {
+        let bytes = wasm_bundle("{f.toml}{f.listing}")
+        let r = inspected(bytes.copy())
+        let d = match r.draft() {
+            ok(found) => found,
+            err(found) => panic("{f.name}: {found.len()} problems"),
+        }
+        assert(d.key.id == f.id and d.key.version == f.version and d.key.sha256 == digest(bytes.copy()) and d.size == u64(bytes.len()), "{f.name}: the draft's key")
+        for name in ["approval", "submission", "provenance_badge", "signature"] {
+            assert(d.entry.get(String(name)) == none, "{f.name}: a draft has no {name}")
+        }
+        assert(d.entry.pointer(String("/port/status")) == none, "{f.name}: a draft port has no status")
+        let approved: List<Review> = [review(f.id, f.version, bytes.copy(), Decision.ManuallyApproved)]
+        let entry = entry_for(r.copy(), Route.Manual, false, approved.copy())!
+        assert(finish_entry(d.copy(), Route.Manual, false)! == entry, "{f.name}: entry_for finishes the draft")
+
+        // Fields a caller changes don't reach the entry or the review key it's checked against.
+        var edited = r.copy()
+        edited.id = String("other")
+        edited.version = String("9.9.9")
+        edited.sha256 = String("0").repeat(64)
+        edited.size = 1
+        edited.listing = none
+        assert(entry_for(edited.copy(), Route.Manual, false, approved.copy())! == entry, "{f.name}: an edited inspection")
+        let other: List<Review> = [Review { id: String("other"), version: String("9.9.9"), sha256: String("0").repeat(64), decision: Decision.ManuallyApproved }]
+        assert(unbuilt(edited, false, other, "{f.name} edited to another review").starts_with("no single manual approval"), "{f.name}: the edited key")
+
+        if f.listing.contains("[directory.port]") {
+            let official = finish_entry(d.copy(), Route.Manual, true)!
+            assert(official.pointer(String("/port/status")) == some(Json.Str(String("confirmed_official"))), "{f.name}: official")
+            var bad_port = d.copy()
+            bad_port.entry = put(d.entry.copy(), "port", Json.Int(1))
+            assert(unfinished(bad_port, false, "a port that isn't an object") == "a draft entry's port is an object", "{f.name}: port")
+        } else {
+            assert(unfinished(d.copy(), true, "an official plugin") == "only a port is confirmed official, and this release isn't one", "{f.name}: official")
+        }
+        var no_name = d.copy()
+        no_name.entry = without(d.entry.copy(), "name")
+        assert(unfinished(no_name, false, "no name") == "the draft entry has no name or no API version", "{f.name}: no name")
+        var no_api = d.copy()
+        no_api.entry = without(d.entry.copy(), "api_version")
+        assert(unfinished(no_api, false, "no API version") == "the draft entry has no name or no API version", "{f.name}: no API version")
+        var not_object = d.copy()
+        not_object.entry = Json.Null
+        assert(unfinished(not_object, false, "null") == "a draft entry is an object", "{f.name}: not an object")
+    }
+
+    // Clearing the problems of an upload with problems doesn't make it listable.
+    var flawed = inspected(wasm_bundle(plugin().toml))
+    let found_first = flawed.problems.copy()
+    assert(not found_first.is_empty(), "no table is a problem")
+    flawed.problems = List<String>()
+    let kept = match flawed.draft() {
+        ok(_) => panic("a draft with problems"),
+        err(found) => found,
+    }
+    assert(kept == found_first, "the problems stay: {kept.len()}")
+    assert(unbuilt(flawed, false, List<Review>(), "cleared problems").contains("problems"), "cleared problems")
+
+    // An inspection `inspect_upload` didn't make has no draft.
+    let made = Inspection { id: String("example_homes"), version: String("1.2.0"), sha256: String("a").repeat(64) }
+    let none_made = match made.draft() {
+        ok(_) => panic("a draft of an inspection nothing made"),
+        err(found) => found,
+    }
+    assert(none_made == [String("the upload wasn't inspected")], "not inspected")
+    assert(unbuilt(made, false, List<Review>(), "not inspected") == "the upload wasn't inspected", "entry_for, not inspected")
+}
+
 fn pin_diagnostics(v: mut Validator) {
     let f = port()
     let mc = String("x").repeat(256)
@@ -719,9 +888,11 @@ pub fn main() {
         listed(mut v, f.copy())
         routes(f.copy())
     }
+    trust(mut v)
     refusals(mut v)
     categories(mut v)
     generated(mut v)
+    drafts()
     pin_diagnostics(mut v)
     unreadable(mut v)
     println("ok")

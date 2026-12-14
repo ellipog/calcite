@@ -1,0 +1,171 @@
+module test.support.directory_uploads
+
+// Uploads the directory store takes, as its tests stage them (CAL-1574): bundles inspection finds
+// nothing wrong with, staged by hand or from CI, the throwaway keys that sign for a test
+// directory, and the accounts that upload and review.
+
+import directory.key_lists.{signed_list}
+import directory.online_key.{OnlineKey, pem_text}
+import plugin.directory_handover.{Owner}
+import plugin.directory_inspect.{Inspection, inspect_upload}
+import plugin.directory_review.{Review}
+import plugin.directory_sign.{TrustedKey}
+import plugin.directory_store.{CiSource, DirectoryStore, Staged}
+import server.i18n.{Locale}
+import std.crypto.{Ed25519Key}
+import std.fs.{create_new}
+import std.zip.{Writer}
+import test.support.native_build.{elf, native}
+
+/// The time tests stage and sign at.
+pub const NOW: i64 = 1797206400
+/// The directory tests sign for.
+pub const DIRECTORY: str = "test"
+/// The key ID of the throwaway root.
+pub const ROOT_ID: str = "root-1"
+
+// A [directory] table inspection takes, for a plugin.
+const LISTING: str = "\n[directory]\nsummary = 'Set homes and go back to them'\ncategory = 'utility'\n\n[[directory.compatibility]]\nmc_version = '26.4'\nprotocol = 778\ncalcite_version = '0.1.0'\nplayers = 'no_client_install'\n"
+
+// The same for a port.
+const PORT_LISTING: str = "\n[directory]\nsummary = 'Lanterns that light the blocks around them'\ncategory = 'world'\n\n[directory.port]\nupstream = 'Example Lanterns'\nproject_page = 'https://example.invalid/lanterns'\nauthors = ['Example Lanterns Team']\nmaintainers = ['Example Port Team']\nlicense_or_permission = 'MIT'\n\n[[directory.compatibility]]\nmc_version = '26.4'\nprotocol = 778\ncalcite_version = '0.1.0'\nplayers = 'no_client_install'\n"
+
+/// A plugin bundle of `id` at `version`, which inspection finds nothing wrong with. `note`
+/// changes its bytes.
+pub fn upload(id: str, version: str, note: str) -> List<u8> {
+    return built(id, version, note, LISTING)
+}
+
+/// As `upload`, for a port.
+pub fn port_upload(id: str, version: str, note: str) -> List<u8> {
+    return built(id, version, note, PORT_LISTING)
+}
+
+/// As `upload`, with one build: a library for linux-x64 with no descriptor head, which inspection
+/// gives Trusted Native.
+pub fn native_upload(id: str, version: str, note: str) -> List<u8> {
+    var zip = Writer.new()
+    zip.add(String("plugin.toml"), toml_of(id, version, note, LISTING).to_bytes())
+    zip.add(String("native/linux-x64.so"), native(elf(62), List<List<u8>>()))
+    return zip.finish()
+}
+
+fn built(id: str, version: str, note: str, listing: str) -> List<u8> {
+    var zip = Writer.new()
+    zip.add(String("plugin.toml"), toml_of(id, version, note, listing).to_bytes())
+    // An empty WebAssembly module.
+    zip.add(String("plugin.wasm"), [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8].to_list())
+    return zip.finish()
+}
+
+fn toml_of(id: str, version: str, note: str, listing: str) -> String {
+    return "id = '{id}'\nname = 'Sample {id}'\nversion = '{version}'\napi_version = '1.0'\nmc_version = '26.4'\nprotocol = [778]\n# {note}\n{listing}"
+}
+
+/// The inspection of `bytes`, which must be a bundle inspection reads.
+pub fn inspected(bytes: List<u8>) -> Inspection {
+    return match inspect_upload(bytes.copy()) {
+        ok((r, _)) => r,
+        err(e) => panic("inspect: {e}"),
+    }
+}
+
+pub fn account(id: str) -> Owner {
+    return Owner { provider: String("github"), account: String(id) }
+}
+
+/// The admin every decision in the tests is made by.
+pub fn admin() -> Owner {
+    return account("1")
+}
+
+/// `who`'s upload of `bytes` by hand, at `NOW`, in English.
+pub fn stage_by(store: DirectoryStore, bytes: List<u8>, who: Owner) -> Staged {
+    return store.stage(inspected(bytes), bytes.copy(), who, none, NOW, Locale.En)!
+}
+
+/// A tag push's CI run in the repository `repository`, which `owner` owns, with the token `token`.
+pub fn ci_run(repository: i64, owner: Owner, token: str) -> CiSource {
+    let owner_id = i64.parse(owner.account.copy()) ?? panic("account {owner.account}")
+    return CiSource {
+        repository_id: repository,
+        repository_owner_id: owner_id,
+        commit: String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        workflow_ref: String("example/sample/.github/workflows/release.yml@refs/tags/v1.0.0"),
+        run_id: 7,
+        verified_build: false,
+        workflow_commit: String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        event_name: String("push"),
+        ref_type: String("tag"),
+        ref_protected: true,
+        token_id: String(token),
+        replay_until: NOW + 600,
+    }
+}
+
+/// `who`'s upload of `bytes` from the CI run `ci`, at `NOW`, in English.
+pub fn stage_from(store: DirectoryStore, bytes: List<u8>, who: Owner, ci: own CiSource) -> Staged {
+    return store.stage(inspected(bytes), bytes.copy(), who, some(ci), NOW, Locale.En)!
+}
+
+/// `who`'s upload of `bytes`, which must be staged.
+pub fn staged(store: DirectoryStore, bytes: List<u8>, who: Owner) -> Review {
+    return match stage_by(store, bytes, who) {
+        Staged.Accepted(r) => r,
+        Staged.Refused(why) => panic("refused: {why}"),
+    }
+}
+
+/// Why `who`'s upload of `bytes` was refused, or "" when it was staged.
+pub fn refusal(store: DirectoryStore, bytes: List<u8>, who: Owner) -> String {
+    return match stage_by(store, bytes, who) {
+        Staged.Accepted(_) => String(),
+        Staged.Refused(why) => why.join("; "),
+    }
+}
+
+/// The Ed25519 key whose seed is 32 bytes of `seed_byte`.
+pub fn key(seed_byte: u8) -> Ed25519Key {
+    var seed: List<u8> = []
+    for _ in 0..32 {
+        seed.push(seed_byte)
+    }
+    return Ed25519Key.from_seed(seed) ?? panic("seed")
+}
+
+/// The throwaway root, `key(root_seed)`, as a client trusts it.
+pub fn root(root_seed: u8) -> TrustedKey {
+    return TrustedKey { key_id: String(ROOT_ID), public: key(root_seed).public_key().bytes() }
+}
+
+/// The online key `key(seed)` under `key_id`, as a key list names it until `not_after`.
+pub fn online(seed: u8, key_id: str, not_after: i64) -> TrustedKey {
+    return TrustedKey { key_id: String(key_id), public: key(seed).public_key().bytes(), not_after: some(not_after) }
+}
+
+/// A key list `key(root_seed)` signs for `DIRECTORY` at `sequence`, issued at `issued` for `days`,
+/// naming `keys`.
+pub fn key_list(root_seed: u8, sequence: i64, issued: i64, days: i64, keys: List<TrustedKey>) -> String {
+    return match signed_list(key(root_seed), String(ROOT_ID), String(DIRECTORY), sequence, issued, days, 1, keys) {
+        ok(t) => t,
+        err(e) => panic("key list: {e}"),
+    }
+}
+
+/// `key(seed)` as the service loads it at `now`: from a key file in `dir` only its owner can
+/// open, against the key list `list`, under `key_id`.
+pub fn loaded(dir: String, seed: u8, key_id: str, list: String, now: i64) -> OnlineKey {
+    let path = "{dir}/{key_id}.pem"
+    var file = create_new(path.copy(), 0o600)!
+    file.write(pem_text(key(seed)).to_bytes())!
+    file.close()!
+    return match OnlineKey.load(path, list, String(key_id), String(DIRECTORY), now) {
+        ok(k) => k,
+        err(e) => panic("load: {e}"),
+    }
+}
+
+/// `key(seed)` under `key_id`, with no key list or end, as `OnlineKey.of` makes it.
+pub fn unlisted(seed: u8, key_id: str) -> OnlineKey {
+    return OnlineKey.of(key(seed), String(key_id), String(DIRECTORY))
+}

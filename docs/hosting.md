@@ -36,9 +36,20 @@ When the pre-warmed process can't be used:
 
 - If the warming child doesn't say it's warm within `restart-timeout` seconds, the old server aborts and kills it, logs why on a line starting `**** RESTART FAILED`, and runs on with its players without ever freezing. With `restart-messages` on, players see "Restart failed, the server runs on".
 - If the warming child exits early or says something other than warm (for example, an older build without `--prewarm`), or if a player joins during the warm-up (even on a socket number a player who left had used), the old server aborts and kills it, then runs the restart without pre-warming: it freezes, saves and starts the new program fresh after the freeze.
+- If the new program can't be started to warm up at all, the old server logs a warning with the system's reason and runs the restart without pre-warming, which tries to start it again after the freeze.
 - If a player joins during the freeze, or any of the snapshotted files (`server.properties`, `calcite.properties`, `ops.json`, `whitelist.json`, `banned-players.json`, `banned-ips.json` or `usercache.json`) changed during the warm-up or the freeze, the old server aborts and kills the warm child, starts the new program anew and hands it the already-frozen server.
 
 If, after the freeze, the child says it can't run on, doesn't say it's ready in time, exits first or can't be started (or if the save doesn't finish in 30 seconds), the old server kills it, takes its world lock back and runs on with every player still connected. The console says why on a line starting `**** RESTART FAILED`, and with `restart-messages` on players see "Restart failed, the server runs on". In time means within `restart-timeout` seconds of the handoff being sent after the save is done, and never more than 27 seconds after the clients were last told the time, so they don't time out.
+
+A program uploaded without its execute bit gets it back before the restart starts it. When the system still won't start the new program, the `**** RESTART FAILED` line names the system's error and what to do:
+
+| Error | Usual cause |
+|---|---|
+| `EACCES` | The file has no execute bit the server could give it, a folder on its path can't be opened by the server's user, or its drive is mounted `noexec` |
+| `ENOEXEC` | It isn't a program this system runs: a build for another system or CPU, a script without a `#!` line, or an upload that didn't finish |
+| `ENOENT` | The file is there, but something it needs to run isn't: the interpreter on a script's `#!` line, or the loader or C library a build for another system needs |
+| `EPERM` | A security policy such as SELinux, AppArmor or a container's seccomp profile, or the file's attributes, forbid running it |
+| `ETXTBSY` | The file is still open for writing, as during an upload |
 
 If the child ends, or doesn't say it's running within 60 seconds, after it was told to go, the old server takes the server back: it kills the child, takes the world lock back, listens again and starts RCON and the query listener again. The management server stays off until the next restart. The players' connections had already gone on in the child, and the old server can't carry on from there, so they're closed and the players can join again at once. With the supervisor holding the connections ([Players through a crash](#players-through-a-crash)), they aren't closed: it holds the players as through a crash, and the old server configures them again and logs them in. The console says why on a line starting `**** RESTART FAILED after the new process took over`.
 

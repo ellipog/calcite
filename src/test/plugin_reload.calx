@@ -1,0 +1,636 @@
+/// Live plugin reloads (CAL-1734): `/calcite plugin reload` puts a plugin's new version in place
+/// of the one running, native and on Wasmtime, with a player online. The new version keeps the
+/// data and sessions the host holds for the plugin, reads records stored by the old one through
+/// `@migrate`, hears `@on_reload` with the version it replaced, and holds the mob type the old one
+/// claimed. A new version that fails to get ready or to load leaves the old one running as it was.
+/// A recording refuses the command, and its replay refuses it the same. Each native reload maps a
+/// copy of its own, written beside it and renamed into place, which the next start clears.
+module test.plugin_reload
+
+import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_PLAYER_JOIN, EVENT_PLAYER_LOGIN, EVENT_TICK_START}
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
+import plugin.notices.{why}
+import plugin.reload.{FOLDER, copy_library, prune_copies}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, exists, is_dir, list, make_dir_all, read, read_text, remove_dir_all, rename, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe, which}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, closed, plugin_host, recorded_server}
+
+const ID: str = "keeper"
+const CAPABILITIES: str = "\"commands\", \"events\", \"files\", \"modded_clients\", \"persistence\", \"providers\""
+const RUNTIMES: [str; 2] = ["native", "wasm"]
+
+// The plugin each good version builds from: a count it saves for the server, the version it last
+// heard `@on_reload` replace, a claim on the zombie's AI, a handler of @EVENT@, which the first
+// version hears and the second doesn't, or the other way round, and a greeting for each player
+// @GREET@ names. @RECORD@ is the count's record version; the new version's migration marks a
+// count the old one stored. Every version but the first logs each login, `LOGIN`.
+const KEEPER: str = #"
+import calcite.{AbiError, FILE_OP_WRITE, GlobalCtx, LOG_LEVEL_INFO, @NET@PROTOCOL_STATE_PLAY, RegionCtx}
+import calcite.attrs.{Owner, command, migrate, on, on_reload, override, plugin, save, session}
+import calcite.kit.{Event, Part, Text}
+import std.nbt.{Tag}
+
+@plugin(id: "keeper", version: "@VERSION@")
+pub struct Keeper {
+    count: Count
+    seen: Seen
+    ticks: Ticks
+    tally: Tally
+    reloaded: Reloaded
+    zombies: Zombies
+    heard: Heard
+    greeted: Greeted@LOGIN_PART@
+    last: @LAST@
+}
+
+// Logs a greeting with the version's word. Mia's fails, a fault.
+@on("@GREET@")
+pub fn greeted(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let name = try ctx.player_name(player)
+    if name == "Mia" {
+        fail AbiError { code: -9 }
+    }
+    try ctx.log(LOG_LEVEL_INFO, "@WORD@ greets {name}")
+}
+@LOGIN@
+// Nothing more, in the first version.
+pub struct Done {}
+
+impl Part for Done {}
+
+// In the second, starts writing the file `kept.txt`, which shows a version that takes over has
+// its writes go out.
+pub struct Wrote {}
+
+impl Part for Wrote {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.async_file(FILE_OP_WRITE, String("kept.txt"), [1u8], 1)
+    }
+}
+
+// Changes the count and the session the host keeps, and starts writing the file `name`.
+fn spoil(ctx: GlobalCtx, name: str) ! AbiError {
+    try Count { n: 999 }.put(ctx)
+    try Seen { previous: String(name) }.put(ctx)
+    _ = try ctx.async_file(FILE_OP_WRITE, String(name), [1u8], 1)
+}
+
+// After the others loaded: spoils, and fails the load, so the host drops what the call did.
+pub struct Spoil {}
+
+impl Part for Spoil {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try spoil(ctx, "spoiled.txt")
+        fail AbiError { code: -7 }
+    }
+}
+
+// Spoils, registers a channel, which only a start can, and loads on as if it had, so the load
+// succeeds and the host refuses the version after it.
+pub struct Grow {}
+
+impl Part for Grow {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try spoil(ctx, "grown.txt")
+        if let err(_) = ctx.channel_register(String("keeper:grown"), 1u32 << PROTOCOL_STATE_PLAY) {}
+    }
+}
+
+@save(per: Owner.Global, version: @RECORD@, migrator: "marked")
+pub struct Count {
+    pub n: i32 = 0
+    pub migrated: i32 = 0
+}
+
+@migrate
+fn marked(from: i32, m: mut LinkedMap<String, Tag>) ! String {
+    m.insert(String("migrated"), Tag.Int(from))
+}
+
+@session(per: Owner.Global)
+pub struct Seen {
+    pub previous: String = "-"
+}
+
+@session(per: Owner.Global)
+pub struct Ticks {
+    pub n: i32 = 0
+}
+
+@command("keeper")
+pub fn tally(ctx: GlobalCtx) -> Text ! Text {
+    var c = try Count.of(ctx)
+    c.n += 1
+    try c.put(ctx)
+    let seen = try Seen.of(ctx)
+    let ticks = try Ticks.of(ctx)
+    return Text.parse("@WORD@ {c.n} from {seen.previous} migrated {c.migrated} ticks {ticks.n}")
+}
+
+@on("@EVENT@")
+pub fn heard(ctx: GlobalCtx, _e: Event) ! AbiError {
+    var t = try Ticks.of(ctx)
+    t.n += 1
+    try t.put(ctx)
+}
+
+@on_reload
+pub fn reloaded(ctx: GlobalCtx, previous: String) ! AbiError {
+    try Seen { previous: previous.copy() }.put(ctx)
+}
+
+@override("mob_ai", target: "minecraft:zombie", replace: true)
+pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
+    _ = ctx
+    _ = op
+    return input.copy()
+}
+"#
+
+// Logs each login it's asked about, a net event, with the version's word.
+const LOGIN: str = #"
+@on("player_login")
+pub fn login(ctx: NetCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let name = try ctx.player_name(player)
+    try ctx.log(LOG_LEVEL_INFO, "@WORD@ lets {name} in")
+}
+"#
+
+fn ext_of(runtime: str) -> String {
+    return String(if runtime == "wasm" { "wasm" } else { native_ext() })
+}
+
+// The first version hears autosaves, which these tests never make, and the others each tick's
+// start, so the ticks the second counts show whether the server calls a handler the reload
+// added, and a version that doesn't take over mustn't leave the server building that event.
+// The first greets players as they leave and the others as they join, an event the server tests
+// it has a plugin for before it builds one, so a greeting on a join shows the server took the
+// reloaded set of events heard. The others also hear logins, so a login logged shows a reloaded
+// version hears a net event it added. `last` is the part loaded after the others.
+fn source(word: str, version: str, stored: str, last: str) -> String {
+    let event = if word == "v1" { "autosave" } else { "tick_start" }
+    let greet = if word == "v1" { "player_quit" } else { "player_join" }
+    let first = word == "v1"
+    let net = if first { "" } else { "NetCtx, " }
+    let part = if first { "" } else { "\n    login: Login" }
+    let login = if first { "" } else { LOGIN }
+    return String(KEEPER).replace("@LOGIN@", login).replace("@NET@", net).replace("@LOGIN_PART@", part).replace("@WORD@", word).replace("@VERSION@", version).replace("@RECORD@", stored).replace("@EVENT@", event).replace("@GREET@", greet).replace("@LAST@", last)
+}
+
+fn manifest(version: str, api: str) -> String {
+    return "id = \"{ID}\"\nversion = \"{version}\"\napi_version = \"{api}\"\ncapabilities = [{CAPABILITIES}]\n"
+}
+
+// Builds each version for `runtime` into `<fixtures>/<runtime>/<stage>`: the first, the second,
+// one whose load fails part way, one that registers a channel, and the second again asking for
+// an API this server hasn't.
+fn build_stages(work: String, fixtures: String, runtime: str) {
+    let wasm = runtime == "wasm"
+    let ext = ext_of(runtime)
+    let from = join(fixtures.copy(), String(runtime))
+    let builds = [
+        ("v1", source("v1", "1.0.0", "1", "Done"), "1.0.0"),
+        ("v2", source("v2", "2.0.0", "2", "Wrote"), "2.0.0"),
+        ("broken", source("broken", "1.5.0", "1", "Spoil"), "1.5.0"),
+        ("grown", source("grown", "1.6.0", "1", "Grow"), "1.6.0"),
+    ]
+    for (stage, code, version) in builds {
+        let at = join(join(work.copy(), String(runtime)), String(stage))
+        assert(build_plugin(at.copy(), ID, code, CAPABILITIES, wasm), "building the reload fixtures needs calx")
+        let out = join(from.copy(), String(stage))
+        make_dir_all(out.copy())!
+        copy(join(join(at, "plugins"), "{ID}.{ext}"), join(out.copy(), "{ID}.{ext}"))!
+        write_text(join(out, "{ID}.toml"), manifest(version, "1.0"))!
+    }
+    let future = join(from.copy(), "future")
+    make_dir_all(future.copy())!
+    copy(join(join(from, "v2"), "{ID}.{ext}"), join(future.copy(), "{ID}.{ext}"))!
+    write_text(join(future, "{ID}.toml"), manifest("2.1.0", "9.0"))!
+}
+
+// Puts the version in `stage` in the plugins folder `plugins`. A library there already is moved
+// aside, not written over: Windows lets a mapped library be renamed but not replaced.
+fn put(stage: String, plugins: String, runtime: str, n: mut u32) {
+    make_dir_all(plugins.copy())!
+    let ext = ext_of(runtime)
+    let library = join(plugins.copy(), "{ID}.{ext}")
+    if exists(library.copy()) {
+        n += 1
+        rename(library.copy(), "{library}.old{n}")!
+    }
+    copy(join(stage.copy(), "{ID}.{ext}"), library)!
+    write_text(join(plugins, "{ID}.toml"), read_text(join(stage, "{ID}.toml"))!!)!
+}
+
+// A server on a flat world in `dir` with the plugin in its plugins folder loaded, which one
+// fault disables.
+fn server(dir: String, runtime: str) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)], fault_limit: 1 }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order == [String(ID)] and host.plugins[0].runtime == runtime, "{runtime}: {host.load_order}")
+    let net = Net.new()!
+    var srv = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, "world"), true)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+// What player `at` is told after running `line`.
+fn said(rig: mut Rig, at: usize, line: str) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+    rig.tick()
+    for _ in 0..200 {
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    return ClientboundSystemChat.read(mut r)!.content.to_json()
+                }
+            }
+        }
+        rig.wait_step()
+    }
+    panic("no answer to {line}, closed {rig.clients[at].closed}")
+}
+
+// The plugin's tally, which must hold `want`, and the ticks its handler counted.
+fn tally(rig: mut Rig, at: usize, want: str) -> i32 {
+    let got = said(mut rig, at, "keeper")
+    assert(got.contains(want), "expected {want}, got {got}")
+    let found = got.find("ticks ") else panic("no ticks in {got}")
+    let from = found + 6
+    var end = from
+    while end < got.len() and got.byte_at(end) >= 48u8 and got.byte_at(end) <= 57u8 {
+        end += 1
+    }
+    let n = i32.parse(got[from..end].copy()) else panic("no ticks in {got}")
+    return n
+}
+
+// Which of the two events the server builds for the plugins: one only while a plugin that runs
+// hears it. Logins, a net event, are heard with tick starts, by every version but the first.
+fn hears(rig: Rig, autosave: bool, tick_start: bool) {
+    let saves = rig.server.driver!.host.listens(EVENT_AUTOSAVE)
+    let ticks = rig.server.driver!.host.listens(EVENT_TICK_START)
+    let logins = rig.server.driver!.host.listens(EVENT_PLAYER_LOGIN)
+    assert(saves == autosave and ticks == tick_start and logins == tick_start, "autosave {saves}, tick_start {ticks}, player_login {logins}")
+}
+
+// The host's notices of the reloads asked for, ticking till they're done.
+fn settled(rig: mut Rig) -> List<Notice> {
+    let start = unsafe { Instant.now() }
+    while rig.server.driver!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload never finished")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick()
+    return reload_notices(mut rig)
+}
+
+// The host's notices of reloads, done or refused, since it was last asked.
+fn reload_notices(rig: mut Rig) -> List<Notice> {
+    var out = List<Notice>()
+    if let d = mut rig.server.driver {
+        for notice in d.host.take_notices() {
+            match notice {
+                Notice.Reloaded(_, _, _, _, _) => out.push(notice.copy()),
+                Notice.NotReloaded(_, _, _) => out.push(notice.copy()),
+                _ => {},
+            }
+        }
+    }
+    return out
+}
+
+fn reload(rig: mut Rig, line: str) -> List<Notice> {
+    let reply = answer(mut rig, String(line))
+    assert(reply.contains("ready to reload"), "{line}: {reply}")
+    return settled(mut rig)
+}
+
+// The plugin's claim on the zombie's AI, by its handle's bits.
+fn claim(rig: Rig) -> u64 {
+    let claims = rig.server.driver!.host.mob_ai_claims()
+    assert(claims.len() == 1 and claims[0].0 == "minecraft:zombie" and claims[0].1 == 0, "{claims}")
+    return claims[0].2.raw
+}
+
+fn not_reloaded(notices: List<Notice>, problem: Problem) {
+    assert(notices == [Notice.NotReloaded(String(ID), String("1.0.0"), problem.copy())], "{notices}")
+}
+
+fn reloaded(notices: List<Notice>, from_version: str, to_version: str, runtime: str) {
+    assert(notices.len() == 1, "{notices}")
+    let Notice.Reloaded(id, from, to, ran, _) = notices[0] else panic("expected a reload, got {notices}")
+    assert(id == ID and from == from_version and to == to_version and ran == runtime, "{notices}")
+}
+
+// One runtime's reloads, with Alex online.
+fn live(dir: String, fixtures: String, runtime: str) {
+    let stages = join(fixtures, String(runtime))
+    let home = join(dir, String(runtime))
+    let plugins = join(home.copy(), "plugins")
+    var moved = 0u32
+    put(join(stages.copy(), "v1"), plugins.copy(), runtime, mut moved)
+    var rig = server(home.copy(), runtime)
+    let alex = rig.join("Alex")
+    _ = tally(mut rig, alex, "v1 1 from - migrated 0 ticks 0")
+    let first = claim(rig)
+    hears(rig, true, false)
+
+    // A version whose load fails after it changed the count and the session the host keeps and
+    // started a file write: the old one runs on with its count, session, command, claim and
+    // events, and the write never happens.
+    put(join(stages.copy(), "broken"), plugins.copy(), runtime, mut moved)
+    not_reloaded(reload(mut rig, "calcite plugin reload keeper"), Problem.OnLoad(-7))
+    _ = tally(mut rig, alex, "v1 2 from - migrated 0 ticks 0")
+    assert(claim(rig) == first, "the failed load moved the claim")
+    hears(rig, true, false)
+    let files = join(join(plugins.copy(), String(ID)), "files")
+
+    // One that loads after it changed the same and registered a channel, which only a start
+    // can: it doesn't take over, and the same is put back.
+    put(join(stages.copy(), "grown"), plugins.copy(), runtime, mut moved)
+    not_reloaded(reload(mut rig, "calcite plugin reload keeper"), Problem.ReloadRegistries)
+    _ = tally(mut rig, alex, "v1 3 from - migrated 0 ticks 0")
+    assert(claim(rig) == first, "the refused load moved the claim")
+    hears(rig, true, false)
+
+    // One asking for an API this server hasn't: refused before anything's touched.
+    put(join(stages.copy(), "future"), plugins.copy(), runtime, mut moved)
+    not_reloaded(reload(mut rig, "calcite plugin reload keeper"), Problem.Api(9, 0))
+    _ = tally(mut rig, alex, "v1 4 from - migrated 0 ticks 0")
+
+    // The second version takes over: the count goes on through `@migrate`, `@on_reload` heard
+    // 1.0.0, the zombie's AI is the new version's, and the server stops building the event only
+    // the old version heard and calls the new one's handler of the event it adds.
+    put(join(stages.copy(), "v2"), plugins.copy(), runtime, mut moved)
+    reloaded(reload(mut rig, "calcite plugin reload all"), "1.0.0", "2.0.0", runtime)
+    assert(not rig.clients[alex].closed and "{rig.server.driver!.host.plugins[0].manifest.version}" == "2.0.0")
+    hears(rig, false, true)
+    rig.tick()
+    let ticked = tally(mut rig, alex, "v2 5 from 1.0.0 migrated 1 ticks ")
+    assert(ticked > 0, "the new version's tick_start handler wasn't called")
+    // A claim's handle is the plugin's place and the claim's number, which the new version's keeps.
+    assert(claim(rig) == first, "the new version's claim has another handle")
+    // Joins, which the first version didn't hear, are heard, by the new version alone.
+    let steve = greets(mut rig, "Steve")
+    assert(steve == [String("v2 lets Steve in"), String("v2 greets Steve")], "after the reload: {steve}")
+
+    // One reload is made ready at a time, and an ID that isn't running is told so.
+    if let d = mut rig.server.driver {
+        let ReloadAsked.Readying(ids) = d.host.ask_reload(some([String(ID)])) else panic("not readying")
+        assert(ids == [String(ID)])
+        let ReloadAsked.Busy = d.host.ask_reload(none) else panic("a second reload was made ready")
+    }
+    reloaded(settled(mut rig), "2.0.0", "2.0.0", runtime)
+    hears(rig, false, true)
+    rig.tick()
+    assert(tally(mut rig, alex, "v2 6 from 2.0.0 migrated 1 ticks ") > ticked, "the ticks counted weren't kept, or the handler wasn't called again")
+    // A join goes to the version that replaced the one heard it, once.
+    let ann = greets(mut rig, "Ann")
+    assert(ann == [String("v2 lets Ann in"), String("v2 greets Ann")], "after the second reload: {ann}")
+    if let d = mut rig.server.driver {
+        let ReloadAsked.Unknown(other) = d.host.ask_reload(some([String("nobody")])) else panic("an unknown ID was made ready")
+        assert(other == "nobody" and not d.host.reloading())
+    }
+    let unknown = answer(mut rig, "calcite plugin reload nobody")
+    assert(unknown.contains("nobody"), unknown)
+
+    // A version made ready while the server stops is refused, and the one running stays.
+    if let d = mut rig.server.driver {
+        let ReloadAsked.Readying(_) = d.host.ask_reload(some([String(ID)])) else panic("not readying")
+    }
+    let asked = unsafe { Instant.now() }
+    while rig.server.driver!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(asked) < 60.0, "the reload was never made ready")
+        unsafe { sleep(5000000) }
+        if let d = mut rig.server.driver { d.host.refuse_reloads() }
+    }
+    let refused = reload_notices(mut rig)
+    assert(refused == [Notice.NotReloaded(String(ID), String("2.0.0"), Problem.ReloadBusy)], "{refused}")
+    assert("{rig.server.driver!.host.plugins[0].manifest.version}" == "2.0.0")
+
+    // Each native version mapped had a copy of its own, the ones refused before they were mapped
+    // have none left, and no part file is left.
+    if runtime == "native" {
+        let run = rig.server.driver!.host.reload_run()
+        let names = list(join(join(join(home.copy(), "cache"), FOLDER), run))!
+        var libraries = 0
+        for name in names {
+            assert(not name.ends_with(".part"), "{names}")
+            if name.ends_with(native_ext()) { libraries += 1 }
+        }
+        assert(libraries == 4, "{names}")
+        println("native copies: {names}")
+    }
+    // The second version's own write goes out, so a refused version's write, had it been let
+    // through, would be there by now.
+    let kept = join(files.copy(), "kept.txt")
+    let start = unsafe { Instant.now() }
+    while not exists(kept.copy()) {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the second version's file write never went out")
+        rig.tick()
+        rig.wait_step()
+    }
+    for name in ["spoiled.txt", "grown.txt"] {
+        assert(not exists(join(files.copy(), name)), "{name}: a refused version's file write went out")
+    }
+
+    // Mia's greeting faults, and the one fault allowed unloads the plugin: Ben's join then goes
+    // to no plugin at all.
+    let mia = greets(mut rig, "Mia")
+    assert(mia == [String("v2 lets Mia in"), String("fault keeper")], "Mia: {mia}")
+    assert(not rig.server.driver!.host.plugins[0].enabled, "the fault left keeper enabled")
+    assert(not rig.server.driver!.host.listens(EVENT_PLAYER_JOIN), "the fault left keeper hearing joins")
+    assert(not rig.server.driver!.host.listens(EVENT_PLAYER_LOGIN), "the fault left keeper hearing logins")
+    let ben = greets(mut rig, "Ben")
+    assert(ben.is_empty(), "after the unload: {ben}")
+    // A server that reloads keeps no tape of what the clock decides of plugins' calls: only a
+    // recording or a replay has one, and both refuse the command.
+    assert(rig.server.driver!.host.bindings.clocks == 0, "a live server has a clock tape")
+    assert(not rig.clients[alex].closed, "Alex was let go")
+    stopped(mut rig)
+    println("{runtime}: reloaded live")
+}
+
+// Has `name` join, and gives what the plugin logged of the login and greetings in the ticks after
+// and the plugins that faulted, as "fault <id>". Every join a plugin hears is heard in those ticks.
+fn greets(rig: mut Rig, name: str) -> List<String> {
+    _ = rig.join(String(name))
+    var out = List<String>()
+    for _ in 0..20 {
+        rig.tick()
+        if let d = mut rig.server.driver {
+            for n in d.host.take_notices() {
+                match n {
+                    Notice.Log(_, _, line) => if line.contains(" greets ") or line.contains(" lets ") { out.push(line.copy()) },
+                    Notice.Faulted(f) => out.push("fault {f.plugin}"),
+                    _ => {},
+                }
+            }
+        }
+    }
+    return out
+}
+
+// The library copy: written beside its name and renamed, over a part file a crash left, and no
+// copy at all where it fails; a start clears other runs' copies.
+fn copies(dir: String) {
+    let cache = join(dir.copy(), "copy-cache")
+    let from = join(dir.copy(), "library.bin")
+    write(from.copy(), [1u8, 2, 3])!
+    let first = copy_library(cache.copy(), "run-a", String(ID), 1, from.copy())!
+    assert(read(first.copy())! == [1u8, 2, 3] and not exists("{first}.part"))
+    let folder = join(join(cache.copy(), FOLDER), "run-a")
+    let crashed = join(folder.copy(), "{ID}-2.{native_ext()}.part")
+    write(crashed.copy(), [9u8])!
+    let second = copy_library(cache.copy(), "run-a", String(ID), 2, from.copy())!
+    assert(read(second)! == [1u8, 2, 3] and not exists(crashed), "the part file a crash left stayed")
+    if let ok(_) = copy_library(cache.copy(), "run-a", String(ID), 3, join(dir.copy(), "missing.bin")) {
+        panic("a missing library was copied")
+    }
+    assert(not exists(join(folder.copy(), "{ID}-3.{native_ext()}")) and not exists(join(folder.copy(), "{ID}-3.{native_ext()}.part")))
+    _ = copy_library(cache.copy(), "run-b", String(ID), 1, from)!
+    prune_copies(cache.copy(), "run-b")
+    assert(not is_dir(folder) and is_dir(join(join(cache, FOLDER), "run-b")))
+    println("copies: ok")
+}
+
+// A recording refuses the reload, and its replay refuses it the same.
+// The recording keeps what the clock decides of each call on the tick budget. The first version
+// greets each player who leaves, before and after the refused reload, so the tape has calls on it
+// from both sides of the refusal.
+fn record(dir: String) {
+    var rig = recorded_server(dir.copy(), [String(ID)], load_vanilla_data(), join(dir.copy(), "recorded"))
+    assert(rig.server.driver!.host.bindings.clocks != 0, "the recording keeps no clock tape")
+    var heard = left(mut rig, "Steve")
+    let reply = answer(mut rig, "calcite plugin reload keeper")
+    assert(reply.contains("recorded or replayed"), reply)
+    assert(not rig.server.driver!.host.reloading())
+    heard.extend(left(mut rig, "Ann"))
+    assert(heard == [String("v1 greets Steve"), String("v1 greets Ann")], "recorded: {heard}")
+    rig.tick()
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "reload.log"), rig.server.take_log())!
+}
+
+// Has `name` join and leave, and gives the greetings the plugin logged.
+fn left(rig: mut Rig, name: str) -> List<String> {
+    let client = rig.join(String(name))
+    closed(mut rig, client)
+    var out = List<String>()
+    for _ in 0..20 {
+        rig.tick()
+        if let d = mut rig.server.driver {
+            for n in d.host.take_notices() {
+                if let Notice.Log(_, _, line) = n {
+                    if line.contains(" greets ") { out.push(line.copy()) }
+                }
+            }
+        }
+    }
+    return out
+}
+
+// The replay forces each call's clock decision from the recording's tape, and matches every one.
+fn replay(dir: String) {
+    var replaying = open_server_on(load_vanilla_data(), Link.replay(read(join(dir.copy(), "reload.log"))!)!, join(dir.copy(), "replayed"), true, false)
+    replaying.install_plugins(plugin_host(dir, [String(ID)], 5, true))
+    assert(replaying.driver!.host.bindings.clocks != 0, "the recording kept no clock decisions")
+    let report = replaying.replay_all()
+    assert(report.same(), "replay: {report.to_string()}")
+    let (missing, left_over) = replaying.driver!.host.clocks_unmatched()
+    assert(missing == 0 and left_over == 0, "clock decisions unmatched: {missing} the recording lacks, {left_over} the replay didn't make")
+    println("replay: {report.to_string()}; clock decisions unmatched ({missing}, {left_over})")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_RELOAD_DIR") {
+        for runtime in RUNTIMES {
+            if is_dir(join(join(dir.copy(), "fixtures"), String(runtime))) { live(dir.copy(), join(dir.copy(), "fixtures"), runtime) }
+        }
+        copies(dir)
+        return
+    }
+    if let dir = variable("CALCITE_RELOAD_RECORD_DIR") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_RELOAD_REPLAY_DIR") {
+        replay(dir)
+        return
+    }
+    // Release workers get the suite and its fixtures, not the compiler.
+    let dir = temp_dir()!
+    let fixtures = join(dir.copy(), "fixtures")
+    if let root = variable("CALCITE_RELOAD_FIXTURES") {
+        for runtime in RUNTIMES {
+            assert(is_dir(join(root.copy(), String(runtime))), "missing {runtime} reload fixtures in {root}")
+        }
+        copy_dir_all(root, fixtures.copy())!
+    } else {
+        let wasm = which("wasm-ld") != none
+        if not wasm {
+            assert(variable("CALCITE_BUILD_RELOAD_FIXTURES") == none, "building the reload fixtures needs wasm-ld")
+            println("no wasm-ld, skipped plugin_reload on Wasmtime")
+        }
+        for runtime in RUNTIMES {
+            if runtime == "native" or wasm { build_stages(join(dir.copy(), "build"), fixtures.copy(), runtime) }
+        }
+        if let root = variable("CALCITE_BUILD_RELOAD_FIXTURES") {
+            copy_dir_all(fixtures, root)!
+            remove_dir_all(dir)!
+            return
+        }
+    }
+    // The child releases the libraries it mapped before the parent removes them.
+    let child = Command.new(current_exe()).arg("plugin_reload").env("CALCITE_RELOAD_DIR", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    print(child.text())
+    // The next start clears the copies the child's run left.
+    let reloads = join(join(join(dir.copy(), "native"), "cache"), FOLDER)
+    assert(is_dir(reloads.copy()), "no copies were made")
+    prune_copies(join(join(dir.copy(), "native"), "cache"), String())
+    assert(list(reloads)!.is_empty(), "copies outlived the run")
+    // A recording of a server running the first version.
+    let recorded = join(dir.copy(), "recording")
+    var moved = 0u32
+    put(join(join(fixtures, "native"), "v1"), join(recorded.copy(), "plugins"), "native", mut moved)
+    for key in ["CALCITE_RELOAD_RECORD_DIR", "CALCITE_RELOAD_REPLAY_DIR"] {
+        let run = Command.new(current_exe()).arg("plugin_reload").env(key, recorded.copy()).output()!
+        assert(run.status.success(), "{key}: {run.text()}{run.error_text()}")
+        for line in run.text().split("\n") {
+            if line.starts_with("replay: ") { println(line) }
+        }
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}

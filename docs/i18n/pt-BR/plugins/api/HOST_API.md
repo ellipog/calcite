@@ -112,3 +112,4 @@ As páginas descrevem o esquema 1.0 atual, que ainda pode receber adições ante
 16. [Pacotes brutos e clientes com mods](../../docs/plugins/raw-packets.md)
 17. [E/S assíncrona](../../docs/plugins/async-io.md)
 18. [Como empacotar um plugin nativo](../../docs/plugins/packaging.md)
+19. [Recarregar ao vivo](../../docs/plugins/reloading.md)

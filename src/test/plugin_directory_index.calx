@@ -8,9 +8,9 @@ module test.plugin_directory_index
 import directory.key_lists.{DroppedKeys, Previous, SignedKeys, sign_keys}
 import plugin.bundle.{BUNDLE_MAX}
 import plugin.directory_canonical.{DEPTH_MAX, canonical, parse_strict}
-import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, KEYS_MAX, PublishedKeys, RELEASES_MAX, Release, Seen, Withdrawn, download_limit, index_document, key_list, official_directory, published_keys, verified_blob, verify_text}
+import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, KEYS_MAX, PublishedKeys, RELEASES_MAX, Release, Seen, Withdrawn, download_limit, index_document, key_list, official_directory, published_keys, verify_text}
 import plugin.directory_review.{Decision, ReleaseVersion, Review}
-import plugin.directory_sign.{Context, DocType, KeySet, TrustedKey, check_signature, sign, signed_bytes}
+import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, KEYS_LIFETIME_MAX, KeySet, TrustedKey, check_signature, sign, signed_bytes}
 import plugin.directory_store.{ReleasePin}
 import std.bytes.{from_hex, hex}
 import std.crypto.{Ed25519Key}
@@ -434,7 +434,7 @@ fn no_roots(d: Directory, keys: Json, idx: Json) {
 fn trust_chain() {
     let c = chain(DIR)
     let keys = keys_doc(c, 3, NOW - DAY, NOW + 365 * DAY)
-    let good = index_doc(c, 10, NOW + 7 * DAY, c.releases.copy(), [withdrawn_one()])
+    let good = index_doc(c, 10, NOW + 6 * DAY, c.releases.copy(), [withdrawn_one()])
     let idx = trusted_index(c, keys.copy(), good.copy(), Seen {})
     check(idx.sequence == 10 and idx.keys_sequence == 3 and idx.releases.len() == 3 and idx.withdrawn.len() == 1, "the index as signed")
     check(idx.seen.keys == 3 and idx.seen.keys_sha256 == digest_of(keys.copy()) and idx.seen.index == 10 and idx.seen.index_sha256 == digest_of(good.copy()), "what to remember")
@@ -555,7 +555,7 @@ fn indexes(c: Chain, keys: Json, good: Json, seen: Seen) {
     check(expired == IndexProblem.Expired(String("index.json"), NOW - 1), "expired index")
     let older = refusal(c, keys.copy(), good.copy(), Seen { index: 11 }, "index.json has sequence 10, below 11 seen before", "an older index")
     check(older == IndexProblem.Rollback(String("index.json"), 10, 11), "index rollback")
-    let forked = refusal(c, keys.copy(), index_doc(c, 10, NOW + 6 * DAY, c.releases.copy(), [withdrawn_one()]), seen.copy(), "index.json has sequence 10, as one seen before with other contents", "another index under a seen sequence")
+    let forked = refusal(c, keys.copy(), index_doc(c, 10, NOW + 5 * DAY, c.releases.copy(), [withdrawn_one()]), seen.copy(), "index.json has sequence 10, as one seen before with other contents", "another index under a seen sequence")
     check(forked == IndexProblem.Changed(String("index.json"), 10), "index fork")
 
     // Once an index withdrawing 1.2.0 is seen, the older one still listing it is refused.
@@ -649,7 +649,7 @@ fn stolen_key(c: Chain, keys: Json) {
 // far ahead, then a list drops it while the active key stays. The active key's index from before
 // a withdrawal is unexpired, and without the floor servers would take it again after the reset.
 fn index_floor(c: Chain, stolen: TrustedKey, active: TrustedKey, locked: Seen) {
-    let before_withdrawal = index_by(c, key(3), "online-2", 5, NOW + 7 * DAY)
+    let before_withdrawal = index_by(c, key(3), "online-2", 5, NOW + 6 * DAY)
     let next = index_by(c, key(3), "online-2", 11, NOW + DAY)
     let unfloored = root_signed(c, key_list(4, NOW - DAY, NOW + DAY, 1, [active.copy()]))
     check(trusted_index(c, unfloored, before_withdrawal.copy(), locked.copy()).sequence == 5, "with floor 1, the reset takes an older index of a key still listed")
@@ -1068,46 +1068,71 @@ fn selection() {
 
     // Downloads stop at the signed size, and match only the exact signed bytes: length, then
     // SHA-256, then plugin.toml. What matches comes back with the bytes it checked.
-    let verified = match verified_blob(one.copy(), c.bundles[0].copy()) {
+    let verified = match idx.verified_blob(one.copy(), c.bundles[0].copy()) {
         ok(v) => v,
         err(e) => panic("the signed bundle: {e}"),
     }
     check(verified.release().order == 1 and verified.bundle().hash == one.sha256, "the signed bundle")
     check(verified.into_bytes() == c.bundles[0], "the checked bytes come back")
     check(download_limit(one.copy()) == some(u64(c.bundles[0].len())), "a download stops at the signed size")
-    check(blob_refusal(one.copy(), c.bundles[1].copy()) != "", "another release's bundle")
-    check(blob_refusal(one.copy(), bundle("sample", "1.0.0", "replacement")) != "", "changed bytes under the same version")
+    check(blob_refusal(c, one.copy(), c.bundles[1].copy()) != "", "another release's bundle")
+    check(blob_refusal(c, one.copy(), bundle("sample", "1.0.0", "replacement")) != "", "changed bytes under the same version")
     var longer = c.bundles[0].copy()
     longer.push(0)
-    check(blob_refusal(one.copy(), longer).contains("bytes, and the release is"), "a byte appended")
+    check(blob_refusal(c, one.copy(), longer).contains("bytes, and the release is"), "a byte appended")
     var resized = one.copy()
     resized.size = one.size + 1
-    check(blob_refusal(resized, c.bundles[0].copy()).contains("bytes, and the release is"), "a release whose size isn't the bundle's")
+    check(blob_refusal(c, resized, c.bundles[0].copy()).contains("bytes, and the release is"), "a release whose size isn't the bundle's")
     var other_digest = one.copy()
     other_digest.sha256 = hex(sha256(String("other").to_bytes()))
-    check(blob_refusal(other_digest, c.bundles[0].copy()).contains("SHA-256 isn't the release's"), "a release with another SHA-256")
+    check(blob_refusal(c, other_digest, c.bundles[0].copy()).contains("SHA-256 isn't the release's"), "a release with another SHA-256")
     var misnamed = one.copy()
     misnamed.version = String("1.0.1")
-    check(blob_refusal(misnamed, c.bundles[0].copy()).contains("plugin.toml says sample 1.0.0, and the release is sample 1.0.1"), "a release whose version isn't the bundle's")
+    check(blob_refusal(c, misnamed, c.bundles[0].copy()).contains("plugin.toml says sample 1.0.0, and the release is sample 1.0.1"), "a release whose version isn't the bundle's")
     // plugin.toml's build metadata isn't part of the release version: the SHA-256 names the bytes.
     let built = bundle("sample", "1.0.0+build.7", "built")
     var tagged = one.copy()
     tagged.sha256 = hex(sha256(built.copy()))
     tagged.size = i64.wrap(built.len())
-    check(blob_refusal(tagged.copy(), built.copy()) == "", "a bundle with build metadata is its release version's")
+    check(blob_refusal(c, tagged.copy(), built.copy()) == "", "a bundle with build metadata is its release version's")
+    // A deflated bundle holds more than its own size, and is taken as the loader takes it.
+    var packer = Writer.new()
+    packer.add(String("plugin.toml"), String("id = 'sample'\nversion = '1.0.0'\napi_version = '1.0'\n").to_bytes())
+    packer.add(String("plugin.wasm"), String("x").repeat(65536).to_bytes())
+    let deflated = packer.finish()
+    check(deflated.len() < 65536, "the bundle is deflated")
+    var squeezed = one.copy()
+    squeezed.sha256 = hex(sha256(deflated.copy()))
+    squeezed.size = i64.wrap(deflated.len())
+    let deflated_why = blob_refusal(c, squeezed, deflated)
+    check(deflated_why == "", "a bundle holding more than its own size: {deflated_why}")
     tagged.version = String("1.0.0+build.7")
-    check(blob_refusal(tagged, built).contains("and the release is sample 1.0.0+build.7"), "a release named with build metadata")
+    // An index never names a release with build metadata, so no such release reaches the bytes.
+    check(blob_refusal(c, tagged, built).starts_with("index: "), "a release named with build metadata")
     let junk = String("not a zip").to_bytes()
     var signed_junk = one.copy()
     signed_junk.size = i64.wrap(junk.len())
     signed_junk.sha256 = hex(sha256(junk))
-    check(blob_refusal(signed_junk, junk).starts_with("bundle: "), "signed bytes that aren't a bundle")
+    check(blob_refusal(c, signed_junk, junk).starts_with("bundle: "), "signed bytes that aren't a bundle")
     for (size, what) in [(0i64, "no size"), (-1i64, "a negative size"), (i64.wrap(BUNDLE_MAX) + 1, "past the bundle limit"), (9007199254740991i64, "2^53 - 1")] {
         var odd = one.copy()
         odd.size = size
         check(download_limit(odd.copy()) == none, "{what} isn't downloaded")
-        check(blob_refusal(odd, c.bundles[0].copy()).contains("isn't one a bundle can have"), "{what} is refused")
+        let why = blob_refusal(c, odd, c.bundles[0].copy())
+        // An index never lists a size below 1.
+        let want = if size < 1 { "index: " } else { "isn't one a bundle can have" }
+        check(why.contains(want), "{what} is refused: {why}")
     }
+    // Only a release the index lists, member for member, is checked at all (CAL-1834).
+    var hand_built = one.copy()
+    hand_built.order = 99
+    match idx.verified_blob(hand_built, c.bundles[0].copy()) {
+        ok(_) => panic("a release the index doesn't list"),
+        err(why) => check(why.contains("isn't a release of the index"), "a release the index doesn't list: {why}"),
+    }
+    var unsigned = one.copy()
+    unsigned.entry = Json.Null
+    check(match idx.verified_blob(unsigned, c.bundles[0].copy()) { ok(_) => false, err(_) => true }, "a release without its signed entry")
     var largest = one.copy()
     largest.size = i64.wrap(BUNDLE_MAX)
     check(download_limit(largest) == some(BUNDLE_MAX), "a bundle of the largest size")
@@ -1127,10 +1152,116 @@ fn published_of(d: own Directory, keys: own String) -> PublishedKeys {
     }
 }
 
-fn blob_refusal(r: own Release, bytes: own List<u8>) -> String {
-    return match verified_blob(r, bytes) {
+// Why `bytes` aren't `r`, listed alone in an index the chain signs with an entry made to match
+// it, or "" when they are. When no index can list `r`, why not, after "index: ".
+fn blob_refusal(c: Chain, r: own Release, bytes: own List<u8>) -> String {
+    var e = set_in(r.entry.copy(), "approval", "id", Json.Str(r.id.copy()))
+    e = set_in(e, "approval", "version", Json.Str(r.version.copy()))
+    e = set_in(e, "approval", "sha256", Json.Str(r.sha256.copy()))
+    e = set_in(e, "approval", "size", Json.Int(r.size))
+    var listed = r.copy()
+    listed.entry = restamped(c, e)
+    let idx = index_doc(c, 10, NOW + DAY, [listed.copy()], List<Withdrawn>())
+    let index = match verify_text(trusting(c), "{keys_doc(c, 1, NOW - DAY, NOW + DAY)}", "{idx}", NOW, Seen()) {
+        ok(i) => i,
+        err(p) => return "index: {p.describe()}",
+    }
+    // What the index lists, which may be read differently from what was signed.
+    if index.releases.len() != 1 or index.releases[0] != listed {
+        return String("index: the release reads back otherwise")
+    }
+    return match index.verified_blob(listed, bytes) {
         ok(_) => String(),
-        err(e) => e,
+        err(why) => why,
+    }
+}
+
+// Neither document is good for longer than its cap, and the clock floor a client keeps is the
+// latest issued time it trusted, never past the time it checked (CAL-1835).
+fn limits() {
+    let c = chain(DIR)
+    let keys = keys_doc(c, 3, NOW - DAY, NOW + DAY)
+    let idx = index_doc(c, 10, NOW + DAY, c.releases.copy(), List<Withdrawn>())
+    let longest_keys = keys_doc(c, 3, NOW - DAY, NOW - DAY + KEYS_LIFETIME_MAX)
+    check(trusted_index(c, longest_keys, idx.copy(), Seen {}).sequence == 10, "a key list good for the longest Calcite takes")
+    refuses(c, keys_doc(c, 3, NOW - DAY, NOW - DAY + KEYS_LIFETIME_MAX + 1), idx.copy(), Seen {},
+        "keys.json is good for {KEYS_LIFETIME_MAX + 1} seconds, more than the {KEYS_LIFETIME_MAX} Calcite takes", "a key list good for too long")
+    let longest_index = index_at(c, 10, NOW - DAY, NOW - DAY + INDEX_LIFETIME_MAX, c.releases.copy(), List<Withdrawn>())
+    check(trusted_index(c, keys.copy(), longest_index, Seen {}).sequence == 10, "an index good for the longest Calcite takes")
+    refuses(c, keys.copy(), index_at(c, 10, NOW - DAY, NOW - DAY + INDEX_LIFETIME_MAX + 1, c.releases.copy(), List<Withdrawn>()), Seen {},
+        "index.json is good for {INDEX_LIFETIME_MAX + 1} seconds, more than the {INDEX_LIFETIME_MAX} Calcite takes", "an index good for too long")
+
+    check(trusted_index(c, keys.copy(), idx.copy(), Seen {}).seen.issued == NOW - DAY, "the floor is the latest issued time")
+    let later = index_at(c, 10, NOW - 100, NOW + DAY, c.releases.copy(), List<Withdrawn>())
+    check(trusted_index(c, keys.copy(), later, Seen {}).seen.issued == NOW - 100, "an index issued after its key list")
+    let ahead = index_at(c, 10, NOW + 100, NOW + DAY, c.releases.copy(), List<Withdrawn>())
+    check(trusted_index(c, keys.copy(), ahead, Seen {}).seen.issued == NOW, "an index issued after the check raises the floor only to the check")
+    check(trusted_index(c, keys.copy(), idx, Seen { issued: NOW - 10 }).seen.issued == NOW - 10, "the floor only rises")
+}
+
+// The chain's index with `text` as release 1's entry member `name`, signed again.
+fn with_member(c: Chain, name: str, text: String) -> Json {
+    return with_entry(c, restamped(c, set_top(c.releases[0].entry, name, parse(text))))
+}
+
+const ROW: str = #"{"mc_version": "26.4", "protocol": 778, "server": {"calcite_version": "0.1.0", "dependencies": {}}, "players": "no_client_install"}"#
+const CLIENT_ROW: str = #"{"mc_version": "26.4", "protocol": 778, "server": {"calcite_version": "0.1.0", "dependencies": {"homes": ">=1.0"}}, "players": {"mod": "Lanterns", "mod_version": "1.0", "loader": "fabric", "loader_version": "0.16", "dependencies": {"fabric-api": "*"}}}"#
+const PORT: str = #"{"upstream": "Example Lanterns", "project_page": "https://example.invalid/lanterns", "authors": ["A"], "maintainers": ["B"], "license_or_permission": "MIT", "status": "unofficial"}"#
+
+// Each entry member an updater reads holds to entry-v1's rules for it (CAL-1989).
+fn entry_rules() {
+    let c = chain(DIR)
+    let keys = keys_doc(c, 3, NOW - DAY, NOW + DAY)
+    for (name, text, what) in [
+        ("api_version", #""1""#, "a major API version"),
+        ("api_version", #""1.12""#, "a minor API version"),
+        ("targets", #"{"plugin.wasm": "WASM Sandboxed", "linux-x64": "Safe Native Calx", "windows-arm64": "Trusted Native", "plan9-x64": "Anything"}"#, "native targets, and one entry-v1 doesn't name"),
+        ("capabilities", #"["commands", "persistence"]"#, "capabilities"),
+        ("port", PORT, "a port"),
+    ] {
+        check(trusted_index(c, keys.copy(), with_member(c, name, String(text)), Seen {}).releases.len() == 3, what)
+    }
+    check(trusted_index(c, keys.copy(), with_member(c, "compatibility", "[{ROW}, {CLIENT_ROW}]"), Seen {}).releases.len() == 3, "a row for a client mod")
+    let bad_target = "release 1 gives a target a badge entry-v1 doesn't allow for it"
+    let bad_capability = "release 1 lists a capability entry-v1 doesn't allow, or one twice"
+    for (name, text, want) in [
+        ("api_version", #""2.0""#, "release 1 has no api_version entry-v1 allows"),
+        ("api_version", #""1.""#, "release 1 has no api_version entry-v1 allows"),
+        ("api_version", #""1.x""#, "release 1 has no api_version entry-v1 allows"),
+        ("api_version", "1", "release 1 has no api_version entry-v1 allows"),
+        ("targets", #"{}"#, "release 1 lists no targets"),
+        ("targets", #"[]"#, "release 1 has no targets"),
+        ("targets", #"{"plugin.wasm": "Trusted Native"}"#, bad_target),
+        ("targets", #"{"linux-x64": "WASM Sandboxed"}"#, bad_target),
+        ("capabilities", #"["no_such_capability"]"#, bad_capability),
+        ("capabilities", #"["session_op"]"#, bad_capability),
+        ("capabilities", #"["commands", "commands"]"#, bad_capability),
+        ("compatibility", #"[]"#, "release 1 has no compatibility row"),
+    ] {
+        refuses(c, keys.copy(), with_member(c, name, String(text)), Seen {}, String(want), "{name} {text}")
+    }
+    refuses(c, keys.copy(), with_member(c, "compatibility", "[{ROW}, {ROW}]"), Seen {}, String("release 1 repeats a compatibility row"), "a repeated row")
+    for (from, to, want) in [
+        (#""mc_version": "26.4""#, #""mc_version": 26"#, "has no mc_version entry-v1 allows"),
+        (#""protocol": 778"#, #""protocol": -1"#, "has a protocol outside 0 to 2147483647"),
+        (#""dependencies": {}"#, #""dependencies": {"Bad.ID": "1"}"#, "has a server dependency entry-v1 doesn't allow"),
+        (#""players": "no_client_install""#, #""players": "client_mod""#, "has players entry-v1 doesn't allow"),
+        (#""players": "no_client_install""#, #""players": {"mod": "Lanterns", "mod_version": "1.0", "loader_version": "0.16", "dependencies": {}}"#, "has no players loader entry-v1 allows"),
+    ] {
+        let row = String(ROW).replace(from, to)
+        refuses(c, keys.copy(), with_member(c, "compatibility", "[{row}]"), Seen {}, "release 1's compatibility row {want}", "a row with {to}")
+    }
+    for (from, to, want) in [
+        (#""https://example.invalid/lanterns""#, #""https://example.invalid/lanterns.jar""#, "has no project_page entry-v1 allows"),
+        (#""https://example.invalid/lanterns""#, #""http://example.invalid/lanterns""#, "has no project_page entry-v1 allows"),
+        (#""https://example.invalid/lanterns""#, #""https://example.invalid""#, "has no project_page entry-v1 allows"),
+        (#""authors": ["A"]"#, #""authors": []"#, "credits no authors"),
+        (#""maintainers": ["B"]"#, #""maintainers": ["B", "B"]"#, "has maintainers entry-v1 doesn't allow, or one twice"),
+        (#""status": "unofficial""#, #""status": "official""#, "has no status entry-v1 allows"),
+        (#""license_or_permission": "MIT", "#, "", "has no license_or_permission entry-v1 allows"),
+    ] {
+        let port = String(PORT).replace(from, to)
+        refuses(c, keys.copy(), with_member(c, "port", port), Seen {}, "release 1's port {want}", "a port with {to}")
     }
 }
 
@@ -1140,6 +1271,8 @@ pub fn main() {
     signatures()
     trust_chain()
     selection()
+    limits()
+    entry_rules()
     println("ok")
 }
 

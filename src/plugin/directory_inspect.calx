@@ -3,16 +3,19 @@
 ///
 /// The report gives the review key (ID, version without build metadata, SHA-256), each build
 /// target with its trust badge, the capabilities plugin.toml asks for and the ones
-/// `plugin.wasm`'s imports need, plugin.toml's name and `[directory]` table, and every problem
-/// that keeps the upload out of the directory. A reviewer still decides; an upload without
-/// problems is only consistent, not approved. Once a reviewer approves it, `entry_for` builds
-/// its entry from the inspection alone (CAL-1927).
+/// `plugin.wasm`'s imports need, plugin.toml's name and `[directory]` table, every problem
+/// that keeps the upload out of the directory, and notes for the reviewer. A reviewer still
+/// decides; an upload without problems is only consistent, not approved. The inspection keeps a
+/// draft entry, built from the bundle alone, where callers can't change it (CAL-1927, CAL-1989).
+/// Once a reviewer approves the upload, `finish_entry`, or `entry_for` with the reviews, makes
+/// the entry from that draft.
 ///
 /// A native library's host calls aren't visible in its file, so only `plugin.wasm` is checked
 /// against the capabilities it asks for. Native libraries are checked at run time, as always. A
 /// native library's badge comes from the descriptor head `calx build --plugin` writes into it,
 /// read with `std.plugin.file` without loading the library: it's the file's own claim about how
-/// it was built, which nothing here can check.
+/// it was built, which nothing here can check. A head that's there but can't be read leaves the
+/// build Trusted Native, and a note tells the reviewer why (CAL-1839).
 ///
 /// Only an upload in the form `calcite --pack-plugin` writes is inspected, and any other is
 /// refused, as `layout` lists: each record is the one std.zip's Writer gives its file, byte for
@@ -41,7 +44,7 @@ module plugin.directory_inspect
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, fn_by_name, fn_info}
 import plugin.bundle.{ReadError, WASM_ENTRY, name_problem, names_clash, open_upload}
 import plugin.capabilities.{CAPABILITY_NAMES, capability_bit, capability_names}
-import plugin.directory_listing.{Listing, VERIFIED_CI_BUILD, listed_members, listing_of}
+import plugin.directory_listing.{Listing, VERIFIED_CI_BUILD, description_problem, description_size_problem, listed_members, listing_of}
 import plugin.directory_review.{Decision, RELEASE_VERSION_MAX, Review, approved, release_version}
 import plugin.escape.{clipped, escaped}
 import plugin.manifest.{Manifest}
@@ -50,7 +53,7 @@ import plugin.wasm_imports.{KIND_FUNCTION, WasmImport, wasm_imports}
 import plugin.wasm_v1.{IMPORT_MODULE}
 import std.json.{Json}
 import std.panic.{isolate}
-import std.plugin.file.{Head, read_head}
+import std.plugin.file.{Head, HeadError, read_head}
 import std.zlib.{Error as ZlibError, Format, crc32, crc32_range, decompress_stream}
 
 /// The badge of a `plugin.wasm` build.
@@ -89,6 +92,36 @@ const LOCAL: u32 = 0x04034b50
 const CENTRAL: u32 = 0x02014b50
 const END: u32 = 0x06054b50
 
+/// Whether an entry may give a build the badge `claim` when inspection gives it `badge`. A WASM
+/// build is WASM Sandboxed and nothing else, and only a WASM build is. A native build may have
+/// the badge inspection gives it or a weaker one, Trusted Native being the weakest. Text that
+/// isn't a build badge is never allowed.
+pub fn badge_allowed(claim: String, badge: str) -> bool {
+    let c = strength(claim) else return false
+    let b = strength(String(badge)) else return false
+    if c == WASM_STRENGTH or b == WASM_STRENGTH {
+        return c == b
+    }
+    return c <= b
+}
+
+const WASM_STRENGTH: u8 = 2
+
+// How much `badge` says about a build, the strongest highest, or none for text that isn't a
+// build's badge.
+fn strength(badge: String) -> u8? {
+    if badge == WASM_SANDBOXED {
+        return some(WASM_STRENGTH)
+    }
+    if badge == SAFE_NATIVE_CALX {
+        return some(1)
+    }
+    if badge == TRUSTED_NATIVE {
+        return some(0)
+    }
+    return none
+}
+
 /// What a native library's file says about itself, read without loading it.
 pub enum NativeHead {
     /// Nothing usable: not read, no head this Calcite knows, or reading it failed.
@@ -110,42 +143,54 @@ pub fn native_badge(head: NativeHead) -> str {
 /// What the descriptor head in `bytes`, a native library's, says. No head, one this Calx can't
 /// read, and every other error are `Unknown`.
 pub fn native_head(bytes: List<u8>) -> NativeHead {
-    let h = head_in(bytes) else return NativeHead.Unknown
+    let (found, _) = head_in(bytes)
+    let h = found else return NativeHead.Unknown
     return NativeHead.Claims(h.trusted_required, h.fuel)
 }
 
-// The head in `lib`, or none, read under isolate so a panic in the reader is no head.
-fn head_in(lib: List<u8>) -> Head? {
-    return match isolate(|| {
-        match read_head(lib) {
-            ok(h) => some(h),
-            err(_) => none,
-        }
-    }) {
-        ok(h) => h,
-        err(_) => none,
+// The head in `lib`, or none and why, read under isolate so a panic in the reader is no head.
+// A library with no head at all, as every one not built by `calx build --plugin` is, has no why.
+fn head_in(lib: List<u8>) -> (Head?, String?) {
+    return match isolate(|| head_or_why(lib)) {
+        ok(r) => r,
+        err(_) => (none, some(String("reading the plugin descriptor head failed"))),
     }
 }
 
-/// The badge of `lib`, the native library a bundle has at `entry` for the target `key`, and what
-/// keeps it out of the directory. A file that isn't a shared library for that target, or whose
-/// head describes a descriptor Calcite's loader refuses, has a problem and the Trusted badge,
-/// whatever its head claims. `entry` is the path `target_entry(key)` gives.
-pub fn native_check(entry: String, key: String, lib: List<u8>) -> (str, List<String>) {
+fn head_or_why(lib: List<u8>) -> (Head?, String?) {
+    return match read_head(lib) {
+        ok(h) => (some(h), none),
+        err(e) => match e {
+            HeadError.NotFound => (none, none),
+            _ => (none, some(escaped("{e}"))),
+        },
+    }
+}
+
+/// The badge of `lib`, the native library a bundle has at `entry` for the target `key`, what
+/// keeps it out of the directory, and a note for the reviewer when a head is there but can't be
+/// read: twice, cut short, with a flag that isn't 0 or 1, or in a newer layout. That build is
+/// Trusted Native whatever the head tried to say, and the note says why. A file that isn't a
+/// shared library for that target, or whose head describes a descriptor Calcite's loader
+/// refuses, has a problem and the Trusted badge, whatever its head claims. `entry` is the path
+/// `target_entry(key)` gives.
+pub fn native_check(entry: String, key: String, lib: List<u8>) -> (str, List<String>, String?) {
     var problems: List<String> = []
     if let p = format_problem(key, lib) {
         problems.push("{entry}: {p}")
     }
-    let h = head_in(lib) else return (TRUSTED_NATIVE, problems)
+    let (found, why) = head_in(lib)
+    let note = if let w = why { some("{entry}: {w}, so it's {TRUSTED_NATIVE}") } else { none }
+    let h = found else return (TRUSTED_NATIVE, problems, note)
     if h.abi_version != CALX_PLUGIN_ABI_VERSION {
         problems.push("{entry}: its descriptor head says ABI version {h.abi_version}, and Calcite reads version {CALX_PLUGIN_ABI_VERSION}")
     } else if h.struct_size < CALX_PLUGIN_DESCRIPTOR_MIN {
         problems.push("{entry}: its descriptor head says the descriptor is {h.struct_size} bytes, under the {CALX_PLUGIN_DESCRIPTOR_MIN} Calcite reads")
     }
     if not problems.is_empty() {
-        return (TRUSTED_NATIVE, problems)
+        return (TRUSTED_NATIVE, problems, note)
     }
-    return (native_badge(NativeHead.Claims(h.trusted_required, h.fuel)), problems)
+    return (native_badge(NativeHead.Claims(h.trusted_required, h.fuel)), problems, note)
 }
 
 /// Why `lib` isn't a shared library for the target `key`, or none: a 64-bit little-endian ELF
@@ -254,10 +299,43 @@ pub struct Inspection {
     /// Why the directory can't list the upload, empty when nothing stands in the way. At most
     /// `PROBLEMS_MAX`, and then a last line saying how many more there were.
     pub problems: List<String> = List<String>()
+    /// What a reviewer should know that keeps nothing out: for each native build with a
+    /// descriptor head that can't be read, why, which leaves the build Trusted Native. At most one
+    /// for each native target.
+    pub notes: List<String> = List<String>()
     // Problems past PROBLEMS_MAX, counted, not listed.
     left_out: usize = 0
-    // plugin.toml as it was read, which `entry_for` builds the entry from.
-    manifest: Manifest? = none
+    // What `inspect_upload` found, kept where callers can't change it, which `draft` gives.
+    sealed: Sealed? = none
+}
+
+// The review key, size, and the draft entry or the problems that keep the upload out, as
+// `inspect_upload` found them.
+struct Sealed {
+    key: Review
+    size: u64
+    entry: Json? = none
+    problems: List<String> = List<String>()
+}
+
+/// An upload's entry before review: the review key and size it was inspected with, and the
+/// entry-v1 entry without its approval, submission route, provenance badge, port status and
+/// signature, which `finish_entry` adds.
+pub struct Draft {
+    pub key: Review
+    pub size: u64
+    pub entry: Json
+}
+
+impl Inspection {
+    /// The draft `inspect_upload` built from the bundle alone. Changing the inspection's fields
+    /// afterwards changes nothing in it. Fails with the problems that keep the upload out, or when
+    /// `inspect_upload` didn't make the inspection.
+    pub fn draft(self) -> Draft ! List<String> {
+        let s = self.sealed else fail [String("the upload wasn't inspected")]
+        let entry = s.entry else fail s.problems.copy()
+        return Draft { key: s.key.copy(), size: s.size, entry: entry.copy() }
+    }
 }
 
 /// How a release reached the directory.
@@ -283,44 +361,80 @@ pub enum Route {
 /// manual approval in `reviews` covers the ID, release version and SHA-256, or `official` is set
 /// for a release that isn't a port.
 pub fn entry_for(r: Inspection, route: Route, official: bool, reviews: List<Review>) -> Json ! String {
-    if not r.problems.is_empty() {
-        fail "the upload has {r.problems.len()} problems, and an entry needs none"
+    if r.sealed == none {
+        fail String("the upload wasn't inspected")
     }
-    let m = r.manifest else fail String("the upload wasn't inspected")
-    let listing = r.listing else fail String("plugin.toml has no [directory] table")
-    let key = Review { id: r.id.copy(), version: r.version.copy(), sha256: r.sha256.copy(), decision: Decision.Pending }
-    if not approved(key, reviews) {
-        fail "no single manual approval covers {r.id} {r.version} with SHA-256 {r.sha256}"
+    let d = match r.draft() {
+        ok(found) => found,
+        err(problems) => fail "the upload has {problems.len()} problems, and an entry needs none",
     }
-    if official and listing.port == none {
-        fail String("only a port is confirmed official, and this release isn't one")
+    if not approved(d.key, reviews) {
+        fail "no single manual approval covers {d.key.id} {d.key.version} with SHA-256 {d.key.sha256}"
     }
+    return try finish_entry(d, route, official)
+}
+
+/// The entry-v1 entry of `draft`, unsigned: the draft with its approval, which `draft.key` and
+/// `draft.size` give, its submission route, the provenance badge for `VerifiedCi`, and for a
+/// port its status, `confirmed_official` only when `official`. The caller has checked the
+/// approval. Fails when `official` is set for a release that isn't a port, or the draft's port
+/// isn't an object.
+pub fn finish_entry(draft: Draft, route: Route, official: bool) -> Json ! String {
+    let Json.Object(members) = draft.entry else fail String("a draft entry is an object")
     var approval = LinkedMap<String, Json>()
     approval.insert(String("decision"), Json.Str(String("manually_approved")))
-    approval.insert(String("id"), Json.Str(r.id.copy()))
-    approval.insert(String("version"), Json.Str(r.version.copy()))
-    approval.insert(String("sha256"), Json.Str(r.sha256.copy()))
+    approval.insert(String("id"), Json.Str(draft.key.id.copy()))
+    approval.insert(String("version"), Json.Str(draft.key.version.copy()))
+    approval.insert(String("sha256"), Json.Str(draft.key.sha256.copy()))
     // At most UPLOAD_MAX, so it fits.
-    approval.insert(String("size"), Json.Int(i64.wrap(r.size)))
+    approval.insert(String("size"), Json.Int(i64.wrap(draft.size)))
+    // In the order entry-v1's example has them: approval before the name, and the route before
+    // the API version.
+    var e = LinkedMap<String, Json>()
+    for (k, v) in members {
+        if k == "name" {
+            e.insert(String("approval"), Json.Object(approval.copy()))
+        }
+        if k == "api_version" {
+            e.insert(String("submission"), Json.Str(String(if route == Route.Manual { "manual" } else { "byo_ci" })))
+            if route == Route.VerifiedCi {
+                e.insert(String("provenance_badge"), Json.Str(String(VERIFIED_CI_BUILD)))
+            }
+        }
+        if k == "port" {
+            let Json.Object(p) = v else fail String("a draft entry's port is an object")
+            var port = p.copy()
+            port.insert(String("status"), Json.Str(String(if official { "confirmed_official" } else { "unofficial" })))
+            e.insert(k.copy(), Json.Object(port))
+            continue
+        }
+        e.insert(k.copy(), v.copy())
+    }
+    if official and not members.contains("port") {
+        fail String("only a port is confirmed official, and this release isn't one")
+    }
+    if not e.contains("approval") or not e.contains("submission") {
+        fail String("the draft entry has no name or no API version")
+    }
+    return Json.Object(e)
+}
+
+// The draft entry of an upload `inspect_upload` read as `m`, with `listing`, `targets` and no
+// problems.
+fn draft_of(m: Manifest, listing: Listing, targets: List<Target>) -> Json {
     var e = LinkedMap<String, Json>()
     e.insert(String("schema_version"), Json.Int(1))
     e.insert(String("free"), Json.Bool(true))
-    e.insert(String("approval"), Json.Object(approval))
     e.insert(String("name"), Json.Str(m.name.copy()))
-    let status = if official { "confirmed_official" } else { "unofficial" }
-    for (k, v) in listed_members(listing, m, some(String(status))) {
+    for (k, v) in listed_members(listing, m, none) {
         e.insert(k.copy(), v.copy())
     }
-    e.insert(String("submission"), Json.Str(String(if route == Route.Manual { "manual" } else { "byo_ci" })))
-    if route == Route.VerifiedCi {
-        e.insert(String("provenance_badge"), Json.Str(String(VERIFIED_CI_BUILD)))
-    }
     e.insert(String("api_version"), Json.Str("{m.api_major}.{m.api_minor}"))
-    var targets = LinkedMap<String, Json>()
-    for t in r.targets {
-        targets.insert(t.key.copy(), Json.Str(String(t.badge)))
+    var t = LinkedMap<String, Json>()
+    for target in targets {
+        t.insert(target.key.copy(), Json.Str(String(target.badge)))
     }
-    e.insert(String("targets"), Json.Object(targets))
+    e.insert(String("targets"), Json.Object(t))
     var capabilities: List<Json> = []
     for c in m.capabilities {
         capabilities.push(Json.Str(c.copy()))
@@ -404,9 +518,12 @@ pub fn inspect_upload(bytes: own List<u8>) -> (Inspection, List<u8>) ! String {
             problem(mut r, "targets: `{escaped(f.name.copy())}` isn't a build the directory lists, such as native/linux-x64.so")
             continue
         }
-        let (badge, found) = native_check(f.name.copy(), key_of.copy(), code)
+        let (badge, found, note) = native_check(f.name.copy(), key_of.copy(), code)
         for p in found {
             problem(mut r, p.copy())
+        }
+        if let n = note {
+            r.notes.push(n)
         }
         r.targets.push(Target { key: key_of, entry: f.name.copy(), badge: badge })
     }
@@ -424,16 +541,51 @@ pub fn inspect_upload(bytes: own List<u8>) -> (Inspection, List<u8>) ! String {
 
     names(files, mut r)
     // Every other file and folder is read too, so that the whole upload reads back as its
-    // records say.
+    // records say. The description file the listing names is kept while it's checked.
+    let description = if let l = r.listing { l.description_file.copy() } else { none }
+    var described = false
     for f in files {
-        if not builds.contains(f.name.copy()) {
-            _ = try read_file(kept, f, false, mut left)
+        if builds.contains(f.name.copy()) {
+            continue
+        }
+        let named = description == some(f.name.copy())
+        // An oversized one is still read and verified, but not kept.
+        let big = if named { description_size_problem(f.size) } else { none }
+        let read = try read_file(kept, f, named and big == none, mut left)
+        if not named {
+            continue
+        }
+        described = true
+        let why = if let b = big {
+            some(b.copy())
+        } else {
+            match isolate(|| description_problem(read.copy())) {
+                ok(w) => w,
+                err(_) => some(String("can't be read")),
+            }
+        }
+        if let w = why {
+            problem(mut r, "plugin.toml: directory.description_file: `{escaped(f.name.copy())}`: {w}")
+        }
+    }
+    if let d = description {
+        if not described {
+            problem(mut r, "plugin.toml: directory.description_file: `{escaped(d.copy())}` isn't in the bundle")
         }
     }
     if r.left_out > 0 {
         r.problems.push("and {r.left_out} more problems")
     }
-    r.manifest = some(manifest)
+    let key = Review { id: r.id.copy(), version: r.version.copy(), sha256: r.sha256.copy(), decision: Decision.Pending }
+    var sealed = Sealed { key: key, size: size, problems: r.problems.copy() }
+    if r.problems.is_empty() {
+        if let l = r.listing {
+            sealed.entry = some(draft_of(manifest, l, r.targets))
+        } else {
+            sealed.problems = [String("plugin.toml has no [directory] table")]
+        }
+    }
+    r.sealed = some(sealed)
     return (r, kept)
 }
 

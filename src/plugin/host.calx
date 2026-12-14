@@ -11,7 +11,7 @@ module plugin.host
 import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, event_field}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
@@ -246,7 +246,12 @@ pub enum PlayerChange {
     Mode(u64, GameType)
     // A system message as NBT text, over the hotbar where the flag says so.
     Send(u64, List<u8>, bool)
+    // Sent to another server's host and port, as `/transfer` sends them (D2336).
+    Transfer(u64, String, i32)
 }
+
+/// The longest host name `player_transfer` takes, in bytes: the packet's string limit.
+pub const MAX_TRANSFER_HOST: usize = 32767
 
 fn valid_team(name: String) -> bool {
     if name.is_empty() or name.len() > 16 { return false }
@@ -587,6 +592,9 @@ pub struct Bindings {
     pub mob: MobCall? = none
     /// The blocks a `mob_ai` call reads, while it runs (CAL-1832).
     pub blocks: dyn MobBlocks? = none
+    /// The address of the loader's `ClockTape`, which records or forces what the clock decides of
+    /// calls on the tick budget, or 0 for none (CAL-1737).
+    pub clocks: u64 = 0
 }
 
 impl Bindings {
@@ -1476,6 +1484,20 @@ impl HostV1 for CoreHost {
             e.value.players.push(PlayerChange.Handoff(player.raw, to))
         }
         return leave(s, e, STATUS_OK)
+    }
+
+    // Queued as the other player changes are: once the call's done, `player_transfer` fires as it
+    // does for `/transfer`, and a cancel drops the send (D2336). A `player_transfer` handler's ask
+    // is refused, so no handler starts another.
+    fn player_transfer(mut self, ctx: CtxToken, player: AbiHandle, server: String, port: u32) -> i32 {
+        if server.is_empty() or server.len() > MAX_TRANSFER_HOST or port == 0 or port > 65535 { return STATUS_BAD_ARGUMENT }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        let s = unsafe { state_at(self.state) }
+        let inside = if let call = s.value.event() { call.event == EVENT_PLAYER_TRANSFER } else { false }
+        unsafe { _ = s.into_ptr() }
+        if inside { return STATUS_DENIED }
+        return self.queue_player(PlayerChange.Transfer(player.raw, server.copy(), i32.wrap(port)), server.len())
     }
 
     fn player_set_game_mode(mut self, ctx: CtxToken, player: AbiHandle, mode: u32) -> i32 {
@@ -2655,6 +2677,7 @@ pub struct HostBox {
     ctx: Box<NativeCtx>
     state: Box<CoreState>
     at: u64
+    host_features: u64
 }
 
 impl HostBox {
@@ -2675,13 +2698,18 @@ impl HostBox {
             let core = CoreHost { id: id, granted: granted, features: features, state: state_addr }
             let cp = Box(NativeCtx { host: core, mem: NativeMemory {}, state: state_addr }).into_ptr()
             let at = u64(cp.addr())
-            return HostBox { ctx: cp.to_box(), state: state, at: at }
+            return HostBox { ctx: cp.to_box(), state: state, at: at, host_features: features }
         }
     }
 
     /// The address the table's `host` pointer holds.
     pub fn addr(self) -> u64 {
         return self.at
+    }
+
+    /// The features its host provides, one bit per `FEATURE_` constant.
+    pub fn features(self) -> u64 {
+        return self.host_features
     }
 
     pub fn load_targets(self) -> List<u8> {

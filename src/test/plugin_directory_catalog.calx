@@ -1,0 +1,304 @@
+module test.plugin_directory_catalog
+
+// The directory store's catalog calls (CAL-1989): CI uploads and their checks, the review
+// queue, official ports, revoking, signing entries and the index with the online key, and the
+// listings the site reads.
+
+import directory.key_lists.{signed_list}
+import directory.online_key.{OnlineKey}
+import plugin.directory_handover.{Owner}
+import plugin.directory_index.{Directory, Seen, verify_text}
+import plugin.directory_review.{Decision, Review}
+import plugin.directory_sign.{INDEX_LIFETIME_MAX}
+import plugin.directory_store.{CiSource, DirectoryStore, ReleasePin, Staged, StoreError}
+import server.i18n.{Locale}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.json.{Json}
+import std.sqlite.{Database, Value}
+import test.support.directory_uploads.{DIRECTORY, NOW, ROOT_ID, account, admin, ci_run, inspected, key, key_list, loaded, native_upload, online, port_upload, refusal, root, stage_from, staged, upload}
+
+// How long the online keys in these tests sign for.
+const MONTH: i64 = 2592000
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn says(got: String, want: str, what: String) {
+    check(not got.is_empty() and got.contains(want), "{what}: got `{got}`, wanted `{want}`")
+}
+
+fn alice() -> Owner {
+    return account("583231")
+}
+
+fn bob() -> Owner {
+    return account("9919")
+}
+
+// The release version a signed entry approves.
+fn version_of(entry: Json) -> String? {
+    let approval = entry.get(String("approval")) ?? Json.Null
+    return (approval.get(String("version")) ?? Json.Null).as_str()
+}
+
+fn approve(store: DirectoryStore, r: Review) -> bool {
+    return store.decide(r, Decision.ManuallyApproved, false, admin(), NOW)!
+}
+
+// Why the CI upload of `bytes` by `who` from `ci` was refused, or "" when it was staged.
+fn ci_refusal(store: DirectoryStore, bytes: List<u8>, who: Owner, ci: own CiSource) -> String {
+    return match stage_from(store, bytes, who, ci) {
+        Staged.Accepted(_) => String(),
+        Staged.Refused(why) => why.join("; "),
+    }
+}
+
+// Why `signer` signs no index at `now` good for `lifetime` seconds, which must contain `want`.
+fn index_refused(store: DirectoryStore, signer: OnlineKey, now: i64, lifetime: i64, want: str, what: String) {
+    match store.sign_index(signer, now, lifetime) {
+        ok(_) => panic("{what}: signed"),
+        err(StoreError.Signing(why)) => says(why, want, what),
+        err(_) => panic("{what}: another error"),
+    }
+}
+
+// A CI upload comes from the repository owner's account, on a tag push or a release, with a
+// token used once; it's for an ID with an owner, from the owner or a repository the owner
+// listed, and then staged for the owner.
+fn ci_uploads() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    says(ci_refusal(store, upload("sample", "1.0.0", "ci first"), alice(), ci_run(41, alice(), "t0")), "has no owner yet", "a CI upload of an ID with no owner")
+    let first = staged(store, upload("sample", "1.0.0", "by hand"), alice())
+    check(approve(store, first), "first approval")
+
+    let accepted = match stage_from(store, upload("sample", "1.1.0", "ci"), alice(), ci_run(41, alice(), "t1")) {
+        Staged.Accepted(r) => r,
+        Staged.Refused(why) => panic("refused: {why}"),
+    }
+    check(accepted.decision == Decision.Pending and accepted.version == "1.1.0", "the owner's CI upload")
+    says(ci_refusal(store, upload("sample", "1.2.0", "replay"), alice(), ci_run(41, alice(), "t1")), "already used", "a token used again")
+    says(ci_refusal(store, upload("sample", "1.2.0", "not the owner"), bob(), ci_run(41, alice(), "t2")), "account that owns the repository", "an account that doesn't own the repository")
+    var pull = ci_run(41, alice(), "t3")
+    pull.event_name = String("pull_request")
+    says(ci_refusal(store, upload("sample", "1.2.0", "pull"), alice(), pull), "never from a pull request", "a pull request run")
+    var branch = ci_run(41, alice(), "t4")
+    branch.ref_type = String("branch")
+    says(ci_refusal(store, upload("sample", "1.2.0", "branch"), alice(), branch), "never from a pull request", "a branch push")
+    var published = ci_run(41, alice(), "t5")
+    published.event_name = String("release")
+    check(ci_refusal(store, upload("sample", "1.2.0", "release"), alice(), published).is_empty(), "a release run")
+
+    // Another publisher's repository, once the owner lists it.
+    says(ci_refusal(store, upload("sample", "1.3.0", "bob"), bob(), ci_run(77, bob(), "t6")), "hasn't added this repository", "an unlisted repository")
+    check(not store.set_ci_repositories("sample", bob(), [77])!, "only the owner lists repositories")
+    check(not store.set_ci_repositories("sample", alice(), [0])!, "a repository ID is at least 1")
+    check(store.set_ci_repositories("sample", alice(), [77, 41, 77])!, "the owner lists repositories")
+    check(store.ci_repositories("sample")! == [41, 77], "listed once each, in order")
+    says(ci_refusal(store, upload("sample", "1.3.0", "bob"), bob(), ci_run(77, bob(), "t6")), "already used", "a refused upload used its token")
+    let listed = upload("sample", "1.3.0", "bob listed")
+    let theirs = match stage_from(store, listed, bob(), ci_run(77, bob(), "t7")) {
+        Staged.Accepted(r) => r,
+        Staged.Refused(why) => panic("refused: {why}"),
+    }
+    check(store.upload_state(theirs.sha256, alice())! != none and store.upload_state(theirs.sha256, bob())! == none, "staged for the owner")
+    says(refusal(store, upload("sample", "1.4.0", "bob by hand"), bob()), "belongs to another publisher", "a listed repository's account by hand")
+
+    // A token's ID is kept until its replay time, then dropped.
+    let later = store.stage(inspected(upload("sample", "1.5.0", "late")), upload("sample", "1.5.0", "late"), alice(), some(ci_run(41, alice(), "t1")), NOW + 601, Locale.En)!
+    check(match later { Staged.Accepted(_) => true, Staged.Refused(_) => false }, "a token ID after its replay time")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// The review queue pages by SHA-256, and an official approval is for ports only.
+fn queue() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    var digests: List<String> = []
+    for (version, note) in [("1.0.0", "a"), ("1.0.1", "b"), ("1.0.2", "c")] {
+        digests.push(staged(store, upload("sample", version, note), alice()).sha256)
+    }
+    digests.sort()
+    let page = store.pending(none, 2)!
+    check(page.len() == 2 and page[0].sha256 == digests[0] and page[1].sha256 == digests[1], "the first page")
+    let rest = store.pending(some(page[1].sha256.copy()), 2)!
+    check(rest.len() == 1 and rest[0].sha256 == digests[2], "the next page")
+    check(store.upload_state(digests[0], alice())!!.decision == Decision.Pending, "the publisher sees its upload")
+    check(store.upload_state(digests[0], bob())! == none, "another account doesn't")
+    // Only the bytes the inspection read are staged: other bytes of the same size, or one byte more.
+    let swapped = store.stage(inspected(upload("sample", "1.0.3", "read")), upload("sample", "1.0.3", "sent"), alice(), none, NOW, Locale.En)!
+    says(match swapped { Staged.Accepted(_) => String(), Staged.Refused(why) => why.join("; ") }, "isn't the bytes that were inspected", "other bytes than were inspected")
+    var grown = upload("sample", "1.0.3", "read")
+    grown.push(0)
+    let longer = store.stage(inspected(upload("sample", "1.0.3", "read")), grown, alice(), none, NOW, Locale.En)!
+    says(match longer { Staged.Accepted(_) => String(), Staged.Refused(why) => why.join("; ") }, "isn't the bytes that were inspected", "a byte more than was inspected")
+    check(store.pending(none, 10)!.len() == 3, "a refused upload stages nothing")
+
+    let plugin = store.review(digests[0])!!
+    check(not store.decide(plugin, Decision.ManuallyApproved, true, admin(), NOW)!, "an official plugin that isn't a port")
+    check(not store.decide(plugin, Decision.ManuallyApproved, false, Owner { provider: String("gitlab"), account: String("1") }, NOW)!, "a malformed admin")
+    let port = staged(store, port_upload("lanterns", "1.0.0", "port"), alice())
+    check(not store.decide(port, Decision.Rejected, true, admin(), NOW)!, "an official rejection")
+    check(store.decide(port, Decision.ManuallyApproved, true, admin(), NOW)!, "an official port")
+    check(store.pending(none, 10)!.len() == 3, "decided reviews leave the queue")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+fn trusting(root_seed: u8) -> Directory {
+    return Directory { id: String(DIRECTORY), roots: [root(root_seed)] }
+}
+
+// Entries are signed at the first publish, the index lists them and the releases revoked since,
+// a new online key signs them again, and the site lists each ID's newest release.
+fn signing() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
+    let signer = loaded(keys.copy(), 7, "online-1", list.copy(), NOW)
+    let store = DirectoryStore.open("{dir}/store")!
+    let one = upload("sample", "1.0.0", "one")
+    let first = staged(store, one, alice())
+    check(approve(store, first), "approve")
+    check(store.publish(first.sha256, signer, NOW)!, "publish")
+    let two = staged(store, upload("sample", "1.1.0", "two"), alice())
+    check(approve(store, two) and store.publish(two.sha256, signer, NOW + 1)!, "publish a second release")
+    let other = staged(store, upload("another", "2.0.0", "other"), bob())
+    check(approve(store, other) and store.publish(other.sha256, signer, NOW + 2)!, "publish another ID")
+
+    let listed = store.listings(none, 10)!
+    check(listed.len() == 2 and listed[0].owner == bob() and listed[1].owner == alice(), "one listing per ID, by ID")
+    check(listed[1].order == 2 and version_of(listed[1].entry) == some(String("1.1.0")), "each ID's newest release")
+    check(store.listings(some(String("another")), 10)!.len() == 1, "listings after an ID")
+    let history = store.listing("sample")!
+    check(history.len() == 2 and history[0].order == 2 and history[1].order == 1, "an ID's releases, newest first")
+
+    let text = store.sign_index(signer, NOW + 10, 3600)!
+    let index = match verify_text(trusting(1), list.copy(), text, NOW + 10, Seen()) {
+        ok(i) => i,
+        err(e) => panic("index: {e.describe()}"),
+    }
+    check(index.releases.len() == 3 and index.withdrawn.is_empty() and index.issued == NOW + 10 and index.expires == NOW + 3610, "the index")
+    check(index.releases[0].sha256 == first.sha256 and index.releases[0].size == i64.wrap(u64(one.len())), "its first release")
+    check(match index.verified_blob(index.releases[0].copy(), one.copy()) { ok(_) => true, err(_) => false }, "the published bytes, as the index names them")
+
+    // Revoked: no longer installed or listed, and the next index lists it as withdrawn.
+    check(store.revoke(two.sha256, admin(), NOW + 20)! and not store.revoke(two.sha256, admin(), NOW + 21)!, "revoke once")
+    check(not store.revoke(other.sha256, Owner { provider: String("github"), account: String("x") }, NOW + 21)!, "a malformed admin")
+    check(store.download(two.sha256)! == none and store.install_candidate("sample", ReleasePin.Latest)!!.matches(first), "a revoked release isn't served")
+    check(store.listing("sample")!.len() == 1 and store.listings(none, 10)!.len() == 2, "or listed")
+    let next = store.sign_index(signer, NOW + 30, 3600)!
+    let after = match verify_text(trusting(1), list.copy(), next, NOW + 30, index.seen.copy()) {
+        ok(i) => i,
+        err(e) => panic("next index: {e.describe()}"),
+    }
+    check(after.sequence == index.sequence + 1 and after.releases.len() == 2 and after.withdrawn.len() == 1 and after.withdrawn[0].sha256 == two.sha256, "withdrawn")
+
+    // The clock goes back: the index is issued no earlier than the last one.
+    let back = store.sign_index(signer, NOW + 5, 3600)!
+    let held = match verify_text(trusting(1), list.copy(), back, NOW + 30, after.seen.copy()) {
+        ok(i) => i,
+        err(e) => panic("index after the clock went back: {e.describe()}"),
+    }
+    check(held.issued == NOW + 30 and held.sequence == after.sequence + 1, "issued at the last index's time")
+    index_refused(store, signer, NOW + 40, 0, "1 to", "no lifetime")
+    index_refused(store, signer, NOW + 40, INDEX_LIFETIME_MAX + 1, "1 to", "too long a lifetime")
+    let ending = signer.ending(NOW + 100)
+    let short = store.sign_index(ending, NOW + 40, 3600)!
+    let capped = match verify_text(trusting(1), list.copy(), short, NOW + 40, held.seen.copy()) {
+        ok(i) => i,
+        err(e) => panic("capped index: {e.describe()}"),
+    }
+    check(capped.expires == NOW + 100, "an index ends when its key does")
+
+    // A new online key, with a floor: it signs nothing until the entries are signed again.
+    let both = match signed_list(key(1), String(ROOT_ID), String(DIRECTORY), 2, NOW + 50, 90, 100, [online(7, "online-1", NOW + MONTH), online(8, "online-2", NOW + MONTH)]) {
+        ok(t) => t,
+        err(e) => panic("key list: {e}"),
+    }
+    let renewed = loaded(keys.copy(), 8, "online-2", both.copy(), NOW + 60)
+    index_refused(store, renewed, NOW + 60, 3600, "call resign first", "entries another key signed")
+    check(store.resign(renewed, NOW + 60)! == 2, "the entries of unrevoked releases signed again")
+    let fresh = store.sign_index(renewed, NOW + 60, 3600)!
+    let renewed_index = match verify_text(trusting(1), both.copy(), fresh, NOW + 60, capped.seen.copy()) {
+        ok(i) => i,
+        err(e) => panic("index from the new key: {e.describe()}"),
+    }
+    check(renewed_index.sequence == 100 and renewed_index.seen.index_key != capped.seen.index_key, "the new key's index from the floor")
+    check(match verify_text(trusting(2), both, store.sign_index(renewed, NOW + 70, 3600)!, NOW + 70, Seen()) { ok(_) => false, err(_) => true }, "another root")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// Signing needs a time a signed document holds and a key that still signs then.
+fn signing_times() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
+    let signer = loaded(keys, 7, "online-1", list, NOW)
+    let store = DirectoryStore.open("{dir}/store")!
+    let first = staged(store, upload("sample", "1.0.0", "one"), alice())
+    check(approve(store, first), "approve")
+    match store.publish(first.sha256, signer, NOW + MONTH) {
+        err(StoreError.Signing(why)) => says(why, "stopped signing", "a key at its end"),
+        _ => panic("published with a key at its end"),
+    }
+    match store.publish(first.sha256, signer, -1) {
+        err(StoreError.Signing(why)) => says(why, "isn't a time", "a time before 1970"),
+        _ => panic("published at a time before 1970"),
+    }
+    check(store.listings(none, 10)!.is_empty(), "nothing published")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// The store signs an entry only when no build's badge in it is stronger than the one inspection
+// gives the staged bytes, whatever the catalog's draft says (CAL-1837).
+fn stronger_badges() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
+    let signer = loaded(keys, 7, "online-1", list, NOW)
+    let store = DirectoryStore.open("{dir}/store")!
+    let plain = staged(store, native_upload("sample", "1.0.0", "as inspected"), alice())
+    check(approve(store, plain) and store.publish(plain.sha256, signer, NOW)!, "publish a Trusted Native build")
+    let history = store.listing("sample")!
+    check(history.len() == 1 and history[0].entry.pointer(String("/targets/linux-x64")) == some(Json.Str(String("Trusted Native"))), "its badge as inspected")
+
+    let raised = staged(store, native_upload("sample", "1.0.1", "raised"), alice())
+    check(approve(store, raised), "approve")
+    // A WASM build is WASM Sandboxed and nothing else, even a weaker badge.
+    let lowered = staged(store, upload("other", "1.0.0", "lowered"), alice())
+    check(approve(store, lowered), "approve the WASM build")
+    let catalog = Database.open("{dir}/store/catalog.sqlite")!
+    _ = catalog.execute("UPDATE reviews SET draft=replace(draft,'Trusted Native','Safe Native Calx') WHERE sha256=?", [Value.Text(raised.sha256.copy())])!
+    _ = catalog.execute("UPDATE reviews SET draft=replace(draft,'WASM Sandboxed','Trusted Native') WHERE sha256=?", [Value.Text(lowered.sha256.copy())])!
+    catalog.close()!
+    match store.publish(raised.sha256, signer, NOW + 1) {
+        err(StoreError.InvalidRecord) => {},
+        _ => panic("published a draft that raised a build's badge"),
+    }
+    match store.publish(lowered.sha256, signer, NOW + 1) {
+        err(StoreError.InvalidRecord) => {},
+        _ => panic("published a WASM build badged Trusted Native"),
+    }
+    check(store.listing("sample")!.len() == 1 and store.listing("other")!.len() == 0, "only the first release is published")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    ci_uploads()
+    queue()
+    signing()
+    signing_times()
+    stronger_badges()
+    println("ok")
+}

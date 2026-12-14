@@ -1,0 +1,196 @@
+module rig.forced_gen
+
+// Writes src/test/forced_generation.json, vanilla's side of test.forced_generation (CAL-2011):
+// two new vanilla 26.4 worlds of the test's seed, each with its ticks frozen, force-loaded as the
+// test does and saved, in build/forced_gen/1 and 2. For each section of each force-loaded chunk it
+// keeps the digest of the first world's blocks, leaving out the places where the two worlds
+// differ. With --calcite, the folder the test saved its world in, the places where Calcite's
+// blocks differ from both of vanilla's are left out too, listed as known, for the card named with
+// --known-for.
+//
+//     calx run --release src/rig/forced_gen.calx -- [--java EXE] [--keep] [--calcite DIR --known-for CARD]
+//
+// Run it from the checkout, with oracle/jars/server-26.4.jar. --keep reads the vanilla worlds a
+// run before made, where they're there. Vanilla runs with two processors, so it has one
+// background worker, and generates the chunks in about the same order each time.
+
+import std.cli.{cli}
+import std.env.{variable}
+import std.fs.{absolute, exists, make_dir_all, remove_dir_all, write_text}
+import std.path
+import std.process.{Child, Command, Stdio, exit}
+import std.time.{Instant}
+import rig.forced_sections.{Expected, Fixture, FIXTURE, SEED, areas, calcite_regions, chunk_blocks, chunk_tag, chunks, digest, forceload, sections, vanilla_regions}
+
+// Where the vanilla worlds are made.
+const WORLDS: str = "build/forced_gen"
+
+const JAR: str = "oracle/jars/server-26.4.jar"
+
+// How long vanilla may take over one step, in milliseconds.
+const WAIT_MS: u64 = 900000
+
+fn die(message: String) -> never {
+    eprintln("forced_gen: {message}")
+    exit(1)
+}
+
+fn put(file: String, text: String) {
+    if let err(e) = write_text(file.copy(), text) {
+        die("{file}: {e}")
+    }
+}
+
+/// Writes the fixture of test.forced_generation from two new vanilla worlds.
+@cli(name: "forced_gen")
+struct Args {
+    /// The `java` to run vanilla with: JAVA_HOME's, else the one on the path.
+    java: String?
+    /// Reads the vanilla worlds a run before made, where they're there.
+    keep: bool
+    /// The folder test.forced_generation saved its world in.
+    calcite: String?
+    /// The card that takes out the places Calcite differs at.
+    known_for: String?
+}
+
+fn java_of(given: String?) -> String {
+    if let g = given {
+        return g.copy()
+    }
+    if let home = variable("JAVA_HOME") {
+        return path.join(home, "bin/java")
+    }
+    return String("java")
+}
+
+// Types `command` on `server`'s console and gives the line it answers with that holds `answer`.
+fn ask(server: Child, command: String, answer: String) -> String {
+    if let err(e) = server.write_text("{command}\n") {
+        die("vanilla took no `{command}`: {e}")
+    }
+    return server.wait_for_line(answer.copy(), WAIT_MS) ?? die("vanilla never said {answer} after `{command}`")
+}
+
+// Makes a new vanilla world in `folder`: its ticks frozen, the test's force-loads, then saved.
+fn make_world(java: String, folder: String) {
+    if let err(e) = make_dir_all(folder.copy()) {
+        die("{folder}: {e}")
+    }
+    put(path.join(folder.copy(), "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nenable-rcon=false\nenable-query=false\nspawn-protection=0\nview-distance=2\nsimulation-distance=2\ngenerate-structures=true\nlevel-type=minecraft\\:normal\nlevel-seed={SEED}\nlevel-name=world\n")
+    put(path.join(folder.copy(), "eula.txt"), String("eula=true\n"))
+    let jar = match absolute(String(JAR)) {
+        ok(p) => p,
+        err(e) => die("{JAR}: {e}"),
+    }
+    let began = unsafe { Instant.now() }
+    let server = match Command.new(java.copy()).args(["-Xms256m", "-Xmx1050m", "-XX:ActiveProcessorCount=2", "-XX:+UnlockDiagnosticVMOptions", "-XX:-UseLibmIntrinsic", "-jar", jar, "nogui"]).dir(folder.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().ends_with_this().spawn() {
+        ok(c) => c,
+        err(e) => die("starting {java}: {e}"),
+    }
+    _ = server.wait_for_line(String("Done ("), WAIT_MS) ?? die(String("vanilla never started"))
+    _ = ask(server, String("tick freeze"), String("frozen"))
+    for a in areas() {
+        _ = ask(server, forceload(a), String("force loaded"))
+    }
+    var probes = List<String>()
+    for a in areas() {
+        for (x, z) in chunks(a) {
+            probes.push("execute in {a.dimension} if loaded {x * 16} 64 {z * 16}")
+        }
+    }
+    loop {
+        var loaded = 0usize
+        for p in probes {
+            if ask(server, p.copy(), String("Test ")).contains("Test passed") {
+                loaded += 1
+            }
+        }
+        if loaded == probes.len() {
+            break
+        }
+        if unsafe { Instant.now() }.secs_since(began) > 900.0 {
+            server.kill_tree()
+            die("{loaded} of {probes.len()} chunks loaded after 900 s")
+        }
+        _ = server.read_line(500)
+    }
+    _ = ask(server, String("save-all flush"), String("Saved the game"))
+    if let err(e) = server.write_text(String("stop\n")) {
+        die("vanilla took no `stop`: {e}")
+    }
+    let status = server.wait_timeout(120000) else {
+        server.kill_tree()
+        die(String("vanilla didn't stop"))
+    }
+    if not status.success() {
+        die("vanilla {status} as it stopped")
+    }
+    println("forced_gen: {folder} made in {unsafe { Instant.now() }.secs_since(began):.1} s")
+}
+
+fn blocks(regions: String, x: i32, z: i32, lo: i32, hi: i32) -> List<List<String>> {
+    let tag = match chunk_tag(regions.copy(), x, z) {
+        ok(some(t)) => t,
+        ok(none) => die("chunk {x}, {z} isn't saved in {regions}"),
+        err(e) => die(e),
+    }
+    return chunk_blocks(tag, lo, hi)
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if (args.calcite == none) != (args.known_for == none) {
+        die(String("--calcite and --known-for go together"))
+    }
+    let java = java_of(args.java.copy())
+    let worlds = [path.join(String(WORLDS), "1"), path.join(String(WORLDS), "2")]
+    for folder in worlds {
+        if args.keep and exists(path.join(folder.copy(), "world")) {
+            continue
+        }
+        if exists(folder.copy()) {
+            if let err(e) = remove_dir_all(folder.copy()) {
+                die("{folder}: {e}")
+            }
+        }
+        make_world(java.copy(), folder.copy())
+    }
+
+    var out = List<Expected>()
+    var unstable_total = 0usize
+    var known_total = 0usize
+    for a in areas() {
+        let (lo, hi) = sections(a.dimension.copy())
+        for (x, z) in chunks(a) {
+            let first = blocks(vanilla_regions(worlds[0].copy(), a.dimension.copy()), x, z, lo, hi)
+            let second = blocks(vanilla_regions(worlds[1].copy(), a.dimension.copy()), x, z, lo, hi)
+            var calcite = List<List<String>>()
+            if let c = args.calcite {
+                calcite = blocks(calcite_regions(c.copy(), a.dimension.copy()), x, z, lo, hi)
+            }
+            var chunk_unstable = 0usize
+            var chunk_known = 0usize
+            for s in 0..first.len() {
+                var e = Expected { dimension: a.dimension.copy(), x: x, z: z, y: lo + i32.wrap(s), digest: String(), unstable: List<u32>(), known: List<u32>() }
+                for i in 0..4096usize {
+                    if first[s][i] != second[s][i] {
+                        e.unstable.push(u32.wrap(i))
+                    } else if not calcite.is_empty() and calcite[s][i] != first[s][i] {
+                        e.known.push(u32.wrap(i))
+                    }
+                }
+                e.digest = digest(first[s].copy(), e.left_out())
+                chunk_unstable += e.unstable.len()
+                chunk_known += e.known.len()
+                out.push(e)
+            }
+            println("forced_gen: {a.dimension} chunk {x}, {z}: {chunk_unstable} places differ between vanilla's worlds, {chunk_known} known")
+            unstable_total += chunk_unstable
+            known_total += chunk_known
+        }
+    }
+    let fixture = Fixture { seed: SEED, known_for: args.known_for ?? String(), sections: out }
+    put(String(FIXTURE), "{fixture.to_json_text()}\n")
+    println("forced_gen: wrote {FIXTURE}: {unstable_total} places unstable, {known_total} known")
+}
