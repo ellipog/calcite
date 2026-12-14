@@ -78,6 +78,21 @@
 /// recovery never takes for the world's own region files, and a store given for a folder must be of
 /// its dimension and record kind.
 ///
+/// **Letting go** (CAL-1938, D2320). Any journal of a set may hold some chunk's newest record, so a
+/// set that's applied, matched through a store or refused is let go of in one step that a crash
+/// can't split. First a record of the step, `retiring.bin`, is written beside the journals and
+/// moved into place with its folder synced. It names the level, where the journals go (a folder in
+/// the rescue folder, or nowhere for a removal), and each journal's name, length and SHA-256 (`-`
+/// for one that couldn't be read, with its length). Then each journal is moved, each move synced,
+/// or removed with a warning where it can't be moved, and last the record is dropped through the
+/// folder the journals went to, which syncs it. A start that finds the record finishes the step
+/// before anything else, and says so. A journal it names that's there with that length and hash is
+/// moved or removed as it says; one that's gone already was; one that's there but differs is kept,
+/// logged, and recovered like any other. A record that can't be read or names another level stops
+/// the start with nothing moved. A journal it names that can't be read now, or can be neither moved
+/// nor removed, stops it too, the journals already moved left moved and the record kept, so the
+/// next start finishes. Only a set with no batch is removed one by one, as before.
+///
 /// **Plugins' data** (D36, CAL-1564) is journaled too: a record keyed `plugins-data/<plugin>/...`,
 /// its payload the file as `plugin.storage` writes it, or nothing for one whose records are all
 /// gone, is replayed into `plugins-data/` beside the world's folder, not inside it.
@@ -89,11 +104,11 @@ import json.tree.{Json, parse_object}
 import nbt.tag.{Accounter, Tag}
 import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_problem}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed}
+import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed, rescue_why_also, rescue_why_folder_unseen, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
 import server.log.{Entry}
 import std.bytes.{from_hex, hex, put_u16_le, put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
-import std.fs.{File, Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, open, read, remove_dir, remove_dir_all, remove_file, rename, rename_synced, walk, write_parts}
+import std.fs.{File, Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, read, remove_dir, remove_dir_all, remove_file, rename, rename_synced, walk, write_parts}
 import std.hash.{sha256}
 import std.path
 import std.time.{Timestamp}
@@ -1096,6 +1111,122 @@ fn attempt_named(name: String) -> bool {
     return id.len() == 32 and from_hex(id) != none
 }
 
+/// The record a start writes in a level's rescue folder before it lets go of its journals, and
+/// what it starts with (CAL-1938, D2320).
+pub const RETIRING: str = "retiring.bin"
+pub const RETIRING_MAGIC: str = "calcite-rescue-retiring\n"
+
+/// A set of journals being let go of, as its record has it.
+pub struct Retiring {
+    /// The level they're for.
+    pub level: String
+    /// The folder in the rescue folder they're moved to, `applied-<time>` or `refused-<time>`;
+    /// none where they're removed.
+    pub to: String?
+    /// Each journal: its name, its length and its SHA-256 in hex, `-` where it couldn't be read.
+    pub journals: List<(String, u64, String)>
+}
+
+impl Retiring {
+    /// Its record: the magic, then `name=value` lines, the level's name in hex, `-` for nowhere,
+    /// and how many journals it names before them.
+    pub fn bytes(self) -> List<u8> {
+        let to = self.to.copy() ?? String("-")
+        var text = "{RETIRING_MAGIC}format=1\nlevel={hex(self.level.to_bytes())}\nto={to}\ncount={self.journals.len()}\n"
+        for (name, size, sum) in self.journals {
+            text = "{text}journal={size} {sum} {name}\n"
+        }
+        return text.to_bytes()
+    }
+}
+
+/// A record's `bytes` read, none where they aren't one: the magic, the format, the level, where
+/// the journals go, a folder of the rescue folder's own or nowhere, and as many journals as it
+/// says, at least one, each named as one is, its hash a SHA-256 in lowercase hex or `-`.
+pub fn parse_retiring(bytes: List<u8>) -> Retiring? {
+    let text = String.from_utf8(bytes.copy()) else return none
+    if not text.starts_with(RETIRING_MAGIC) {
+        return none
+    }
+    var r = Retiring { level: String(), to: none, journals: List<(String, u64, String)>() }
+    var format = String()
+    var level: String? = none
+    var to: String? = none
+    var count: u64? = none
+    for line in text[RETIRING_MAGIC.len()..].split("\n") {
+        if line.is_empty() {
+            continue
+        }
+        let eq = line.find("=") else return none
+        let name = line[..eq].copy()
+        let value = line[eq + 1..].copy()
+        if name == "format" {
+            format = value
+        } else if name == "level" {
+            let b = from_hex(value) else return none
+            level = String.from_utf8(b)
+        } else if name == "to" {
+            to = some(value)
+        } else if name == "count" {
+            let n = u64.parse(value) else return none
+            count = some(n)
+        } else if name == "journal" {
+            let first = value.find(" ") else return none
+            let size = u64.parse(value[..first].copy()) else return none
+            let rest = value[first + 1..].copy()
+            let second = rest.find(" ") else return none
+            let journal = rest[second + 1..].copy()
+            let sum = rest[..second].copy()
+            if journal_name(journal.copy()) == none or not sum_named(sum.copy()) {
+                return none
+            }
+            r.journals.push((journal, size, sum))
+        } else {
+            return none
+        }
+    }
+    let l = level else return none
+    let t = to else return none
+    // A record cut short after some whole journal line names fewer than it says.
+    let n = count else return none
+    if n != u64(r.journals.len()) {
+        return none
+    }
+    r.level = l
+    if t != "-" {
+        if not set_aside_named(t.copy()) {
+            return none
+        }
+        r.to = some(t)
+    }
+    if format != "1" or r.journals.is_empty() {
+        return none
+    }
+    return some(r)
+}
+
+// Whether `sum` is a journal's hash as a record writes it: a SHA-256 in lowercase hex, or `-` for
+// one that couldn't be read.
+fn sum_named(sum: String) -> bool {
+    if sum == "-" {
+        return true
+    }
+    if sum.len() != 64 {
+        return false
+    }
+    let bytes = from_hex(sum.copy()) else return false
+    return hex(bytes) == sum
+}
+
+// Whether `name` is a folder a set of journals is moved to, `applied-<time>` or `refused-<time>`,
+// in the rescue folder itself: no separator in it.
+fn set_aside_named(name: String) -> bool {
+    if not name.starts_with("applied-") and not name.starts_with("refused-") {
+        return false
+    }
+    return not name.contains("/") and not name.contains("\\")
+}
+
 // The SHA-256, in hex, of what a recovery writes: each key in `order` and its payload's SHA-256,
 // as `latest` has them, each length first.
 fn plan_digest(latest: Map<String, Latest>, order: List<String>) -> String {
@@ -1128,7 +1259,8 @@ pub interface RecoveryStores {
     /// Recovery closes each store it's given before it returns.
     fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String
     /// Called before each change a restartable recovery makes to the world's files, a store or
-    /// the rescue folder, the points a crash can come between.
+    /// the rescue folder, and before each journal any recovery lets go of: the points a crash can
+    /// come between.
     fn before_change(mut self)
 }
 
@@ -1179,9 +1311,20 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
     // the world is part way to it, so whatever's wrong with it now, nothing's set aside or
     // removed, and the server doesn't start till it's applied (D2306). One cut off before its
     // first change left the world as it was, so this start is a first one.
-    let names = match listed(rescue.copy()) {
+    var names = match listed(rescue.copy()) {
         ok(n) => n,
         err(e) => return cant_read(rescue, e, loc, mut lines),
+    }
+    // A start before this one was cut off as it let go of a set of journals: the rest are let go
+    // of first, so none of the set is replayed without the others (CAL-1938, D2320).
+    if names.contains(String(RETIRING)) or names.contains("{RETIRING}{PART}") {
+        if let r = finish_retiring(rescue.copy(), level.copy(), loc, mut stores, mut lines) {
+            return r
+        }
+        names = match listed(rescue.copy()) {
+            ok(n) => n,
+            err(e) => return cant_read(rescue, e, loc, mut lines),
+        }
     }
     clear_cut_attempts(rescue.copy(), names)
     var begun: Attempt? = none
@@ -1261,6 +1404,9 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
     var tick: u64 = 0
     var batches: usize = 0
     var torn: usize = 0
+    // Each journal read, by its name: its length and SHA-256, for the marker of an attempt that
+    // applies it and the record it's let go of with.
+    var sums = Map<String, (u64, String)>()
     for (prefix, _, file) in journals {
         let name = path.file_name(file.copy()) ?? file.copy()
         let bytes = match read(file.copy()) {
@@ -1270,6 +1416,7 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
                 break
             },
         }
+        sums.insert(name.copy(), (u64(bytes.len()), hex(sha256(bytes))))
         let r = read_journal(bytes)
         if let p = r.problem {
             problem = some("{name}: {p}")
@@ -1332,6 +1479,7 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
     if problem == none and batches == 0 {
         // Nothing but headers, and what a crash cut off: nothing to replay.
         for (_, file) in files {
+            stores.before_change()
             forget(file.copy())
         }
         if let report = after_crash {
@@ -1360,8 +1508,11 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
         if half_applied {
             return half_done(rescue, p, loc, mut lines)
         }
-        let aside = set_aside(rescue, "refused-{stamp}", files)
-        lines.push(Entry.error(log_rescue_refused(loc, aside, p.copy())))
+        let aside = "refused-{stamp}"
+        if let why = retire(rescue.copy(), level.copy(), some(aside.copy()), files, sums, mut stores, loc, mut lines) {
+            return cant_let_go(rescue, rescue_why_also(loc, p.copy(), why), loc, mut lines)
+        }
+        lines.push(Entry.error(log_rescue_refused(loc, join(rescue, aside), p.copy())))
         return Recovery.Refused(p)
     }
     // Each region folder's store, asked for before anything changes. Where any is a store's of
@@ -1430,13 +1581,19 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
         if let a = begun {
             attempt = a
         } else {
+            // Each as it was read above, so what the marker proves is what's applied.
             for (_, _, file) in journals {
                 let name = path.file_name(file.copy()) ?? file.copy()
+                if sums.contains(name) {
+                    let (size, sum) = sums[name].copy()
+                    attempt.journals.push((name, size, sum))
+                    continue
+                }
                 match read(file.copy()) {
                     ok(b) => attempt.journals.push((name, u64(b.len()), hex(sha256(b)))),
                     err(e) => {
                         close_all(mut held)
-                        return unfinished(rescue, "{name} can't be read: {e}", loc, mut lines)
+                        return unfinished(rescue, rescue_why_unread(loc, name, "{e}"), loc, mut lines)
                     },
                 }
             }
@@ -1644,21 +1801,30 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
                 none => forget(file),
             }
         }
-        let aside = set_aside(rescue, "refused-{stamp}", files)
-        lines.push(Entry.error(log_rescue_apply_failed(loc, aside, f.copy())))
+        let aside = "refused-{stamp}"
+        if let why = retire(rescue.copy(), level.copy(), some(aside.copy()), files, sums, mut stores, loc, mut lines) {
+            return cant_let_go(rescue, rescue_why_also(loc, f.copy(), why), loc, mut lines)
+        }
+        lines.push(Entry.error(log_rescue_apply_failed(loc, join(rescue, aside), f.copy())))
         return Recovery.Refused(f)
     }
     if written.is_empty() and regions_written.is_empty() and done.plugins == 0 {
         forget_dir(applied.copy())
-        for (_, file) in files {
-            forget(file.copy())
+        // Removed as one too: a journal left behind as one after it couldn't be removed would put
+        // its older records back over what the world holds (CAL-1938).
+        if let why = retire(rescue.copy(), level.copy(), none, files, sums, mut stores, loc, mut lines) {
+            return cant_let_go(rescue, why, loc, mut lines)
         }
         if let report = after_crash {
             lines.push(Entry.info(log_rescue_matched(loc, report.copy())))
         }
         return Recovery.Matched
     }
-    let kept = set_aside(rescue.copy(), "applied-{stamp}", files)
+    let to = "applied-{stamp}"
+    if let why = retire(rescue.copy(), level.copy(), some(to.copy()), files, sums, mut stores, loc, mut lines) {
+        return cant_let_go(rescue, why, loc, mut lines)
+    }
+    let kept = join(rescue.copy(), to)
     prune_applied(rescue)
     lines.push(Entry.warn(log_rescue_recovered(loc, after_crash, done.players, done.levels, done.saved, done.progress, done.chunks, done.entities, done.plugins, tick, torn > 0, kept)))
     return Recovery.Done(done)
@@ -1742,8 +1908,13 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
         if let why = closed {
             return unfinished(rescue, why, loc, mut lines)
         }
-        for (_, file) in files {
-            forget(file.copy())
+        // Removed as one, as each may hold some record's newest (CAL-1938).
+        var sums = Map<String, (u64, String)>()
+        for (name, size, sum) in attempt.journals {
+            sums.insert(name.copy(), (size, sum.copy()))
+        }
+        if let why = retire(rescue.copy(), attempt.level.copy(), none, files, sums, mut stores, loc, mut lines) {
+            return cant_let_go(rescue, why, loc, mut lines)
         }
         if let report = after_crash {
             lines.push(Entry.info(log_rescue_matched(loc, report.copy())))
@@ -2300,19 +2471,235 @@ fn keep_copy(replaced: String, key: String, bytes: List<u8>) -> String? {
     return none
 }
 
-// The journal files moved into the folder `name` in `rescue`, made if it's not there, and its
-// path. A file that can't be moved is removed, so it's never replayed again.
-fn set_aside(rescue: String, name: String, files: List<(u64, String)>) -> String {
-    let dir = join(rescue, name)
-    make_quietly(dir.copy())
+// The journals `files` in `rescue`, let go of as one (CAL-1938, D2320): first the record, of the
+// level `level`, each journal's length and SHA-256 as `sums` has it by its name, or read now where
+// recovery didn't read it; then each journal moved into the folder `to` in `rescue`, made once the
+// record's written, or removed where it can't be or `to` is none; then the record removed. A crash
+// from the record on leaves the next start to finish it, as `finish_retiring` does, and one before
+// it leaves the journals where they were. A journal removed as it couldn't be moved is said in
+// `lines`. Why not, where a journal's length can't be told, the record can't be written or
+// removed, or a journal can be neither moved nor removed.
+fn retire<S: RecoveryStores>(rescue: String, level: String, to: String?, files: List<(u64, String)>, sums: Map<String, (u64, String)>, stores: mut S, loc: Locale, lines: mut List<Entry>) -> String? {
+    var record = Retiring { level: level.copy(), to: to.copy(), journals: List<(String, u64, String)>() }
     for (_, file) in files {
-        let to = join(dir.copy(), path.file_name(file.copy()) ?? String("journal.bin"))
-        match rename(file.copy(), to) {
-            ok => {},
-            err(_) => forget(file.copy()),
+        let name = path.file_name(file.copy()) ?? file.copy()
+        let (size, sum) = match identity_of(sums, name.copy(), file.copy(), loc) {
+            ok(i) => i,
+            err(why) => return some(why),
+        }
+        record.journals.push((name, size, sum))
+    }
+    stores.before_change()
+    if let why = write_synced(join(rescue.copy(), String(RETIRING)), record.bytes(), PART) {
+        return some(why)
+    }
+    if let t = to {
+        make_quietly(join(rescue.copy(), t.copy()))
+    }
+    for (_, file) in files {
+        stores.before_change()
+        if let why = let_go(rescue.copy(), file.copy(), to.copy(), loc, mut lines) {
+            return some(why)
         }
     }
-    return dir
+    stores.before_change()
+    return drop_record(rescue, to, loc)
+}
+
+// What a start before this one, cut off as it let go of a set of journals in `rescue`, left, let go
+// of now as its record says (CAL-1938, D2320): each journal it names that's there, as long and
+// hashing as it says, moved or removed as `retire` does; one that's gone was let go of already;
+// one that's there but isn't that file is kept, the log says so, and recovery takes it as any
+// other. Then the record's removed. None, so recovery goes on; otherwise what it ends with, where
+// the record can't be read or is another level's, with nothing moved, or a journal it names can't
+// be read now, or can be neither moved nor removed, the record kept.
+fn finish_retiring<S: RecoveryStores>(rescue: String, level: String, loc: Locale, stores: mut S, lines: mut List<Entry>) -> Recovery? {
+    let record = join(rescue.copy(), String(RETIRING))
+    // One cut off as it was written, before anything was let go of, or as it was removed, after
+    // everything was.
+    forget("{record}{PART}")
+    var bytes = List<u8>()
+    match file_kind(record.copy()) {
+        ok(none) => return none,
+        ok(some(Kind.File)) => {
+            bytes = match read(record.copy()) {
+                ok(b) => b,
+                err(e) => return some(retiring_unreadable(rescue, record, "{e}", loc, mut lines)),
+            }
+        },
+        ok(_) => return some(retiring_unreadable(rescue, record, rescue_why_not_file(loc), loc, mut lines)),
+        err(e) => return some(retiring_unreadable(rescue, record, "{e}", loc, mut lines)),
+    }
+    let r = parse_retiring(bytes) else return some(retiring_unreadable(rescue, record, rescue_why_not_retiring(loc), loc, mut lines))
+    if r.level != level {
+        lines.push(Entry.error(log_rescue_other_level(loc, rescue.copy(), record, r.level.copy(), level.copy())))
+        return some(Recovery.Retry("{RETIRING} is the level {r.level}'s, not {level}'s"))
+    }
+    if let t = r.to {
+        make_quietly(join(rescue.copy(), t.copy()))
+    }
+    for (name, size, sum) in r.journals {
+        let file = join(rescue.copy(), name.copy())
+        match file_kind(file.copy()) {
+            ok(none) => continue,
+            ok(_) => {},
+            err(e) => return some(cant_let_go(rescue, rescue_why_unread(loc, name.copy(), "{e}"), loc, mut lines)),
+        }
+        match as_recorded(file.copy(), size, sum.copy()) {
+            Named.Same => {},
+            Named.Changed => {
+                lines.push(Entry.warn(log_rescue_retiring_changed(loc, rescue.copy(), name.copy())))
+                continue
+            },
+            Named.Unread(why) => return some(cant_let_go(rescue, rescue_why_unread(loc, name.copy(), why), loc, mut lines)),
+        }
+        stores.before_change()
+        if let why = let_go(rescue.copy(), file, r.to.copy(), loc, mut lines) {
+            return some(cant_let_go(rescue, why, loc, mut lines))
+        }
+    }
+    stores.before_change()
+    if let why = drop_record(rescue.copy(), r.to.copy(), loc) {
+        return some(cant_let_go(rescue, why, loc, mut lines))
+    }
+    lines.push(Entry.info(log_rescue_retiring_finished(loc, rescue.copy(), record)))
+    if let t = r.to {
+        if t.starts_with("applied-") {
+            prune_applied(rescue)
+        }
+    }
+    return none
+}
+
+// A journal's length and SHA-256 in hex, as `sums` has it by its name `name`, or as `identity`
+// reads it from `file`; why not, where neither can be told.
+fn identity_of(sums: Map<String, (u64, String)>, name: String, file: String, loc: Locale) -> (u64, String) ! String {
+    if sums.contains(name) {
+        return sums[name].copy()
+    }
+    return match identity(file, loc) {
+        ok(i) => i,
+        err(e) => {
+            fail e
+        },
+    }
+}
+
+// Whether a journal a record names is still that one, as `as_recorded` tells.
+enum Named {
+    Same
+    Changed
+    // It can't be read now, as where its disk doesn't answer for a while, so it can't be told.
+    Unread(String)
+}
+
+// Whether the journal `file` is the one a record names: `size` long and hashing to `sum`, or, where
+// the record has `-` for its hash as it couldn't be read then, `size` long.
+fn as_recorded(file: String, size: u64, sum: String) -> Named {
+    if sum == "-" {
+        return match metadata(file) {
+            ok(m) => if m.size == size { Named.Same } else { Named.Changed },
+            err(e) => Named.Unread("{e}"),
+        }
+    }
+    return match read(file) {
+        ok(b) => if u64(b.len()) == size and hex(sha256(b)) == sum { Named.Same } else { Named.Changed },
+        err(e) => Named.Unread("{e}"),
+    }
+}
+
+// The file `file`'s length and SHA-256 in hex; where it can't be read, its length as the system
+// has it and `-`; why not, where it can't say that either, as a length made up would let a later
+// start take the journal for another (CAL-1938).
+fn identity(file: String, loc: Locale) -> (u64, String) ! String {
+    match read(file.copy()) {
+        ok(b) => return (u64(b.len()), hex(sha256(b))),
+        err(_) => {},
+    }
+    return match metadata(file.copy()) {
+        ok(m) => (m.size, String("-")),
+        err(e) => {
+            fail rescue_why_unsized(loc, file, "{e}")
+        },
+    }
+}
+
+// The journal `file` in `rescue` moved into the folder `to` there, its move synced, or removed
+// where it can't be, which `lines` says, or `to` is none; why not, where it can be neither.
+fn let_go(rescue: String, file: String, to: String?, loc: Locale, lines: mut List<Entry>) -> String? {
+    let name = path.file_name(file.copy()) ?? file.copy()
+    var unmoved: (String, String)? = none
+    if let t = to {
+        match rename_synced(file.copy(), join(join(rescue.copy(), t.copy()), name.copy())) {
+            ok => return none,
+            // Moved, where only its sync failed: the record's removal, moved into `to`, syncs that
+            // folder and the rescue folder before it's gone, or keeps the record. Where it can't be
+            // told whether it moved, the record's kept too.
+            err(e) => {
+                match file_kind(file.copy()) {
+                    ok(none) => return none,
+                    ok(_) => unmoved = some((t.copy(), "{e}")),
+                    err(k) => return some(rescue_why_move_unknown(loc, name, "{e}", "{k}")),
+                }
+            },
+        }
+    }
+    if let err(e) = remove_file(file) {
+        return some(rescue_why_unremovable(loc, name, "{e}"))
+    }
+    if let (t, why) = unmoved {
+        lines.push(Entry.warn(log_rescue_removed_unmoved(loc, rescue, name, t, why)))
+    }
+    return none
+}
+
+// The record in `rescue` removed, where its journals went to the folder `to` there: moved first,
+// as `<record>.part`, into `to` where that's a folder, else beside its place, with both folders
+// synced, so it's gone only once every journal moved into `to` or removed before it is; then
+// removed. A `.part` left beside its place is the next start's to remove, and one in `to` is left
+// to `to`. Why not, where `to` can't be looked at, or the record can't be moved, or its move isn't
+// known to be on the disk: the record put back, so the next start drops it again, or where it
+// can't be, said so.
+fn drop_record(rescue: String, to: String?, loc: Locale) -> String? {
+    let record = join(rescue.copy(), String(RETIRING))
+    var part = "{record}{PART}"
+    if let t = to {
+        let into = join(rescue, t)
+        // Beside its place only where `to` is known not to be a folder: one that is gets the
+        // record's move, which syncs it.
+        match file_kind(into.copy()) {
+            ok(some(Kind.Dir)) => part = join(into, "{RETIRING}{PART}"),
+            ok(_) => {},
+            err(e) => return some(rescue_why_folder_unseen(loc, String(RETIRING), into, "{e}")),
+        }
+    }
+    if let err(e) = rename_synced(record.copy(), part.copy()) {
+        match file_kind(record.copy()) {
+            ok(none) => {
+                if let err(b) = rename(part.copy(), record.copy()) {
+                    return some(rescue_why_record_stuck(loc, record, "{e}", part, "{b}"))
+                }
+            },
+            ok(_) => {},
+            err(k) => return some(rescue_why_record_unknown(loc, record, "{e}", "{k}")),
+        }
+        return some(rescue_why_record_kept(loc, record, "{e}"))
+    }
+    forget(part)
+    return none
+}
+
+// The record `record` in `rescue` a start before this one left can't be read, `why`: the line
+// saying what to do, and a retry, with nothing moved, as which journals it names can't be told.
+fn retiring_unreadable(rescue: String, record: String, why: own String, loc: Locale, lines: mut List<Entry>) -> Recovery {
+    lines.push(Entry.error(log_rescue_retiring_unreadable(loc, rescue, record.copy(), why.copy())))
+    return Recovery.Retry("{record} can't be read: {why}")
+}
+
+// A set of journals that can't all be let go of, `why`: the line saying so, and a retry.
+fn cant_let_go(rescue: String, why: own String, loc: Locale, lines: mut List<Entry>) -> Recovery {
+    lines.push(Entry.error(log_rescue_cant_let_go(loc, rescue, why.copy())))
+    return Recovery.Retry(why)
 }
 
 // The `applied-*` folders in `rescue` but the newest `KEEP_APPLIED`, removed.
