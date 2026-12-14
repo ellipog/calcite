@@ -281,7 +281,7 @@ Returns 0 on success.
 
 ## mob_set_target
 
-Orders the acting mob in `mob_ai`'s `act` to take up a target, as a target goal does, or to drop the one it has. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is offline. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+Orders the acting mob in `mob_ai`'s `act` to take up a target, as a target goal does, or to drop the one it has. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is offline. A target it may not take still returns `ok`, and leaves it with no target. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -300,7 +300,7 @@ Returns 0 on success.
 
 ## mob_attack
 
-Orders the acting mob in `mob_ai`'s `act` to hit an entity, as a melee goal does: when it thinks, if the entity is within its reach and in its sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such as a dead one or a player in creative mode, isn't hit. Nothing paces the hits, so the plugin sets the cooldown. A mob with an owner hits only what `mob_set_target` would let it take up, and a tame wolf's ordered bite gives its owner nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or a horse, `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+Orders the acting mob in `mob_ai`'s `act` to hit an entity, as a melee goal does: when it thinks, if the entity is within its reach and in its sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such as a dead one or a player in creative mode, isn't hit, nor is one out of reach or sight, and the call still returns `ok`. Nothing paces the hits, so the plugin sets the cooldown. A mob with an owner hits only what `mob_set_target` would let it take up, and a tame wolf whose type a plugin claims gives its owner nothing for what it deals. A mob with an attack damage but no melee attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and deals nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or a horse, and for a tiny slime, which hurts nothing, `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
