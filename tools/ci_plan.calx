@@ -469,6 +469,9 @@ struct Plan {
     run_signals: bool
     run_build_checks: bool
     run_bot_build: bool
+    /// Whether to run Debug jobs (default true on main/26.*/workflow_dispatch; off on PRs unless
+    /// compiler/test-runner infrastructure changed or full CI was requested).
+    run_debug: bool
     /// Whether to check the unit tests' Windows debug stack depth, tools/stack_depth.calx, and
     /// for which: "all", or "subset", the tests in `tests` (CAL-1379).
     run_stack: bool
@@ -476,6 +479,60 @@ struct Plan {
     need_java: bool
     need_jar: bool
     need_wasmtime: bool
+    need_plugin_fixtures: bool
+    need_compiler_tests: bool
+    release_shards: List<String>
+}
+
+fn plan_release_shards(run_tests: bool, test_scope: String, test_count: usize) -> List<String> {
+    if run_tests and (test_scope == "all" or test_count >= 40) {
+        return [String("1/2"), String("2/2")]
+    }
+    return [String("1/1")]
+}
+
+fn plan_need_plugin_fixtures(run_tests: bool, test_scope: String, tests: List<String>) -> bool {
+    if not run_tests {
+        return false
+    }
+    if test_scope == "all" {
+        return true
+    }
+    return tests.any(|t| t.starts_with("plugin_"))
+}
+
+fn is_compiler_dependent_test(stem: String) -> bool {
+    return stem == "plugin_abi" or stem == "plugin_bundle_packs" or stem == "plugin_loader" or stem == "plugin_sdk" or stem == "plugin_wasm" or stem == "plugin_wasm_bundle"
+}
+
+fn plan_need_compiler_tests(run_tests: bool, test_scope: String, tests: List<String>) -> bool {
+    if not run_tests {
+        return false
+    }
+    if test_scope == "all" {
+        return true
+    }
+    return tests.any(|t| is_compiler_dependent_test(t.copy()))
+}
+
+fn json_string_array(items: List<String>) -> String {
+    var parts: List<String> = []
+    for item in items {
+        parts.push("\"{item}\"")
+    }
+    return "[{parts.join(",")}]"
+}
+
+fn is_pr_debug_trigger(p: String) -> bool {
+    return p == "src/test/run.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/ci_cc.calx" or p == ".github/calx-min-commit"
+}
+
+fn is_pr_stack_tools_trigger(p: String) -> bool {
+    return p == "tools/stack_depth.calx" or p == "tools/stack_cc.calx" or p == "tools/stack_hook.c"
+}
+
+fn is_pr_stack_test_trigger(p: String) -> bool {
+    return p == "src/test/item_save_depth.calx" or p.starts_with("src/test/item_save_depth_") or p == "src/test/support/item_save_depth.calx"
 }
 
 fn full_plan(reason: own String) -> Plan {
@@ -497,11 +554,15 @@ fn full_plan(reason: own String) -> Plan {
         run_signals: true,
         run_build_checks: true,
         run_bot_build: true,
+        run_debug: true,
         run_stack: true,
         stack_scope: String("all"),
         need_java: true,
         need_jar: true,
         need_wasmtime: true,
+        need_plugin_fixtures: true,
+        need_compiler_tests: true,
+        release_shards: [String("1/2"), String("2/2")],
     }
 }
 
@@ -524,12 +585,88 @@ fn empty_plan(reason: own String) -> Plan {
         run_signals: false,
         run_build_checks: false,
         run_bot_build: false,
+        run_debug: false,
         run_stack: false,
         stack_scope: String("none"),
         need_java: false,
         need_jar: false,
         need_wasmtime: false,
+        need_plugin_fixtures: false,
+        need_compiler_tests: false,
+        release_shards: [String("1/1")],
     }
+}
+
+fn apply_pr_policy(plan: own Plan, changed: List<String>) -> Plan {
+    if not plan.run_ci {
+        return plan
+    }
+    let want_debug = changed.any(|f| is_pr_debug_trigger(f.copy()))
+    let stack_tools = changed.any(|f| is_pr_stack_tools_trigger(f.copy()))
+    let stack_test = changed.any(|f| is_pr_stack_test_trigger(f.copy()))
+    let want_stack = stack_tools or stack_test or want_debug
+    let stack_scope = if not want_stack {
+        String("none")
+    } else if stack_tools or want_debug {
+        String("all")
+    } else {
+        plan.stack_scope.copy()
+    }
+    return Plan {
+        run_ci: plan.run_ci,
+        mode: plan.mode,
+        reason: plan.reason,
+        run_tests: plan.run_tests,
+        test_scope: plan.test_scope,
+        tests: plan.tests,
+        run_docs: plan.run_docs,
+        run_packets: plan.run_packets,
+        run_oracle_tests: plan.run_oracle_tests,
+        run_rig_tests: plan.run_rig_tests,
+        run_score: plan.run_score,
+        score_scope: plan.score_scope,
+        score_probes: plan.score_probes,
+        run_lockstep: plan.run_lockstep,
+        run_signals: plan.run_signals,
+        run_build_checks: plan.run_build_checks,
+        run_bot_build: plan.run_bot_build,
+        run_debug: want_debug,
+        run_stack: want_stack,
+        stack_scope: stack_scope,
+        need_java: plan.need_java,
+        need_jar: plan.need_jar,
+        need_wasmtime: plan.need_wasmtime,
+        need_plugin_fixtures: plan.need_plugin_fixtures,
+        need_compiler_tests: plan.need_compiler_tests,
+        release_shards: plan.release_shards,
+    }
+}
+
+fn compute_main_push_plan(changed: List<String>) -> Plan {
+    if changed.is_empty() {
+        return empty_plan(String("no files changed"))
+    }
+    for p in changed {
+        if is_global_trigger(p) {
+            return full_plan("global trigger changed: {p}")
+        }
+    }
+    var all_non_code = true
+    for p in changed {
+        if not is_effectively_non_code(p) {
+            all_non_code = false
+            break
+        }
+    }
+    if all_non_code {
+        return empty_plan("docs/site/docker/metadata only ({changed.len()} files)")
+    }
+    return full_plan("main push ({changed.len()} files changed)")
+}
+
+fn compute_pr_plan(changed: List<String>, calx_changed: bool) -> Plan {
+    let base_plan = compute_plan_with_calx(changed.copy(), calx_changed)
+    return apply_pr_policy(base_plan, changed)
 }
 
 fn compute_plan(changed: List<String>) -> Plan {
@@ -710,7 +847,7 @@ fn compute_plan_with_revisions_in(repo_dir: String, changed: List<String>, calx_
             stack_tools_changed = true
             continue
         }
-        if p == "tools/check_pr.calx" or p == "tools/touch_cc.calx" or p == "tools/touch_hook.c" {
+        if p == "tools/check_pr.calx" or p == "tools/ci_red_main.calx" or p == "tools/touch_cc.calx" or p == "tools/touch_hook.c" {
             run_rig_tests_flag = true
             continue
         }
@@ -765,7 +902,7 @@ fn compute_plan_with_revisions_in(repo_dir: String, changed: List<String>, calx_
     // 1. Affected unit tests
     var selected_tests: List<String> = []
     for stem in all_stems {
-        let needed_for_oracle = oracle_changed and (stem == "play" or stem == "play_updates" or stem == "configuration")
+        let needed_for_oracle = oracle_changed and (stem == "play" or stem == "play_updates" or stem == "configuration" or stem == "mc264_entities")
         if affected.contains("test.{stem}") or needed_for_oracle {
             selected_tests.push(stem.copy())
         }
@@ -783,8 +920,8 @@ fn compute_plan_with_revisions_in(repo_dir: String, changed: List<String>, calx_
     let doc_imps = doc_example_imports()
     let run_docs = docs_changed or intersects(doc_imps, affected)
 
-    // 3. Vanilla packet codec check (only needed if play/play_updates/configuration ran or oracle changed)
-    let run_packets = oracle_changed or selected_tests.any(|s| s == "play" or s == "play_updates" or s == "configuration")
+    // 3. Vanilla packet codec check (only needed if play/play_updates/configuration/mc264_entities ran or oracle changed)
+    let run_packets = oracle_changed or selected_tests.any(|s| s == "play" or s == "play_updates" or s == "configuration" or s == "mc264_entities")
 
     // 4. Affected rig probes
     var selected_probes: List<String> = []
@@ -901,6 +1038,11 @@ fn compute_plan_with_revisions_in(repo_dir: String, changed: List<String>, calx_
         return empty_plan("no runnable targets affected ({changed.len()} files)")
     }
 
+    let run_debug = run_tests or run_docs or run_rig_tests or run_oracle_tests or run_bot_build
+    let need_plugin_fixtures = plan_need_plugin_fixtures(run_tests, test_scope.copy(), selected_tests.copy())
+    let need_compiler_tests = plan_need_compiler_tests(run_tests, test_scope.copy(), selected_tests.copy())
+    let release_shards = plan_release_shards(run_tests, test_scope.copy(), selected_tests.len())
+
     let tests_desc = if test_scope == "all" { String("all tests") } else { "{selected_tests.len()} tests" }
     let probes_desc = if score_scope == "all" { String("all probes") } else { "{selected_probes.len()} probes" }
     let bot_desc = if run_bot_build { String(", bot build") } else { String("") }
@@ -922,11 +1064,15 @@ fn compute_plan_with_revisions_in(repo_dir: String, changed: List<String>, calx_
         run_signals: run_signals,
         run_build_checks: run_build_checks,
         run_bot_build: run_bot_build,
+        run_debug: run_debug,
         run_stack: run_stack,
         stack_scope: stack_scope,
         need_java: need_java,
         need_jar: need_jar,
         need_wasmtime: need_wasmtime,
+        need_plugin_fixtures: need_plugin_fixtures,
+        need_compiler_tests: need_compiler_tests,
+        release_shards: release_shards,
     }
 }
 
@@ -1382,6 +1528,10 @@ struct Args {
     changed_file: String?
     /// Force a full run.
     full: bool = false
+    /// PR fast-path mode: keep Debug and Stack depth off the PR path unless triggered.
+    pr: bool = false
+    /// Main/maintenance push mode: skip docs/site/docker-only commits, run full CI on any code change.
+    main_push: bool = false
     /// Escalate to a full run if any code file changed (docs-only PRs still skip).
     calx_changed: bool = false
     /// Write GitHub Actions key=value outputs to this path.
@@ -1408,11 +1558,19 @@ fn plan_from_args(args: Args) -> Plan {
                 files.push(s.copy())
             }
         }
-        return compute_plan_with_revisions(files, args.calx_changed, args.base.copy(), args.head.copy())
+        if args.main_push {
+            return compute_main_push_plan(files)
+        }
+        let base_plan = compute_plan_with_revisions(files.copy(), args.calx_changed, args.base.copy(), args.head.copy())
+        return if args.pr { apply_pr_policy(base_plan, files) } else { base_plan }
     }
     let head_ref = args.head.copy() ?? String("HEAD")
     if let files = git_changed_files(args.base.copy(), head_ref.copy()) {
-        return compute_plan_with_revisions(files, args.calx_changed, args.base.copy(), some(head_ref))
+        if args.main_push {
+            return compute_main_push_plan(files)
+        }
+        let base_plan = compute_plan_with_revisions(files.copy(), args.calx_changed, args.base.copy(), some(head_ref))
+        return if args.pr { apply_pr_policy(base_plan, files) } else { base_plan }
     }
     return full_plan(String("no diff base available"))
 }
@@ -1439,6 +1597,7 @@ pub fn main() {
         }
     }
 
+    let need_release_bin = plan.run_tests or plan.run_packets or plan.run_score or plan.run_lockstep or plan.run_signals or plan.run_build_checks or plan.run_bot_build
     let kv = [
         "run_ci={bstr(plan.run_ci)}",
         "mode={plan.mode}",
@@ -1458,11 +1617,16 @@ pub fn main() {
         "run_signals={bstr(plan.run_signals)}",
         "run_build_checks={bstr(plan.run_build_checks)}",
         "run_bot_build={bstr(plan.run_bot_build)}",
+        "run_debug={bstr(plan.run_debug)}",
         "run_stack={bstr(plan.run_stack)}",
         "stack_scope={plan.stack_scope}",
         "need_java={bstr(plan.need_java)}",
         "need_jar={bstr(plan.need_jar)}",
         "need_wasmtime={bstr(plan.need_wasmtime)}",
+        "need_plugin_fixtures={bstr(plan.need_plugin_fixtures)}",
+        "need_compiler_tests={bstr(plan.need_compiler_tests)}",
+        "need_release_bin={bstr(need_release_bin)}",
+        "release_shards={json_string_array(plan.release_shards.copy())}",
     ]
 
     for line in kv {
@@ -1487,7 +1651,7 @@ pub fn main() {
         }
         let tests_cell = if not plan.run_tests { String("skip") } else if plan.test_scope == "all" { String("all") } else { "{plan.tests.len()} affected" }
         let score_cell = if not plan.run_score { String("skip") } else if plan.score_scope == "all" { String("all") } else { plan.score_probes.join(", ") }
-        let md = "{existing}### CI Plan ({plan.mode})\n\n| Check | Scope |\n|---|---|\n| Reason | {plan.reason} |\n| Unit tests | {tests_cell} |\n| Doc examples | {bstr(plan.run_docs)} |\n| Packet codecs | {bstr(plan.run_packets)} |\n| Rig score | {score_cell} |\n| Rig & oracle tests | rig={bstr(plan.run_rig_tests)}, oracle={bstr(plan.run_oracle_tests)} |\n| Protocol bot build | {bstr(plan.run_bot_build)} |\n| Lockstep & signals | lockstep={bstr(plan.run_lockstep)}, signals={bstr(plan.run_signals)} |\n| Stack depth | {if plan.run_stack { plan.stack_scope.copy() } else { String("skip") }} |\n\n"
+        let md = "{existing}### CI Plan ({plan.mode})\n\n| Check | Scope |\n|---|---|\n| Reason | {plan.reason} |\n| Unit tests | {tests_cell} (shards={plan.release_shards.join(",")}) |\n| Doc examples | {bstr(plan.run_docs)} |\n| Packet codecs | {bstr(plan.run_packets)} |\n| Rig score | {score_cell} |\n| Rig & oracle tests | rig={bstr(plan.run_rig_tests)}, oracle={bstr(plan.run_oracle_tests)} |\n| Protocol bot build | {bstr(plan.run_bot_build)} |\n| Lockstep & signals | lockstep={bstr(plan.run_lockstep)}, signals={bstr(plan.run_signals)} |\n| Debug | {bstr(plan.run_debug)} |\n| Stack depth | {if plan.run_stack { plan.stack_scope.copy() } else { String("skip") }} |\n\n"
         if let err(e) = write_text(sum_path.copy(), md) {
             die("ci_plan: writing {sum_path}: {e}")
         }
@@ -1688,7 +1852,7 @@ fn oracle_change_runs_packet_tests() {
     let p = compute_plan([String("oracle/adapter.calx")])
     assert(p.run_oracle_tests, "oracle change should run oracle tests")
     assert(p.run_packets and p.need_java, "oracle change should check packets with java")
-    assert(p.run_tests and p.tests == [String("configuration"), String("play"), String("play_updates")], "{p.tests}")
+    assert(p.run_tests and p.tests == [String("configuration"), String("mc264_entities"), String("play"), String("play_updates")], "{p.tests}")
 }
 
 @test
@@ -2219,4 +2383,65 @@ fn read_calx_min_commit_file_handles_missing_valid_non_utf8_and_dir() {
     }
 
     remove_dir_all(dir)!
+}
+
+@test
+fn pr_policy_defers_debug_and_stack_by_default_and_main_push_runs_full() {
+    // Ordinary PR code change: release tests + score/lockstep run scoped, Debug and Stack depth deferred to main.
+    let anvil = compute_pr_plan([String("src/world/anvil.calx")], false)
+    assert(anvil.run_ci and anvil.run_tests and anvil.test_scope == "subset", "scoped PR runs affected release tests")
+    assert(not anvil.run_debug, "ordinary PR defers Debug to main")
+    assert(not anvil.run_stack and anvil.stack_scope == "none", "ordinary PR defers Stack depth to main")
+
+    // Single non-plugin test skips plugin fixtures and compiler-dependent tests, and uses 1 shard.
+    let anvil_test = compute_pr_plan([String("src/test/anvil.calx")], false)
+    assert(anvil_test.run_ci and anvil_test.run_tests and not anvil_test.need_plugin_fixtures and not anvil_test.need_compiler_tests, "anvil test needs no plugin fixtures or compiler")
+    assert(anvil_test.release_shards == [String("1/1")], "single test uses 1 shard")
+
+    // PR touching a plugin test needs plugin fixtures; compiler-dependent plugin test sets need_compiler_tests.
+    let plugin_pr = compute_pr_plan([String("src/test/plugin_homes.calx")], false)
+    assert(plugin_pr.run_ci and plugin_pr.run_tests and plugin_pr.need_plugin_fixtures and not plugin_pr.need_compiler_tests, "plugin_homes needs fixtures only")
+    assert(plugin_pr.release_shards == [String("1/1")], "small subset uses 1 shard")
+    assert(not plugin_pr.run_debug and not plugin_pr.run_stack, "plugin test PR defers Debug and Stack depth")
+
+    let sdk_pr = compute_pr_plan([String("src/test/plugin_sdk.calx")], false)
+    assert(sdk_pr.run_ci and sdk_pr.run_tests and sdk_pr.need_compiler_tests, "plugin_sdk requires compiler on release test worker")
+
+    let mc264_pr = compute_pr_plan([String("src/test/mc264_entities.calx")], false)
+    assert(mc264_pr.run_ci and mc264_pr.run_tests and mc264_pr.run_packets, "mc264_entities enables packet check")
+
+    // PR touching stack tools runs Stack depth on PR.
+    let stack_tool = compute_pr_plan([String("tools/stack_hook.c")], false)
+    assert(stack_tool.run_ci and stack_tool.run_stack and stack_tool.stack_scope == "all", "stack tools trigger Stack depth on PR")
+    assert(not stack_tool.run_debug, "stack tool change needs no Debug job")
+
+    // PR touching item_save_depth runs Stack depth subset on PR.
+    let depth_test = compute_pr_plan([String("src/test/item_save_depth.calx")], false)
+    assert(depth_test.run_ci and depth_test.run_stack and depth_test.stack_scope == "subset", "item_save_depth triggers subset Stack depth on PR")
+
+    // PR touching test runner infrastructure or .github/calx-min-commit runs full Debug + Stack depth on PR.
+    let runner = compute_pr_plan([String("src/test/run.calx")], false)
+    assert(runner.run_ci and runner.run_debug and runner.run_stack and runner.stack_scope == "all", "run.calx change runs Debug and Stack depth on PR")
+    let calx_pin = compute_pr_plan([String(".github/calx-min-commit")], true)
+    assert(calx_pin.run_ci and calx_pin.mode == "full" and calx_pin.run_debug and calx_pin.run_stack, "explicit calx-min-commit bump runs Debug and Stack depth on PR")
+
+    // External Calx nightly bump escalates PRs to full release tests + score without spawning Debug/Stack depth.
+    let calx_bump = compute_pr_plan([String("src/world/anvil.calx")], true)
+    assert(calx_bump.run_ci and calx_bump.mode == "full" and calx_bump.test_scope == "all" and calx_bump.score_scope == "all" and not calx_bump.run_debug and not calx_bump.run_stack, "external Calx bump runs full release checks on PR without Debug/Stack")
+
+    // PR touching rig.yml runs full release matrix (2 shards) without blocking on Debug/Stack depth.
+    let wf = compute_pr_plan([String(".github/workflows/rig.yml")], false)
+    assert(wf.run_ci and wf.mode == "full" and wf.test_scope == "all" and wf.score_scope == "all", "rig.yml runs full release checks on PR")
+    assert(wf.release_shards == [String("1/2"), String("2/2")], "full release tests use 2 shards")
+    assert(not wf.run_debug and not wf.run_stack, "rig.yml PR defers Debug and Stack depth unless full-ci label")
+
+    // PR touching tools/ci_red_main.calx runs rig tests only.
+    let red_tool = compute_pr_plan([String("tools/ci_red_main.calx")], false)
+    assert(red_tool.run_ci and red_tool.run_rig_tests and not red_tool.run_tests and not red_tool.run_score, "ci_red_main change runs rig tests only")
+
+    // Main push: docs-only still skips, any code change runs full (Release + Debug + Stack depth).
+    let main_docs = compute_main_push_plan([String("docs/decisions.md"), String("site/index.html")])
+    assert(not main_docs.run_ci and main_docs.mode == "skip", "docs-only main push skips CI")
+    let main_code = compute_main_push_plan([String("src/world/anvil.calx")])
+    assert(main_code.run_ci and main_code.mode == "full" and main_code.run_debug and main_code.run_stack and main_code.test_scope == "all" and main_code.score_scope == "all", "code main push runs full matrix")
 }
