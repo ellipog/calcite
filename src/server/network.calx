@@ -104,6 +104,7 @@ import server.debug_views.{ChunkKey, DebugSent, EntitySource, POI_SYNC, SYNC_COU
 import server.access.{Access, Ban, Change as ListChange, NameLookup, Named, Refusal, ban_ip, is_inet_address}
 import server.users.{Profiles, UserCache}
 import server.build_info.{BUILD_TAG, short_commit}
+import server.console.{is_stop}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
 import server.contain.{Budget, CODEC_MARKER, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
@@ -319,7 +320,7 @@ import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
 import world.environment.{Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
-import world.natural.{Natural, spawn_creaking, MobMaker, MobSettings, SpawnPlace, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in}
+import world.natural.{Natural, spawn_creaking, MobMaker, MobSettings, SpawnPlace, SpawnPlayerIndex, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in}
 import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{CommandStorage, storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
@@ -3943,6 +3944,10 @@ pub struct Network {
     keeper: Sender<Keep>? = none
     next_keep: i64 = 0
     crash_test_entity: String? = none
+    // The supervisor's channel, where one started the server, told the server's stopping as a
+    // stop begins, before its saves, which its hang guard would otherwise take for a hang
+    // (CAL-1756).
+    supervisor: Conn? = none
     travels: List<Travel> = List<Travel>()
     // Every player's chunks nearest first, for the widest view yet.
     spiral: Spiral
@@ -7796,6 +7801,24 @@ impl Network {
         return Source { output: Output.Rcon, entity: none, x: f64(at.x), y: f64(at.y), z: f64(at.z), x_rot: 0.0f32, y_rot: 0.0f32, dim: dim, level: OWNERS }
     }
 
+    /// Whether a `stop` typed into the console waits for the next tick, which a hot restart waits
+    /// for in turn, so the stop runs here and isn't left behind as the server freezes
+    /// (CAL-1756).
+    pub fn stop_queued(self) -> bool {
+        for line in self.console_lines {
+            if is_stop(line.copy()) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The supervisor's channel, where one started the server, which a stop tells first
+    /// (CAL-1756).
+    pub fn supervised_on(mut self, supervisor: Conn?) {
+        self.supervisor = supervisor
+    }
+
     // Stops the server once the tick a stop came in is done, as vanilla's loop stops once
     // `halt(false)` has it no longer running (D432).
     fn stop_if_due(mut self) {
@@ -8163,6 +8186,9 @@ impl Network {
             return
         }
         self.halted = true
+        if let c = self.supervisor {
+            self.link.tell(c, "stopping\n")
+        }
         self.stop_plugins(false)
         // The management server's clients told first, `serverShuttingDown` (CAL-509).
         self.rpc_notify("server/stopping", none)
@@ -17613,6 +17639,7 @@ impl Network {
         // dimension's phase has it, and the date where the server is.
         let today = self.clock.date_time(unsafe { self.clock.local_offset() })
         let border = self.world.dims[d].border
+        let player_index: SpawnPlayerIndex? = if spawning.is_empty() { none } else { some(SpawnPlayerIndex.build(players)) }
         return SpawnPlace {
             min_y: self.world.dims[d].min_y,
             ominous_layers: self.ominous_layers(),
@@ -17627,6 +17654,7 @@ impl Network {
             max_z: border.max_z(),
             respawn: respawn,
             players: players,
+            player_index: player_index,
             light_test: match self.world.dims[d].light_test {
                 some(p) => p.copy(),
                 none => IntProvider.Constant(0),
@@ -18290,6 +18318,13 @@ impl Network {
 
     pub fn level_block_edit_count(self, d: usize) -> u64 {
         return self.levels[d].block_edit_count()
+    }
+
+    /// For tests: whether the chunk at `x`, `z` in dimension `d` is full, whether it's full at
+    /// `ENTITY_TICKING`, and whether its entities are in (CAL-1814).
+    pub fn chunk_load_parts(self, d: usize, x: i32, z: i32) -> (bool, bool, bool) {
+        let pos = ChunkPos { x: x, z: z }
+        return (self.levels[d].full(pos), self.levels[d].entities_ticking_status(pos), self.levels[d].entities_in_chunk(pos))
     }
 
     pub fn tnt_item_snapshot(self, d: usize) -> (String, i32, i32) {
@@ -91853,7 +91888,7 @@ impl Network {
                 // `isChunkLoaded` at the block the coordinates give, `getBlockPos`, unchecked.
                 let (px, _, pz) = self.point_of(s, at)
                 let pos = ChunkPos { x: mth_floor(px) >> 4, z: mth_floor(pz) >> 4 }
-                return if self.levels[s.dim].entities_ticking_status(pos) { 1 } else { 0 }
+                return if self.levels[s.dim].chunk_loaded(pos) { 1 } else { 0 }
             },
             Condition.Predicate(p) => return if try self.predicate_holds(s, p) { 1 } else { 0 },
             Condition.Items(target, slots, test) => {

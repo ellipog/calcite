@@ -83,7 +83,7 @@ import server.threads.{here as thread_plan}
 import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
-import server.console.{ConsoleInput, ConsoleReader}
+import server.console.{ConsoleInput, ConsoleReader, StopNote}
 import server.dashboard.{ToConsole, can_draw, place_of}
 import server.link.{FileRead, Link}
 import server.log.{Accounts, Card, Entry, Level, Log, Look, OverloadTracker, Style}
@@ -128,7 +128,7 @@ import storage.filefix.{UpgradeNote, fix_world, needs_file_fixing}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
-import storage.rescue.{JournalSetup, recover_in, rescue_folder}
+import storage.rescue.{JournalSetup, Recovery, recover_in, rescue_folder}
 import storage.saved.{SavedFiles, dimension_folder, parse_failed}
 import storage.store.{DimensionStores, StoreId, StoreOwners}
 import storage.symlinks.{AllowList, read_allow_list}
@@ -365,13 +365,14 @@ fn management_problem(written: Properties, system_password: String?) -> (String?
 
 // Reads the console from now on, on a thread of its own, sending what's typed to `to`. The
 // dashboard set in `dashboard` reads it a key at a time instead, on a terminal it can draw on, and
-// is drawn from here on, so the log's other threads draw through it too. Whether it's drawn.
-fn start_console(n: Net, dashboard: String, to: own Sender<ConsoleInput>, start: Instant, out: mut Log) -> bool {
+// is drawn from here on, so the log's other threads draw through it too. A stop typed is told
+// to the supervisor on `channel`, its console channel, -1 for none (CAL-1756). Whether it's drawn.
+fn start_console(n: Net, dashboard: String, to: own Sender<ConsoleInput>, start: Instant, channel: i64, out: mut Log) -> bool {
     if let place = place_of(dashboard) {
         if unsafe { can_draw() } and raw() {
             match n.waker() {
                 ok(waker) => {
-                    unsafe { out.draw(place, start, to, waker) }
+                    unsafe { out.draw(place, start, to, waker, StopNote.new(channel)) }
                     return true
                 },
                 err(_) => cooked(),
@@ -379,7 +380,7 @@ fn start_console(n: Net, dashboard: String, to: own Sender<ConsoleInput>, start:
         }
     }
     match n.waker() {
-        ok(waker) => _ = unsafe { Thread.spawn(ConsoleReader { to: to, waker: waker }) },
+        ok(waker) => _ = unsafe { Thread.spawn(ConsoleReader { to: to, waker: waker, note: StopNote.new(channel) }) },
         err(e) => out.log("ServerMain", Level.Warn, "Failed to read the console: {bind_error(e)}"),
     }
     return false
@@ -1972,7 +1973,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // reads it till then and passes on what's typed, has gone: two reading it at once would
         // each take parts of lines (CAL-909).
         if handoff_flag == none {
-            _ = start_console(n, config.console_dashboard.copy(), typed.sender(), start, mut out)
+            _ = start_console(n, config.console_dashboard.copy(), typed.sender(), start, restarter.console_channel, mut out)
         } else {
             restarter.console_later(config.console_dashboard.copy())
         }
@@ -2064,9 +2065,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             var recovered = List<Entry>()
             let now = unsafe { Timestamp.now() }
             let stamp = file_date(now.date_time(unsafe { now.local_offset() }))
-            _ = recover_in(rescue_folder(universe.copy(), rescue_level.copy()), f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovered)
+            let recovery = recover_in(rescue_folder(universe.copy(), rescue_level.copy()), f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovered)
             for e in recovered {
                 main_log(mut out, e)
+            }
+            // One that couldn't be applied in full through a store is applied again at the next
+            // start, and the world isn't read till it is (D2306).
+            if let Recovery.Retry(_) = recovery {
+                return
             }
         }
     }
@@ -3436,6 +3442,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             }
             restarter.stopping(net)
         }
+        // A stop tells the supervisor itself as it begins, before its saves (CAL-1756).
+        network.supervised_on(restarter.supervisor())
         let before = unsafe { Instant.now() }.nanos_since(start)
         let until = if network.stopping() { deadline } else { next }
         var wait = if until > before { i64.wrap((until - before + 999999) / 1000000) } else { 0 }
@@ -3461,7 +3469,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         }
         // Once the old server's gone, a hot restart's program reads the console itself.
         if let setting = restarter.console_to_start() {
-            if start_console(net, setting, console.sender(), start, mut out) and bar == none {
+            if start_console(net, setting, console.sender(), start, restarter.console_channel, mut out) and bar == none {
                 bar = out.dashboard()
                 timed = true
             }
@@ -3647,7 +3655,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 network.preflush_clear()
                 network.set_restarting(false)
             }
-            if network.stopping() or not restarter.can_restart() {
+            // A `stop` typed and waiting for the next tick runs before a restart freezes the
+            // server, as it'd be left behind otherwise (CAL-1756).
+            if network.stopping() or not restarter.can_restart() or network.stop_queued() {
                 // Kept asked for.
             } else if let ask = network.take_restart() {
                 if let w = watch.take() {
@@ -3695,7 +3705,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             }
             // A new process warming for a restart asked for, which ran on till it's warm: the restart
             // runs now, between ticks as one asked for does (CAL-909).
-            if restarter.prewarm_ready(mut network) {
+            if not network.stop_queued() and restarter.prewarm_ready(mut network) {
                 if let w = watch.take() {
                     var s = w
                     s.send(Watch.Next(now + 120000000000, f32.nearest(network.tick_nanos()) / 1000000.0f32))
