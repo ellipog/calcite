@@ -1,0 +1,241 @@
+/// Checks each way a server lets go of its world drains the record stores no IO thread took
+/// (CAL-1829): a stop, a hot restart's seal and a restart by transfer. The Overworld's stores are
+/// an instance's that keeps its saves in memory till it's flushed, and the server starts no
+/// thread for its entities; each way, once the chunks and points of interest let go, the
+/// instance is flushed, nothing lost, and closed, which it isn't while the entities' store, which
+/// nothing took, holds it.
+module test.cal_1829
+
+import auth.services.{Services}
+import chat.component.{Component}
+import resources.identifier.{Identifier}
+import server.link.{Link}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.status.{ServerStatus}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Net}
+import std.thread.{sleep}
+import std.time.{Instant}
+import storage.level.{Spawn}
+import storage.store.{InstanceRead, RecordKind, StorageInstance, StoreId, StoreOwners}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, stopped}
+import world.pos.{BlockPos, ChunkPos}
+import world.random_sequences.{RandomSequences}
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("cal_1829: {what}")
+    }
+}
+
+// An instance that keeps what it's given to save only in its memory till it's flushed, as a
+// provider's that buffers its writes, so a close without a flush loses it; and that says on `log`
+// when it opens, saves, flushes and closes.
+struct Buffered {
+    log: Sender<String>
+    pending: usize = 0
+}
+
+impl StorageInstance for Buffered {
+    fn open(mut self, id: StoreId) -> String? {
+        self.log.send("open")
+        return none
+    }
+
+    fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
+        return InstanceRead.Absent
+    }
+
+    fn batches(self) -> bool {
+        return true
+    }
+
+    fn save(mut self, kind: RecordKind, records: List<(ChunkPos, List<u8>)>) -> List<String?> {
+        var out = List<String?>()
+        for _ in records {
+            self.pending += 1
+            out.push(none)
+        }
+        self.log.send("save {kind.folder()} {records.len()}")
+        return out
+    }
+
+    fn delete(mut self, kind: RecordKind, pos: ChunkPos) -> String? {
+        return none
+    }
+
+    fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> {
+        return [0u64; 16]
+    }
+
+    fn regions(mut self, kind: RecordKind) -> List<ChunkPos> {
+        return List<ChunkPos>()
+    }
+
+    fn flush(mut self) -> String? {
+        self.log.send("flush {self.pending}")
+        self.pending = 0
+        return none
+    }
+
+    fn close(mut self) {
+        if self.pending > 0 {
+            self.log.send("close, losing {self.pending}")
+            return
+        }
+        self.log.send("close")
+    }
+}
+
+// What the instance said since it was last asked.
+fn said(log: mut Receiver<String>) -> List<String> {
+    var out = List<String>()
+    while let e = log.next() {
+        out.push(e)
+    }
+    return out
+}
+
+// What the instance says till it closes, waiting at most 20 seconds, as the last thread to let go
+// of it may be the chunks' as it closes: saves, if any, then a flush of what it was given since it
+// last flushed, which was something, and a close that loses nothing.
+fn flushed_and_closed(log: mut Receiver<String>, what: str) {
+    var got = List<String>()
+    var closed = false
+    let start = unsafe { Instant.now() }
+    loop {
+        for e in said(mut log) {
+            closed = closed or e.starts_with("close")
+            got.push(e.copy())
+        }
+        if closed {
+            break
+        }
+        if unsafe { Instant.now() }.secs_since(start) >= 20.0 {
+            panic("cal_1829: {what}: the instance wasn't closed: {got}")
+        }
+        unsafe { sleep(10000000) }
+    }
+    let n = got.len()
+    var saves_first = n >= 2
+    for i in 0..(if n >= 2 { n - 2 } else { 0 }) {
+        saves_first = saves_first and got[i].starts_with("save ")
+    }
+    check(saves_first and got[n - 2].starts_with("flush ") and got[n - 2] != "flush 0" and got[n - 1] == "close", "{what}: the instance was told {got}, not its saves, a flush of what it kept and a close")
+}
+
+// A server whose Overworld's stores are a `Buffered` instance's that says on `log`, whose chunks'
+// and points of interest's threads take theirs and whose entities have none, so their store's
+// left untaken; `target` its restart-transfer-address. Ready, with the instance opened by a chunk
+// forceloaded and read.
+fn served(v: Vanilla, net: Net, owners: mut StoreOwners, log: mut Receiver<String>, what: str, target: String) -> Rig {
+    let folder = "{WORLDS}/cal_1829_{what}"
+    if is_dir(folder.copy()) {
+        remove_dir_all(folder.copy())!
+    }
+    var world = v.world.copy()
+    world.sequences = some(RandomSequences())
+    let settings = LoginSettings { online_mode: false, accepts_transfers: true, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0, restart_transfer_address: target.copy() }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
+    var server = Network.new(Link.live(net), status, settings, v.lang.value.copy(), Services.offline(), v.configuration.copy(), world)
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+    server.set_restart_secret_path("{folder}/calcite-restart.secret")
+    let stores = owners.open_instance(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, Buffered { log: log.sender() })!
+    server.use_stores([stores])
+    var regions = List<String>()
+    var pois = List<String>()
+    for d in 0..3 {
+        let dim = "{folder}/dim{d}"
+        make_dir_all(dim.copy())!
+        regions.push("{dim}/region")
+        pois.push("{dim}/poi")
+    }
+    server.open_world(regions)
+    server.open_entities(List<String>())
+    server.open_pois(pois)
+    server.prepare_levels()
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for _ in 0..400 {
+        if rig.server.ready() {
+            break
+        }
+        rig.tick()
+    }
+    check(rig.server.ready(), "{what}: the server wasn't ready")
+    rig.console(String("forceload add 0 0"))
+    var reply = String()
+    for _ in 0..400 {
+        rig.tick()
+        reply = answer(mut rig, String("execute if loaded 0 0 0"))
+        if reply.contains("passed") {
+            break
+        }
+    }
+    check(reply.contains("passed"), "{what}: the forceloaded chunk didn't load: {reply}")
+    rig.console(String("setblock 0 -55 0 minecraft:gold_block"))
+    rig.tick()
+    let opened = said(mut log)
+    check(opened.len() > 0 and opened[0] == "open", "{what}: the instance was told {opened} as the server started, not that it opened")
+    _ = rig.server.take_logs()
+    return rig
+}
+
+// `stop` typed into the console.
+fn stop(v: Vanilla) {
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    var log = Receiver<String>()
+    var rig = served(v, net, mut owners, mut log, "stop", String())
+    rig.server.command(String("stop"))
+    rig.tick()
+    check(rig.server.stopping(), String("stop: the server didn't stop"))
+    stopped(mut rig)
+    flushed_and_closed(mut log, "stop")
+}
+
+// A hot restart's: the world frozen and saved, then sealed for the new process, as
+// `Restarter.restart` has it; then, as one that failed, unsealed, and the server stopped.
+fn sealed(v: Vanilla) {
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    var log = Receiver<String>()
+    var rig = served(v, net, mut owners, mut log, "seal", String())
+    rig.server.freeze_for_restart(rig.now)
+    let start = unsafe { Instant.now() }
+    while not rig.server.restart_settled() {
+        check(unsafe { Instant.now() }.secs_since(start) < 30.0, String("seal: the freeze's saves didn't settle"))
+        rig.wait_step()
+    }
+    rig.server.seal_world()
+    flushed_and_closed(mut log, "seal")
+    rig.server.unseal_world()
+    stopped(mut rig)
+}
+
+// A restart by transfer, with something answering at restart-transfer-address, so the server
+// saves the world itself rather than stopping as `stop` does.
+fn transferred(v: Vanilla) {
+    let elsewhere = Net.new()!
+    let there = elsewhere.listen("127.0.0.1", 0)!
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    var log = Receiver<String>()
+    var rig = served(v, net, mut owners, mut log, "transfer", "127.0.0.1:{there}")
+    rig.server.restart_by_transfer(String("a test"))
+    check(rig.server.stopping(), String("transfer: the server didn't stop"))
+    for e in rig.server.take_logs() {
+        check(not e.message.contains("nothing answers"), String("transfer: nothing answered at the address, so it stopped as `stop` does"))
+    }
+    stopped(mut rig)
+    flushed_and_closed(mut log, "transfer")
+    elsewhere.free()
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    stop(v)
+    sealed(v)
+    transferred(v)
+    println("ok")
+}

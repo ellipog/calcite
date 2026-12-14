@@ -1,0 +1,304 @@
+/// Checks how the handoff carries a player's cancelled STOP, `Digging.stop_cancelled` (CAL-1711),
+/// which a later STOP of the same block with no START mustn't dispatch again:
+/// - a server none of whose players has the bit still writes format 7, or 8 with its plugins'
+///   services, byte for byte as before;
+/// - blobs of formats 3 to 8 read with the bit false;
+/// - a server with the bit on a player writes format 9, which reads back with the bit on that player
+///   alone and every other field as it was, the plugins' services among them;
+/// - with the bit cleared, it writes the format before again;
+/// - the input log's record of an adoption, `write_play` and `read_play(r, 8)`, is as it was.
+/// Each check prints a line, "red" where it holds only once format 9 carries the bit, and the test
+/// fails at the end if any did.
+module test.handoff_stop_cancelled
+
+import auth.profile.{GameProfile, ProfileProperty}
+import java.uuid.{Uuid}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus}
+import protocol.wire.{Reader, Writer}
+import server.handoff.{HandedPlayer, HandedServer, OLDEST_FORMAT, Received, from_blob}
+import std.bytes.{from_hex, hex, i32_be, set_i32_be}
+import std.hash.{sha256}
+import world.cooldowns.{ItemCooldowns}
+import world.digging.{Digging}
+
+// The blob of one plain player with no plugin services, format 7, as the encoder before format 9
+// writes it, in hex.
+const GOLDEN_7: str = "0f63616c636974652d68616e646f666600000007000000000000000563dd01000000000000000b0000030a0c70726f746f636f6c3d61620a0000018bcfe5680000000159000000000000000600000000000000090107626d39755932550000018bcfe65260000000000000000b03c8c90103010203020405000000000000000801000000000000000100000000000000010250310108746578747572657303616263010463326c6e056e625f6e6f07010015000100020000000005f42a9600000000000010e10100000029000000000000000300000000000000020000000100000000000000010000025900000009010000024e3ff8000000000000c04e00000000000040020000000000000000001100000004000000210000000700000000000005dc020606000107010801090000000c03000000030000000400000005010000000000000005000000000000000627000000000000001001156d696e6563726166743a656e6465725f706561726c000000000000001501000003210100000316000000af00000062ffffff73000000020100000001ffffffc300000003000002bc000000060000001501113230332e302e3131332e31203534333231026a6102707401093132372e302e302e31"
+// The length and SHA-256 of the blob of three plain players, without plugin services (format 7)
+// and with them (format 8), and of their adoption record.
+const THREE_7: str = "1175 72928459753c327a8f1893b20983b33f32a75b2ee098a5eefe6cc6dafe9bf890"
+const THREE_8: str = "1477 6f443d88b546e85819d3d5a3dfb5d37b180cf0b75b5974959888179d153f27d9"
+const PLAY_RECORD: str = "987 9b3e99dad7677c087781a4a65afd93e6b4ee82cde1a7c73daa6063efc0b86ee2"
+
+// Where a blob's format is: after the magic's length and its 15 bytes.
+const AT_FORMAT: usize = 16
+
+// The checks that failed.
+struct Checks {
+    failed: List<String> = []
+}
+
+impl Checks {
+    // `kind` is "control" for what holds before format 9 and after, "red" for what holds once
+    // format 9 carries the bit.
+    fn check(mut self, kind: String, what: String, got: String, want: String) {
+        if got == want {
+            println("pass {kind}: {what}")
+        } else {
+            println("FAIL {kind}: {what}: got {got}, want {want}")
+            self.failed.push("{kind}: {what}")
+        }
+    }
+}
+
+fn information() -> ClientInformation {
+    return ClientInformation { language: "nb_no", view_distance: 7, chat_visibility: ChatVisibility.System, chat_colors: false, model_customisation: 21, main_hand: HumanoidArm.Left, text_filtering_enabled: true, allows_listing: false, particle_status: ParticleStatus.Minimal }
+}
+
+// A player with every field set, none as a new player has it, `n` in those that tell the players
+// apart, and no chat session, whose key is new each run, so the blob is the same each run.
+fn handed_player(n: i32, bit: bool) -> HandedPlayer {
+    let profile = GameProfile { id: Uuid.new(1, i64(n)), name: "P{n}", properties: [ProfileProperty { name: "textures", value: "abc", signature: some(String("c2ln")) }] }
+    var cooldowns = ItemCooldowns()
+    cooldowns.add(String("minecraft:ender_pearl"), 20 + n)
+    return HandedPlayer { socket: i64(10 + n), unsent: [200, 201, u8.wrap(n)], decoder: [1, 2, 3], encoder: [4, 5], accepted: u64.wrap(7 + n), transferred: true, profile: profile, information: information(), keep_alive_challenge: 99887766, keep_alive_age: 4321, keep_alive_pending: true, latency: 40 + n, times_sent: 3, times_read: 2, entity_id: n, joined: u64.wrap(n), tick_count: 600 + n, teleport_id: 9, awaiting: true, awaiting_time: 590, awaiting_x: 1.5, awaiting_y: -60.0, awaiting_z: 2.25, ack: 17, container_counter: 4, menu_state: 33, asked: 7, action_age: 1500, sender: [6, 6], session: none, chain: [7], last_seen: [8], signatures: [9], next_chat_index: 12, entities: [3, 4, 5], bars: [Uuid.new(5, 6)], cooldowns: cooldowns.handed(), secure: true, digging: Digging { ticks: 800 + n, destroying: true, stop_cancelled: bit, start: 790, x: 175, y: 98, z: -140 - n, direction: 2, delayed: true, delayed_x: 1, delayed_y: -61, delayed_z: 3, delayed_start: 700, last_sent: 6 }, load_timer: 20 + n, waiting_for_respawn: true, peer: "203.0.113.{n} 5432{n}", locale_override: String("ja") }
+}
+
+// Three players, the bit on the second where `bit`.
+fn three(bit: bool) -> List<HandedPlayer> {
+    return [handed_player(1, false), handed_player(2, bit), handed_player(3, false)]
+}
+
+// Plugin services of 300 bytes, whose length takes two.
+fn services() -> List<u8> {
+    var out = List<u8>()
+    var i = 0
+    while i < 300 {
+        out.push(u8.wrap(i * 7 + 1))
+        i += 1
+    }
+    return out
+}
+
+fn handed_server(players: own List<HandedPlayer>, plugins: own List<u8>) -> HandedServer {
+    return HandedServer { protocol: 778, contract: "protocol=ab\n".to_bytes(), frozen_ms: 1700000000000, entity_ids: 345, joins: 6, accepts: 9, listener: 5, port: 25565, ip: some(String("127.0.0.1")), players: players, used_nonces: [(String("bm9uY2U"), 1700000060000)], locale: String("pt"), plugins: plugins }
+}
+
+fn digging_text(d: Digging) -> String {
+    return "{d.ticks} {d.destroying} {d.start} {d.x} {d.y} {d.z} {d.direction} {d.delayed} {d.delayed_x} {d.delayed_y} {d.delayed_z} {d.delayed_start} {d.last_sent}"
+}
+
+// What the adoption record leaves out of a player.
+fn stream_text(p: HandedPlayer) -> String {
+    return "{p.socket} {p.unsent} {p.decoder} {p.encoder}"
+}
+
+// What every format from 3 reads of a player, but for their stream.
+fn core_text(p: HandedPlayer) -> String {
+    return "{p.accepted} {p.transferred} {p.profile.id.to_string()} {p.profile.name} {p.profile.properties.len()} {p.information.language} {p.information.view_distance} {p.information.main_hand == HumanoidArm.Left} {p.keep_alive_challenge} {p.keep_alive_age} {p.keep_alive_pending} {p.latency} {p.times_sent} {p.times_read} {p.entity_id} {p.joined} {p.tick_count} {p.teleport_id} {p.awaiting} {p.awaiting_time} {p.awaiting_x} {p.awaiting_y} {p.awaiting_z} {p.ack} {p.container_counter} {p.menu_state} {p.asked} {p.action_age} {p.sender} {p.chain} {p.last_seen} {p.signatures} {p.next_chat_index} {p.entities} {p.bars.len()} {p.cooldowns} {p.secure}"
+}
+
+// What formats 4 to 6 added, but for the bit.
+fn late_text(p: HandedPlayer) -> String {
+    return "{digging_text(p.digging)} {p.load_timer} {p.waiting_for_respawn} {p.peer} [{p.locale_override}]"
+}
+
+fn players_text(s: HandedServer) -> String {
+    var out = String()
+    for p in s.players {
+        out = "{out}{stream_text(p)} {core_text(p)} | {late_text(p)}\n"
+    }
+    return out
+}
+
+fn server_text(s: HandedServer) -> String {
+    var nonces = String()
+    for (nonce, until) in s.used_nonces {
+        nonces = "{nonces}{nonce}@{until} "
+    }
+    return "{s.protocol} {s.contract} {s.frozen_ms} {s.entity_ids} {s.joins} {s.accepts} {s.listener} {s.port} {s.ip.copy() ?? String("none")} {s.players.len()} [{nonces}] [{s.locale}] {s.plugins.len()} {hex(sha256(s.plugins))}"
+}
+
+// Each player's bit.
+fn bits(s: HandedServer) -> String {
+    var out = List<bool>()
+    for p in s.players {
+        out.push(p.digging.stop_cancelled)
+    }
+    return "{out}"
+}
+
+fn pinned_hash(b: List<u8>) -> String {
+    return "{b.len()} {hex(sha256(b))}"
+}
+
+// The server a blob reads as, or none, the refusal a failed check.
+fn read_back(c: mut Checks, kind: String, what: String, blob: List<u8>) -> HandedServer? {
+    return match from_blob(blob.copy()) {
+        Received.Handed(s) => some(s),
+        Received.Refused(r) => {
+            c.check(kind, what, "refused: {r.reason}", "read")
+            none
+        },
+    }
+}
+
+// A pinned blob of format `f`, 7 or 8, an older build's, read back: every field as it was, the bit
+// false, and the same bytes written again.
+fn reads_whole(c: mut Checks, f: i32, blob: List<u8>, plugins: own List<u8>) {
+    let source = handed_server([handed_player(1, false)], plugins)
+    if let back = read_back(mut c, "control", "format {f} reads", blob) {
+        c.check("control", "format {f}: the server", "{server_text(back)} {back.format}", "{server_text(source)} {f}")
+        c.check("control", "format {f}: the player", players_text(back), players_text(source))
+        c.check("control", "format {f}: the bit false", bits(back), "[false]")
+        c.check("control", "format {f}: written again, the same bytes", hex(back.to_blob()), hex(blob))
+    }
+}
+
+// Formats 7 and 8 as before: a server none of whose players has the bit writes the pinned bytes,
+// and those read back whole. Format 8 is format 7 with the services after it. The pinned format
+// 7 blob, for the older formats.
+fn unguarded(c: mut Checks) -> List<u8> {
+    let seven = handed_server([handed_player(1, false)], []).to_blob()
+    c.check("control", "format 7 without plugin services, the pinned bytes", hex(seven), String(GOLDEN_7))
+    var pinned = from_hex(String(GOLDEN_7)) ?? List<u8>()
+    if pinned.is_empty() {
+        pinned = seven.copy()
+    }
+    var w = Writer.on(pinned.copy())
+    w.byte_array(services())
+    var pinned_8 = w.into_bytes()
+    set_i32_be(mut pinned_8, AT_FORMAT, 8)
+    let eight = handed_server([handed_player(1, false)], services()).to_blob()
+    c.check("control", "format 8 with plugin services, the pinned bytes and the services after them", hex(eight), hex(pinned_8))
+    reads_whole(mut c, 7, pinned, [])
+    reads_whole(mut c, 8, pinned_8, services())
+    return pinned
+}
+
+// Formats 6 to 3: the pinned format 7 blob without what each later one added to its end, which
+// its one player ends but for the server's locale and address. Format 7 added the address: whether
+// there's one, its length and its 9 bytes. Format 6 the server's locale and the player's, each a
+// length and 2 bytes. Format 5 the player's address, a length and its bytes. Format 4 the block
+// they're breaking and whether they've loaded, 51 bytes. Each reads with the bit false and the
+// rest as it was.
+fn reads_older(c: mut Checks, pinned: List<u8>) {
+    let p = handed_player(1, false)
+    let cut: List<usize> = [11, 6, 1 + p.peer.len(), 51]
+    var blob = pinned.copy()
+    var f = 6
+    for n in cut {
+        blob.truncate(blob.len() - n)
+        set_i32_be(mut blob, AT_FORMAT, f)
+        if let back = read_back(mut c, "control", "format {f} reads", blob) {
+            let q = back.players[0].copy()
+            let dig_want = if f >= 4 { digging_text(p.digging) } else { digging_text(Digging()) }
+            let load_want = if f >= 4 { "{p.load_timer} {p.waiting_for_respawn}" } else { String("0 false") }
+            let peer_want = if f >= 5 { p.peer.copy() } else { String("-") }
+            let locale_want = if f >= 6 { p.locale_override.copy() } else { String() }
+            let server_locale = if f >= 6 { "pt" } else { "" }
+            c.check("control", "format {f}: the player", "{stream_text(q)} {core_text(q)} | {late_text(q)}", "{stream_text(p)} {core_text(p)} | {dig_want} {load_want} {peer_want} [{locale_want}]")
+            c.check("control", "format {f}: the server", "{back.ip == none} [{back.locale}] {back.plugins.len()} {back.format}", "true [{server_locale}] 0 {f}")
+            c.check("control", "format {f}: the bit false", "{q.digging.stop_cancelled}", "false")
+        }
+        f -= 1
+    }
+}
+
+// A format past what's read: refused, with the sockets read, so the listener's still taken.
+fn refuses_newer(c: mut Checks, pinned: List<u8>) {
+    var ten = pinned.copy()
+    set_i32_be(mut ten, AT_FORMAT, 10)
+    match from_blob(ten) {
+        Received.Refused(r) => c.check("control", "format 10 refused, the sockets read", "{r.listener} {r.port} {r.sockets}", "5 25565 [11]"),
+        Received.Handed(_) => c.check("control", "format 10 refused, the sockets read", "taken", "refused"),
+    }
+    c.check("control", "the oldest format read", "{OLDEST_FORMAT}", "3")
+}
+
+// Three players, the bit on the second: format 9, read back with the bit on that player alone and
+// every other field as it was, and the same bytes written again; with the bit cleared, the format
+// and bytes of three plain players.
+fn one_guarded(c: mut Checks, with_services: bool) {
+    let plugins = if with_services { services() } else { List<u8>() }
+    let old = if with_services { 8 } else { 7 }
+    let pin = if with_services { THREE_8 } else { THREE_7 }
+    let what = if with_services { "with plugin services" } else { "without plugin services" }
+    let plain = handed_server(three(false), plugins.copy()).to_blob()
+    c.check("control", "no guarded player {what}: format {old}, the pinned bytes", "{i32_be(plain, AT_FORMAT)} {pinned_hash(plain)}", "{old} {pin}")
+    let source = handed_server(three(true), plugins.copy())
+    let blob = source.to_blob()
+    c.check("red", "one guarded player {what}: format 9", "{i32_be(blob, AT_FORMAT)}", "9")
+    if let back = read_back(mut c, "red", "one guarded player {what}: reads", blob) {
+        c.check("red", "one guarded player {what}: the bit on the second player alone", bits(back), "[false, true, false]")
+        c.check("control", "one guarded player {what}: every other field as it was", "{server_text(back)}\n{players_text(back)}", "{server_text(source)}\n{players_text(source)}")
+        c.check("control", "one guarded player {what}: written again, the same bytes", hex(back.to_blob()), hex(blob))
+        var cleared = back.copy()
+        cleared.players[1].digging.stop_cancelled = false
+        let again = cleared.to_blob()
+        c.check("control", "the bit cleared {what}: format {old} again, the bytes of three plain players", "{i32_be(again, AT_FORMAT)} {pinned_hash(again)}", "{old} {pinned_hash(plain)}")
+    }
+}
+
+// The bit on every player: on each once read back.
+fn all_guarded(c: mut Checks) {
+    let source = handed_server([handed_player(1, true), handed_player(2, true), handed_player(3, true)], services())
+    let blob = source.to_blob()
+    c.check("red", "three guarded players: format 9", "{i32_be(blob, AT_FORMAT)}", "9")
+    if let back = read_back(mut c, "red", "three guarded players: reads", blob) {
+        c.check("red", "three guarded players: the bit on each", bits(back), "[true, true, true]")
+        c.check("control", "three guarded players: every other field as it was", players_text(back), players_text(source))
+    }
+}
+
+// The input log's record of an adoption, as `server.link` writes and reads it: each player's
+// `write_play`, read with `read_play(r, 8)`. A guarded player's record is a plain one's, so the
+// replay format stays as it is.
+fn adoption_record(c: mut Checks) {
+    var guarded_w = Writer.new()
+    for p in three(true) {
+        p.write_play(mut guarded_w)
+    }
+    var plain_w = Writer.new()
+    for p in three(false) {
+        p.write_play(mut plain_w)
+    }
+    let record = guarded_w.into_bytes()
+    let plain = plain_w.into_bytes()
+    c.check("control", "the adoption record of a guarded player, a plain one's", hex(record), hex(plain))
+    c.check("control", "the adoption record, the pinned bytes", pinned_hash(plain), String(PLAY_RECORD))
+    var want = String()
+    for p in three(true) {
+        want = "{want}{core_text(p)} | {late_text(p)}\n"
+    }
+    var r = Reader.new(record.copy())
+    var got = String()
+    var read_bits = List<bool>()
+    for _ in 0..3 {
+        match HandedPlayer.read_play(mut r, 8) {
+            ok(p) => {
+                got = "{got}{core_text(p)} | {late_text(p)}\n"
+                read_bits.push(p.digging.stop_cancelled)
+            },
+            err(e) => {
+                got = "{got}error {e.message}\n"
+            },
+        }
+    }
+    c.check("control", "the adoption record reads with read_play(r, 8), the bit not in it", "{got}{read_bits} {r.left()}", "{want}[false, false, false] 0")
+}
+
+pub fn main() {
+    var c = Checks {}
+    let pinned = unguarded(mut c)
+    reads_older(mut c, pinned)
+    refuses_newer(mut c, pinned)
+    one_guarded(mut c, true)
+    one_guarded(mut c, false)
+    all_guarded(mut c)
+    adoption_record(mut c)
+    if not c.failed.is_empty() {
+        panic("{c.failed.len()} of the handoff's stop_cancelled checks failed: {c.failed}")
+    }
+    println("ok")
+}

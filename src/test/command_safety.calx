@@ -15,7 +15,7 @@ import registry.loot_tables.{LootCodecs}
 import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry, Tag as RegistryTag}
 import resources.identifier.{Identifier}
-import server.command_safety.{EscalatedCommand, FunctionSafety, LocalQuery, Origin, Reason, RegionScope, Route, Verdict, analyze_command, analyze_functions, is_region_safe, packet_seq, route_command, route_function, world_seq}
+import server.command_safety.{EscalatedCommand, FunctionSafety, LocalQuery, Origin, Reason, RegionScope, Route, Verdict, analyze_command, analyze_functions, analyze_rollback, is_region_safe, packet_seq, route_command, route_function, world_seq}
 import server.commands.{OWNERS, Parsed, full_tree, parse_in}
 import server.functions.{Function, read_function}
 import server.layout.{Layout, Placed, TicketAnchor}
@@ -701,6 +701,56 @@ fn load_fn(t: Tree, types: Registry, name: str, body: str) -> Function {
     }
 }
 
+// What a break's dry run may run, `rollback_safe` (CAL-1685): a function whose every line can be
+// taken back, with every function and tag it calls. Who a selector finds is left to the run.
+fn rollback_safety(t: Tree, types: Registry) {
+    var fns: List<Function> = [
+        // 0: reward commands a dry run takes back -> SAFE.
+        load_fn(t, types, "rb_leaf", "experience add @s 7 points\nscoreboard players add @s runs 1\nsetblock ~ ~ ~ minecraft:stone\ngive @s minecraft:apple\nreturn 1"),
+        // 1, 2: a write to disk, a macro -> UNSAFE.
+        load_fn(t, types, "rb_save", "save-all"),
+        load_fn(t, types, "rb_macro", "$experience add @s $(n) points"),
+        // 3, 4: a call of an unsafe function, straight or through execute -> UNSAFE.
+        load_fn(t, types, "rb_calls_save", "function pack:rb_save"),
+        load_fn(t, types, "rb_run_save", "execute as @s run function pack:rb_save"),
+        // 5: B22's execute (CAL-1720) -> SAFE.
+        load_fn(t, types, "rb_execute", "execute as @s run experience add @s 7 points"),
+        // 6, 7: execute if function -> as the function.
+        load_fn(t, types, "rb_if_save", "execute if function pack:rb_save run experience add @s 1 points"),
+        load_fn(t, types, "rb_if_leaf", "execute if function pack:rb_leaf run experience add @s 1 points"),
+        // 8, 9: return run -> as what it runs.
+        load_fn(t, types, "rb_return_save", "return run function pack:rb_save"),
+        load_fn(t, types, "rb_return_leaf", "return run function pack:rb_leaf"),
+        // 10: schedule -> SAFE: the queue's taken back, and the function runs after the break.
+        load_fn(t, types, "rb_schedule", "schedule function pack:rb_save 1t"),
+        // 11, 12: a safe tag, a mixed one.
+        load_fn(t, types, "rb_safe_tag", "function #pack:rb_safe"),
+        load_fn(t, types, "rb_mixed_tag", "function #pack:rb_mixed"),
+        // 13-21: what the first cut doesn't take back -> UNSAFE.
+        load_fn(t, types, "rb_summon", "summon minecraft:pig"),
+        load_fn(t, types, "rb_bossbar", "bossbar add pack:b \"b\""),
+        load_fn(t, types, "rb_on", "execute on vehicle run experience add @s 1 points"),
+        load_fn(t, types, "rb_store_bossbar", "execute store result bossbar pack:b value run seed"),
+        load_fn(t, types, "rb_kill", "kill @s"),
+        load_fn(t, types, "rb_tp", "tp @s ~ ~1 ~"),
+        load_fn(t, types, "rb_time", "time add 1"),
+        load_fn(t, types, "rb_gamerule", "gamerule keep_inventory true"),
+        load_fn(t, types, "rb_predicate", "execute if predicate pack:p run experience add @s 1 points"),
+    ]
+    var names = Registry.new(id_of("minecraft", "function"), false)
+    for f in fns {
+        names.add(f.id.copy(), none)
+    }
+    names.tags.push(RegistryTag { name: id_of("pack", "rb_safe"), values: [0, 5] })
+    names.tags.push(RegistryTag { name: id_of("pack", "rb_mixed"), values: [0, 1] })
+    analyze_rollback(mut fns, 0, names)
+    let expected = [true, false, false, false, false, true, false, true, false, true, true, true, false, false, false, false, false, false, false, false, false, false]
+    check(fns.len() == expected.len(), "rollback cases")
+    for i in 0..fns.len() {
+        check(fns[i].rollback_safe == expected[i], "{fns[i].id.to_string()} rollback_safe should be {expected[i]}")
+    }
+}
+
 fn functions_and_reload(t: Tree, types: Registry) {
     var fns: List<Function> = [
         // 0: pure local commands (`@s`, `~ ~ ~`, local score, return) -> SAFE.
@@ -1078,6 +1128,7 @@ pub fn main() {
     positions_and_chunks(t, types)
     selectors_all_cases(t, types)
     functions_and_reload(t, types)
+    rollback_safety(t, types)
     multi_region_escalation_ordering(t, types)
     println("ok")
 }
