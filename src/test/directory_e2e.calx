@@ -5,26 +5,30 @@ module test.directory_e2e
 // and a throwaway root. Publishers upload by hand and from CI, an admin reviews and publishes,
 // and a client checks the index and fetches bundles as the updater does: what isn't published
 // is never listed, indexed or served; a release revoked is withdrawn and the next one offered; a
-// blob changed in storage is never installed; and an older index after a restore is refused.
-// Admins' details, decisions, featured shelves and webhook events come with it (CAL-1955), and
-// a webhook aimed at this machine gets no connection.
+// blob changed in storage is never installed; a client follows an ID's hand-over through its
+// signed record; and an older index after a restore is refused. Also, a revoke whose index can't
+// be signed is made and says so. Admins' details, decisions, featured shelves and webhook events
+// come with it (CAL-1955), and a webhook aimed at this machine gets no connection.
 
 import directory.webhooks.{WebhookDb}
 import plugin.directory_client.{FetchProblem, Source, check_directory, fetch_release}
-import plugin.directory_index.{Directory, Index}
+import plugin.directory_handover.{read_handover}
+import plugin.directory_index.{Directory, Index, published_keys}
 import plugin.directory_listing.{VERIFIED_CI_BUILD}
 import plugin.directory_review.{Decision, Review}
+import plugin.directory_sign.{KeySet}
 import plugin.directory_store.{ReleasePin}
 import std.bytes.{hex}
-import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write}
+import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write, write_text}
 import std.hash.{sha256}
 import std.http
 import std.http.{Header}
 import std.json.{Json}
 import std.net.{Event, Net}
 import std.sqlite.{Database, Value}
-import test.support.directory_uploads.{DIRECTORY, root, upload}
-import test.support.directory_web.{ADMIN, AUDIENCE, DISK_BLOBS, REVIEWED, WORKFLOW, h, json_of, refused, send, service_settings, signed_in, started, unix_now, write_headers}
+import std.thread.{sleep}
+import test.support.directory_uploads.{DIRECTORY, key_list, online, root, upload}
+import test.support.directory_web.{ADMIN, AUDIENCE, DISK_BLOBS, REVIEWED, WORKFLOW, h, header, json_of, refused, send, service_settings, signed_in, started, unix_now, write_headers}
 import test.support.fake_dav.{finish, start}
 import test.support.fake_github.{FakeGitHub, tag_push}
 
@@ -102,6 +106,14 @@ fn approve(port: u16, admin: List<Header>, sha: String) {
 
 fn publish(port: u16, admin: List<Header>, sha: String) {
     changed(port, admin, "/api/v1/admin/publish/{sha}", "")
+}
+
+// The sequence of the index served.
+fn sequence_of(port: u16) -> i64 {
+    return match json_of(send("GET", port, String("/index.json"), [], [])).get(String("sequence")) {
+        some(Json.Int(n)) => n,
+        _ => 0,
+    }
 }
 
 // The releases index.json lists, as `id version`.
@@ -195,10 +207,12 @@ fn round(dir: String, tables: String, blob_dir: String) {
 
     // Published: indexed, listed and served, and a client installs it.
     publish(port, admin.copy(), first_sha.copy())
+    let published_at = sequence_of(port)
     // Publishing it again is the retry that finishes a publish that stopped halfway: it answers
-    // as the first did, and the index lists the release once.
+    // as the first did, the index lists the release once, and no index is signed for it.
     publish(port, admin.copy(), first_sha.copy())
     check(indexed(port) == [String("sample 1.0.0")], "indexed: {indexed(port)}")
+    check(sequence_of(port) == published_at, "no new index for a publish retry")
     let listings = json_of(send("GET", port, String("/api/v1/listings"), [], []))
     let listed = items(listings.get(String("listings")))
     check(listed.len() == 1 and listed[0].get(String("id")) == some(Json.Str(String("sample"))), "listed: {listings}")
@@ -206,6 +220,8 @@ fn round(dir: String, tables: String, blob_dir: String) {
     check((listed[0].pointer(String("/published/1.0.0")) ?? Json.Null) != Json.Null, "and when it was published")
     let blob = send("GET", port, "/blobs/{first_sha}.calcite", [], [])
     check(blob.status == 200 and blob.body == first, "the blob served")
+    let head = send("HEAD", port, "/blobs/{first_sha}.calcite", [], [])
+    check(head.status == 200 and head.body.is_empty() and header(head.headers.copy(), "Content-Length") == some("{first.len()}"), "HEAD of the blob: {head.status}")
     let client = temp_dir()!
     check(installed(client.copy(), port, "sample")! == first, "the client installs it")
     let seen = checked(client.copy(), port).sequence
@@ -241,6 +257,7 @@ fn round(dir: String, tables: String, blob_dir: String) {
     // Revoked: withdrawn from the index and no longer served, and the next release offered.
     changed(port, admin.copy(), "/api/v1/admin/revoke/{first_sha}", "")
     refused(send("GET", port, "/blobs/{first_sha}.calcite", [], []), 404, "not_found", "a revoked blob")
+    check(send("HEAD", port, "/blobs/{first_sha}.calcite", [], []).status == 404, "HEAD of a revoked blob")
     let after = checked(client.copy(), port)
     let was = Review { id: String("sample"), version: String("1.0.0"), sha256: first_sha.copy(), decision: Decision.ManuallyApproved }
     let update = after.update_check(was, ReleasePin.Latest)
@@ -288,6 +305,31 @@ fn round(dir: String, tables: String, blob_dir: String) {
     for d in deliveries {
         check(d.get(String("attempts")) == some(Json.Int(0)) and d.get(String("due")) != some(Json.Null) and d.get(String("hook")) == some(Json.Int(hook_id)), "waiting for the paused webhook: {d}")
     }
+
+    // Revoking a release that was never published changes nothing the index lists, so no index
+    // is signed for it.
+    let fourth_sha = staged(port, mine.copy(), upload("sample", "1.3.0", "never published"), "a release to revoke unpublished")
+    approve(port, admin.copy(), fourth_sha.copy())
+    let before = sequence_of(port)
+    changed(port, admin.copy(), "/api/v1/admin/revoke/{fourth_sha}", "")
+    check(sequence_of(port) == before, "no new index for a revoke the index doesn't show")
+
+    // Handed over: anyone can read the ID's signed record and check it from the key list with it.
+    let none_yet = json_of(send("GET", port, String("/api/v1/ids/sample/handovers"), [], []))
+    check(none_yet.get(String("id")) == some(Json.Str(String("sample"))) and items(none_yet.get(String("handovers"))).is_empty(), "no hand-overs yet: {none_yet}")
+    changed(port, mine.copy(), String("/api/v1/ids/sample/handover"), #"{"to":{"provider":"github","account_id":"88"}}"#)
+    changed(port, theirs.copy(), String("/api/v1/ids/sample/handover/accept"), "")
+    let records = items(json_of(send("GET", port, String("/api/v1/ids/sample/handovers"), [], [])).get(String("handovers")))
+    check(records.len() == 1, "one hand-over record: {records.len()}")
+    let record = records[0].get(String("record")) ?? Json.Null
+    let list = records[0].get(String("key_list")) ?? Json.Null
+    let Json.Int(at) = record.get(String("at")) ?? Json.Null else panic("the record has no time")
+    let listed_keys = match published_keys(directory(), "{list}", at) {
+        ok(k) => k.keys,
+        err(p) => panic("the record's key list: {p.describe()}"),
+    }
+    let handed = read_handover(record, KeySet.of(listed_keys)!, String(DIRECTORY), at)!
+    check(handed.id == "sample" and handed.sequence == 1 and handed.from.account == PUBLISHER and handed.to.account == OTHER, "the record hands sample to the other publisher")
 
     // A store restored from before: its index is older than one the client saw, and refused.
     svc.stop()
@@ -374,9 +416,51 @@ fn refuses_this_machine() {
     println("ok refuses_this_machine")
 }
 
+// A revoke whose new index can't be signed, the online key having stopped signing: it's made,
+// and the answer says the served index doesn't show it yet.
+fn unserved() {
+    let dir = temp_dir()!
+    let gh = FakeGitHub.start("kid-1")
+    let settings = service_settings(dir.copy(), gh, false, String(DISK_BLOBS))
+    var svc = started(settings.copy())
+    let (admin_session, admin_form) = signed_in(svc.port, ADMIN)
+    let (me, my_form) = signed_in(svc.port, PUBLISHER)
+    let admin = write_headers(admin_session, admin_form)
+    let sha = staged(svc.port, write_headers(me.copy(), my_form.copy()), upload("sample", "1.0.0", "unserved"), "an upload")
+    approve(svc.port, admin.copy(), sha.copy())
+    publish(svc.port, admin.copy(), sha.copy())
+    let newer = staged(svc.port, write_headers(me, my_form), upload("sample", "1.1.0", "unserved"), "a newer upload")
+    approve(svc.port, admin.copy(), newer.copy())
+    svc.stop()
+
+    // Started again with a key list that has the online key stop signing a few seconds later.
+    let end = unix_now() + 5
+    write_text("{dir}/keys.json", key_list(1, 1, end - 86400, 90, [online(7, "online-1", end)]))!
+    svc = started(settings.copy())
+    while unix_now() <= end {
+        unsafe { sleep(100000000) }
+    }
+    let resp = send("POST", svc.port, "/api/v1/admin/revoke/{sha}", admin.copy(), [])
+    let body = json_of(resp)
+    check(resp.status == 200 and body.get(String("changed")) == some(Json.Bool(true)) and body.get(String("served")) == some(Json.Bool(false)), "a revoke with no index signed: HTTP {resp.status}, {body}")
+    refused(send("GET", svc.port, "/blobs/{sha}.calcite", [], []), 404, "not_found", "the revoked blob, though no index says so yet")
+    refused(send("POST", svc.port, "/api/v1/admin/revoke/{sha}", admin.copy(), []), 409, "unchanged", "revoked twice")
+    // Publishing signs the release's entry, which the online key no longer can.
+    refused(send("POST", svc.port, "/api/v1/admin/publish/{newer}", admin.copy(), []), 503, "unavailable", "a publish with no online key")
+    // A change the index doesn't list signs nothing, and isn't served while the revoke waits.
+    let other = send("POST", svc.port, "/api/v1/admin/revoke/{newer}", admin, [])
+    let other_body = json_of(other)
+    check(other.status == 200 and other_body.get(String("served")) == some(Json.Bool(false)), "a revoke of an unpublished release while a revoke waits for its index: HTTP {other.status}, {other_body}")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+    println("ok unserved")
+}
+
 pub fn main() {
     on_disk()
     on_remote()
     refuses_this_machine()
+    unserved()
     println("ok")
 }
