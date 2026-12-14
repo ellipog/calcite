@@ -177,7 +177,7 @@ auto-update=off
 
 ### パネルでの自動更新 {#auto-update-on-a-panel}
 
-egg は再インストールで更新するので、パネルでは自動更新は最初オフです。オンにするには、`calcite.properties` に `auto-update=apply` を設定してサーバーを再起動します。すると Calcite はその Minecraft バージョンの最新ビルドをダウンロードし、SHA-256 を確認し、古いプログラムを `calcite.prev` として残して、新しいプログラムにホットリスタートします。`auto-update=check` は新しいビルドが出たことをコンソールに表示するだけです。
+egg は再インストールで更新するので、パネルでは自動更新は最初オフです。オンにするには、`calcite.properties` に `auto-update=apply` を設定してサーバーを再起動します。すると Calcite はその Minecraft バージョンの最新ビルドをダウンロードし、SHA-256 を確認し、古いプログラムを `calcite.prev` として残して、新しいプログラムにホットリスタートします。`auto-update=check` は新しいビルドが出たことをコンソールに表示するだけです。26.3 のビルドには自動更新がありません。
 
 - コンソールの `update check` で動いているビルドがわかります。`.calcite-build` はインストールが書いたタグのままなので、更新後は古いビルドを示します。
 - 更新で置き換わるのは `calcite` だけです。再インストールでは `libwasmtime.so` と通知ファイルも置き換わります。
@@ -189,7 +189,7 @@ egg は再インストールで更新するので、パネルでは自動更新�
 
 イメージと egg では[ホットリスタート](../hosting.md#hot-restarts)はオンです。イメージ内の Calcite は `/opt/calcite` にあり root の所有なので、サーバーが置き換えることはできません。`restart` または `docker kill --signal USR2 calcite` は同じプログラムをもう一度起動します。コンテナを作り直さずに新しいビルドへ再起動するには、それをボリュームに置き、`CALCITE_PROPERTY_RESTART_BINARY=/data/calcite` を設定します。
 
-イメージと egg では自動更新はオフです。バージョンはイメージのタグまたは egg の変数で決まります。イメージが `auto-update=off` を書き込むのは `calcite.properties` で設定されていない場合だけなので、そこで設定した値はそのまま残ります。イメージでは `auto-update=apply` だけでは「binary folder /opt/calcite isn't writable」で失敗します。自分で更新させるには、プログラムを一度ボリュームにコピーし、再起動の対象をそこにします。
+イメージと egg では自動更新はオフです。バージョンはイメージのタグまたは egg の変数で決まります。イメージが `auto-update=off` を書き込むのは `calcite.properties` で設定されていない場合だけなので、そこで設定した値はそのまま残ります。26.3 のビルドには自動更新がありません。イメージでは `auto-update=apply` だけでは「binary folder /opt/calcite isn't writable」で失敗します。自分で更新させるには、プログラムを一度ボリュームにコピーし、再起動の対象をそこにします。
 
 ```sh
 docker exec calcite cp /opt/calcite/calcite /opt/calcite/libwasmtime.so /data/

@@ -177,7 +177,7 @@ Servidores instalados com uma versão anterior do egg têm `heartbeat=false`, `p
 
 ### Atualização automática num painel {#auto-update-on-a-panel}
 
-A atualização automática começa desligada num painel, porque o egg se atualiza pela reinstalação. Para ligá-la, defina `auto-update=apply` no `calcite.properties` e reinicie o servidor. O Calcite então baixa a build mais recente da versão do Minecraft dele, confere o SHA-256, guarda o programa antigo como `calcite.prev` e faz um reinício sem queda para o novo. `auto-update=check` só avisa no console que saiu uma build nova.
+A atualização automática começa desligada num painel, porque o egg se atualiza pela reinstalação. Para ligá-la, defina `auto-update=apply` no `calcite.properties` e reinicie o servidor. O Calcite então baixa a build mais recente da versão do Minecraft dele, confere o SHA-256, guarda o programa antigo como `calcite.prev` e faz um reinício sem queda para o novo. `auto-update=check` só avisa no console que saiu uma build nova. As builds da 26.3 não têm atualização automática.
 
 - `update check` no console mostra a build em execução. O `.calcite-build` mantém a tag que a instalação escreveu, então depois de uma atualização ele indica uma build mais antiga.
 - Uma atualização troca só o `calcite`. Uma reinstalação troca também o `libwasmtime.so` e os avisos.
@@ -189,7 +189,7 @@ A atualização automática começa desligada num painel, porque o egg se atuali
 
 Os [reinícios sem queda](../hosting.md#hot-restarts) estão ligados na imagem e nos eggs. Na imagem, o Calcite fica em `/opt/calcite` e pertence ao root, então o servidor não consegue substituí-lo: `restart`, ou `docker kill --signal USR2 calcite`, inicia o mesmo programa de novo. Para reiniciar numa build nova sem um contêiner novo, coloque-a no volume e defina `CALCITE_PROPERTY_RESTART_BINARY=/data/calcite`.
 
-A atualização automática está desligada na imagem e nos eggs: a tag da imagem ou as variáveis do egg escolhem a versão. A imagem escreve `auto-update=off` só onde o `calcite.properties` não o define, então um valor que você colocar lá permanece. Na imagem, `auto-update=apply` sozinho falha com "binary folder /opt/calcite isn't writable". Para deixar que ele se atualize, copie o programa para o volume uma vez e aponte os reinícios para ele:
+A atualização automática está desligada na imagem e nos eggs: a tag da imagem ou as variáveis do egg escolhem a versão. A imagem escreve `auto-update=off` só onde o `calcite.properties` não o define, então um valor que você colocar lá permanece. As builds da 26.3 não têm atualização automática. Na imagem, `auto-update=apply` sozinho falha com "binary folder /opt/calcite isn't writable". Para deixar que ele se atualize, copie o programa para o volume uma vez e aponte os reinícios para ele:
 
 ```sh
 docker exec calcite cp /opt/calcite/calcite /opt/calcite/libwasmtime.so /data/

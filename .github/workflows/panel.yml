@@ -338,9 +338,9 @@ jobs:
           [ "$(cat "$server/libwasmtime.so" "$server/THIRD_PARTY.txt")" = "$(printf 'nightly-2000-01-07 libwasmtime.so\nnightly-2000-01-07 THIRD_PARTY.txt')" ]
 
           # Minecraft versions, from the release list. Lines with a version or tag that isn't
-          # one, or that aren't objects, are left out, and 26.2's tag is a release for another
-          # version. Versions compare as text: 26.40 isn't 26.4. A version or tag holding a line
-          # break makes no line of its own.
+          # one, or that aren't objects, are left out. 26.2's tag is a release for another
+          # version, and 26.0's has no nightly.json to say which it's for. Versions compare as
+          # text: 26.40 isn't 26.4. A version or tag holding a line break makes no line of its own.
           cat > "$work/fake/calcitemc.com/api/releases.json" << 'EOF'
           {"lines": [
             {"version": "26.4", "kind": "nightly", "tag": "nightly-2000-01-07"},
@@ -349,6 +349,7 @@ jobs:
             {"version": "26.2", "kind": "maintenance", "tag": "nightly-2000-01-01"},
             {"version": "../x", "kind": "maintenance", "tag": "nightly-2000-01-04"},
             {"version": "26.1", "kind": "maintenance", "tag": "../../x"},
+            {"version": "26.0", "kind": "maintenance", "tag": "nightly-2000-01-04"},
             {"version": 26, "kind": "maintenance", "tag": "nightly-2000-01-04"},
             {"version": "26.4", "kind": "nightly", "tag": "nightly-2000-01-07\n26.40 nightly-2000-01-04"},
             {"version": "1.20\n26.30", "kind": "maintenance", "tag": "nightly-2000-01-04"}
@@ -365,9 +366,10 @@ jobs:
           [ -e "$versions/libwasmtime.so" ]
           for v in 1.20 26.1 '../x' nightly-26.3 26 26.40 26.30; do
             MINECRAFT_VERSION="$v" refused "$versions" latest \
-              "Calcite has no build for Minecraft \"$v\". Use latest or one of: 26.4, 26.3, 26.2."
+              "Calcite has no build for Minecraft \"$v\". Use latest or one of: 26.4, 26.3, 26.2, 26.0."
           done
           MINECRAFT_VERSION=26.2 refused "$versions" latest "nightly-2000-01-01 is a build for Minecraft 26.4, not 26.2."
+          MINECRAFT_VERSION=26.0 refused "$versions" latest "could not read which Minecraft version nightly-2000-01-04 is for"
           # CALCITE_BUILD wins over the version, and says so.
           MINECRAFT_VERSION=26.3 install "$versions" nightly-2000-01-04 | tee "$work/out.log"
           grep -qF 'CALCITE_BUILD is nightly-2000-01-04, so it is installed and the Minecraft version (26.3) is not used.' "$work/out.log"
@@ -448,17 +450,17 @@ jobs:
           # As Wings does: the server's port in server.properties, its files owned by the
           # container's user, the egg's startup in STARTUP, P_SERVER_UUID set, and `stop` on stdin.
           # With "tty", standard input and output are a terminal, as Wings gives them. CI=true
-          # keeps the heartbeat off. With "restart", two bots join a small flat world, then
-          # `restart` on the console twice: each time a new process takes over, `list` shows both
-          # bots, and a bot's chat reaches the new process. The bots never connect again, so
-          # swarm's count at the end (2 joined, none closed or kicked) shows their first
-          # connections lasted through both restarts. `stop` reaches the last process.
+          # keeps the heartbeat off. With "restart", two bots join a small flat world with no
+          # whitelist, then `restart` on the console twice: each time a new process takes over,
+          # `list` shows both bots, and a bot's chat reaches the new process. The bots never
+          # connect again, so swarm's count at the end (2 joined, none closed or kicked) shows
+          # their first connections lasted through both restarts. `stop` reaches the last process.
           run() {
-            local dir="$1" mode="$2" log="$work/run-$2-${1##*/}.log" status=0 n bots chats
+            local dir="$1" mode="$2" log="$work/run-$2-${1##*/}.log" status=0 n bots chats deadline lasted
             printf 'eula=true\n' | sudo tee "$dir/eula.txt" > /dev/null
             printf 'server-ip=0.0.0.0\nserver-port=25565\nquery.port=25565\n' | sudo tee "$dir/server.properties" > /dev/null
             if [ "${3:-}" = restart ]; then
-              printf '%s\n' online-mode=false view-distance=4 simulation-distance=4 difficulty=peaceful 'level-type=minecraft\:flat' |
+              printf '%s\n' online-mode=false white-list=false view-distance=4 simulation-distance=4 difficulty=peaceful 'level-type=minecraft\:flat' |
                 sudo tee -a "$dir/server.properties" > /dev/null
             fi
             sudo chown -R 999:999 "$dir"
@@ -481,32 +483,34 @@ jobs:
               exit 1
             fi
             if [ "${3:-}" = restart ]; then
-              # Two bots for 240 seconds, each saying "hello from bot N" every 10.
-              "$SWARM" 25565 2 2 240 4 > "$work/swarm.json" 2> "$work/swarm.err" &
+              # Two bots for 300 seconds, each saying "hello from bot N" every 10. Every check
+              # below has to pass in the first 240, while both are still connected.
+              "$SWARM" 25565 2 2 300 4 > "$work/swarm.json" 2> "$work/swarm.err" &
               bots=$!
-              if ! timeout 120 grep -m 2 'bot[01] joined the game' <(tail --pid="$pid" -n +1 -F "$log") > /dev/null; then
+              # 26.3's swarm has no "closed" count; a closed connection ends its stage " closed".
+              lasted='.joined == 2 and (.closed // 0) == 0 and ((.kicked // []) | length) == 0 and all((.stages // [])[]; endswith(" closed") | not)'
+              deadline=$((SECONDS + 240))
+              left() { echo $((deadline - SECONDS > 1 ? deadline - SECONDS : 1)); }
+              if ! timeout "$(left)" grep -m 2 'bot[01] joined the game' <(tail --pid="$pid" -n +1 -F "$log") > /dev/null; then
                 cat "$log" "$work/swarm.err"
                 echo "::error::The bots did not join ($mode, ${{ matrix.arch }})"
                 exit 1
               fi
               for n in 1 2; do
                 printf 'restart\n' >&3
-                if ! timeout 180 grep -m "$n" 'is running, so this one.*lets go' <(tail --pid="$pid" -n +1 -F "$log") > /dev/null; then
+                if ! timeout "$(left)" grep -m "$n" 'is running, so this one.*lets go' <(tail --pid="$pid" -n +1 -F "$log") > /dev/null; then
                   cat "$log"
                   echo "::error::Hot restart $n did not hand over ($mode, ${{ matrix.arch }})"
                   exit 1
                 fi
                 chats=$(grep -c 'hello from bot 0' "$log" || true)
                 printf 'list\n' >&3
-                if ! timeout 60 grep -m "$n" 'There are 2 of a max' <(tail --pid="$pid" -n +1 -F "$log") > /dev/null; then
+                if ! timeout "$(left)" grep -m "$n" 'There are 2 of a max' <(tail --pid="$pid" -n +1 -F "$log") > /dev/null; then
                   cat "$log"
                   echo "::error::The new process did not list both bots after hot restart $n"
                   exit 1
                 fi
-                for _ in $(seq 1 30); do
-                  if [ "$(grep -c 'hello from bot 0' "$log")" -gt "$chats" ]; then break; fi
-                  sleep 1
-                done
+                while [ "$(grep -c 'hello from bot 0' "$log")" -le "$chats" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; done
                 if [ "$(grep -c 'hello from bot 0' "$log")" -le "$chats" ]; then
                   cat "$log"
                   echo "::error::No chat from bot 0 reached the new process after hot restart $n"
@@ -519,7 +523,7 @@ jobs:
                 exit 1
               fi
               cat "$work/swarm.json"
-              if ! jq -e '.joined == 2 and .closed == 0 and ((.kicked // []) | length) == 0' "$work/swarm.json" > /dev/null; then
+              if ! jq -e "$lasted" "$work/swarm.json" > /dev/null; then
                 cat "$log" "$work/swarm.err"
                 echo "::error::A bot's connection did not last through both hot restarts"
                 exit 1

@@ -191,9 +191,12 @@ else
         TAG=$(version_tag "$VERSION")
     fi
     [ -n "$TAG" ] || fail "Calcite has no build for Minecraft \"$VERSION\". Use latest or one of: $known."
-    # The release says which version it's for. One that says another is refused.
+    # The release says which version it's for. One that says another, or doesn't say, is refused.
     built_for=$(release_version "$TAG")
-    if [ -n "$built_for" ] && [ "$built_for" != "$VERSION" ]; then
+    if [ -z "$built_for" ]; then
+        fail "could not read which Minecraft version $TAG is for from its nightly.json."
+    fi
+    if [ "$built_for" != "$VERSION" ]; then
         fail "$TAG is a build for Minecraft $built_for, not $VERSION."
     fi
     echo "Minecraft $VERSION: the newest build is $TAG"

@@ -177,7 +177,7 @@ auto-update=off
 
 ### 面板上的自动更新 {#auto-update-on-a-panel}
 
-面板上的自动更新默认关闭，因为 egg 通过重新安装来更新。要开启它，在 `calcite.properties` 中设置 `auto-update=apply` 并重启服务器。之后 Calcite 会下载其 Minecraft 版本最新的构建，校验 SHA-256，把旧程序保存为 `calcite.prev`，并热重启到新程序。`auto-update=check` 只会在控制台提示有新构建。
+面板上的自动更新默认关闭，因为 egg 通过重新安装来更新。要开启它，在 `calcite.properties` 中设置 `auto-update=apply` 并重启服务器。之后 Calcite 会下载其 Minecraft 版本最新的构建，校验 SHA-256，把旧程序保存为 `calcite.prev`，并热重启到新程序。`auto-update=check` 只会在控制台提示有新构建。26.3 的构建没有自动更新。
 
 - 在控制台输入 `update check` 可查看正在运行的构建。`.calcite-build` 保留安装时写入的标签，因此更新后它记录的是较旧的构建。
 - 更新只替换 `calcite`。重新安装还会替换 `libwasmtime.so` 和声明文件。
@@ -189,7 +189,7 @@ auto-update=off
 
 镜像和 egg 中[热重启](../hosting.md#hot-restarts)是开启的。在镜像中，Calcite 位于 `/opt/calcite`，归 root 所有，服务端无法替换它：`restart` 或 `docker kill --signal USR2 calcite` 会再次启动同一个程序。若想不换容器就重启到新构建，把它放到卷上并设置 `CALCITE_PROPERTY_RESTART_BINARY=/data/calcite`。
 
-镜像和 egg 中自动更新是关闭的：版本由镜像标签或 egg 的变量决定。只有当 `calcite.properties` 中没有设置时，镜像才会写入 `auto-update=off`，因此你在那里设置的值会保留。在镜像中，只设置 `auto-update=apply` 会失败，并报 "binary folder /opt/calcite isn't writable"。要让它自行更新，先把程序复制到卷上一次，再让重启指向它：
+镜像和 egg 中自动更新是关闭的：版本由镜像标签或 egg 的变量决定。只有当 `calcite.properties` 中没有设置时，镜像才会写入 `auto-update=off`，因此你在那里设置的值会保留。26.3 的构建没有自动更新。在镜像中，只设置 `auto-update=apply` 会失败，并报 "binary folder /opt/calcite isn't writable"。要让它自行更新，先把程序复制到卷上一次，再让重启指向它：
 
 ```sh
 docker exec calcite cp /opt/calcite/calcite /opt/calcite/libwasmtime.so /data/

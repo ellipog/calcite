@@ -275,7 +275,8 @@ jobs:
           docker run -d --name calcite-test -p 127.0.0.1:25565:25565 -v calcite-test-data:/data \
             -e EULA=true -e MOTD='Calcite \ CI' -e MAX_PLAYERS=7 \
             -e SERVER_PROPERTY_QUERY__PORT=25566 -e CALCITE_PROPERTY_CHUNK_WORKERS=2 \
-            -e ONLINE_MODE=false -e VIEW_DISTANCE=4 -e SIMULATION_DISTANCE=4 -e DIFFICULTY=peaceful \
+            -e ONLINE_MODE=false -e SERVER_PROPERTY_WHITE_LIST=false -e VIEW_DISTANCE=4 \
+            -e SIMULATION_DISTANCE=4 -e DIFFICULTY=peaceful \
             -e SERVER_PROPERTY_LEVEL_TYPE=minecraft:flat \
             "$TEST_IMAGE" > /dev/null
           wait_ready 1
@@ -294,14 +295,13 @@ jobs:
           # container and its PID 1 stay, and a bot's chat reaches it. The bots never connect
           # again, so swarm's count at the end (2 joined, none closed or kicked) shows their
           # first connections lasted through both restarts. Each says "hello from bot N" every
-          # 10 seconds, for 240 seconds.
-          "$SWARM" 25565 2 2 240 4 > swarm.json 2> swarm.err &
+          # 10 seconds, for 300 seconds; every check has to pass in the first 240.
+          "$SWARM" 25565 2 2 300 4 > swarm.json 2> swarm.err &
           bots=$!
-          for _ in $(seq 1 120); do
-            if [ "$(docker logs calcite-test 2>&1 | grep -c 'bot[01] joined')" -ge 2 ]; then break; fi
-            sleep 1
-          done
-          if [ "$(docker logs calcite-test 2>&1 | grep -c 'bot[01] joined')" -lt 2 ]; then
+          deadline=$((SECONDS + 240))
+          count() { docker logs calcite-test 2>&1 | grep -c "$1" || true; }
+          while [ "$(count 'bot[01] joined')" -lt 2 ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; done
+          if [ "$(count 'bot[01] joined')" -lt 2 ]; then
             docker logs calcite-test
             cat swarm.err
             echo "::error::The bots didn't join"
@@ -309,23 +309,17 @@ jobs:
           fi
           for want in 1 2; do
             docker kill --signal USR2 calcite-test > /dev/null
-            for _ in $(seq 1 120); do
-              if [ "$(docker logs calcite-test 2>&1 | grep -c 'is running, so this one.*lets go')" -ge "$want" ]; then break; fi
-              sleep 1
-            done
-            if [ "$(docker logs calcite-test 2>&1 | grep -c 'is running, so this one.*lets go')" -lt "$want" ]; then
+            while [ "$(count 'is running, so this one.*lets go')" -lt "$want" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; done
+            if [ "$(count 'is running, so this one.*lets go')" -lt "$want" ]; then
               docker logs calcite-test
               echo "::error::Hot restart $want didn't hand over"
               exit 1
             fi
             [ "$(docker inspect -f '{{.State.Running}}' calcite-test)" = true ]
             docker exec calcite-test calcite-healthcheck
-            chats=$(docker logs calcite-test 2>&1 | grep -c 'hello from bot 0' || true)
-            for _ in $(seq 1 30); do
-              if [ "$(docker logs calcite-test 2>&1 | grep -c 'hello from bot 0')" -gt "$chats" ]; then break; fi
-              sleep 1
-            done
-            if [ "$(docker logs calcite-test 2>&1 | grep -c 'hello from bot 0')" -le "$chats" ]; then
+            chats=$(count 'hello from bot 0')
+            while [ "$(count 'hello from bot 0')" -le "$chats" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; done
+            if [ "$(count 'hello from bot 0')" -le "$chats" ]; then
               docker logs calcite-test
               echo "::error::No chat from bot 0 reached the new process after hot restart $want"
               exit 1
@@ -337,7 +331,8 @@ jobs:
             exit 1
           fi
           cat swarm.json
-          if ! jq -e '.joined == 2 and .closed == 0 and ((.kicked // []) | length) == 0' swarm.json > /dev/null; then
+          # 26.3's swarm has no "closed" count; a closed connection ends its stage " closed".
+          if ! jq -e '.joined == 2 and (.closed // 0) == 0 and ((.kicked // []) | length) == 0 and all((.stages // [])[]; endswith(" closed") | not)' swarm.json > /dev/null; then
             docker logs calcite-test
             cat swarm.err
             echo "::error::A bot's connection didn't last through both hot restarts"

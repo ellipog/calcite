@@ -177,7 +177,7 @@ Servers installed with an earlier version of the egg have `heartbeat=false`, `pr
 
 ### Auto-update on a panel
 
-Auto-update starts off on a panel, since a reinstall is how the egg updates. To turn it on, set `auto-update=apply` in `calcite.properties` and restart the server. Calcite then downloads the newest build for its Minecraft version, checks its SHA-256, keeps the old program as `calcite.prev` and hot-restarts into the new one. `auto-update=check` only says in the console that a new build is out.
+Auto-update starts off on a panel, since a reinstall is how the egg updates. To turn it on, set `auto-update=apply` in `calcite.properties` and restart the server. Calcite then downloads the newest build for its Minecraft version, checks its SHA-256, keeps the old program as `calcite.prev` and hot-restarts into the new one. `auto-update=check` only says in the console that a new build is out. The 26.3 builds have no auto-update.
 
 - `update check` in the console shows the build that's running. `.calcite-build` keeps the tag the install wrote, so after an update it names an older build.
 - An update replaces only `calcite`. A reinstall also replaces `libwasmtime.so` and the notices.
@@ -189,7 +189,7 @@ Auto-update starts off on a panel, since a reinstall is how the egg updates. To 
 
 [Hot restarts](../hosting.md#hot-restarts) are on in the image and the eggs. In the image, Calcite in `/opt/calcite` is owned by root, so the server can't replace it: `restart`, or `docker kill --signal USR2 calcite`, starts the same program again. To restart into a new build without a new container, put it on the volume and set `CALCITE_PROPERTY_RESTART_BINARY=/data/calcite`.
 
-Auto-update is off in the image and the eggs: the image tag or the egg's variables pick the version. The image writes `auto-update=off` only where `calcite.properties` doesn't set it, so a value you set there stays. In the image, `auto-update=apply` alone fails with "binary folder /opt/calcite isn't writable". To let it update itself, copy the program to the volume once and point restarts at it:
+Auto-update is off in the image and the eggs: the image tag or the egg's variables pick the version. The image writes `auto-update=off` only where `calcite.properties` doesn't set it, so a value you set there stays. The 26.3 builds have no auto-update. In the image, `auto-update=apply` alone fails with "binary folder /opt/calcite isn't writable". To let it update itself, copy the program to the volume once and point restarts at it:
 
 ```sh
 docker exec calcite cp /opt/calcite/calcite /opt/calcite/libwasmtime.so /data/
