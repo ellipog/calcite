@@ -1,0 +1,431 @@
+module directory.ci_token
+
+// Checks the GitHub Actions OIDC token a CI upload to the plugin directory comes with
+// (CAL-1574, CAL-1962), and gives the provenance facts the service matches the upload on. Nothing
+// here reaches the network: the service fetches GitHub's signing keys, builds `CiKeys` from
+// them, and passes them in with the clock.
+//
+// A token is an RS256 JWT. Its signature is checked with the key its header names before any
+// claim is read, and every fact returned comes from the signed claims. Identity is numeric:
+// the repository's and its owner's IDs, never a login or a repository name, which can be renamed
+// and taken over.
+//
+// The exponent of a key isn't checked yet: `RsaPublicKey` doesn't give it until CLX-686, so a
+// key is held to a modulus of 2048 to 4096 bits only. `exponent_ok` is where the check goes.
+
+import plugin.directory_canonical.{parse_strict}
+import std.bytes.{base64_url, from_base64_url}
+import std.crypto.{RsaPublicKey}
+import std.hash.{Algorithm}
+import std.json.{Json}
+
+/// The issuer of every token GitHub Actions makes. Enterprise issuers aren't taken.
+pub const ISSUER: str = "https://token.actions.githubusercontent.com"
+/// How far, in seconds, the service's clock and GitHub's may differ.
+pub const SKEW: i64 = 60
+/// How long, in seconds, after it's issued a token is still taken.
+pub const AGE_MAX: i64 = 600
+/// The longest a token may be good for, in seconds, from `iat` to `exp`.
+pub const LIFETIME_MAX: i64 = 3600
+/// The longest token taken, in bytes: room for the longest header, payload and signature.
+pub const TOKEN_BYTES_MAX: usize = 13312
+/// The longest header and payload taken, in bytes, decoded.
+pub const HEADER_BYTES_MAX: usize = 1024
+pub const PAYLOAD_BYTES_MAX: usize = 8192
+// The longest key ID, token ID and trigger name, and ref, in bytes.
+const ID_BYTES_MAX: usize = 128
+const NAME_BYTES_MAX: usize = 64
+const REF_BYTES_MAX: usize = 512
+
+/// Why a token isn't taken.
+pub enum CiTokenProblem {
+    /// The token isn't a JWT as GitHub makes them: what's wrong.
+    Malformed(String)
+    /// The key set has no key of this ID. GitHub may have added one: fetch the set again.
+    UnknownKey(String)
+    /// The signature doesn't hold, or the header asks for what isn't taken: what's wrong.
+    Untrusted(String)
+    /// A signed claim isn't what the directory takes: what's wrong.
+    Refused(String)
+    /// The token expired at this Unix time.
+    Expired(i64)
+    /// The token isn't good until this Unix time, past the skew.
+    Early(i64)
+    /// The token was issued at this Unix time, longer ago than `AGE_MAX`.
+    TooOld(i64)
+}
+
+impl CiTokenProblem {
+    /// In English, for logs and tests.
+    pub fn describe(self) -> String {
+        return match self {
+            CiTokenProblem.Malformed(m) => m.copy(),
+            CiTokenProblem.UnknownKey(kid) => "the token is signed by key `{kid}`, which the key set doesn't hold",
+            CiTokenProblem.Untrusted(m) => m.copy(),
+            CiTokenProblem.Refused(m) => m.copy(),
+            CiTokenProblem.Expired(at) => "the token expired at {at}",
+            CiTokenProblem.Early(at) => "the token isn't good until {at}",
+            CiTokenProblem.TooOld(at) => "the token was issued at {at}, over {AGE_MAX} seconds ago",
+        }
+    }
+}
+
+/// One of GitHub's signing keys, under the ID its JWK Set gives it.
+pub struct CiKey {
+    pub kid: String
+    pub key: RsaPublicKey
+}
+
+/// The keys a token may be signed with.
+pub struct CiKeys {
+    keys: List<CiKey>
+}
+
+impl CiKeys {
+    /// `keys` as a key set, or why not: none at all, an ID that isn't 1 to 128 printable ASCII
+    /// characters or is given twice, or a key outside 2048 to 4096 bits.
+    pub fn of(keys: own List<CiKey>) -> CiKeys ! String {
+        if keys.is_empty() {
+            fail "the key set holds no key"
+        }
+        var seen = Set<String>()
+        for k in keys {
+            if not printable(k.kid.copy(), ID_BYTES_MAX) {
+                fail "a key's ID isn't 1 to {ID_BYTES_MAX} printable ASCII characters"
+            }
+            if seen.contains(k.kid.copy()) {
+                fail "the key set holds `{k.kid}` twice"
+            }
+            seen.insert(k.kid.copy())
+            if k.key.size() < 256 or k.key.size() > 512 {
+                fail "key `{k.kid}` isn't of 2048 to 4096 bits"
+            }
+            if not exponent_ok(k.key) {
+                fail "key `{k.kid}` doesn't have 65537 as its exponent"
+            }
+        }
+        return CiKeys { keys: keys }
+    }
+
+    // Whether the key `kid` names signed `message` with `signature`, or `none` without one.
+    fn verify(self, kid: String, message: List<u8>, signature: List<u8>) -> bool? {
+        for k in self.keys {
+            if k.kid == kid {
+                return some(k.key.verify(Algorithm.Sha256, message.copy(), signature.copy()))
+            }
+        }
+        return none
+    }
+}
+
+// Whether `key`'s exponent is 65537, which every key GitHub signs tokens with has. Until
+// `RsaPublicKey` gives its exponent (CLX-686) every key passes: make this
+// `key.exponent() == [1, 0, 1]` then, and turn on the test that waits for it.
+fn exponent_ok(_key: RsaPublicKey) -> bool {
+    return true
+}
+
+/// What a verified token says, from its signed claims only.
+pub struct CiToken {
+    /// The repository the workflow ran in, and its owner, by GitHub's numeric IDs.
+    pub repository_id: i64
+    pub repository_owner_id: i64
+    /// The commit the workflow ran on, 40 lowercase hex digits.
+    pub sha: String
+    /// The ref that started the run, such as `refs/tags/v1.2.0`, and its type, `branch` or `tag`.
+    pub git_ref: String
+    pub ref_type: String
+    /// Whether that ref is protected.
+    pub ref_protected: bool
+    /// What started the run, such as `push` or `release`.
+    pub event_name: String
+    /// The workflow file the run started from, `OWNER/REPO/PATH@REF`.
+    pub workflow_ref: String
+    /// The workflow file this job ran, which is a reusable workflow's when the job called one,
+    /// and the commit it was read from.
+    pub job_workflow_ref: String
+    pub job_workflow_sha: String
+    /// The run, and its attempt from 1.
+    pub run_id: i64
+    pub run_attempt: i64
+    /// `github-hosted` or `self-hosted`, if the token says.
+    pub runner_environment: String?
+    /// The token's own ID, `jti`, as given. The service refuses an ID it has seen.
+    pub token_id: String
+    pub issued_at: i64
+    pub expires_at: i64
+    /// From this Unix time on, the token is refused anyway, so the service can forget its ID.
+    pub replay_until: i64
+}
+
+/// The directory's own reusable workflow, which earns a release the `Verified CI Build` badge:
+/// its path, `OWNER/REPO/.github/workflows/FILE.yml`, the refs it's called at, such as
+/// `refs/tags/v1`, and the commits of it that were reviewed.
+pub struct OfficialWorkflow {
+    pub path: String
+    pub refs: List<String>
+    pub shas: List<String>
+}
+
+/// Whether the job ran the official workflow, at an allowed ref and a reviewed commit, on a
+/// runner GitHub hosts. GitHub gives no numeric ID for the called workflow's repository, so the
+/// commit is what holds when a tag moves or a name changes hands. A token without it can still
+/// upload, without the badge.
+pub fn official(t: CiToken, w: OfficialWorkflow) -> bool {
+    var at_ref = false
+    for r in w.refs {
+        at_ref = at_ref or t.job_workflow_ref == "{w.path}@{r}"
+    }
+    var reviewed = false
+    for s in w.shas {
+        reviewed = reviewed or t.job_workflow_sha == s
+    }
+    return at_ref and reviewed and t.runner_environment == some(String("github-hosted"))
+}
+
+/// The facts in `token` once its signature holds under `keys` and its claims are GitHub
+/// Actions', for `audience`, at Unix time `now`, or why not.
+///
+/// The caller owes the rest. It trusts a fetched key set for at most 6 hours, refetches before
+/// checking another token after that, and refuses every CI upload while a refetch fails, never
+/// falling back to an older or empty set. On `UnknownKey` it refetches at most once every 5
+/// minutes for the whole service, refuses the token without a fetch inside that window, and
+/// retries it once after a fetch. It stores `token_id` until `replay_until`, in the same
+/// transaction as the upload, and refuses an ID it holds. It takes the upload only from a tag
+/// push or a release, never from a pull request, and matches it on `repository_owner_id` or
+/// `repository_id`, never on a name.
+pub fn verify_ci_token(token: String, keys: CiKeys, audience: String, now: i64) -> CiToken ! CiTokenProblem {
+    if token.len() > TOKEN_BYTES_MAX {
+        fail malformed("the token is over {TOKEN_BYTES_MAX} bytes")
+    }
+    let parts = token.split(".")
+    if parts.len() != 3 {
+        fail malformed(String("the token isn't three parts"))
+    }
+    let header_bytes = try decoded(parts[0].copy(), "header", HEADER_BYTES_MAX)
+    let payload_bytes = try decoded(parts[1].copy(), "payload", PAYLOAD_BYTES_MAX)
+    let signature = try decoded(parts[2].copy(), "signature", 512)
+
+    let header = try flat_object(header_bytes, "header")
+    for name in ["crit", "jku", "jwk", "x5u", "x5c", "zip", "enc", "b64"] {
+        if header.get(String(name)) != none {
+            fail CiTokenProblem.Untrusted("the token's header names `{name}`, which isn't taken")
+        }
+    }
+    if text(header, "alg") != some(String("RS256")) {
+        fail CiTokenProblem.Untrusted(String("the token isn't signed with RS256"))
+    }
+    if header.get(String("typ")) != none and text(header, "typ") != some(String("JWT")) {
+        fail malformed(String("the token's header has a `typ` other than JWT"))
+    }
+    let kid = printable_member(header, "kid", ID_BYTES_MAX) else fail malformed("the token's header has no key ID of 1 to {ID_BYTES_MAX} printable ASCII characters")
+    let signed = "{parts[0]}.{parts[1]}".to_bytes()
+    let holds = keys.verify(kid.copy(), signed, signature) else fail CiTokenProblem.UnknownKey(kid)
+    if not holds {
+        fail CiTokenProblem.Untrusted(String("the token's signature doesn't match its contents"))
+    }
+
+    let claims = try flat_object(payload_bytes, "payload")
+    if text(claims, "iss") != some(String(ISSUER)) {
+        fail CiTokenProblem.Refused(String("the token isn't from GitHub Actions"))
+    }
+    if text(claims, "aud") != some(audience.copy()) {
+        fail CiTokenProblem.Refused(String("the token isn't for this directory"))
+    }
+    let issued = try time(claims, "iat")
+    let not_before = try time(claims, "nbf")
+    let expires = try time(claims, "exp")
+    if expires <= issued {
+        fail CiTokenProblem.Refused(String("the token expires before it's issued"))
+    }
+    if expires - issued > LIFETIME_MAX {
+        fail CiTokenProblem.Refused("the token is good for over {LIFETIME_MAX} seconds")
+    }
+    if issued > now + SKEW {
+        fail CiTokenProblem.Early(issued)
+    }
+    if not_before > now + SKEW {
+        fail CiTokenProblem.Early(not_before)
+    }
+    if now >= expires + SKEW {
+        fail CiTokenProblem.Expired(expires)
+    }
+    if now >= issued + AGE_MAX + SKEW {
+        fail CiTokenProblem.TooOld(issued)
+    }
+
+    let protected = match text(claims, "ref_protected") {
+        some(s) => {
+            if s == "true" {
+                true
+            } else if s == "false" {
+                false
+            } else {
+                fail malformed(String("the token's `ref_protected` isn't \"true\" or \"false\""))
+            }
+        },
+        none => fail malformed(String("the token's `ref_protected` isn't \"true\" or \"false\"")),
+    }
+    var runner: String? = none
+    if claims.get(String("runner_environment")) != none {
+        runner = some(try printable_claim(claims, "runner_environment", NAME_BYTES_MAX))
+    }
+    return CiToken {
+        repository_id: try id(claims, "repository_id"),
+        repository_owner_id: try id(claims, "repository_owner_id"),
+        sha: try commit(claims, "sha"),
+        git_ref: try ref_claim(claims, "ref"),
+        ref_type: try printable_claim(claims, "ref_type", NAME_BYTES_MAX),
+        ref_protected: protected,
+        event_name: try printable_claim(claims, "event_name", NAME_BYTES_MAX),
+        workflow_ref: try ref_claim(claims, "workflow_ref"),
+        job_workflow_ref: try ref_claim(claims, "job_workflow_ref"),
+        job_workflow_sha: try commit(claims, "job_workflow_sha"),
+        run_id: try id(claims, "run_id"),
+        run_attempt: try id(claims, "run_attempt"),
+        runner_environment: runner,
+        token_id: try printable_claim(claims, "jti", ID_BYTES_MAX),
+        issued_at: issued,
+        expires_at: expires,
+        replay_until: expires.min(issued + AGE_MAX) + SKEW,
+    }
+}
+
+fn malformed(m: own String) -> CiTokenProblem {
+    return CiTokenProblem.Malformed(m)
+}
+
+// The bytes base64url `part` holds, in its one form: no padding, and no bits past the last byte.
+fn decoded(part: String, place: str, max: usize) -> List<u8> ! CiTokenProblem {
+    if part.is_empty() {
+        fail malformed("the token's {place} is empty")
+    }
+    for i in 0..part.len() {
+        let b = part.byte_at(i)
+        let letter = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        if not letter and not (b >= 48 and b <= 57) and b != 45 and b != 95 {
+            fail malformed("the token's {place} isn't base64url")
+        }
+    }
+    let bytes = from_base64_url(part.copy()) else fail malformed("the token's {place} isn't base64url")
+    if base64_url(bytes.copy()) != part {
+        fail malformed("the token's {place} isn't in its one base64url form")
+    }
+    if bytes.len() > max {
+        fail malformed("the token's {place} is over {max} bytes")
+    }
+    return bytes
+}
+
+// The object `bytes` hold, whose members are each a string, an integer or a bool.
+fn flat_object(bytes: own List<u8>, place: str) -> Json ! CiTokenProblem {
+    let utf8 = String.from_utf8(bytes) else fail malformed("the token's {place} isn't UTF-8")
+    let doc = match parse_strict(utf8) {
+        ok(d) => d,
+        err(e) => fail malformed("the token's {place} isn't JSON once: {e}"),
+    }
+    let Json.Object(fields) = doc.copy() else fail malformed("the token's {place} isn't an object")
+    for (_, value) in fields {
+        let scalar = match value {
+            Json.Str(_) => true,
+            Json.Int(_) => true,
+            Json.Bool(_) => true,
+            _ => false,
+        }
+        if not scalar {
+            fail malformed("the token's {place} has a member that isn't a string, an integer or a bool")
+        }
+    }
+    return doc
+}
+
+// The string member `name` of `doc`, if it is one.
+fn text(doc: Json, name: str) -> String? {
+    let value = doc.get(String(name)) else return none
+    let Json.Str(s) = value else return none
+    return some(s.copy())
+}
+
+fn printable_member(doc: Json, name: str, max: usize) -> String? {
+    let s = text(doc, name) else return none
+    if not printable(s.copy(), max) {
+        return none
+    }
+    return some(s)
+}
+
+fn printable_claim(claims: Json, name: str, max: usize) -> String ! CiTokenProblem {
+    let s = printable_member(claims, name, max) else fail malformed("the token's `{name}` isn't 1 to {max} printable ASCII characters")
+    return s
+}
+
+// Whether `s` is 1 to `max` bytes, each printable ASCII.
+fn printable(s: String, max: usize) -> bool {
+    if s.is_empty() or s.len() > max {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte_at(i)
+        if b < 33 or b > 126 {
+            return false
+        }
+    }
+    return true
+}
+
+// A ref claim: 1 to `REF_BYTES_MAX` bytes, none of them a control character.
+fn ref_claim(claims: Json, name: str) -> String ! CiTokenProblem {
+    let s = text(claims, name) else fail malformed("the token has no `{name}`")
+    if s.is_empty() or s.len() > REF_BYTES_MAX {
+        fail malformed("the token's `{name}` isn't 1 to {REF_BYTES_MAX} bytes")
+    }
+    for i in 0..s.len() {
+        let b = s.byte_at(i)
+        if b < 32 or b == 127 {
+            fail malformed("the token's `{name}` has a control character")
+        }
+    }
+    return s
+}
+
+// A commit claim: 40 lowercase hex digits.
+fn commit(claims: Json, name: str) -> String ! CiTokenProblem {
+    let s = text(claims, name) else fail malformed("the token has no `{name}`")
+    if s.len() != 40 {
+        fail malformed("the token's `{name}` isn't 40 lowercase hex digits")
+    }
+    for i in 0..s.len() {
+        let b = s.byte_at(i)
+        if not (b >= 48 and b <= 57) and not (b >= 97 and b <= 102) {
+            fail malformed("the token's `{name}` isn't 40 lowercase hex digits")
+        }
+    }
+    return s
+}
+
+// A numeric ID, which GitHub writes as a string of decimal digits: no sign, no leading zero,
+// from 1 to 2^63 - 1.
+fn id(claims: Json, name: str) -> i64 ! CiTokenProblem {
+    let s = text(claims, name) else fail malformed("the token has no `{name}` as a string of digits")
+    if s.is_empty() or s.len() > 19 or s.starts_with("0") {
+        fail malformed("the token's `{name}` isn't a number from 1 written in digits")
+    }
+    for i in 0..s.len() {
+        let b = s.byte_at(i)
+        if b < 48 or b > 57 {
+            fail malformed("the token's `{name}` isn't a number from 1 written in digits")
+        }
+    }
+    let n = i64.parse(s) else fail malformed("the token's `{name}` isn't a number from 1 written in digits")
+    return n
+}
+
+// A time claim: an integer number of Unix seconds from 1 to 2^53 - 1.
+fn time(claims: Json, name: str) -> i64 ! CiTokenProblem {
+    let value = claims.get(String(name)) else fail malformed("the token has no `{name}`")
+    let Json.Int(n) = value else fail malformed("the token's `{name}` isn't a whole number of seconds")
+    if n < 1 or n > 9007199254740991 {
+        fail malformed("the token's `{name}` isn't a whole number of seconds")
+    }
+    return n
+}

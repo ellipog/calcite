@@ -1,0 +1,450 @@
+module test.directory_ci_token
+
+// GitHub Actions OIDC tokens for the plugin directory's CI uploads (CAL-1962): only RS256 under
+// a key the caller passed, picked by its ID, with the signature checked before any claim; the
+// issuer, the directory's audience and the clock within a fixed skew; bounded input in one
+// spelling; and facts read from signed claims only, numeric IDs as identity. Tokens are signed
+// here with keys made here, for repositories and owners that don't exist. Every refusal is
+// checked by its reason.
+
+import directory.ci_token.{AGE_MAX, CiKey, CiKeys, CiToken, HEADER_BYTES_MAX, ISSUER, LIFETIME_MAX, OfficialWorkflow, PAYLOAD_BYTES_MAX, SKEW, TOKEN_BYTES_MAX, official, verify_ci_token}
+import std.bytes.{base64_url, from_base64_url}
+import std.crypto.{RsaKey, RsaPublicKey}
+import std.hash.{Algorithm}
+import std.json.{Json}
+
+const NOW: i64 = 1797206400
+const AUDIENCE: str = "calcite-directory-test"
+const KID: str = "test-key-1"
+const SHA: str = "0123456789abcdef0123456789abcdef01234567"
+const WORKFLOW_SHA: str = "89abcdef0123456789abcdef0123456789abcdef"
+const WORKFLOW: str = "example-directory/directory-ci/.github/workflows/publish.yml"
+const JOB_REF: str = "example-directory/directory-ci/.github/workflows/publish.yml@refs/tags/v1"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// Fails unless `got`, a refusal's reason, says `want`.
+fn says(got: String, want: String, what: String) {
+    check(not got.is_empty() and got.contains(want.copy()), "{what}: got `{got}`, wanted `{want}`")
+}
+
+// The keys every test signs with: the trusted one, another one, and a short one.
+struct Keys {
+    trusted: RsaKey
+    other: RsaKey
+}
+
+fn keyset(k: RsaKey) -> CiKeys {
+    return match CiKeys.of([CiKey { kid: String(KID), key: k.public_key() }]) {
+        ok(s) => s,
+        err(e) => panic("test key set: {e}"),
+    }
+}
+
+// The claims GitHub writes for a tag push, for a repository and owner that don't exist.
+fn claims() -> LinkedMap<String, Json> {
+    var m = LinkedMap<String, Json>()
+    for (name, value) in [
+        ("jti", "5f0c6a1e-0000-4000-8000-000000000001"),
+        ("sub", "repo:example-owner/example-plugin:ref:refs/tags/v1.0.0"),
+        ("aud", AUDIENCE),
+        ("ref", "refs/tags/v1.0.0"),
+        ("sha", SHA),
+        ("repository", "example-owner/example-plugin"),
+        ("repository_owner", "example-owner"),
+        ("repository_owner_id", "1717"),
+        ("run_id", "9001"),
+        ("run_number", "12"),
+        ("run_attempt", "2"),
+        ("repository_visibility", "public"),
+        ("repository_id", "4242"),
+        ("actor_id", "3131"),
+        ("actor", "example-user"),
+        ("workflow", "Release"),
+        ("head_ref", ""),
+        ("base_ref", ""),
+        ("event_name", "push"),
+        ("ref_protected", "true"),
+        ("ref_type", "tag"),
+        ("workflow_ref", "example-owner/example-plugin/.github/workflows/release.yml@refs/tags/v1.0.0"),
+        ("workflow_sha", SHA),
+        ("job_workflow_ref", JOB_REF),
+        ("job_workflow_sha", WORKFLOW_SHA),
+        ("runner_environment", "github-hosted"),
+        ("iss", ISSUER),
+    ] {
+        m.insert(String(name), Json.Str(String(value)))
+    }
+    m.insert(String("nbf"), Json.Int(NOW - 10))
+    m.insert(String("exp"), Json.Int(NOW + 290))
+    m.insert(String("iat"), Json.Int(NOW - 10))
+    return m
+}
+
+fn header() -> LinkedMap<String, Json> {
+    var m = LinkedMap<String, Json>()
+    m.insert(String("typ"), Json.Str(String("JWT")))
+    m.insert(String("alg"), Json.Str(String("RS256")))
+    m.insert(String("x5t"), Json.Str(String("dGVzdA")))
+    m.insert(String("kid"), Json.Str(String(KID)))
+    return m
+}
+
+fn with(m: LinkedMap<String, Json>, name: str, value: own Json) -> LinkedMap<String, Json> {
+    var out = m.copy()
+    out.insert(String(name), value)
+    return out
+}
+
+fn without(m: LinkedMap<String, Json>, name: str) -> LinkedMap<String, Json> {
+    var out = LinkedMap<String, Json>()
+    for (n, v) in m {
+        if n != name {
+            out.insert(n.copy(), v.copy())
+        }
+    }
+    return out
+}
+
+fn part(text: String) -> String {
+    return base64_url(text.to_bytes())
+}
+
+// A token of these header and payload texts, signed by `k`.
+fn token_of(head: String, body: String, k: RsaKey) -> String {
+    let signed = "{part(head)}.{part(body)}"
+    let signature = k.sign(Algorithm.Sha256, signed.to_bytes())
+    return "{signed}.{base64_url(signature)}"
+}
+
+fn token(h: own LinkedMap<String, Json>, c: own LinkedMap<String, Json>, k: RsaKey) -> String {
+    return token_of("{Json.Object(h)}", "{Json.Object(c)}", k)
+}
+
+// Why `t` isn't taken, or "taken".
+fn refusal(t: String, keys: CiKeys, now: i64) -> String {
+    return match verify_ci_token(t, keys, String(AUDIENCE), now) {
+        ok(_) => String("taken"),
+        err(e) => e.describe(),
+    }
+}
+
+fn verified(t: String, keys: CiKeys, now: i64) -> CiToken {
+    return match verify_ci_token(t, keys, String(AUDIENCE), now) {
+        ok(v) => v,
+        err(e) => panic("a good token refused: {e.describe()}"),
+    }
+}
+
+// The facts come from the signed claims, numeric IDs as numbers, and nothing else is read.
+fn facts(k: Keys) {
+    let v = verified(token(header(), claims(), k.trusted), keyset(k.trusted), NOW)
+    check(v.repository_id == 4242 and v.repository_owner_id == 1717, "the IDs")
+    check(v.sha == SHA and v.git_ref == "refs/tags/v1.0.0", "the commit and ref")
+    check(v.event_name == "push" and v.ref_type == "tag" and v.ref_protected, "the trigger as signed")
+    check(v.workflow_ref == "example-owner/example-plugin/.github/workflows/release.yml@refs/tags/v1.0.0", "the workflow")
+    check(v.job_workflow_ref == "{WORKFLOW}@refs/tags/v1" and v.job_workflow_sha == WORKFLOW_SHA, "the job's workflow")
+    check(v.run_id == 9001 and v.run_attempt == 2, "the run")
+    check(v.runner_environment == some(String("github-hosted")), "the runner")
+    check(v.token_id == "5f0c6a1e-0000-4000-8000-000000000001", "the token ID")
+    check(v.issued_at == NOW - 10 and v.expires_at == NOW + 290, "the times")
+    // Kept until it expires, past the skew: before it's too old.
+    check(v.replay_until == NOW + 290 + SKEW, "replay until expiry: {v.replay_until}")
+    let long = with(claims(), "exp", Json.Int(NOW - 10 + LIFETIME_MAX))
+    let aged = verified(token(header(), long, k.trusted), keyset(k.trusted), NOW)
+    check(aged.replay_until == NOW - 10 + AGE_MAX + SKEW, "replay until too old: {aged.replay_until}")
+
+    // A pull request's trigger comes back as signed too; the service decides on it.
+    var pr = with(claims(), "event_name", Json.Str(String("pull_request")))
+    pr = with(pr, "ref_type", Json.Str(String("branch")))
+    pr = with(pr, "ref_protected", Json.Str(String("false")))
+    let p = verified(token(header(), pr, k.trusted), keyset(k.trusted), NOW)
+    check(p.event_name == "pull_request" and p.ref_type == "branch" and not p.ref_protected, "a pull request's trigger")
+
+    // The runner may be missing.
+    check(verified(token(header(), without(claims(), "runner_environment"), k.trusted), keyset(k.trusted), NOW).runner_environment == none, "no runner")
+}
+
+// One algorithm, under a key the set holds by ID, checked before any claim.
+fn signatures(k: Keys) {
+    let keys = keyset(k.trusted)
+    for alg in ["none", "HS256", "RS512", "PS256", "ES256", "rs256", ""] {
+        says(refusal(token(with(header(), "alg", Json.Str(String(alg))), claims(), k.trusted), keyset(k.trusted), NOW), String("the token isn't signed with RS256"), "alg `{alg}`")
+    }
+    says(refusal(token(without(header(), "alg"), claims(), k.trusted), keyset(k.trusted), NOW), String("the token isn't signed with RS256"), "no alg")
+    // An unsigned token has no third part to decode.
+    let bare = "{part("{Json.Object(with(header(), "alg", Json.Str(String("none"))))}")}.{part("{Json.Object(claims())}")}."
+    says(refusal(bare, keyset(k.trusted), NOW), String("the token's signature is empty"), "an unsigned token")
+
+    // The key is picked by its ID.
+    says(refusal(token(with(header(), "kid", Json.Str(String("test-key-2"))), claims(), k.trusted), keyset(k.trusted), NOW), String("the token is signed by key `test-key-2`, which the key set doesn't hold"), "an unknown key")
+    says(refusal(token(header(), claims(), k.other), keys, NOW), String("the token's signature doesn't match its contents"), "another key under the trusted one's ID")
+    says(refusal(token(without(header(), "kid"), claims(), k.trusted), keyset(k.trusted), NOW), String("the token's header has no key ID"), "no kid")
+    for (name, kid) in [("empty", String("")), ("spaced", String("test key")), ("long", String("k").repeat(129))] {
+        says(refusal(token(with(header(), "kid", Json.Str(kid.copy())), claims(), k.trusted), keyset(k.trusted), NOW), String("the token's header has no key ID"), "{name} kid")
+    }
+    says(refusal(token(with(header(), "kid", Json.Int(1)), claims(), k.trusted), keyset(k.trusted), NOW), String("the token's header has no key ID"), "a numeric kid")
+    check(refusal(token(with(header(), "kid", Json.Str(String("k").repeat(128))), claims(), k.trusted), keyset(k.trusted), NOW).contains("which the key set doesn't hold"), "a kid of 128")
+
+    // The header can't bring its own key or ask for what isn't checked.
+    for name in ["crit", "jku", "jwk", "x5u", "x5c", "zip", "enc", "b64"] {
+        says(refusal(token(with(header(), name, Json.Str(String("x"))), claims(), k.trusted), keyset(k.trusted), NOW), "the token's header names `{name}`, which isn't taken", "header {name}")
+    }
+    says(refusal(token(with(header(), "typ", Json.Str(String("JOSE"))), claims(), k.trusted), keyset(k.trusted), NOW), String("other than JWT"), "typ JOSE")
+    check(refusal(token(without(header(), "typ"), claims(), k.trusted), keyset(k.trusted), NOW) == "taken", "no typ")
+
+    // A signature cut short, with a bit flipped, or over changed claims.
+    let good = token(header(), claims(), k.trusted)
+    let parts = good.split(".")
+    let sig = from_base64_url(parts[2].copy()) ?? panic("signature")
+    let short = "{parts[0]}.{parts[1]}.{base64_url(sig[..sig.len() - 1].copy())}"
+    says(refusal(short, keyset(k.trusted), NOW), String("the token's signature doesn't match its contents"), "a signature a byte short")
+    var flipped = sig.copy()
+    flipped[100] = flipped[100] ^ 1
+    says(refusal("{parts[0]}.{parts[1]}.{base64_url(flipped)}", keyset(k.trusted), NOW), String("the token's signature doesn't match its contents"), "a flipped bit")
+    let forged = with(claims(), "repository_owner_id", Json.Str(String("1718")))
+    says(refusal("{parts[0]}.{part("{Json.Object(forged)}")}.{parts[2]}", keys, NOW), String("the token's signature doesn't match its contents"), "a forged owner")
+    let resigned_header = "{parts[0]}"
+    check(resigned_header == part("{Json.Object(header())}"), "the header part")
+}
+
+// The key set: at least one key, each ID once, 2048 to 4096 bits.
+fn key_sets(k: Keys) {
+    says(set_refusal(List<CiKey>()), String("the key set holds no key"), "an empty set")
+    says(set_refusal([CiKey { kid: String(KID), key: k.trusted.public_key() }, CiKey { kid: String(KID), key: k.other.public_key() }]), "the key set holds `{KID}` twice", "an ID twice")
+    says(set_refusal([CiKey { kid: String("bad id"), key: k.trusted.public_key() }]), String("a key's ID isn't 1 to 128 printable ASCII"), "a spaced ID")
+    let small = RsaKey.generate(1024)
+    says(set_refusal([CiKey { kid: String(KID), key: small.public_key() }]), "key `{KID}` isn't of 2048 to 4096 bits", "a 1024-bit key")
+    let two = match CiKeys.of([CiKey { kid: String("a"), key: k.other.public_key() }, CiKey { kid: String(KID), key: k.trusted.public_key() }]) {
+        ok(s) => s,
+        err(e) => panic("two keys: {e}"),
+    }
+    check(refusal(token(header(), claims(), k.trusted), two, NOW) == "taken", "the second of two keys")
+
+    // CLX-686: `RsaPublicKey` doesn't give its exponent yet, so a key with exponent 3 is taken.
+    // Once `exponent_ok` reads it, make this expect "doesn't have 65537 as its exponent".
+    let three = exponent_three(k.trusted.public_key())
+    check(set_refusal([CiKey { kid: String(KID), key: three }]) == "taken", "CLX-686: an exponent of 3, refused once the exponent can be read")
+}
+
+fn set_refusal(keys: own List<CiKey>) -> String {
+    return match CiKeys.of(keys) {
+        ok(_) => String("taken"),
+        err(e) => e,
+    }
+}
+
+// `p`, a 2048-bit key with exponent 65537, with 3 as its exponent instead: its X.509 DER with the
+// exponent's INTEGER and the three lengths around it two bytes shorter.
+fn exponent_three(p: RsaPublicKey) -> RsaPublicKey {
+    var der = p.der()
+    check(der.len() == 294 and der[3] == 0x22 and der[22] == 0x0f and der[27] == 0x0a, "a 2048-bit key's DER")
+    check(der[289..].copy() == [0x02, 0x03, 0x01, 0x00, 0x01], "exponent 65537")
+    der.truncate(289)
+    der.extend([0x02, 0x01, 0x03])
+    der[3] = 0x20
+    der[22] = 0x0d
+    der[27] = 0x08
+    return RsaPublicKey.from_der(der) ?? panic("a key with exponent 3")
+}
+
+// The issuer and audience, exactly.
+fn issuer_and_audience(k: Keys) {
+    for iss in ["https://token.actions.githubusercontent.com/example-enterprise", "https://token.actions.githubusercontent.com/", "http://token.actions.githubusercontent.com", ""] {
+        says(refusal(token(header(), with(claims(), "iss", Json.Str(String(iss))), k.trusted), keyset(k.trusted), NOW), String("the token isn't from GitHub Actions"), "issuer `{iss}`")
+    }
+    says(refusal(token(header(), without(claims(), "iss"), k.trusted), keyset(k.trusted), NOW), String("the token isn't from GitHub Actions"), "no issuer")
+    for aud in ["calcite-directory-other", "https://github.com/example-owner", ""] {
+        says(refusal(token(header(), with(claims(), "aud", Json.Str(String(aud))), k.trusted), keyset(k.trusted), NOW), String("the token isn't for this directory"), "audience `{aud}`")
+    }
+    let listed = with(claims(), "aud", Json.Array([Json.Str(String(AUDIENCE))]))
+    says(refusal(token(header(), listed, k.trusted), keyset(k.trusted), NOW), String("the token's payload has a member that isn't a string, an integer or a bool"), "an audience list")
+}
+
+// The clock, at each edge of the skew.
+// Why a token issued at `iat`, good from `nbf` until `exp`, isn't taken at `now`, or "taken".
+fn at_time(k: Keys, iat: i64, nbf: i64, exp: i64, now: i64) -> String {
+    var c = with(claims(), "iat", Json.Int(iat))
+    c = with(c, "nbf", Json.Int(nbf))
+    c = with(c, "exp", Json.Int(exp))
+    return refusal(token(header(), c, k.trusted), keyset(k.trusted), now)
+}
+
+fn clock(k: Keys) {
+    let t: i64 = NOW
+    check(at_time(k, t, t, t + 300, t + 300 + SKEW - 1) == "taken", "the last second before expiry, past the skew")
+    says(at_time(k, t, t, t + 300, t + 300 + SKEW), "the token expired at {t + 300}", "expired past the skew")
+    check(at_time(k, t, t, t + LIFETIME_MAX, t + AGE_MAX + SKEW - 1) == "taken", "the last second before too old")
+    says(at_time(k, t, t, t + LIFETIME_MAX, t + AGE_MAX + SKEW), "the token was issued at {t}, over {AGE_MAX} seconds ago", "too old")
+    check(at_time(k, t + SKEW, t, t + 300, t) == "taken", "issued the skew ahead")
+    says(at_time(k, t + SKEW + 1, t, t + 300, t), "the token isn't good until {t + SKEW + 1}", "issued past the skew ahead")
+    check(at_time(k, t, t + SKEW, t + 300, t) == "taken", "good from the skew ahead")
+    says(at_time(k, t, t + SKEW + 1, t + 300, t), "the token isn't good until {t + SKEW + 1}", "good from past the skew ahead")
+    check(at_time(k, t, t, t + LIFETIME_MAX, t) == "taken", "good for the longest")
+    says(at_time(k, t, t, t + LIFETIME_MAX + 1, t), "the token is good for over {LIFETIME_MAX} seconds", "good for too long")
+    says(at_time(k, t, t, t, t), String("the token expires before it's issued"), "expires as it's issued")
+    for name in ["iat", "nbf", "exp"] {
+        says(refusal(token(header(), without(claims(), name), k.trusted), keyset(k.trusted), NOW), "the token has no `{name}`", "no {name}")
+        for (what, value) in [("a string", Json.Str(String("1797206400"))), ("zero", Json.Int(0)), ("negative", Json.Int(-1)), ("past 2^53", Json.Int(9007199254740992)), ("a bool", Json.Bool(true))] {
+            says(refusal(token(header(), with(claims(), name, value.copy()), k.trusted), keyset(k.trusted), NOW), "the token's `{name}` isn't a whole number of seconds", "{name} {what}")
+        }
+    }
+    // A fraction isn't an integer, so the payload isn't flat scalars.
+    let text = "{Json.Object(claims())}".replace("\"iat\":{NOW - 10}", "\"iat\":{NOW - 10}.5")
+    says(refusal(token_of("{Json.Object(header())}", text, k.trusted), keyset(k.trusted), NOW), String("the token's payload has a member that isn't a string, an integer or a bool"), "iat with a fraction")
+}
+
+// Sizes and spellings, before anything is decoded or parsed.
+fn input(k: Keys) {
+    let good = token(header(), claims(), k.trusted)
+    let parts = good.split(".")
+    says(refusal("{good}{String("A").repeat(TOKEN_BYTES_MAX + 1 - good.len())}", keyset(k.trusted), NOW), "the token is over {TOKEN_BYTES_MAX} bytes", "a token over the limit")
+    says(refusal("{parts[0]}.{parts[1]}", keyset(k.trusted), NOW), String("the token isn't three parts"), "two parts")
+    says(refusal("{good}.{parts[2]}", keyset(k.trusted), NOW), String("the token isn't three parts"), "four parts")
+    says(refusal(".{parts[1]}.{parts[2]}", keyset(k.trusted), NOW), String("the token's header is empty"), "an empty header")
+    says(refusal("{parts[0]}=.{parts[1]}.{parts[2]}", keyset(k.trusted), NOW), String("the token's header isn't base64url"), "padding")
+    says(refusal("{parts[0]}.{parts[1]}.{parts[2].replace("-", "+").replace("_", "/")}x", keyset(k.trusted), NOW), String("the token's signature isn't"), "a signature in plain base64")
+    // A last character with bits past the last byte: a lax reader takes it as the same bytes;
+    // std.bytes refuses it, and the library checks the spelling again after decoding.
+    let spare = "{part("{Json.Object(header())}")}"
+    let spelled = respelled(spare.copy())
+    check(spelled != spare, "a second spelling of the header")
+    says(refusal("{spelled}.{parts[1]}.{parts[2]}", keyset(k.trusted), NOW), String("the token's header isn't"), "a second spelling")
+
+    // A header and a payload at their limits, together, fit a token; a byte more doesn't.
+    let header_room = HEADER_BYTES_MAX - "{Json.Object(header())}".len() + "dGVzdA".len()
+    let payload_room = PAYLOAD_BYTES_MAX - "{Json.Object(claims())}".len() + "Release".len()
+    let full_header = with(header(), "x5t", Json.Str(String("h").repeat(header_room)))
+    let full_claims = with(claims(), "workflow", Json.Str(String("w").repeat(payload_room)))
+    check("{Json.Object(full_header.copy())}".len() == HEADER_BYTES_MAX and "{Json.Object(full_claims.copy())}".len() == PAYLOAD_BYTES_MAX, "a header and a payload at their limits")
+    let full = token(full_header.copy(), full_claims.copy(), k.trusted)
+    check(refusal(full.copy(), keyset(k.trusted), NOW) == "taken", "a header and a payload at their limits, {full.len()} bytes")
+    let big_header = with(full_header, "x5t", Json.Str(String("h").repeat(header_room + 1)))
+    says(refusal(token(big_header, claims(), k.trusted), keyset(k.trusted), NOW), "the token's header is over {HEADER_BYTES_MAX} bytes", "a header a byte over the limit")
+    let big_claims = with(full_claims, "workflow", Json.Str(String("w").repeat(payload_room + 1)))
+    says(refusal(token(header(), big_claims, k.trusted), keyset(k.trusted), NOW), "the token's payload is over {PAYLOAD_BYTES_MAX} bytes", "a payload a byte over the limit")
+    says(refusal("{parts[0]}.{parts[1]}.{base64_url(zeros(513))}", keyset(k.trusted), NOW), String("the token's signature is over 512 bytes"), "a signature over the limit")
+    let nested = with(claims(), "extra", Json.Object(header()))
+    says(refusal(token(header(), nested, k.trusted), keyset(k.trusted), NOW), String("the token's payload has a member that isn't a string, an integer or a bool"), "a nested claim")
+    let null = with(claims(), "extra", Json.Null)
+    says(refusal(token(header(), null, k.trusted), keyset(k.trusted), NOW), String("the token's payload has a member that isn't a string"), "a null claim")
+    says(refusal(token_of(String("[1]"), "{Json.Object(claims())}", k.trusted), keyset(k.trusted), NOW), String("the token's header isn't an object"), "a header list")
+    says(refusal(token_of(String("\{"), "{Json.Object(claims())}", k.trusted), keyset(k.trusted), NOW), String("the token's header isn't JSON once"), "a header that isn't JSON")
+    // A repeated member could be read as either; parse_strict refuses it before json.parse.
+    let twice = "{Json.Object(claims())}".replace("\"repository_owner_id\":\"1717\"", "\"repository_owner_id\":\"1718\",\"repository_owner_id\":\"1717\"")
+    says(refusal(token_of("{Json.Object(header())}", twice, k.trusted), keyset(k.trusted), NOW), String("the token's payload isn't JSON once"), "a repeated claim")
+    var latin = List<u8>()
+    latin.extend("{Json.Object(header())}".to_bytes())
+    latin.push(0xff)
+    let bad_utf8 = "{base64_url(latin)}.{parts[1]}.{parts[2]}"
+    says(refusal(bad_utf8, keyset(k.trusted), NOW), String("the token's header isn't UTF-8"), "a header that isn't UTF-8")
+}
+
+// `p` with its last character's spare low bits set, which a lax reader takes as the same bytes.
+fn respelled(p: String) -> String {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    check(p.len() % 4 != 0, "a part with spare bits")
+    let last = p.byte_at(p.len() - 1)
+    let index = alphabet.find(String.from_utf8([last]) ?? panic("ascii")) ?? panic("base64url")
+    let spare: usize = if p.len() % 4 == 2 { 15 } else { 3 }
+    let respelled_index = index | 1
+    check(index & spare == 0 and respelled_index & spare != 0, "spare bits clear in a canonical part")
+    return "{p[..p.len() - 1]}{alphabet[respelled_index..respelled_index + 1]}"
+}
+
+fn refuse(k: Keys, c: own LinkedMap<String, Json>, want: String, what: String) {
+    says(refusal(token(header(), c, k.trusted), keyset(k.trusted), NOW), want, what)
+}
+
+// Each claim the facts come from, in GitHub's form only.
+fn claim_forms(k: Keys) {
+    for name in ["repository_id", "repository_owner_id", "run_id", "run_attempt"] {
+        refuse(k, without(claims(), name), "the token has no `{name}`", "no {name}")
+        refuse(k, with(claims(), name, Json.Int(42)), "the token has no `{name}`", "{name} as a number")
+        for bad in ["", "0", "042", "+42", "-42", "4a", " 42", "42 ", "4.2", "9223372036854775808", "12345678901234567890"] {
+            refuse(k, with(claims(), name, Json.Str(String(bad))), "the token's `{name}` isn't a number from 1 written in digits", "{name} `{bad}`")
+        }
+    }
+    check(verified(token(header(), with(claims(), "repository_id", Json.Str(String("9223372036854775807"))), k.trusted), keyset(k.trusted), NOW).repository_id == 9223372036854775807, "the largest ID")
+    for name in ["sha", "job_workflow_sha"] {
+        refuse(k, without(claims(), name), "the token has no `{name}`", "no {name}")
+        for bad in [SHA.to_upper_root(), String(SHA)[..39].copy(), "{SHA}0", String("g").repeat(40)] {
+            refuse(k, with(claims(), name, Json.Str(bad.copy())), "the token's `{name}` isn't 40 lowercase hex digits", "{name} `{bad}`")
+        }
+    }
+    var control = String("refs/tags/v1")
+    control.push(rune.try_from(1u32) ?? panic("rune"))
+    for name in ["ref", "workflow_ref", "job_workflow_ref"] {
+        refuse(k, without(claims(), name), "the token has no `{name}`", "no {name}")
+        refuse(k, with(claims(), name, Json.Str(String(""))), "the token's `{name}` isn't 1 to 512 bytes", "{name} empty")
+        refuse(k, with(claims(), name, Json.Str(String("r").repeat(513))), "the token's `{name}` isn't 1 to 512 bytes", "{name} too long")
+        refuse(k, with(claims(), name, Json.Str(control.copy())), "the token's `{name}` has a control character", "{name} with a control character")
+    }
+    for (name, max) in [("jti", 128usize), ("event_name", 64usize), ("ref_type", 64usize), ("runner_environment", 64usize)] {
+        refuse(k, with(claims(), name, Json.Str(String(""))), "the token's `{name}` isn't 1 to {max} printable ASCII characters", "{name} empty")
+        refuse(k, with(claims(), name, Json.Str(String("e").repeat(max + 1))), "the token's `{name}` isn't 1 to {max} printable ASCII characters", "{name} too long")
+        refuse(k, with(claims(), name, Json.Str(String("a b"))), "the token's `{name}` isn't 1 to {max} printable ASCII characters", "{name} with a space")
+    }
+    for name in ["jti", "event_name", "ref_type"] {
+        refuse(k, without(claims(), name), "the token's `{name}` isn't 1 to", "no {name}")
+    }
+    for bad in ["yes", "True", "", "1"] {
+        refuse(k, with(claims(), "ref_protected", Json.Str(String(bad))), String("the token's `ref_protected` isn't \"true\" or \"false\""), "ref_protected `{bad}`")
+    }
+    refuse(k, with(claims(), "ref_protected", Json.Bool(true)), String("the token's `ref_protected` isn't"), "ref_protected as a bool")
+    refuse(k, without(claims(), "ref_protected"), String("the token's `ref_protected` isn't"), "no ref_protected")
+    // Names aren't read: anything in them is taken.
+    var renamed = with(claims(), "repository", Json.Str(String("someone-else/elsewhere")))
+    renamed = with(renamed, "repository_owner", Json.Array([]))
+    check(refusal(token(header(), without(renamed, "actor"), k.trusted), keyset(k.trusted), NOW).contains("isn't a string, an integer or a bool"), "the payload stays flat even in names")
+    check(verified(token(header(), with(claims(), "repository", Json.Str(String("someone-else/elsewhere"))), k.trusted), keyset(k.trusted), NOW).repository_id == 4242, "a renamed repository keeps its ID")
+}
+
+// The badge: the official workflow at an allowed ref and a reviewed commit, on GitHub's runners.
+fn badged(k: Keys, c: own LinkedMap<String, Json>) -> bool {
+    let w = OfficialWorkflow { path: String(WORKFLOW), refs: [String("refs/tags/v1"), String("refs/tags/v1.1.0")], shas: [String("1111111111111111111111111111111111111111"), String(WORKFLOW_SHA)] }
+    return official(verified(token(header(), c, k.trusted), keyset(k.trusted), NOW), w)
+}
+
+fn badge(k: Keys) {
+    check(badged(k, claims()), "the official workflow")
+    check(badged(k, with(claims(), "job_workflow_ref", Json.Str("{WORKFLOW}@refs/tags/v1.1.0"))), "the official workflow at its other ref")
+    for (what, name, value) in [
+        ("another ref", "job_workflow_ref", "{WORKFLOW}@refs/tags/v2"),
+        ("a branch", "job_workflow_ref", "{WORKFLOW}@refs/heads/main"),
+        ("a ref with more after it", "job_workflow_ref", "{WORKFLOW}@refs/tags/v1x"),
+        ("another file", "job_workflow_ref", "{WORKFLOW}x@refs/tags/v1"),
+        ("another repository", "job_workflow_ref", "example-owner/directory-ci/.github/workflows/publish.yml@refs/tags/v1"),
+        ("the caller's own workflow", "job_workflow_ref", "example-owner/example-plugin/.github/workflows/release.yml@refs/tags/v1.0.0"),
+        ("an unreviewed commit", "job_workflow_sha", "2222222222222222222222222222222222222222"),
+        ("a self-hosted runner", "runner_environment", "self-hosted"),
+    ] {
+        check(not badged(k, with(claims(), name, Json.Str(value.copy()))), "no badge for {what}")
+    }
+    check(not badged(k, without(claims(), "runner_environment")), "no badge without a runner")
+}
+
+pub fn main() {
+    let k = Keys { trusted: RsaKey.generate(2048), other: RsaKey.generate(2048) }
+    facts(k)
+    signatures(k)
+    key_sets(k)
+    issuer_and_audience(k)
+    clock(k)
+    input(k)
+    claim_forms(k)
+    badge(k)
+    println("ok")
+}
+
+fn zeros(n: usize) -> List<u8> {
+    var out = List<u8>()
+    for _ in 0..n {
+        out.push(0)
+    }
+    return out
+}
