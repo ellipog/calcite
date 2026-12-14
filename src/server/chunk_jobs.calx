@@ -3645,7 +3645,13 @@ struct GenThread {
     // of its own (CAL-1000).
     templates: Sender<TemplateAsk>?
     init_tx: Sender<bool>
+    dispatch_tx: Sender<u8>?
+    start_hold: Receiver<bool>?
 }
+
+pub const GEN_WAIT_ENTER: u8 = 0
+pub const GEN_CLOSE_NEXT: u8 = 1
+pub const GEN_CLOSE_WAIT: u8 = 2
 
 // Where the generator's thread hands back what it made: the queue back, and what wakes the poll.
 struct GenOut {
@@ -3857,7 +3863,7 @@ fn gen_in_needs_init(m: GenIn) -> bool {
 
 impl Task for GenThread {
     fn run(own self) {
-        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, stage_file: stage_file, record_looks: record_looks, templates: shared_templates, init_tx: init_tx } = self
+        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, stage_file: stage_file, record_looks: record_looks, templates: shared_templates, init_tx: init_tx, dispatch_tx: dispatch_tx, start_hold: start_hold } = self
         var inbox = taken
         var out = GenOut { done: done, waker: waker }
         let shared_ctx = Shared(context)
@@ -3865,10 +3871,19 @@ impl Task for GenThread {
         s.live_terrain = setup.terrain_hook != none
         var pending_setup: GenSetup? = some(setup)
         var pending_templates: Sender<TemplateAsk>? = shared_templates
+        var dispatch_out = dispatch_tx
+        if let held = start_hold {
+            var hold = held
+            _ = hold.wait()
+        }
         loop {
             var progressed = false
             // What's come, without waiting.
             while let m = inbox.next() {
+                let is_close = match m {
+                    GenIn.Close => true,
+                    _ => false,
+                }
                 if gen_in_needs_init(m) {
                     if let ps = pending_setup.take() {
                         s.init_pending = false
@@ -3876,6 +3891,11 @@ impl Task for GenThread {
                     }
                 }
                 out.take_in(mut s, m)
+                if is_close {
+                    if let tx = mut dispatch_out {
+                        tx.send(GEN_CLOSE_NEXT)
+                    }
+                }
                 progressed = true
             }
             if pending_setup == none and out.step(mut s) {
@@ -3903,9 +3923,16 @@ impl Task for GenThread {
                     }
                 }
                 if next == none {
+                    if let tx = mut dispatch_out {
+                        tx.send(GEN_WAIT_ENTER)
+                    }
                     next = inbox.wait()
                 }
                 let m = next else return
+                let is_close = match m {
+                    GenIn.Close => true,
+                    _ => false,
+                }
                 if gen_in_needs_init(m) {
                     if let ps = pending_setup.take() {
                         s.init_pending = false
@@ -3913,6 +3940,11 @@ impl Task for GenThread {
                     }
                 }
                 out.take_in(mut s, m)
+                if is_close {
+                    if let tx = mut dispatch_out {
+                        tx.send(GEN_CLOSE_WAIT)
+                    }
+                }
             }
         }
     }
@@ -5509,6 +5541,8 @@ pub struct ChunkJobs {
     bulk: bool = false
     gen_init_rx: Receiver<bool>
     gen_init_count: usize = 0
+    gen_dispatch_tx: Sender<u8>? = none
+    gen_start_hold: Receiver<bool>? = none
 }
 
 impl ChunkJobs {
@@ -6111,6 +6145,19 @@ impl ChunkJobs {
         return self.gen_init_count
     }
 
+    pub fn observe_gen_dispatch(mut self) -> Receiver<u8> {
+        let rx = Receiver<u8>()
+        self.gen_dispatch_tx = some(rx.sender())
+        return rx
+    }
+
+    pub fn hold_gen_start(mut self) -> Sender<bool> {
+        let rx = Receiver<bool>()
+        let tx = rx.sender()
+        self.gen_start_hold = some(rx)
+        return tx
+    }
+
     // Starts the IO thread, if it hasn't, and the generator's, with its workers.
     fn start(mut self) {
         let storage = self.storage.take() else return
@@ -6136,6 +6183,6 @@ impl ChunkJobs {
         }
         let setup = self.gen.take() else return
         let to_gen = self.to_gen else return
-        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: self.context.copy(), inbox: self.gen_inbox.share(), to_inbox: to_gen.share(), to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, stage_file: self.stage_file.copy(), record_looks: self.record_looks, templates: self.templates.take(), init_tx: self.gen_init_rx.sender() }) }
+        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: self.context.copy(), inbox: self.gen_inbox.share(), to_inbox: to_gen.share(), to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, stage_file: self.stage_file.copy(), record_looks: self.record_looks, templates: self.templates.take(), init_tx: self.gen_init_rx.sender(), dispatch_tx: self.gen_dispatch_tx.take(), start_hold: self.gen_start_hold.take() }) }
     }
 }
