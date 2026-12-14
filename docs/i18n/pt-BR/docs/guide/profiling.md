@@ -45,6 +45,20 @@ CALX_PROFILE=1 calx build --release src/calcite.calx -o calcite
 
 As builds para Windows não precisam deles: os profilers no Windows desenrolam a pilha a partir das tabelas que todo programa x64 tem.
 
+## Plugins {#plugins}
+
+Toda chamada a um plugin é cronometrada, sempre, com ou sem um perfil em andamento. O tempo de um plugin é só o dele: quando o handler chama o serviço de outro plugin, o tempo do serviço vai para a linha do provedor, não para a de quem chamou. Isso difere de `plugin-tick-budget-ms`, que cobra de quem chama o tempo dos serviços que ele espera. Etapas em threads de trabalho, como a geração do mundo, rodam fora do tick e são contadas à parte.
+
+Cada plugin mantém uma linha por handler (`on_load`, `command`, `task`, cada evento e o resto) com chamadas, tempo, chamada mais longa, estouros de orçamento e falhas. O tempo por tick é uma média móvel de mais ou menos o último minuto.
+
+- `/tps`, `/mspt` e `/health` mostram o tempo por tick dos plugins quando há algum carregado, e `/profile plugins` lista as linhas de cada plugin e os handlers que mais tomaram tempo; enquanto um perfil roda, o que cada um fez desde que ele começou.
+- Um pico de lag ou uma linha de `/profile monitor` aponta o plugin que mais tomou tempo naquele tick e seu handler mais lento, quando os plugins tomaram parte dele.
+- O relatório de um perfil traz uma lista `plugins` com as linhas de cada plugin durante a gravação, entre elas o tempo, os estouros de orçamento e as falhas das etapas em threads de trabalho, e o tempo de plugins de cada tick e de cada pico. No resumo, `plugin_ns` é o tempo de plugins dentro dos ticks e `plugin_between_ns` o tempo entre eles, como os eventos dos pacotes dos jogadores; os dois somam o tempo das linhas.
+- Uma [recarga ao vivo](../plugins/reloading.md) mantém as linhas de um plugin, então o tempo dele conta nas duas versões, e `on_reload` tem uma linha própria.
+- A barra do console mostra quantos plugins estão ativos e o tempo deles por tick.
+- Com `enable-query`, a consulta completa lista os plugins ativos e suas versões, como o Bukkit faz. `query-plugins=false` no `calcite.properties` não lista nenhum, como o vanilla.
+- O servidor de gerenciamento responde a `calcite:plugins` com as linhas de cada plugin em JSON, incluindo as etapas em threads de trabalho. `rpc.discover` não o lista, então o documento continua igual ao do vanilla.
+
 ## Avisos de sobrecarga {#overload-warnings}
 
 Assim como no vanilla, o Calcite emite um aviso quando o loop de ticks atrasa mais de `1 s + 20 * step` (2 s a 20 TPS) e pelo menos `10 s + 100 * step` de tempo de jogo (15 s, ou 300 ticks a 20 TPS) se passaram desde o aviso anterior. `logs/latest.log` e `console-style=vanilla` mantêm a linha exata do vanilla: `Can't keep up! Is the server overloaded? Running Xms or Y ticks behind`.
