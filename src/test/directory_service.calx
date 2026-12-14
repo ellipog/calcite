@@ -3,12 +3,13 @@ module test.directory_service
 // The directory service's parts that need no store (CAL-1990): its settings file, read with every
 // unknown key refused and no secret in it; secret files, refused when others may read them;
 // signing in with PKCE against a fake provider on this machine; sessions, sign-ins and the upload
-// log in the service's database, with only tokens' hashes kept; and the limits on uploads and
-// inspections, which refuse rather than queue.
+// log in the service's database, with only tokens' hashes kept; the limits on uploads, sign-ins
+// and inspections, which refuse rather than queue; and when the service asks for the next index.
 
 import directory.limits.{Inspections, Limits, Over, Usage}
 import directory.sessions.{SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, cookie, set_cookie}
 import directory.settings.{Account, Backend, account_of, parse_settings, read_credentials, read_secret, read_settings}
+import directory.sign_timer.{CHANGE_RETRY_SECONDS, SIGN_RETRY_SECONDS, SignTimer}
 import directory.remote_blobs.{Credentials}
 import directory.sign_in.{SignIn, account_of_user, token_of}
 import plugin.directory_inspect.{UPLOAD_MAX}
@@ -358,12 +359,16 @@ fn sessions() {
     let alice = Account { provider: String("github"), account: String("4242") }
     let bob = Account { provider: String("github"), account: String("77") }
 
-    // A sign-in is taken once, from its state, within ten minutes.
-    db.begin_sign_in(String("state-1"), String("verifier-1"), NOW)!
-    db.begin_sign_in(String("state-2"), String("verifier-2"), NOW)!
+    // A sign-in is taken once, from its state, within ten minutes, with at most so many open.
+    check(db.begin_sign_in(String("state-1"), String("verifier-1"), NOW, 2)!, "a sign-in begins")
+    check(db.begin_sign_in(String("state-2"), String("verifier-2"), NOW, 2)!, "a second one")
+    check(not db.begin_sign_in(String("state-9"), String("verifier-9"), NOW, 2)!, "past the open sign-ins' cap")
+    check(db.take_sign_in(String("state-9"), NOW)! == none, "a sign-in past the cap isn't kept")
     check(db.take_sign_in(String("state-x"), NOW)! == none, "an unknown state")
     check(db.take_sign_in(String("state-1"), NOW + 10)! == some(String("verifier-1")), "the sign-in's verifier")
     check(db.take_sign_in(String("state-1"), NOW + 10)! == none, "a sign-in is taken once")
+    check(db.begin_sign_in(String("state-8"), String("verifier-8"), NOW + 10, 2)!, "room again once one is taken")
+    check(db.begin_sign_in(String("state-7"), String("verifier-7"), NOW + SIGN_IN_SECONDS + 10, 1)!, "an expired sign-in doesn't count")
     check(db.take_sign_in(String("state-2"), NOW + SIGN_IN_SECONDS)! == none, "a sign-in ten minutes old")
     check(db.take_sign_in(String("state-2"), NOW)! == none, "an expired sign-in is dropped when it's tried")
 
@@ -406,6 +411,12 @@ fn sessions() {
     // A blob is kept once, so it counts against its latest uploader alone.
     db.log_upload(bob.copy(), String("bb"), 2000, NOW)!
     check(db.usage(alice.copy(), NOW)!.bytes == 1000 and db.usage(bob.copy(), NOW)!.bytes == 10000, "the same bytes uploaded again count once, against the latest uploader")
+    // Logged in one step: an upload whose row can't be written leaves the earlier one counted.
+    let huge: u64 = 9223372036854775808
+    if let ok = db.log_upload(alice.copy(), String("dd"), huge, NOW) {
+        panic("an upload log row with a size past a signed 64-bit integer")
+    }
+    check(db.usage(bob.copy(), NOW)!.bytes == 10000 and db.usage(alice.copy(), NOW)!.bytes == 1000, "a failed upload log changes nothing")
 
     // A CI token's ID is taken once, and kept until the token can't be used anyway.
     check(db.claim_token(String("jti-1"), NOW + 600)!, "a new token ID")
@@ -420,7 +431,7 @@ fn sessions() {
     // Only hashes of session tokens and sign-in states are kept, so a copy of the file signs no one in.
     let again = ServiceDb.open(path.copy())!
     let (kept, _) = again.new_session(bob.copy(), NOW)!
-    again.begin_sign_in(String("state-3"), String("v3"), NOW)!
+    check(again.begin_sign_in(String("state-3"), String("v3"), NOW, 1)!, "a sign-in after the sweep")
     again.close()!
     let raw = Database.open(path.copy())!
     let tokens = raw.query("SELECT token FROM sessions")!
@@ -466,11 +477,39 @@ fn limits() {
     println("ok limits")
 }
 
+fn sign_timer() {
+    var t = SignTimer.new()
+    check(t.due(NOW), "the first index is asked for at once")
+    t.ask()
+    check(not t.due(NOW + 5000), "one ask at a time")
+    t.signed(NOW, NOW, NOW + 3600)
+    check(not t.due(NOW + 1799) and t.due(NOW + 1800), "halfway to its end")
+    check(t.due(NOW - 1), "a clock set back asks at once")
+    // After the clock went back, the store issues an index at the last index's time, ahead of
+    // the loop's clock: halfway from when it came.
+    t.ask()
+    t.signed(NOW - 100, NOW, NOW + 3600)
+    check(not t.due(NOW + 1699) and t.due(NOW + 1700), "halfway from when it came")
+    t.ask()
+    t.unsigned(NOW)
+    check(not t.due(NOW + SIGN_RETRY_SECONDS - 1) and t.due(NOW + SIGN_RETRY_SECONDS), "a minute after a failure")
+    t.unserved(NOW + 1)
+    check(t.behind() and not t.due(NOW + CHANGE_RETRY_SECONDS) and t.due(NOW + 1 + CHANGE_RETRY_SECONDS), "sooner while a change waits")
+    t.ask()
+    t.unsigned(NOW + 11)
+    check(not t.due(NOW + 10 + CHANGE_RETRY_SECONDS) and t.due(NOW + 11 + CHANGE_RETRY_SECONDS), "and again while it waits")
+    t.ask()
+    t.signed(NOW + 21, NOW + 21, NOW + 3621)
+    check(not t.behind() and not t.due(NOW + 21 + CHANGE_RETRY_SECONDS), "caught up")
+    println("ok sign_timer")
+}
+
 pub fn main() {
     settings()
     secrets()
     sign_in()
     sessions()
     limits()
+    sign_timer()
     println("ok")
 }
