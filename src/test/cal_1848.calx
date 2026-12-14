@@ -12,7 +12,9 @@ import std.crypto.{RsaKey}
 import test.support.hostile.{Rig, Vanilla, chunks_received, load_vanilla_data, one_player, packet, stopped}
 import world.pos.{ChunkPos}
 
-struct AlwaysSendChunks {}
+pub struct AlwaysSendChunks {
+    _unused: bool = false
+}
 
 impl Chunks for AlwaysSendChunks {
     fn next(mut self, pos: ChunkPos, near: bool) -> Next {
@@ -37,10 +39,29 @@ pub fn main() {
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
     test_chunk_sender_gen_invalidation()
+    test_ring_capacity_and_overflow(v, rsa)
     test_sub_block_moves_skip_full_scans(v, rsa)
     test_parity_vs_naive_boundary_and_ordering(v, rsa)
     test_dirty_promotion_after_offset_move(v, rsa)
+    test_b1_same_tick_player_drift(v, rsa)
+    test_b2_entity_round_trip_between_snapshots(v, rsa)
+    test_b3_trusted_player_snap_view_change_same_drain(v, rsa)
+    test_b4_watchlist_compaction_and_dirty_ring_overflow(v, rsa)
     println("ok")
+}
+
+fn client_info(view: i8) -> ClientInformation {
+    return ClientInformation {
+        language: String("en_us"),
+        view_distance: view,
+        chat_visibility: ChatVisibility.Full,
+        chat_colors: true,
+        model_customisation: 127,
+        main_hand: HumanoidArm.Right,
+        text_filtering_enabled: false,
+        allows_listing: true,
+        particle_status: ParticleStatus.All,
+    }
 }
 
 fn send_move(rig: mut Rig, c: usize, x: f64, y: f64, z: f64) {
@@ -68,6 +89,26 @@ fn finish_capture(rig: mut Rig, clients: List<usize>) -> List<ClientTrace> {
         })
     }
     return out
+}
+
+fn removed_ids(trace: ClientTrace) -> List<i32> {
+    var out = List<i32>()
+    for (id, ev) in trace.events {
+        if ev == none {
+            out.push(id)
+        }
+    }
+    return out
+}
+
+fn count_id(ids: List<i32>, target: i32) -> usize {
+    var n: usize = 0
+    for id in ids {
+        if id == target {
+            n += 1
+        }
+    }
+    return n
 }
 
 fn assert_trace_eq(label: str, a: ClientTrace, b: ClientTrace) {
@@ -105,8 +146,52 @@ fn test_chunk_sender_gen_invalidation() {
     assert(carried.gen > g5, "carried must bump ChunkSender.gen")
 }
 
+// Verifies both ring buffers at exact capacity and overflow:
+// - `Level.track_vis_ring` (capacity 256): 256 distant bumps stay false, 256 with 1 near is true,
+//   257 distant bumps conservatively overflow to true.
+// - `TrackSeeState.dirty_ring` (capacity 512): 512 pushes keep `since >= dirty_floor`, 513 overflows.
+fn test_ring_capacity_and_overflow(v: Vanilla, rsa: RsaKey) {
+    let (made, _) = one_player(v, rsa, String("cal1848-rings"), String("Ring"), true)
+    var rig = made
+    rig.tick()
+
+    // 1. track_vis_ring: 256 distant bumps (exact capacity) -> false.
+    let g0 = rig.server.level_track_vis_gen_for_test(0)
+    assert(not rig.server.track_vis_changed_near_for_test(0, g0, 0, 0, 6), "unchanged gen must report false")
+    for i in 0..256 {
+        rig.server.bump_level_track_vis_for_test(0, ChunkPos { x: 100 + i, z: 100 })
+    }
+    assert(not rig.server.track_vis_changed_near_for_test(0, g0, 0, 0, 6), "256 distant bumps at exact ring capacity must not invalidate near viewer")
+    // 257th bump overflows the 256-slot ring -> conservative true.
+    rig.server.bump_level_track_vis_for_test(0, ChunkPos { x: 400, z: 100 })
+    assert(rig.server.track_vis_changed_near_for_test(0, g0, 0, 0, 6), "257 bumps must conservatively overflow track_vis_ring")
+
+    // 256 bumps where the very first is near -> must still be detected at exact capacity.
+    let g1 = rig.server.level_track_vis_gen_for_test(0)
+    rig.server.bump_level_track_vis_for_test(0, ChunkPos { x: 6, z: -6 })
+    for i in 0..255 {
+        rig.server.bump_level_track_vis_for_test(0, ChunkPos { x: 500 + i, z: 500 })
+    }
+    assert(rig.server.track_vis_changed_near_for_test(0, g1, 0, 0, 6), "near bump at oldest slot of 256-entry ring must be detected")
+
+    // 2. TrackSeeState.dirty_ring: 512 pushes stay within floor; 513th overflows floor.
+    let (s0, _) = rig.server.see_dirty_seq_for_test(0)
+    for i in 0..512 {
+        rig.server.push_see_dirty_for_test(0, 90000 + i, false)
+    }
+    let (s512, f512) = rig.server.see_dirty_seq_for_test(0)
+    assert(s512 == s0 + 512u64, "expected 512 dirty pushes")
+    assert(s0 >= f512, "512 dirty pushes at exact ring capacity must keep since >= dirty_floor")
+    rig.server.push_see_dirty_for_test(0, 99999, false)
+    let (s513, f513) = rig.server.see_dirty_seq_for_test(0)
+    assert(s513 == s0 + 513u64, "expected 513 dirty pushes")
+    assert(s0 < f513, "513 dirty pushes must overflow dirty_floor")
+
+    stopped(mut rig)
+}
+
 // Verifies that sub-block moves within SEE_BAND hit SeeCache without rescanning `es.tracked`,
-// both for single-player walks and for multiple players moving in the same tick.
+// counting snapshot traversals separately from `items_see` full scans (N1).
 fn test_sub_block_moves_skip_full_scans(v: Vanilla, rsa: RsaKey) {
     let (made, alpha) = one_player(v, rsa, String("cal1848-subblock"), String("Alpha"), true)
     var rig = made
@@ -134,6 +219,7 @@ fn test_sub_block_moves_skip_full_scans(v: Vanilla, rsa: RsaKey) {
     rig.tick()
 
     let full0 = rig.server.items_see_full_scans
+    let snap0 = rig.server.items_see_snap_scans
     let hits0 = rig.server.items_see_cache_hits
     let skips0 = rig.server.items_see_fast_skips
 
@@ -146,6 +232,7 @@ fn test_sub_block_moves_skip_full_scans(v: Vanilla, rsa: RsaKey) {
     }
 
     let full_delta = rig.server.items_see_full_scans - full0
+    let snap_delta = rig.server.items_see_snap_scans - snap0
     let hits_delta = rig.server.items_see_cache_hits - hits0
     let skips_delta = rig.server.items_see_fast_skips - skips0
 
@@ -153,6 +240,21 @@ fn test_sub_block_moves_skip_full_scans(v: Vanilla, rsa: RsaKey) {
     assert(hits_delta >= 32, "expected >= 32 SeeCache hits over 40 sub-block moves, got {hits_delta}")
     assert(skips_delta >= 20, "expected >= 20 O(1) inner-margin fast skips, got {skips_delta}")
     assert(full_delta <= 8, "expected <= 8 full scans over 40 sub-block moves, got {full_delta}")
+    // Snapshot sync runs at most once per mut_epoch (amortized across concurrent player moves), never once per player move.
+    assert(snap_delta <= 25, "expected <= 25 snapshot scans across 40 sub-block moves, got {snap_delta}")
+
+    // Multiple moves within the same tick must share at most one snapshot scan.
+    let snap1 = rig.server.items_see_snap_scans
+    let full1 = rig.server.items_see_full_scans
+    let hits1 = rig.server.items_see_cache_hits
+    send_move(mut rig, alpha, 7.65, -60.0, 4.5)
+    send_move(mut rig, beta, 15.65, -60.0, 4.5)
+    send_move(mut rig, alpha, 7.70, -60.0, 4.5)
+    send_move(mut rig, beta, 15.70, -60.0, 4.5)
+    rig.tick()
+    assert(rig.server.items_see_snap_scans - snap1 <= 1, "4 same-tick moves must do at most 1 snapshot scan")
+    assert(rig.server.items_see_full_scans - full1 == 0, "4 same-tick sub-block moves must do 0 full scans")
+    assert(rig.server.items_see_cache_hits - hits1 >= 4, "4 same-tick sub-block moves must all hit SeeCache")
     stopped(mut rig)
 }
 
@@ -173,23 +275,28 @@ fn with_broadcast_view(v: Vanilla, view: i32, pct: i32) -> Vanilla {
     }
 }
 
-fn run_parity_script(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool) -> (List<ClientTrace>, u64, u64) {
+struct ParitySummary {
+    traces: List<ClientTrace>
+    hits: u64
+    fulls: u64
+    multi_fallbacks: u64
+    alpha_id: i32
+    beta_id: i32
+    step1_add_seen: usize
+    step1_rem_count: usize
+    step2_single_add: usize
+    step3_tp_add: usize
+    step8_mount_add: usize
+    step8_dismount_rem: usize
+}
+
+fn run_parity_script(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool) -> ParitySummary {
     let v_wide = with_broadcast_view(v, 5, 50)
     let (made, alpha) = one_player(v_wide, rsa, folder, String("Alpha"), true)
     var rig = made
     rig.server.see_cache_enabled = enable_cache
     let beta = rig.join(String("Beta"))
-    let view5 = ClientInformation {
-        language: String("en_us"),
-        view_distance: 5,
-        chat_visibility: ChatVisibility.Full,
-        chat_colors: true,
-        model_customisation: 127,
-        main_hand: HumanoidArm.Right,
-        text_filtering_enabled: false,
-        allows_listing: true,
-        particle_status: ParticleStatus.All,
-    }
+    let view5 = client_info(5)
     rig.send(alpha, packet(ServerboundClientInformation { information: view5.copy() }, State.Play))
     rig.send(beta, packet(ServerboundClientInformation { information: view5 }, State.Play))
     rig.console(String("gamemode creative Alpha"))
@@ -206,49 +313,63 @@ fn run_parity_script(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool
     }
 
     // Differing tracking ranges with view=5 (80 blocks) and entity-broadcast-range-percentage=50:
-    // - item (reach 4 chunks = 64 -> 50% = 32 blocks)
-    // - armor_stand (reach 10 chunks = 160 -> 50% = 80 blocks, capped by view 80)
-    // - pig (reach 10 chunks = 160 -> 50% = 80 blocks, capped by view 80)
-    // - player Beta (reach 32 chunks -> capped by view 80)
-    // Place 10 items right at the 32-block boundary so one step crosses all 10 AND Beta simultaneously
-    // (guaranteeing Beta's hash slot in `es.tracked` sits between items to prove exact add/remove order).
+    // - item (TRACKING_RANGE = 6 chunks = 96 -> 50% = 48 blocks)
+    // - minecart (CART_TRACKING_RANGE = 8 chunks = 128 -> 50% = 64 blocks)
+    // - armor_stand / pig (10 chunks = 160 -> 50% = 80 blocks, capped by view 80)
+    // - player Beta (32 chunks -> capped by view 80)
+    // Place 10 items at x = 50.0..50.18 so at Alpha x=1.5 all 10 (dist 48.5..48.68 > 48) AND Beta
+    // (dist 80.3 > 80) are outside, and a single step to x=2.5 crosses all 10 AND Beta simultaneously!
     for k in 0..10 {
-        let ix = 34.0 + f64(k) * 0.02
+        let ix = 50.0 + f64(k) * 0.02
         rig.console("summon minecraft:item {ix} -60 0.5 \{NoGravity:1b,Motion:[0.0d,0.0d,0.0d],PickupDelay:32767s,Item:\{id:\"minecraft:stone\",count:1\}\}")
     }
-    // One item further out for single-entity boundary crossing.
-    rig.console(String("summon minecraft:item 37.5 -60 0.5 \{PickupDelay:32767s,Item:\{id:\"minecraft:cobblestone\",count:1\}\}"))
-    // One armor_stand just outside the 80-block range.
-    rig.console(String("summon minecraft:armor_stand 82.0 -60 0.5 \{NoGravity:1b,Tags:[\"far_stand\"]\}"))
-    // One pig inside range to be moved/teleported and later killed.
+    // One item further out at x=53.5 (dist 50.5 > 48 at x=3.0; dist 47.7 <= 48 at x=5.8) for single-entity crossing.
+    rig.console(String("summon minecraft:item 53.5 -60 0.5 \{NoGravity:1b,Motion:[0.0d,0.0d,0.0d],PickupDelay:32767s,Item:\{id:\"minecraft:cobblestone\",count:1\}\}"))
+    // One armor_stand at x=92.0 (chunk 5, inside view=5; dist 86.2 > 80 at x=5.8 so genuinely outside until teleported).
+    rig.console(String("summon minecraft:armor_stand 92.0 -60 0.5 \{NoGravity:1b,Tags:[\"far_stand\"]\}"))
+    // One pig inside range to be killed while cache is warm.
     rig.console(String("summon minecraft:pig 20.5 -60 2.5 \{NoAI:1b,Tags:[\"mover\"]\}"))
-    // One boat for passenger fallback check.
-    rig.console(String("summon minecraft:oak_boat 4.5 -60 4.5 \{Tags:[\"test_boat\"]\}"))
+    // One minecart (64-block range) and one pig (80-block range) at x=74.5, z=4.5 (dist 70.0 from Alpha at 4.5, 4.5):
+    // cart alone is outside 64 blocks; mounting pig raises cart reach to 80 blocks -> crosses IN on move,
+    // dismounting drops reach back to 64 blocks -> crosses OUT on move.
+    rig.console(String("summon minecraft:minecart 74.5 -60 4.5 \{Tags:[\"test_cart\"]\}"))
+    rig.console(String("summon minecraft:pig 74.5 -60 4.5 \{NoAI:1b,Tags:[\"rider_pig\"]\}"))
     rig.tick_n(4)
 
+    let alpha_id = rig.clients[alpha].id
+    let beta_id = rig.clients[beta].id
     begin_capture(mut rig, [alpha, beta])
 
-    // 1. Sub-block steps inside safe band, then single step crossing BOTH items at 34.0 & 34.2.
+    // 1. Warm cache inside safe band (x = 1.0, 1.5), then single step to 2.5 crossing all 10 items + Beta simultaneously.
     send_move(mut rig, alpha, 1.0, -60.0, 0.5)
     rig.tick()
     send_move(mut rig, alpha, 1.5, -60.0, 0.5)
     rig.tick()
+    let seen_before_s1 = rig.clients[alpha].seen.len()
     send_move(mut rig, alpha, 2.5, -60.0, 0.5)
     rig.tick()
-    // Step back across both boundaries simultaneously (remove both in exact tracked order).
+    let step1_add_seen = rig.clients[alpha].seen.len() - seen_before_s1
+
+    // Step back across all 11 boundaries simultaneously (exact tracked remove order).
+    let rem_before_s1 = removed_ids(ClientTrace { seen: [], events: rig.clients[alpha].entity_events.copy(), heard: [] }).len()
     send_move(mut rig, alpha, 1.5, -60.0, 0.5)
     rig.tick()
+    let step1_rem_count = removed_ids(ClientTrace { seen: [], events: rig.clients[alpha].entity_events.copy(), heard: [] }).len() - rem_before_s1
 
-    // 2. Walk across the 37.5 item boundary (single add), then into the 82.0 stand boundary (diff range).
+    // 2. Re-enter 10 items + Beta at x=3.0, then cross ONLY the single 53.5 item boundary at x=5.8.
     send_move(mut rig, alpha, 3.0, -60.0, 0.5)
     rig.tick()
+    let seen_before_s2 = rig.clients[alpha].seen.len()
     send_move(mut rig, alpha, 5.8, -60.0, 0.5)
     rig.tick()
+    let step2_single_add = rig.clients[alpha].seen.len() - seen_before_s2
 
-    // 3. Entity teleported from outside (95.0) directly inside range while Alpha makes a sub-block move.
+    // 3. Entity teleported from outside (92.0, dist 86.2 > 80) directly inside range (12.5) while Alpha makes a sub-block move.
+    let seen_before_s3 = rig.clients[alpha].seen.len()
     rig.console(String("tp @e[tag=far_stand,limit=1] 12.5 -60 0.5"))
     send_move(mut rig, alpha, 5.9, -60.0, 0.5)
     rig.tick()
+    let step3_tp_add = rig.clients[alpha].seen.len() - seen_before_s3
 
     // 4. Spawn a fresh mob and kill an existing mob while Alpha's cache is warm.
     rig.console(String("summon minecraft:pig 14.5 -60 0.5 \{NoAI:1b,Tags:[\"fresh_pig\"]\}"))
@@ -264,7 +385,7 @@ fn run_parity_script(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool
     send_move(mut rig, alpha, 16.5, -60.0, 0.5)
     rig.tick()
 
-    // 6. Multi-player visibility + Spectator transition: Beta moves out of range, back in, switches mode.
+    // 6. Multi-player visibility + Spectator transition: Beta moves out of range (99.0 - 16.7 = 82.3 > 80), back in, switches mode.
     send_move(mut rig, beta, 83.0, -60.0, 0.5)
     send_move(mut rig, alpha, 16.6, -60.0, 0.5)
     rig.tick()
@@ -281,45 +402,80 @@ fn run_parity_script(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool
     send_move(mut rig, alpha, 17.0, -60.0, 0.5)
     rig.tick()
 
-    // 7. Player teleport far away and back.
+    // 7. Player teleport far away and back to (4.5, -60, 4.5), dist 70.0 from test_cart at (74.5, -60, 4.5).
     rig.console(String("tp Alpha 60.5 -60 0.5 0 0"))
     rig.accept_pending(alpha)
     rig.tick_n(2)
     rig.console(String("tp Alpha 4.5 -60 4.5 0 0"))
     rig.accept_pending(alpha)
     rig.tick_n(2)
+    // Prime Alpha's SeeCache at (4.5, -60, 4.5) where test_cart (dist 70.0 > 64) is NOT seen.
+    send_move(mut rig, alpha, 4.6, -60.0, 4.5)
+    rig.tick()
 
-    // 8. Passenger / vehicle fallback: mount fresh_pig into test_boat and move Alpha.
-    rig.console(String("ride @e[tag=fresh_pig,limit=1] mount @e[tag=test_boat,limit=1]"))
+    // 8. Range-driven passenger transition: mount rider_pig (80 blocks) into test_cart (64 blocks) at dist 69.9.
+    let seen_before_s8 = rig.clients[alpha].seen.len()
+    rig.console(String("ride @e[tag=rider_pig,limit=1] mount @e[tag=test_cart,limit=1]"))
     send_move(mut rig, alpha, 4.7, -60.0, 4.5)
     rig.tick()
-    rig.console(String("ride @e[tag=fresh_pig,limit=1] dismount"))
-    send_move(mut rig, alpha, 4.9, -60.0, 4.5)
+    let step8_mount_add = rig.clients[alpha].seen.len() - seen_before_s8
+
+    let rem_before_s8 = removed_ids(ClientTrace { seen: [], events: rig.clients[alpha].entity_events.copy(), heard: [] }).len()
+    rig.console(String("ride @e[tag=rider_pig,limit=1] dismount"))
+    send_move(mut rig, alpha, 4.8, -60.0, 4.5)
     rig.tick()
+    let step8_dismount_rem = removed_ids(ClientTrace { seen: [], events: rig.clients[alpha].entity_events.copy(), heard: [] }).len() - rem_before_s8
 
     let traces = finish_capture(mut rig, [alpha, beta])
     let hits = rig.server.items_see_cache_hits
     let fulls = rig.server.items_see_full_scans
+    let multi_fallbacks = rig.server.items_see_multi_fallbacks
     stopped(mut rig)
-    return (traces, hits, fulls)
+    return ParitySummary {
+        traces: traces,
+        hits: hits,
+        fulls: fulls,
+        multi_fallbacks: multi_fallbacks,
+        alpha_id: alpha_id,
+        beta_id: beta_id,
+        step1_add_seen: step1_add_seen,
+        step1_rem_count: step1_rem_count,
+        step2_single_add: step2_single_add,
+        step3_tp_add: step3_tp_add,
+        step8_mount_add: step8_mount_add,
+        step8_dismount_rem: step8_dismount_rem,
+    }
 }
 
 fn test_parity_vs_naive_boundary_and_ordering(v: Vanilla, rsa: RsaKey) {
-    let (cached, c_hits, c_fulls) = run_parity_script(v, rsa, String("cal1848-parity-cached"), true)
-    let (naive, n_hits, n_fulls) = run_parity_script(v, rsa, String("cal1848-parity-naive"), false)
-    assert_trace_eq("Alpha", cached[0], naive[0])
-    assert_trace_eq("Beta", cached[1], naive[1])
-    assert(n_hits == 0, "naive run must not hit SeeCache, got {n_hits}")
-    assert(c_hits >= 5, "expected >= 5 SeeCache hits in parity scenario, got {c_hits}")
-    assert(c_fulls < n_fulls, "cached run must do fewer full scans than naive ({c_fulls} vs {n_fulls})")
+    let cached = run_parity_script(v, rsa, String("cal1848-parity-cached"), true)
+    let naive = run_parity_script(v, rsa, String("cal1848-parity-naive"), false)
+    assert_trace_eq("Alpha", cached.traces[0], naive.traces[0])
+    assert_trace_eq("Beta", cached.traces[1], naive.traces[1])
+
+    // Verify every claimed transition actually crossed a range boundary.
+    assert(cached.step1_add_seen == 11, "step 1 must simultaneously add 10 items + Beta, got {cached.step1_add_seen}")
+    assert(cached.step1_rem_count == 11, "step 1b must simultaneously remove 10 items + Beta, got {cached.step1_rem_count}")
+    assert(cached.step2_single_add == 1, "step 2 must add the single 53.5 item, got {cached.step2_single_add}")
+    assert(cached.step3_tp_add == 1, "step 3 must add far_stand after teleport from 92.0 -> 12.5, got {cached.step3_tp_add}")
+    assert(cached.step8_mount_add == 1, "step 8 must add test_cart when rider_pig extends reach 64 -> 80, got {cached.step8_mount_add}")
+    assert(cached.step8_dismount_rem == 1, "step 8 must remove test_cart when rider_pig dismounts (80 -> 64), got {cached.step8_dismount_rem}")
+    assert(count_id(cached.traces[0].seen, cached.beta_id) >= 3, "Alpha must see Beta cross in multiple times")
+    assert(count_id(cached.traces[1].seen, cached.alpha_id) >= 2, "Beta must see Alpha cross in multiple times")
+
+    assert(naive.hits == 0, "naive run must not hit SeeCache, got {naive.hits}")
+    assert(cached.hits >= 5, "expected >= 5 SeeCache hits in parity scenario, got {cached.hits}")
+    assert(cached.multi_fallbacks >= 2, "expected >= 2 multi-change fallbacks (simultaneous add & remove), got {cached.multi_fallbacks}")
+    assert(cached.fulls < naive.fulls, "cached run must do fewer full scans than naive ({cached.fulls} vs {naive.fulls})")
 }
 
 // Verifies the geometric invariant `promo_band = SEE_BAND + me_moved`:
-// After warming SeeCache at x0 = 8.0 and walking to x = 12.0 (me_moved = 4.0 < SEE_BAND = 8.0),
-// an entity teleported to x = -29.0 is 41.0 blocks from Alpha (margin 9.0 > SEE_BAND), yet
-// only 37.0 blocks from x0 (margin 5.0 < SEE_BAND). Walking Alpha back to x = 2.0 stays inside
-// chunk 0 and within SEE_BAND of x0 (me_moved = 6.0 < 8.0) while crossing the 32-block tracking
-// boundary at x = 3.0.
+// Default client view is 2 chunks (32 blocks), capping the item's 48-block range to 32 blocks.
+// After warming SeeCache at x0 = 8.0 and walking to x = 15.0 (me_moved = 7.0 < SEE_BAND = 12.0),
+// an entity teleported to x = -30.5 is 45.6 blocks from Alpha (margin 13.6 > SEE_BAND = 12.0),
+// yet only 38.5 blocks from x0 (margin 6.5 < SEE_BAND, and 13.6 < SEE_BAND + me_moved = 19.1).
+// Walking Alpha back to x = 0.5 stays inside chunk 0 and within SEE_BAND of x0 while crossing
+// the 32-block tracking boundary at x = 1.5.
 fn test_dirty_promotion_after_offset_move(v: Vanilla, rsa: RsaKey) {
     let (cached, c_hits) = run_offset_promotion_same_chunk(v, rsa, String("cal1848-offset-cached"), true)
     let (naive, _) = run_offset_promotion_same_chunk(v, rsa, String("cal1848-offset-naive"), false)
@@ -336,10 +492,10 @@ fn run_offset_promotion_same_chunk(v: Vanilla, rsa: RsaKey, folder: String, enab
     rig.console(String("gamemode creative Alpha"))
     rig.console(String("tp Alpha 8.0 -60 8.0 0 0"))
     rig.accept_pending(alpha)
-    // Wait until all view=3 (49) chunks finish sending so ChunkSender.gen is settled.
+    // Wait until all view=2 chunks finish sending so ChunkSender.gen is settled.
     rig.tick_n(12)
 
-    // Item effective range = 50% of 64 = 32 blocks. Start well outside SEE_BAND (+60.0: dist 52, margin 20 > 12).
+    // Effective range is capped by client view=2 to 32 blocks. Start well outside SEE_BAND (+60.0: dist 52, margin 20 > 12).
     rig.console(String("summon minecraft:item 60.0 -60 8.0 \{NoGravity:1b,Motion:[0.0d,0.0d,0.0d],PickupDelay:32767s,Item:\{id:\"minecraft:emerald\",count:1\}\}"))
     rig.tick_n(2)
 
@@ -353,14 +509,14 @@ fn run_offset_promotion_same_chunk(v: Vanilla, rsa: RsaKey, folder: String, enab
 
     begin_capture(mut rig, [alpha])
 
-    // Teleport item to x = -30.5 (chunk -2): distance from x=15.1 is 45.6 (margin 13.6 > SEE_BAND = 12.0!),
+    // Teleport item to x = -30.5 (chunk -2): distance from x=15.1 is 45.6 (margin 13.6 > SEE_BAND = 12.0),
     // but distance from x0=8.0 is 38.5 (margin 6.5 < SEE_BAND = 12.0, and 13.6 < SEE_BAND + me_moved = 19.1).
     rig.console(String("tp @e[type=minecraft:item,limit=1] -30.5 -60 8.0"))
     send_move(mut rig, alpha, 15.1, -60.0, 8.0)
     rig.tick()
 
     // Walk Alpha back across x = 1.5 (distance 32.0 from -30.5) to x = 0.5, staying inside chunk 0
-    // AND staying within SEE_BAND of x0 = 8.0 (|0.5 - 8.0| = 7.5 < 12.0)!
+    // and within SEE_BAND of x0 = 8.0 (|0.5 - 8.0| = 7.5 < 12.0).
     send_move(mut rig, alpha, 8.0, -60.0, 8.0)
     rig.tick()
     send_move(mut rig, alpha, 3.0, -60.0, 8.0)
@@ -372,4 +528,275 @@ fn run_offset_promotion_same_chunk(v: Vanilla, rsa: RsaKey, folder: String, enab
     let hits = rig.server.items_see_cache_hits
     stopped(mut rig)
     return (traces[0].copy(), hits)
+}
+
+// B1 regression: same-tick player drift must use monotonic `player_drift_base`, never `cur_p_drift`,
+// so when A moves 1.0 (setting tick_max=1.0 and refreshing margins to 0.65), B moves 0.55 (<= tick_max),
+// and A moves 0.15 (crossing 80.0 to 79.95) all in ONE tick, both players still add each other.
+fn run_b1_case(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool) -> (List<ClientTrace>, i32, i32) {
+    let v_wide = with_broadcast_view(v, 5, 100)
+    let (made, alpha) = one_player(v_wide, rsa, folder, String("Alpha"), true)
+    var rig = made
+    rig.server.see_cache_enabled = enable_cache
+    let beta = rig.join(String("Beta"))
+    let view5 = client_info(5)
+    rig.send(alpha, packet(ServerboundClientInformation { information: view5.copy() }, State.Play))
+    rig.send(beta, packet(ServerboundClientInformation { information: view5 }, State.Play))
+    rig.console(String("gamemode creative Alpha"))
+    rig.console(String("gamemode creative Beta"))
+    rig.console(String("tp Alpha 0.5 -60 0.5 0 0"))
+    rig.console(String("tp Beta 82.15 -60 0.5 0 0"))
+    rig.accept_pending(alpha)
+    rig.accept_pending(beta)
+    for _ in 0..12 {
+        rig.send(alpha, chunks_received())
+        rig.send(beta, chunks_received())
+        rig.tick()
+    }
+
+    // Warm both caches at x=0.5 and x=82.15 (distance 81.65 > 80.0, initial p_inner = v_inner = 1.65).
+    send_move(mut rig, alpha, 0.5, -60.0, 0.5)
+    send_move(mut rig, beta, 82.15, -60.0, 0.5)
+    rig.tick()
+
+    // Wiggle Alpha 0.5 -> 1.3 -> 0.5 on the prior tick (me_travel = 1.60 < 1.65, leaving 0.05 inner
+    // budget) so the first move of the next tick (0.5 -> 1.5, step 1.0) genuinely triggers a
+    // watchlist refresh to p_inner = v_inner = 0.65 while setting tick_max_player_step = 1.0.
+    send_move(mut rig, alpha, 1.3, -60.0, 0.5)
+    rig.tick()
+    send_move(mut rig, alpha, 0.5, -60.0, 0.5)
+    rig.tick()
+
+    let alpha_id = rig.clients[alpha].id
+    let beta_id = rig.clients[beta].id
+    begin_capture(mut rig, [alpha, beta])
+
+    // All three moves inside ONE single tick:
+    // 1. Alpha moves 0.5 -> 1.5 (dist 80.65, refreshes margins to 0.65).
+    // 2. Beta moves 82.15 -> 81.6 (dist 80.10, still outside; step 0.55 <= tick_max 1.0).
+    // 3. Alpha moves 1.5 -> 1.65 (dist 79.95 <= 80.0, crosses inside!).
+    send_move(mut rig, alpha, 1.5, -60.0, 0.5)
+    send_move(mut rig, beta, 81.6, -60.0, 0.5)
+    send_move(mut rig, alpha, 1.65, -60.0, 0.5)
+    rig.tick()
+
+    let traces = finish_capture(mut rig, [alpha, beta])
+    stopped(mut rig)
+    return (traces, alpha_id, beta_id)
+}
+
+fn test_b1_same_tick_player_drift(v: Vanilla, rsa: RsaKey) {
+    let (cached, alpha_id, beta_id) = run_b1_case(v, rsa, String("cal1848-b1-cached"), true)
+    let (naive, _, _) = run_b1_case(v, rsa, String("cal1848-b1-naive"), false)
+    assert_trace_eq("B1 Alpha", cached[0], naive[0])
+    assert_trace_eq("B1 Beta", cached[1], naive[1])
+    assert(count_id(cached[0].seen, beta_id) == 1, "B1: Alpha must receive add_entity for Beta on same-tick crossing")
+    assert(count_id(cached[1].seen, alpha_id) == 1, "B1: Beta must receive add_entity for Alpha on same-tick crossing")
+}
+
+// B2 regression: entity teleported in (paired by section pass without player move) and teleported
+// back to its original X/Z (zero net X/Z delta, same section on 2nd teleport) must still be marked
+// dirty via `Tracker.see_vis_gen` so the next small viewer move removes it immediately.
+fn run_b2_case(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool) -> (ClientTrace, ClientTrace) {
+    let v_wide = with_broadcast_view(v, 5, 50)
+    let (made, alpha) = one_player(v_wide, rsa, folder, String("Alpha"), true)
+    var rig = made
+    rig.server.see_cache_enabled = enable_cache
+    rig.send(alpha, packet(ServerboundClientInformation { information: client_info(5) }, State.Play))
+    rig.console(String("gamemode creative Alpha"))
+    rig.console(String("tp Alpha 4.5 -60 0.5 0 0"))
+    rig.accept_pending(alpha)
+    for _ in 0..12 {
+        rig.send(alpha, chunks_received())
+        rig.tick()
+    }
+
+    // Item range at view=5, pct=50 is 48 blocks. Place stationary item at x=55.0 (dist 50.5 > 48).
+    rig.console(String("summon minecraft:item 55.0 -60 0.5 \{NoGravity:1b,Motion:[0.0d,0.0d,0.0d],PickupDelay:32767s,Item:\{id:\"minecraft:diamond\",count:1\}\}"))
+    rig.tick_n(3)
+
+    // Warm Alpha's SeeCache at (4.5, -60, 0.5).
+    send_move(mut rig, alpha, 4.5, -60.0, 0.5)
+    rig.tick()
+
+    // Teleport item to (49.0, -40, 0.5) (dist 44.5 <= 48, new Y section) and tick WITHOUT player move.
+    begin_capture(mut rig, [alpha])
+    rig.console(String("tp @e[type=minecraft:item,limit=1] 49.0 -40 0.5"))
+    rig.tick()
+    let pair_trace = finish_capture(mut rig, [alpha])[0].copy()
+
+    // Teleport item back to (55.0, -40, 0.5): net X/Z delta from original snapshot is 0 and section
+    // (chunk x=3, section y=-3) does NOT change on this 2nd teleport!
+    begin_capture(mut rig, [alpha])
+    rig.console(String("tp @e[type=minecraft:item,limit=1] 55.0 -40 0.5"))
+    send_move(mut rig, alpha, 4.6, -60.0, 0.5)
+    rig.tick()
+    let rem_trace = finish_capture(mut rig, [alpha])[0].copy()
+
+    stopped(mut rig)
+    return (pair_trace, rem_trace)
+}
+
+fn test_b2_entity_round_trip_between_snapshots(v: Vanilla, rsa: RsaKey) {
+    let (c_pair, c_rem) = run_b2_case(v, rsa, String("cal1848-b2-cached"), true)
+    let (n_pair, n_rem) = run_b2_case(v, rsa, String("cal1848-b2-naive"), false)
+    assert_trace_eq("B2 pair", c_pair, n_pair)
+    assert_trace_eq("B2 remove", c_rem, n_rem)
+    assert(c_pair.seen.len() == 1, "B2: section pass must pair the teleported item to Alpha, got {c_pair.seen.len()}")
+    let item_id = c_pair.seen[0]
+    assert(count_id(removed_ids(c_rem), item_id) == 1, "B2: small viewer move after round-trip teleport must remove item {item_id}")
+}
+
+// B3 regression: within one packet drain, Alpha requests view=2 and crosses a vertical section
+// without changing X/Z (so `track` updates Alpha's view/sender AFTER Alpha's `items_see`), then
+// Beta moves in the same drain. Beta must not trust Alpha's pre-`track` snapshot and must remove
+// Beta from Alpha's view.
+fn run_b3_case(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool) -> (List<ClientTrace>, i32) {
+    let v_wide = with_broadcast_view(v, 5, 100)
+    let (made, alpha) = one_player(v_wide, rsa, folder, String("Alpha"), true)
+    var rig = made
+    rig.server.see_cache_enabled = enable_cache
+    let beta = rig.join(String("Beta"))
+    let view5 = client_info(5)
+    rig.send(alpha, packet(ServerboundClientInformation { information: view5.copy() }, State.Play))
+    rig.send(beta, packet(ServerboundClientInformation { information: view5 }, State.Play))
+    rig.console(String("gamemode creative Alpha"))
+    rig.console(String("gamemode creative Beta"))
+    // Alpha at y=-49.0 (section y=-4), Beta 50 blocks away (visible at view=5 -> 80, outside view=2 -> 32).
+    rig.console(String("tp Alpha 4.5 -49 4.5 0 0"))
+    rig.console(String("tp Beta 54.5 -60 4.5 0 0"))
+    rig.accept_pending(alpha)
+    rig.accept_pending(beta)
+    for _ in 0..12 {
+        rig.send(alpha, chunks_received())
+        rig.send(beta, chunks_received())
+        rig.tick()
+    }
+
+    // Warm caches for both players.
+    send_move(mut rig, alpha, 4.5, -49.0, 4.5)
+    send_move(mut rig, beta, 54.5, -60.0, 4.5)
+    rig.tick()
+
+    let beta_id = rig.clients[beta].id
+    begin_capture(mut rig, [alpha, beta])
+
+    // Single packet drain:
+    // 1. Alpha requests view=2 (stored in con.information, applied on next `track`).
+    // 2. Alpha crosses vertical section y=-49 -> -47 with same X/Z (4.5, 4.5), calling `items_see`
+    //    (with old view=5) and then `track` (applying view=2 and bumping ChunkSender.gen).
+    // 3. Beta makes a tiny sub-block move in the same drain.
+    rig.send(alpha, packet(ServerboundClientInformation { information: client_info(2) }, State.Play))
+    send_move(mut rig, alpha, 4.5, -47.0, 4.5)
+    send_move(mut rig, beta, 54.6, -60.0, 4.5)
+    rig.tick()
+
+    let traces = finish_capture(mut rig, [alpha, beta])
+    stopped(mut rig)
+    return (traces, beta_id)
+}
+
+fn test_b3_trusted_player_snap_view_change_same_drain(v: Vanilla, rsa: RsaKey) {
+    let (cached, beta_id) = run_b3_case(v, rsa, String("cal1848-b3-cached"), true)
+    let (naive, _) = run_b3_case(v, rsa, String("cal1848-b3-naive"), false)
+    assert_trace_eq("B3 Alpha", cached[0], naive[0])
+    assert_trace_eq("B3 Beta", cached[1], naive[1])
+    assert(count_id(removed_ids(cached[0]), beta_id) == 1, "B3: Beta's move in same drain must remove Beta from Alpha's reduced view=2")
+}
+
+// B4 regression: repeated spawn/despawn near the boundary must compact dead IDs so watchlists stay
+// bounded (never growing unboundedly as `dirty_seq` advances), and dirty ring overflow (513+ pushes)
+// must fall back cleanly with exact parity against naive.
+fn run_b4_case(v: Vanilla, rsa: RsaKey, folder: String, enable_cache: bool) -> (ClientTrace, usize, u64) {
+    let v_wide = with_broadcast_view(v, 5, 50)
+    let (made, alpha) = one_player(v_wide, rsa, folder, String("Alpha"), true)
+    var rig = made
+    rig.server.see_cache_enabled = enable_cache
+    rig.send(alpha, packet(ServerboundClientInformation { information: client_info(5) }, State.Play))
+    rig.console(String("gamemode creative Alpha"))
+    rig.console(String("tp Alpha 4.5 -60 4.5 0 0"))
+    rig.accept_pending(alpha)
+    for _ in 0..12 {
+        rig.send(alpha, chunks_received())
+        rig.tick()
+    }
+
+    // Warm SeeCache at x=4.5 (item range = 48 blocks -> boundary at x=52.5, SEE_BAND=12 -> 56.0 is inside band).
+    send_move(mut rig, alpha, 4.5, -60.0, 4.5)
+    rig.tick()
+
+    let alpha_id = rig.clients[alpha].id
+    begin_capture(mut rig, [alpha])
+    let hits0 = rig.server.items_see_cache_hits
+    var max_watch_e: usize = 0
+
+    // 40 rounds x 3 items = 120 promoted-then-killed boundary items with tiny moves so SeeCache stays warm.
+    for round in 0..40 {
+        for j in 0..3 {
+            let ix = 56.0 + f64(j) * 0.2
+            rig.console("summon minecraft:item {ix} -60 4.5 \{NoGravity:1b,Motion:[0.0d,0.0d,0.0d],PickupDelay:32767s,Tags:[\"b4_churn\"],Item:\{id:\"minecraft:stick\",count:1\}\}")
+        }
+        let mx = 4.5 + f64(round % 2) * 0.01
+        send_move(mut rig, alpha, mx, -60.0, 4.5)
+        rig.tick()
+        if let lens = rig.server.see_cache_watch_lens_for_test(alpha_id) {
+            if lens.0 > max_watch_e {
+                max_watch_e = lens.0
+            }
+        }
+        rig.console(String("kill @e[tag=b4_churn]"))
+        send_move(mut rig, alpha, mx + 0.005, -60.0, 4.5)
+        rig.tick()
+    }
+
+    // Verify player & viewer watchlists also compact dead IDs when a boundary player disconnects.
+    let temp = rig.join(String("Temp"))
+    rig.send(temp, packet(ServerboundClientInformation { information: client_info(5) }, State.Play))
+    rig.console(String("gamemode creative Temp"))
+    rig.console(String("tp Temp 83.0 -60 4.5 0 0"))
+    rig.accept_pending(temp)
+    rig.tick_n(3)
+    send_move(mut rig, alpha, 4.51, -60.0, 4.5)
+    rig.tick()
+    if enable_cache {
+        if let lens = rig.server.see_cache_watch_lens_for_test(alpha_id) {
+            assert(lens.1 == 1 and lens.2 == 1, "B4: expected Temp in watch_players & watch_viewers, got ({lens.1}, {lens.2})")
+        }
+    }
+    rig.console(String("kick Temp"))
+    rig.tick()
+    send_move(mut rig, alpha, 4.50, -60.0, 4.5)
+    rig.tick()
+    if enable_cache {
+        if let lens = rig.server.see_cache_watch_lens_for_test(alpha_id) {
+            assert(lens.1 == 0 and lens.2 == 0, "B4: expected disconnected Temp compacted from watch_players & watch_viewers, got ({lens.1}, {lens.2})")
+        }
+    }
+
+    // Trigger dirty ring overflow (> 512 pushes) while an entity teleports across the boundary,
+    // verifying clean fallback and exact parity with naive.
+    rig.console(String("summon minecraft:item 60.0 -60 4.5 \{NoGravity:1b,Motion:[0.0d,0.0d,0.0d],PickupDelay:32767s,Tags:[\"b4_over\"],Item:\{id:\"minecraft:gold_ingot\",count:1\}\}"))
+    rig.tick()
+    for i in 0..515 {
+        rig.server.push_see_dirty_for_test(0, 70000 + i, false)
+    }
+    rig.console(String("tp @e[tag=b4_over,limit=1] 10.0 -60 4.5"))
+    send_move(mut rig, alpha, 4.52, -60.0, 4.5)
+    rig.tick()
+
+    let trace = finish_capture(mut rig, [alpha])[0].copy()
+    let hits_delta = rig.server.items_see_cache_hits - hits0
+    stopped(mut rig)
+    return (trace, max_watch_e, hits_delta)
+}
+
+fn test_b4_watchlist_compaction_and_dirty_ring_overflow(v: Vanilla, rsa: RsaKey) {
+    let (cached, max_watch_e, hits_delta) = run_b4_case(v, rsa, String("cal1848-b4-cached"), true)
+    let (naive, _, _) = run_b4_case(v, rsa, String("cal1848-b4-naive"), false)
+    assert_trace_eq("B4", cached, naive)
+    assert(hits_delta >= 50, "B4: expected SeeCache to remain active during churn, got {hits_delta} hits")
+    // Without dead-ID compaction, 120 spawned/killed items would grow watch_entities to 120.
+    // With amortized doubling compaction (threshold max(2*live, 32)), watch_entities stays <= 34.
+    assert(max_watch_e <= 35, "B4: watch_entities grew unboundedly during spawn/despawn churn: max={max_watch_e}")
+    assert(not cached.seen.is_empty(), "B4: expected teleported item after dirty-ring overflow to be added")
 }

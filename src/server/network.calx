@@ -1747,6 +1747,9 @@ impl TrackSeeState {
         self.roll_player_tick(tick)
         if let prev = self.player_snap.get(id) {
             let meta_changed = prev.chunk != chunk or prev.view != view or prev.spec != spec or prev.cam_none != cam_none or prev.in_world != in_w or prev.sender_gen != sender_gen or prev.slot != slot
+            if not meta_changed and prev.x == x and prev.z == z and (sync_seq == 0 or prev.seen_sync == sync_seq) {
+                return
+            }
             var disp = if prev.tick_id == tick { prev.tick_disp } else { 0.0 }
             var dirty = meta_changed
             if not dirty and (prev.x != x or prev.z != z) {
@@ -1802,6 +1805,9 @@ struct SeeCache {
     watch_entities: List<i32>
     watch_players: List<i32>
     watch_viewers: List<i32>
+    watch_e_prune_at: usize
+    watch_p_prune_at: usize
+    watch_v_prune_at: usize
     e_inner: f64
     e_travel0: f64
     e_drift_inner0: f64
@@ -4425,8 +4431,10 @@ pub struct Network {
     waypoint_defaults_valid: bool = false
     pub see_cache_enabled: bool = true
     pub items_see_full_scans: u64 = 0
+    pub items_see_snap_scans: u64 = 0
     pub items_see_cache_hits: u64 = 0
     pub items_see_fast_skips: u64 = 0
+    pub items_see_multi_fallbacks: u64 = 0
     player_sync_trusted: bool = false
     player_state_epoch: u64 = 1
     // Entity slices interleave with player ticks. Reuse only within begin_items..end_items;
@@ -18536,6 +18544,45 @@ impl Network {
         if not es.list.is_mob(id) { return none }
         let found = es.list.mob(id).owner_found else return none
         return some(found.value.id)
+    }
+
+    pub fn see_cache_watch_lens_for_test(self, entity_id: i32) -> (usize, usize, usize)? {
+        let slot = self.slot_of_entity(entity_id) else return none
+        let con = self.connections[slot] else return none
+        let cache = con.player.see_cache else return none
+        return some((cache.value.watch_entities.len(), cache.value.watch_players.len(), cache.value.watch_viewers.len()))
+    }
+
+    pub fn level_track_vis_gen_for_test(self, d: usize) -> u64 {
+        return self.levels[d].track_vis_gen
+    }
+
+    pub fn bump_level_track_vis_for_test(mut self, d: usize, pos: ChunkPos) {
+        self.levels[d].bump_track_vis(pos.pack())
+    }
+
+    pub fn track_vis_changed_near_for_test(self, d: usize, since: u64, cx: i32, cz: i32, radius: i32) -> bool {
+        return self.levels[d].track_vis_changed_near(since, cx, cz, radius)
+    }
+
+    pub fn push_see_dirty_for_test(mut self, d: usize, id: i32, is_player: bool) {
+        if let es = mut self.entities[d] {
+            if es.see_state == none {
+                es.see_state = some(Box(TrackSeeState()))
+            }
+            if let st = mut es.see_state {
+                st.value.push_dirty(id, is_player)
+            }
+        }
+    }
+
+    pub fn see_dirty_seq_for_test(self, d: usize) -> (u64, u64) {
+        if let es = self.entities[d] {
+            if let st = es.see_state {
+                return (st.value.dirty_seq, st.value.dirty_floor())
+            }
+        }
+        return (0u64, 0u64)
     }
 
     /// For tests: whether the mob `id` of the level `d` has the effect `name`, as `effect_id`
@@ -55346,6 +55393,7 @@ impl Network {
         if d >= self.entities.len() {
             return
         }
+        var did_entity_sync = false
         if let es = mut self.entities[d] {
             if es.see_state == none {
                 es.see_state = some(Box(TrackSeeState()))
@@ -55355,6 +55403,7 @@ impl Network {
             var all_ok = true
             var dirty_new = List<(i32, bool)>()
             if need_entity_sync {
+                did_entity_sync = true
                 if es.list.has_any_riders() {
                     riders_ranges(mut es)
                 }
@@ -55363,10 +55412,16 @@ impl Network {
                         all_ok = false
                         break
                     }
+                    var dirty_id = false
                     let r_now = es.trackers[id].riders
                     if r_now != es.trackers[id].see_snap_riders {
                         es.trackers[id].see_snap_riders = r_now
-                        dirty_new.push((id, is_player))
+                        dirty_id = true
+                    }
+                    let vg_now = es.trackers[id].see_vis_gen
+                    if vg_now != es.trackers[id].see_snap_vis_gen {
+                        es.trackers[id].see_snap_vis_gen = vg_now
+                        dirty_id = true
                     }
                     if not is_player {
                         let (ex, ez, needs) = es.list.track_place(id) else {
@@ -55386,13 +55441,13 @@ impl Network {
                                 es.trackers[id].see_snap_z = ez
                                 es.trackers[id].see_snap_ck = ec
                                 if ec != oc {
-                                    dirty_new.push((id, false))
+                                    dirty_id = true
                                 } else {
                                     let dx = ex - ox
                                     let dz = ez - oz
                                     let d2 = dx * dx + dz * dz
                                     if d2 > SEE_STEP_CAP * SEE_STEP_CAP {
-                                        dirty_new.push((id, false))
+                                        dirty_id = true
                                     } else {
                                         let step = d2.sqrt()
                                         if step > max_step {
@@ -55406,8 +55461,11 @@ impl Network {
                             es.trackers[id].see_snap_z = ez
                             es.trackers[id].see_snap_ck = ec
                             es.trackers[id].see_snap_valid = true
-                            dirty_new.push((id, false))
+                            dirty_id = true
                         }
+                    }
+                    if dirty_id {
+                        dirty_new.push((id, is_player))
                     }
                 }
             }
@@ -55465,6 +55523,9 @@ impl Network {
                 }
             }
         }
+        if did_entity_sync {
+            self.items_see_snap_scans += 1
+        }
     }
 
     fn apply_items_see_changes(mut self, d: usize, con: mut Connection, changed: List<(i32, bool)>, changed_self: List<(u64, usize)>) {
@@ -55479,23 +55540,35 @@ impl Network {
         for (id, player) in changed {
             if not player {
                 var tr = es.trackers.remove(id) else continue
+                let synced_vg = tr.see_snap_vis_gen == tr.see_vis_gen
                 self.update_tracked_entity(d, mut es, id, mut tr, mut con)
+                if synced_vg {
+                    tr.see_snap_vis_gen = tr.see_vis_gen
+                }
                 es.trackers.insert(id, tr)
             } else if id == con.player.entity_id {
                 var tr = es.trackers.remove(id) else continue
+                let synced_vg = tr.see_snap_vis_gen == tr.see_vis_gen
                 let riding = rides_in(es.list, con)
                 for (_, slot) in self_sorted {
                     var viewer = self.connections[slot].take() else continue
                     self.player_seen_riding(mut tr, con, mut viewer, riding.copy())
                     self.connections[slot] = some(viewer)
                 }
+                if synced_vg {
+                    tr.see_snap_vis_gen = tr.see_vis_gen
+                }
                 es.trackers.insert(id, tr)
             } else {
                 let slot = self.slot_of_entity(id) else continue
                 var tr = es.trackers.remove(id) else continue
+                let synced_vg = tr.see_snap_vis_gen == tr.see_vis_gen
                 if let target = self.connections[slot].take() {
                     self.player_seen_riding(mut tr, target, mut con, rides_in(es.list, target))
                     self.connections[slot] = some(target)
+                }
+                if synced_vg {
+                    tr.see_snap_vis_gen = tr.see_vis_gen
                 }
                 es.trackers.insert(id, tr)
             }
@@ -55525,6 +55598,7 @@ impl Network {
                 self.sync_see_snapshots(d, con)
                 var cache_done = false
                 var fast_skip = false
+                var multi_fallback = false
                 var cache_changed = List<(i32, bool)>()
                 var cache_self = List<(u64, usize)>()
                 if let es_ref = self.entities[d] {
@@ -55549,7 +55623,8 @@ impl Network {
                             let pct = self.world.settings.entity_broadcast_range_percentage
                             let level_vis_gen = self.levels[d].track_vis_gen
                             let cur_e_drift = state_box.value.entity_drift
-                            let cur_p_drift = state_box.value.player_drift_base + state_box.value.tick_max_player_step
+                            let cur_p_base = state_box.value.player_drift_base
+                            let cur_p_drift = cur_p_base + state_box.value.tick_max_player_step
                             let dirty_floor = state_box.value.dirty_floor()
                             if let taken_cache = con.player.see_cache.take() {
                                 var cache_box = taken_cache
@@ -55616,7 +55691,9 @@ impl Network {
                                             var ok_cache = true
                                             if me_in_world and need_watch_e {
                                                 var min_m = SEE_BAND + 1.0
-                                                for id in cache_box.value.watch_entities {
+                                                var w_e: usize = 0
+                                                for r_e in 0..cache_box.value.watch_entities.len() {
+                                                    let id = cache_box.value.watch_entities[r_e]
                                                     if not es_ref.tracked.contains(id) {
                                                         continue
                                                     }
@@ -55649,6 +55726,14 @@ impl Network {
                                                     if m < min_m {
                                                         min_m = m
                                                     }
+                                                    cache_box.value.watch_entities[w_e] = id
+                                                    w_e += 1
+                                                }
+                                                if ok_cache {
+                                                    while cache_box.value.watch_entities.len() > w_e {
+                                                        _ = cache_box.value.watch_entities.pop()
+                                                    }
+                                                    cache_box.value.watch_e_prune_at = if w_e * 2 > 32 { w_e * 2 } else { 32 }
                                                 }
                                                 cache_box.value.e_inner = min_m
                                                 cache_box.value.e_travel0 = cache_box.value.me_travel
@@ -55696,10 +55781,26 @@ impl Network {
                                                         }
                                                     }
                                                 }
+                                                if ok_cache and cache_box.value.watch_entities.len() >= cache_box.value.watch_e_prune_at {
+                                                    var w_e: usize = 0
+                                                    for r_e in 0..cache_box.value.watch_entities.len() {
+                                                        let wid = cache_box.value.watch_entities[r_e]
+                                                        if es_ref.tracked.contains(wid) {
+                                                            cache_box.value.watch_entities[w_e] = wid
+                                                            w_e += 1
+                                                        }
+                                                    }
+                                                    while cache_box.value.watch_entities.len() > w_e {
+                                                        _ = cache_box.value.watch_entities.pop()
+                                                    }
+                                                    cache_box.value.watch_e_prune_at = if w_e * 2 > 32 { w_e * 2 } else { 32 }
+                                                }
                                             }
                                             if ok_cache and me_in_world and need_watch_p {
                                                 var min_m = SEE_BAND + 1.0
-                                                for id in cache_box.value.watch_players {
+                                                var w_p: usize = 0
+                                                for r_p in 0..cache_box.value.watch_players.len() {
+                                                    let id = cache_box.value.watch_players[r_p]
                                                     if not es_ref.tracked.contains(id) {
                                                         continue
                                                     }
@@ -55733,13 +55834,21 @@ impl Network {
                                                     if vis != tr_ref.seen_set.contains(me_id) {
                                                         cache_changed.push((id, true))
                                                     }
+                                                    cache_box.value.watch_players[w_p] = id
+                                                    w_p += 1
+                                                }
+                                                if ok_cache {
+                                                    while cache_box.value.watch_players.len() > w_p {
+                                                        _ = cache_box.value.watch_players.pop()
+                                                    }
+                                                    cache_box.value.watch_p_prune_at = if w_p * 2 > 32 { w_p * 2 } else { 32 }
                                                 }
                                                 cache_box.value.p_inner = min_m
                                                 cache_box.value.p_travel0 = cache_box.value.me_travel
-                                                cache_box.value.p_drift_inner0 = cur_p_drift
+                                                cache_box.value.p_drift_inner0 = cur_p_base
                                             }
                                             if ok_cache and me_in_world and not extra_p.is_empty() {
-                                                let p_base = (cache_box.value.me_travel - cache_box.value.p_travel0) + (cur_p_drift - cache_box.value.p_drift_inner0)
+                                                let p_base = (cache_box.value.me_travel - cache_box.value.p_travel0) + (cur_p_base - cache_box.value.p_drift_inner0)
                                                 for id in extra_p {
                                                     if not es_ref.tracked.contains(id) {
                                                         continue
@@ -55781,6 +55890,24 @@ impl Network {
                                                         cache_changed.push((id, true))
                                                     }
                                                 }
+                                                if ok_cache and cache_box.value.watch_players.len() >= cache_box.value.watch_p_prune_at {
+                                                    var w_p: usize = 0
+                                                    for r_p in 0..cache_box.value.watch_players.len() {
+                                                        let wid = cache_box.value.watch_players[r_p]
+                                                        if es_ref.tracked.contains(wid) {
+                                                            if let slot = self.slot_of_entity(wid) {
+                                                                if self.connections[slot] != none {
+                                                                    cache_box.value.watch_players[w_p] = wid
+                                                                    w_p += 1
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    while cache_box.value.watch_players.len() > w_p {
+                                                        _ = cache_box.value.watch_players.pop()
+                                                    }
+                                                    cache_box.value.watch_p_prune_at = if w_p * 2 > 32 { w_p * 2 } else { 32 }
+                                                }
                                             }
                                             if ok_cache and me_tracked and (need_watch_v or not extra_v.is_empty()) {
                                                 if let me_tr = es_ref.trackers.find(me_id) {
@@ -55789,7 +55916,9 @@ impl Network {
                                                     var any_self = false
                                                     if need_watch_v {
                                                         var min_m = SEE_BAND + 1.0
-                                                        for vid in cache_box.value.watch_viewers {
+                                                        var w_v: usize = 0
+                                                        for r_v in 0..cache_box.value.watch_viewers.len() {
+                                                            let vid = cache_box.value.watch_viewers[r_v]
                                                             let slot = self.slot_of_entity(vid) else continue
                                                             let viewer_ref = self.connections[slot] else continue
                                                             if viewer_ref.phase != Phase.Play or viewer_ref.gone or viewer_ref.player.dim != d or viewer_ref.player.entity_id == me_id or not in_world(viewer_ref) {
@@ -55814,13 +55943,19 @@ impl Network {
                                                                 cache_self.push((viewer_ref.player.entered, slot))
                                                                 any_self = true
                                                             }
+                                                            cache_box.value.watch_viewers[w_v] = vid
+                                                            w_v += 1
                                                         }
+                                                        while cache_box.value.watch_viewers.len() > w_v {
+                                                            _ = cache_box.value.watch_viewers.pop()
+                                                        }
+                                                        cache_box.value.watch_v_prune_at = if w_v * 2 > 32 { w_v * 2 } else { 32 }
                                                         cache_box.value.v_inner = min_m
                                                         cache_box.value.v_travel0 = cache_box.value.me_travel
-                                                        cache_box.value.v_drift_inner0 = cur_p_drift
+                                                        cache_box.value.v_drift_inner0 = cur_p_base
                                                     }
                                                     if not extra_v.is_empty() {
-                                                        let v_base = (cache_box.value.me_travel - cache_box.value.v_travel0) + (cur_p_drift - cache_box.value.v_drift_inner0)
+                                                        let v_base = (cache_box.value.me_travel - cache_box.value.v_travel0) + (cur_p_base - cache_box.value.v_drift_inner0)
                                                         for vid in extra_v {
                                                             let slot = self.slot_of_entity(vid) else continue
                                                             let viewer_ref = self.connections[slot] else continue
@@ -55853,6 +55988,24 @@ impl Network {
                                                                 any_self = true
                                                             }
                                                         }
+                                                        if cache_box.value.watch_viewers.len() >= cache_box.value.watch_v_prune_at {
+                                                            var w_v: usize = 0
+                                                            for r_v in 0..cache_box.value.watch_viewers.len() {
+                                                                let vid = cache_box.value.watch_viewers[r_v]
+                                                                if let slot = self.slot_of_entity(vid) {
+                                                                    if let viewer_ref = self.connections[slot] {
+                                                                        if viewer_ref.phase == Phase.Play and not viewer_ref.gone and viewer_ref.player.dim == d and viewer_ref.player.entity_id != me_id and in_world(viewer_ref) {
+                                                                            cache_box.value.watch_viewers[w_v] = vid
+                                                                            w_v += 1
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            while cache_box.value.watch_viewers.len() > w_v {
+                                                                _ = cache_box.value.watch_viewers.pop()
+                                                            }
+                                                            cache_box.value.watch_v_prune_at = if w_v * 2 > 32 { w_v * 2 } else { 32 }
+                                                        }
                                                     }
                                                     if any_self {
                                                         cache_changed.push((me_id, true))
@@ -55863,8 +56016,12 @@ impl Network {
                                             }
                                             // Exact `es.tracked` order is trivially preserved for 0 or 1 changed entry;
                                             // if >= 2 entries changed simultaneously, fall through to the exact full scan.
-                                            if ok_cache and cache_changed.len() <= 1 {
-                                                cache_done = true
+                                            if ok_cache {
+                                                if cache_changed.len() <= 1 {
+                                                    cache_done = true
+                                                } else {
+                                                    multi_fallback = true
+                                                }
                                             }
                                         }
                                     }
@@ -55875,6 +56032,9 @@ impl Network {
                             }
                         }
                     }
+                }
+                if multi_fallback {
+                    self.items_see_multi_fallbacks += 1
                 }
                 if cache_done {
                     self.items_see_cache_hits += 1
@@ -56074,6 +56234,9 @@ impl Network {
                             e_drift0: e_drift0,
                             p_drift0: p_drift0,
                             dirty_seq: es_ref.see_state!.value.dirty_seq,
+                            watch_e_prune_at: if watch_e.len() * 2 > 32 { watch_e.len() * 2 } else { 32 },
+                            watch_p_prune_at: if watch_p.len() * 2 > 32 { watch_p.len() * 2 } else { 32 },
+                            watch_v_prune_at: if watch_v.len() * 2 > 32 { watch_v.len() * 2 } else { 32 },
                             watch_entities: watch_e,
                             watch_players: watch_p,
                             watch_viewers: watch_v,
@@ -56102,6 +56265,11 @@ impl Network {
                 self.apply_items_see_changes(d, mut con, changed, changed_self)
                 return
             }
+            if not did_full {
+                self.items_see_full_scans += 1
+            }
+        } else {
+            self.items_see_full_scans += 1
         }
         con.player.see_cache = none
         var es = self.take_entities(d)
@@ -87797,6 +87965,9 @@ impl Network {
             }
             let keep_see_sync = is_move_packet and open and not con.closing and not con.gone and con.player.dim == wp_dim and not self.has_pending_cleanup()
             let keep_wp_cache = keep_see_sync and con.player.attributes.version() == wp_attr_ver and Network.is_default_waypoint_player(con)
+            if keep_see_sync {
+                self.note_player_tracking(con)
+            }
             self.connections[slot] = some(con)
             if not is_play { self.expire_network_changes() }
             if not keep_wp_cache {
@@ -122113,11 +122284,13 @@ impl Network {
             con.player.section_y = height
             con.player.section_z = chunk.z
             self.track(mut con, false)
+            self.note_player_tracking(con)
             self.waypoints_seek(mut con)
             return
         }
         // The chunks that came to be ready again are taken, as `track` took them here before.
         self.take_ready(mut con)
+        self.note_player_tracking(con)
         if not waypoints_already_updated {
             self.waypoints_seek(mut con)
         }
