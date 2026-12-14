@@ -1,0 +1,210 @@
+/// A WebAssembly module's imports, read from its bytes without compiling or running it (CAL-1574).
+///
+/// The plugin directory reads an upload's `plugin.wasm` with this to see which host functions it
+/// calls. Only the module header, the section headers and the import section are read; every
+/// other section is skipped by its length. Anything this reader can't account for exactly fails,
+/// so a module it accepts has every import listed. The bytes are read where they are, never
+/// copied, and the list it gives is bounded by `IMPORTS_MAX` and `NAMES_MAX`.
+module plugin.wasm_imports
+
+/// A function import, from WASM's import kind 0.
+pub const KIND_FUNCTION: u8 = 0
+/// A table import.
+pub const KIND_TABLE: u8 = 1
+/// A memory import.
+pub const KIND_MEMORY: u8 = 2
+/// A global import.
+pub const KIND_GLOBAL: u8 = 3
+/// An exception tag import.
+pub const KIND_TAG: u8 = 4
+
+/// The longest module or import name read, in bytes.
+pub const NAME_MAX: usize = 1024
+/// The most imports read from one module.
+pub const IMPORTS_MAX: u32 = 100000
+/// The most bytes of module and import names read from one module, all names together.
+pub const NAMES_MAX: usize = 1048576
+
+const IMPORT_SECTION: u8 = 2
+
+/// One import: the module it comes from (`from`, as Wasmtime names it), its name there and its kind, a `KIND_` value.
+pub struct WasmImport {
+    pub from: String
+    pub name: String
+    pub kind: u8
+}
+
+// Where a read is in the module's bytes, which each read is given rather than holding a copy.
+struct Cursor {
+    at: usize
+    end: usize
+    // The bytes of names read so far.
+    names: usize = 0
+}
+
+impl Cursor {
+    fn left(self) -> usize {
+        return self.end - self.at
+    }
+
+    fn byte(mut self, data: List<u8>) -> u8 ! String {
+        if self.at >= self.end {
+            fail "ends early at byte {self.at}"
+        }
+        let b = data[self.at]
+        self.at += 1
+        return b
+    }
+
+    // An unsigned LEB128 of at most `bits` bits, in the fewest bytes that can hold `bits`.
+    fn leb(mut self, data: List<u8>, bits: u32) -> u64 ! String {
+        let start = self.at
+        var out: u64 = 0
+        var shift: u32 = 0
+        loop {
+            let b = try self.byte(data)
+            let low = u64(b & 0x7F)
+            if shift + 7 > bits and (low >> u64(bits - shift)) != 0 {
+                fail "a number at byte {start} is too big"
+            }
+            out |= low << u64(shift)
+            if b < 0x80 {
+                return out
+            }
+            shift += 7
+            if shift >= bits {
+                fail "a number at byte {start} is too long"
+            }
+        }
+    }
+
+    fn u32(mut self, data: List<u8>) -> u32 ! String {
+        return u32.wrap(try self.leb(data, 32))
+    }
+
+    fn name(mut self, data: List<u8>) -> String ! String {
+        let start = self.at
+        let n = usize.wrap(u64(try self.u32(data)))
+        if n > NAME_MAX {
+            fail "a name at byte {start} is longer than {NAME_MAX} bytes"
+        }
+        if n > self.left() {
+            fail "ends early at byte {self.at}"
+        }
+        if n > NAMES_MAX - self.names {
+            fail "its import names are over {NAMES_MAX} bytes"
+        }
+        self.names += n
+        var raw = List<u8>()
+        raw.reserve(n)
+        for i in 0..n {
+            raw.push(data[self.at + i])
+        }
+        self.at += n
+        let text = String.from_utf8(raw) else fail "a name at byte {start} isn't UTF-8"
+        return text
+    }
+
+    // A table's or memory's limits: flags, a minimum and, when flag bit 0 is set, a maximum.
+    // Bit 1 is shared memory and bit 2 64-bit addresses.
+    fn limits(mut self, data: List<u8>) ! String {
+        let flags = try self.byte(data)
+        if flags > 7 {
+            fail "unknown limits flags {flags} at byte {self.at - 1}"
+        }
+        _ = try self.leb(data, 64)
+        if (flags & 1) != 0 {
+            _ = try self.leb(data, 64)
+        }
+    }
+}
+
+/// Every import in `bytes`, a WebAssembly binary module, in the order the module lists them.
+/// Fails for anything but a well-formed version 1 module whose import section this reader
+/// understands completely: function, table, memory, global and tag imports with the core value
+/// and reference types, at most `IMPORTS_MAX` of them, with names of at most `NAME_MAX` bytes
+/// each and `NAMES_MAX` in all.
+pub fn wasm_imports(bytes: List<u8>) -> List<WasmImport> ! String {
+    var c = Cursor { at: 0, end: bytes.len() }
+    if c.left() < 8 or bytes[0] != 0x00 or bytes[1] != 0x61 or bytes[2] != 0x73 or bytes[3] != 0x6D {
+        fail "not a WebAssembly module"
+    }
+    if bytes[4] != 1 or bytes[5] != 0 or bytes[6] != 0 or bytes[7] != 0 {
+        fail "not a version 1 WebAssembly module"
+    }
+    c.at = 8
+    var imports: List<WasmImport> = []
+    var seen = false
+    while c.left() > 0 {
+        let id = try c.byte(bytes)
+        let size = usize.wrap(u64(try c.u32(bytes)))
+        if size > c.left() {
+            fail "section {id} at byte {c.at} runs past the end"
+        }
+        let next = c.at + size
+        if id != IMPORT_SECTION {
+            c.at = next
+            continue
+        }
+        if seen {
+            fail "more than one import section"
+        }
+        seen = true
+        var s = Cursor { at: c.at, end: next }
+        let count = try s.u32(bytes)
+        if count > IMPORTS_MAX {
+            fail "{count} imports, more than {IMPORTS_MAX}"
+        }
+        for _ in 0u32..count {
+            let from = try s.name(bytes)
+            let name = try s.name(bytes)
+            let kind = try s.byte(bytes)
+            if kind == KIND_FUNCTION {
+                _ = try s.u32(bytes)
+            } else if kind == KIND_TABLE {
+                try reference_type(mut s, bytes)
+                try s.limits(bytes)
+            } else if kind == KIND_MEMORY {
+                try s.limits(bytes)
+            } else if kind == KIND_GLOBAL {
+                try value_type(mut s, bytes)
+                let mutable = try s.byte(bytes)
+                if mutable > 1 {
+                    fail "global import `{from}.{name}` has mutability {mutable}"
+                }
+            } else if kind == KIND_TAG {
+                let attribute = try s.byte(bytes)
+                if attribute != 0 {
+                    fail "tag import `{from}.{name}` has attribute {attribute}"
+                }
+                _ = try s.u32(bytes)
+            } else {
+                fail "import `{from}.{name}` has unknown kind {kind}"
+            }
+            imports.push(WasmImport { from: from, name: name, kind: kind })
+        }
+        if s.at != next {
+            fail "the import section has {next - s.at} bytes after its last import"
+        }
+        c.at = next
+    }
+    return imports
+}
+
+// i32, i64, f32, f64, v128, funcref or externref.
+fn value_type(c: mut Cursor, data: List<u8>) ! String {
+    let t = try c.byte(data)
+    if t == 0x7F or t == 0x7E or t == 0x7D or t == 0x7C or t == 0x7B or t == 0x70 or t == 0x6F {
+        return
+    }
+    fail "unsupported value type {t} at byte {c.at - 1}"
+}
+
+// funcref or externref.
+fn reference_type(c: mut Cursor, data: List<u8>) ! String {
+    let t = try c.byte(data)
+    if t == 0x70 or t == 0x6F {
+        return
+    }
+    fail "unsupported table type {t} at byte {c.at - 1}"
+}

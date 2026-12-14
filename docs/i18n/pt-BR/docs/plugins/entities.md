@@ -28,7 +28,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-O host encontra entidades de jogadores por meio de `player_entity`, e mobs só nas chamadas de um [provedor de IA de mobs](providers.md#mob-ai). Além de `entity_snapshot`, essas chamadas têm `entities_in_box`, e `act` tem `entity_set_velocity` para o próprio mob. As demais retornam `unsupported`.
+O host encontra entidades de jogadores por meio de `player_entity`, e mobs só nas chamadas de um [provedor de IA de mobs](providers.md#mob-ai). Além de `entity_snapshot`, essas chamadas têm `entities_in_box`, e `act` tem `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect` e `entity_remove_effect` para o próprio mob. As demais retornam `unsupported`.
 
 ## Snapshots {#snapshots}
 
@@ -56,13 +56,14 @@ A chamada falha com `stale_handle` para uma entidade que não encontra e com `ou
 | `entity_spawn(world, kind, at, nbt)` | Cria uma entidade, como `/summon` faz, e a retorna. `nbt` é NBT extra da entidade, ou vazio. Exige `world_write`. | `unsupported`. |
 | `entity_remove(entity)` | Remove a entidade sem matá-la, então ela não deixa cair nada. Exige `world_write`. | `unsupported`. |
 | `entity_teleport(entity, to)` | Move a entidade para um `Location`, passando-a para outra região se o destino estiver lá. Exige `world_write`. | `unsupported`. |
-| `entity_set_velocity(entity, velocity)` | Define o movimento, em blocos por tick. Exige `world_write`. Só para o mob que age no `act` de um provedor de IA de mobs, aplicado com as outras ordens dele. | `unsupported` nos outros casos. |
-| `entity_damage(entity, amount, source, attacker)` | Causa dano à entidade pelas regras do vanilla e de qualquer provedor de combate. `source` é um tipo de dano, `attacker` uma entidade ou nenhuma. Exige `world_write`. | `unsupported`. |
-| `entity_heal(entity, amount)` | Cura uma entidade viva, até a vida máxima dela. Exige `world_write`. | `unsupported`. |
-| `entity_add_effect(entity, effect, duration, amplifier, flags)` | Dá a uma entidade viva um efeito de mob por `duration` ticks (-1 para sempre). `flags`: 1 ambiente, 2 mostrar partículas, 4 mostrar ícone. Exige `world_write`. | `unsupported`. |
+| `entity_set_velocity(entity, velocity)` | Define o movimento, em blocos por tick. Exige `world_write`. Só para o mob que age no `act` de um provedor de IA de mobs, aplicado com as outras ordens dele. | `wrong_phase` em `sense`, `denied` para outra entidade e `unsupported` fora das chamadas de IA de mobs. |
+| `entity_damage(entity, amount, source, attacker)` | Causa dano à entidade pelas regras do vanilla e de qualquer provedor de combate, como `/damage` faz. `source` é um tipo de dano, `attacker` um mob ou nenhum. Exige `world_write`. Só para o mob que age no `act` de um provedor de IA de mobs, aplicado quando a chamada retorna, com `attacker` um mob da região dele ou o próprio mob. | `bad_argument` para uma quantidade abaixo de 0 ou não finita, um `source` que não é um tipo de dano, ou um atacante que é um jogador ou um animal domesticado ou cavalo com dono; `stale_handle` ou `out_of_region` para o atacante; `wrong_phase` em `sense`, `denied` para outra entidade e `unsupported` fora das chamadas de IA de mobs. |
+| `entity_heal(entity, amount)` | Cura uma entidade viva, até a vida máxima dela. Exige `world_write`. Só para o mob que age no `act` de um provedor de IA de mobs, aplicado quando a chamada retorna. | `bad_argument` para uma quantidade abaixo de 0 ou não finita; `wrong_phase` em `sense`, `denied` para outra entidade e `unsupported` fora das chamadas de IA de mobs. |
+| `entity_add_effect(entity, effect, duration, amplifier, flags)` | Dá a uma entidade viva um efeito de mob por `duration` ticks (-1 para sempre), como `/effect give` faz. `flags`: 1 ambiente, 2 mostrar partículas, 4 mostrar ícone. Exige `world_write`. Só para o mob que age no `act` de um provedor de IA de mobs, aplicado quando a chamada retorna. | `bad_argument` para um `effect` que não é um efeito de mob, uma `duration` de 0 ou abaixo de -1, um `amplifier` fora de 0 a 255 ou outros bits em `flags`; `wrong_phase` em `sense`, `denied` para outra entidade e `unsupported` fora das chamadas de IA de mobs. |
+| `entity_remove_effect(entity, effect)` | Tira um efeito de mob de uma entidade viva. Exige `world_write`. Só para o mob que age no `act` de um provedor de IA de mobs, aplicado quando a chamada retorna. | `bad_argument` para um `effect` que não é um efeito de mob; `wrong_phase` em `sense`, `denied` para outra entidade e `unsupported` fora das chamadas de IA de mobs. |
 | `entity_nbt_read(entity)` | O NBT da entidade, como `/data get entity` o mostra. | `unsupported`. |
 | `entity_nbt_merge(entity, nbt)` | Mescla NBT na entidade, como `/data merge entity` faz. Exige `world_write`. | `unsupported`. |
 
-Ainda não estão no host: `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_read`, `entity_nbt_merge`. Elas retornam `unsupported`.
+Ainda não estão no host: `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_nbt_read`, `entity_nbt_merge`. Elas retornam `unsupported`.
 
 Referência (em inglês): [entity](../../../../../docs/plugins/api/entity.md).

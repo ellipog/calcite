@@ -21,19 +21,17 @@ api_version = "1.0"
 
 ## アーカイブの作成と検査 {#create-and-inspect-the-archive}
 
-Info-ZIP の `zip` と `unzip` を使って次のコマンドを実行します。既存の ZIP を更新すると古いバイナリが残ることがあるため、毎回 `package/` を新規作成します。`mkdir` が失敗した場合は作業を止め、別の新しいディレクトリを使ってください。
+新しく作成した `package/` に、アーカイブ内と同じ構成でファイルを配置し、Calcite バイナリの `--pack-plugin` オプションでパッケージ化します。このオプションはディレクトリの隣に `package.calcite` を書き出して終了します。`mkdir` が失敗した場合は作業を止め、別の新しいディレクトリを使ってください。
 
 ```sh
 mkdir package && mkdir package/native &&
 cp plugin.toml package/ &&
 cp libhello.so package/native/linux-x64.so &&
-(cd package && zip hello.calcite plugin.toml native/linux-x64.so) &&
-unzip -t package/hello.calcite &&
-unzip -Z1 package/hello.calcite &&
-unzip -p package/hello.calcite plugin.toml
+path/to/calcite --pack-plugin package &&
+unzip -Z1 package.calcite
 ```
 
-整合性チェックに合格し、表示されたマニフェストが元の内容と一致することを確認します。一覧には `package/` が先頭に付かず、次の 2 つのパスだけが表示されます。
+一覧には `package/` が先頭に付かず、次の 2 つのパスだけが表示されます。
 
 ```text
 plugin.toml
@@ -42,7 +40,7 @@ native/linux-x64.so
 
 ## 対象プラットフォームの選択 {#choose-the-target}
 
-Calcite はサーバーの OS と CPU に対応するパスを完全一致で探します。複数の環境に対応するには、それぞれの環境向けにビルドしたライブラリを該当するパスにコピーし、`zip` コマンドに各ファイルを列挙します。ファイル名を変えても対象環境は変わりません。
+Calcite はサーバーの OS と CPU に対応するパスを完全一致で探します。複数の環境に対応するには、パッケージ化の前に、それぞれの環境向けにビルドしたライブラリを `package/native/` 内の該当するパスにコピーします。ファイル名を変えても対象環境は変わりません。
 
 | OS | x86-64 | ARM64 |
 | --- | --- | --- |
@@ -50,9 +48,22 @@ Calcite はサーバーの OS と CPU に対応するパスを完全一致で探
 | Windows | `native/windows-x64.dll` | `native/windows-arm64.dll` |
 | macOS | `native/macos-x64.dylib` | `native/macos-arm64.dylib` |
 
+## 受け付ける形式と名前 {#accepted-form-and-names}
+
+`--pack-plugin` は `plugin.toml`、`plugin.wasm`、`native/`、`src/`、`data/`、`assets/` の各ディレクトリをパッケージ化し、それ以外はすべて含めません。リンクなどの特殊ファイル、これらのディレクトリ内で `.gitkeep` や `.DS_Store` のように名前が `.` で始まるファイルやディレクトリ、`native/` 直下の `.so`、`.dll`、`.dylib` 以外の `native/` 内のファイル、UTF-8 ではない `plugin.toml` があると、そこで止まります。パッケージ化が終わるまでディレクトリを変更しないでください。途中でファイルがリンクに置き換えられると、リンク先のファイルがパッケージに入ることがあります。
+
+Calcite は、すべてのパスが次の規則に従うパッケージだけを読み込みます。
+
+- `/` で区切られた各部分は ASCII の英字、数字、`.`、`_`、`-` だけで構成され、`.` で始まったり終わったりしません。
+- どの部分も Windows のデバイス名（`CON`、`PRN`、`AUX`、`NUL`、`COM0`〜`COM9`、`LPT0`〜`LPT9`）ではありません。拡張子の有無は問いません。
+- 各部分は 100 バイト以下、パス全体は 200 バイト以下です。
+- 大文字と小文字の違いだけで異なるパスやディレクトリはなく、大文字と小文字を区別せずにディレクトリと同じ名前になるファイルもありません。
+
+プラグインディレクトリは、`--pack-plugin` が書き出す形式のアーカイブだけを受け付けます。ほかの zip ツールで作成したアーカイブは、同じファイルを含んでいても拒否されます。また、ディレクトリでは `plugin.toml` の `version` は 128 バイト以下にする必要があります。ディレクトリが受け付けるのは、ファイル 4096 個まで、圧縮後と展開後のどちらも 128 MiB（134217728 バイト）まで、`plugin.toml` は 16 KiB（16384 バイト）までです。`--pack-plugin` はファイル 65534 個まで、1 ファイル 128 MiB（134217728 バイト）まで、`plugin.toml` は 1 MiB（1048576 バイト）まで、圧縮後と展開後のどちらも 512 MiB までパッケージ化し、パッケージが超えているディレクトリの上限ごとに警告を表示します。
+
 ## インストールと信頼設定の確認 {#install-and-check-trust}
 
-サーバーを停止し、`package/hello.calcite` だけをサーバーディレクトリ内の `plugins/hello.calcite` にコピーします。展開は不要です。重複検出を避けるため、同じ ID の単体ライブラリ、ソースディレクトリ、古いパッケージは `plugins/` の外に置きます。
+サーバーを停止し、`package.calcite` だけをサーバーディレクトリ内の `plugins/hello.calcite` にコピーします。展開は不要です。重複検出を避けるため、同じ ID の単体ライブラリ、ソースディレクトリ、古いパッケージは `plugins/` の外に置きます。
 
 ビルド済みライブラリの読み込みが拒否されたら、[calcite.properties](../guide/configuration.md) でマニフェストの ID を確認します。ソースからのコンパイルが有効な場合、`trusted-source-plugins` は `--safe-only` によるローカルビルドを許可します。`--dev` を使っても、ビルド済みライブラリの読み込みは許可されません。
 

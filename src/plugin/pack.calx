@@ -1,0 +1,349 @@
+/// Packing a plugin's folder into a `.calcite` bundle, as `calcite --pack-plugin FOLDER` does. The
+/// plugin directory accepts an upload only in the form this writes (`plugin.directory_inspect`).
+///
+/// The bundle holds the folder's plugin.toml, plugin.wasm, native/, src/, data/ and assets/, and
+/// nothing else in it. Each file is added with std.zip's Writer and its defaults, in the order of
+/// its name's bytes, dated 1980-01-01 and with mode 0o644, so the same files always pack to the
+/// same bytes. Folders get no entries of their own. A link or any other special file, a name
+/// `name_fault` refuses and names `find_clash` refuses stop the packing, so the bundle loads the
+/// same on every system.
+///
+/// The packing also stops at everything else the loader refuses a bundle for (`read_bundle_bytes`):
+/// a file in `native/` other than a library right in it (`is_native_entry`), a plugin.toml that
+/// isn't UTF-8, `entry_max` bytes a file, and `BUNDLE_MAX` bytes for the files together and for the
+/// bundle. It also stops at `PACK_FILES_MAX` files. The plugin directory's limits are lower, and a
+/// bundle over them is packed with an `OverLimit` for each, which `--pack-plugin` prints as a
+/// warning.
+module plugin.pack
+
+import plugin.bundle.{BUNDLE_EXT, BUNDLE_MAX, MANIFEST, NAME_MAX, NAME_PART_MAX, NameClash, NameFault, WASM_ENTRY, entry_max, find_clash, is_native_entry, name_fault}
+import plugin.directory_inspect.{UPLOAD_ENTRIES_MAX, UPLOAD_MANIFEST_MAX, UPLOAD_MAX}
+import plugin.escape.{escaped}
+import server.i18n.{Locale, pack_bundle_too_large, pack_changed, pack_clash, pack_clash_case, pack_clash_folder, pack_clash_folder_case, pack_directory_refuses, pack_file_too_large, pack_gone, pack_manifest_not_utf8, pack_name, pack_name_character, pack_name_device, pack_name_dot, pack_name_empty, pack_name_empty_part, pack_name_long, pack_name_long_part, pack_no_manifest, pack_not_a_file, pack_not_a_folder, pack_not_native, pack_over_files, pack_over_manifest, pack_over_size, pack_over_unpacked, pack_read, pack_too_large, pack_too_many, pack_write}
+import std.fs.{File, FsError, Kind, create_new, kind, list, open_read, real_path, remove_file, rename_synced}
+import std.path.{file_name, join}
+import std.zip.{Writer}
+
+/// The most files a bundle may have, below the count at which std.zip's Writer turns to Zip64.
+pub const PACK_FILES_MAX: usize = 65534
+
+// What a bundle holds at its top: files, then folders.
+const TOP_FILES: [str; 2] = [MANIFEST, WASM_ENTRY]
+const TOP_FOLDERS: [str; 4] = ["native", "src", "data", "assets"]
+
+/// Why a folder can't be packed.
+pub enum PackError {
+    /// The path names no folder.
+    NotAFolder(String)
+    /// The folder has no plugin.toml.
+    NoManifest
+    /// The folder's plugin.toml isn't UTF-8.
+    ManifestNotUtf8
+    /// The entry the bundle would have, by its name there, is a link or another kind of file than
+    /// a bundle can hold there.
+    NotAFile(String)
+    /// The file the bundle would name so is in `native/` but isn't a library right in it
+    /// (`is_native_entry`).
+    NotNative(String)
+    /// The entry can't be named so in a bundle, and why.
+    Name(String, NameFault)
+    /// The entries can't all be in one bundle, and why.
+    Clash(NameClash)
+    /// A file or folder, by its path, was there when its folder was listed and is gone.
+    Gone(String)
+    /// A file, by its path, held another number of bytes when it was read than when it was opened.
+    Changed(String)
+    /// The folder has more than `PACK_FILES_MAX` files to pack.
+    TooMany
+    /// The file the bundle would name so is over this many bytes, the most the loader takes for it
+    /// (`entry_max`).
+    FileTooLarge(String, u64)
+    /// The files to pack are over this many bytes, `BUNDLE_MAX` unless `pack_folder` was given
+    /// less.
+    TooLarge(u64)
+    /// The bundle would be over this many bytes, `BUNDLE_MAX` unless `pack_folder` was given less.
+    BundleTooLarge(u64)
+    /// A file or folder, by its path, can't be read, and the system's reason.
+    Read(String, String)
+    /// The bundle, by its path, can't be written, and the system's reason.
+    Write(String, String)
+}
+
+/// A limit of the plugin directory's that a bundle is over, though Calcite loads it.
+pub enum OverLimit {
+    /// It holds this many files, more than `UPLOAD_ENTRIES_MAX`.
+    Files(usize)
+    /// It's over `UPLOAD_MAX` bytes.
+    Size
+    /// Its files come to over `UPLOAD_MAX` bytes unpacked.
+    Unpacked
+    /// Its plugin.toml is over `UPLOAD_MANIFEST_MAX` bytes.
+    Manifest
+}
+
+/// A plugin's folder, packed.
+pub struct Packed {
+    /// The bundle.
+    pub bytes: List<u8>
+    /// How many files it holds.
+    pub files: usize
+    /// The plugin directory's limits it's over, in the order `over_limits` gives them.
+    pub over: List<OverLimit>
+}
+
+/// `e` in words, in `loc`. Paths and names in it are escaped.
+pub fn describe(loc: Locale, e: PackError) -> String {
+    return match e {
+        PackError.NotAFolder(path) => pack_not_a_folder(loc, escaped(path.copy())),
+        PackError.NoManifest => pack_no_manifest(loc),
+        PackError.ManifestNotUtf8 => pack_manifest_not_utf8(loc),
+        PackError.NotAFile(name) => pack_not_a_file(loc, escaped(name.copy())),
+        PackError.NotNative(name) => pack_not_native(loc, escaped(name.copy())),
+        PackError.Name(name, fault) => pack_name(loc, escaped(name.copy()), fault_words(loc, fault)),
+        PackError.Clash(clash) => pack_clash(loc, match clash {
+            NameClash.Case(name) => pack_clash_case(loc, escaped(name.copy())),
+            NameClash.FileAsFolder(name) => pack_clash_folder(loc, escaped(name.copy())),
+            NameClash.FolderCase(name) => pack_clash_folder_case(loc, escaped(name.copy())),
+        }),
+        PackError.Gone(path) => pack_gone(loc, escaped(path.copy())),
+        PackError.Changed(path) => pack_changed(loc, escaped(path.copy())),
+        PackError.TooMany => pack_too_many(loc, PACK_FILES_MAX),
+        PackError.FileTooLarge(name, max) => pack_file_too_large(loc, escaped(name.copy()), max),
+        PackError.TooLarge(max) => pack_too_large(loc, max),
+        PackError.BundleTooLarge(max) => pack_bundle_too_large(loc, max),
+        PackError.Read(path, why) => pack_read(loc, escaped(path.copy()), escaped(why.copy())),
+        PackError.Write(path, why) => pack_write(loc, escaped(path.copy()), escaped(why.copy())),
+    }
+}
+
+/// `over` as a warning line, in `loc`.
+pub fn warning(loc: Locale, over: OverLimit) -> String {
+    return pack_directory_refuses(loc, match over {
+        OverLimit.Files(count) => pack_over_files(loc, count, UPLOAD_ENTRIES_MAX),
+        OverLimit.Size => pack_over_size(loc, UPLOAD_MAX),
+        OverLimit.Unpacked => pack_over_unpacked(loc, UPLOAD_MAX),
+        OverLimit.Manifest => pack_over_manifest(loc, UPLOAD_MANIFEST_MAX),
+    })
+}
+
+/// The plugin directory's limits a bundle of `size` bytes is over, holding `files` files that come
+/// to `unpacked` bytes, `manifest` of them in plugin.toml: the ones `inspect_upload` refuses an
+/// upload for before it reads it. A bundle this writes with at most `UPLOAD_ENTRIES_MAX` files is
+/// under the directory's `UPLOAD_DIRECTORY_MAX`, as its names are at most `NAME_MAX` bytes.
+pub fn over_limits(files: usize, size: u64, unpacked: u64, manifest: u64) -> List<OverLimit> {
+    var out = List<OverLimit>()
+    if files > UPLOAD_ENTRIES_MAX {
+        out.push(OverLimit.Files(files))
+    }
+    if size > UPLOAD_MAX {
+        out.push(OverLimit.Size)
+    }
+    if unpacked > UPLOAD_MAX {
+        out.push(OverLimit.Unpacked)
+    }
+    if manifest > UPLOAD_MANIFEST_MAX {
+        out.push(OverLimit.Manifest)
+    }
+    return out
+}
+
+// Why a name can't be in a bundle, in `loc`.
+fn fault_words(loc: Locale, fault: NameFault) -> String {
+    return match fault {
+        NameFault.Empty => pack_name_empty(loc),
+        NameFault.Long => pack_name_long(loc, NAME_MAX),
+        NameFault.EmptyPart => pack_name_empty_part(loc),
+        NameFault.LongPart => pack_name_long_part(loc, NAME_PART_MAX),
+        NameFault.Character => pack_name_character(loc),
+        NameFault.Dot => pack_name_dot(loc),
+        NameFault.Device(part) => pack_name_device(loc, escaped(part.copy())),
+    }
+}
+
+/// The bundle of the plugin in `folder`. `limit` lowers `BUNDLE_MAX`, the most bytes its files may
+/// come to and the bundle may be.
+pub fn pack_folder(folder: String, limit: u64 = BUNDLE_MAX) -> Packed ! PackError {
+    let max = limit.min(BUNDLE_MAX)
+    match kind(folder.copy()) {
+        ok(some(Kind.Dir)) => {},
+        _ => fail PackError.NotAFolder(folder.copy()),
+    }
+    var names = List<String>()
+    for top in TOP_FILES {
+        match kind(join(folder.copy(), String(top))) {
+            ok(none) => {},
+            ok(some(Kind.File)) => names.push(String(top)),
+            ok(_) => fail PackError.NotAFile(String(top)),
+            err(e) => fail PackError.Read(join(folder.copy(), String(top)), "{e}"),
+        }
+    }
+    if names.is_empty() or names[0] != MANIFEST {
+        fail PackError.NoManifest
+    }
+    for top in TOP_FOLDERS {
+        let disk = join(folder.copy(), String(top))
+        match kind(disk.copy()) {
+            ok(none) => {},
+            ok(some(Kind.Dir)) => try gather(disk, String(top), mut names),
+            ok(_) => fail PackError.NotAFile("{top}/"),
+            err(e) => fail PackError.Read(disk, "{e}"),
+        }
+    }
+    names.sort()
+    if let clash = find_clash(names) {
+        fail PackError.Clash(clash)
+    }
+    var w = Writer.new()
+    var total: u64 = 0
+    var manifest: u64 = 0
+    for name in names {
+        var disk = folder.copy()
+        for part in name.split("/") {
+            disk = join(disk, part)
+        }
+        let bytes = try read_within(disk, name, max - total, max)
+        total += u64(bytes.len())
+        if name == MANIFEST {
+            manifest = u64(bytes.len())
+            if String.from_utf8(bytes.copy()) == none {
+                fail PackError.ManifestNotUtf8
+            }
+        }
+        w.add(name.copy(), bytes)
+    }
+    let bytes = w.finish()
+    // A stored file's headers can take a bundle of files just under `max` over it.
+    if u64(bytes.len()) > max {
+        fail PackError.BundleTooLarge(max)
+    }
+    let over = over_limits(names.len(), u64(bytes.len()), total, manifest)
+    return Packed { bytes: bytes, files: names.len(), over: over }
+}
+
+// The bytes of the file at `disk`, which the bundle names `name`, if there are at most
+// `entry_max(name)` and at most `left`, of the `max` the files may come to. Its size is taken from
+// the open file before anything is read, so a file over either, such as a large sparse one, is
+// never read, and no more than that size and one byte are read.
+fn read_within(disk: own String, name: String, left: u64, max: u64) -> List<u8> ! PackError {
+    let file = match open_read(disk.copy()) {
+        ok(f) => f,
+        err(FsError.NotFound) => fail PackError.Gone(disk),
+        err(e) => fail PackError.Read(disk, "{e}"),
+    }
+    let (bytes, fault) = read_open(file, disk.copy(), name, left, max)
+    if let err(e) = file.close() {
+        fail fault ?? PackError.Read(disk, "{e}")
+    }
+    if let f = fault {
+        fail f
+    }
+    return bytes
+}
+
+// `read_within` on `file`, open at `disk`, leaving it open: its bytes, or why they can't be packed.
+fn read_open(file: File, disk: own String, name: String, left: u64, max: u64) -> (List<u8>, PackError?) {
+    let size = match file.size() {
+        ok(n) => n,
+        err(e) => return (List<u8>(), some(PackError.Read(disk, "{e}"))),
+    }
+    let cap = entry_max(name)
+    if size > cap {
+        return (List<u8>(), some(PackError.FileTooLarge(name.copy(), cap)))
+    }
+    if size > left {
+        return (List<u8>(), some(PackError.TooLarge(max)))
+    }
+    // A byte past its size, so a file that grew since it was opened isn't cut short.
+    let bytes = match file.read_part(0, usize.wrap(size) + 1) {
+        ok(b) => b,
+        err(e) => return (List<u8>(), some(PackError.Read(disk, "{e}"))),
+    }
+    if u64(bytes.len()) != size {
+        return (List<u8>(), some(PackError.Changed(disk)))
+    }
+    return (bytes, none)
+}
+
+// Adds to `names` the files in the folder `disk`, which the bundle names `inside`, and in every
+// folder in it.
+fn gather(disk: String, inside: String, names: mut List<String>) ! PackError {
+    if let fault = name_fault("{inside}/") {
+        fail PackError.Name("{inside}/", fault)
+    }
+    let found = match list(disk.copy()) {
+        ok(l) => l,
+        err(e) => fail PackError.Read(disk.copy(), "{e}"),
+    }
+    for name in found {
+        let at = join(disk.copy(), name.copy())
+        let entry = "{inside}/{name}"
+        match kind(at.copy()) {
+            ok(some(Kind.File)) => {
+                if let fault = name_fault(entry.copy()) {
+                    fail PackError.Name(entry, fault)
+                }
+                if entry.starts_with("native/") and not is_native_entry(entry.copy()) {
+                    fail PackError.NotNative(entry)
+                }
+                names.push(entry)
+                if names.len() > PACK_FILES_MAX {
+                    fail PackError.TooMany
+                }
+            },
+            ok(some(Kind.Dir)) => try gather(at, entry, mut names),
+            ok(some(_)) => fail PackError.NotAFile(entry),
+            ok(none) => fail PackError.Gone(at),
+            err(e) => fail PackError.Read(at, "{e}"),
+        }
+    }
+}
+
+/// Packs the plugin in `folder` into a bundle beside it, named as the folder with `.calcite`
+/// after, written whole or not at all. When `folder` is a link, the bundle goes beside the folder
+/// it leads to. Gives the bundle's path, how many files it holds and the plugin directory's limits
+/// it's over.
+///
+/// The bundle is written to a new file named as it with `.part` after, which is made only if
+/// nothing is there, so a link left there is never followed; one left from an earlier run, link
+/// or file, is removed first. That file is then moved onto the bundle's name, replacing what's
+/// there without following a link, and both the write and the move are on the disk before this
+/// returns.
+pub fn pack_plugin(folder: String) -> (String, usize, List<OverLimit>) ! PackError {
+    let real = match real_path(folder.copy()) {
+        ok(p) => p,
+        err(_) => fail PackError.NotAFolder(folder.copy()),
+    }
+    if file_name(real.copy()) == none {
+        fail PackError.NotAFolder(folder.copy())
+    }
+    let packed = try pack_folder(real.copy())
+    let out = "{real}{BUNDLE_EXT}"
+    let part = "{out}.part"
+    match remove_file(part.copy()) {
+        ok => {},
+        err(FsError.NotFound) => {},
+        err(e) => fail PackError.Write(part, "{e}"),
+    }
+    let file = match create_new(part.copy(), 0o644) {
+        ok(f) => f,
+        err(e) => fail PackError.Write(part, "{e}"),
+    }
+    var why = String()
+    if let err(e) = file.write_parts([(0u64, packed.bytes)].to_list(), true) {
+        why = "{e}"
+    }
+    if let err(e) = file.close() {
+        if why.is_empty() {
+            why = "{e}"
+        }
+    }
+    if not why.is_empty() {
+        if let err(_) = remove_file(part.copy()) {}
+        fail PackError.Write(part, why)
+    }
+    if let err(e) = rename_synced(part.copy(), out.copy()) {
+        if let err(_) = remove_file(part) {}
+        fail PackError.Write(out, "{e}")
+    }
+    return (out, packed.files, packed.over)
+}
