@@ -3,8 +3,9 @@ module server.profiler_ui
 
 import chat.component.{ClickEvent, Component, HoverEvent, Style, TextColor}
 import java.text.{format_fixed}
-import server.i18n.{Locale, prof_ago, prof_btn_start_30s, prof_btn_view_spikes, prof_chunks_header, prof_chunks_tp_hover, prof_entities_titles, prof_health_be_word, prof_health_chunks_word, prof_health_cores, prof_health_entities_word, prof_health_header, prof_health_profiling_tag, prof_health_spikes_label, prof_health_spikes_total, prof_health_ticking_word, prof_health_title, prof_invalid_duration, prof_monitor_prefix, prof_monitor_skipped, prof_mspt_budget, prof_mspt_no_ticks, prof_mspt_title, prof_spikes_header, prof_spikes_none, prof_summary_header, prof_summary_labels, prof_summary_uploading, prof_top_phases, prof_tps_status, prof_unexpected_arg, prof_unknown_start_option, prof_unknown_stop_option, prof_upload_failed, prof_upload_ok}
-import server.profiler.{DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, MsptStats, PHASE_COUNT, ProfileOptions, ProfileResult, SpikeEntry, UploadResult, parse_duration_ns, phase_id, split_pair}
+import server.i18n.{Locale, prof_ago, prof_btn_plugins, prof_btn_start_30s, prof_btn_view_spikes, prof_chunks_header, prof_chunks_tp_hover, prof_entities_titles, prof_health_be_word, prof_health_chunks_word, prof_health_cores, prof_health_entities_word, prof_health_header, prof_health_plugins, prof_health_profiling_tag, prof_health_spikes_label, prof_health_spikes_total, prof_health_ticking_word, prof_health_title, prof_invalid_duration, prof_monitor_prefix, prof_monitor_skipped, prof_mspt_budget, prof_mspt_no_ticks, prof_mspt_plugin_labels, prof_mspt_title, prof_plugin_faults, prof_plugin_handlers, prof_plugin_heap, prof_plugin_row_words, prof_plugins_header, prof_plugins_share, prof_plugins_title, prof_spike_plugins, prof_spikes_header, prof_spikes_none, prof_summary_header, prof_summary_labels, prof_summary_plugins, prof_summary_uploading, prof_top_phases, prof_tps_status, prof_unexpected_arg, prof_unknown_start_option, prof_unknown_stop_option, prof_upload_failed, prof_upload_ok}
+import server.profiler.{DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, MsptStats, PHASE_COUNT, PluginShare, ProfileOptions, ProfileResult, SpikeEntry, UploadResult, parse_duration_ns, phase_id, split_pair}
+import plugin.stats.{PluginRow, slot_name}
 
 fn colored(text: String, color: str) -> Component {
     return Component.literal(text).colored(String(color))
@@ -452,10 +453,24 @@ pub fn format_spikes_lines_in(spikes: List<SpikeEntry>, threshold_ns: u64, now_m
             colored("{format_fixed(ms, 1)} ms", if ms >= 100.0 { "red" } else { "yellow" }),
             colored(prof_ago(loc, ago), "dark_gray"),
             colored(breakdown, "white"),
+            colored(spike_plugins(sp, loc), "light_purple"),
             colored(tags, "gold"),
         ]))
     }
     return out
+}
+
+// What plugins took of spike `sp`, and which took most: empty where none ran (CAL-1733).
+fn spike_plugins(sp: SpikeEntry, loc: Locale) -> String {
+    if sp.plugin_ns == 0 {
+        return String()
+    }
+    return prof_spike_plugins(loc, ms2(sp.plugin_ns), sp.plugin.copy(), ms2(sp.plugin_top_ns), sp.handler.copy())
+}
+
+// Milliseconds from nanoseconds, to a hundredth.
+fn ms2(ns: u64) -> String {
+    return format_fixed(f64.nearest(ns) / 1000000.0, 2)
 }
 
 /// Formats one live tick monitor line (with coalesced skipped count when rate-limited).
@@ -473,7 +488,7 @@ pub fn format_monitor_line_in(sp: SpikeEntry, skipped: u64, loc: Locale) -> Comp
         colored(badge_txt, "aqua"),
         colored(tick_txt, "gray"),
         colored("{format_fixed(ms, 1)} ms", if ms >= 100.0 { "red" } else if ms >= 50.0 { "yellow" } else { "white" }),
-        colored(" ({parts}){tags}{more}", "gray"),
+        colored(" ({parts}{spike_plugins(sp, loc)}){tags}{more}", "gray"),
     ])
 }
 
@@ -623,6 +638,20 @@ pub fn format_profile_summary_in(res: ProfileResult, saved_path: String?, upload
         }
         out.push(line(parts))
     }
+    if not res.top_plugins.is_empty() {
+        let ticks = f64(res.kept_ticks.max(1))
+        var parts = List<Component>()
+        parts.push(colored(prof_summary_plugins(loc), "gray"))
+        for i in 0..res.top_plugins.len().min(3) {
+            if i > 0 {
+                parts.push(colored(String(", "), "dark_gray"))
+            }
+            let (id, ns) = res.top_plugins[i]
+            parts.push(colored(id.copy(), "light_purple"))
+            parts.push(colored(" {format_fixed(f64.nearest(ns) / 1000000.0 / ticks, 2)}ms/t", "gray"))
+        }
+        out.push(line(parts))
+    }
     if let path = saved_path {
         out.push(line([colored(saved_lbl, "gray"), colored(path, "white")]))
     }
@@ -653,4 +682,111 @@ pub fn format_upload_done_in(res: UploadResult, fallback_path: String, upload_ur
         colored(head, "yellow"),
         colored(hint, "gray"),
     ])
+}
+
+// --- plugins (CAL-1733) ---------------------------------------------------------------------
+
+/// `/tps`'s plugin line: what plugins took over the last 10 seconds, a tick and as a share.
+pub fn format_tps_plugins_in(share: PluginShare, loc: Locale) -> Component {
+    return line([
+        bold(prof_plugins_title(loc), "aqua"),
+        colored(prof_plugins_share(loc, String("10s"), ms2(share.per_tick()), format_fixed(share.percent(), 1)), "gray"),
+    ])
+}
+
+/// `/mspt`'s plugin lines: their share over 10 seconds, a minute, and 5 minutes, and the three
+/// plugins that took most a tick over about the last minute, `top` as each one's ID and
+/// nanoseconds.
+pub fn format_mspt_plugins_in(s10: PluginShare, s60: PluginShare, s300: PluginShare, top: List<(String, u64)>, loc: Locale) -> List<Component> {
+    let (share_lbl, top_lbl) = prof_mspt_plugin_labels(loc)
+    var out = List<Component>()
+    out.push(line([
+        colored(share_lbl, "gray"),
+        colored(String("10s "), "dark_gray"),
+        colored("{format_fixed(s10.percent(), 1)}%", "white"),
+        colored(String("  1m "), "dark_gray"),
+        colored("{format_fixed(s60.percent(), 1)}%", "white"),
+        colored(String("  5m "), "dark_gray"),
+        colored("{format_fixed(s300.percent(), 1)}%", "white"),
+    ]))
+    if not top.is_empty() {
+        var parts = List<Component>()
+        parts.push(colored(top_lbl, "gray"))
+        for i in 0..top.len().min(3) {
+            if i > 0 {
+                parts.push(colored(String("  ·  "), "dark_gray"))
+            }
+            let (id, ns) = top[i]
+            parts.push(colored(id.copy(), "light_purple"))
+            parts.push(colored(" {ms2(ns)} ms", "white"))
+        }
+        out.push(line(parts))
+    }
+    return out
+}
+
+/// `/health`'s plugin line: how many are loaded and disabled, what they took a tick over the
+/// last minute and its share, their budget hits and faults, the memory their heaps hold, and a
+/// button for `/profile plugins`.
+pub fn format_health_plugins_in(loaded: usize, disabled: usize, share: PluginShare, hits: u64, faults: u64, heap: u64, loc: Locale) -> Component {
+    let (btn, tip) = prof_btn_plugins(loc)
+    return line([
+        colored("  {prof_plugins_title(loc)}: ", "gray"),
+        colored(prof_health_plugins(loc, loaded, disabled), if disabled > 0 { "yellow" } else { "white" }),
+        colored(String("  |  "), "dark_gray"),
+        colored("{ms2(share.per_tick())} ms", "white"),
+        colored(" ({format_fixed(share.percent(), 1)}%)", "gray"),
+        colored(String("  |  "), "dark_gray"),
+        colored(prof_plugin_faults(loc, hits, faults), if faults > 0 { "yellow" } else { "gray" }),
+        colored(String("  |  "), "dark_gray"),
+        colored(prof_plugin_heap(loc, fmt_ram(heap)), "gray"),
+        colored(String("  "), "gray"),
+        run_cmd(btn, String("/profile plugins"), tip, "aqua"),
+    ])
+}
+
+/// `/profile plugins`: each plugin, the most time a tick first, with its time a tick over about
+/// the last minute, its calls, their mean and longest, its budget hits and faults, its heap, and
+/// the handlers that took most of its time.
+pub fn format_plugins_lines_in(rows: List<PluginRow>, loc: Locale) -> List<Component> {
+    var out = List<Component>()
+    out.push(line([bold(prof_plugins_title(loc), "aqua"), colored(prof_plugins_header(loc, rows.len()), "gray")]))
+    var sorted = rows.copy()
+    sorted.sort_by(|a, b| b.recent_ns.cmp(a.recent_ns))
+    let (calls_w, per_call_w, max_w, disabled_w) = prof_plugin_row_words(loc)
+    for r in sorted {
+        let t = r.total()
+        let per_call = if t.calls > 0 { f64.nearest(t.self_ns) / f64.nearest(t.calls) / 1000.0 } else { 0.0 }
+        var head = List<Component>()
+        head.push(colored("  {r.id}", "light_purple"))
+        head.push(colored(" {r.version} ({r.runtime})", "dark_gray"))
+        if not r.enabled {
+            head.push(colored(disabled_w.copy(), "red"))
+        }
+        head.push(colored("  {ms2(r.recent_ns)} ms/t", "white"))
+        head.push(colored("  {t.calls}{calls_w}", "gray"))
+        head.push(colored("  {format_fixed(per_call, 1)}{per_call_w}", "gray"))
+        head.push(colored("  {max_w}{ms2(t.max_ns)} ms", "gray"))
+        head.push(colored("  {prof_plugin_faults(loc, t.budget_hits, t.faults)}", if t.faults > 0 { "yellow" } else { "dark_gray" }))
+        if r.heap > 0 {
+            head.push(colored("  {prof_plugin_heap(loc, fmt_ram(r.heap))}", "dark_gray"))
+        }
+        out.push(line(head))
+        let ranked = r.ranked()
+        if t.self_ns > 0 and not ranked.is_empty() {
+            var parts = List<Component>()
+            parts.push(colored(prof_plugin_handlers(loc), "dark_gray"))
+            for k in 0..ranked.len().min(3) {
+                if k > 0 {
+                    parts.push(colored(String("  ·  "), "dark_gray"))
+                }
+                let (slot, h) = ranked[k]
+                let pct = (f64.nearest(h.self_ns) * 100.0) / f64.nearest(t.self_ns)
+                parts.push(colored(String(slot_name(slot)), "white"))
+                parts.push(colored(" {format_fixed(pct, 0)}%", "aqua"))
+            }
+            out.push(line(parts))
+        }
+    }
+    return out
 }

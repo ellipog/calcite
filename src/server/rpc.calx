@@ -7,6 +7,10 @@
 ///
 /// The WebSocket and HTTP side is `server.management`'s, which runs these on the server's
 /// thread as vanilla's `MinecraftApi.submit` does.
+///
+/// Calcite adds one method of its own, `calcite:plugins`: each plugin's time, calls, faults,
+/// and heap, as `/profile plugins` shows them (CAL-1733). `rpc.discover` doesn't list it, so
+/// the document stays vanilla's.
 module server.rpc
 
 import chat.component.{Component}
@@ -15,6 +19,7 @@ import java.uuid.{Uuid}
 import json.gson.{JsonWriter}
 import json.strict.{Unread, parse_lenient}
 import json.tree.{Json, Member, get}
+import plugin.stats.{PluginRow, slot_name}
 import protocol.ids.{PROTOCOL_VERSION, game_version}
 import resources.identifier.{escape_java}
 import server.access.{Named, is_inet_address}
@@ -570,6 +575,12 @@ fn step(o: List<Member>, ready: bool, log: mut List<Entry>) -> Step {
 // `handleIncomingRequest`'s dispatch, as far as it can go off the server's thread.
 fn incoming(id: Json?, name: String, params: Json?, ready: bool) -> Step {
     let (namespace, path) = method_key(name) else return refused(id, Code.InvalidRequest, "Failed to parse method value: {name}")
+    if namespace == "calcite" and path == "plugins" {
+        if not ready {
+            return refused(id, Code.InvalidRequest, "Method cannot be dispatched pre server initialization: {name}")
+        }
+        return Step.Run(Run { id: id.copy(), method: name.copy(), name: String(CALCITE_PLUGINS), params: params.copy() })
+    }
     if namespace != "minecraft" {
         return refused(id, Code.MethodNotFound, "Method not found: {name}")
     }
@@ -638,7 +649,6 @@ fn response_id(v: Json) -> i32 {
         _ => 0,
     }
 }
-
 
 // --- Reading what's given, as DFU's codecs read it ---
 
@@ -1711,12 +1721,67 @@ pub interface Admin {
     fn rpc_rule_enabled(self, name: String) -> bool
     /// `GameRules.set`: the rule `name`, without its namespace, set, as the server does.
     fn rpc_set_rule(mut self, name: String, value: i32)
+    /// Each plugin's row, as `/profile plugins` shows it, for `calcite:plugins` (CAL-1733).
+    fn rpc_plugins(self) -> List<PluginRow>
+}
+
+/// The name a `calcite:plugins` request runs under. Vanilla's names have no namespace, so it
+/// can't be one of theirs.
+pub const CALCITE_PLUGINS: str = "calcite:plugins"
+
+/// What `calcite:plugins` answers: each plugin, the most time a tick first, with its ID,
+/// version, runtime, whether it's enabled, its time a tick over about the last minute, its
+/// calls and their time since it loaded, its longest call, budget hits, faults, and heap, and the
+/// same for each handler it ran.
+pub fn plugins_json(rows: List<PluginRow>) -> Json {
+    var sorted = rows.copy()
+    sorted.sort_by(|a, b| b.recent_ns.cmp(a.recent_ns))
+    var items = List<Json>()
+    for r in sorted {
+        let t = r.total()
+        var handlers = List<Json>()
+        for (slot, h) in r.ranked() {
+            handlers.push(Json.Object([
+                member("handler", Json.Str(String(slot_name(slot)))),
+                member("calls", long(h.calls)),
+                member("self_ns", long(h.self_ns)),
+                member("max_ns", long(h.max_ns)),
+                member("budget_hits", long(h.budget_hits)),
+                member("faults", long(h.faults)),
+            ]))
+        }
+        items.push(Json.Object([
+            member("id", string(r.id)),
+            member("version", string(r.version)),
+            member("runtime", string(r.runtime)),
+            member("enabled", Json.Bool(r.enabled)),
+            member("recent_ns", long(r.recent_ns)),
+            member("calls", long(t.calls)),
+            member("self_ns", long(t.self_ns)),
+            member("max_ns", long(t.max_ns)),
+            member("budget_hits", long(t.budget_hits)),
+            member("faults", long(t.faults)),
+            member("heap_bytes", long(r.heap)),
+            member("handlers", Json.Array(handlers)),
+        ]))
+    }
+    return Json.Array(items)
+}
+
+fn long(n: u64) -> Json {
+    return Json.Number("{n}")
 }
 
 /// Runs the method `name`, without its namespace, with its parameters, `params`, as
 /// `IncomingRpcMethod.apply` runs it: its parameter read, its service run, and its result
 /// written. `version` and `protocol` are the game's, for `server/status`.
 pub fn call<A: Admin>(api: mut A, name: String, params: Json?, client: i32) -> Json ! RpcError {
+    if name == CALCITE_PLUGINS {
+        if params != none and not empty_array(params) {
+            fail invalid_params(String("Expected no params, or an empty array"))
+        }
+        return plugins_json(api.rpc_plugins())
+    }
     let info = method(name) else fail RpcError { code: Code.MethodNotFound, data: some("Method not found: {name}") }
     var given: Json? = none
     if let (param_name, _) = info.param {

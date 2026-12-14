@@ -45,6 +45,19 @@ CALX_PROFILE=1 calx build --release src/calcite.calx -o calcite
 
 Las compilaciones de Windows no los necesitan: los perfiladores en Windows desenrollan la pila a partir de las tablas que tiene todo programa x64.
 
+## Plugins {#plugins}
+
+Cada llamada a un plugin se mide siempre, haya o no un perfil en marcha. El tiempo de un plugin es solo el suyo: cuando su handler llama al servicio de otro plugin, el tiempo del servicio va a la fila del proveedor, no a la de quien llama. Esto difiere de `plugin-tick-budget-ms`, que le carga a quien llama el tiempo de los servicios que espera. Las etapas en hilos de trabajo, como la generación del mundo, corren fuera del tick y se cuentan aparte.
+
+Cada plugin guarda una fila por handler (`on_load`, `command`, `task`, cada evento y el resto) con sus llamadas, su tiempo, su llamada más larga, sus excesos de presupuesto y sus fallos. Su tiempo por tick es una media móvil de más o menos el último minuto.
+
+- `/tps`, `/mspt` y `/health` muestran el tiempo por tick de los plugins cuando hay alguno cargado, y `/profile plugins` lista las filas de cada plugin y los handlers que más tiempo tomaron.
+- Un pico de lag o una línea de `/profile monitor` nombra el plugin que más tiempo tomó en ese tick y su handler más lento, si los plugins tomaron algo de él.
+- El informe de un perfil incluye una lista `plugins` con las filas de cada plugin durante la grabación, y el tiempo de plugins de cada tick y de cada pico.
+- La barra de la consola muestra cuántos plugins están activos y su tiempo por tick.
+- Con `enable-query`, la consulta completa incluye los plugins activos y sus versiones, como hace Bukkit. `query-plugins=false` en `calcite.properties` no incluye ninguno, igual que vanilla.
+- El servidor de gestión responde a `calcite:plugins` con las filas de cada plugin en JSON. `rpc.discover` no lo lista, así que su documento sigue siendo el de vanilla.
+
 ## Avisos de sobrecarga {#overload-warnings}
 
 Al igual que en vanilla, Calcite avisa cuando el bucle de ticks acumula más de `1 s + 20 * step` de retraso (2 s a 20 TPS) y han pasado al menos `10 s + 100 * step` de tiempo de juego (15 s, o 300 ticks a 20 TPS) desde el aviso anterior. `logs/latest.log` y `console-style=vanilla` conservan la línea exacta de vanilla: `Can't keep up! Is the server overloaded? Running Xms or Y ticks behind`.
