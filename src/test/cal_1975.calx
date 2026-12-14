@@ -1,0 +1,196 @@
+/// Checks the rescue journal asks the chunk thread whether it's written a full save's chunks only
+/// once light has handed them to the chunk savers (CAL-1975). The Overworld's stores are a
+/// buffering instance's, `test.cal_1877`'s `Kept`, which keeps what it's handed in its memory till
+/// it's flushed.
+///
+/// - `light_held`: a server whose light holds a chunk changed in play across a full save and the
+///   journal's batches after it, then hands it on; at a second full save the journal lets go of
+///   the chunk's record, and the process ends there, as a crash would end it. Recovery through
+///   the store finds the chunk with its change: the journal asked the chunk thread only once it
+///   had the chunk, so the instance had flushed it.
+module test.cal_1975
+
+import server.log.{Entry}
+import std.env.{variable}
+import std.fs.{is_file, make_dir_all, read, remove_dir_all, temp_dir}
+import std.process.{Command, current_exe, exit}
+import std.time.{Instant}
+import storage.region.{External, Stored, unpack}
+import storage.rescue.{spatial_key}
+import storage.store.{RecordKind}
+import test.cal_1877.{KILLED, REGION, calls_in, file_in, journal_holds, journal_keys, journal_record, journaled_server, origin, recover_case}
+import test.support.hostile.{Rig}
+
+// The seconds a wait on another thread may take before the test names what it waited for and
+// fails, so a loaded machine fails with that line rather than a wrong answer.
+const WAIT_SECS: f64 = 120.0
+
+// The full saves the child tries before it gives up on the journal letting go of the chunk.
+const SAVES: i32 = 3
+
+// The block placed last, which the full save with light held saves.
+const LAST: str = "minecraft:emerald_block"
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("cal_1975: {what}")
+    }
+}
+
+fn secs_since(start: Instant) -> f64 {
+    return unsafe { Instant.now() }.secs_since(start)
+}
+
+// How many times the instance in `case` was handed the chunk at the origin.
+fn handed(case: String) -> usize {
+    var n: usize = 0
+    for call in calls_in(case) {
+        if call == "save region 0,0" {
+            n += 1
+        }
+    }
+    return n
+}
+
+// Whether the instance in `case` was flushed since it was last handed the chunk at the origin.
+fn flushed_since_handed(case: String) -> bool {
+    var flushed = false
+    for call in calls_in(case) {
+        if call == "save region 0,0" {
+            flushed = false
+        } else if call.starts_with("flush ") {
+            flushed = true
+        }
+    }
+    return flushed
+}
+
+// Ticks till the instance in `case` has been handed the chunk at the origin more than `than`
+// times, failing with `what` past `WAIT_SECS`.
+fn tick_till_handed(rig: mut Rig, case: String, than: usize, what: str) {
+    let start = unsafe { Instant.now() }
+    while handed(case.copy()) <= than {
+        check(secs_since(start) < WAIT_SECS, "the instance wasn't handed the chunk within {WAIT_SECS} s {what}: it was told {calls_in(case.copy())}")
+        rig.tick()
+    }
+}
+
+// A tick while light's held: `Rig.tick` waits for light's steps to be taken in, which they
+// aren't till it's let go.
+fn tick_held(rig: mut Rig) {
+    rig.now += 50000000
+    rig.server.tick(rig.now)
+    rig.wait_step()
+}
+
+// Whether `bytes` hold `text`'s bytes in a run.
+fn holds_text(bytes: List<u8>, text: str) -> bool {
+    let want = String(text).to_bytes()
+    if want.len() > bytes.len() {
+        return false
+    }
+    for i in 0..(bytes.len() - want.len() + 1) {
+        var all = true
+        for j in 0..want.len() {
+            if bytes[i + j] != want[j] {
+                all = false
+                break
+            }
+        }
+        if all {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the journal in `rescue` holds the chunk at the origin with `text` in it.
+fn journal_chunk_holds(rescue: String, text: str) -> bool {
+    let stored = journal_record(rescue, spatial_key(String(REGION), origin())) else return false
+    var ignored = List<Entry>()
+    let len = i64.wrap(stored.len())
+    let nbt = unpack(origin(), Stored { sectors: stored, length: len, external: External.None }, mut ignored)! ?? panic("cal_1975: the journal's chunk doesn't unpack")
+    return holds_text(nbt, text)
+}
+
+// The server of `light_held`, in the child.
+fn serve_child(case: String) {
+    let (started, owners) = journaled_server(case.copy(), false)
+    var rig = started
+    let rescue = "{case}/rescue"
+    let key = spatial_key(String(REGION), origin())
+    // A block placed and the chunk saved for it in play, as `saveChunksEagerly` saves it: no
+    // sooner than 10 seconds after it last was. Then another, which no save in play takes for
+    // the 10 seconds after that, and which the journal records.
+    let first = handed(case.copy())
+    rig.console(String("setblock 1 -55 0 minecraft:diamond_block"))
+    tick_till_handed(mut rig, case.copy(), first, "after a block was placed in it")
+    rig.console("setblock 2 -55 0 {LAST}")
+    let placed = unsafe { Instant.now() }
+    while not journal_chunk_holds(rescue.copy(), LAST) {
+        check(secs_since(placed) < WAIT_SECS, "the journal didn't hold the chunk with the last block within {WAIT_SECS} s: it holds {journal_keys(rescue.copy())}")
+        rig.tick()
+    }
+    let before = handed(case.copy())
+    // Light held across a full save and two of the journal's batches after it, as a light
+    // thread behind on a busy server holds the chunks the save gave it to light first. Asked at
+    // the first batch, the chunk thread would answer for a queue without the chunk.
+    rig.server.stall_light_for_test(true)
+    rig.server.save_everything()
+    for _ in 0..12 {
+        tick_held(mut rig)
+    }
+    check(handed(case.copy()) == before, "the instance was handed the chunk while light held it: it was told {calls_in(case.copy())}")
+    rig.server.stall_light_for_test(false)
+    tick_till_handed(mut rig, case.copy(), before, "of light going on after the full save")
+    // The batches after it, which ask the chunk thread about the chunk now it's had it, and its
+    // flush. Without that ask nothing flushes the instance, so this waits out its time and goes
+    // on: what's checked is what recovery finds.
+    rig.tick_n(12)
+    let flushing = unsafe { Instant.now() }
+    while not flushed_since_handed(case.copy()) and secs_since(flushing) < 10.0 {
+        rig.wait_step()
+    }
+    rig.tick_n(2)
+    // A full save lets go of the chunk's record where the chunk thread answered it had written
+    // the save before, on the saver's thread. No tick: a batch would ask about this save, and the
+    // flush would hide a chunk the instance was handed after the answer.
+    var let_go = false
+    for _ in 0..SAVES {
+        rig.server.save_everything()
+        let saved = unsafe { Instant.now() }
+        while journal_holds(rescue.copy(), key.copy()) and secs_since(saved) < WAIT_SECS {
+            rig.wait_step()
+        }
+        if not journal_holds(rescue.copy(), key.copy()) {
+            let_go = true
+            break
+        }
+        rig.tick_n(12)
+    }
+    check(let_go, "the journal held the chunk through {SAVES} full saves, {WAIT_SECS} s each: it holds {journal_keys(rescue.copy())}")
+    _ = owners
+    exit(KILLED)
+}
+
+fn light_held(dir: String) {
+    let case = "{dir}/light-held"
+    make_dir_all(case.copy())!
+    let out = Command.new(current_exe()).arg("cal_1975").env("CAL_1975_CHILD", case.copy()).output()!
+    check(out.status.code == some(i32(KILLED)), "the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
+    recover_case(case.copy(), String("cal_1975: light held"))
+    let file = file_in("{case}/store", RecordKind.Chunk, origin())
+    check(is_file(file.copy()), "the chunk saved before the cut is lost: the instance was told {calls_in(case.copy())}")
+    check(holds_text(read(file)!, LAST), "the chunk in the store is from before its last block was placed: the instance was told {calls_in(case.copy())}")
+}
+
+pub fn main() {
+    if let case = variable("CAL_1975_CHILD") {
+        serve_child(case)
+        return
+    }
+    let dir = temp_dir()!
+    light_held(dir.copy())
+    remove_dir_all(dir)!
+    println("ok")
+}
