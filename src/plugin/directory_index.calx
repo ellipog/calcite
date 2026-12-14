@@ -7,24 +7,43 @@
 /// (`plugins/directory/index-v1.schema.json`), and each release entry in it
 /// (`entry-v1.schema.json`). The index lists every published release with its publication order,
 /// and every withdrawn one, so an update only ever moves forward from a release the index knows.
+/// Every entry is checked against the key list at the time the index is, so when an online key
+/// stops signing, the directory signs every entry again with its successor first.
 ///
 /// Nothing here reads a clock or the network: callers pass the documents, the time to check
-/// expiry against, and the sequences they saw last, and keep all of it off the tick thread.
+/// expiry against, and what they saw last, and keep all of it off the tick thread.
 module plugin.directory_index
 
 import plugin.bundle.{read_bundle_bytes}
+import plugin.directory_canonical.{canonical, parse_strict}
 import plugin.directory_review.{Review, submission}
-import plugin.directory_sign.{TrustedKey, key_id_ok, lower_hex, signature_problem}
+import plugin.directory_sign.{Context, DocType, KeySet, SignatureProblem, TrustedKey, check_signature, key_id_ok, lower_hex}
 import plugin.directory_store.{ReleasePin}
-import plugin.manifest.{id_problem}
+import plugin.manifest.{Version, id_problem}
 import std.bytes.{hex}
-import std.json
+import std.hash.{sha256}
 import std.json.{Json}
 
-/// The root keys Calcite trusts for the official directory. Empty until the directory's offline
-/// root key exists, and with none Calcite refuses the official directory.
-pub fn official_roots() -> List<TrustedKey> {
-    return []
+/// The most bytes of `keys.json` Calcite reads.
+pub const KEYS_BYTES_MAX: usize = 65536
+/// The most bytes of `index.json` Calcite reads.
+pub const INDEX_BYTES_MAX: usize = 33554432
+/// The most online keys a key list names.
+pub const KEYS_MAX: usize = 32
+/// The most releases an index lists, and separately the most withdrawn ones.
+pub const RELEASES_MAX: usize = 20000
+
+/// A directory Calcite can trust: the ID its documents' signatures name, and the root keys that
+/// sign its key list.
+pub struct Directory {
+    pub id: String
+    pub roots: List<TrustedKey>
+}
+
+/// The official directory. Its root keys are compiled in, and no setting adds one. There are none
+/// until the directory's offline root key exists, and with none Calcite refuses the directory.
+pub fn official_directory() -> Directory {
+    return Directory { id: String("official"), roots: List<TrustedKey>() }
 }
 
 /// Why a key list and index weren't trusted.
@@ -35,11 +54,14 @@ pub enum IndexProblem {
     Malformed(String)
     /// A signature doesn't hold: what's wrong.
     Untrusted(String)
-    /// The document, `keys.json` or `index.json`, expired at this Unix time.
+    /// The document, or the key that signed it, expired at this Unix time: which, and when.
     Expired(String, i64)
     /// The document's sequence is below the one seen before: the document, its sequence and
     /// the one seen.
     Rollback(String, i64, i64)
+    /// The document has the sequence of one seen before, with other contents: the document and
+    /// the sequence.
+    Changed(String, i64)
 }
 
 impl IndexProblem {
@@ -51,14 +73,18 @@ impl IndexProblem {
             IndexProblem.Untrusted(m) => m.copy(),
             IndexProblem.Expired(doc, at) => "{doc} expired at {at}",
             IndexProblem.Rollback(doc, got, seen) => "{doc} has sequence {got}, below {seen} seen before",
+            IndexProblem.Changed(doc, got) => "{doc} has sequence {got}, as one seen before with other contents",
         }
     }
 }
 
-/// The sequences of the last key list and index trusted, 0 before any.
+/// What a client remembers of the last key list and index it trusted: their sequences, 0 before
+/// any, and the SHA-256 of each one's RFC 8785 form, signature included, as lowercase hex.
 pub struct Seen {
     pub keys: i64 = 0
+    pub keys_sha256: String = String()
     pub index: i64 = 0
+    pub index_sha256: String = String()
 }
 
 /// A published release, as a trusted index lists it.
@@ -69,6 +95,8 @@ pub struct Release {
     /// The literal `version` from its plugin.toml.
     pub version: String
     pub sha256: String
+    /// The bundle's length in bytes.
+    pub size: i64
     /// Its signed public entry.
     pub entry: Json
 }
@@ -89,6 +117,9 @@ pub struct Index {
     pub expires: i64
     pub releases: List<Release>
     pub withdrawn: List<Withdrawn>
+    /// What to remember now. Save it for the directory, in one atomic write, before acting on
+    /// the index.
+    pub seen: Seen
 }
 
 /// What an index says about an installed release.
@@ -150,9 +181,16 @@ fn allows(pin: ReleasePin, r: Release) -> bool {
     }
 }
 
-/// Whether `bytes` are `release`: their SHA-256 is the signed one, and their plugin.toml gives
-/// the same ID and literal version. Never run or load bytes for which this is false.
+/// Whether `bytes` are `release`: its signed size, then its signed SHA-256, then a plugin.toml
+/// giving the same ID and literal version. Nothing reads the archive before the length and
+/// digest match. Never run or load bytes for which this is false.
 pub fn blob_matches(release: Release, bytes: own List<u8>) -> bool {
+    if release.size < 1 or u64(bytes.len()) != u64.wrap(release.size) {
+        return false
+    }
+    if hex(sha256(bytes)) != release.sha256 {
+        return false
+    }
     let bundle = match read_bundle_bytes("{release.sha256}.calcite", bytes) {
         ok(b) => b,
         err(_) => return false,
@@ -161,97 +199,168 @@ pub fn blob_matches(release: Release, bytes: own List<u8>) -> bool {
     return key.sha256 == release.sha256 and key.id == release.id and key.version == release.version
 }
 
-/// The key list and index in `keys` and `index` as text, trusted as `verify` trusts them.
-pub fn verify_text(roots: List<TrustedKey>, keys: String, index: String, now: i64, seen: Seen) -> Index ! IndexProblem {
-    if roots.is_empty() {
-        fail IndexProblem.NoRoots
-    }
-    let k = match json.parse(keys) {
-        ok(v) => v,
-        err(e) => fail IndexProblem.Malformed("keys.json isn't JSON: {e}"),
-    }
-    let i = match json.parse(index) {
-        ok(v) => v,
-        err(e) => fail IndexProblem.Malformed("index.json isn't JSON: {e}"),
-    }
-    return try verify(roots, k, i, now, seen)
-}
-
-/// The index, once each of these holds, in this order:
+/// The index in `index`, `index.json` as downloaded, once each of these holds, in this order:
 ///
-/// 1. `roots` isn't empty.
-/// 2. One of `roots` signed `keys`, which is a v1 key list, hasn't expired at `now`, and has a
-///    sequence no lower than `seen.keys`.
-/// 3. One of the keys it lists, unexpired at `now`, signed `index`, which is a v1 index, hasn't
-///    expired, and has a sequence no lower than `seen.index`.
-/// 4. Every release entry in it is a manually approved entry one of those keys signed, and no
-///    order or SHA-256 appears twice among releases and withdrawals.
+/// 1. `directory` has root keys, and `public_key` takes each.
+/// 2. `keys`, `keys.json` as downloaded, is at most `KEYS_BYTES_MAX` bytes of JSON in which no
+///    object names a member twice and nothing nests past `DEPTH_MAX`.
+/// 3. A root key, unexpired at `now`, signed it as `keys` for `directory`. It's a v1 key list
+///    with only the members keys-v1 names, it hasn't expired, and its sequence is above
+///    `seen.keys`, or the same with the same RFC 8785 form.
+/// 4. It lists 1 to `KEYS_MAX` keys, each under its own key ID, none with a root's key ID or
+///    public key, and `public_key` takes each.
+/// 5. `index` is at most `INDEX_BYTES_MAX` bytes of such JSON. A listed key, unexpired, signed it
+///    as `index` for `directory`. It's a v1 index with only the members index-v1 names, it
+///    hasn't expired, and its sequence is above `seen.index`, or the same with the same form.
+/// 6. It lists at most `RELEASES_MAX` releases and as many withdrawals. Each release entry is a
+///    free, manually approved v1 entry a listed key, unexpired, signed as an `entry` for
+///    `directory`. Every ID, version, SHA-256 and size is one entry-v1 allows, and no order or
+///    SHA-256 appears twice among releases and withdrawals.
+///
+/// Of an entry this checks the signature, `schema_version`, `free`, `approval` and `name`, and
+/// that it has no member entry-v1 doesn't name. The values of `submission`, `provenance_badge`,
+/// `api_version`, `targets`, `capabilities`, `compatibility` and `port` are signed but not
+/// checked here: Calcite decides nothing from them, and the loader reads each bundle's own
+/// plugin.toml for its capabilities, builds and versions. The directory checks them against the
+/// schema and the bundle before it signs.
 ///
 /// Anything else fails, and nothing from either document should be used.
-pub fn verify(roots: List<TrustedKey>, keys: Json, index: Json, now: i64, seen: Seen) -> Index ! IndexProblem {
-    if roots.is_empty() {
+pub fn verify_text(directory: Directory, keys: String, index: String, now: i64, seen: Seen) -> Index ! IndexProblem {
+    if directory.roots.is_empty() {
         fail IndexProblem.NoRoots
     }
-    if let p = signature_problem(keys, roots, now) {
-        fail IndexProblem.Untrusted("keys.json: {p}")
+    let roots = match KeySet.of(directory.roots.copy()) {
+        ok(s) => s,
+        err(e) => fail IndexProblem.Untrusted("root keys: {e}"),
     }
-    let (keys_sequence, _, keys_expire) = try header(keys, "keys.json")
+
+    let k = try document(keys, KEYS_BYTES_MAX, "keys.json")
+    try signed_by(k, roots, expect(directory, DocType.Keys), now, String("keys.json"))
+    try members(k, ["schema_version", "sequence", "issued", "expires", "keys", "signature"].to_list(), String("keys.json"))
+    let (keys_sequence, _, keys_expire) = try header(k, "keys.json")
     if now > keys_expire {
         fail IndexProblem.Expired(String("keys.json"), keys_expire)
     }
-    if keys_sequence < seen.keys {
-        fail IndexProblem.Rollback(String("keys.json"), keys_sequence, seen.keys)
-    }
-    let online = try listed_keys(keys)
+    let keys_sha = try digest(k, "keys.json")
+    try forward("keys.json", keys_sequence, keys_sha.copy(), seen.keys, seen.keys_sha256.copy())
+    let online = try listed_keys(k, directory.roots)
 
-    if let p = signature_problem(index, online, now) {
-        fail IndexProblem.Untrusted("index.json: {p}")
-    }
-    let (sequence, issued, expires) = try header(index, "index.json")
+    let i = try document(index, INDEX_BYTES_MAX, "index.json")
+    try signed_by(i, online, expect(directory, DocType.Index), now, String("index.json"))
+    try members(i, ["schema_version", "sequence", "issued", "expires", "releases", "withdrawn", "signature"].to_list(), String("index.json"))
+    let (sequence, issued, expires) = try header(i, "index.json")
     if now > expires {
         fail IndexProblem.Expired(String("index.json"), expires)
     }
-    if sequence < seen.index {
-        fail IndexProblem.Rollback(String("index.json"), sequence, seen.index)
-    }
+    let index_sha = try digest(i, "index.json")
+    try forward("index.json", sequence, index_sha.copy(), seen.index, seen.index_sha256.copy())
 
     var orders = Set<i64>()
     var digests = Set<String>()
     var releases: List<Release> = []
-    let listed = index.get(String("releases")) else fail malformed("index.json has no releases")
+    let listed = i.get(String("releases")) else fail malformed("index.json has no releases")
     let Json.Array(items) = listed else fail malformed("index.json's releases aren't a list")
+    if items.len() > RELEASES_MAX {
+        fail malformed("index.json lists more than {RELEASES_MAX} releases")
+    }
     for item in items {
         let order = positive(item, "order") else fail malformed("a release has no order")
-        let entry = item.get(String("entry")) else fail malformed("release {order} has no entry")
-        if let p = signature_problem(entry, online, now) {
-            fail IndexProblem.Untrusted("release {order}: {p}")
-        }
-        let (id, version, sha) = try approval(entry, order)
+        let place = "release {order}"
+        try members(item, ["order", "entry"].to_list(), place.copy())
+        let entry = item.get(String("entry")) else fail malformed("{place} has no entry")
+        try signed_by(entry, online, expect(directory, DocType.Entry), now, place.copy())
+        let (id, version, sha, size) = try approval(entry, place.copy())
         if orders.contains(order) or digests.contains(sha.copy()) {
-            fail malformed("release {order} repeats an order or a SHA-256")
+            fail malformed("{place} repeats an order or a SHA-256")
         }
         orders.insert(order)
         digests.insert(sha.copy())
-        releases.push(Release { order: order, id: id, version: version, sha256: sha, entry: entry })
+        releases.push(Release { order: order, id: id, version: version, sha256: sha, size: size, entry: entry })
     }
     var withdrawn: List<Withdrawn> = []
-    let gone = index.get(String("withdrawn")) else fail malformed("index.json has no withdrawn list")
+    let gone = i.get(String("withdrawn")) else fail malformed("index.json has no withdrawn list")
     let Json.Array(pulled) = gone else fail malformed("index.json's withdrawn releases aren't a list")
+    if pulled.len() > RELEASES_MAX {
+        fail malformed("index.json lists more than {RELEASES_MAX} withdrawn releases")
+    }
     for item in pulled {
         let order = positive(item, "order") else fail malformed("a withdrawn release has no order")
-        let (id, version, sha) = try identity(item, "withdrawn release {order}")
+        let place = "withdrawn release {order}"
+        try members(item, ["order", "id", "version", "sha256"].to_list(), place.copy())
+        let (id, version, sha) = try identity(item, place.copy())
         if orders.contains(order) or digests.contains(sha.copy()) {
-            fail malformed("withdrawn release {order} repeats an order or a SHA-256")
+            fail malformed("{place} repeats an order or a SHA-256")
         }
         orders.insert(order)
         digests.insert(sha.copy())
         withdrawn.push(Withdrawn { order: order, id: id, version: version, sha256: sha })
     }
-    return Index { sequence: sequence, keys_sequence: keys_sequence, issued: issued, expires: expires, releases: releases, withdrawn: withdrawn }
+    let now_seen = Seen { keys: keys_sequence, keys_sha256: keys_sha, index: sequence, index_sha256: index_sha }
+    return Index { sequence: sequence, keys_sequence: keys_sequence, issued: issued, expires: expires, releases: releases, withdrawn: withdrawn, seen: now_seen }
 }
 
 fn malformed(m: own String) -> IndexProblem {
     return IndexProblem.Malformed(m)
+}
+
+fn expect(directory: Directory, doc: DocType) -> Context {
+    return Context { doc: doc, directory: directory.id.copy() }
+}
+
+// `text` parsed, once it's at most `max` bytes and passes `parse_strict`.
+fn document(text: String, max: usize, name: str) -> Json ! IndexProblem {
+    if text.len() > max {
+        fail malformed("{name} is over {max} bytes")
+    }
+    return match parse_strict(text) {
+        ok(v) => v,
+        err(e) => fail malformed("{name}: {e}"),
+    }
+}
+
+fn signed_by(doc: Json, keys: KeySet, context: Context, now: i64, name: String) ! IndexProblem {
+    if let err(p) = check_signature(doc, keys, context, now) {
+        fail match p {
+            SignatureProblem.Expired(id, at) => IndexProblem.Expired("{name}'s key `{id}`", at),
+            _ => IndexProblem.Untrusted("{name}: {p.describe()}"),
+        }
+    }
+}
+
+// Fails unless `doc` is an object whose members are all in `allowed`.
+fn members(doc: Json, allowed: List<str>, place: String) ! IndexProblem {
+    let Json.Object(fields) = doc else fail malformed("{place} isn't an object")
+    for (name, _) in fields {
+        var known = false
+        for a in allowed {
+            known = known or name == a
+        }
+        if not known {
+            if key_id_ok(name.copy()) {
+                fail malformed("{place} has `{name}`, which its schema doesn't name")
+            }
+            fail malformed("{place} has a member its schema doesn't name")
+        }
+    }
+}
+
+// The SHA-256 of `doc`'s RFC 8785 form, as lowercase hex.
+fn digest(doc: Json, name: str) -> String ! IndexProblem {
+    let text = match canonical(doc) {
+        ok(t) => t,
+        err(e) => fail malformed("{name}: {e}"),
+    }
+    return hex(sha256(text.to_bytes()))
+}
+
+// Fails on a sequence below the one seen, or on the same one with other contents.
+fn forward(name: str, sequence: i64, sha: String, seen: i64, seen_sha: String) ! IndexProblem {
+    if sequence < seen {
+        fail IndexProblem.Rollback(String(name), sequence, seen)
+    }
+    if sequence == seen and sha != seen_sha {
+        fail IndexProblem.Changed(String(name), sequence)
+    }
 }
 
 // schema_version 1, and the sequence, issued and expiry times, as (sequence, issued, expires).
@@ -264,7 +373,7 @@ fn header(doc: Json, name: str) -> (i64, i64, i64) ! IndexProblem {
     let issued = positive(doc, "issued") else fail malformed("{name} has no issued time")
     let expires = positive(doc, "expires") else fail malformed("{name} has no expiry time")
     if expires <= issued {
-        fail malformed("{name} expires before it was issued")
+        fail malformed("{name} doesn't expire after it was issued")
     }
     return (sequence, issued, expires)
 }
@@ -279,11 +388,18 @@ fn positive(doc: Json, name: str) -> i64? {
     return some(n)
 }
 
-fn listed_keys(keys: Json) -> List<TrustedKey> ! IndexProblem {
+fn listed_keys(keys: Json, roots: List<TrustedKey>) -> KeySet ! IndexProblem {
     let listed = keys.get(String("keys")) else fail malformed("keys.json has no keys")
     let Json.Array(items) = listed else fail malformed("keys.json's keys aren't a list")
+    if items.is_empty() {
+        fail malformed("keys.json lists no keys")
+    }
+    if items.len() > KEYS_MAX {
+        fail malformed("keys.json lists more than {KEYS_MAX} keys")
+    }
     var out: List<TrustedKey> = []
     for item in items {
+        try members(item, ["key_id", "public", "not_after"].to_list(), String("a key in keys.json"))
         let id = (item.get(String("key_id")) ?? Json.Null).as_str() ?? String()
         if not key_id_ok(id.copy()) {
             fail malformed("keys.json lists a key without a key ID")
@@ -292,30 +408,40 @@ fn listed_keys(keys: Json) -> List<TrustedKey> ! IndexProblem {
             fail malformed("keys.json's key `{id}` has no 64-digit lowercase hex public key")
         }
         let end = positive(item, "not_after") else fail malformed("keys.json's key `{id}` has no not_after")
-        for k in out {
-            if k.key_id == id {
-                fail malformed("keys.json lists `{id}` twice")
+        for r in roots {
+            if r.key_id == id or r.public == public {
+                fail malformed("keys.json lists the root key `{r.key_id}` as an online key")
             }
         }
         out.push(TrustedKey { key_id: id, public: public, not_after: some(end) })
     }
-    if out.is_empty() {
-        fail malformed("keys.json lists no keys")
+    return match KeySet.of(out) {
+        ok(s) => s,
+        err(e) => fail malformed("keys.json: {e}"),
     }
-    return out
 }
 
-// A release entry's approval: (id, version, sha256), checked as entry-v1 shapes them.
-fn approval(entry: Json, order: i64) -> (String, String, String) ! IndexProblem {
-    let place = "release {order}"
-    if entry.get(String("schema_version")) != some(Json.Int(1)) or entry.get(String("free")) != some(Json.Bool(true)) {
-        fail malformed("{place} isn't a free v1 entry")
+// A release entry's approval, as (id, version, sha256, size), with the members around it
+// checked as the doc comment on `verify_text` says.
+fn approval(entry: Json, place: String) -> (String, String, String, i64) ! IndexProblem {
+    try members(entry, ["schema_version", "free", "approval", "name", "submission", "provenance_badge", "api_version", "targets", "capabilities", "compatibility", "port", "signature"].to_list(), place.copy())
+    if entry.get(String("schema_version")) != some(Json.Int(1)) {
+        fail malformed("{place} isn't schema version 1")
+    }
+    if entry.get(String("free")) != some(Json.Bool(true)) {
+        fail malformed("{place} isn't free")
+    }
+    if not text_ok((entry.get(String("name")) ?? Json.Null).as_str() ?? String()) {
+        fail malformed("{place} has no name of 1 to 256 characters")
     }
     let block = entry.get(String("approval")) else fail malformed("{place} has no approval")
+    try members(block, ["decision", "id", "version", "sha256", "size"].to_list(), "{place}'s approval")
     if (block.get(String("decision")) ?? Json.Null).as_str() != some(String("manually_approved")) {
         fail malformed("{place} isn't manually approved")
     }
-    return try identity(block, place)
+    let (id, version, sha) = try identity(block, place.copy())
+    let size = positive(block, "size") else fail malformed("{place} has no size")
+    return (id, version, sha, size)
 }
 
 fn identity(block: Json, place: String) -> (String, String, String) ! IndexProblem {
@@ -324,14 +450,88 @@ fn identity(block: Json, place: String) -> (String, String, String) ! IndexProbl
         fail malformed("{place} has no plugin ID")
     }
     let version = (block.get(String("version")) ?? Json.Null).as_str() ?? String()
-    if version.is_empty() or version.len() > 128 {
-        fail malformed("{place} has no version")
+    if not version_ok(version.copy()) {
+        fail malformed("{place} has no version entry-v1 allows")
     }
     let sha = (block.get(String("sha256")) ?? Json.Null).as_str() ?? String()
     if lower_hex(sha.copy(), 32) == none {
         fail malformed("{place} has no 64-digit lowercase hex SHA-256")
     }
     return (id, version, sha)
+}
+
+// Whether `text` is a version as entry-v1 writes one, which the manifest's parser reads too:
+// MAJOR[.MINOR[.PATCH]] in ASCII digits, then an optional `-pre` and `+build`, each dot-separated
+// runs of ASCII letters, digits and `-`, in at most 128 bytes.
+fn version_ok(text: String) -> bool {
+    if text.is_empty() or text.len() > 128 {
+        return false
+    }
+    var core = text.copy()
+    if let plus = core.find("+") {
+        if not dotted(core[plus + 1..].copy()) {
+            return false
+        }
+        core = core[..plus].copy()
+    }
+    if let dash = core.find("-") {
+        if not dotted(core[dash + 1..].copy()) {
+            return false
+        }
+        core = core[..dash].copy()
+    }
+    let parts = core.split(".")
+    if parts.len() > 3 {
+        return false
+    }
+    for p in parts {
+        if p.is_empty() {
+            return false
+        }
+        for b in p.to_bytes() {
+            if b < 0x30 or b > 0x39 {
+                return false
+            }
+        }
+    }
+    return match Version.parse(text) {
+        ok(_) => true,
+        err(_) => false,
+    }
+}
+
+// Dot-separated runs of ASCII letters, digits and `-`, none empty.
+fn dotted(text: String) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    for part in text.split(".") {
+        if part.is_empty() {
+            return false
+        }
+        for b in part.to_bytes() {
+            let allowed = (b >= 0x30 and b <= 0x39) or (b >= 0x41 and b <= 0x5A) or (b >= 0x61 and b <= 0x7A) or b == 0x2D
+            if not allowed {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Whether `text` is entry-v1's text: a character that isn't white space, and at most 256
+// characters.
+fn text_ok(text: String) -> bool {
+    if text.trim().is_empty() {
+        return false
+    }
+    var chars: usize = 0
+    for b in text.to_bytes() {
+        if (b & 0xC0) != 0x80 {
+            chars += 1
+        }
+    }
+    return chars <= 256
 }
 
 /// A v1 key list naming `keys`, unsigned. Every key needs `not_after`.

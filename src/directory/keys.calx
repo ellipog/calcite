@@ -6,17 +6,20 @@ module directory.keys
 //
 //     calx src/directory/keys.calx new KEY.pem
 //     calx src/directory/keys.calx public KEY.pem
-//     calx src/directory/keys.calx sign-keys --root ROOT.pem --root-id ID --sequence N \
-//         --days DAYS --key ID=PUBLIC_HEX@NOT_AFTER --out keys.json
+//     calx src/directory/keys.calx sign-keys --root ROOT.pem --root-id ID --directory ID \
+//         --sequence N [--previous OLD_KEYS.json] --days DAYS \
+//         --key ID=PUBLIC_HEX@NOT_AFTER --out keys.json
 //     calx src/directory/keys.calx dev [--dir DIR]
 
+import plugin.directory_canonical.{SAFE_INTEGER}
 import plugin.directory_index.{key_list}
-import plugin.directory_sign.{TrustedKey, key_id_ok, lower_hex, sign}
+import plugin.directory_sign.{Context, DocType, KeySet, TrustedKey, key_id_ok, lower_hex, sign}
 import std.bytes.{base64, hex}
 import std.cli.{cli}
 import std.crypto.{Ed25519Key}
 import std.fs.{create_new, exists, make_dir_all, read_text}
-import std.json.{pretty}
+import std.json
+import std.json.{Json, pretty}
 import std.time.{Timestamp}
 import std.process.{exit}
 
@@ -47,8 +50,12 @@ struct SignArgs {
     root: String
     /// The ID Calcite pins the root key under.
     root_id: String
-    /// Above every earlier key list's.
+    /// The directory's ID, which the signature names.
+    directory: String
+    /// 1 for the first list, otherwise above the previous list's.
     sequence: i64
+    /// The last key list published. Without it the sequence must be 1.
+    previous: String? = none
     /// How many days the list is good for.
     days: i64
     /// ID=PUBLIC_HEX@NOT_AFTER, once for each online key, NOT_AFTER in Unix seconds.
@@ -122,7 +129,7 @@ fn read_key(file: String) -> Ed25519Key {
     return Ed25519Key.from_pem(text) ?? die("{file} isn't an unencrypted PKCS#8 Ed25519 key")
 }
 
-fn parse_key(spec: String) -> TrustedKey {
+fn parse_key(spec: String, issued: i64) -> TrustedKey {
     let at = spec.find("=") ?? die("--key {spec}: expected ID=PUBLIC_HEX@NOT_AFTER")
     let rest = spec[at + 1..].copy()
     let sep = rest.find("@") ?? die("--key {spec}: expected ID=PUBLIC_HEX@NOT_AFTER")
@@ -132,21 +139,59 @@ fn parse_key(spec: String) -> TrustedKey {
     }
     let public = lower_hex(rest[..sep].copy(), 32) ?? die("--key {spec}: the public key isn't 64 lowercase hex digits")
     let end = i64.parse(rest[sep + 1..].copy()) ?? die("--key {spec}: NOT_AFTER isn't a number")
+    if end <= issued or end > SAFE_INTEGER {
+        die("--key {spec}: NOT_AFTER must be after now, {issued}, and at most {SAFE_INTEGER}")
+    }
     return TrustedKey { key_id: id, public: public, not_after: some(end) }
 }
 
-fn signed_list(root: Ed25519Key, root_id: String, sequence: i64, issued: i64, days: i64, keys: List<TrustedKey>) -> String {
-    if sequence < 1 or days < 1 or keys.is_empty() {
+// The sequence of the key list in `file`.
+fn previous_sequence(file: String) -> i64 {
+    let text = match read_text(file.copy()) {
+        ok(t) => t ?? die("{file} isn't UTF-8"),
+        err(e) => die("{file}: {e}"),
+    }
+    let doc = match json.parse(text) {
+        ok(d) => d,
+        err(e) => die("{file}: {e}"),
+    }
+    return (doc.get(String("sequence")) ?? Json.Null).as_i64() ?? die("{file} has no sequence")
+}
+
+fn signed_list(root: Ed25519Key, root_id: String, directory: String, sequence: i64, issued: i64, days: i64, keys: List<TrustedKey>) -> String {
+    if sequence < 1 or sequence > SAFE_INTEGER or days < 1 or keys.is_empty() {
         die(String("a key list needs a sequence and days of at least 1, and at least one key"))
     }
-    let doc = key_list(sequence, issued, issued + days * 86400, keys)
-    let signed = match sign(doc, root, root_id) {
+    let span = days.checked_mul(86400) ?? die("--days {days} is too many")
+    let expires = issued.checked_add(span) ?? die("--days {days} is too many")
+    if expires > SAFE_INTEGER {
+        die("--days {days} is too many")
+    }
+    if let err(e) = KeySet.of(keys.copy()) {
+        die("--key: {e}")
+    }
+    let root_public = root.public_key().bytes()
+    for k in keys {
+        if k.key_id == root_id or k.public == root_public {
+            die("--key {k.key_id}: the root key can't be an online key")
+        }
+    }
+    let doc = key_list(sequence, issued, expires, keys)
+    let signed = match sign(doc, root, root_id, Context { doc: DocType.Keys, directory: directory.copy() }) {
         ok(d) => d,
         err(e) => die(e),
     }
     var text = pretty(signed, 2)
     text.push_str("\n")
     return text
+}
+
+// The key in `file` when a stopped run left one there, or a new one written there.
+fn existing_or_new(file: String) -> Ed25519Key {
+    if exists(file.copy()) {
+        return read_key(file)
+    }
+    return write_key(file)
 }
 
 fn write_new(file: String, text: String) {
@@ -174,32 +219,47 @@ pub fn main() {
         },
         Command.Public(a) => println(hex(read_key(a.file.copy()).public_key().bytes())),
         Command.SignKeys(a) => {
-            var keys: List<TrustedKey> = []
-            for spec in a.key {
-                keys.push(parse_key(spec.copy()))
-            }
             if not key_id_ok(a.root_id.copy()) {
                 die("`{a.root_id}` can't name a key")
             }
-            write_new(a.out.copy(), signed_list(read_key(a.root.copy()), a.root_id.copy(), a.sequence, unix_now(), a.days, keys))
+            if not key_id_ok(a.directory.copy()) {
+                die("`{a.directory}` can't name a directory")
+            }
+            if let file = a.previous {
+                let before = previous_sequence(file.copy())
+                if a.sequence <= before {
+                    die("--sequence {a.sequence} isn't above {file}'s {before}")
+                }
+            } else if a.sequence != 1 {
+                die(String("--sequence is 1 for the first key list; pass --previous with the last one published"))
+            }
+            let issued = unix_now()
+            var keys: List<TrustedKey> = []
+            for spec in a.key {
+                keys.push(parse_key(spec.copy(), issued))
+            }
+            write_new(a.out.copy(), signed_list(read_key(a.root.copy()), a.root_id.copy(), a.directory.copy(), a.sequence, issued, a.days, keys))
             println("wrote {a.out}")
         },
         Command.Dev(a) => {
             let dir = a.dir.copy()
-            if exists("{dir}/root.pem") or exists("{dir}/online.pem") or exists("{dir}/keys.json") {
+            if exists("{dir}/keys.json") {
                 die("{dir} already has development keys; remove them to make new ones")
             }
             if let err(e) = make_dir_all(dir.copy()) {
                 die("{dir}: {e}")
             }
-            let root = write_key("{dir}/root.pem")
-            let online = write_key("{dir}/online.pem")
+            // keys.json comes last, so a run that stopped before it is finished by running again.
+            let root = existing_or_new("{dir}/root.pem")
+            let online = existing_or_new("{dir}/online.pem")
             let t = unix_now()
-            let listed = TrustedKey { key_id: String("dev-online"), public: online.public_key().bytes(), not_after: some(t + 90 * 86400) }
-            write_new("{dir}/keys.json", signed_list(root, String("dev-root"), 1, t, 365, [listed]))
+            let until = t + 90 * 86400
+            let listed = TrustedKey { key_id: String("dev-online"), public: online.public_key().bytes(), not_after: some(until) }
+            write_new("{dir}/keys.json", signed_list(root, String("dev-root"), String("dev"), 1, t, 365, [listed]))
             println("development keys in {dir}, never for production")
+            println("directory: dev")
             println("root key: dev-root {hex(root.public_key().bytes())}")
-            println("online key: dev-online, signing until {t + 90 * 86400}")
+            println("online key: dev-online, signing until {until}")
         },
     }
 }

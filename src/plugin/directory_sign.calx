@@ -2,9 +2,13 @@
 /// the index and the key list.
 ///
 /// A document is an object with a `signature` member, `{"algorithm": "Ed25519", "key_id": ...,
-/// "hex": ...}`. The signature covers the document's RFC 8785 form with only `signature.hex`
-/// left out, so `algorithm` and `key_id` are signed too. Nothing here reads a clock: callers
-/// pass the time they checked against.
+/// "type": ..., "directory": ..., "hex": ...}`. The signature covers the document's RFC 8785
+/// form with only `signature.hex` left out, so its algorithm, key ID, type and directory are
+/// signed too. `type` says which document it signs, `keys`, `index` or `entry`, and `directory`
+/// which directory published it. A verifier passes the type and directory it expects, so a
+/// document never verifies as another type, or as another directory's, such as a staging
+/// directory's signed with the same keys. Nothing here reads a clock: callers pass the time they
+/// checked against.
 module plugin.directory_sign
 
 import plugin.directory_canonical.{canonical}
@@ -13,6 +17,33 @@ import std.crypto.{Ed25519Key, Ed25519PublicKey}
 import std.json.{Json}
 
 pub const ALGORITHM: str = "Ed25519"
+
+/// Which directory document a signature signs.
+pub enum DocType {
+    /// The key list, `keys.json`, which a root key signs.
+    Keys
+    /// The index, `index.json`, which an online key signs.
+    Index
+    /// A release entry in the index, which an online key signs.
+    Entry
+}
+
+impl DocType {
+    /// Its `signature.type`.
+    pub fn name(self) -> str {
+        return match self {
+            DocType.Keys => "keys",
+            DocType.Index => "index",
+            DocType.Entry => "entry",
+        }
+    }
+}
+
+/// What a signature says it signs: the document type and the directory's ID.
+pub struct Context {
+    pub doc: DocType
+    pub directory: String
+}
 
 /// A public key a verifier trusts, by the ID documents name it with.
 pub struct TrustedKey {
@@ -23,7 +54,7 @@ pub struct TrustedKey {
     pub not_after: i64? = none
 }
 
-/// Whether `id` can name a key: 1 to 64 ASCII letters, digits, `_` and `-`.
+/// Whether `id` can name a key or a directory: 1 to 64 ASCII letters, digits, `_` and `-`.
 pub fn key_id_ok(id: String) -> bool {
     if id.is_empty() or id.len() > 64 {
         return false
@@ -49,6 +80,96 @@ pub fn lower_hex(text: String, len: usize) -> List<u8>? {
     return some(bytes)
 }
 
+/// `bytes` as a public key a directory may trust: 32 bytes that encode a point in its one
+/// encoding, and not one of the eight points of small order, under which signatures nobody made
+/// verify. `std.crypto` takes those (CLX-669).
+pub fn public_key(bytes: List<u8>) -> Ed25519PublicKey ! String {
+    if bytes.len() != 32 {
+        fail "it isn't 32 bytes"
+    }
+    // Their y coordinates, low byte first, with the sign of x, the top bit, cleared: 0, 1,
+    // p - 1, and the two of the points of order 8.
+    var y = bytes.copy()
+    y[31] = y[31] & 0x7F
+    let shown = hex(y)
+    for small in [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    ] {
+        if shown == small {
+            fail "it's a point of small order, under which forged signatures verify"
+        }
+    }
+    let key = Ed25519PublicKey.from_bytes(bytes) else fail "it isn't an Ed25519 public key"
+    return key
+}
+
+/// Trusted keys by key ID, each checked once.
+pub struct KeySet {
+    held: Map<String, Held>
+}
+
+struct Held {
+    not_after: i64?
+    public: Ed25519PublicKey
+}
+
+impl KeySet {
+    /// `keys`, unless one has a bad key ID or a public key `public_key` refuses, or two share a
+    /// key ID.
+    pub fn of(keys: List<TrustedKey>) -> KeySet ! String {
+        var held = Map<String, Held>()
+        for k in keys {
+            if not key_id_ok(k.key_id.copy()) {
+                fail "a key ID isn't 1 to 64 letters, digits, `_` and `-`"
+            }
+            if held.contains(k.key_id.copy()) {
+                fail "two keys are named `{k.key_id}`"
+            }
+            let public = match public_key(k.public.copy()) {
+                ok(p) => p,
+                err(e) => fail "the key `{k.key_id}`: {e}",
+            }
+            held.insert(k.key_id.copy(), Held { not_after: k.not_after, public: public })
+        }
+        return KeySet { held: held }
+    }
+
+    pub fn len(self) -> usize {
+        return self.held.len()
+    }
+}
+
+/// Why a signature isn't trusted.
+pub enum SignatureProblem {
+    /// The document or its signature isn't the documented shape: what's wrong.
+    Malformed(String)
+    /// It's signed for another document type or directory than expected: which.
+    Elsewhere(String)
+    /// No trusted key has the key ID it names.
+    Unknown(String)
+    /// The key it names stopped signing at this Unix time: the key ID and its not_after.
+    Expired(String, i64)
+    /// It doesn't hold over the document: the key ID.
+    Mismatch(String)
+}
+
+impl SignatureProblem {
+    /// In English, for logs and tests.
+    pub fn describe(self) -> String {
+        return match self {
+            SignatureProblem.Malformed(m) => m.copy(),
+            SignatureProblem.Elsewhere(m) => m.copy(),
+            SignatureProblem.Unknown(id) => "it's signed by `{id}`, which isn't a trusted key",
+            SignatureProblem.Expired(id, at) => "it's signed by `{id}`, which stopped signing at {at}",
+            SignatureProblem.Mismatch(id) => "its signature by `{id}` doesn't match its contents",
+        }
+    }
+}
+
 /// The bytes `doc`'s signature covers: its RFC 8785 form without `signature.hex`.
 pub fn signed_bytes(doc: Json) -> List<u8> ! String {
     let Json.Object(members) = doc else fail "a signed document is an object"
@@ -62,16 +183,22 @@ pub fn signed_bytes(doc: Json) -> List<u8> ! String {
     return text.to_bytes()
 }
 
-/// `doc`, an object, signed by `key` under `key_id`, replacing any signature it had.
-pub fn sign(doc: Json, key: Ed25519Key, key_id: String) -> Json ! String {
+/// `doc`, an object, signed by `key` under `key_id` for `context`, replacing any signature it
+/// had.
+pub fn sign(doc: Json, key: Ed25519Key, key_id: String, context: Context) -> Json ! String {
     if not key_id_ok(key_id.copy()) {
         fail "`{key_id}` can't name a key"
+    }
+    if not key_id_ok(context.directory.copy()) {
+        fail "`{context.directory}` can't name a directory"
     }
     let Json.Object(members) = doc else fail "a signed document is an object"
     var body = members.copy()
     var head = LinkedMap<String, Json>()
     head.insert(String("algorithm"), Json.Str(String(ALGORITHM)))
     head.insert(String("key_id"), Json.Str(key_id.copy()))
+    head.insert(String("type"), Json.Str(String(context.doc.name())))
+    head.insert(String("directory"), Json.Str(context.directory.copy()))
     body.insert(String("signature"), Json.Object(head.copy()))
     let message = try signed_bytes(Json.Object(body.copy()))
     head.insert(String("hex"), Json.Str(hex(key.sign(message))))
@@ -85,53 +212,51 @@ pub fn signer(doc: Json) -> String? {
     return found.as_str()
 }
 
-/// What's wrong with `doc`'s signature, or none when exactly one of `keys` has `key_id`, its
-/// `not_after` hasn't passed at `now`, and its signature over `signed_bytes(doc)` holds.
-pub fn signature_problem(doc: Json, keys: List<TrustedKey>, now: i64) -> String? {
-    let sig = doc.get(String("signature")) else return some(String("it has no signature"))
-    let Json.Object(fields) = sig else return some(String("its signature isn't an object"))
-    for name in ["algorithm", "key_id", "hex"] {
+/// Succeeds once `doc`'s signature has exactly the members algorithm, key_id, type, directory
+/// and hex; is Ed25519, for `context`'s type and directory; names a key in `keys` whose
+/// not_after hasn't passed at `now`; and holds over `signed_bytes(doc)`.
+pub fn check_signature(doc: Json, keys: KeySet, context: Context, now: i64) ! SignatureProblem {
+    let sig = doc.get(String("signature")) else fail malformed("it has no signature")
+    let Json.Object(fields) = sig else fail malformed("its signature isn't an object")
+    for name in ["algorithm", "key_id", "type", "directory", "hex"] {
         if not fields.contains(name) {
-            return some("its signature has no `{name}`")
+            fail malformed("its signature has no `{name}`")
         }
     }
-    if fields.len() != 3 {
-        return some(String("its signature has fields other than algorithm, key_id and hex"))
+    if fields.len() != 5 {
+        fail malformed("its signature has members other than algorithm, key_id, type, directory and hex")
     }
     if (fields["algorithm"].as_str() ?? String()) != ALGORITHM {
-        return some(String("its signature isn't Ed25519"))
+        fail malformed("its signature isn't Ed25519")
     }
     let id = fields["key_id"].as_str() ?? String()
     if not key_id_ok(id.copy()) {
-        return some(String("its signature's key_id isn't a key ID"))
+        fail malformed("its signature's key_id isn't a key ID")
     }
     let signature = lower_hex(fields["hex"].as_str() ?? String(), 64) else {
-        return some(String("its signature isn't 128 lowercase hex digits"))
+        fail malformed("its signature isn't 128 lowercase hex digits")
     }
-    var found: TrustedKey? = none
-    for k in keys {
-        if k.key_id == id {
-            if found != none {
-                return some("two trusted keys are named `{id}`")
-            }
-            found = some(k.copy())
-        }
+    if (fields["type"].as_str() ?? String()) != context.doc.name() {
+        fail SignatureProblem.Elsewhere("it isn't signed as `{context.doc.name()}`")
     }
-    let key = found else return some("it's signed by `{id}`, which isn't a trusted key")
+    if (fields["directory"].as_str() ?? String()) != context.directory {
+        fail SignatureProblem.Elsewhere("it isn't signed for the directory `{context.directory}`")
+    }
+    let key = keys.held.find(id.copy()) else fail SignatureProblem.Unknown(id)
     if let end = key.not_after {
         if now > end {
-            return some("it's signed by `{id}`, which expired")
+            fail SignatureProblem.Expired(id, end)
         }
-    }
-    let public = Ed25519PublicKey.from_bytes(key.public.copy()) else {
-        return some("the trusted key `{id}` isn't an Ed25519 public key")
     }
     let message = match signed_bytes(doc) {
         ok(m) => m,
-        err(e) => return some(e),
+        err(e) => fail malformed(e),
     }
-    if not public.verify(message, signature) {
-        return some("its signature by `{id}` doesn't match its contents")
+    if not key.public.verify(message, signature) {
+        fail SignatureProblem.Mismatch(id)
     }
-    return none
+}
+
+fn malformed(m: own String) -> SignatureProblem {
+    return SignatureProblem.Malformed(m)
 }
