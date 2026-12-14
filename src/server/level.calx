@@ -1581,7 +1581,6 @@ pub struct FillRow {
     pub cz: i32 = 0
     pub k: i64 = 0
     pub li: usize = 0
-    pub sendable: bool = false
     pub touched: bool = false
     pub broadcast: bool = false
 }
@@ -15987,7 +15986,7 @@ impl Level {
     /// Preserves the `asked_chunks` LRU and `UNKNOWN` ticket side effects of
     /// `update_from_neighbours` in `UPDATE_SHAPE_ORDER` without running `update_shape` for
     /// stateless plain-shape blocks (`is_plain_shape`).
-    pub fn fill_touch_neighbours_6(self, x: i32, y: i32, z: i32, row: FillRow) {
+    pub fn fill_touch_neighbours_6(self, x: i32, y: i32, z: i32, row: mut FillRow) {
         let min_y = self.min_section * 16
         let max_y = (self.min_section + self.sections) * 16
         let lx = x & 15
@@ -16009,6 +16008,10 @@ impl Level {
                     }
                 }
                 if not skip {
+                    let nk = ChunkPos { x: nx >> 4, z: nz >> 4 }.pack()
+                    if not self.asked_chunks.hit(nk, READ_FULL, true) {
+                        row.valid = false
+                    }
                     self.read_block_chunk(nx, ny, nz)
                 }
             }
@@ -16043,7 +16046,7 @@ impl Level {
             }
             let li = self.columns.live_idx[k]
             if not row.valid or row.k != k {
-                row = FillRow { valid: true, cx: pos.x, cz: pos.z, k: k, li: li, sendable: self.sendable(pos), touched: false, broadcast: false }
+                row = FillRow { valid: true, cx: pos.x, cz: pos.z, k: k, li: li, touched: false, broadcast: false }
             } else {
                 row.li = li
             }
@@ -16054,17 +16057,9 @@ impl Level {
         self.table = some(t)
         let old = set else return false
         self.block_edits += 1
-        if self.exp_cache.valid {
-            let ex = x - self.exp_cache.min_x
-            let ey = y - self.exp_cache.min_y
-            let ez = z - self.exp_cache.min_z
-            if ex >= 0 and ex < EXP_SIDE and ey >= 0 and ey < EXP_SIDE and ez >= 0 and ez < EXP_SIDE {
-                let erow = usize.wrap(ey) * EXP_SIDE_U + usize.wrap(ez)
-                self.exp_cache.mask_stamp[erow] = 0u32
-                self.exp_cache.cell_stamp[erow * EXP_SIDE_U + usize.wrap(ex)] = 0u32
-            }
-        }
-        self.columns.refresh_rtick_live(k, li)
+        assert(not self.exp_cache.valid, "fill_set_block called while explosion cache is active")
+        _ = self.columns.refresh_rtick_live(k, li)
+        // Only the mob_terrain snapshot reads terrain_revision, so bumping once per row is enough.
         if not row.touched {
             row.touched = true
             self.touched(k)
@@ -16114,7 +16109,7 @@ impl Level {
             row.valid = false
             return true
         }
-        if flags & UPDATE_CLIENTS != 0 and row.sendable {
+        if flags & UPDATE_CLIENTS != 0 and self.sendable(pos) {
             self.sent.push(SentBlock { x: x, y: y, z: z, old: old, now: state })
             let skey = section_key(pos.x, y >> 4, pos.z)
             let packed = i16.wrap(((x & 15) << 8) | ((z & 15) << 4) | (y & 15))
@@ -16184,7 +16179,7 @@ impl Level {
             let k = ChunkPos { x: cx, z: cz }.pack()
             if not (row.valid and row.k == k) {
                 if let li = self.columns.live_idx.get(k) {
-                    row = FillRow { valid: true, cx: cx, cz: cz, k: k, li: li, sendable: false, touched: false, broadcast: false }
+                    row = FillRow { valid: true, cx: cx, cz: cz, k: k, li: li, touched: false, broadcast: false }
                 } else {
                     row.valid = false
                 }
@@ -16224,6 +16219,86 @@ impl Level {
                 err(thrown) => self.report(thrown.message),
             }
         }
+    }
+
+    pub fn fill_audit_for_test(mut self, poi_chunks: List<ChunkPos>) -> String {
+        var out = "sent={self.sent_total()}|"
+        for i in self.sent_first()..self.sent_total() {
+            let b = self.sent_at(i)
+            out.push_str("{b.x},{b.y},{b.z}:{b.old}->{b.now};")
+        }
+        out.push_str("|cb=")
+        var skeys = List<i64>()
+        for (sk, _) in self.changed_blocks {
+            skeys.push(sk)
+        }
+        skeys.sort()
+        for sk in skeys {
+            var ps = List<i16>()
+            if let bset = self.changed_blocks.find(sk) {
+                for p in bset {
+                    ps.push(p)
+                }
+            }
+            ps.sort()
+            out.push_str("[{sk}:")
+            for p in ps {
+                out.push_str("{p},")
+            }
+            out.push_str("]")
+        }
+        out.push_str("|tb=")
+        for k in self.to_broadcast {
+            out.push_str("{k},")
+        }
+        out.push_str("|bo=")
+        for k in self.broadcast_order {
+            out.push_str("{k},")
+        }
+        out.push_str("|slots=")
+        for i in 0usize..4usize {
+            if let s = self.asked_chunks.slot(i) {
+                out.push_str("{s.0}:{s.1},")
+            } else {
+                out.push_str("none,")
+            }
+        }
+        out.push_str("|unk=")
+        for i in 0..self.asked_chunks.pending() {
+            let t = self.asked_chunks.pending_at(i)
+            out.push_str("{t.0}:{t.1},")
+        }
+        out.push_str("|light={self.light_sent}:")
+        if let q = self.light_asks {
+            for ask in q {
+                match ask {
+                    LightAsk.Block { k: k, x: x, y: y, z: z, state: state } => out.push_str("B({k},{x},{y},{z},{state});"),
+                    LightAsk.Full { k: k, full: full } => out.push_str("F({k},{full});"),
+                    _ => out.push_str("O;"),
+                }
+            }
+        }
+        out.push_str("|unsaved=")
+        var uns = self.unsaved_keys()
+        uns.sort()
+        for k in uns {
+            out.push_str("{k},")
+        }
+        out.push_str("|pois=")
+        for pos in poi_chunks {
+            let recs = self.pois_in_chunk(pos)
+            var pstrs = List<String>()
+            for r in recs {
+                pstrs.push("{r.pos.x},{r.pos.y},{r.pos.z}:{r.kind}:{r.free_tickets}")
+            }
+            pstrs.sort()
+            out.push_str("[{pos.x},{pos.z}:")
+            for ps in pstrs {
+                out.push_str("{ps};")
+            }
+            out.push_str("]")
+        }
+        return out
     }
 
     // Whether the chunk at `k` is the flat world's chunk, the generator's, whether a block's been

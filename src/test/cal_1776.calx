@@ -1,5 +1,15 @@
-/// Parity unit tests for CAL-1776 (`FillRow`, `fill_read_block`, `fill_touch_neighbours_6`,
-/// `fill_set_block`, `fill_block_set`, and `EntityList.has_navigating_mob`).
+/// Parity unit tests for CAL-1776:
+/// 1. `FillRow`, `fill_read_block`, `fill_touch_neighbours_6`, `fill_set_block`, and
+///    `fill_block_set` low-level parity (including full `Level` audit of sent blocks,
+///    `changed_blocks`, broadcast sets, `asked_chunks` slots, `UNKNOWN` tickets, light asks,
+///    unsaved chunks, and POIs).
+/// 2. Production `Network.fill_command` navigation gate parity (B1): navigating mob hit twice in
+///    one fill, out-of-range navigating mob, and delayed mob, comparing path nodes,
+///    `last_recompute`, `delayed`, `path_types`, and mob RNG seed.
+/// 3. Pending `sent_seen < sent_total` cursor parity at fill start (review item #2).
+/// 4. Production `Network.fill_command` parity across `destroy`, block entities + NBT, POIs,
+///    `keep`, `hollow`, `outline`, `strict`, `replace <filter>`, unloaded neighbour chunks
+///    (`ensure_neighbour_chunks` + row reset), and a section Y-boundary crossing.
 module test.cal_1776
 
 import registry.builtin.{builtin_entries, builtin_names}
@@ -8,7 +18,9 @@ import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, Loaded}
 import server.level.{FillRow, Level}
+import std.crypto.{RsaKey}
 import storage.chunk.{ChunkFormat}
+import test.support.hostile.{Rig, Vanilla, answer_fast, load_vanilla_data, one_player, stopped}
 import world.block_updates.{after_removal}
 import world.blocks.{default_offsets, first_states}
 import world.chunk.{BlockStates}
@@ -122,7 +134,7 @@ fn test_fill_row_cache_parity() {
                     }
                     var s_opt = target
                     if plain {
-                        opt_lvl.fill_touch_neighbours_6(x, y, z, row)
+                        opt_lvl.fill_touch_neighbours_6(x, y, z, mut row)
                     } else {
                         s_opt = update_from_neighbours(env.value, mut opt_lvl, target, x, y, z)!
                     }
@@ -158,12 +170,14 @@ fn test_fill_row_cache_parity() {
         }
     }
 
-    assert(ref_lvl.sent_total() == opt_lvl.sent_total(), "sent_total mismatch: {ref_lvl.sent_total()} vs {opt_lvl.sent_total()}")
-    for i in 0..ref_lvl.sent_total() {
-        let a = ref_lvl.sent_at(i)
-        let b = opt_lvl.sent_at(i)
-        assert(a.x == b.x and a.y == b.y and a.z == b.z and a.old == b.old and a.now == b.now, "sent[{i}] mismatch")
+    var chunks = List<ChunkPos>()
+    for p in [ChunkPos { x: -1, z: -1 }, ChunkPos { x: 0, z: 0 }, ChunkPos { x: 1, z: 0 }, ChunkPos { x: 0, z: 1 }, ChunkPos { x: 1, z: 1 }] {
+        chunks.push(p)
     }
+    let audit_ref = ref_lvl.fill_audit_for_test(chunks.copy())
+    let audit_opt = opt_lvl.fill_audit_for_test(chunks)
+    assert(audit_ref == audit_opt, "level fill audit mismatch:\nref={audit_ref}\nopt={audit_opt}")
+
     for z in -4..21 {
         for y in -62..-56 {
             for x in -4..21 {
@@ -173,9 +187,244 @@ fn test_fill_row_cache_parity() {
             }
         }
     }
+    println("ok 1 fill row cache + level audit parity")
+}
+
+fn run_cmd(rig: mut Rig, cmd: str) -> String {
+    return answer_fast(mut rig, String(cmd))
+}
+
+fn test_fill_navigation_gate_b1(v: Vanilla, rsa: RsaKey) {
+    let (r_ref, _) = one_player(v, rsa, String("cal1776-b1-ref"), String("Tester"))
+    let (r_opt, _) = one_player(v, rsa, String("cal1776-b1-opt"), String("Tester"))
+    var ref_r = r_ref
+    var opt_r = r_opt
+    ref_r.server.set_fill_unoptimized_for_test(true)
+    opt_r.server.set_fill_unoptimized_for_test(false)
+
+    // Disable natural mob spawning and build a clean stone floor for deterministic paths.
+    _ = run_cmd(mut ref_r, "gamerule spawn_mobs false")
+    _ = run_cmd(mut opt_r, "gamerule spawn_mobs false")
+    _ = run_cmd(mut ref_r, "fill -5 -61 -5 50 -61 50 minecraft:stone")
+    _ = run_cmd(mut opt_r, "fill -5 -61 -5 50 -61 50 minecraft:stone")
+    _ = run_cmd(mut ref_r, "fill -5 -60 -5 50 -58 50 minecraft:air")
+    _ = run_cmd(mut opt_r, "fill -5 -60 -5 50 -58 50 minecraft:air")
+
+    // Build a 2-high wall at x=3 with a single open doorway at (3, -60..-59, 0).
+    _ = run_cmd(mut ref_r, "fill 3 -60 -3 3 -59 -1 minecraft:stone")
+    _ = run_cmd(mut opt_r, "fill 3 -60 -3 3 -59 -1 minecraft:stone")
+    _ = run_cmd(mut ref_r, "fill 3 -60 1 3 -59 3 minecraft:stone")
+    _ = run_cmd(mut opt_r, "fill 3 -60 1 3 -59 3 minecraft:stone")
+
+    // Summon 3 zombies with NoAI so only fill_command's renavigate touches their paths:
+    // 1. mob_hit: at (6, -60, 0) heading west to (0, -60, 0) through the doorway at (3, -60, 0).
+    // 2. mob_far: at (40, -60, 40) heading to (48, -60, 40), out of range of the fill.
+    // 3. mob_delayed: at (6, -60, 2) heading west to (0, -60, 2), already delayed at fill start.
+    for cmd in [
+        "summon minecraft:zombie 6 -60 0 \{NoAI:1b,PersistenceRequired:1b\}",
+        "summon minecraft:zombie 40 -60 40 \{NoAI:1b,PersistenceRequired:1b\}",
+        "summon minecraft:zombie 6 -60 2 \{NoAI:1b,PersistenceRequired:1b\}",
+    ] {
+        _ = run_cmd(mut ref_r, cmd)
+        _ = run_cmd(mut opt_r, cmd)
+    }
+
+    let ref_ids = ref_r.server.mob_ids_for_test(0)
+    let opt_ids = opt_r.server.mob_ids_for_test(0)
+    assert(ref_ids.len() == 3 and opt_ids.len() == 3, "expected 3 mobs, got ref={ref_ids.len()} opt={opt_ids.len()}")
+
+    ref_r.server.set_level_game_time_for_test(0, 100)
+    opt_r.server.set_level_game_time_for_test(0, 100)
+
+    assert(ref_r.server.setup_mob_nav_for_test(0, ref_ids[0], 0.0, -60.0, 0.0, 0, false), "ref mob_hit path")
+    assert(opt_r.server.setup_mob_nav_for_test(0, opt_ids[0], 0.0, -60.0, 0.0, 0, false), "opt mob_hit path")
+    assert(ref_r.server.setup_mob_nav_for_test(0, ref_ids[1], 48.0, -60.0, 40.0, 0, false), "ref mob_far path")
+    assert(opt_r.server.setup_mob_nav_for_test(0, opt_ids[1], 48.0, -60.0, 40.0, 0, false), "opt mob_far path")
+    assert(ref_r.server.setup_mob_nav_for_test(0, ref_ids[2], 0.0, -60.0, 2.0, 0, true), "ref mob_delayed path")
+    assert(opt_r.server.setup_mob_nav_for_test(0, opt_ids[2], 0.0, -60.0, 2.0, 0, true), "opt mob_delayed path")
+
+    let before_ref = ref_r.server.nav_audit_for_test(0)
+    let before_opt = opt_r.server.nav_audit_for_test(0)
+    assert(before_ref == before_opt, "pre-fill nav audit mismatch")
+
+    // Fill x=2..3, y=-60..-59, z=0 (4 blocks, x fastest: (2,-60,0), (3,-60,0), (2,-59,0), (3,-59,0)):
+    // - (2,-60,0): first hit -> recomputes path BEFORE doorway (3,-60..-59,0) is sealed, stepping
+    //   through (3,-60,0) over (2,-59,0) to (0,-60,0) (last=100, delayed=false).
+    // - (3,-60,0): second hit -> 100 - 100 <= 20 -> flips delayed=true.
+    // - (2,-59,0) and (3,-59,0): seal the doorway to a 2-high stone wall.
+    // If per-block renavigate is deleted (end-only flush), recompute sees (3,-60..-59,0) already
+    // solid and detours around z=-4/4 instead of keeping the doorway path.
+    let out_ref = run_cmd(mut ref_r, "fill 2 -60 0 3 -59 0 minecraft:stone")
+    let out_opt = run_cmd(mut opt_r, "fill 2 -60 0 3 -59 0 minecraft:stone")
+    assert(out_ref == out_opt, "fill output mismatch: ref={out_ref} opt={out_opt}")
+
+    let after_ref = ref_r.server.nav_audit_for_test(0)
+    let after_opt = opt_r.server.nav_audit_for_test(0)
+    assert(after_ref == after_opt, "B1 nav audit mismatch:\nref={after_ref}\nopt={after_opt}")
+    assert(after_opt.contains("last=100,delayed=true"), "expected mob_hit to recompute on hit #1 and delay on hit #2: {after_opt}")
+    assert(after_opt.contains("last=0,delayed=false"), "expected mob_far to stay untouched: {after_opt}")
+    assert(after_opt.contains("last=0,delayed=true"), "expected mob_delayed to stay delayed: {after_opt}")
+
+    // Also verify a fill with no sphere hits still invalidates path_types at end.
+    let out2_ref = run_cmd(mut ref_r, "fill 20 -60 20 22 -60 20 minecraft:stone")
+    let out2_opt = run_cmd(mut opt_r, "fill 20 -60 20 22 -60 20 minecraft:stone")
+    assert(out2_ref == out2_opt, "far fill output mismatch")
+    assert(ref_r.server.nav_audit_for_test(0) == opt_r.server.nav_audit_for_test(0), "far fill nav audit mismatch")
+
+    stopped(mut ref_r)
+    stopped(mut opt_r)
+    println("ok 2 fill navigation gate B1 parity (hit twice, out of range, delayed)")
+}
+
+fn test_fill_pending_sent_cursor_item2(v: Vanilla, rsa: RsaKey) {
+    let (r_ref, _) = one_player(v, rsa, String("cal1776-i2-ref"), String("Tester"))
+    let (r_opt, _) = one_player(v, rsa, String("cal1776-i2-opt"), String("Tester"))
+    var ref_r = r_ref
+    var opt_r = r_opt
+    ref_r.server.set_fill_unoptimized_for_test(true)
+    opt_r.server.set_fill_unoptimized_for_test(false)
+
+    _ = run_cmd(mut ref_r, "gamerule spawn_mobs false")
+    _ = run_cmd(mut opt_r, "gamerule spawn_mobs false")
+    _ = run_cmd(mut ref_r, "fill -5 -61 -10 15 -61 10 minecraft:stone")
+    _ = run_cmd(mut opt_r, "fill -5 -61 -10 15 -61 10 minecraft:stone")
+    _ = run_cmd(mut ref_r, "fill -5 -60 -10 15 -58 10 minecraft:air")
+    _ = run_cmd(mut opt_r, "fill -5 -60 -10 15 -58 10 minecraft:air")
+
+    // Build a 2-high stone wall at x=1, z=-4..-1 and z=1..6, plus a low ceiling at (1,-58,0) so
+    // the z=0 doorway is walkable (feet -60, head -59) until (1,-60,0) becomes stone, forcing a
+    // detour through the nearer bypass at z=-5 (strictly outside the mob's initial sphere).
+    for cmd in [
+        "fill 1 -60 -4 1 -59 -1 minecraft:stone",
+        "fill 1 -60 1 1 -59 6 minecraft:stone",
+        "setblock 1 -58 0 minecraft:stone",
+    ] {
+        _ = run_cmd(mut ref_r, cmd)
+        _ = run_cmd(mut opt_r, cmd)
+    }
+
+    _ = run_cmd(mut ref_r, "summon minecraft:zombie 0 -60 0 \{NoAI:1b,PersistenceRequired:1b\}")
+    _ = run_cmd(mut opt_r, "summon minecraft:zombie 0 -60 0 \{NoAI:1b,PersistenceRequired:1b\}")
+    let ref_ids = ref_r.server.mob_ids_for_test(0)
+    let opt_ids = opt_r.server.mob_ids_for_test(0)
+    assert(ref_ids.len() == 1 and opt_ids.len() == 1, "expected 1 mob")
+
+    ref_r.server.set_level_game_time_for_test(0, 100)
+    opt_r.server.set_level_game_time_for_test(0, 100)
+    // Short path from (0,-60,0) through doorway (1,-60,0) to (3,-60,0): 4 nodes, sphere radius 4
+    // (r^2 = 16). z=-5 is strictly outside (d^2 = 20.5 >= 16); (1,-60,0) is inside.
+    assert(ref_r.server.setup_mob_nav_for_test(0, ref_ids[0], 3.0, -60.0, 0.0, 0, false), "ref mob path")
+    assert(opt_r.server.setup_mob_nav_for_test(0, opt_ids[0], 3.0, -60.0, 0.0, 0, false), "opt mob path")
+
+    // Leave a pending block sealing the low-ceiling z=0 doorway BEFORE fill_command starts (sent_seen < sent_total).
+    let stone = block_state("stone")
+    assert(ref_r.server.set_block_pending_for_test(0, 1, -60, 0, stone), "ref pending block")
+    assert(opt_r.server.set_block_pending_for_test(0, 1, -60, 0, stone), "opt pending block")
+
+    // Fill (1,-60,-5) and (1,-59,-5), both outside the mob's sphere:
+    // - With scanned_to starting at sent_seen (and in baseline), block #1 (1,-60,-5) flushes the
+    //   pending (1,-60,0) entry immediately, recomputing while (1,-59,-5) is still air so the mob
+    //   detours over (1,-59,-5).
+    // - Without scanning from sent_seen, both fill blocks miss the sphere and end-flush runs only
+    //   after (1,-60..-59,-5) is a 2-high wall, forcing a wider detour around z=-6.
+    let out_ref = run_cmd(mut ref_r, "fill 1 -60 -5 1 -59 -5 minecraft:stone")
+    let out_opt = run_cmd(mut opt_r, "fill 1 -60 -5 1 -59 -5 minecraft:stone")
+    assert(out_ref == out_opt, "item2 fill output mismatch")
+
+    let after_ref = ref_r.server.nav_audit_for_test(0)
+    let after_opt = opt_r.server.nav_audit_for_test(0)
+    assert(after_ref == after_opt, "item2 pending sent cursor mismatch:\nref={after_ref}\nopt={after_opt}")
+    assert(after_opt.contains("last=100,delayed=true") and after_opt.contains("(1,-59,-5)"), "expected pending entry to trigger recompute at z=-5 over (1,-59,-5) then delay on block #2: {after_opt}")
+
+    stopped(mut ref_r)
+    stopped(mut opt_r)
+    println("ok 3 fill pending sent_seen cursor parity (item #2)")
+}
+
+fn test_fill_modes_and_level_audit_item6(v: Vanilla, rsa: RsaKey) {
+    let (r_ref, _) = one_player(v, rsa, String("cal1776-i6-ref"), String("Tester"))
+    let (r_opt, _) = one_player(v, rsa, String("cal1776-i6-opt"), String("Tester"))
+    var ref_r = r_ref
+    var opt_r = r_opt
+    ref_r.server.set_fill_unoptimized_for_test(true)
+    opt_r.server.set_fill_unoptimized_for_test(false)
+
+    _ = run_cmd(mut ref_r, "gamerule spawn_mobs false")
+    _ = run_cmd(mut opt_r, "gamerule spawn_mobs false")
+
+    // Park light so LightAsk queues stay observable in fill_audit_for_test.
+    ref_r.server.park_level_light_for_test(0, true)
+    opt_r.server.park_level_light_for_test(0, true)
+
+    var poi_chunks = List<ChunkPos>()
+    for p in [
+        ChunkPos { x: -1, z: 0 },
+        ChunkPos { x: 0, z: 0 },
+        ChunkPos { x: 1, z: 0 },
+        ChunkPos { x: 0, z: 1 },
+        ChunkPos { x: 8, z: 0 },
+        ChunkPos { x: 9, z: 0 },
+    ] {
+        poi_chunks.push(p)
+    }
+
+    let cmds = [
+        // 1. Section Y boundary crossing (-49 / -48) with solid stone and redstone wire.
+        "fill 0 -49 0 3 -47 3 minecraft:stone",
+        "fill 0 -46 0 3 -46 3 minecraft:redstone_wire",
+        // 2. Block entity + NBT input (chest) and POI (barrel), then replace & remove POI.
+        "fill 0 -60 0 2 -60 2 minecraft:chest\{CustomName:'\"hi\"'\}",
+        "fill 0 -59 0 2 -59 2 minecraft:barrel",
+        // 3. destroy mode (breaks chests/barrels, drops items, emits level events, invalidates row).
+        "fill 0 -60 0 2 -59 2 minecraft:air destroy",
+        // 4. keep mode (fills only air cells).
+        "fill 0 -60 0 4 -60 4 minecraft:stone keep",
+        // 5. hollow mode (stone shell, air core).
+        "fill 6 -60 0 9 -57 3 minecraft:stone hollow",
+        // 6. outline mode (non-plain-shape fence shell, leaves interior intact).
+        "fill 6 -60 6 9 -57 9 minecraft:oak_fence outline",
+        // 7. strict mode (no neighbor updates or post-pass).
+        "fill 0 -58 0 3 -58 3 minecraft:redstone_block strict",
+        // 8. replace <filter> mode.
+        "fill 0 -60 0 4 -60 4 minecraft:dirt replace minecraft:stone",
+        // 9. Unloaded neighbour chunks (forces ensure_neighbour_chunks + read_now + row reset).
+        "fill 128 -60 0 148 -60 2 minecraft:stone",
+    ]
+
+    for cmd in cmds {
+        let r = run_cmd(mut ref_r, cmd)
+        let o = run_cmd(mut opt_r, cmd)
+        assert(r == o, "cmd '{cmd}' output mismatch: ref={r} opt={o}")
+        let ar = ref_r.server.level_fill_audit_for_test(0, poi_chunks.copy())
+        let ao = opt_r.server.level_fill_audit_for_test(0, poi_chunks.copy())
+        assert(ar == ao, "cmd '{cmd}' level audit mismatch:\nref={ar}\nopt={ao}")
+    }
+
+    // Verify block states across both the main test region and the unloaded-neighbour region.
+    for z in -1..11 {
+        for y in -61..-45 {
+            for x in -1..11 {
+                assert(ref_r.server.block_state_for_test(0, x, y, z) == opt_r.server.block_state_for_test(0, x, y, z), "state mismatch at ({x},{y},{z})")
+            }
+        }
+    }
+    for z in -1..4 {
+        for x in 127..150 {
+            assert(ref_r.server.block_state_for_test(0, x, -60, z) == opt_r.server.block_state_for_test(0, x, -60, z), "far state mismatch at ({x},-60,{z})")
+        }
+    }
+
+    stopped(mut ref_r)
+    stopped(mut opt_r)
+    println("ok 4 fill modes, block entities, POIs, section Y-boundary, unloaded chunks, full Level audit")
 }
 
 pub fn main() {
     test_fill_row_cache_parity()
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    test_fill_navigation_gate_b1(v, rsa)
+    test_fill_pending_sent_cursor_item2(v, rsa)
+    test_fill_modes_and_level_audit_item6(v, rsa)
     println("ok")
 }
