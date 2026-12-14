@@ -12,8 +12,9 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.wire.{Reader, Writer}
 import registry.codec.{Codecs}
-import registry.components.{apply_wire, item_stack, read_item_defaults}
-import registry.registries.{Registries}
+import plugin.value_codec.{Codec, ComponentDef}
+import registry.components.{ItemCodecs, apply_wire, item_stack, read_item_defaults}
+import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import registry.streams.{Decoded, Streams}
 import std.crypto.{RsaKey}
 import std.env.{variable}
@@ -26,7 +27,7 @@ import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.states.{StateCodec}
 
 const SMITH: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, REGISTRY_BLOCK, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry}
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BLOCK, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event}
 import std.nbt.{decode_any, encode_any, parse_snbt}
@@ -34,6 +35,7 @@ import std.nbt.{decode_any, encode_any, parse_snbt}
 @plugin(id: "smith")
 pub struct Smith {
     join: Join
+    tick: Tick
 }
 
 fn nbt(snbt: str) -> List<u8> {
@@ -78,6 +80,18 @@ fn find(ctx: RegionCtx, registry: u32, name: str) -> RegistryEntry ! AbiError {
     }
 }
 
+// A callback with no player in it, before anyone's joined.
+@on("tick_start")
+pub fn tick(ctx: GlobalCtx, _e: Event) ! AbiError {
+    let stone = try ctx.id_resolve(REGISTRY_ITEM, String("minecraft:stone"))
+    let none_given: List<u8> = []
+    let early = match ctx.item_make(stone, 1, none_given) {
+        ok(b) => shown(b),
+        err(e) => String(e.name()),
+    }
+    try ctx.log(LOG_LEVEL_INFO, "early {early}")
+}
+
 @on("player_join")
 pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
@@ -89,6 +103,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
     let max_damage = try find(ctx, REGISTRY_DATA_COMPONENT_TYPE, "minecraft:max_damage")
     let name = try find(ctx, REGISTRY_DATA_COMPONENT_TYPE, "minecraft:custom_name")
     let food = try find(ctx, REGISTRY_DATA_COMPONENT_TYPE, "minecraft:food")
+    let tool = try find(ctx, REGISTRY_DATA_COMPONENT_TYPE, "minecraft:tool")
     let edge = try ctx.item_make(sword, 1, nbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge', '!minecraft:tool': \{\}\}"))
     try ctx.log(LOG_LEVEL_INFO, "made {shown(edge.copy())}")
     let none_given: List<u8> = []
@@ -96,7 +111,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
     let empty: List<u8> = []
     let junk: List<u8> = [10, 1]
     let nothing = nbt("\{id: 'minecraft:air', count: 1\}")
-    try ctx.log(LOG_LEVEL_INFO, "read {got(ctx, edge.copy(), damage)} {got(ctx, edge.copy(), max_damage)} {got(ctx, edge.copy(), name)} {got(ctx, edge.copy(), food)} {got(ctx, empty.copy(), damage)} {got(ctx, edge.copy(), sword)} {got(ctx, junk, damage)} {got(ctx, nothing, damage)}")
+    try ctx.log(LOG_LEVEL_INFO, "read {got(ctx, edge.copy(), damage)} {got(ctx, edge.copy(), max_damage)} {got(ctx, edge.copy(), name)} {got(ctx, edge.copy(), food)} {got(ctx, edge.copy(), tool)} {got(ctx, empty.copy(), damage)} {got(ctx, edge.copy(), sword)} {got(ctx, junk, damage)} {got(ctx, nothing, damage)}")
     try ctx.log(LOG_LEVEL_INFO, "refused {made(ctx, sword, 2, empty.copy())} {made(ctx, stone, 0, empty.copy())} {made(ctx, stone, 65, empty.copy())} {made(ctx, stone, 100, empty.copy())} {made(ctx, air, 1, empty.copy())} {made(ctx, block, 1, empty.copy())} {made(ctx, damage, 1, empty)}")
     let text = nbt("\{'minecraft:damage': 'x'\}")
     let unknown = nbt("\{'minecraft:nope': 1\}")
@@ -173,6 +188,17 @@ fn over_the_wire(r: Registries, stack: Tag) -> Tag {
 
 fn exercise(dir: String, runtime: String) {
     var rig = start(dir, runtime)
+    // The first gameplay tick comes once the spawn's chunks are ready.
+    var before = List<String>()
+    var ticks = 0
+    while not before.any(|l| l.starts_with("early ")) {
+        assert(ticks < 200, "{runtime}: no tick_start in {ticks} ticks: {before}")
+        rig.tick()
+        before.extend(lines(mut rig))
+        ticks += 1
+    }
+    let early = line(before, "early")
+    assert(early == "\{count:1,id:\"minecraft:stone\"\}", "{runtime}: a stack made with no one online: {early}")
     _ = rig.join("Steve")
     rig.tick()
     let all = lines(mut rig)
@@ -184,17 +210,18 @@ fn exercise(dir: String, runtime: String) {
     assert(patch.len() == 3 and patch["minecraft:damage"] == Tag.Int(5) and patch["minecraft:custom_name"] == Tag.Str(String("Edge")) and patch.contains("!minecraft:tool"), "{runtime}: {made}")
     let plain = line(all.copy(), "plain")
     assert(plain == "\{count:64,id:\"minecraft:stone\"\}", "{runtime}: a stack with no patch: {plain}")
-    // Its own damage, the item's max damage, its name, a component neither has, an empty stack,
-    // a handle that's not a component type, bytes that aren't NBT, and air, which isn't a stack.
+    // Its own damage, the item's max damage, its name, a component neither has, the tool its
+    // patch takes away, an empty stack, a handle that's not a component type, bytes that aren't
+    // NBT, and air, which isn't a stack.
     let read = line(all.copy(), "read")
-    assert(read == "5 1561 \"Edge\" - - bad_handle bad_layout bad_argument", "{runtime}: components: {read}")
+    assert(read == "5 1561 \"Edge\" - - - bad_handle bad_layout bad_argument", "{runtime}: components: {read}")
     // A sword can't stack; 0, past the stack size, past 99; air; a block and a component type.
     let refused = line(all.copy(), "refused")
     assert(refused == "bad_argument bad_argument bad_argument bad_argument bad_argument bad_handle bad_handle", "{runtime}: refused: {refused}")
     // A value its codec doesn't take, a component type there's none of, a list, and not NBT.
     let bad = line(all, "bad")
     assert(bad == "bad_argument bad_argument bad_argument bad_layout", "{runtime}: bad components: {bad}")
-    // The stack in the player's hand is saved as it was made.
+    // The player's NBT holds the stack in their hand as it was made.
     let saved = answer(mut rig, String("data get entity Steve Inventory[0]"))
     let at = saved.find(": ") ?? panic("{runtime}: no data: {saved}")
     var slotted = m.copy()
@@ -210,11 +237,23 @@ fn build(dir: String, wasm: bool) {
     assert(build_plugin(dir, "smith", String(SMITH), "\"events\", \"world_write\"", wasm), "smith: building the fixture needs calx")
 }
 
+// A plugin component that's only sent is never saved with a stack, so `item_make` refuses one
+// rather than drop its value unchecked.
+fn wire_only_named() {
+    var ext = ItemExtensions()
+    ext.components.insert("test:preview", ComponentDef { codec: Codec.Byte, persistent: false })
+    ext.components.insert("test:kept", ComponentDef { codec: Codec.Byte })
+    let codecs = ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries(), item_extensions: some(Shared(ext)) }))
+    assert(codecs.wire_only(String("test:preview")) and codecs.wire_only(String("!test:preview")), "a component that's only sent")
+    assert(not codecs.wire_only(String("test:kept")) and not codecs.wire_only(String("minecraft:damage")), "a component that's saved")
+}
+
 pub fn main() {
     if let dir = variable("CALCITE_ITEMS_DIR") {
         exercise(dir, variable("CALCITE_ITEMS_RUNTIME") ?? String("native"))
         return
     }
+    wire_only_named()
     let prebuilt = variable("CALCITE_ITEMS_FIXTURES")
     let publish = "CALCITE_BUILD_ITEMS_FIXTURES"
     for runtime in fixture_runtimes(prebuilt.copy(), publish, ["smith"]) {
