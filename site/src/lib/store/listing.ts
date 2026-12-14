@@ -60,7 +60,8 @@ export interface Listing {
 	commands?: string[];
 }
 
-/** Provisional (CAL-1955): a featured list an admin sets, titled in every language. */
+/** A featured list an admin sets, titled in every language: the shape the directory service's
+ *  /api/v1/featured sends and /api/v1/admin/featured takes. */
 export interface Shelf {
 	id: string;
 	tab: 'plugins' | 'ports';
@@ -84,7 +85,6 @@ export const PROVISIONAL = [
 	['icon, gallery, trailer, banner (media by sha256, type, size)', 'CAL-1954'],
 	['gallery[].alt (publisher text in the listing language)', 'CAL-1954'],
 	['downloads (per-day totals)', 'CAL-1957'],
-	['shelves (id, tab, title in five languages, items, ranked)', 'CAL-1955'],
 	['category names in five languages', 'CAL-1927'],
 	['releases[version].published, releases[version].notes', 'slice D'],
 	['license', 'slice D'],
