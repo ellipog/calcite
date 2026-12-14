@@ -78,9 +78,10 @@ import plugin.notices.{entries, ops_chat}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
-import server.i18n.{log_restart_plugin_state, log_threads}
+import server.i18n.{log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restored, log_restart_plugin_state, log_threads}
 import server.threads.{here as thread_plan}
 import server.updater.{StagedUpdate, UpdateEvent, UpdateMsg, Updater, matches_running_build, rollback_binary}
+import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, apply_pending, restore_pending}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader}
 import server.dashboard.{ToConsole, can_draw, place_of}
@@ -1907,7 +1908,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let warm_asked = handoff_flag != none and arguments.contains("--prewarm")
     // Plugin packs depend on on_load. Use the recording path's handoff-first
     // protocol rather than run that code while the old process owns the world.
-    let prewarming = warm_asked and not config.record_inputs and not may_have_plugins(Settings {}.dir)
+    // A plugin rollback waiting for this boot goes in once the old server has let go of the
+    // world, so it takes the handoff first too (CAL-1732).
+    let prewarming = warm_asked and not config.record_inputs and not may_have_plugins(Settings {}.dir) and not restore_pending(String(BACKUPS))
     var warm_control: Control? = none
     var adoption: Adoption? = none
     var net: Net? = none
@@ -2195,6 +2198,21 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     } else {
         picks = DataPacks { enabled: split_trimmed(props.initial_enabled_packs, 44), disabled: split_trimmed(props.initial_disabled_packs, 44) }
     }
+    // A plugin rollback `/update rollback` asked for goes in here, before any plugin loads and
+    // once this process holds the world, so nothing else writes `plugins/` or `plugins-data/`
+    // (CAL-1732).
+    var plugins_rolled_back = false
+    if not prewarming and replaying == none {
+        match apply_pending(PluginPaths.beside(world_path.copy(), Settings {}.dir), String(BACKUPS)) {
+            ok(some(r)) => {
+                plugins_rolled_back = true
+                out.write("ServerMain", Level.Warn, log_plugins_restored(Locale.En, r.from.copy(), r.replaced.copy()), Look.Words(log_plugins_restored(server_locale, r.from.copy(), r.replaced.copy())))
+            },
+            ok(none) => {},
+            err(RestoreProblem.NotDone(e)) => out.write("ServerMain", Level.Error, log_plugins_restore_not_done(Locale.En, e.describe(Locale.En)), Look.Words(log_plugins_restore_not_done(server_locale, e.describe(server_locale)))),
+            err(RestoreProblem.Stuck(e, replaced)) => out.write("ServerMain", Level.Error, log_plugins_restore_stuck(Locale.En, e.describe(Locale.En), replaced.copy()), Look.Words(log_plugins_restore_stuck(server_locale, e.describe(server_locale), replaced.copy()))),
+        }
+    }
     // Plugins' data packs, `plugins/<id>/data/`, load after the world's (CAL-1564).
     var plugins = if prewarming {
         PluginHost.empty()
@@ -2213,7 +2231,16 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         if let a = adoption {
             plugin_config.probation = true
             match a.carried_plugins() {
-                ok(c) => plugin_config.carried = c,
+                // Session state the rolled-back plugins' newer versions kept isn't theirs.
+                ok(c) => {
+                    if plugins_rolled_back {
+                        if let _ = c {
+                            out.write("ServerMain", Level.Warn, log_plugins_restore_sessions_dropped(Locale.En), Look.Words(log_plugins_restore_sessions_dropped(server_locale)))
+                        }
+                    } else {
+                        plugin_config.carried = c
+                    }
+                },
                 err(e) => out.write("ServerMain", Level.Warn, log_restart_plugin_state(Locale.En, e), Look.Words(log_restart_plugin_state(server_locale, e))),
             }
         }

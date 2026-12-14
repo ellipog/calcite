@@ -223,6 +223,16 @@ Un inicio de sesión solo pide la cookie cuando el jugador llega por transferenc
 
 Cuando se rechaza una cookie, el registro dice por qué y el jugador entra como cualquier otro. La cookie nunca sustituye la autenticación: en modo online cada jugador sigue verificándose con el servidor de sesiones de Mojang, y el UUID de la cookie debe coincidir con el perfil autenticado. Solo decide si la entrada es silenciosa y dónde aparece un jugador cuyos datos guardados no tengan posición. Su inventario y todo lo demás provienen de sus datos guardados.
 
+## Plugins en cambios de versión y reversiones {#plugins-across-upgrades-and-rollbacks}
+
+`upgrade` copia `plugins/` y `plugins-data/` en `backups/pre-upgrade-<from>-<timestamp>-plugins/` después de la copia del mundo y antes de descargar nada. Cada archivo se vuelve a leer y se comprueba con su SHA-256 una vez escrito, y `plugin-set.txt` en la carpeta lista cada archivo con su SHA-256 y su tamaño. La copia se hace con el servidor en marcha, igual que la del mundo, así que un archivo que un plugin esté escribiendo en ese momento puede quedar a medias. Si la copia falla, el cambio de versión se detiene y no cambia nada de lo que está en uso.
+
+Para restaurar esa copia a mano, detén el servidor, mueve `plugins/` y `plugins-data/` a otro sitio, copia `plugins` y `plugins-data` de la carpeta de la copia en su lugar y arranca el servidor.
+
+Si la última actualización de plugins dejó un punto de restauración, `update rollback` devuelve `plugins/` y `plugins-data/` como un solo conjunto en el reinicio, antes de que cargue ningún plugin. Primero comprueba la copia con `plugin-set.txt` y rechaza una dañada. En el reinicio copia lo que hay en ese momento en `backups/plugins-replaced-<time>/`, comprueba esa copia y después coloca las dos carpetas. Una reversión nunca sobrescribe una carpeta `plugins-replaced` anterior. El estado de los plugins del proceso anterior no pasa al nuevo. Si algo falla antes de que estén las dos carpetas, devuelve lo que movió, registra por qué y el servidor arranca con los plugins que tenía. Si no puede devolverlos, registra dónde está la copia, y el siguiente arranque termina o deshace la reversión. La compilación que arranca tras la reversión tiene que incluir esta reversión; una anterior la deja para el siguiente arranque de una compilación que la incluya.
+
+Los datos de plugins escritos después de la copia no se fusionan con el conjunto restaurado: se quedan en la carpeta `plugins-replaced`. Para recuperar parte de ellos, detén el servidor, copia los archivos que necesites de `backups/plugins-replaced-<time>/plugins-data/<plugin>/` en `plugins-data/<plugin>/` y arranca el servidor. Copia solo archivos que la versión restaurada del plugin pueda leer, porque un plugin puede guardar sus datos de otra forma de una versión a otra.
+
 ## Tras un fallo {#after-a-crash}
 
 ### Qué le cuesta un fallo a un jugador {#what-a-crash-costs-a-player}

@@ -223,6 +223,16 @@ Cookie 内携带的令牌包含：
 
 Cookie 被拒绝时，日志会记录原因，玩家将按普通流程进入游戏。Cookie 绝不替代身份验证：正版模式下仍需经由 Mojang 会话服务器验证，且 Cookie 中的 UUID 必须与认证身份一致。Cookie 仅决定此次加入是否静默，以及当存档缺失位置信息时玩家的落点；背包及其他游戏数据始终来自玩家存档。
 
+## 升级与回滚中的插件 {#plugins-across-upgrades-and-rollbacks}
+
+`upgrade` 会在世界备份之后、下载任何内容之前，把 `plugins/` 和 `plugins-data/` 复制到 `backups/pre-upgrade-<from>-<timestamp>-plugins/`。每个文件写入后都会重新读取并用 SHA-256 校验，文件夹中的 `plugin-set.txt` 记录了每个文件的 SHA-256 和大小。复制与世界备份一样在服务端运行时进行，因此插件当时正在写入的文件可能只复制到一半。复制失败时升级会停止，正在使用的内容不会有任何改变。
+
+要手动恢复这份备份：停止服务端，把 `plugins/` 和 `plugins-data/` 移到别处，把备份文件夹中的 `plugins` 和 `plugins-data` 复制回原位，然后启动服务端。
+
+如果上一次插件更新留下了回滚点，`update rollback` 会在重启时、任何插件加载之前，把 `plugins/` 和 `plugins-data/` 作为一个整体恢复。它会先按 `plugin-set.txt` 校验备份，拒绝已损坏的备份。重启时它先把当前内容复制到 `backups/plugins-replaced-<time>/` 并校验这份副本，然后再换入两个文件夹。回滚绝不会覆盖已有的 `plugins-replaced` 文件夹。旧进程中插件的状态不会带入新进程。如果两个文件夹都换入之前出现失败，它会把移动过的内容放回原处并记录原因，服务端以原有插件启动。如果无法放回，它会在日志中写明副本所在位置，下一次启动时会完成或撤销这次回滚。回滚后启动的构建必须支持这项回滚；较旧的构建会把它留给下一次启动的、支持该功能的构建。
+
+备份之后写入的插件数据不会合并进恢复后的内容，而是保留在 `plugins-replaced` 文件夹中。要取回其中一部分：停止服务端，把需要的文件从 `backups/plugins-replaced-<time>/plugins-data/<plugin>/` 复制到 `plugins-data/<plugin>/`，然后启动服务端。只复制恢复后的插件版本能读取的文件，因为插件在不同版本之间可能会改变数据的存储方式。
+
 ## 崩溃之后 {#after-a-crash}
 
 ### 崩溃对玩家的影响 {#what-a-crash-costs-a-player}

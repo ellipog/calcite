@@ -1,0 +1,497 @@
+/// The plugin set's snapshot, install and rollback (CAL-1732), in folders the test makes: each
+/// copy checked, every refusal changing nothing, a failure injected at each step leaving the
+/// plugins and their data as they were, a boot that stopped part way finished, and no rollback
+/// ever overwriting what it set aside.
+module test.plugin_set
+
+import server.plugin_set.{
+    InstallProblem, PluginPaths, RECORD, RESTORE_PENDING, Release, Restored, RestoreProblem, SetProblem, apply_pending,
+    check_snapshot, install, mark_restore, restore_pending, rollback_point, snapshot, unmark_restore,
+}
+import std.bytes.{hex}
+import std.env.{os}
+import std.fs.{Kind, copy_dir_all, exists, is_file, kind, list, make_dir_all, make_link, read, remove_dir_all, remove_file, rename, temp_dir, write, write_text}
+import std.hash.{sha256}
+import std.path.{join}
+import std.time.{Timestamp}
+import std.zip.{Writer}
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic("{what}")
+    }
+}
+
+fn same(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}:\ngot\n{got}\nwant\n{want}")
+    }
+}
+
+fn bundle(id: str, version: str, payload: str) -> List<u8> {
+    var zip = Writer.new()
+    zip.add(String("plugin.toml"), "id = '{id}'\nversion = '{version}'\napi_version = '1.0'\n".to_bytes())
+    zip.add(String("plugin.wasm"), String(payload).to_bytes())
+    return zip.finish()
+}
+
+fn release(id: str, version: str, bytes: List<u8>) -> Release {
+    return Release { id: String(id), version: String(version), sha256: hex(sha256(bytes)), bytes: bytes.copy() }
+}
+
+fn updates() -> List<Release> {
+    return [
+        release("alpha", "2.0.0", bundle("alpha", "2.0.0", "alpha two")),
+        release("beta", "2.0.0", bundle("beta", "2.0.0", "beta two")),
+        release("delta", "1.0.0", bundle("delta", "1.0.0", "delta one")),
+    ]
+}
+
+// Everything under `dir`, a line each, sorted: folders end in `/`, files give their SHA-256.
+fn tree(dir: String) -> String {
+    if not exists(dir.copy()) {
+        return String("absent")
+    }
+    var lines = List<String>()
+    walk_into(dir, String(), mut lines)
+    lines.sort()
+    return lines.join("\n")
+}
+
+fn walk_into(base: String, rel: String, lines: mut List<String>) {
+    let here = if rel.is_empty() { base.copy() } else { join(base.copy(), rel.copy()) }
+    for name in list(here.copy())! {
+        let child = if rel.is_empty() { name.copy() } else { "{rel}/{name}" }
+        let full = join(here.copy(), name.copy())
+        match kind(full.copy())! {
+            some(Kind.Dir) => {
+                lines.push("{child}/")
+                walk_into(base.copy(), child, mut lines)
+            },
+            some(Kind.File) => lines.push("{child} {hex(sha256(read(full)!))}"),
+            some(Kind.Link) => lines.push("{child} (link)"),
+            _ => {},
+        }
+    }
+}
+
+fn state(p: PluginPaths) -> String {
+    return "plugins\n{tree(p.plugins.copy())}\ndata\n{tree(p.data.copy())}"
+}
+
+fn snapshot_state(dir: String) -> String {
+    return "plugins\n{tree(join(dir.copy(), "plugins"))}\ndata\n{tree(join(dir, "plugins-data"))}"
+}
+
+fn no_leftovers(p: PluginPaths, what: String) {
+    for live in [p.plugins.copy(), p.data.copy()] {
+        for suffix in [".rollback-old", ".rollback-new"] {
+            check(not exists("{live}{suffix}"), "{what}: {live}{suffix} is left")
+        }
+    }
+}
+
+struct Fixture {
+    root: String
+    paths: PluginPaths
+    backups: String
+}
+
+// Three plugins (two bundles, one a source folder), the operator's capabilities.toml, and data
+// with nested and empty folders, binary bytes and, where links need no privilege, a link.
+fn fixture() -> Fixture {
+    let root = temp_dir()!
+    let paths = PluginPaths.beside(join(root.copy(), "world"), join(root.copy(), "plugins"))
+    let p = paths.plugins.copy()
+    let d = paths.data.copy()
+    make_dir_all(join(p.copy(), "gamma"))!
+    write(join(p.copy(), "alpha-1.calcite"), bundle("alpha", "1.0.0", "alpha one"))!
+    write(join(p.copy(), "beta.calcite"), bundle("beta", "1.0.0", "beta one"))!
+    write_text(join(p.copy(), "gamma/plugin.toml"), "id = 'gamma'\nversion = '1.0.0'\napi_version = '1.0'\n")!
+    write_text(join(p, "capabilities.toml"), "[plugins.beta]\ngrant = []\n")!
+    make_dir_all(join(d.copy(), "alpha/nested"))!
+    make_dir_all(join(d.copy(), "beta/empty"))!
+    write_text(join(d.copy(), "alpha/state.json"), "\{\"n\": 1\}")!
+    write(join(d.copy(), "alpha/nested/blob.bin"), [0u8, 1u8, 2u8, 255u8])!
+    if os() != "windows" {
+        make_link(String("state.json"), join(d, "alpha/latest"))!
+    }
+    return Fixture { root: root.copy(), paths: paths, backups: join(root, "backups") }
+}
+
+// Data the plugins write after a backup.
+fn newer(f: Fixture) {
+    write_text(join(f.paths.data.copy(), "alpha/state.json"), "\{\"n\": 2\}")!
+    make_dir_all(join(f.paths.data.copy(), "delta"))!
+    write_text(join(f.paths.data.copy(), "delta/new.txt"), "written after the backup")!
+}
+
+fn install_name(e: InstallProblem) -> String {
+    return String(match e {
+        InstallProblem.BadId(_, _) => "bad id",
+        InstallProblem.Twice(_) => "twice",
+        InstallProblem.WrongSha256(_) => "wrong sha256",
+        InstallProblem.Unreadable(_, _) => "unreadable",
+        InstallProblem.WrongId(_, _) => "wrong id",
+        InstallProblem.WrongVersion(_, _, _) => "wrong version",
+        InstallProblem.FromFolder(_, _) => "from folder",
+        InstallProblem.Set(s) => match s {
+            SetProblem.Injected(_) => "injected",
+            _ => "set",
+        },
+        InstallProblem.Stuck(_, _) => "stuck",
+    })
+}
+
+fn set_name(e: SetProblem) -> String {
+    return String(match e {
+        SetProblem.Injected(_) => "injected",
+        SetProblem.Damaged(_, _) => "damaged",
+        SetProblem.Exists(_) => "exists",
+        _ => "other",
+    })
+}
+
+// Runs the boot's rollback step: "restored", "none", or what kept it out, "not done <why>" or
+// "stuck <why>".
+fn boot(p: PluginPaths, backups: String, fault: String = String()) -> String {
+    return match apply_pending(p, backups, fault) {
+        ok(some(_)) => String("restored"),
+        ok(none) => String("none"),
+        err(RestoreProblem.NotDone(e)) => "not done {set_name(e)}",
+        err(RestoreProblem.Stuck(e, _)) => "stuck {set_name(e)}",
+    }
+}
+
+fn booted(p: PluginPaths, backups: String) -> Restored {
+    return match apply_pending(p, backups) {
+        ok(some(r)) => r,
+        ok(none) => panic("no rollback was pending"),
+        err(RestoreProblem.NotDone(e)) => panic("the rollback didn't go in: {set_name(e)}"),
+        err(RestoreProblem.Stuck(e, _)) => panic("the rollback is stuck: {set_name(e)}"),
+    }
+}
+
+fn no_plugins() {
+    let root = temp_dir()!
+    let p = PluginPaths.beside(join(root.copy(), "world"), join(root.copy(), "plugins"))
+    let backups = join(root.copy(), "backups")
+    check(not p.installed(), "no plugins folder counts as plugins")
+    make_dir_all(join(p.plugins.copy(), "sdk"))!
+    make_dir_all(join(p.plugins.copy(), "samples"))!
+    write_text(join(p.plugins.copy(), "LICENSE"), "text")!
+    write_text(join(p.plugins.copy(), "capabilities.toml"), "")!
+    write_text(join(p.plugins.copy(), ".hidden.calcite"), "")!
+    check(not p.installed(), "the SDK, samples, a license and capabilities.toml count as plugins")
+    write_text(join(p.plugins.copy(), "x.calcite"), "")!
+    check(p.installed(), "a bundle doesn't count as a plugin")
+    same(boot(p.copy(), backups.copy()), "none", "nothing pending")
+    match mark_restore(backups.copy()) {
+        ok(none) => {},
+        _ => panic("marked a rollback with no rollback point"),
+    }
+    check(not restore_pending(backups.copy()) and rollback_point(backups.copy()) == none, "a rollback point from nothing")
+    check(not exists(backups), "a backups folder from nothing")
+    remove_dir_all(root)!
+}
+
+fn snapshots() {
+    let f = fixture()
+    let before = state(f.paths.copy())
+    let dest = join(f.backups.copy(), "s1")
+    let snap = snapshot(f.paths.copy(), dest.copy())!
+    check(snap.files == 6, "snapshot holds {snap.files} files, not 6")
+    same(snapshot_state(dest.copy()), before.copy(), "the snapshot")
+    check(is_file(join(dest.copy(), RECORD)), "the snapshot has no list")
+    check(not exists("{dest}.part"), "the snapshot left its .part")
+    check_snapshot(dest.copy())!
+    same(state(f.paths.copy()), before.copy(), "a snapshot changed the live set")
+    match snapshot(f.paths.copy(), dest.copy()) {
+        err(e) => same(set_name(e), "exists", "a snapshot onto one"),
+        ok(_) => panic("a snapshot overwrote one"),
+    }
+    same(snapshot_state(dest.copy()), before.copy(), "a refused snapshot changed the first")
+    // 6 files: copy:4 and verify:6 are part way through.
+    for fault in ["copy", "copy:4", "verify", "verify:6", "commit"] {
+        let d = join(f.backups.copy(), "faulted")
+        match snapshot(f.paths.copy(), d.copy(), String(fault)) {
+            err(e) => same(set_name(e), "injected", "{fault}"),
+            ok(_) => panic("{fault}: no failure"),
+        }
+        check(not exists(d.copy()) and not exists("{d}.part"), "{fault}: left a snapshot")
+        same(state(f.paths.copy()), before.copy(), "{fault}: changed the live set")
+    }
+    write_text(join(dest.copy(), "plugins/beta.calcite"), "tampered")!
+    match check_snapshot(dest.copy()) {
+        err(e) => same(set_name(e), "damaged", "a tampered snapshot"),
+        ok => panic("a tampered snapshot passed"),
+    }
+    remove_file(join(dest.copy(), RECORD))!
+    match check_snapshot(dest) {
+        err(e) => same(set_name(e), "damaged", "a snapshot without its list"),
+        ok => panic("a snapshot without its list passed"),
+    }
+    // No plugins-data yet: the snapshot holds plugins/ alone, and a rollback to it leaves none.
+    let bare = temp_dir()!
+    let only = PluginPaths.beside(join(bare.copy(), "world"), join(bare.copy(), "plugins"))
+    make_dir_all(only.plugins.copy())!
+    write(join(only.plugins.copy(), "beta.calcite"), bundle("beta", "1.0.0", "beta one"))!
+    let s = snapshot(only, join(bare.copy(), "backups/s"))!
+    check(s.files == 1 and not exists(join(s.dir, "plugins-data")), "a snapshot of plugins/ alone")
+    remove_dir_all(bare)!
+    remove_dir_all(f.root)!
+}
+
+fn refused(f: Fixture, releases: List<Release>, want: str) {
+    let before = state(f.paths.copy())
+    match install(f.paths.copy(), f.backups.copy(), releases.copy()) {
+        ok(_) => panic("{want}: installed"),
+        err(e) => same(install_name(e), String(want), String(want)),
+    }
+    same(state(f.paths.copy()), before, "{want}: changed the plugins")
+    check(not exists(f.backups.copy()), "{want}: wrote a backup")
+}
+
+fn install_refusals() {
+    let f = fixture()
+    let good = bundle("beta", "2.0.0", "beta two")
+    var other = release("beta", "2.0.0", good)
+    other.sha256 = hex(sha256(bundle("beta", "2.0.0", "beta other")))
+    refused(f.copy(), [other], "wrong sha256")
+    var short = release("beta", "2.0.0", good)
+    short.sha256 = String("abc")
+    refused(f.copy(), [short], "wrong sha256")
+    var upper = release("beta", "2.0.0", good)
+    upper.sha256 = upper.sha256.to_upper_root()
+    refused(f.copy(), [upper], "wrong sha256")
+    refused(f.copy(), [release("beta", "2.0.1", good)], "wrong version")
+    refused(f.copy(), [release("beta", "2.0", good)], "wrong version")
+    refused(f.copy(), [release("delta", "2.0.0", good)], "wrong id")
+    refused(f.copy(), [release("Bad Id", "2.0.0", good)], "bad id")
+    refused(f.copy(), [release("beta", "2.0.0", good), release("beta", "2.0.0", good)], "twice")
+    refused(f.copy(), [release("beta", "2.0.0", String("not a bundle").to_bytes())], "unreadable")
+    refused(f.copy(), [release("gamma", "2.0.0", bundle("gamma", "2.0.0", "gamma two"))], "from folder")
+    // One bad release refuses the lot before anything is written.
+    var late = release("delta", "1.0.0", bundle("delta", "1.0.0", "delta one"))
+    late.sha256 = hex(sha256(good))
+    refused(f.copy(), [release("beta", "2.0.0", good), late], "wrong sha256")
+    remove_dir_all(f.root)!
+}
+
+fn now_seconds() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms / 1000
+}
+
+fn installs_and_rolls_back() {
+    let f = fixture()
+    let before = state(f.paths.copy())
+    let data_before = tree(f.paths.data.copy())
+    let done = install(f.paths.copy(), f.backups.copy(), updates())!
+    same(done.ids.join(","), "alpha,beta,delta", "installed IDs")
+    var names = list(f.paths.plugins.copy())!
+    names.sort()
+    same(names.join(","), "alpha.calcite,beta.calcite,capabilities.toml,delta.calcite,gamma", "plugins after the install")
+    for r in updates() {
+        check(read(join(f.paths.plugins.copy(), "{r.id}.calcite"))! == r.bytes, "{r.id} isn't the release's bytes")
+    }
+    same(tree(f.paths.data.copy()), data_before, "an install changed plugins-data")
+    same(rollback_point(f.backups.copy()) ?? String(), done.snapshot.copy(), "the rollback point")
+    same(snapshot_state(done.snapshot.copy()), before.copy(), "the install's snapshot")
+
+    newer(f.copy())
+    let live = state(f.paths.copy())
+    // Folders a rollback in the next few seconds might name: none may be touched.
+    let start = now_seconds()
+    var i: i64 = 0
+    while i < 4 {
+        let d = join(f.backups.copy(), "plugins-replaced-{start + i}")
+        make_dir_all(d.copy())!
+        write_text(join(d, "keep.txt"), "{i}")!
+        i += 1
+    }
+    same(mark_restore(f.backups.copy())! ?? String(), done.snapshot.copy(), "marked")
+    check(restore_pending(f.backups.copy()), "no rollback pending")
+    unmark_restore(f.backups.copy())!
+    check(not restore_pending(f.backups.copy()), "unmarked, still pending")
+    same(boot(f.paths.copy(), f.backups.copy()), "none", "applied after an unmark")
+    same(state(f.paths.copy()), live.copy(), "an unmarked rollback changed the set")
+    _ = mark_restore(f.backups.copy())!
+    let r = booted(f.paths.copy(), f.backups.copy())
+    same(state(f.paths.copy()), before.copy(), "rolled back")
+    same(r.from.copy(), done.snapshot.copy(), "rolled back from")
+    same(snapshot_state(r.replaced.copy()), live.copy(), "the replaced set, newer data and all")
+    check_snapshot(r.replaced.copy())!
+    i = 0
+    while i < 4 {
+        let d = join(f.backups.copy(), "plugins-replaced-{start + i}")
+        check(d != r.replaced, "the rollback reused {d}")
+        same(tree(d), "keep.txt {hex(sha256("{i}".to_bytes()))}", "a rollback touched an older replaced folder")
+        i += 1
+    }
+    check(not restore_pending(f.backups.copy()) and rollback_point(f.backups.copy()) == none, "a rollback left its marks")
+    no_leftovers(f.paths.copy(), String("rollback"))
+    same(boot(f.paths.copy(), f.backups.copy()), "none", "a rollback ran twice")
+
+    // A second install and rollback set aside a new folder and leave the first as it was.
+    let first = snapshot_state(r.replaced.copy())
+    let again = install(f.paths.copy(), f.backups.copy(), updates())!
+    newer(f.copy())
+    _ = mark_restore(f.backups.copy())!
+    let r2 = booted(f.paths.copy(), f.backups.copy())
+    check(r2.replaced != r.replaced and r2.from == again.snapshot, "the second rollback")
+    same(snapshot_state(r.replaced), first, "the second rollback changed the first's folder")
+    same(state(f.paths.copy()), before, "rolled back twice")
+    remove_dir_all(f.root)!
+}
+
+fn install_faults() {
+    let f = fixture()
+    let before = state(f.paths.copy())
+    // The snapshot copies 6 files: copy:7 and verify:7 are the first bundle, :8 the second.
+    for fault in ["copy", "copy:7", "copy:8", "verify", "verify:7", "verify:8", "commit", "write", "write:2", "swap", "swap:2", "swap:3", "remove-old", "point"] {
+        match install(f.paths.copy(), f.backups.copy(), updates(), String(fault)) {
+            ok(_) => panic("{fault}: installed"),
+            err(e) => same(install_name(e), "injected", "{fault}"),
+        }
+        same(state(f.paths.copy()), before.copy(), "{fault}: changed the plugins")
+        check(rollback_point(f.backups.copy()) == none, "{fault}: wrote a rollback point")
+    }
+    _ = install(f.paths.copy(), f.backups.copy(), updates())!
+    remove_dir_all(f.root)!
+}
+
+fn boot_faults() {
+    // The live set after the install has 8 files: copy:9 stages plugins/, copy:13 plugins-data/.
+    for fault in ["copy", "copy:5", "verify", "commit", "mark-replaced", "stage", "stage:2", "copy:9", "verify:13", "aside-plugins", "swap-plugins", "aside-data", "swap-data", "mark-swapped"] {
+        let f = fixture()
+        let before = state(f.paths.copy())
+        let done = install(f.paths.copy(), f.backups.copy(), updates())!
+        newer(f.copy())
+        let live = state(f.paths.copy())
+        _ = mark_restore(f.backups.copy())!
+        same(boot(f.paths.copy(), f.backups.copy(), String(fault)), "not done injected", "{fault}")
+        same(state(f.paths.copy()), live.copy(), "{fault}: changed the set")
+        no_leftovers(f.paths.copy(), "{fault}")
+        check(not restore_pending(f.backups.copy()), "{fault}: still pending")
+        same(rollback_point(f.backups.copy()) ?? String(), done.snapshot.copy(), "{fault}: lost the rollback point")
+        _ = mark_restore(f.backups.copy())!
+        same(boot(f.paths.copy(), f.backups.copy()), "restored", "{fault}: the retry")
+        same(state(f.paths.copy()), before, "{fault}: the retry's set")
+        remove_dir_all(f.root)!
+    }
+}
+
+fn pending_text(from: String, replaced: String, swapped: bool) -> String {
+    let tail = if swapped { "swapped\n" } else { "" }
+    return "calcite plugin restore 1\nfrom\t{from}\nreplaced\t{replaced}\n{tail}"
+}
+
+fn resumes() {
+    // Stopped after plugins/ was swapped in, part way through staging plugins-data/.
+    let f = fixture()
+    let before = state(f.paths.copy())
+    let done = install(f.paths.copy(), f.backups.copy(), updates())!
+    newer(f.copy())
+    let live = state(f.paths.copy())
+    let replaced = join(f.backups.copy(), "plugins-replaced-by-hand")
+    _ = snapshot(f.paths.copy(), replaced.copy())!
+    write_text(join(f.backups.copy(), RESTORE_PENDING), pending_text(done.snapshot.copy(), replaced.copy(), false))!
+    rename(f.paths.plugins.copy(), "{f.paths.plugins}.rollback-old")!
+    copy_dir_all(join(done.snapshot.copy(), "plugins"), f.paths.plugins.copy())!
+    make_dir_all("{f.paths.data}.rollback-new/alpha")!
+    write_text("{f.paths.data}.rollback-new/alpha/state.json", "half")!
+    same(boot(f.paths.copy(), f.backups.copy()), "restored", "resumed after plugins/")
+    same(state(f.paths.copy()), before.copy(), "resumed after plugins/")
+    same(snapshot_state(replaced), live, "the replaced set")
+    no_leftovers(f.paths.copy(), String("resumed after plugins/"))
+    check(not restore_pending(f.backups.copy()), "resumed, still pending")
+    remove_dir_all(f.root)!
+
+    // Stopped after both swaps were recorded: only the clean-up was left.
+    let g = fixture()
+    let g_before = state(g.paths.copy())
+    let g_done = install(g.paths.copy(), g.backups.copy(), updates())!
+    let g_replaced = join(g.backups.copy(), "plugins-replaced-by-hand")
+    _ = snapshot(g.paths.copy(), g_replaced.copy())!
+    _ = mark_restore(g.backups.copy())!
+    same(boot(g.paths.copy(), g.backups.copy()), "restored", "the first go")
+    make_dir_all("{g.paths.plugins}.rollback-old/old")!
+    make_dir_all("{g.paths.data}.rollback-old/old")!
+    write_text(join(g.backups.copy(), RESTORE_PENDING), pending_text(g_done.snapshot, g_replaced, true))!
+    same(boot(g.paths.copy(), g.backups.copy()), "restored", "the clean-up")
+    same(state(g.paths.copy()), g_before, "after the clean-up")
+    no_leftovers(g.paths.copy(), String("the clean-up"))
+    check(not restore_pending(g.backups.copy()), "cleaned up, still pending")
+    remove_dir_all(g.root)!
+
+    // plugins/ wasn't there when the rollback began, and the stopped boot had swapped one in:
+    // it goes, and the rollback runs again.
+    let h = fixture()
+    let h_before = state(h.paths.copy())
+    let h_done = install(h.paths.copy(), h.backups.copy(), updates())!
+    remove_dir_all(h.paths.plugins.copy())!
+    let h_replaced = join(h.backups.copy(), "plugins-replaced-by-hand")
+    _ = snapshot(h.paths.copy(), h_replaced.copy())!
+    write_text(join(h.backups.copy(), RESTORE_PENDING), pending_text(h_done.snapshot.copy(), h_replaced.copy(), false))!
+    copy_dir_all(join(h_done.snapshot.copy(), "plugins"), h.paths.plugins.copy())!
+    write_text(join(h.paths.plugins.copy(), "stray.calcite"), "from the stopped boot")!
+    same(boot(h.paths.copy(), h.backups.copy()), "restored", "resumed with no plugins/ before")
+    same(state(h.paths.copy()), h_before, "resumed with no plugins/ before")
+    check(not exists(join(h_replaced, "plugins")), "the replaced set grew a plugins/")
+    no_leftovers(h.paths.copy(), String("resumed with no plugins/ before"))
+
+    // A damaged pending record is dropped and changes nothing.
+    let h_live = state(h.paths.copy())
+    write_text(join(h.backups.copy(), RESTORE_PENDING), "junk")!
+    same(boot(h.paths.copy(), h.backups.copy()), "not done damaged", "a damaged pending record")
+    check(not restore_pending(h.backups.copy()), "a damaged pending record stays")
+    same(state(h.paths.copy()), h_live.copy(), "a damaged pending record changed the set")
+
+    // A replaced copy that no longer checks out stops it before anything moves, and stays
+    // pending for the host.
+    let h_bad = join(h.backups.copy(), "plugins-replaced-tampered")
+    _ = snapshot(h.paths.copy(), h_bad.copy())!
+    write_text(join(h_bad.copy(), "plugins-data/alpha/state.json"), "tampered")!
+    write_text(join(h.backups.copy(), RESTORE_PENDING), pending_text(h_done.snapshot, h_bad, false))!
+    same(boot(h.paths.copy(), h.backups.copy()), "stuck damaged", "a tampered replaced copy")
+    check(restore_pending(h.backups.copy()), "a stuck rollback isn't pending")
+    same(state(h.paths.copy()), h_live, "a stuck rollback changed the set")
+    remove_dir_all(h.root)!
+}
+
+fn marks() {
+    let f = fixture()
+    let done = install(f.paths.copy(), f.backups.copy(), updates())!
+    match mark_restore(f.backups.copy(), String("mark")) {
+        err(e) => same(set_name(e), "injected", "mark"),
+        ok(_) => panic("mark: no failure"),
+    }
+    check(not restore_pending(f.backups.copy()), "a failed mark is pending")
+    // Damaged after it was marked: the boot refuses it and changes nothing.
+    _ = mark_restore(f.backups.copy())!
+    let live = state(f.paths.copy())
+    write_text(join(done.snapshot.copy(), "plugins/beta.calcite"), "tampered")!
+    same(boot(f.paths.copy(), f.backups.copy()), "not done damaged", "a snapshot damaged after the mark")
+    same(state(f.paths.copy()), live.copy(), "a damaged snapshot changed the set")
+    check(not restore_pending(f.backups.copy()), "a damaged snapshot is still pending")
+    // Damaged before: nothing is marked.
+    match mark_restore(f.backups.copy()) {
+        err(e) => same(set_name(e), "damaged", "marking a damaged snapshot"),
+        ok(_) => panic("marked a damaged snapshot"),
+    }
+    check(not restore_pending(f.backups.copy()), "a damaged snapshot was marked")
+    same(state(f.paths.copy()), live, "marking a damaged snapshot changed the set")
+    remove_dir_all(f.root)!
+}
+
+pub fn main() {
+    no_plugins()
+    snapshots()
+    install_refusals()
+    installs_and_rolls_back()
+    install_faults()
+    boot_faults()
+    resumes()
+    marks()
+    println("ok")
+}

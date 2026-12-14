@@ -223,6 +223,16 @@ A login asks for the cookie only when the player came by transfer and the server
 
 When a cookie is turned down, the log says why and the player joins as anyone does. The cookie never replaces authentication: in online mode every player is still checked with Mojang's session server, and the cookie's UUID has to match the authenticated profile. It only decides whether the join is quiet, and where a player whose saved data has no place lands. Their inventory and everything else come from their saved data.
 
+## Plugins across upgrades and rollbacks
+
+`upgrade` copies `plugins/` and `plugins-data/` into `backups/pre-upgrade-<from>-<timestamp>-plugins/` after the world backup and before it downloads anything. Each file is read back and checked against its SHA-256 once it's written, and `plugin-set.txt` in the folder lists every file with its SHA-256 and size. The copy is taken while the server runs, as the world backup is, so a file a plugin is writing at that moment can be caught part way. If the copy fails, the upgrade stops and nothing live has changed.
+
+To put that backup back by hand, stop the server, move `plugins/` and `plugins-data/` somewhere else, copy `plugins` and `plugins-data` from the backup folder into their place, and start the server.
+
+Where the last plugin update left a rollback point, `update rollback` puts `plugins/` and `plugins-data/` back as one set at the restart, before any plugin loads. It checks the backup against `plugin-set.txt` first and refuses a damaged one. At the restart it copies what's there now into `backups/plugins-replaced-<time>/`, checks that copy, then swaps both folders in. A rollback never writes over an older `plugins-replaced` folder. Plugins' state from the old process isn't carried into the new one. If anything fails before both folders are in, it puts back what it moved, logs why, and the server starts with the plugins it had. If it can't put them back, it logs where the copy is, and the next start finishes or undoes it. The build that starts after the rollback has to be one with this rollback; an older one leaves it for the next start of a build that has it.
+
+Plugin data written after the backup isn't merged into the restored set: it stays in the `plugins-replaced` folder. To get some of it back, stop the server, copy the files you need from `backups/plugins-replaced-<time>/plugins-data/<plugin>/` into `plugins-data/<plugin>/`, and start the server. Copy only files the restored version of the plugin can read, since a plugin may store its data differently from one version to the next.
+
 ## After a crash
 
 ### What a crash costs a player

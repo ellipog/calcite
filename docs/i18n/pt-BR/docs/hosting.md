@@ -223,6 +223,16 @@ Um login só pede o cookie quando o jogador veio por transferência e o servidor
 
 Quando um cookie é recusado, o log diz o motivo e o jogador entra como qualquer pessoa. O cookie nunca substitui a autenticação: no modo online, cada jogador ainda é verificado no servidor de sessões da Mojang, e o UUID do cookie precisa bater com o perfil autenticado. Ele só decide se a entrada é silenciosa e onde cai um jogador cujos dados salvos não têm uma posição. O inventário dele e tudo o mais vêm dos dados salvos.
 
+## Plugins em upgrades e rollbacks {#plugins-across-upgrades-and-rollbacks}
+
+`upgrade` copia `plugins/` e `plugins-data/` para `backups/pre-upgrade-<from>-<timestamp>-plugins/` depois do backup do mundo e antes de baixar qualquer coisa. Cada arquivo é lido de novo e conferido com o seu SHA-256 depois de escrito, e o `plugin-set.txt` na pasta lista cada arquivo com seu SHA-256 e tamanho. A cópia é feita com o servidor rodando, como o backup do mundo, então um arquivo que um plugin esteja escrevendo naquele momento pode ficar pela metade. Se a cópia falhar, o upgrade para e nada em uso muda.
+
+Para restaurar esse backup manualmente, pare o servidor, mova `plugins/` e `plugins-data/` para outro lugar, copie `plugins` e `plugins-data` da pasta do backup para o lugar deles e inicie o servidor.
+
+Se a última atualização de plugins deixou um ponto de restauração, `update rollback` devolve `plugins/` e `plugins-data/` como um só conjunto no reinício, antes de qualquer plugin carregar. Primeiro confere o backup com o `plugin-set.txt` e recusa um danificado. No reinício copia o que está lá naquele momento para `backups/plugins-replaced-<time>/`, confere essa cópia e então troca as duas pastas. Um rollback nunca sobrescreve uma pasta `plugins-replaced` anterior. O estado dos plugins do processo antigo não passa para o novo. Se algo falhar antes de as duas pastas estarem no lugar, devolve o que moveu, registra o motivo e o servidor inicia com os plugins que tinha. Se não conseguir devolvê-los, registra onde está a cópia, e o próximo início termina ou desfaz o rollback. A build que inicia depois do rollback precisa ter este rollback; uma mais antiga o deixa para o próximo início de uma build que o tenha.
+
+Dados de plugins escritos depois do backup não são mesclados ao conjunto restaurado: ficam na pasta `plugins-replaced`. Para recuperar parte deles, pare o servidor, copie os arquivos de que precisa de `backups/plugins-replaced-<time>/plugins-data/<plugin>/` para `plugins-data/<plugin>/` e inicie o servidor. Copie só arquivos que a versão restaurada do plugin consiga ler, porque um plugin pode guardar seus dados de outro jeito de uma versão para outra.
+
 ## Depois de um crash {#after-a-crash}
 
 ### O que um crash custa a um jogador {#what-a-crash-costs-a-player}

@@ -1,0 +1,438 @@
+/// `/upgrade`, `/update` and the plugin set on a running server with a native plugin bundle
+/// loaded (CAL-1732): a plugin known not to fit refuses the upgrade and is named with why, one
+/// that can't be checked gets a line of its own, only `--force` goes past either, a set that
+/// fits upgrades, the upgrade's backup holds plugins/ and plugins-data/ byte for byte, an install
+/// refuses wrong bytes and puts everything back after a failure at any step, and `/update
+/// rollback` brings both folders back at the restart, the plugin loading again from the backup.
+module test.plugin_upgrade
+
+import plugin.bundle.{native_ext, target}
+import server.build_info.{current_target}
+import server.i18n.{
+    Locale, updater_plugins_rollback_marked, upgrade_forced_plugins, upgrade_plugin_incompatible,
+    upgrade_plugin_unchecked, upgrade_reason_api, upgrade_reason_mc, upgrade_reason_unknown_api,
+    upgrade_reason_unknown_protocol, upgrade_refused_plugins,
+}
+import server.plugin_set.{
+    InstallProblem, PluginPaths, Release, RestoreProblem, apply_pending, check_snapshot, install, mark_restore,
+    restore_pending, rollback_point,
+}
+import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name}
+import std.bytes.{hex}
+import std.env.{os, variable}
+import std.fs.{Kind, exists, kind, list, make_dir_all, read, read_text, remove_file, write, write_text}
+import std.hash.{sha256}
+import std.http.server.{Response, Server}
+import std.path.{join}
+import std.tar.{Writer as TarWriter}
+import std.zip.{Writer as ZipWriter}
+import std.crypto.{RsaKey}
+import std.net.{Net}
+import test.support.hostile.{Rig, load_vanilla_data, open_server, stopped}
+import test.support.plugin_fixture.{fixture_dir, live_server, plugin_host, published, run_child}
+
+const KEEPER: str = #"
+import calcite.{GlobalCtx}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    _ = GlobalCtx { token: token }
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = (token, kind, target, len)
+    return -1
+}
+"#
+
+const TARGET: str = "26.5"
+const FORCE: str = "upgrade 26.5 --force"
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic("{what}")
+    }
+}
+
+fn same(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}:\ngot\n{got}\nwant\n{want}")
+    }
+}
+
+// The keeper plugin's library in a bundle saying `version`, with `extra` lines in its plugin.toml.
+fn bundle(lib: List<u8>, version: str, extra: str) -> List<u8> {
+    var zip = ZipWriter.new()
+    zip.add(String("plugin.toml"), "id = \"keeper\"\nversion = \"{version}\"\napi_version = \"1.0\"\n{extra}".to_bytes())
+    zip.add("native/{target()}.{native_ext()}", lib.copy())
+    return zip.finish()
+}
+
+fn tree(dir: String) -> String {
+    if not exists(dir.copy()) {
+        return String("absent")
+    }
+    var lines = List<String>()
+    walk_into(dir, String(), mut lines)
+    lines.sort()
+    return lines.join("\n")
+}
+
+fn walk_into(base: String, rel: String, lines: mut List<String>) {
+    let here = if rel.is_empty() { base.copy() } else { join(base.copy(), rel.copy()) }
+    for name in list(here.copy())! {
+        let child = if rel.is_empty() { name.copy() } else { "{rel}/{name}" }
+        let full = join(here.copy(), name.copy())
+        match kind(full.copy())! {
+            some(Kind.Dir) => {
+                lines.push("{child}/")
+                walk_into(base.copy(), child, mut lines)
+            },
+            some(Kind.File) => lines.push("{child} {hex(sha256(read(full)!))}"),
+            some(Kind.Link) => lines.push("{child} (link)"),
+            _ => {},
+        }
+    }
+}
+
+fn state(p: PluginPaths) -> String {
+    return "plugins\n{tree(p.plugins.copy())}\ndata\n{tree(p.data.copy())}"
+}
+
+fn snapshot_state(dir: String) -> String {
+    return "plugins\n{tree(join(dir.copy(), "plugins"))}\ndata\n{tree(join(dir, "plugins-data"))}"
+}
+
+fn file_count(p: PluginPaths) -> usize {
+    var n: usize = 0
+    for line in state(p).lines() {
+        if not line.ends_with("/") and line.contains(" ") {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn exe_name() -> str {
+    return if os() == "windows" { "calcite.exe" } else { "calcite" }
+}
+
+// The release archive the loopback server hands out, by its name for this system.
+fn archive() -> (String, List<u8>) {
+    let name = archive_name(current_target() ?? String("linux-x64"))!
+    if name.ends_with(".zip") {
+        var zw = ZipWriter.new()
+        zw.add(String("calcite/calcite.exe"), String("NEW").to_bytes(), level: 6, mode: 0o755)
+        return (name, zw.finish())
+    }
+    var tw = TarWriter.new()
+    tw.add_dir(String("calcite"))
+    tw.add(String("calcite/calcite"), String("NEW").to_bytes(), mode: 0o755)
+    return (name, tw.finish_gz(6))
+}
+
+// releases.json with 26.5 on `api`, the plugin API its build advertises, or none where empty.
+fn releases(api: str) -> String {
+    let field = if api.is_empty() { String() } else { ",\"plugin_api\":\"{api}\"" }
+    let build = "\{\"tag\":\"nightly-2026-12-12\",\"commit\":\"bbbbbbb1234567\",\"built\":\"2026-12-12T04:00:00Z\",\"changes\":3{field}\}"
+    return "\{\"latest_version\":\"26.5\",\"lines\":[\{\"version\":\"26.5\",\"kind\":\"nightly\",\"tag\":\"nightly-2026-12-12\",\"commit\":\"bbbbbbb1234567\",\"built\":\"2026-12-12T04:00:00Z\",\"changes\":3{field},\"builds\":[{build}]\},\{\"version\":\"26.4\",\"kind\":\"nightly\",\"tag\":\"nightly-2026-12-11\",\"commit\":\"aaaaaaa1234567\",\"built\":\"2026-12-11T04:00:00Z\",\"changes\":2,\"builds\":[]\}]\}"
+}
+
+struct Outcome {
+    logs: List<String>
+    upgraded: bool
+    restart: bool
+}
+
+fn has(o: Outcome, line: String) -> bool {
+    return o.logs.contains(line)
+}
+
+fn starts(o: Outcome, prefix: str) -> bool {
+    for l in o.logs {
+        if l.starts_with(prefix) {
+            return true
+        }
+    }
+    return false
+}
+
+// Asks the updater for `msg` against the loopback release server, till it's ready to restart or
+// says the upgrade stopped.
+fn ask(dir: String, api: str, msg: own UpdateMsg) -> Outcome {
+    let (arch, payload) = archive()
+    let sums = "{hex(sha256(payload))}  {arch}\n"
+    let manifest = releases(api)
+    let refused = upgrade_refused_plugins(Locale.En, String(TARGET), String(FORCE))
+    var srv = Server.listen(0)!
+    srv.log = false
+    let base = srv.url()
+    var up = Updater.start_with(UpdaterSetup {
+        manifest_url: "{base}api/releases.json",
+        release_base: "{base}releases/download",
+        exe_path: join(dir.copy(), exe_name()),
+        world_dir: join(dir.copy(), "world"),
+        backups_dir: join(dir.copy(), "backups"),
+        auto_update: String("off"),
+        auto_upgrade: false,
+        initial_delay_ms: 600000,
+        check_interval_ms: 600000,
+        current_version: String("26.4"),
+        current_commit: String("0000000old"),
+        current_tag: String("nightly-2026-12-10"),
+        target: current_target() ?? String("linux-x64"),
+        plugins_dir: join(dir.copy(), "plugins"),
+    })
+    up.send(msg)
+    var out = Outcome { logs: [], upgraded: false, restart: false }
+    var done = false
+    var guard = 0
+    while not done and guard < 800 {
+        if let req = srv.next(25) {
+            if req.path == "/api/releases.json" {
+                srv.respond(req, Response.json(manifest.copy()))
+            } else if req.path == "/releases/download/nightly-2026-12-12/SHA256SUMS" {
+                srv.respond(req, Response.text(sums.copy()))
+            } else if req.path == "/releases/download/nightly-2026-12-12/{arch}" {
+                srv.respond(req, Response.new(200, String("application/octet-stream"), payload.copy()))
+            } else {
+                srv.respond(req, Response.text(String("not found"), 404))
+            }
+        }
+        while let ev = up.next_event() {
+            match ev {
+                UpdateEvent.Log(_, line) => {
+                    if line == refused {
+                        done = true
+                    }
+                    out.logs.push(line)
+                },
+                UpdateEvent.ReadyColdUpgrade { target_version: _, tag: _, reason: _ } => {
+                    out.upgraded = true
+                    done = true
+                },
+                UpdateEvent.ReadyHotRestart { tag: _, commit: _, auto: _ } => {
+                    out.restart = true
+                    done = true
+                },
+            }
+        }
+        guard += 1
+    }
+    up.stop()
+    srv.shutdown(1000)
+    check(done, "the updater never finished: {out.logs.join(" | ")}")
+    return out
+}
+
+fn upgrade(dir: String, api: str, force: bool, plugins: bool) -> Outcome {
+    return ask(dir, api, UpdateMsg.ApplyUpgrade { target_version: String(TARGET), backup: true, include_plugins: plugins, force: force })
+}
+
+// The plugin snapshots the upgrades left, by name.
+fn plugin_backups(dir: String) -> List<String> {
+    let backups = join(dir, "backups")
+    var out = List<String>()
+    if not exists(backups.copy()) {
+        return out
+    }
+    for name in list(backups.copy())! {
+        if name.ends_with("-plugins") or name.contains("-plugins-") {
+            out.push(join(backups.copy(), name))
+        }
+    }
+    out.sort()
+    return out
+}
+
+fn incompatible(why: String) -> String {
+    return upgrade_plugin_incompatible(Locale.En, String("keeper"), String("1.0.0"), String(TARGET), why)
+}
+
+fn unchecked(why: String) -> String {
+    return upgrade_plugin_unchecked(Locale.En, String("keeper"), String("1.0.0"), String(TARGET), why, String(FORCE))
+}
+
+// Refused, with nothing backed up or downloaded.
+fn stopped_by_plugins(dir: String, o: Outcome, what: str) {
+    check(not o.upgraded, "{what}: upgraded")
+    check(has(o.copy(), upgrade_refused_plugins(Locale.En, String(TARGET), String(FORCE))), "{what}: no refusal: {o.logs.join(" | ")}")
+    check(plugin_backups(dir.copy()).is_empty() and not exists(join(dir.copy(), "backups")), "{what}: backed up")
+    same(read_text(join(dir, exe_name()))! ?? String(), "OLD", "{what}: the binary")
+}
+
+fn install_name(e: InstallProblem) -> String {
+    return String(match e {
+        InstallProblem.WrongSha256(_) => "wrong sha256",
+        InstallProblem.WrongVersion(_, _, _) => "wrong version",
+        InstallProblem.Set(_) => "set",
+        _ => "other",
+    })
+}
+
+fn exercise(dir: String) {
+    let p = join(dir.copy(), "plugins")
+    let lib = read(join(p.copy(), "keeper.{native_ext()}"))!
+    remove_file(join(p.copy(), "keeper.{native_ext()}"))!
+    remove_file(join(p.copy(), "keeper.toml"))!
+    let file = join(p.copy(), "keeper.calcite")
+    let v1 = bundle(lib, "1.0.0", "")
+    write(file.copy(), v1.copy())!
+    let paths = PluginPaths.beside(join(dir.copy(), "world"), p)
+    make_dir_all(join(paths.data.copy(), "keeper/sub"))!
+    write_text(join(paths.data.copy(), "keeper/state.txt"), "one")!
+    write(join(paths.data.copy(), "keeper/sub/blob.bin"), [7u8, 0u8, 255u8])!
+    write_text(join(dir.copy(), exe_name()), "OLD")!
+
+    var rig = live_server(dir.copy(), [String("keeper")])
+    rig.tick_n(5)
+
+    // Known not to fit: plugin API 1 against the target's 2. --no-plugins doesn't pass it.
+    let api = upgrade(dir.copy(), "2.0.0", false, true)
+    check(has(api.copy(), incompatible(upgrade_reason_api(Locale.En, 1, 2))), "no API line: {api.logs.join(" | ")}")
+    check(not starts(api.copy(), "Plugin keeper 1.0.0 can't be checked"), "an API mismatch read as unknown")
+    stopped_by_plugins(dir.copy(), api, "API 2")
+    stopped_by_plugins(dir.copy(), upgrade(dir.copy(), "2.0.0", false, false), "API 2 with --no-plugins")
+    rig.tick_n(2)
+
+    // Pinned to Minecraft 26.4.
+    write(file.copy(), bundle(lib, "1.0.0", "mc_version = \"26.4\"\n"))!
+    let mc = upgrade(dir.copy(), "1.0.0", false, true)
+    check(has(mc.copy(), incompatible(upgrade_reason_mc(Locale.En, String("26.4")))), "no Minecraft line: {mc.logs.join(" | ")}")
+    stopped_by_plugins(dir.copy(), mc, "pinned to 26.4")
+
+    // Pinned to a protocol, which releases.json doesn't give: a line of its own, not "doesn't fit".
+    write(file.copy(), bundle(lib, "1.0.0", "protocol = 775\n"))!
+    let proto = upgrade(dir.copy(), "1.0.0", false, true)
+    check(has(proto.copy(), unchecked(upgrade_reason_unknown_protocol(Locale.En))), "no protocol line: {proto.logs.join(" | ")}")
+    check(not starts(proto.copy(), "Plugin keeper 1.0.0 doesn't fit"), "an unknown protocol called incompatible")
+    stopped_by_plugins(dir.copy(), proto, "pinned protocol")
+
+    // No plugin API in releases.json: unknown too.
+    write(file.copy(), v1.copy())!
+    let unknown = upgrade(dir.copy(), "", false, true)
+    check(has(unknown.copy(), unchecked(upgrade_reason_unknown_api(Locale.En))), "no unknown API line: {unknown.logs.join(" | ")}")
+    stopped_by_plugins(dir.copy(), unknown, "no plugin API")
+    rig.tick_n(2)
+
+    // --force goes ahead, and the backup holds both folders byte for byte.
+    write(file.copy(), bundle(lib, "1.0.0", "protocol = 775\n"))!
+    let forced_set = state(paths.copy())
+    let forced = upgrade(dir.copy(), "1.0.0", true, true)
+    check(forced.upgraded, "--force didn't upgrade: {forced.logs.join(" | ")}")
+    check(has(forced.copy(), unchecked(upgrade_reason_unknown_protocol(Locale.En))) and has(forced.copy(), upgrade_forced_plugins(Locale.En)), "--force said nothing of the plugin")
+    let first = plugin_backups(dir.copy())
+    check(first.len() == 1, "{first.len()} plugin backups after --force")
+    same(snapshot_state(first[0].copy()), forced_set, "the --force backup")
+    check_snapshot(first[0].copy())!
+    same(read_text(join(dir.copy(), exe_name()))! ?? String(), "NEW", "--force's binary")
+    rig.tick_n(2)
+
+    // A set that fits upgrades, with no plugin lines.
+    write(file.copy(), v1.copy())!
+    let fits_set = state(paths.copy())
+    let fits = upgrade(dir.copy(), "1.0.0", false, true)
+    check(fits.upgraded and not starts(fits.copy(), "Plugin keeper"), "a set that fits: {fits.logs.join(" | ")}")
+    let second = plugin_backups(dir.copy())
+    check(second.len() == 2, "{second.len()} plugin backups after a second upgrade")
+    for s in second {
+        if not first.contains(s.copy()) {
+            same(snapshot_state(s.copy()), fits_set.copy(), "the second upgrade's backup")
+        }
+    }
+    same(snapshot_state(first[0].copy()), forced_set, "the second upgrade changed the first backup")
+    rig.tick_n(2)
+
+    // An install while it runs: wrong bytes and a failure at each step change nothing.
+    let backups = join(dir.copy(), "backups")
+    let v2 = bundle(lib, "2.0.0", "")
+    let good = Release { id: String("keeper"), version: String("2.0.0"), sha256: hex(sha256(v2)), bytes: v2.copy() }
+    var wrong_sha = good.copy()
+    wrong_sha.sha256 = hex(sha256(v1))
+    var wrong_version = good.copy()
+    wrong_version.version = String("2.0.1")
+    for (r, want) in [(wrong_sha, "wrong sha256"), (wrong_version, "wrong version")] {
+        match install(paths.copy(), backups.copy(), [r.copy()]) {
+            ok(_) => panic("{want}: installed"),
+            err(e) => same(install_name(e), String(want), String(want)),
+        }
+        same(state(paths.copy()), fits_set.copy(), "{want}: changed the plugins")
+    }
+    let n = file_count(paths.copy())
+    let faults: List<String> = ["copy", "verify", "commit", "write", "copy:{n + 1}", "verify:{n + 1}", "swap", "point"]
+    for fault in faults {
+        match install(paths.copy(), backups.copy(), [good.copy()], fault.copy()) {
+            ok(_) => panic("{fault}: installed"),
+            err(e) => same(install_name(e), "set", "{fault}"),
+        }
+        same(state(paths.copy()), fits_set.copy(), "{fault}: changed the plugins")
+        check(rollback_point(backups.copy()) == none, "{fault}: wrote a rollback point")
+        rig.tick()
+    }
+    let installed = install(paths.copy(), backups.copy(), [good.copy()])!
+    check(read(file.copy())! == v2, "keeper 2.0.0 isn't in")
+    same(snapshot_state(installed.snapshot.copy()), fits_set.copy(), "the install's snapshot")
+    rig.tick_n(2)
+
+    // Data written after the install's backup, then `/update rollback`.
+    write_text(join(paths.data.copy(), "keeper/state.txt"), "two")!
+    let newer = state(paths.copy())
+    let back = ask(dir.copy(), "1.0.0", UpdateMsg.Rollback)
+    check(back.restart, "no restart after the rollback: {back.logs.join(" | ")}")
+    check(has(back.copy(), updater_plugins_rollback_marked(Locale.En, installed.snapshot.copy())), "the rollback didn't say where the data goes: {back.logs.join(" | ")}")
+    check(restore_pending(backups.copy()), "the rollback isn't pending")
+    same(state(paths.copy()), newer.copy(), "the rollback changed the set before the restart")
+    stopped(mut rig)
+
+    // The restart's boot puts it in before any plugin loads. A failure first changes nothing.
+    for fault in ["copy", "stage", "swap-plugins", "swap-data", "mark-swapped"] {
+        match apply_pending(paths.copy(), backups.copy(), String(fault)) {
+            err(RestoreProblem.NotDone(_)) => {},
+            _ => panic("{fault}: the boot went on"),
+        }
+        same(state(paths.copy()), newer.copy(), "{fault}: changed the set")
+        _ = mark_restore(backups.copy())!
+    }
+    let restored = match apply_pending(paths.copy(), backups.copy()) {
+        ok(some(r)) => r,
+        _ => panic("the rollback didn't go in"),
+    }
+    same(state(paths.copy()), fits_set, "after the rollback")
+    same(snapshot_state(restored.replaced.copy()), newer, "the replaced set")
+    check(not restore_pending(backups.copy()) and rollback_point(backups) == none, "the rollback left its marks")
+}
+
+// After the restart: the plugin loads again, the version from the backup, and the server runs
+// with it. A process binds a native library once, so this is a process of its own.
+fn restarted(dir: String) {
+    let host = plugin_host(dir.copy(), [String("keeper")])
+    check(host.load_order == [String("keeper")] and "{host.plugins[0].manifest.version}" == "1.0.0", "keeper 1.0.0 didn't load after the rollback")
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, "world"), false)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.tick_n(5)
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_PLUGIN_UPGRADE_DIR") {
+        exercise(dir)
+        return
+    }
+    if let dir = variable("CALCITE_PLUGIN_UPGRADE_RESTARTED_DIR") {
+        restarted(dir)
+        return
+    }
+    let dir = fixture_dir("CALCITE_PLUGIN_UPGRADE_FIXTURES", "keeper", KEEPER, "")
+    if published(dir.copy(), "CALCITE_BUILD_PLUGIN_UPGRADE_FIXTURES", "keeper") {
+        return
+    }
+    // A native plugin's library stays mapped on Windows till its process exits.
+    run_child("plugin_upgrade", "CALCITE_PLUGIN_UPGRADE_DIR", dir.copy(), true)
+    run_child("plugin_upgrade", "CALCITE_PLUGIN_UPGRADE_RESTARTED_DIR", dir)
+    println("ok")
+}
