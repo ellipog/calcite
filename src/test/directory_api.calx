@@ -1,0 +1,465 @@
+module test.directory_api
+
+// The directory service's API (CAL-1990): its routes and their answers, the CI key set and when
+// it's fetched, and the service itself on this machine against a fake GitHub, from signing in to
+// the checks each write and each CI upload goes through. Routes the store doesn't serve yet
+// answer `not_open` once those checks pass.
+
+import directory.ci_gate.{FETCH_GAP, KEYS_TRUSTED_FOR, KeyRing, KeyStep, key_set, trigger_ok}
+import directory.ci_token.{verify_ci_token}
+import directory.limits.{Over}
+import directory.routes.{FORM_TOKEN_HEADER, Route, SESSION_COOKIE, SIGN_IN_COOKIE, bearer, locale_of, origin_of, over_limit, path_of, route, same_site}
+import directory.service.{Service}
+import directory.settings.{Settings, parse_settings}
+import server.i18n.{Locale, directory_signed_out}
+import std.bytes.{base64_url}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, set_mode, temp_dir, write_text}
+import std.http
+import std.http.{Header}
+import std.json
+import std.json.{Json}
+import std.sqlite.{Database, Value}
+import std.time.{Timestamp}
+import test.support.fake_github.{FakeGitHub, key_set_of, mint_with, tag_push, with}
+
+const NOW: i64 = 1797206400
+const AUDIENCE: str = "plugins.example.org"
+const PUBLIC: str = "https://plugins.example.org"
+const WORKFLOW: str = "example-org/directory-ci/.github/workflows/publish.yml"
+const REVIEWED: str = "0123456789abcdef0123456789abcdef01234567"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn unix_now() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms / 1000
+}
+
+fn get(path: String) -> Route {
+    return route(String("GET"), path, String("/auth/callback"))
+}
+
+fn head(path: String) -> Route {
+    return route(String("HEAD"), path, String("/auth/callback"))
+}
+
+fn post(path: String) -> Route {
+    return route(String("POST"), path, String("/auth/callback"))
+}
+
+fn routes() {
+    let d = "ab".repeat(32)
+    check(get("/keys.json") == Route.Keys and get("/index.json") == Route.IndexDoc, "the signed documents")
+    check(route(String("HEAD"), String("/keys.json"), String("/auth/callback")) == Route.Keys, "HEAD reads as GET does")
+    check(get("/blobs/{d}.calcite") == Route.Blob(d.copy()), "a blob by its digest")
+    check(get("/blobs/{"AB".repeat(32)}.calcite") == Route.Unknown and get("/blobs/{d}.zip") == Route.Unknown and get("/blobs/abc.calcite") == Route.Unknown, "only a lowercase SHA-256 names a blob")
+    check(get("/api/v1/listings") == Route.Listings and get("/api/v1/listings/my-plugin") == Route.Listing(String("my-plugin")), "listings")
+    check(get("/api/v1/listings/My-Plugin") == Route.Unknown and get("/api/v1/listings/") == Route.Unknown, "only a plugin ID names a listing")
+    check(get("/api/v1/session") == Route.Session and get("/api/v1/sign-in") == Route.SignIn and get("/auth/callback") == Route.Callback, "signing in")
+    check(post(String("/api/v1/sign-out")) == Route.SignOut and post(String("/api/v1/uploads")) == Route.Upload, "writes")
+    check(get("/api/v1/uploads/{d}") == Route.UploadState(d.copy()) and post(String("/api/v1/ci/uploads")) == Route.CiUpload, "uploads")
+    check(post(String("/api/v1/ids/my-plugin/handover")) == Route.Handover(String("my-plugin")), "handover")
+    check(post(String("/api/v1/ids/my-plugin/handover/accept")) == Route.HandoverAccept(String("my-plugin")), "handover accepted")
+    check(route(String("PUT"), String("/api/v1/ids/my-plugin/ci-repositories"), String("/auth/callback")) == Route.CiRepositories(String("my-plugin")), "CI repositories")
+    check(get("/api/v1/admin/pending") == Route.Pending and post("/api/v1/admin/reviews/{d}") == Route.Decide(d.copy()), "admin reads and reviews")
+    check(post("/api/v1/admin/publish/{d}") == Route.Publish(d.copy()) and post("/api/v1/admin/revoke/{d}") == Route.Revoke(d.copy()), "publish and revoke")
+    check(post(String("/api/v1/admin/ids/my-plugin/force-handover")) == Route.ForceHandover(String("my-plugin")), "force handover")
+
+    // The wrong method names the right ones, and an unknown path is unknown.
+    check(post(String("/keys.json")) == Route.WrongMethod("GET, HEAD") and get("/api/v1/uploads") == Route.WrongMethod("POST"), "wrong methods")
+    check(post(String("/api/v1/ids/my-plugin/ci-repositories")) == Route.WrongMethod("PUT"), "PUT only")
+    check(head("/index.json") == Route.IndexDoc and head("/blobs/{d}.calcite") == Route.Blob(d.copy()), "HEAD for the documents and blobs")
+    check(head("/api/v1/sign-in") == Route.WrongMethod("GET") and head("/auth/callback") == Route.WrongMethod("GET"), "no HEAD that starts or ends a sign-in")
+    check(head("/api/v1/session") == Route.WrongMethod("GET") and head("/api/v1/listings") == Route.WrongMethod("GET"), "no HEAD for the API")
+    check(get("/api/v2/listings") == Route.Unknown and get("/") == Route.Unknown and get("/api/v1/admin/ids/my-plugin") == Route.Unknown, "unknown paths")
+
+    // Which routes need the form token, and which an admin.
+    check(Route.SignOut.writes() and Route.Upload.writes() and Route.Decide(d.copy()).writes() and Route.CiRepositories(String("x")).writes(), "writes")
+    check(not Route.Session.writes() and not Route.CiUpload.writes() and not Route.Pending.writes(), "reads, and CI's bearer token")
+    check(Route.Pending.admins_only() and Route.Revoke(d.copy()).admins_only() and Route.ForceHandover(String("x")).admins_only(), "admin routes")
+    check(not Route.Upload.admins_only() and not Route.Handover(String("x")).admins_only(), "an owner's routes")
+
+    check(path_of(String("https://plugins.example.org/auth/callback?x=1")) == "/auth/callback" and path_of(String("https://a.example")) == "/", "path_of")
+    check(origin_of(String("HTTPS://Plugins.Example.org:8443/x")) == "https://plugins.example.org:8443", "origin_of")
+    let site = String("https://plugins.example.org/")
+    check(same_site(some(String(PUBLIC)), some(String("same-origin")), site.copy()), "the directory's own page")
+    check(same_site(none, none, site.copy()), "no headers: the form token decides")
+    check(not same_site(some(String("https://elsewhere.example")), none, site.copy()), "another origin")
+    check(not same_site(none, some(String("cross-site")), site.copy()) and not same_site(none, some(String("same-site")), site.copy()), "another site")
+
+    check(locale_of(none) == Locale.En and locale_of(some(String("fr, de"))) == Locale.En, "English when none of the five is asked for")
+    check(locale_of(some(String("ja,en;q=0.5"))) == Locale.Ja, "the first")
+    check(locale_of(some(String("fr, es;q=0.8, en;q=0.7"))) == Locale.Es, "the first of the five")
+    check(locale_of(some(String("pt-BR;q=0.9, zh-CN;q=0.95"))) == Locale.Zh, "by weight")
+    check(locale_of(some(String("ja;q=0, pt"))) == Locale.Pt, "q=0 isn't wanted")
+    check(locale_of(some(String("ja;q=2, es;q=0.1"))) == Locale.Es, "a weight past 1 isn't one")
+
+    check(bearer(some(String("Bearer a.b.c"))) == some(String("a.b.c")) and bearer(some(String("bearer  a.b.c "))) == some(String("a.b.c")), "bearer")
+    check(bearer(some(String("Basic abc"))) == none and bearer(some(String("Bearer "))) == none and bearer(none) == none, "no bearer token")
+    // A character across byte 6 or 7 is refused, not sliced through.
+    for odd in ["Beareré.x.y", "Bearerééé", "Bearé a.b.c", "éééé a.b.c", "Bearer", "Bearerx a.b.c", " Bearer a.b.c"] {
+        check(bearer(some(String(odd))) == none, "no bearer token in `{odd}`")
+    }
+
+    let hourly = over_limit(Over.Hourly(10), Locale.En)
+    check(hourly.status == 429 and header(hourly.headers, "Retry-After") == some(String("3600")), "hourly")
+    let busy = over_limit(Over.Busy(2), Locale.En)
+    check(busy.status == 503 and header(busy.headers, "Retry-After") == some(String("10")), "busy")
+    let large = over_limit(Over.TooLarge(100), Locale.En)
+    check(large.status == 413 and header(large.headers, "Retry-After") == none, "waiting doesn't help a large upload")
+    check(over_limit(Over.Storage(100), Locale.En).status == 403 and over_limit(Over.AccountBusy(1), Locale.En).status == 429, "storage and the account's inspections")
+    println("ok routes")
+}
+
+fn header(headers: List<Header>, name: str) -> String? {
+    for hd in headers {
+        if hd.name.to_lower_root() == String(name).to_lower_root() {
+            return some(hd.value.copy())
+        }
+    }
+    return none
+}
+
+fn job_ref() -> String {
+    return "{WORKFLOW}@refs/tags/v1"
+}
+
+fn ci_keys() {
+    let k = RsaKey.generate(2048)
+    let keys = key_set(key_set_of([(String("kid-1"), k.copy())]))!
+    let now = unix_now()
+    let claims = tag_push(now, AUDIENCE, "jti-1", job_ref(), REVIEWED)
+
+    // The key read back from its JWK checks the token it signed.
+    let t = verify_ci_token(mint_with(claims.copy(), k, String("kid-1")), keys.copy(), String(AUDIENCE), now)!
+    check(trigger_ok(t) and t.token_id == "jti-1" and t.repository_owner_id == 8999999999990001, "a tag push")
+    let release = verify_ci_token(mint_with(with(claims.copy(), "event_name", "release"), k, String("kid-1")), keys.copy(), String(AUDIENCE), now)!
+    check(trigger_ok(release), "a release")
+
+    // Only a tag push or a release.
+    let branch = with(with(claims.copy(), "ref", "refs/heads/main"), "ref_type", "branch")
+    check(not trigger_ok(verify_ci_token(mint_with(branch.copy(), k, String("kid-1")), keys.copy(), String(AUDIENCE), now)!), "a push to a branch")
+    let pr = with(with(branch.copy(), "event_name", "pull_request"), "ref", "refs/pull/7/merge")
+    check(not trigger_ok(verify_ci_token(mint_with(pr, k, String("kid-1")), keys.copy(), String(AUDIENCE), now)!), "a pull request")
+    let target = with(claims.copy(), "event_name", "pull_request_target")
+    check(not trigger_ok(verify_ci_token(mint_with(target, k, String("kid-1")), keys.copy(), String(AUDIENCE), now)!), "a pull request's target run on a tag")
+    let dispatch = with(claims.copy(), "event_name", "workflow_dispatch")
+    check(not trigger_ok(verify_ci_token(mint_with(dispatch, k, String("kid-1")), keys.copy(), String(AUDIENCE), now)!), "a manual run on a tag")
+    let tag_type = with(claims.copy(), "ref", "refs/heads/v1.0.0")
+    check(not trigger_ok(verify_ci_token(mint_with(tag_type, k, String("kid-1")), keys.copy(), String(AUDIENCE), now)!), "a tag type with a branch ref")
+    let branch_type = with(claims.copy(), "ref_type", "branch")
+    check(not trigger_ok(verify_ci_token(mint_with(branch_type, k, String("kid-1")), keys.copy(), String(AUDIENCE), now)!), "a branch type with a tag ref")
+
+    // Keys that aren't RS256 signing keys are passed over; a key with another exponent fails the set.
+    let ec = #"{"kty":"EC","kid":"ec-1","crv":"P-256","x":"AA","y":"AA"}"#
+    let mixed = key_set_of([(String("kid-1"), k.copy())]).replace(#"{"keys":["#, "\{\"keys\":[{ec},")
+    _ = key_set(mixed)!
+    check(bad_set(String(#"{"keys":[{"kty":"EC","kid":"ec-1"}]}"#)), "a set with no RSA key")
+    check(bad_set(key_set_of([(String("kid-1"), k.copy())]).replace("AQAB", "AAEAAQ")), "another exponent")
+    check(bad_set(key_set_of([(String("kid-1"), k.copy())]).replace("\"n\":\"", "\"n\":\"*")), "a modulus that isn't base64url")
+    // A key's modulus is at bytes 33 to 288 of a 2048-bit key's DER, and 29 to 156 of a 1024-bit one's.
+    let modulus = k.public_der()[33..289].copy()
+    check(not bad_set(jwk_set(modulus.copy())), "a modulus as GitHub gives one")
+    var padded: List<u8> = [0u8].to_list()
+    padded.extend(modulus)
+    check(bad_set(jwk_set(padded)), "a modulus with a leading zero byte")
+    check(bad_set(jwk_set(RsaKey.generate(1024).public_der()[29..157].copy())), "a 1024-bit key")
+    check(bad_set(String(#"{"keys":[{"kty":"RSA","kid":"k","e":"AQAB","n":"AQAB"}]}"#)), "a 24-bit key")
+    check(bad_set(String("<html>")) and bad_set(String("[]")), "not a key set")
+    println("ok ci_keys")
+}
+
+// A key set of one RSA key with `modulus` and 65537 as its exponent.
+fn jwk_set(modulus: List<u8>) -> String {
+    return "\{\"keys\":[\{\"kty\":\"RSA\",\"kid\":\"k\",\"e\":\"AQAB\",\"n\":\"{base64_url(modulus)}\"\}]\}"
+}
+
+fn bad_set(text: String) -> bool {
+    return match key_set(text) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}
+
+fn step_of(s: KeyStep) -> String {
+    return match s {
+        KeyStep.Use(_) => String("use"),
+        KeyStep.Fetch => String("fetch"),
+        KeyStep.Pending => String("pending"),
+        KeyStep.Wait(n) => "wait {n}",
+    }
+}
+
+fn key_ring() {
+    let keys = key_set(key_set_of([(String("kid-1"), RsaKey.generate(2048))]))!
+    var ring = KeyRing.new()
+    check(step_of(ring.step(NOW)) == "fetch", "no set yet")
+    ring.fetch_started(NOW)
+    check(step_of(ring.step(NOW + 1)) == "pending" and step_of(ring.unknown_key(NOW + 1)) == "pending", "one fetch at a time")
+    ring.fetched(keys.copy(), NOW)
+    check(step_of(ring.step(NOW + KEYS_TRUSTED_FOR - 1)) == "use", "trusted for six hours")
+    check(step_of(ring.step(NOW + KEYS_TRUSTED_FOR)) == "fetch", "then fetched again")
+    check(step_of(ring.step(NOW - 1)) == "fetch", "a clock gone back doesn't stretch the trust")
+
+    // An unknown key fetches the set at most once every few minutes.
+    check(step_of(ring.unknown_key(NOW + 10)) == "wait {FETCH_GAP - 10}", "an unknown key soon after a fetch")
+    check(step_of(ring.unknown_key(NOW + FETCH_GAP)) == "fetch", "an unknown key after the gap")
+
+    // A failed fetch drops the set: no token is checked against an older one.
+    ring.fetch_started(NOW + 1000)
+    ring.fetch_failed()
+    check(step_of(ring.step(NOW + 1001)) == "wait {FETCH_GAP - 1}", "no keys while a fetch fails")
+    check(step_of(ring.step(NOW + 1000 + FETCH_GAP)) == "fetch", "tried again after the gap")
+    println("ok key_ring")
+}
+
+// The service's files in `dir`, with its sign-in and key set at `gh`, and CI uploads taken when
+// `ci`.
+fn service_settings(dir: String, gh: FakeGitHub, ci: bool) -> Settings {
+    make_dir_all("{dir}/store")!
+    make_dir_all("{dir}/secrets")!
+    write_text("{dir}/keys.json", String(#"{"keys":"as the key tool wrote them"}"#))!
+    for (name, text) in [("client-id", "test-client\n"), ("client-secret", "test-secret\n")] {
+        write_text("{dir}/secrets/{name}", String(text))!
+        set_mode("{dir}/secrets/{name}", 0o600)!
+    }
+    var text = "directory = \"test\"\nlisten = \"127.0.0.1:8640\"\npublic_url = \"{PUBLIC}/\"\nstore = \"store\"\nadmins = [\"github:4242\"]\n"
+    text = "{text}[keys]\nkeys_json = \"keys.json\"\nonline_key = \"secrets/online.pem\"\nonline_key_id = \"online-1\"\nindex_lifetime = 3600\n"
+    text = "{text}[blobs]\nbackend = \"disk\"\nroot = \"blobs\"\n"
+    text = "{text}[sign_in]\nclient_id_file = \"secrets/client-id\"\nclient_secret_file = \"secrets/client-secret\"\nredirect_url = \"{PUBLIC}/auth/callback\"\n{gh.sign_in_endpoints()}"
+    text = "{text}[limits]\nupload_bytes = 4096\nuploads_per_hour = 3\n"
+    if ci {
+        text = "{text}[ci]\naudience = \"{AUDIENCE}\"\nkeys_url = \"{gh.keys_url()}\"\nworkflow = \"{WORKFLOW}\"\nworkflow_refs = [\"refs/tags/v1\"]\nworkflow_shas = [\"{REVIEWED}\"]\n"
+    }
+    var s = parse_settings(text, dir)!
+    // The settings file can't ask for any port, but a test can.
+    s.listen_port = 0
+    return s
+}
+
+// The service started with `settings`, or a panic that says why it couldn't be.
+fn started(settings: own Settings) -> Service {
+    return match Service.start(settings) {
+        ok(s) => s,
+        err(e) => panic("the service didn't start: {e}"),
+    }
+}
+
+fn send(method: str, port: u16, path: String, headers: List<Header>, body: List<u8>) -> http.Response {
+    var r = http.request(String(method), "http://127.0.0.1:{port}{path}", headers, body, 10000, 1 << 20, http.Version.Http1, 0)
+    return r.wait()!
+}
+
+fn json_of(resp: http.Response) -> Json {
+    return json.parse(String.from_utf8(resp.body.copy()) ?? panic("not UTF-8"))!
+}
+
+// The `error` an API refusal gives, after checking it's JSON with a message.
+fn error_of(resp: http.Response) -> String {
+    let doc = json_of(resp)
+    check((doc.get(String("message"))?.as_str() ?? String()) != "", "a refusal says why")
+    check(header(resp.headers.copy(), "Cache-Control") == some(String("no-store")), "API answers aren't cached")
+    return doc.get(String("error"))?.as_str() ?? String()
+}
+
+fn refused(resp: http.Response, status: u32, code: str, what: str) {
+    check(resp.status == status, "{what}: HTTP {resp.status}, {String.from_utf8(resp.body.copy()) ?? String()}")
+    check(error_of(resp) == code, "{what}: {code}")
+}
+
+// The value of the cookie `name` an answer sets.
+fn set_cookie_of(resp: http.Response, name: str) -> String? {
+    for hd in resp.headers {
+        if hd.name.to_lower_root() == "set-cookie" and hd.value.starts_with("{name}=") {
+            let end = hd.value.find(";") ?? hd.value.len()
+            return some(hd.value[name.len() + 1..end].copy())
+        }
+    }
+    return none
+}
+
+fn h(name: str, value: own String) -> Header {
+    return Header { name: String(name), value: value }
+}
+
+// Signs in as `who` through the fake provider, as a browser would, and gives the session cookie.
+fn sign_in_as(port: u16, who: str) -> String {
+    let start = send("GET", port, String("/api/v1/sign-in"), [], [])
+    check(start.status == 302, "sign-in: {start.status}")
+    let state = set_cookie_of(start, SIGN_IN_COOKIE) ?? panic("no sign-in cookie")
+    let location = start.header(String("Location")) ?? panic("no Location")
+    var at_provider = http.get("{location}&as={who}", List<Header>(), 10000, 65536, http.Version.Http1, 0)
+    let back = at_provider.wait()!.header(String("Location")) ?? panic("the provider didn't send the browser back")
+    check(back.starts_with("{PUBLIC}/auth/callback?"), "back to the callback: {back}")
+    let done = send("GET", port, back[PUBLIC.len()..].copy(), [h("Cookie", "{SIGN_IN_COOKIE}={state}")], [])
+    check(done.status == 302 and done.header(String("Location")) == some("{PUBLIC}/"), "signed in: {done.status}")
+    check(set_cookie_of(done, SIGN_IN_COOKIE) == some(String()), "the sign-in cookie is dropped")
+    return set_cookie_of(done, SESSION_COOKIE) ?? panic("no session cookie")
+}
+
+// A write from the directory's own page, with the session's form token.
+fn write_headers(session: String, form: String) -> List<Header> {
+    return [h("Cookie", "{SESSION_COOKIE}={session}"), h("Origin", String(PUBLIC)), h("Sec-Fetch-Site", String("same-origin")), h(FORM_TOKEN_HEADER, form.copy())]
+}
+
+fn session_of(port: u16, session: String) -> Json {
+    let resp = send("GET", port, String("/api/v1/session"), [h("Cookie", "{SESSION_COOKIE}={session}")], [])
+    check(resp.status == 200, "session: {resp.status}")
+    return json_of(resp)
+}
+
+fn service() {
+    var gh = FakeGitHub.start("kid-1")
+    let dir = temp_dir()!
+    let svc = started(service_settings(dir.copy(), gh, true))
+    let port = svc.port
+
+    // keys.json as the key tool wrote it, for caches to keep a minute.
+    let keys = send("GET", port, String("/keys.json"), [], [])
+    check(keys.status == 200 and String.from_utf8(keys.body.copy()) == some(String(#"{"keys":"as the key tool wrote them"}"#)), "keys.json")
+    check(header(keys.headers.copy(), "Cache-Control") == some(String("public, max-age=60")), "keys.json is cached a minute")
+    refused(send("GET", port, "/blobs/{"ab".repeat(32)}.calcite", [], []), 404, "not_found", "a blob nothing is published under")
+    refused(send("GET", port, String("/nowhere"), [], []), 404, "not_found", "an unknown path")
+    let wrong = send("POST", port, String("/keys.json"), [], [])
+    refused(wrong, 405, "wrong_method", "POST to keys.json")
+    check(header(wrong.headers.copy(), "Allow") == some(String("GET, HEAD")), "Allow")
+    refused(send("GET", port, String("/index.json"), [], []), 503, "not_open", "the index, before the store signs one")
+
+    // Signed out, in the language the browser asks for.
+    let out = send("GET", port, String("/api/v1/session"), [h("Accept-Language", String("ja"))], [])
+    refused(out, 401, "signed_out", "no session")
+    check(json_of(out).get(String("message"))?.as_str() == some(directory_signed_out(Locale.Ja)), "in Japanese")
+    refused(send("GET", port, String("/api/v1/session"), [h("Cookie", "{SESSION_COOKIE}=forged")], []), 401, "signed_out", "a forged session")
+
+    // Signing in.
+    let admin = sign_in_as(port, "4242")
+    let me = session_of(port, admin.copy())
+    check(me.get(String("account"))?.get(String("provider"))?.as_str() == some(String("github")), "provider")
+    check(me.get(String("account"))?.get(String("account_id"))?.as_str() == some(String("4242")), "account ID")
+    check(me.get(String("admin")) == some(Json.Bool(true)), "4242 is an admin")
+    let form = me.get(String("form_token"))?.as_str() ?? panic("no form token")
+    let user = sign_in_as(port, "77")
+    let them = session_of(port, user.copy())
+    check(them.get(String("admin")) == some(Json.Bool(false)), "77 isn't")
+    let user_form = them.get(String("form_token"))?.as_str() ?? panic("no form token")
+
+    // A callback this browser didn't start, or one used twice, signs no one in.
+    let start = send("GET", port, String("/api/v1/sign-in"), [], [])
+    let state = set_cookie_of(start, SIGN_IN_COOKIE) ?? panic("no sign-in cookie")
+    var at_provider = http.get(start.header(String("Location")) ?? panic("no Location"), List<Header>(), 10000, 65536, http.Version.Http1, 0)
+    let back = (at_provider.wait()!.header(String("Location")) ?? panic("no Location"))[PUBLIC.len()..].copy()
+    refused(send("GET", port, back.copy(), [], []), 400, "sign_in_failed", "no sign-in cookie")
+    refused(send("GET", port, back.copy(), [h("Cookie", "{SIGN_IN_COOKIE}=other")], []), 400, "sign_in_failed", "another browser's sign-in")
+    refused(send("GET", port, String("/auth/callback?error=access_denied&state=x"), [h("Cookie", "{SIGN_IN_COOKIE}=x")], []), 400, "sign_in_failed", "the account said no")
+    let first = send("GET", port, back.copy(), [h("Cookie", "{SIGN_IN_COOKIE}={state}")], [])
+    check(first.status == 302 and set_cookie_of(first, SESSION_COOKIE) != none, "the callback, once")
+    refused(send("GET", port, back.copy(), [h("Cookie", "{SIGN_IN_COOKIE}={state}")], []), 400, "sign_in_expired", "the callback again")
+
+    // Writes need the form token, from the directory's own pages.
+    let pending = "/api/v1/admin/pending"
+    refused(send("POST", port, String("/api/v1/sign-out"), [h("Cookie", "{SESSION_COOKIE}={user}")], []), 403, "cross_site", "no form token")
+    var elsewhere = write_headers(user.copy(), user_form.copy())
+    elsewhere[1] = h("Origin", String("https://elsewhere.example"))
+    refused(send("POST", port, String("/api/v1/sign-out"), elsewhere, []), 403, "cross_site", "another origin")
+    refused(send("POST", port, String("/api/v1/sign-out"), write_headers(user.copy(), form.copy()), []), 403, "cross_site", "another session's form token")
+    refused(send("GET", port, String(pending), [h("Cookie", "{SESSION_COOKIE}={user}")], []), 403, "admins_only", "a review list for someone who isn't an admin")
+    refused(send("GET", port, String(pending), [h("Cookie", "{SESSION_COOKIE}={admin}")], []), 503, "not_open", "the review list, before the store has one")
+    refused(send("POST", port, "/api/v1/admin/publish/{"ab".repeat(32)}", write_headers(admin.copy(), form.copy()), []), 503, "not_open", "publishing")
+
+    // Uploads are refused over the limits, and inspected before the store sees them.
+    let uploads = String("/api/v1/uploads")
+    refused(send("POST", port, uploads.copy(), write_headers(user.copy(), user_form.copy()), String("not a bundle").to_bytes()), 400, "bad_upload", "an upload that isn't a bundle")
+    check(send("POST", port, uploads.copy(), write_headers(user.copy(), user_form.copy()), " ".repeat(5000).to_bytes()).status == 413, "an upload past upload_bytes")
+    // One that failed inspection counts against uploads_per_hour (3) all the same.
+    for _ in 0..2 {
+        refused(send("POST", port, uploads.copy(), write_headers(user.copy(), user_form.copy()), String("not a bundle").to_bytes()), 400, "bad_upload", "a failed upload")
+    }
+    refused(send("POST", port, uploads.copy(), write_headers(user.copy(), user_form.copy()), String("not a bundle").to_bytes()), 429, "hourly", "a fourth upload in the hour")
+
+    let out_again = send("POST", port, String("/api/v1/sign-out"), write_headers(user.copy(), user_form.copy()), [])
+    check(out_again.status == 200 and set_cookie_of(out_again, SESSION_COOKIE) == some(String()), "signed out")
+    refused(send("GET", port, String("/api/v1/session"), [h("Cookie", "{SESSION_COOKIE}={user}")], []), 401, "signed_out", "a session that ended")
+
+    // CI uploads: a tag push's token, checked against the key set fetched once.
+    let ci = String("/api/v1/ci/uploads")
+    let now = unix_now()
+    let token = gh.mint(tag_push(now, AUDIENCE, "jti-1", job_ref(), REVIEWED))
+    _ = gh.served()
+    refused(send("POST", port, ci.copy(), [], []), 401, "ci_token", "no token")
+    refused(send("POST", port, ci.copy(), [h("Authorization", String("Bearer x.y.z"))], []), 401, "ci_token", "not a token")
+    refused(send("POST", port, ci.copy(), [h("Authorization", "Bearer {token}")], String("not a bundle").to_bytes()), 400, "bad_upload", "a CI upload that isn't a bundle")
+    refused(send("POST", port, ci.copy(), [h("Authorization", "Bearer {token}")], String("not a bundle").to_bytes()), 409, "ci_replay", "a token used twice")
+    // Its ID is held until the token can't be used anyway: the earlier of exp (iat + 300) and
+    // iat + 600, plus 60 s, so no sweep before then lets it in again.
+    let held = Database.open_read("{dir}/store/service.sqlite")!
+    let row = held.query_one(String("SELECT until FROM ci_tokens WHERE token_id = 'jti-1'"))! else panic("jti-1 isn't held")
+    let until = match row[0] {
+        Value.Int(n) => n,
+        _ => 0,
+    }
+    check(until == now + 355, "jti-1 held until {until}, not {now + 355}")
+    held.close()!
+    let branch = with(with(tag_push(now, AUDIENCE, "jti-2", job_ref(), REVIEWED), "ref", "refs/heads/main"), "ref_type", "branch")
+    refused(send("POST", port, ci.copy(), [h("Authorization", "Bearer {gh.mint(branch)}")], []), 403, "ci_trigger", "a push to a branch")
+    let pr = with(with(tag_push(now, AUDIENCE, "jti-3", job_ref(), REVIEWED), "event_name", "pull_request"), "ref", "refs/pull/7/merge")
+    refused(send("POST", port, ci.copy(), [h("Authorization", "Bearer {gh.mint(with(pr, "ref_type", "branch"))}")], []), 403, "ci_trigger", "a pull request")
+    refused(send("POST", port, ci.copy(), [h("Authorization", "Bearer {gh.mint(tag_push(now, "another-audience", "jti-4", job_ref(), REVIEWED))}")], []), 401, "ci_token", "another audience")
+    // A key the set doesn't hold, so soon after the fetch, is refused without fetching again.
+    let other = mint_with(tag_push(now, AUDIENCE, "jti-5", job_ref(), REVIEWED), RsaKey.generate(2048), String("kid-2"))
+    refused(send("POST", port, ci.copy(), [h("Authorization", "Bearer {other}")], []), 401, "ci_token", "an unknown key")
+    var fetches = 0
+    for p in gh.served() {
+        if p == "/.well-known/jwks" {
+            fetches += 1
+        }
+    }
+    check(fetches == 1, "the key set fetched once: {fetches}")
+
+    svc.stop()
+
+    // Without [ci], CI uploads aren't taken.
+    let off_dir = temp_dir()!
+    let off = started(service_settings(off_dir.copy(), gh, false))
+    refused(send("POST", off.port, ci.copy(), [h("Authorization", "Bearer {token}")], []), 403, "ci_off", "no [ci]")
+    off.stop()
+
+    // While the key set can't be fetched, every CI upload is refused, and the fetch isn't tried
+    // again for a few minutes.
+    gh.serve_keys(String("<html>"))
+    let down_dir = temp_dir()!
+    let down = started(service_settings(down_dir.copy(), gh, true))
+    _ = gh.served()
+    let fresh = gh.mint(tag_push(unix_now(), AUDIENCE, "jti-6", job_ref(), REVIEWED))
+    let failed = send("POST", down.port, ci.copy(), [h("Authorization", "Bearer {fresh}")], [])
+    refused(failed, 503, "ci_keys", "a key set that isn't one")
+    gh.serve_keys(key_set_of([(String("kid-1"), RsaKey.generate(2048))]))
+    let waiting = send("POST", down.port, ci.copy(), [h("Authorization", "Bearer {fresh}")], [])
+    refused(waiting, 503, "ci_keys", "soon after a failed fetch")
+    check((i64.parse(header(waiting.headers.copy(), "Retry-After") ?? String()) ?? 0) > 0, "with when to try again")
+    var tries = 0
+    for p in gh.served() {
+        if p == "/.well-known/jwks" {
+            tries += 1
+        }
+    }
+    check(tries == 1, "one fetch: {tries}")
+    down.stop()
+
+    gh.stop()
+    remove_dir_all(dir)!
+    remove_dir_all(off_dir)!
+    remove_dir_all(down_dir)!
+    println("ok service")
+}
+
+pub fn main() {
+    routes()
+    ci_keys()
+    key_ring()
+    service()
+    println("ok")
+}
