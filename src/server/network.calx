@@ -683,9 +683,12 @@ struct Connection {
     profile: GameProfile?
     // The profile a Velocity proxy forwarded, while the login waits for its turn at `pre_auth`.
     forwarded: GameProfile? = none
-    // The address a login asked at `pre_auth` comes from, `origin_key`'s: behind Velocity, the
-    // one the proxy forwards.
+    // The address a login comes from, `origin_key`'s, which its waits at `pre_auth` and
+    // `player_login` count against: behind Velocity, the one the proxy forwards.
     origin: i64 = 0
+    // The check of `Access.refusal_of`, a `CHECK_` bit, that refused the login and that the
+    // plugins' `player_login` let the player past, not asked again as they join (D2336).
+    waived: u8 = 0
     // Why the server ended it, which is logged once it's gone.
     reason: Box<Component>?
     // In configuration: the tasks to come and the one going, and what the client said of itself.
@@ -20032,8 +20035,8 @@ impl Network {
         }
         // Plugins may refuse the login before it's authenticated; behind Velocity, once the
         // proxy has said where the player connects from (D2315).
+        con.origin = if let peer = con.peer { origin_key(peer.ip) } else { 0 }
         if self.plugins_listen(EVENT_PRE_AUTH) {
-            con.origin = if let peer = con.peer { origin_key(peer.ip) } else { 0 }
             match self.pre_auth(mut con) {
                 PreAuthTurn.Go => {},
                 PreAuthTurn.Refused => return false,
@@ -20119,8 +20122,8 @@ impl Network {
                 }
                 // The player is the one the proxy forwards, to plugins too.
                 con.name = some(f.profile.name.copy())
+                con.origin = origin_key(f.address)
                 if self.plugins_listen(EVENT_PRE_AUTH) {
-                    con.origin = origin_key(f.address)
                     match self.pre_auth(mut con) {
                         PreAuthTurn.Go => {},
                         PreAuthTurn.Refused => return false,
@@ -20274,11 +20277,17 @@ impl Network {
     fn verify(mut self, con: mut Connection) {
         let online = self.players_online()
         var refused: Refusal? = none
+        var check: u8 = 0
         if let profile = con.profile {
-            refused = self.access.refusal(profile.id, con.ban_ip, online, self.world.settings.max_players, self.clock)
+            if let (r, by) = self.access.refusal_of(profile.id, con.ban_ip, online, self.world.settings.max_players, self.clock, 0) {
+                refused = some(r)
+                check = by
+            }
         }
         // The plugins' `player_login` sees the server's verdict, and may turn it (D2336). A check
-        // that threw stays the server's.
+        // that threw stays the server's. Where they let the player past the check that refused
+        // them, the server's other checks are asked now, and that one isn't asked again as they
+        // join.
         if con.profile != none and self.plugins_listen(EVENT_PLAYER_LOGIN) {
             let thrown = match refused {
                 some(Refusal.Thrown(_)) => true,
@@ -20290,7 +20299,17 @@ impl Network {
                     _ => none,
                 }
                 match self.player_login(mut con, told) {
-                    LoginTurn.Go => refused = none,
+                    LoginTurn.Go => {
+                        refused = none
+                        if check != 0 {
+                            con.waived = check
+                            if let profile = con.profile {
+                                if let (r, _) = self.access.refusal_of(profile.id, con.ban_ip, online, self.world.settings.max_players, self.clock, check) {
+                                    refused = some(r)
+                                }
+                            }
+                        }
+                    },
                     LoginTurn.Refused(reason) => refused = some(Refusal.Told(reason)),
                     LoginTurn.Waits => return,
                     LoginTurn.Throttled => {
@@ -21706,7 +21725,18 @@ impl Network {
     }
 
     fn apply_player_changes(mut self, pending: List<(usize, PlayerChange)>, slots: List<usize>, leaving: u64? = none) {
+        // A queued send fires `player_transfer`, whose handlers' changes are applied in turn, so
+        // it goes once the rest of what queued it is applied, inventories too (D2336).
+        var sends = List<(usize, PlayerChange)>()
         for (owner, change) in pending {
+            let send = match change {
+                PlayerChange.Transfer(_, _, _) => true,
+                _ => false,
+            }
+            if send {
+                sends.push((owner, change.copy()))
+                continue
+            }
             // Later callbacks already saw these accepted changes before any disabling fault.
             let projected = match change {
                 PlayerChange.Teleport(_, _) => true,
@@ -21717,6 +21747,9 @@ impl Network {
             if projected or self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
         }
         self.apply_inventory_changes(leaving)
+        for (owner, change) in sends {
+            if self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
+        }
         self.expire_player_changes(slots)
     }
 
@@ -22598,10 +22631,11 @@ impl Network {
         }
         // `canPlayerLogin` throws for a ban that's expired (CAL-709), but any ban they had kept
         // them out as they logged in, and one made since, `/ban`'s, doesn't expire, so here it
-        // only ever tells them why.
-        return match self.access.refusal(profile.id, con.ban_ip, self.players_online(), self.world.settings.max_players, self.clock) {
-            some(Refusal.Told(reason)) => some(reason),
-            some(Refusal.Thrown(_)) => none,
+        // only ever tells them why. The check the plugins let them past at login isn't asked
+        // (D2336).
+        return match self.access.refusal_of(profile.id, con.ban_ip, self.players_online(), self.world.settings.max_players, self.clock, con.waived) {
+            some((Refusal.Told(reason), _)) => some(reason),
+            some((Refusal.Thrown(_), _)) => none,
             none => none,
         }
     }

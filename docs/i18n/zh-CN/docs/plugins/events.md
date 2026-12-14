@@ -104,7 +104,7 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 | `"configuration_start"` | 否 | `connection`、`player` |
 | `"player_login"` | 是 | `connection`、`player`、`address`、`transferred`、`reason`* |
 
-`"player_login"` 在服务器检查完玩家的封禁、白名单以及是否还有空位之后触发。服务器拒绝登录时，事件一开始就是已取消状态，并带有服务器给出的原因；撤销取消会让玩家进入。取消一个服务器已允许的登录，会以 `reason` 拒绝它。
+`"player_login"` 在服务器检查完玩家的封禁、白名单以及是否还有空位之后触发。服务器拒绝登录时，事件一开始就是已取消状态，并带有服务器给出的原因；撤销取消会让玩家通过拒绝他们的那一项检查，但服务器的其他检查仍然有效。取消一个服务器已允许的登录，会以 `reason` 拒绝它。
 
 每个 tick 最多触发 16 个 `"player_login"` 事件。超出的登录，或处理函数没有运行的登录，会像下文 `"pre_auth"` 那样等到之后的 tick，同一地址一次只等一个登录。
 

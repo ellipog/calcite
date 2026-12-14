@@ -104,7 +104,7 @@ These run in the net scope, with a `NetCtx`.
 | `"configuration_start"` | no | `connection`, `player` |
 | `"player_login"` | yes | `connection`, `player`, `address`, `transferred`, `reason`* |
 
-`"player_login"` fires once the server has checked the player's ban, the whitelist and whether there's room. Where the server refuses the login, the event starts cancelled with the server's reason, and uncancelling it lets the player in. Cancelling a login the server let in refuses it with `reason`.
+`"player_login"` fires once the server has checked the player's ban, the whitelist and whether there's room. Where the server refuses the login, the event starts cancelled with the server's reason, and uncancelling it lets the player past the check that refused them, though the server's other checks still apply. Cancelling a login the server let in refuses it with `reason`.
 
 A tick fires at most 16 `"player_login"` events, and a login past that, or one whose handler didn't run, waits for a later tick as at `"pre_auth"` below, one login from an address at a time.
 

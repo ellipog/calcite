@@ -104,7 +104,7 @@ Se ejecutan en el ámbito net, con un `NetCtx`.
 | `"configuration_start"` | no | `connection`, `player` |
 | `"player_login"` | sí | `connection`, `player`, `address`, `transferred`, `reason`* |
 
-`"player_login"` se dispara cuando el servidor ya comprobó el baneo del jugador, la lista blanca y si queda sitio. Si el servidor rechaza el inicio de sesión, el evento empieza cancelado con el motivo del servidor, y quitar la cancelación deja entrar al jugador. Cancelar un inicio de sesión que el servidor aceptó lo rechaza con `reason`.
+`"player_login"` se dispara cuando el servidor ya comprobó el baneo del jugador, la lista blanca y si queda sitio. Si el servidor rechaza el inicio de sesión, el evento empieza cancelado con el motivo del servidor, y quitar la cancelación deja pasar al jugador la comprobación que lo rechazó, aunque las demás comprobaciones del servidor siguen valiendo. Cancelar un inicio de sesión que el servidor aceptó lo rechaza con `reason`.
 
 Un tick dispara como mucho 16 eventos `"player_login"`. Un inicio de sesión que pasa de ahí, o uno cuyo manejador no se ejecutó, espera a un tick posterior como en `"pre_auth"` más abajo, con un solo inicio de sesión esperando por dirección a la vez.
 

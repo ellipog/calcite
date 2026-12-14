@@ -780,7 +780,7 @@ fn forwarding(secret: String, name: String, address: String) -> List<u8> {
 // forwards `name` from `address`. Polls till the server closes the connection, or has read the
 // forwarded data and sends nothing more: the packet IDs the proxy got, and why the server closed
 // it, if it did. What earlier logins' connections still get is dropped.
-fn login_behind(net: Net, server: mut Network, port: u16, secret: String, name: str, address: str) -> (List<i32>, String?) {
+fn login_behind(net: Net, server: mut Network, port: u16, secret: String, name: String, address: String) -> (List<i32>, String?) {
     var send = List<u8>()
     framed(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake, mut send)
     framed(ServerboundHello { name: "Steve", profile_id: Uuid.new(0, 0) }, State.Login, mut send)
@@ -820,7 +820,7 @@ fn login_behind(net: Net, server: mut Network, port: u16, secret: String, name: 
                         // The proxy's query, which it answers with the player it forwards.
                         if id == 4 {
                             var answer = List<u8>()
-                            framed(ServerboundCustomQueryAnswer { transaction_id: r.varint()!, payload: forwarding(secret.copy(), String(name), String(address)) }, State.Login, mut answer)
+                            framed(ServerboundCustomQueryAnswer { transaction_id: r.varint()!, payload: forwarding(secret.copy(), name.copy(), address.copy()) }, State.Login, mut answer)
                             net.write(c, answer)
                             answered = true
                         }
@@ -1162,6 +1162,56 @@ fn usher_replayed(dir: String) {
     set_workers(prior)
 }
 
+// Behind Velocity, with no `pre_auth` handler, a login that waits for its turn at `player_login`
+// counts against the address the proxy forwards: past a tick's `NET_EVENTS_PER_TICK` logins,
+// Ann's wait keeps Bob, from her address, out, but not Cy, from another, who is asked with Ann
+// the tick after. Where a handler lets a player past one check, the server's others are still
+// asked (D2336).
+fn usher_behind(dir: String) {
+    let net = Net.new()!
+    let secret = String("hunter2")
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir.copy(), "behind"), true, true, some(secret.copy()))
+    server.install_plugins(usher_host(dir.copy(), false))
+    let port = server.listen("127.0.0.1", 0)!
+    let cap = usize(NET_EVENTS_PER_TICK)
+    var asked = List<String>()
+    for i in 0..cap {
+        let name = "Early{i}"
+        let address = "203.0.113.{20 + i}"
+        let (ids, closed) = login_behind(net, mut server, port, secret.copy(), name, address)
+        assert(ids == [4] and closed == none, "{name}: {ids} {closed ?? String()}")
+        asked.push("login {name} {address} false false")
+    }
+    for (name, address) in [("Ann", "203.0.113.7"), ("Bob", "203.0.113.7"), ("Cy", "203.0.113.8")] {
+        let (ids, closed) = login_behind(net, mut server, port, secret.copy(), name, address)
+        assert(ids == [4] and closed == none, "{name}: {ids} {closed ?? String()}")
+    }
+    server.tick(50000000)
+    let first = plugin_lines(mut server)
+    assert(first == asked.join(", "), "the first tick's logins: {first}")
+    server.tick(100000000)
+    let later = plugin_lines(mut server)
+    assert(later == "login Ann 203.0.113.7 false false, login Cy 203.0.113.8 false false", "the logins that waited: {later}")
+    // The usher lets Wanda past the whitelist, the check she was refused by; her address's ban,
+    // asked after, still turns her away at login.
+    server.command(String("whitelist on"))
+    server.command(String("ban-ip 203.0.113.40"))
+    server.tick(150000000)
+    _ = server.take_logs()
+    let (wanda, closed) = login_behind(net, mut server, port, secret.copy(), "Wanda", "203.0.113.40")
+    assert(wanda == [4] and closed == none, "Wanda: {wanda} {closed ?? String()}")
+    server.tick(200000000)
+    let wandas = plugin_lines(mut server)
+    assert(wandas == "login Wanda 203.0.113.40 false true", "Wanda, whitelisted out: {wandas}")
+    var told = String()
+    for e in server.take_logs() {
+        if e.message.starts_with("Disconnecting Wanda") { told = e.message.copy() }
+        if e.message.starts_with("UUID of player Wanda is") { panic("Wanda went on past her address's ban") }
+    }
+    assert(told.contains("IP address is banned"), "Wanda: {told}")
+    if let d = mut server.driver { d.host.shutdown() }
+}
+
 // The usher in a folder of its own, native. Recorded once, then replayed on one worker and on
 // four.
 fn ushers(prebuilt: String?, publish: String?) {
@@ -1238,7 +1288,8 @@ pub fn main() {
         return
     }
     if let dir = variable("CALCITE_EVENT_USHER_DIR") {
-        ushered(dir)
+        ushered(dir.copy())
+        usher_behind(dir)
         return
     }
     if let dir = variable("CALCITE_EVENT_USHER_REPLAY_DIR") {

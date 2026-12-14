@@ -104,7 +104,7 @@ Estes rodam no escopo net, com um `NetCtx`.
 | `"configuration_start"` | não | `connection`, `player` |
 | `"player_login"` | sim | `connection`, `player`, `address`, `transferred`, `reason`* |
 
-`"player_login"` dispara depois que o servidor verificou o banimento do jogador, a whitelist e se ainda há vaga. Quando o servidor recusa o login, o evento já começa cancelado com o motivo do servidor, e desfazer o cancelamento deixa o jogador entrar. Cancelar um login que o servidor aceitou o recusa com `reason`.
+`"player_login"` dispara depois que o servidor verificou o banimento do jogador, a whitelist e se ainda há vaga. Quando o servidor recusa o login, o evento já começa cancelado com o motivo do servidor, e desfazer o cancelamento deixa o jogador passar pela verificação que o recusou, mas as outras verificações do servidor continuam valendo. Cancelar um login que o servidor aceitou o recusa com `reason`.
 
 Um tick dispara no máximo 16 eventos `"player_login"`. Um login além disso, ou um cujo handler não rodou, espera um tick seguinte como em `"pre_auth"` abaixo, com um só login esperando por endereço de cada vez.
 
