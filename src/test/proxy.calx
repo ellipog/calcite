@@ -612,8 +612,8 @@ impl Run {
         while (self.gate_client_reads <= after or self.other.queued(self.client) > 0) and unsafe { Instant.now() }.nanos_since(began) / 1000000 < 5000 {
             self.step(1)
         }
-        if self.gate_client_reads <= after {
-            panic("{what}: gate did not read client bytes")
+        if self.gate_client_reads <= after or self.other.queued(self.client) > 0 {
+            panic("{what}: gate did not finish reading client bytes (reads={self.gate_client_reads}, after={after}, queued={self.other.queued(self.client)})")
         }
     }
 
@@ -622,8 +622,24 @@ impl Run {
         while (self.gate_local_reads <= after or self.other.queued(conn) > 0) and unsafe { Instant.now() }.nanos_since(began) / 1000000 < 5000 {
             self.step(1)
         }
-        if self.gate_local_reads <= after {
-            panic("{what}: gate did not read local server bytes")
+        if self.gate_local_reads <= after or self.other.queued(conn) > 0 {
+            panic("{what}: gate did not finish reading local server bytes (reads={self.gate_local_reads}, after={after}, queued={self.other.queued(conn)})")
+        }
+    }
+
+    fn send_client_bytes_exact(mut self, bytes: List<u8>, what: String) {
+        for i in 0..bytes.len() {
+            let before = self.gate_client_reads
+            self.other.write(self.client, [bytes[i]])
+            self.wait_gate_client_read(before, "{what} byte {i}")
+        }
+    }
+
+    fn send_local_bytes_exact(mut self, conn: Conn, bytes: List<u8>, what: String) {
+        for i in 0..bytes.len() {
+            let before = self.gate_local_reads
+            self.other.write(conn, [bytes[i]])
+            self.wait_gate_local_read(conn, before, "{what} byte {i}")
         }
     }
 
@@ -690,24 +706,19 @@ fn through() {
     run.wait_server(mut server, State.Configuration, 6, String("server finish configuration"))
     check("{run.got}", "[{ClientboundSetupCompression.id(State.Login)}, {ClientboundLoginFinished.id(State.Login)}, {ClientboundFinishConfiguration.id(State.Configuration)}, {ClientboundSystemChat.id(State.Play)}]", "the client's login, configuration and play")
     // The server dies, with half a record sent.
-    let partial_reads = run.gate_local_reads
-    other.write(conn, [0u8, 0, 1, 0, DATA, 1, 2])
-    run.wait_gate_local_read(conn, partial_reads, String("partial record before server death"))
+    run.send_local_bytes_exact(conn, [0u8, 0, 1, 0, DATA, 1, 2], String("partial record before server death"))
     other.close(conn)
     run.gate.server_died()
     run.got.clear()
     run.got_bodies.clear()
     run.wait_got(1, String("asked back to configuration"))
     check("{run.got}", "[{ClientboundStartConfiguration.id(State.Play)}]", "asked back to configuration")
-    let ack_reads = run.gate_client_reads
-    run.send(packet_bytes(ServerboundConfigurationAcknowledged {}, State.Play))
-    run.wait_gate_client_read(ack_reads, String("configuration acknowledged"))
+    let ack_wire = run.codec.encode(packet_bytes(ServerboundConfigurationAcknowledged {}, State.Play))!
+    run.send_client_bytes_exact(ack_wire, String("configuration acknowledged"))
     check("{run.gate.counts()}", String("(1, 1)"), "held")
     // Half a keep-alive answer, before a new server.
     let half = run.codec.encode(packet_bytes(ServerboundKeepAlive { challenge: 77 }, State.Configuration))!
-    let half_reads = run.gate_client_reads
-    run.other.write(run.client, half[..2])
-    run.wait_gate_client_read(half_reads, String("half keep-alive before resume"))
+    run.send_client_bytes_exact(half[..2], String("half keep-alive before resume"))
     run.gate.server_up()
     run.gate.tick()
     let (rid, rtoken, blob) = match run.wait_offer(String("the gate offered no resume")) {
@@ -868,18 +879,51 @@ fn bytes_across_shrink_and_handoff() {
     if c2s_oversized {
         check("{c2s_released} {run.gate.read_buf_capacity() <= RECORDS_KEEP_CAP}", "true true", "c2s oversized read_buf released after quiet reads")
     }
-    let c2s_post_shrink = packet_bytes(ServerboundKeepAlive { challenge: 999999 }, State.Play)
-    let c2s_post_wire = run.codec.encode(c2s_post_shrink.copy())!
-    let c2s_post_cut = c2s_post_wire.len() / 2
-    c2s_want.push(c2s_post_shrink)
-    other.write(client, c2s_post_wire[..c2s_post_cut])
-    run.wait_server_peek(mut server, State.Play, c2s_post_cut, String("c2s split frame first half after read_buf shrink"))
-    other.write(client, c2s_post_wire[c2s_post_cut..])
-    run.wait_server(mut server, State.Play, c2s_want.len(), String("c2s split frame second half after read_buf shrink"))
     check("{server.read_bodies.len()}", "{c2s_want.len()}", "c2s packet count across burst")
     for i in 0..c2s_want.len() {
         if server.read_bodies[i] != c2s_want[i] {
             panic("c2s packet {i} differed across read_buf shrink")
+        }
+    }
+
+    // 2a. Deterministic oversized read_buf shrink through Proxy's client forwarding path,
+    //     independent of OS socket receive chunk sizes, with a split frame straddling the shrink.
+    server.read.clear()
+    server.read_bodies.clear()
+    _ = run.gate.take_large_burst()
+    var det_want = List<List<u8>>()
+    var det_big_wire = List<u8>()
+    for i in 0..2000 {
+        let pkt = packet_bytes(ServerboundKeepAlive { challenge: i64(200000 + i) }, State.Play)
+        det_want.push(pkt.copy())
+        det_big_wire.extend(run.codec.encode(pkt)!)
+    }
+    if det_big_wire.len() <= RECORDS_KEEP_CAP {
+        panic("expected deterministic c2s chunk > {RECORDS_KEEP_CAP}, got {det_big_wire.len()}")
+    }
+    run.gate.feed_client_chunk(id, det_big_wire)
+    check("{run.gate.read_buf_capacity() > RECORDS_KEEP_CAP} {run.gate.take_large_burst()}", "true false", "deterministic c2s read_buf grows past RECORDS_KEEP_CAP and stays retained")
+    for i in 0u32..RECORDS_SHRINK_DRAINS - 1 {
+        let quiet_pkt = packet_bytes(ServerboundKeepAlive { challenge: i64(950000 + i) }, State.Play)
+        det_want.push(quiet_pkt.copy())
+        run.gate.feed_client_chunk(id, run.codec.encode(quiet_pkt)!)
+    }
+    check("{run.gate.read_buf_capacity() > RECORDS_KEEP_CAP} {run.gate.take_large_burst()}", "true false", "deterministic c2s read_buf retained before quiet read {RECORDS_SHRINK_DRAINS}")
+    let det_split_pkt = packet_bytes(ServerboundKeepAlive { challenge: 999999 }, State.Play)
+    let det_split_wire = run.codec.encode(det_split_pkt.copy())!
+    let det_split_cut = det_split_wire.len() / 2
+    let det_before_split = det_want.len()
+    det_want.push(det_split_pkt)
+    run.gate.feed_client_chunk(id, det_split_wire[..det_split_cut])
+    check("{run.gate.take_large_burst()} {run.gate.read_buf_capacity()}", "true 0", "deterministic c2s oversized read_buf released on quiet read {RECORDS_SHRINK_DRAINS}")
+    run.wait_server(mut server, State.Play, det_before_split, String("deterministic c2s burst and quiet packets"))
+    run.wait_server_peek(mut server, State.Play, det_split_cut, String("deterministic c2s split frame first half across read_buf shrink"))
+    other.write(client, det_split_wire[det_split_cut..])
+    run.wait_server(mut server, State.Play, det_want.len(), String("deterministic c2s split frame second half after read_buf shrink"))
+    check("{server.read_bodies.len()}", "{det_want.len()}", "deterministic c2s packet count across read_buf shrink")
+    for i in 0..det_want.len() {
+        if server.read_bodies[i] != det_want[i] {
+            panic("deterministic c2s packet {i} differed across read_buf shrink")
         }
     }
 
@@ -956,14 +1000,11 @@ fn bytes_across_shrink_and_handoff() {
     run.got_bodies.clear()
     run.wait_got(1, String("asked back to configuration after crash"))
     check("{run.got}", "[{ClientboundStartConfiguration.id(State.Play)}]", "asked back to configuration after crash")
-    let ack_reads = run.gate_client_reads
-    run.send(packet_bytes(ServerboundConfigurationAcknowledged {}, State.Play))
-    run.wait_gate_client_read(ack_reads, String("configuration acknowledged after crash"))
+    let ack_wire = run.codec.encode(packet_bytes(ServerboundConfigurationAcknowledged {}, State.Play))!
+    run.send_client_bytes_exact(ack_wire, String("configuration acknowledged after crash"))
     let c2s_resume_split = packet_bytes(ServerboundKeepAlive { challenge: 777 }, State.Configuration)
     let c2s_resume_wire = run.codec.encode(c2s_resume_split.copy())!
-    let split_reads = run.gate_client_reads
-    other.write(client, c2s_resume_wire[..2])
-    run.wait_gate_client_read(split_reads, String("split c2s frame before resume"))
+    run.send_client_bytes_exact(c2s_resume_wire[..2], String("split c2s frame before resume"))
     run.gate.server_up()
     run.gate.tick()
     let (rid, rtoken, blob) = match run.wait_offer(String("gate offered no resume")) {
