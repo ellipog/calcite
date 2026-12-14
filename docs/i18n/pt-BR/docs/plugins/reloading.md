@@ -1,0 +1,65 @@
+---
+title: Recarregar ao vivo
+description: Colocar a nova versão de um plugin em um servidor rodando com /calcite plugin reload, o que ela mantém e quando o servidor recusa.
+---
+
+# Recarregar ao vivo
+
+`/calcite plugin reload <id>` coloca a nova versão de um plugin em execução, como o arquivo dele em `plugins/` está agora, no lugar da versão que está rodando, com os jogadores online. `/calcite plugin reload all` faz isso com todo plugin em execução, na ordem de carregamento. Donos do servidor (nível de permissão 4) e o console podem executá-lo.
+
+## O que acontece
+
+1. O comando responde na hora. A nova versão é preparada fora do tick: o host encontra o arquivo do plugin pelo ID, verifica-o e decide as capacidades dele como uma inicialização faz, e extrai, compila ou copia a biblioteca nativa dele, ou compila o módulo WASM dele.
+2. No fim de um tick, roda o `on_unload` da versão antiga e depois o `on_load` da nova.
+3. Se der certo, a nova versão assume o lugar da antiga na ordem de carregamento. A função `@on_reload` dela roda com a versão que ela substituiu, e os jogadores recebem a nova árvore de comandos.
+4. Os operadores são avisados de que ele foi recarregado, de qual versão para qual e quanto tempo a troca levou, ou de por que não foi.
+
+Se a nova versão não ficar pronta, ou se o `on_load` dela falhar ou der falha grave, a versão antiga continua como estava: os comandos, nós de permissão, tarefas, eventos, reivindicações de mobs e a configuração dela são devolvidos, e o que a nova versão guardou ou enviou é descartado. A essa altura o `on_unload` dela já rodou, e ela não é carregada de novo, como quando um reinício a quente falha.
+
+## O que a nova versão mantém
+
+| Mantido | Não mantido |
+| --- | --- |
+| Registros salvos e de sessão. Um registro guardado com uma `version` mais antiga passa por `@migrate` ao ser lido. | Comandos e nós de permissão. A nova versão registra os seus no `on_load`. |
+| Mensagens esperando por ele. | Tarefas agendadas. A nova versão agenda as suas. |
+| Seus fluxos aleatórios. | A E/S assíncrona que a versão antiga iniciou, que é cancelada como um descarregamento a cancela. |
+| Seu lugar na ordem de carregamento, e os tipos de mob que ele reivindica de novo no `on_load`. | Os eventos que ele assinou. A nova versão assina no `on_load`. |
+
+A configuração é lida de novo antes do `on_load` da nova versão, então `Config.get` devolve o que o arquivo tem agora.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{on_reload}
+import calcite.kit.{log}
+
+@on_reload
+pub fn reloaded(ctx: GlobalCtx, previous: String) ! AbiError {
+    try log(ctx, LOG_LEVEL_INFO, "replaced {previous}")
+}
+```
+
+A struct da função, com o nome dela em `CamelCase` (`Reloaded` aqui), vai na struct `@plugin` com as outras partes do plugin.
+
+## Quando é recusado
+
+O servidor recusa um recarregamento, e a versão antiga continua rodando, quando:
+
+- as entradas estão sendo gravadas ou reproduzidas, já que uma gravação não consegue guardar o código novo de um plugin;
+- o servidor está parando ou reiniciando;
+- outro recarregamento já está sendo preparado;
+- o plugin não está rodando, o arquivo dele sumiu, ou dois arquivos têm o ID dele;
+- a nova versão não passa nas verificações de uma inicialização: a versão de API ou de protocolo, a confiança ou a compilação;
+- o plugin gera terreno, exporta serviços, ou registra conteúdo ou hooks de rede que os clientes recebem ao entrar;
+- a nova versão recebe outras capacidades ou não tem a mesma confiança, ou traz outros pacotes de dados ou de recursos;
+- um plugin que depende dele precisa de uma versão que a nova não é, ou a nova precisa de um plugin que não está rodando na versão que ela pede;
+- o arquivo de configuração dele não pode ser lido.
+
+Cada recusa que precisa de um reinício diz para usar `/restart`.
+
+A maioria das recusas vem antes de qualquer coisa da versão antiga ser tocada. Conteúdo ou hooks de rede que a nova versão registra, e serviços que ela exporta, só aparecem depois que o `on_load` dela roda, então o `on_unload` da versão antiga já rodou a essa altura, como quando o `on_load` dela falha.
+
+## Bibliotecas nativas
+
+Uma biblioteca nativa não pode ser descarregada, então cada recarregamento nativo mapeia uma cópia própria, em `cache/plugins/reload/<run>/`. A cópia é gravada ao lado do nome dela e renomeada para o lugar, então uma falha não deixa uma biblioteca meio gravada para mapear. As versões antigas ficam na memória até o servidor parar, e por isso um plugin nativo pode ser recarregado no máximo 32 vezes em uma execução. A próxima inicialização apaga as cópias de execuções anteriores. O host não para as threads que um plugin nativo inicia por conta própria: encerre-as no `on_unload`, ou elas continuam rodando o código da versão antiga.
+
+Na inicialização, uma biblioteca nativa avulsa (`plugins/<id>.so`, `.dylib` ou `.dll`) é mapeada direto da pasta de plugins. O Windows não deixa substituir nem apagar um arquivo mapeado, então primeiro renomeie-a para um nome que não termine na extensão da biblioteca, como `<id>.dll.old`, e depois coloque a nova versão no lugar. Pacotes e plugins de código-fonte são mapeados a partir do cache e podem ser substituídos como estão.
