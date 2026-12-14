@@ -90,9 +90,15 @@ As chamadas de um provedor `"mob_ai"` não podem chamar serviços: `service_call
 
 Cada chamada a um serviço recebe o orçamento por tick do próprio serviço, o `tick_ms` inteiro, separado do tempo que o plugin do serviço gasta nas próprias chamadas no tick. Um serviço que passa dele tem uma falha grave, como qualquer chamada que passa do orçamento.
 
-O tempo que um serviço leva é de quem o chama: conta para o orçamento de quem chama, exceto uma chamada em que o serviço tem uma falha grave, que é tempo do serviço, relatório incluído. Quando quem chama tem menos de 1 ms sobrando, uma chamada não começa, e uma chamada que termina depois que o tempo de quem chama acaba é desfeita; nos dois casos quem chama recebe `budget_exceeded` e o serviço não tem culpa. Quem chama e continua além do próprio orçamento tem uma falha grave como sempre.
+Uma chamada também roda no tempo de quem chama. O teto dela é o menor entre o orçamento do próprio serviço e o que sobra para quem chama menos 1 ms, em tempo e em combustível: esse 1 ms é a reserva de quem chama, para continuar quando a chamada volta. Quando não sobra nada além da reserva, a chamada não começa.
 
-Um serviço paga pelos serviços que chama. Um serviço nativo não recebe mais combustível do que sobra para quem o chama, menos 1 ms dele, então um serviço que esgota o que quem o chamou tinha para com `budget_exceeded` para quem chama e não tem culpa, onde quer que esteja na cadeia. Um serviço WebAssembly roda com o próprio orçamento, já que pará-lo antes geraria um trap; um que termina depois do tempo de quem o chama é desfeito como acima.
+O serviço para no teto: um nativo quando o combustível acaba, um WebAssembly quando o combustível ou o tempo acaba, e então recebe uma instância nova para a próxima chamada. Uma chamada que para no teto ou termina depois dele é desfeita, e quem chama recebe `budget_exceeded` como status. Quem chama em WebAssembly não gera um trap, e quando uma chamada devolve `budget_exceeded`, toda chamada de serviço seguinte dentro da mesma chamada mais externa também o devolve sem começar, em qualquer profundidade.
+
+Quem chama paga pelo tempo da chamada até o teto e nunca mais que isso, então depois de uma chamada parada ou atrasada ainda tem a reserva. Quem chama e depois continua além do próprio orçamento tem uma falha grave como sempre. Ninguém tem culpa por uma chamada que para no teto ou termina até 2 ms depois dele. Um serviço que termina mais tarde que isso tem culpa, não quem o chama, mesmo dentro do próprio orçamento: um serviço nativo que dorme, por exemplo, não para por combustível. Uma chamada em que o serviço tem uma falha grave é tempo do serviço, relatório incluído, e não é cobrada de quem chama.
+
+Um serviço paga do mesmo jeito pelos serviços que chama: o tempo deles é dele, então cada nível de uma cadeia recebe menos e fica com o próprio 1 ms. Através dos serviços, uma chamada pode segurar um tick pelo próprio orçamento mais no máximo 2 ms por nível que alcança, 8 ms para uma cadeia de 4 níveis. No Windows, onde o temporizador do sistema anda em passos de 15,6 ms, um serviço WebAssembly pode terminar até cerca de 16 ms depois do teto antes que o relógio o pare.
+
+Uma gravação guarda o que o relógio decidiu de cada chamada, e uma reprodução decide cada chamada do mesmo jeito, qualquer que seja o próprio ritmo.
 
 ## Chamadas {#calls}
 
@@ -109,7 +115,7 @@ Com o que `service_call` falha:
 | `stale_handle` | O plugin do serviço foi desativado ou descarregado depois da busca. |
 | `denied` | O serviço é do próprio chamador, o plugin dele já está rodando nesta cadeia de chamadas ou roda em um runtime diferente de nativo ou WebAssembly, a cadeia tem 4 chamadas de profundidade, ou quem chama é um provedor `"mob_ai"`. |
 | `service_failed` | O serviço entrou em pânico, gerou um trap, passou do próprio combustível ou tempo, ou respondeu com mais de 1 MiB. Nada do que ele fez permanece. Cada um desses casos conta uma falha grave para o serviço, exceto uma resposta acima de 1 MiB, que não conta nenhuma. |
-| `budget_exceeded` | Quem chama tinha menos de 1 ms de tempo ou de combustível sobrando quando a chamada começou, o tempo dele acabou antes de a chamada terminar, o serviço parou no combustível que sobrava para quem o chamou, ou o que o serviço mudou levaria as mudanças na fila de quem chama além do limite. Nada do que o serviço fez permanece, e o serviço não tem culpa. |
+| `budget_exceeded` | Quem chama não tinha nada além da reserva de 1 ms de tempo ou de combustível quando a chamada começou, uma chamada anterior dentro da mesma chamada mais externa devolveu `budget_exceeded`, o serviço parou no teto ou terminou depois dele, ou o que o serviço mudou levaria as mudanças na fila de quem chama além do limite. Nada do que o serviço fez permanece. O serviço só tem culpa quando terminou mais de 2 ms depois do teto. |
 | `bad_argument` | `input` passa de 1 MiB. |
 | O status do próprio serviço | O serviço falhou com um status negativo, que quem chama recebe sem mudança. Nada do que ele fez permanece. |
 
