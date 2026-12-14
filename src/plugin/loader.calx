@@ -68,6 +68,7 @@ import protocol.ids.{PROTOCOL_VERSION}
 import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
 import server.i18n.{Locale}
+import std.env.{os}
 import std.fs.{kind as file_kind, list, read_text}
 import std.panic.{Panic, isolate, pop_context}
 import std.path.{join}
@@ -923,8 +924,22 @@ const MAX_SERVICE_DEPTH: u32 = 4
 const SERVICE_RESERVE_MS: i64 = 1
 
 // How far past its cap a service's call may end before that's its fault (CAL-1760). Short of it,
-// the call is dropped and nobody faults.
+// the call is dropped and nobody faults. A call that ends on its own past its cap measured from
+// 0.6 to 0.7 ms late on Linux and on Windows.
 const SERVICE_GRACE_NS: u64 = 2000000
+
+// On Windows the clock that stops a WebAssembly service steps every 15.6 ms (a 1 ms sleep
+// measured 15.6 to 15.8 ms there, 1.06 ms on Linux), so one of those may run that much past its
+// cap before it's stopped, and one that ends on its own in that time isn't at fault either.
+const WINDOWS_WASM_STEP_NS: u64 = 16000000
+
+// The grace for a call to the service `plugin` (CAL-1760).
+fn service_grace_ns(plugin: Plugin) -> u64 {
+    if let Backend.Wasm(_, _) = plugin.backend {
+        if os() == "windows" { return SERVICE_GRACE_NS + WINDOWS_WASM_STEP_NS }
+    }
+    return SERVICE_GRACE_NS
+}
 
 // The fuel the thread's call has left, -1 where it has no budget: in a host function, the calling
 // plugin's (calx_rt.h).
@@ -1160,7 +1175,7 @@ impl ServiceRouter for Router {
             // Its time as its caller is charged it: less what its own service calls kept out.
             let inside = clock_ns(clock) - held
             let charged = if inside >= took { 0u64 } else { took - inside }
-            let end = if forced { verdict.end } else if out.outer { ROUTE_CAPPED } else if out.fault != none or charged <= cap_ns { ROUTE_RAN } else if charged > cap_ns + SERVICE_GRACE_NS { ROUTE_OVERRAN } else { ROUTE_LATE }
+            let end = if forced { verdict.end } else if out.outer { ROUTE_CAPPED } else if out.fault != none or charged <= cap_ns { ROUTE_RAN } else if charged > cap_ns + service_grace_ns(lent.plugin) { ROUTE_OVERRAN } else { ROUTE_LATE }
             tape_end(tape, slot, end, clocked)
             var failed = out.fault.copy()
             if end == ROUTE_OVERRAN and failed == none {
