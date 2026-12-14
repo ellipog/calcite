@@ -62,6 +62,7 @@ import std.process.{Child, Command, Status, exit, processors, reap}
 import std.signal.{Signal, handle, take}
 import std.text.utf8.{decode_lossy}
 import std.thread
+import std.thread.{Task}
 import std.time.{Instant, Timestamp}
 
 /// The thread name the supervisor's lines are logged under.
@@ -84,6 +85,190 @@ const LINGER_MS: u64 = 5000
 
 /// The most connections a parked supervisor answers at once.
 const MOST_PARKED: usize = 64
+
+/// Quiet window before the supervisor trims freed allocator pages after a large gate burst or
+/// idle gate activity, and after partial connection closes, in ms.
+pub const ALLOC_IDLE_MS: u64 = 2000
+pub const ALLOC_CLOSE_MS: u64 = 500
+
+extern "C" fn cx_alloc_idle()
+
+/// What allocator-trim step `TrimSchedule.step` selects for one poll iteration.
+pub enum TrimAction {
+    None
+    Sync
+    Async
+}
+
+/// Tracks quiet windows and rate-limiting for supervisor allocator trims after proxy bursts,
+/// partial closes, final close, and idle activity.
+pub struct TrimSchedule {
+    alloc_dirty: bool = false
+    last_gate_ms: u64? = none
+    last_burst_ms: u64? = none
+    last_close_ms: u64? = none
+    last_trim_ms: u64? = none
+}
+
+impl TrimSchedule {
+    pub fn new() -> TrimSchedule {
+        return TrimSchedule()
+    }
+
+    pub fn step(mut self, now_ms: u64, active: bool, closed: bool, burst: bool, has_connections: bool) -> TrimAction {
+        if active or closed or burst {
+            self.alloc_dirty = true
+            if active {
+                self.last_gate_ms = some(now_ms)
+            }
+            if burst {
+                self.last_burst_ms = some(now_ms)
+            }
+            if closed {
+                self.last_close_ms = some(now_ms)
+            }
+        }
+        if closed and not has_connections {
+            self.alloc_dirty = false
+            self.last_burst_ms = none
+            self.last_close_ms = none
+            self.last_trim_ms = some(now_ms)
+            return TrimAction.Sync
+        }
+        if not self.alloc_dirty {
+            return TrimAction.None
+        }
+        let burst_quiet = match self.last_burst_ms {
+            some(at) => now_ms >= at and now_ms - at >= ALLOC_IDLE_MS,
+            none => true,
+        }
+        let close_settled = match self.last_close_ms {
+            some(at) => now_ms >= at and now_ms - at >= ALLOC_CLOSE_MS,
+            none => false,
+        }
+        let gate_idle = not active and match self.last_gate_ms {
+            some(at) => now_ms >= at and now_ms - at >= ALLOC_IDLE_MS,
+            none => true,
+        }
+        let trim_ready = match self.last_trim_ms {
+            some(at) => now_ms >= at and now_ms - at >= ALLOC_IDLE_MS,
+            none => true,
+        }
+        if trim_ready and burst_quiet and (self.last_burst_ms != none or close_settled or gate_idle) {
+            self.alloc_dirty = false
+            self.last_burst_ms = none
+            self.last_close_ms = none
+            self.last_trim_ms = some(now_ms)
+            return TrimAction.Async
+        }
+        return TrimAction.None
+    }
+}
+
+// Runs `cx_alloc_idle()` off the supervisor's packet-forwarding loop while connections remain
+// open so OS `munmap`/TLB-shootdown latency (measured up to 6-8 ms at 100 connections) cannot
+// stall client forwarding. Coalesces back-to-back trim requests; `false` stops the worker.
+struct TrimWorker {
+    rx: Receiver<bool>
+    done: Sender<u32>? = none
+    each: Sender<u32>? = none
+    gate: Receiver<bool>? = none
+}
+
+impl Task for TrimWorker {
+    fn run(own self) {
+        thread.set_name("Supervisor trim")
+        var rx = self.rx
+        var done = self.done
+        var each = self.each
+        var gate = self.gate
+        var ran: u32 = 0
+        while let req = rx.wait() {
+            if let g = gate.take() {
+                var gr = g
+                _ = gr.wait()
+            }
+            var keep = req
+            while let more = rx.next() {
+                if not more {
+                    keep = false
+                }
+            }
+            if not keep {
+                break
+            }
+            unsafe { cx_alloc_idle() }
+            ran += 1
+            if let e = each.take() {
+                var es = e
+                es.send(ran)
+                each = some(es)
+            }
+        }
+        if let tx = done.take() {
+            var s = tx
+            s.send(ran)
+        }
+    }
+}
+
+/// Lazy-spawned background allocator trim dispatcher with request coalescing and clean join.
+pub struct TrimDispatcher {
+    tx: Sender<bool>? = none
+    thread: Thread? = none
+    done_rx: Receiver<u32>? = none
+    each_tx: Sender<u32>? = none
+    gate_rx: Receiver<bool>? = none
+    gate_release: Sender<bool>? = none
+}
+
+impl TrimDispatcher {
+    pub fn new() -> TrimDispatcher {
+        return TrimDispatcher()
+    }
+
+    /// Creates a dispatcher wired with deterministic completion and start-gate channels for tests.
+    pub fn with_sync(each: own Sender<u32>, gate: own Receiver<bool>?, gate_release: own Sender<bool>?) -> TrimDispatcher {
+        return TrimDispatcher { each_tx: some(each), gate_rx: gate, gate_release: gate_release }
+    }
+
+    /// Requests one coalesced background `cx_alloc_idle()`, spawning the worker lazily on first use.
+    pub fn request(mut self) {
+        if self.tx == none {
+            let inbox = Receiver<bool>()
+            let done = Receiver<u32>()
+            let done_tx = done.sender()
+            self.tx = some(inbox.sender())
+            self.done_rx = some(done)
+            self.thread = some(unsafe { Thread.spawn(TrimWorker { rx: inbox, done: some(done_tx), each: self.each_tx.take(), gate: self.gate_rx.take() }) })
+        }
+        if let tx = self.tx.take() {
+            var s = tx
+            s.send(true)
+            self.tx = some(s)
+        }
+    }
+
+    /// Signals the worker to stop, joins it, and returns how many trims it executed.
+    pub fn stop(mut self) -> u32 {
+        if let tx = self.tx.take() {
+            var s = tx
+            s.send(false)
+        }
+        if let rel = self.gate_release.take() {
+            var r = rel
+            r.send(true)
+        }
+        if let worker = self.thread.take() {
+            worker.join()
+        }
+        if let rx = self.done_rx.take() {
+            var r = rx
+            return r.next() ?? 0
+        }
+        return 0
+    }
+}
 
 /// Whether this start is the supervisor's: `crash-guard` on in calcite.properties, which a
 /// server that has none has on, on Linux or macOS, and not a server a supervisor or a hot
@@ -410,9 +595,14 @@ impl Supervisor {
     // keeps what it says and writes, reaps, and guards against a hang.
     fn watch(mut self) {
         var events = List<Event>()
+        let watch_began = unsafe { Instant.now() }
+        var trim_sched = TrimSchedule.new()
+        var trim_disp = TrimDispatcher.new()
         loop {
             self.net.poll(250, mut events)
             var ended = false
+            var gate_active = false
+            var gate_closed = false
             for e in events {
                 match e {
                     Event.Received(c) => {
@@ -420,8 +610,8 @@ impl Supervisor {
                             self.read_control()
                         } else if self.errors == some(c) {
                             self.read_errors()
-                        } else {
-                            self.gate_event(e)
+                        } else if self.gate_event(e) {
+                            gate_active = true
                         }
                     },
                     Event.Closed(c) => {
@@ -431,14 +621,25 @@ impl Supervisor {
                         } else if self.errors == some(c) {
                             self.read_errors()
                             self.errors = none
-                        } else {
-                            self.gate_event(e)
+                        } else if self.gate_event(e) {
+                            gate_closed = true
                         }
                     },
-                    _ => self.gate_event(e),
+                    _ => {
+                        if self.gate_event(e) {
+                            gate_active = true
+                        }
+                    },
                 }
             }
             self.gate_tick()
+            let burst = self.gate_take_large_burst()
+            let has_conns = if gate_closed { self.gate_has_connections() } else { true }
+            match trim_sched.step(ms_since(watch_began), gate_active, gate_closed, burst, has_conns) {
+                TrimAction.Sync => unsafe { cx_alloc_idle() },
+                TrimAction.Async => trim_disp.request(),
+                TrimAction.None => {},
+            }
             self.pass_signals()
             self.reap_all()
             self.guard_hang()
@@ -463,7 +664,7 @@ impl Supervisor {
                         if self.errors == some(c) {
                             self.read_errors()
                         } else {
-                            self.gate_event(e)
+                            _ = self.gate_event(e)
                         }
                     },
                     Event.Closed(c) => {
@@ -471,10 +672,10 @@ impl Supervisor {
                             self.read_errors()
                             self.errors = none
                         } else {
-                            self.gate_event(e)
+                            _ = self.gate_event(e)
                         }
                     },
-                    _ => self.gate_event(e),
+                    _ => _ = self.gate_event(e),
                 }
             }
             self.gate_tick()
@@ -489,6 +690,8 @@ impl Supervisor {
             eprintln(decode_lossy(self.partial, 0, self.partial.len()))
             self.partial.clear()
         }
+        _ = trim_disp.stop()
+        unsafe { cx_alloc_idle() }
     }
 
     // What came on the channel, a line at a time.
@@ -827,10 +1030,27 @@ impl Supervisor {
     }
 
     // The gate's event, where there's a gate (CAL-1041).
-    fn gate_event(mut self, e: Event) {
-        var g = self.proxy.take() else return
-        _ = g.handle(e)
+    fn gate_event(mut self, e: Event) -> bool {
+        var g = self.proxy.take() else return false
+        let handled = g.handle(e)
         self.proxy = some(g)
+        return handled
+    }
+
+    // Whether the gate released an oversized (> RECORDS_KEEP_CAP) buffer since the last check.
+    fn gate_take_large_burst(mut self) -> bool {
+        var g = self.proxy.take() else return false
+        let burst = g.take_large_burst()
+        self.proxy = some(g)
+        return burst
+    }
+
+    // Whether the gate still holds any open client or server connection (only called on close).
+    fn gate_has_connections(mut self) -> bool {
+        let g = self.proxy.take() else return false
+        let has = g.has_connections()
+        self.proxy = some(g)
+        return has
     }
 
     // What the gate tells clients, as calcite.properties says now (CAL-1042).
@@ -868,6 +1088,7 @@ impl Supervisor {
         g.server_died()
         self.proxy = some(g)
         self.gate_tick()
+        unsafe { cx_alloc_idle() }
     }
 
     // A server writing its core dump, after a fatal signal or the hang guard's SIGQUIT, has had
@@ -933,6 +1154,7 @@ impl Supervisor {
         _ = self.net.drain(1000)
         g.forget_all()
         self.proxy = some(g)
+        unsafe { cx_alloc_idle() }
     }
 
     // Started again after a crash loop: the gate listens on the port again.
