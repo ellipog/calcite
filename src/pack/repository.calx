@@ -26,7 +26,7 @@ import pack.vanilla.{core, feature_known}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.zip.{Zip}
 import server.log.{Entry}
-import std.fs.{FsError, Kind, is_file, kind, make_dir_all, metadata, read, read_link, real_path, separator}
+import std.fs.{FsError, Kind, is_file, kind, make_dir_all, read, read_link, real_path, separator}
 import std.path.{parent_dir}
 import std.hash.{Algorithm, Digest}
 import storage.level.{DataPacks, VANILLA_FEATURES, feature_ids, feature_names}
@@ -815,14 +815,25 @@ fn is_vanilla_default(setup: Setup) -> bool {
     return setup.init or setup.features == VANILLA_FEATURES
 }
 
-/// What the packs `setup` picks are made from, as a SHA-256 in hex: the setup, and the name, kind,
-/// size and time of each thing in the world's `datapacks` folder, walked, which the boot cache
-/// is keyed by (D190). A missing `datapacks` folder fingerprints identically to an empty one so a
-/// new world without `world/datapacks` yet reuses the boot cache (CAL-1764). `none` if the folder
-/// has a link in it, isn't a directory, or something in it can't be read, so the packs aren't
-/// cached.
-pub fn fingerprint(setup: Setup) -> String? {
+fn vanilla_default_fingerprint() -> String {
     var d = Digest.new(Algorithm.Sha256)
+    d.add_text("vanilla-default-v1")
+    return hex(d.finish())
+}
+
+/// Whether `fp` is the canonical cross-world fingerprint for an empty default vanilla setup.
+pub fn is_vanilla_fingerprint(fp: String) -> bool {
+    return fp == vanilla_default_fingerprint()
+}
+
+/// What the packs `setup` picks are made from, as a SHA-256 in hex: the setup, and the name, kind
+/// and contents of each thing in the world's `datapacks` folder and any plugin packs, walked,
+/// which the boot cache is keyed by (D190, D2294). A missing `datapacks` folder fingerprints
+/// identically to an empty one so a new default vanilla world without `world/datapacks` yet reuses
+/// the boot cache (CAL-1764). Non-vanilla setups always include `setup.datapacks` so cache keys
+/// never cross worlds outside the canonical vanilla default. `none` if a folder has a link in it,
+/// isn't a directory, or something in it can't be read, so the packs aren't cached.
+pub fn fingerprint(setup: Setup) -> String? {
     var world_empty = false
     var world_stamp = Digest.new(Algorithm.Sha256)
     match kind(setup.datapacks) {
@@ -849,13 +860,11 @@ pub fn fingerprint(setup: Setup) -> String? {
         _ => return none,
     }
     if world_empty and is_vanilla_default(setup) {
-        d.add_text("vanilla-default-v1")
-        return some(hex(d.finish()))
+        return some(vanilla_default_fingerprint())
     }
-    d.add_text("full-v2:")
-    if not world_empty {
-        d.add_text("{setup.datapacks.len()}:{setup.datapacks}")
-    }
+    var d = Digest.new(Algorithm.Sha256)
+    d.add_text("full-v3:")
+    d.add_text("{setup.datapacks.len()}:{setup.datapacks}")
     d.add_text("{setup.safe}/{setup.init}/{setup.features}/")
     for list in [setup.config.enabled.copy(), setup.config.disabled.copy()] {
         d.add_text("{list.len()}[")
@@ -868,8 +877,9 @@ pub fn fingerprint(setup: Setup) -> String? {
     } else {
         d.add_text(hex(world_stamp.finish()))
     }
+    d.add_text("{setup.plugins.len()}[")
     for p in setup.plugins {
-        d.add_text("plugin-v2 {p.plugin.len()}:{p.plugin}{p.root.len()}:{p.root}")
+        d.add_text("plugin-v3 {p.plugin.len()}:{p.plugin}{p.root.len()}:{p.root}")
         match kind(p.root) {
             ok(some(Kind.Dir)) => {
                 var names: List<String> = [String("pack.mcmeta"), String("data")]
@@ -889,23 +899,25 @@ pub fn fingerprint(setup: Setup) -> String? {
                     ok(none) => {},
                     _ => return none,
                 }
+                d.add_text("{names.len()}[")
                 for name in names {
                     let at = resolve(p.root, name)
                     match kind(at) {
                         ok(some(Kind.Dir)) => {
-                            d.add_text("d{name}")
+                            d.add_text("d{name.len()}:{name}")
                             if not stamp(mut d, at, 0) {
                                 return none
                             }
                         },
                         ok(some(Kind.File)) => {
-                            let m = match metadata(at) {
-                                ok(m) => m,
+                            let bytes = match read(at) {
+                                ok(b) => b,
                                 err(_) => return none,
                             }
-                            d.add_text("f{name}{m.size}/{m.modified.unix_ms}/")
+                            d.add_text("f{name.len()}:{name}{bytes.len()}:")
+                            d.add(bytes)
                         },
-                        ok(none) => d.add_text("-{name}"),
+                        ok(none) => d.add_text("-{name.len()}:{name}"),
                         _ => return none,
                     }
                 }
@@ -917,8 +929,8 @@ pub fn fingerprint(setup: Setup) -> String? {
     return some(hex(d.finish()))
 }
 
-// Adds the folder `dir`'s things to `d`, each one's name and kind, a file's size and time, and a
-// folder's things. Whether it could, without a link in it.
+// Adds the folder `dir`'s things to `d`, each one's name, kind, a file's contents, and a folder's
+// things. Whether it could, without a link in it.
 fn stamp(d: mut Digest, dir: String, depth: usize) -> bool {
     if depth > DEEPEST {
         return false
@@ -936,11 +948,12 @@ fn stamp_names(d: mut Digest, dir: String, names: List<String>, depth: usize) ->
         let path = resolve(dir, name)
         match kind(path) {
             ok(some(Kind.File)) => {
-                let m = match metadata(path) {
-                    ok(m) => m,
+                let bytes = match read(path) {
+                    ok(b) => b,
                     err(_) => return false,
                 }
-                d.add_text("f{name.len()}:{name}{m.size}/{m.modified.unix_ms}/")
+                d.add_text("f{name.len()}:{name}{bytes.len()}:")
+                d.add(bytes)
             },
             ok(some(Kind.Dir)) => {
                 d.add_text("d{name.len()}:{name}")

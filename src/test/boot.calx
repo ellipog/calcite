@@ -6,16 +6,19 @@ import chat.chat_type.{Decoration, Parameter}
 import chat.component.{Component}
 import chat.language.{Language}
 import pack.pin.{data_sha256}
-import pack.repository.{PluginPack, Setup, ensure_datapacks, fingerprint}
+import pack.repository.{PluginPack, Setup, discover, ensure_datapacks, fingerprint, pack_list}
 import pack.resources.{KnownPack}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag}
 import resources.identifier.{Identifier}
-import server.boot.{Boot, cache_key, cache_key_with, decode, encode, load_boot, save_boot}
+import server.boot.{Boot, boot_matches_vanilla_default, cache_key, cache_key_with, decode, encode, load_boot, publish_boot, save_boot}
 import server.log.{Entry, Level, Look}
 import std.build.{build_id}
-import std.fs.{is_dir, make_dir_all, make_link, remove_dir_all, remove_file, separator, temp_dir, write}
+import std.fs.{exists, is_dir, make_dir_all, make_link, metadata, remove_dir_all, remove_file, rename, separator, temp_dir, write}
+import std.zip.{Zip}
+import std.zlib.{crc32}
 import storage.level.{DataPacks, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -109,16 +112,114 @@ fn show(b: Boot) -> String {
     return out
 }
 
+fn push16(out: mut List<u8>, v: usize) {
+    out.push(u8.wrap(v % 256))
+    out.push(u8.wrap(v / 256 % 256))
+}
+
+fn push32(out: mut List<u8>, v: u64) {
+    var x = v
+    for _ in 0..4 {
+        out.push(u8.wrap(x % 256))
+        x /= 256
+    }
+}
+
+fn make_zip(files: List<(String, String)>) -> List<u8> {
+    var out = List<u8>()
+    var central = List<u8>()
+    for f in files {
+        let data = f.1.to_bytes()
+        let offset = out.len()
+        let name = f.0.to_bytes()
+        for part in 0..2 {
+            var h = List<u8>()
+            push32(mut h, if part == 0 { 0x04034b50u64 } else { 0x02014b50u64 })
+            if part == 1 {
+                push16(mut h, 20)
+            }
+            push16(mut h, 20)
+            push16(mut h, 0)
+            push16(mut h, 0)
+            push16(mut h, 0)
+            push16(mut h, 0)
+            push32(mut h, u64(crc32(data)))
+            push32(mut h, u64(data.len()))
+            push32(mut h, u64(data.len()))
+            push16(mut h, name.len())
+            push16(mut h, 0)
+            if part == 1 {
+                push16(mut h, 0)
+                push16(mut h, 0)
+                push16(mut h, 0)
+                push32(mut h, 0)
+                push32(mut h, u64(offset))
+            }
+            h.extend(name)
+            if part == 0 {
+                out.extend(h)
+                out.extend(data)
+            } else {
+                central.extend(h)
+            }
+        }
+    }
+    let dir_at = out.len()
+    out.extend(central)
+    push32(mut out, 0x06054b50u64)
+    push16(mut out, 0)
+    push16(mut out, 0)
+    push16(mut out, files.len())
+    push16(mut out, files.len())
+    push32(mut out, u64(central.len()))
+    push32(mut out, u64(dir_at))
+    push16(mut out, 0)
+    return out
+}
+
+fn mini_vanilla() -> Zip {
+    let files: List<(String, String)> = [
+        (String("data/minecraft/dimension_type/overworld.json"), String("overworld")),
+        (String("data/minecraft/datapacks/trade_rebalance/"), String("")),
+        (String("data/minecraft/datapacks/trade_rebalance/pack.mcmeta"), String(#"{"pack":{"description":"rebalance","min_format":129,"max_format":129},"features":{"enabled":["minecraft:trade_rebalance"]}}"#)),
+        (String("data/minecraft/datapacks/trade_rebalance/data/minecraft/dimension_type/t.json"), String("t")),
+    ]
+    return Zip.open(make_zip(files))!
+}
+
+// Builds a real Boot from actual pack discovery and selection on `setup`.
+fn real_boot_for(setup: Setup) -> Boot {
+    var allow = AllowList.nothing()
+    var logs = List<Entry>()
+    let repo = discover(mini_vanilla(), setup, mut allow, mut logs)
+    let found_packs = repo.packs.copy()
+    let selection = repo.select(setup, mut logs)
+    let available = pack_list(repo.packs)
+    var lang = Language.empty()
+    lang.add("gui.done", "Done")
+    return Boot {
+        language: lang,
+        registries: Registries { synced: [], builtin: [], reloadable: [] },
+        chat_types: [Decoration.chat()],
+        packs: [some(KnownPack { namespace: "minecraft", id: "core", version: "26.4" })],
+        selected: selection.packs,
+        features: selection.features,
+        logs: logs,
+        available: available,
+        found_packs: found_packs,
+    }
+}
+
 fn new_world_cache_and_invalidation() {
     let root = temp_dir()!
     let sep = separator()
-    let cache_file = "{root}{sep}cache{sep}boot.bin"
+    // Exercise nested parent directory creation with platform separators (`\` on Windows).
+    let cache_file = "{root}{sep}nested{sep}cache{sep}boot.bin"
     let saved_dp = "{root}{sep}saved_world{sep}datapacks"
     make_dir_all(saved_dp)!
-    let boot = sample()
-    let want_shown = show(boot)
 
-    // Save boot cache from an existing world whose datapacks folder exists and is empty.
+    // Save boot cache from a real default vanilla selection on an existing world whose datapacks
+    // folder exists and is empty.
     let saved_setup = Setup {
         datapacks: saved_dp.copy(),
         make: true,
@@ -127,9 +228,12 @@ fn new_world_cache_and_invalidation() {
         config: DataPacks { enabled: ["vanilla"], disabled: ["minecart_improvements", "redstone_experiments", "trade_rebalance"] },
         features: VANILLA_FEATURES,
     }
+    let boot = real_boot_for(saved_setup)
+    check("{boot_matches_vanilla_default(boot)}", "true")
+    let want_shown = show(boot)
     let saved_fp = fingerprint(saved_setup)!
     let saved_key = cache_key(saved_fp.copy())
-    save_boot(cache_file.copy(), saved_key.copy(), boot)!
+    check("{publish_boot(cache_file.copy(), saved_setup, saved_key.copy(), boot)!}", "true")
 
     // A brand-new world with no world/datapacks directory yet hits the saved boot cache.
     let new_dp = "{root}{sep}new_world{sep}datapacks"
@@ -144,14 +248,55 @@ fn new_world_cache_and_invalidation() {
     }
     let new_fp = fingerprint(new_setup)!
     check(new_fp.copy(), saved_fp.copy())
+    // Fingerprinting must not create world/datapacks (so a failed vanilla download leaves none).
+    check("{is_dir(new_dp)}", "false")
     match load_boot(cache_file.copy(), cache_key(new_fp.copy())) {
         some(hit) => check(show(hit), want_shown.copy()),
         none => panic("new world without datapacks folder missed the boot cache"),
     }
-    // Ensuring the datapacks directory creates it on disk without changing the cache key.
+    // Ensuring the datapacks directory after a cache hit creates it without changing the key.
     check("{ensure_datapacks(new_setup)}", "true")
     check("{is_dir(new_dp)}", "true")
     check(fingerprint(new_setup)!, saved_fp.copy())
+
+    // Blocker 3 race: a datapack installed after the initial fingerprint (e.g. while vanilla data
+    // downloads) must prevent publishing under the shared canonical vanilla key.
+    let race_dp = "{root}{sep}race_world{sep}datapacks"
+    let race_setup = Setup {
+        datapacks: race_dp.copy(),
+        make: true,
+        safe: false,
+        init: true,
+        config: DataPacks { enabled: ["vanilla"], disabled: [""] },
+        features: VANILLA_FEATURES,
+    }
+    let race_before_key = cache_key(fingerprint(race_setup)!)
+    check(race_before_key.copy(), saved_key.copy())
+    let race_pack = "{race_dp}{sep}raced"
+    make_dir_all("{race_pack}{sep}data{sep}raced{sep}recipe")!
+    write("{race_pack}{sep}pack.mcmeta", #"{"pack":{"description":"raced","min_format":129,"max_format":129}}"#.to_bytes())!
+    let raced_boot = real_boot_for(race_setup)
+    check("{boot_matches_vanilla_default(raced_boot)}", "false")
+    let race_cache = "{root}{sep}race_cache{sep}boot.bin"
+    check("{publish_boot(race_cache.copy(), race_setup, race_before_key.copy(), raced_boot)!}", "false")
+    check("{exists(race_cache.copy())}", "false")
+    // ABA race: even if the raced pack is removed before save, a non-vanilla Boot cannot publish
+    // under the canonical vanilla key.
+    remove_dir_all(race_pack)!
+    check("{publish_boot(race_cache.copy(), race_setup, race_before_key.copy(), raced_boot)!}", "false")
+    check("{exists(race_cache.copy())}", "false")
+    // Once clean, a genuine vanilla Boot publishes and another empty world hits it.
+    let clean_boot = real_boot_for(race_setup)
+    check("{publish_boot(race_cache.copy(), race_setup, race_before_key.copy(), clean_boot)!}", "true")
+    let fresh_other = Setup {
+        datapacks: "{root}{sep}other_empty{sep}datapacks",
+        make: true,
+        safe: false,
+        init: true,
+        config: DataPacks { enabled: ["vanilla"], disabled: [""] },
+        features: VANILLA_FEATURES,
+    }
+    check("{load_boot(race_cache.copy(), cache_key(fingerprint(fresh_other)!)) != none}", "true")
 
     // Different Calcite build refuses the cache.
     let other_build = cache_key_with(String("different-build-id"), data_sha256(), saved_fp.copy())
@@ -164,20 +309,40 @@ fn new_world_cache_and_invalidation() {
     // Changed settings that affect cached boot data refuse the cache.
     var safe_setup = new_setup.copy()
     safe_setup.safe = true
-    check("{load_boot(cache_file.copy(), cache_key(fingerprint(safe_setup)!)) == none}", "true")
+    let safe_fp = fingerprint(safe_setup)!
+    check("{load_boot(cache_file.copy(), cache_key(safe_fp.copy())) == none}", "true")
+    // Non-vanilla setups never cross worlds, even when datapacks is missing on both worlds.
+    var safe_other_world = fresh_other.copy()
+    safe_other_world.safe = true
+    save_boot(cache_file.copy(), cache_key(safe_fp), boot)!
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(safe_other_world)!)) == none}", "true")
+    save_boot(cache_file.copy(), saved_key.copy(), boot)!
 
-    var extra_enabled = new_setup.copy()
-    extra_enabled.config.enabled = ["vanilla", "trade_rebalance"]
-    let feat_init_fp = fingerprint(extra_enabled)!
+    // Enabled pack order refuses the cache on its own.
+    var enabled_ab = new_setup.copy()
+    enabled_ab.config.enabled = ["vanilla", "trade_rebalance"]
+    let feat_init_fp = fingerprint(enabled_ab)!
     check("{load_boot(cache_file.copy(), cache_key(feat_init_fp.copy())) == none}", "true")
+    var enabled_ba = new_setup.copy()
+    enabled_ba.config.enabled = ["trade_rebalance", "vanilla"]
+    save_boot(cache_file.copy(), cache_key(feat_init_fp.copy()), boot)!
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(enabled_ba)!)) == none}", "true")
+
+    // Disabled pack order refuses the cache on its own (non-canonical setup).
+    var disabled_ab = safe_setup.copy()
+    disabled_ab.config.disabled = ["file/a", "file/b"]
+    var disabled_ba = safe_setup.copy()
+    disabled_ba.config.disabled = ["file/b", "file/a"]
+    save_boot(cache_file.copy(), cache_key(fingerprint(disabled_ab)!), boot)!
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(disabled_ba)!)) == none}", "true")
 
     // `init=true` vs `init=false` with non-vanilla enabled pack must not share a cache entry.
-    var extra_enabled_saved = extra_enabled.copy()
+    var extra_enabled_saved = enabled_ab.copy()
     extra_enabled_saved.init = false
     let feat_saved_fp = fingerprint(extra_enabled_saved)!
-    save_boot(cache_file.copy(), cache_key(feat_init_fp), sample())!
+    save_boot(cache_file.copy(), cache_key(feat_init_fp), boot)!
     check("{load_boot(cache_file.copy(), cache_key(feat_saved_fp)) == none}", "true")
-    save_boot(cache_file.copy(), saved_key.copy(), sample())!
+    save_boot(cache_file.copy(), saved_key.copy(), boot)!
 
     var empty_enabled = new_setup.copy()
     empty_enabled.config.enabled = [""]
@@ -200,51 +365,137 @@ fn new_world_cache_and_invalidation() {
     make_dir_all(pack_dir)!
     write("{new_dp}{sep}custom{sep}pack.mcmeta", #"{"pack":{"description":"custom","min_format":129,"max_format":129}}"#.to_bytes())!
     let recipe_file = "{pack_dir}{sep}stick.json"
-    write(recipe_file.copy(), #"{"type":"minecraft:crafting_shapeless"}"#.to_bytes())!
+    let json_a = #"{"type":"minecraft:crafting_shapeless","id":"aaa"}"#
+    let json_b = #"{"type":"minecraft:crafting_shapeless","id":"bbb"}"#
+    check("{json_a.len() == json_b.len()}", "true")
+    write(recipe_file.copy(), json_a.to_bytes())!
     let with_pack_fp = fingerprint(new_setup)!
     check("{load_boot(cache_file.copy(), cache_key(with_pack_fp.copy())) == none}", "true")
 
-    // Save cache with the datapack, then editing it refuses the cache.
-    save_boot(cache_file.copy(), cache_key(with_pack_fp.copy()), sample())!
+    // Equal-size content edit inside a folder datapack refuses the cache even at identical size.
+    save_boot(cache_file.copy(), cache_key(with_pack_fp.copy()), boot)!
     check("{load_boot(cache_file.copy(), cache_key(with_pack_fp.copy())) != none}", "true")
-    write(recipe_file.copy(), #"{"type":"minecraft:crafting_shapeless","category":"misc"}"#.to_bytes())!
+    write(recipe_file.copy(), json_b.to_bytes())!
     let edited_fp = fingerprint(new_setup)!
     check("{load_boot(cache_file.copy(), cache_key(edited_fp.copy())) == none}", "true")
 
-    // Save cache with the edited datapack, then removing the datapack refuses that cache.
-    save_boot(cache_file.copy(), cache_key(edited_fp.copy()), sample())!
+    // Renaming a file inside a folder datapack (identical contents) refuses the cache.
+    save_boot(cache_file.copy(), cache_key(edited_fp.copy()), boot)!
+    let renamed_recipe = "{pack_dir}{sep}plank.json"
+    rename(recipe_file.copy(), renamed_recipe.copy())!
+    let renamed_fp = fingerprint(new_setup)!
+    check("{load_boot(cache_file.copy(), cache_key(renamed_fp.copy())) == none}", "true")
+
+    // Removing the datapack refuses the cache and restores the canonical vanilla fingerprint.
+    save_boot(cache_file.copy(), cache_key(renamed_fp.copy()), boot)!
     remove_dir_all("{new_dp}{sep}custom")!
     let after_remove_fp = fingerprint(new_setup)!
     check("{load_boot(cache_file.copy(), cache_key(after_remove_fp.copy())) == none}", "true")
-    // Removing the datapack returns to the canonical vanilla default fingerprint.
     check(after_remove_fp, saved_fp.copy())
 
-    // Adding a zip pack and removing it invalidates.
-    save_boot(cache_file.copy(), saved_key.copy(), sample())!
+    // Adding a ZIP pack, editing its contents at equal byte size, renaming it, and removing it
+    // each refuse the cache on their own.
+    save_boot(cache_file.copy(), saved_key.copy(), boot)!
     let zip_path = "{new_dp}{sep}extra.zip"
-    write(zip_path.copy(), "PK".to_bytes())!
+    let zip_meta = String(#"{"pack":{"description":"z","min_format":129,"max_format":129}}"#)
+    let zip_v1 = make_zip([(String("pack.mcmeta"), zip_meta.copy()), (String("data/z/recipe/r.json"), String("1111"))])
+    let zip_v2 = make_zip([(String("pack.mcmeta"), zip_meta.copy()), (String("data/z/recipe/r.json"), String("2222"))])
+    check("{zip_v1.len() == zip_v2.len()}", "true")
+    write(zip_path.copy(), zip_v1)!
     let with_zip_fp = fingerprint(new_setup)!
     check("{load_boot(cache_file.copy(), cache_key(with_zip_fp.copy())) == none}", "true")
-    save_boot(cache_file.copy(), cache_key(with_zip_fp), sample())!
-    remove_file(zip_path)!
+    save_boot(cache_file.copy(), cache_key(with_zip_fp.copy()), boot)!
+    write(zip_path.copy(), zip_v2)!
+    let zip_edited_fp = fingerprint(new_setup)!
+    check("{load_boot(cache_file.copy(), cache_key(zip_edited_fp.copy())) == none}", "true")
+    save_boot(cache_file.copy(), cache_key(zip_edited_fp.copy()), boot)!
+    let zip_renamed = "{new_dp}{sep}renamed.zip"
+    rename(zip_path.copy(), zip_renamed.copy())!
+    let zip_renamed_fp = fingerprint(new_setup)!
+    check("{load_boot(cache_file.copy(), cache_key(zip_renamed_fp.copy())) == none}", "true")
+    save_boot(cache_file.copy(), cache_key(zip_renamed_fp.copy()), boot)!
+    remove_file(zip_renamed)!
     check("{load_boot(cache_file.copy(), cache_key(fingerprint(new_setup)!)) == none}", "true")
 
-    // Adding, editing, and removing a plugin pack refuses the cache.
-    save_boot(cache_file.copy(), saved_key.copy(), sample())!
-    let plugin_root = "{root}{sep}plugins{sep}sample"
-    make_dir_all("{plugin_root}{sep}data{sep}sample{sep}tags")!
-    write("{plugin_root}{sep}data{sep}sample{sep}tags{sep}a.json", #"{}"#.to_bytes())!
-    var with_plugin = new_setup.copy()
-    with_plugin.plugins = [PluginPack { plugin: String("sample"), root: plugin_root.copy() }]
-    let plugin_fp = fingerprint(with_plugin)!
-    check("{load_boot(cache_file.copy(), cache_key(plugin_fp.copy())) == none}", "true")
-    save_boot(cache_file.copy(), cache_key(plugin_fp), sample())!
-    write("{plugin_root}{sep}data{sep}sample{sep}tags{sep}a.json", #"{"values":[]}"#.to_bytes())!
-    let plugin_edited_fp = fingerprint(with_plugin)!
-    check("{load_boot(cache_file.copy(), cache_key(plugin_edited_fp.copy())) == none}", "true")
-    save_boot(cache_file.copy(), cache_key(plugin_edited_fp), sample())!
-    remove_dir_all(plugin_root)!
-    check("{load_boot(cache_file.copy(), cache_key(fingerprint(with_plugin)!)) == none}", "true")
+    // Blocker 1 repro: plugin pack equal-size + same-mtime edit AND cross-world plugin isolation.
+    save_boot(cache_file.copy(), saved_key.copy(), boot)!
+    let plugin_a = "{root}{sep}plugins{sep}alpha"
+    let plugin_a_copy = "{root}{sep}plugins{sep}alpha_copy"
+    let plugin_b = "{root}{sep}plugins{sep}beta"
+    let plugin_a_file = "{plugin_a}{sep}data{sep}alpha{sep}recipe{sep}r.json"
+    make_dir_all("{plugin_a}{sep}data{sep}alpha{sep}recipe")!
+    make_dir_all("{plugin_a_copy}{sep}data{sep}alpha{sep}recipe")!
+    make_dir_all("{plugin_b}{sep}data{sep}beta{sep}recipe")!
+    write(plugin_a_file.copy(), json_a.to_bytes())!
+    write("{plugin_a_copy}{sep}data{sep}alpha{sep}recipe{sep}r.json", json_a.to_bytes())!
+    write("{plugin_b}{sep}data{sep}beta{sep}recipe{sep}r.json", json_a.to_bytes())!
+
+    var world_a_plugin = new_setup.copy()
+    world_a_plugin.plugins = [PluginPack { plugin: String("alpha"), root: plugin_a.copy() }]
+    let plugin_a_fp = fingerprint(world_a_plugin)!
+    check("{load_boot(cache_file.copy(), cache_key(plugin_a_fp.copy())) == none}", "true")
+    save_boot(cache_file.copy(), cache_key(plugin_a_fp.copy()), boot)!
+
+    // Fresh world B (missing datapacks) with the same plugin MUST refuse world A's cache.
+    var world_b_plugin = fresh_other.copy()
+    world_b_plugin.plugins = [PluginPack { plugin: String("alpha"), root: plugin_a.copy() }]
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(world_b_plugin)!)) == none}", "true")
+
+    // Replace plugin recipe with different JSON of equal byte length, verifying kept mtime
+    // (retry once across a millisecond boundary so mtime stays identical).
+    var same_mtime = false
+    var fp_before = plugin_a_fp.copy()
+    var fp_after = String()
+    for _ in 0..4 {
+        write(plugin_a_file.copy(), json_a.to_bytes())!
+        let m1 = metadata(plugin_a_file.copy())!
+        fp_before = fingerprint(world_a_plugin)!
+        write(plugin_a_file.copy(), json_b.to_bytes())!
+        let m2 = metadata(plugin_a_file.copy())!
+        fp_after = fingerprint(world_a_plugin)!
+        check("{m1.size == m2.size}", "true")
+        if m1.modified.unix_ms == m2.modified.unix_ms {
+            same_mtime = true
+            break
+        }
+    }
+    check("{same_mtime}", "true")
+    save_boot(cache_file.copy(), cache_key(fp_before), boot)!
+    check("{load_boot(cache_file.copy(), cache_key(fp_after.copy())) == none}", "true")
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(world_b_plugin)!)) == none}", "true")
+
+    // Plugin identity change (same root) refuses the cache on its own.
+    save_boot(cache_file.copy(), cache_key(fp_after.copy()), boot)!
+    var diff_plugin_id = world_a_plugin.copy()
+    diff_plugin_id.plugins = [PluginPack { plugin: String("alpha_renamed"), root: plugin_a.copy() }]
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(diff_plugin_id)!)) == none}", "true")
+
+    // Plugin root change (same ID, identical file contents) refuses the cache on its own.
+    write(plugin_a_file.copy(), json_a.to_bytes())!
+    let fp_root1 = fingerprint(world_a_plugin)!
+    save_boot(cache_file.copy(), cache_key(fp_root1), boot)!
+    var diff_plugin_root = world_a_plugin.copy()
+    diff_plugin_root.plugins = [PluginPack { plugin: String("alpha"), root: plugin_a_copy.copy() }]
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(diff_plugin_root)!)) == none}", "true")
+
+    // Plugin order change refuses the cache on its own.
+    var plugins_ab = world_a_plugin.copy()
+    plugins_ab.plugins = [
+        PluginPack { plugin: String("alpha"), root: plugin_a.copy() },
+        PluginPack { plugin: String("beta"), root: plugin_b.copy() },
+    ]
+    var plugins_ba = world_a_plugin.copy()
+    plugins_ba.plugins = [
+        PluginPack { plugin: String("beta"), root: plugin_b.copy() },
+        PluginPack { plugin: String("alpha"), root: plugin_a.copy() },
+    ]
+    save_boot(cache_file.copy(), cache_key(fingerprint(plugins_ab)!), boot)!
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(plugins_ba)!)) == none}", "true")
+
+    // Removing a plugin pack refuses the cache.
+    save_boot(cache_file.copy(), cache_key(fingerprint(world_a_plugin)!), boot)!
+    remove_dir_all(plugin_a)!
+    check("{load_boot(cache_file.copy(), cache_key(fingerprint(world_a_plugin)!)) == none}", "true")
 
     // Symlink inside datapacks refuses caching altogether (`fingerprint == none`).
     let outside = "{root}{sep}outside"
