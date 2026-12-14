@@ -130,6 +130,8 @@ tick-budget-ms = 20
 heap-mb = 512
 ```
 
+A plugin that exports services runs in other plugins' calls, and any plugin can call it. Each call to a service is stopped at its cap, the smaller of the service's tick budget and what its caller has left less 1 ms, and the caller is charged at most that. A service that ends more than 2 ms past its cap is at fault, not its caller (18 ms for a WebAssembly service on Windows). The tick waits for the service to stop, though: a WebAssembly one is stopped within about 1 ms past its cap, or 16 ms on Windows, where the system's timer runs in 15.6 ms steps, and a native one when its fuel runs out, later the slower its code runs for its fuel. A service that faults by running further past its cap, such as a native one that sleeps, holds the tick longer each time, until its faults disable it: with the defaults, after 5 in a minute.
+
 Opening a prebuilt native library can run code before Calcite can inspect it. Only add a plugin ID to `trusted-plugins` if you trust its binary, whether loose or in a `.calcite` bundle. Use the manifest ID or, for a loose library without a manifest, the ID in the refusal message. Trusted plugins get every requested capability except `session_op`, which requires an explicit grant in `plugins/capabilities.toml`.
 
 For development, add only IDs whose source you trust to `trusted-source-plugins` (comma-separated). This permits `--safe-only` builds without granting extra host capabilities or allowing prebuilt libraries. It is not a sandbox: even a helper module can write files or stop the server. Source using `unsafe`, `extern`, C (`[c]`) or extra dependencies requires `trusted-plugins` instead.

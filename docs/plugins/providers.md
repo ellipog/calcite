@@ -126,6 +126,8 @@ Orders that apply as the call returns go in the order of their last calls, and o
 
 When no plugin claims a type any more, or another plugin takes it over, its mobs drop the target the plugin gave them as the next tick begins; until then, a plugin disabled during the tick keeps its claim, with no orders. Effects a plugin gave persist, as `/effect give` leaves them.
 
+Neither call can call a service: `service_call` returns `denied`.
+
 ## Providers
 
 Each provider names the feature it needs. A plugin can check a feature with `has_feature` before relying on it.
