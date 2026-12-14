@@ -1,21 +1,36 @@
 module test.cal_1866
 
 // CAL-1866: lazy CoW frozen entity rows across split-tick owners, unreachable omitted AI state on
-// frozen mobs, CALCITE_CHECK_ENTITIES whole-cut oracle verification (per-read, end_owner,
-// end_tick), negative controls, and 1 vs 4 worker byte-identical packet and entity output.
+// frozen mobs, CowList single-accessor encapsulation for Attributes and EntityData,
+// CALCITE_CHECK_ENTITIES whole-cut oracle verification (per-read, end_owner, end_tick, saved NBT),
+// single-barrier and migrate negative controls, and eager-reference vs 1-worker vs 4-worker
+// byte-identical packet and entity output.
 
+import nbt.tag.{Tag}
+import random.source.{RandomSource}
+import resources.identifier.{Identifier}
+import server.play.{block_states}
 import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe}
+import test.cal_1448.{NoWear}
 import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped}
 import world.arrow.{Arrow, default_item}
+import world.attributes.{ADD_VALUE, AttributeAction, AttributeOutcome, Modifier, attribute_command}
+import world.body.{BodyFacts, EntitySound}
 import world.brain.{GlobalPos, MEMORY_GOLEM_DETECTED_RECENTLY, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_JOB_SITE, MEMORY_LAST_SLEPT, MEMORY_LIKED_NOTEBLOCK_POSITION, MEMORY_LIKED_PLAYER, MEMORY_POTENTIAL_JOB_SITE, MEMORY_VIBRATION_COOLDOWN, Memo}
 import world.chunk.{BlockStates}
-import world.collision.{Aabb}
-import world.entities.{Entities, parse_check_entities}
-import world.living.{LivingFacts}
-import world.mob.{ALLAY, COW, ENDER_DRAGON, Mob, PIG, PIGLIN, VILLAGER, WARDEN, ZOMBIE}
+import world.collision.{Aabb, CollisionBlocks}
+import world.entities.{Entities, EntityTicking, parse_check_entities}
+import world.entity_data.{INT, Value}
+import world.experience_orb.{Follower}
+import world.inside.{GatewayExit, Gateways, Rain}
+import world.living.{LivingFacts, Warding}
+import world.loot.{LootParams}
+import world.mob.{ALLAY, COW, ENDER_DRAGON, Mob, MobLight, PIG, PIGLIN, VILLAGER, WARDEN, WOLF, ZOMBIE}
+import world.movement.{MovementStates}
+import world.navigation.{NavLevel, SentBlock}
 import world.pos.{BlockPos}
 import world.variants.{MobFacts}
 import worldgen.facts.{Facts}
@@ -106,6 +121,402 @@ fn check_frozen_ai_and_shared_cow(lf: LivingFacts, mf: MobFacts) {
     check(not vil2.wants_golem_at(200), String("frozen villager with golem_detected_recently should not want golem"))
 }
 
+fn outcome_eq(a: AttributeOutcome, b: AttributeOutcome) -> bool {
+    return match a {
+        AttributeOutcome.NoAttribute => match b { AttributeOutcome.NoAttribute => true, _ => false },
+        AttributeOutcome.NoModifier => match b { AttributeOutcome.NoModifier => true, _ => false },
+        AttributeOutcome.Present => match b { AttributeOutcome.Present => true, _ => false },
+        AttributeOutcome.Done(av, ar) => match b { AttributeOutcome.Done(bv, br) => av == bv and ar == br, _ => false },
+    }
+}
+
+// B1 + B2b: freeze a mob (sharing Attributes and EntityData), exercise every public Attributes
+// mutator, every attribute_command path (including Remove on present and missing modifier ids),
+// and every public EntityData mutator, asserting exact parity against an unshared twin and zero
+// bleed into the frozen snapshot.
+fn check_every_cow_mutator_parity(lf: LivingFacts, mf: MobFacts) {
+    let mod_a = Identifier.parse("test:mod_a")!
+    let mod_b = Identifier.parse("test:mod_b")!
+    let mod_perm = Identifier.parse("test:mod_perm")!
+    let mod_mc = Identifier.parse("minecraft:boost")!
+    let mod_missing = Identifier.parse("test:no_such_mod")!
+
+    // Prepare a mob with pre-existing attribute instances and modifiers so `share()` puts
+    // non-empty lists into Shared backing (exposing any mutator that skips `take_own()`).
+    var base_mob = Mob.made(lf, mf, ZOMBIE, 0u32, 50, 500i64, 1.5, 64.0, 1.5)
+    base_mob.living.attributes.set_base(lf.max_health, 24.0)
+    base_mob.living.attributes.add_permanent(lf.max_health, Modifier { id: mod_a.copy(), amount: 2.0, operation: ADD_VALUE })
+    base_mob.living.attributes.update(lf.max_health, Modifier { id: mod_mc.copy(), amount: 1.0, operation: ADD_VALUE })
+    base_mob.living.data.set(0usize, Value.Byte(1i8))
+
+    // Helper: every individual Attributes mutator called starting from a freshly shared copy
+    // (shared_live, frozen_snap) compared against an unshared twin (`twin`).
+    let saved_attrs = base_mob.living.attributes.pack()
+
+    // 1. Attributes.instance (creating a new instance on a shared Attributes)
+    {
+        var twin = base_mob.living.attributes.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.attributes
+        let snap_ref = twin.copy()
+        check(live.is_shared() and snap_m.living.attributes.is_shared(), String("Attributes should be shared after freeze"))
+        let r1 = live.instance(lf.armor)
+        let r2 = twin.instance(lf.armor)
+        check(r1 == r2 and live.equals_for_check(twin), String("Attributes.instance diverged from unshared twin"))
+        check(snap_m.living.attributes.equals_for_check(snap_ref), String("Attributes.instance mutated frozen snapshot"))
+    }
+    // 2. Attributes.set_base
+    {
+        var twin = base_mob.living.attributes.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.attributes
+        let snap_ref = twin.copy()
+        live.set_base(lf.max_health, 33.0)
+        twin.set_base(lf.max_health, 33.0)
+        check(live.equals_for_check(twin), String("Attributes.set_base diverged from unshared twin"))
+        check(snap_m.living.attributes.equals_for_check(snap_ref), String("Attributes.set_base mutated frozen snapshot"))
+    }
+    // 3. Attributes.replace (specifically exercised by mutation check 1!)
+    {
+        var twin = base_mob.living.attributes.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.attributes
+        let snap_ref = twin.copy()
+        let m = Modifier { id: mod_a.copy(), amount: 7.5, operation: ADD_VALUE }
+        live.replace(lf.max_health, m.copy())
+        twin.replace(lf.max_health, m)
+        check(live.equals_for_check(twin), String("Attributes.replace diverged from unshared twin"))
+        check(live.value(lf.max_health) == twin.value(lf.max_health), String("Attributes.replace value mismatch"))
+        check(snap_m.living.attributes.equals_for_check(snap_ref), String("Attributes.replace mutated frozen snapshot"))
+    }
+    // 4. Attributes.update
+    {
+        var twin = base_mob.living.attributes.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.attributes
+        let snap_ref = twin.copy()
+        let m = Modifier { id: mod_b.copy(), amount: 4.0, operation: ADD_VALUE }
+        live.update(lf.max_health, m.copy())
+        twin.update(lf.max_health, m)
+        check(live.equals_for_check(twin), String("Attributes.update diverged from unshared twin"))
+        check(snap_m.living.attributes.equals_for_check(snap_ref), String("Attributes.update mutated frozen snapshot"))
+    }
+    // 5. Attributes.add_permanent
+    {
+        var twin = base_mob.living.attributes.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.attributes
+        let snap_ref = twin.copy()
+        let m = Modifier { id: mod_perm.copy(), amount: 3.0, operation: ADD_VALUE }
+        live.add_permanent(lf.max_health, m.copy())
+        twin.add_permanent(lf.max_health, m)
+        check(live.equals_for_check(twin), String("Attributes.add_permanent diverged from unshared twin"))
+        check(snap_m.living.attributes.equals_for_check(snap_ref), String("Attributes.add_permanent mutated frozen snapshot"))
+    }
+    // 6. Attributes.remove_modifier / take_off
+    {
+        var twin = base_mob.living.attributes.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.attributes
+        let snap_ref = twin.copy()
+        live.take_off(lf.max_health, mod_a.copy())
+        twin.take_off(lf.max_health, mod_a.copy())
+        check(live.equals_for_check(twin), String("Attributes.take_off diverged from unshared twin"))
+        check(snap_m.living.attributes.equals_for_check(snap_ref), String("Attributes.take_off mutated frozen snapshot"))
+    }
+    // 7. Attributes.take_off_minecraft
+    {
+        var twin = base_mob.living.attributes.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.attributes
+        let snap_ref = twin.copy()
+        live.take_off_minecraft(lf.max_health, "boost")
+        twin.take_off_minecraft(lf.max_health, "boost")
+        check(live.equals_for_check(twin), String("Attributes.take_off_minecraft diverged from unshared twin"))
+        check(snap_m.living.attributes.equals_for_check(snap_ref), String("Attributes.take_off_minecraft mutated frozen snapshot"))
+    }
+    // 8. Attributes.apply
+    {
+        var twin = base_mob.living.attributes.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.attributes
+        let snap_ref = twin.copy()
+        live.apply(saved_attrs.copy())
+        twin.apply(saved_attrs.copy())
+        check(live.equals_for_check(twin), String("Attributes.apply diverged from unshared twin"))
+        check(snap_m.living.attributes.equals_for_check(snap_ref), String("Attributes.apply mutated frozen snapshot"))
+    }
+    // 9. B1: attribute_command Remove (present modifier AND missing modifier AND BaseSet/BaseReset/Add)
+    {
+        var twin = base_mob.living.attributes.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.attributes
+        let snap_ref = twin.copy()
+        // Missing modifier id on a freshly frozen shared Attributes must return NoModifier, not panic.
+        let miss1 = attribute_command(mut live, lf.max_health, AttributeAction.Remove(mod_missing.copy()))
+        let miss2 = attribute_command(mut twin, lf.max_health, AttributeAction.Remove(mod_missing.copy()))
+        check(outcome_eq(miss1, miss2) and outcome_eq(miss1, AttributeOutcome.NoModifier), String("attribute_command Remove missing diverged"))
+        // Present modifier id on a freshly frozen shared Attributes must remove cleanly, not panic.
+        let hit1 = attribute_command(mut live, lf.max_health, AttributeAction.Remove(mod_a.copy()))
+        let hit2 = attribute_command(mut twin, lf.max_health, AttributeAction.Remove(mod_a.copy()))
+        check(outcome_eq(hit1, hit2) and live.equals_for_check(twin), String("attribute_command Remove present diverged"))
+        check(snap_m.living.attributes.equals_for_check(snap_ref), String("attribute_command Remove mutated frozen snapshot"))
+        // Add, BaseSet, BaseReset on freshly re-shared Attributes
+        live.share()
+        let snap2 = live.copy()
+        let add1 = attribute_command(mut live, lf.max_health, AttributeAction.Add(mod_b.copy(), 5.0, ADD_VALUE))
+        let add2 = attribute_command(mut twin, lf.max_health, AttributeAction.Add(mod_b.copy(), 5.0, ADD_VALUE))
+        check(outcome_eq(add1, add2) and live.equals_for_check(twin), String("attribute_command Add diverged"))
+        let set1 = attribute_command(mut live, lf.max_health, AttributeAction.BaseSet(18.0))
+        let set2 = attribute_command(mut twin, lf.max_health, AttributeAction.BaseSet(18.0))
+        check(outcome_eq(set1, set2) and live.equals_for_check(twin), String("attribute_command BaseSet diverged"))
+        let rst1 = attribute_command(mut live, lf.max_health, AttributeAction.BaseReset)
+        let rst2 = attribute_command(mut twin, lf.max_health, AttributeAction.BaseReset)
+        check(outcome_eq(rst1, rst2) and live.equals_for_check(twin), String("attribute_command BaseReset diverged"))
+        check(not snap2.has_modifier(lf.max_health, mod_b), String("attribute_command Add leaked into snapshot"))
+    }
+
+    // Now test EVERY public EntityData mutator starting from a freshly shared copy vs an unshared twin.
+    // 1. EntityData.define
+    {
+        var twin = base_mob.living.data.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.data
+        let snap_ref = twin.copy()
+        check(live.is_shared() and snap_m.living.data.is_shared(), String("EntityData should be shared after freeze"))
+        live.define(INT, Value.Number(77))
+        twin.define(INT, Value.Number(77))
+        check(live.equals_for_check(twin), String("EntityData.define diverged"))
+        check(snap_m.living.data.equals_for_check(snap_ref), String("EntityData.define mutated frozen snapshot"))
+    }
+    // 2. EntityData.redefine
+    {
+        var twin = base_mob.living.data.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.data
+        let snap_ref = twin.copy()
+        live.redefine(1usize, Value.Number(123))
+        twin.redefine(1usize, Value.Number(123))
+        check(live.equals_for_check(twin), String("EntityData.redefine diverged"))
+        check(snap_m.living.data.equals_for_check(snap_ref), String("EntityData.redefine mutated frozen snapshot"))
+    }
+    // 3. EntityData.take_first
+    {
+        var src = base_mob.living.data.copy()
+        src.set(1usize, Value.Number(250))
+        src.share()
+        var twin = base_mob.living.data.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.data
+        let snap_ref = twin.copy()
+        live.take_first(src, 2usize)
+        twin.take_first(src, 2usize)
+        check(live.equals_for_check(twin), String("EntityData.take_first diverged"))
+        check(snap_m.living.data.equals_for_check(snap_ref), String("EntityData.take_first mutated frozen snapshot"))
+    }
+    // 4. EntityData.set & set_flag
+    {
+        var twin = base_mob.living.data.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.data
+        let snap_ref = twin.copy()
+        live.set(1usize, Value.Number(150))
+        twin.set(1usize, Value.Number(150))
+        live.set_flag(0usize, 2, true)
+        twin.set_flag(0usize, 2, true)
+        check(live.equals_for_check(twin), String("EntityData.set/set_flag diverged"))
+        check(snap_m.living.data.equals_for_check(snap_ref), String("EntityData.set mutated frozen snapshot"))
+    }
+    // 5. EntityData.mark_changed
+    {
+        var twin = base_mob.living.data.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.data
+        let snap_ref = twin.copy()
+        live.mark_changed(1usize)
+        twin.mark_changed(1usize)
+        check(live.equals_for_check(twin), String("EntityData.mark_changed diverged"))
+        check(snap_m.living.data.equals_for_check(snap_ref), String("EntityData.mark_changed mutated frozen snapshot"))
+    }
+    // 6. EntityData.force
+    {
+        var twin = base_mob.living.data.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.data
+        let snap_ref = twin.copy()
+        live.force(1usize, Value.Number(300))
+        twin.force(1usize, Value.Number(300))
+        check(live.equals_for_check(twin), String("EntityData.force diverged"))
+        check(snap_m.living.data.equals_for_check(snap_ref), String("EntityData.force mutated frozen snapshot"))
+    }
+    // 7. EntityData.clear_dirty
+    {
+        var twin = base_mob.living.data.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.data
+        let snap_ref = twin.copy()
+        live.clear_dirty()
+        twin.clear_dirty()
+        check(live.equals_for_check(twin), String("EntityData.clear_dirty diverged"))
+        check(snap_m.living.data.equals_for_check(snap_ref), String("EntityData.clear_dirty mutated frozen snapshot"))
+    }
+    // 8. EntityData.pack_dirty (specifically exercised by mutation check 2!)
+    {
+        var twin = base_mob.living.data.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.data
+        let snap_ref = twin.copy()
+        let p1 = live.pack_dirty()
+        let p2 = twin.pack_dirty()
+        check(p1 == p2 and p1 != none, String("EntityData.pack_dirty packed bytes diverged from unshared twin"))
+        check(live.equals_for_check(twin), String("EntityData.pack_dirty post-state diverged from unshared twin"))
+        check(snap_m.living.data.equals_for_check(snap_ref), String("EntityData.pack_dirty mutated frozen snapshot"))
+    }
+    // 9. EntityData.dirty_entries & set_loaded
+    {
+        var twin = base_mob.living.data.copy()
+        let (live_m, snap_m) = base_mob.copy().freeze_copy_own()
+        var live = live_m.living.data
+        let snap_ref = twin.copy()
+        let d1 = live.dirty_entries()
+        let d2 = twin.dirty_entries()
+        check(d1 == d2 and not d1.is_empty(), String("EntityData.dirty_entries diverged"))
+        live.share()
+        live.set_loaded(200, some(Tag.Str(String("bob"))), true, true)
+        twin.set_loaded(200, some(Tag.Str(String("bob"))), true, true)
+        check(live.equals_for_check(twin), String("EntityData.set_loaded diverged"))
+        check(snap_m.living.data.equals_for_check(snap_ref), String("EntityData.dirty_entries/set_loaded mutated frozen snapshot"))
+    }
+}
+
+pub struct BorderWorld {}
+
+impl CollisionBlocks for BorderWorld {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? { _ = (x, y, z); return some(0) }
+}
+
+impl EntityTicking for BorderWorld {
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return false }
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+}
+
+impl MobLight for BorderWorld {
+    fn magic_light(self, x: i32, y: i32, z: i32) -> f32 { _ = (x, y, z); return 1.0f32 }
+    fn monsters_burn(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn sees_sky(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return true }
+    fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? { _ = (x, y, z); return none }
+    fn bright_outside(self) -> bool { return true }
+    fn zombifies(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+impl NavLevel for BorderWorld {
+    fn level_time(self) -> i64 { return 0 }
+    fn top_y(self) -> i32 { return 319 }
+    fn sent_first(self) -> u64 { return 0 }
+    fn sent_total(self) -> u64 { return 0 }
+    fn sent_at(self, i: u64) -> SentBlock { return SentBlock { x: i32.wrap(i), y: 0, z: 0, old: 0, now: 0 } }
+}
+
+impl Rain for BorderWorld {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+impl Warding for BorderWorld {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        _ = (worn.len(), params.this_entity, random.next_int(), theirs.next_int())
+        return (0.0f32, List<String>())
+    }
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        _ = (worn.len(), params.this_entity, random.next_int())
+        return (false, List<String>())
+    }
+}
+
+impl Gateways for BorderWorld {
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit { _ = (x, y, z); return GatewayExit.Nowhere }
+    fn gateways_allowed(self) -> bool { return false }
+    fn end_leads_within(self) -> bool { return false }
+    fn end_exit_within(self) -> (f64, f64, f64, f32, f32)? { return none }
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+// S1: border-chunk pre-skip (`listed == true, ticks_entities == false`) skips truly idle mobs
+// with zero frozen copies, while never skipping `prepare_mob`'s side effects (`owner_found`
+// refresh, clearing `others`, clearing `teleport_boxes`).
+fn check_s1_preskip_side_effects(v: Vanilla, lf: LivingFacts, mf: MobFacts) {
+    let r = v.registries.value.copy()
+    let f = Facts.new(r.builtin[r.find_builtin("block")!].copy(), r.builtin[r.find_builtin("fluid")!].copy(), block_states(r)!)!
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let blocks = BorderWorld {}
+    let owner_uuid = (999i64, 888i64)
+    let owner_player = Follower { id: 77, uuid: some(owner_uuid), x: 2.0, y: 64.0, z: 2.0, eyes: 65.62, height: 1.8, dead: false, spectator: false, creative: false }
+
+    // 1. Idle border cow under an active split cut: pre-skipped with 0 dirty frozen rows!
+    {
+        var es = Entities.new()
+        es.set_check_entities(true)
+        let cow = Mob.made(lf, mf, COW, 0u32, 300, 3000i64, 5.5, 64.0, 5.5)
+        let dummy = Mob.made(lf, mf, COW, 0u32, 399, 3999i64, 1005.5, 64.0, 5.5)
+        es.add_mob(cow)
+        es.add_mob(dummy)
+        var homes = Map<i32, usize>()
+        homes.insert(300, 0)
+        homes.insert(399, 1)
+        es.migrate(homes, 2)
+        es.begin_tick()
+        es.begin_owner(0)
+        var sounds = List<EntitySound>()
+        while es.tick_next(u64.MAX, f, m, t, lf, NoWear {}, blocks, -64, false, [owner_player.copy()], mut sounds) {}
+        check(es.dirty_cut_count() == 0, String("S1 idle border cow should pre-skip with 0 frozen snapshots"))
+        es.end_owner()
+        es.end_tick()
+    }
+
+    // 2. Tamed wolf with owner_found == none while its non-player living owner is in `Entities`
+    //    + cow with stale `others` & `teleport_boxes`: must NOT pre-skip, must refresh
+    //    `owner_found`, and must clear `others` and `teleport_boxes`.
+    {
+        var es = Entities.new()
+        es.set_check_entities(true)
+        var owner_mob = Mob.made(lf, mf, VILLAGER, 0u32, 305, 999i64, 12.5, 64.0, 12.5)
+        owner_mob.living.body.uuid = owner_uuid
+        var wolf = Mob.made(lf, mf, WOLF, 0u32, 301, 3001i64, 5.5, 64.0, 5.5)
+        wolf.wolf_born_tame(owner_uuid, 14)
+        wolf.owner_found = none
+        var dirty_cow = Mob.made(lf, mf, COW, 0u32, 302, 3002i64, 8.5, 64.0, 8.5)
+        dirty_cow.living.body.others.push(Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 })
+        dirty_cow.living.teleport_boxes.push(Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 })
+        let dummy = Mob.made(lf, mf, COW, 0u32, 399, 3999i64, 1005.5, 64.0, 5.5)
+        es.add_mob(owner_mob)
+        es.add_mob(wolf)
+        es.add_mob(dirty_cow)
+        es.add_mob(dummy)
+        var homes = Map<i32, usize>()
+        homes.insert(305, 0)
+        homes.insert(301, 0)
+        homes.insert(302, 0)
+        homes.insert(399, 1)
+        es.migrate(homes, 2)
+        es.begin_tick()
+        es.begin_owner(0)
+        var sounds = List<EntitySound>()
+        while es.tick_next(u64.MAX, f, m, t, lf, NoWear {}, blocks, -64, false, List<Follower>(), mut sounds) {}
+        es.end_owner()
+        es.end_tick()
+
+        let w_after = es.lend_mob(301) ?? panic("missing 301")
+        check(w_after.owner_found != none, String("S1 pre-skip skipped prepare_mob owner_found refresh"))
+        es.give_back_mob(w_after)
+        let c_after = es.lend_mob(302) ?? panic("missing 302")
+        check(c_after.living.body.others.is_empty(), String("S1 pre-skip skipped clearing living.body.others"))
+        check(c_after.living.teleport_boxes.is_empty(), String("S1 pre-skip skipped clearing living.teleport_boxes"))
+        es.give_back_mob(c_after)
+    }
+}
+
 fn build_split_store(lf: LivingFacts, mf: MobFacts) -> Entities {
     var es = Entities.new()
     es.set_check_entities(true)
@@ -166,47 +577,38 @@ fn check_lazy_cut_operations(lf: LivingFacts, mf: MobFacts) {
 
     // Owner 2 reads owner 1's entities and owner 0's untouched entity through `read_cut(2)`.
     // Every remote read checks the lazy frozen row and sparse section/chunk overlays against
-    // the deep-copy oracle!
+    // the deep-copy oracle (including full saved() NBT).
     es.begin_owner(2)
     es.read_cut(2)
-    // Untouched owner 0 entity (100): shared live Box, zero copy, passes oracle check.
     let p100 = es.place(100) ?? panic("remote missing untouched 100")
     check(p100 == (500.5, 64.0, 500.5), String("untouched 100 position mismatch"))
-    // Mutated & section-moved owner 1 entity (101): remote sees pre-tick position & section!
     let p101 = es.place(101) ?? panic("remote missing mutated 101")
     check(p101 == (2.5, 64.0, 2.5), String("remote saw post-write position for 101"))
     let near_old = es.found_in_cut(Aabb { min_x: 0.0, min_y: 62.0, min_z: 0.0, max_x: 8.0, max_y: 68.0, max_z: 8.0 }, -1, 8)
     check(near_old.contains(101), String("remote cut_sections missed section-moved 101 at old pos"))
     check(near_old.contains(102), String("remote cut_sections missed removed 102 at old pos"))
     check(not near_old.contains(199), String("remote cut_sections exposed mid-tick spawned 199"))
-    // Removed owner 1 entity (102): moved into frozen cut with zero copy.
     check(es.place(102) == some((6.5, 64.0, 6.5)), String("remote missed zero-copy removed 102"))
-    // Mid-tick spawned entity (199): hidden from remote cut.
     let no_place: (f64, f64, f64)? = none
     check(es.place(199) == no_place, String("remote saw mid-tick spawned 199"))
-    // Dismounted ride (103/104): remote still sees pre-tick ride.
     check(es.vehicle_of(103) == some(104), String("remote saw post-dismount state for 103"))
-    // Dragon parts (105): remote sees pre-tick dragon parts.
     let parts = es.parts_in_cut(Aabb { min_x: -40.0, min_y: -40.0, min_z: -40.0, max_x: 40.0, max_y: 100.0, max_z: 40.0 }, -1)
     check(parts > 0, String("remote missed dragon parts"))
-    // Projectile (106): remote can read pre-tick arrow position.
     check(es.place(106) == some((3.5, 65.0, 3.5)), String("remote missed arrow 106"))
     es.close_cut()
     es.end_owner()
 
-    // end_tick verifies the whole cut against the oracle and clears dirty rows + overlays.
     es.end_tick()
 
-    // Post-tick: live mutations are visible normally.
     check(es.place(101) == some((50.5, 96.0, 50.5)), String("post-tick 101 live position lost"))
     check(not es.contains(102), String("post-tick removed 102 still present"))
     check(es.contains(199), String("post-tick spawned 199 missing"))
 }
 
-// Negative control 1: write path that skips the CoW barrier must fail in check mode.
-fn run_neg_skip_barrier(lf: LivingFacts, mf: MobFacts) {
+// Negative control 1 (single-barrier): skip the row barrier for ONE entity (101) once.
+fn run_neg_skip_row_barrier(lf: LivingFacts, mf: MobFacts) {
     var es = build_split_store(lf, mf)
-    es.debug_skip_write_barrier = true
+    es.debug_skip_row_barrier_id = some(101)
     es.begin_tick()
     es.begin_owner(1)
     var m101 = es.lend_mob(101) ?? panic("missing 101")
@@ -216,7 +618,20 @@ fn run_neg_skip_barrier(lf: LivingFacts, mf: MobFacts) {
     es.end_tick()
 }
 
-// Negative control 2: remote reader handed the post-write live row must fail in check mode.
+// Negative control 2 (single-barrier): skip the section overlay save ONCE during a section move.
+fn run_neg_skip_section_barrier(lf: LivingFacts, mf: MobFacts) {
+    var es = build_split_store(lf, mf)
+    es.begin_tick()
+    es.begin_owner(1)
+    es.debug_skip_section_barrier_once = true
+    var m101 = es.lend_mob(101) ?? panic("missing 101")
+    m101.living.snap_to(50.5, 96.0, 50.5, 0.0f32, 0.0f32)
+    es.give_back_mob(m101)
+    es.end_owner()
+    es.end_tick()
+}
+
+// Negative control 3: remote reader handed the post-write live row must fail in check mode.
 fn run_neg_live_remote(lf: LivingFacts, mf: MobFacts) {
     var es = build_split_store(lf, mf)
     es.begin_tick()
@@ -234,11 +649,20 @@ fn run_neg_live_remote(lf: LivingFacts, mf: MobFacts) {
     es.end_tick()
 }
 
-// Negative control 3: reading omitted AI state on a frozen mob snapshot must panic.
+// Negative control 4: reading omitted AI state on a frozen mob snapshot must panic.
 fn run_neg_frozen_ai(lf: LivingFacts, mf: MobFacts) {
     let vil = Mob.made(lf, mf, VILLAGER, 0u32, 10, 100i64, 1.5, 64.0, 2.5)
     let (_, snap) = vil.freeze_copy_own()
     _ = snap.live_navigation()
+}
+
+// Negative control 5: calling `migrate` while a tick cut is active must panic.
+fn run_neg_migrate_active_cut(lf: LivingFacts, mf: MobFacts) {
+    var es = build_split_store(lf, mf)
+    es.begin_tick()
+    var homes = Map<i32, usize>()
+    homes.insert(100, 0)
+    es.migrate(homes, 1)
 }
 
 fn check_negative_control(mode: str, expected: str) {
@@ -255,16 +679,19 @@ fn load_facts(v: Vanilla) -> Facts {
 }
 
 // Full-server 2-player split-tick scenario exercising spawns, removals, section moves, rides,
-// projectiles, dragon parts, and departed entities under CALCITE_CHECK_ENTITIES, returning both
-// clients' exact raw play packet bytes plus entity data queries.
-fn run_split_server(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<(i32, List<u8>)>, List<(i32, List<u8>)>, String) {
+// projectiles, dragon parts, departed entities, and `/attribute ... modifier add/remove` on
+// frozen mobs and armor stands under CALCITE_CHECK_ENTITIES. When `eager_cut` is true, runs
+// an independent eager deep-copy cut reference (no lazy sharing, no CowList.share, no pre-skip).
+fn run_split_server(v: Vanilla, rsa: RsaKey, threads: usize, eager_cut: bool) -> (List<(i32, List<u8>)>, List<(i32, List<u8>)>, String) {
     set_workers(threads)
-    let (made, west) = one_player(v, rsa, "cal1866-{threads}", "West", true, some(100))
+    let label = if eager_cut { "eager" } else { "lazy" }
+    let (made, west) = one_player(v, rsa, "cal1866-{label}-{threads}", "West", true, some(100))
     var rig = made
     let east = rig.join("East", some(200))
     rig.console(String("tp East 1024 -60 0"))
     rig.accept_pending(east)
     rig.tick_n(3)
+    rig.server.set_eager_cut(eager_cut)
     rig.server.check_entities(true)
     rig.clients[west].play_bytes = some(List<(i32, List<u8>)>())
     rig.clients[east].play_bytes = some(List<(i32, List<u8>)>())
@@ -274,8 +701,8 @@ fn run_split_server(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<(i32, List
     rig.console(String("summon pig 1026 -60 2 \{Tags:[\"e_pig\"]\}"))
     rig.console(String("summon villager 4 -60 2 \{Tags:[\"w_vil\"]\}"))
     rig.console(String("summon villager 1028 -60 2 \{Tags:[\"e_vil\"]\}"))
-    rig.console(String("summon armor_stand 5 -60 2"))
-    rig.console(String("summon armor_stand 1029 -60 2"))
+    rig.console(String("summon armor_stand 5 -60 2 \{Tags:[\"w_stand\"]\}"))
+    rig.console(String("summon armor_stand 1029 -60 2 \{Tags:[\"e_stand\"]\}"))
     rig.console(String("summon pig 6 -60 4 \{Passengers:[\{id:\"minecraft:zombie\",Tags:[\"w_rider\"]\}]\}"))
     rig.console(String("summon pig 1030 -60 4 \{Passengers:[\{id:\"minecraft:zombie\",Tags:[\"e_rider\"]\}]\}"))
     rig.console(String("summon arrow 3 -58 2 \{Motion:[0.4,0.0,0.0]\}"))
@@ -284,6 +711,17 @@ fn run_split_server(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<(i32, List
     rig.console(String("summon zombie 12 -60 2 \{Tags:[\"w_kill\"]\}"))
     rig.console(String("summon zombie 1036 -60 2 \{Tags:[\"e_kill\"]\}"))
     rig.tick_n(5)
+
+    // B1 end-to-end: `/attribute ... modifier add/remove` (present and missing id) on frozen mob
+    // and frozen armor stand after split ticks have shared their Attributes!
+    let attr_add_mob = answer(mut rig, "attribute @e[tag=w_pig,limit=1] minecraft:max_health modifier add test:cal1866 4 add_value")
+    let attr_add_stand = answer(mut rig, "attribute @e[tag=w_stand,limit=1] minecraft:max_health modifier add test:cal1866 4 add_value")
+    rig.tick_n(2)
+    let attr_rm_miss_mob = answer(mut rig, "attribute @e[tag=w_pig,limit=1] minecraft:max_health modifier remove test:missing")
+    let attr_rm_hit_mob = answer(mut rig, "attribute @e[tag=w_pig,limit=1] minecraft:max_health modifier remove test:cal1866")
+    let attr_rm_miss_stand = answer(mut rig, "attribute @e[tag=w_stand,limit=1] minecraft:max_health modifier remove test:missing")
+    let attr_rm_hit_stand = answer(mut rig, "attribute @e[tag=w_stand,limit=1] minecraft:max_health modifier remove test:cal1866")
+    rig.tick_n(2)
 
     // Section moves + removals + cross-region departure (/tp across regions).
     rig.console(String("tp @e[tag=w_pig] 22 -42 22"))
@@ -301,7 +739,7 @@ fn run_split_server(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<(i32, List
     rig.tick_n(8)
 
     check(rig.server.mob_turn_width(0) == 2, String("CAL-1866 test never split into two mob waves"))
-    let summary = "{answer(mut rig, "data get entity @e[tag=w_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=w_vil,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_vil,limit=1] Pos")}"
+    let summary = "{attr_add_mob}\n{attr_add_stand}\n{attr_rm_miss_mob}\n{attr_rm_hit_mob}\n{attr_rm_miss_stand}\n{attr_rm_hit_stand}\n{answer(mut rig, "data get entity @e[tag=w_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=w_vil,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_vil,limit=1] Pos")}"
     let w_bytes = rig.clients[west].play_bytes.take() ?? List<(i32, List<u8>)>()
     let e_bytes = rig.clients[east].play_bytes.take() ?? List<(i32, List<u8>)>()
     stopped(mut rig)
@@ -316,12 +754,16 @@ pub fn main() {
             let f = load_facts(v)
             let lf = LivingFacts.new(f)
             let mf = MobFacts.vanilla(4, [1], [2])
-            if mode == "skip_barrier" {
-                run_neg_skip_barrier(lf, mf)
+            if mode == "skip_row_barrier" {
+                run_neg_skip_row_barrier(lf, mf)
+            } else if mode == "skip_section_barrier" {
+                run_neg_skip_section_barrier(lf, mf)
             } else if mode == "live_remote" {
                 run_neg_live_remote(lf, mf)
             } else if mode == "frozen_ai" {
                 run_neg_frozen_ai(lf, mf)
+            } else if mode == "migrate_active_cut" {
+                run_neg_migrate_active_cut(lf, mf)
             } else {
                 panic("unknown negative control mode: {mode}")
             }
@@ -336,22 +778,30 @@ pub fn main() {
     let mf = MobFacts.vanilla(4, [1], [2])
 
     check_frozen_ai_and_shared_cow(lf, mf)
+    check_every_cow_mutator_parity(lf, mf)
+    check_s1_preskip_side_effects(v, lf, mf)
     check_lazy_cut_operations(lf, mf)
 
-    check_negative_control("skip_barrier", "CALCITE_CHECK_ENTITIES")
+    check_negative_control("skip_row_barrier", "CALCITE_CHECK_ENTITIES")
+    check_negative_control("skip_section_barrier", "CALCITE_CHECK_ENTITIES")
     check_negative_control("live_remote", "CALCITE_CHECK_ENTITIES")
     check_negative_control("frozen_ai", "cannot access omitted AI state on frozen mob")
+    check_negative_control("migrate_active_cut", "Entities.migrate called during an active tick cut")
 
     let original = unsafe { workers() }
     let rsa = RsaKey.generate(1024)
-    let (w1, e1, s1) = run_split_server(v, rsa, 1usize)
-    let (w4, e4, s4) = run_split_server(v, rsa, 4usize)
+    let (we, ee, se) = run_split_server(v, rsa, 1usize, true)
+    let (w1, e1, s1) = run_split_server(v, rsa, 1usize, false)
+    let (w4, e4, s4) = run_split_server(v, rsa, 4usize, false)
     set_workers(original)
 
-    check(not w1.is_empty() and not e1.is_empty(), String("clients received no play packets"))
+    check(not we.is_empty() and not ee.is_empty(), String("clients received no play packets"))
+    check(we == w1, "eager reference vs lazy 1-worker differed on West raw play packet bytes ({we.len()} vs {w1.len()} packets)")
+    check(ee == e1, "eager reference vs lazy 1-worker differed on East raw play packet bytes ({ee.len()} vs {e1.len()} packets)")
+    check(se == s1, "eager reference vs lazy 1-worker differed on entity state:\n{se}\n----\n{s1}")
     check(w1 == w4, "1 worker vs 4 workers differed on West raw play packet bytes ({w1.len()} vs {w4.len()} packets)")
     check(e1 == e4, "1 worker vs 4 workers differed on East raw play packet bytes ({e1.len()} vs {e4.len()} packets)")
     check(s1 == s4, "1 worker vs 4 workers differed on entity state:\n{s1}\n----\n{s4}")
-    println("cal_1866: West {w1.len()} packets, East {e1.len()} packets identical (1 vs 4 workers), 3 negative controls failed as expected")
+    println("cal_1866: West {w1.len()} packets, East {e1.len()} packets identical (eager ref vs lazy 1w vs lazy 4w), all CowList mutators verified, 5 negative controls failed as expected")
     println("ok")
 }

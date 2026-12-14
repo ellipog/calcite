@@ -692,7 +692,32 @@ fn living_equal_for_check(a: Living, b: Living) -> String? {
     return none
 }
 
-fn entity_equal_for_check(lazy: Entity, oracle: Entity) -> String? {
+fn saved_entity_for_check(e: Entity) -> Tag {
+    return match e {
+        Entity.Item(a) => a.saved(),
+        Entity.Orb(a) => a.saved(),
+        Entity.Stand(a) => a.saved(),
+        Entity.Mob(a) => a.saved(),
+        Entity.Arrow(a) => a.saved(),
+        Entity.Thrown(a) => a.saved(),
+        Entity.Cloud(a) => a.saved(),
+        Entity.Crystal(a) => a.saved(),
+        Entity.Eye(a) => a.saved(),
+        Entity.Fireball(a) => a.saved(),
+        Entity.Tnt(a) => a.saved(),
+        Entity.Falling(a) => a.saved(),
+        Entity.Boat(a) => a.saved(),
+        Entity.Cart(a) => a.saved(),
+        Entity.Knot(a) => a.saved(),
+        Entity.Hanging(a) => a.saved(),
+        Entity.Fangs(a) => a.saved(),
+        Entity.Bolt(a) => a.saved(),
+        Entity.Omen(a) => a.saved(),
+        Entity.Prop(a) => a.saved(),
+    }
+}
+
+fn entity_fields_equal_for_check(lazy: Entity, oracle: Entity) -> String? {
     match lazy {
         Entity.Mob(a) => {
             let Entity.Mob(b) = oracle else return some(String("entity variant mismatch"))
@@ -835,6 +860,16 @@ fn entity_equal_for_check(lazy: Entity, oracle: Entity) -> String? {
             return body_equal_for_check(a.body, b.body)
         },
     }
+}
+
+fn entity_equal_for_check(lazy: Entity, oracle: Entity) -> String? {
+    if let diff = entity_fields_equal_for_check(lazy, oracle) {
+        return some(diff)
+    }
+    if saved_entity_for_check(lazy) != saved_entity_for_check(oracle) {
+        return some(String("entity.saved NBT mismatch"))
+    }
+    return none
 }
 
 struct MobEffect {
@@ -1128,9 +1163,11 @@ pub struct Entities {
     pub check_entities: bool = false
     check_entities_init: bool = false
     oracle: Box<EntityOracle>? = none
-    /// Test-only negative-control switches for verifying write-barrier and cut-reader enforcement.
-    pub debug_skip_write_barrier: bool = false
+    /// Test-only switches for single-barrier negative controls, live-remote control, and eager-copy reference mode.
+    pub debug_skip_row_barrier_id: i32? = none
+    pub debug_skip_section_barrier_once: bool = false
     pub debug_force_live_remote: bool = false
+    pub debug_eager_cut: bool = false
     /// With the rescue journal, the chunks an entity came into or went out of since it last took
     /// them, so the chunks an entity moves between are journaled together (CAL-1040).
     pub journaling: bool = false
@@ -1615,7 +1652,7 @@ impl Entities {
     }
 
     fn ensure_frozen_slot(mut self, k: usize, off: usize) {
-        if not self.cut_active or self.debug_skip_write_barrier {
+        if not self.cut_active {
             return
         }
         if off >= self.stores[k].cut_len {
@@ -1623,6 +1660,16 @@ impl Entities {
         }
         if self.stores[self.width + k].rows[off] != none {
             return
+        }
+        if let skip_id = self.debug_skip_row_barrier_id {
+            let hit = match self.stores[k].rows[off] {
+                some(live_ref) => id_of(live_ref.value!) == skip_id,
+                none => false,
+            }
+            if hit {
+                self.debug_skip_row_barrier_id = none
+                return
+            }
         }
         let live_bx = self.stores[k].rows[off].take() else return
         let (live_e, snap_e) = freeze_entity_own(unbox_entity(live_bx))
@@ -1650,6 +1697,10 @@ impl Entities {
 
     fn save_cut_section(mut self, key: i64) {
         if not self.cut_active {
+            return
+        }
+        if self.debug_skip_section_barrier_once {
+            self.debug_skip_section_barrier_once = false
             return
         }
         if not self.cut_sections_saved.contains(key) {
@@ -1714,7 +1765,7 @@ impl Entities {
                 if off < cut_len and store == self.width + k {
                     if let bx = self.stores[store].rows[off] {
                         if let Entity.Mob(m) = bx.value! {
-                            if not m.is_frozen_cut() {
+                            if not self.debug_eager_cut and not m.is_frozen_cut() {
                                 panic("CALCITE_CHECK_ENTITIES ({phase}): store {k} off {off} frozen mob missing frozen_ai tag")
                             }
                         }
@@ -1773,6 +1824,14 @@ impl Entities {
     pub fn set_check_entities(mut self, on: bool) {
         self.check_entities = on
         self.check_entities_init = true
+    }
+
+    pub fn dirty_cut_count(self) -> usize {
+        var total: usize = 0
+        for k in 0..self.width {
+            total += self.stores[k].dirty.len()
+        }
+        return total
     }
 
     pub fn read_cut(mut self, k: usize) {
@@ -5768,7 +5827,7 @@ impl Entities {
                 self.at.departed_uuid.insert(u, (id, i))
             }
         }
-        if existed_at_cut and not self.debug_skip_write_barrier and self.stores[self.width + k].rows[off] == none {
+        if existed_at_cut and self.stores[self.width + k].rows[off] == none {
             if let removed_bx = self.stores[k].rows[off].take() {
                 var moved = removed_bx
                 if let e = mut moved.value {
@@ -6194,6 +6253,16 @@ impl Entities {
     /// `ServerPlayer`, which no cloud's `victims` holds (CAL-1208).
     pub fn forget_dosed(mut self, id: i32) {
         for i in 0..self.home.len() {
+            let is_cloud = match self.stores[self.home[i]].rows[self.offset[i]] {
+                some(ref_e) => match ref_e.value {
+                    some(Entity.Cloud(_)) => true,
+                    _ => false,
+                },
+                none => false,
+            }
+            if not is_cloud {
+                continue
+            }
             let taken_bx = self.take_live_row(i) else continue
             let taken = unbox_entity(taken_bx)
             match taken {
@@ -6214,6 +6283,16 @@ impl Entities {
     pub fn rockets_let_go(mut self, id: i32, stuck: Stuck) -> bool {
         var changed = false
         for i in 0..self.home.len() {
+            let matches = match self.stores[self.home[i]].rows[self.offset[i]] {
+                some(ref_e) => match ref_e.value {
+                    some(Entity.Thrown(p)) => p.rocket and p.attached == some(id) and p.stuck_gone == none,
+                    _ => false,
+                },
+                none => false,
+            }
+            if not matches {
+                continue
+            }
             self.ensure_frozen_handle(i)
             let bx = mut self.stores[self.home[i]].rows[self.offset[i]] else continue
             let e = mut bx.value else continue
@@ -6237,6 +6316,16 @@ impl Entities {
     /// level the rocket is.
     pub fn rockets_moved(mut self, id: i32, x: f64, y: f64, z: f64, yaw: f32, x_rot: f32) {
         for i in 0..self.home.len() {
+            let matches = match self.stores[self.home[i]].rows[self.offset[i]] {
+                some(ref_e) => match ref_e.value {
+                    some(Entity.Thrown(p)) => p.rocket and p.attached == some(id) and p.stuck_gone != none,
+                    _ => false,
+                },
+                none => false,
+            }
+            if not matches {
+                continue
+            }
             let taken_bx = self.take_live_row(i) else continue
             let taken = unbox_entity(taken_bx)
             match taken {
@@ -6269,7 +6358,20 @@ impl Entities {
     /// them is the one removed, which each holds from now on by `ghost`, an ID no entity has, as
     /// it reads them: not alive, gone, where they were.
     pub fn player_renewed(mut self, p: Follower, ghost: i32, lf: LivingFacts) {
+        if self.cut_active {
+            panic("Entities.player_renewed called during an active tick cut")
+        }
         for i in 0..self.home.len() {
+            let is_mob = match self.stores[self.home[i]].rows[self.offset[i]] {
+                some(ref_e) => match ref_e.value {
+                    some(Entity.Mob(_)) => true,
+                    _ => false,
+                },
+                none => false,
+            }
+            if not is_mob {
+                continue
+            }
             let taken_bx = self.take_live_row(i) else continue
             let taken = unbox_entity(taken_bx)
             match taken {
@@ -12722,6 +12824,27 @@ impl Entities {
                     self.stores[self.width + k].rows.push(none)
                 }
             }
+            if self.debug_eager_cut {
+                for k in 0..self.width {
+                    let n = self.stores[k].rows.len()
+                    for off in 0..n {
+                        let snap: Box<Entity?>? = match self.stores[k].rows[off] {
+                            some(live_bx) => some(box_entity(live_bx.value!.copy())),
+                            none => none,
+                        }
+                        if let bx = snap {
+                            self.stores[self.width + k].rows[off] = some(bx)
+                            self.stores[k].dirty.push(off)
+                        }
+                    }
+                }
+                for (ck, list) in self.chunk_sections {
+                    self.cut_chunks_saved.insert(ck, some(list.copy()))
+                }
+                for (sk, list) in self.sections {
+                    self.cut_sections_saved.insert(sk, some(list.copy()))
+                }
+            }
             if self.check_entities {
                 var snap_stores = List<List<Box<Entity?>?>>()
                 for k in 0..self.width {
@@ -13287,7 +13410,12 @@ impl Entities {
             some(ref_e) => needs_opened(ref_e.value!, open, end_open),
             none => false,
         }
-        if not need_open {
+        var precomputed = false
+        var pre_listed = false
+        var pre_ticks = false
+        var pre_own_id = 0
+        var pre_rides: i32? = none
+        if not need_open and self.cut_active and not self.debug_eager_cut {
             var skip_tick = false
             var mark_ticking: i32? = none
             if let ref_e = self.stores[self.home[i]].rows[self.offset[i]] {
@@ -13296,6 +13424,11 @@ impl Entities {
                 let r_listed = blocks.listed(rcx, rcz)
                 let r_ticks = r_listed and blocks.ticks_entities(rcx, rcz)
                 let (r_own_id, r_rides, _) = riding_of(ref_e.value!)
+                precomputed = true
+                pre_listed = r_listed
+                pre_ticks = r_ticks
+                pre_own_id = r_own_id
+                pre_rides = r_rides
                 if self.frozen and not self.carries_a_player(r_own_id) {
                     skip_tick = true
                 } else if (r_rides == none or not r_ticks) and idle_at(ref_e.value!, r_listed, r_ticks, self.peaceful) {
@@ -13305,8 +13438,13 @@ impl Entities {
                     skip_tick = true
                 } else if r_listed and not r_ticks {
                     if let Entity.Mob(mob_view) = ref_e.value! {
-                        if mob_view.check_despawn_readonly(self.peaceful, nearest_to(mob_view, players)) == 0 {
-                            skip_tick = true
+                        let taping = if let lr = self.level_random { lr.taping() } else { false }
+                        let holds = mob_view.living.equipment.len() > 1 and (mob_view.living.equipment[0] != none or mob_view.living.equipment[1] != none)
+                        let needs_tp_boxes = self.any_boats and (mob_view.species == ENDERMAN or mob_view.species == CAT or mob_view.species == FOX or holds)
+                        if not taping and mob_view.living.body.others.is_empty() and mob_view.living.teleport_boxes.is_empty() and not needs_tp_boxes and mob_view.owner_found == none and self.owner_found_for(mob_view, players) == none {
+                            if mob_view.check_despawn_readonly(self.peaceful, nearest_to(mob_view, players)) == 0 {
+                                skip_tick = true
+                            }
                         }
                     }
                 }
@@ -13326,18 +13464,26 @@ impl Entities {
                 open_in_place(mut e, open, end_open, self.pearls_kept)
             }
         }
-        let (x, _, z) = place_of(held_bx.value!)
         self.cursor += 1
         self.heard = 0
         // What's in the tick list looks at whether it goes, `checkDespawn`, and of that, what's in
         // range ticks, as `ServerLevel.tick` runs its tick list (D452).
-        let (cx, cz) = (i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
-        let listed = blocks.listed(cx, cz)
-        let ticks = listed and blocks.ticks_entities(cx, cz)
-        // What rides something that has it ticks after that, `tickPassenger`, here only looking at
-        // whether it goes, which it never does from afar while it rides; what rides something gone
-        // gets off it and ticks as it is (D708).
-        let (own_id, rides, _) = riding_of(held_bx.value!)
+        var listed = pre_listed
+        var ticks = pre_ticks
+        var own_id = pre_own_id
+        var rides = pre_rides
+        if not precomputed {
+            let (x, _, z) = place_of(held_bx.value!)
+            let (cx, cz) = (i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
+            listed = blocks.listed(cx, cz)
+            ticks = listed and blocks.ticks_entities(cx, cz)
+            // What rides something that has it ticks after that, `tickPassenger`, here only looking at
+            // whether it goes, which it never does from afar while it rides; what rides something gone
+            // gets off it and ticks as it is (D708).
+            let (r_id, r_veh, _) = riding_of(held_bx.value!)
+            own_id = r_id
+            rides = r_veh
+        }
         // A frozen game's entities wait, but what carries a player, `isEntityFrozen` (CAL-360).
         if self.frozen and not self.carries_a_player(own_id) {
             self.stores[self.home[i]].rows[self.offset[i]] = some(held_bx)
