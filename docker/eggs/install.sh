@@ -95,11 +95,13 @@ valid_version() {
 
 # The Minecraft version a release is for, from its nightly.json, or nothing. A file that isn't
 # one JSON object counts as no file: jq prints what it read before an error, so its output is
-# only used when it succeeds.
+# only used when it succeeds. The version is checked whole in jq, as Bash would drop a trailing
+# line break or a NUL from it before valid_version sees it.
 release_version() {
     local v
     v=$(curl -fsL --retry 3 --max-time 30 "$REPO/releases/download/$1/nightly.json" |
         jq -rs 'if length == 1 and (.[0] | type) == "object" and (.[0].minecraft | type) == "string"
+                and (.[0].minecraft | test("\\A[0-9]{1,4}(\\.[0-9]{1,4}){1,2}\\z"))
             then .[0].minecraft else empty end' 2> /dev/null) || v=""
     if valid_version "$v"; then printf '%s\n' "$v"; fi
 }
@@ -118,10 +120,11 @@ newest_in_feed() {
 # The feed lists the newest first, so the first tag for a version is its newest build.
 version_lines() {
     local lines v t
-    # A list that doesn't parse as a whole counts as no list. Each version and tag is checked
-    # whole here, so one holding a line break or a space can't make a line of its own.
+    # A list that doesn't parse as a whole, or is more than one JSON document, counts as no list.
+    # Each version and tag is checked whole here, so one holding a line break or a space can't
+    # make a line of its own.
     lines=$(curl -fsSL --retry 3 --max-time 30 "$RELEASES" |
-        jq -r '.lines | arrays | .[] | objects
+        jq -rs 'if length == 1 then .[0] else empty end | .lines | arrays | .[] | objects
             | select((.version | type) == "string" and (.tag | type) == "string")
             | select((.version | test("\\A[0-9]{1,4}(\\.[0-9]{1,4}){1,2}\\z"))
                 and (.tag | test("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\\z"))
@@ -177,9 +180,13 @@ if [ "$BUILD" != latest ]; then
         echo "CALCITE_BUILD is $TAG, so it is installed and the Minecraft version ($VERSION) is not used."
     fi
 elif [ "$VERSION" = latest ]; then
-    # A list that doesn't parse as a whole counts as no list.
+    # A list that doesn't parse as a whole, or is more than one JSON document, counts as no list.
+    # The tag is checked whole in jq, as Bash would drop a trailing line break or a NUL from it
+    # before nightly_tag sees it.
     TAG=$(curl -fsSL --retry 3 --max-time 30 "$RELEASES" |
-        jq -r '.lines[0].tag | select(type == "string")' 2> /dev/null) || TAG=""
+        jq -rs 'if length == 1 then .[0] else empty end | .lines[0].tag
+            | select(type == "string" and test("\\Anightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\\.[0-9]+)?\\z"))' \
+            2> /dev/null) || TAG=""
     if ! nightly_tag "$TAG"; then
         echo "calcitemc.com did not name the newest nightly, reading the release feed on GitHub instead."
         FEED=$(curl -fsSL --retry 3 --max-time 30 "$REPO/releases.atom" || true)
