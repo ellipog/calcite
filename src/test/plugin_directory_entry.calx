@@ -172,7 +172,11 @@ fn clean(v: mut Validator, entry: String, bytes: List<u8>, reviews: List<Review>
 
 // Problems about each of `fields` and nothing else.
 fn flags(v: mut Validator, entry: String, bytes: List<u8>, reviews: List<Review>, fields: List<String>, what: String) {
-    let found = problems(mut v, entry, bytes, reviews)
+    expect(problems(mut v, entry, bytes, reviews), fields, what)
+}
+
+// That `found` has a problem about each of `fields`, and no other.
+fn expect(found: List<String>, fields: List<String>, what: String) {
     for field in fields {
         var hit = false
         for p in found {
@@ -615,7 +619,79 @@ fn unreadable(v: mut Validator) {
     flags(mut v, entry.copy(), bundle("id = 'example_homes'\nversion = '1.2.0'\n", ["plugin.wasm"], "x"), List<Review>(), ["bundle"], "manifest without api_version")
     var zip = Writer.new()
     zip.add(String("plugin.wasm"), String("x").to_bytes())
-    flags(mut v, entry, zip.finish(), List<Review>(), ["bundle"], "no manifest")
+    flags(mut v, entry.copy(), zip.finish(), List<Review>(), ["bundle"], "no manifest")
+
+    // The bundle reader quotes names escaped, and its text is quoted once.
+    let esc_char = String.from_utf8([0x1Bu8].to_list()) ?? panic("ESC")
+    var twice = Writer.new()
+    twice.add(String("plugin.toml"), String("id = 'example_homes'\n").to_bytes())
+    twice.add("x{esc_char}.wasm", String("a").to_bytes())
+    twice.add("x{esc_char}.wasm", String("b").to_bytes())
+    let found = problems(mut v, entry, twice.finish(), List<Review>())
+    let bs = "\\"
+    let once = "x{bs}u\{1B\}.wasm"
+    assert(found.len() == 1 and found[0].starts_with("bundle:") and found[0].contains(once.copy()), "a repeated ESC name: {found}")
+    assert(not found[0].contains("{bs}{once}"), "a repeated ESC name escaped twice: {found}")
+}
+
+// The route, badge and port status are checked behind the schema too, so these entries, which
+// it refuses, are given straight to `entry_problems`.
+fn routes(f: Fixture) {
+    let bytes = packed(f, f.toml, f.files, "original")
+    let entry = f.entry.replace(f.placeholder.copy(), digest(bytes)).replace(#""size": 4096"#, "\"size\": {bytes.len()}")
+    let approved = [review(f.id, f.version, bytes, Decision.ManuallyApproved)].to_list()
+    let bs = "\\"
+    let shown = "{bs}u\{1B\}"
+    let badged = f.name == "port"
+    let route = if badged { String("byo_ci") } else { String("manual") }
+    let route_line = quoted("submission", route.copy())
+    let badge_line = quoted("provenance_badge", "Verified CI Build")
+    expect(given(entry.copy(), bytes, approved), List<String>(), "{f.name}: as it is")
+
+    let odd_route = given(changed(entry, route_line.copy(), quoted("submission", "auto{bs}u001b")), bytes, approved)
+    if badged {
+        expect(odd_route.copy(), ["submission", "provenance_badge"], "{f.name}: route")
+    } else {
+        expect(odd_route.copy(), ["submission"], "{f.name}: route")
+    }
+    check_escaped(odd_route, "submission:", shown.copy(), "{f.name}: route")
+
+    // The plugin's entry with a badge it can't have, and the port's as it is.
+    let plain = if badged { entry.copy() } else { changed(entry, "{route_line},", "{route_line},\n  {badge_line},") }
+    let odd_badge = given(changed(plain, badge_line.copy(), quoted("provenance_badge", "Gold{bs}u001b")), bytes, approved)
+    expect(odd_badge.copy(), ["provenance_badge"], "{f.name}: badge")
+    check_escaped(odd_badge, "provenance_badge:", shown.copy(), "{f.name}: badge")
+    let number = given(changed(plain, badge_line.copy(), String(#""provenance_badge": 1"#)), bytes, approved)
+    expect(number, ["provenance_badge"], "{f.name}: a badge that isn't text")
+    let by_hand_entry = if badged { changed(entry, route_line.copy(), quoted("submission", "manual")) } else { plain.copy() }
+    let by_hand = given(by_hand_entry, bytes, approved)
+    expect(by_hand.copy(), ["provenance_badge"], "{f.name}: a badge by hand")
+    assert(by_hand[0].contains("only a release sent by CI"), "{f.name}: a badge by hand: {by_hand}")
+
+    if badged {
+        let status_line = quoted("status", "unofficial")
+        let odd_status = given(changed(entry, status_line.copy(), quoted("status", "endorsed{bs}u001b")), bytes, approved)
+        expect(odd_status.copy(), ["port.status"], "{f.name}: status")
+        check_escaped(odd_status, "port.status:", shown.copy(), "{f.name}: status")
+        let no_status = given(changed(entry, ",\n    {status_line}", String()), bytes, approved)
+        expect(no_status, ["port.status"], "{f.name}: no status")
+    }
+}
+
+// `entry_problems` of the entry `text`, without the schema.
+fn given(text: String, bytes: List<u8>, reviews: List<Review>) -> List<String> {
+    return entry_problems(parse(text), bytes.copy(), reviews)
+}
+
+// That the one problem in `found` starting with `field` quotes ESC as `shown`, never raw.
+fn check_escaped(found: List<String>, field: str, shown: String, what: String) {
+    for p in found {
+        if p.starts_with(field) {
+            assert(p.contains(shown.copy()) and not p.to_bytes().contains(0x1Bu8), "{what}: {p}")
+            return
+        }
+    }
+    panic("{what}: no {field} problem in {found}")
 }
 
 pub fn main() {
@@ -626,6 +702,7 @@ pub fn main() {
         }
         claims(mut v, f.copy())
         listed(mut v, f.copy())
+        routes(f.copy())
     }
     refusals(mut v)
     categories(mut v)

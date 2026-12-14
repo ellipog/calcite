@@ -42,7 +42,7 @@ players = "no_client_install"
 - `summary`（必須）: 256 文字以内のテキスト。
 - `category`（必須）: `admin`、`chat`、`economy`、`gameplay`、`library`、`minigames`、`protection`、`utility`、`world`、`other` のいずれか。
 - `tags`: 最大 5 個。それぞれ `a` から `z`、`0` から `9`、`-` の 1 から 24 文字で、重複は不可。
-- `homepage`、`source`、`issues`: 256 バイト以内の `https://` リンク。ホスト名とパスを持ち、ポート、ユーザー、クエリ、フラグメントは含められません。
+- `homepage`、`source`、`issues`: 256 バイト以内の `https://` リンク。`example.org` のようなドメイン名を指し、パスは任意で、ポート、ユーザー、クエリ、フラグメントは含められません。
 - `[[directory.compatibility]]`（1 行以上）: リリースが対応する Minecraft のバージョンとプロトコル、および動作する Calcite のバージョン。`plugin.toml` で `mc_version` や `protocol` を指定している場合、すべての行がそれに一致する必要があります。`players` は `no_client_install` か、プレイヤーが導入する Mod を示す `[directory.compatibility.players]` テーブルです。このテーブルには `mod`、`mod_version`、`loader`、`loader_version` と、Mod 名とバージョンを並べた省略可能な `dependencies` テーブルを書きます。エントリの各行には `[dependencies]` の必須依存関係が入ります。
 
 Mod の移植版は、`upstream`、`project_page`（パスを持つ `https://` のページで、`.jar` や `.zip` のダウンロードは不可）、`authors`、`maintainers`、`license_or_permission` を含む `[directory.port]` テーブルを追加し、すべての行に `players` を書きます。

@@ -42,7 +42,7 @@ players = "no_client_install"
 - `summary` (obligatorio): texto de 256 caracteres como máximo.
 - `category` (obligatorio): uno de `admin`, `chat`, `economy`, `gameplay`, `library`, `minigames`, `protection`, `utility`, `world` y `other`.
 - `tags`: 5 como máximo, cada una de 1 a 24 caracteres entre `a` y `z`, `0` y `9` y `-`, sin repetir.
-- `homepage`, `source`, `issues`: enlaces `https://` de 256 bytes como máximo, con un nombre de host y una ruta, sin puerto, usuario, consulta ni fragmento.
+- `homepage`, `source`, `issues`: enlaces `https://` de 256 bytes como máximo, a un nombre de dominio como `example.org` con una ruta opcional, sin puerto, usuario, consulta ni fragmento.
 - `[[directory.compatibility]]` (al menos una fila): una versión de Minecraft y un protocolo que admite la versión, y la versión de Calcite en la que funciona. Si `plugin.toml` fija `mc_version` o `protocol`, todas las filas deben coincidir. `players` es `no_client_install` o una tabla `[directory.compatibility.players]` que nombra el mod que instalan los jugadores: `mod`, `mod_version`, `loader`, `loader_version` y una tabla `dependencies` opcional con nombres de mods y versiones. La entrada da a cada fila las dependencias obligatorias de `[dependencies]`.
 
 Un port de un mod añade una tabla `[directory.port]` con `upstream`, `project_page` (una página `https://` con ruta, no una descarga `.jar` o `.zip`), `authors`, `maintainers` y `license_or_permission`, y cada fila de un port indica `players`.
