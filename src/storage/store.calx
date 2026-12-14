@@ -33,7 +33,8 @@
 module storage.store
 
 import nbt.tag.{Tag}
-import server.log.{Entry}
+import server.i18n.{Locale, log_store_closed, log_store_delete_refused, log_store_empty_save, log_store_name}
+import server.log.{Entry, Look}
 import std.thread.{Task, set_name as thread_name}
 import storage.region.{Compression, External, ReadError, Stored, encode, unpack}
 import storage.regions.{ChunkRead, RegionStorage, unpack_root}
@@ -101,12 +102,9 @@ impl StoreId {
         return "{self.world.len()}:{self.world}{self.dimension}"
     }
 
-    // What a log line calls it.
-    fn name(self) -> String {
-        if self.dimension.is_empty() {
-            return self.world.copy()
-        }
-        return "{self.dimension} in {self.world}"
+    /// What a log line calls it, in `loc`.
+    pub fn name(self, loc: Locale) -> String {
+        return log_store_name(loc, self.dimension.copy(), self.world.copy())
     }
 }
 
@@ -321,6 +319,8 @@ pub struct RecordStore {
     life: Life = Life.Open
     // Who's told when it's done with, where `StoreOwners` opened it.
     released: Sender<Released>? = none
+    // The language its lines have in Calcite's console style: its owners', or English.
+    loc: Locale = Locale.En
 }
 
 /// What a write of several records came to: each that failed, with why, in the order given.
@@ -360,7 +360,7 @@ impl RecordStore {
     /// stores it uncompressed, and what doesn't read as a failed read.
     pub fn read_chunk(mut self, pos: ChunkPos, lines: mut List<Entry>) -> ChunkRead {
         if let why = self.after_close() {
-            lines.push(Entry.error(why.copy()))
+            lines.push(self.said(Refused.Closed))
             return ChunkRead.Failed(ReadError { exception: String("IOException"), message: why })
         }
         let kind = self.kind
@@ -393,8 +393,8 @@ impl RecordStore {
 
     /// Which chunks of `region` it has, as `RegionStorage.presence` gives them.
     pub fn presence(mut self, region: ChunkPos, lines: mut List<Entry>) -> List<u64> {
-        if let why = self.after_close() {
-            lines.push(Entry.error(why))
+        if self.is_closed() {
+            lines.push(self.said(Refused.Closed))
             return [0xFFFFFFFFFFFFFFFFu64; 16]
         }
         let kind = self.kind
@@ -434,7 +434,7 @@ impl RecordStore {
     pub fn write(mut self, records: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>) -> WriteFailures {
         var out = WriteFailures()
         if let why = self.after_close() {
-            lines.push(Entry.error(why.copy()))
+            lines.push(self.said(Refused.Closed))
             for (pos, _) in records {
                 out.failed.push((pos, why.copy()))
             }
@@ -453,8 +453,8 @@ impl RecordStore {
         var kept = List<(ChunkPos, List<u8>?)>()
         for (pos, bytes) in records {
             if let why = self.refusal(pos, bytes) {
-                lines.push(Entry.error(why.copy()))
-                out.failed.push((pos, why))
+                lines.push(self.said(why))
+                out.failed.push((pos, refused_words(why, self.kind, self.id, Locale.En)))
             } else {
                 kept.push((pos, bytes.copy()))
             }
@@ -536,22 +536,27 @@ impl RecordStore {
         self.release()
     }
 
-    // Why a call now is refused: none while it's open.
+    // Why a call now is refused, in English: none while it's open.
     fn after_close(self) -> String? {
         return match self.life {
             Life.Open => none,
-            Life.Closed => some("The {self.kind.folder()} store of {self.id.name()} was used after it was closed"),
+            Life.Closed => some(refused_words(Refused.Closed, self.kind, self.id, Locale.En)),
         }
     }
 
+    // Its error line for `why`.
+    fn said(self, why: Refused) -> Entry {
+        return refused_line(why, self.kind, self.id, self.loc)
+    }
+
     // Why the record at `pos`, `bytes`, isn't to be written: none where it is.
-    fn refusal(self, pos: ChunkPos, bytes: List<u8>?) -> String? {
+    fn refusal(self, pos: ChunkPos, bytes: List<u8>?) -> Refused? {
         if let b = bytes {
             if holds_nothing(b) {
-                return some(empty_save(self.kind, self.id.name(), pos))
+                return some(Refused.Empty(pos))
             }
         } else if self.kind != RecordKind.Entities {
-            return some("Refused to delete the {self.kind.folder()} record [{pos.x}, {pos.z}] of {self.id.name()}: only an entity chunk is deleted")
+            return some(Refused.Delete(pos))
         }
         return none
     }
@@ -561,7 +566,8 @@ impl RecordStore {
             return
         }
         let kind = self.kind
-        let name = self.id.name()
+        let id = self.id.copy()
+        let loc = self.loc
         match mut self.backend {
             Backend.Anvil(storage) => {
                 match storage.write(records, now, mut lines) {
@@ -573,7 +579,7 @@ impl RecordStore {
                     },
                 }
             },
-            Backend.Instance(link) => write_instance(mut link, kind, records, name, mut lines, mut out),
+            Backend.Instance(link) => write_instance(mut link, kind, records, id, loc, mut lines, mut out),
         }
     }
 
@@ -588,9 +594,30 @@ impl RecordStore {
     }
 }
 
-// Why a save of the `kind` record at `pos` of the store `name` is refused, as it holds nothing.
-fn empty_save(kind: RecordKind, name: String, pos: ChunkPos) -> String {
-    return "Refused an empty save of the {kind.folder()} record [{pos.x}, {pos.z}] of {name}"
+// Why a call or a record is refused.
+enum Refused {
+    // The store is closed.
+    Closed
+    // A delete, of anything but an entity chunk, at its position.
+    Delete(ChunkPos)
+    // A save that holds nothing, at its position.
+    Empty(ChunkPos)
+}
+
+// What `why` says of the `kind` store `id`, in `loc` (CAL-1828).
+fn refused_words(why: Refused, kind: RecordKind, id: StoreId, loc: Locale) -> String {
+    let folder = String(kind.folder())
+    return match why {
+        Refused.Closed => log_store_closed(loc, folder, id.name(loc)),
+        Refused.Delete(pos) => log_store_delete_refused(loc, folder, pos.x, pos.z, id.name(loc)),
+        Refused.Empty(pos) => log_store_empty_save(loc, folder, pos.x, pos.z, id.name(loc)),
+    }
+}
+
+// The error line for `why`: in English, as logs/latest.log has it, and in `loc` in Calcite's
+// console style.
+fn refused_line(why: Refused, kind: RecordKind, id: StoreId, loc: Locale) -> Entry {
+    return Entry.error(refused_words(why, kind, id, Locale.En)).calcite(Look.Words(refused_words(why, kind, id, loc)))
 }
 
 // Whether a record's bytes, as `encode` lays them out, hold nothing to read: short of a length,
@@ -608,9 +635,10 @@ fn holds_nothing(b: List<u8>) -> bool {
 }
 
 // Sends `records` to the instance in calls that hold no key twice, each delete a call of its own,
-// in their order; `name` is the store's, for a refusal's line. A record whose NBT unpacks to
-// nothing, a compressed stream of nothing, is refused as an empty save is.
-fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(ChunkPos, List<u8>?)>, name: String, lines: mut List<Entry>, out: mut WriteFailures) {
+// in their order; `id` is the store's, and `loc` its lines' language, for a refusal's line. A
+// record whose NBT unpacks to nothing, a compressed stream of nothing, is refused as an empty save
+// is.
+fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(ChunkPos, List<u8>?)>, id: StoreId, loc: Locale, lines: mut List<Entry>, out: mut WriteFailures) {
     var batch = List<(ChunkPos, List<u8>)>()
     var keys = Set<i64>()
     for (pos, bytes) in records {
@@ -634,9 +662,8 @@ fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(Chunk
                     },
                 }
                 if nbt.is_empty() {
-                    let why = empty_save(kind, name.copy(), pos)
-                    lines.push(Entry.error(why.copy()))
-                    out.failed.push((pos, why))
+                    lines.push(refused_line(Refused.Empty(pos), kind, id, loc))
+                    out.failed.push((pos, refused_words(Refused.Empty(pos), kind, id, Locale.En)))
                     continue
                 }
                 if keys.contains(pos.pack()) {
@@ -746,13 +773,21 @@ pub struct StoreOwners {
     open: Map<String, u8> = Map<String, u8>()
     released: Receiver<Released>
     to_released: Sender<Released>
+    // The language the stores' lines have in Calcite's console style.
+    loc: Locale = Locale.En
 }
 
 impl StoreOwners {
     pub fn new() -> StoreOwners {
+        return StoreOwners.localized(Locale.En)
+    }
+
+    /// Owners whose stores' lines are in `loc` in Calcite's console style, the server's language;
+    /// in English, as ever, in logs/latest.log (CAL-1828).
+    pub fn localized(loc: Locale) -> StoreOwners {
         let released = Receiver<Released>()
         let to_released = released.sender()
-        return StoreOwners { released: released, to_released: to_released }
+        return StoreOwners { released: released, to_released: to_released, loc: loc }
     }
 
     /// Whether `id`'s stores are open, any of its kinds' not closed yet.
@@ -769,6 +804,7 @@ impl StoreOwners {
         for kind in kinds() {
             var store = RecordStore.anvil(id.copy(), kind, join(folder.copy(), String(kind.folder())), sync)
             store.released = some(self.to_released.copy())
+            store.loc = self.loc
             stores.put(kind, store)
         }
         return stores
@@ -784,7 +820,7 @@ impl StoreOwners {
         var stores = DimensionStores { chunk: none, entities: none, poi: none }
         for kind in kinds() {
             // The service tells of each kind's release itself, after it's let go of the instance.
-            stores.put(kind, RecordStore { id: id.copy(), kind: kind, backend: Backend.Instance(InstanceLink { to: to.copy(), back: Receiver<Answer>() }) })
+            stores.put(kind, RecordStore { id: id.copy(), kind: kind, backend: Backend.Instance(InstanceLink { to: to.copy(), back: Receiver<Answer>() }), loc: self.loc })
         }
         return stores
     }
