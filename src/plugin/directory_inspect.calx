@@ -42,10 +42,10 @@ import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, fn_by_name, fn_info}
 import plugin.bundle.{ReadError, WASM_ENTRY, name_problem, names_clash, open_upload}
 import plugin.capabilities.{CAPABILITY_NAMES, capability_bit, capability_names}
 import plugin.directory_listing.{Listing, VERIFIED_CI_BUILD, listed_members, listing_of}
-import plugin.directory_review.{Decision, Review, approved}
+import plugin.directory_review.{Decision, RELEASE_VERSION_MAX, Review, approved, release_version}
 import plugin.escape.{clipped, escaped}
 import plugin.manifest.{Manifest}
-import plugin.native.{CALX_PLUGIN_ABI_VERSION, CALX_PLUGIN_DESCRIPTOR_MIN}
+import plugin.native_descriptor.{CALX_PLUGIN_ABI_VERSION, CALX_PLUGIN_DESCRIPTOR_MIN}
 import plugin.wasm_imports.{KIND_FUNCTION, WasmImport, wasm_imports}
 import plugin.wasm_v1.{IMPORT_MODULE}
 import std.json.{Json}
@@ -79,7 +79,7 @@ pub const UPLOAD_MANIFEST_MAX: u64 = 16384
 /// The most problems an inspection lists. Past it, one more line says how many weren't listed.
 pub const PROBLEMS_MAX: usize = 100
 /// The longest version plugin.toml may give, in bytes.
-pub const VERSION_MAX: usize = 128
+pub const VERSION_MAX: usize = RELEASE_VERSION_MAX
 
 /// The parts of a bundle, as names and folders at its top.
 const PARTS: [str; 6] = ["plugin.toml", "plugin.wasm", "native/", "src/", "data/", "assets/"]
@@ -272,14 +272,15 @@ pub enum Route {
 
 /// The entry-v1 entry of the release `r` inspected, without its signature, which `sign` adds.
 /// Everything in it comes from the inspected bundle, `route` and `official`, never from what
-/// the uploader says beside the upload: the ID, literal version, SHA-256 and size; plugin.toml's
+/// the uploader says beside the upload: the ID, release version, SHA-256 and size; plugin.toml's
 /// name, capabilities, API version, dependencies and `[directory]` table; the badge of each
 /// build; the submission route, and for `VerifiedCi` the provenance badge; and for a port, its
 /// status, `confirmed_official` only when `official`, which the review sets once the upstream
-/// project confirms the port.
+/// project confirms the port. The release version has no build metadata: the SHA-256 names the
+/// exact bytes.
 ///
 /// Fails when the inspection has problems, plugin.toml has no `[directory]` table, no single
-/// manual approval in `reviews` covers the ID, literal version and SHA-256, or `official` is set
+/// manual approval in `reviews` covers the ID, release version and SHA-256, or `official` is set
 /// for a release that isn't a port.
 pub fn entry_for(r: Inspection, route: Route, official: bool, reviews: List<Review>) -> Json ! String {
     if not r.problems.is_empty() {
@@ -287,9 +288,9 @@ pub fn entry_for(r: Inspection, route: Route, official: bool, reviews: List<Revi
     }
     let m = r.manifest else fail String("the upload wasn't inspected")
     let listing = r.listing else fail String("plugin.toml has no [directory] table")
-    let key = Review { id: r.id.copy(), version: m.version_text.copy(), sha256: r.sha256.copy(), decision: Decision.Pending }
+    let key = Review { id: r.id.copy(), version: r.version.copy(), sha256: r.sha256.copy(), decision: Decision.Pending }
     if not approved(key, reviews) {
-        fail "no single manual approval covers {r.id} {escaped(clipped(m.version_text.copy()))} with SHA-256 {r.sha256}"
+        fail "no single manual approval covers {r.id} {r.version} with SHA-256 {r.sha256}"
     }
     if official and listing.port == none {
         fail String("only a port is confirmed official, and this release isn't one")
@@ -297,7 +298,7 @@ pub fn entry_for(r: Inspection, route: Route, official: bool, reviews: List<Revi
     var approval = LinkedMap<String, Json>()
     approval.insert(String("decision"), Json.Str(String("manually_approved")))
     approval.insert(String("id"), Json.Str(r.id.copy()))
-    approval.insert(String("version"), Json.Str(m.version_text.copy()))
+    approval.insert(String("version"), Json.Str(r.version.copy()))
     approval.insert(String("sha256"), Json.Str(r.sha256.copy()))
     // At most UPLOAD_MAX, so it fits.
     approval.insert(String("size"), Json.Int(i64.wrap(r.size)))
@@ -451,71 +452,6 @@ fn problem(r: mut Inspection, text: own String) {
     } else {
         r.left_out += 1
     }
-}
-
-// `text`, a plugin.toml version, without its build metadata, if it's a semver 2.0.0 version:
-// MAJOR.MINOR.PATCH, each without a leading zero, then optionally `-` and pre-release
-// identifiers, then optionally `+` and build identifiers. Identifiers are dot-separated, not
-// empty, and of ASCII letters, digits and `-`, and a numeric pre-release one has no leading zero.
-// So no `v`, no spaces and nothing a terminal or a review would show as something else.
-fn release_version(text: String) -> String? {
-    let plus = text.find("+")
-    let release = if let at = plus { text[..at].copy() } else { text.copy() }
-    if let at = plus {
-        if not identifiers(text[at + 1..].copy(), false) {
-            return none
-        }
-    }
-    let dash = release.find("-")
-    let core = if let at = dash { release[..at].copy() } else { release.copy() }
-    if let at = dash {
-        if not identifiers(release[at + 1..].copy(), true) {
-            return none
-        }
-    }
-    var parts: usize = 0
-    for part in core.split(".") {
-        let b = part.to_bytes()
-        if b.is_empty() or (b[0] == 0x30 and b.len() > 1) {
-            return none
-        }
-        for c in b {
-            if c < 0x30 or c > 0x39 {
-                return none
-            }
-        }
-        parts += 1
-    }
-    if parts != 3 {
-        return none
-    }
-    return some(release)
-}
-
-// Whether `text` is semver identifiers. `pre`: pre-release ones, where a number has no leading
-// zero.
-fn identifiers(text: String, pre: bool) -> bool {
-    for part in text.split(".") {
-        let b = part.to_bytes()
-        if b.is_empty() {
-            return false
-        }
-        var number = true
-        for c in b {
-            let digit = c >= 0x30 and c <= 0x39
-            let letter = (c >= 0x41 and c <= 0x5A) or (c >= 0x61 and c <= 0x7A)
-            if not digit and not letter and c != 0x2D {
-                return false
-            }
-            if not digit {
-                number = false
-            }
-        }
-        if pre and number and b[0] == 0x30 and b.len() > 1 {
-            return false
-        }
-    }
-    return true
 }
 
 // plugin.toml, parsed once, under isolate.

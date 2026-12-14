@@ -96,6 +96,10 @@ extern "C" {
 #define CALCITE_V1_STATUS_PENDING (-18)
 /* The host failed in a way the plugin can't fix. The host logs the details. */
 #define CALCITE_V1_STATUS_INTERNAL (-19)
+/* The service a `service_call` reached panicked, trapped, ran past its own budget or answered over
+ * 1 MiB. Nothing it did stands.
+ */
+#define CALCITE_V1_STATUS_SERVICE_FAILED (-20)
 
 #define CALCITE_V1_SCOPE_REGION 1u
 #define CALCITE_V1_SCOPE_GLOBAL 2u
@@ -112,6 +116,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_RAW_PACKETS 7u
 #define CALCITE_V1_FEATURE_MODDED_CLIENTS 8u
 #define CALCITE_V1_FEATURE_SERVICES 9u
+#define CALCITE_V1_FEATURE_PLUGIN_EVENTS 10u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -1013,7 +1018,9 @@ CALCITE_V1_IMPORT("message_send_plugin") int32_t calcite_v1_message_send_plugin(
 CALCITE_V1_IMPORT("service_export") int32_t calcite_v1_service_export(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* version_ptr, size_t version_len, uint64_t* out);
 /* Finds another plugin's service by a version requirement. (ID 95) */
 CALCITE_V1_IMPORT("service_lookup") int32_t calcite_v1_service_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* version_ptr, size_t version_len, uint64_t* out);
-/* Calls a function of another plugin's service, in the caller's scope. (ID 96) */
+/* Calls a function of another plugin's service, in the caller's scope. What the service does
+ * stands only if the caller's own call succeeds. (ID 96)
+ */
 CALCITE_V1_IMPORT("service_call") int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t function, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
 /* Adds an entry to a registry before the world loads. Entries are append-only and saved by
  * namespaced ID, so worlds keep them across plugin updates. (ID 97)

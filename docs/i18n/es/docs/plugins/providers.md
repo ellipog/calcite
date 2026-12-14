@@ -129,6 +129,8 @@ Las órdenes que se aplican al volver la llamada van en el orden de sus últimas
 
 Cuando ningún plugin reclama ya un tipo, u otro plugin se queda con él, sus mobs sueltan el objetivo que el plugin les dio al empezar el siguiente tick; hasta entonces, un plugin desactivado durante el tick conserva su reclamación, sin órdenes. Los efectos que dio un plugin persisten, como los deja `/effect give`.
 
+Ninguna de las dos llamadas puede llamar a un servicio: `service_call` devuelve `denied`.
+
 ## Metas de mobs {#mob-goals}
 
 Un plugin puede cambiar las metas de un tipo de mob guiado por metas sin quedarse con su IA: quitar una meta de vanilla con `goal_remove`, darle otra prioridad con `goal_move`, o añadir una meta propia con `goal_add`, que `@goal` llama por ti. Necesitan la capacidad `providers` y solo funcionan mientras el plugin se carga. Cada una se aplica a todos los mobs del tipo: a los creados desde entonces, y a los ya cargados desde el siguiente tick.
@@ -194,7 +196,7 @@ Las llamadas se ejecutan en el hilo del servidor en mitad del turno del mob, y l
 
 - `can_use` y `can_continue` solo leen, como `sense`. Funcionan `block_get`, `blocks_read`, `world_top_y`, `entities_in_box`, `entity_snapshot` y `random_u64`. Las funciones que cambian algo devuelven `wrong_phase`.
 - `start`, `stop` y `tick` también pueden dirigir al mob con `mob_navigate`, `mob_stop`, `mob_look_at`, `entity_set_velocity`, `mob_set_target` y `mob_attack`. Se aplican al volver la llamada, solo la última de cada tipo, como las órdenes de un `act`. `entity_damage`, `entity_heal`, `entity_add_effect` y `entity_remove_effect` devuelven `wrong_phase`.
-- En todas las fases, los bloques se leen como están en la llamada, con lo que cambiaron los turnos anteriores de este tick, mientras que `entities_in_box` y los handles de otros mobs ven los mobs como estaban antes de que se moviera ninguna entidad en este tick. `goal_remove`, `goal_move` y `goal_add` devuelven `wrong_scope`, y las funciones que cambian jugadores o envían payloads devuelven `wrong_phase`.
+- En todas las fases, los bloques se leen como están en la llamada, con lo que cambiaron los turnos anteriores de este tick, mientras que `entities_in_box` y los handles de otros mobs ven los mobs como estaban antes de que se moviera ninguna entidad en este tick. `goal_remove`, `goal_move` y `goal_add` devuelven `wrong_scope`, las funciones que cambian jugadores o envían payloads devuelven `wrong_phase`, y `service_call` devuelve `denied`.
 
 Una llamada que falla, se queda sin tiempo o devuelve un error responde que no en `can_use` y `can_continue`, y no hace nada en las demás fases. Un `stop` que su plugin no puede responder suelta la ruta del mob donde la meta tiene el control de movimiento, y su objetivo donde tiene el control de objetivo. A un plugin desactivado durante un tick no se le consulta nada más y responde que no hasta el siguiente tick. Entonces se deshacen sus cambios: las metas quitadas vuelven, las movidas vuelven a sus prioridades, y sus propias metas se retiran sin llamar a `stop`, y un mob en el que una estaba en marcha suelta su ruta y su objetivo como arriba. Un tipo cuya IA reemplaza una reclamación de `"mob_ai"` no ejecuta metas, tampoco las de los plugins.
 

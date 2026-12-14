@@ -38,17 +38,19 @@ import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.host.{PermissionSubject, services_at}
+import plugin.host.{MAX_SERVICE_BYTES, Routed, ServiceRouter}
+import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u64_le}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
-import plugin.host.{Bindings, EventCall, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, log_lines}
+import plugin.host.{Bindings, EventCall, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, log_lines, ordered_players}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.mob.{species_named}
-import plugin.isolation.{Budget, Clocked, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, StageAccount, StageReport, StageSettled, WorkerScope, set_table}
+import plugin.isolation.{Budget, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, StageAccount, StageReport, StageSettled, WorkerScope, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.abi_v1.{FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
@@ -64,11 +66,13 @@ import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
 import plugin.worldgen_selection.{Claimant, Selection}
+import plugin.hooks.{ActiveHooks}
 import std.toml.{Toml}
 import protocol.ids.{PROTOCOL_VERSION}
 import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
 import server.i18n.{Locale}
+import std.env.{os}
 import std.fs.{kind as file_kind, list, read_text}
 import std.panic.{Panic, isolate, pop_context}
 import std.path.{join}
@@ -828,6 +832,10 @@ struct ProviderFrame {
     bindings: Bindings
     worlds: List<(u64, String)>
     faults: List<Fault> = []
+    // Where the plugins are lent for services (CAL-1760), the provider among them in load-order
+    // slot `owner`, borrowed for each vote; 0 where the provider is lent here instead.
+    lender: u64 = 0
+    owner: usize = 0
 }
 
 struct Voter {
@@ -838,7 +846,27 @@ impl PermissionProvider for Voter {
     fn answer(mut self, player: u64, uuid: Uuid, node: String) -> Answer {
         let cell: [u64; 1] = [self.at]
         var frame = unsafe { cell.as_ptr().cast<*ProviderFrame>().read().to_box() }
+        let lender: [u64; 1] = [frame.value.lender]
+        // A provider running a service now isn't with the others, and answers nothing.
+        var borrowed: usize? = none
+        if lender[0] != 0 {
+            var services = unsafe { lender.as_ptr().cast<*ServiceFrame>().read().to_box() }
+            for (k, l) in services.value.plugins.enumerate() {
+                if l.slot == frame.value.owner { borrowed = some(k) }
+            }
+            if let k = borrowed {
+                let l = services.value.plugins.remove(k)
+                frame.value.plugin = some(l.plugin)
+            }
+            unsafe { _ = services.into_ptr() }
+        }
         let vote = frame.value.vote(player, uuid, node)
+        if let k = borrowed {
+            let p = frame.value.plugin.take()!
+            var services = unsafe { lender.as_ptr().cast<*ServiceFrame>().read().to_box() }
+            services.value.plugins.insert(k, Lent { slot: frame.value.owner, plugin: p, called: true })
+            unsafe { _ = services.into_ptr() }
+        }
         unsafe { _ = frame.into_ptr() }
         return vote
     }
@@ -888,6 +916,372 @@ fn plugin_output(p: Plugin) -> List<u8> {
         Backend.Native(lib) => lib.output(),
         Backend.Wasm(_, host) => host.output(),
         _ => [],
+    }
+}
+
+// The deepest a chain of service calls goes (CAL-1760). Each WASM service in the chain runs in
+// its own store with its own 512 KiB stack on the tick thread's 8 MiB.
+const MAX_SERVICE_DEPTH: u32 = 4
+
+// What a caller keeps of its time and fuel when it calls a service, to go on with once the call
+// returns (CAL-1760): a caller with less left is refused, and the service runs on the rest.
+const SERVICE_RESERVE_MS: i64 = 1
+
+// How far past its cap a service's call may end before that's its fault (CAL-1760). Short of it,
+// the call is dropped and nobody faults. A call that ends on its own past its cap measured from
+// 0.6 to 0.7 ms late on Linux and on Windows.
+const SERVICE_GRACE_NS: u64 = 2000000
+
+// On Windows the clock that stops a WebAssembly service steps every 15.6 ms (a 1 ms sleep
+// measured 15.6 to 15.8 ms there, 1.06 ms on Linux), so one of those may run that much past its
+// cap before it's stopped, and one that ends on its own in that time isn't at fault either.
+const WINDOWS_WASM_STEP_NS: u64 = 16000000
+
+// The grace for a call to the service `plugin` (CAL-1760).
+fn service_grace_ns(plugin: Plugin) -> u64 {
+    if let Backend.Wasm(_, _) = plugin.backend {
+        if os() == "windows" { return SERVICE_GRACE_NS + WINDOWS_WASM_STEP_NS }
+    }
+    return SERVICE_GRACE_NS
+}
+
+// The fuel the thread's call has left, -1 where it has no budget: in a host function, the calling
+// plugin's (calx_rt.h).
+extern "C" fn cx_fuel_left() -> i64
+
+// A plugin lent to a service frame, with its place in the load order.
+struct Lent {
+    slot: usize
+    plugin: Plugin
+    called: bool = false
+}
+
+// While a call that may call services runs (CAL-1760), the loader's other plugins are lent here,
+// never a pointer back into the active PluginHost. A service's plugin is taken out while it runs,
+// so no call reaches a plugin already running: its caller, or any caller before that.
+struct ServiceFrame {
+    plugins: List<Lent>
+    bindings: Bindings
+    depth: u32 = 0
+    faults: List<(usize, Fault)> = []
+    // When the call that runs now must end, in nanoseconds of charged time: since `epoch`, less
+    // what the service clock holds.
+    epoch: Instant
+    deadline_ns: u64
+    // Whether a call routed in this invocation came back `budget_exceeded`, so no other runs.
+    exhausted: bool = false
+    // The address of the loader's `RouteTape`, 0 for none.
+    tape: u64 = 0
+}
+
+// The charged time of the call `frame` lends for, now: see `ServiceFrame.deadline_ns`.
+fn charged_ns(frame: ServiceFrame) -> u64 {
+    let wall = unsafe { Instant.now() }.nanos_since(frame.epoch)
+    let reports = clock_ns(frame.bindings.service_clock)
+    return if reports >= wall { 0 } else { wall - reports }
+}
+
+// What became of a routed call, as the clock decided (CAL-1760). Its outcome stands as it came.
+const ROUTE_RAN: u8 = 0
+// It was stopped at its cap: what it did is dropped, and nobody faults.
+const ROUTE_CAPPED: u8 = 1
+// It ended past its cap, within the grace: dropped, and nobody faults.
+const ROUTE_LATE: u8 = 2
+// It ended past its cap and the grace: dropped, and the service faults.
+const ROUTE_OVERRAN: u8 = 3
+
+/// What the clock decided of a routed call: whether its caller's time refused it, the fuel it was
+/// capped at, what became of it, a `ROUTE_*`, and its own budget's verdict (CAL-1760).
+pub struct RouteVerdict {
+    pub refused: bool = false
+    pub fuel: i64 = -1
+    pub end: u8 = ROUTE_RAN
+    pub clock: Clocked = Clocked()
+    /// Whether its cap was the service's own budget, which its caller's time didn't lower.
+    pub own_cap: bool = false
+    /// What its callers were charged for it, in nanoseconds.
+    pub charged_ns: u64 = 0
+}
+
+const TAPE_LIVE: u8 = 0
+const TAPE_RECORDING: u8 = 1
+const TAPE_REPLAYING: u8 = 2
+
+/// The verdicts of routed calls in the order the calls began, kept while recording and forced
+/// while replaying, so a replay routes as its recording did whatever its own timing (CAL-1760).
+pub struct RouteTape {
+    mode: u8 = TAPE_LIVE
+    kept: List<RouteVerdict> = []
+    forced: Deque<RouteVerdict> = Deque<RouteVerdict>()
+    // Replaying: the routed calls the recording had no verdict for.
+    missing: u64 = 0
+}
+
+impl RouteTape {
+    // The verdict of a call beginning, `live` as this clock has it, or the recording's in its
+    // place: it, whether it's the recording's, and where `end` fills in the rest.
+    fn begin(mut self, live: RouteVerdict) -> (RouteVerdict, bool, usize) {
+        if self.mode == TAPE_REPLAYING {
+            if let v = self.forced.pop_first() { return (v, true, 0) }
+            self.missing += 1
+        } else if self.mode == TAPE_RECORDING {
+            self.kept.push(live)
+            return (live, false, self.kept.len() - 1)
+        }
+        return (live, false, 0)
+    }
+
+    // Recording, what became of the call `begin` kept at `at`.
+    fn end(mut self, at: usize, end: u8, clock: Clocked, billed: u64) {
+        if self.mode != TAPE_RECORDING or at >= self.kept.len() { return }
+        self.kept[at].end = end
+        self.kept[at].clock = clock
+        self.kept[at].charged_ns = billed
+    }
+}
+
+fn tape_begin(at: u64, live: RouteVerdict) -> (RouteVerdict, bool, usize) {
+    if at == 0 { return (live, false, 0) }
+    let cell: [u64; 1] = [at]
+    var tape = unsafe { cell.as_ptr().cast<*RouteTape>().read().to_box() }
+    let got = tape.value.begin(live)
+    unsafe { _ = tape.into_ptr() }
+    return got
+}
+
+fn tape_end(at: u64, slot: usize, end: u8, clock: Clocked, billed: u64) {
+    if at == 0 { return }
+    let cell: [u64; 1] = [at]
+    var tape = unsafe { cell.as_ptr().cast<*RouteTape>().read().to_box() }
+    tape.value.end(slot, end, clock, billed)
+    unsafe { _ = tape.into_ptr() }
+}
+
+fn encode_verdicts(verdicts: List<RouteVerdict>) -> List<u8> {
+    var w = Writer.new()
+    for v in verdicts {
+        w.bool(v.refused)
+        w.i64(v.fuel)
+        w.u8(v.end)
+        w.i64(v.clock.ms)
+        w.u8(v.clock.fault)
+        w.bool(v.own_cap)
+        w.i64(i64.wrap(v.charged_ns))
+    }
+    return w.into_bytes()
+}
+
+fn decode_verdicts(bytes: own List<u8>) -> List<RouteVerdict> ! DecodeError {
+    var r = Reader.new(bytes)
+    var out = List<RouteVerdict>()
+    while r.left() > 0 {
+        let refused = try r.bool()
+        let fuel = try r.i64()
+        let end = try r.u8()
+        let ms = try r.i64()
+        let fault = try r.u8()
+        let own_cap = try r.bool()
+        let charged = try r.i64()
+        out.push(RouteVerdict { refused: refused, fuel: fuel, end: end, clock: Clocked { ms: ms, fault: fault }, own_cap: own_cap, charged_ns: u64.wrap(charged) })
+    }
+    return out
+}
+
+struct Router {
+    at: u64
+}
+
+impl ServiceRouter for Router {
+    fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed {
+        let cell: [u64; 1] = [self.at]
+        var frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        var found: usize? = none
+        for (k, l) in frame.value.plugins.enumerate() {
+            if l.plugin.manifest.id == owner { found = some(k) }
+        }
+        let k = found ?? frame.value.plugins.len()
+        if found == none or frame.value.depth >= MAX_SERVICE_DEPTH {
+            unsafe { _ = frame.into_ptr() }
+            return Routed { status: STATUS_DENIED }
+        }
+        // A plugin on another runtime gets its calls through the loader's runtimes, which the
+        // frame doesn't lend.
+        if let Backend.Foreign(_, _) = frame.value.plugins[k].plugin.backend {
+            unsafe { _ = frame.into_ptr() }
+            return Routed { status: STATUS_DENIED }
+        }
+        if not frame.value.plugins[k].plugin.enabled or frame.value.plugins[k].plugin.guard.disabled {
+            unsafe { _ = frame.into_ptr() }
+            return Routed { status: STATUS_STALE_HANDLE }
+        }
+        // A mob AI provider's call gets no services. The host's `route` denies it first; this
+        // stays as a second guard.
+        if frame.value.bindings.mob != none {
+            unsafe { _ = frame.into_ptr() }
+            return Routed { status: STATUS_DENIED }
+        }
+        // Once a call in this invocation came back `budget_exceeded`, no other runs.
+        if frame.value.exhausted {
+            unsafe { _ = frame.into_ptr() }
+            return Routed { status: STATUS_BUDGET_EXCEEDED }
+        }
+        // The service's cap: its own per-call budget, but no more than the caller has left past
+        // the reserve it keeps to go on with, in time and in fuel. With nothing past the reserve,
+        // nothing runs. A recording keeps what the clock decided here and a replay forces it.
+        let reserve_ns = u64.wrap(SERVICE_RESERVE_MS) * 1000000
+        let deadline = frame.value.deadline_ns
+        let begun_at = charged_ns(frame.value)
+        // A WebAssembly caller's import wrote what its store has left; the runtime's fuel is a
+        // native caller's.
+        var fuel_left = unsafe { cx_fuel_left() }
+        let fuel_cell = caller_fuel_cell(frame.value.bindings.service_clock)
+        let stored = clock_ns(fuel_cell)
+        // Taken, so a service this call starts reads its own caller's.
+        set_clock(fuel_cell, 0)
+        if stored > 0 {
+            let left_ns = if stored - 1 > u64.wrap(i64.MAX) / 2 { u64.wrap(i64.MAX) / 2 } else { stored - 1 }
+            let store_fuel = i64.wrap(left_ns / 1000) * (FUEL_PER_MS / 1000)
+            if fuel_left < 0 or store_fuel < fuel_left { fuel_left = store_fuel }
+        }
+        let reserve_fuel = SERVICE_RESERVE_MS * FUEL_PER_MS
+        let budget_ns = frame.value.plugins[k].plugin.guard.left_ns(Budget.Service)
+        let room_ns = if begun_at >= deadline or deadline - begun_at <= reserve_ns { 0u64 } else { deadline - begun_at - reserve_ns }
+        let cap_ns = if budget_ns < room_ns { budget_ns } else { room_ns }
+        let own_fuel = i64.wrap(cap_ns / 1000) * (FUEL_PER_MS / 1000)
+        var live_fuel = own_fuel
+        if fuel_left >= 0 and fuel_left - reserve_fuel < live_fuel { live_fuel = fuel_left - reserve_fuel }
+        // The cap is the service's own budget when its caller has more left, in time and fuel.
+        let own_cap = budget_ns <= room_ns and live_fuel == own_fuel
+        let live = RouteVerdict { refused: cap_ns == 0 or live_fuel <= 0, fuel: live_fuel, own_cap: own_cap }
+        let tape = frame.value.tape
+        let (verdict, forced, slot) = tape_begin(tape, live)
+        if verdict.refused {
+            frame.value.exhausted = true
+            unsafe { _ = frame.into_ptr() }
+            return Routed { status: STATUS_BUDGET_EXCEEDED }
+        }
+        var lent = frame.value.plugins.remove(k)
+        frame.value.deadline_ns = begun_at + cap_ns
+        frame.value.depth += 1
+        var b = frame.value.bindings.copy()
+        b.service_fuel = verdict.fuel
+        b.service_cap_ns = if forced { 0u64 } else { cap_ns }
+        b.serving = true
+        // Release the frame before the service runs: its own calls take it again.
+        unsafe { _ = frame.into_ptr() }
+        let clock = b.service_clock
+        var given = List<u8>()
+        put_u32_le(mut given, function)
+        given.push(u8.wrap(caller.len()))
+        given.extend(caller.to_bytes())
+        given.extend(input)
+        var services = unsafe { services_at(b.services) }
+        let mark = services.value.service_mark(parent)
+        let begun = services.value.begin_service(parent, owner, given)
+        unsafe { _ = services.into_ptr() }
+        var routed = Routed { status: STATUS_STALE_CONTEXT }
+        var fault: Fault? = none
+        var ran: Outcome? = none
+        if let token = begun {
+            b.plugin = u32.wrap(lent.slot)
+            b.event = none
+            b.net = NetCall()
+            b.service_ctx = token.raw
+            b.router = some(Router { at: self.at })
+            var runtimes = List<dyn Runtime>()
+            // A replay's service decides on its own budget as the recording's did, and runs
+            // untimed, its fuel alone stopping it. One stopped at its cap never settled, so it
+            // decides as a call that ran on its whole budget.
+            _ = lent.plugin.guard.take_clock()
+            if forced {
+                let recorded = if verdict.clock.ms > 0 { verdict.clock } else { Clocked { ms: i64.wrap(budget_ns / 1000000) } }
+                lent.plugin.guard.force_clock(some(recorded))
+            }
+            let held = clock_ns(clock)
+            let routed_held = clock_ns(routed_clock(clock))
+            let called = unsafe { Instant.now() }
+            let out = invoke(mut lent.plugin, mut runtimes, b, String("service"), Entry.Call, scope, false, Budget.Service, CALL_KIND_SERVICE, service.raw, given, false)
+            let ran_ns = unsafe { Instant.now() }.nanos_since(called)
+            let clocked = lent.plugin.guard.take_clock()
+            // Its time as its caller is charged it: less what its own service calls kept out.
+            let inside = clock_ns(clock) - held
+            let run_ns = if inside >= ran_ns { 0u64 } else { ran_ns - inside }
+            let end = if forced { verdict.end } else if out.outer { ROUTE_CAPPED } else if out.fault != none or run_ns <= cap_ns { ROUTE_RAN } else if run_ns > cap_ns + service_grace_ns(lent.plugin) { ROUTE_OVERRAN } else { ROUTE_LATE }
+            var failed = out.fault.copy()
+            if end == ROUTE_OVERRAN and failed == none {
+                failed = some(lent.plugin.guard.overran(String("service"), run_ns, cap_ns))
+            }
+            // Stopping a WASM service poisons its instance: it gets a fresh one, as a pooled
+            // worker does. A replay's gets one too, whether or not its own run was stopped.
+            if end == ROUTE_CAPPED {
+                if let Backend.Wasm(w, _) = mut lent.plugin.backend { w.reset_global() }
+            }
+            // The fault report and the fresh instance are the service's time too.
+            let took = unsafe { Instant.now() }.nanos_since(called)
+            let charged = if inside >= took { 0u64 } else { took - inside }
+            // A call that faulted, its capture and report included, is the service's time, not its
+            // callers': with what its own services added, the clock gains all of it. Any other
+            // call is charged to its callers up to its cap, never past it, and on a replay up to
+            // what the recording charged, so a service slower now doesn't make its caller late.
+            let limit = if forced { verdict.charged_ns } else { cap_ns }
+            let billed = if failed != none { 0u64 } else if charged > limit { limit } else { charged }
+            tape_end(tape, slot, end, clocked, billed)
+            if failed != none {
+                set_clock(clock, held + took)
+            } else if charged > limit {
+                set_clock(clock, held + inside + (charged - limit))
+            }
+            // Every call's time, its own services' included once, which a calling service's own
+            // time leaves out.
+            set_clock(routed_clock(clock), routed_held + took)
+            let over = match failed {
+                some(f) => f.kind == FaultKind.OverBudget or f.kind == FaultKind.OutOfFuel,
+                none => false,
+            }
+            // One that ended at or past its cap comes back `budget_exceeded`, what it did dropped,
+            // unless it ran past its own budget, which its caller's time didn't lower: that's
+            // `service_failed`, so the caller can tell it from its own time running out.
+            let dropped = end != ROUTE_RAN or out.outer
+            var kept = not dropped and failed == none and out.status != none and out.code() >= 0
+            routed.status = if over and verdict.own_cap { STATUS_SERVICE_FAILED } else if dropped or over { STATUS_BUDGET_EXCEEDED } else if failed != none or out.status == none { STATUS_SERVICE_FAILED } else { out.code() }
+            if kept {
+                let result = plugin_output(lent.plugin)
+                if result.len() > MAX_SERVICE_BYTES {
+                    kept = false
+                    routed.status = STATUS_SERVICE_FAILED
+                } else {
+                    routed.status = STATUS_OK
+                    routed.output = result
+                }
+            }
+            var resumed = unsafe { services_at(b.services) }
+            resumed.value.end_service(token, mark, kept)
+            unsafe { _ = resumed.into_ptr() }
+            fault = failed
+            lent.called = true
+            if kept { ran = some(out) }
+        }
+        var back = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        back.value.depth -= 1
+        back.value.deadline_ns = deadline
+        if routed.status == STATUS_BUDGET_EXCEEDED { back.value.exhausted = true }
+        if let f = fault { back.value.faults.push((lent.slot, f)) }
+        if let out = ran {
+            routed.players = ordered_players(out.effects, lent.slot)
+            routed.effects = out.effects.copy()
+            routed.effects.players = []
+            routed.effects.service_players = []
+        }
+        back.value.plugins.insert(k, lent)
+        unsafe { _ = back.into_ptr() }
+        return routed
+    }
+
+    fn refuse_rest(mut self) {
+        let cell: [u64; 1] = [self.at]
+        var frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        frame.value.exhausted = true
+        unsafe { _ = frame.into_ptr() }
     }
 }
 
@@ -1136,6 +1530,12 @@ pub struct EventOutcome {
     pub fields: JavaHashMap<String, Tag>? = none
     // The fields a handler set or left out, in the order first changed.
     pub touched: List<String> = List<String>()
+    /// What each handler of a net-scope event asked of the connection, by plugin, in call order.
+    pub actions: List<(usize, NetActions)> = List<(usize, NetActions)>()
+    /// Whether a handler's fault disabled its plugin.
+    pub disabled: bool = false
+    /// Whether an enabled plugin's handler didn't run, its tick budget spent.
+    pub skipped: bool = false
 }
 
 impl EventOutcome {
@@ -1181,8 +1581,10 @@ pub struct PluginHost {
     // Open replay dimensions have no ChunkJobs to hold their provider plans.
     replay_choices: List<TerrainChoice> = []
     terrain_scratch: TerrainScratch? = none
-    // Plugin index and priority mask in successful load order, per built-in event.
-    events: Map<u32, List<(usize, u32)>> = Map<u32, List<(usize, u32)>>()
+    // Plugin index and priority mask in successful load order, per built-in event, at its ID.
+    events: List<List<(usize, u32)>> = []
+    /// The built-in events an enabled plugin subscribes to (D2315).
+    pub hooks: ActiveHooks = ActiveHooks()
     pub bindings: Bindings
     wasm: WasmRuntime? = none
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
@@ -1193,10 +1595,16 @@ pub struct PluginHost {
     runtimes: List<dyn Runtime> = List<dyn Runtime>()
     notices: List<Notice> = List<Notice>()
     deferred: List<Work> = List<Work>()
+    // Faults of services reached in the call under way, settled once it ends (CAL-1760).
+    service_faults: List<(usize, Fault)> = []
     // Data, config, permission nodes, commands, tasks and messages (D50), in a box of their own so
     // the address each call is handed stays put; none for a host with no plugins to load.
     services: Box<ServiceHost>? = none
     services_at: u64 = 0
+    // The verdicts of routed service calls, in a box of its own so the address each call is
+    // handed stays put; none while nothing records or replays them (CAL-1760).
+    routes: Box<RouteTape>? = none
+    routes_at: u64 = 0
     // D50: packet -> global and global -> world can run this tick, region -> region waits.
     mail: Deque<Delivery> = Deque<Delivery>()
     // The players whose plugin data is loaded, as of the last tick.
@@ -1287,7 +1695,7 @@ impl PluginHost {
     fn load<T: IoTape>(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, tape: mut T, before_packs: bool = false) -> PluginHost {
         let began = unsafe { Instant.now() }
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
-        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO)
+        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
@@ -1612,8 +2020,9 @@ impl PluginHost {
                     self.mob_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.mob_ai.copy() })
                 }
                 for (event, mask) in registration.events {
-                    if not self.events.contains(event) { self.events.insert(event, []) }
-                    self.events[event].push((self.plugins.len(), mask))
+                    while self.events.len() <= usize(event) { self.events.push([]) }
+                    self.events[usize(event)].push((self.plugins.len(), mask))
+                    _ = self.hooks.add(event)
                 }
                 if registration.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }
                 self.bindings.commit(registration)
@@ -1653,7 +2062,9 @@ impl PluginHost {
         }
         let engine = self.wasm else fail id.copy()
         let bytes = try wasm_bytes(a)
-        let limits = WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576 }
+        // The fuel a millisecond is the configured limits', which tests lower to run a store down.
+        let rate = if let c = self.settings.wasm { c.limits.fuel_per_ms } else { WasmLimits {}.fuel_per_ms }
+        let limits = WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate }
         return match engine.load(id.copy(), bytes, granted, limits) {
             ok(instance) => instance,
             err(e) => fail e.message(self.settings.locale),
@@ -1758,6 +2169,13 @@ impl PluginHost {
             if i < self.plugins.len() and self.plugins[i].enabled and self.plugins[i].mob_ai { out.push((target.copy(), i, handle)) }
         }
         return out
+    }
+
+    /// The fuel plugin `i`'s WebAssembly global instance burned on its last call, 0 for any other
+    /// plugin.
+    pub fn wasm_fuel(self, i: usize) -> u64 {
+        if let Backend.Wasm(w, _) = self.plugins[i].backend { return w.global_fuel() }
+        return 0
     }
 
     /// Makes plugin `i`'s next call decide as `clocked` says whatever its clock reads, as a
@@ -1978,11 +2396,8 @@ impl PluginHost {
     /// `handler` in its context frame and reports: the outcome. A disabled plugin isn't called.
     /// A fault, and any line it logs, is a notice; too many faults disable it.
     pub fn call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
-        if i >= self.plugins.len() or not self.plugins[i].enabled {
+        if i >= self.plugins.len() or not self.calls_run(i) {
             return Outcome { status: none, fault: none, micros: 0 }
-        }
-        if let pool = self.plugins[i].pool {
-            if pool.account.disabled() { return Outcome { status: none, fault: none, micros: 0 } }
         }
         self.bindings.plugin = u32.wrap(i)
         let id = self.plugins[i].manifest.id.copy()
@@ -1990,11 +2405,13 @@ impl PluginHost {
         let claims = self.generation_policy.claims.len()
         var out = self.invoke_call(i, handler, scope, budget, kind, subject, input)
         self.end_service_call(token, mut out)
+        self.settle_service_faults()
         if out.effects.invalidate { self.permissions_changed() }
         if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
-        for change in out.effects.players {
+        // A change a service made stays its plugin's, so it can undo it and loses it on a disable.
+        for (owner, change) in ordered_players(out.effects, i) {
             self.bindings.project_player(change)
-            self.player_changes.push((i, change.copy()))
+            self.player_changes.push((owner, change.copy()))
         }
         if not out.effects.inventory.is_empty() { self.take_inventory(out.effects.inventory) }
         var p = self.plugins.remove(i)
@@ -2006,6 +2423,14 @@ impl PluginHost {
         }
         self.resolve_after_disables(claims)
         return out
+    }
+
+    // Whether plugin `i`'s calls run: it's enabled, and so is the account of its terrain pool
+    // where it has one.
+    fn calls_run(self, i: usize) -> bool {
+        if not self.plugins[i].enabled { return false }
+        if let pool = self.plugins[i].pool { return not pool.account.disabled() }
+        return true
     }
 
     // Restore any borrowed plugin first: claims use permanent load-order slots.
@@ -2024,6 +2449,24 @@ impl PluginHost {
         // goal selector's pass (CAL-1853).
         if self.bindings.drop_goal_edits(u32.wrap(i)) { self.goal_version += 1 }
         if let Backend.Wasm(_, _) = self.plugins[i].backend { self.plugins[i].backend = Backend.None }
+        self.rebuild_hooks()
+    }
+
+    // The events an enabled plugin subscribes to, again, after a plugin is disabled or the
+    // plugins change: an event whose only subscribers are disabled goes as if no plugin were
+    // loaded (D2315). One pass over the subscriber lists, stopping at each event's first enabled
+    // subscriber, with no allocation.
+    pub fn rebuild_hooks(mut self) {
+        var hooks = ActiveHooks()
+        for e in 0..self.events.len() {
+            for (plugin, _) in self.events[e] {
+                if self.plugins[plugin].enabled {
+                    _ = hooks.add(u32.wrap(e))
+                    break
+                }
+            }
+        }
+        self.hooks = hooks
     }
 
     // A permission callback and its caller, or several unloads, can trip together.
@@ -2047,13 +2490,17 @@ impl PluginHost {
 
     fn invoke_call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
         let winner = self.bindings.permissions
-        if winner == none or winner == some(u32.wrap(i)) or self.services == none {
+        var voting = winner != none and winner != some(u32.wrap(i)) and self.services != none
+        if voting {
+            if let Backend.Foreign(_, _) = self.plugins[usize(winner!)].backend { voting = false }
+        }
+        if self.routes_services(i, scope) {
+            return self.invoke_routed(i, if voting { winner } else { none }, handler, scope, budget, kind, subject, input)
+        }
+        if not voting {
             return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
         }
         let owner = usize(winner!)
-        if let Backend.Foreign(_, _) = self.plugins[owner].backend {
-            return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
-        }
         var bindings = self.bindings.copy()
         if scope == SCOPE_NET { bindings.online = bindings.net_players.copy() }
         let frame = ProviderFrame { plugin: some(self.plugins.remove(owner)), bindings: bindings, worlds: self.dimensions.copy() }
@@ -2075,8 +2522,9 @@ impl PluginHost {
         return out
     }
 
+    /// Whether an enabled plugin subscribes to the built-in event `event`.
     pub fn listens(self, event: u32) -> bool {
-        return self.events.contains(event)
+        return self.hooks.has(event)
     }
 
     /// Dispatch a built-in event and return its final cancellation state. Only a plugin
@@ -2104,21 +2552,25 @@ impl PluginHost {
 
     fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, fixed: List<String> = []) -> EventOutcome {
         var outcome = EventOutcome()
-        if not self.events.contains(event) { return outcome }
+        if not self.hooks.has(event) { return outcome }
         let info = event_info(event) else return outcome
         if info.scopes & scope_bit(scope) == 0 { return outcome }
+        let at = usize(event)
         var current = input.copy()
         var frame = original
         for priority in 0..=PRIORITY_OBSERVE {
             let bit = 1u32 << priority
-            for i in 0..self.events[event].len() {
-                let (plugin, mask) = self.events[event][i]
+            for i in 0..self.events[at].len() {
+                let (plugin, mask) = self.events[at][i]
                 if mask & bit == 0 { continue }
                 let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
                 let observe = priority == PRIORITY_OBSERVE
                 self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe, break_frame: frame.copy(), fixed: fixed.copy() })
                 let out = self.call(plugin, String(info.name), scope, Budget.Tick, CALL_KIND_EVENT, target, current)
                 self.bindings.event = none
+                if out.status == none and out.fault == none and self.calls_run(plugin) { outcome.skipped = true }
+                if let f = out.fault { if f.disabled { outcome.disabled = true } }
+                if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
                 outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
                 if out.effects.event_input.is_empty() { continue }
                 current = out.effects.event_input.copy()
@@ -2380,6 +2832,7 @@ impl PluginHost {
         self.mob_ai_conflicts.clear()
         self.mob_resolved = 0
         self.events.clear()
+        self.hooks = ActiveHooks()
         if let s = mut self.services { s.value.stop() }
     }
 
@@ -2615,6 +3068,92 @@ impl PluginHost {
         self.drain_service_logs()
     }
 
+    // Whether plugin `i`'s call in `scope` gets the other plugins lent for services (CAL-1760):
+    // where it may call one and some plugin exports one. Worldgen never does.
+    fn routes_services(self, i: usize, scope: u32) -> bool {
+        if scope == SCOPE_WORLDGEN or self.bindings.services == 0 { return false }
+        if self.plugins[i].granted & (1u64 << CAP_MESSAGING) == 0 { return false }
+        let s = self.services else return false
+        return s.value.exports_services()
+    }
+
+    // Runs plugin `i`'s call with the other plugins lent to a service frame (CAL-1760), the
+    // permission provider `voter` among them, voting from there. Its services' faults are
+    // settled once the call has ended with the services.
+    fn invoke_routed(mut self, i: usize, voter: u32?, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
+        var caller = self.plugins.remove(i)
+        var others = List<Lent>()
+        while let p = self.plugins.pop() {
+            others.push(Lent { slot: 0, plugin: p })
+        }
+        others.reverse()
+        for k in 0..others.len() {
+            others[k].slot = if k >= i { k + 1 } else { k }
+        }
+        // The time of service calls that faulted, kept out of each caller's own, then that of every
+        // service call, kept out of a calling service's own, then a WebAssembly caller's fuel left
+        // (CAL-1760).
+        var clock: [u64; 3] = [0, 0, 0]
+        self.bindings.service_clock = unsafe { u64(clock.as_mut_ptr().addr()) }
+        let left = caller.guard.left_ns(budget)
+        let lent = ServiceFrame { plugins: others, bindings: self.bindings.copy(), epoch: unsafe { Instant.now() }, deadline_ns: left, tape: self.routes_at }
+        var lent_at = 0u64
+        var frame = unsafe {
+            let ptr = Box(lent).into_ptr()
+            lent_at = u64(ptr.addr())
+            ptr.to_box()
+        }
+        var provider: Box<ProviderFrame>? = none
+        if let owner = voter {
+            var bindings = self.bindings.copy()
+            if scope == SCOPE_NET { bindings.online = bindings.net_players.copy() }
+            let votes = ProviderFrame { plugin: none, bindings: bindings, worlds: self.dimensions.copy(), lender: lent_at, owner: usize(owner) }
+            provider = some(unsafe {
+                let ptr = Box(votes).into_ptr()
+                self.bindings.voter = some(Voter { at: u64(ptr.addr()) })
+                ptr.to_box()
+            })
+            frame.value.bindings.voter = self.bindings.voter.copy()
+        }
+        self.bindings.router = some(Router { at: lent_at })
+        let out = invoke(mut caller, mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
+        self.bindings.router = none
+        self.bindings.voter = none
+        self.bindings.service_clock = 0
+        var back = List<Lent>()
+        while let l = frame.value.plugins.pop() {
+            back.push(l)
+        }
+        // Popped again, they come back in load order.
+        while let l = back.pop() {
+            var p = l.plugin
+            if l.called { self.drain_logs(mut p) }
+            self.plugins.push(p)
+        }
+        self.plugins.insert(i, caller)
+        self.service_faults.extend(frame.value.faults)
+        if let votes = provider {
+            let owner = usize(voter!)
+            for f in votes.value.faults {
+                if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
+                if f.disabled { self.disable_plugin(owner) }
+            }
+        }
+        return out
+    }
+
+    // The faults of the services a call reached, once the call has ended with the services:
+    // noticed, and a plugin a fault tripped disabled, its services dropped (CAL-1760).
+    fn settle_service_faults(mut self) {
+        if self.service_faults.is_empty() { return }
+        let faults = self.service_faults.copy()
+        self.service_faults.clear()
+        for (slot, f) in faults {
+            if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
+            if f.disabled and slot < self.plugins.len() and self.plugins[slot].enabled { self.disable_plugin(slot) }
+        }
+    }
+
     // The lines the services logged for plugins, as notices.
     fn drain_service_logs(mut self) {
         var lines = List<(String, u32, String)>()
@@ -2771,6 +3310,63 @@ impl PluginHost {
 
     pub fn release_services(mut self) {
         self.released = true
+    }
+
+    // --- Routed calls' verdicts (CAL-1760) ---------------------------------------------------------
+
+    fn route_tape(mut self) {
+        if self.routes != none { return }
+        unsafe {
+            let p = Box(RouteTape {}).into_ptr()
+            self.routes_at = u64(p.addr())
+            self.routes = some(p.to_box())
+        }
+    }
+
+    /// Keeps what the clock decides of each service call routed from now on, for `take_routes`
+    /// to give a recording.
+    pub fn record_routes(mut self) {
+        self.route_tape()
+        if let t = mut self.routes { t.value.mode = TAPE_RECORDING }
+    }
+
+    /// Has each service call routed from now on decided as `verdicts`, what a recording's
+    /// `take_routes` gave, says, in order: false if they can't be read.
+    pub fn replay_routes(mut self, verdicts: own List<u8>) -> bool {
+        let got = match decode_verdicts(verdicts) {
+            ok(v) => v,
+            err(_) => return false,
+        }
+        self.route_tape()
+        if let t = mut self.routes {
+            t.value.mode = TAPE_REPLAYING
+            for v in got { t.value.forced.push_last(v) }
+        }
+        return true
+    }
+
+    /// Recording, the verdicts kept since this was last asked, encoded, empty for none. Asked
+    /// only between calls, when no routed call is under way.
+    pub fn take_routes(mut self) -> List<u8> {
+        let t = mut self.routes else return []
+        if t.value.kept.is_empty() { return [] }
+        let bytes = encode_verdicts(t.value.kept)
+        t.value.kept.clear()
+        return bytes
+    }
+
+    /// Replaying, the routed calls the recording had no verdict for, and the verdicts it had
+    /// that no call has used yet.
+    pub fn routes_unmatched(self) -> (u64, usize) {
+        let t = self.routes else return (0, 0)
+        return (t.value.missing, t.value.forced.len())
+    }
+
+    /// Takes over `from`'s verdicts, recording or replaying, as a host replacing it does.
+    pub fn adopt_routes(mut self, from: mut PluginHost) {
+        self.routes = from.routes.take()
+        self.routes_at = from.routes_at
+        from.routes_at = 0
     }
 
     pub fn cut_io<T: IoTape>(mut self, tape: mut T) -> List<Completion> {
@@ -3109,8 +3705,11 @@ fn invoke_wasm(wasm: mut WasmPlugin, api: mut (dyn HostV1)?, entry: Entry, call:
     }
 }
 
-fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
-    let status_faults = entry == Entry.Call
+fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool = true) -> Outcome {
+    let status_faults = entry == Entry.Call and statuses_fault
+    // A service's own time leaves out every service it calls; any other call's, only those that
+    // faulted (CAL-1760).
+    let clock = if budget == Budget.Service { routed_clock(bindings.service_clock) } else { bindings.service_clock }
     return match mut p.backend {
         Backend.Native(lib) => {
             let state = lib.attach(bindings)
@@ -3131,7 +3730,7 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
                 },
                 Entry.Call => {
                     let at = lib.call_entry()
-                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state)
+                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, clock: clock, cap: if budget == Budget.Service { bindings.service_fuel } else { -1 })
                 },
             }
             lib.end(load and out.fault == none and out.code() >= 0)
@@ -3142,12 +3741,26 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
             if ms <= 0 {
                 return Outcome { status: none, fault: none, micros: 0 }
             }
+            // A WASM service is stopped at its cap as a native one is, in fuel and in time; the
+            // route gives it a fresh instance after, as a trap poisons this one (CAL-1760).
+            let serving = budget == Budget.Service
+            let cap_fuel = if not serving or bindings.service_fuel < 0 { 0u64 } else if u64.wrap(bindings.service_fuel) > u64.MAX / wasm.limits.fuel_per_ms { u64.MAX } else { u64.wrap(bindings.service_fuel) * wasm.limits.fuel_per_ms / u64.wrap(FUEL_PER_MS) }
+            let cap_ns = if serving { bindings.service_cap_ns } else { 0u64 }
+            let capped = (cap_fuel > 0 and bindings.service_fuel < ms * FUEL_PER_MS) or (cap_ns > 0 and cap_ns < u64.wrap(ms) * 1000000)
             let state = host.attach(bindings)
             let ctx = host.begin(scope, load, input)
             var api: (dyn HostV1)? = some(host.wasm_host())
             push_plugin_context(p.manifest.id, handler)
             let start = unsafe { Instant.now() }
+            let nested = clock_ns(clock)
             wasm.limits.tick_ms = u32.wrap(ms)
+            wasm.limits.clock = clock
+            wasm.limits.cap_fuel = cap_fuel
+            wasm.limits.cap_ns = cap_ns
+            wasm.limits.cap_clock = if cap_ns > 0 { bindings.service_clock } else { 0 }
+            // A call whose verdict a replay forces isn't stopped by this clock, only by its fuel.
+            wasm.limits.untimed = p.guard.forced_clock() != none
+            wasm.limits.fuel_cell = caller_fuel_cell(bindings.service_clock)
             let call = EndpointCall { ctx: ctx, kind: kind, target: subject, input_len: u32.wrap(input.len()) }
             var returned: i32? = none
             var stop: Stop? = none
@@ -3162,8 +3775,21 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
                 },
             }
             let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
-            let ns = unsafe { Instant.now() }.nanos_since(start)
+            wasm.limits.clock = 0
+            wasm.limits.cap_fuel = 0
+            wasm.limits.cap_ns = 0
+            wasm.limits.cap_clock = 0
+            wasm.limits.untimed = false
+            wasm.limits.fuel_cell = 0
+            let ns = own_ns(unsafe { Instant.now() }.nanos_since(start), clock, nested)
             pop_context()
+            // Stopped on its cap, below its own budget: no fault, as a native service.
+            if capped {
+                if let Stop.OutOfFuel(_) = stop.copy() {
+                    host.end(false)
+                    return p.guard.stopped_outer(ns)
+                }
+            }
             var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns)
             host.end(load and out.fault == none and out.code() >= 0)
             if out.fault == none and out.code() >= 0 { out.effects = effects }

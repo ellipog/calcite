@@ -83,6 +83,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | `io_error` | -17 | An async operation failed outside the plugin: the network, the disk or the database. |
 | `pending` | -18 | An async operation hasn't completed yet. |
 | `internal` | -19 | The host failed in a way the plugin can't fix. The host logs the details. |
+| `service_failed` | -20 | The service a `service_call` reached panicked, trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands. |
 
 ## Scopes
 
@@ -133,7 +134,8 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `async_io` | 6 | 1.0 | Off-tick HTTP, files in the plugin's folder, a per-plugin SQLite database and sockets, whose results enter the tick as recorded inputs (D21). |
 | `raw_packets` | 7 | 1.0 | Protocol-pinned access to raw packets and the handshake. A plugin using it declares its `protocol` range in `plugin.toml`. |
 | `modded_clients` | 8 | 1.0 | Configuration tasks, custom payload channels and per-connection registry remapping, for server-side ports of client mods. |
-| `services` | 9 | 1.0 | Typed services and events exported by one plugin for others, across native and WASM plugins. |
+| `services` | 9 | 1.0 | Services one plugin exports and others call, across native and WASM plugins. |
+| `plugin_events` | 10 | 1.0 | Events one plugin defines and fires, which other plugins subscribe to. No host offers it yet: `has_feature` reports it absent and `event_define` and `event_fire` return `unsupported`. |
 
 ## Capabilities
 

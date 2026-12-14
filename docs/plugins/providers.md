@@ -129,6 +129,8 @@ Orders that apply as the call returns go in the order of their last calls, and o
 
 When no plugin claims a type any more, or another plugin takes it over, its mobs drop the target the plugin gave them as the next tick begins; until then, a plugin disabled during the tick keeps its claim, with no orders. Effects a plugin gave persist, as `/effect give` leaves them.
 
+Neither call can call a service: `service_call` returns `denied`.
+
 ## Mob goals
 
 A plugin can change a goal-driven mob type's goals without taking over its AI: take a vanilla goal out with `goal_remove`, give one another priority with `goal_move`, or add a goal of its own with `goal_add`, which `@goal` calls for you. These need the `providers` capability and work only while the plugin loads. Each applies to every mob of the type: those made from then on, and those already loaded from the next tick.
@@ -194,7 +196,7 @@ The calls run on the server's thread in the middle of the mob's turn, and what t
 
 - `can_use` and `can_continue` only read, as `sense` does. `block_get`, `blocks_read`, `world_top_y`, `entities_in_box`, `entity_snapshot` and `random_u64` work. Functions that change something return `wrong_phase`.
 - `start`, `stop` and `tick` may also steer the mob with `mob_navigate`, `mob_stop`, `mob_look_at`, `entity_set_velocity`, `mob_set_target` and `mob_attack`. These apply as the call returns, only the last of each kind, as an `act`'s orders do. `entity_damage`, `entity_heal`, `entity_add_effect` and `entity_remove_effect` return `wrong_phase`.
-- In every phase, blocks read as they are at the call, with what earlier turns this tick changed, while `entities_in_box` and other mobs' handles see the mobs as they were before any entity moved this tick. `goal_remove`, `goal_move` and `goal_add` return `wrong_scope`, and functions that change players or send payloads return `wrong_phase`.
+- In every phase, blocks read as they are at the call, with what earlier turns this tick changed, while `entities_in_box` and other mobs' handles see the mobs as they were before any entity moved this tick. `goal_remove`, `goal_move` and `goal_add` return `wrong_scope`, functions that change players or send payloads return `wrong_phase`, and `service_call` returns `denied`.
 
 A call that faults, runs out of time or returns an error answers no in `can_use` and `can_continue`, and does nothing in the other phases. A `stop` that its plugin can't answer drops the mob's path where the goal holds the move control, and its target where it holds the target control. A plugin disabled during a tick is asked nothing more and answers no until the next tick. Then its edits are undone: removed goals come back, moved goals go back to their priorities, and its own goals are taken out without a `stop` call, a mob one was running in dropping its path and target as above. A type whose AI a `"mob_ai"` claim replaces runs no goals, plugin goals included.
 
