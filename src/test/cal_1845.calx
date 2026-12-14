@@ -1,0 +1,576 @@
+/// Unit tests for CAL-1845:
+/// 1. `Level.structure_mobs_for` filters chunk structure references by `mobs.structures[id].overrides[category]`
+///    before calling `start_in` / `load_starts_now`: unloaded start chunks of non-overriding structures
+///    (mineshaft, village, etc.) are never synchronously loaded, while overriding structures load on
+///    demand, stop at the first matching override, respect piece vs adapted whole-box bounds, and
+///    preserve Nether fortress precedence on nether bricks.
+/// 2. `Level.structure_mobs_for` preserves exact `ChunkReads` (`asked_chunks_snapshot()`) parity with
+///    vanilla's `isInNetherFortressBounds` + `ChunkGenerator.getMobsAt` read sequence across fortress
+///    hit/miss, override hit/miss, and empty-reference chunks.
+/// 3. `SpawnPlayerIndex` 3D BVH matches `nearest_player_spawn` bit-for-bit across edge cases
+///    (0 players, all spectators, spectators at d=0, dead non-spectator players, exact d==576.0
+///    boundary and +epsilon, equidistant ties, stacked bots, extreme coordinates, large vertical dy,
+///    threshold sizes 1..100, and 2,000 clustered + spread fuzz queries with carried-over pack hints).
+module test.cal_1845
+
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import random.legacy.{LegacyRandom}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, ChunkJobs}
+import server.level.{Level}
+import server.log.{Entry}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Net}
+import storage.chunk.{ChunkFormat}
+import storage.region.{Compression, External, Stored}
+import storage.regions.{ChunkRead, RegionStorage, encode_tag}
+import world.chunk.{BlockStates}
+import world.entity_facts.{AMBIENT, CREATURE, MONSTER, WATER_AMBIENT}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.natural.{MobSettings, Mobs, SpawnPlayerIndex, Spawner, StructureSpawns, nearest_player_spawn, spawners_of, structure_mobs, structure_spawns_of}
+import world.pos.{ChunkPos}
+import world.spawners.{SpawnerPlayer}
+
+const TEST_DIR: str = "build/test_cal_1845"
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn id(path: str) -> Identifier {
+    return Identifier { namespace: "minecraft", path: String(path) }
+}
+
+fn compound(fields: List<(String, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in fields {
+        m.insert(k.copy(), v.copy())
+    }
+    return Tag.Compound(m)
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    return world.take_chunk() ?? panic("no flat chunk")
+}
+
+fn test_context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    var structures = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/structure" }, false)
+    for s in ["mineshaft", "village_plains", "swamp_hut", "pillager_outpost", "fortress"] {
+        structures.add(Identifier { namespace: "minecraft", path: String(s) }, none)
+    }
+    let fmt = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin, world: [structures] })!
+    return ChunkContext { format: fmt, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn test_mobs() -> Mobs {
+    let entity_types: List<Identifier> = [id("witch"), id("pillager"), id("blaze"), id("cat"), id("wither_skeleton")]
+    let witch = compound([(String("type"), Tag.Str(String("minecraft:witch"))), (String("count"), Tag.Byte(1)), (String("weight"), Tag.Int(1))])
+    let pillager = compound([(String("type"), Tag.Str(String("minecraft:pillager"))), (String("count"), Tag.Byte(1)), (String("weight"), Tag.Int(1))])
+    let blaze = compound([(String("type"), Tag.Str(String("minecraft:blaze"))), (String("count"), Tag.Int(2)), (String("weight"), Tag.Int(10))])
+    let cat = compound([(String("type"), Tag.Str(String("minecraft:cat"))), (String("count"), Tag.Byte(1)), (String("weight"), Tag.Int(1))])
+    let ws = compound([(String("type"), Tag.Str(String("minecraft:wither_skeleton"))), (String("count"), Tag.Byte(1)), (String("weight"), Tag.Int(8))])
+
+    let empty_ov = compound([(String("adapted"), Tag.Byte(0)), (String("overrides"), compound([]))])
+    let hut = compound([
+        (String("adapted"), Tag.Byte(0)),
+        (String("overrides"), compound([
+            (String("monster"), compound([(String("piece"), Tag.Byte(1)), (String("spawns"), Tag.List([witch]))])),
+            (String("creature"), compound([(String("piece"), Tag.Byte(1)), (String("spawns"), Tag.List([cat]))])),
+        ])),
+    ])
+    let outpost = compound([
+        (String("adapted"), Tag.Byte(1)),
+        (String("overrides"), compound([
+            (String("monster"), compound([(String("piece"), Tag.Byte(0)), (String("spawns"), Tag.List([pillager]))])),
+        ])),
+    ])
+    let fortress = compound([
+        (String("adapted"), Tag.Byte(0)),
+        (String("overrides"), compound([
+            (String("monster"), compound([(String("piece"), Tag.Byte(1)), (String("spawns"), Tag.List([ws]))])),
+        ])),
+    ])
+
+    var by = Map<String, StructureSpawns>()
+    by.insert(String("minecraft:mineshaft"), structure_spawns_of(String("minecraft:mineshaft"), empty_ov.copy(), entity_types))
+    by.insert(String("minecraft:village_plains"), structure_spawns_of(String("minecraft:village_plains"), empty_ov, entity_types))
+    by.insert(String("minecraft:swamp_hut"), structure_spawns_of(String("minecraft:swamp_hut"), hut, entity_types))
+    by.insert(String("minecraft:pillager_outpost"), structure_spawns_of(String("minecraft:pillager_outpost"), outpost, entity_types))
+    by.insert(String("minecraft:fortress"), structure_spawns_of(String("minecraft:fortress"), fortress, entity_types))
+    return Mobs {
+        by_biome: List<MobSettings>(),
+        attributes: List<Tag>(),
+        reduced_water: List<bool>(),
+        surface_slimes: List<bool>(),
+        structures: by,
+        fortress: spawners_of([blaze], entity_types),
+    }
+}
+
+fn open_level_with_wing(region_dir: String, ctx: own ChunkContext, wing_chunk: ChunkPos, wing_snbt: String) -> Level {
+    let net = Net.new()!
+    let jobs = ChunkJobs.new(region_dir, ctx.copy(), none, net.waker()!, 1, false)
+    var level = Level.new(4, 4)
+    level.ground(flat_chunk())
+    level.open(some(jobs), ctx, none)
+    var lines = List<Entry>()
+    let wing_root = parse_compound(wing_snbt)!
+    let stored = Stored { sectors: encode_tag(wing_root, Compression.Deflate), length: 4096, external: External.None }
+    let loaded = level.make(wing_chunk, ChunkRead.Stored(stored), mut lines)
+    level.load_now(wing_chunk)
+    check(level.read_chunk(wing_chunk, [], loaded, []), "wing chunk wasn't asked for")
+    return level
+}
+
+fn ids_of(found: List<Spawner>?) -> String {
+    let list = found else return String("none")
+    var out = String("")
+    for s in list {
+        if not out.is_empty() {
+            out.push_str(",")
+        }
+        out.push_str("{s.type_id}")
+    }
+    return out
+}
+
+// Reference old path (`structure_starts_at` + `structure_mobs` + `structure_mob_reads` read sequence)
+// used to assert exact `asked_chunks_snapshot()` and result parity.
+fn reference_structure_mobs_and_reads(level: mut Level, mobs: Mobs, bricks: bool, category: i32, x: i32, y: i32, z: i32) -> List<Spawner>? {
+    let starts = level.structure_starts_at(x, y, z)
+    let found = structure_mobs(mobs, starts, bricks, category, x, y, z)
+    let fortress = String("minecraft:fortress")
+    if category == MONSTER and bricks and mobs.structures.contains(fortress) {
+        level.read_starts_of(x, z, fortress.copy())
+        let by = if mobs.structures[fortress].adapted { 12 } else { 0 }
+        var matched = false
+        for s in starts {
+            if s.structure == fortress and s.holds(by, x, y, z) {
+                matched = true
+                break
+            }
+        }
+        if matched {
+            return found
+        }
+        level.read_references(x, z)
+    }
+    for sid in level.referenced_ids_at(x, z) {
+        if not mobs.structures.contains(sid) {
+            continue
+        }
+        let (piece, _) = mobs.structures[sid].overrides[usize.wrap(category)].copy() else continue
+        level.read_starts_of(x, z, sid.copy())
+        let by = if mobs.structures[sid].adapted { 12 } else { 0 }
+        for t in starts {
+            if t.structure == sid and (if piece { t.piece } else { t.holds(by, x, y, z) }) {
+                return found
+            }
+        }
+    }
+    return found
+}
+
+// 1. Non-overriding structures (mineshaft, village) on unloaded edge chunks must NOT trigger
+//    synchronous `load_starts_now` (`take_fetched_starts_read()` stays empty) while keeping exact
+//    `ChunkReads` parity.
+fn test_unloaded_edge_skips_non_overriding_load() {
+    let dir = "{TEST_DIR}/non_overriding"
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    let region_dir = "{dir}/region"
+    make_dir_all(region_dir.copy())!
+    let start_chunk = ChunkPos { x: 6, z: 0 }
+    let start_key = start_chunk.pack()
+    let wing_chunk = ChunkPos { x: 0, z: 0 }
+
+    let start_snbt = "\{DataVersion: {DATA_VERSION}, status: \"minecraft:structure_starts\", xPos: 6, zPos: 0, sections: [], structures: \{starts: \{\"minecraft:mineshaft\": \{id: \"minecraft:mineshaft\", ChunkX: 6, ChunkZ: 0, references: 0, Children: [\{id: \"MSCorridor\", BB: [I;-16,0,-16,112,128,16], O: 0, GD: 0\}]\}, \"minecraft:village_plains\": \{id: \"minecraft:village_plains\", ChunkX: 6, ChunkZ: 0, references: 0, Children: [\{id: \"ViStart\", BB: [I;-16,0,-16,112,128,16], O: 0, GD: 0\}]\}\}, References: \{\}\}\}"
+    let start_root = parse_compound(start_snbt)!
+    var storage = RegionStorage.new(region_dir.copy(), false)
+    var write_lines = List<Entry>()
+    storage.write([(start_chunk, some(encode_tag(start_root, Compression.Deflate)))], 0, mut write_lines)!
+    storage.close()!
+
+    let wing_snbt = "\{DataVersion: {DATA_VERSION}, status: \"minecraft:full\", xPos: 0, zPos: 0, sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:stone\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}\}], structures: \{References: \{\"minecraft:mineshaft\": [L;{start_key}L], \"minecraft:village_plains\": [L;{start_key}L]\}, starts: \{\}\}\}"
+    let ctx = test_context()
+    let mobs = test_mobs()
+
+    var opt = open_level_with_wing(region_dir.copy(), ctx.copy(), wing_chunk, wing_snbt.copy())
+    var ref_lvl = open_level_with_wing(region_dir.copy(), ctx, wing_chunk, wing_snbt)
+
+    for cat in [MONSTER, CREATURE, AMBIENT, WATER_AMBIENT] {
+        let got = opt.structure_mobs_for(mobs, false, cat, 4, 64, 4)
+        let want = reference_structure_mobs_and_reads(mut ref_lvl, mobs, false, cat, 4, 64, 4)
+        check(ids_of(got) == "none" and ids_of(want) == "none", "expected none for non-overriding structures")
+        check(opt.asked_chunks_snapshot() == ref_lvl.asked_chunks_snapshot(), "ChunkReads mismatch for non-overriding structures")
+    }
+    // Critical CAL-1845 guarantee: `opt` never loaded the unloaded start chunk, whereas the old
+    // `structure_starts_at` path in `ref_lvl` did synchronously load `(6, 0)`.
+    check(opt.take_fetched_starts_read().is_empty(), "filtered structure_mobs_for must not load unloaded starts for non-overriding structures")
+    check(ref_lvl.take_fetched_starts_read().len() == 1, "reference unfiltered path should have loaded unloaded start chunk")
+
+    opt.close_chunks(true)
+    ref_lvl.close_chunks(true)
+    remove_dir_all(dir)!
+    println("ok unloaded_edge_skips_non_overriding_load")
+}
+
+// 2. Overriding structures load their unloaded starts on demand, stop on first matching override,
+//    respect piece vs adapted (+12) whole-box semantics, and skip unreferenced/non-overriding ones.
+fn test_unloaded_edge_overriding_and_short_circuit() {
+    let dir = "{TEST_DIR}/overriding"
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    let region_dir = "{dir}/region"
+    make_dir_all(region_dir.copy())!
+    let start_hut = ChunkPos { x: 6, z: 0 }
+    let start_outpost = ChunkPos { x: 7, z: 0 }
+    let start_mine = ChunkPos { x: 8, z: 0 }
+    let wing_chunk = ChunkPos { x: 0, z: 0 }
+
+    let hut_snbt = "\{DataVersion: {DATA_VERSION}, status: \"minecraft:structure_starts\", xPos: 6, zPos: 0, sections: [], structures: \{starts: \{\"minecraft:swamp_hut\": \{id: \"minecraft:swamp_hut\", ChunkX: 6, ChunkZ: 0, references: 0, Children: [\{id: \"TeSH\", BB: [I;0,60,0,10,68,10], O: 0, GD: 0\}]\}\}, References: \{\}\}\}"
+    // Outpost box `[16, 60, 0, 40, 80, 20]` grown by `adapted = 12` covers x in `[4, 52]`, y in `[48, 92]`.
+    let outpost_snbt = "\{DataVersion: {DATA_VERSION}, status: \"minecraft:structure_starts\", xPos: 7, zPos: 0, sections: [], structures: \{starts: \{\"minecraft:pillager_outpost\": \{id: \"minecraft:pillager_outpost\", ChunkX: 7, ChunkZ: 0, references: 0, Children: [\{id: \"TeSH\", BB: [I;16,60,0,40,80,20], O: 0, GD: 0\}]\}\}, References: \{\}\}\}"
+    let mine_snbt = "\{DataVersion: {DATA_VERSION}, status: \"minecraft:structure_starts\", xPos: 8, zPos: 0, sections: [], structures: \{starts: \{\"minecraft:mineshaft\": \{id: \"minecraft:mineshaft\", ChunkX: 8, ChunkZ: 0, references: 0, Children: [\{id: \"MSCorridor\", BB: [I;-16,0,-16,112,128,16], O: 0, GD: 0\}]\}\}, References: \{\}\}\}"
+
+    var storage = RegionStorage.new(region_dir.copy(), false)
+    var write_lines = List<Entry>()
+    storage.write([
+        (start_hut, some(encode_tag(parse_compound(hut_snbt)!, Compression.Deflate))),
+        (start_outpost, some(encode_tag(parse_compound(outpost_snbt)!, Compression.Deflate))),
+        (start_mine, some(encode_tag(parse_compound(mine_snbt)!, Compression.Deflate))),
+    ], 0, mut write_lines)!
+    storage.close()!
+
+    // Note: JavaHashMap iteration order in NBT compound is deterministic by key; use separate
+    // single/paired wing chunks so order dependence is explicit and deterministic.
+    let wing_snbt = "\{DataVersion: {DATA_VERSION}, status: \"minecraft:full\", xPos: 0, zPos: 0, sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:stone\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}\}], structures: \{References: \{\"minecraft:mineshaft\": [L;{start_mine.pack()}L], \"minecraft:swamp_hut\": [L;{start_hut.pack()}L], \"minecraft:pillager_outpost\": [L;{start_outpost.pack()}L]\}, starts: \{\}\}\}"
+    let ctx = test_context()
+    let mobs = test_mobs()
+
+    // (a) MONSTER at (4, 64, 4): inside swamp_hut piece AND inside outpost adapted box.
+    // Must match reference result and ChunkReads, and must NEVER load mineshaft `(8, 0)`.
+    var lvl_a = open_level_with_wing(region_dir.copy(), ctx.copy(), wing_chunk, wing_snbt.copy())
+    var ref_a = open_level_with_wing(region_dir.copy(), ctx.copy(), wing_chunk, wing_snbt.copy())
+    let got_a = lvl_a.structure_mobs_for(mobs, false, MONSTER, 4, 64, 4)
+    let want_a = reference_structure_mobs_and_reads(mut ref_a, mobs, false, MONSTER, 4, 64, 4)
+    check(ids_of(got_a) == ids_of(want_a) and ids_of(got_a) != "none", "override mismatch at (4,64,4): got={ids_of(got_a)} want={ids_of(want_a)}")
+    check(lvl_a.asked_chunks_snapshot() == ref_a.asked_chunks_snapshot(), "ChunkReads mismatch at (4,64,4)")
+    let fetched_a = lvl_a.take_fetched_starts_read()
+    // Exactly 1 start loaded (the first overriding structure in reference order stopped early!).
+    check(fetched_a.len() == 1 and fetched_a[0].0.x != 8, "expected short-circuit loading 1 overriding start, never mineshaft")
+    lvl_a.close_chunks(true)
+    ref_a.close_chunks(true)
+
+    // (b) MONSTER at (4, 72, 4): outside swamp_hut piece (y<=68), inside outpost adapted (+12) box.
+    var lvl_b = open_level_with_wing(region_dir.copy(), ctx.copy(), wing_chunk, wing_snbt.copy())
+    var ref_b = open_level_with_wing(region_dir.copy(), ctx.copy(), wing_chunk, wing_snbt.copy())
+    let got_b = lvl_b.structure_mobs_for(mobs, false, MONSTER, 4, 72, 4)
+    let want_b = reference_structure_mobs_and_reads(mut ref_b, mobs, false, MONSTER, 4, 72, 4)
+    check(ids_of(got_b) == "1" and ids_of(want_b) == "1", "expected pillager outpost adapted box match: got={ids_of(got_b)} want={ids_of(want_b)}")
+    check(lvl_b.asked_chunks_snapshot() == ref_b.asked_chunks_snapshot(), "ChunkReads mismatch at (4,72,4)")
+    let fetched_b = lvl_b.take_fetched_starts_read()
+    for (pos, _) in fetched_b {
+        check(pos.x != 8, "mineshaft start must never be loaded")
+    }
+    lvl_b.close_chunks(true)
+    ref_b.close_chunks(true)
+
+    // (c) CREATURE at (4, 64, 4): only swamp_hut overrides CREATURE -> returns cat (3), loads only (6, 0).
+    var lvl_c = open_level_with_wing(region_dir.copy(), ctx.copy(), wing_chunk, wing_snbt.copy())
+    var ref_c = open_level_with_wing(region_dir.copy(), ctx.copy(), wing_chunk, wing_snbt.copy())
+    let got_c = lvl_c.structure_mobs_for(mobs, false, CREATURE, 4, 64, 4)
+    let want_c = reference_structure_mobs_and_reads(mut ref_c, mobs, false, CREATURE, 4, 64, 4)
+    check(ids_of(got_c) == "3" and ids_of(want_c) == "3", "expected swamp_hut CREATURE cat override")
+    check(lvl_c.asked_chunks_snapshot() == ref_c.asked_chunks_snapshot(), "ChunkReads mismatch for CREATURE")
+    let fetched_c = lvl_c.take_fetched_starts_read()
+    check(fetched_c.len() == 1 and fetched_c[0].0.x == 6, "CREATURE must load only swamp_hut start (6, 0)")
+    lvl_c.close_chunks(true)
+    ref_c.close_chunks(true)
+
+    // (d) AMBIENT at (4, 64, 4): none override AMBIENT -> returns none, 0 fetched starts.
+    var lvl_d = open_level_with_wing(region_dir.copy(), ctx.copy(), wing_chunk, wing_snbt.copy())
+    var ref_d = open_level_with_wing(region_dir.copy(), ctx, wing_chunk, wing_snbt)
+    let got_d = lvl_d.structure_mobs_for(mobs, false, AMBIENT, 4, 64, 4)
+    let want_d = reference_structure_mobs_and_reads(mut ref_d, mobs, false, AMBIENT, 4, 64, 4)
+    check(ids_of(got_d) == "none" and ids_of(want_d) == "none", "expected none for AMBIENT")
+    check(lvl_d.asked_chunks_snapshot() == ref_d.asked_chunks_snapshot(), "ChunkReads mismatch for AMBIENT")
+    check(lvl_d.take_fetched_starts_read().is_empty(), "AMBIENT must load zero starts")
+    lvl_d.close_chunks(true)
+    ref_d.close_chunks(true)
+
+    remove_dir_all(dir)!
+    println("ok unloaded_edge_overriding_and_short_circuit")
+}
+
+// 3. Nether fortress precedence (`isInNetherFortressBounds`) vs `getMobsAt`, including
+//    `ChunkReads` parity on both fortress hit (1 STRUCTURE_REFERENCES read) and miss (2 reads).
+fn test_fortress_precedence_and_chunk_reads_parity() {
+    let dir = "{TEST_DIR}/fortress"
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    let region_dir = "{dir}/region"
+    make_dir_all(region_dir.copy())!
+    let start_fort = ChunkPos { x: 6, z: 0 }
+    let start_hut = ChunkPos { x: 7, z: 0 }
+    let wing_chunk = ChunkPos { x: 0, z: 0 }
+
+    // Fortress has two pieces spanning whole box `[0, 40, 0, 15, 70, 15]`, leaving `(10, 64, 10)`
+    // inside the whole box but outside any individual piece.
+    let fort_snbt = "\{DataVersion: {DATA_VERSION}, status: \"minecraft:structure_starts\", xPos: 6, zPos: 0, sections: [], structures: \{starts: \{\"minecraft:fortress\": \{id: \"minecraft:fortress\", ChunkX: 6, ChunkZ: 0, references: 0, Children: [\{id: \"NeBCr\", BB: [I;0,40,0,6,50,6], O: 0, GD: 0\}, \{id: \"NeBCr\", BB: [I;12,60,12,15,70,15], O: 0, GD: 0\}]\}\}, References: \{\}\}\}"
+    let hut_snbt = "\{DataVersion: {DATA_VERSION}, status: \"minecraft:structure_starts\", xPos: 7, zPos: 0, sections: [], structures: \{starts: \{\"minecraft:swamp_hut\": \{id: \"minecraft:swamp_hut\", ChunkX: 7, ChunkZ: 0, references: 0, Children: [\{id: \"TeSH\", BB: [I;0,60,0,15,95,15], O: 0, GD: 0\}]\}\}, References: \{\}\}\}"
+
+    var storage = RegionStorage.new(region_dir.copy(), false)
+    var write_lines = List<Entry>()
+    storage.write([
+        (start_fort, some(encode_tag(parse_compound(fort_snbt)!, Compression.Deflate))),
+        (start_hut, some(encode_tag(parse_compound(hut_snbt)!, Compression.Deflate))),
+    ], 0, mut write_lines)!
+    storage.close()!
+
+    let wing_snbt = "\{DataVersion: {DATA_VERSION}, status: \"minecraft:full\", xPos: 0, zPos: 0, sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:stone\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}\}], structures: \{References: \{\"minecraft:fortress\": [L;{start_fort.pack()}L], \"minecraft:swamp_hut\": [L;{start_hut.pack()}L]\}, starts: \{\}\}\}"
+    let ctx = test_context()
+    let mobs = test_mobs()
+
+    // (a) MONSTER + bricks inside fortress whole box `(10, 64, 10)` (outside fortress piece,
+    // inside swamp_hut piece): fortress bounds wins -> returns blaze (2), loads ONLY fortress (6, 0).
+    var lvl_a = open_level_with_wing(region_dir.copy(), ctx.copy(), wing_chunk, wing_snbt.copy())
+    var ref_a = open_level_with_wing(region_dir.copy(), ctx.copy(), wing_chunk, wing_snbt.copy())
+    let got_a = lvl_a.structure_mobs_for(mobs, true, MONSTER, 10, 64, 10)
+    let want_a = reference_structure_mobs_and_reads(mut ref_a, mobs, true, MONSTER, 10, 64, 10)
+    check(ids_of(got_a) == "2" and ids_of(want_a) == "2", "fortress on nether bricks must take precedence")
+    check(lvl_a.asked_chunks_snapshot() == ref_a.asked_chunks_snapshot(), "ChunkReads mismatch on fortress hit")
+    let fetched_a = lvl_a.take_fetched_starts_read()
+    check(fetched_a.len() == 1 and fetched_a[0].0.x == 6, "fortress hit must not load swamp_hut start")
+    lvl_a.close_chunks(true)
+    ref_a.close_chunks(true)
+
+    // (b) MONSTER + bricks outside fortress whole box `(10, 85, 10)` (inside swamp_hut piece):
+    // fortress misses, falls through to second `read_references` and `getMobsAt`, finds swamp_hut (0).
+    var lvl_b = open_level_with_wing(region_dir.copy(), ctx.copy(), wing_chunk, wing_snbt.copy())
+    var ref_b = open_level_with_wing(region_dir.copy(), ctx.copy(), wing_chunk, wing_snbt.copy())
+    let got_b = lvl_b.structure_mobs_for(mobs, true, MONSTER, 10, 85, 10)
+    let want_b = reference_structure_mobs_and_reads(mut ref_b, mobs, true, MONSTER, 10, 85, 10)
+    check(ids_of(got_b) == "0" and ids_of(want_b) == "0", "fortress miss must fall through to swamp_hut")
+    check(lvl_b.asked_chunks_snapshot() == ref_b.asked_chunks_snapshot(), "ChunkReads mismatch on fortress miss")
+    lvl_b.close_chunks(true)
+    ref_b.close_chunks(true)
+
+    // (c) MONSTER without bricks inside fortress piece `(13, 64, 13)` (only fortress referenced):
+    // skips `isInNetherFortressBounds`, matches fortress `overrides[MONSTER]` (wither_skeleton = 4).
+    let wing_fort_only = "\{DataVersion: {DATA_VERSION}, status: \"minecraft:full\", xPos: 0, zPos: 0, sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:stone\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}\}], structures: \{References: \{\"minecraft:fortress\": [L;{start_fort.pack()}L]\}, starts: \{\}\}\}"
+    var lvl_c = open_level_with_wing(region_dir.copy(), ctx.copy(), wing_chunk, wing_fort_only.copy())
+    var ref_c = open_level_with_wing(region_dir.copy(), ctx, wing_chunk, wing_fort_only)
+    let got_c = lvl_c.structure_mobs_for(mobs, false, MONSTER, 13, 64, 13)
+    let want_c = reference_structure_mobs_and_reads(mut ref_c, mobs, false, MONSTER, 13, 64, 13)
+    check(ids_of(got_c) == "4" and ids_of(want_c) == "4", "expected fortress piece override without bricks")
+    check(lvl_c.asked_chunks_snapshot() == ref_c.asked_chunks_snapshot(), "ChunkReads mismatch for fortress piece override")
+    lvl_c.close_chunks(true)
+    ref_c.close_chunks(true)
+
+    remove_dir_all(dir)!
+    println("ok fortress_precedence_and_chunk_reads_parity")
+}
+
+fn p_at(x: f64, y: f64, z: f64, spectator: bool, alive: bool) -> SpawnerPlayer {
+    return SpawnerPlayer { spectator: spectator, alive: alive, x: x, y: y, z: z }
+}
+
+fn check_nearest_parity(players: List<SpawnerPlayer>, idx: SpawnPlayerIndex, x: f64, y: f64, z: f64, hint: mut usize, label: String) {
+    let want: f64? = match nearest_player_spawn(players, x, y, z) {
+        some((_, d)) => some(d),
+        none => none,
+    }
+    let got = idx.nearest_spawn(x, y, z, mut hint)
+    check(got == want, "{label}: nearest_spawn mismatch at ({x}, {y}, {z}): got={got} want={want}")
+}
+
+// 4. `SpawnPlayerIndex` 3D BVH exact parity against `nearest_player_spawn`: edge cases, exact
+//    `d <= 576.0` boundary, spectators, dead players, equidistant ties, stacked bots, extreme
+//    coordinates, S3-50 clustered at y=200, and S2-25 spread fuzzing.
+fn test_player_index_parity_and_edge_cases() {
+    // Empty and all-spectator lists.
+    let empty_players = List<SpawnerPlayer>()
+    let empty_idx = SpawnPlayerIndex.build(empty_players)
+    check(empty_idx.active_count() == 0 and not empty_idx.has_bvh(), "empty index unexpected")
+    var h = 0usize
+    check_nearest_parity(empty_players, empty_idx, 0.0, 64.0, 0.0, mut h, "empty")
+
+    var all_spec = List<SpawnerPlayer>()
+    for i in 0..25 {
+        all_spec.push(p_at(f64(i * 10), 64.0, 0.0, true, true))
+    }
+    let spec_idx = SpawnPlayerIndex.build(all_spec)
+    check(spec_idx.active_count() == 0 and not spec_idx.has_bvh(), "all-spectator index must be empty")
+    check_nearest_parity(all_spec, spec_idx, 0.0, 64.0, 0.0, mut h, "all_spec")
+
+    // Exact boundary `d == 576.0` vs 1 epsilon above, plus spectators at d=0 and dead non-spectators.
+    var edge = List<SpawnerPlayer>()
+    edge.push(p_at(0.0, 64.0, 0.0, true, true)) // spectator right at query point
+    // 10 active players so BVH is active (`> 8`).
+    edge.push(p_at(24.0, 64.0, 0.0, false, true)) // exact d == 576.0 from (0, 64, 0)
+    edge.push(p_at(100.0, 64.0, 0.0, false, true))
+    edge.push(p_at(-100.0, 64.0, 0.0, false, true))
+    edge.push(p_at(0.0, 64.0, 100.0, false, true))
+    edge.push(p_at(0.0, 64.0, -100.0, false, true))
+    edge.push(p_at(16.0, 80.0, 8.0, false, true)) // 16^2 + 16^2 + 8^2 = 576.0 from (0, 64, 0)
+    edge.push(p_at(200.0, 200.0, 200.0, false, true))
+    edge.push(p_at(-200.0, -40.0, 200.0, false, true))
+    edge.push(p_at(50.0, 64.0, 50.0, false, false)) // dead non-spectator MUST still count!
+    edge.push(p_at(24.000001, 64.0, 0.0, false, true))
+    let edge_idx = SpawnPlayerIndex.build(edge)
+    check(edge_idx.has_bvh() and edge_idx.active_count() == 10, "expected BVH active for 10 players")
+    // Exact 576.0 rejection even when hint points to a player just above 576.0.
+    h = 9
+    check_nearest_parity(edge, edge_idx, 0.0, 64.0, 0.0, mut h, "exact_576")
+    check(edge_idx.nearest_spawn(0.0, 64.0, 0.0, mut h) == none, "d == 576.0 must return none")
+    // Dead non-spectator within 24 blocks must reject (`NO_SPECTATORS` includes dead).
+    h = 0
+    check_nearest_parity(edge, edge_idx, 50.0, 64.0, 50.0, mut h, "dead_within_24")
+    check(edge_idx.nearest_spawn(50.0, 64.0, 50.0, mut h) == none, "dead non-spectator within 24 must return none")
+    // Dead non-spectator is the closest valid player (> 24 blocks) at (80, 64, 50): d = 900.0.
+    h = 0
+    check_nearest_parity(edge, edge_idx, 80.0, 64.0, 50.0, mut h, "dead_nearest")
+    // Spectator at (0, 64, 0) ignored when querying (-0.001, 64, 0) (player at x=24 is > 24 away!).
+    h = 0
+    check_nearest_parity(edge, edge_idx, -0.001, 64.0, 0.0, mut h, "just_over_576")
+
+    // Exact equidistant ties & all-stacked bots (50 bots at identical `(0, 200, 0)`).
+    var stacked = List<SpawnerPlayer>()
+    for _ in 0..50 {
+        stacked.push(p_at(0.0, 200.0, 0.0, false, true))
+    }
+    let stacked_idx = SpawnPlayerIndex.build(stacked)
+    check(stacked_idx.has_bvh(), "expected BVH for 50 stacked players")
+    h = 0
+    check_nearest_parity(stacked, stacked_idx, 30.5, 64.0, -12.5, mut h, "stacked_far")
+    check_nearest_parity(stacked, stacked_idx, 10.0, 200.0, 10.0, mut h, "stacked_near")
+
+    // Equidistant sphere ties across distinct leaves (12 players at radius 30 from origin).
+    var ties = List<SpawnerPlayer>()
+    for (px, py, pz) in [(30.0, 0.0, 0.0), (-30.0, 0.0, 0.0), (0.0, 30.0, 0.0), (0.0, -30.0, 0.0), (0.0, 0.0, 30.0), (0.0, 0.0, -30.0), (18.0, 24.0, 0.0), (-18.0, 24.0, 0.0), (18.0, -24.0, 0.0), (-18.0, -24.0, 0.0), (0.0, 18.0, 24.0), (0.0, -18.0, -24.0)] {
+        ties.push(p_at(px, py, pz, false, true))
+    }
+    let ties_idx = SpawnPlayerIndex.build(ties)
+    check(ties_idx.has_bvh(), "expected BVH for 12 equidistant players")
+    h = 999 // out-of-range hint
+    check_nearest_parity(ties, ties_idx, 0.0, 0.0, 0.0, mut h, "sphere_ties")
+    check(ties_idx.nearest_spawn(0.0, 0.0, 0.0, mut h) == some(900.0), "expected exact 900.0 on equidistant ties")
+
+    // Extreme coordinate fallback (outside `[-1e9, 1e9]`).
+    var extreme = List<SpawnerPlayer>()
+    for i in 0..12 {
+        extreme.push(p_at(f64(i * 100), 64.0, 0.0, false, true))
+    }
+    extreme.push(p_at(1.0e12, 64.0, 0.0, false, true))
+    let ext_idx = SpawnPlayerIndex.build(extreme)
+    check(not ext_idx.has_bvh(), "extreme coords must fall back cleanly to linear scan")
+    h = 0
+    check_nearest_parity(extreme, ext_idx, 50.0, 64.0, 50.0, mut h, "extreme_fallback")
+
+    // Threshold sizes: `<= 8` linear, `>= 9` BVH.
+    for count in [1, 4, 8, 9, 16, 25, 50, 100] {
+        var rng = LegacyRandom.new(1845i64 + i64(count))
+        var ps = List<SpawnerPlayer>()
+        for _ in 0..count {
+            let x = f64(rng.next_int_below(2000) - 1000) + f64(rng.next_float())
+            let y = f64(rng.next_int_below(300) - 60)
+            let z = f64(rng.next_int_below(2000) - 1000) + f64(rng.next_float())
+            ps.push(p_at(x, y, z, false, true))
+        }
+        let idx = SpawnPlayerIndex.build(ps)
+        check(idx.has_bvh() == (count > 8), "BVH threshold mismatch for count={count}")
+        h = 0
+        for _ in 0..100 {
+            let qx = f64(rng.next_int_below(2400) - 1200) + 0.5
+            let qy = f64(rng.next_int_below(360) - 64)
+            let qz = f64(rng.next_int_below(2400) - 1200) + 0.5
+            check_nearest_parity(ps, idx, qx, qy, qz, mut h, "threshold_{count}")
+        }
+    }
+
+    // S3-50 / S4-50-flat geometry: 50 bots clustered in `[-48, 48]^2` at `y = 200`, mixed with
+    // spectators, queried with random-walk packs at ground heights `y in [-60, 220]`.
+    var rng = LegacyRandom.new(20261845i64)
+    var s3 = List<SpawnerPlayer>()
+    for i in 0..55 {
+        let bx = f64(rng.next_int_below(97) - 48) + f64(rng.next_float())
+        let bz = f64(rng.next_int_below(97) - 48) + f64(rng.next_float())
+        s3.push(p_at(bx, 200.0, bz, i % 11 == 0, true))
+    }
+    let s3_idx = SpawnPlayerIndex.build(s3)
+    check(s3_idx.has_bvh() and s3_idx.active_count() == 50, "expected 50 active S3 bots in BVH")
+    for _ in 0..100 {
+        var px = rng.next_int_below(320) - 160
+        var pz = rng.next_int_below(320) - 160
+        let py = f64(rng.next_int_below(280) - 60)
+        var pack_hint = 0usize
+        for _ in 0..12 {
+            px += rng.next_int_below(6) - rng.next_int_below(6)
+            pz += rng.next_int_below(6) - rng.next_int_below(6)
+            check_nearest_parity(s3, s3_idx, f64(px) + 0.5, py, f64(pz) + 0.5, mut pack_hint, "s3_pack")
+        }
+    }
+
+    // S2-25 geometry: 25 bots spread across `[-3000, 3000]^2`, queried with random-walk packs.
+    var s2 = List<SpawnerPlayer>()
+    for _ in 0..25 {
+        let bx = f64(rng.next_int_below(6000) - 3000) + f64(rng.next_float())
+        let by = f64(rng.next_int_below(160) + 60)
+        let bz = f64(rng.next_int_below(6000) - 3000) + f64(rng.next_float())
+        s2.push(p_at(bx, by, bz, false, true))
+    }
+    let s2_idx = SpawnPlayerIndex.build(s2)
+    check(s2_idx.has_bvh() and s2_idx.active_count() == 25, "expected 25 active S2 bots in BVH")
+    for _ in 0..100 {
+        let b = s2[usize.wrap(rng.next_int_below(25))]
+        var px = i32.saturate(b.x) + rng.next_int_below(256) - 128
+        var pz = i32.saturate(b.z) + rng.next_int_below(256) - 128
+        let py = f64(rng.next_int_below(200) - 60)
+        var pack_hint = 0usize
+        for _ in 0..12 {
+            px += rng.next_int_below(6) - rng.next_int_below(6)
+            pz += rng.next_int_below(6) - rng.next_int_below(6)
+            check_nearest_parity(s2, s2_idx, f64(px) + 0.5, py, f64(pz) + 0.5, mut pack_hint, "s2_pack")
+        }
+    }
+
+    println("ok player_index_parity_and_edge_cases")
+}
+
+pub fn main() {
+    test_unloaded_edge_skips_non_overriding_load()
+    test_unloaded_edge_overriding_and_short_circuit()
+    test_fortress_precedence_and_chunk_reads_parity()
+    test_player_index_parity_and_edge_cases()
+    println("ok")
+}

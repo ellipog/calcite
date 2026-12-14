@@ -1,0 +1,1603 @@
+module test.plugin_directory_inspect
+
+// Static inspection of directory uploads (CAL-1574): reading a WASM module's imports from its
+// bytes, refusing modules the reader can't account for, and checking an upload's builds,
+// capabilities, imports, files and zip form without loading anything, within its limits and
+// with what the upload names escaped.
+
+import plugin.abi_v1.{ABI_MINOR}
+import plugin.directory_inspect.{Inspection, NativeHead, PROBLEMS_MAX, SAFE_NATIVE_CALX, TRUSTED_NATIVE, UPLOAD_DIRECTORY_MAX, UPLOAD_ENTRIES_MAX, UPLOAD_MANIFEST_MAX, VERSION_MAX, WASM_SANDBOXED, end_problem, inspect_upload, native_badge, native_head, target_entry}
+import plugin.escape.{SHOWN_MAX, escaped}
+import plugin.wasm_imports.{IMPORTS_MAX, KIND_FUNCTION, KIND_GLOBAL, KIND_MEMORY, KIND_TABLE, KIND_TAG, NAMES_MAX, NAME_MAX, WasmImport, wasm_imports}
+import std.bytes.{hex}
+import std.hash.{sha256}
+import std.zip.{Writer}
+import std.zlib.{Format, compress, crc32}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn leb(n: u64, out: mut List<u8>) {
+    var v = n
+    loop {
+        let b = u8.wrap(v & 0x7F)
+        v = v >> 7
+        if v == 0 {
+            out.push(b)
+            return
+        }
+        out.push(b | 0x80)
+    }
+}
+
+fn name_of(s: str, out: mut List<u8>) {
+    name_text(String(s), mut out)
+}
+
+fn name_text(s: String, out: mut List<u8>) {
+    let bytes = s.to_bytes()
+    leb(u64(bytes.len()), mut out)
+    out.extend(bytes)
+}
+
+fn section(id: u8, body: List<u8>, out: mut List<u8>) {
+    out.push(id)
+    leb(u64(body.len()), mut out)
+    out.extend(body.copy())
+}
+
+// One import entry: names, kind and its description bytes.
+fn entry(from: str, name: str, kind: u8, desc: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    name_of(from, mut out)
+    name_of(name, mut out)
+    out.push(kind)
+    out.extend(desc.copy())
+    return out
+}
+
+fn func(from: str, name: str) -> List<u8> {
+    return entry(from, name, KIND_FUNCTION, [0u8].to_list())
+}
+
+fn header() -> List<u8> {
+    return [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8].to_list()
+}
+
+fn import_body(entries: List<List<u8>>) -> List<u8> {
+    var body = List<u8>()
+    leb(u64(entries.len()), mut body)
+    for e in entries {
+        body.extend(e.copy())
+    }
+    return body
+}
+
+// A module with one `() -> ()` type, `entries` as its import section, and a custom section and an
+// empty code section around it that the reader must skip.
+fn wasm_module(entries: List<List<u8>>) -> List<u8> {
+    var out = header()
+    var custom = List<u8>()
+    name_of("name", mut custom)
+    custom.extend([1u8, 2u8, 3u8].to_list())
+    section(0, custom, mut out)
+    section(1, [1u8, 0x60u8, 0u8, 0u8].to_list(), mut out)
+    section(2, import_body(entries), mut out)
+    section(10, [0u8].to_list(), mut out)
+    return out
+}
+
+fn read(bytes: List<u8>) -> List<WasmImport> {
+    return match wasm_imports(bytes) {
+        ok(l) => l,
+        err(e) => panic("read: {e}"),
+    }
+}
+
+fn refused(bytes: List<u8>, what: str) -> String {
+    return match wasm_imports(bytes) {
+        ok(_) => panic("read {what}"),
+        err(e) => e,
+    }
+}
+
+fn reader() {
+    let mut_global = entry("env", "g", KIND_GLOBAL, [0x7Fu8, 1u8].to_list())
+    let table = entry("env", "t", KIND_TABLE, [0x70u8, 1u8, 1u8, 4u8].to_list())
+    let memory = entry("env", "m", KIND_MEMORY, [0u8, 0x80u8, 0x02u8].to_list())
+    let memory64 = entry("env", "m64", KIND_MEMORY, [5u8, 1u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8].to_list())
+    let tag = entry("env", "e", KIND_TAG, [0u8, 0u8].to_list())
+    let all = wasm_module([func("calcite_v1", "abi_version"), mut_global.copy(), table.copy(), memory.copy(), memory64.copy(), tag.copy(), func("env", "calx_write")].to_list())
+    let got = read(all.copy())
+    var shown: List<String> = []
+    for it in got {
+        shown.push("{it.from}.{it.name}:{it.kind}")
+    }
+    let want = [String("calcite_v1.abi_version:0"), String("env.g:3"), String("env.t:1"), String("env.m:2"), String("env.m64:2"), String("env.e:4"), String("env.calx_write:0")].to_list()
+    check(shown == want, "every kind of import, in order: {shown}")
+
+    check(read(header()).is_empty(), "a module with no sections has no imports")
+    var no_imports = header()
+    section(1, [0u8].to_list(), mut no_imports)
+    check(read(no_imports).is_empty(), "a module without an import section has no imports")
+
+    // A module cut inside its import section, and an import section cut short with its length
+    // fixed to match, are both refused at every byte.
+    let whole = import_body([func("calcite_v1", "abi_version"), mut_global.copy(), table.copy(), memory.copy(), memory64.copy(), tag.copy(), func("env", "calx_write")].to_list())
+    let body_at = import_section_at(all.copy())
+    for cut in 1usize..whole.len() {
+        var part = List<u8>()
+        for i in 0..body_at + cut {
+            part.push(all[i])
+        }
+        check(read_fails(part), "a module cut at byte {body_at + cut} was read")
+        var short_body = List<u8>()
+        for i in 0..cut {
+            short_body.push(whole[i])
+        }
+        var short_section = header()
+        section(2, short_body, mut short_section)
+        check(read_fails(short_section), "an import section cut to {cut} bytes was read")
+    }
+
+    check(refused(String("not wasm").to_bytes(), "text").contains("not a WebAssembly module"), "magic")
+    check(refused([0u8, 0x61u8, 0x73u8].to_list(), "three bytes").contains("not a WebAssembly module"), "short")
+    var v2 = header()
+    v2[4] = 2
+    check(refused(v2, "version 2").contains("version 1"), "version")
+
+    var past = header()
+    past.extend([2u8, 9u8, 0u8].to_list())
+    check(refused(past, "a section past the end").contains("runs past the end"), "section length")
+
+    var trailing = header()
+    var body = import_body([func("env", "calx_write")].to_list())
+    body.push(0)
+    section(2, body, mut trailing)
+    check(refused(trailing, "trailing bytes").contains("after its last import"), "trailing bytes")
+
+    var twice = header()
+    section(2, import_body([func("env", "calx_write")].to_list()), mut twice)
+    section(2, import_body([func("env", "calx_panic")].to_list()), mut twice)
+    check(refused(twice, "two import sections").contains("more than one import section"), "two import sections")
+
+    var bad_utf8 = List<u8>()
+    bad_utf8.push(2)
+    bad_utf8.extend([0xC3u8, 0x28u8].to_list())
+    name_of("x", mut bad_utf8)
+    bad_utf8.extend([0u8, 0u8].to_list())
+    var utf8_module = header()
+    var utf8_body = List<u8>()
+    utf8_body.push(1)
+    utf8_body.extend(bad_utf8)
+    section(2, utf8_body, mut utf8_module)
+    check(refused(utf8_module, "a name that isn't UTF-8").contains("isn't UTF-8"), "UTF-8")
+
+    var long_name = String()
+    for _ in 0usize..NAME_MAX + 1 {
+        long_name.push_str("a")
+    }
+    var long_body = List<u8>()
+    long_body.push(1)
+    leb(u64(long_name.len()), mut long_body)
+    long_body.extend(long_name.to_bytes())
+    name_of("x", mut long_body)
+    long_body.extend([0u8, 0u8].to_list())
+    var long_module = header()
+    section(2, long_body, mut long_module)
+    check(refused(long_module, "a long name").contains("longer than"), "name length")
+
+    var overlong = header()
+    overlong.extend([2u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8].to_list())
+    check(refused(overlong, "a six-byte u32").contains("too long"), "LEB128 length")
+    var wide = header()
+    wide.extend([2u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x1Fu8].to_list())
+    check(refused(wide, "a 36-bit u32").contains("too big"), "LEB128 width")
+
+    var many = header()
+    var many_body = List<u8>()
+    leb(u64(IMPORTS_MAX) + 1, mut many_body)
+    section(2, many_body, mut many)
+    check(refused(many, "too many imports").contains("more than"), "import count")
+    var short = header()
+    var short_body = List<u8>()
+    leb(2, mut short_body)
+    short_body.extend(func("env", "calx_write"))
+    section(2, short_body, mut short)
+    check(refused(short, "a count past the entries").contains("ends early"), "count past the entries")
+
+    let odd = [
+        (entry("env", "x", 5, [0u8].to_list()), "unknown kind"),
+        (entry("env", "x", KIND_GLOBAL, [0x63u8, 0x70u8, 0u8].to_list()), "unsupported value type"),
+        (entry("env", "x", KIND_GLOBAL, [0x7Fu8, 2u8].to_list()), "mutability"),
+        (entry("env", "x", KIND_TABLE, [0x7Fu8, 0u8, 1u8].to_list()), "unsupported table type"),
+        (entry("env", "x", KIND_MEMORY, [8u8, 1u8].to_list()), "unknown limits flags"),
+        (entry("env", "x", KIND_TAG, [1u8, 0u8].to_list()), "attribute"),
+    ].to_list()
+    for (e, why) in odd {
+        check(refused(wasm_module([e.copy()].to_list()), why).contains(why), "refused for {why}")
+    }
+}
+
+// Where the import section's body starts in a module made by `wasm_module`.
+fn import_section_at(bytes: List<u8>) -> usize {
+    var at = 8usize
+    loop {
+        let id = bytes[at]
+        let size = usize(bytes[at + 1])
+        if id == 2 {
+            return at + 2
+        }
+        at += 2 + size
+    }
+}
+
+const TOML: str = #"
+id = "sample"
+name = "Sample"
+version = "1.2.0+build.5"
+api_version = "1.0"
+"#
+
+fn toml(extra: str) -> String {
+    return "{TOML}\n{extra}\n"
+}
+
+fn bundle(toml_text: String, files: List<(String, List<u8>)>) -> List<u8> {
+    var zip = Writer.new()
+    zip.add(String("plugin.toml"), toml_text.to_bytes())
+    for (name, bytes) in files {
+        zip.add(name.copy(), bytes.copy())
+    }
+    return zip.finish()
+}
+
+fn wasm_bundle(extra: str, imports: List<List<u8>>) -> List<u8> {
+    return bundle(toml(extra), [(String("plugin.wasm"), wasm_module(imports))].to_list())
+}
+
+// The inspection of `bytes`, which must be inspected, after checking the bytes given back are the
+// ones inspected.
+fn inspected(bytes: own List<u8>) -> Inspection {
+    let (r, back) = match inspect_upload(bytes) {
+        ok(got) => got,
+        err(e) => panic("inspect: {e}"),
+    }
+    check(hex(sha256(back)) == r.sha256 and u64(back.len()) == r.size, "the bytes given back are the ones inspected")
+    return r
+}
+
+// Why `bytes` aren't inspected, which they must not be.
+fn refusal(bytes: own List<u8>, what: str) -> String {
+    return match inspect_upload(bytes) {
+        ok((r, _)) => panic("inspected {what}: {r.problems}"),
+        err(e) => e,
+    }
+}
+
+// `c` as text, written as UTF-8 here rather than typed, so this file holds no control characters.
+fn cp(c: u32) -> String {
+    var b = List<u8>()
+    if c < 0x80 {
+        b.push(u8.wrap(c))
+    } else if c < 0x800 {
+        b.push(u8.wrap(0xC0 | (c >> 6)))
+        b.push(u8.wrap(0x80 | (c & 0x3F)))
+    } else if c < 0x10000 {
+        b.push(u8.wrap(0xE0 | (c >> 12)))
+        b.push(u8.wrap(0x80 | ((c >> 6) & 0x3F)))
+        b.push(u8.wrap(0x80 | (c & 0x3F)))
+    } else {
+        b.push(u8.wrap(0xF0 | (c >> 18)))
+        b.push(u8.wrap(0x80 | ((c >> 12) & 0x3F)))
+        b.push(u8.wrap(0x80 | ((c >> 6) & 0x3F)))
+        b.push(u8.wrap(0x80 | (c & 0x3F)))
+    }
+    return String.from_utf8(b) ?? panic("U+{c:X} isn't a scalar value")
+}
+
+// How `escaped` writes `c`: a backslash, `u` and its hex digits in braces.
+fn esc(c: u32) -> String {
+    var out = String("\\")
+    out.push('u')
+    out.push('{')
+    out.push_str("{c:X}")
+    out.push('}')
+    return out
+}
+
+// Whether `text` has a byte a terminal acts on: a C0 control or DEL.
+fn raw_control(text: String) -> bool {
+    for b in text.to_bytes() {
+        if b < 0x20 or b == 0x7F {
+            return true
+        }
+    }
+    return false
+}
+
+fn has(problems: List<String>, part: String) -> bool {
+    for p in problems {
+        if p.contains(part) {
+            return true
+        }
+    }
+    return false
+}
+
+fn uploads() {
+    let good = wasm_bundle(#"capabilities = ["commands", "events"]"#, [func("calcite_v1", "abi_version"), func("calcite_v1", "command_register"), func("env", "calx_write"), func("env", "calx_panic"), func("env", "calx_random"), func("calx", "registration")].to_list())
+    let r = inspected(good.copy())
+    check(r.problems.is_empty(), "clean upload: {r.problems}")
+    check(r.id == "sample" and r.version == "1.2.0", "the review key's version has no build metadata: {r.id} {r.version}")
+    check(r.sha256 == hex(sha256(good)), "SHA-256 of the upload")
+    check(r.declared == [String("commands"), String("events")].to_list(), "declared: {r.declared}")
+    check(r.needed == [String("commands")].to_list(), "needed counts only what imports use: {r.needed}")
+    check(r.targets.len() == 1 and r.targets[0].key == "plugin.wasm" and r.targets[0].badge == WASM_SANDBOXED, "a WASM build")
+
+    let missing = inspected(wasm_bundle(#"capabilities = ["commands"]"#, [func("calcite_v1", "command_register"), func("calcite_v1", "player_teleport")].to_list()))
+    check(missing.problems.len() == 1 and has(missing.problems, "`world_write` capability"), "undeclared capability: {missing.problems}")
+    check(missing.needed == [String("commands"), String("world_write")].to_list(), "needed in bit order: {missing.needed}")
+    let steers = inspected(wasm_bundle("", [func("calcite_v1", "mob_navigate")].to_list()))
+    check(steers.problems.len() == 1 and has(steers.problems, "`calcite_v1.mob_navigate` needs the `providers` capability"), "a mob AI import needs providers: {steers.problems}")
+
+    let unpinned = inspected(wasm_bundle(#"capabilities = ["raw_packets"]"#, [func("calcite_v1", "packet_read")].to_list()))
+    check(unpinned.problems.len() == 1 and has(unpinned.problems, "protocol-pinned"), "pinned import without a protocol: {unpinned.problems}")
+    let pinned = inspected(wasm_bundle("capabilities = [\"raw_packets\"]\nprotocol = [778]", [func("calcite_v1", "packet_read")].to_list()))
+    check(pinned.problems.is_empty(), "pinned import with a protocol: {pinned.problems}")
+
+    let foreign = inspected(wasm_bundle("", [
+        func("calcite_v1", "no_such_function"),
+        func("wasi_snapshot_preview1", "fd_write"),
+        func("env", "calx_other"),
+        entry("calcite_v1", "abi_version", KIND_MEMORY, [0u8, 1u8].to_list()),
+        entry("env", "calx_write", KIND_GLOBAL, [0x7Fu8, 0u8].to_list()),
+    ].to_list()))
+    check(foreign.problems.len() == 5, "each import Calcite doesn't provide: {foreign.problems}")
+    check(has(foreign.problems, "`calcite_v1.no_such_function` isn't in calcite_v1 1.0"), "unknown host function")
+    check(has(foreign.problems, "`wasi_snapshot_preview1.fd_write`, which Calcite doesn't provide"), "WASI")
+    check(has(foreign.problems, "`env.calx_other`"), "unknown runtime hook")
+    check(has(foreign.problems, "`calcite_v1.abi_version` isn't a function"), "non-function host import")
+    check(has(foreign.problems, "`env.calx_write`, which"), "runtime hook as a global")
+
+    let asks = inspected(wasm_bundle(#"capabilities = ["teleport", "session_op"]"#, List<List<u8>>()))
+    check(asks.problems.len() == 2 and has(asks.problems, "`teleport` isn't a capability") and has(asks.problems, "doesn't list plugins that ask for `session_op`"), "capability names: {asks.problems}")
+
+    let garbage = inspected(bundle(toml(""), [(String("plugin.wasm"), String("not wasm").to_bytes())].to_list()))
+    check(garbage.problems == [String("plugin.wasm: not a WebAssembly module")].to_list(), "unreadable module: {garbage.problems}")
+
+    let natives = inspected(bundle(toml(""), [
+        (String("native/linux-x64.so"), native(elf(62), [head(1, 0, 1)].to_list())),
+        (String("native/windows-arm64.dll"), native(pe(0xAA64), [head(1, 1, 1)].to_list())),
+        (String("native/macos-arm64.dylib"), native(macho(0x0100000C), List<List<u8>>())),
+        (String("native/macos-x64.dylib"), native(macho(0x01000007), [head(1, 0, 1), head(1, 0, 1)].to_list())),
+        (String("native/freebsd-x64.so"), library([head(1, 0, 1)].to_list())),
+        (String("native/linux-arm64.dll"), String("pe").to_bytes()),
+    ].to_list()))
+    check(natives.targets.len() == 4, "four listed native builds: {natives.targets.len()}")
+    for t in natives.targets {
+        let want = if t.key == "linux-x64" { SAFE_NATIVE_CALX } else { TRUSTED_NATIVE }
+        check(t.badge == want, "{t.key} is {want}, not {t.badge}")
+        check(target_entry(t.key.copy()) == some(t.entry.copy()), "{t.key} at {t.entry}")
+    }
+    check(natives.problems.len() == 2 and has(natives.problems, "native/freebsd-x64.so") and has(natives.problems, "native/linux-arm64.dll"), "unlisted native builds: {natives.problems}")
+    check(natives.needed.is_empty(), "native imports aren't read")
+
+    let empty = inspected(bundle(toml(""), [(String("data/readme.txt"), String("hi").to_bytes())].to_list()))
+    check(empty.problems == [String("targets: the bundle has neither plugin.wasm nor a native library")].to_list(), "no builds: {empty.problems}")
+
+    check(upload_fails(String("not a zip").to_bytes()), "not a zip")
+    var no_manifest = Writer.new()
+    no_manifest.add(String("plugin.wasm"), wasm_module(List<List<u8>>()))
+    check(upload_fails(no_manifest.finish()), "no plugin.toml")
+    check(upload_fails(bundle(String("id = \"sample\""), List<(String, List<u8>)>())), "plugin.toml without a version")
+}
+
+// The descriptor head's magic, made from bytes that aren't it (each xor 0x5a) as std.plugin.file
+// makes it, so this test's own binary doesn't hold it.
+fn magic() -> List<u8> {
+    let masked: List<u8> = [0xd3, 0x19, 0x1b, 0x16, 0x02, 0x77, 0x0a, 0x16, 0x0f, 0x1d, 0x13, 0x14, 0x57, 0x50, 0x40, 0x50]
+    var out = List<u8>()
+    for b in masked {
+        out.push(b ^ 0x5a)
+    }
+    return out
+}
+
+fn le32(n: u32, out: mut List<u8>) {
+    out.push(u8.wrap(n))
+    out.push(u8.wrap(n >> 8))
+    out.push(u8.wrap(n >> 16))
+    out.push(u8.wrap(n >> 24))
+}
+
+// A 32-byte descriptor head as `calx build --plugin` writes it.
+fn head(layout: u32, trusted_required: u8, fuel: u8) -> List<u8> {
+    return head_for(layout, 1, 64, trusted_required, fuel)
+}
+
+// A head saying the descriptor has ABI version `abi` and `size` bytes.
+fn head_for(layout: u32, abi: u32, size: u32, trusted_required: u8, fuel: u8) -> List<u8> {
+    var out = magic()
+    le32(layout, mut out)
+    le32(abi, mut out)
+    le32(size, mut out)
+    out.push(trusted_required)
+    out.push(fuel)
+    out.push(0)
+    out.push(0)
+    return out
+}
+
+// A native library's bytes: some code, `parts`, then more code.
+fn library(parts: List<List<u8>>) -> List<u8> {
+    return native(String("elf code").to_bytes(), parts)
+}
+
+// A native library's bytes: `start`, its file header, then `parts`, then some code.
+fn native(start: List<u8>, parts: List<List<u8>>) -> List<u8> {
+    var out = start.copy()
+    for p in parts {
+        out.extend(p.copy())
+    }
+    out.extend(String("more code").to_bytes())
+    return out
+}
+
+fn zeros(n: usize) -> List<u8> {
+    var out = List<u8>()
+    for _ in 0..n {
+        out.push(0)
+    }
+    return out
+}
+
+// The start of a 64-bit little-endian ELF shared object for `machine`: 62 is x86-64, 183 AArch64.
+fn elf(machine: u16) -> List<u8> {
+    var out = zeros(64)
+    out[0] = 0x7F
+    out[1] = 0x45
+    out[2] = 0x4C
+    out[3] = 0x46
+    out[4] = 2
+    out[5] = 1
+    out[16] = 3
+    out[18] = u8.wrap(machine)
+    out[19] = u8.wrap(u32(machine) >> 8)
+    return out
+}
+
+// The start of a PE32+ DLL for `machine`, its PE header at 0x40.
+fn pe(machine: u16) -> List<u8> {
+    var out = zeros(0x60)
+    out[0] = 0x4D
+    out[1] = 0x5A
+    out[0x3C] = 0x40
+    out[0x40] = 0x50
+    out[0x41] = 0x45
+    out[0x44] = u8.wrap(machine)
+    out[0x45] = u8.wrap(u32(machine) >> 8)
+    out[0x57] = 0x20
+    out[0x58] = 0x0B
+    out[0x59] = 0x02
+    return out
+}
+
+// The start of a 64-bit Mach-O dynamic library for the CPU type `cpu`.
+fn macho(cpu: u32) -> List<u8> {
+    var out = List<u8>()
+    le32(0xFEEDFACF, mut out)
+    le32(cpu, mut out)
+    le32(0, mut out)
+    le32(6, mut out)
+    out.extend(zeros(16))
+    return out
+}
+
+fn said(h: NativeHead) -> String {
+    return match h {
+        NativeHead.Claims(trusted_required, fuel) => "trusted_required {trusted_required}, fuel {fuel}",
+        NativeHead.Unknown => String("unknown"),
+    }
+}
+
+fn heads() {
+    check(said(native_head(library([head(1, 0, 1)].to_list()))) == "trusted_required false, fuel true", "safe head")
+    check(said(native_head(library([head(1, 1, 1)].to_list()))) == "trusted_required true, fuel true", "needs trust")
+    check(said(native_head(library([head(1, 0, 0)].to_list()))) == "trusted_required false, fuel false", "no fuel")
+    check(said(native_head(head(1, 0, 1))) == "trusted_required false, fuel true", "head alone")
+
+    check(said(native_head(library(List<List<u8>>()))) == "unknown", "no head")
+    check(said(native_head(library([head(1, 0, 1), head(1, 0, 1)].to_list()))) == "unknown", "two heads")
+    check(said(native_head(library([head(1, 1, 1), head(1, 0, 1)].to_list()))) == "unknown", "a second head can't pick the claim")
+    check(said(native_head(library([head(1, 2, 1)].to_list()))) == "unknown", "trusted_required not 0 or 1")
+    check(said(native_head(library([head(1, 0, 7)].to_list()))) == "unknown", "fuel not 0 or 1")
+    check(said(native_head(library([head(2, 0, 1)].to_list()))) == "unknown", "a newer layout")
+    var cut = String("elf code").to_bytes()
+    cut.extend(magic())
+    le32(1, mut cut)
+    le32(1, mut cut)
+    check(said(native_head(cut)) == "unknown", "head cut short at the end of the file")
+    check(said(native_head(magic())) == "unknown", "magic alone")
+    check(said(native_head(List<u8>())) == "unknown", "empty file")
+}
+
+fn badges() {
+    check(native_badge(NativeHead.Unknown) == TRUSTED_NATIVE, "unread")
+    check(native_badge(NativeHead.Claims(false, true)) == SAFE_NATIVE_CALX, "says safe, with fuel")
+    check(native_badge(NativeHead.Claims(true, true)) == TRUSTED_NATIVE, "says it needs trust")
+    check(native_badge(NativeHead.Claims(false, false)) == TRUSTED_NATIVE, "no fuel")
+    check(target_entry(String("plugin.wasm")) == some(String("plugin.wasm")), "wasm entry")
+    check(target_entry(String("linux-arm64")) == some(String("native/linux-arm64.so")), "linux")
+    check(target_entry(String("windows-x64")) == some(String("native/windows-x64.dll")), "windows")
+    check(target_entry(String("macos-x64")) == some(String("native/macos-x64.dylib")), "macos")
+    check(target_entry(String("freebsd-x64")) == none and target_entry(String("native/linux-x64.so")) == none, "unlisted keys")
+}
+
+// As many capabilities as plugin.toml has room for and tens of thousands of imports, each a
+// problem: inspected in time linear in each, with the problems listed only up to PROBLEMS_MAX.
+fn quadratic() {
+    var caps = String("capabilities = [")
+    for i in 0..1400 {
+        caps.push_str("\"c{i}\", ")
+    }
+    caps.push_str("]")
+    var imports: List<List<u8>> = []
+    for _ in 0..20000 {
+        imports.push(func("calcite_v1", "player_teleport"))
+    }
+    let text = "{TOML}\n{caps}\n"
+    check(u64(text.len()) <= UPLOAD_MANIFEST_MAX, "the capabilities fit in plugin.toml: {text.len()}")
+    let r = inspected(bundle(text, [(String("plugin.wasm"), wasm_module(imports))].to_list()))
+    check(r.problems.len() == PROBLEMS_MAX + 1, "{r.problems.len()} problems listed")
+    check(r.problems[0].contains("`calcite_v1.player_teleport` needs the `world_write` capability"), "imports first: {r.problems[0]}")
+    check(r.problems[PROBLEMS_MAX] == "and {21400usize - PROBLEMS_MAX} more problems", "the last line: {r.problems[PROBLEMS_MAX]}")
+    check(r.declared.len() == 1400 and r.needed == [String("world_write")].to_list(), "declared and needed: {r.needed}")
+}
+
+// plugin.toml of exactly `size` bytes, most of them one table header nested as deep as it fits.
+fn deep_manifest(size: usize) -> String {
+    var text = "{TOML}\n[x"
+    while text.len() + 4 <= size {
+        text.push_str(".a")
+    }
+    text.push_str("]\n")
+    while text.len() < size {
+        text.push_str("#")
+    }
+    return text
+}
+
+// A deep table header, which std.toml doesn't limit (CLX-670), parses at the plugin.toml limit,
+// and one byte over is refused before it's parsed.
+fn manifest_limit() {
+    let wasm = [(String("plugin.wasm"), wasm_module(List<List<u8>>()))].to_list()
+    let at_limit = deep_manifest(usize.wrap(UPLOAD_MANIFEST_MAX))
+    check(u64(at_limit.len()) == UPLOAD_MANIFEST_MAX, "at the limit: {at_limit.len()}")
+    let r = inspected(bundle(at_limit, wasm.copy()))
+    check(r.id == "sample" and r.problems.is_empty(), "a deep header at the limit parses: {r.problems}")
+    let over = deep_manifest(usize.wrap(UPLOAD_MANIFEST_MAX) + 1)
+    let e = refusal(bundle(over, wasm), "plugin.toml one byte over")
+    check(e == "upload.calcite/plugin.toml is over {UPLOAD_MANIFEST_MAX} bytes", e)
+}
+
+// What `escaped` hides, and that it hides it at every place an upload's text reaches a problem or
+// a refusal.
+fn escaping() {
+    let bs = String("\\")
+    check(escaped(String("data/plain name.txt")) == "data/plain name.txt", "plain text is kept")
+    check(escaped("a{bs}b") == "a{bs}{bs}b", "a backslash is doubled")
+    check(escaped(esc(0x1B)) == "{bs}{esc(0x1B)}", "an escape in the text reads back as text")
+    let hidden_ones: List<u32> = [0x00, 0x0A, 0x0D, 0x1B, 0x1F, 0x7F, 0x80, 0x85, 0x9B, 0x9F, 0x2028, 0x2029, 0x061C, 0x200E, 0x200F, 0x202A, 0x202E, 0x2066, 0x2069, 0x00AD, 0x034F, 0x115F, 0x17B4, 0x180B, 0x180E, 0x200B, 0x200C, 0x200D, 0x2060, 0x2064, 0x2065, 0x206A, 0x206F, 0x3164, 0xFE00, 0xFE0F, 0xFEFF, 0xFFA0, 0xFFF0, 0xFFF9, 0xFFFB, 0x1BCA0, 0x1D173, 0xE0000, 0xE0001, 0xE0041, 0xE007F, 0xE0100, 0xE0FFF]
+    for c in hidden_ones {
+        let got = escaped("a{cp(c)}b")
+        check(got == "a{esc(c)}b", "U+{c:X} is escaped: {got}")
+    }
+    let kept: List<u32> = [0x20, 0x7E, 0xA0, 0xAC, 0xAE, 0xE9, 0x034E, 0x0350, 0x061B, 0x115E, 0x1161, 0x180A, 0x1810, 0x200A, 0x2010, 0x2027, 0x202F, 0x2070, 0x3163, 0x3165, 0xFDFF, 0xFE10, 0xFFA1, 0xFFEF, 0xFFFC, 0x1BC9F, 0x1BCA4, 0x1D172, 0x1D17B, 0x1F600, 0xDFFFF, 0xE1000]
+    for c in kept {
+        check(escaped(cp(c)) == cp(c), "U+{c:X} is kept")
+    }
+
+    // A name with a terminal escape and a newline is refused, escaped in the refusal.
+    var name = String("native/x")
+    name.push_str(cp(0x1B))
+    name.push_str("[2J")
+    name.push_str(cp(0x0A))
+    name.push_str("approved.so")
+    let shown = "native/x{esc(0x1B)}[2J{esc(0x0A)}approved.so"
+    let named = refusal(bundle(toml(""), [empty_wasm(), (name.copy(), String("lib").to_bytes())].to_list()), "a name with an escape")
+    check(not raw_control(named.copy()) and named.starts_with("`{shown}` isn't a name a bundle can have"), "a refused name: {escaped(named.copy())}")
+    var wasm = header()
+    var body = List<u8>()
+    leb(1, mut body)
+    name_of("calcite_v1", mut body)
+    name_text("a{cp(0x1B)}]0;b", mut body)
+    body.extend([KIND_FUNCTION, 0u8].to_list())
+    section(2, body, mut wasm)
+    let text = "{TOML}\ncapabilities = [\"evil{bs}nINFO fake line\", \"{bs}u202Eexe.txt\"]\n"
+    let r = inspected(bundle(text, [(String("plugin.wasm"), wasm)].to_list()))
+    for p in r.problems {
+        check(not raw_control(p.copy()), "a problem with a raw control character: {escaped(p.copy())}")
+    }
+    check(has(r.problems, "capabilities: `evil{esc(0x0A)}INFO fake line` isn't a capability"), "a capability name")
+    check(has(r.problems, "capabilities: `{esc(0x202E)}exe.txt` isn't a capability"), "a bidirectional override")
+    check(has(r.problems, "`calcite_v1.a{esc(0x1B)}]0;b` isn't in calcite_v1"), "an import name")
+    check(r.problems.len() == 3, "three problems: {r.problems}")
+    check(r.declared == ["evil{esc(0x0A)}INFO fake line", "{esc(0x202E)}exe.txt"].to_list(), "declared capabilities are escaped: {r.declared}")
+
+    // Characters that don't show: a zero-width space in a capability, a joiner in a file's name.
+    let quiet = "{TOML}\ncapabilities = [\"comm{cp(0x200B)}ands\"]\n"
+    let z = inspected(bundle(quiet, [empty_wasm()].to_list()))
+    check(z.declared == ["comm{esc(0x200B)}ands"].to_list(), "a zero-width space: {z.declared}")
+    check(z.problems == ["capabilities: `comm{esc(0x200B)}ands` isn't a capability"].to_list(), "a capability with a zero-width space: {z.problems}")
+    let joined = refusal(bundle(toml(""), [empty_wasm(), ("data/a{cp(0x200D)}b.txt", String("x").to_bytes())].to_list()), "a name with a joiner")
+    check(joined.starts_with("`data/a{esc(0x200D)}b.txt` isn't a name a bundle can have"), "a name with a joiner: {escaped(joined.copy())}")
+
+    let broken = "{TOML}\n[x{cp(0x1B)}]\n"
+    let why = refusal(bundle(broken, List<(String, List<u8>)>()), "plugin.toml that doesn't parse")
+    check(not raw_control(why.copy()), "a parser message: {escaped(why.copy())}")
+}
+
+// Each native library is checked against its target's file format and machine, and its head
+// against what Calcite's loader reads: anything else is a problem and the Trusted badge, whatever
+// the head claims.
+fn formats() {
+    let safe = [head(1, 0, 1)].to_list()
+    let r = inspected(bundle(toml(""), [
+        (String("native/windows-x64.dll"), native(elf(62), safe.copy())),
+        (String("native/linux-x64.so"), native(header(), safe.copy())),
+        (String("native/linux-arm64.so"), native(elf(62), safe.copy())),
+        (String("native/windows-arm64.dll"), native(pe(0x8664), safe.copy())),
+        (String("native/macos-arm64.dylib"), native(macho(0x0100000C), [head_for(1, 999, 64, 0, 1)].to_list())),
+        (String("native/macos-x64.dylib"), native(macho(0x01000007), [head_for(1, 1, 0, 0, 1)].to_list())),
+    ].to_list()))
+    check(r.targets.len() == 6, "six builds: {r.targets.len()}")
+    for t in r.targets {
+        check(t.badge == TRUSTED_NATIVE, "{t.key} is {t.badge}")
+    }
+    check(r.problems.len() == 6, "a problem for each: {r.problems}")
+    check(has(r.problems, "native/windows-x64.dll: isn't a PE file"), "ELF named as a DLL")
+    check(has(r.problems, "native/linux-x64.so: isn't an ELF file"), "WASM named as a .so")
+    check(has(r.problems, "native/linux-arm64.so: is an ELF file for machine 62, and linux-arm64 is machine 183"), "x86-64 ELF for arm64")
+    check(has(r.problems, "native/windows-arm64.dll: is a PE file for machine 0x8664, and windows-arm64 is machine 0xaa64"), "x64 PE for arm64")
+    check(has(r.problems, "native/macos-arm64.dylib: its descriptor head says ABI version 999"), "ABI 999")
+    check(has(r.problems, "native/macos-x64.dylib: its descriptor head says the descriptor is 0 bytes"), "a descriptor of 0 bytes")
+
+    let fine = inspected(bundle(toml(""), [
+        (String("native/linux-arm64.so"), native(elf(183), safe.copy())),
+        (String("native/windows-x64.dll"), native(pe(0x8664), safe.copy())),
+        (String("native/macos-arm64.dylib"), native(macho(0x0100000C), safe.copy())),
+    ].to_list()))
+    check(fine.problems.is_empty(), "each format for its target: {fine.problems}")
+    for t in fine.targets {
+        check(t.badge == SAFE_NATIVE_CALX, "{t.key} is {t.badge}")
+    }
+
+    // The smallest descriptor Calcite reads is 48 bytes.
+    let short = inspected(bundle(toml(""), [(String("native/linux-x64.so"), native(elf(62), [head_for(1, 1, 47, 0, 1)].to_list()))].to_list()))
+    check(short.problems == [String("native/linux-x64.so: its descriptor head says the descriptor is 47 bytes, under the 48 Calcite reads")].to_list(), "a descriptor of 47 bytes: {short.problems}")
+    check(short.targets.len() == 1 and short.targets[0].badge == TRUSTED_NATIVE, "a descriptor of 47 bytes is Trusted")
+    let least = inspected(bundle(toml(""), [(String("native/linux-x64.so"), native(elf(62), [head_for(1, 1, 48, 0, 1)].to_list()))].to_list()))
+    check(least.problems.is_empty() and least.targets.len() == 1 and least.targets[0].badge == SAFE_NATIVE_CALX, "a descriptor of 48 bytes: {least.problems}")
+}
+
+// Uploads past a limit are refused before the archive is read in full.
+fn limits() {
+    var many = Writer.new()
+    many.add(String("plugin.toml"), toml("").to_bytes())
+    many.add(String("plugin.wasm"), wasm_module(List<List<u8>>()))
+    for i in 0..UPLOAD_ENTRIES_MAX - 2 {
+        many.add("data/f{i}", List<u8>())
+    }
+    let full = many.finish()
+    check(inspected(full.copy()).problems.is_empty(), "{UPLOAD_ENTRIES_MAX} entries")
+    var more = Writer.new()
+    more.add(String("plugin.toml"), toml("").to_bytes())
+    more.add(String("plugin.wasm"), wasm_module(List<List<u8>>()))
+    for i in 0..UPLOAD_ENTRIES_MAX - 1 {
+        more.add("data/f{i}", List<u8>())
+    }
+    let e = refusal(more.finish(), "too many entries")
+    check(e == "the upload has {UPLOAD_ENTRIES_MAX + 1} entries, more than {UPLOAD_ENTRIES_MAX}", e)
+
+    var long = String("data/")
+    for _ in 0..60000 {
+        long.push_str("a")
+    }
+    var wide = Writer.new()
+    wide.add(String("plugin.toml"), toml("").to_bytes())
+    for i in 0..36 {
+        wide.add("{long}{i}", List<u8>())
+    }
+    let w = refusal(wide.finish(), "a central directory over its limit")
+    check(w == "the upload's central directory is over {UPLOAD_DIRECTORY_MAX} bytes", w)
+
+    // Import names past NAMES_MAX in all, each under NAME_MAX.
+    var name = String()
+    for _ in 0..1000 {
+        name.push_str("n")
+    }
+    let count = NAMES_MAX / 2000 + 1
+    var body = List<u8>()
+    leb(u64(count), mut body)
+    for _ in 0..count {
+        name_text(name.copy(), mut body)
+        name_text(name.copy(), mut body)
+        body.extend([KIND_FUNCTION, 0u8].to_list())
+    }
+    var names = header()
+    section(2, body, mut names)
+    check(refused(names, "long names").contains("import names are over {NAMES_MAX} bytes"), "import names")
+}
+
+// A file's name, where its central directory record starts and where its local header starts.
+struct Record {
+    name: String
+    central: usize
+    local: usize
+}
+
+fn get16(b: List<u8>, at: usize) -> usize {
+    return usize(b[at]) | (usize(b[at + 1]) << 8)
+}
+
+fn get32(b: List<u8>, at: usize) -> usize {
+    return get16(b, at) | (get16(b, at + 2) << 16)
+}
+
+fn put16(b: mut List<u8>, at: usize, v: usize) {
+    b[at] = u8.wrap(v)
+    b[at + 1] = u8.wrap(v >> 8)
+}
+
+fn put32(b: mut List<u8>, at: usize, v: usize) {
+    put16(mut b, at, v & 0xFFFF)
+    put16(mut b, at + 2, v >> 16)
+}
+
+// The records of `b`, a zip archive with no comment.
+fn records(b: List<u8>) -> List<Record> {
+    let end = b.len() - 22
+    var at = get32(b, end + 16)
+    var out: List<Record> = []
+    for _ in 0..get16(b, end + 10) {
+        let name_len = get16(b, at + 28)
+        var name = List<u8>()
+        for i in 0..name_len {
+            name.push(b[at + 46 + i])
+        }
+        out.push(Record { name: String.from_utf8(name) ?? String(), central: at, local: get32(b, at + 42) })
+        at += 46 + name_len + get16(b, at + 30) + get16(b, at + 32)
+    }
+    return out
+}
+
+fn record(b: List<u8>, name: str) -> Record {
+    for r in records(b) {
+        if r.name == name {
+            return r.copy()
+        }
+    }
+    panic("no {name}")
+}
+
+// `b` after `by` bytes of something else, with its offsets moved to match, as a self-extracting
+// archive has.
+fn shifted(b: List<u8>, by: usize) -> List<u8> {
+    var out = zeros(by)
+    out.extend(b.copy())
+    for r in records(b) {
+        put32(mut out, r.central + by + 42, r.local + by)
+    }
+    let end = out.len() - 22
+    let directory = get32(out, end + 16) + by
+    put32(mut out, end + 16, directory)
+    return out
+}
+
+// Why `bytes` aren't inspected, which must be that they aren't in the form `calcite --pack-plugin`
+// writes, saying so and how to pack them.
+fn not_packed(bytes: own List<u8>, what: str) -> String {
+    let e = refusal(bytes, what)
+    check(e.starts_with("the upload isn't in the form `calcite --pack-plugin` writes: ") and e.ends_with(". Pack the plugin with `calcite --pack-plugin`"), "{what}: {escaped(e.copy())}")
+    return e
+}
+
+// A zip entry as `raw_zip` writes it, field by field, by default as std.zip's Writer writes it
+// with its defaults, for what that writer never writes.
+struct Raw {
+    name: String
+    // The bytes the archive holds as its data, as they are.
+    data: List<u8>
+    method: usize = 0
+    size: usize = 0
+    crc: u32 = 0
+    flags: usize = 0x0800
+    local_flags: usize = 0x0800
+    // A regular file, mode 0o644.
+    external: usize = 0x81A40000
+    central_extra: List<u8> = List<u8>()
+    local_extra: List<u8> = List<u8>()
+    comment: List<u8> = List<u8>()
+    // What follows the data, such as a data descriptor.
+    after: List<u8> = List<u8>()
+}
+
+fn stored_raw(name: own String, content: List<u8>) -> Raw {
+    return Raw { name: name, data: content.copy(), size: content.len(), crc: crc32(content) }
+}
+
+fn deflated_raw(name: own String, content: List<u8>) -> Raw {
+    return Raw { name: name, data: compress(content, Format.Raw, 6), method: 8, size: content.len(), crc: crc32(content) }
+}
+
+// `content` as std.zip's Writer adds it with its defaults: deflated at level 6 where that's
+// smaller, else stored.
+fn packed_raw(name: own String, content: List<u8>) -> Raw {
+    if not content.is_empty() and compress(content, Format.Raw, 6).len() < content.len() {
+        return deflated_raw(name, content)
+    }
+    return stored_raw(name, content)
+}
+
+// A folder, as std.zip's Writer adds one with `add_dir`.
+fn folder_raw(name: own String) -> Raw {
+    return Raw { name: name, data: List<u8>(), external: 0x41ED0010 }
+}
+
+fn push16(out: mut List<u8>, v: usize) {
+    out.push(u8.wrap(v))
+    out.push(u8.wrap(v >> 8))
+}
+
+fn push32(out: mut List<u8>, v: usize) {
+    push16(mut out, v & 0xFFFF)
+    push16(mut out, v >> 16)
+}
+
+// An extra field: its ID, its length and `payload`.
+fn field(id: usize, payload: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    push16(mut out, id)
+    push16(mut out, payload.len())
+    out.extend(payload.copy())
+    return out
+}
+
+// The local header of `e`, without its data. With a data descriptor, flag 8, its CRC-32 and sizes
+// are 0, as the tools that write one leave them.
+fn local_header(e: Raw) -> List<u8> {
+    let described = (e.local_flags & 8) != 0
+    var out = List<u8>()
+    push32(mut out, 0x04034b50)
+    push16(mut out, 20)
+    push16(mut out, e.local_flags)
+    push16(mut out, e.method)
+    push16(mut out, 0)
+    push16(mut out, 33)
+    push32(mut out, if described { 0 } else { usize(e.crc) })
+    push32(mut out, if described { 0 } else { e.data.len() })
+    push32(mut out, if described { 0 } else { e.size })
+    push16(mut out, e.name.to_bytes().len())
+    push16(mut out, e.local_extra.len())
+    out.extend(e.name.to_bytes())
+    out.extend(e.local_extra.copy())
+    return out
+}
+
+// The central directory record of `e`, whose local header is at `at`, made on Unix.
+fn central_record(e: Raw, at: usize) -> List<u8> {
+    var out = List<u8>()
+    push32(mut out, 0x02014b50)
+    push16(mut out, 0x0314)
+    push16(mut out, 20)
+    push16(mut out, e.flags)
+    push16(mut out, e.method)
+    push16(mut out, 0)
+    push16(mut out, 33)
+    push32(mut out, usize(e.crc))
+    push32(mut out, e.data.len())
+    push32(mut out, e.size)
+    push16(mut out, e.name.to_bytes().len())
+    push16(mut out, e.central_extra.len())
+    push16(mut out, e.comment.len())
+    push16(mut out, 0)
+    push16(mut out, 0)
+    push32(mut out, e.external)
+    push32(mut out, at)
+    out.extend(e.name.to_bytes())
+    out.extend(e.central_extra.copy())
+    out.extend(e.comment.copy())
+    return out
+}
+
+// `files`, then `directory`, `count` central directory records, then the end record.
+fn finish_zip(files: List<u8>, directory: List<u8>, count: usize) -> List<u8> {
+    var out = files.copy()
+    let at = out.len()
+    out.extend(directory.copy())
+    push32(mut out, 0x06054b50)
+    push32(mut out, 0)
+    push16(mut out, count)
+    push16(mut out, count)
+    push32(mut out, directory.len())
+    push32(mut out, at)
+    push16(mut out, 0)
+    return out
+}
+
+// `entries`, each a local header, its data and what follows it, in order, then the central
+// directory in the same order.
+fn raw_zip(entries: List<Raw>) -> List<u8> {
+    var files = List<u8>()
+    var directory = List<u8>()
+    for e in entries {
+        directory.extend(central_record(e, files.len()))
+        files.extend(local_header(e))
+        files.extend(e.data.copy())
+        files.extend(e.after.copy())
+    }
+    return finish_zip(files, directory, entries.len())
+}
+
+// plugin.toml and an empty plugin.wasm, as std.zip's Writer adds them, then `more`, as `raw_zip`
+// writes them.
+fn raw_bundle(more: List<Raw>) -> List<u8> {
+    var all = [packed_raw(String("plugin.toml"), toml("").to_bytes()), packed_raw(String("plugin.wasm"), wasm_module(List<List<u8>>()))].to_list()
+    for e in more {
+        all.push(e.copy())
+    }
+    return raw_zip(all)
+}
+
+// The writer's form is accepted, and the raw writer writes it byte for byte as std.zip's does, a
+// folder as `add_dir` adds one. A folder entry is refused, as the tool writes none.
+fn canonical() {
+    let files = [(String("plugin.wasm"), wasm_module(List<List<u8>>())), (String("data/x.txt"), String("hello hello hello hello").to_bytes()), (String("data/empty"), List<u8>())].to_list()
+    let clean = bundle(toml(""), files.copy())
+    let (r, back) = match inspect_upload(clean.copy()) {
+        ok(got) => got,
+        err(e) => panic("inspect: {e}"),
+    }
+    check(back == clean and r.size == u64(clean.len()) and r.problems.is_empty(), "the same bytes back, and the size: {r.problems}")
+    var raws = [packed_raw(String("plugin.toml"), toml("").to_bytes())].to_list()
+    for (name, bytes) in files {
+        raws.push(packed_raw(name.copy(), bytes.copy()))
+    }
+    check(raw_zip(raws) == clean, "the raw writer writes what std.zip's does")
+    check(record(clean, "data/x.txt").central > 0 and get16(clean, record(clean, "data/x.txt").central + 10) == 8, "data/x.txt is deflated")
+
+    var with_folder = Writer.new()
+    with_folder.add(String("plugin.toml"), toml("").to_bytes())
+    with_folder.add(String("plugin.wasm"), wasm_module(List<List<u8>>()))
+    with_folder.add_dir(String("data/d"))
+    with_folder.add(String("data/d/x.txt"), String("x").to_bytes())
+    let folder_zip = with_folder.finish()
+    check(raw_bundle([folder_raw(String("data/d/")), packed_raw(String("data/d/x.txt"), String("x").to_bytes())].to_list()) == folder_zip, "the raw writer writes a folder as add_dir does")
+    let folder = not_packed(folder_zip, "a folder as add_dir adds one")
+    check(folder.contains("`data/d/` is a folder entry, and the tool writes only files"), folder)
+}
+
+// One field of `clean`'s record or end record changed at a time, each refused for the byte that
+// differs from the writer's.
+fn fields() {
+    let clean = bundle(toml(""), [(String("plugin.wasm"), wasm_module(List<List<u8>>())), (String("data/x.txt"), String("hello hello hello hello").to_bytes())].to_list())
+    let x = record(clean, "data/x.txt")
+    let end = clean.len() - 22
+
+    var trailing = clean.copy()
+    trailing.extend(String("trailing").to_bytes())
+    check(not_packed(trailing, "trailing bytes").contains("it doesn't end with a zip end record"), "trailing bytes")
+    var commented = clean.copy()
+    put16(mut commented, end + 20, 5)
+    commented.extend(String("hello").to_bytes())
+    check(not_packed(commented, "an end record comment").contains("it doesn't end with a zip end record"), "an end record comment")
+    let stub = shifted(clean, 16)
+    check(not_packed(stub, "bytes before the first file").contains("the central directory record of `plugin.toml` differs at byte {16 + record(clean, "plugin.toml").central + 42}"), "a stub")
+    var prepended = zeros(16)
+    prepended.extend(clean.copy())
+    _ = not_packed(prepended, "bytes before the first file, offsets kept")
+    var padded = clean[..end]
+    padded.extend(String("padding").to_bytes())
+    padded.extend(clean[end..])
+    check(not_packed(padded, "bytes before the end record").contains("its central directory doesn't end where its end record starts"), "padding")
+    var hidden = clean.copy()
+    put16(mut hidden, end + 8, 2)
+    put16(mut hidden, end + 10, 2)
+    check(not_packed(hidden, "an uncounted record").contains("its central directory holds more than the 2 records its end record lists"), "an uncounted record")
+
+    var method = clean.copy()
+    put16(mut method, x.central + 10, 12)
+    put16(mut method, x.local + 8, 12)
+    check(not_packed(method, "method 12").contains("`data/x.txt` is compressed with method 12"), "method 12")
+    var local_method = clean.copy()
+    put16(mut local_method, x.local + 8, 0)
+    check(not_packed(local_method, "the local header's method alone").contains("the local header of `data/x.txt` differs at byte {x.local + 8}"), "the local method alone")
+    var central_method = clean.copy()
+    put16(mut central_method, x.central + 10, 0)
+    _ = not_packed(central_method, "the central record's method alone")
+    var local_crc = clean.copy()
+    local_crc[x.local + 14] = local_crc[x.local + 14] ^ 0xFF
+    check(not_packed(local_crc, "a local CRC-32").contains("the local header of `data/x.txt` differs at byte {x.local + 14}"), "a local CRC-32")
+    var renamed = clean.copy()
+    renamed[x.local + 30 + 5] = 0x79
+    check(not_packed(renamed, "a local header naming another file").contains("the local header of `data/x.txt` differs at byte {x.local + 35}"), "a local name")
+    var crc = clean.copy()
+    crc[x.central + 16] = crc[x.central + 16] ^ 0xFF
+    crc[x.local + 14] = crc[x.local + 14] ^ 0xFF
+    let corrupt = refusal(crc, "a wrong CRC-32 in both records")
+    check(corrupt == "upload.calcite: `data/x.txt` doesn't have the CRC-32 its records give", corrupt)
+
+    // Each field the writer fixes, in the central record (C), the local header (L) or both, and
+    // the end record (E): versions, flags such as encryption (bit 0), a data descriptor (3),
+    // strong encryption (6) and a masked local header (13), time and date, disks and attributes.
+    let central_fields: List<(usize, usize, str)> = [
+        (4usize, 0x031Eusize, "made by zip 3.0"), (4usize, 0x0014usize, "made by MS-DOS"), (6usize, 45usize, "version needed 4.5"),
+        (8usize, 0x0801usize, "C flag 0"), (8usize, 0x0808usize, "C flag 3"), (8usize, 0x0840usize, "C flag 6"), (8usize, 0x2800usize, "C flag 13"), (8usize, 0usize, "C no UTF-8 flag"),
+        (12usize, 0x6000usize, "C time"), (14usize, 0x5A21usize, "C date"),
+        (34usize, 1usize, "C disk 1"), (36usize, 1usize, "C text"),
+        (38usize, 0xA1FF0000usize, "C a link"), (38usize, 0x11A40000usize, "C a pipe"), (38usize, 0x21A40000usize, "C a device"), (38usize, 0x89ED0000usize, "C setuid"),
+        (38usize, 0x85ED0000usize, "C setgid"), (38usize, 0x81ED0000usize, "C mode 0o755"), (38usize, 0x81A40001usize, "C read-only"), (38usize, 0x81A40020usize, "C archive bit"),
+        (38usize, 0x00000020usize, "C Windows' file"), (38usize, 0x41ED0010usize, "C a folder"),
+    ].to_list()
+    for (off, value, what) in central_fields {
+        var bad = clean.copy()
+        if off == 38 {
+            put32(mut bad, x.central + off, value)
+        } else {
+            put16(mut bad, x.central + off, value)
+        }
+        let at = first_difference(clean, bad)
+        let e = not_packed(bad, what)
+        check(e.contains("the central directory record of `data/x.txt` differs at byte {at}."), "{what}: {e}")
+    }
+    let local_fields: List<(usize, usize, str)> = [
+        (4usize, 45usize, "L version needed 4.5"), (6usize, 0x0801usize, "L flag 0"), (6usize, 0x0808usize, "L flag 3"), (6usize, 0x0840usize, "L flag 6"),
+        (6usize, 0x2800usize, "L flag 13"), (6usize, 0usize, "L no UTF-8 flag"), (10usize, 0x6000usize, "L time"), (12usize, 0x5A21usize, "L date"),
+    ].to_list()
+    for (off, value, what) in local_fields {
+        var bad = clean.copy()
+        put16(mut bad, x.local + off, value)
+        let at = first_difference(clean, bad)
+        check(not_packed(bad, what).contains("the local header of `data/x.txt` differs at byte {at}."), what)
+    }
+    for flag in [0x0040usize, 0x2000usize] {
+        var both = clean.copy()
+        put16(mut both, x.central + 8, 0x0800 | flag)
+        put16(mut both, x.local + 6, 0x0800 | flag)
+        _ = not_packed(both, "a flag in both records")
+    }
+    let end_fields: List<(usize, usize, str)> = [(4usize, 1usize, "E this disk"), (6usize, 1usize, "E the directory's disk"), (8usize, 2usize, "E entries on this disk")].to_list()
+    for (off, value, what) in end_fields {
+        var bad = clean.copy()
+        put16(mut bad, end + off, value)
+        check(not_packed(bad, what).contains("its end record differs at byte {end + off}."), what)
+    }
+}
+
+// Where `a` and `b`, of one length, first differ.
+fn first_difference(a: List<u8>, b: List<u8>) -> usize {
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return i
+        }
+    }
+    panic("no difference")
+}
+
+// Bytes other tools read that std.zip's Writer never writes: extra fields, comments, data
+// descriptors, Zip64 records, gaps, other methods, and files out of order or overlapping.
+fn framing() {
+    // A Zip64 locator before the end record, which Python's zipfile and libarchive follow to a
+    // second central directory: those bytes are the last central record's, which differs then.
+    let clean = raw_bundle(List<Raw>())
+    var located = clean.copy()
+    let before_end = located.len() - 42
+    put32(mut located, before_end, 0x07064b50)
+    let at_locator = not_packed(located, "a Zip64 locator")
+    check(at_locator.contains("the central directory record of `plugin.wasm` differs at byte {before_end}."), at_locator)
+    let hidden_at = record(hidden_directory(true), "data/blob.bin").central + 32
+    let hidden_locator = not_packed(hidden_directory(true), "a second central directory in a comment, found by a Zip64 locator")
+    check(hidden_locator.contains("the central directory record of `data/blob.bin` differs at byte {hidden_at}."), hidden_locator)
+    locator_shape()
+    let comment_at = record(hidden_directory(false), "data/blob.bin").central + 32
+    check(not_packed(hidden_directory(false), "a second central directory in a comment").contains("the central directory record of `data/blob.bin` differs at byte {comment_at}."), "a second central directory in a comment")
+    var zip64 = clean.copy()
+    let end = zip64.len() - 22
+    put16(mut zip64, end + 8, 0xFFFF)
+    put16(mut zip64, end + 10, 0xFFFF)
+    let many = refusal(zip64, "a Zip64 count")
+    check(many == "the upload has 65535 entries, more than {UPLOAD_ENTRIES_MAX}", many)
+
+    // libarchive's 0x6c78 field, which makes a regular file a link to its payload's target, and
+    // others: Windows NT security (0x4453), Info-ZIP Unicode path and comment, Zip64, timestamps.
+    let xl = [0x05u8, 0x1Eu8, 0x03u8, 0x00u8, 0x00u8, 0xFFu8, 0xA1u8].to_list()
+    let extras: List<(usize, List<u8>, str)> = [
+        (0x6c78usize, xl.copy(), "a libarchive link field"), (0x4453usize, zeros(8), "a Windows NT security field"),
+        (0x7075usize, zeros(9), "an Info-ZIP Unicode path"), (0x6375usize, zeros(9), "an Info-ZIP Unicode comment"),
+        (0x0001usize, zeros(8), "a Zip64 field"), (0x5455usize, zeros(5), "a timestamp field"),
+    ].to_list()
+    for (id, payload, what) in extras {
+        var local = stored_raw(String("data/link"), String("target-of-the-link").to_bytes())
+        local.local_extra = field(id, payload)
+        check(not_packed(raw_bundle([local].to_list()), what).contains("the local header of `data/link` differs at byte"), "local {what}")
+        var central = stored_raw(String("data/link"), String("target-of-the-link").to_bytes())
+        central.central_extra = field(id, payload)
+        check(not_packed(raw_bundle([central].to_list()), what).contains("the central directory record of `data/link` differs at byte"), "central {what}")
+        var both = stored_raw(String("data/link"), String("target-of-the-link").to_bytes())
+        both.local_extra = field(id, payload)
+        both.central_extra = field(id, payload)
+        _ = not_packed(raw_bundle([both].to_list()), what)
+    }
+    var commented = stored_raw(String("data/c.txt"), String("c").to_bytes())
+    commented.comment = String("a comment").to_bytes()
+    check(not_packed(raw_bundle([commented].to_list()), "a file comment").contains("the central directory record of `data/c.txt` differs at byte"), "a file comment")
+
+    // A data descriptor, signed or not, after deflated or stored data.
+    let content = String("described in a descriptor, described in a descriptor").to_bytes()
+    for signed in [true, false] {
+        for stored in [true, false] {
+            var d = if stored { stored_raw(String("data/d.txt"), content.copy()) } else { deflated_raw(String("data/d.txt"), content.copy()) }
+            d.local_flags = 0x0808
+            d.flags = 0x0808
+            d.after = descriptor(signed, usize(d.crc), d.data.len(), d.size)
+            _ = not_packed(raw_bundle([d].to_list()), "a data descriptor")
+        }
+    }
+
+    // Gaps before the first file and between two, with every offset moved to match.
+    let a = packed_raw(String("data/a.txt"), String("a").to_bytes())
+    let b = packed_raw(String("data/b.txt"), String("b").to_bytes())
+    check(not_packed(shifted(raw_bundle([a.copy(), b.copy()].to_list()), 1), "a byte before the first file").contains("the central directory record of `plugin.toml` differs at byte"), "a gap before")
+    var gapped = a.copy()
+    gapped.after = String("gap").to_bytes()
+    check(not_packed(raw_bundle([gapped, b.copy()].to_list()), "bytes between two files").contains("the central directory record of `data/b.txt` differs at byte"), "a gap between")
+    var last_gap = b.copy()
+    last_gap.after = String("gap").to_bytes()
+    check(not_packed(raw_bundle([a.copy(), last_gap].to_list()), "bytes after the last file").contains("3 bytes between its last file and its central directory belong to no file"), "a gap after")
+
+    // Methods: stored with sizes that differ, deflated to no fewer bytes, another method, and
+    // bytes after a deflate stream inside the compressed size.
+    var sized = stored_raw(String("data/s.txt"), String("abcd").to_bytes())
+    sized.size = 3
+    check(not_packed(raw_bundle([sized].to_list()), "stored sizes that differ").contains("`data/s.txt` is stored, and its two sizes differ"), "stored sizes")
+    check(not_packed(raw_bundle([deflated_raw(String("data/a.txt"), String("a").to_bytes())].to_list()), "deflate that's larger").contains("`data/a.txt` is deflated to no fewer bytes than it has"), "larger deflate")
+    let even = deflated_raw(String("data/e.txt"), String("aaaab").to_bytes())
+    check(even.data.len() == even.size, "`aaaab` deflates to its own 5 bytes: {even.data.len()}")
+    check(not_packed(raw_bundle([even].to_list()), "deflate that's as large").contains("`data/e.txt` is deflated to no fewer bytes than it has"), "as large a deflate")
+    var lzma = stored_raw(String("data/l.txt"), String("l").to_bytes())
+    lzma.method = 14
+    check(not_packed(raw_bundle([lzma].to_list()), "LZMA").contains("`data/l.txt` is compressed with method 14"), "LZMA")
+    let tail = String("ABC").to_bytes()
+    var data = deflated_raw(String("data/x.txt"), String("hello hello hello hello").to_bytes())
+    data.data.extend(tail.copy())
+    let d = refusal(raw_bundle([data].to_list()), "bytes after a data file's deflate stream")
+    check(d == "upload.calcite: `data/x.txt` has 3 bytes after its deflate data, inside its compressed size", d)
+    var manifest = deflated_raw(String("plugin.toml"), toml(PADDING).to_bytes())
+    manifest.data.extend(tail.copy())
+    let m = refusal(raw_zip([manifest].to_list()), "bytes after plugin.toml's deflate stream")
+    check(m.starts_with("upload.calcite: `plugin.toml` has 3 bytes after its deflate data"), m)
+    var code = deflated_raw(String("plugin.wasm"), wasm_module(repeated_imports(10)))
+    code.data.extend(tail.copy())
+    let w = refusal(raw_zip([packed_raw(String("plugin.toml"), toml("").to_bytes()), code].to_list()), "bytes after plugin.wasm's deflate stream")
+    check(w.starts_with("upload.calcite: `plugin.wasm` has 3 bytes after its deflate data"), w)
+
+    // A deflated file whose records give more or fewer bytes than it inflates to, and a stored
+    // file whose CRC-32 isn't its data's.
+    let words = String("hello hello hello hello").to_bytes()
+    var larger = deflated_raw(String("data/m.txt"), words.copy())
+    larger.size = words.len() + 1
+    let fewer_bytes = refusal(raw_bundle([larger].to_list()), "a deflated file that inflates to fewer bytes")
+    check(fewer_bytes == "upload.calcite: `data/m.txt` inflates to 23 bytes, and its records give 24", fewer_bytes)
+    var smaller = deflated_raw(String("data/f.txt"), words.copy())
+    smaller.size = words.len() - 1
+    let more_bytes = refusal(raw_bundle([smaller].to_list()), "a deflated file that inflates to more bytes")
+    check(more_bytes == "upload.calcite: `data/f.txt` inflates to more than the 22 bytes its records give", more_bytes)
+    var stored_crc = stored_raw(String("data/c.txt"), String("c").to_bytes())
+    stored_crc.crc = stored_crc.crc ^ 1
+    let wrong_crc = refusal(raw_bundle([stored_crc].to_list()), "a stored file with another CRC-32")
+    check(wrong_crc == "upload.calcite: `data/c.txt` doesn't have the CRC-32 its records give", wrong_crc)
+
+    // Folder entries, which the tool never writes: Java's deflated to two bytes, one with a
+    // regular file's attributes, one with data.
+    var java = deflated_raw(String("data/j/"), List<u8>())
+    java.external = 0x41ED0010
+    check(not_packed(raw_bundle([java].to_list()), "a deflated folder").contains("`data/j/` is a folder entry, and the tool writes only files"), "a deflated folder")
+    var file_folder = folder_raw(String("data/f/"))
+    file_folder.external = 0x81A40000
+    check(not_packed(raw_bundle([file_folder].to_list()), "a folder with a file's attributes").contains("`data/f/` is a folder entry, and the tool writes only files"), "a folder with a file's attributes")
+    var full = folder_raw(String("data/g/"))
+    full.data = String("x").to_bytes()
+    full.size = 1
+    full.crc = crc32(full.data)
+    check(not_packed(raw_bundle([full].to_list()), "a folder with data").contains("`data/g/` is a folder entry, and the tool writes only files"), "a folder with data")
+    var setuid = Writer.new()
+    setuid.add(String("plugin.toml"), toml("").to_bytes())
+    setuid.add(String("data/run"), String("x").to_bytes(), 6, 0o4755)
+    check(not_packed(setuid.finish(), "a setuid file from std.zip").contains("the central directory record of `data/run` differs at byte"), "setuid through std.zip")
+
+    overlap()
+}
+
+// Files whose local headers nest, out of order, or over the central directory are refused before
+// any is inflated. The chain: local headers each inside the extra field of the one before, whose
+// data all starts at one deflate stream of thousands of empty stored blocks. Read one by one,
+// each file would inflate the whole stream again, so the work would grow as the files times the
+// upload's size.
+fn overlap() {
+    var kernel = List<u8>()
+    for _ in 0..2000 {
+        kernel.extend([0u8, 0u8, 0u8, 0xFFu8, 0xFFu8].to_list())
+    }
+    kernel.extend(compress(String("a").to_bytes(), Format.Raw, 6))
+    let count: usize = 50
+    var chain: List<Raw> = []
+    for i in 0..count {
+        var e = deflated_raw("data/k{i}.txt", String("a").to_bytes())
+        e.data = kernel.copy()
+        chain.push(e)
+    }
+    // Innermost first: each header's extra field, of an ID no tool knows, holds the next one.
+    var nested = local_header(chain[count - 1])
+    var i = count - 1
+    while i > 0 {
+        i -= 1
+        var outer = chain[i].copy()
+        outer.local_extra = field(0xCAFE, nested)
+        nested = local_header(outer)
+    }
+    let toml_raw = packed_raw(String("plugin.toml"), toml("").to_bytes())
+    let wasm_raw = packed_raw(String("plugin.wasm"), wasm_module(List<List<u8>>()))
+    var files = local_header(toml_raw)
+    files.extend(toml_raw.data.copy())
+    var directory = central_record(toml_raw, 0)
+    var at = files.len()
+    for e in chain {
+        directory.extend(central_record(e, at))
+        at += 30 + e.name.to_bytes().len() + 4
+    }
+    files.extend(nested.copy())
+    files.extend(kernel.copy())
+    directory.extend(central_record(wasm_raw, files.len()))
+    files.extend(local_header(wasm_raw))
+    files.extend(wasm_raw.data.copy())
+    _ = not_packed(finish_zip(files, directory, count + 2), "files whose local headers nest")
+
+    // Two files that don't overlap, listed in the other order.
+    let a = packed_raw(String("data/a.txt"), String("a").to_bytes())
+    let b = packed_raw(String("data/b.txt"), String("b").to_bytes())
+    var swapped = List<u8>()
+    var listed = List<u8>()
+    var offsets = List<usize>()
+    for e in [toml_raw.copy(), wasm_raw.copy(), a.copy(), b.copy()] {
+        offsets.push(swapped.len())
+        swapped.extend(local_header(e))
+        swapped.extend(e.data.copy())
+    }
+    listed.extend(central_record(toml_raw, offsets[0]))
+    listed.extend(central_record(wasm_raw, offsets[1]))
+    listed.extend(central_record(b, offsets[3]))
+    listed.extend(central_record(a, offsets[2]))
+    check(not_packed(finish_zip(swapped, listed, 4), "files out of order").contains("the central directory record of `data/b.txt` differs at byte"), "files out of order")
+
+    // A file whose compressed size takes in the central directory.
+    var covering = raw_bundle([stored_raw(String("data/z.txt"), String("zzzz").to_bytes())].to_list())
+    let z = record(covering, "data/z.txt")
+    let end = covering.len() - 22
+    let grown = get32(covering, z.central + 20) + get32(covering, end + 12)
+    put32(mut covering, z.central + 20, grown)
+    put32(mut covering, z.central + 24, grown)
+    put32(mut covering, z.local + 18, grown)
+    put32(mut covering, z.local + 22, grown)
+    check(not_packed(covering, "a file over the central directory").contains("the data of `data/z.txt` runs into the central directory"), "a file over the central directory")
+}
+
+// A line for plugin.toml that deflate makes smaller.
+const PADDING: str = "# padding padding padding padding padding padding padding padding padding padding"
+
+// `n` imports of one function, which deflate makes smaller.
+fn repeated_imports(n: usize) -> List<List<u8>> {
+    var out: List<List<u8>> = []
+    for _ in 0..n {
+        out.push(func("env", "calx_write"))
+    }
+    return out
+}
+
+// A data descriptor: its signature if `signed`, then the CRC-32 and the sizes.
+fn descriptor(signed: bool, crc: usize, compressed: usize, size: usize) -> List<u8> {
+    var out = List<u8>()
+    if signed {
+        push32(mut out, 0x08074b50)
+    }
+    push32(mut out, crc)
+    push32(mut out, compressed)
+    push32(mut out, size)
+    return out
+}
+
+// The one shape of the writer's whose 20 bytes before the end record start with a Zip64
+// locator's signature: a last name of 16 bytes, whose local header is at 117,853,008
+// (0x07064b50). A real one is a bundle of 117,853,307 bytes, which the loader reads, so this
+// builds only its central directory and end record, after bytes `end_record` doesn't read.
+fn locator_shape() {
+    let name = String("data/abcdefghijk")
+    check(name.len() == 16, "a 16-byte name")
+    var before = List<u8>()
+    for _ in 0..100 {
+        before.push(0)
+    }
+    let bytes = finish_zip(before, central_record(stored_raw(name.copy(), String("x").to_bytes()), 0x07064b50), 1)
+    let end_at = bytes.len() - 22
+    check(bytes[end_at - 20..end_at - 16] == [0x50u8, 0x4Bu8, 0x06u8, 0x07u8].to_list(), "a locator's signature before the end record")
+    let problem = end_problem(bytes)
+    check(problem == none, "the end record of the shape is the writer's: {problem}")
+}
+
+// The archive a reviewer built: plugin.toml and data/blob.bin, which holds a second plugin.toml's
+// and data/hidden.txt's local headers and data; in the comment of blob.bin's central record, a
+// second central directory listing those two, a Zip64 end record pointing at it and a Zip64
+// locator pointing at that, right before the end record. Python's zipfile and bsdtar list and
+// extract the hidden files. Without `locator`, the comment holds only the second directory.
+fn hidden_directory(locator: bool) -> List<u8> {
+    let manifest = stored_raw(String("plugin.toml"), toml("").to_bytes())
+    let other = stored_raw(String("plugin.toml"), versioned(String("6.6.6"), String("1.0")).to_bytes())
+    let secret = stored_raw(String("data/hidden.txt"), String("hidden").to_bytes())
+    let blob_at = 30 + manifest.name.len() + manifest.data.len()
+    let blob_data_at = blob_at + 30 + String("data/blob.bin").len()
+    var blob = local_header(other)
+    blob.extend(other.data.copy())
+    let secret_at = blob.len()
+    blob.extend(local_header(secret))
+    blob.extend(secret.data.copy())
+    var second = central_record(other, blob_data_at)
+    second.extend(central_record(secret, blob_data_at + secret_at))
+    let blob_raw = stored_raw(String("data/blob.bin"), blob)
+    var files = local_header(manifest)
+    files.extend(manifest.data.copy())
+    files.extend(local_header(blob_raw))
+    files.extend(blob_raw.data.copy())
+    let directory_at = files.len()
+    let first_len = 46 + manifest.name.len()
+    // The comment starts after blob.bin's record's fixed part and name.
+    let comment_at = directory_at + first_len + 46 + blob_raw.name.len()
+    var comment = second.copy()
+    if locator {
+        let end64_at = comment_at + comment.len()
+        for v in [0x06064b50usize, 44, 0, 0x002D031E, 0, 0, 2, 0, 2, 0, second.len(), 0, comment_at, 0] {
+            push32(mut comment, v)
+        }
+        for v in [0x07064b50usize, 0, end64_at, 0, 1] {
+            push32(mut comment, v)
+        }
+    }
+    var with_comment = blob_raw.copy()
+    with_comment.comment = comment
+    var directory = central_record(manifest, 0)
+    directory.extend(central_record(with_comment, blob_at))
+    return finish_zip(files, directory, 2)
+}
+
+// Names: plain ASCII parts of letters, digits, `.`, `_` and `-`, none that starts or ends with
+// `.` or that Windows opens as a device, within their lengths; one file where case is ignored,
+// and no file named as a folder. Refused, with the name escaped, when they aren't.
+fn entry_names() {
+    let fine = inspected(bundle(toml(""), [empty_wasm(), (String("data/A-b_c.9.txt"), String("a").to_bytes()), (String("src/longmodulename.calx"), String("b").to_bytes()), (String("data/con-fig.json"), String("c").to_bytes()), (String("data/com10"), String("d").to_bytes())].to_list()))
+    check(fine.problems.is_empty(), "plain names: {fine.problems}")
+
+    let long_part = String("x").repeat(101)
+    let deep = String("x/").repeat(98)
+    let refused_names: List<(String, str)> = [
+        (String("src/LONGMO~1.CAL"), "it has a character other than ASCII letters, digits, `.`, `_`, `-` and `/`"),
+        ("data/a{cp(0xA0)}b.txt", "it has a character other than"),
+        ("data/a{cp(0x3000)}b.txt", "it has a character other than"),
+        ("data/{cp(0xE9)}.txt", "it has a character other than"),
+        ("data/e{cp(0x0301)}.txt", "it has a character other than"),
+        (String("data/a`b.txt"), "it has a character other than"),
+        (String("data/a b.txt"), "it has a character other than"),
+        (String("data/a.txt "), "it has a character other than"),
+        (String("data\\x.txt"), "it has a character other than"),
+        (String("C:x.txt"), "it has a character other than"),
+        ("data/a{cp(0)}b", "it has a character other than"),
+        (String("/abs.txt"), "it has an empty part between `/`"),
+        (String("data//x.txt"), "it has an empty part between `/`"),
+        (String("data/../x"), "a part of it starts or ends with `.`"),
+        (String("data/./x"), "a part of it starts or ends with `.`"),
+        (String("data/.hidden"), "a part of it starts or ends with `.`"),
+        (String("data/a./b.txt"), "a part of it starts or ends with `.`"),
+        (String("data/CON"), "`CON` is a name Windows opens as a device"),
+        (String("data/nul.txt"), "`nul.txt` is a name Windows opens as a device"),
+        (String("data/Com1.log"), "`Com1.log` is a name Windows opens as a device"),
+        (String("data/LPT9"), "`LPT9` is a name Windows opens as a device"),
+        (String("data/com0"), "`com0` is a name Windows opens as a device"),
+        (String("data/LPT0.txt"), "`LPT0.txt` is a name Windows opens as a device"),
+        (String("data/aux/x.txt"), "`aux` is a name Windows opens as a device"),
+        ("data/{long_part}", "a part of it is over 100 bytes"),
+        ("data/{deep}x", "it's over 200 bytes"),
+    ].to_list()
+    for (name, why) in refused_names {
+        let e = refusal(bundle(toml(""), [empty_wasm(), (name.copy(), String("x").to_bytes())].to_list()), "an unsafe name")
+        check(not raw_control(e.copy()) and e.starts_with("`{escaped(name.copy())}` isn't a name a bundle can have: ") and e.contains(why), "{escaped(name.copy())}: {escaped(e.copy())}")
+    }
+
+    let pair = refusal(bundle(toml(""), [empty_wasm(), (String("src/longmodulename.calx"), String("a").to_bytes()), (String("src/LONGMO~1.CAL"), String("b").to_bytes())].to_list()), "an 8.3 alias")
+    check(pair.starts_with("`src/LONGMO~1.CAL` isn't a name a bundle can have"), pair)
+    let cased = refusal(bundle(toml(""), [empty_wasm(), (String("data/A.txt"), String("a").to_bytes()), (String("data/a.txt"), String("b").to_bytes())].to_list()), "one name in two cases")
+    check(cased == "two entries are named `data/a.txt` when case is ignored", cased)
+    let manifests = refusal(bundle(toml(""), [empty_wasm(), (String("PLUGIN.TOML"), String("id = 1").to_bytes())].to_list()), "plugin.toml in two cases")
+    check(manifests == "two entries are named `PLUGIN.TOML` when case is ignored", manifests)
+    let nested = refusal(bundle(toml(""), [empty_wasm(), (String("data/x"), String("a").to_bytes()), (String("data/x/y"), String("b").to_bytes())].to_list()), "a file and a folder of one name")
+    check(nested == "`data/x` is a file, and other entries are in a folder of that name", nested)
+    let folded = refusal(bundle(toml(""), [empty_wasm(), (String("data/X/y"), String("a").to_bytes()), (String("data/x"), String("b").to_bytes())].to_list()), "a file and a folder of one name in two cases")
+    check(folded == "`data/x` is a file, and other entries are in a folder of that name", folded)
+    // The file's name in the other case than the folder's, so only lowering the file's name finds it.
+    let upper_file = refusal(bundle(toml(""), [empty_wasm(), (String("data/X"), String("a").to_bytes()), (String("data/x/y"), String("b").to_bytes())].to_list()), "a file in upper case and a folder of its name")
+    check(upper_file == "`data/X` is a file, and other entries are in a folder of that name", upper_file)
+    let folders = refusal(bundle(toml(""), [empty_wasm(), (String("data/x/y"), String("a").to_bytes()), (String("data/X/z"), String("b").to_bytes())].to_list()), "two folders in two cases")
+    check(folders == "two folders are named `data/X/` when case is ignored", folders)
+    let tops = refusal(bundle(toml(""), [empty_wasm(), (String("Data/a.txt"), String("a").to_bytes()), (String("data/b.txt"), String("b").to_bytes())].to_list()), "data/ in two cases")
+    check(tops == "two folders are named `data/` when case is ignored", tops)
+
+    let odd = inspected(bundle(toml(""), [empty_wasm(), (String("Native/linux-x64.so"), String("x").to_bytes()), (String("payload.exe"), String("MZ").to_bytes()), (String("Data/x.txt"), String("x").to_bytes())].to_list()))
+    check(has(odd.problems, "files: `Native/linux-x64.so` is `native/` in another case"), "a folder in another case: {odd.problems}")
+    check(has(odd.problems, "files: `Data/x.txt` is `data/` in another case"), "data in another case")
+    check(has(odd.problems, "files: `payload.exe` isn't part of a bundle"), "an unlisted file")
+    check(odd.problems.len() == 3, "three problems: {odd.problems}")
+}
+
+// Every single-bit flip of every byte outside the files' compressed data refuses the upload: the
+// writer's records leave no byte to choose, and each byte a file's records give twice, its name,
+// method, CRC-32 and sizes, must agree between them.
+fn flips() {
+    var w = Writer.new()
+    w.add(String("plugin.toml"), toml("").to_bytes())
+    w.add(String("plugin.wasm"), wasm_module([func("env", "calx_write")].to_list()))
+    w.add(String("data/d/x.txt"), String("hello hello hello hello").to_bytes())
+    w.add(String("data/empty"), List<u8>())
+    w.add(String("data/z"), String("z").to_bytes())
+    let good = w.finish()
+    check(inspected(good.copy()).problems.is_empty(), "the bundle flipped is clean")
+    var methods = Set<usize>()
+    var stream = List<bool>()
+    for _ in 0..good.len() {
+        stream.push(false)
+    }
+    for r in records(good) {
+        methods.insert(get16(good, r.central + 10))
+        let data = r.local + 30 + get16(good, r.local + 26)
+        for i in data..data + get32(good, r.central + 20) {
+            stream[i] = true
+        }
+    }
+    check(methods.contains(0) and methods.contains(8), "stored and deflated files")
+    var flipped: usize = 0
+    for at in 0..good.len() {
+        if stream[at] {
+            continue
+        }
+        for bit in 0u32..8 {
+            var bad = good.copy()
+            bad[at] = bad[at] ^ u8.wrap(1u32 << bit)
+            match inspect_upload(bad) {
+                ok((r, _)) => panic("with bit {bit} of byte {at} flipped, the upload was inspected: {r.problems}"),
+                err(_) => {},
+            }
+            flipped += 1
+        }
+    }
+    check(flipped == 8 * (good.len() - stream_bytes(stream)), "every byte outside the streams: {flipped}")
+    println("{flipped} flips of {good.len() - stream_bytes(stream)} bytes outside the streams of a {good.len()} byte bundle refused")
+}
+
+fn stream_bytes(stream: List<bool>) -> usize {
+    var n: usize = 0
+    for s in stream {
+        if s {
+            n += 1
+        }
+    }
+    return n
+}
+
+// plugin.toml for the version `version` and api_version `api`.
+fn versioned(version: String, api: String) -> String {
+    return "id = \"sample\"\nname = \"Sample\"\nversion = \"{version}\"\napi_version = \"{api}\"\n"
+}
+
+// A version is semver or refused, escaped when it is, and the review key's has no build metadata.
+fn versions() {
+    let wasm = [(String("plugin.wasm"), wasm_module(List<List<u8>>()))].to_list()
+    let cases: List<(String, String)> = [
+        (String("1.0.0-rc.1+build.5"), String("1.0.0-rc.1")),
+        (String("10.20.30-alpha-1.x-y.0+001.b-c"), String("10.20.30-alpha-1.x-y.0")),
+        (String("0.0.0"), String("0.0.0")),
+    ].to_list()
+    for (v, key) in cases {
+        let r = inspected(bundle(versioned(v.copy(), String("1.0")), wasm.copy()))
+        check(r.version == key and r.problems.is_empty(), "{v} is {key}: {r.version} {r.problems}")
+    }
+    let rlo = "1.0.0+{cp(0x202E)}2.0.1"
+    let e = refusal(bundle(versioned(rlo, String("1.0")), wasm.copy()), "a version with a bidirectional override")
+    check(e == "plugin.toml: version: `1.0.0+{esc(0x202E)}2.0.1` isn't a semver version, such as 1.2.0", escaped(e.copy()))
+    for v in ["v1.0.0", " 1.0.0", "1.0.0 ", "1.0", "1", "01.0.0", "1.00.0", "1.0.0-", "1.0.0-01", "1.0.0-a..b", "1.0.0+", "1.0.0+a_b", "1.0.0-a+b+c", "1.0.0.0"] {
+        let got = refusal(bundle(versioned(String(v), String("1.0")), wasm.copy()), "a version that isn't semver")
+        check(got.starts_with("plugin.toml: version: "), "{v}: {got}")
+        check(not raw_control(got.copy()), "{v}: {escaped(got.copy())}")
+    }
+
+    // A version up to VERSION_MAX bytes is read; one byte more, or 12 KiB, is refused before it's
+    // parsed or shown.
+    let pre = String("a").repeat(VERSION_MAX - 6)
+    let longest = "1.0.0-{pre}"
+    let at_cap = inspected(bundle(versioned(longest.copy(), String("1.0")), wasm.copy()))
+    check(at_cap.version == longest and at_cap.problems.is_empty(), "a version of {VERSION_MAX} bytes: {at_cap.problems}")
+    let over = refusal(bundle(versioned("{longest}a", String("1.0")), wasm.copy()), "a version one byte over")
+    check(over == "plugin.toml: version: it's over {VERSION_MAX} bytes", over)
+    let huge = refusal(bundle(versioned("1.0.0+{String("b").repeat(12282)}", String("1.0")), wasm.copy()), "a version of 12 KiB")
+    check(huge == over, huge)
+
+    // A version or ID quoted in a refusal is cut to what's shown in SHOWN_MAX bytes, then `…`.
+    let long_version = refusal(bundle(versioned(String("x").repeat(3000), String("1.0")), wasm.copy()), "a version of 3,000 bytes that doesn't parse")
+    check(long_version == "plugin.toml: version: `{String("x").repeat(SHOWN_MAX)}…` isn't a version, such as 1.2.3", long_version)
+    let controls = "1.0.0+{String("\\u001B").repeat(VERSION_MAX - 6)}"
+    let escapes = refusal(bundle(versioned(controls, String("1.0")), wasm.copy()), "a version of control characters")
+    check(escapes == "plugin.toml: version: `1.0.0+{esc(0x1B).repeat(20)}…` isn't a semver version, such as 1.2.0", escapes)
+    let long_id = "id = \"{String("A").repeat(3000)}\"\nname = \"Sample\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"
+    let id = refusal(bundle(long_id, wasm.copy()), "an ID of 3,000 bytes")
+    check(id == "plugin.toml: `{String("A").repeat(SHOWN_MAX)}…` isn't a plugin ID: it's 1 to 64 characters", id)
+}
+
+// api_version is checked against the calcite_v1 this Calcite has.
+fn api_versions() {
+    let wasm = [(String("plugin.wasm"), wasm_module(List<List<u8>>()))].to_list()
+    let major = inspected(bundle(versioned(String("1.0.0"), String("2.0")), wasm.copy()))
+    check(major.problems == [String("plugin.toml: api_version 2.0 is for calcite_v1 2, and Calcite has calcite_v1 1")].to_list(), "another major: {major.problems}")
+    let minor = inspected(bundle(versioned(String("1.0.0"), "1.{ABI_MINOR + 1}"), wasm.copy()))
+    check(minor.problems == ["plugin.toml: api_version 1.{ABI_MINOR + 1} is newer than Calcite's calcite_v1 1.{ABI_MINOR}"].to_list(), "a newer minor: {minor.problems}")
+    let current = inspected(bundle(versioned(String("1.0.0"), "1.{ABI_MINOR}"), wasm.copy()))
+    check(current.problems.is_empty(), "this minor: {current.problems}")
+}
+
+// An empty plugin.wasm, as `bundle` takes a file.
+fn empty_wasm() -> (String, List<u8>) {
+    return (String("plugin.wasm"), wasm_module(List<List<u8>>()))
+}
+
+pub fn main() {
+    reader()
+    uploads()
+    // Before the tests that name the bytes that differ, so that with the byte comparison taken
+    // out this is the one that fails.
+    flips()
+    heads()
+    badges()
+    quadratic()
+    manifest_limit()
+    escaping()
+    formats()
+    limits()
+    canonical()
+    fields()
+    framing()
+    entry_names()
+    versions()
+    api_versions()
+    println("ok")
+}
+
+fn read_fails(bytes: List<u8>) -> bool {
+    return match wasm_imports(bytes) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}
+
+fn upload_fails(bytes: own List<u8>) -> bool {
+    return match inspect_upload(bytes) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}
