@@ -167,6 +167,7 @@ import storage.players.{PlayerFiles, SavedPosition, saved_position}
 import storage.progress.{ProgressFiles}
 import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
+import storage.store.{DimensionStores, RecordKind, RecordStore, StoreId}
 import std.fs.{current_dir, disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, remove_dir_all, set_current_dir, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
@@ -437,6 +438,11 @@ enum Task {
     PrepareSpawn
     /// Configuration ends, and the client says it's ready to play.
     JoinWorld
+}
+
+// What `Network.stores_taken` holds of dimension `d`'s store of `kind` (CAL-1716).
+fn store_taken(d: usize, kind: RecordKind) -> String {
+    return "{d} {kind.folder()}"
 }
 
 // The task as vanilla's `ConfigurationTask.Type` writes it, or `null` for none.
@@ -3893,6 +3899,11 @@ pub struct Network {
     // How many times a player has come into a level, which orders each level's players.
     entries: u64 = 0
     level_name: String = "world"
+    // Each dimension's stores, in the world's order, as `use_stores` gave them, until its threads
+    // take them (CAL-1716).
+    stores: List<DimensionStores> = List<DimensionStores>()
+    // Which dimensions' kinds' stores a thread has taken, by `store_taken`, so none is taken twice.
+    stores_taken: Set<String> = Set<String>()
     saving: Saving? = none
     autosave_in: i32 = AUTOSAVE_TICKS
     // The rescue journal's batches (CAL-1039): the ticks between them, 0 where it's off, the
@@ -5316,14 +5327,23 @@ impl Network {
             self.journal_every = 0
         }
         for d in self.all_levels() {
-            self.levels[d].seal_saves()
+            for why in self.levels[d].seal_saves() {
+                self.logs.push(Entry.error(why.copy()))
+            }
             var es = self.take_entities(d)
+            var failed: String? = none
             if let held = es.jobs.take() {
                 var jobs = held
-                jobs.seal()
+                failed = jobs.seal()
                 es.jobs = some(jobs)
             }
             self.put_entities(d, es)
+            if let why = failed {
+                self.logs.push(Entry.error(why))
+            }
+            // Those no thread took as well, so an instance the dimension's kinds share is flushed
+            // and closed before the new process has the world (CAL-1716).
+            self.drain_untaken(d)
         }
     }
 
@@ -6853,6 +6873,9 @@ impl Network {
     /// chooses it when `level.dat` isn't `initialized`: a world that generates has its generator
     /// find it, as `setInitialSpawn` does, and players new to it wait for that, and a flat one's
     /// is its 0, 0.
+    ///
+    /// The chunks are kept in the dimension's chunk store that `use_stores` gave, if it gave one,
+    /// and otherwise in Anvil's region files in its folder (CAL-1716).
     pub fn open_world(mut self, regions: List<String>) {
         var all_jobs = List<ChunkJobs?>()
         var reads = false
@@ -6892,33 +6915,36 @@ impl Network {
                 if let made = context {
                     match self.link.waker() {
                         ok(waker) => {
-                            var terrain: Shared<TerrainHook>? = none
-                            if let driver = mut self.driver {
-                                if let setup = self.world.dims[d].gen.copy() ?? self.world.dims[d].place_gen.copy() {
-                                    terrain = driver.host.terrain_hook(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
-                                    // A uniform flat level normally needs only its placer.
-                                    // A selected replacement makes those chunks vary too.
-                                    if terrain != none and self.world.dims[d].gen == none {
-                                        var flat = setup
-                                        flat.structures = self.structures_on
-                                        self.world.dims[d].gen = some(flat)
-                                        self.world.dims[d].flat_spawn = none
+                            let taken = self.store_for(d, RecordKind.Chunk, regions[d])
+                            if let store = taken {
+                                var terrain: Shared<TerrainHook>? = none
+                                if let driver = mut self.driver {
+                                    if let setup = self.world.dims[d].gen.copy() ?? self.world.dims[d].place_gen.copy() {
+                                        terrain = driver.host.terrain_hook(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
+                                        // A uniform flat level normally needs only its placer.
+                                        // A selected replacement makes those chunks vary too.
+                                        if terrain != none and self.world.dims[d].gen == none {
+                                            var flat = setup
+                                            flat.structures = self.structures_on
+                                            self.world.dims[d].gen = some(flat)
+                                            self.world.dims[d].flat_spawn = none
+                                        }
                                     }
                                 }
+                                var j = ChunkJobs.with_store(store, made.copy(), self.world.dims[d].gen.copy(), waker, self.world.settings.chunk_workers)
+                                if let hook = terrain { j.bind_terrain(hook, self.link.recording()) }
+                                if let path = self.world.settings.stage_times {
+                                    j.set_stage_times(if d == 0 { path.copy() } else { "{path}.{d}" })
+                                }
+                                if self.link.recording() {
+                                    j.hand_back_looks()
+                                }
+                                if let link = templates {
+                                    j.share_templates(link.share())
+                                }
+                                jobs = some(j)
+                                reads = true
                             }
-                            var j = ChunkJobs.new(regions[d].copy(), made.copy(), self.world.dims[d].gen.copy(), waker, self.world.settings.chunk_workers, self.world.settings.sync_chunk_writes)
-                            if let hook = terrain { j.bind_terrain(hook, self.link.recording()) }
-                            if let path = self.world.settings.stage_times {
-                                j.set_stage_times(if d == 0 { path.copy() } else { "{path}.{d}" })
-                            }
-                            if self.link.recording() {
-                                j.hand_back_looks()
-                            }
-                            if let link = templates {
-                                j.share_templates(link.share())
-                            }
-                            jobs = some(j)
-                            reads = true
                         },
                         err(_) => self.logs.push(Entry.error("Can't read the world's chunks, so they're generated: there's nothing to wake the server's poll with")),
                     }
@@ -7929,6 +7955,8 @@ impl Network {
             es.stopping = true
             self.put_entities(d, es)
             self.stop_entities(d)
+            // And the stores no thread took, which the threads' closes don't reach (CAL-1716).
+            self.drain_untaken(d)
         }
         self.save_level()
         self.journal_clean_due = self.journal_every > 0
@@ -55694,6 +55722,43 @@ impl Network {
         }
     }
 
+    /// Has each dimension's chunks, entities and points of interest kept in its stores in
+    /// `stores`, in the world's order, by `open_world`, `open_entities` and `open_pois`, rather than
+    /// in Anvil's region files in the folders they're given (CAL-1716).
+    pub fn use_stores(mut self, stores: own List<DimensionStores>) {
+        self.stores = stores
+    }
+
+    // Dimension `d`'s store of `kind`, for the thread that's to own it: the one `use_stores` gave,
+    // or, where it gave none for `d`, as a test's world has it, Anvil's in `folder`, owned by no
+    // `StoreOwners`. Asked for again, it's none, with an error logged, so a second thread never
+    // writes the same records (CAL-1716).
+    fn store_for(mut self, d: usize, kind: RecordKind, folder: String) -> RecordStore? {
+        let id = StoreId { world: self.level_name.copy(), dimension: self.world.dims[d].id.to_string() }
+        let taken = store_taken(d, kind)
+        if self.stores_taken.contains(taken) {
+            self.logs.push(Entry.error("Refused to open the {kind.folder()} store of {id.dimension} in {id.world} again: a thread has it already"))
+            return none
+        }
+        self.stores_taken.insert(taken)
+        if d < self.stores.len() {
+            return self.stores[d].take(kind)
+        }
+        return some(RecordStore.anvil(id, kind, folder.copy(), self.world.settings.sync_chunk_writes))
+    }
+
+    // Drains dimension `d`'s stores that `use_stores` gave and no thread took, as a seal or a stop
+    // has the threads drain theirs, so an instance the dimension's kinds share is flushed and
+    // closed with them (CAL-1716).
+    fn drain_untaken(mut self, d: usize) {
+        if d >= self.stores.len() {
+            return
+        }
+        for (kind, why) in self.stores[d].drain_rest() {
+            self.logs.push(Entry.error("Failed to close the {kind.folder()} store of {self.world.dims[d].id.to_string()} in {self.level_name}: {why}"))
+        }
+    }
+
     /// Reads and writes each dimension's entity chunks in its folder in `folders`, in the world's
     /// order, each on a thread of its own that starts with its first chunk (CAL-148). Replaying,
     /// there's no folder, and `folders` is empty: the chunks the recording read come from its log,
@@ -55711,10 +55776,14 @@ impl Network {
             }
             match self.link.waker() {
                 ok(waker) => {
-                    var es = self.take_entities(d)
-                    es.jobs = some(EntityJobs.new_entities(folders[d].copy(), compression, waker, self.world.settings.sync_chunk_writes, self.link.recording()))
-                    self.put_entities(d, es)
-                    opened = true
+                    // One taken already keeps its thread.
+                    let taken = self.store_for(d, RecordKind.Entities, folders[d])
+                    if let store = taken {
+                        var es = self.take_entities(d)
+                        es.jobs = some(EntityJobs.entities_with_store(store, compression, waker, self.link.recording()))
+                        self.put_entities(d, es)
+                        opened = true
+                    }
                 },
                 err(_) => {
                     self.logs.push(Entry.error("Can't read the world's entities: there's nothing to wake the server's poll with"))
@@ -55748,15 +55817,27 @@ impl Network {
         }
         for d in 0..self.levels.len() {
             var jobs: EntityJobs? = none
+            var refused = false
             if d < folders.len() and readable and d < self.world.dims.len() {
                 var compression = Compression.Deflate
                 if let c = self.world.dims[d].context {
                     compression = c.compression
                 }
                 match self.link.waker() {
-                    ok(waker) => jobs = some(EntityJobs.new(folders[d].copy(), compression, waker, self.world.settings.sync_chunk_writes)),
+                    ok(waker) => {
+                        let taken = self.store_for(d, RecordKind.Poi, folders[d])
+                        if let store = taken {
+                            jobs = some(EntityJobs.with_store(store, compression, waker))
+                        } else {
+                            refused = true
+                        }
+                    },
                     err(_) => {},
                 }
+            }
+            // One taken already keeps its thread.
+            if refused {
+                continue
             }
             let evict = jobs != none and not self.link.recording() and not self.link.replaying()
             self.levels[d].open_pois(jobs, self.entities_logged, format.copy())
@@ -126667,6 +126748,8 @@ impl Network {
             es.stopping = true
             self.put_entities(d, es)
             self.stop_entities(d)
+            // And the stores no thread took, which the threads' closes don't reach (CAL-1716).
+            self.drain_untaken(d)
         }
         self.save_level()
         self.journal_clean_due = self.journal_every > 0
