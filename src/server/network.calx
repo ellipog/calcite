@@ -4027,10 +4027,12 @@ pub struct Network {
     saving: Saving? = none
     autosave_in: i32 = AUTOSAVE_TICKS
     // The rescue journal's batches (CAL-1039): the ticks between them, 0 where it's off, the
-    // ticks to the next, and how many there have been.
+    // ticks to the next, how many there have been, and elapsed-tick progress tracking (CAL-1761).
     journal_every: i32 = 0
     journal_in: i32 = 0
     journal_batches: u64 = 0
+    journal_opened_tick: u64 = 0
+    journal_progress_slot: u64 = 0
     // Dedicated dimension rotation cursor for budgeted chunk staging, advanced only on eligible
     // chunk-draining steps (CAL-1761).
     journal_dim: usize = 0
@@ -4039,7 +4041,7 @@ pub struct Network {
     // in one atomic rescue-journal batch (CAL-1761).
     journal_staged: LinkedMap<String, LinkedMap<i64, (ChunkPos, ChunkWhole?)>>? = none
     journal_staged_count: usize = 0
-    journal_stage_ticks: i32 = 0
+    journal_stage_started: u64? = none
     // The autosave whose chunks the chunk and entity threads are to be asked about at the next
     // batch, and once asked, its tick and their answers to come; and whether a clean stop's to
     // remove the journal once everything's written (CAL-1040).
@@ -4496,14 +4498,34 @@ fn journal_batches_in(ticks: i32, every: i32) -> u64 {
 }
 
 /// The share of the rescue journal's player progress saves (statistics and advancements) that
-/// connection `accepted` belongs to, of `shares`: committed batch `b` saves progress for
-/// connections whose share equals `b % shares`, spreading progress serialization evenly across
+/// connection `accepted` belongs to, of `shares`: elapsed slot `s` saves progress for connections
+/// whose share equals `s % shares`, spreading progress serialization evenly across
 /// `JOURNAL_PROGRESS_TICKS` while remaining stable across respawns (CAL-1761).
 pub fn journal_progress_share(accepted: u64, shares: u64) -> u64 {
     if shares <= 1 {
         return 0
     }
     return accepted % shares
+}
+
+/// Whether connection `accepted`'s progress share fell due in the half-open elapsed slot range
+/// `[from_slot, to_slot)` of `shares` shares, so multi-step staging or delayed commits catch up
+/// all overdue shares on the next atomic commit without drifting past `JOURNAL_PROGRESS_TICKS`
+/// (CAL-1761).
+pub fn journal_progress_due(accepted: u64, from_slot: u64, to_slot: u64, shares: u64) -> bool {
+    if to_slot <= from_slot {
+        return false
+    }
+    if shares <= 1 or to_slot - from_slot >= shares {
+        return true
+    }
+    let share = journal_progress_share(accepted, shares)
+    let start = from_slot % shares
+    let end = to_slot % shares
+    if start < end {
+        return share >= start and share < end
+    }
+    return share >= start or share < end
 }
 
 /// Next dimension rotation cursor for budgeted rescue-journal chunk staging (CAL-1761): advances
@@ -8650,6 +8672,8 @@ impl Network {
         }
         self.journal_every = if every < 1 { 1 } else { every }
         self.journal_in = self.journal_every
+        self.journal_opened_tick = u64.wrap(self.world.game_time)
+        self.journal_progress_slot = 0
         self.journal_dim = 0
         self.clear_staged_journal_chunks()
     }
@@ -8721,7 +8745,7 @@ impl Network {
     fn clear_staged_journal_chunks(mut self) {
         self.journal_staged = none
         self.journal_staged_count = 0
-        self.journal_stage_ticks = 0
+        self.journal_stage_started = none
     }
 
     fn has_journal_dirty(self) -> bool {
@@ -8778,7 +8802,7 @@ impl Network {
             let folder = "{self.dim_folder(d)}/region"
             let t0 = unsafe { Instant.now() }
             let budget_ns = if ns_left > 0 { ns_left } else { 1u64 }
-            var snapshots = self.levels[d].journal_snapshots_budget(chunks_left, budget_ns, true)
+            var snapshots = self.levels[d].journal_snapshots_budget(chunks_left, budget_ns)
             let taken = snapshots.len()
             if taken > 0 {
                 let spent = unsafe { Instant.now() }.nanos_since(t0)
@@ -8801,7 +8825,7 @@ impl Network {
                 continue
             }
             let folder = "{self.dim_folder(d)}/region"
-            var snapshots = self.levels[d].journal_snapshots_drain()
+            var snapshots = self.levels[d].journal_snapshots()
             snapshots.reverse()
             while let (pos, whole) = snapshots.pop() {
                 self.stage_journal_chunk(folder.copy(), pos, whole)
@@ -8812,11 +8836,11 @@ impl Network {
     fn take_staged_journal_chunks(mut self, out: mut List<Save>) {
         let held = self.journal_staged.take() else {
             self.journal_staged_count = 0
-            self.journal_stage_ticks = 0
+            self.journal_stage_started = none
             return
         }
         self.journal_staged_count = 0
-        self.journal_stage_ticks = 0
+        self.journal_stage_started = none
         var staged = held
         var folders = List<String>()
         for (folder, _) in staged {
@@ -8861,21 +8885,27 @@ impl Network {
     // `true` when an atomic batch was committed, `false` when more staging or saver catch-up is
     // needed on the next tick (CAL-1761).
     fn journal_snapshot_live(mut self) -> bool {
+        let now = u64.wrap(self.world.game_time)
         let saver_busy = if let sv = self.saving { sv.busy() } else { false }
         let any_dirty = self.has_journal_dirty()
         if saver_busy {
             if any_dirty or self.journal_staged_count > 0 {
+                if self.journal_stage_started == none {
+                    self.journal_stage_started = some(now)
+                }
                 return false
             }
             self.journal_snapshot_with(List<Save>(), [], false, false)
             return true
         }
         if any_dirty {
+            let started = self.journal_stage_started ?? now
+            self.journal_stage_started = some(started)
             let dims = self.all_levels()
             _ = self.stage_journal_budget(dims, JOURNAL_LIVE_CHUNK_BUDGET, JOURNAL_LIVE_TIME_BUDGET_NS)
             if self.has_journal_dirty() {
-                self.journal_stage_ticks += 1
-                if self.journal_stage_ticks < JOURNAL_STAGE_MAX_TICKS {
+                let stage_elapsed = if now >= started { now - started } else { 0u64 }
+                if stage_elapsed < u64.wrap(JOURNAL_STAGE_MAX_TICKS) {
                     return false
                 }
                 self.journal_snapshot_with(List<Save>(), [], true, false)
@@ -8888,18 +8918,23 @@ impl Network {
 
     // One atomic batch for the rescue journal, all as this tick left it (CAL-1039): each player in
     // the world as `save_player_as` saves them, with their statistics and advancements staggered
-    // over `JOURNAL_PROGRESS_TICKS` by connection `accepted` ID; `level.dat`, saved data, plugin
-    // services, every staged/dirty chunk across all dimensions, and entity chunks. The saver
-    // leaves out what's as it last wrote it.
+    // over `JOURNAL_PROGRESS_TICKS` by connection `accepted` ID and elapsed-tick catch-up;
+    // `level.dat`, saved data, plugin services, every staged/dirty chunk across all dimensions,
+    // and entity chunks. The saver leaves out what's as it last wrote it.
     fn journal_snapshot_with(mut self, extra: own List<Save>, live: own List<Save> = [], drain_all: bool = false, all_progress: bool = false) {
         let tick = u64.wrap(self.world.game_time)
         let dims = self.all_levels()
         if drain_all {
             self.drain_all_journal_chunks(dims.copy())
         }
-        let batch = self.journal_batches
         let progress_shares = journal_batches_in(JOURNAL_PROGRESS_TICKS, self.journal_every)
-        let progress_share = batch % progress_shares
+        let elapsed = if tick >= self.journal_opened_tick { tick - self.journal_opened_tick } else { 0u64 }
+        let every_u = u64.wrap(if self.journal_every < 1 { 1 } else { self.journal_every })
+        let cur_progress_slot = elapsed / every_u
+        let prev_progress_slot = self.journal_progress_slot
+        if cur_progress_slot > self.journal_progress_slot {
+            self.journal_progress_slot = cur_progress_slot
+        }
         self.journal_batches += 1
         var saves = List<Save>()
         for i in 0..self.connections.len() {
@@ -8907,7 +8942,7 @@ impl Network {
                 continue
             }
             if let con = self.connections[i] {
-                let progress = all_progress or journal_progress_share(con.accepted, progress_shares) == progress_share
+                let progress = all_progress or journal_progress_due(con.accepted, prev_progress_slot, cur_progress_slot, progress_shares)
                 var more = self.player_saves(con, con.player.stats, progress)
                 while let s = more.pop_first() {
                     saves.push(s)

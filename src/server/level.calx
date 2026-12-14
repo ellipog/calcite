@@ -1662,10 +1662,12 @@ pub struct Level {
     // (CAL-1292).
     eager_soon: List<i64> = List<i64>()
     // With the rescue journal, the chunks changed in play since its last batch, in the order they
-    // changed first (CAL-1040).
+    // changed first (CAL-1040). Chunks that unload while still queued keep their latest unload
+    // snapshot in `journal_unloaded` until snapshotted or confirmed pre-flushed (CAL-1761).
     journaling: bool = false
     journal_dirty: OpenHashSet<i64> = OpenHashSet<i64>()
     journal_order: Deque<i64> = Deque<i64>()
+    journal_unloaded: Map<i64, Whole> = Map<i64, Whole>()
     next_save: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
     // Whether the chunks unsaved without a change in play are to be saved soon too (CAL-261).
     eager_all: bool = false
@@ -14628,7 +14630,9 @@ impl Level {
         }
         // What waits in it promoted where it's saved, as `getBlockEntityNbtForSaving` reads each
         // place, after `setLoaded(false)`, so nothing's registered (CAL-913).
-        if self.opened and self.unsaved.contains(k) {
+        let unsaved = self.unsaved.contains(k)
+        let keep_for_journal = self.journaling and self.journal_dirty.contains(k)
+        if self.opened and unsaved {
             self.promote_for_save(k, false)
         }
         // Its block entities `setRemoved` once it's saved, `ServerLevel.unload` (CAL-1021).
@@ -14638,8 +14642,26 @@ impl Level {
             if self.opened {
                 // `ChunkMap.save` flushes its points of interest first (CAL-960).
                 self.flush_pois(k)
-                let save = self.to_save(k, gone, ticks)
+                let save = if unsaved {
+                    self.to_save(k, gone, ticks)
+                } else {
+                    if keep_for_journal {
+                        if let w = self.body_to_whole(k, gone, ticks) {
+                            self.journal_unloaded.insert(k, w)
+                        }
+                    }
+                    none
+                }
+                if keep_for_journal {
+                    if let w = save {
+                        self.journal_unloaded.insert(k, w.copy())
+                    }
+                }
                 self.forget_light(k, save)
+            } else if keep_for_journal {
+                if let w = self.body_to_whole(k, gone, ticks) {
+                    self.journal_unloaded.insert(k, w)
+                }
             }
             for (kind, pos, state) in removed {
                 self.set_removed(kind, pos, state)
@@ -14714,6 +14736,10 @@ impl Level {
         self.unsaved.remove(k)
         self.eager.remove(k)
         _ = self.next_save.remove(k)
+        return self.body_to_whole(k, gone, ticks)
+    }
+
+    fn body_to_whole(self, k: i64, gone: own Body, ticks: own (List<SavedTick>, List<SavedTick>)?) -> Whole? {
         match gone {
             Body.Saved(s) => {
                 let SavedChunk { chunk: chunk, whole: whole, rest: rest, old: old, upgrade: upgrade_left, part_way: part_way, init_only: init_only, .. } = s
@@ -15113,9 +15139,12 @@ impl Level {
             self.preflushed.remove(k)
         }
         self.save_soon(k)
-        if self.journaling and not self.journal_dirty.contains(k) {
-            self.journal_dirty.insert(k)
-            self.journal_order.push_last(k)
+        if self.journaling {
+            _ = self.journal_unloaded.remove(k)
+            if not self.journal_dirty.contains(k) {
+                self.journal_dirty.insert(k)
+                self.journal_order.push_last(k)
+            }
         }
     }
 
@@ -15286,28 +15315,21 @@ impl Level {
     /// with block entities waiting, or that can't be held whole now, is given as none: the journal
     /// leaves it to its saves from then on. Drains all remaining dirty chunks.
     pub fn journal_snapshots(mut self) -> List<(ChunkPos, Whole?)> {
-        return self.journal_snapshots_inner(0, 0, false)
-    }
-
-    /// Like `journal_snapshots`, draining all remaining dirty chunks while also returning `none`
-    /// tombstones for queued chunks that are no longer held whole, so any older staged snapshot for
-    /// a chunk that was re-dirtied and then unloaded is superseded (CAL-1761).
-    pub fn journal_snapshots_drain(mut self) -> List<(ChunkPos, Whole?)> {
-        return self.journal_snapshots_inner(0, 0, true)
+        return self.journal_snapshots_inner(0, 0)
     }
 
     /// Like `journal_snapshots`, but caps each call to at most `max_chunks` snapshots (and, when
     /// `max_ns > 0`, stops once elapsed time reaches `max_ns` nanoseconds after at least one
     /// processed queue entry), leaving any remaining dirty chunks queued for subsequent ticks
     /// (CAL-1761).
-    pub fn journal_snapshots_budget(mut self, max_chunks: usize, max_ns: u64 = 0, mark_gone: bool = false) -> List<(ChunkPos, Whole?)> {
+    pub fn journal_snapshots_budget(mut self, max_chunks: usize, max_ns: u64 = 0) -> List<(ChunkPos, Whole?)> {
         if max_chunks == 0 {
             return List<(ChunkPos, Whole?)>()
         }
-        return self.journal_snapshots_inner(max_chunks, max_ns, mark_gone)
+        return self.journal_snapshots_inner(max_chunks, max_ns)
     }
 
-    fn journal_snapshots_inner(mut self, max_chunks: usize, max_ns: u64, mark_gone: bool) -> List<(ChunkPos, Whole?)> {
+    fn journal_snapshots_inner(mut self, max_chunks: usize, max_ns: u64) -> List<(ChunkPos, Whole?)> {
         var out = List<(ChunkPos, Whole?)>()
         if self.journal_order.is_empty() {
             return out
@@ -15318,22 +15340,26 @@ impl Level {
             let k = self.journal_order.pop_first() else break
             processed += 1
             if not self.saves_whole(k) {
-                // Gone, or not held whole: what was saved of it is what it is.
+                // Unloaded while dirty: emit its preserved unload snapshot so recovery stays
+                // atomic even if the region write is still waiting on light or the journal gate.
                 self.journal_dirty.remove(k)
-                if mark_gone {
-                    out.push((unpacked(k), none))
+                if let unloaded = self.journal_unloaded.remove(k) {
+                    out.push((unpacked(k), some(unloaded)))
                 }
             } else if not self.waiting_places(k).is_empty() {
                 // One with block entities waiting to be promoted, or that can't be snapshotted now, is
                 // left to its saves, as without the journal, and the journal told so, so an older record
                 // of it isn't put back: keeping it would hold its eager save too.
                 self.journal_dirty.remove(k)
+                _ = self.journal_unloaded.remove(k)
                 out.push((unpacked(k), none))
             } else if let whole = self.snapshot(k) {
                 self.journal_dirty.remove(k)
+                _ = self.journal_unloaded.remove(k)
                 out.push((unpacked(k), some(whole)))
             } else {
                 self.journal_dirty.remove(k)
+                _ = self.journal_unloaded.remove(k)
                 out.push((unpacked(k), none))
             }
             if let s = started {
@@ -15362,6 +15388,7 @@ impl Level {
             }
             if self.preflushed.contains(k) and not self.unsaved.contains(k) {
                 self.journal_dirty.remove(k)
+                _ = self.journal_unloaded.remove(k)
                 cleared.push(unpacked(k))
             } else {
                 still.push_last(k)
