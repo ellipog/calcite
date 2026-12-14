@@ -3643,7 +3643,7 @@ enum GenIn {
     Drop(ChunkPos, u64)
     Locate(LocateAsk)
     /// A map's claim of the start of a structure, by its ID, in the chunk x, z (CAL-449).
-    Claim(i32, i32, String)
+    Claim(i32, i32, String, u64)
     /// The running level's time, which decorations made after carry (CAL-266).
     Time(GenTime)
     /// Whether bulk idle pregeneration is active (disables flight-trail throttling).
@@ -3696,7 +3696,7 @@ enum GenIn {
     // asked for again, reads them back, each structure's set made from the array its save keeps,
     // `unpackStructureReferences`, which gives them in another order where a set's table was a
     // size its count doesn't make.
-    RefsSaved(ChunkPos)
+    RefsSaved(ChunkPos, u64)
 }
 
 // What `GenIn.InitOnly` says the server wants of a chunk (CAL-901).
@@ -3724,7 +3724,9 @@ struct ProtoNowAsk {
 enum PendingSeq {
     Make(GenWork)
     InitOnly(ChunkPos, u8)
+    RefsSaved(ChunkPos)
     Drop(ChunkPos)
+    Claim(i32, i32, String)
 }
 
 // A chunk to generate, with what the IO thread logged and read, and what the worker logged.
@@ -4337,7 +4339,7 @@ impl GenState {
 
 fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
-        GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) => false,
+        GenIn.Written(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) => false,
         _ => true,
     }
 }
@@ -4484,7 +4486,17 @@ impl GenOut {
                     s.pending_seq.insert(seq, PendingSeq.InitOnly(pos, what))
                 }
             },
-            GenIn.RefsSaved(pos) => self.refs_saved(mut s, pos),
+            GenIn.RefsSaved(pos, seq) => {
+                if seq == 0 or seq <= s.next_ask_seq {
+                    if seq == s.next_ask_seq {
+                        s.next_ask_seq += 1
+                    }
+                    self.refs_saved(mut s, pos)
+                    self.drain_pending_seq(mut s)
+                } else {
+                    s.pending_seq.insert(seq, PendingSeq.RefsSaved(pos))
+                }
+            },
             GenIn.Drop(pos, seq) => {
                 if seq == 0 or seq <= s.next_ask_seq {
                     if seq == s.next_ask_seq {
@@ -4510,11 +4522,19 @@ impl GenOut {
                 }
             },
             // A map's claim, on the starts the scheduler made (CAL-449).
-            GenIn.Claim(x, z, id) => {
-                if let held = s.sched.take() {
-                    var sched = held
-                    sched.claim(x, z, id)
-                    s.sched = some(sched)
+            GenIn.Claim(x, z, id, seq) => {
+                if seq == 0 or seq <= s.next_ask_seq {
+                    if seq == s.next_ask_seq {
+                        s.next_ask_seq += 1
+                    }
+                    if let held = s.sched.take() {
+                        var sched = held
+                        sched.claim(x, z, id)
+                        s.sched = some(sched)
+                    }
+                    self.drain_pending_seq(mut s)
+                } else {
+                    s.pending_seq.insert(seq, PendingSeq.Claim(x, z, id))
                 }
             },
             GenIn.Time(t) => {
@@ -5311,7 +5331,15 @@ impl GenOut {
                 match item {
                     PendingSeq.Make(w) => self.take_make(mut s, w),
                     PendingSeq.InitOnly(pos, what) => GenOut.init_only(mut s, pos, what),
+                    PendingSeq.RefsSaved(pos) => self.refs_saved(mut s, pos),
                     PendingSeq.Drop(pos) => self.drop_chunk(mut s, pos),
+                    PendingSeq.Claim(x, z, id) => {
+                        if let held = s.sched.take() {
+                            var sched = held
+                            sched.claim(x, z, id)
+                            s.sched = some(sched)
+                        }
+                    },
                 }
                 continue
             }
@@ -6300,8 +6328,10 @@ impl ChunkJobs {
     pub fn claim(mut self, x: i32, z: i32, id: own String) {
         self.start()
         let held = self.to_gen.take() else return
+        self.next_ask_seq += 1
+        let seq = self.next_ask_seq
         var g = held
-        g.send(GenIn.Claim(x, z, id))
+        g.send(GenIn.Claim(x, z, id, seq))
         self.to_gen = some(g)
     }
 
@@ -6545,8 +6575,10 @@ impl ChunkJobs {
     pub fn refs_saved(mut self, pos: ChunkPos) {
         self.start()
         if let held = self.to_gen.take() {
+            self.next_ask_seq += 1
+            let seq = self.next_ask_seq
             var g = held
-            g.send(GenIn.RefsSaved(pos))
+            g.send(GenIn.RefsSaved(pos, seq))
             self.to_gen = some(g)
         }
     }
