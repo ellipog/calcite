@@ -43,7 +43,7 @@ Calcite スタイルでは、サーバーの準備完了時にバニラの `Star
 
 - **`locate`**：バニラが最初に見つけた地点で探索を終えるのに対し、Calcite は該当するディメンション全体から最も近い構造物・バイオーム・POI を探します（[locate structure](../../rig/differences/locate-nearest.md)、[locate biome](../../rig/differences/locate-biome-nearest.md)、[locate poi](../../rig/differences/locate-poi-anywhere.md)）。時間のかかる探索でもティックを止めず、完了後に結果を返します。
 - **`jfr`**：Calcite は JVM ではないため、Flight Recorder のない JVM と同様に失敗します（[jfr](../../rig/differences/no-flight-recorder.md)）。Calcite が計測できる情報は `perf` と `debug` で記録できます。
-- **`test`**：ファンクションテストを実行します。ブロックベースのテストは未実装のため失敗します（[CAL-376](https://acta.aaenz.no/aaen-studios/calcite#CAL-376)）。
+- **`test`**：ファンクションテストを実行します。ブロックベースのテストは未実装のため失敗します（CAL-376）。
 
 Calcite 独自のコマンドは以下のとおりです。
 

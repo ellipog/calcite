@@ -48,15 +48,16 @@ import protocol.play.{LightData, LightLayer}
 import server.contain.{Budget, ContainTest, Site, contained_report, panic_exception}
 import server.crash.{Category, CrashReport, ReportKind, chunk_file, sanitize_name}
 import server.log.{Entry}
+import server.threads.{MAX_IO_WORKERS, MAX_IO_WORKERS_BULK, here}
 import std.net.{Waker}
-import std.pool.{workers}
 import std.fs.{make_dir_all, separator, write}
 import std.panic.{Panic, isolate, isolate_owned}
-import std.thread.{Task}
+import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, SaveCache, StructureIndex, Upgrade, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode_cached, unpack_cut_into}
-import storage.regions.{ChunkRead, RegionStorage, StartsScan, encode_tag, read_root_cut, unpack_root}
+import storage.regions.{ChunkRead, StartsScan, encode_tag, read_root_cut, unpack_root}
+import storage.store.{RecordKind, RecordStore, StoreId}
 import world.biome_palette.{BiomeContainer}
 import world.block_entity_updates.{pos_from_tag}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
@@ -94,9 +95,6 @@ pub fn parse_thread() -> String {
 pub fn gen_thread() -> String {
     return String("Worldgen")
 }
-
-// The most chunk workers/savers, whatever the processors.
-const MOST_WORKERS: usize = 16
 
 extern "C" fn cx_alloc_idle()
 
@@ -142,10 +140,6 @@ const MOST_FAR_BULK: usize = 2048
 // Base active-wants window inside `Scheduler` for low-worker flight; scales with `s.workers`
 // during high-core pregen while bounding `Scheduler.protos` RAM during sustained flight.
 const MAX_SCHED_ACTIVE: usize = 256
-// Cap disk-reader and zlib-saver ChunkWorker pools during live play so high `chunk-workers`
-// configs don't pin excess slab pages; bulk pregen scales up to `MAX_IO_WORKERS_BULK`.
-const MAX_IO_WORKERS: usize = 10
-const MAX_IO_WORKERS_BULK: usize = 16
 
 /// What a chunk is made from: the registries its NBT names things from, the block states'
 /// table, and the dimension's sections, from its lowest up, with whether it has sky light; and
@@ -1362,7 +1356,7 @@ struct RecentFull {
 // what was saved; closing waits for every one (D258). Once it's closed, it writes nothing more.
 struct IoThread {
     table: BlockStates
-    storage: RegionStorage
+    storage: RecordStore
     report: IoReport?
     asks: Receiver<Ask>
     work: Sender<Work>
@@ -1379,7 +1373,7 @@ struct IoThread {
 
 // What the IO thread keeps as it goes.
 struct IoState {
-    storage: RegionStorage
+    storage: RecordStore
     report: IoReport?
     work: Sender<Work>
     saves: Sender<Work>
@@ -1443,6 +1437,7 @@ struct IoState {
 
 impl Task for IoThread {
     fn run(own self) {
+        thread_name("Chunk IO")
         var asks = self.asks
         var s = IoState { storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk }
         loop {
@@ -1945,13 +1940,10 @@ impl IoState {
             }
         }
         if syncs {
-            match self.storage.sync_all() {
-                ok => {},
-                err(e) => {
-                    var lines = List<Entry>()
-                    on([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], io_thread(), mut lines)
-                    self.gen.send(GenIn.Written(List<i64>(), lines))
-                },
+            if let e = self.storage.sync() {
+                var lines = List<Entry>()
+                on([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], io_thread(), mut lines)
+                self.gen.send(GenIn.Written(List<i64>(), lines))
             }
         }
         while let (to, _) = self.flushes.pop() {
@@ -2259,9 +2251,8 @@ impl IoState {
             self.write_out()
         }
         var logged = List<Entry>()
-        match self.storage.close() {
-            ok => {},
-            err(e) => logged.push(Entry.error("Failed to close the region files: {e}")),
+        if let e = self.storage.drain() {
+            logged.push(Entry.error("Failed to close the region files: {e}"))
         }
         if not logged.is_empty() {
             // Logged as a failed write's lines are.
@@ -2315,9 +2306,8 @@ impl IoState {
             self.write_out()
         }
         var logged = List<Entry>()
-        match self.storage.close() {
-            ok => {},
-            err(e) => logged.push(Entry.error("Failed to close the region files: {e}")),
+        if let e = self.storage.drain() {
+            logged.push(Entry.error("Failed to close the region files: {e}"))
         }
         var lines = List<Entry>()
         on(logged, io_thread(), mut lines)
@@ -2328,26 +2318,27 @@ impl IoState {
     }
 }
 
-// Writes the chunks waiting, then tells the generator's thread which are on the disk: none if
-// the write failed, when each logs vanilla's `IOWorker` line, and they're kept to hand back.
-fn write_out(storage: mut RegionStorage, writes: mut List<(ChunkPos, List<u8>?)>, gen: mut Sender<GenIn>, report: IoReport?) {
+// Writes the chunks waiting, then tells the generator's thread which are on the disk: not those
+// whose write failed, when each logs vanilla's `IOWorker` line, and they're kept to hand back.
+// Anvil's write fails every chunk of it at once, as a region file's write does.
+fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gen: mut Sender<GenIn>, report: IoReport?) {
     var logged = List<Entry>()
     var keys = List<i64>()
     let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
-    match storage.write(writes, now, mut logged) {
-        ok => {
-            for w in writes {
-                keys.push(chunk_key(w.0.x, w.0.z))
-            }
-        },
-        err(e) => {
-            for w in writes {
-                logged.push(Entry.error("Failed to store chunk {at(w.0)}: {e}"))
-                // `reportChunkSaveFailure` (CAL-507).
-                logged.push(Entry.error("Failed to save chunk {w.0.x},{w.0.z}").with_thrown("java.io.IOException: {e}"))
-                report_chunk_io(report, "Chunk save failure", "java.io.IOException: {e}", [], w.0, mut logged)
-            }
-        },
+    let result = storage.write(writes, now, mut logged)
+    var failed = Set<i64>()
+    for (pos, e) in result.failed {
+        failed.insert(chunk_key(pos.x, pos.z))
+        logged.push(Entry.error("Failed to store chunk {at(pos)}: {e}"))
+        // `reportChunkSaveFailure` (CAL-507).
+        logged.push(Entry.error("Failed to save chunk {pos.x},{pos.z}").with_thrown("java.io.IOException: {e}"))
+        report_chunk_io(report, "Chunk save failure", "java.io.IOException: {e}", [], pos, mut logged)
+    }
+    for w in writes {
+        let key = chunk_key(w.0.x, w.0.z)
+        if not failed.contains(key) {
+            keys.push(key)
+        }
     }
     writes.clear()
     var lines = List<Entry>()
@@ -2367,10 +2358,13 @@ struct ChunkWorker {
     generate: Sender<GenIn>?
     to_io: Sender<Ask>
     waker: Waker
+    // Whether it encodes saves, not reads, for its name.
+    saver: bool
 }
 
 impl Task for ChunkWorker {
     fn run(own self) {
+        thread_name(if self.saver { "Chunk saver" } else { "Chunk worker" })
         var work = self.work
         var done = self.done
         var generate = self.generate
@@ -3368,6 +3362,7 @@ struct GenWorker {
 
 impl Task for GenWorker {
     fn run(own self) {
+        thread_name("Worldgen")
         let GenWorker { worker: worker, context: context, light: light, tasks: taken, out: sender, to_io: io } = self
         var tasks = taken
         var out = sender
@@ -3863,6 +3858,7 @@ fn gen_in_needs_init(m: GenIn) -> bool {
 
 impl Task for GenThread {
     fn run(own self) {
+        thread_name("Worldgen main")
         let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, stage_file: stage_file, record_looks: record_looks, templates: shared_templates, init_tx: init_tx, dispatch_tx: dispatch_tx, start_hold: start_hold } = self
         var inbox = taken
         var out = GenOut { done: done, waker: waker }
@@ -5504,7 +5500,7 @@ pub struct ChunkJobs {
     paused: bool = false
     context: ChunkContext
     // The region files, until the IO thread takes them, and what wakes the poll.
-    storage: RegionStorage?
+    storage: RecordStore?
     waker: Waker
     // What the generator's made from, until its thread takes it, and the queue to that thread.
     gen: GenSetup?
@@ -5615,6 +5611,11 @@ impl ChunkJobs {
     /// `waker` as each is done, on `workers` threads, or one fewer than the processors if it's 0
     /// or less. With `sync`, `sync-chunk-writes`, each write is on the disk before the next.
     pub fn new(folder: String, context: own ChunkContext, gen: own GenSetup?, waker: Waker, workers_wanted: i32, sync: bool) -> ChunkJobs {
+        return ChunkJobs.with_store(RecordStore.anvil(StoreId.of_folder(folder.copy()), RecordKind.Chunk, folder.copy(), sync), context, gen, waker, workers_wanted)
+    }
+
+    /// `new`, with the chunks kept in `store`, the world and dimension's chunk store.
+    pub fn with_store(store: own RecordStore, context: own ChunkContext, gen: own GenSetup?, waker: Waker, workers_wanted: i32) -> ChunkJobs {
         let gen_inbox = Receiver<GenIn>()
         var to_gen: Sender<GenIn>? = none
         if gen != none {
@@ -5628,12 +5629,13 @@ impl ChunkJobs {
         let to_saves = saves.sender()
         let done = Receiver<Done>()
         let to_done = done.sender()
-        let processors = unsafe { workers() }
-        let gen_workers = if workers_wanted > 0 { usize.wrap(workers_wanted) } else if processors > 2 { processors - 1 } else { 1 }
-        let most = gen_workers.min(MOST_WORKERS)
+        // From the server's one budget of threads (CAL-1746).
+        let threads = here(workers_wanted)
+        let gen_workers = threads.generators
+        let most = threads.io
         return ChunkJobs {
             context: context,
-            storage: some(RegionStorage.new(folder, sync)),
+            storage: some(store),
             waker: waker,
             gen: gen,
             gen_inbox: gen_inbox,
@@ -5892,7 +5894,7 @@ impl ChunkJobs {
         let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { MAX_IO_WORKERS }
         let saver_cap = self.most.min(io_limit)
         if self.savers < saver_cap {
-            _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker }) }
+            _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker, saver: true }) }
             self.savers += 1
         }
         self.to_asks.send(Ask.Save(pos, whole, light))
@@ -5904,7 +5906,7 @@ impl ChunkJobs {
         if let g = self.to_gen {
             generate = some(g.share())
         }
-        _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.work.share(), done: self.to_done.share(), generate: generate, to_io: self.to_asks.share(), waker: self.waker }) }
+        _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.work.share(), done: self.to_done.share(), generate: generate, to_io: self.to_asks.share(), waker: self.waker, saver: false }) }
         self.started += 1
     }
 
@@ -6021,10 +6023,18 @@ impl ChunkJobs {
     /// generates, the generator's thread is told first: once no chunk of its is out, it saves
     /// what it keeps part-way (CAL-114), then tells the server, `Done.Drained`, which saves what
     /// it held decorated and no further, then has the IO thread close, `close_io` (CAL-1066).
-    /// What it finishes after isn't written: it's made again when it's next asked for.
+    /// What it finishes after isn't written: it's made again when it's next asked for. Where the
+    /// IO thread never started, its store is drained here, as the thread drains it (CAL-1716).
     pub fn close(mut self) {
         self.turn = none
         if self.storage != none {
+            if let why = self.drain_unstarted() {
+                // Told as the IO thread tells its close, so the stop waits for it and logs it.
+                self.closing_away += 1
+                let lines: List<Entry> = [Entry.error("Failed to close the region files: {why}").on(io_thread())]
+                self.to_done.send(Done.Closed(lines))
+                self.waker.wake()
+            }
             return
         }
         self.closing_away += 1
@@ -6113,14 +6123,30 @@ impl ChunkJobs {
     /// Has the IO thread, if it's started, write what it holds and close the region files, then
     /// read and write nothing till `unseal`, and waits till it has, for a hot restart, whose new
     /// process has the files from here (CAL-1054). What the generator saves meanwhile, as it
-    /// lets go of what it kept, waits with the rest.
-    pub fn seal(mut self) {
+    /// lets go of what it kept, waits with the rest. Where the IO thread never started, its
+    /// store is drained here, as the thread drains it, so an instance the dimension's kinds share
+    /// is flushed and closed with the rest (CAL-1716): what failed then, as a line to log, which
+    /// the thread logs itself.
+    pub fn seal(mut self) -> String? {
         if self.storage != none {
-            return
+            if let why = self.drain_unstarted() {
+                return some("Failed to close the region files: {why}")
+            }
+            return none
         }
         var reply = Receiver<bool>()
         self.to_asks.send(Ask.Seal(reply.sender()))
         _ = reply.wait()
+        return none
+    }
+
+    // Drains the store the IO thread would have had, had it started: none, or why it failed.
+    fn drain_unstarted(mut self) -> String? {
+        let held = self.storage.take() else return none
+        var store = held
+        let why = store.drain()
+        self.storage = some(store)
+        return why
     }
 
     /// Has the IO thread read and write again, what was asked since `seal` first, each region
@@ -6173,7 +6199,7 @@ impl ChunkJobs {
         _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), storage: storage, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk }) }
         // Start 1 saver thread per dimension lazily; more spawn on demand in `save_chunk`.
         if self.savers == 0 and self.most > 0 {
-            _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker }) }
+            _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker, saver: true }) }
             self.savers += 1
         }
         // A chunk worker reads what the generator's looks find saved, so a world that generates

@@ -1,0 +1,115 @@
+---
+title: Registros
+description: Cómo añadir bloques, objetos, tipos de entidad y otras entradas de registro al cargarse un plugin, y cómo los ven los clientes.
+---
+
+# Registros
+
+Un plugin añade entradas a los registros del juego mientras se carga, antes de que se cargue el mundo: bloques con sus estados, objetos, tipos de entidad y demás. Los registros solo admiten añadir. El ID numérico de una entrada personalizada va después de todas las entradas de vanilla de su registro, así que ningún ID de vanilla se mueve, y las partidas guardadas nombran las entradas por su ID con espacio de nombres, así que un mundo conserva sus bloques y objetos personalizados cuando una actualización del plugin los numera de otra forma. Una vez cargados los plugins, los registros quedan congelados.
+
+## Ejemplo {#example}
+
+Un bloque de lámpara que se comporta como una lámpara de redstone, con una propiedad `lit`, y el objeto que lo coloca.
+
+```calx
+import calcite.attrs.{block, item, plugin}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    lamp: Lamp
+    lamp_item: LampItem
+}
+
+@block("lamps:lamp", template: "minecraft:redstone_lamp")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+@item("lamps:lamp")
+pub struct LampItem {
+    pub block: String = "lamps:lamp"
+}
+```
+
+| Atributo | Registra |
+| --- | --- |
+| `@block(id, template:)` | Un bloque que se comporta como `template` (por defecto `minecraft:stone`). Cada campo es una de sus propiedades: un `bool` tiene los valores `false` y `true`, un entero los de `@range(min, max)`, que caben en su tipo, y un `String` los de `@values("a", "b")`, escritos con minúsculas, dígitos y `_`. El valor por defecto de cada campo es un literal, y esos valores forman su estado por defecto. Un bloque tiene como máximo 65.536 estados. |
+| `@item(id)` | Un objeto cuyas claves de definición son sus campos con sus valores por defecto: `max_stack` (`i32`), `components` (un `String` con el SNBT de un compuesto, como `#"{'minecraft:rarity': 'rare'}"#`) y `block` (`String`). Un campo con otro nombre u otro tipo, o un valor que el servidor rechaza, como un `max_stack` fuera de 1 a 99 o un `block` que no es un ID, hace fallar la compilación. |
+| `@entity(id)` | Un tipo de entidad, de la misma forma, con `width`, `height` y `eye_height` (`f32`), `category` (`String`), `tracking_range` y `update_interval` (`i32`), `fire_immune` y `summonable` (`bool`), `data` (un `String` con el SNBT de una lista de compuestos de ranuras) y `callbacks` (`List<String>`). El servidor comprueba el `codec` de una ranura de `data`, y que su `default` encaje en él, al cargar el plugin. |
+
+Las claves que un campo no puede dar, como la `hardness` de un bloque o su luz en algunos estados, se registran con `registry_register` y `block_states_register` en una parte propia. La misma lámpara, que brilla con nivel 12 cuando está encendida:
+
+```calx
+import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    content: Content
+}
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let lamp = try ctx.registry_register(REGISTRY_BLOCK, String("lamp"), try nbt(#"{template: "minecraft:redstone_lamp", hardness: 0.3f, item: "lamps:lamp"}"#))
+        _ = try ctx.block_states_register(lamp, try nbt(#"{properties: {lit: ["false", "true"]}, states: [{when: {lit: "true"}, light: 12}]}"#))
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("lamp"), try nbt(#"{block: "lamps:lamp"}"#))
+    }
+}
+
+fn nbt(snbt: str) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(String(snbt)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}
+```
+
+Registrar requiere la capacidad `registries`, que solo concede el operador:
+
+```toml
+# plugins/capabilities.toml
+[plugins.lamps]
+grant = ["registries"]
+```
+
+## Llamadas {#calls}
+
+Las dos llamadas solo funcionan en la instancia global mientras se carga el plugin.
+
+| Llamada | Hace | Falla con |
+| --- | --- | --- |
+| `registry_register(registry, name, definition)` | Añade una entrada a un registro `REGISTRY_*` y devuelve su handle. `name` está en el espacio de nombres del plugin, su ID: `lamp` y `lamps:lamp` son lo mismo. `definition` es un compuesto NBT con las claves de abajo. | `missing_capability` sin `registries`. `wrong_phase` después de la carga. `bad_argument` para un registro que no existe, un nombre que no es un ID o está en otro espacio de nombres, o una definición que no es un compuesto NBT o no se puede leer. `conflict` para un nombre que ya está ocupado. `budget_exceeded` para una definición demasiado grande para la llamada. |
+| `block_states_register(block, properties)` | Da a un bloque personalizado sus estados y devuelve el ID del primer estado. Los demás siguen en orden de base mixta, con las propiedades en orden de nombre y la última cambiando más rápido. | `missing_capability`. `wrong_phase` después de la carga, para un bloque cuyos estados ya se dieron, o cuando ya se registró el bloque siguiente. `bad_handle` para un handle que no es un bloque personalizado. `denied` para el bloque de otro plugin. `bad_argument` para propiedades que no se pueden leer. `budget_exceeded`. |
+
+`properties` es un compuesto con `properties`, la lista de valores de cada propiedad; `default`, los valores del estado predeterminado; y `states`, una lista de compuestos, cada uno con `when`, los valores de propiedad con los que coincide, y las claves de bloque de luz, forma y señales que esos estados tienen propias. Un bloque puede tener hasta 65.536 estados. Los estados de un bloque también pueden ir en su definición con las mismas claves. Dalos antes de que se registre el bloque siguiente: un bloque al que no se le dan tiene un solo estado.
+
+`id_resolve` encuentra las entradas personalizadas por nombre, igual que encuentra las de vanilla.
+
+## Qué se puede registrar {#what-can-be-registered}
+
+| Registro | Claves de la definición |
+| --- | --- |
+| `REGISTRY_BLOCK` | `template`, el bloque de vanilla cuyo comportamiento tiene (por defecto `minecraft:stone`); `hardness`, `resistance`, `sound`; `light` y `opacity`, de 0 a 15; `collision` y `outline`, listas de cajas `[x0, y0, z0, x1, y1, z1]` en dieciseisavos de bloque; `weak`, `strong` y `conductor`, su señal de redstone; `replaceable`, `random_ticks`; `block_entity`; `item`; y sus estados. |
+| `REGISTRY_ITEM` | `max_stack`, de 1 a 99 (por defecto 64); `components`, los componentes de datos que tiene cada pila salvo que indique otra cosa; `block`, el bloque que coloca. |
+| `REGISTRY_DATA_COMPONENT_TYPE` | `codec`, `persistent`, `synced`. |
+| `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`, los bloques en los que puede estar; `ticks`; `sync`, si los cambios se envían a los jugadores del chunk. |
+| `REGISTRY_ENTITY_TYPE` | `width`, `height`, `eye_height`; `category`; `tracking_range` en chunks y `update_interval` en ticks; `fire_immune`, `summonable`; `data`, sus propias ranuras de datos sincronizados. |
+| `REGISTRY_FLUID` | `block`, `bucket`, `tick_rate`, `spread` (de 1 a 8), `source_conversion`. |
+| `REGISTRY_MENU` | `slots`, `screen`. |
+| `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_SOUND_EVENT` | `range`, la distancia fija a la que se oye. |
+| `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
+| `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, un tipo de argumento de vanilla (por defecto `brigadier:string`). |
+| `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` o `neutral`; `color`, `0xRRGGBB`; `instant`. |
+
+Las claves que una entrada no tiene toman su valor predeterminado, y las que el host no conoce se conservan. Los bloques y los tipos de entidad también aceptan `callbacks`, pero el host aún no llama a los plugins por ellos. Todos los demás registros, como los biomas, los encantamientos y los tipos de daño, guardan la definición tal como se da, que es el contenido de la entrada en el paquete de datos; el host no la comprueba.
+
+## Clientes {#clients}
+
+Los biomas, los tipos de dimensión, los encantamientos y los tipos de daño son registros sincronizados: el servidor los envía a cada cliente mientras se configura, y las entradas personalizadas se añaden a lo que envía.
+
+Los demás registros no se envían. Un cliente conoce sus entradas por sus propios mods, y el servidor envía un bloque, un objeto o una entidad personalizados por su ID numérico, así que un cliente sin un mod que añada las mismas entradas no puede mostrarlo. El host no muestra a un cliente de vanilla un bloque, un objeto o una entidad de vanilla en lugar de uno personalizado. Los árboles de comandos son la excepción: nombran el `fallback` de un tipo de argumento personalizado en su lugar. A un cliente con mods que numeran las entradas de otra forma se le envían sus propios IDs mediante una reasignación para su conexión, que se explica en [Paquetes sin procesar y clientes con mods](raw-packets.md).
+
+Referencia (en inglés): [registro](../../../../../docs/plugins/api/registry.md).
