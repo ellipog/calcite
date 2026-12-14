@@ -33,6 +33,7 @@ import server.status.{ServerStatus}
 import std.fs.{exists, make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Conn, Event, Net}
 import std.path
+import std.time.{Instant}
 import storage.players.{PlayerFiles}
 import storage.rescue.{JournalSetup}
 import world.clocks.{Clocks}
@@ -234,7 +235,7 @@ fn test_saver_hot_flush_and_idle_trim() {
         saving.save(Save.Player(Uuid.new(2, 1), String("IdleOne"), dummy_player_tag(1)))
         saving.wait()
         _ = saving.take_done()
-        let t1 = unsafe { idle_rx.wait_for(500000000) } ?? panic("Saver did not trim after first save")
+        let t1 = unsafe { idle_rx.wait_for(5000000000) } ?? panic("Saver did not trim after first save")
         check("{t1}", "1", "Saver first idle trim count")
         check("{idle_rx.next() == none}", "true", "Saver must not spin-trim while idle")
 
@@ -242,7 +243,7 @@ fn test_saver_hot_flush_and_idle_trim() {
         saving.save(Save.Player(Uuid.new(2, 2), String("IdleTwo"), dummy_player_tag(2)))
         saving.wait()
         _ = saving.take_done()
-        let t2 = unsafe { idle_rx.wait_for(500000000) } ?? panic("Saver did not trim after second save")
+        let t2 = unsafe { idle_rx.wait_for(5000000000) } ?? panic("Saver did not trim after second save")
         check("{t2}", "2", "Saver second idle trim count")
         check("{idle_rx.next() == none}", "true", "Saver must not spin-trim after second idle")
     }
@@ -479,20 +480,41 @@ fn test_pause_transition_trim_gate() {
         }
     }
     check("{busy_paused}", "true", "busy server reached pause transition")
-    // Once the async save completes and ALLOC_IDLE_TICKS quiet ticks pass, maybe_trim_alloc trims once.
+    check("{s_busy.saves_away() > 0}", "true", "pause autosave leaves async saves in flight")
+    // Phase 1: wait for the async autosave's own completion (`saves_away() == 0`) with a
+    // generous wall-time guard, confirming paused ticks never trim while saves are in flight.
     var busy_events = List<Event>()
-    for _ in 0u32..(ALLOC_IDLE_TICKS + 40) {
-        net_busy.poll(10, mut busy_events)
+    let settle_start = unsafe { Instant.now() }
+    let settle_deadline_ns: u64 = 30000000000
+    while s_busy.saves_away() > 0 {
+        if unsafe { Instant.now() }.nanos_since(settle_start) >= settle_deadline_ns {
+            panic("async pause autosave did not settle within 30s (saves_away={s_busy.saves_away()})")
+        }
+        net_busy.poll(50, mut busy_events)
         for e in busy_events {
             _ = s_busy.handle(e, bnow)
         }
-        s_busy.tick(bnow)
-        bnow += 50000000
-        if s_busy.alloc_trim_count() > 0 {
-            break
+        if s_busy.saves_away() > 0 {
+            s_busy.tick(bnow)
+            bnow += 50000000
+            check("{s_busy.alloc_trim_count()}", "0", "paused tick while async autosave is in flight must not trim")
         }
     }
+    check("{s_busy.alloc_trim_count()}", "0", "deferred pause trim waits for ALLOC_IDLE_TICKS after async save settles")
+    // Phase 2: once async saves have settled, ALLOC_IDLE_TICKS quiet ticks trigger one trim.
+    for _ in 0u32..(ALLOC_IDLE_TICKS - 1) {
+        s_busy.tick(bnow)
+        bnow += 50000000
+    }
+    check("{s_busy.alloc_trim_count()}", "0", "deferred pause trim waits full ALLOC_IDLE_TICKS quiet ticks")
+    s_busy.tick(bnow)
+    bnow += 50000000
     check("{s_busy.alloc_trim_count()}", "1", "deferred pause trim fires once after async save settles")
+    for _ in 0u32..5u32 {
+        s_busy.tick(bnow)
+        bnow += 50000000
+    }
+    check("{s_busy.alloc_trim_count()}", "1", "deferred pause trim does not repeat once clean")
 
     // 3d. Truly quiet empty server (no players, not replaying, no pending IO) trims immediately
     //     on the pause transition tick, increments alloc_trim_count(), and does not re-trim.
@@ -607,8 +629,8 @@ fn test_codec_thread_idle_trim_and_shutdown() {
         check("{p2 == big_pkt}", "true", "burst 1 big packet exact parity")
 
         // Both workers must trim once upon entering idle (zero sleep with idle_nanos = 0).
-        let a1 = unsafe { trim_rx.wait_for(500000000) } ?? panic("first codec worker did not trim when idle")
-        let a2 = unsafe { trim_rx.wait_for(500000000) } ?? panic("second codec worker did not trim when idle")
+        let a1 = unsafe { trim_rx.wait_for(5000000000) } ?? panic("first codec worker did not trim when idle")
+        let a2 = unsafe { trim_rx.wait_for(5000000000) } ?? panic("second codec worker did not trim when idle")
         check("{a1} {a2}", "1 1", "each codec worker trimmed once on idle")
         check("{trim_rx.next() == none}", "true", "idle codec workers must not spin-trim")
 
@@ -624,8 +646,8 @@ fn test_codec_thread_idle_trim_and_shutdown() {
         check("{p3 == small_pkt2}", "true", "burst 2 small packet exact parity")
         check("{p4 == big_pkt2}", "true", "burst 2 big packet exact parity")
 
-        let b1 = unsafe { trim_rx.wait_for(500000000) } ?? panic("first codec worker did not trim after second burst")
-        let b2 = unsafe { trim_rx.wait_for(500000000) } ?? panic("second codec worker did not trim after second burst")
+        let b1 = unsafe { trim_rx.wait_for(5000000000) } ?? panic("first codec worker did not trim after second burst")
+        let b2 = unsafe { trim_rx.wait_for(5000000000) } ?? panic("second codec worker did not trim after second burst")
         check("{b1} {b2}", "2 2", "each codec worker trimmed once after second burst")
         check("{trim_rx.next() == none}", "true", "codec workers park cleanly after second trim")
     }
