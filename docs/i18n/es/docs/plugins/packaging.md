@@ -19,6 +19,36 @@ Para publicar en el directorio, usa `version = "1.2.3"` en `plugin.toml`, no `ve
 
 La aprobación requiere que coincidan exactamente el ID del plugin, la cadena de versión del manifiesto (incluido el sufijo `+build`, si lo hay) y el SHA-256 del archivo `.calcite`. Si el manifiesto indica `v1.2.3`, corrígelo antes de empaquetar. Si el archivo ya estaba aprobado, vuelve a empaquetarlo y solicita una nueva aprobación. No quites la `v` solo de la entrada del directorio.
 
+## Ficha en el directorio {#directory-listing}
+
+Una versión para el directorio también necesita una tabla `[directory]` en `plugin.toml`. El cargador no la lee. El directorio crea la entrada pública de la versión a partir de esta tabla y del resto del archivo, nunca a partir de lo que se envíe junto a la subida.
+
+```toml
+[directory]
+summary = "Set homes and go back to them"
+category = "utility"
+tags = ["homes", "teleport"]
+homepage = "https://example.org/homes"
+source = "https://example.org/homes/src"
+issues = "https://example.org/homes/issues"
+
+[[directory.compatibility]]
+mc_version = "26.4"
+protocol = 778
+calcite_version = "0.1.0"
+players = "no_client_install"
+```
+
+- `summary` (obligatorio): texto de 256 caracteres como máximo.
+- `category` (obligatorio): uno de `admin`, `chat`, `economy`, `gameplay`, `library`, `minigames`, `protection`, `utility`, `world` y `other`.
+- `tags`: 5 como máximo, cada una de 1 a 24 caracteres entre `a` y `z`, `0` y `9` y `-`, sin repetir.
+- `homepage`, `source`, `issues`: enlaces `https://` de 256 bytes como máximo, a un nombre de dominio como `example.org` con una ruta opcional, sin puerto, usuario, consulta ni fragmento.
+- `[[directory.compatibility]]` (al menos una fila): una versión de Minecraft y un protocolo que admite la versión, y la versión de Calcite en la que funciona. Si `plugin.toml` fija `mc_version` o `protocol`, todas las filas deben coincidir. `players` es `no_client_install` o una tabla `[directory.compatibility.players]` que nombra el mod que instalan los jugadores: `mod`, `mod_version`, `loader`, `loader_version` y una tabla `dependencies` opcional con nombres de mods y versiones. La entrada da a cada fila las dependencias obligatorias de `[dependencies]`.
+
+Un port de un mod añade una tabla `[directory.port]` con `upstream`, `project_page` (una página `https://` con ruta, no una descarga `.jar` o `.zip`), `authors`, `maintainers` y `license_or_permission`, y cada fila de un port indica `players`.
+
+El texto de la tabla y el `name` del manifiesto no pueden contener caracteres de control, invisibles o que cambien la dirección del texto. La tabla no indica editor, estado del port, vía de envío, insignia ni contenido multimedia: el directorio toma el editor de la cuenta que sube la versión y fija el resto por su cuenta.
+
 ## Crear e inspeccionar el archivo {#create-and-inspect-the-archive}
 
 Coloca los archivos en una carpeta `package/` nueva, con la misma estructura que tendrán en el archivo, y empaquétala con la opción `--pack-plugin` del binario de Calcite, que escribe `package.calcite` junto a la carpeta y termina. Si falla `mkdir`, detente y elige otra carpeta nueva.

@@ -74,6 +74,7 @@ import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{beside_server}
 import plugin.escape.{escaped}
 import plugin.notices.{entries, ops_chat}
 import plugin.pack.{describe, pack_plugin, warning}
@@ -82,7 +83,7 @@ import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEA
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
 import server.i18n.{log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
 import server.threads.{here as thread_plan}
-import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary}
+import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, is_hot, matches_running_build, prev_library_path, restart_after_wait, restart_way, rollback_binary, settle_update}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader, StopNote}
@@ -240,6 +241,22 @@ fn error(out: mut Log, message: String) {
 // A line on the server thread that Calcite's style shows as `look`.
 fn say(out: mut Log, level: Level, message: String, look: own Look) {
     out.write("Server thread", level, message, look)
+}
+
+// After an update swapped the Wasmtime library beside this server's own program, a WASM plugin
+// this process loads before it restarts opens the library the process started with, which the
+// update kept as `.prev`, not the new build's (CAL-1915). `CALCITE_WASMTIME` still wins.
+fn keep_old_wasmtime(network: mut Network, update_exe: String) {
+    let kept = prev_library_path(update_exe.copy())
+    if not is_file(kept.copy()) or (parent_dir(update_exe) ?? String(".")) != beside_server() {
+        return
+    }
+    if let given = variable("CALCITE_WASMTIME") {
+        if not given.is_empty() {
+            return
+        }
+    }
+    network.keep_wasmtime(kept)
 }
 
 // `runServer`'s end for a server whose `initServer` failed, as it couldn't listen or the lists
@@ -1923,6 +1940,19 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let holder_fd = if gated_fd >= 0 { gated_fd } else { i64.parse(flag(arguments, "--holder") ?? String("-1")) ?? -1 }
     var restarter = Restarter.new(program_path(flag(arguments, "--program")), args(), holder_fd)
     let handoff_flag = flag(arguments, "--handoff")
+    // The program and its Wasmtime library first, then the plugin set (`restore_at_boot` below):
+    // an update's swap of the pair that a crash or a power cut cut short is finished or undone
+    // before a plugin is restored or opens the library, so the two match (CAL-1915), and where the
+    // pair may be mixed the server stops here, before it touches plugins. A hot restart's new
+    // process leaves the swap to the old one, whose updater may still be running, and stops before
+    // taking the handoff where the pair may be mixed, so the old server runs on (CAL-1732). Keep
+    // this above `restore_at_boot`.
+    if replaying == none {
+        if not settle_update(restarter.target_program(config.restart_binary.copy()), handoff_flag != none, server_locale, mut out) {
+            out.flush()
+            exit(1)
+        }
+    }
     // A pre-warmed hot restart's new process (CAL-909): started while the old server still runs,
     // it boots as far as what that server won't change, then says it's warm and waits for the
     // handoff, which comes as the old one freezes.
@@ -2234,7 +2264,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     // A plugin rollback `/update rollback` asked for goes in here, before any plugin loads. It
     // waits where an old server handed this one the world and could still take it back and run
-    // on with the plugins it has (CAL-1732).
+    // on with the plugins it has (CAL-1732). It comes after `settle_update` above, which settles
+    // the program and its Wasmtime library first and stops the server where they may not match;
+    // keep it below that.
     var plugins_rolled_back = false
     // A rollback stuck or stopped part way leaves no plugin to load, on a cold start or a hot
     // restart's new process alike: one loading now would write data the next start's finish or
@@ -3621,6 +3653,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     match ev {
                         UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
                         UpdateEvent.ReadyHotRestart { tag, commit, auto } => {
+                            keep_old_wasmtime(mut network, update_exe.copy())
                             let loc = out.locale()
                             let windows = os() == "windows"
                             // A plugin rollback restarts cold: an old process taking the server
@@ -3651,6 +3684,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                             }
                         },
                         UpdateEvent.ReadyColdUpgrade { target_version, tag: _, reason: _ } => {
+                            keep_old_wasmtime(mut network, update_exe.copy())
                             cold_exec = true
                             network.stop_for_upgrade_version(target_version)
                         },
