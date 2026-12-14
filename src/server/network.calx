@@ -11281,6 +11281,7 @@ impl Network {
             self.levels[d].begin_block_entities(runs)
             while let (sx, sy, sz) = self.levels[d].resume_block_entities() {
                 if self.levels[d].has_structure_reads() {
+                    self.levels[d].yield_structure_read_flushes += 1
                     self.structure_reads_in(d)
                 }
                 if hopping and self.levels[d].hopper_world_dirty() {
@@ -11358,7 +11359,11 @@ impl Network {
                 // What the network ran there may have changed the scores and storage the next
                 // block entity reads (CAL-802).
                 self.relend_world()
+                let pr_before = self.levels[d].place_refreshes
                 self.refresh_entity_place(d)
+                if self.levels[d].place_refreshes > pr_before {
+                    self.levels[d].yield_place_refreshes += 1
+                }
                 if hopping and self.levels[d].has_remaining_hoppers() {
                     var need_hw = self.levels[d].hopper_world == none or self.levels[d].hopper_world_dirty()
                     if not need_hw and d < self.entities.len() {
@@ -11961,12 +11966,13 @@ impl Network {
                 dirty_carts.push(cid)
             }
         }
+        let had_gone = not gone.is_empty()
         for id in gone {
             es = self.gone_now(es, d, id)
         }
         if not dirty_carts.is_empty() {
             self.update_cart_outputs_from(d, es.list, dirty_carts)
-            if not was_place_dirty and self.levels[d].shared_env() != none {
+            if not was_place_dirty and not had_gone and self.levels[d].shared_env() != none {
                 es.list.place_dirty = false
             }
         }
@@ -17467,9 +17473,46 @@ impl Network {
         return (self.levels[d].place_refreshes, self.levels[d].hopper_world_rebuilds)
     }
 
+    /// Cumulative `place_refreshes` triggered inside `resume_block_entities` yields for level `d`.
+    pub fn yield_place_refreshes(self, d: usize) -> u64 {
+        return self.levels[d].yield_place_refreshes
+    }
+
     /// Number of sitting-cat boxes currently in level `d`'s `place` snapshot.
     pub fn sitting_cats_count(self, d: usize) -> usize {
         return self.levels[d].place.sitting_cats.len()
+    }
+
+    /// Cumulative `(nested_map_structure_read_flushes, yield_structure_read_flushes)` for level `d`.
+    pub fn structure_read_flush_counts(self, d: usize) -> (u64, u64) {
+        return (self.levels[d].nested_map_structure_read_flushes, self.levels[d].yield_structure_read_flushes)
+    }
+
+    /// Passenger depths of loot-bearing minecarts in level `d`'s `place.cart_outputs` snapshot.
+    pub fn cart_loot_passenger_depths(self, d: usize) -> List<i32> {
+        var out = List<i32>()
+        for co in self.levels[d].place.cart_outputs {
+            if let loot = co.loot {
+                out.push(loot.passenger_depth)
+            }
+        }
+        return out
+    }
+
+    /// Invokes `refresh_entity_place(d)` directly without running `tick_place`.
+    pub fn refresh_place_only(mut self, d: usize) {
+        self.refresh_entity_place(d)
+    }
+
+    /// Live `(scores_at, storage_at, total_ticks, paused, rate)` of level `d`'s `loot_loan`.
+    pub fn loot_loan_snapshot(self, d: usize) -> (u64, u64, i64, bool, f32)? {
+        let loan = self.levels[d].loot_loan else return none
+        let w = loan.world else return none
+        let env = loan.environment else return none
+        if env.value.clocks.clocks.is_empty() {
+            return none
+        }
+        return some((w.value.scores_at, w.value.storage_at, env.value.clocks.clocks[0].total_ticks, env.value.clocks.clocks[0].paused, env.value.clocks.clocks[0].rate))
     }
 
     /// Replay a selected goal callback on the mob's next real owner turn.
@@ -24513,6 +24556,9 @@ impl Network {
     fn maps_release(mut self, d: usize, acquired: bool) {
         if acquired {
             self.maps_back(d)
+        } else if self.levels[d].has_structure_reads() {
+            self.levels[d].nested_map_structure_read_flushes += 1
+            self.structure_reads_in(d)
         }
     }
 
@@ -34902,9 +34948,6 @@ impl Network {
         }
         self.put_entities(d, all)
         self.maps_release(d, lent_maps)
-        if not lent_maps and self.levels[d].has_structure_reads() {
-            self.structure_reads_in(d)
-        }
         all = self.take_entities(d)
         if took {
             all.list.cart_consumed(id)
@@ -35298,9 +35341,6 @@ impl Network {
                 },
             }
             self.maps_release(d, lent_maps)
-            if not lent_maps and self.levels[d].has_structure_reads() {
-                self.structure_reads_in(d)
-            }
         }
         self.send_level_events(d)
         return es

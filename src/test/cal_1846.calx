@@ -3,8 +3,17 @@
 /// spawners, trial spawners, vaults, hoppers, beehives, minecarts, sitting cats, and comparators.
 module test.cal_1846
 
+import nbt.snbt.{parse}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import resources.identifier.{Identifier}
+import server.play.{World}
+import server.properties.{ServerProperties}
 import std.crypto.{RsaKey}
-import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped}
+import storage.world_gen.{WorldGenSettings}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped, with_registries}
+import world.entities.{Entities}
+import world.pos.{ChunkPos}
 
 pub fn main() {
     let v = load_vanilla_data()
@@ -14,12 +23,17 @@ pub fn main() {
     test_hopper_minecart_comparator_and_drop_parity(v, rsa)
     test_piston_shove_cart_across_yields(v, rsa)
     test_beehive_release_with_hoppers_and_carts(v, rsa)
+    test_b1_hopper_back_preserves_dismount_place_dirty(v, rsa)
+    test_b2_vault_nested_map_release_flushes_structure_reads(v, rsa)
+    test_b3_initial_set_accessible_false_bumps_hopper_gen()
+    test_relend_world_invalidates_scoreboard_storage_and_clocks(v, rsa)
     println("ok")
 }
 
-// Verifies that when permanent cats and minecarts exist alongside hoppers and 30 yielding block
-// entities (mob spawners, trial spawners, vaults) placed between two hoppers, idle yields do NOT
-// rebuild `place_snapshot` or `HopperWorld` on every yield. Reverting either fix fails this test.
+// Verifies that when permanent cats and minecarts exist alongside hoppers and 20 yielding block
+// entities (10 mob spawners + 10 vaults, plus 10 idle trial spawners) placed between two hoppers,
+// idle yields (~20 yields/tick) do NOT rebuild `place_snapshot` or `HopperWorld` on every yield.
+// Reverting either fix fails this test.
 fn test_idle_yields_skip_rebuilds(v: Vanilla, rsa: RsaKey) {
     let (made, c) = one_player(v, rsa, String("cal1846-idle"), String("Tester"))
     var rig = made
@@ -31,14 +45,14 @@ fn test_idle_yields_skip_rebuilds(v: Vanilla, rsa: RsaKey) {
 
     // First hopper before yielding block entities.
     rig.console(String("setblock 0 -60 0 minecraft:hopper"))
-    // 30 yielding block entities (10 mob spawners, 10 trial spawners, 10 vaults).
+    // 10 mob spawners + 10 vaults (~20 yields/tick) alongside 10 idle trial spawners.
     for i in 0..10 {
         rig.console("setblock {i} -60 2 minecraft:spawner\{Delay:400s,SpawnData:\{entity:\{id:\"minecraft:pig\"\}\}\}")
         rig.console("setblock {i} -60 4 minecraft:trial_spawner")
         rig.console("setblock {i} -60 6 minecraft:vault")
     }
-    // Second hopper AFTER all 30 yielding block entities so `has_remaining_hoppers()` stays true
-    // across all 30 yields.
+    // Second hopper AFTER all yielding block entities so `has_remaining_hoppers()` stays true
+    // across all ~20 yields per tick.
     rig.console(String("setblock 12 -60 0 minecraft:hopper"))
     // Permanent place-snapshot entities so `has_place_entities()` is permanently true.
     rig.console(String("summon minecraft:cat 2.5 -60 8.5 \{Sitting:1b,NoAI:1b\}"))
@@ -53,16 +67,15 @@ fn test_idle_yields_skip_rebuilds(v: Vanilla, rsa: RsaKey) {
     let (p1, h1) = rig.server.block_entity_rebuild_counts(0)
     let place_delta = p1 - p0
     let hopper_delta = h1 - h0
-    // Without CAL-1846, 30+ yields x 5 ticks = 155+ rebuilds each.
+    // Without CAL-1846, ~20 yields x 5 ticks = 100+ rebuilds each.
     // With CAL-1846, at most 1 per tick (5 total; 1 per tick for initial hopper_world lend).
-    assert(place_delta <= 10, "expected <= 10 place_refreshes over 5 idle ticks with 30 yields/tick, got {place_delta}")
-    assert(hopper_delta <= 10, "expected <= 10 hopper_world_rebuilds over 5 idle ticks with 30 yields/tick, got {hopper_delta}")
+    assert(place_delta <= 10, "expected <= 10 place_refreshes over 5 idle ticks with ~20 yields/tick, got {place_delta}")
+    assert(hopper_delta <= 10, "expected <= 10 hopper_world_rebuilds over 5 idle ticks with ~20 yields/tick, got {hopper_delta}")
     stopped(mut rig)
 }
 
-// Verifies that spawner-spawned minecarts and sitting-cat removal invalidate `place_dirty` live
-// across `resume_block_entities` yields so detector rails, comparators, and chest blocking match
-// vanilla on the exact tick.
+// Verifies that spawner-spawned minecarts and mid-tick sitting-cat stand/sit/death transitions
+// invalidate `place_dirty` live (without relying on a full tick's `tick_place`).
 fn test_spawner_and_cat_place_parity(v: Vanilla, rsa: RsaKey) {
     let (made, c) = one_player(v, rsa, String("cal1846-spawner-cat"), String("Tester"))
     var rig = made
@@ -90,21 +103,30 @@ fn test_spawner_and_cat_place_parity(v: Vanilla, rsa: RsaKey) {
     }
     assert(cart_powered, "expected spawner-spawned chest_minecart to power comparator via place_dirty")
 
-    // 2. Sitting cat on a chest updates `sitting_cats` live on summon, `/data merge` stand/sit,
-    //    and removal after death animation.
+    // 2. Mid-tick sitting cat transitions update `place.sitting_cats` via `refresh_entity_place`
+    //    alone (no `rig.tick()` / `tick_place` between command and refresh).
     rig.console(String("setblock 8 -60 0 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:gold_ingot\",count:1\}]\}"))
     rig.console(String("summon minecraft:cat 8.5 -59 0.5 \{Sitting:1b,NoAI:1b\}"))
-    rig.tick_n(2)
-    assert(rig.server.sitting_cats_count(0) == 1, "expected 1 sitting cat in place snapshot after summon, got {rig.server.sitting_cats_count(0)}")
+    rig.server.refresh_place_only(0)
+    assert(rig.server.sitting_cats_count(0) == 1, "expected mid-tick summon to yield 1 sitting cat without tick_place, got {rig.server.sitting_cats_count(0)}")
     rig.console(String("data merge entity @e[type=minecraft:cat,limit=1] \{Sitting:0b\}"))
-    rig.tick()
-    assert(rig.server.sitting_cats_count(0) == 0, "expected 0 sitting cats after Sitting:0b, got {rig.server.sitting_cats_count(0)}")
+    rig.server.refresh_place_only(0)
+    assert(rig.server.sitting_cats_count(0) == 0, "expected mid-tick Sitting:0b to yield 0 sitting cats without tick_place, got {rig.server.sitting_cats_count(0)}")
     rig.console(String("data merge entity @e[type=minecraft:cat,limit=1] \{Sitting:1b\}"))
-    rig.tick()
-    assert(rig.server.sitting_cats_count(0) == 1, "expected 1 sitting cat after Sitting:1b, got {rig.server.sitting_cats_count(0)}")
+    rig.server.refresh_place_only(0)
+    assert(rig.server.sitting_cats_count(0) == 1, "expected mid-tick Sitting:1b to yield 1 sitting cat without tick_place, got {rig.server.sitting_cats_count(0)}")
     rig.console(String("kill @e[type=minecraft:cat]"))
-    rig.tick_n(22)
-    assert(rig.server.sitting_cats_count(0) == 0, "expected 0 sitting cats in place snapshot after kill + death animation, got {rig.server.sitting_cats_count(0)}")
+    // On tick 19 of the death animation the cat is still present (`sitting_cats_count == 1`).
+    // On tick 20, `tick_place` still sees 1 sitting cat, then `tick_entities` removes the cat and
+    // sets `place_dirty = true`, so mid-tick `refresh_entity_place` (BEFORE tick 21's `tick_place`)
+    // clears `sitting_cats` to 0 and increments `place_refreshes`.
+    rig.tick_n(19)
+    assert(rig.server.sitting_cats_count(0) == 1, "expected 1 sitting cat on death tick 19, got {rig.server.sitting_cats_count(0)}")
+    let (pr0, _) = rig.server.block_entity_rebuild_counts(0)
+    rig.tick()
+    let (pr1, _) = rig.server.block_entity_rebuild_counts(0)
+    assert(rig.server.sitting_cats_count(0) == 0, "expected mid-tick death removal on tick 20 to clear sitting_cats without tick 21's tick_place, got {rig.server.sitting_cats_count(0)}")
+    assert(pr1 > pr0, "expected mid-tick refresh_entity_place to run on cat death tick 20 ({pr0} -> {pr1})")
     stopped(mut rig)
 }
 
@@ -235,5 +257,187 @@ fn test_beehive_release_with_hoppers_and_carts(v: Vanilla, rsa: RsaKey) {
     assert(released, "expected beehive to release bee alongside hoppers, spawners, and vaults")
     assert(p1 - p0 <= 30, "expected bounded place_refreshes during beehive release, got {p1 - p0}")
     assert(h1 - h0 <= 30, "expected bounded hopper_world_rebuilds during beehive release, got {h1 - h0}")
+    stopped(mut rig)
+}
+
+// B1 regression: simultaneous container-minecart transfer and consumed-item passenger dismount in
+// the same `hopper_world_back` call must NOT clear `place_dirty` raised by `gone_now`.
+fn test_b1_hopper_back_preserves_dismount_place_dirty(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1846-b1"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Tester"))
+    rig.console(String("forceload add 0 0"))
+    rig.console(String("tp Tester 80.5 -58 80.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // One hopper at (0, -59, 0) facing down into a chest_minecart on a rail at (0, -60, 0), paused
+    // for 1 setup tick (`TransferCooldown:2` ticks to 1 on setup tick, then fires on the test tick)
+    // so eject (into cart -> non-empty `dirty_carts`) and suck (of item above -> non-empty `gone`)
+    // execute together in one `hopper_world_back` call.
+    rig.console(String("setblock 0 -60 0 minecraft:rail"))
+    rig.console(String("summon minecraft:chest_minecart 0.5 -60 0.5 \{Tags:[\"b1_cart\"]\}"))
+    rig.console(String("setblock 0 -59 0 minecraft:hopper[facing=down]\{TransferCooldown:2,Items:[\{Slot:0b,id:\"minecraft:stone\",count:16\}]\}"))
+    // Yielding vault AFTER the hopper so `hopper_world_back` runs at the yield.
+    rig.console(String("setblock 4 -60 0 minecraft:vault"))
+    // Summon the item on top of the hopper (`y=-58.0`, sucked by `HopperBlockEntity.suckInItems`
+    // in `hopper_world`, not by `entityInside`), carrying a NoGravity armor_stand carrying a
+    // NoGravity loot-bearing chest_minecart (above the hopper's container search box). When the
+    // hopper ejects stone into `b1_cart` AND consumes this item on the same tick, `gone_now`
+    // dismounts the armor_stand and changes the loot cart's `passenger_depth` from 4 to 2.
+    rig.console(String("summon minecraft:item 0.5 -58.0 0.5 \{NoGravity:1b,Item:\{id:\"minecraft:dirt\",count:1\},Passengers:[\{id:\"minecraft:armor_stand\",NoGravity:1b,Passengers:[\{id:\"minecraft:chest_minecart\",NoGravity:1b,LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:42L\}]\}]\}"))
+    // Setup tick: TransferCooldown ticks 2 -> 1 (hopper idle) and entity trackers settle.
+    rig.tick()
+
+    // Confirm the loot-bearing cart starts with `passenger_depth == 4` in `place.cart_outputs`.
+    let before_depths = rig.server.cart_loot_passenger_depths(0)
+    assert(before_depths.len() == 1 and before_depths[0] == 4, "B1 setup: expected loot cart passenger_depth 4 before dismount, got len={before_depths.len()} depth={if before_depths.is_empty() { -1 } else { before_depths[0] }}")
+
+    // The hopper is now at TransferCooldown=0: eject + suck run together in one `hopper_world_back`
+    // at the vault yield. Because `gone_now` dismounted the armor_stand, `hopper_world_back` must
+    // preserve `place_dirty = true` so the post-yield `refresh_entity_place` inside
+    // `resume_block_entities` rebuilds `place` before any subsequent block entity runs.
+    let ypr0 = rig.server.yield_place_refreshes(0)
+    rig.tick()
+    let ypr1 = rig.server.yield_place_refreshes(0)
+    assert(ypr1 > ypr0, "B1 regression: expected post-yield refresh_entity_place to run after simultaneous cart transfer + item dismount ({ypr0} -> {ypr1})")
+
+    // Immediately after that single tick (no second `tick_place`), `place.cart_outputs` must
+    // reflect `passenger_depth == 2`.
+    let after_depths = rig.server.cart_loot_passenger_depths(0)
+    assert(after_depths.len() == 1 and after_depths[0] == 2, "B1 regression: expected dismounted loot cart passenger_depth 2 immediately after same-tick hopper_world_back, got {after_depths[0]}")
+
+    let cart_items = answer(mut rig, String("data get entity @e[tag=b1_cart,limit=1] Items"))
+    assert(cart_items.contains("minecraft:stone"), "B1 setup: expected hopper to push stone into cart: {cart_items}")
+    let hopper_items = answer(mut rig, String("data get block 0 -59 0 Items"))
+    assert(hopper_items.contains("minecraft:dirt"), "B1 setup: expected hopper to consume item: {hopper_items}")
+    stopped(mut rig)
+}
+
+// B2 regression: nested `maps_release` inside `vault_cycle_display` must flush `structure_reads`
+// immediately (before the next block entity in `resume_block_entities` runs), even while the outer
+// block-entity `maps_to` loan remains held.
+fn test_b2_vault_nested_map_release_flushes_structure_reads(v: Vanilla, rsa: RsaKey) {
+    // Build a flat-world `Vanilla` with `generate_structures = true` (villages enabled) and a
+    // custom vault loot table rolling a village `exploration_map` so `Level.explore` records real
+    // `structure_reads`.
+    var regs = v.registries.value.copy()
+    let lt_reg = regs.find_reloadable(String("loot_table")) ?? panic("no loot_table registry")
+    let map_snbt = "\{pools:[\{rolls:1,entries:[\{type:\"minecraft:item\",name:\"minecraft:filled_map\",modifier:\{type:\"minecraft:exploration_map\",destination:\"minecraft:village_plains\",decoration:\"minecraft:village_plains\",zoom:2,search_radius:50,skip_existing_chunks:1b\}\}]\}]\}"
+    let map_tag = parse(String(map_snbt))!
+    var map_bytes = List<u8>()
+    map_tag.write_any(mut map_bytes)!
+    regs.reloadable[lt_reg].add(Identifier { namespace: "test", path: String("vault_village_map") }, none)
+    regs.reloadable[lt_reg].contents.push(map_bytes)
+
+    let v_reg = with_registries(v, regs)
+    let zip = vanilla_jar(String("oracle/jars/server-26.4.jar"))!
+    let data = Shared(Data.of_zip(zip))
+    var props = ServerProperties.defaults()
+    props.level_type = String("minecraft:flat")
+    props.spawn_protection = 0
+    props.view_distance = 2
+    props.simulation_distance = 2
+    let seed = 20261207i64
+    let gen = WorldGenSettings.new_world(seed, true, String("minecraft:flat"))
+    var world = World.load(props, seed, v_reg.registries.copy(), v_reg.chat_types.copy(), gen.dimensions, some(data.copy()), v_reg.lang.copy())!
+    world.set_data(data)
+    world.generate_flat(true)
+    world.advancements = some(v_reg.advancements.copy())
+    world.recipes = some(v_reg.recipes.copy())
+    let v_struct = Vanilla {
+        registries: v_reg.registries.copy(),
+        lang: v_reg.lang.copy(),
+        resources: v_reg.resources.copy(),
+        chat_types: v_reg.chat_types.copy(),
+        advancements: v_reg.advancements.copy(),
+        recipes: v_reg.recipes.copy(),
+        configuration: v_reg.configuration.copy(),
+        world: world,
+    }
+
+    let (made, c) = one_player(v_struct, rsa, String("cal1846-b2"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode survival Tester"))
+    rig.console(String("tp Tester 2.5 -60 1.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // Vault rolling an exploration map followed by a spawner in the same `resume_block_entities`
+    // pass (no hoppers unpacking exploration maps).
+    rig.console(String("setblock 2 -60 2 minecraft:vault[vault_state=active]\{config:\{key_item:\{id:\"minecraft:trial_key\",count:1\},loot_table:\"test:vault_village_map\"\}\}"))
+    rig.console(String("setblock 4 -60 2 minecraft:spawner\{Delay:400s,SpawnData:\{entity:\{id:\"minecraft:pig\"\}\}\}"))
+
+    let (n0, y0) = rig.server.structure_read_flush_counts(0)
+    rig.tick_n(25)
+    let (n1, y1) = rig.server.structure_read_flush_counts(0)
+    let nested_flushes = n1 - n0
+    let yield_flushes = y1 - y0
+    let vault_data = answer(mut rig, String("data get block 2 -60 2"))
+    assert(nested_flushes > 0, "B2 regression: expected vault_cycle_display nested maps_release to flush structure_reads immediately, got nested={nested_flushes} yield={yield_flushes} data={vault_data}")
+    assert(yield_flushes == 0, "B2 regression: structure_reads leaked from vault_cycle_display into the next block-entity yield (yield_flushes={yield_flushes})")
+    stopped(mut rig)
+}
+
+// B3 regression: the initial `set_accessible(k, false)` transition from `accessible == none`
+// (all chunks open) to `some(empty)` must bump `hopper_gen`.
+fn test_b3_initial_set_accessible_false_bumps_hopper_gen() {
+    var es = Entities.new()
+    let k = ChunkPos { x: 0, z: 0 }.pack()
+    assert(es.chunk_accessible(k), "B3 setup: Entities with accessible == none starts all-open")
+    let g0 = es.hopper_gen
+    es.set_accessible(k, false)
+    assert(not es.chunk_accessible(k), "B3: chunk k must be inaccessible after set_accessible(k, false)")
+    assert(es.hopper_gen == g0 + 1, "B3 regression: initial set_accessible(k, false) from none must bump hopper_gen (was {g0}, now {es.hopper_gen})")
+    // Subsequent redundant close is a no-op; re-opening bumps `hopper_gen`.
+    let g1 = es.hopper_gen
+    es.set_accessible(k, false)
+    assert(es.hopper_gen == g1, "B3: redundant set_accessible(k, false) must not bump hopper_gen")
+    es.set_accessible(k, true)
+    assert(es.hopper_gen == g1 + 1, "B3: set_accessible(k, true) must bump hopper_gen")
+}
+
+// Verifies `relend_world()` refreshes `loot_loan.world` on scoreboard and command-storage mutations
+// and refreshes `loot_loan.environment` on world-clock tick, pause, and rate mutations.
+fn test_relend_world_invalidates_scoreboard_storage_and_clocks(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("cal1846-relend"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule advance_time false"))
+    rig.console(String("tp Tester 4.5 -58 4.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(2)
+
+    let (sc0, st0, t0, p0, r0) = rig.server.loot_loan_snapshot(0) ?? panic("expected loot_loan after tick")
+    assert(not p0 and r0 == 1.0f32, "expected initial unpaused clock at rate 1.0")
+
+    // 1. Scoreboard mutation updates `loot_loan.world.scores_at` via `relend_world()`.
+    rig.console(String("scoreboard objectives add pts dummy"))
+    rig.console(String("scoreboard players set Tester pts 7"))
+    let (sc1, st1, _, _, _) = rig.server.loot_loan_snapshot(0) ?? panic("expected loot_loan after scoreboard")
+    assert(sc1 > sc0, "expected relend_world() to refresh loot_loan on scoreboard change ({sc0} -> {sc1})")
+    assert(st1 == st0, "expected storage stamp unchanged on scoreboard-only edit")
+
+    // 2. Command-storage mutation updates `loot_loan.world.storage_at` via `relend_world()`.
+    rig.console(String("data modify storage cal1846:box v set value 42"))
+    let (sc2, st2, _, _, _) = rig.server.loot_loan_snapshot(0) ?? panic("expected loot_loan after storage")
+    assert(st2 > st1, "expected relend_world() to refresh loot_loan on storage change ({st1} -> {st2})")
+    assert(sc2 == sc1, "expected scoreboard stamp unchanged on storage-only edit")
+
+    // 3. World clock tick, pause, and rate changes update `loot_loan.environment.clocks`.
+    rig.console(String("time set 5000"))
+    let (_, _, t1, p1, r1) = rig.server.loot_loan_snapshot(0) ?? panic("expected loot_loan after time set")
+    assert(t1 == 5000 and t1 != t0, "expected relend_world() to refresh loot_loan on time set (got {t1})")
+    assert(not p1 and r1 == 1.0f32, "expected clock unpaused at rate 1.0 after time set")
+
+    rig.console(String("time pause"))
+    let (_, _, _, p2, _) = rig.server.loot_loan_snapshot(0) ?? panic("expected loot_loan after time pause")
+    assert(p2, "expected relend_world() to refresh loot_loan on time pause")
+
+    rig.console(String("time rate 2"))
+    let (_, _, _, _, r3) = rig.server.loot_loan_snapshot(0) ?? panic("expected loot_loan after time rate")
+    assert(r3 == 2.0f32, "expected relend_world() to refresh loot_loan on time rate (got {r3})")
     stopped(mut rig)
 }
