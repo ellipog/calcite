@@ -33,6 +33,7 @@ import world.collision.{Aabb, CollisionBlocks}
 import world.entity_facts.{PATH_DAMAGING_IN_NEIGHBOR, PATH_FIRE_IN_NEIGHBOR, PATH_WALKABLE, PATH_WALKABLE_DOOR, PATH_WATER, PATH_WATER_BORDER}
 import world.living.{Living, LivingFacts}
 import world.movement.{MovementStates, Mover}
+import world.path_ahead.{PathAhead, PathAsk, take_ahead}
 import world.path_finder.{Node, Path, Seeker, default_maluses, find_path, floor_at, target_order}
 import world.paths.{PathTypeCache, state_at}
 import worldgen.facts.{Facts}
@@ -296,6 +297,10 @@ pub struct Navigation {
     // numbers, with their last nodes passed and next as they were then (CAL-160).
     made: i64 = 0
     old: List<(i64, ((i32, i32, i32), (i32, i32, i32))?)> = List<(i64, ((i32, i32, i32), (i32, i32, i32))?)>()
+    // The searches found ahead of its turn this tick, which a search it asks for takes where it's
+    // the same (CAL-2038), and how many it's taken so.
+    ahead: List<PathAhead> = List<PathAhead>()
+    took_ahead: u64 = 0
 }
 
 // `getPreviousNode` and `getNextNode` of `p` with `next` its next node's index, where it's
@@ -637,6 +642,39 @@ impl Navigation {
                 }
             }
         }
+        let ask = self.ask_of(nf, w, targets, reach, length)
+        // `createPath`'s `PathNavigationRegion`, `maxPathLength + radiusOffset` around the mob's
+        // block, the offset `createPath(pos, reach)`'s 8 (CAL-525).
+        let radius = i32.saturate(length + 8.0f32)
+        let (bx, bz) = (i32.saturate(w.x.floor()), i32.saturate(w.z.floor()))
+        blocks.open_region(bx - radius, bz - radius, bx + radius, bz + radius)
+        // The search found ahead of its turn where it's this one, reading the same (CAL-2038).
+        var found: Path? = none
+        if let taken = take_ahead(lf.paths, m, f, mut self.ahead, blocks, mut cache, ask) {
+            self.took_ahead += 1
+            found = taken.found
+        } else {
+            found = find_path(lf.paths, m, f, blocks, mut cache, mut random, ask.seeker, nf.min_y, ask.targets, length, reach, self.max_visited, self.multiplier)
+        }
+        blocks.close_region()
+        if self.amphibious {
+            // `AmphibiousNodeEvaluator.prepare` makes water no cost to the mob for the search,
+            // and `done` puts back the rest but not that, so after its first search water costs
+            // a frog nothing in anything that reads its maluses, as `hasMalus` (CAL-422).
+            self.maluses[usize(PATH_WATER)] = 0.0f32
+        }
+        let p = found else return none
+        var q = p
+        self.made += 1
+        q.id = self.made
+        self.target = some(q.target)
+        self.reach = reach
+        self.reset_stuck_timeout()
+        return some(q)
+    }
+
+    // The search `create_paths` asks for toward `targets`, the mob as `w` has it.
+    fn ask_of(self, nf: NavFacts, w: Walker, targets: List<(i32, i32, i32)>, reach: i32, length: f32) -> PathAsk {
         var maluses = self.maluses.copy()
         if w.free_water {
             maluses[usize(PATH_WATER)] = 0.0f32
@@ -672,27 +710,45 @@ impl Navigation {
             capture: nf.capture,
             border: nf.border,
         }
-        // `createPath`'s `PathNavigationRegion`, `maxPathLength + radiusOffset` around the mob's
-        // block, the offset `createPath(pos, reach)`'s 8 (CAL-525).
-        let radius = i32.saturate(length + 8.0f32)
-        let (bx, bz) = (i32.saturate(w.x.floor()), i32.saturate(w.z.floor()))
-        blocks.open_region(bx - radius, bz - radius, bx + radius, bz + radius)
-        let found = find_path(lf.paths, m, f, blocks, mut cache, mut random, seeker, nf.min_y, targets, length, reach, self.max_visited, self.multiplier)
-        blocks.close_region()
-        if self.amphibious {
-            // `AmphibiousNodeEvaluator.prepare` makes water no cost to the mob for the search,
-            // and `done` puts back the rest but not that, so after its first search water costs
-            // a frog nothing in anything that reads its maluses, as `hasMalus` (CAL-422).
-            self.maluses[usize(PATH_WATER)] = 0.0f32
+        return PathAsk { seeker: seeker, min_y: nf.min_y, targets: targets.copy(), max_length: length, reach: reach, max_visited: self.max_visited, multiplier: self.multiplier }
+    }
+
+    /// The search `create_path` would ask for toward x, y, z within `reach`, the mob as `w` has
+    /// it, to find ahead of its turn (CAL-2038); none where it would ask for none. The level's
+    /// read as its chunk cache set aside has it, so nothing's changed.
+    pub fn ask_for<B: CollisionBlocks>(self, f: Facts, nf: NavFacts, blocks: B, w: Walker, x: i32, y: i32, z: i32, reach: i32) -> PathAsk? {
+        var ty = y
+        if not (self.amphibious or self.flying or self.swimming) {
+            if not blocks.now_at(x, nf.min_y, z) {
+                return none
+            }
+            if not self.below_surface {
+                ty = surface_of(f, nf, blocks, x, y, z)
+            }
         }
-        let p = found else return none
-        var q = p
-        self.made += 1
-        q.id = self.made
-        self.target = some(q.target)
-        self.reach = reach
-        self.reset_stuck_timeout()
-        return some(q)
+        if w.y < f64(nf.min_y) or not self.can_update(w) {
+            return none
+        }
+        if not self.is_done() and self.target == some((x, ty, z)) {
+            return none
+        }
+        return some(self.ask_of(nf, w, [(x, ty, z)], reach, self.max_length(w)))
+    }
+
+    /// Gives it the searches found ahead of its turn this tick, `ask_for`'s, in place of any it
+    /// had (CAL-2038).
+    pub fn give_ahead(mut self, aheads: own List<PathAhead>) {
+        self.ahead = aheads
+    }
+
+    /// Lets go of the searches found ahead of its turn it hasn't taken (CAL-2038).
+    pub fn clear_ahead(mut self) {
+        self.ahead.clear()
+    }
+
+    /// How many searches it's taken as found ahead of its turn (CAL-2038).
+    pub fn taken_ahead(self) -> u64 {
+        return self.took_ahead
     }
 
     /// `tick`: its path found again where that waited, then followed where it may update it, or
