@@ -9,6 +9,8 @@
 /// - **Budgets.** A tick's calls share the plugin's tick budget, 10 ms by default, which
 ///   `new_tick` starts again; a worldgen chunk stage's call gets the worldgen budget, 500 ms by
 ///   default; a load or unload gets `LOAD_BUDGET_MS`. Milliseconds become fuel at `FUEL_PER_MS`.
+///   Calls for what a client sent run on `Budget.Client` (CAL-2019), so a client sending as fast
+///   as it can never faults a plugin whose handlers are each quick.
 /// - **Faults.** A panic, running out of fuel, going over the clock, or an `on_call` that returns
 ///   a negative status (D25) is a fault. Each of the first three writes
 ///   `crash-reports/plugin-<time>-<id>.txt` in vanilla's crash report's layout.
@@ -41,6 +43,9 @@ pub const LOAD_BUDGET_MS: i32 = 5000
 pub const DEFAULT_FAULT_LIMIT: i32 = 5
 /// `plugin-fault-window-seconds`'s default.
 pub const DEFAULT_FAULT_WINDOW_SECONDS: i32 = 60
+/// The parts a plugin's budget for clients splits into in a tick: one client's calls get one
+/// part, a quarter, at most.
+pub const CLIENT_SHARES: u64 = 4
 /// Reports retained per settlement, preferring faults over log-only calls.
 pub const MAX_STAGE_REPORTS: usize = 32
 /// Where fault reports go.
@@ -57,6 +62,13 @@ pub enum Budget {
     /// Another plugin's call of one of its services: the tick budget, for each call, apart from
     /// the plugin's own calls in the tick.
     Service
+    /// A handler run for what the client `Guard.client` sent, which it can send as often as it
+    /// likes (CAL-2019): the tick budget for each call, which faults only if it alone runs past
+    /// that. Apart from the plugin's own calls, its calls for clients share one tick budget in a
+    /// tick, and one client's calls get `CLIENT_SHARES`'s part of that, less what they ran past it
+    /// in the ticks before. A call that would start past either is skipped, with no fault, but for
+    /// a client's first in a tick where it owes nothing: however many others flood, that starts.
+    Client
 }
 
 /// What went wrong in a call.
@@ -398,6 +410,14 @@ pub struct Guard {
     // Only providers sharing the input log's tick clock use this, for all of their callbacks.
     input_ns: u64? = none
     tick_spent_ns: u64 = 0
+    /// The client the next call on `Budget.Client` is for: a player's handle, or an address's
+    /// key, as the network gives it.
+    pub client: u64 = 0
+    // The time its calls for clients took in this tick, and each client's: in this tick, and
+    // what it ran past its part in the ticks before, which `owed` carries over.
+    client_spent_ns: u64 = 0
+    clients: Map<u64, u64> = Map<u64, u64>()
+    owed: List<(u64, u64)> = List<(u64, u64)>()
     epoch: Instant
     // What the clock decided of the next call, as a recording had it, which a replay forces
     // in place of its own clock's verdict, and what it decided of the last call (CAL-1568).
@@ -669,9 +689,24 @@ impl Guard {
         })
     }
 
-    /// Starts a new tick, which gives the plugin its whole tick budget again.
+    /// Starts a new tick, which gives the plugin its whole tick budget again, and its budget for
+    /// clients, of which a client that ran past its part owes what it ran past.
     pub fn new_tick(mut self) {
         self.tick_spent_ns = 0
+        self.client_spent_ns = 0
+        if self.clients.is_empty() { return }
+        let part = self.client_part_ns()
+        self.owed.clear()
+        for (client, ns) in self.clients {
+            if ns > part { self.owed.push((client, ns - part)) }
+        }
+        self.clients.clear()
+        for (client, ns) in self.owed { self.clients.insert(client, ns) }
+    }
+
+    // One client's part of the budget for clients in a tick, in nanoseconds.
+    fn client_part_ns(self) -> u64 {
+        return u64.wrap(self.budgets.tick_ms) * 1000000 / CLIENT_SHARES
     }
 
     pub fn tick_below_percent(self, percent: u64) -> bool {
@@ -688,6 +723,12 @@ impl Guard {
             Budget.Worldgen => i64(self.budgets.worldgen_ms),
             Budget.Load => i64(LOAD_BUDGET_MS),
             Budget.Service => i64(self.budgets.tick_ms),
+            Budget.Client => {
+                let all = u64.wrap(self.budgets.tick_ms) * 1000000
+                let theirs = self.clients.get(self.client) ?? 0
+                let first = theirs == 0
+                if theirs >= self.client_part_ns() or (self.client_spent_ns >= all and not first) { 0 } else { i64(self.budgets.tick_ms) }
+            },
         }
     }
 
@@ -870,8 +911,14 @@ impl Guard {
         self.busy_micros += micros
         if budget == Budget.Tick {
             self.tick_spent_ns += ns
+        } else if budget == Budget.Client {
+            self.client_spent_ns += ns
+            // At least a nanosecond, so the client's next call isn't its first.
+            let theirs = self.clients.get(self.client) ?? 0
+            self.clients.insert(self.client, theirs + (if ns == 0 { 1u64 } else { ns }))
         }
-        // Fuel is rounded up to milliseconds. The clock still enforces the exact tick total.
+        // Fuel is rounded up to milliseconds. The clock still enforces the exact tick total. A
+        // call on any other budget, `Budget.Client`'s too, is held to its own time alone.
         let spent = if budget == Budget.Tick { self.tick_spent_ns } else { ns }
         let limit = if budget == Budget.Tick { i64(self.budgets.tick_ms) } else { ms }
         let over = spent > u64.wrap(limit) * 1000000

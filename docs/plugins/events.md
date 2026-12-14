@@ -74,6 +74,17 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 
 Cancelling `"player_move"` or `"player_move_block"` rejects the move the way the server rejects one itself: the player is put back where they were and their velocity is zeroed. A cancelled `"player_move"` also turns them back the way they faced. What the move caused before that, such as step sounds or a fall reset, stays.
 
+## Floods
+
+A client can fire some events as often as it likes: `"status_ping"`, `"pre_auth"`, `"player_login"` and `"configuration_start"` by connecting, and `"player_move"`, `"player_move_block"`, `"tab_complete"` and `"block_break"` in play. Their handlers, and a player's plugin commands and their suggestions, run on the plugin's budget for clients, apart from its tick budget, so a client that sends as fast as it can never disables a plugin whose handlers are quick.
+
+- Each call gets the whole tick budget for itself, and is a fault only if it alone runs past that. A handler slow on every call is still disabled after `plugin-fault-limit` faults.
+- In a tick, these calls share one more tick budget, and one client's take at most a quarter of it. A client is a player in play, and before that the address its connections come from, as for logins that wait.
+- A call that would start past its client's quarter, or past the shared budget, doesn't run and isn't a fault. The event goes on as if the plugin had no handler for it: a ping gets the server's own status, a login waits for a later tick, a move or a break goes on, and suggestions stay as they were.
+- A client's first call in a tick runs even when the shared budget is spent, so others' floods can't keep a player's events from being heard. What a client's calls run past its quarter comes off its quarters in the ticks after, so a client whose one call takes most of the budget waits several ticks before its next.
+
+A handler that must see every event of a client, such as an anti-cheat's move check, has to take well under a quarter of the tick budget for all of that client's events in a tick. A client can ask for suggestions once a tick, as in vanilla.
+
 ## Calls
 
 The attributes make these calls; a plugin without the SDK makes them itself.
@@ -108,7 +119,7 @@ These run in the net scope, with a `NetCtx`.
 
 A tick fires at most 16 `"player_login"` events, and a login past that, or one whose handler didn't run, waits for a later tick as at `"pre_auth"` below, one login from an address at a time.
 
-A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer that opens connection after connection can't have the handlers called for each. Ticks the server runs early, as when it catches up, start a new count only half a tick's time or more after the last one did, so a tick's time fires at most twice as many. A ping past that gets the server's own status, as with no plugin. A login past that waits for a later tick, in the order the connections came, and is asked then. A login whose handler didn't run, its plugin's tick budget spent, waits too, and every handler is asked again, so a `"pre_auth"` handler can see one login more than once. One login from an address waits at a time: an IPv4 address, or an IPv6 address's first 48 bits, and behind Velocity the address the proxy forwards. Another login from that address while one waits is refused as a try too soon, without asking the handlers. A peer with many addresses can still delay logins this way: each waits a tick for every 16 ahead of it, and a login times out after 30 seconds. No login goes on before every enabled plugin's handler has run. A disabled plugin's handler no longer runs, so once faults disable a plugin, for example a slow `"status_ping"` handler going over its budget, its `"pre_auth"` handler no longer checks logins.
+A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer that opens connection after connection can't have the handlers called for each. Ticks the server runs early, as when it catches up, start a new count only half a tick's time or more after the last one did, so a tick's time fires at most twice as many. A ping past that gets the server's own status, as with no plugin. A login past that waits for a later tick, in the order the connections came, and is asked then. A login whose handler didn't run, as when its address's part of the plugin's budget for clients is spent, waits too, and every handler is asked again, so a `"pre_auth"` handler can see one login more than once. One login from an address waits at a time: an IPv4 address, or an IPv6 address's first 48 bits, and behind Velocity the address the proxy forwards. Another login from that address while one waits is refused as a try too soon, without asking the handlers. A peer with many addresses can still delay logins this way: each waits a tick for every 16 ahead of it, and a login times out after 30 seconds. No login goes on before every enabled plugin's handler has run. A disabled plugin's handler no longer runs, so once faults disable a plugin, for example a `"status_ping"` handler that runs past its budget on every call, its `"pre_auth"` handler no longer checks logins. Pings alone, however many, don't disable a plugin whose handler is quick: see [Floods](#floods).
 
 ### Players
 

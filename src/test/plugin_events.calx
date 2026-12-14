@@ -5,9 +5,10 @@ import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import plugin.abi_v1.{EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION}
 import plugin.bundle.{native_ext}
+import plugin.capabilities.{Budgets}
 import plugin.clocks.{ClockTape}
 import plugin.hooks.{ActiveHooks, HOOK_WORDS, HookSet}
-import plugin.isolation.{Clocked}
+import plugin.isolation.{Budget, Clocked, FaultKind, Guard, Outcome}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
@@ -15,8 +16,8 @@ import protocol.common.{ClientboundTransfer}
 import protocol.frame.{FrameReader, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
-import protocol.login.{ServerboundCustomQueryAnswer, ServerboundHello}
-import protocol.play.{ClientboundCommandSuggestions, ClientboundPlayerPosition, ServerboundAcceptTeleportation, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerRot}
+import protocol.login.{ServerboundCustomQueryAnswer, ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundPlayerPosition, ServerboundAcceptTeleportation, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction}
 import protocol.state.{State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
@@ -32,6 +33,8 @@ import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
 import test.support.hostile.{Rig, check_before, load_vanilla_data, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{case_workers, run_child, run_child_on, system_chats}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
 
 const MIXED: str = #"
 import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
@@ -422,6 +425,104 @@ pub fn completed(ctx: RegionCtx, e: Event) ! AbiError {
 }
 "#
 
+// The warden, native, with a handler for each event a client fires as often as it likes. Each
+// calls the server `ROUNDS` times, a few milliseconds natively, and logs whom it ran for; the
+// completion of `msg slow` calls it 32 times as often, slow on every call.
+const WARDEN: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx, Player, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "warden")
+pub struct Warden {
+    pinged: Pinged
+    asked: Asked
+    admitted: Admitted
+    configured: Configured
+    moved: Moved
+    walked: Walked
+    completed: Completed
+    broke: Broke
+}
+
+const ROUNDS: i32 = 100000
+
+fn waits(ctx: NetCtx, times: i32) ! AbiError {
+    for _ in 0..times * ROUNDS {
+        _ = try ctx.server_tick()
+    }
+}
+
+fn spins(ctx: RegionCtx, times: i32) ! AbiError {
+    for _ in 0..times * ROUNDS {
+        _ = try ctx.server_tick()
+    }
+}
+
+fn text(e: Event, name: str) -> String {
+    let t = e.fields.find(String(name)) else return String("-")
+    return match t {
+        Tag.String(s) => s.copy(),
+        _ => String("?"),
+    }
+}
+
+fn player_of(e: Event) -> Player {
+    let raw: u64? = e.get("player")
+    return Player { raw: raw ?? 0 }
+}
+
+@on("status_ping")
+pub fn pinged(ctx: NetCtx, _e: Event) ! AbiError {
+    try waits(ctx, 1)
+    try ctx.log(LOG_LEVEL_INFO, "ping")
+}
+
+@on("pre_auth")
+pub fn asked(ctx: NetCtx, e: Event) ! AbiError {
+    try waits(ctx, 1)
+    try ctx.log(LOG_LEVEL_INFO, "pre_auth {text(e, "name")}")
+}
+
+@on("player_login")
+pub fn admitted(ctx: NetCtx, e: Event) ! AbiError {
+    try waits(ctx, 1)
+    try ctx.log(LOG_LEVEL_INFO, "login {try ctx.player_name(player_of(e))}")
+}
+
+@on("configuration_start")
+pub fn configured(ctx: NetCtx, e: Event) ! AbiError {
+    try waits(ctx, 1)
+    try ctx.log(LOG_LEVEL_INFO, "configuration {try ctx.player_name(player_of(e))}")
+}
+
+@on("player_move")
+pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
+    try spins(ctx, 1)
+    try ctx.log(LOG_LEVEL_INFO, "move {try ctx.player_name(player_of(e))}")
+}
+
+@on("player_move_block")
+pub fn walked(ctx: RegionCtx, e: Event) ! AbiError {
+    try spins(ctx, 1)
+    try ctx.log(LOG_LEVEL_INFO, "block {try ctx.player_name(player_of(e))}")
+}
+
+@on("tab_complete")
+pub fn completed(ctx: RegionCtx, e: Event) ! AbiError {
+    let command = text(e, "command")
+    try spins(ctx, if command == "msg slow" { 32 } else { 1 })
+    try ctx.log(LOG_LEVEL_INFO, "complete {try ctx.player_name(player_of(e))} {command}")
+}
+
+@on("block_break")
+pub fn broke(ctx: RegionCtx, e: Event) ! AbiError {
+    try spins(ctx, 1)
+    try ctx.log(LOG_LEVEL_INFO, "break {try ctx.player_name(player_of(e))}")
+}
+"#
+
 fn build(dir: String, calx: String, id: str, code: str, deps: str, wasm: bool, caps: str = "\"events\"") {
     let src = join(dir.copy(), String(id))
     make_dir_all(src.copy())!
@@ -539,6 +640,70 @@ fn hook_sets() {
     }
     host.shutdown()
     remove_dir_all(dir)!
+}
+
+// A call for `client` as a plugin's guard makes one, said by the clock to take `ns`: none where
+// it wasn't run.
+fn client_call(g: mut Guard, client: u64, ns: u64) -> Outcome? {
+    g.client = client
+    let ms = g.call_ms(Budget.Client)
+    if ms <= 0 { return none }
+    return some(g.settle(String("player_move"), Budget.Client, true, ms, some(0), none, ns))
+}
+
+// How many of `calls` calls for `client`, each said to take `ns`, run in a tick, none faulting.
+fn flood_calls(g: mut Guard, client: u64, calls: usize, ns: u64) -> usize {
+    var ran = 0usize
+    for _ in 0..calls {
+        let out = client_call(mut g, client, ns) else continue
+        assert(out.fault == none, "client {client}: a call of {ns} ns faulted")
+        ran += 1
+    }
+    return ran
+}
+
+// What calls for clients spend of a plugin's budget, by the time each is said to take, with a
+// tick budget of 40 ms: one client's calls stop at its 10 ms quarter, skipped with no fault, as
+// another client's go on and the plugin's own calls keep their budget; a client that ran past
+// its quarter owes the next tick what it ran past; the budget for clients ends at 40 ms for them
+// all, but for each one's first call in a tick; and a call that alone runs past 40 ms is a fault,
+// so a handler slow on every call is still disabled (CAL-2019).
+fn client_budget() {
+    let reports = temp_dir()!
+    let ms = 1000000u64
+    var g = Guard.new(String("flooded"), Budgets { tick_ms: 40 }, 5, 60, false)!
+    g.reports = reports.copy()
+    g.new_tick()
+    // Four of a flood's 3 ms calls start before 10 ms: 12 ms.
+    assert(flood_calls(mut g, 1, 100, 3 * ms) == 4, "a flood's calls past its quarter")
+    assert(g.faults == 0 and not g.disabled and g.budget_ms(Budget.Tick) == 40, "a flood faulted {g.faults}, or spent the plugin's own budget: {g.budget_ms(Budget.Tick)} ms left")
+    assert(flood_calls(mut g, 2, 1, 3 * ms) == 1, "another client's call after a flood")
+    // 15 ms spent; 12 more each for the next two, then 3 more of the fifth's calls start before 40.
+    assert(flood_calls(mut g, 3, 100, 3 * ms) == 4 and flood_calls(mut g, 4, 100, 3 * ms) == 4, "two more floods")
+    assert(flood_calls(mut g, 5, 100, 1 * ms) == 1, "the call that ends the budget for clients")
+    // Past it, a client's first call in the tick still starts, and only that.
+    assert(flood_calls(mut g, 6, 100, ms) == 1, "a client's calls past the budget for clients")
+    assert(g.faults == 0 and g.budget_ms(Budget.Tick) == 40, "floods faulted {g.faults}, or spent the plugin's own budget")
+    // The first client owes 2 ms, so three calls start before its quarter; the second owes nothing.
+    g.new_tick()
+    assert(flood_calls(mut g, 1, 100, 3 * ms) == 3, "a client that owed")
+    assert(flood_calls(mut g, 2, 100, 3 * ms) == 4, "a client that owed nothing")
+    // A call of 41 ms is a fault, and its client owes 31 ms the next tick: none of its calls start
+    // for three ticks, while another's do. Five such calls disable the plugin.
+    for n in 1..=5 {
+        g.new_tick()
+        let slow = client_call(mut g, 7, 41 * ms) else panic("slow call {n} didn't run")
+        let f = slow.fault else panic("slow call {n} ran past 40 ms with no fault")
+        assert(f.kind == FaultKind.OverBudget and f.disabled == (n == 5), "slow call {n}: {f.kind.name()}, disabled {f.disabled}")
+        if n == 5 { break }
+        assert(flood_calls(mut g, 7, 1, ms) == 0, "slow call {n}'s client, in its tick")
+        for _ in 0..3 {
+            g.new_tick()
+            assert(flood_calls(mut g, 7, 1, ms) == 0 and flood_calls(mut g, 8, 1, ms) == 1, "slow call {n}'s client, owing past its quarter, and another")
+        }
+    }
+    assert(g.disabled and g.faults == 5, "five slow calls: {g.faults} faults, disabled {g.disabled}")
+    remove_dir_all(reports)!
 }
 
 // The addresses a waiting login counts against: an IPv4 address, the same mapped into IPv6, and
@@ -1245,6 +1410,313 @@ fn usher_behind(dir: String) {
     if let d = mut rig.server.driver { d.host.shutdown() }
 }
 
+// The warden started alone, trusted, whose faults disable it at the default five.
+fn warden_host(dir: String, replays: bool) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["warden"], replays: replays }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// What the plugins logged since it was last asked, a line each, and a line for each fault.
+fn warden_lines(rig: mut Rig) -> List<String> {
+    var lines = List<String>()
+    if let d = mut rig.server.driver {
+        for n in d.host.take_notices() {
+            if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+            if let Notice.Faulted(f) = n { lines.push("faulted {f.plugin}") }
+        }
+    }
+    return lines
+}
+
+// How many of `lines` start with `prefix`.
+fn counted(lines: List<String>, prefix: str) -> usize {
+    var n = 0usize
+    for line in lines {
+        if line.starts_with(prefix) { n += 1 }
+    }
+    return n
+}
+
+// The warden's calls so far, and the nanoseconds they took, by its guard.
+fn warden_spent(rig: Rig) -> (u64, u64) {
+    let d = rig.server.driver else panic("no plugins")
+    let i = d.host.find(String("warden"))!
+    let m = d.host.plugins[i].guard.metrics()
+    return (m.calls, m.busy_ns)
+}
+
+// Whether the warden's enabled, and its faults.
+fn warden_faults(rig: Rig) -> (bool, u64) {
+    let d = rig.server.driver else panic("no plugins")
+    let i = d.host.find(String("warden"))!
+    return (d.host.plugins[i].enabled, d.host.plugins[i].guard.faults)
+}
+
+fn warden_budget(rig: mut Rig, ms: i32) {
+    if let d = mut rig.server.driver {
+        let i = d.host.find(String("warden"))!
+        d.host.plugins[i].guard.budgets.tick_ms = ms
+    }
+}
+
+// After `what`, the warden's enabled, with no fault, and none of its own budget in the tick is
+// spent: each call it made for a client went on the budget for clients.
+fn unharmed(rig: Rig, what: str) {
+    let d = rig.server.driver else panic("no plugins")
+    let i = d.host.find(String("warden"))!
+    let whole = u64.wrap(d.host.plugins[i].guard.budgets.tick_ms) * 1000000
+    let left = d.host.plugins[i].guard.left_ns(Budget.Tick)
+    let faults = d.host.plugins[i].guard.faults
+    assert(d.host.plugins[i].enabled and faults == 0 and left == whole, "{what}: enabled {d.host.plugins[i].enabled}, {faults} faults, {left} of {whole} ns of its own budget left")
+}
+
+// The time a call of the warden's takes here, by its guard: the middle of five of the client at
+// `c`'s turns, a tick apart.
+fn call_ns(rig: mut Rig, c: usize) -> u64 {
+    var took = List<u64>()
+    for i in 0..5 {
+        let (calls, busy) = warden_spent(rig)
+        turn(mut rig, c, if i % 2 == 0 { 10.0 } else { 20.0 }, 0.0)
+        let (after, busy_after) = warden_spent(rig)
+        assert(after > calls, "a turn wasn't heard")
+        took.push((busy_after - busy) / (after - calls))
+    }
+    took.sort()
+    return took[2]
+}
+
+// `times` turns of the client at `c`, sent at once, for the next tick.
+fn turns(rig: mut Rig, c: usize, times: usize) {
+    let net = rig.net
+    for i in 0..times {
+        rig.clients[c].send(net, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.clients[c].send(net, packet(ServerboundMovePlayerRot { y_rot: if i % 2 == 0 { 30.0 } else { 40.0 }, x_rot: 0.0, flags: 1 }, State.Play))
+    }
+    rig.settle()
+}
+
+// `times` steps of the client at `c`, at `z`, from block to block along x, sent at once, for the
+// next tick.
+fn steps(rig: mut Rig, c: usize, z: f64, times: usize) {
+    let net = rig.net
+    for i in 0..times {
+        rig.clients[c].send(net, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.clients[c].send(net, packet(ServerboundMovePlayerPos { x: if i % 2 == 0 { 1.5 } else { 0.5 }, y: -60.0, z: z, flags: 1 }, State.Play))
+    }
+    rig.settle()
+}
+
+// `times` requests of the client at `c` for suggestions for `/msg a`, sent at once.
+fn requests(rig: mut Rig, c: usize, times: i32) {
+    let net = rig.net
+    for i in 0..times {
+        rig.clients[c].send(net, packet(ServerboundCommandSuggestion { request: 100 + i, command: String("/msg a") }, State.Play))
+    }
+    rig.settle()
+}
+
+// The client at `c` breaking the block at `pos` at once, in creative.
+fn breaks(rig: mut Rig, c: usize, pos: BlockPos, sequence: i32) {
+    let net = rig.net
+    rig.clients[c].send(net, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: pos, direction: 2u8, sequence: sequence }, State.Play))
+}
+
+// Each event a client fires as often as it likes, flooded at the warden on a live server, which
+// is given a tick budget of 32 of its calls here. One client's calls past a quarter of that are
+// skipped, with no fault, and what they're for goes on as with no handler: a ping gets the
+// server's own status, a login waits for a later tick's turn or is refused, a move or a break
+// goes on. Another player's handlers run in the tick, the flooder's again in a later one, and the
+// warden's own budget is untouched. A handler slow on every call, past the whole budget, is still
+// disabled after five. Recorded in `warden.log` for `warden_replayed` (CAL-2019).
+fn flooded(dir: String) {
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world"), true)
+    server.install_plugins(warden_host(dir.copy(), false))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    let ann = rig.join("Ann")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.console("tp Ann 0.5 -60 4.5")
+    rig.accept_pending(steve)
+    rig.accept_pending(ann)
+    rig.tick()
+    let joined = warden_lines(mut rig)
+    for what in ["pre_auth Steve", "login Steve", "configuration Steve", "pre_auth Ann", "login Ann", "configuration Ann"] {
+        assert(joined.contains(String(what)), "the joins: {joined}")
+    }
+    let one = call_ns(mut rig, steve)
+    warden_budget(mut rig, i32.wrap((32 * one + 999999) / 1000000))
+    rig.tick()
+    _ = warden_lines(mut rig)
+    let cap = usize(NET_EVENTS_PER_TICK)
+    // Pings: of a tick's 16, those past the address's quarter get the server's own status. The
+    // next login from the address is asked at `pre_auth` a tick later where it must wait.
+    for _ in 0..cap + 4 {
+        _ = ping(mut rig)
+    }
+    let pinged = counted(warden_lines(mut rig), "ping")
+    assert(pinged >= 1 and pinged < cap, "{pinged} of {cap} pings were heard")
+    unharmed(rig, "a flood of pings")
+    _ = rig.join("Late")
+    let late = warden_lines(mut rig)
+    for what in ["pre_auth Late", "login Late", "configuration Late"] {
+        assert(late.contains(String(what)), "a login after a flood of pings: {late}")
+    }
+    unharmed(rig, "a login after a flood of pings")
+    // Logins: of a tick's 16, those past the address's quarter wait, one at a time, and the rest
+    // are refused. Those let on are asked at `player_login`, and start configuring together.
+    rig.tick()
+    _ = warden_lines(mut rig)
+    var crowd = List<usize>()
+    for i in 0..cap {
+        crowd.push(rig.hello("Crowd{i}"))
+    }
+    let asked = counted(warden_lines(mut rig), "pre_auth Crowd")
+    assert(asked >= 1 and asked < cap, "{asked} of {cap} logins were heard")
+    unharmed(rig, "a flood of logins")
+    var admitted = List<String>()
+    for _ in 0..4 {
+        rig.tick()
+        admitted.extend(warden_lines(mut rig))
+    }
+    assert(counted(admitted, "login Crowd") >= 1, "no login of the flood's was heard: {admitted}")
+    unharmed(rig, "the flood's logins")
+    var configuring = 0usize
+    for k in 0..crowd.len() {
+        let at = crowd[k]
+        if rig.clients[at].finished and not rig.clients[at].closed {
+            rig.clients[at].send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+            configuring += 1
+        }
+    }
+    rig.settle()
+    let configured = counted(warden_lines(mut rig), "configuration Crowd")
+    assert(configured >= 1 and configured <= configuring, "{configured} of {configuring} configurations were heard")
+    unharmed(rig, "a flood of configurations")
+    for k in 0..crowd.len() {
+        let at = crowd[k]
+        if rig.clients[at].closed { continue }
+        let conn = rig.clients[at].conn
+        rig.net.close(conn)
+        rig.clients[at].closed = true
+    }
+    rig.settle()
+    rig.tick()
+    rig.tick()
+    _ = warden_lines(mut rig)
+    _ = rig.join("Rose")
+    let rose = warden_lines(mut rig)
+    for what in ["pre_auth Rose", "login Rose", "configuration Rose"] {
+        assert(rose.contains(String(what)), "a login after a flood of logins: {rose}")
+    }
+    unharmed(rig, "a login after a flood of logins")
+    // Turns: Steve's past his quarter go on unheard, as Ann's is heard; a tick on, his are again.
+    rig.tick()
+    _ = warden_lines(mut rig)
+    turns(mut rig, steve, 100)
+    turns(mut rig, ann, 1)
+    rig.tick()
+    let turned = warden_lines(mut rig)
+    let steve_turns = counted(turned, "move Steve")
+    assert(steve_turns >= 1 and steve_turns < 100 and counted(turned, "move Ann") == 1, "a flood of turns, {steve_turns} of Steve's heard: {turned}")
+    unharmed(rig, "a flood of turns")
+    rig.tick()
+    turns(mut rig, steve, 1)
+    rig.tick()
+    let again = warden_lines(mut rig)
+    assert(counted(again, "move Steve") == 1, "Steve's turn after his flood: {again}")
+    // Steps into the next block: each fires `player_move`, then `player_move_block`.
+    steps(mut rig, steve, 0.5, 100)
+    steps(mut rig, ann, 4.5, 1)
+    rig.tick()
+    let walked = warden_lines(mut rig)
+    let crossed = counted(walked, "block Steve")
+    assert(crossed < 100 and counted(walked, "move Ann") == 1 and counted(walked, "block Ann") == 1, "a flood of steps, {crossed} of Steve's heard: {walked}")
+    unharmed(rig, "a flood of steps")
+    // Requests for suggestions: one a tick is answered, as vanilla answers them.
+    rig.tick()
+    _ = warden_lines(mut rig)
+    requests(mut rig, steve, 20)
+    requests(mut rig, ann, 1)
+    rig.tick()
+    let completed = warden_lines(mut rig)
+    let steve_completions = counted(completed, "complete Steve")
+    assert(steve_completions >= 1 and steve_completions < 20 and counted(completed, "complete Ann") == 1, "a flood of requests: {completed}")
+    unharmed(rig, "a flood of requests")
+    // Breaks, in creative: Steve's past his quarter go on unheard, as Ann's is heard.
+    rig.console("gamemode creative Steve")
+    rig.console("gamemode creative Ann")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.console("tp Ann 0.5 -60 4.5")
+    rig.accept_pending(steve)
+    rig.accept_pending(ann)
+    rig.console("fill -2 -60 2 1 -56 2 minecraft:stone")
+    rig.console("setblock 0 -60 6 minecraft:stone")
+    rig.tick()
+    rig.tick()
+    _ = warden_lines(mut rig)
+    var sequence = 1
+    for x in -2..2 {
+        for y in -60..-55 {
+            breaks(mut rig, steve, BlockPos { x: x, y: y, z: 2 }, sequence)
+            sequence += 1
+        }
+    }
+    breaks(mut rig, ann, BlockPos { x: 0, y: -60, z: 6 }, 1)
+    rig.settle()
+    rig.tick()
+    let broken = warden_lines(mut rig)
+    let steve_breaks = counted(broken, "break Steve")
+    assert(steve_breaks >= 1 and steve_breaks < 20 and counted(broken, "break Ann") == 1, "a flood of breaks, {steve_breaks} of Steve's heard: {broken}")
+    unharmed(rig, "a flood of breaks")
+    let last = replied(mut rig, "execute if block 1 -56 2 minecraft:air")
+    assert(last.contains("passed"), "the last of Steve's breaks: {last}")
+    // A completion slow on every call: each that runs is a fault, and the fifth disables the
+    // warden. Steve owes what each ran past his quarter, so his next waits some ticks.
+    var faults = 0u64
+    var tries = 0
+    var request = 200
+    while faults < 5 {
+        assert(tries < 400, "{faults} slow completions faulted in {tries} tries")
+        tries += 1
+        _ = completions(mut rig, steve, request, "/msg slow")
+        request += 1
+        let (enabled, now) = warden_faults(rig)
+        if now != faults {
+            assert(now == faults + 1 and enabled == (now < 5), "slow completions: {now} faults, enabled {enabled}")
+            faults = now
+        }
+    }
+    let slow = warden_lines(mut rig)
+    assert(counted(slow, "faulted warden") == 5, "slow completions: {slow}")
+    rig.tick()
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir.copy(), "warden.log"), rig.server.take_log())!
+    if let d = mut rig.server.driver { d.host.shutdown() }
+}
+
+// The recording `flooded` made, replayed on `case_workers()` workers: the warden decides the
+// same, each call the clock skipped or stopped as the recording had it.
+fn warden_replayed(dir: String) {
+    let threads = case_workers()
+    let prior = unsafe { workers() }
+    set_workers(threads)
+    let log = read(join(dir.copy(), "warden.log"))!
+    var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(dir.copy(), "replay-{threads}"), true, false)
+    server.install_plugins(warden_host(dir.copy(), true))
+    let report = server.replay_all()
+    assert(report.same(), "{threads} workers: {report.to_string()}")
+    if let d = mut server.driver { d.host.shutdown() }
+    set_workers(prior)
+}
+
 // The usher in a folder of its own, native. Recorded once, then replayed on one worker and on
 // four.
 fn ushers(prebuilt: String?, publish: String?) {
@@ -1271,6 +1743,32 @@ fn ushers(prebuilt: String?, publish: String?) {
     run_child("plugin_events", "CALCITE_EVENT_USHER_BEHIND_DIR", dir.copy(), true)
     remove_dir_all(dir)!
     println("usher events ok")
+}
+
+// The warden in a folder of its own, native. Recorded once, then replayed on one worker and on
+// four.
+fn wardens(prebuilt: String?, publish: String?) {
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = prebuilt {
+        copy_dir_all(join(root.copy(), "warden"), plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
+        make_dir_all(plugins.copy())!
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build(dir.copy(), calx, "warden", WARDEN, "", false)
+    }
+    if let root = publish {
+        copy_dir_all(plugins, join(root.copy(), "warden"))!
+        remove_dir_all(dir)!
+        return
+    }
+    run_child("plugin_events", "CALCITE_EVENT_WARDEN_DIR", dir.copy(), true)
+    for threads in [1usize, 4] {
+        run_child_on("plugin_events", "CALCITE_EVENT_WARDEN_REPLAY_DIR", dir.copy(), threads, true)
+    }
+    remove_dir_all(dir)!
+    println("client floods ok")
 }
 
 // The live run's plugins in a folder of their own: the porter native, the keeper on Wasmtime
@@ -1334,8 +1832,17 @@ pub fn main() {
         usher_replayed(dir)
         return
     }
+    if let dir = variable("CALCITE_EVENT_WARDEN_DIR") {
+        flooded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_WARDEN_REPLAY_DIR") {
+        warden_replayed(dir)
+        return
+    }
     hook_sets()
     origins()
+    client_budget()
     // Release workers receive the suite and its fixtures, not the compiler.
     let prebuilt = variable("CALCITE_EVENT_FIXTURES")
     let publish = variable("CALCITE_BUILD_EVENT_FIXTURES")
@@ -1378,5 +1885,6 @@ pub fn main() {
     }
     gates(prebuilt.copy(), publish.copy())
     ushers(prebuilt.copy(), publish.copy())
+    wardens(prebuilt.copy(), publish.copy())
     println("ok")
 }
