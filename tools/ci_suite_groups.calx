@@ -1,0 +1,264 @@
+module tools.ci_suite_groups
+
+// Splits the `pub fn main()` tests in src/test/ into the two CI release suite binaries (CAL-1883):
+//
+// - "server": tests whose imports reach server.network or server.level. They build into
+//   ci-server with the server, the rig adapter and the swarm.
+// - "unit": every other test. They build into ci-unit, which never compiles the server.
+//
+// tools/ci_plan.calx decides which binaries a run builds from this, and src/test/run.calx builds
+// them and sends each test to its own, so the two can't disagree.
+
+import std.fs.{glob, read_text}
+import std.path
+import std.regex.{Regex}
+import tools.repo.{die, root, under}
+
+/// The modules a test must reach to go in the server suite.
+pub fn server_roots() -> List<String> {
+    return [String("server.network"), String("server.level")]
+}
+
+/// The tests whose packets oracle/check_packets.calx reads back.
+pub fn packet_check_tests() -> List<String> {
+    return [String("play"), String("play_updates"), String("configuration"), String("mc264_entities")]
+}
+
+/// The tests CI runs once at build time to write plugin fixtures for the release test jobs.
+pub fn plugin_fixture_tests() -> List<String> {
+    return [
+        String("plugin_boot"),
+        String("plugin_events"),
+        String("plugin_join_quit_events"),
+        String("plugin_block_break"),
+        String("plugin_walk"),
+        String("plugin_command_permissions"),
+        String("plugin_live_services"),
+        String("plugin_directory"),
+        String("plugin_homes"),
+        String("plugin_terrain_jobs"),
+        String("plugin_terrain_replay"),
+        String("plugin_mob_ai"),
+    ]
+}
+
+fn regex(pattern: String) -> Regex {
+    return match Regex.python(pattern) {
+        ok(re) => re,
+        err(e) => die("ci_suite_groups: {pattern}: {e}"),
+    }
+}
+
+/// A source file's module name and the non-std modules it imports. `import a.b.{x}`,
+/// `import a.b` and `import a.b as c` all import module `a.b`.
+pub fn parse_module_source(text: String) -> (String, List<String>) {
+    var mod_re = regex(#"(?m)^module\s+([A-Za-z_][\w.]*)"#)
+    var imp_re = regex(#"(?m)^import\s+([A-Za-z_][\w.]*?)(?:\.\{|\s+as\s+[A-Za-z_]\w*\s*$|\s*$)"#)
+    let mod_name = if let m = mod_re.captures(text.copy()) { m.get(1) ?? String() } else { String() }
+    var imps: List<String> = []
+    for c in imp_re.captures_all(text) {
+        let target = c.get(1) ?? String()
+        if target.is_empty() or target == "std" or target.starts_with("std.") or imps.contains(target) {
+            continue
+        }
+        imps.push(target.copy())
+    }
+    return (mod_name, imps)
+}
+
+/// Every module in `imports` whose imports reach one of `targets`, the targets included.
+pub fn modules_reaching(imports: Map<String, List<String>>, targets: List<String>) -> Set<String> {
+    var dependents = Map<String, List<String>>()
+    for (m, imps) in imports {
+        for imp in imps {
+            if not dependents.contains(imp) {
+                dependents.insert(imp.copy(), [])
+            }
+            dependents[imp].push(m.copy())
+        }
+    }
+    var seen = Set<String>()
+    var stack: List<String> = []
+    for t in targets {
+        stack.push(t.copy())
+    }
+    while let cur = stack.pop() {
+        if seen.contains(cur) {
+            continue
+        }
+        seen.insert(cur.copy())
+        if dependents.contains(cur) {
+            for dep in dependents[cur] {
+                if not seen.contains(dep) {
+                    stack.push(dep.copy())
+                }
+            }
+        }
+    }
+    return seen
+}
+
+/// Each test stem's group, from an import graph: "server" when module `test.<stem>` reaches
+/// server.network or server.level, else "unit".
+pub fn classify_tests(imports: Map<String, List<String>>, stems: List<String>) -> Map<String, String> {
+    let reaching = modules_reaching(imports, server_roots())
+    var out = Map<String, String>()
+    for stem in stems {
+        let group = if reaching.contains("test.{stem}") { String("server") } else { String("unit") }
+        out.insert(stem.copy(), group)
+    }
+    return out
+}
+
+/// Whether a src/test/ file name is generated or the runner, not a test.
+pub fn is_generated_test_file(file: String) -> bool {
+    return file == "run.calx" or file.starts_with("doc_") or file.starts_with("_suite") or file.starts_with("_ci_")
+}
+
+fn rel_of(abs: String, repo_root: String) -> String {
+    let norm = abs.replace("\\", "/")
+    let base = repo_root.replace("\\", "/")
+    let prefix = if base.ends_with("/") { base } else { "{base}/" }
+    if norm.starts_with(prefix) {
+        return norm[prefix.len()..].copy()
+    }
+    return norm
+}
+
+/// The group of every `pub fn main()` test in src/test/, by stem, from the imports under src/.
+pub fn classify_all_test_groups() -> Map<String, String> {
+    let repo_root = root()
+    var pub_main_re = regex(#"(?m)^pub fn main\(\)\s*\{"#)
+    let files = match glob(under("src/**/*.calx")) {
+        ok(f) => f,
+        err(e) => die("ci_suite_groups: listing src/: {e}"),
+    }
+    var imports = Map<String, List<String>>()
+    var stems: List<String> = []
+    for f in files {
+        let rel = rel_of(f.copy(), repo_root.copy())
+        let file = path.file_name(rel.copy()) ?? String()
+        let top_test = rel.starts_with("src/test/") and not rel[9..].contains("/")
+        if top_test and is_generated_test_file(file.copy()) {
+            continue
+        }
+        let text = match read_text(f.copy()) {
+            ok(t) => t ?? String(),
+            err(e) => die("ci_suite_groups: reading {rel}: {e}"),
+        }
+        let (mod_name, imps) = parse_module_source(text.copy())
+        if not mod_name.is_empty() {
+            imports.insert(mod_name, imps)
+        }
+        if top_test and pub_main_re.is_match(text) {
+            stems.push(path.file_stem(rel) ?? String())
+        }
+    }
+    return classify_tests(imports, stems)
+}
+
+/// A test's group, or none when it isn't a `pub fn main()` test in `groups`.
+pub fn test_group(stem: String, groups: Map<String, String>) -> String? {
+    if let g = groups.find(stem) {
+        return some(g.copy())
+    }
+    return none
+}
+
+fn graph(edges: List<(String, List<String>)>) -> Map<String, List<String>> {
+    var m = Map<String, List<String>>()
+    for (k, v) in edges {
+        m.insert(k.copy(), v.copy())
+    }
+    return m
+}
+
+@test
+fn parses_every_import_form() {
+    let lines: List<String> = [
+        String("module test.sample"),
+        String(""),
+        String(#"import std.fs.{glob}"#),
+        String("import std.path"),
+        String("// import server.network"),
+        String(#"import server.level.{Level}"#),
+        String("import world.mob"),
+        String("import nbt.snbt as snbt"),
+        String(#"import world.mob.{Mob}"#),
+        String("    import indented.ignored"),
+    ]
+    let (name, imps) = parse_module_source("{lines.join("\n")}\n")
+    assert(name == "test.sample", name)
+    assert(imps == [String("server.level"), String("world.mob"), String("nbt.snbt")], "{imps}")
+    let (crlf_name, crlf_imps) = parse_module_source("{lines.join("\r\n")}\r\n")
+    assert(crlf_name == "test.sample", crlf_name)
+    assert(crlf_imps == [String("server.level"), String("world.mob"), String("nbt.snbt")], "{crlf_imps}")
+}
+
+@test
+fn synthetic_graph_reaches_server_transitively() {
+    let g = graph([
+        (String("test.a"), [String("world.x")]),
+        (String("world.x"), [String("world.y")]),
+        (String("world.y"), [String("server.level")]),
+        (String("test.b"), [String("world.z")]),
+        (String("world.z"), []),
+        (String("test.c"), [String("server.network")]),
+        (String("test.d"), [String("missing.module")]),
+        (String("server.level"), [String("world.z")]),
+    ])
+    let groups = classify_tests(g, [String("a"), String("b"), String("c"), String("d"), String("e")])
+    assert(test_group(String("a"), groups) == some(String("server")))
+    assert(test_group(String("b"), groups) == some(String("unit")))
+    assert(test_group(String("c"), groups) == some(String("server")))
+    assert(test_group(String("d"), groups) == some(String("unit")))
+    assert(test_group(String("e"), groups) == some(String("unit")))
+    assert(test_group(String("f"), groups) == none)
+    let reach = modules_reaching(g, server_roots())
+    assert(reach.contains("world.y") and reach.contains("world.x") and not reach.contains("world.z"))
+}
+
+@test
+fn every_pub_test_has_exactly_one_group() {
+    let groups = classify_all_test_groups()
+    var pub_main_re = regex(#"(?m)^pub fn main\(\)\s*\{"#)
+    let files = glob(under("src/test/*.calx"))!
+    var want = 0usize
+    for f in files {
+        let file = path.file_name(f.copy()) ?? String()
+        if is_generated_test_file(file.copy()) {
+            continue
+        }
+        let text = read_text(f.copy())! ?? String()
+        let stem = path.file_stem(f) ?? String()
+        if pub_main_re.is_match(text) {
+            want += 1
+            let g = test_group(stem.copy(), groups) ?? String()
+            assert(g == "server" or g == "unit", "{stem} has no group")
+        } else {
+            assert(test_group(stem.copy(), groups) == none, "{stem} has no pub main but has a group")
+        }
+    }
+    assert(groups.len() == want, "{groups.len()} grouped, {want} pub tests")
+    var server = 0usize
+    for (_, g) in groups {
+        if g == "server" {
+            server += 1
+        }
+    }
+    assert(server > 0 and server < want, "{server} server of {want}")
+}
+
+@test
+fn known_tests_land_in_their_groups() {
+    let groups = classify_all_test_groups()
+    for stem in ["play", "level", "configuration", "mc264_entities"] {
+        assert(test_group(String(stem), groups) == some(String("server")), "{stem} should be server")
+    }
+    for stem in plugin_fixture_tests() {
+        assert(test_group(stem.copy(), groups) == some(String("server")), "{stem} should be server")
+    }
+    for stem in ["anvil", "play_updates", "mob", "nbt"] {
+        assert(test_group(String(stem), groups) == some(String("unit")), "{stem} should be unit")
+    }
+}
