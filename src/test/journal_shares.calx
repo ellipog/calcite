@@ -14,6 +14,7 @@ module test.journal_shares
 
 import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag}
+import protocol.ids.{DATA_VERSION}
 import protocol.state.{State}
 import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
 import server.crash_keeper.{Flush, Keep}
@@ -2282,6 +2283,359 @@ fn journal_crash_keeper_chunk_flush_respects_chunk_gate(v: Vanilla, rsa: RsaKey)
     println("ok journal_crash_keeper_chunk_flush_respects_chunk_gate")
 }
 
+// Round 6 B1: Both pre-flush (`preflush_io_probes`) and autosave (`journal_snapshot_with`
+// `journal_probe_due`) chunk probes must respect `ChunkGate` so uncommitted chest chunks are never
+// flushed to region files ahead of an atomic rescue-journal batch (CAL-1761).
+fn journal_preflush_and_autosave_probes_respect_chunk_gate(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/r6-b1-probes-chunk-gate"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    fresh(crashed.copy())
+    fresh(restored.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    let alice_id = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    let chest_a = ChunkPos { x: 30, z: 30 }
+    let chest_b = ChunkPos { x: 40, z: 30 }
+    rig.console(String("forceload add 480 480"))
+    rig.console(String("forceload add 640 480"))
+    rig.tick_n(30)
+    // Baseline: Alice holds 1 diamond and 1 emerald; both chests are empty on disk and in journal.
+    rig.console(String("clear Alice"))
+    rig.console(String("give Alice minecraft:diamond 1"))
+    rig.console(String("give Alice minecraft:emerald 1"))
+    rig.console(String("setblock 484 -60 484 minecraft:chest"))
+    rig.console(String("setblock 644 -60 484 minecraft:chest"))
+    rig.console(String("save-all flush"))
+    rig.tick_n(2)
+    wait_saves(mut rig)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    copy("{folder}/level.dat", "{restored}/level.dat")!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("r6b1"), started_ms: 0, prefix: String("journal") }, 50)
+    rig.tick_n(50)
+    wait_saves(mut rig)
+    // Part A: Transfer Alice's diamond into chest A and run pre-flush BEFORE any journal batch
+    // covers the transfer. `preflush_io_probes()` must NOT write gated chest A to region and must
+    // report dim 0 as not ready.
+    rig.console(String("clear Alice minecraft:diamond 1"))
+    rig.console(String("data merge block 484 -60 484 \{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    var dims = rig.server.preflush_dirty_keys()
+    while not dims.is_empty() {
+        _ = rig.server.preflush_chunk_batch(mut dims, 64)
+    }
+    rig.server.preflush_finish_queuing()
+    var lit = false
+    for _ in 0..20 {
+        rig.tick()
+        if rig.server.preflush_lighting_done() {
+            lit = true
+            break
+        }
+    }
+    assert(lit, "r6-b1 preflush lighting did not finish")
+    var probes = rig.server.preflush_io_probes()
+    var dim0_ok = true
+    while let (dim, p) = probes.pop() {
+        var r = p
+        if dim == 0usize and not (r.wait() ?? false) {
+            dim0_ok = false
+        }
+    }
+    assert(not dim0_ok, "preflush_io_probes succeeded despite uncommitted gated chest chunk")
+    copy_dir_files("{folder}/dim0/region", "{restored}/dimensions/minecraft/overworld/region")
+    copy_dir_files(rescue.copy(), crashed.copy())
+    var rec_lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut rec_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("r6-b1 recovery refused: {why}"),
+        _ => panic("r6-b1 recovery returned nothing"),
+    }
+    let rec_player = read_nbt_snbt("{restored}/players/data/{alice_id}.dat")
+    let rec_chest_a = saved_snbt("{restored}/dimensions/minecraft/overworld/region", chest_a)
+    assert(rec_player.contains("minecraft:diamond"), "r6-b1 recovery missing Alice's baseline diamond")
+    assert(not rec_chest_a.contains("minecraft:diamond"), "preflush_io_probes bypassed ChunkGate and duplicated diamond into chest A: {rec_chest_a}")
+    // Commit Part A cleanly, then run Part B: trigger `journal_probe_due` via `save-all`, hold
+    // Saver, move Alice's emerald into chest B, unload chest B so its save sits gated in
+    // ChunkJobs, and trigger the next journal batch while Saver is STILL held. The autosave chunk
+    // probe must wait for `ChunkGate` durability instead of flushing chest B ahead of Saver.
+    rig.tick_n(50)
+    wait_saves(mut rig)
+    rig.console(String("save-all"))
+    rig.tick_n(2)
+    wait_saves(mut rig)
+    rig.server.hold_saving()
+    rig.console(String("clear Alice minecraft:emerald 1"))
+    rig.console(String("data merge block 644 -60 484 \{Items:[\{Slot:0b,id:\"minecraft:emerald\",count:1\}]\}"))
+    rig.console(String("forceload remove 640 480"))
+    rig.tick_n(2)
+    assert(answer(mut rig, String("execute if block 644 -60 484 minecraft:chest")).contains("not loaded"), "r6-b1 chest B did not unload")
+    rig.tick_n(50)
+    // Fence ChunkIoThread with crash-keeper `FlushReady` so any queued `Ask.Flush` (if B1 were
+    // reverted) has already executed before we inspect the region file.
+    var keep_rx = Receiver<Keep>()
+    rig.server.keep_crashes(keep_rx.sender())
+    rig.server.tell_keeper()
+    var fenced = false
+    while let msg = keep_rx.next() {
+        match msg {
+            Keep.Flusher(name, Flush.Chunks(cf)) => {
+                if name.starts_with("chunks of ") {
+                    var flusher = cf
+                    var r = flusher.ask()
+                    assert(r.wait() ?? false, "r6-b1 fence FlushReady failed")
+                    fenced = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert(fenced, "r6-b1 expected ChunkFlush fence")
+    let live_chest_b = saved_snbt("{folder}/dim0/region", chest_b)
+    assert(not live_chest_b.contains("minecraft:emerald"), "autosave chunk_flush_probe bypassed ChunkGate while Saver was held: {live_chest_b}")
+    rig.server.release_saving()
+    wait_saves(mut rig)
+    stop_rig(mut rig)
+    println("ok journal_preflush_and_autosave_probes_respect_chunk_gate")
+}
+
+// Round 6 B2: When snapshots 1 and 2 coalesce into one Saver group and `Journal.add` fails, Saver
+// must notify `EntityGate.failed(1)` (earliest nonzero seq) so both an already-waiting and a
+// subsequent `FlushAt(1)` resolve `false` instead of stranding (CAL-1761).
+fn saver_coalesced_two_snapshots_failure_unblocks_earlier_flush_at() {
+    let base = "{WORLDS}/r6-b2-coalesced-two-snapshots"
+    let world = "{base}/world"
+    let players = "{world}/players/data"
+    let ent_dir = "{base}/entities"
+    let bad_rescue = "{base}/rescue-is-file"
+    fresh(base.copy())
+    make_dir_all(players.copy())!
+    fresh(ent_dir.copy())
+    write(bad_rescue.copy(), [1u8, 2u8, 3u8])!
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: players.copy() }, world.copy(), net.waker()!, true)
+    saving.open_journal(JournalSetup { folder: bad_rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("r6b2"), started_ms: 0, prefix: String("journal") })
+    var jobs = EntityJobs.new(ent_dir.copy(), Compression.Deflate, net.waker()!, false)
+    let gate = jobs.gate()
+    saving.entity_gate(gate)
+    let pos = ChunkPos { x: 8, z: 9 }
+    let tag = write_entities(pos, some([nbt_compound([("id", Tag.Str(String("minecraft:item")))])]))
+    jobs.write_gated(pos, tag, 100u64, 1u64)
+    let pre_opt = jobs.flush_probe_at(1u64) else panic("r6-b2 expected pre FlushAt(1)")
+    var pre_p1 = pre_opt
+    // Coalesce snapshot seq 1 and snapshot seq 2 in a single Saver group.
+    saving.hold()
+    saving.snapshot(100u64, [Save.Level(nbt_compound([("Time", Tag.Long(100))]))], List<Save>(), 1u64)
+    saving.snapshot(105u64, [Save.Level(nbt_compound([("Time", Tag.Long(105))]))], List<Save>(), 2u64)
+    saving.release()
+    var sf = saving.flusher()
+    var sb = sf.ask()
+    assert(not (sb.wait() ?? true), "r6-b2 expected coalesced failure barrier to return false")
+    // Fence EntityIoThread in FIFO order so Ask.Failed has definitely been processed before
+    // checking `pre_p1.next()` (zero hang if B2 were reverted).
+    let f1_opt = jobs.flush_ready_probe() else panic("r6-b2 expected fence 1")
+    var f1 = f1_opt
+    assert(f1.wait() ?? false, "r6-b2 fence 1 failed")
+    assert(pre_p1.next() == some(false), "coalesced failed snapshots 1+2 stranded already-waiting FlushAt(1)")
+    let post_opt = jobs.flush_probe_at(1u64) else panic("r6-b2 expected post FlushAt(1)")
+    var post_p1 = post_opt
+    let f2_opt = jobs.flush_ready_probe() else panic("r6-b2 expected fence 2")
+    var f2 = f2_opt
+    assert(f2.wait() ?? false, "r6-b2 fence 2 failed")
+    assert(post_p1.next() == some(false), "coalesced failed snapshots 1+2 stranded subsequent FlushAt(1)")
+    assert(saved_snbt(ent_dir.copy(), pos) == "none", "r6-b2 failed coalesced snapshots wrote gated entity")
+    saving.wait()
+    jobs.close()
+    var events = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 {
+            net.poll(5, mut events)
+        }
+    }
+    println("ok saver_coalesced_two_snapshots_failure_unblocks_earlier_flush_at")
+}
+
+// Round 6 B3: A transient rescue-journal failure must not discard an unloaded entity snapshot at
+// submission; once journal availability returns, the next atomic checkpoint / shutdown must retry
+// the retained unloaded snapshot so recovery still restores the dropped item (CAL-1761).
+fn journal_transient_failure_retains_unloaded_entity_on_shutdown(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/r6-b3-transient-unloaded-entity"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    fresh(crashed.copy())
+    fresh(restored.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    let ent_pos = ChunkPos { x: 64, z: 0 }
+    rig.console(String("forceload add 1024 0"))
+    rig.tick_n(30)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    copy("{folder}/level.dat", "{restored}/level.dat")!
+    // Replace rescue directory with a regular file so the first journal batch (which carries the
+    // unloaded diamond snapshot) deterministically fails `Journal.add` on both Linux and Windows.
+    remove_dir_all(rescue.copy())!
+    write(rescue.copy(), [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("r6b3"), started_ms: 0, prefix: String("journal") }, 5)
+    wait_saves(mut rig)
+    // Spawn a dropped diamond in (64,0) and unload it before the failing journal batch runs.
+    rig.console(String("summon minecraft:item 1028.5 -59.5 4.5 \{Item:\{id:\"minecraft:diamond\",count:1\}\}"))
+    rig.tick()
+    rig.console(String("forceload remove 1024 0"))
+    rig.tick_n(2)
+    assert(answer(mut rig, String("execute if block 1028 -60 4 minecraft:bedrock")).contains("not loaded"), "r6-b3 chunk (64,0) did not unload")
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    // Restore journal directory availability, then shut down cleanly.
+    remove_file(rescue.copy())!
+    make_dir_all(rescue.copy())!
+    stop_rig(mut rig)
+    // Because an earlier batch failed, the rescue journal must be preserved and contain the
+    // retried unloaded diamond entity; recover onto live world files and verify diamond exists.
+    assert(not journal_files(rescue.copy(), String("journal")).is_empty(), "r6-b3 expected rescue journal preserved after transient failure")
+    if is_dir("{folder}/dim0/entities") {
+        copy_dir_files("{folder}/dim0/entities", "{restored}/dimensions/minecraft/overworld/entities")
+    }
+    copy_dir_files(rescue.copy(), crashed.copy())
+    var rec_lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut rec_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("r6-b3 recovery refused: {why}"),
+        _ => panic("r6-b3 recovery returned nothing"),
+    }
+    let rec_ent = saved_snbt("{restored}/dimensions/minecraft/overworld/entities", ent_pos)
+    assert(rec_ent.contains("minecraft:diamond"), "transient journal failure permanently lost unloaded diamond entity on shutdown: {rec_ent}")
+    println("ok journal_transient_failure_retains_unloaded_entity_on_shutdown")
+}
+
+// Round 6 B4: Saver must inspect `write_all` errors on journaled live files BEFORE advancing
+// ChunkGate/EntityGate, and `Ask.Prune` must respect `self.failed` so it never drops the rescue
+// journal's only durable copy of a failed player file (CAL-1761).
+fn saver_live_write_failure_blocks_gates_and_suppresses_prune() {
+    let base = "{WORLDS}/r6-b4-live-write-fail-prune"
+    let world = "{base}/world"
+    let bad_players = "{world}/players/data"
+    let ent_dir = "{base}/entities"
+    let rescue = "{base}/rescue"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    make_dir_all("{world}/players")!
+    // Regular file at `players/data` guarantees `PlayerFiles.save` fails inside `write_all` while
+    // `Journal.add` succeeds and records `players/data/<uuid>.dat` in the rescue journal.
+    write(bad_players.copy(), [1u8, 2u8, 3u8])!
+    fresh(ent_dir.copy())
+    fresh(rescue.copy())
+    fresh(restored.copy())
+    write("{world}/level.dat", [1u8, 2u8, 3u8])!
+    copy("{world}/level.dat", "{restored}/level.dat")!
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: bad_players.copy() }, world.copy(), net.waker()!, false)
+    saving.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("r6b4"), started_ms: 0, prefix: String("journal") })
+    var jobs = EntityJobs.new(ent_dir.copy(), Compression.Deflate, net.waker()!, false)
+    let gate = jobs.gate()
+    saving.entity_gate(gate)
+    let pos = ChunkPos { x: 3, z: 7 }
+    let tag = write_entities(pos, some([nbt_compound([("id", Tag.Str(String("minecraft:item")))])]))
+    jobs.write_gated(pos, tag, 100u64, 1u64)
+    let alice_uuid = Uuid.name_based("OfflinePlayer:Alice".to_bytes())
+    let alice_id = alice_uuid.to_string()
+    let level_tag = nbt_compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(100))])
+    let player_tag = nbt_compound([("UUID", Tag.IntArray(alice_uuid.ints())), ("DataVersion", Tag.Int(DATA_VERSION)), ("XpLevel", Tag.Int(42))])
+    saving.snapshot(100u64, [Save.Level(level_tag)], [Save.Player(alice_uuid, String("Alice"), player_tag)], 1u64)
+    var sf1 = saving.flusher()
+    var sb1 = sf1.ask()
+    assert(not (sb1.wait() ?? true), "r6-b4 expected Saver barrier to fail on live player write error")
+    // Gate must NOT have advanced despite Journal.add succeeding.
+    let f_opt = jobs.flush_ready_probe() else panic("r6-b4 expected FlushReady")
+    var f = f_opt
+    assert(f.wait() ?? false, "r6-b4 FlushReady failed")
+    assert(saved_snbt(ent_dir.copy(), pos) == "none", "Saver advanced EntityGate before checking write_all errors")
+    let p1_opt = jobs.flush_probe_at(1u64) else panic("r6-b4 expected FlushAt(1)")
+    var p1 = p1_opt
+    assert(not (p1.wait() ?? true), "r6-b4 FlushAt(1) succeeded after live write failure")
+    // `Ask.Prune` must NOT rotate with Keep.Spatial while `self.failed` is latched.
+    saving.prune(100u64)
+    saving.wait()
+    jobs.close()
+    var events = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 {
+            net.poll(5, mut events)
+        }
+    }
+    var rec_lines = List<Entry>()
+    match recover(rescue.copy(), restored.copy(), String("world"), String("test"), none, mut rec_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("r6-b4 recovery refused: {why}"),
+        _ => panic("r6-b4 recovery returned nothing"),
+    }
+    let rec_player_path = "{restored}/players/data/{alice_id}.dat"
+    assert(is_file(rec_player_path.copy()), "Ask.Prune discarded journaled player file while Saver.failed was latched")
+    assert(read_nbt_snbt(rec_player_path).contains("42"), "r6-b4 recovered player data missing XpLevel 42")
+    println("ok saver_live_write_failure_blocks_gates_and_suppresses_prune")
+}
+
+// Round 6 B5: Ordinary entity `Ask.Flush`, `Ask.Seal`, and sealed `Ask.FlushAt` must respect
+// `EntityGate` / `gate_failed_from` and propagate failure instead of writing gated entries or
+// replying unconditional `true` (CAL-1761).
+fn entity_flush_and_seal_respect_gate_failure_semantics() {
+    let base = "{WORLDS}/r6-b5-entity-flush-seal"
+    let ent_dir = "{base}/entities"
+    fresh(base.copy())
+    fresh(ent_dir.copy())
+    let net = Net.new()!
+    var jobs = EntityJobs.new(ent_dir.copy(), Compression.Deflate, net.waker()!, false)
+    var gate = jobs.gate()
+    let pos = ChunkPos { x: 11, z: 12 }
+    let tag = write_entities(pos, some([nbt_compound([("id", Tag.Str(String("minecraft:item")))])]))
+    jobs.write_gated(pos, tag, 100u64, 1u64)
+    gate.failed(1u64)
+    // Ordinary `Ask.Flush` must NOT bypass EntityGate / gate_failed_from and must reply `false`.
+    let fl_opt = jobs.flush_probe() else panic("r6-b5 expected Flush probe")
+    var fl = fl_opt
+    assert(not (fl.wait() ?? true), "ordinary entity Ask.Flush returned true despite failed gate and blocked write")
+    assert(saved_snbt(ent_dir.copy(), pos) == "none", "ordinary entity Ask.Flush bypassed EntityGate and wrote gated entity")
+    // `Ask.Seal` must report failure when gate failed / blocked writes remain.
+    assert(jobs.seal() != none, "entity Ask.Seal reported success despite failed gate and remaining blocked write")
+    assert(saved_snbt(ent_dir.copy(), pos) == "none", "entity Ask.Seal bypassed EntityGate and wrote gated entity")
+    // Sealed `FlushAt`, `Flush`, and `Seal` must preserve failure semantics.
+    let sfa_opt = jobs.flush_probe_at(1u64) else panic("r6-b5 expected sealed FlushAt(1)")
+    var sfa = sfa_opt
+    assert(not (sfa.wait() ?? true), "sealed entity FlushAt(1) returned unconditional true after gate failure")
+    let sf_opt = jobs.flush_probe() else panic("r6-b5 expected sealed Flush")
+    var sf = sf_opt
+    assert(not (sf.wait() ?? true), "sealed entity Flush returned unconditional true after gate failure")
+    assert(jobs.seal() != none, "repeated sealed entity Seal returned success after gate failure")
+    jobs.unseal()
+    jobs.close()
+    var events = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 {
+            net.poll(5, mut events)
+        }
+    }
+    println("ok entity_flush_and_seal_respect_gate_failure_semantics")
+}
+
 pub fn main() {
     shares_cover_and_spread()
     progress_shares_cover_and_spread()
@@ -2291,6 +2645,9 @@ pub fn main() {
     entity_close_respects_durability_gate()
     saver_failed_journal_does_not_advance_entity_gate()
     entity_gate_failed_seq_not_released_by_later_durable()
+    saver_coalesced_two_snapshots_failure_unblocks_earlier_flush_at()
+    saver_live_write_failure_blocks_gates_and_suppresses_prune()
+    entity_flush_and_seal_respect_gate_failure_semantics()
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
     saver_coalesced_failure_does_not_advance_chunk_or_entity_gate(v, rsa)
@@ -2300,6 +2657,8 @@ pub fn main() {
     journal_unloaded_dirty_chunk_atomic(v, rsa)
     journal_entity_unload_gated_during_staging(v, rsa)
     journal_crash_keeper_chunk_flush_respects_chunk_gate(v, rsa)
+    journal_preflush_and_autosave_probes_respect_chunk_gate(v, rsa)
+    journal_transient_failure_retains_unloaded_entity_on_shutdown(v, rsa)
     journal_empty_entity_unload_tombstones_spawned_item(v, rsa)
     journal_preflush_failure_retains_unloaded_snapshot(v, rsa)
     journal_restart_freeze_settle_aborts_on_failed_write(v, rsa)

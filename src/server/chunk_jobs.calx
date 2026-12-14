@@ -188,6 +188,10 @@ impl PendingWrites {
         return self.is_gated
     }
 
+    pub fn durable_tick(self) -> u64 {
+        return self.durable
+    }
+
     pub fn bytes(self) -> usize {
         return self.total_bytes
     }
@@ -1651,9 +1655,15 @@ pub enum Ask {
     /// Every chunk already permitted by `ChunkGate` written once encoding finishes, leaving
     /// uncommitted gated chunks untouched, for crash-keeper flushes (CAL-1044, CAL-1761).
     FlushReady(Sender<bool>)
+    /// Waits until `ChunkGate` durability reaches at least the given tick (or fails if a gate
+    /// failure covers it), then writes only ready chunks without bypassing `ChunkGate` (CAL-1761).
+    FlushAt(u64, Sender<bool>)
     /// As `Flush`, then each region file open forced to the disk before `true` is sent back, as
     /// `IOWorker.synchronize(true)` does for `save-all flush` (CAL-1130).
     Sync(Sender<bool>)
+    /// Writes only ready chunks permitted by `ChunkGate`, syncs region files, and replies `true`
+    /// only when writes and sync succeeded and no uncommitted gated chunks remain (CAL-1761).
+    SyncReady(Sender<bool>)
     /// What's held to write written and the files closed, then `true` sent back, and nothing
     /// read or written after till `Unseal`: a hot restart's new process has the files from here.
     /// Each process keeps a region file's header as it last read or wrote it, so a write from
@@ -1684,6 +1694,9 @@ pub enum Ask {
     Gate
     /// The rescue journal's batches up to this game time are on the disk.
     Durable(u64)
+    /// The rescue journal failed at or before this game time; latches gate failure so waiting and
+    /// later `FlushAt`/`SyncReady` probes never advance across a failed batch (CAL-1761).
+    Failed(u64)
 }
 
 // What a chunk worker is handed: a chunk the IO thread read, with what it logged, or a chunk to
@@ -1797,6 +1810,9 @@ pub struct IoState {
     // files after (CAL-1130).
     flushes: List<(Sender<bool>, bool)> = List<(Sender<bool>, bool)>()
     ready_flushes: List<Sender<bool>> = List<Sender<bool>>()
+    ready_syncs: List<Sender<bool>> = List<Sender<bool>>()
+    waiting_flushes: List<(u64, Sender<bool>)> = List<(u64, Sender<bool>)>()
+    gate_failed_from: u64 = 0
     // Monotonic write generation across `Ask.Write` and encoded saves, the generation of each
     // currently held write, the generation assigned to each in-flight encode `n`, and the highest
     // unresolved failed generation per chunk key (cleared only when a write at >= failed_gen
@@ -2025,6 +2041,12 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             if s.encoding.is_empty() and not s.ready_flushes.is_empty() {
                 s.flush_ready()
             }
+            if s.encoding.is_empty() and not s.waiting_flushes.is_empty() {
+                s.drain_waiting_flushes()
+            }
+            if s.encoding.is_empty() and not s.ready_syncs.is_empty() {
+                s.sync_ready()
+            }
             if s.encoding.is_empty() and not s.flushes.is_empty() {
                 s.flushed()
             }
@@ -2062,18 +2084,65 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 s.flush_ready()
             }
         },
+        Ask.FlushAt(need, to) => {
+            if s.writes.gated() and s.gate_failed_from > 0 and need >= s.gate_failed_from {
+                var reply = to
+                reply.send(false)
+            } else if not s.writes.gated() or s.writes.durable_tick() >= need {
+                s.ready_flushes.push(to)
+                if s.encoding.is_empty() {
+                    s.flush_ready()
+                }
+            } else {
+                s.waiting_flushes.push((need, to))
+            }
+        },
         Ask.Sync(to) => {
             s.flushes.push((to, true))
             if s.encoding.is_empty() {
                 s.flushed()
             }
         },
+        Ask.SyncReady(to) => {
+            s.ready_syncs.push(to)
+            if s.encoding.is_empty() {
+                s.sync_ready()
+            }
+        },
         // Gated by a journal from its first batch, one opened again after a hot restart
         // that failed among them, whose clean let every chunk go (CAL-1054).
-        Ask.Gate => s.writes.gate(s.now_ns()),
+        Ask.Gate => {
+            s.writes.gate(s.now_ns())
+            s.gate_failed_from = 0
+        },
         // What waited for the journal may go, written with the rest that may by the
         // IO thread's loop (CAL-1750, CAL-1796).
-        Ask.Durable(t) => s.writes.advance(t, s.now_ns()),
+        Ask.Durable(t) => {
+            let allowed = if s.gate_failed_from > 0 and t >= s.gate_failed_from { s.gate_failed_from - 1 } else { t }
+            s.writes.advance(allowed, s.now_ns())
+            if s.encoding.is_empty() and not s.waiting_flushes.is_empty() {
+                s.drain_waiting_flushes()
+            }
+        },
+        Ask.Failed(t) => {
+            if t > 0 and (s.gate_failed_from == 0 or t < s.gate_failed_from) {
+                s.gate_failed_from = t
+            }
+            if not s.waiting_flushes.is_empty() and s.gate_failed_from > 0 {
+                let dur = s.writes.durable_tick()
+                var still = List<(u64, Sender<bool>)>()
+                while let (need, to) = s.waiting_flushes.pop() {
+                    if need >= s.gate_failed_from and need > dur {
+                        var reply = to
+                        reply.send(false)
+                    } else {
+                        still.push((need, to))
+                    }
+                }
+                still.reverse()
+                s.waiting_flushes = still
+            }
+        },
         Ask.Region(region) => {
             var logged = List<Entry>()
             var presence = s.storage.presence(region, mut logged)
@@ -2371,6 +2440,60 @@ impl IoState {
         }
         let good = self.failed_writes.is_empty() and not self.sync_failed
         while let to = self.ready_flushes.pop() {
+            var reply = to
+            reply.send(good)
+        }
+    }
+
+    // Resolves `FlushAt` probes whose required durability tick has arrived by writing only
+    // gate-permitted chunks, never bypassing `ChunkGate` (CAL-1761).
+    fn drain_waiting_flushes(mut self) {
+        let dur = self.writes.durable_tick()
+        let gated = self.writes.gated()
+        var any_ready = false
+        for (need, _) in self.waiting_flushes {
+            if not gated or need <= dur {
+                any_ready = true
+                break
+            }
+        }
+        if not any_ready {
+            return
+        }
+        while self.writes.ready_len() > 0 {
+            self.write_ready()
+        }
+        let good = self.failed_writes.is_empty() and not self.sync_failed
+        var still = List<(u64, Sender<bool>)>()
+        while let (need, to) = self.waiting_flushes.pop() {
+            if not gated or need <= dur {
+                var reply = to
+                reply.send(good)
+            } else {
+                still.push((need, to))
+            }
+        }
+        still.reverse()
+        self.waiting_flushes = still
+    }
+
+    // Writes only ready chunks permitted by `ChunkGate`, syncs region files, and replies `true`
+    // only when writes and sync succeeded and no uncommitted gated chunks remain (CAL-1761).
+    fn sync_ready(mut self) {
+        while self.writes.ready_len() > 0 {
+            self.write_ready()
+        }
+        match self.storage.sync() {
+            none => self.sync_failed = false,
+            some(e) => {
+                self.sync_failed = true
+                var lines = List<Entry>()
+                on([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], io_thread(), mut lines)
+                self.gen.send(GenIn.Written(List<i64>(), List<i64>(), lines))
+            },
+        }
+        let good = self.failed_writes.is_empty() and not self.sync_failed and (not self.writes.gated() or (self.gate_failed_from == 0 and self.writes.is_empty()))
+        while let to = self.ready_syncs.pop() {
             var reply = to
             reply.send(good)
         }
@@ -2690,6 +2813,22 @@ impl IoState {
         if not self.writes.is_empty() {
             _ = self.write_out()
         }
+        let base_good = self.failed_writes.is_empty() and not self.sync_failed
+        let dur = self.writes.durable_tick()
+        let gated = self.writes.gated()
+        while let (need, wto) = self.waiting_flushes.pop() {
+            var wreply = wto
+            let allowed = not gated or (need <= dur and (self.gate_failed_from == 0 or need < self.gate_failed_from))
+            wreply.send(base_good and allowed)
+        }
+        while let rto = self.ready_flushes.pop() {
+            var rreply = rto
+            rreply.send(base_good)
+        }
+        while let sto = self.ready_syncs.pop() {
+            var sreply = sto
+            sreply.send(base_good and (not gated or (self.gate_failed_from == 0 and self.writes.is_empty())))
+        }
         var logged = List<Entry>()
         if let e = self.storage.drain() {
             logged.push(Entry.error("Failed to close the region files: {e}"))
@@ -2721,12 +2860,24 @@ impl IoState {
                 reply.send(true)
             },
             Ask.FlushReady(to) => {
+                let good = self.failed_writes.is_empty() and not self.sync_failed
                 var reply = to
-                reply.send(true)
+                reply.send(good)
+            },
+            Ask.FlushAt(need, to) => {
+                let base_good = self.failed_writes.is_empty() and not self.sync_failed
+                let allowed = not self.writes.gated() or (need <= self.writes.durable_tick() and (self.gate_failed_from == 0 or need < self.gate_failed_from))
+                var reply = to
+                reply.send(base_good and allowed)
             },
             Ask.Sync(to) => {
                 var reply = to
                 reply.send(true)
+            },
+            Ask.SyncReady(to) => {
+                let good = self.failed_writes.is_empty() and not self.sync_failed and (not self.writes.gated() or (self.gate_failed_from == 0 and self.writes.is_empty()))
+                var reply = to
+                reply.send(good)
             },
             Ask.Starts(_, to) => {
                 var reply = to
@@ -2753,6 +2904,22 @@ impl IoState {
     fn close(mut self) {
         if not self.writes.is_empty() {
             _ = self.write_out()
+        }
+        let base_good = self.failed_writes.is_empty() and not self.sync_failed
+        let dur = self.writes.durable_tick()
+        let gated = self.writes.gated()
+        while let (need, wto) = self.waiting_flushes.pop() {
+            var wreply = wto
+            let allowed = not gated or (need <= dur and (self.gate_failed_from == 0 or need < self.gate_failed_from))
+            wreply.send(base_good and allowed)
+        }
+        while let rto = self.ready_flushes.pop() {
+            var rreply = rto
+            rreply.send(base_good)
+        }
+        while let sto = self.ready_syncs.pop() {
+            var sreply = sto
+            sreply.send(base_good and (not gated or (self.gate_failed_from == 0 and self.writes.is_empty())))
         }
         var logged = List<Entry>()
         if let e = self.storage.drain() {
@@ -6021,6 +6188,11 @@ impl ChunkGate {
     pub fn durable(mut self, tick: u64) {
         self.to.send(Ask.Durable(tick))
     }
+
+    /// A journal batch at or before `tick` failed to persist; latches gate failure.
+    pub fn failed(mut self, tick: u64) {
+        self.to.send(Ask.Failed(tick))
+    }
 }
 
 // Hand the result to the scheduler before the worker returns its terrain job. It only goes
@@ -6709,6 +6881,17 @@ impl ChunkJobs {
         return some(reply)
     }
 
+    /// Asks the IO thread to wait until `ChunkGate` durability reaches `tick`, write ready chunks
+    /// without bypassing `ChunkGate`, and reply with write/sync status (CAL-1761).
+    pub fn flush_probe_at(mut self, tick: u64) -> Receiver<bool>? {
+        if self.storage != none {
+            return none
+        }
+        let reply = Receiver<bool>()
+        self.to_asks.send(Ask.FlushAt(tick, reply.sender()))
+        return some(reply)
+    }
+
     /// Asks the IO thread to write and fsync every chunk it was handed, replying with whether all
     /// writes and syncs succeeded.
     pub fn sync_probe(mut self) -> Receiver<bool>? {
@@ -6717,6 +6900,18 @@ impl ChunkJobs {
         }
         let reply = Receiver<bool>()
         self.to_asks.send(Ask.Sync(reply.sender()))
+        return some(reply)
+    }
+
+    /// Asks the IO thread to write only chunks already permitted by `ChunkGate`, fsync region
+    /// files, and reply `true` only when writes and sync succeeded with no gated chunks left
+    /// unwritten (CAL-1761).
+    pub fn sync_ready_probe(mut self) -> Receiver<bool>? {
+        if self.storage != none {
+            return none
+        }
+        let reply = Receiver<bool>()
+        self.to_asks.send(Ask.SyncReady(reply.sender()))
         return some(reply)
     }
 

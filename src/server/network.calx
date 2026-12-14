@@ -1725,9 +1725,10 @@ struct LevelEntities {
     // till it comes to be full and they're loaded again (CAL-161).
     generated: OpenHashMap<i64, List<Tag>> = OpenHashMap<i64, List<Tag>>()
     jobs: EntityJobs? = none
-    // Unloaded entity chunk snapshots held for the next atomic rescue-journal commit, and chunks
-    // reloaded before that commit whose live state must still be journaled (CAL-1761).
-    journal_unloaded: Map<i64, (ChunkPos, Tag?)> = Map<i64, (ChunkPos, Tag?)>()
+    // Unloaded entity chunk snapshots held until durably confirmed in a rescue-journal batch
+    // `(pos, tag, earliest_submitted_seq)`, and chunks reloaded before commit whose live state
+    // must still be journaled (CAL-1761).
+    journal_unloaded: Map<i64, (ChunkPos, Tag?, u64)> = Map<i64, (ChunkPos, Tag?, u64)>()
     journal_reloaded: Set<i64> = Set<i64>()
     stopping: bool = false
     saved_all: bool = false
@@ -4155,6 +4156,7 @@ pub struct Network {
     journal_server_tick: u64 = 0
     journal_opened_tick: u64 = 0
     journal_progress_slot: u64 = 0
+    journal_durable_seq: u64 = 0
     // Dedicated dimension rotation cursor for budgeted chunk staging, advanced only on eligible
     // chunk-draining steps (CAL-1761).
     journal_dim: usize = 0
@@ -5423,7 +5425,7 @@ impl Network {
             if self.levels[d].no_save {
                 continue
             }
-            var mine = if self.journal_every > 0 { self.levels[d].flush_saves_synced() } else { self.levels[d].flush_saves_asked() }
+            var mine = if self.journal_every > 0 { self.levels[d].flush_saves_synced_ready() } else { self.levels[d].flush_saves_asked() }
             while let r = mine.pop() {
                 probes.push((d, r))
             }
@@ -5641,12 +5643,23 @@ impl Network {
                 }
             }
         }
-        // Every level's IO threads asked at once, then waited on, as each writes by itself.
-        var asked = List<Receiver<bool>>()
+        // Confirm the saver's freeze batch and live files are durable before flushing region IO,
+        // so a failed freeze saver batch cannot push uncommitted chunks ahead of the journal.
+        var saver_ok = true
         if let s = self.saving {
             var flusher = s.flusher()
-            asked.push(flusher.ask())
+            var barrier = flusher.ask()
+            saver_ok = barrier.wait() ?? false
         }
+        if not saver_ok {
+            self.restart_io_failed = true
+            for d in self.all_levels() {
+                self.levels[d].clear_preflushed()
+            }
+            return false
+        }
+        // Every level's IO threads asked at once, then waited on, as each writes by itself.
+        var asked = List<Receiver<bool>>()
         for d in self.all_levels() {
             var mine = if self.journal_every > 0 { self.levels[d].flush_saves_synced() } else { self.levels[d].flush_saves_asked() }
             while let r = mine.pop() {
@@ -8336,6 +8349,7 @@ impl Network {
         if self.journal_every > 0 {
             self.journal_now()
             self.wait_saves()
+            self.prune_journal_unloaded()
         }
         for d in self.all_levels() {
             let id = self.world.dims[d].id.to_string()
@@ -8899,6 +8913,7 @@ impl Network {
         self.journal_in = self.journal_every
         self.journal_opened_tick = self.journal_server_tick
         self.journal_progress_slot = 0
+        self.journal_durable_seq = 0
         self.journal_dim = 0
         self.clear_staged_journal_chunks()
     }
@@ -9147,6 +9162,7 @@ impl Network {
     // `level.dat`, saved data, plugin services, every staged/dirty chunk across all dimensions,
     // and entity chunks. The saver leaves out what's as it last wrote it.
     fn journal_snapshot_with(mut self, extra: own List<Save>, live: own List<Save> = [], drain_all: bool = false, all_progress: bool = false) {
+        self.prune_journal_unloaded()
         let tick = u64.wrap(self.world.game_time)
         let server_tick = self.journal_server_tick
         let dims = self.all_levels()
@@ -9191,17 +9207,22 @@ impl Network {
         let shares = journal_batches_in(JOURNAL_ENTITIES_TICKS, self.journal_every)
         for d in dims {
             let folder = self.dim_folder(d)
-            self.journal_entities(d, prev_slot, cur_slot, shares, "{folder}/entities", mut saves)
+            self.journal_entities(d, prev_slot, cur_slot, shares, batch_seq, "{folder}/entities", mut saves)
         }
         if drain_all and self.journal_in == 0 {
             self.journal_in = self.journal_every
         }
+        var saving = self.saving.take() else return
+        saving.tick = tick
+        saving.snapshot(tick, saves, live, batch_seq)
+        self.saving = some(saving)
         // A batch after an autosave, the chunk and entity threads asked to say once they've
-        // written what it handed them, so the journal can let go of its chunks of then.
+        // written what it handed them after durability arrives, so the journal can let go of its
+        // chunks of then without bypassing ChunkGate or EntityGate (CAL-1040, CAL-1761).
         if let at = self.journal_probe_due.take() {
             var probes = List<Receiver<bool>>()
             for d in self.all_levels() {
-                if let p = self.levels[d].chunk_flush_probe() {
+                if let p = self.levels[d].chunk_flush_probe_at(at + 1) {
                     probes.push(p)
                 }
             }
@@ -9221,22 +9242,52 @@ impl Network {
             }
             self.journal_probes = some((at, probes))
         }
+    }
+
+    // Removes preserved unloaded entity snapshots once the saver confirms a batch containing them
+    // is durably synced to the rescue journal; snapshots from failed batches stay retained for
+    // retry in the next atomic batch and shutdown checkpoint (CAL-1761).
+    fn prune_journal_unloaded(mut self) {
         var saving = self.saving.take() else return
-        saving.tick = tick
-        saving.snapshot(tick, saves, live, batch_seq)
+        let ack = saving.take_journal_durable()
         self.saving = some(saving)
+        if ack > self.journal_durable_seq {
+            self.journal_durable_seq = ack
+        }
+        if self.journal_durable_seq == 0 {
+            return
+        }
+        let dur = self.journal_durable_seq
+        for d in 0..self.entities.len() {
+            if self.entities[d] == none {
+                continue
+            }
+            var es = self.take_entities(d)
+            if not es.journal_unloaded.is_empty() {
+                var done_keys = List<i64>()
+                for (k, entry) in es.journal_unloaded {
+                    if entry.2 > 0 and entry.2 <= dur {
+                        done_keys.push(k)
+                    }
+                }
+                for k in done_keys {
+                    _ = es.journal_unloaded.remove(k)
+                }
+            }
+            self.put_entities(d, es)
+        }
     }
 
     // The entity chunks of the level `d` for the journal's batch (CAL-1040), each as
     // `store_entity_chunk` would save it, changing nothing: those an entity came into or went out
     // of since the last batch, so an entity that moves is in one of them and not both; those
     // around each player in the level, whose entities they touch, name, feed, ride, drop and pick
-    // up; those unloaded since the last atomic batch (preserved so entity unloads commit
-    // atomically with chunks and players, CAL-1761); and those with entities in the elapsed slot
-    // range `[from_slot, to_slot)` of `shares`, `journal_entity_share`, so quiet entity chunks
-    // stay within 10 seconds even across multi-step staging. Only loaded chunks whose saved
-    // entities have been read in are snapshotted live.
-    fn journal_entities(mut self, d: usize, from_slot: u64, to_slot: u64, shares: u64, folder: String, out: mut List<Save>) {
+    // up; those unloaded since the last atomic batch (preserved until durably acknowledged so
+    // transient journal failures retry them in the next complete checkpoint, CAL-1761); and those
+    // with entities in the elapsed slot range `[from_slot, to_slot)` of `shares`,
+    // `journal_entity_share`, so quiet entity chunks stay within 10 seconds even across multi-step
+    // staging. Only loaded chunks whose saved entities have been read in are snapshotted live.
+    fn journal_entities(mut self, d: usize, from_slot: u64, to_slot: u64, shares: u64, batch_seq: u64, folder: String, out: mut List<Save>) {
         if d >= self.entities.len() or self.entities[d] == none {
             return
         }
@@ -9303,10 +9354,14 @@ impl Network {
             unloaded_keys.push(k)
         }
         for k in unloaded_keys {
-            if let (pos, tag) = es.journal_unloaded.remove(k) {
-                if not emitted.contains(k) {
-                    out.push(Save.Entities(folder.copy(), pos, tag))
-                }
+            if emitted.contains(k) {
+                _ = es.journal_unloaded.remove(k)
+                continue
+            }
+            if let (pos, tag, submitted) = es.journal_unloaded.remove(k) {
+                out.push(Save.Entities(folder.copy(), pos, tag.copy()))
+                let keep_seq = if submitted > 0 { submitted } else { batch_seq }
+                es.journal_unloaded.insert(k, (pos, tag, keep_seq))
             }
         }
         self.put_entities(d, es)
@@ -9455,6 +9510,7 @@ impl Network {
 
     // Takes in what the saver's saves logged, recording it as the server's loop hands it over.
     fn saves_done(mut self) {
+        self.prune_journal_unloaded()
         var saving = self.saving.take() else return
         var done = saving.take_done()
         self.saving = some(saving)
@@ -60130,7 +60186,7 @@ impl Network {
         if counted == 0 {
             if not fresh {
                 if unloading and self.journal_every > 0 {
-                    es.journal_unloaded.insert(k, (pos, none))
+                    es.journal_unloaded.insert(k, (pos, none, 0u64))
                 }
                 if not es.empty.contains(k) {
                     es.empty.insert(k)
@@ -60149,7 +60205,7 @@ impl Network {
         es.empty.remove(k)
         let encoded = write_entities(pos, some(tags))
         if unloading and self.journal_every > 0 {
-            es.journal_unloaded.insert(k, (pos, encoded.copy()))
+            es.journal_unloaded.insert(k, (pos, encoded.copy(), 0u64))
         }
         if let held = es.jobs.take() {
             var jobs = held
@@ -128329,6 +128385,7 @@ impl Network {
         if self.journal_every > 0 {
             self.journal_now()
             self.wait_saves()
+            self.prune_journal_unloaded()
         }
         for d in self.all_levels() {
             let id = self.world.dims[d].id.to_string()

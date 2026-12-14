@@ -190,28 +190,31 @@ impl Task for EntityIoThread {
             if sealed {
                 // The server's thread, frozen, asks nothing it waits for; what comes anyway is
                 // answered as though nothing were saved, rather than waiting for the seal that
-                // same thread lifts.
+                // same thread lifts, while preserving gate and write failure semantics (CAL-1761).
+                let base_good = failed_writes.is_empty() and not sync_failed and not wal_failed
+                let seal_good = base_good and (not gated or (gate_failed_from == 0 and writes.is_empty()))
                 match ask {
                     Ask.Unseal => sealed = false,
                     Ask.Seal(to) => {
                         var reply = to
-                        reply.send(true)
+                        reply.send(seal_good)
                     },
                     Ask.Flush(to) => {
                         var reply = to
-                        reply.send(true)
+                        reply.send(seal_good)
                     },
                     Ask.FlushReady(to) => {
                         var reply = to
-                        reply.send(true)
+                        reply.send(base_good)
                     },
-                    Ask.FlushAt(_, to) => {
+                    Ask.FlushAt(seq, to) => {
+                        let allowed = not gated or (seq <= durable and (gate_failed_from == 0 or seq < gate_failed_from))
                         var reply = to
-                        reply.send(true)
+                        reply.send(base_good and allowed)
                     },
                     Ask.Sync(to) => {
                         var reply = to
-                        reply.send(true)
+                        reply.send(seal_good)
                     },
                     Ask.Recorded(to) => {
                         var reply = to
@@ -230,14 +233,16 @@ impl Task for EntityIoThread {
                     if ready(writes, needs, gated, durable) {
                         write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                     }
-                    let good = failed_writes.is_empty() and not sync_failed and not wal_failed
+                    let base_good = failed_writes.is_empty() and not sync_failed and not wal_failed
                     while let (need, wto) = waiting_flushes.pop() {
                         var wreply = wto
                         let allowed = not gated or (need <= durable and (gate_failed_from == 0 or need < gate_failed_from))
-                        wreply.send(good and allowed)
+                        wreply.send(base_good and allowed)
                     }
+                    var drain_failed = false
                     var logged = List<Entry>()
                     if let e = storage.drain() {
+                        drain_failed = true
                         logged.push(Entry.error("Failed to close the entity region files: {e}"))
                     }
                     if not logged.is_empty() {
@@ -246,6 +251,7 @@ impl Task for EntityIoThread {
                         done.send(EntityDone.Wrote(lines))
                         self.waker.wake()
                     }
+                    let good = base_good and not drain_failed and (not gated or (gate_failed_from == 0 and writes.is_empty()))
                     sealed = true
                     var reply = to
                     reply.send(good)
@@ -276,10 +282,10 @@ impl Task for EntityIoThread {
                     reply.send(recorded_of(mut storage, chunks))
                 },
                 Ask.Flush(to) => {
-                    if not writes.is_empty() {
-                        _ = write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, mut failed_writes, mut wal_failed)
+                    if ready(writes, needs, gated, durable) {
+                        write_ready(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks, mut needs, gated, durable, mut failed_writes, mut wal_failed)
                     }
-                    let good = failed_writes.is_empty() and not sync_failed and not wal_failed
+                    let good = failed_writes.is_empty() and not sync_failed and not wal_failed and (not gated or (gate_failed_from == 0 and writes.is_empty()))
                     var reply = to
                     reply.send(good)
                 },
@@ -320,7 +326,7 @@ impl Task for EntityIoThread {
                             self.waker.wake()
                         },
                     }
-                    let good = failed_writes.is_empty() and not sync_failed and not wal_failed
+                    let good = failed_writes.is_empty() and not sync_failed and not wal_failed and (not gated or (gate_failed_from == 0 and writes.is_empty()))
                     var reply = to
                     reply.send(good)
                 },
@@ -971,7 +977,9 @@ impl EntityJobs {
         }
         var reply = Receiver<bool>()
         self.to_asks.send(Ask.Seal(reply.sender()))
-        _ = reply.wait()
+        if not (reply.wait() ?? false) {
+            return some(String("Failed to seal entity region files: pending writes failed or remained gated"))
+        }
         return none
     }
 
