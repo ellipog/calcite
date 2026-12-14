@@ -813,6 +813,7 @@ jobs:
     permissions:
       contents: read
       actions: write
+      checks: write
     outputs:
       calx_sha: ${{ steps.calx.outputs.sha }}
       calx_release: ${{ steps.calx.outputs.release }}
@@ -836,6 +837,71 @@ jobs:
       build_server_suite: ${{ steps.plan.outputs.build_server_suite }}
       build_unit_suite: ${{ steps.plan.outputs.build_unit_suite }}
     steps:
+      - name: Guard Rig gate on Windows-only rerun
+        id: windows-gate-guard
+        if: ${{ github.run_attempt > 1 && github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !(github.event.action == 'labeled' && github.event.label.name != 'full-ci') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # When a user clicks "Re-run this job" only on Windows after an earlier green run,
+          # Linux ("Rig gate") is inherited from an earlier attempt and does not rerun. Post a
+          # fresh in_progress "Rig gate" check run immediately so branch protection never treats
+          # the stale attempt-1 green as valid if this Windows rerun fails, cancels, or drifts.
+          jobs_json=""
+          for _ in 1 2 3; do
+            if jobs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100"); then
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$jobs_json" ]; then
+            echo "::error::Failed to query attempt $GITHUB_RUN_ATTEMPT jobs while guarding Rig gate on Windows rerun."
+            exit 1
+          fi
+          truncated=$(jq -r 'if (.total_count // 0) > ((.jobs // []) | length) then "true" else "false" end' <<< "$jobs_json")
+          if [ "$truncated" = "true" ]; then
+            echo "::error::Attempt jobs response truncated while checking whether Rig gate is running in attempt $GITHUB_RUN_ATTEMPT."
+            exit 1
+          fi
+          gate_in_attempt=$(jq -r --argjson attempt "$GITHUB_RUN_ATTEMPT" '
+            if (.jobs | type) == "array" and (.jobs | any(.name == "Rig gate" and .run_attempt == $attempt)) then "true" else "false" end
+          ' <<< "$jobs_json")
+          if [ "$gate_in_attempt" = "true" ]; then
+            echo "windows_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! [[ "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid pull request head SHA '$PR_HEAD_SHA' during Windows-only rerun guard."
+            exit 1
+          fi
+          started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          details_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          jq -n \
+            --arg name "Rig gate" \
+            --arg head_sha "$PR_HEAD_SHA" \
+            --arg status "in_progress" \
+            --arg started_at "$started_at" \
+            --arg details_url "$details_url" \
+            --arg title "Re-verifying Windows rerun (attempt $GITHUB_RUN_ATTEMPT)" \
+            --arg summary "Build release (windows-latest) was rerun independently of Rig gate; holding Rig gate until Windows and Linux plan parity are re-verified." \
+            '{name:$name, head_sha:$head_sha, status:$status, started_at:$started_at, details_url:$details_url, output:{title:$title, summary:$summary}}' \
+            > "$RUNNER_TEMP/rig-gate-guard-start.json"
+          if ! check_id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" \
+            --input "$RUNNER_TEMP/rig-gate-guard-start.json" --jq '.id'); then
+            echo "::error::Cannot update required Rig gate check on a Windows-only rerun (read-only token or Checks API error); use 'Re-run all jobs' instead."
+            exit 1
+          fi
+          if ! [[ "$check_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::Unexpected check run ID '$check_id' while guarding Rig gate on Windows-only rerun."
+            exit 1
+          fi
+          echo "windows_only=true" >> "$GITHUB_OUTPUT"
+          echo "check_run_id=$check_id" >> "$GITHUB_OUTPUT"
+          echo "Holding required Rig gate check (check run $check_id) during Windows-only rerun attempt $GITHUB_RUN_ATTEMPT."
+
       - uses: actions/checkout@v4
         with:
           path: calcite
@@ -1498,6 +1564,66 @@ jobs:
           name: lockstep-windows-latest
           path: calcite/build/lockstep/*/world
           retention-days: 7
+
+      - name: Finalize Rig gate on Windows-only rerun
+        if: ${{ always() && steps.windows-gate-guard.outputs.check_run_id != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
+          CHECK_RUN_ID: ${{ steps.windows-gate-guard.outputs.check_run_id }}
+          JOB_STATUS: ${{ job.status }}
+          EXPECTED_CALX_SHA: ${{ steps.calx.outputs.sha }}
+          EXPECTED_MODE: ${{ steps.plan.outputs.mode }}
+          EXPECTED_INLINE: ${{ steps.plan.outputs.inline_release }}
+          EXPECTED_SUITES: ${{ steps.plan.outputs.build_server_suite }}/${{ steps.plan.outputs.build_unit_suite }}
+        run: |
+          set -euo pipefail
+          conclusion="failure"
+          title="Windows rerun failed"
+          summary="Build release (windows-latest) failed on attempt $GITHUB_RUN_ATTEMPT."
+          fail_step=false
+          if [ "$JOB_STATUS" = "success" ]; then
+            if verify_out=$(cd calcite && calx tools/ci_plan.calx --verify-peer-job \
+              --repo "$GITHUB_REPOSITORY" \
+              --run-id "$GITHUB_RUN_ID" \
+              --run-attempt "$GITHUB_RUN_ATTEMPT" \
+              --peer-job "Rig gate" \
+              --self-job "Build release (windows-latest)" \
+              --expected-calx-sha "$EXPECTED_CALX_SHA" \
+              --expected-mode "$EXPECTED_MODE" \
+              --expected-inline "$EXPECTED_INLINE" \
+              --expected-suites "$EXPECTED_SUITES" 2>&1); then
+              echo "$verify_out"
+              conclusion="success"
+              title="Windows rerun verified"
+              summary="$verify_out"
+            else
+              echo "$verify_out"
+              conclusion="failure"
+              title="Windows rerun peer verification failed"
+              summary="$verify_out"
+              fail_step=true
+            fi
+          elif [ "$JOB_STATUS" = "cancelled" ]; then
+            conclusion="cancelled"
+            title="Windows rerun cancelled"
+            summary="Build release (windows-latest) was cancelled on attempt $GITHUB_RUN_ATTEMPT."
+          fi
+          completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          jq -n \
+            --arg status "completed" \
+            --arg conclusion "$conclusion" \
+            --arg completed_at "$completed_at" \
+            --arg title "$title" \
+            --arg summary "$summary" \
+            '{status:$status, conclusion:$conclusion, completed_at:$completed_at, output:{title:$title, summary:$summary}}' \
+            > "$RUNNER_TEMP/rig-gate-guard-finish.json"
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/check-runs/$CHECK_RUN_ID" \
+            --input "$RUNNER_TEMP/rig-gate-guard-finish.json" > /dev/null
+          if [ "$fail_step" = "true" ]; then
+            exit 1
+          fi
 
   release-tests-linux:
     name: Release tests (ubuntu-latest ${{ matrix.shard }})
