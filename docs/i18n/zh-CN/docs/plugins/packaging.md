@@ -31,6 +31,9 @@ tags = ["homes", "teleport"]
 homepage = "https://example.org/homes"
 source = "https://example.org/homes/src"
 issues = "https://example.org/homes/issues"
+license = "MIT"
+notes = "Homes can have names."
+description_file = "assets/description.md"
 
 [[directory.compatibility]]
 mc_version = "26.4"
@@ -43,6 +46,9 @@ players = "no_client_install"
 - `category`（必填）：`admin`、`chat`、`economy`、`gameplay`、`library`、`minigames`、`protection`、`utility`、`world` 或 `other` 之一。
 - `tags`：最多 5 个，每个由 1 到 24 个 `a` 到 `z`、`0` 到 `9` 和 `-` 组成，不能重复。
 - `homepage`、`source`、`issues`：不超过 256 字节的 `https://` 链接，指向 `example.org` 这样的域名，路径可选，不能包含端口、用户、查询或片段。
+- `license`：该版本的许可证，写成不超过 256 字节的 SPDX 许可证表达式，例如 `MIT` 或 `Apache-2.0 OR MIT`。模组移植版的上游许可证仍写在 `license_or_permission` 中。
+- `notes`：该版本的更新内容，不超过 2000 个字符，可以分多行。
+- `description_file`：压缩包 `assets/` 目录中的一个 Markdown 文件，例如 `assets/description.md`，用于在插件目录页面介绍插件。它必须是 UTF-8，不超过 20000 个字符，除制表符和换行外，遵循与其他文本相同的字符规则。插件目录在上传时检查它，并在条目旁显示，但它不属于签名的条目。
 - `[[directory.compatibility]]`（至少一行）：该版本支持的 Minecraft 版本和协议，以及它运行所需的 Calcite 版本。如果 `plugin.toml` 设置了 `mc_version` 或 `protocol`，每一行都必须与之一致。`players` 为 `no_client_install`，或者是一个 `[directory.compatibility.players]` 表，写明玩家需要安装的模组：`mod`、`mod_version`、`loader`、`loader_version`，以及可选的 `dependencies` 表（模组名称和版本）。条目中的每一行都会带上 `[dependencies]` 中的硬依赖。
 
 模组移植版需要添加 `[directory.port]` 表，包含 `upstream`、`project_page`（带路径的 `https://` 页面，不能是 `.jar` 或 `.zip` 下载）、`authors`、`maintainers` 和 `license_or_permission`，并且每一行都要写明 `players`。
