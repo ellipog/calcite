@@ -122,7 +122,7 @@ import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FullChange, Heard, Level
 import server.link.{AdoptionStep, FileRead, InPass, Input, Link, Report, StreamOutcome}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
-import server.log.{Entry, Look}
+import server.log.{Entry, Log, Look}
 import server.pregen.{Choice, MOST_HELD, MOST_STARTED_A_TICK, Run, Selection, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
 import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, ProfileOptions, ProfileUpload, Profiler, ServerSnapshot, start_upload}
 import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_monitor_line_in, format_mspt_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_upload_done_in, parse_start_options_in, parse_stop_options_in}
@@ -138,13 +138,13 @@ import server.play.{environment_with, World, WorldState, component_of as text_of
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
 import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
-import server.i18n.{plugin_pack_source}
+import server.i18n.{StoreEvent, plugin_pack_source}
 import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.saving.{Save, Saving}
 import storage.rescue.{JournalSetup, remove_journals}
-import server.waypoints.{Beacon, Told, Waypoints, receives, transmits}
+import server.waypoints.{Beacon, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
 import std.io.{is_terminal}
 import std.crypto.{RsaPublicKey, X25519Key, compare_digest}
 import std.bytes.{hex as bytes_hex, put_u32_le, u64_le}
@@ -167,7 +167,7 @@ import storage.players.{PlayerFiles, SavedPosition, saved_position}
 import storage.progress.{ProgressFiles}
 import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
-import storage.store.{DimensionStores, RecordKind, RecordStore, StoreId}
+import storage.store.{DimensionStores, RecordKind, RecordStore, StoreId, store_error, store_line}
 import std.fs.{current_dir, disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, remove_dir_all, set_current_dir, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
@@ -4928,6 +4928,27 @@ impl Network {
     /// Takes a live server locale change triggered via console/RCON `calcite language`, if any.
     pub fn take_locale_changed(mut self) -> Locale? {
         return self.locale_changed.take()
+    }
+
+    /// Gives `out`, and the dashboard it draws, the language a `calcite language` change set
+    /// since it was last asked, and gives that language back for the updater, or none where it
+    /// didn't change (CAL-1828).
+    pub fn give_locale(mut self, out: mut Log) -> Locale? {
+        let loc = self.take_locale_changed() else return none
+        out.set_locale(loc)
+        return some(loc)
+    }
+
+    /// Hands `out` what was logged since, once `give_locale` gave it the language a
+    /// `calcite language` change set: one the console ran in the tick that logged them, with a
+    /// stop after it, shows the stop's lines in it, a store's too (CAL-1828). The language given,
+    /// for the updater, or none.
+    pub fn log_to(mut self, out: mut Log) -> Locale? {
+        let changed = self.give_locale(mut out)
+        for e in self.take_logs() {
+            out.entry(String("Server thread"), e)
+        }
+        return changed
     }
 
     // Effective locale for a connected player: personal `/calcite language` override, else client
@@ -10758,6 +10779,32 @@ impl Network {
     }
 }
 
+impl PeerLookup for Network {
+    fn peer(self, dim: usize, id: i32) -> PeerView? {
+        let slot = self.slot_of_entity(id) else return none
+        let c = self.connections[slot] else return none
+        if c.player.dim != dim {
+            return none
+        }
+        return some(PeerView { x: c.player.x, y: c.player.y, z: c.player.z, center_x: c.player.center_x, center_z: c.player.center_z, view: c.player.view })
+    }
+
+    fn peer_icon(self, dim: usize, id: i32) -> ((i64, i64), String, i32?)? {
+        let slot = self.slot_of_entity(id) else return none
+        let c = self.connections[slot] else return none
+        if c.player.dim != dim {
+            return none
+        }
+        let (style, given) = icon_of(c)
+        let color = if given != none { given } else { self.waypoint_color(c) }
+        let uuid = match c.profile {
+            some(p) => (p.id.most, p.id.least),
+            none => (0, 0),
+        }
+        return some((uuid, style, color))
+    }
+}
+
 impl WholeTick for Network {
     // `processPacketsAndTick` runs the packets held for the tick first (CAL-150).
     fn packet_phase(mut self, now: u64) -> bool {
@@ -11380,6 +11427,9 @@ impl Network {
                 }
             }
             self.profiler.add_dim_phase_since(d, PHASE_BLOCK_ENTITIES, p_be_0)
+        } else {
+            // No wave runs in an empty level, so it keeps no shares for one (CAL-1748).
+            self.levels[d].let_go_of_idle_terrain()
         }
         self.make_drops(d)
         self.send_level_events(d)
@@ -13559,17 +13609,85 @@ impl Network {
     // Sends what the locator bar told each of its receivers, the player `con` among them
     // (CAL-174).
     fn tell_waypoints(mut self, told: List<Told>, con: mut Connection) {
-        for t in told {
-            let packet = encode_play(ClientboundWaypoint { operation: t.operation, body: t.body.copy() })
-            self.send_to_seen_with([t.receiver], packet, mut con)
+        var i: usize = 0
+        while i < told.len() {
+            let op = told[i].operation
+            let body = told[i].body.copy()
+            var rcvs: List<i32> = [told[i].receiver]
+            i += 1
+            while i < told.len() {
+                if told[i].operation == op and told[i].body == body {
+                    rcvs.push(told[i].receiver)
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let packet = encode_play(ClientboundWaypoint { operation: op, body: body })
+            self.send_to_seen_with(rcvs, packet, mut con)
+        }
+    }
+
+    // Sends pre-grouped waypoint batches while `con` is taken out of `self.connections`, encoding
+    // and pre-framing each distinct `(operation, body)` payload once while strictly preserving
+    // receiver dispatch order across non-adjacent runs (CAL-1768, CAL-1774).
+    fn tell_waypoint_batches(mut self, batches: List<ToldBatch>, con: mut Connection) {
+        if batches.len() <= 1 {
+            for b in batches {
+                if b.receivers.is_empty() {
+                    continue
+                }
+                let packet = encode_play(ClientboundWaypoint { operation: b.operation, body: b.body.copy() })
+                self.send_to_seen_with(b.receivers, packet, mut con)
+            }
+            return
+        }
+        var cache = List<(i32, List<u8>, List<u8>, Fanout)>()
+        for b in batches {
+            if b.receivers.is_empty() {
+                continue
+            }
+            var found: usize? = none
+            for i in 0..cache.len() {
+                if cache[i].0 == b.operation and cache[i].1 == b.body {
+                    found = some(i)
+                    break
+                }
+            }
+            if let idx = found {
+                let pkt = cache[idx].2.copy()
+                var fan = cache[idx].3.copy()
+                self.send_to_seen_with_fanout(b.receivers, mut fan, pkt, mut con)
+                cache[idx].3 = fan
+            } else {
+                let pkt = encode_play(ClientboundWaypoint { operation: b.operation, body: b.body.copy() })
+                var fan = self.fanout_of(pkt)
+                self.send_to_seen_with_fanout(b.receivers, mut fan, pkt, mut con)
+                if cache.len() < 8 {
+                    cache.push((b.operation, b.body.copy(), pkt, fan))
+                }
+            }
         }
     }
 
     // Sends what the locator bar told each of its receivers, none taken out (CAL-490).
     fn tell_waypoints_out(mut self, told: List<Told>) {
-        for t in told {
-            let packet = encode_play(ClientboundWaypoint { operation: t.operation, body: t.body.copy() })
-            self.send_to_seen([t.receiver], packet)
+        var i: usize = 0
+        while i < told.len() {
+            let op = told[i].operation
+            let body = told[i].body.copy()
+            var rcvs: List<i32> = [told[i].receiver]
+            i += 1
+            while i < told.len() {
+                if told[i].operation == op and told[i].body == body {
+                    rcvs.push(told[i].receiver)
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let packet = encode_play(ClientboundWaypoint { operation: op, body: body })
+            self.send_to_seen(rcvs, packet)
         }
     }
 
@@ -13768,6 +13886,33 @@ impl Network {
                 }
             }
         }
+        if d < self.entities.len() and self.pairs_held != some(d) {
+            var can_fast = false
+            let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
+            let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
+            if let es_ref = self.entities[d] {
+                if not es_ref.list.has_any_riders() and not es_ref.list.has_passengers(con.player.entity_id) and con.player.vehicle == none {
+                    can_fast = true
+                }
+            }
+            if can_fast and self.all_default_waypoints(d, con) {
+                let (style, own_color) = icon_of(con)
+                let color = if own_color != none { own_color } else { self.waypoint_color(con) }
+                let uuid = match con.profile {
+                    some(p) => (p.id.most, p.id.least),
+                    none => (0i64, 0i64),
+                }
+                let me_view = PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
+                var es = self.take_entities(d)
+                var batches = List<ToldBatch>()
+                let done = es.waypoints.update_moved_fast(con.player.entity_id, me_view, uuid, style, color, tx, rx, con.player.mode == GameType.Spectator, false, d, self, mut batches)
+                self.put_entities(d, es)
+                if done {
+                    self.tell_waypoint_batches(batches, mut con)
+                    return true
+                }
+            }
+        }
         let others = self.level_slots(d)
         if others.is_empty() {
             if let es_ref = self.entities[d] {
@@ -13798,19 +13943,35 @@ impl Network {
         let d = con.player.dim
         if d < self.entities.len() {
             var seek_ok = false
+            var can_fast = false
+            let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
+            let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
             if let es_ref = self.entities[d] {
                 let bx = i32.saturate(con.player.x.floor())
                 let by = i32.saturate(con.player.y.floor())
                 let bz = i32.saturate(con.player.z.floor())
-                let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
-                let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
                 let has_pass = es_ref.list.has_passengers(con.player.entity_id)
-                if not es_ref.list.has_any_riders() and con.player.vehicle == none and es_ref.waypoints.seek_noop(con.player.entity_id, bx, by, bz, tx, rx, con.player.mode == GameType.Spectator, has_pass) {
-                    seek_ok = true
+                if not es_ref.list.has_any_riders() and con.player.vehicle == none {
+                    if es_ref.waypoints.seek_noop(con.player.entity_id, bx, by, bz, tx, rx, con.player.mode == GameType.Spectator, has_pass) {
+                        seek_ok = true
+                    } else if not has_pass and self.pairs_held != some(d) {
+                        can_fast = true
+                    }
                 }
             }
             if seek_ok and self.all_default_waypoints(d, con) {
                 return
+            }
+            if can_fast and self.all_default_waypoints(d, con) {
+                let me_view = PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
+                var es = self.take_entities(d)
+                var batches = List<ToldBatch>()
+                let done = es.waypoints.update_player_fast(con.player.entity_id, me_view, tx, rx, con.player.mode == GameType.Spectator, false, d, self, mut batches)
+                self.put_entities(d, es)
+                if done {
+                    self.tell_waypoint_batches(batches, mut con)
+                    return
+                }
             }
         }
         let others = self.level_slots(d)
@@ -17122,47 +17283,85 @@ impl Network {
     // session ID goes once there are no connections not handled. What was typed into the console
     // runs right after, `console_inputs` (D432).
     fn tick_connections(mut self, now: u64) {
+        self.waypoint_defaults_valid = false
+        self.waypoint_defaults_dim.clear()
         var journal_fresh = false
         for i in self.by_accepting() {
             var con = self.connections[i].take() else continue
             if con.gone {
+                self.waypoint_defaults_valid = false
+                self.waypoint_defaults_dim.clear()
                 journal_fresh = self.lost_with(mut con, journal_fresh)
                 continue
             }
             if con.closing and not con.handled {
+                self.waypoint_defaults_valid = false
+                self.waypoint_defaults_dim.clear()
                 journal_fresh = self.lost_with(mut con, journal_fresh)
                 con.handled = true
             }
             let open = not con.closing
             var play_rest: bool? = none
+            var keep_wp_cache = false
             if open {
                 journal_fresh = false
                 match con.phase {
-                    Phase.Login => self.tick_login(mut con),
-                    Phase.Configuration => self.tick_configuration(mut con, now),
+                    Phase.Login => {
+                        self.waypoint_defaults_valid = false
+                        self.waypoint_defaults_dim.clear()
+                        self.tick_login(mut con)
+                    },
+                    Phase.Configuration => {
+                        self.waypoint_defaults_valid = false
+                        self.waypoint_defaults_dim.clear()
+                        self.tick_configuration(mut con, now)
+                    },
                     Phase.Play => {
                         // One a hot restart asked back to configuration waits for its client's
                         // word, out of the world, with nothing sent it meanwhile (CAL-909).
                         if not con.carried.reconfiguring {
+                            let wp_dim = con.player.dim
+                            let wp_attr_ver = con.player.attributes.version()
+                            if con.rejoin.remount != none {
+                                self.waypoint_defaults_valid = false
+                                self.waypoint_defaults_dim.clear()
+                            } else {
+                                self.waypoint_defaults_valid = true
+                            }
                             // `do_tick` may step on a turtle egg or brush a suspicious block,
                             // rolling block or brush loot in the player's dimension (CAL-1470).
                             self.sequences_to(con.player.dim)
                             self.playing_slot = some(i)
                             play_rest = self.tick_play(mut con, now)
                             self.playing_slot = none
+                            keep_wp_cache = play_rest != none and not con.closing and not con.gone and not con.player.removed and con.player.dim == wp_dim and con.player.attributes.version() == wp_attr_ver and Network.is_default_waypoint_player(con) and not self.has_pending_cleanup() and self.held_grants.is_empty() and con.player.suggest_request == none
+                        } else {
+                            self.waypoint_defaults_valid = false
+                            self.waypoint_defaults_dim.clear()
                         }
                     },
-                    _ => {},
+                    _ => {
+                        self.waypoint_defaults_valid = false
+                        self.waypoint_defaults_dim.clear()
+                    },
                 }
+            }
+            if not keep_wp_cache {
+                self.waypoint_defaults_valid = false
+                self.waypoint_defaults_dim.clear()
             }
             if let alive = play_rest {
                 if self.held_grants.is_empty() and con.player.suggest_request == none {
                     let timeout = self.idle_timeout
                     if alive and not con.closing and con.player.last_action > 0 and timeout > 0 and millis(now) - con.player.last_action > i64(timeout) * 60000 and not con.player.won_game {
+                        self.waypoint_defaults_valid = false
+                        self.waypoint_defaults_dim.clear()
                         self.disconnect(mut con, Component.translatable("multiplayer.disconnect.idling", []))
                         self.close(mut con)
                     }
                 } else {
+                    self.waypoint_defaults_valid = false
+                    self.waypoint_defaults_dim.clear()
                     self.connections[i] = some(con)
                     self.grants_due_slots()
                     self.tick_play_end(i, alive, now)
@@ -17181,9 +17380,13 @@ impl Network {
             self.connections[i] = some(con)
             if not self.held_grants.is_empty() {
                 journal_fresh = false
+                self.waypoint_defaults_valid = false
+                self.waypoint_defaults_dim.clear()
             }
             self.grants_due_slots()
         }
+        self.waypoint_defaults_valid = false
+        self.waypoint_defaults_dim.clear()
         if not self.world.settings.rig_gate {
             self.link.flush()
         }
@@ -17388,6 +17591,33 @@ impl Network {
         let es = self.entities[d] else return 0
         let regions = es.regions else return 0
         return regions.value.mob_views
+    }
+
+    /// Has each level check its mob waves' columns against its own as they're made (CAL-1748).
+    pub fn check_mob_terrain(mut self, on: bool) {
+        for d in 0..self.levels.len() {
+            self.levels[d].check_terrain = on
+        }
+    }
+
+    /// The level `d`'s mob waves' shares kept between waves, as `Level.terrain_shares` gives them.
+    pub fn mob_terrain_shares(self, d: usize) -> (usize, usize, u64) {
+        return self.levels[d].terrain_shares()
+    }
+
+    /// The level `d`'s `Level.mob_terrain_revision`.
+    pub fn mob_terrain_revision(self, d: usize) -> u64 {
+        return self.levels[d].mob_terrain_revision()
+    }
+
+    /// The level `d`'s `Level.catalyst_after_listener_read`.
+    pub fn catalyst_after_listener_read(mut self, d: usize, x: f64, y: f64, z: f64) -> (bool, bool, bool, bool) {
+        return self.levels[d].catalyst_after_listener_read(x, y, z)
+    }
+
+    /// The level `d`'s `Level.catalyst_after_block_entity_read`.
+    pub fn catalyst_after_block_entity_read(mut self, d: usize, x: f64, y: f64, z: f64, bx: i32, by: i32, bz: i32) -> (bool, bool, bool) {
+        return self.levels[d].catalyst_after_block_entity_read(x, y, z, bx, by, bz)
     }
 
     pub fn mob_turn_cost(self, d: usize) -> (usize, usize) {
@@ -24312,7 +24542,10 @@ impl Network {
     // links, `hasIndirectPassenger` (CAL-1094).
     fn mob_beacons(self, d: usize, es: LevelEntities) -> List<Beacon> {
         var out = List<Beacon>()
-        for id in es.waypoints.transmitters() {
+        if not es.waypoints.has_others() {
+            return out
+        }
+        for id in es.waypoints.other_transmitters() {
             var found = es.list.waypoint_of(id)
             var found_dim = d
             var found_owner: (i64, i64)? = none
@@ -31157,7 +31390,7 @@ impl Network {
         }
         var es = self.take_entities(d)
         es.list.combat_level = d
-        self.levels[d].terrain_builds = 0
+        self.levels[d].let_go_of_idle_terrain()
         es.list.dependency_rows = 0
         if let regions = mut es.regions {
             regions.value.reconcile(d, self.regions.entity_owners, mut es.list)
@@ -55467,8 +55700,10 @@ impl Network {
                 link_pkt = packet.copy()
             }
             con.last_sent = (con.outbound, pid)
-            con.out.packet(packet)
-            Network.gate_records(mut con)
+            if self.sending.contain_test or not con.out.push_plain(packet) {
+                con.out.packet(packet)
+                Network.gate_records(mut con)
+            }
             if not con.listed {
                 con.listed = true
                 list_conn = some(con.conn)
@@ -55517,18 +55752,48 @@ impl Network {
         }
     }
 
+    fn send_fanout_con(mut self, con: mut Connection, fan: mut Fanout, packet: List<u8>) {
+        if con.gone or con.closing {
+            return
+        }
+        if not fan.global_slow and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and not (con.outbound == State.Play and fan.is_boss) {
+            if not fan.link_live {
+                self.link.sent(con.conn, packet)
+            }
+            con.last_sent = (con.outbound, fan.pid)
+            var pushed = false
+            if let f = fan.framed {
+                pushed = con.out.push_preframed(f, packet.len(), fan.threshold)
+            }
+            if not pushed {
+                if fan.shared == none {
+                    fan.shared = some(Shared(packet.copy()))
+                }
+                if let s = fan.shared {
+                    con.out.shared_packet(s.copy())
+                }
+                Network.gate_records(mut con)
+            }
+            self.list(mut con)
+            return
+        }
+        self.send_bytes(mut con, packet.copy())
+    }
+
     // `send_to_seen`, while the player `con` is taken out of the connections.
     fn send_to_seen_with(mut self, seen: List<i32>, packet: List<u8>, con: mut Connection) {
         if seen.is_empty() {
             return
         }
         var fan = self.fanout_of(packet)
+        self.send_to_seen_with_fanout(seen, mut fan, packet, mut con)
+    }
+
+    fn send_to_seen_with_fanout(mut self, seen: List<i32>, fan: mut Fanout, packet: List<u8>, con: mut Connection) {
         let me = con.player.entity_id
         for p in seen {
             if p == me {
-                if not con.closing {
-                    self.send_bytes(mut con, packet.copy())
-                }
+                self.send_fanout_con(mut con, mut fan, packet)
                 continue
             }
             let slot = self.slot_of_entity(p) else continue
@@ -55978,7 +56243,7 @@ impl Network {
         let id = StoreId { world: self.level_name.copy(), dimension: self.world.dims[d].id.to_string() }
         let taken = store_taken(d, kind)
         if self.stores_taken.contains(taken) {
-            self.logs.push(Entry.error("Refused to open the {kind.folder()} store of {id.dimension} in {id.world} again: a thread has it already"))
+            self.logs.push(store_error(store_line(StoreEvent.Taken, kind, id)))
             return none
         }
         self.stores_taken.insert(taken)
@@ -55995,8 +56260,9 @@ impl Network {
         if d >= self.stores.len() {
             return
         }
+        let id = StoreId { world: self.level_name.copy(), dimension: self.world.dims[d].id.to_string() }
         for (kind, why) in self.stores[d].drain_rest() {
-            self.logs.push(Entry.error("Failed to close the {kind.folder()} store of {self.world.dims[d].id.to_string()} in {self.level_name}: {why}"))
+            self.logs.push(store_error(store_line(StoreEvent.CloseFailed(why.copy()), kind, id)))
         }
     }
 
@@ -98633,9 +98899,7 @@ impl Network {
                     var out = List<Told>()
                     es.waypoints.break_all(mut out)
                     self.put_entities(d, es)
-                    for t in out {
-                        self.send_to_seen([t.receiver], encode_play(ClientboundWaypoint { operation: t.operation, body: t.body.copy() }))
-                    }
+                    self.tell_waypoints_out(out)
                 }
             }
         } else if name == "advance_time" {
@@ -120097,8 +120361,10 @@ impl Network {
         }
         self.link.sent(con.conn, outgoing)
         con.last_sent = sent_now
-        con.out.packet(outgoing)
-        Network.gate_records(mut con)
+        if self.sending.contain_test or not con.out.push_plain(outgoing) {
+            con.out.packet(outgoing)
+            Network.gate_records(mut con)
+        }
         self.list(mut con)
     }
 
