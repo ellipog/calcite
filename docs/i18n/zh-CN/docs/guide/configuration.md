@@ -112,7 +112,18 @@ Calcite 将同版本更新与跨 Minecraft 大版本升级分开处理：
 
 安装 WASM 插件时**二选一**：使用 `plugins/hello.calcite`，zip 根目录只放 `plugin.toml` 和 `plugin.wasm`；或将 `plugins/hello.wasm` 和 `plugins/hello.toml` 放在一起。
 
-Calcite 优先使用与服务器操作系统和 CPU 架构匹配的原生库（如 `native/linux-x64.so`）。此时若插件 ID 不在 `trusted-plugins` 中，Calcite 会拒绝加载该包，不会改用 WASM。没有匹配的原生库时，若有 `plugin.wasm` 则使用它。
+Calcite 优先使用与服务器操作系统和 CPU 架构匹配的原生库（如 `native/linux-x64.so`）。此时若插件 ID 不在 `trusted-plugins` 中，除非 `wasm-plugins` 列出了它，Calcite 会拒绝加载该包，不会改用 WASM。没有匹配的原生库时，若有 `plugin.wasm` 则使用它。
+
+若要改用插件的 `plugin.wasm`，把它的 ID 加入 `wasm-plugins`（以逗号分隔）。这样即使它有原生构建或不在 `trusted-plugins` 中，也会以 WASM 运行；列出的插件若没有 `plugin.wasm`，则不会加载。`wasm-plugins=*` 对所有带 `plugin.wasm` 的插件生效。没有它的插件按没有此设置时的方式加载，控制台会提及一次（“以原生方式运行：它没有可供 wasm-plugins=* 使用的 WASM 构建”）。`*` 和 ID 可以同时使用：列出但没有 `plugin.wasm` 的 ID 仍会被拒绝。
+
+强制以 WASM 运行的插件保留其权限：与原生方式相同，受信任的插件仍获得它请求的除 `session_op` 外的全部权限，且每项权限在 WASM 下都可用。它的 `data/` 包不会加载，因为只有受信任的原生插件才会加载。它的运行方式还有以下不同：
+
+- `usize` 和 `isize` 是 32 位，而不是 64 位。
+- `plugin-heap-mb` 限制的是它每个实例的内存，而不是单次调用占用的内存。这部分内存在调用之间保留，且不会缩小。它的调用共用一个实例，地形插件另有最多 16 个实例用于世界生成阶段。
+- 超出时间预算的调用会在当前位置被停止，大约超出 1 ms（Windows 上为 16 ms）。原生调用只有在带燃料构建时才会在燃料耗尽时被停止，返回过晚的调用计为一次故障。
+- 发生 panic、陷阱或调用因超出预算被停止后，在重新加载插件之前，之后的每次调用都会失败，但世界生成阶段会获得新的实例。原生插件的下一次调用照常运行。
+
+回放会用当前的 `calcite.properties` 运行 `plugins/` 中的插件，而不管录制时运行的是什么。用不同的 `wasm-plugins` 回放录制，只有在两种构建行为相同时才会一致。
 
 Wasmtime 是共享库，与插件清单无关。加载首个 WASM 插件时，服务器先检查 `CALCITE_WASMTIME` 指定的文件，再到服务器可执行文件所在目录查找 `libwasmtime.so`、`wasmtime.dll` 或 `libwasmtime.dylib`，不会自动下载 Wasmtime。
 
