@@ -12,7 +12,7 @@
 /// the old one's in place; a recording's replay runs those calls as recorded (CAL-2090).
 module test.plugin_reload
 
-import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_PLAYER_JOIN, EVENT_PLAYER_LOGIN, EVENT_TICK_START, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK}
+import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_PLAYER_JOIN, EVENT_PLAYER_LOGIN, EVENT_TICK_START, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, STATUS_STALE_HANDLE}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.notices.{why}
@@ -23,10 +23,12 @@ import protocol.chat.{ServerboundChatCommand}
 import protocol.play.{ClientboundSystemChat}
 import protocol.state.{State}
 import protocol.wire.{Reader}
+import server.handoff.{Received, from_blob}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.log.{Entry}
 import server.rpc.{read_text as read_request}
+import server.restart.{plugins_carried}
 import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.fs.{copy, copy_dir_all, exists, is_dir, list, make_dir_all, read, read_text, remove_dir_all, rename, temp_dir, write, write_text}
@@ -247,7 +249,7 @@ import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Service}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part, registered_target}
 
-@plugin(id: "shop", version: "@VERSION@")
+@plugin(id: "@ID@", version: "@VERSION@")
 pub struct Shop {
     lookup: Lookup
     calls: Calls
@@ -258,20 +260,34 @@ pub struct Lookup {}
 impl Part for Lookup {
     fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
         let s = try ctx.service_lookup(String("bank"), String("bank.coins"), String("@REQ@"))
-        targets.insert(String("shop:bank"), s.raw)
+        targets.insert(String("@ID@:bank"), s.raw)
+        @LOOKUPS@
+        @FINISH@
     }
 }
 
 @on("tick_start")
 pub fn calls(ctx: GlobalCtx, _e: Event) ! AbiError {
-    let raw = registered_target(ctx.token, String("shop:bank")) ?? 0
+    let raw = registered_target(ctx.token, String("@ID@:bank")) ?? 0
     let answer = match ctx.service_call(Service { raw: raw }, 0, []) {
         ok(out) => String.from_utf8(out) ?? String("?"),
         err(e) => "failed {e.code}",
     }
-    try ctx.log(LOG_LEVEL_INFO, "shop {answer} at {raw}")
+    try ctx.log(LOG_LEVEL_INFO, "@ID@ {answer} at {raw}")
 }
 "#
+
+fn shop_source(id: str, version: str, req: str, extra: i32 = 0, refused: bool = false) -> String {
+    let lookups = if extra == 0 { String() } else { #"
+        for i in 0..@EXTRA@ {
+            let another = try ctx.service_lookup(String("bank"), String("bank.coins"), ">=0.0.{i}")
+            if another.raw != s.raw { fail AbiError { code: -7 } }
+        }
+        let repeat = try ctx.service_lookup(String("bank"), String("bank.coins"), String("@REQ@"))
+        if repeat.raw != s.raw { fail AbiError { code: -7 } }
+"#.replace("@EXTRA@", "{extra}") }
+    return String(SHOP).replace("@ID@", id).replace("@VERSION@", version).replace("@LOOKUPS@", lookups).replace("@REQ@", req).replace("@FINISH@", if refused { #"fail AbiError { code: -7 }"# } else { "" })
+}
 
 // The bank's and the shop's versions: the stage each is built into, its ID, its code and its
 // manifest's capabilities and dependencies. The first shop needs only the bank's service, and
@@ -283,11 +299,18 @@ fn service_builds() -> List<(String, str, String, String)> {
         let code = String(BANK).replace("@WORD@", word).replace("@VERSION@", version)
         out.push((String(stage), "bank", code, service_manifest("bank", version, "\"messaging\"", "")))
     }
+    let without_coins = String(BANK).replace("@WORD@", "other").replace("@VERSION@", "1.2.0").replace("bank.coins", "bank.other")
+    out.push((String("bank-other"), "bank", without_coins, service_manifest("bank", "1.2.0", "\"messaging\"", "")))
     let shops = [("shop1", "1.0.0", "^1", "[soft-dependencies]\nbank = \"^1\"\n"), ("shop2", "1.1.0", "^2", "[dependencies]\nbank = \"^2\"\n"), ("shop3", "1.2.0", ">=1.0.0", "[soft-dependencies]\nbank = \">=1.0.0\"\n")]
     for (stage, version, req, depends) in shops {
-        let code = String(SHOP).replace("@VERSION@", version).replace("@REQ@", req)
+        let code = shop_source("shop", version, req)
         out.push((String(stage), "shop", code, service_manifest("shop", version, "\"events\", \"messaging\"", depends)))
     }
+    out.push((String("shop-failed"), "shop", shop_source("shop", "1.3.0", ">=1.0.0", refused: true), service_manifest("shop", "1.3.0", "\"events\", \"messaging\"", "")))
+    for (stage, version, extra) in [("shop-sixteen", "1.4.0", 15), ("shop-seventeen", "1.5.0", 16)] {
+        out.push((String(stage), "shop", shop_source("shop", version, ">=1.0.0", extra), service_manifest("shop", version, "\"events\", \"messaging\"", "")))
+    }
+    out.push((String("kiosk"), "kiosk", shop_source("kiosk", "1.0.0", ">=1.0.0"), service_manifest("kiosk", "1.0.0", "\"events\", \"messaging\"", "[soft-dependencies]\nbank = \">=1.0.0\"\n")))
     return out
 }
 
@@ -407,8 +430,14 @@ fn server(dir: String, runtime: str) -> Rig {
 
 // A server on a flat world in `dir` with the plugins in its plugins folder loaded, `trusted`
 // among them, which one fault disables, and Wasmtime on where `wasm`.
-fn started(dir: String, trusted: own List<String>, wasm: bool) -> Rig {
+fn started(dir: String, trusted: own List<String>, wasm: bool, restart_blob: String? = none) -> Rig {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: trusted, fault_limit: 1 }
+    let handed = if let blob = restart_blob {
+        let Received.Handed(handoff) = from_blob(read(blob)!) else panic("bad service handoff")
+        settings.carried = plugins_carried(handoff)!
+        settings.probation = true
+        some(handoff)
+    } else { none }
     settings.budgets.tick_ms = 5000
     if wasm {
         settings.wasm = some(WasmConfig { allow_download: true })
@@ -419,7 +448,9 @@ fn started(dir: String, trusted: own List<String>, wasm: bool) -> Rig {
     }
     let net = Net.new()!
     var srv = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, "world"), true)
+    if let h = handed { srv.continue_counts(h) }
     srv.install_plugins(host)
+    if handed != none { srv.settle_carried_plugins() }
     let port = srv.listen("127.0.0.1", 0)!
     return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
 }
@@ -727,7 +758,8 @@ fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str)
     var moved = 0u32
     put_plugin("bank", join(banks.copy(), "bank1"), plugins.copy(), bank_runtime, mut moved)
     put_plugin("shop", join(shops.copy(), "shop1"), plugins.copy(), shop_runtime, mut moved)
-    var rig = started(home, [String("bank"), String("shop")], bank_runtime == "wasm" or shop_runtime == "wasm")
+    let wasm = bank_runtime == "wasm" or shop_runtime == "wasm"
+    var rig = started(home.copy(), [String("bank"), String("shop")], wasm)
     let order = rig.server.driver.value!.host.load_order.copy()
     assert(order == [String("bank"), String("shop")], "{order}")
     let runtimes = [rig.server.driver.value!.host.plugins[0].runtime.copy(), rig.server.driver.value!.host.plugins[1].runtime.copy()]
@@ -760,11 +792,25 @@ fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str)
     assert(called(broke_calls, ["v2"], "the refused major version")[0] == first, "the refused version moved the handle")
     assert(bank_words(config.copy()) == [String("v1"), String("v2")], "the refused version's default was saved: {bank_words(config.copy())}")
 
+    let breaks = Notice.NotReloaded(String("bank"), String("1.1.0"), Problem.ReloadBreaks(String("shop"), String("bank.coins")))
+    put_plugin("shop", join(shops.copy(), "shop-failed"), plugins.copy(), shop_runtime, mut moved)
+    let (failed, failed_calls) = swapped(mut rig, "calcite plugin reload shop")
+    assert(failed == [Notice.NotReloaded(String("shop"), String("1.0.0"), Problem.OnLoad(-7))], "{failed}")
+    assert(called(failed_calls, ["v2"], "the refused shop reload")[0] == first)
+    let (restored, restored_calls) = swapped(mut rig, "calcite plugin reload bank")
+    assert(restored == [breaks.copy()], "{restored}")
+    assert(called(restored_calls, ["v2"], "the restored lookup")[0] == first)
+
+    put_plugin("bank", join(banks.copy(), "bank-other"), plugins.copy(), bank_runtime, mut moved)
+    let (dropped, dropped_calls) = swapped(mut rig, "calcite plugin reload bank")
+    assert(dropped == [breaks.copy()], "{dropped}")
+    assert(called(dropped_calls, ["v2"], "the omitted export")[0] == first)
+    put_plugin("bank", join(banks.copy(), "bank3"), plugins.copy(), bank_runtime, mut moved)
+
     // With `--cascade`, but a shop whose new version is refused whatever the bank runs, for a
     // capability more: the bank, which would break the shop running on, is refused first.
     put_plugin("shop", join(shops.copy(), "shop-greedy"), plugins.copy(), shop_runtime, mut moved)
     let (greedy, greedy_calls) = swapped(mut rig, "calcite plugin reload bank --cascade")
-    let breaks = Notice.NotReloaded(String("bank"), String("1.1.0"), Problem.ReloadBreaks(String("shop"), String("bank.coins")))
     assert(greedy == [breaks, Notice.NotReloaded(String("shop"), String("1.0.0"), Problem.ReloadCapabilities)], "{greedy}")
     assert(called(greedy_calls, ["v2"], "the refused cascade")[0] == first, "the refused cascade moved the handle")
     assert(bank_words(config.copy()) == [String("v1"), String("v2")], "the refused cascade's default was saved: {bank_words(config.copy())}")
@@ -803,8 +849,89 @@ fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str)
     reloads_were(kept, [("bank", "1.0.0", "2.0.0", bank_runtime)])
     let kept_at = called(kept_calls, ["v1", "v3"], "the major version the shop takes")
     assert(same_or_none(kept_at[0], downgraded) and kept_at[1] == downgraded, "the major version the shop takes moved the handle")
+
+    put_plugin("shop", join(shops.copy(), "shop-sixteen"), plugins.copy(), shop_runtime, mut moved)
+    let (sixteen, sixteen_calls) = swapped(mut rig, "calcite plugin reload shop")
+    reloads_were(sixteen, [("shop", "1.2.0", "1.4.0", shop_runtime)])
+    assert(called(sixteen_calls, ["v3"], "sixteen requirements")[0] == downgraded)
+    put_plugin("bank", join(banks.copy(), "bank1"), plugins.copy(), bank_runtime, mut moved)
+    let (allowed, allowed_calls) = swapped(mut rig, "calcite plugin reload bank")
+    reloads_were(allowed, [("bank", "2.0.0", "1.0.0", bank_runtime)])
+    assert(called(allowed_calls, ["v3", "v1"], "the version all sixteen take")[1] == downgraded)
+
+    put_plugin("shop", join(shops, "shop-seventeen"), plugins.copy(), shop_runtime, mut moved)
+    let (seventeen, seventeen_calls) = swapped(mut rig, "calcite plugin reload shop")
+    reloads_were(seventeen, [("shop", "1.4.0", "1.5.0", shop_runtime)])
+    assert(called(seventeen_calls, ["v1"], "seventeen requirements")[0] == downgraded)
+    let (same, same_calls) = swapped(mut rig, "calcite plugin reload bank")
+    reloads_were(same, [("bank", "1.0.0", "1.0.0", bank_runtime)])
+    assert(called(same_calls, ["v1"], "the exact version")[0] == downgraded)
+    put_plugin("bank", join(banks, "bank2"), plugins.copy(), bank_runtime, mut moved)
+    let (overflow, overflow_calls) = swapped(mut rig, "calcite plugin reload bank")
+    assert(overflow == [Notice.NotReloaded(String("bank"), String("1.0.0"), Problem.ReloadBreaks(String("shop"), String("bank.coins")))], "{overflow}")
+    assert(called(overflow_calls, ["v1"], "after the refused seventeenth requirement")[0] == downgraded)
+
+    service_restart(mut rig, home, plugins, wasm)
     stopped(mut rig)
     println("services: {bank_runtime} bank, {shop_runtime} shop, reloaded live")
+}
+
+fn service_restart(rig: mut Rig, home: String, plugins: String, wasm: bool) {
+    let child_home = join(home, "restart")
+    copy_dir_all(plugins, join(child_home.copy(), "plugins"))!
+    rig.server.freeze_for_restart(rig.now)
+    let start = unsafe { Instant.now() }
+    while not rig.server.restart_settled() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the restart didn't settle")
+        rig.wait_step()
+    }
+    let handed = rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
+    write(join(child_home.copy(), "services.blob"), handed.to_blob())!
+    let child = Command.new(current_exe()).arg("plugin_reload").env("CALCITE_SERVICE_RESTART_DIR", child_home).env("CALCITE_SERVICE_RESTART_WASM", if wasm { "1" } else { "0" }).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+}
+
+fn resumed_services(home: String) {
+    let blob = join(home.copy(), "services.blob")
+    var rig = started(home, [String("bank"), String("shop")], variable("CALCITE_SERVICE_RESTART_WASM") == some(String("1")), some(blob))
+    if let d = mut rig.server.driver.value { d.host.release_services() }
+    _ = called(first_service_calls(mut rig), ["v2"], "the shop's fresh lookup after restart")
+    stopped(mut rig)
+}
+
+fn two_service_callers(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str) {
+    let home = join(dir, "two-callers-{bank_runtime}-{shop_runtime}")
+    let plugins = join(home.copy(), "plugins")
+    let banks = join(fixtures.copy(), String(bank_runtime))
+    let shops = join(fixtures, String(shop_runtime))
+    var moved = 0u32
+    put_plugin("bank", join(banks.copy(), "bank1"), plugins.copy(), bank_runtime, mut moved)
+    put_plugin("shop", join(shops.copy(), "shop1"), plugins.copy(), shop_runtime, mut moved)
+    put_plugin("kiosk", join(shops.copy(), "kiosk"), plugins.copy(), shop_runtime, mut moved)
+    var rig = started(home, [String("bank"), String("shop"), String("kiosk")], bank_runtime == "wasm" or shop_runtime == "wasm")
+    let calls = first_service_calls(mut rig)
+    let old = called(calls_from(calls.copy(), "shop"), ["v1"], "initial shop call")[0].copy()
+    assert(called(calls_from(calls, "kiosk"), ["v1"], "initial kiosk call", caller: "kiosk")[0] == old)
+
+    put_plugin("bank", join(banks, "bank3"), plugins.copy(), bank_runtime, mut moved)
+    let (refused, before) = swapped(mut rig, "calcite plugin reload bank")
+    assert(refused == [Notice.NotReloaded(String("bank"), String("1.0.0"), Problem.ReloadBreaks(String("kiosk"), String("bank.coins")))], "{refused}")
+    assert(called(calls_from(before.copy(), "shop"), ["v1"], "shop after the refusal")[0] == old)
+    assert(called(calls_from(before, "kiosk"), ["v1"], "kiosk after the refusal", caller: "kiosk")[0] == old)
+
+    put_plugin("shop", join(shops, "shop-failed"), plugins, shop_runtime, mut moved)
+    let (cascade, after) = swapped(mut rig, "calcite plugin reload bank --cascade")
+    assert(cascade.len() == 3, "{cascade}")
+    assert(cascade[2] == Notice.NotReloaded(String("shop"), String("1.0.0"), Problem.OnLoad(-7)), "{cascade}")
+    reloads_were([cascade[0].copy(), cascade[1].copy()], [("bank", "1.0.0", "2.0.0", bank_runtime), ("kiosk", "1.0.0", "1.0.0", shop_runtime)])
+    let kiosk = called(calls_from(after.copy(), "kiosk"), ["v1", "v3"], "kiosk after the cascade", caller: "kiosk")
+    assert(same_or_none(kiosk[0], old) and kiosk[1] != old, "{kiosk}")
+    let shop = calls_from(after, "shop")
+    assert(not shop.is_empty() and shop[shop.len() - 1] == "shop failed {STATUS_STALE_HANDLE} at {old}", "{shop}")
+    for call in shop {
+        assert(call == "shop v1 at {old}" or call == "shop failed {STATUS_STALE_HANDLE} at {old}", "{shop}")
+    }
+    stopped(mut rig)
 }
 
 // The versions whose config default the bank's config file holds, each a key of its own.
@@ -846,7 +973,7 @@ fn taken(rig: mut Rig, reloads: mut List<Notice>, calls: mut List<String>) {
             match n {
                 Notice.Reloaded(_, _, _, _, _) => reloads.push(n.copy()),
                 Notice.NotReloaded(_, _, _) => reloads.push(n.copy()),
-                Notice.Log(id, _, line) => if id == "shop" { calls.push(line.copy()) },
+                Notice.Log(id, _, line) => if id == "shop" or id == "kiosk" { calls.push(line.copy()) },
                 Notice.Faulted(f) => panic("{f.plugin} faulted"),
                 _ => {},
             }
@@ -854,10 +981,30 @@ fn taken(rig: mut Rig, reloads: mut List<Notice>, calls: mut List<String>) {
     }
 }
 
-// The handle the shop's `calls` reached for each of `words`, or "" for one that never answered.
+fn first_service_calls(rig: mut Rig) -> List<String> {
+    var reloads = List<Notice>()
+    var calls = List<String>()
+    for _ in 0..100 {
+        rig.tick()
+        taken(mut rig, mut reloads, mut calls)
+        if not calls.is_empty() { break }
+    }
+    assert(reloads.is_empty(), "{reloads}")
+    return calls
+}
+
+fn calls_from(calls: List<String>, caller: str) -> List<String> {
+    var matching = List<String>()
+    for line in calls {
+        if line.starts_with("{caller} ") { matching.push(line.copy()) }
+    }
+    return matching
+}
+
+// The handle the caller reached for each of `words`, or "" for one that never answered.
 // Each call is answered, by one of `words`, in their order, each word's calls on one handle, and
 // the last word answers at least once: a word before it can miss where the swap came first.
-fn called(calls: List<String>, words: List<str>, when: str) -> List<String> {
+fn called(calls: List<String>, words: List<str>, when: str, caller: str = "shop") -> List<String> {
     var handles = List<String>()
     for _ in 0..words.len() {
         handles.push(String())
@@ -865,7 +1012,7 @@ fn called(calls: List<String>, words: List<str>, when: str) -> List<String> {
     var at = 0usize
     for line in calls {
         let parts = line.split(" ")
-        assert(parts.len() == 4 and parts[0] == "shop" and parts[2] == "at", "{when}: {calls}")
+        assert(parts.len() == 4 and parts[0] == caller and parts[2] == "at", "{when}: {calls}")
         while at < words.len() and parts[1] != words[at] {
             at += 1
         }
@@ -1003,6 +1150,10 @@ fn replay(dir: String) {
 }
 
 pub fn main() {
+    if let home = variable("CALCITE_SERVICE_RESTART_DIR") {
+        resumed_services(home)
+        return
+    }
     if let dir = variable("CALCITE_RELOAD_DIR") {
         let fixtures = join(dir.copy(), "fixtures")
         for runtime in RUNTIMES {
@@ -1011,12 +1162,12 @@ pub fn main() {
                 synced_reload(dir.copy(), fixtures.copy(), runtime)
             }
         }
-        // Each runtime's caller of the other's service, where both are built.
-        if is_dir(join(fixtures.copy(), "wasm")) {
-            services(dir.copy(), fixtures.copy(), "native", "wasm")
-            services(dir.copy(), fixtures, "wasm", "native")
-        } else {
-            services(dir.copy(), fixtures, "native", "native")
+        let runtimes: List<str> = if is_dir(join(fixtures.copy(), "wasm")) { RUNTIMES.to_list() } else { ["native"] }
+        for bank in runtimes {
+            for shop in runtimes {
+                services(dir.copy(), fixtures.copy(), bank, shop)
+                two_service_callers(dir.copy(), fixtures.copy(), bank, shop)
+            }
         }
         copies(dir)
         return

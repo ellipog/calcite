@@ -76,7 +76,7 @@ import std.hash.{Algorithm}
 import std.env.{os}
 import std.fs.{is_file, make_dir_all, read, remove_dir_all, write}
 import std.net.{Net, Conn, Event}
-import std.process.{processors}
+import std.process.{Command, processors}
 import std.thread.{Task, sleep}
 import std.time.{Instant, Timestamp}
 import storage.level.{LevelData, MINECART_IMPROVEMENTS, Spawn}
@@ -2554,6 +2554,69 @@ pub fn plugin_io_replay(settings: PluginSettings, replaying: bool) -> List<Strin
     write(log, rig.server.take_log())!
     if let d = mut rig.server.driver.value { d.host.shutdown() }
     return seen
+}
+
+pub fn plugin_io_lockstep(settings: own PluginSettings, replay: own Command?) {
+    let folder = "{settings.dir}/io_lockstep"
+    let log = "{folder}/replay.bin"
+    let trace = "{folder}/callbacks"
+    let rx = Receiver<CapturePacket>()
+    let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
+    let net = Net.new()!
+    var tape = if replay == none { Link.replay(read(log.copy())!)! } else { Link.record(net) }
+    var host = PluginHost.before_packs_with_inputs(settings, mut tape)
+    assert(host.find("io_lockstep") != none, "{host.take_notices()}")
+    host.bind_registries(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    var server = new_server(tape, Services.offline(), 0, 0, 0, ctx.rsa)
+    server.install_plugins(host)
+    let child = replay else {
+        let report = server.replay_all()
+        assert(report.same(), report.to_string())
+        var replayed = List<String>()
+        plugin_lines(mut server, "io_lockstep", mut replayed)
+        assert("{replayed}".to_bytes() == read(trace)!, "callback ticks or raw result bytes changed: {replayed}")
+        if let d = mut server.driver.value { d.host.shutdown() }
+        return
+    }
+    let file = "{folder}/files/endpoint"
+    let database = "{folder}/plugin.sqlite"
+    var http = Server.listen(0)!
+    http.log = false
+    let endpoint = "{http.url()}effect"
+    make_dir_all("{folder}/files")!
+    write(file.copy(), endpoint.to_bytes())!
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx.copy() }
+    _ = rig.join("Steve")
+    var recorded = List<String>()
+    var posts = 0
+    for _ in 0..500 {
+        if let request = http.next(5) {
+            assert(request.method == "POST" and request.path == "/effect" and request.body == [0u8, 255])
+            posts += 1
+            http.respond(request, Answer.new(201, String("application/octet-stream"), [20u8, 0, 255]))
+        }
+        rig.tick(50)
+        plugin_lines(mut rig.server, "io_lockstep", mut recorded)
+        if recorded.len() >= 6 { break }
+    }
+    assert(posts == 1 and recorded.len() == 6, "POSTs: {posts}, callbacks: {recorded}")
+    for i in 0..recorded.len() {
+        assert(recorded[i].starts_with("{i + 1} "), "{recorded}")
+    }
+    _ = rig.server.take_logs()
+    write(log, rig.server.take_log())!
+    write(trace, "{recorded}".to_bytes())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    assert(read(file.copy())! == "{endpoint}!".to_bytes(), "recording did not append exactly once")
+    let saved_db = read(database.copy())!
+    write(file.copy(), "changed since recording".to_bytes())!
+
+    let run = child.output()!
+    assert(run.status.success(), "{run.text()}{run.error_text()}")
+    assert(http.next(50) == none, "replay repeated the HTTP POST")
+    assert(read(file)! == "changed since recording".to_bytes(), "replay repeated the file append")
+    assert(read(database)! == saved_db, "replay repeated a SQLite write")
 }
 
 // The join callback writes before the player's buffered save-all, then its global

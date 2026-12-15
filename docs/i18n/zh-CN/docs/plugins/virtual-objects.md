@@ -7,7 +7,7 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 
 虚拟对象只存在于发送给部分玩家的数据包中：代替真实方块显示的方块、实体、浮动文字、Boss 栏等。服务器不为其保留任何方块或实体，只有向其显示的玩家才能看到它。
 
-假方块、假实体和全息图已经可用。其他类型尚未实现，`virtual_create` 对它们返回 `unsupported`。[类型](#kinds)表列出了哪些可用。依赖其中任何功能之前，请先检查 `has_feature(FEATURE_VIRTUAL)`。
+假方块、假实体、全息图、Boss 栏、侧边栏、队伍和玩家列表条目已经可用。其他类型尚未实现，`virtual_create` 对它们返回 `unsupported`。[类型](#kinds)表列出了哪些可用。依赖其中任何功能之前，请先检查 `has_feature(FEATURE_VIRTUAL)`。
 
 ## 调用 {#calls}
 
@@ -38,12 +38,22 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 | `VIRTUAL_KIND_FAKE_BLOCK` | 代替真实方块显示的方块。 | 是 |
 | `VIRTUAL_KIND_FAKE_ENTITY` | 一个实体，包括展示实体。 | 是 |
 | `VIRTUAL_KIND_HOLOGRAM` | 浮在某个位置的几行文字。 | 是 |
-| `VIRTUAL_KIND_BOSS_BAR` | 一个 Boss 栏。 | 否 |
-| `VIRTUAL_KIND_SCOREBOARD` | 侧边栏、名称下方或列表记分项。 | 否 |
-| `VIRTUAL_KIND_TAB_LIST` | 玩家列表的页眉、页脚和条目。 | 否 |
+| `VIRTUAL_KIND_BOSS_BAR` | 一个 Boss 栏。 | 是 |
+| `VIRTUAL_KIND_SCOREBOARD` | 侧边栏或队伍。 | 是 |
+| `VIRTUAL_KIND_TAB_LIST` | 一个玩家列表条目。 | 是 |
 | `VIRTUAL_KIND_DIALOG` | 一个对话框界面。 | 否 |
 | `VIRTUAL_KIND_CAMERA` | 玩家观看所用的相机位置。 | 否 |
 | `VIRTUAL_KIND_WORLD_BORDER` | 只有该玩家能看到的世界边界。 | 否 |
+
+## 虚拟界面 {#virtual-hud}
+
+视图仅发送给选定玩家。玩家退出时清除其视图，重载插件时移除其对象。侧边栏或队员的视图重叠时，较大的对象句柄优先。移除后会显示下一层视图或世界记分板。
+
+文本字段接受字符串或文本组件。更新可省略未更改的字段，但不能更改记分板模式。
+
+- `VIRTUAL_KIND_BOSS_BAR`: `title` 为必填项；`progress` 是 0 到 1 的浮点数（默认 1）。整数 `color`、`overlay`、`flags` 默认为 0，范围分别为 0～6、0～4、0～7。
+- `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar`（默认）接受 `title` 和最多 15 行 `lines`。`mode: team` 接受 `title`、可选的 `prefix`、`suffix`、整数 `color`（-1 表示无颜色，或 0～15）及 `members` 中最多 64 个不重复的名称（每个最多 40 字节）。
+- `VIRTUAL_KIND_TAB_LIST`: `label` 为必填项。整数 `latency`（毫秒）和 `order` 均为非负数，默认为 0。
 
 ## 假方块 {#fake-blocks}
 
