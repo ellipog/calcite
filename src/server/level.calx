@@ -175,7 +175,7 @@ import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium, read_end_gateway, read_end_podium}
-import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_WIRE, SIGNAL_COMPARATOR, horizontal, opposite, step_x, step_y, step_z}
+import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_WIRE, SIGNAL_COMPARATOR, SIGNAL_FROM_WORLD, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, TemplatePlacement, TerrainHook, setup_data}
 import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 import worldgen.density.{data_json}
@@ -2527,6 +2527,8 @@ pub struct Level {
     hopper_cool_ticking_len: usize = 0
     last_max_stack_id: String = String()
     last_max_stack_limit: i32 = 0
+    touched_tick: i64 = -1
+    touched_last_k: i64 = 0
     active_tickers: List<usize> = List<usize>()
     active_tickers_valid: bool = false
     current_ticker_pos: usize = 0
@@ -9075,6 +9077,35 @@ impl Level {
         return self.hopper_world.take()
     }
 
+    /// Fast check for `shown_cart_pull`: returns `true` iff `(x, y, z)` is a loaded standard
+    /// non-blockable container (`barrel`, `hopper`, `dispenser`, `dropper`) with no pending
+    /// `LootTable` and an empty `Items` list, so `suckInItems` finds the container (`found = true`)
+    /// and pulls nothing (`took = false`) without allocating a `HopperWorld` or lending maps.
+    pub fn fast_cart_pull_empty(self, x: i32, y: i32, z: i32) -> bool {
+        let shared = self.env else return false
+        let Env { facts: f, .. } = shared.value
+        let pos = BlockPos { x: x, y: y, z: z }
+        let k = pos.chunk().pack()
+        let state = self.own_state(k, x, y, z) else return false
+        let block = f.block(state)
+        if f.neighbour_kind(block) != NEIGH_HOPPER {
+            let kind = f.block_entity_kind(block) else return false
+            match kind {
+                "minecraft:barrel" | "minecraft:dispenser" | "minecraft:dropper" => {},
+                _ => return false,
+            }
+        }
+        let chunk_bes = self.columns.block_entities.find(k) else return false
+        let Tag.Compound(be) = chunk_bes.find(pos) else return false
+        if be.contains("LootTable") {
+            return false
+        }
+        if let Tag.List(items) = be.find("Items") {
+            return items.is_empty()
+        }
+        return true
+    }
+
     /// `HopperBlockEntity.suckInItems` of the hopper minecart `cart`, its block place x, y, z, from
     /// the container block above that, with `w`, what hoppers reach of the level's entities, the
     /// cart among them (CAL-388): `w` back, as the pull left it, where the cart's among them;
@@ -9520,15 +9551,21 @@ impl Level {
                 not box.intersects(f64(b.min_x) - 2.0, f64(b.min_y) - 2.0, f64(b.min_z) - 2.0, f64(b.max_x) + 3.0, f64(b.max_y) + 3.0, f64(b.max_z) + 3.0)
             } else { false }
         } else { false }
-        var world = if possible and not distant {
-            entities.hopper_world_near(self.hopper_positions(bounds))
+        let world = if possible and not distant {
+            let hpos = self.hopper_positions(bounds)
+            if hpos.is_empty() {
+                HopperWorld()
+            } else {
+                entities.hopper_world_near(hpos)
+            }
         } else {
             HopperWorld()
         }
-        if self.hopper_pos_set.len() > 8 {
-            world.index_pulls()
+        var world_mut = world
+        if self.hopper_pos_set.len() > 8 and (not world_mut.items.is_empty() or not world_mut.boxes.is_empty()) {
+            world_mut.index_pulls()
         }
-        self.hopper_world = some(world)
+        self.hopper_world = some(world_mut)
     }
 
     /// Whether the currently lent `hopper_world` (or unpacked cart loot) has changes that must be
@@ -9563,6 +9600,15 @@ impl Level {
                 continue
             }
             let p = t.pos.pack()
+            if not self.idle_tickers.is_empty() and self.idle_tickers.contains(p) {
+                continue
+            }
+            if let raw = self.hopper_cool_until.get(p) {
+                let wake = if raw < 0 { -raw } else { raw }
+                if wake > self.game_time {
+                    continue
+                }
+            }
             if self.ticker_id(p) == t.id and self.hopper_pos_set.contains(p) and not seen.contains(p) {
                 seen.insert(p)
                 out.push(t.pos)
@@ -9654,6 +9700,15 @@ impl Level {
     }
 
     fn note_pos_mutated(mut self, p: i64) {
+        self.note_inventory_mutated_keep_cooldown(p)
+        if not self.hopper_cool_until.is_empty() {
+            self.flush_hopper_cooldown(p)
+        }
+    }
+
+    // Like `note_pos_mutated`, but preserves any virtual hopper cooldown on `p` (used when an
+    // inventory mutation on a non-empty hopper does not change its `TransferCooldown`).
+    fn note_inventory_mutated_keep_cooldown(mut self, p: i64) {
         if not self.idle_tickers.is_empty() and self.idle_tickers.contains(p) {
             self.idle_tickers.remove(p)
             self.active_tickers_valid = false
@@ -9663,9 +9718,6 @@ impl Level {
         }
         if not self.hopper_sleep.is_empty() {
             self.wake_hopper_dependents(p)
-        }
-        if not self.hopper_cool_until.is_empty() {
-            self.flush_hopper_cooldown(p)
         }
     }
 
@@ -9923,19 +9975,43 @@ impl Level {
                 }
             }
             for bx in w.boxes {
-                let x0 = i32.saturate(bx.bounds.min_x.floor()) - 1
-                let x1 = i32.saturate(bx.bounds.max_x.floor()) + 1
-                let y0 = i32.saturate(bx.bounds.min_y.floor()) - 2
-                let y1 = i32.saturate(bx.bounds.max_y.floor()) + 2
-                let z0 = i32.saturate(bx.bounds.min_z.floor()) - 1
-                let z1 = i32.saturate(bx.bounds.max_z.floor()) + 1
+                let x0 = i32.saturate(bx.bounds.min_x.floor())
+                let x1 = i32.saturate(bx.bounds.max_x.floor())
+                let y0 = i32.saturate(bx.bounds.min_y.floor())
+                let y1 = i32.saturate(bx.bounds.max_y.floor())
+                let z0 = i32.saturate(bx.bounds.min_z.floor())
+                let z1 = i32.saturate(bx.bounds.max_z.floor())
+                // Vertical reach: hoppers directly below (pull) or above (push down) or inside.
                 for cx in x0..(x1 + 1) {
-                    for cy in y0..(y1 + 1) {
-                        for cz in z0..(z1 + 1) {
+                    for cz in z0..(z1 + 1) {
+                        for cy in (y0 - 2)..(y1 + 2) {
                             let bp = BlockPos { x: cx, y: cy, z: cz }.pack()
                             if self.hopper_sleep.contains(bp) {
                                 wake.push(bp)
                             }
+                        }
+                    }
+                }
+                // Horizontal push reach: hoppers face-adjacent at the box's own Y range.
+                for cy in y0..(y1 + 1) {
+                    for cz in z0..(z1 + 1) {
+                        let bp_l = BlockPos { x: x0 - 1, y: cy, z: cz }.pack()
+                        if self.hopper_sleep.contains(bp_l) {
+                            wake.push(bp_l)
+                        }
+                        let bp_r = BlockPos { x: x1 + 1, y: cy, z: cz }.pack()
+                        if self.hopper_sleep.contains(bp_r) {
+                            wake.push(bp_r)
+                        }
+                    }
+                    for cx in x0..(x1 + 1) {
+                        let bp_n = BlockPos { x: cx, y: cy, z: z0 - 1 }.pack()
+                        if self.hopper_sleep.contains(bp_n) {
+                            wake.push(bp_n)
+                        }
+                        let bp_s = BlockPos { x: cx, y: cy, z: z1 + 1 }.pack()
+                        if self.hopper_sleep.contains(bp_s) {
+                            wake.push(bp_s)
                         }
                     }
                 }
@@ -14308,6 +14384,7 @@ impl Level {
             }
         }
         self.unsaved.remove(k)
+        self.touched_tick = -1
     }
 
     /// The generator, told the server's stopping, has no chunk out any more, and has handed over
@@ -14361,6 +14438,7 @@ impl Level {
             }
             let whole = self.snapshot(k) else continue
             self.unsaved.remove(k)
+        self.touched_tick = -1
             self.eager.remove(k)
             _ = self.settled.remove(k)
             self.settled_saved.remove(k)
@@ -14418,6 +14496,7 @@ impl Level {
             for k in keys {
                 let whole = self.snapshot(k) else continue
                 self.unsaved.remove(k)
+        self.touched_tick = -1
                 self.eager.remove(k)
                 _ = self.settled.remove(k)
                 self.settled_saved.remove(k)
@@ -14466,6 +14545,7 @@ impl Level {
                 _ = self.columns.save_orders.remove(k)
                 let whole = snapped else continue
                 self.unsaved.remove(k)
+        self.touched_tick = -1
                 self.eager.remove(k)
                 _ = self.settled.remove(k)
                 self.settled_saved.remove(k)
@@ -17152,6 +17232,7 @@ impl Level {
             return none
         }
         self.unsaved.remove(k)
+        self.touched_tick = -1
         self.eager.remove(k)
         _ = self.settled.remove(k)
         self.settled_saved.remove(k)
@@ -17565,6 +17646,9 @@ impl Level {
     // `saveChunksEagerly` save it (CAL-145).
     fn touched(mut self, k: i64) {
         self.terrain_revision += 1
+        if not self.journaling and self.touched_tick == self.game_time and self.touched_last_k == k {
+            return
+        }
         if not self.saves_whole(k) {
             return
         }
@@ -17581,6 +17665,9 @@ impl Level {
                 self.journal_dirty.insert(k)
                 self.journal_order.push_last(k)
             }
+        } else {
+            self.touched_tick = self.game_time
+            self.touched_last_k = k
         }
     }
 
@@ -17765,6 +17852,7 @@ impl Level {
             _ = self.columns.save_orders.remove(k)
             let whole = snapped else continue
             self.unsaved.remove(k)
+        self.touched_tick = -1
             self.settled_saved.insert(k)
             self.save_lit(k, whole, false)
             self.drop_packed_at(k)
@@ -17828,6 +17916,7 @@ impl Level {
             self.flush_pois(k)
             if made_again {
                 self.unsaved.remove(k)
+        self.touched_tick = -1
                 self.next_save.insert(k, now + EAGER_COOLDOWN_MS)
                 saved += 1
                 continue
@@ -17838,6 +17927,7 @@ impl Level {
             _ = self.columns.save_orders.remove(k)
             let whole = snapped else continue
             self.unsaved.remove(k)
+        self.touched_tick = -1
             _ = self.settled.remove(k)
             self.settled_saved.remove(k)
             self.next_save.insert(k, now + EAGER_COOLDOWN_MS)
@@ -21852,8 +21942,29 @@ impl Level {
         } else {
             self.own_state(chunk_k, x, y + 1, z) ?? 0u32
         }
+        let above_pos = BlockPos { x: x, y: y + 1, z: z }
+        var above_mode = 0
+        var above_slots = 0
         if above_state != f.ids.air_state {
-            return false
+            let above_block = f.block(above_state)
+            if f.neighbour_kind(above_block) == NEIGH_HOPPER {
+                above_mode = 1
+                above_slots = 5
+            } else if let akind = f.block_entity_kind(above_block) {
+                match akind {
+                    "minecraft:barrel" => {
+                        above_mode = 1
+                        above_slots = 27
+                    },
+                    "minecraft:dispenser" | "minecraft:dropper" => {
+                        above_mode = 1
+                        above_slots = 9
+                    },
+                    _ => return false,
+                }
+            } else if f.class_name(above_block) == "ComposterBlock" {
+                return false
+            }
         }
         let (into, _) = output_of(f, state, pos)
         if pos == into {
@@ -21910,6 +22021,25 @@ impl Level {
             }
             if source.contains("LootTable") {
                 return false
+            }
+            if above_mode == 1 {
+                let Tag.Compound(ab) = a.find(above_pos) else return false
+                if ab.contains("LootTable") {
+                    return false
+                }
+                if let Tag.List(ab_items) = ab.find("Items") {
+                    if not ab_items.is_empty() {
+                        if not ordered_slots(ab_items, above_slots) {
+                            return false
+                        }
+                        for entry in ab_items {
+                            let Tag.Compound(st) = entry else return false
+                            if st.contains("components") {
+                                return false
+                            }
+                        }
+                    }
+                }
             }
             let Tag.List(out) = source.find("Items") else return false
             if not ordered_slots(out, 5) {
@@ -22024,11 +22154,16 @@ impl Level {
             self.hoppers = some(h)
         }
         if mode == 0 {
+            let slept_into = if is_hopper and dest_cd > 0 { self.hopper_sleep_idx.get(into_p) } else { none }
             if new_from_count == 0 {
-                self.move_first_item(pos, into, dest_cd)
+                self.move_first_item(pos, into, if slept_into != none { 0 } else { dest_cd })
             } else {
                 self.set_first_count(pos, new_from_count)
-                self.insert_first_item(into, move_id, dest_cd)
+                self.insert_first_item(into, move_id, if slept_into != none { 0 } else { dest_cd })
+            }
+            if let ci = slept_into {
+                let dest_wake = self.game_time + 7
+                self.sleep_hopper_cooldown_mode(into, ci, dest_wake, true)
             }
             if need_zero_from_cd {
                 if let chunk = mut self.columns.block_entities.find(chunk_k) {
@@ -22038,8 +22173,8 @@ impl Level {
                 }
             }
         } else if mode == 1 {
-            self.note_pos_mutated(from_p)
-            self.note_pos_mutated(into_p)
+            self.note_inventory_mutated_keep_cooldown(from_p)
+            self.note_inventory_mutated_keep_cooldown(into_p)
             if same_chunk {
                 if let chunk = mut self.columns.block_entities.find(chunk_k) {
                     {
@@ -22086,8 +22221,8 @@ impl Level {
             self.terrain_revision += 1
         } else {
             // mode == 2: insert 1 item into empty slot `dest_slot` at list index `dest_idx`.
-            self.note_pos_mutated(from_p)
-            self.note_pos_mutated(into_p)
+            self.note_inventory_mutated_keep_cooldown(from_p)
+            self.note_inventory_mutated_keep_cooldown(into_p)
             var moved_tag: Tag? = none
             {
                 let Tag.Compound(tags) = mut self.columns.block_entities[chunk_k][pos] else panic("missing container")
@@ -22136,6 +22271,9 @@ impl Level {
                 err(t) => self.report(t.message),
             }
         }
+        if above_mode == 1 {
+            self.fast_hopper_pull_above(f, pos, above_pos, above_state, chunk_k)
+        }
         if self.has_nearby_comparator(x, y, z) {
             let b_from = f.block(state)
             match update_output_signal(f, mut self, b_from, x, y, z) {
@@ -22146,6 +22284,191 @@ impl Level {
         let wake_at = self.game_time + 8
         self.sleep_hopper_cooldown_mode(pos, cur_idx, wake_at, true)
         return true
+    }
+
+    // Direct `suckInItems` from a pre-validated simple container (`above_pos`, same chunk `chunk_k`,
+    // no `LootTable`, ordered simple slots without `components`) into `pos`.
+    fn fast_hopper_pull_above(mut self, f: Facts, pos: BlockPos, above_pos: BlockPos, above_state: u32, chunk_k: i64) {
+        var pull_mode = -1
+        var above_idx = 0usize
+        var new_above_count = 0
+        var dest_idx = 0usize
+        var dest_slot = 0
+        var new_dest_count = 0
+        var pull_id = String()
+        var cache_id = String()
+        var cache_limit = 0
+        {
+            let a = self.columns.block_entities.find(chunk_k) else return
+            let Tag.Compound(ab) = a.find(above_pos) else return
+            let Tag.List(ab_items) = ab.find("Items") else return
+            if ab_items.is_empty() {
+                return
+            }
+            let Tag.Compound(dst) = a.find(pos) else return
+            let dst_empty = if let Tag.List(di_list) = dst.find("Items") { di_list.is_empty() } else { true }
+            if dst_empty {
+                let Tag.Compound(first) = ab_items[0] else return
+                let Tag.Int(cnt) = first.find("count") else return
+                let Tag.Str(id) = first.find("id") else return
+                if cnt <= 0 {
+                    return
+                }
+                pull_mode = 0
+                above_idx = 0
+                new_above_count = cnt - 1
+                if new_above_count > 0 {
+                    pull_id = id.copy()
+                }
+            } else {
+                let Tag.List(dst_items) = dst.find("Items") else return
+                if not ordered_slots(dst_items, 5) {
+                    return
+                }
+                var ai = 0usize
+                while ai < ab_items.len() {
+                    let Tag.Compound(src_st) = ab_items[ai] else break
+                    let Tag.Int(cnt) = src_st.find("count") else {
+                        ai += 1
+                        continue
+                    }
+                    let Tag.Str(id) = src_st.find("id") else {
+                        ai += 1
+                        continue
+                    }
+                    if cnt <= 0 {
+                        ai += 1
+                        continue
+                    }
+                    var limit = 0
+                    if self.last_max_stack_limit > 0 and self.last_max_stack_id == id {
+                        limit = self.last_max_stack_limit
+                    } else if cache_limit > 0 and cache_id == id {
+                        limit = cache_limit
+                    }
+                    var di = 0usize
+                    var s = 0
+                    while s < 5 {
+                        if di < dst_items.len() {
+                            let Tag.Compound(here) = dst_items[di] else break
+                            let Tag.Byte(slot) = here.find("Slot") else break
+                            if i32(slot) == s {
+                                if not here.contains("components") {
+                                    if let Tag.Int(dcount) = here.find("count") {
+                                        if let Tag.Str(other) = here.find("id") {
+                                            if dcount > 0 and id == other {
+                                                if limit == 0 {
+                                                    let loot = self.world_loot() else break
+                                                    limit = loot.value.items.max_stack_size(dst_items[di])
+                                                    cache_id = id.copy()
+                                                    cache_limit = limit
+                                                }
+                                                if dcount < limit {
+                                                    pull_mode = 1
+                                                    above_idx = ai
+                                                    new_above_count = cnt - 1
+                                                    dest_idx = di
+                                                    new_dest_count = dcount + 1
+                                                    break
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                di += 1
+                                s += 1
+                                continue
+                            }
+                        }
+                        pull_mode = 2
+                        above_idx = ai
+                        new_above_count = cnt - 1
+                        dest_idx = di
+                        dest_slot = s
+                        if new_above_count > 0 {
+                            pull_id = id.copy()
+                        }
+                        break
+                    }
+                    if pull_mode >= 0 {
+                        break
+                    }
+                    ai += 1
+                }
+            }
+        }
+        if cache_limit > 0 {
+            self.last_max_stack_id = cache_id
+            self.last_max_stack_limit = cache_limit
+        }
+        if pull_mode < 0 {
+            return
+        }
+        self.note_inventory_mutated_keep_cooldown(above_pos.pack())
+        self.note_inventory_mutated_keep_cooldown(pos.pack())
+        if let chunk = mut self.columns.block_entities.find(chunk_k) {
+            var moved_tag: Tag? = none
+            {
+                let Tag.Compound(tags) = mut chunk[above_pos] else panic("missing above container")
+                let Tag.List(items) = mut tags["Items"] else panic("missing above inventory")
+                if new_above_count <= 0 {
+                    moved_tag = some(items.remove(above_idx))
+                } else {
+                    let Tag.Compound(stack) = mut items[above_idx] else panic("missing above stack")
+                    stack["count"] = Tag.Int(new_above_count)
+                }
+            }
+            {
+                let Tag.Compound(tags) = mut chunk[pos] else panic("missing hopper")
+                if pull_mode == 0 {
+                    let st: Tag = if let mt = moved_tag {
+                        var s0 = mt
+                        if let Tag.Compound(stack) = mut s0 {
+                            stack["Slot"] = Tag.Byte(0i8)
+                        }
+                        s0
+                    } else {
+                        var stack = JavaHashMap<String, Tag>()
+                        stack.insert(String("Slot"), Tag.Byte(0i8))
+                        stack.insert(String("id"), Tag.Str(pull_id))
+                        stack.insert(String("count"), Tag.Int(1))
+                        Tag.Compound(stack)
+                    }
+                    var list = List<Tag>()
+                    list.push(st)
+                    tags["Items"] = Tag.List(list)
+                } else if pull_mode == 1 {
+                    let Tag.List(items) = mut tags["Items"] else panic("missing hopper inventory")
+                    let Tag.Compound(stack) = mut items[dest_idx] else panic("missing hopper stack")
+                    stack["count"] = Tag.Int(new_dest_count)
+                } else {
+                    let st: Tag = if let mt = moved_tag {
+                        var s0 = mt
+                        if let Tag.Compound(stack) = mut s0 {
+                            stack["Slot"] = Tag.Byte(i8.wrap(dest_slot))
+                        }
+                        s0
+                    } else {
+                        var stack = JavaHashMap<String, Tag>()
+                        stack.insert(String("Slot"), Tag.Byte(i8.wrap(dest_slot)))
+                        stack.insert(String("id"), Tag.Str(pull_id))
+                        stack.insert(String("count"), Tag.Int(1))
+                        Tag.Compound(stack)
+                    }
+                    let Tag.List(items) = mut tags["Items"] else panic("missing hopper inventory")
+                    items.insert(dest_idx, st)
+                }
+            }
+        }
+        self.terrain_revision += 1
+        self.touched(chunk_k)
+        if self.has_nearby_comparator(above_pos.x, above_pos.y, above_pos.z) {
+            let b_ab = f.block(above_state)
+            match update_output_signal(f, mut self, b_ab, above_pos.x, above_pos.y, above_pos.z) {
+                ok => {},
+                err(t) => self.report(t.message),
+            }
+        }
     }
 
     fn set_first_count(mut self, pos: BlockPos, count: i32) {
@@ -24175,6 +24498,111 @@ impl BlockLevel for Level {
 
     fn wire_rev_stamp(self) -> (u64, u64) {
         return (self.block_edits, self.terrain_revision ^ (self.shapes_revision << 32))
+    }
+
+    fn fast_wire_target(self, f: Facts, x: i32, y: i32, z: i32) -> i32? {
+        let lx = x & 15
+        let lz = z & 15
+        if lx < 1 or lx > 14 or lz < 1 or lz > 14 {
+            return none
+        }
+        if y - 2 < self.min_section * 16 or y + 1 >= (self.min_section + self.sections) * 16 {
+            return none
+        }
+        if self.columns.rtick_kind != RTICK_LIVE or self.post_center != none or self.region != none or self.peeking {
+            return none
+        }
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        if self.columns.rtick_key != k or not self.asked_chunks.hit(k, READ_FULL, true) {
+            return none
+        }
+        let li = self.columns.rtick_live_idx
+        var most = 0
+        var wire_most = 0
+        var above_checked = false
+        var above_conducts = false
+        for d in 0..6 {
+            let nx = lx + step_x(d)
+            let ny = y + step_y(d)
+            let nz = lz + step_z(d)
+            let ns = self.columns.live_chunks[li].block(nx, ny, nz)
+            let w = f.weak_signal(ns, d)
+            var given = 0
+            if w <= 15 {
+                given = i32(w)
+            } else if w == SIGNAL_FROM_WORLD {
+                given = 0
+            } else {
+                return none
+            }
+            let cond = f.redstone_conductor(ns)
+            if cond {
+                if f.lidded(ns) {
+                    return none
+                }
+                if given < 15 {
+                    for d2 in 0..6 {
+                        let n2x = nx + step_x(d2)
+                        let n2z = nz + step_z(d2)
+                        if n2x < 0 or n2x > 15 or n2z < 0 or n2z > 15 {
+                            return none
+                        }
+                        let s2 = self.columns.live_chunks[li].block(n2x, ny + step_y(d2), n2z)
+                        let st = f.strong_signal(s2, d2)
+                        if st == 0 or st == SIGNAL_FROM_WORLD {
+                            continue
+                        }
+                        if st <= 15 {
+                            if i32(st) > given {
+                                given = i32(st)
+                                if given >= 15 {
+                                    return some(15)
+                                }
+                            }
+                        } else {
+                            return none
+                        }
+                    }
+                }
+            }
+            if given >= 15 {
+                return some(15)
+            }
+            if given > most {
+                most = given
+            }
+            if d >= 2 {
+                let wp = f.wire_power(ns)
+                if wp > wire_most {
+                    wire_most = wp
+                }
+                if cond {
+                    if not above_checked {
+                        above_checked = true
+                        let above = self.columns.live_chunks[li].block(lx, y + 1, lz)
+                        if f.redstone_conductor(above) {
+                            if f.lidded(above) {
+                                return none
+                            }
+                            above_conducts = true
+                        }
+                    }
+                    if not above_conducts {
+                        let up_p = f.wire_power(self.columns.live_chunks[li].block(nx, y + 1, nz))
+                        if up_p > wire_most {
+                            wire_most = up_p
+                        }
+                    }
+                } else {
+                    let dn_p = f.wire_power(self.columns.live_chunks[li].block(nx, y - 1, nz))
+                    if dn_p > wire_most {
+                        wire_most = dn_p
+                    }
+                }
+            }
+        }
+        let inc = if wire_most > 0 { wire_most - 1 } else { 0 }
+        return some(most.max(inc))
     }
 
     fn merge_hopper_item(mut self, f: Facts, from: BlockPos, into: BlockPos, into_ticked: bool) -> bool ! Thrown {

@@ -1157,6 +1157,8 @@ pub struct Entities {
     // the first stack that fits can change which entity survives (CAL-1652).
     merge_boxes: Map<i64, List<(i32, Aabb?)>> = Map<i64, List<(i32, Aabb?)>>()
     merge_place: Map<i32, usize> = Map<i32, usize>()
+    // Live item entity IDs currently indexed in `sections` for O(1) empty-item short-circuits.
+    item_in_section: OpenHashSet<i32> = OpenHashSet<i32>()
     // Each chunk's sections that have something in them, by `ChunkPos.pack`.
     chunk_sections: Map<i64, List<i64>> = Map<i64, List<i64>>()
     // A crossing projectile queries nonlocal rows at their sections at the cut.
@@ -12717,6 +12719,9 @@ impl Entities {
 
     fn found_in(self, b: Aabb, except: i32, kinds: i32, remote: bool, merging: bool = false) -> List<i32> {
         var out = List<i32>()
+        if not remote and kinds == 1 and self.item_in_section.is_empty() {
+            return out
+        }
         if not remote and self.chunk_sections.is_empty() {
             return out
         }
@@ -14896,9 +14901,13 @@ impl Entities {
         c.tnt_explodes = self.tnt_explodes
         c.experimental = self.carts_experimental
         c.max_cart_speed = self.max_cart_speed
+        let ox = c.body.x
+        let oy = c.body.y
+        let oz = c.body.z
         let intent = self.cart_ready(mut c, lf, f, blocks, players)
+        let no_others = c.body.others.is_empty()
         let ticked = c.tick(f, m, t, lf.damage, blocks, min_y, intent, self.entity_drops, mut sounds)
-        self.cart_ticked(i, c, ticked, f, m, t, lf, codecs, blocks, fast_lava, players, mut sounds)
+        self.cart_ticked(i, c, ticked, ox, oy, oz, no_others, f, m, t, lf, codecs, blocks, fast_lava, players, mut sounds)
     }
 
     // The rest of the minecart's tick at `i` after its command block's command ran, which its
@@ -14907,9 +14916,13 @@ impl Entities {
     fn cart_on<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes>(mut self, i: usize, cart: own Minecart, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var c = cart
         c.tnt_explodes = self.tnt_explodes
+        let ox = c.body.x
+        let oy = c.body.y
+        let oz = c.body.z
         let intent = self.cart_ready(mut c, lf, f, blocks, players)
+        let no_others = c.body.others.is_empty()
         let ticked = c.tick_on(f, m, t, lf.damage, blocks, intent, self.entity_drops, mut sounds)
-        self.cart_ticked(i, c, ticked, f, m, t, lf, codecs, blocks, fast_lava, players, mut sounds)
+        self.cart_ticked(i, c, ticked, ox, oy, oz, no_others, f, m, t, lf, codecs, blocks, fast_lava, players, mut sounds)
     }
 
     // What the minecart `c` meets as it moves, found as it's to move: what it collides with, as a
@@ -14939,12 +14952,84 @@ impl Entities {
     // once its level's run it, the next `tick_next`, `cart_on` (CAL-1306); else what it took in,
     // what it landed on, its blasts, what it did, its riders let go, its pushes and the rest of
     // its own, as `tick_cart` has it.
-    fn cart_ticked<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes>(mut self, i: usize, cart: own Minecart, ticked: CartTicked, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+    fn cart_ticked<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes>(mut self, i: usize, cart: own Minecart, ticked: CartTicked, ox: f64, oy: f64, oz: f64, no_others: bool, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var c = cart
         self.place_dirty = true
         self.hopper_gen += 1
         c.body.others.clear()
         c.near.clear()
+        if not ticked.paused and not c.body.removed and c.picked == none and c.body.farmland_fall == none and c.blast_before == none and c.acted.is_empty() and c.ejected.is_empty() and c.blasts.is_empty() {
+            let id = c.body.id
+            let can_skip_push = not ticked.push or (not self.carts_experimental and not c.rideable() and no_others and c.body.passengers.is_empty() and c.body.vehicle == none and (c.body.x - ox).abs() < 0.25 and (c.body.y - oy).abs() < 0.25 and (c.body.z - oz).abs() < 0.25)
+            if can_skip_push and not self.keeps_blast(id) {
+                let key = section_key(c.body.x, c.body.y, c.body.z)
+                self.heard = sounds.len()
+                self.move_section(id, key)
+                c.tick_end(f, t, lf.damage, blocks, fast_lava, self.entity_drops, mut sounds)
+                if not c.body.removed and c.acted.is_empty() and c.blasts.is_empty() {
+                    let takes = c.is_hopper() and c.enabled and not c.consumed
+                    let later = c.takes_later
+                    let (cx, cy, cz) = (c.body.x, c.body.y, c.body.z)
+                    let cbb = c.body.bounding_box()
+                    let looted = c.loot_table != none
+                    let end_key = section_key(cx, cy, cz)
+                    self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Cart(c)))
+                    self.heard = sounds.len()
+                    if end_key != key {
+                        self.move_section(id, end_key)
+                    }
+                    if takes {
+                        self.hopper_cart_takes_known(id, later, cx, cy, cz, cbb, looted, f, blocks, codecs)
+                    }
+                    return
+                }
+                let bb2 = c.body.bounding_box()
+                let end_removed_at = c.removed_at.take()
+                let end_removed_pos = c.removed_pos.take()
+                let end_acted = c.acted.copy()
+                let end_acted_after = c.acted_after.copy()
+                c.acted.clear()
+                c.acted_after.clear()
+                let end_blasts = c.blasts.copy()
+                c.blasts.clear()
+                let back_uuid = c.body.uuid
+                let end_key = section_key(c.body.x, c.body.y, c.body.z)
+                let gone = c.body.removed
+                let end_moved_away = c.body.moved_away
+                self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Cart(c)))
+                if gone and end_blasts.is_empty() and not self.keeps_blast(id) {
+                    let (ra, rsnd) = end_removed_at ?? (end_acted.len(), sounds.len())
+                    let (pre, pre_after) = slice_acted(end_acted, end_acted_after, 0, ra)
+                    let (post, post_after) = slice_acted(end_acted, end_acted_after, ra, end_acted.len())
+                    self.keep_acted_as(id, bb2, true, pre, pre_after)
+                    if not end_moved_away {
+                        self.ejected_at = end_removed_pos
+                        self.dismount_removed_vehicle(id, rsnd, f, m, blocks)
+                        self.ejected_at = none
+                    }
+                    self.heard = rsnd
+                    self.remove(id)
+                    self.keep_acted_as(id, bb2, true, post, post_after)
+                    self.heard = sounds.len()
+                    return
+                }
+                self.keep_acted_as(id, bb2, true, end_acted, end_acted_after)
+                for b in end_blasts {
+                    var blast = b.copy()
+                    blast.source_uuid = some(back_uuid)
+                    self.shown.push(Shown.Blew(blast))
+                    self.shown_by.push(id)
+                    self.shown_after.push(sounds.len())
+                }
+                self.heard = sounds.len()
+                if gone {
+                    return
+                }
+                self.move_section(id, end_key)
+                self.hopper_cart_takes(id, f, blocks, codecs)
+                return
+            }
+        }
         if ticked.paused {
             let stopped_id = c.body.id
             self.keep_acted_as(stopped_id, c.body.bounding_box(), true, c.acted, c.acted_after)
@@ -15183,6 +15268,10 @@ impl Entities {
         if not takes {
             return
         }
+        self.hopper_cart_takes_known(id, later, x, y, z, bb, looted, f, blocks, codecs)
+    }
+
+    fn hopper_cart_takes_known<B: CollisionBlocks, S: StackSizes>(mut self, id: i32, later: bool, x: f64, y: f64, z: f64, bb: Aabb, looted: bool, f: Facts, blocks: B, codecs: S) {
         let at = (x, y, z)
         let (ax, ay, az) = (i32.saturate(x.floor()), i32.saturate((y + 1.5).floor()), i32.saturate(z.floor()))
         var container = container_block(f, blocks.collision_state(ax, ay, az) ?? 0)
@@ -15218,10 +15307,17 @@ impl Entities {
         }
     }
 
+    pub fn has_indexed_items(self) -> bool {
+        return not self.item_in_section.is_empty()
+    }
+
     /// Whether the hopper minecart `id` has a loot table of its own still to make and an item
     /// entity alive where it takes them in from: its suck box where `suck`, then its box a quarter
     /// wider across, as `cart_takes_near` looks (CAL-490, CAL-1021).
     pub fn cart_loot_due(mut self, id: i32, suck: bool) -> bool {
+        if self.item_in_section.is_empty() {
+            return false
+        }
         let c = self.lend_cart(id) else return false
         let looted = c.loot_table != none
         let (x, y, z) = (c.body.x, c.body.y, c.body.z)
@@ -15289,6 +15385,9 @@ impl Entities {
     /// each taken in till one's all taken in, `addItem`. The one all taken in, gone, where one
     /// was.
     pub fn cart_takes_near<S: StackSizes>(mut self, id: i32, suck: bool, codecs: S) -> i32? {
+        if self.item_in_section.is_empty() {
+            return none
+        }
         let c = self.lend_cart(id) else return none
         let (x, y, z) = (c.body.x, c.body.y, c.body.z)
         let bb = c.body.bounding_box()
@@ -24780,6 +24879,9 @@ impl Entities {
         }
         self.sections[key].push(id)
         self.section_of.insert(id, key)
+        if self.is_item(id) {
+            self.item_in_section.insert(id)
+        }
         if self.merge_boxes.contains(key) {
             let bounds = self.merge_box(id)
             self.merge_place.insert(id, self.merge_boxes[key].len())
@@ -24788,6 +24890,7 @@ impl Entities {
     }
 
     fn out_of_section(mut self, id: i32, key: i64) {
+        self.item_in_section.remove(id)
         if let place = self.merge_place.remove(id) {
             self.merge_boxes[key][place] = (id, none)
         }
