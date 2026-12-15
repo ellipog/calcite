@@ -3231,6 +3231,17 @@ impl Entities {
     /// minecarts, and chest boats within ±2 blocks of the given ticking hopper/dropper/crafter
     /// `positions` — avoiding O(N^2) scans and deep-copying hundreds of distant item NBT maps.
     pub fn hopper_world_near(self, positions: List<BlockPos>) -> HopperWorld {
+        if positions.len() <= 16 {
+            return self.hopper_world_near_per_position(positions)
+        }
+        return self.hopper_world_near_swept(positions)
+    }
+
+    pub fn hopper_world_near_reference(self, positions: List<BlockPos>) -> HopperWorld {
+        return self.hopper_world_near_per_position(positions)
+    }
+
+    fn hopper_world_near_per_position(self, positions: List<BlockPos>) -> HopperWorld {
         var w = HopperWorld()
         if positions.is_empty() or self.len() == 0 {
             return w
@@ -3272,6 +3283,107 @@ impl Entities {
                     Entity.Boat(b) => {
                         if not b.body.removed and b.has_chest() {
                             w.boxes.push(ReachedBox { id: b.body.id, passenger_depth: self.passenger_depth(b.body.vehicle), bounds: b.body.bounding_box(), slots: b.items.copy(), loot: b.loot_table != none, order: self.order_of(b.body.id), loot_table: b.loot_table.copy(), loot_seed: b.loot_seed, at: (b.body.x, b.body.y, b.body.z) })
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        return w
+    }
+
+    fn hopper_world_near_swept(self, positions: List<BlockPos>) -> HopperWorld {
+        var w = HopperWorld()
+        if positions.is_empty() or self.len() == 0 {
+            return w
+        }
+        var by_column = OpenHashMap<i64, List<i32>>()
+        var section_keys = OpenHashSet<i64>()
+        for p in positions {
+            let reach = Aabb {
+                min_x: f64(p.x) - 2.0,
+                min_y: f64(p.y) - 2.0,
+                min_z: f64(p.z) - 2.0,
+                max_x: f64(p.x) + 3.0,
+                max_y: f64(p.y) + 3.0,
+                max_z: f64(p.z) + 3.0,
+            }
+            let column = hopper_column_key(p.x, p.z)
+            if let ys = mut by_column.find(column) {
+                if not ys.contains(p.y) {
+                    ys.push(p.y)
+                }
+            } else {
+                by_column.insert(column, [p.y])
+            }
+
+            let x0 = section(reach.min_x - 2.0)
+            let y0 = section(reach.min_y - 4.0)
+            let z0 = section(reach.min_z - 2.0)
+            let x1 = section(reach.max_x + 2.0)
+            let y1 = section(reach.max_y + 0.0)
+            let z1 = section(reach.max_z + 2.0)
+            for sx in x0..=x1 {
+                for sz in z0..=z1 {
+                    let ck = ChunkPos { x: sx, z: sz }.pack()
+                    if not self.chunk_accessible(ck) {
+                        continue
+                    }
+                    let secs = self.chunk_sections.find(ck) else continue
+                    for key in secs {
+                        let sy = i32.wrap((key << 44) >> 44)
+                        if sy >= y0 and sy <= y1 {
+                            section_keys.insert(key)
+                        }
+                    }
+                }
+            }
+        }
+
+        let kinds = 1 | CARTS | BOATS
+        var seen = OpenHashSet<i32>()
+        for key in section_keys {
+            let sec = self.sections.find(key) else continue
+            for id in sec {
+                if id == -1 or self.thrown_off.contains(id) or self.players_in.contains(id) {
+                    continue
+                }
+                let idx = self.at.get(id) else continue
+                if self.nonlocal(idx) {
+                    continue
+                }
+                let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
+                let entity = e.value!.copy()
+                let kind = match entity {
+                    Entity.Item(_) => 1,
+                    Entity.Boat(_) => BOATS,
+                    Entity.Cart(_) => CARTS,
+                    _ => 0,
+                }
+                if kind & kinds == 0 {
+                    continue
+                }
+                let bounds = box_of(entity)
+                if not intersects_hopper_reach(bounds, by_column) or seen.contains(id) {
+                    continue
+                }
+                seen.insert(id)
+                match entity {
+                    Entity.Item(i) => {
+                        if not i.body.removed {
+                            w.items.push(ReachedItem { id: i.body.id, bounds: bounds, stack: some(i.stack.copy()), order: self.order_of(i.body.id), empty: i.is_empty() })
+                        }
+                    },
+                    Entity.Cart(c) => {
+                        if not c.body.removed and c.has_chest() {
+                            let (cx, cy, cz) = (c.body.x, c.body.y, c.body.z)
+                            let above = if c.is_hopper() { some(Aabb { min_x: cx - 0.5, min_y: cy + 1.0, min_z: cz - 0.5, max_x: cx + 0.5, max_y: cy + 2.0, max_z: cz + 0.5 }) } else { none }
+                            w.boxes.push(ReachedBox { id: c.body.id, passenger_depth: self.passenger_depth(c.body.vehicle), bounds: bounds, slots: c.items.copy(), loot: c.loot_table != none, order: self.order_of(c.body.id), above: above, loot_table: c.loot_table.copy(), loot_seed: c.loot_seed, at: (cx, cy, cz) })
+                        }
+                    },
+                    Entity.Boat(b) => {
+                        if not b.body.removed and b.has_chest() {
+                            w.boxes.push(ReachedBox { id: b.body.id, passenger_depth: self.passenger_depth(b.body.vehicle), bounds: bounds, slots: b.items.copy(), loot: b.loot_table != none, order: self.order_of(b.body.id), loot_table: b.loot_table.copy(), loot_seed: b.loot_seed, at: (b.body.x, b.body.y, b.body.z) })
                         }
                     },
                     _ => {},
@@ -3579,6 +3691,46 @@ impl Entities {
         }
         for c in w.boxes {
             if not c.changed {
+                continue
+            }
+            var updated = false
+            if let idx = self.at.get(c.id) {
+                var in_place = false
+                if let slot = self.stores[self.home[idx]].rows[self.offset[idx]] {
+                    if let Entity.Cart(cart) = slot.value {
+                        in_place = not cart.body.removed
+                    }
+                }
+                if in_place {
+                    self.ensure_frozen_handle(idx)
+                    var key: i64 = 0
+                    if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
+                        if let cx_ev = mut slot.value {
+                            match mut cx_ev {
+                                Entity.Cart(cart) => {
+                                    cart.items = c.slots.copy()
+                                    if c.unpacked {
+                                        cart.loot_table = none
+                                        cart.loot_table_shared = none
+                                        cart.loot_seed = 0
+                                    }
+                                    cart.tnt_explodes = self.tnt_explodes
+                                    key = section_key(cart.body.x, cart.body.y, cart.body.z)
+                                    updated = true
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                    if updated {
+                        self.place_dirty = true
+                        self.hopper_gen += 1
+                        self.move_section(c.id, key)
+                        changed_carts.push(c.id)
+                    }
+                }
+            }
+            if updated {
                 continue
             }
             if let lent = self.lend_cart(c.id) {
@@ -7383,6 +7535,72 @@ impl Entities {
                     _ => {},
                 }
             }
+        }
+        return (handled, packed)
+    }
+
+    pub fn track_cart_send(mut self, id: i32, tr: mut ItemTracker, ticking: bool, out: mut List<Sent>) -> (bool, List<u8>?) {
+        let idx = self.at.get(id) else return (false, none)
+        let live_cart = {
+            let source_slot = self.stores[self.source(idx)].rows[self.offset[idx]] else return (false, none)
+            if let entity = source_slot.value {
+                if let Entity.Cart(cart) = entity.copy() {
+                    not cart.body.removed
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        if not live_cart {
+            return (false, none)
+        }
+
+        var handled = false
+        var packed: List<u8>? = none
+        var key: i64 = 0
+        self.ensure_frozen_handle(idx)
+        if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
+            if let cx_ev = mut slot.value {
+                match mut cx_ev {
+                    Entity.Cart(c) => {
+                        handled = true
+                        c.tnt_explodes = self.tnt_explodes
+                        key = section_key(c.body.x, c.body.y, c.body.z)
+                        if tr.section_changed or c.body.needs_sync or ticking {
+                            let dirty = c.data.is_dirty()
+                            if c.experimental {
+                                if tr.send_new_cart_changes(mut c.body, dirty, c.lerp_steps.copy(), mut out) {
+                                    c.lerp_steps.clear()
+                                }
+                            } else {
+                                tr.send_thrown_changes(mut c.body, dirty, mut out)
+                            }
+                            tr.section_changed = false
+                            var has_dirty = false
+                            for sent in out {
+                                if let Sent.Dirty = sent {
+                                    has_dirty = true
+                                    break
+                                }
+                            }
+                            if has_dirty {
+                                if let pk = c.data.pack_dirty() {
+                                    tr.values = c.data.pack_non_default()
+                                    packed = some(pk)
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if handled {
+            self.place_dirty = true
+            self.hopper_gen += 1
+            self.move_section(id, key)
         }
         return (handled, packed)
     }
@@ -26992,6 +27210,28 @@ fn went_into_hopper(acted: List<Acted>) -> bool {
 // The section of the block at x, y, z, `SectionPos.asLong`.
 fn section_key(x: f64, y: f64, z: f64) -> i64 {
     return pack(section(x), section(y), section(z))
+}
+
+fn hopper_column_key(x: i32, z: i32) -> i64 {
+    return (i64(x) << 32) | (i64(z) & 4294967295i64)
+}
+
+fn intersects_hopper_reach(bounds: Aabb, by_column: OpenHashMap<i64, List<i32>>) -> bool {
+    let x0 = i32.saturate((bounds.min_x - 3.0).floor())
+    let x1 = i32.saturate((bounds.max_x + 2.0).floor())
+    let z0 = i32.saturate((bounds.min_z - 3.0).floor())
+    let z1 = i32.saturate((bounds.max_z + 2.0).floor())
+    for x in x0..=x1 {
+        for z in z0..=z1 {
+            let ys = by_column.find(hopper_column_key(x, z)) else continue
+            for y in ys {
+                if bounds.intersects(f64(x) - 2.0, f64(y) - 2.0, f64(z) - 2.0, f64(x) + 3.0, f64(y) + 3.0, f64(z) + 3.0) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
 }
 
 // The chunk of the section `SectionPos.asLong` packed in `key`.

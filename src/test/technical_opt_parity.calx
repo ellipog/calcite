@@ -4,6 +4,14 @@
 module test.technical_opt_parity
 
 import std.crypto.{RsaKey}
+import nbt.tag.{Tag}
+import world.collision.{Aabb}
+import world.entities.{Entities}
+import world.hopper_reach.{ReachedBox, ReachedItem}
+import world.item_entity.{ItemEntity}
+import world.item_tracker.{Sent, Tracker}
+import world.minecart.{Minecart}
+import world.pos.{BlockPos}
 import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
 
 fn check(rig: mut Rig, x: i32, y: i32, z: i32, block: String) {
@@ -11,13 +19,283 @@ fn check(rig: mut Rig, x: i32, y: i32, z: i32, block: String) {
     assert(result.contains("Test passed"), "expected {x} {y} {z} {block}: {result}")
 }
 
+fn comparator_items(size: i32, count: i32, all_slots: bool, custom: bool) -> String {
+    var nbt = String("\{Items:[")
+    let slots = if all_slots { size } else { 1 }
+    for slot in 0..slots {
+        if slot != 0 {
+            nbt.push_str(",")
+        }
+        nbt.push_str("\{Slot:")
+        nbt.push_str("{slot}b")
+        if custom {
+            nbt.push_str(",id:\"minecraft:diamond\",count:1,components:\{\"minecraft:max_stack_size\":1\}")
+        } else {
+            nbt.push_str(",id:\"minecraft:stone\",count:")
+            nbt.push_str("{count}")
+        }
+        nbt.push_str("\}")
+    }
+    nbt.push_str("]\}")
+    return nbt
+}
+
+fn comparator_case(rig: mut Rig, x: i32, z: i32, block: String, items: String, power: i32) {
+    let comparator = x + 1
+    let wire = x + 2
+    let far_wire = x + 3
+    rig.console("setblock {x} -60 {z} {block}{items}")
+    rig.console("setblock {comparator} -60 {z} comparator[facing=west]")
+    rig.console("setblock {wire} -60 {z} redstone_wire")
+    rig.console("setblock {far_wire} -60 {z} redstone_wire")
+    rig.tick_n(2)
+    check(mut rig, wire, -60, z, "redstone_wire[power={power}]")
+}
+
+fn sent_signature(out: List<Sent>) -> String {
+    var result = String()
+    for sent in out {
+        if not result.is_empty() {
+            result.push_str("|")
+        }
+        result.push_str(match sent {
+            Sent.Motion(x, y, z) => "motion({x},{y},{z})",
+            Sent.Velocity(x, y, z) => "velocity({x},{y},{z})",
+            Sent.Pos(x, y, z, ground) => "pos({x},{y},{z},{ground})",
+            Sent.PosRot(x, y, z, yaw, pitch, ground) => "posrot({x},{y},{z},{yaw},{pitch},{ground})",
+            Sent.Rot(yaw, pitch, ground) => "rot({yaw},{pitch},{ground})",
+            Sent.Sync(x, y, z, yaw, pitch, head, ground) => "sync({x},{y},{z},{yaw},{pitch},{head},{ground})",
+            Sent.Data(_, values, _, _, _) => "data({values.len()})",
+            Sent.Dirty => String("dirty"),
+            Sent.Head(yaw) => "head({yaw})",
+            Sent.StepsPos(steps, _, ground) => "steps({steps.len()},{ground})",
+            Sent.StepsPosRot(steps, _, _, _, ground) => "stepsrot({steps.len()},{ground})",
+            Sent.StepsSync(path, _, _, _, _, ground) => "stepssync({path.len()},{ground})",
+            Sent.Passengers(riders) => "passengers({riders.len()})",
+            Sent.CartSteps(steps) => "cartsteps({steps.len()})",
+        })
+    }
+    return result
+}
+
+fn reference_cart_send(cart: mut Minecart, tracker: mut Tracker, ticking: bool) -> (List<Sent>, List<u8>?) {
+    var out = List<Sent>()
+    var packed: List<u8>? = none
+    if tracker.section_changed or cart.body.needs_sync or ticking {
+        let dirty = cart.data.is_dirty()
+        if cart.experimental {
+            if tracker.send_new_cart_changes(mut cart.body, dirty, cart.lerp_steps.copy(), mut out) {
+                cart.lerp_steps.clear()
+            }
+        } else {
+            tracker.send_thrown_changes(mut cart.body, dirty, mut out)
+        }
+        tracker.section_changed = false
+        var has_dirty = false
+        for sent in out {
+            if let Sent.Dirty = sent {
+                has_dirty = true
+                break
+            }
+        }
+        if has_dirty {
+            if let bytes = cart.data.pack_dirty() {
+                tracker.values = cart.data.pack_non_default()
+                packed = some(bytes)
+            }
+        }
+    }
+    return (out, packed)
+}
+
+fn same_bounds(a: Aabb, b: Aabb) -> bool {
+    return a.min_x == b.min_x and a.min_y == b.min_y and a.min_z == b.min_z and a.max_x == b.max_x and a.max_y == b.max_y and a.max_z == b.max_z
+}
+
+fn same_optional_bounds(a: Aabb?, b: Aabb?) -> bool {
+    return match (a, b) {
+        (none, none) => true,
+        (some(left), some(right)) => same_bounds(left, right),
+        _ => false,
+    }
+}
+
+fn same_reached_items(left: List<ReachedItem>, right: List<ReachedItem>) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for item in left {
+        var found: ReachedItem? = none
+        for other in right {
+            if other.id == item.id {
+                found = some(other.copy())
+                break
+            }
+        }
+        let other = found else return false
+        if not same_bounds(item.bounds, other.bounds) or item.stack != other.stack or item.order != other.order or item.empty != other.empty {
+            return false
+        }
+    }
+    return true
+}
+
+fn same_reached_boxes(left: List<ReachedBox>, right: List<ReachedBox>) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for box in left {
+        var found: ReachedBox? = none
+        for other in right {
+            if other.id == box.id {
+                found = some(other.copy())
+                break
+            }
+        }
+        let other = found else return false
+        if other.passenger_depth != box.passenger_depth or not same_bounds(other.bounds, box.bounds) or other.slots != box.slots or other.loot != box.loot or other.order != box.order or not same_optional_bounds(other.above, box.above) or other.loot_table != box.loot_table or other.loot_seed != box.loot_seed or other.at != box.at {
+            return false
+        }
+    }
+    return true
+}
+
+fn cart_tracking_parity() {
+    var moving = Minecart.placed(301, 1, 0.5, 64.0, 0.5, String("minecraft:minecart"))
+    var moving_tracker = Tracker.of_cart(moving.body, none)
+    moving_tracker.add_viewer(901, 0)
+    moving_tracker.section_changed = true
+    moving.body.x = 1.0
+    moving.body.needs_sync = true
+
+    var old_moving = Minecart.placed(301, 1, 0.5, 64.0, 0.5, String("minecraft:minecart"))
+    var old_moving_tracker = Tracker.of_cart(old_moving.body, none)
+    old_moving_tracker.add_viewer(901, 0)
+    old_moving_tracker.section_changed = true
+    old_moving.body.x = 1.0
+    old_moving.body.needs_sync = true
+    let (old_moving_out, old_moving_packed) = reference_cart_send(mut old_moving, mut old_moving_tracker, true)
+
+    var entities = Entities.new()
+    entities.add_cart(moving)
+    var moving_out = List<Sent>()
+    let (moving_did, moving_packed) = entities.track_cart_send(301, mut moving_tracker, true, mut moving_out)
+    assert(moving_did and not moving_tracker.section_changed, "moving cart send didn't handle its section change")
+    assert(sent_signature(moving_out) == sent_signature(old_moving_out) and moving_packed == old_moving_packed, "moving cart packets differ from the old tracker path")
+    assert(moving_tracker.values == old_moving_tracker.values and moving_tracker.seen_by == [901], "moving cart tracker metadata or viewer changed")
+
+    var resting = Minecart.placed(302, 2, 0.5, 64.0, 0.5, String("minecraft:minecart"))
+    var resting_tracker = Tracker.of_cart(resting.body, none)
+    resting_tracker.add_viewer(902, 0)
+    resting_tracker.section_changed = true
+    resting.show_display(some(1u32), some(Tag.Str(String("minecraft:stone"))))
+
+    var old_resting = Minecart.placed(302, 2, 0.5, 64.0, 0.5, String("minecraft:minecart"))
+    var old_resting_tracker = Tracker.of_cart(old_resting.body, none)
+    old_resting_tracker.add_viewer(902, 0)
+    old_resting_tracker.section_changed = true
+    old_resting.show_display(some(1u32), some(Tag.Str(String("minecraft:stone"))))
+    let (old_resting_out, old_resting_packed) = reference_cart_send(mut old_resting, mut old_resting_tracker, false)
+
+    var resting_entities = Entities.new()
+    resting_entities.add_cart(resting)
+    var resting_out = List<Sent>()
+    let (resting_did, resting_packed) = resting_entities.track_cart_send(302, mut resting_tracker, false, mut resting_out)
+    var dirty_packets = 0
+    for sent in resting_out {
+        if let Sent.Dirty = sent {
+            dirty_packets += 1
+        }
+    }
+    assert(resting_did and not resting_tracker.section_changed, "resting cart send didn't handle its section change")
+    assert(dirty_packets == 1 and resting_packed != none, "resting cart metadata wasn't packed once")
+    assert(sent_signature(resting_out) == sent_signature(old_resting_out) and resting_packed == old_resting_packed, "resting cart packets differ from the old tracker path")
+    assert(resting_tracker.values == old_resting_tracker.values, "resting cart metadata values differ from the old tracker path")
+
+    resting_out.clear()
+    let (again_did, again_packed) = resting_entities.track_cart_send(302, mut resting_tracker, false, mut resting_out)
+    let (old_again_out, old_again_packed) = reference_cart_send(mut old_resting, mut old_resting_tracker, false)
+    assert(again_did and again_packed == none and again_packed == old_again_packed and resting_out.is_empty() and old_again_out.is_empty(), "resting cart metadata was packed or sent more than once")
+}
+
+fn container_comparator_parity(rig: mut Rig) {
+    var index = 0
+    for (block, size) in [("hopper", 5), ("barrel", 27), ("furnace", 3), ("shulker_box", 27), ("dispenser", 9), ("brewing_stand", 5)] {
+        let x = (index % 4) * 5
+        let z = 32 + (index / 4) * 4
+        let partial = if size == 3 { 5 } else if size == 5 { 3 } else if size == 9 { 2 } else { 1 }
+        comparator_case(mut rig, x, z, String(block), String(), 0)
+        comparator_case(mut rig, x, z, String(block), comparator_items(size, 64, false, false), partial)
+        comparator_case(mut rig, x, z, String(block), comparator_items(size, 64, true, false), 15)
+        index += 1
+    }
+
+    comparator_case(mut rig, 0, 56, String("dispenser"), comparator_items(9, 1, false, true), 2)
+    comparator_case(mut rig, 5, 56, String("barrel"), comparator_items(27, 64, false, false), 1)
+    rig.console(String("data merge block 5 -60 56 \{LootTable:\"minecraft:chests/simple_dungeon\"\}"))
+    rig.tick_n(2)
+    check(mut rig, 7, -60, 56, String("redstone_wire[power=1]"))
+
+    rig.console(String("setblock 10 -60 55 hopper[facing=south]\{TransferCooldown:0,Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}"))
+    rig.console(String("setblock 10 -60 56 hopper[facing=down]"))
+    rig.console(String("setblock 11 -60 56 comparator[facing=west]"))
+    rig.console(String("setblock 12 -60 56 redstone_wire"))
+    rig.console(String("setblock 13 -60 56 redstone_wire"))
+    rig.tick_n(3)
+    check(mut rig, 10, -60, 56, String("hopper\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}"))
+    check(mut rig, 12, -60, 56, String("redstone_wire[power=1]"))
+}
+
+fn hopper_reach_parity() {
+    var positions = List<BlockPos>()
+    for i in 0..17 {
+        positions.push(BlockPos { x: 15 + i % 2, y: 64, z: 0 })
+    }
+    var entities = Entities.new()
+    let stack = Tag.Str(String("minecraft:stone"))
+    entities.add(ItemEntity.moving(101, 1, 13.0, 64.0, 0.5, stack.copy(), 0.0, 0.0, 0.0))
+    entities.add(ItemEntity.moving(102, 2, 12.5, 64.0, 0.5, stack.copy(), 0.0, 0.0, 0.0))
+    entities.add(ItemEntity.moving(103, 3, 19.0, 64.0, 0.5, stack.copy(), 0.0, 0.0, 0.0))
+    entities.add(ItemEntity.moving(104, 4, 20.0, 64.0, 0.5, stack.copy(), 0.0, 0.0, 0.0))
+    entities.add(ItemEntity.moving(105, 5, 16.5, 64.0, 0.5, stack.copy(), 0.0, 0.0, 0.0))
+    entities.add_cart(Minecart.placed(201, 6, 13.0, 64.0, 0.5, String("minecraft:chest_minecart")))
+    entities.add_cart(Minecart.placed(202, 7, 19.75, 64.0, 0.5, String("minecraft:chest_minecart")))
+    entities.add_cart(Minecart.placed(203, 8, 16.5, 64.0, 0.5, String("minecraft:hopper_minecart")))
+
+    let swept = entities.hopper_world_near(positions.copy())
+    let reference = entities.hopper_world_near_reference(positions.copy())
+    assert(swept.items.len() == 3 and swept.boxes.len() == 2, "hopper reach sweep included an out-of-range item or missed a cart")
+    assert(same_reached_items(swept.items, reference.items) and same_reached_boxes(swept.boxes, reference.boxes), "hopper reach sweep differs from the per-position reference")
+}
+
+fn hopper_cart_unload_parity(rig: mut Rig) {
+    rig.console(String("setblock 0 -60 28 stone"))
+    rig.console(String("setblock 0 -59 28 hopper[facing=down]\{TransferCooldown:0\}"))
+    rig.console(String("setblock 0 -58 28 rail"))
+    rig.console(String("summon minecraft:hopper_minecart 0.5 -57.9 28.5 \{Items:[\{Slot:0b,id:\"minecraft:stone\",count:2\}]\}"))
+    rig.tick()
+    check(mut rig, 0, -59, 28, String("hopper\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}"))
+    rig.tick_n(6)
+    check(mut rig, 0, -59, 28, String("hopper\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}"))
+    rig.tick()
+    check(mut rig, 0, -59, 28, String("hopper\{TransferCooldown:1,Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}"))
+    rig.tick()
+    check(mut rig, 0, -59, 28, String("hopper\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:2\}]\}"))
+}
+
 pub fn main() {
+    cart_tracking_parity()
+    hopper_reach_parity()
+    println("ok cart_tracking_and_hopper_reach_parity")
+
     let (made, player) = one_player(load_vanilla_data(), RsaKey.generate(1024), String("technical-opt-parity"), String("Tester"))
     var rig = made
     rig.console(String("gamerule spawn_mobs false"))
     rig.console(String("tp Tester 8.5 -59 8.5"))
     rig.accept_pending(player)
     rig.tick()
+    container_comparator_parity(mut rig)
+    println("ok comparator_container_parity")
 
     // 1. Multi-slot hopper fast path (mode 0 empty, mode 1 merge in slot > 0, mode 2 insert into sparse slot)
     // and direct hopper_sleep -> hopper_cool_until handoff with exact cooldowns.
@@ -155,6 +433,8 @@ pub fn main() {
     rig.tick_n(10)
     check(mut rig, 9, -60, 20, String("barrel\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
     println("ok hopper_minecart_and_wake_radius")
+    hopper_cart_unload_parity(mut rig)
+    println("ok hopper_cart_unload_parity")
 
     // 7. fast_wire_target across chunk boundary (lx=13, 14, 15, 0, 1, 2) with strong-powered conductor and step-up.
     rig.console(String("fill 12 -60 24 18 -60 24 stone"))
