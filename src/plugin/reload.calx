@@ -2,15 +2,16 @@
 /// before gives back the mapping it has, and a native library stays mapped for as long as the
 /// server runs, so each reload of a native plugin maps a copy of its new library of its own:
 /// `<cache>/reload/<run>/<id>-<serial>.<ext>`, `run` this server's, written beside it and
-/// renamed into place, so a crash part way leaves a part file and never a library. A start
-/// clears the folders other runs left, and leaves one it can't remove, such as one a server
-/// still running maps on Windows, to the next start. One run maps at most
+/// renamed into place, so a crash part way leaves a part file and never a library. A run holds
+/// a lock on `<cache>/reload/<run>.lock` from its first reload until it stops (CAL-1980), and a
+/// start clears the folders of runs whose lock it can take, keeping those of servers still
+/// running that share the cache. One it can't remove goes at a later start. One run maps at most
 /// `MOST_NATIVE_RELOADS` copies of each plugin.
 module plugin.reload
 
 import plugin.bundle.{native_ext}
 import plugin.cache.{cache_directory, remove_cache_tree}
-import std.fs.{copy, list, remove_file, rename}
+import std.fs.{FileLock, Kind, copy, kind, list, remove_file, rename, try_lock}
 import std.path.{join}
 import std.uuid.{Uuid}
 
@@ -54,7 +55,22 @@ pub fn forget_copy(cache: String, run: String, path: String) {
     if let err(_) = remove_file(path) {}
 }
 
-/// Removes the folders of copies other runs left under `cache`, all but `run`'s.
+/// Takes run `run`'s lock under `cache`, held until it's let go or the server stops, so a start
+/// of another server sharing the cache keeps the run's copies. None where it can't be had: the
+/// copies are then as open to a start's clearing as before there was a lock.
+pub fn lock_run(cache: String, run: String) -> FileLock? {
+    let dir = join(cache, FOLDER)
+    if let err(_) = cache_directory(dir.copy(), true) {
+        return none
+    }
+    return match try_lock(join(dir, "{run}.lock"), []) {
+        ok(lock) => lock,
+        err(_) => none,
+    }
+}
+
+/// Removes the folders of copies other runs left under `cache`, all but `run`'s and those whose
+/// lock another server holds, and the locks of runs that are gone.
 pub fn prune_copies(cache: String, run: String) {
     let dir = join(cache, FOLDER)
     if let err(_) = cache_directory(dir.copy()) {
@@ -65,8 +81,23 @@ pub fn prune_copies(cache: String, run: String) {
         err(_) => return,
     }
     for name in names {
-        if name != run {
-            remove_cache_tree(join(dir.copy(), name))
+        // A lock goes with its folder, and alone where the folder is gone.
+        let is_lock = name.ends_with(".lock")
+        let folder = name.trim_suffix(".lock")
+        if folder.is_empty() or folder == run or (is_lock and names.contains(folder.copy())) {
+            continue
+        }
+        let lock = join(dir.copy(), "{folder}.lock")
+        let held = match try_lock(lock.copy(), []) {
+            ok(some(l)) => l,
+            _ => continue,
+        }
+        if not is_lock {
+            remove_cache_tree(join(dir.copy(), folder))
+        }
+        if let err(_) = held.release() {}
+        if let ok(some(Kind.File)) = kind(lock.copy()) {
+            if let err(_) = remove_file(lock) {}
         }
     }
 }

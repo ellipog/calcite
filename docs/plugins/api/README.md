@@ -179,7 +179,7 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register` |
-| `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack` |
+| `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add` |
 | `dynamic_worlds` | `world_create`, `world_unload` |
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |

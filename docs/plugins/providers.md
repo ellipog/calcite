@@ -60,6 +60,9 @@ A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim
 | `provider_call_next(provider, input)` | The next provider's output for the current operation. | `unsupported`. |
 | `provider_call_vanilla(provider, input)` | Vanilla's output for the current operation. | `unsupported`. |
 | `permission_invalidate()` | Nothing. Every cached permission answer expires and online players get fresh command trees. Call it after a player's ranks change. | `denied` unless this plugin is the permissions provider in use, or when called during a permission check. |
+| `goal_remove(target, selector, goal, priority)` | Nothing. Takes a goal out of a mob type's goals, as [Mob goals](#mob-goals) says. | `missing_capability` without `providers`. `not_found` for a name no vanilla goal has. `unsupported` for a type that isn't a goal-driven mob, such as a villager. `bad_argument` for a selector other than 0 or 1, `*` or a target that isn't a namespaced ID, or a priority under -1. `conflict` for a goal an earlier edit covers. `wrong_phase` after load. |
+| `goal_move(target, selector, goal, priority, to)` | Nothing. Gives the goal the priority `to`. | As `goal_remove`, and `bad_argument` for a `to` under 0. |
+| `goal_add(target, selector, priority, flags, every_tick)` | The goal's handle, the target of its `goal` calls. `@goal` makes it for you, while the plugin loads. | As `goal_remove` without `not_found`, and `bad_argument` for a priority under 0 or flags other than 1, 2, 4 and 8 added together. |
 
 Not in the host yet: `provider_call_next`, `provider_call_vanilla`, `auth_complete`. They return `unsupported`.
 
@@ -128,6 +131,78 @@ When no plugin claims a type any more, or another plugin takes it over, its mobs
 
 Neither call can call a service: `service_call` returns `denied`.
 
+## Mob goals
+
+A plugin can change a goal-driven mob type's goals without taking over its AI: take a vanilla goal out with `goal_remove`, give one another priority with `goal_move`, or add a goal of its own with `goal_add`, which `@goal` calls for you. These need the `providers` capability and work only while the plugin loads. Each applies to every mob of the type: those made from then on, and those already loaded from the next tick.
+
+```calx
+import calcite.{AbiError, Entity, EntitySnapshot, GOAL_PHASE_CAN_CONTINUE, GOAL_PHASE_CAN_USE, GOAL_PHASE_START, GOAL_SELECTOR_GOALS, GlobalCtx, RegionCtx, Vec3}
+import calcite.attrs.{goal, plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "homebound")
+pub struct Homebound {
+    edits: Edits
+    go_home: GoHome
+}
+
+// Zombies don't break doors, and look around before they stroll.
+pub struct Edits {}
+
+impl Part for Edits {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.goal_remove(String("minecraft:zombie"), GOAL_SELECTOR_GOALS, String("BreakDoorGoal"), -1)
+        try ctx.goal_move(String("minecraft:zombie"), GOAL_SELECTOR_GOALS, String("RandomLookAroundGoal"), 8, 6)
+    }
+}
+
+// A zombie more than 32 blocks from the middle of the world walks back, unless a goal
+// with a lower number, such as its attack at 2, holds its legs.
+@goal("minecraft:zombie", priority: 4, flags: 1)
+pub fn go_home(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool ! AbiError {
+    let far = me.x * me.x + me.z * me.z > 1024.0
+    if phase == GOAL_PHASE_CAN_USE or phase == GOAL_PHASE_CAN_CONTINUE {
+        return far
+    }
+    if phase == GOAL_PHASE_START {
+        try ctx.mob_navigate(Entity { raw: me.entity }, Vec3 { x: 0.5, y: me.y, z: 0.5 }, 1.0)
+    }
+    return false
+}
+```
+
+Goals are named by their vanilla class name without its package, such as `RandomStrollGoal`, in the type's goals (`GOAL_SELECTOR_GOALS`, 0) or its target goals (`GOAL_SELECTOR_TARGETS`, 1), at the priority the type adds them, or -1 for every priority.
+
+- A name no vanilla goal has returns `not_found`, as it's a typo.
+- A name the type doesn't add, or adds only in some states, such as `BreakDoorGoal`, which a zombie adds only when it can break doors, is accepted. It applies wherever the type adds the goal, including later, when a weapon or the difficulty changes and the mob adds the goal again.
+- An edit of a goal that an earlier edit already covers, by this plugin or another, at the same priority or with either at -1, returns `conflict`, so the plugin that loaded first keeps the goal. Two edits of one goal never combine.
+- A goal moved onto a priority another goal holds keeps its place in the order the type adds its goals, which is the order the selector asks them in: of two goals with the same priority, the one the type adds first is asked first. As in vanilla, a goal takes the controls of a running goal only when its priority number is lower, so goals of equal priority don't replace each other.
+
+A removed goal stays in the list but never starts, and draws no randoms, so the rest of the goals run as they would without it. One that's running when the edit applies stops at the mob's next full goal tick through its own `stop`.
+
+`@goal(target, priority:, flags:, targets:, every_tick:)` goes on `fn(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool`, which may also fail with `AbiError`. It adds the goal after the type's own, at `priority`, 0 or more. `flags` are the controls it takes, added together: 1 move, 2 look, 4 jump, 8 target. `targets: true` adds it to the target goals. `every_tick: true` ticks it every tick, where most vanilla goals tick every other tick. Goals that several plugins add to one type come in load order.
+
+The goal's selector calls the function through `"mob_ai"`'s op 2, `goal`, with the goal's handle as the target. No `"mob_ai"` claim is needed. `phase` is one of these, and `me` is the mob as it is at the call:
+
+| Phase | Value | Asked | Answer |
+| --- | --- | --- | --- |
+| `GOAL_PHASE_CAN_USE` | 0 | At each full goal tick, every other tick, while it isn't running and each of its controls is free or held by a running goal with a greater number. | Whether it starts. |
+| `GOAL_PHASE_CAN_CONTINUE` | 1 | At each full goal tick while it runs. | Whether it goes on. |
+| `GOAL_PHASE_START` | 2 | As it starts. | Not read. |
+| `GOAL_PHASE_STOP` | 3 | As it stops: it said no, a goal took its controls, or its controls were disabled, as when the mob rides. | Not read. |
+| `GOAL_PHASE_TICK` | 4 | While it runs, every other tick, or every tick with `every_tick`. | Not read. |
+
+The calls run on the server's thread in the middle of the mob's turn, and what they may do depends on the phase:
+
+- `can_use` and `can_continue` only read, as `sense` does. `block_get`, `blocks_read`, `world_top_y`, `entities_in_box`, `entity_snapshot` and `random_u64` work. Functions that change something return `wrong_phase`.
+- `start`, `stop` and `tick` may also steer the mob with `mob_navigate`, `mob_stop`, `mob_look_at`, `entity_set_velocity`, `mob_set_target` and `mob_attack`. These apply as the call returns, only the last of each kind, as an `act`'s orders do. `entity_damage`, `entity_heal`, `entity_add_effect` and `entity_remove_effect` return `wrong_phase`.
+- `mob_set_target` and `mob_attack` can name any mob within the mob's follow range. A mob other than its target, the mob that hurt it and the mobs its type hunts is read as it was before any entity moved this tick, as `entities_in_box` shows it. `mob_set_target` with a mob out of range clears the target, and `mob_attack` with one does nothing.
+- In every phase, blocks read as they are at the call, with what earlier turns this tick changed, while `entities_in_box` and other mobs' handles see the mobs as they were before any entity moved this tick. `goal_remove`, `goal_move` and `goal_add` return `wrong_scope`, functions that change players or send payloads return `wrong_phase`, and `service_call` returns `denied`.
+
+A call that faults, runs out of time or returns an error answers no in `can_use` and `can_continue`, and does nothing in the other phases. A `stop` that its plugin can't answer drops the mob's path where the goal holds the move control, and its target where it holds the target control. A plugin disabled during a tick is asked nothing more and answers no until the next tick. Then its edits are undone: removed goals come back, moved goals go back to their priorities, and its own goals are taken out without a `stop` call, a mob one was running in dropping its path and target as above. A type whose AI a `"mob_ai"` claim replaces runs no goals, plugin goals included.
+
+A type with a plugin goal ticks on the server's thread only, never on worker threads, as its goals call into the plugin in the middle of each mob's turn. A plugin goal costs tick time: 200 zombies with one that answers at once, beside 400 other mobs, added 3.7 ms a tick in one region and 1.9 ms across four. Removing or moving goals doesn't take a type off worker threads.
+
 ## Providers
 
 Each provider names the feature it needs. A plugin can check a feature with `has_feature` before relying on it.
@@ -136,7 +211,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure` | Chunk generation for a dimension, whole or by stage. See [World generation](worldgen.md). |
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Where a world's chunks are kept. See [chunk storage](STORAGE.md). |
-| `"mob_ai"` | `providers` | 0 `sense`, 1 `act` | A mob type's AI, in a read-only phase and a changing phase. |
+| `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A mob type's AI, in a read-only phase and a changing phase, and the goals plugins add. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Path searches and node costs for mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Natural and special spawners. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength` | Damage, armor, knockback and attack strength. |

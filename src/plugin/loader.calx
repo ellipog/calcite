@@ -40,20 +40,24 @@ import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.host.{PermissionSubject, services_at}
-import plugin.host.{MAX_SERVICE_BYTES, Routed, ServiceRouter}
+import plugin.host.{MAX_SERVICE_BYTES, Post, Routed, ServiceRouter}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u64_le}
+import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
-import plugin.host.{Bindings, EventCall, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, log_lines, ordered_players}
+import plugin.host.{Bindings, EventCall, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, log_lines, ordered_players}
+import world.goal_names.{edit_name}
+import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
+import world.mob.{species_named}
 import plugin.isolation.{Budget, CLOCK_FUEL, CallClock, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, StageAccount, StageReport, StageSettled, WorkerScope, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
-import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, prune_copies, run_name}
+import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, run_name}
 import plugin.abi_v1.{FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
 import plugin.native_v1.{table as native_table}
@@ -74,7 +78,7 @@ import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
 import server.i18n.{Locale}
 import std.env.{os}
-import std.fs.{kind as file_kind, list, read_text}
+import std.fs.{FileLock, kind as file_kind, list, read_text}
 import std.panic.{Panic, isolate, pop_context}
 import std.path.{join}
 import std.plugin.{Stop, memory}
@@ -887,6 +891,12 @@ impl TerrainWorker {
 
     pub fn stage(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> (Outcome, List<LogLine>) ! i32 {
         return try self.run(x, z, states, mut chunk, false)
+    }
+
+    /// Makes its next stage decide as `clocked` says, whatever its clock reads, a WASM stage
+    /// stopped by its fuel alone, as `Guard.force_clock` makes a call (CAL-1696).
+    pub fn force_clock(mut self, clocked: Clocked?) {
+        self.guard.force_clock(clocked)
     }
 
     fn run(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, compact: bool) -> (Outcome, List<LogLine>) ! i32 {
@@ -1712,6 +1722,10 @@ pub struct PluginHost {
     // Which plugin runs each claimed mob type's AI, and how many claims it last chose among.
     mob_policy: Selection = Selection()
     mob_resolved: usize = 0
+    /// How many times the enabled plugins' goal edits have changed, as a plugin with some loads
+    /// or is disabled, which the server reads between ticks to edit its mobs' goals again
+    /// (CAL-1853).
+    pub goal_version: u64 = 0
     // Open replay dimensions have no ChunkJobs to hold their provider plans.
     replay_choices: List<TerrainChoice> = []
     terrain_scratch: TerrainScratch? = none
@@ -1728,7 +1742,7 @@ pub struct PluginHost {
     /// The clients whose packets wait for the next tick, as `defers` tells.
     pub waiting_clients: List<u64> = List<u64>()
     wasm: WasmRuntime? = none
-    pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
+    pub posts: List<Post> = List<Post>()
     pub settings: Settings
     pub plugins: List<Plugin>
     /// Plugin IDs in the order they loaded.
@@ -2183,6 +2197,7 @@ impl PluginHost {
                     self.events[usize(event)].push((self.plugins.len(), mask))
                     _ = self.hooks.add(event)
                 }
+                if registration.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }
                 self.bindings.commit(registration)
             }
             self.posts.extend(out.effects.posts)
@@ -2309,6 +2324,27 @@ impl PluginHost {
             current.push(notice)
         }
         self.mob_ai_conflicts = current
+    }
+
+    /// What the enabled plugins change of mob types' goals, by type and selector, as each mob
+    /// takes it (CAL-1853): in load order, then each plugin's in the order it made them.
+    pub fn goal_table(self) -> GoalTable {
+        var goals = Map<i32, GoalEdits>()
+        var targets = Map<i32, GoalEdits>()
+        for r in self.bindings.goal_edits.value {
+            let i = usize(r.plugin)
+            if i >= self.plugins.len() or not self.plugins[i].enabled { continue }
+            let species = species_named(r.target) else continue
+            if r.targets {
+                put_goal_edit(mut targets, species, r)
+            } else {
+                put_goal_edit(mut goals, species, r)
+            }
+        }
+        var table = GoalTable()
+        for (s, e) in goals { table.goals.insert(s, Shared(e.copy())) }
+        for (s, e) in targets { table.targets.insert(s, Shared(e.copy())) }
+        return table
     }
 
     /// Whether any enabled plugin runs a mob type's AI.
@@ -2512,6 +2548,23 @@ impl PluginHost {
         return false
     }
 
+    /// How plugins' custom block states are numbered, digested: the state total and each custom
+    /// block's name, properties with their values, and default state, in the order the state
+    /// codec numbers them. Terrain records hold raw state IDs, so a replay that numbers them
+    /// otherwise would take other blocks from the recording (CAL-1696).
+    pub fn block_numbering(self) -> List<u8> {
+        var lines = List<String>()
+        lines.push("states {self.bindings.custom.value.state_total()}")
+        for b in self.bindings.custom.value.extra_blocks() {
+            var props = List<String>()
+            for (name, values) in b.properties {
+                props.push("{name}={values.join(",")}")
+            }
+            lines.push("{b.name} [{props.join(";")}] {b.default_offset}")
+        }
+        return sha256(lines.join("\n").to_bytes())
+    }
+
     /// Both the recording and replay count every plugin's faults at the tick's recorded
     /// nanoseconds, `now`, even on ticks with no terrain calls, so a plugin is disabled at the
     /// same fault on a machine of any speed (CAL-1737). Guards outside a recording or replay keep
@@ -2674,6 +2727,9 @@ impl PluginHost {
         }
         // Its mob types fall to the next claim, or back to their goals (CAL-1568).
         if self.plugins[i].mob_ai { self.mob_policy.remove(i) }
+        // Its goal edits end, which the server undoes in its mobs between ticks, never under a
+        // goal selector's pass (CAL-1853).
+        if self.bindings.drop_goal_edits(u32.wrap(i)) { self.goal_version += 1 }
         if let Backend.Wasm(_, _) = self.plugins[i].backend { self.plugins[i].backend = Backend.None }
         self.rebuild_hooks()
     }
@@ -4164,10 +4220,19 @@ fn wasm_stage(guard: mut Guard, api: own dyn HostV1, stores: WasmStores, store: 
     var host: (dyn HostV1)? = some(api)
     var returned: i32? = none
     var stop: Stop? = none
+    // A stage whose verdict is forced isn't stopped by this clock, only by its fuel, as `invoke`
+    // runs a call, so it ends at the same instruction on every machine (CAL-1696).
+    let forced = guard.forced_clock()
+    let fuel = match forced {
+        some(f) => if f.fault == CLOCK_FUEL { f.fuel } else { -1 },
+        none => -1,
+    }
+    inst.time_by_fuel(forced != none, fuel)
     match inst.call_export(mut host, EXPORT_ON_CALL, [token, u64(CALL_KIND_PROVIDER), target, 4], u32.wrap(ms)) {
         ok(status) => returned = some(status),
         err(f) => stop = some(wasm_stop(f)),
     }
+    inst.time_by_fuel(false, -1)
     stores.give(inst)
     let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
     if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
@@ -4354,8 +4419,10 @@ pub enum ReloadAsked {
 // Live reloads: the new versions being made ready off the tick, and what this run mapped.
 struct Reloads {
     ready: Receiver<List<Readied>>? = none
-    // This run's folder of library copies, named at the first reload.
+    // This run's folder of library copies, named at the first reload, and its lock, held until
+    // the server stops so another server's start keeps the folder (CAL-1980).
     run: String = String()
+    lock: FileLock? = none
     serial: u32 = 0
     // How many times each native plugin's library was mapped anew.
     mapped: Map<String, u32> = Map<String, u32>()
@@ -4375,6 +4442,11 @@ struct Readied {
     budgets: Budgets = Budgets {}
     // The copy of its native library to map, or none for one a runtime loads.
     input: NativeInput? = none
+    // A loose library without a manifest, which says its version itself once it's mapped, at the
+    // barrier, so its constructors run on the tick as every mapping's do (CAL-1980).
+    asks_version: bool = false
+    // Whether its copy is mapped, by that version check, and counted toward the limit.
+    mapped: bool = false
     foreign: bool = false
     // Its WASM module, compiled, or none where no runtime was open to compile it with.
     precompiled: WasmModule? = none
@@ -4506,14 +4578,8 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
                     NativeInput.Prebuilt(_) => NativeInput.Prebuilt(to.copy()),
                     NativeInput.Local(b) => NativeInput.Local(b.copied_to(to.copy())),
                 })
-                // A loose library without a manifest says its version itself.
-                if c.artifact.kind == Kind.Native and c.artifact.manifest == none {
-                    if let ok(some(d)) = peek(to, id.copy(), c.trusted) {
-                        if let ok(v) = Version.parse(d.version.copy()) {
-                            c.manifest.version = v
-                        }
-                    }
-                }
+                // A loose library without a manifest says its version itself, as it's mapped.
+                r.asks_version = c.artifact.kind == Kind.Native and c.artifact.manifest == none
             },
             err(e) => c.problem = some(Problem.LoadFailed(e)),
         }
@@ -4577,6 +4643,9 @@ impl PluginHost {
         }
         if self.reloads.run.is_empty() {
             self.reloads.run = run_name()
+            if not self.settings.cache.is_empty() {
+                self.reloads.lock = lock_run(self.settings.cache.copy(), self.reloads.run.copy())
+            }
         }
         let queue = Receiver<List<Readied>>()
         let compiler = if let w = self.wasm { some(w.compiler()) } else { none }
@@ -4659,6 +4728,7 @@ impl PluginHost {
         var swapped = false
         while not readied.is_empty() {
             var r = readied.remove(0)
+            self.ask_version(mut r)
             let precompiled = r.precompiled.take()
             if self.swap_in(r, precompiled, readied) {
                 swapped = true
@@ -4667,10 +4737,50 @@ impl PluginHost {
         return swapped
     }
 
+    // Maps the copy of `r`'s loose library to read the version it says, where it asks and could
+    // still be put in place, and counts the mapping toward the limit. On the tick, so the
+    // library's constructors run there, as they do as any version is put in place (CAL-1980).
+    // Not for a version refused whatever it says, the limit reached included, so a reload asked
+    // again and again, refused for its config say, maps nothing.
+    fn ask_version(mut self, r: mut Readied) {
+        if not r.asks_version or r.problem != none or self.unload_prepared {
+            return
+        }
+        if let s = self.services {
+            if s.value.holds_io() { return }
+        }
+        let i = self.find(r.id.copy()) else return
+        if self.own_problem(i, r) != none {
+            return
+        }
+        let input = r.input.copy() else return
+        let copied = match input {
+            NativeInput.Prebuilt(path) => path.copy(),
+            NativeInput.Local(b) => b.library_path(),
+        }
+        self.count_mapping(r.id.copy())
+        r.mapped = true
+        if let ok(some(d)) = peek(copied, r.id.copy(), r.trusted) {
+            if let ok(v) = Version.parse(d.version.copy()) {
+                if let m = mut r.manifest { m.version = v }
+            }
+        }
+    }
+
+    // How many times plugin `id`'s library was mapped anew this run.
+    fn mappings(self, id: String) -> u32 {
+        return self.reloads.mapped.get(id) ?? 0u32
+    }
+
+    fn count_mapping(mut self, id: String) {
+        let times = self.mappings(id.copy())
+        self.reloads.mapped.insert(id.copy(), times + 1)
+    }
+
     // Says why `r` wasn't put in place and removes the copy made for mapping it. The copy may be
     // mapped already, by the version check of a loose library or by a `MappedLib.open` that
-    // failed part way: removing it leaves that mapping as it is on Linux, and fails on Windows,
-    // where the copy then goes at the next start.
+    // failed part way, and counted toward the limit then: removing it leaves that mapping as it
+    // is on Linux, and fails on Windows, where the copy goes at a start once this server stops.
     fn refused(mut self, r: own Readied, from: String, why: Problem) -> bool {
         if let input = r.input {
             let copied = match input {
@@ -4712,6 +4822,8 @@ impl PluginHost {
         var runtime = String("native")
         var native = false
         if let input = r.input.copy() {
+            // Mapped from here on, part way or whole, so it counts whether the open works or not.
+            if not r.mapped { self.count_mapping(id.copy()) }
             let mapped = match MappedLib.open(input, id.copy(), r.trusted, self.settings.trusted_source.contains(id.copy())) {
                 ok(lib) => lib,
                 err(e) => return self.refused(r, from, open_problem(e)),
@@ -4737,10 +4849,6 @@ impl PluginHost {
         }
         guard.reports = self.settings.reports.copy()
         guard.call_clock = self.call_clock
-        if native {
-            let times = self.reloads.mapped.get(id.copy()) ?? 0u32
-            self.reloads.mapped.insert(id.copy(), times + 1)
-        }
 
         // The old version's region writes land, it unloads, and what the host keeps of it is set
         // aside.
@@ -4761,6 +4869,10 @@ impl PluginHost {
         let subscription = self.bindings.next_subscription
         let late = self.bindings.custom.value.late + self.bindings.hooks.value.late
         self.unsubscribe(i)
+        // The old version's goal edits are set aside, so the new one's edit the goals afresh, from
+        // the first handle, rather than clash with them (CAL-1853).
+        let goal_edits = self.bindings.goal_edits.copy()
+        let had_goals = self.bindings.drop_goal_edits(u32.wrap(i))
 
         // The new version loads at the old one's place.
         var old = self.plugins.remove(i)
@@ -4828,6 +4940,7 @@ impl PluginHost {
             self.bindings.custom = custom
             self.bindings.hooks = hooks
             self.bindings.next_subscription = subscription
+            self.bindings.goal_edits = goal_edits
             if let s = mut self.services { s.value.put_back(id.copy(), held) }
             self.notices.push(Notice.NotReloaded(id.copy(), from, why))
             if self.plugins[i].guard.disabled {
@@ -4858,7 +4971,12 @@ impl PluginHost {
             for (event, mask) in reg.events {
                 self.subscribe_at(i, event, mask)
             }
+            // Its mobs' goals are edited again between ticks: a goal the new version adds as the
+            // old one did keeps its place, running or not, and its calls go to the new version.
+            if had_goals or reg.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }
             self.bindings.commit(reg)
+        } else if had_goals {
+            self.goal_version += 1
         }
         self.posts.extend(out.effects.posts)
         let is_mob = fresh.mob_ai
@@ -4953,7 +5071,7 @@ impl PluginHost {
         if a.packs_hash != self.plugins[i].artifact.packs_hash {
             return some(Problem.ReloadPacks)
         }
-        if r.input != none and (self.reloads.mapped.get(id.copy()) ?? 0u32) >= MOST_NATIVE_RELOADS {
+        if r.input != none and not r.mapped and self.mappings(id.copy()) >= MOST_NATIVE_RELOADS {
             return some(Problem.ReloadLimit(MOST_NATIVE_RELOADS))
         }
         if let s = self.services {
@@ -5063,5 +5181,18 @@ impl NetPlugins for Driver {
             return NetActions { failed: true }
         }
         return out.effects.actions
+    }
+}
+
+// The goal edit `r` of the mob type `species` added to what `edits` holds for that type and
+// selector (CAL-1853).
+fn put_goal_edit(edits: mut Map<i32, GoalEdits>, species: i32, r: GoalEditReg) {
+    if not edits.contains(species) { edits.insert(species, GoalEdits { species: species, namer: edit_name }) }
+    if r.kind == GOAL_EDIT_REMOVE {
+        edits[species].removals.push(GoalRemoval { name: r.name.copy(), priority: r.priority })
+    } else if r.kind == GOAL_EDIT_MOVE {
+        edits[species].moves.push(GoalMove { name: r.name.copy(), priority: r.priority, to: r.to })
+    } else {
+        edits[species].added.push(GoalAdded { goal: PluginGoal { plugin: r.plugin, handle: r.handle }, priority: r.priority, flags: r.flags, every_tick: r.every_tick })
     }
 }
