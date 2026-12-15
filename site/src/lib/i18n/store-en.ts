@@ -1,6 +1,8 @@
 // The plugin store's strings. Templates name their values in braces: fill('{n} matches', { n }).
 
 import type { EventType } from '@/lib/store/admin';
+import type { Metric } from '@/lib/store/analytics';
+import type { DraftField, ProfileField, ProjectStatus } from '@/lib/store/studio';
 import type { Badge, Capability, Target } from '@/lib/store/directory';
 
 export interface StoreDict {
@@ -103,6 +105,7 @@ export interface StoreDict {
 	};
 	units: { b: string; kb: string; mb: string };
 	admin: AdminDict;
+	studio: StudioDict;
 }
 
 /** The admin pages: reviews, webhooks and featured shelves. */
@@ -219,6 +222,91 @@ export interface AdminDict {
 	shelvesSaved: string;
 	shelfN: string;
 	problems: { shelves: string; items: string; id: string; duplicateId: string; title: string; duplicateItem: string };
+}
+
+/** The creator pages: projects, releases, media, performance, profile and publishing. */
+export interface StudioDict {
+	title: string;
+	nav: string;
+	projects: string;
+	performance: string;
+	profile: string;
+	publishing: string;
+	statuses: Record<ProjectStatus, string>;
+	releaseStates: { pending: string; approved: string; rejected: string; published: string; revoked: string };
+	mediaStates: { pending: string; approved: string; rejected: string };
+	all: string;
+	filter: string;
+	newProject: string;
+	noProjects: string;
+	noProject: string;
+	projectNav: string;
+	tabs: { overview: string; releases: string; media: string; preview: string; listing: string };
+	bundle: string;
+	upload: string;
+	uploadBundle: string;
+	uploaded: string;
+	history: string;
+	releases: string;
+	noReleases: string;
+	build: string;
+	minecraft: string;
+	none: string;
+	storeCard: string;
+	viewInStore: string;
+	mediaAfterApproval: string;
+	icon: string;
+	gallery: string;
+	iconFile: string;
+	imageFile: string;
+	alt: string;
+	mediaUploaded: string;
+	mediaRemoved: string;
+	moveUp: string;
+	moveDown: string;
+	fields: Record<DraftField | 'kind', string>;
+	problems: { required: string; format: string; long: string; taken: string; tags: string };
+	chooseCategory: string;
+	tagsPlaceholder: string;
+	authors: string;
+	description: string;
+	createDraft: string;
+	saveDraft: string;
+	draftSaved: string;
+	downloadFile: string;
+	profileFields: Record<ProfileField, string>;
+	saveProfile: string;
+	profileSaved: string;
+	analytics: {
+		project: string;
+		allProjects: string;
+		period: string;
+		days: string;
+		compare: string;
+		export: string;
+		metric: string;
+		metrics: Record<Metric, string>;
+		notCounted: string;
+		change: string;
+		chart: string;
+		thisPeriod: string;
+		lastPeriod: string;
+		downloadsLater: string;
+		events: string;
+		noEvents: string;
+		date: string;
+	};
+	publishingTab: {
+		connection: string;
+		endpoint: string;
+		noEndpoint: string;
+		role: string;
+		publisher: string;
+		tools: string;
+		ready: string;
+		later: string;
+		history: string;
+	};
 }
 
 export const STORE_EN: StoreDict = {
@@ -498,6 +586,111 @@ export const STORE_EN: StoreDict = {
 			duplicateId: 'Shelf ID {id} is used more than once',
 			title: '{shelf}: the {language} title needs 1 to {n} characters',
 			duplicateItem: '{shelf}: {item} is listed more than once',
+		},
+	},
+	studio: {
+		title: 'Creator studio',
+		nav: 'Creator studio',
+		projects: 'Projects',
+		performance: 'Performance',
+		profile: 'Profile',
+		publishing: 'Publishing & MCP',
+		statuses: { live: 'Live', review: 'In review', approved: 'Approved', rejected: 'Rejected', revoked: 'Revoked', draft: 'Draft' },
+		releaseStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected', published: 'Published', revoked: 'Revoked' },
+		mediaStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected' },
+		all: 'All',
+		filter: 'Filter by state',
+		newProject: 'New project',
+		noProjects: 'No projects',
+		noProject: 'No project with this ID',
+		projectNav: '{name} pages',
+		tabs: { overview: 'Overview', releases: 'Releases', media: 'Media', preview: 'Preview', listing: 'Listing' },
+		bundle: 'Bundle',
+		upload: 'Upload',
+		uploadBundle: 'Upload bundle',
+		uploaded: '{id} {version} uploaded for review',
+		history: 'Release history',
+		releases: 'Releases',
+		noReleases: 'No releases',
+		build: 'Latest build',
+		minecraft: 'Minecraft',
+		none: 'None',
+		storeCard: 'Store card',
+		viewInStore: 'View in store',
+		mediaAfterApproval: 'Media opens once a release of this ID is approved.',
+		icon: 'Icon',
+		gallery: 'Gallery',
+		iconFile: 'Icon image',
+		imageFile: 'Image',
+		alt: 'Alt text',
+		mediaUploaded: 'Uploaded for review',
+		mediaRemoved: 'Removed',
+		moveUp: 'Move image {n} up',
+		moveDown: 'Move image {n} down',
+		fields: {
+			kind: 'Type',
+			id: 'Plugin ID',
+			name: 'Name',
+			category: 'Category',
+			summary: 'Summary',
+			tags: 'Tags',
+			source: 'Source',
+			homepage: 'Homepage',
+			issues: 'Issues',
+			license: 'License',
+			calcite: 'Calcite version',
+			upstream: 'Original mod',
+			projectPage: 'Original project page',
+			permission: 'License or permission',
+			description: 'Description',
+		},
+		problems: {
+			required: '{field} is required',
+			format: '{field} is not valid',
+			long: '{field} is over {n} characters',
+			taken: '{field} is already one of your projects',
+			tags: 'At most {n} tags',
+		},
+		chooseCategory: 'Choose category',
+		tagsPlaceholder: 'Up to {n}, comma separated',
+		authors: 'Original authors',
+		description: 'Description',
+		createDraft: 'Create draft',
+		saveDraft: 'Save draft',
+		draftSaved: 'Draft saved in this browser',
+		downloadFile: 'Download {file}',
+		profileFields: { name: 'Display name', bio: 'Bio', website: 'Website', discord: 'Discord', x: 'X' },
+		saveProfile: 'Save profile',
+		profileSaved: 'Profile saved in this browser',
+		analytics: {
+			project: 'Project',
+			allProjects: 'All projects',
+			period: 'Period',
+			days: '{n} days',
+			compare: 'Compare with the period before',
+			export: 'Export CSV',
+			metric: 'Metric',
+			metrics: { downloads: 'Downloads', uploads: 'Uploads', approvals: 'Approvals', releases: 'Releases published' },
+			notCounted: 'Not counted',
+			change: '{n}%',
+			chart: '{metric}, last {n} days',
+			thisPeriod: 'This period',
+			lastPeriod: 'Period before',
+			downloadsLater: 'The directory does not count downloads yet.',
+			events: 'Published releases',
+			noEvents: 'None in this period',
+			date: 'Date',
+		},
+		publishingTab: {
+			connection: 'Connection',
+			endpoint: 'MCP endpoint',
+			noEndpoint: 'Not available yet',
+			role: 'Role',
+			publisher: 'Publisher',
+			tools: 'Tools',
+			ready: 'Available',
+			later: 'Not yet',
+			history: 'Recent uploads',
 		},
 	},
 };
