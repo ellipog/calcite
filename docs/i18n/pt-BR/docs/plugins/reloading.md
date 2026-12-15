@@ -14,7 +14,7 @@ description: Colocar a nova versão de um plugin em um servidor rodando com /cal
 3. Se der certo, a nova versão assume o lugar da antiga na ordem de carregamento. A função `@on_reload` dela roda com a versão que ela substituiu, e os jogadores recebem a nova árvore de comandos.
 4. Os operadores são avisados de que ele foi recarregado, de qual versão para qual e quanto tempo a troca levou, ou de por que não foi.
 
-Se a nova versão não ficar pronta, ou se o `on_load` dela falhar ou der falha grave, a versão antiga continua como estava: os comandos, nós de permissão, tarefas, eventos, reivindicações de mobs e a configuração dela são devolvidos, e o que a nova versão guardou ou enviou é descartado. A essa altura o `on_unload` dela já rodou, e ela não é carregada de novo, como quando um reinício a quente falha.
+Se a nova versão não ficar pronta, ou se o `on_load` dela falhar ou der falha grave, a versão antiga continua como estava: os comandos, nós de permissão, tarefas, eventos, reivindicações de mobs e a configuração dela são devolvidos, e o que a nova versão guardou ou enviou, e os números aleatórios que ela sorteou, são descartados. A essa altura o `on_unload` dela já rodou, e ela não é carregada de novo, como quando um reinício a quente falha.
 
 ## O que a nova versão mantém
 
@@ -26,7 +26,7 @@ Se a nova versão não ficar pronta, ou se o `on_load` dela falhar ou der falha 
 | Seu lugar na ordem de carregamento, e os tipos de mob que ele reivindica de novo no `on_load`. | Os eventos que ele assinou. A nova versão assina no `on_load`. |
 | Os handles que outros plugins têm dos serviços que ele exporta de novo, numa versão que eles pediram. | As próprias buscas dele por serviços de outros plugins. A nova versão os busca de novo. |
 
-A configuração é lida de novo antes do `on_load` da nova versão, então `Config.get` devolve o que o arquivo tem agora.
+A configuração é lida de novo antes do `on_load` da nova versão, então `Config.get` devolve o que o arquivo tem agora. Os valores padrão que a nova versão grava nele são salvos quando ela assume, então uma versão recusada depois do `on_load` dela deixa o arquivo como estava.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
@@ -70,6 +70,6 @@ A maioria das recusas vem antes de qualquer coisa da versão antiga ser tocada. 
 
 ## Bibliotecas nativas
 
-Uma biblioteca nativa não pode ser descarregada, então cada recarregamento nativo mapeia uma cópia própria, em `cache/plugins/reload/<run>/`. A cópia é gravada ao lado do nome dela e renomeada para o lugar, então uma falha não deixa uma biblioteca meio gravada para mapear. As versões antigas ficam na memória até o servidor parar, e por isso um plugin nativo pode ser recarregado no máximo 32 vezes em uma execução. A próxima inicialização apaga as cópias de execuções anteriores. O host não para as threads que um plugin nativo inicia por conta própria: encerre-as no `on_unload`, ou elas continuam rodando o código da versão antiga.
+Uma biblioteca nativa não pode ser descarregada, então cada recarregamento nativo mapeia uma cópia própria, em `cache/plugins/reload/<run>/`. A cópia é gravada ao lado do nome dela e renomeada para o lugar, então uma falha não deixa uma biblioteca meio gravada para mapear. Cada cópia é mapeada no fim de um tick, ao ser posta no lugar, então os construtores da biblioteca rodam ali e nunca fora do tick. As versões antigas ficam na memória até o servidor parar, e por isso um plugin nativo pode ser recarregado no máximo 32 vezes em uma execução; uma versão recusada depois que a cópia dela foi mapeada também conta. Uma inicialização apaga as cópias de servidores que pararam, e mantém as de um servidor ainda em execução que compartilha a pasta de cache. O host não para as threads que um plugin nativo inicia por conta própria: encerre-as no `on_unload`, ou elas continuam rodando o código da versão antiga.
 
 Na inicialização, uma biblioteca nativa avulsa (`plugins/<id>.so`, `.dylib` ou `.dll`) é mapeada direto da pasta de plugins. O Windows não deixa substituir nem apagar um arquivo mapeado, então primeiro renomeie-a para um nome que não termine na extensão da biblioteca, como `<id>.dll.old`, e depois coloque a nova versão no lugar. Pacotes e plugins de código-fonte são mapeados a partir do cache e podem ser substituídos como estão.

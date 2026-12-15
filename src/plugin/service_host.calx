@@ -233,6 +233,9 @@ struct Plugin {
     granted: u64
     targets: List<u8> = []
     services: List<Service> = []
+    // A config a live reload's new version wrote defaults to as it loaded, saved once the new
+    // version takes over (CAL-2052).
+    unsaved: bool = false
 }
 
 /// An invocation: its token, its plugin, the region it runs in (`none` for the global phase), its
@@ -690,19 +693,23 @@ impl ServiceHost {
     }
 
     /// Sets plugin `id` back as `set_aside` found it, the new version's registrations, tasks,
-    /// mail, data, random draws, exports, lookups and held I/O dropped.
+    /// mail, data, random draws, exports, lookups, config defaults and held I/O dropped. Only its
+    /// own entries in the shared tables are set back, so nothing of another plugin's is undone
+    /// (CAL-1980). None runs between the two today, as the new version's `on_load` can't call a
+    /// service, but a whole restore would undo what one did once it can.
     pub fn put_back(mut self, id: String, aside: own Aside) {
         self.invalidate_calls(id)
         self.io.end_reload(id, aside.io, false)
-        self.commands.restore(aside.commands)
-        self.permissions.restore(aside.permissions)
-        self.scheduler = aside.scheduler
-        self.post = aside.post
-        self.randoms = aside.randoms
+        self.commands.restore_plugin(id.copy(), aside.commands)
+        self.permissions.restore_plugin(id.copy(), aside.permissions)
+        self.scheduler.restore_plugin(id.copy(), aside.scheduler)
+        self.post.drop_sent_since(id.copy(), aside.post)
+        self.randoms.restore_plugin(id.copy(), aside.randoms)
         self.store.put_back(id, aside.store)
         let old = self.swapping.remove(id.copy()) ?? List<Service>()
         if let p = mut self.plugins.find(id) {
             if let c = aside.config { p.config = c.copy() }
+            p.unsaved = false
             p.targets = aside.targets
             p.services = old
         }
@@ -726,7 +733,8 @@ impl ServiceHost {
 
     /// Keeps the new version of plugin `id` that took over: what it started of async I/O goes
     /// out, and the old version's operations are cancelled. The old version's services it didn't
-    /// export again go, and with them the handles that found them.
+    /// export again go, and with them the handles that found them. The config defaults the new
+    /// version wrote as it loaded are saved now (CAL-2052).
     pub fn let_go(mut self, id: String, aside: own Aside) {
         self.io.end_reload(id, aside.io, true)
         for queue in mut self.queues.values() {
@@ -739,6 +747,14 @@ impl ServiceHost {
             self.events[k].live = true
             self.events[k].swapped = false
         }
+        var failed: String? = none
+        if let p = mut self.plugins.find(id.copy()) {
+            if p.unsaved {
+                p.unsaved = false
+                if let err(e) = p.config.save(p.config.text()) { failed = some(e) }
+            }
+        }
+        if let e = failed { self.logs.push((id.copy(), 4, e)) }
     }
 
     // Plugin `id`'s events can't be found or fired: it's gone, or the version that defined them
@@ -1067,7 +1083,11 @@ impl ServiceHost {
             self.console.extend(call.commands.copy())
             if let config = call.config.take() {
                 if not self.files.replay and config.generation() != self.plugins[call.plugin].config.generation() {
-                    if let err(e) = config.save(config.text()) { self.logs.push((call.plugin.copy(), 4, e)) }
+                    if self.swapping.contains(call.plugin.copy()) {
+                        self.plugins[call.plugin].unsaved = true
+                    } else if let err(e) = config.save(config.text()) {
+                        self.logs.push((call.plugin.copy(), 4, e))
+                    }
                 }
                 self.plugins[call.plugin].config = config
             }
