@@ -1,0 +1,261 @@
+'use client';
+
+// A listing's media on the directory: the icon and the gallery, each reviewed on its own, and the
+// store card and page they make. Media belongs to the ID's owner, so it opens once a release of
+// the ID is approved. Alt text and refusal reasons are text; images load only from the service.
+
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { fill } from '@/lib/i18n/store-en';
+import { ApiError } from '@/lib/store/admin';
+import { BANNER_ART } from '@/lib/store/listing';
+import {
+	ALT_MAX,
+	GALLERY_IMAGES,
+	galleryOf,
+	iconOf,
+	MEDIA_TYPES,
+	mediaOf,
+	mediaSrc,
+	moved,
+	orderGallery,
+	removeMedia,
+	uploadMedia,
+	type MediaItem,
+	type MediaKind,
+	type StudioProject,
+} from '@/lib/store/studio';
+import { Requirement } from '../admin/shell';
+import { Avatar, Backdrop } from '../art';
+import { useStore } from '../context';
+import { Icon } from '../icons';
+import { Rich } from '../rich';
+import { useProfile } from './local';
+import { useStudio } from './shell';
+
+/** The listing's media, or why it can't be read: null while loading. */
+function useMedia(id: string, enabled: boolean): [MediaItem[] | null, string | null, () => Promise<void>] {
+	const { version, fail } = useStudio();
+	const [media, setMedia] = useState<MediaItem[] | null>(null);
+	const [closed, setClosed] = useState<string | null>(null);
+	const load = async () => setMedia(await mediaOf(id));
+	useEffect(() => {
+		if (!enabled) return;
+		let live = true;
+		mediaOf(id).then(
+			(m) => live && setMedia(m),
+			(e: unknown) => {
+				if (!live) return;
+				if (e instanceof ApiError && e.status === 403) setClosed(e.message || e.code);
+				else fail(e);
+			},
+		);
+		return () => {
+			live = false;
+		};
+	}, [id, enabled, version, fail]);
+	return [media, closed, load];
+}
+
+function Picture({ m }: { m: MediaItem }) {
+	const src = mediaSrc(m.url);
+	// eslint-disable-next-line @next/next/no-img-element
+	return src ? <img src={src} alt={m.alt} width={m.width} height={m.height} /> : <span className="no-picture" />;
+}
+
+function MediaState({ m }: { m: MediaItem }) {
+	const { d } = useStore();
+	return (
+		<>
+			<small className="state" data-state={m.state}>
+				{d.studio.mediaStates[m.state]}
+			</small>
+			{m.reason && <p className="feedback">{m.reason}</p>}
+		</>
+	);
+}
+
+function AddMedia({ id, kind, disabled, onDone }: { id: string; kind: MediaKind; disabled: boolean; onDone: () => Promise<void> }) {
+	const { d } = useStore();
+	const s = d.studio;
+	const { token, run, busy } = useStudio();
+	const [file, setFile] = useState<File | null>(null);
+	const [alt, setAlt] = useState('');
+	const input = useRef<HTMLInputElement>(null);
+	async function submit(e: FormEvent) {
+		e.preventDefault();
+		if (!file) return;
+		const ok = await run(async () => {
+			await uploadMedia(token, id, kind, alt.trim(), file);
+			await onDone();
+			return s.mediaUploaded;
+		});
+		if (ok) {
+			setFile(null);
+			setAlt('');
+			if (input.current) input.current.value = '';
+		}
+	}
+	return (
+		<form onSubmit={submit}>
+			<label>
+				{kind === 'icon' ? s.iconFile : s.imageFile} <Requirement required />
+				<input ref={input} type="file" accept={MEDIA_TYPES} required disabled={disabled} onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+			</label>
+			<label>
+				{s.alt} <Requirement required={kind === 'gallery'} />
+				<input value={alt} maxLength={ALT_MAX} required={kind === 'gallery'} disabled={disabled} onChange={(e) => setAlt(e.target.value)} />
+			</label>
+			<div className="form-actions">
+				<button className="action" disabled={busy || disabled || !file || (kind === 'gallery' && !alt.trim())}>
+					{s.upload} <Icon name="arrow" />
+				</button>
+			</div>
+		</form>
+	);
+}
+
+export function MediaEditor({ id }: { id: string }) {
+	const { d } = useStore();
+	const s = d.studio;
+	const { token, run, busy } = useStudio();
+	const [media, closed, load] = useMedia(id, true);
+	if (closed) return <p className="empty">{closed}</p>;
+	if (!media) return null;
+	const icon = iconOf(media);
+	const gallery = galleryOf(media);
+	const rejected = media.filter((m) => m.state === 'rejected');
+	const reorder = (from: number, by: -1 | 1) =>
+		run(async () => {
+			await orderGallery(token, id, moved(gallery, from, by));
+			await load();
+		});
+	const remove = (m: MediaItem) =>
+		run(async () => {
+			await removeMedia(token, id, m.sha256);
+			await load();
+			return s.mediaRemoved;
+		});
+	return (
+		<div className="admin-columns media-editor">
+			<section>
+				<h2>{s.icon}</h2>
+				{icon && (
+					<div className="icon-now">
+						<Picture m={icon} />
+						<div>
+							<MediaState m={icon} />
+						</div>
+					</div>
+				)}
+				<AddMedia id={id} kind="icon" disabled={false} onDone={load} />
+			</section>
+			<section>
+				<div className="section-head">
+					<h2>{s.gallery}</h2>
+					<small>
+						{gallery.length}/{GALLERY_IMAGES}
+					</small>
+				</div>
+				{gallery.length > 0 && (
+					<ol className="gallery-list">
+						{gallery.map((m, n) => (
+							<li key={m.sha256}>
+								<Picture m={m} />
+								<div>
+									<p>{m.alt}</p>
+									<MediaState m={m} />
+									<div className="row-actions">
+										<button type="button" className="btn up" disabled={busy || n === 0} aria-label={fill(s.moveUp, { n: n + 1 })} onClick={() => reorder(n, -1)}>
+											<Icon name="down" size={14} />
+										</button>
+										<button
+											type="button"
+											className="btn"
+											disabled={busy || n === gallery.length - 1}
+											aria-label={fill(s.moveDown, { n: n + 1 })}
+											onClick={() => reorder(n, 1)}
+										>
+											<Icon name="down" size={14} />
+										</button>
+										<button type="button" className="btn danger" disabled={busy} onClick={() => remove(m)}>
+											{d.admin.delete}
+										</button>
+									</div>
+								</div>
+							</li>
+						))}
+					</ol>
+				)}
+				<AddMedia id={id} kind="gallery" disabled={gallery.length >= GALLERY_IMAGES} onDone={load} />
+				{rejected.length > 0 && (
+					<>
+						<h3>{s.mediaStates.rejected}</h3>
+						<ul className="gallery-list">
+							{rejected.map((m) => (
+								<li key={m.sha256}>
+									<span className="no-picture" />
+									<div>
+										<p>{m.alt || s.icon}</p>
+										<MediaState m={m} />
+										<div className="row-actions">
+											<button type="button" className="btn danger" disabled={busy} onClick={() => remove(m)}>
+												{d.admin.delete}
+											</button>
+										</div>
+									</div>
+								</li>
+							))}
+						</ul>
+					</>
+				)}
+			</section>
+		</div>
+	);
+}
+
+const artOf = (id: string) => BANNER_ART[[...id].reduce((n, c) => (31 * n + c.charCodeAt(0)) >>> 0, 0) % BANNER_ART.length];
+
+/** The project as the store will show it, with pending media in place of what it replaces. */
+export function Preview({ p, card = false }: { p: StudioProject; card?: boolean }) {
+	const { d } = useStore();
+	const { account } = useStudio();
+	const [profile] = useProfile();
+	const owned = p.releases.some((u) => u.state === 'approved');
+	const [media] = useMedia(p.id, owned);
+	const icon = media ? iconOf(media) : null;
+	const gallery = media ? galleryOf(media) : [];
+	const iconSrc = icon ? mediaSrc(icon.url) : null;
+	const sceneSrc = gallery[0] ? mediaSrc(gallery[0].url) : null;
+	const tags = p.draft?.tags ?? [];
+	return (
+		<article className={card ? 'preview card-preview' : 'preview'}>
+			<span className={sceneSrc ? 'banner' : 'banner built-in'}>
+				{/* eslint-disable-next-line @next/next/no-img-element */}
+				{sceneSrc ? <img className="scene" alt="" src={sceneSrc} /> : <Backdrop name={artOf(p.id)} />}
+				{/* eslint-disable-next-line @next/next/no-img-element */}
+				{iconSrc && <img className="emblem" alt="" src={iconSrc} />}
+			</span>
+			<div className="preview-text">
+				<h3>{p.name}</h3>
+				{p.draft?.summary && <p>{p.draft.summary}</p>}
+				{tags.length > 0 && <small>{tags.join(' · ')}</small>}
+				<span className="creator">
+					<Avatar seed={`${account.provider}:${account.account_id}`} />
+					<span>{profile.name || fill(d.admin.account, { provider: d.admin.providers[account.provider], id: account.account_id })}</span>
+				</span>
+			</div>
+			{!card && gallery.length > 1 && (
+				<div className="preview-gallery">
+					{gallery.slice(1).map((m) => (
+						<Picture key={m.sha256} m={m} />
+					))}
+				</div>
+			)}
+			{!card && p.draft?.description && (
+				<div className="rich">
+					<Rich markdown={p.draft.description} />
+				</div>
+			)}
+		</article>
+	);
+}
