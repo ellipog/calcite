@@ -6,7 +6,9 @@
 /// Set off by a `tab_complete` handler's `block_set`, the blocks come at 0, 2, ... 512 and the
 /// callbacks at 1, 3, ... 511, 256 of them, and the callback the last block sets off is skipped.
 /// Each chain logs one line for what it skipped, each callback sees the block as the one before it
-/// left it, and the server ticks on with nothing left queued.
+/// left it, and the server ticks on with nothing left queued. A clear block's `neighbor` clears
+/// the block two east of it: told of a jukebox a hopper's tick filled, what the block it clears
+/// drops is there for a hopper ticking next, and a hopper it clears takes nothing in.
 module test.plugin_block_echo
 
 import plugin.abi_v1.{REGISTRY_BLOCK}
@@ -24,7 +26,7 @@ import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, Vanilla, load_vanilla_data_for, open_server, packet, stopped}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data_for, open_server, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 
 const ID: str = "echo"
@@ -41,12 +43,28 @@ import std.nbt.{Tag}
 @plugin(id: "echo", name: "Echo", version: "1.0.0")
 pub struct Echo {
     echo: EchoBlock
+    clear: ClearBlock
     asked: Asked
 }
 
 // Told of a change beside it, it turns the block east of it, which tells it again.
 @block("echo:echo", template: "minecraft:stone", on_neighbor: "echo_neighbor")
 pub struct EchoBlock {}
+
+// Told of a change beside it, it clears the block two east of it where that isn't air.
+@block("echo:clear", template: "minecraft:stone", on_neighbor: "clear_neighbor")
+pub struct ClearBlock {}
+
+fn clear_neighbor(ctx: RegionCtx, call: BlockNeighborCall) -> u32 ! AbiError {
+    let world = World { raw: call.world }
+    let at = BlockPos { x: call.x + 2, y: call.y, z: call.z }
+    let was = try ctx.block_get(world, at)
+    if was != 0 {
+        try ctx.block_set(world, at, 0u32, 3u32)
+        try ctx.log(LOG_LEVEL_INFO, "cleared {at.x} {at.y} {at.z}")
+    }
+    return 0
+}
 
 // Sets the block east of `x`, `y`, `z` to stone where it's air and to air where it isn't: what
 // it was.
@@ -156,8 +174,9 @@ fn echoed(got: List<String>, n: usize, first: u32, what: str) {
     }
 }
 
-// The two chains on a live server with Steve on it, the echo at 4, -60, 4.
-fn live(v: Vanilla, dir: String, host: own PluginHost, echo: u32) {
+// The two chains on a live server with Steve on it, the echo at 4, -60, 4, then the two clear
+// blocks by hoppers.
+fn live(v: Vanilla, dir: String, host: own PluginHost, echo: u32, clear: u32) {
     let net = Net.new()!
     var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
     server.install_plugins(host)
@@ -198,7 +217,35 @@ fn live(v: Vanilla, dir: String, host: own PluginHost, echo: u32) {
     check(calls.len() == 1 and calls[0] == "Skipped 1 plugin callbacks in minecraft:overworld: each was set off by a chain of more than 512 plugin callbacks and blocks set", "a handler's block skipped {calls}")
     check(rig.server.block_state_for_test(0, 5, -60, 4) == 0u32, String("257 turns didn't leave air"))
 
-    // Nothing more comes of either, and the server ticks on.
+    // A hopper puts a disc in a jukebox, and a clear block beside the jukebox, told of it, clears
+    // a campfire: the hopper under the campfire, ticking next, takes in the beef it dropped in
+    // the same tick.
+    rig.console(String(#"setblock 41 -59 40 minecraft:campfire[lit=false]{Items:[{Slot:0b,id:"minecraft:beef",count:1}]}"#))
+    rig.console(String("setblock 40 -59 40 minecraft:jukebox"))
+    check(rig.server.set_block_for_test(0, 39, -59, 40, clear), String("the first clear block wasn't set"))
+    rig.console(String(#"setblock 40 -58 40 minecraft:hopper[facing=down]{Items:[{Slot:0b,id:"minecraft:music_disc_cat",count:1}]}"#))
+    rig.console(String("setblock 41 -60 40 minecraft:hopper[facing=down]"))
+    check(lines(mut rig).is_empty(), String("a clear block's callback ran as the blocks were set"))
+    rig.tick()
+    let cleared = lines(mut rig)
+    check(cleared.len() == 1 and cleared[0] == "cleared 41 -59 40", "the campfire: {cleared}")
+    check(answer(mut rig, String("data get block 41 -60 40 Items")).contains("minecraft:beef"), String("the hopper under the campfire didn't take in its beef in the tick it dropped"))
+
+    // A hopper puts a disc in a jukebox, and a clear block beside the jukebox, told of it, clears
+    // the hopper: the rest of its tick, taking from the chest over it, doesn't run.
+    rig.console(String("setblock 40 -59 44 minecraft:jukebox"))
+    rig.console(String(#"setblock 41 -59 44 minecraft:hopper[facing=west]{Items:[{Slot:0b,id:"minecraft:music_disc_cat",count:1}]}"#))
+    rig.console(String(#"setblock 41 -58 44 minecraft:chest{Items:[{Slot:0b,id:"minecraft:cobblestone",count:5}]}"#))
+    check(rig.server.set_block_for_test(0, 39, -59, 44, clear), String("the second clear block wasn't set"))
+    check(lines(mut rig).is_empty(), String("a clear block's callback ran as the blocks were set"))
+    rig.tick()
+    let gone = lines(mut rig)
+    check(gone.len() == 1 and gone[0] == "cleared 41 -59 44", "the hopper: {gone}")
+    check(rig.server.block_state_for_test(0, 41, -59, 44) == 0u32, String("the hopper wasn't cleared"))
+    let left = answer(mut rig, String("data get block 41 -58 44 Items[0].count"))
+    check(left.ends_with(": 5"), "a cleared hopper took from the chest over it: {left}")
+
+    // Nothing more comes of any of them, and the server ticks on.
     let time = rig.game_time()
     rig.tick_n(10)
     check(lines(mut rig).is_empty() and skips(mut rig).is_empty(), String("the chains went on"))
@@ -216,8 +263,9 @@ fn exercise(dir: String, runtime: String) {
     let (v, host) = load_vanilla_data_for(host_for(dir.copy(), wasm))
     check(host.plugins[0].runtime == runtime, "echo isn't on {runtime}")
     let echo = state_of(host, "echo:echo")
-    live(v, dir, host, echo)
-    println("{runtime}: a chain of neighbor callbacks and blocks set, started by a block set and by a handler's write, stopped at 512 generations with one line each")
+    let clear = state_of(host, "echo:clear")
+    live(v, dir, host, echo, clear)
+    println("{runtime}: a chain of neighbor callbacks and blocks set, started by a block set and by a handler's write, stopped at 512 generations with one line each; a hopper's tick set off clear blocks, a hopper ticking next took in what one dropped, and the one cleared took nothing in")
 }
 
 pub fn main() {
