@@ -9,16 +9,15 @@
 /// handle, where the new version exports it again at a version its lookup takes; one that breaks
 /// the lookup is refused, and `--cascade` reloads the caller after it (CAL-2045). Clients call
 /// the management RPC method of the version running, and a version that doesn't take over leaves
-/// the old one's in place (CAL-2090).
+/// the old one's in place; a recording's replay runs those calls as recorded (CAL-2090).
 module test.plugin_reload
 
-import json.tree.{Json}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_PLAYER_JOIN, EVENT_PLAYER_LOGIN, EVENT_TICK_START}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.notices.{why}
 import plugin.reload.{FOLDER, copy_library, lock_run, prune_copies}
-import plugin.stats.{SLOT_RELOAD}
+import plugin.stats.{SLOT_RELOAD, SLOT_RPC}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.play.{ClientboundSystemChat}
@@ -27,7 +26,7 @@ import protocol.wire.{Reader}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.log.{Entry}
-import server.rpc.{read_text as read_request, run_request}
+import server.rpc.{read_text as read_request}
 import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.fs.{copy, copy_dir_all, exists, is_dir, list, make_dir_all, read, read_text, remove_dir_all, rename, temp_dir, write, write_text}
@@ -466,7 +465,8 @@ fn claim(rig: Rig) -> u64 {
     return claims[0].2.raw
 }
 
-// The management RPC methods the server lists, and what it answers a call of keeper's `name`.
+// The management RPC methods the server lists, and what it answers a call of keeper's `name`,
+// run as a client's job is, so a recording keeps it.
 fn rpc_says(rig: mut Rig, name: str) -> (List<String>, String) {
     var listed = List<String>()
     for m in rig.server.driver!.host.rpc_methods() {
@@ -474,10 +474,7 @@ fn rpc_says(rig: mut Rig, name: str) -> (List<String>, String) {
     }
     var log = List<Entry>()
     let request = read_request("\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"plugin:keeper/{name}\"\}", true, mut log)
-    var ran = List<Json?>()
-    for r in request.runs() {
-        ran.push(run_request(mut rig.server, r, 7))
-    }
+    let ran = rig.server.rpc_answers(0, 7, request.runs())
     return (listed, request.reply(ran) ?? String())
 }
 
@@ -887,14 +884,17 @@ fn copies(dir: String) {
 // A recording refuses the reload, and its replay refuses it the same.
 // The recording keeps what the clock decides of each call on the tick budget. The first version
 // greets each player who leaves, before and after the refused reload, so the tape has calls on it
-// from both sides of the refusal.
+// from both sides of the refusal. A client calls its management RPC method on each side too, so
+// the replay runs those calls as recorded (CAL-2090).
 fn record(dir: String) {
     var rig = recorded_server(dir.copy(), [String(ID)], load_vanilla_data(), join(dir.copy(), "recorded"))
     assert(rig.server.driver!.host.bindings.clocks != 0, "the recording keeps no clock tape")
     var heard = left(mut rig, "Steve")
+    runs_method(mut rig, "v1")
     let reply = answer(mut rig, "calcite plugin reload keeper")
     assert(reply.contains("recorded or replayed"), reply)
     assert(not rig.server.driver!.host.reloading())
+    runs_method(mut rig, "v1")
     heard.extend(left(mut rig, "Ann"))
     assert(heard == [String("v1 greets Steve"), String("v1 greets Ann")], "recorded: {heard}")
     rig.tick()
@@ -922,6 +922,7 @@ fn left(rig: mut Rig, name: str) -> List<String> {
 }
 
 // The replay forces each call's clock decision from the recording's tape, and matches every one.
+// It runs both of the recording's management RPC calls.
 fn replay(dir: String) {
     var replaying = open_server_on(load_vanilla_data(), Link.replay(read(join(dir.copy(), "reload.log"))!)!, join(dir.copy(), "replayed"), true, false)
     replaying.install_plugins(plugin_host(dir, [String(ID)], 5, true))
@@ -930,6 +931,8 @@ fn replay(dir: String) {
     assert(report.same(), "replay: {report.to_string()}")
     let (missing, left_over) = replaying.driver!.host.clocks_unmatched()
     assert(missing == 0 and left_over == 0, "clock decisions unmatched: {missing} the recording lacks, {left_over} the replay didn't make")
+    let rpc_calls = replaying.driver!.host.rows()[0].handlers[SLOT_RPC].calls
+    assert(rpc_calls == 2, "the replay ran {rpc_calls} management RPC calls, not the recording's 2")
     println("replay: {report.to_string()}; clock decisions unmatched ({missing}, {left_over})")
 }
 

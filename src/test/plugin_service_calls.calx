@@ -607,6 +607,54 @@ pub fn boom(ctx: GlobalCtx, params: String) -> String {
 }
 "#
 
+// The spinner plugin's management RPC method, which spins as many turns as the digits of its
+// params say (CAL-2090). A stop leaves a WASM plugin unusable until it's reloaded, so it's a
+// plugin of its own, apart from the console's checks.
+const SPINNER: str = #"
+import calcite.{GlobalCtx}
+import calcite.attrs.{plugin, rpc_method}
+
+@plugin(id: "spinner")
+pub struct Spinner {
+    spin: Spin
+}
+
+@rpc_method("spin")
+pub fn spin(ctx: GlobalCtx, params: String) -> String {
+    _ = ctx
+    var turns: u64 = 0
+    for b in params.to_bytes() {
+        if b >= 48 and b <= 57 { turns = turns * 10 + u64(b - 48) }
+    }
+    var x: u64 = 1
+    var i: u64 = 0
+    while i < turns {
+        x = x ^ (x >> 3) ^ i
+        i += 1
+    }
+    return "{x}"
+}
+"#
+
+// A raw plugin whose management RPC method answers bytes that aren't UTF-8 (CAL-2090).
+const RAWRPC: str = #"
+import calcite.{CALL_KIND_RPC, GlobalCtx}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    _ = GlobalCtx { token: token }.rpc_register(String("bytes"), String())!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = target
+    _ = len
+    if kind == CALL_KIND_RPC { GlobalCtx { token: token }.invocation_output([255u8, 123u8, 125u8])! }
+    return 0
+}
+"#
+
 // A plugin that registers a method without the capability, and logs how that went (CAL-2090).
 const NOCAP: str = #"
 import calcite.{GlobalCtx, LOG_LEVEL_INFO}
@@ -643,7 +691,7 @@ fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: 
     // The helpers go after the plugin's own imports. Only bank, vault, sleeper and chat keep
     // counters.
     let counter = if id == "bank" or id == "vault" or id == "sleeper" or id == "chat" { COUNTER } else { "" }
-    let helpers = if id == "ranks" or id == "chat" or id == "console" or id == "nocap" { "" } else { ASK }
+    let helpers = if id == "ranks" or id == "chat" or id == "console" or id == "spinner" or id == "nocap" or id == "rawrpc" { "" } else { ASK }
     write_text(join(src.copy(), "{id}.calx"), "{code}\n{counter}\n{helpers}")!
     let ext = if wasm { "wasm" } else { native_ext() }
     var args: List<String> = ["build"]
@@ -657,9 +705,9 @@ fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: 
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{id}: {result.text()}{result.error_text()}")
     let caps = if id == "ranks" or id == "chat" { "\"events\", \"commands\", \"virtual\", " } else if sdk_plugin { "\"events\", " } else { "" }
-    // The console asks for management RPC. So does the WASM nocap, which isn't trusted, so it's
-    // refused; the native one, which is, never asks.
-    let asks_rpc = if id == "console" or (id == "nocap" and wasm) { "\"management_rpc\", " } else { "" }
+    // The console, spinner and rawrpc ask for management RPC. So does the WASM nocap, which isn't
+    // trusted, so it's refused; the native one, which is, never asks.
+    let asks_rpc = if id == "console" or id == "spinner" or id == "rawrpc" or (id == "nocap" and wasm) { "\"management_rpc\", " } else { "" }
     write_text(join(dir.copy(), "{into}/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{caps}{asks_rpc}\"messaging\", \"persistence\", \"world_write\"]\n")!
 }
 
@@ -1378,6 +1426,19 @@ fn ask_server(server: mut Network, text: String) -> String {
     return m.reply(ran) ?? String()
 }
 
+// The internal error with no data that the request `id` is answered.
+fn internal_error(id: i32) -> String {
+    return "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":\{\"code\":-32603,\"message\":\"Internal error\"\}\}"
+}
+
+// Has each call into the console take `ns` on the set clock, from a new tick.
+fn console_takes(server: mut Network, ns: u64) {
+    if let d = mut server.driver {
+        assert(d.host.set_call_time("console", 0, ns), "no set clock")
+        d.host.new_tick()
+    }
+}
+
 // The `data` of the error an answer is, if it has one.
 fn data_of(reply: String) -> String? {
     if let ok(Json.Object(o)) = parse_lenient(reply) {
@@ -1392,18 +1453,31 @@ fn data_of(reply: String) -> String? {
 
 // The console plugin's methods, called as a management server client calls them: an answer, a
 // refusal with its text as the error's data, cut at 1 KiB on a character's edge, and output that
-// isn't JSON and a failed host call answered with no data, none of them a fault; then a panic,
-// answered with no data, which disables the plugin and so takes its methods away. The nocap
-// plugin, without the capability, is refused its method. Natively both plugins are trusted; the
-// WASM ones aren't, and the operator grants the console the capability (CAL-2090).
+// isn't JSON and a failed host call answered with no data, none of them a fault. On the set clock,
+// an answer that takes three milliseconds spends more than the client's quarter of the console's
+// ten, so the client's next call in that tick isn't run: it's answered with no data and a warning,
+// and isn't a fault. The rawrpc plugin's answer isn't UTF-8, so it isn't JSON either. The
+// spinner's spin past its ten milliseconds is stopped and answered with no data, a fault that
+// disables it. Then the console's panic, answered with no data, disables it and so takes its
+// methods away. The nocap plugin, without the capability, is refused its method. Natively the
+// plugins are trusted; the WASM ones aren't, and the operator grants the others the capability
+// (CAL-2090).
 fn rpc(dir: String, wasm: bool) {
     let plugins = join(dir.copy(), "plugins/rpc")
-    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.console]\ngrant = [\"management_rpc\"]\n")!
+    var caps = String()
+    for id in ["console", "spinner", "rawrpc"] {
+        let tick = if id == "rawrpc" { "" } else { "tick-budget-ms = 10\n" }
+        caps = "{caps}[plugins.{id}]\ngrant = [\"management_rpc\"]\n{tick}\n"
+    }
+    write_text(join(plugins.copy(), "capabilities.toml"), caps)!
     var settings = settings_for(dir.copy(), plugins)
-    settings.trusted = if wasm { List<String>() } else { [String("console"), String("nocap")] }
+    settings.trusted = if wasm { List<String>() } else { [String("console"), String("spinner"), String("nocap"), String("rawrpc")] }
     // The console's panic disables it, and a refusal would too if it were a fault.
     settings.fault_limit = 1
     var host = PluginHost.start(settings, [])
+    // Calls take no time unless `console_takes` says, so none runs past a budget on a slow
+    // machine.
+    host.use_set_clock()
     var said = List<String>()
     for n in host.take_notices() {
         match n {
@@ -1419,6 +1493,7 @@ fn rpc(dir: String, wasm: bool) {
     var wrong = List<String>()
     if said != loading { wrong.push("loading: {said}") }
     let console = host.find("console")!
+    let spinner = host.find("spinner")!
     let net = Net.new()!
     var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir.copy(), "rpc-world"), false)
     server.set_access(Access.empty(false))
@@ -1455,13 +1530,34 @@ fn rpc(dir: String, wasm: bool) {
         logged.push(e.message.copy())
     }
     if not logged.contains(String("Plugin console's method plugin:console/garbled answered with output that isn't JSON")) { wrong.push("no warning for the garbled answer: {logged}") }
+    console_takes(mut rig.server, 3000000)
+    let ran = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":13,"method":"plugin:console/echo","params":[13]}"#))
+    let skipped = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":14,"method":"plugin:console/echo","params":[14]}"#))
+    console_takes(mut rig.server, 0)
+    let next = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":15,"method":"plugin:console/echo","params":[15]}"#))
+    let paced = [ran, skipped, next]
+    if paced != [String(#"{"jsonrpc":"2.0","id":13,"result":[13]}"#), internal_error(14), String(#"{"jsonrpc":"2.0","id":15,"result":[15]}"#)] { wrong.push("paced: {paced}") }
+    let paced_row = rig.server.driver!.host.plugins[console].stats.value.handlers[SLOT_RPC]
+    if paced_row.faults != 0 or not rig.server.driver!.host.plugins[console].enabled { wrong.push("after the skip: {paced_row.faults} faults") }
+    let raw = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":16,"method":"plugin:rawrpc/bytes"}"#))
+    if raw != internal_error(16) { wrong.push("raw bytes: {raw}") }
+    let spun = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":17,"method":"plugin:spinner/spin","params":[100000000000]}"#))
+    if spun != internal_error(17) { wrong.push("spin: {spun}") }
+    let stopped_row = rig.server.driver!.host.plugins[spinner].stats.value.handlers[SLOT_RPC]
+    if stopped_row.faults != 1 or rig.server.driver!.host.plugins[spinner].enabled { wrong.push("after the spin: {stopped_row.faults} faults, still enabled") }
+    var warned = List<String>()
+    for e in rig.server.take_logs() {
+        warned.push(e.message.copy())
+    }
+    if not warned.contains(String("Plugin console's method plugin:console/echo wasn't run: calls for clients used up its budget for them this tick")) { wrong.push("no warning for the skip: {warned}") }
+    if not warned.contains(String("Plugin rawrpc's method plugin:rawrpc/bytes answered with output that isn't JSON")) { wrong.push("no warning for the raw bytes: {warned}") }
     let boom = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":10,"method":"plugin:console/boom"}"#))
     if boom != #"{"jsonrpc":"2.0","id":10,"error":{"code":-32603,"message":"Internal error"}}"# { wrong.push("boom: {boom}") }
     if rig.server.driver!.host.plugins[console].enabled { wrong.push("the console is still enabled") }
     let gone = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":11,"method":"plugin:console/echo","params":[1]}"#))
     if gone != #"{"jsonrpc":"2.0","id":11,"error":{"code":-32601,"message":"Method not found","data":"Method not found: plugin:console/echo"}}"# { wrong.push("echo after the panic: {gone}") }
     let after = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":12,"method":"calcite:plugins"}"#))
-    if after.contains("plugin:console/") { wrong.push("listed after the panic: {after}") }
+    if after.contains("plugin:console/") or after.contains("plugin:spinner/") { wrong.push("listed after the panic and the stop: {after}") }
     assert(wrong.is_empty(), "rpc, {if wasm { "WASM" } else { "native" }}: {wrong}")
     stopped(mut rig)
 }
@@ -1560,7 +1656,9 @@ pub fn main() {
             build(dir.copy(), calx.copy(), "chat", CHAT, true, wasm, "plugins/ranks")
             make_dir_all(join(plugins.copy(), "rpc"))!
             build(dir.copy(), calx.copy(), "console", CONSOLE, true, wasm, "plugins/rpc")
-            build(dir.copy(), calx, "nocap", NOCAP, false, wasm, "plugins/rpc")
+            build(dir.copy(), calx.copy(), "spinner", SPINNER, true, wasm, "plugins/rpc")
+            build(dir.copy(), calx.copy(), "nocap", NOCAP, false, wasm, "plugins/rpc")
+            build(dir.copy(), calx, "rawrpc", RAWRPC, false, wasm, "plugins/rpc")
         }
         if let root = publish {
             copy_dir_all(plugins, join(root.copy(), kind))!
