@@ -19,7 +19,7 @@ import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, P
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_MOB_AI, Vec3}
 import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG}
-import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_MOB_EFFECT}
+import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, packet_bytes, sendable}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.permissions.{PermissionProvider}
@@ -40,6 +40,7 @@ import std.random.{Random}
 import std.thread.{sleep}
 import world.attributes.{broken}
 import world.blocks.{STATE_COUNT}
+import world.strict_stack.{strict_error}
 import world.modes.{GameType}
 import world.mob.{MobOrder, goal_driven, queue_order, species_named}
 
@@ -1122,6 +1123,14 @@ impl CoreHost {
         return codecs
     }
 
+    // The item codecs, once the world has its registries.
+    fn item_codecs(self) -> Shared<ItemCodecs>? {
+        let s = unsafe { state_at(self.state) }
+        let codecs = if let b = s.value.bindings { b.items.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        return codecs
+    }
+
     fn generation(self) -> Shared<Generation>? {
         let s = unsafe { state_at(self.state) }
         let gen = if let b = s.value.bindings { b.generation.copy() } else { none }
@@ -1649,6 +1658,72 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         e.value.inventory.push(InventoryChange { player: player, slot: slot, stack: stack })
         return leave(s, e, STATUS_OK)
+    }
+
+    // `ItemStack.CODEC` reads the stack and `validateStrict` checks it, as an item argument's
+    // `ItemInput.createItemStack` does, so a count past the item's stack size is refused too.
+    fn item_make(mut self, ctx: CtxToken, item: AbiHandle, count: i32, components: List<u8>, out: mut List<u8>) -> i32 {
+        let (registry, _) = entry_of(item) else return STATUS_BAD_HANDLE
+        if registry != REGISTRY_ITEM { return STATUS_BAD_HANDLE }
+        let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+        var name = String()
+        let named = self.id_name(ctx, item, mut name)
+        if named != STATUS_OK { return named }
+        var patch = JavaHashMap<String, Tag>()
+        if not components.is_empty() {
+            var at: usize = 0
+            var accounter = Accounter.new(2097152, MAX_DEPTH)
+            let tag = match read_any(components, mut at, mut accounter) {
+                ok(t) => t,
+                err(_) => return STATUS_BAD_LAYOUT,
+            }
+            if at != components.len() { return STATUS_BAD_LAYOUT }
+            let Tag.Compound(m) = tag else return STATUS_BAD_ARGUMENT
+            // A component that's only sent isn't saved with the stack, so its value would be
+            // dropped unchecked.
+            for (key, _) in m {
+                if codecs.value.wire_only(key) { return STATUS_BAD_ARGUMENT }
+            }
+            patch = m
+        }
+        var m = JavaHashMap<String, Tag>()
+        m.insert(String("id"), Tag.Str(name))
+        m.insert(String("count"), Tag.Int(count))
+        m.insert(String("components"), Tag.Compound(patch))
+        var raw = List<u8>()
+        if let err(_) = Tag.Compound(m).write_any(mut raw) { return STATUS_BAD_ARGUMENT }
+        let (status, made) = read_stack(raw, some(codecs.copy()))
+        if status != STATUS_OK { return status }
+        let stack = made else return STATUS_BAD_ARGUMENT
+        if strict_error(codecs.value, stack.copy()) != none { return STATUS_BAD_ARGUMENT }
+        var bytes = List<u8>()
+        if let err(_) = stack.write_any(mut bytes) { return STATUS_INTERNAL }
+        // The codec can expand what it was given, and the stack must still read where every
+        // other call takes one.
+        var back: usize = 0
+        var quota = Accounter.new(2097152, MAX_DEPTH)
+        if let err(_) = read_any(bytes, mut back, mut quota) { return STATUS_BAD_ARGUMENT }
+        out.clear()
+        out.extend(bytes)
+        return STATUS_OK
+    }
+
+    // `ItemStack.get`: the stack's patch, else its item's default, or empty bytes where neither
+    // has it, as for an empty stack.
+    fn item_component(mut self, ctx: CtxToken, stack: List<u8>, component: AbiHandle, out: mut List<u8>) -> i32 {
+        let (registry, _) = entry_of(component) else return STATUS_BAD_HANDLE
+        if registry != REGISTRY_DATA_COMPONENT_TYPE { return STATUS_BAD_HANDLE }
+        let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+        var name = String()
+        let named = self.id_name(ctx, component, mut name)
+        if named != STATUS_OK { return named }
+        let (status, read) = read_stack(stack, some(codecs.copy()))
+        if status != STATUS_OK { return status }
+        out.clear()
+        let given = read else return STATUS_OK
+        let value = codecs.value.component(given, name) else return STATUS_OK
+        if let err(_) = value.write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
     }
 
     fn player_teleport(mut self, ctx: CtxToken, player: AbiHandle, to: Location) -> i32 {
