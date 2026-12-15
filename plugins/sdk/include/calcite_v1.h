@@ -1672,10 +1672,10 @@ CALCITE_V1_IMPORT("path_block_type_set") int32_t calcite_v1_path_block_type_set(
  * connection handle, and `stale_handle` for a connection that has gone. (ID 160)
  */
 CALCITE_V1_IMPORT("packet_intercept_for") int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
-/* Limits one of this plugin's `combat` claims to some of the provider's ops. Its plugin isn't
- * called for the others, which run the rest of the chain as if it weren't there. Without it a
- * claim covers every op. Another provider's claim returns `unsupported`, and one that isn't this
- * plugin's returns `stale_handle`. (ID 161)
+/* Limits one of this plugin's `combat` or `block_rules` claims to some of the provider's ops. Its
+ * plugin isn't called for the others, which run the rest of the chain as if it weren't there.
+ * Without it a claim covers every op. Another provider's claim returns `unsupported`, and one that
+ * isn't this plugin's returns `stale_handle`. (ID 161)
  */
 CALCITE_V1_IMPORT("provider_claim_ops") int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t ops);
 
