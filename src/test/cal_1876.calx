@@ -36,9 +36,9 @@ import std.path
 import std.fs.{append_text, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, temp_dir, walk, write}
 import std.process.{Command, current_exe, exit}
 import storage.region.{Compression}
-import storage.regions.{encode_tag}
-import storage.rescue.{ATTEMPT, Attempt, CHANGING, Header, Journal, JournalSetup, KEPT_PART, PART, RECOVERING, Recovery, RecoveryStores, StoreFor, dimension_of, file_start, find_attempt, journal_files, parse_attempt, read_journal, recover_in, recover_through, spatial_key}
-import storage.store.{DimensionStores, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
+import storage.regions.{ChunkRead, encode_tag}
+import storage.rescue.{ATTEMPT, Attempt, CHANGING, Header, Journal, JournalSetup, KEPT_PART, LiveJournal, PART, RECOVERING, Recovery, RecoveryStores, StoreFor, dimension_of, file_start, find_attempt, journal_files, parse_attempt, read_journal, recover_in, recover_through, spatial_key}
+import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
 import storage.world.{gzipped}
 import world.pos.{ChunkPos}
 
@@ -1613,12 +1613,166 @@ fn folders() {
     check(dimension_of(String("dimensions/mod/deep/sub/region")) == "mod:deep/sub", String("a dimension with a path"))
 }
 
+struct Buffered {
+    file: FileInstance
+    resume: Shared<Receiver<bool>>
+    saves: List<(RecordKind, ChunkPos, List<u8>)> = []
+}
+
+impl StorageInstance for Buffered {
+    fn open(mut self, id: StoreId) -> String? {
+        return self.file.open(id)
+    }
+
+    fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
+        if pos.x == 99 {
+            self.file.call(String("blocked"))
+            var wake = self.resume.value.share()
+            _ = wake.wait()
+            self.file.call(String("returned"))
+        }
+        for (k, p, nbt) in self.saves {
+            if k == kind and p.pack() == pos.pack() {
+                return InstanceRead.Present(nbt.copy())
+            }
+        }
+        return InstanceRead.Absent
+    }
+
+    fn batches(self) -> bool { return false }
+
+    fn save(mut self, kind: RecordKind, records: List<(ChunkPos, List<u8>)>) -> List<String?> {
+        var out = List<String?>()
+        for (pos, nbt) in records {
+            self.saves.push((kind, pos, nbt.copy()))
+            out.push(none)
+        }
+        return out
+    }
+
+    fn delete(mut self, kind: RecordKind, pos: ChunkPos) -> String? { panic("unexpected old delete") }
+
+    fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> { panic("unexpected old presence") }
+
+    fn regions(mut self, kind: RecordKind) -> List<ChunkPos> { panic("unexpected old scan") }
+
+    fn flush(mut self) -> String? { panic("the old instance cannot flush after timing out") }
+
+    fn close(mut self) {
+        self.file.close()
+    }
+}
+
+struct StoredFactory {
+    case: String
+    resume: Shared<Receiver<bool>>
+    die_at: u32
+    fails: bool
+    made: u32 = 0
+}
+
+impl InstanceFactory for StoredFactory {
+    fn make(mut self) -> dyn StorageInstance {
+        self.made += 1
+        if self.made == 1 {
+            return Buffered { file: FileInstance { dir: "{self.case}/store/0", log: "{self.case}/old", batch: false }, resume: self.resume.copy() }
+        }
+        check(self.made == 2, String("a failed replacement was attempted again"))
+        return FileInstance { dir: "{self.case}/store/0", log: "{self.case}/replacement", batch: false, die_at: self.die_at, fail_at: if self.fails { 2u32 } else { 0u32 } }
+    }
+}
+
+fn live_case(case: String, die_at: u32, fails: bool) -> List<(String, List<u8>)> {
+    let id = StoreId { world: String("world"), dimension: String("minecraft:overworld") }
+    let source = LiveJournal.new(String("world"), id.world.copy())
+    var wal = new_world(case.copy())
+    wal.publish_to(source.copy())
+    var lines = List<Entry>()
+    var ew = Journal.open(entity_log(case.copy()), String(), mut lines)
+    ew.publish_to(source.copy())
+    let resume = Receiver<bool>()
+    var release = resume.sender()
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(600000000)
+    var stores = owners.open_recoverable(id.copy(), StoredFactory { case: case.copy(), resume: Shared(resume), die_at: die_at, fails: fails }, source.copy())!
+    var chunk_store = stores.take(RecordKind.Chunk) else panic("no live chunk store")
+    var entity_store = stores.take(RecordKind.Entities) else panic("no live entity store")
+    let a = pos_at(1)
+    let b = pos_at(2)
+    let key_a = spatial_key(String("region"), a)
+    let key_b = spatial_key(String("entities"), b)
+    wal.add(10, [(key_a.copy(), 10u64, chunk(a, 10, 1))], mut lines)
+    let older = source.snapshot(id.copy())![0].copy()
+    check(chunk_store.write_journaled(older.copy(), mut lines) == none, String("the first buffered chunk save"))
+    let newer_a = chunk(a, 11, 2)
+    let newest_b = entities(b, "b2")
+    wal.add(11, [(key_a.copy(), 11u64, newer_a.copy()), (key_b.copy(), 11u64, newest_b.copy())], mut lines)
+    ew.add(11, [(key_b, 11u64, entities(b, "old at same tick"))], mut lines)
+    let latest = source.snapshot(id.copy())!
+    check(latest.len() == 2 and latest[0].kind == RecordKind.Chunk and latest[1].kind == RecordKind.Entities, String("live snapshot records"))
+    check(chunk_store.write_journaled(latest[0].copy(), mut lines) == none, String("the latest buffered chunk save"))
+    check(entity_store.write_journaled(latest[1].copy(), mut lines) == none, String("the buffered entity save"))
+    let world_before = tree("{case}/world")
+    let committed = tree("{case}/rescue")
+    match chunk_store.read_chunk(pos_at(99), mut lines) {
+        ChunkRead.Failed(_) => {},
+        _ => panic("the blocked provider read did not time out"),
+    }
+    check(calls_in("{case}/old") == ["open world minecraft:overworld", "blocked"], String("old call must still be running at its timeout"))
+    check(calls_in("{case}/replacement").is_empty(), String("replacement opened beside the old call"))
+    release.send(true)
+    if fails {
+        match chunk_store.read(a, mut lines) {
+            err(_) => {},
+            ok(_) => panic("a read reached the incomplete replacement"),
+        }
+        check(entity_store.sync() != none, String("a different kind used the incomplete replacement"))
+        check(chunk_store.write_journaled(latest[0].copy(), mut lines) != none, String("the faulted store took a save"))
+        check(owners.is_open(id.copy()), String("a failed replacement released the dimension"))
+    } else {
+        let tag = chunk_store.read(a, mut lines)! ?? panic("the replacement lost the chunk")
+        let Tag.Compound(root) = tag else panic("the replacement chunk is not a compound")
+        check(root[String("n")] == Tag.Int(2), String("the replacement returned an old chunk"))
+        let entity = entity_store.read(b, mut lines)! ?? panic("the replacement lost the entity")
+        check(entity == entities_tag(b, "b2"), String("the replacement replayed stale entity bytes"))
+        check(chunk_store.write_journaled(older, mut lines) != none, String("a queued stale write wasn't rejected"))
+        check(chunk_store.write_journaled(latest[0].copy(), mut lines) == none, String("retrying the already replayed write failed"))
+    }
+    check(calls_in("{case}/old") == ["open world minecraft:overworld", "blocked", "returned", "close"], String("old instance was not closed once the call returned"))
+    let replacement = calls_in("{case}/replacement")
+    check(replacement.len() >= 3 and replacement[..3] == ["open world minecraft:overworld", "save region 1,0", "save entities 2,0"], "replacement didn't replay in order: {replacement}")
+    check(lines.len() == 1 and lines[0].message.contains("didn't answer"), "live fault lines: {lines}")
+    same_tree(tree("{case}/rescue"), committed, String("live replay changed the journals"))
+    same_tree(tree("{case}/world"), world_before, String("live replay changed unrelated world data"))
+    wal.close()
+    ew.close()
+    return [(String("0/entities/2.0.nbt"), latest[1].nbt.copy() ?? []), (String("0/region/1.0.nbt"), latest[0].nbt.copy() ?? [])]
+}
+
+fn live_replacement(dir: String) {
+    let healthy = "{dir}/live-success"
+    let want = live_case(healthy.copy(), 0, false)
+    same_tree(tree("{healthy}/store"), want, String("successful live replacement"))
+    let failed = "{dir}/live-failure"
+    _ = live_case(failed.copy(), 0, true)
+    _ = recover_healthy(failed.copy(), false, "2026-12-15_00-01-00", String("restart after failed replacement"))
+    same_tree(tree("{failed}/store"), want, String("restart after failed replacement"))
+    for cut in 1u32..5u32 {
+        let case = "{dir}/live-cut-{cut}"
+        run_child("live", case.copy(), cut, false, false, "cut live replay {cut}")
+        _ = recover_healthy(case.copy(), false, "2026-12-15_00-02-00", "restart after cut {cut}")
+        same_tree(tree("{case}/store"), want, "restart after cut {cut}")
+    }
+}
+
 fn child(mode: String) {
     let case = variable("CAL_1876_CASE") else panic("cal_1876: a child with no case")
     let die_at = u32.parse(variable("CAL_1876_DIE") ?? String("0")) ?? 0
     let batch = variable("CAL_1876_BATCH") == some(String("1"))
     if mode == "split" {
         split_child(case, die_at, batch, variable("CAL_1876_CLEAR") == some(String("1")))
+    } else if mode == "live" {
+        _ = live_case(case, die_at, false)
     } else {
         recover_child(case, die_at)
     }
@@ -1650,6 +1804,7 @@ pub fn main() {
     unflagged_refused(dir.copy())
     unread_record(dir.copy(), want)
     matched_unclosed(dir.copy(), want)
+    live_replacement(dir.copy())
     remove_dir_all(dir)!
     println("ok")
 }

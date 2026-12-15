@@ -112,3 +112,9 @@ Native and WASM plugins can use `player_join` or global `tick_start`. Changes fr
 - Request `virtual` for `player_set_prefix(player, "[Mod] ")`. It decorates the signed chat sender and tab name and shows a separate label above the name. It changes neither the signed body nor team rules. Pass `""` to clear.
 - Request `world_write` for persistent teams: `team_create("blue")`, `team_format("blue", 9, "[B] ", "!")`, `player_set_team(player, "blue")`. This replaces membership. Pass `""` to leave. `team_remove("blue")` deletes the team. Colors are 0 to 15 or -1 to reset.
 - Request `session_op` and set `grant = ["session_op"]` under `[plugins.ranks]` in `plugins/capabilities.toml` for a plugin named `ranks`. `player_admin` is not enough. `player_set_op_level(player, 0)` suppresses operator access. Levels 1 to 4 grant real command authority, including commands that can make persistent changes. `player_clear_op_level(player)`, disconnect or unload restores the current level from `ops.json`. The override itself is never saved.
+
+## Publish through MCP
+
+Issue a creator key from a signed-in directory account. HTTP clients send it as a bearer token to `POST /mcp`. For stdio, build the agent with `calx build src/directory/agent.calx -o build/directory-agent`. Give it the full MCP URL, an absolute key-file path and an absolute path to a dedicated, trusted bundle directory. Use HTTPS except on local loopback.
+
+Create a private draft with `create_project`. Read the current revision with `get_project` before editing or uploading. Use `upload_release` with a base64 archive, or `upload_file` in stdio with a `.calcite` basename. The draft does not reserve the plugin ID or change its signed listing.

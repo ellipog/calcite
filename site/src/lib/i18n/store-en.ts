@@ -1,6 +1,8 @@
 // The plugin store's strings. Templates name their values in braces: fill('{n} matches', { n }).
 
 import type { EventType } from '@/lib/store/admin';
+import type { Metric } from '@/lib/store/analytics';
+import type { DraftField, ProfileField, ProjectStatus } from '@/lib/store/studio';
 import type { Badge, Capability, Target } from '@/lib/store/directory';
 
 export interface StoreDict {
@@ -15,7 +17,7 @@ export interface StoreDict {
 		filters: string;
 		savedToggle: string;
 		sortLabel: string;
-		sort: { trending: string; best: string; popular: string; updated: string; name: string };
+		sort: { best: string; updated: string; name: string };
 		layout: string;
 		density: { list: string; large: string; normal: string; compact: string };
 		all: string;
@@ -30,12 +32,11 @@ export interface StoreDict {
 		noSavedPorts: string;
 		browseAll: string;
 	};
-	card: { downloads: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
+	card: { save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
 	clients: { vanilla: string };
 	port: { unofficial: string; confirmed: string };
 	badges: Record<Badge | 'Verified CI Build', string>;
 	page: {
-		downloads: string;
 		source: string;
 		homepage: string;
 		issues: string;
@@ -57,7 +58,6 @@ export interface StoreDict {
 		authors: string;
 		maintainers: string;
 		license: string;
-		commands: string;
 		releases: string;
 		releaseDetails: string;
 		pluginApi: string;
@@ -81,28 +81,10 @@ export interface StoreDict {
 	};
 	capabilities: Record<Capability, string>;
 	targets: Record<Target, string>;
-	gallery: { label: string; enlarge: string; shot: string; previous: string; next: string; prev: string; nextShort: string; close: string; video: string; play: string };
-	player: {
-		label: string;
-		close: string;
-		play: string;
-		pause: string;
-		replay: string;
-		mute: string;
-		unmute: string;
-		fullscreen: string;
-		exitFullscreen: string;
-		seek: string;
-		volume: string;
-		speed: string;
-		speedNamed: string;
-		buffering: string;
-		unavailable: string;
-		resume: string;
-		noFullscreen: string;
-	};
+	gallery: { label: string; enlarge: string; shot: string; previous: string; next: string; prev: string; nextShort: string; close: string };
 	units: { b: string; kb: string; mb: string };
 	admin: AdminDict;
+	studio: StudioDict;
 }
 
 /** The admin pages: reviews, webhooks and featured shelves. */
@@ -221,6 +203,91 @@ export interface AdminDict {
 	problems: { shelves: string; items: string; id: string; duplicateId: string; title: string; duplicateItem: string };
 }
 
+/** The creator pages: projects, releases, media, performance, profile and publishing. */
+export interface StudioDict {
+	title: string;
+	nav: string;
+	projects: string;
+	performance: string;
+	profile: string;
+	publishing: string;
+	statuses: Record<ProjectStatus, string>;
+	releaseStates: { pending: string; approved: string; rejected: string; published: string; revoked: string };
+	mediaStates: { pending: string; approved: string; rejected: string };
+	all: string;
+	filter: string;
+	newProject: string;
+	noProjects: string;
+	noProject: string;
+	projectNav: string;
+	tabs: { overview: string; releases: string; media: string; preview: string; listing: string };
+	bundle: string;
+	upload: string;
+	uploadBundle: string;
+	uploaded: string;
+	history: string;
+	releases: string;
+	noReleases: string;
+	build: string;
+	minecraft: string;
+	none: string;
+	storeCard: string;
+	viewInStore: string;
+	mediaAfterApproval: string;
+	icon: string;
+	gallery: string;
+	iconFile: string;
+	imageFile: string;
+	alt: string;
+	mediaUploaded: string;
+	mediaRemoved: string;
+	moveUp: string;
+	moveDown: string;
+	fields: Record<DraftField | 'kind', string>;
+	problems: { required: string; format: string; long: string; taken: string; tags: string };
+	chooseCategory: string;
+	tagsPlaceholder: string;
+	authors: string;
+	description: string;
+	createDraft: string;
+	saveDraft: string;
+	draftSaved: string;
+	downloadFile: string;
+	profileFields: Record<ProfileField, string>;
+	saveProfile: string;
+	profileSaved: string;
+	analytics: {
+		project: string;
+		allProjects: string;
+		period: string;
+		days: string;
+		compare: string;
+		export: string;
+		metric: string;
+		metrics: Record<Metric, string>;
+		notCounted: string;
+		change: string;
+		chart: string;
+		thisPeriod: string;
+		lastPeriod: string;
+		downloadsLater: string;
+		events: string;
+		noEvents: string;
+		date: string;
+	};
+	publishingTab: {
+		connection: string;
+		endpoint: string;
+		noEndpoint: string;
+		role: string;
+		publisher: string;
+		tools: string;
+		ready: string;
+		later: string;
+		history: string;
+	};
+}
+
 export const STORE_EN: StoreDict = {
 	meta: { title: 'Plugin store', description: 'Plugins and mod ports for Calcite servers.' },
 	tabs: { plugins: 'Plugins', ports: 'Mod Ports', label: 'Directory sections' },
@@ -241,7 +308,7 @@ export const STORE_EN: StoreDict = {
 		filters: 'Filters',
 		savedToggle: 'Saved',
 		sortLabel: 'Sort by',
-		sort: { trending: 'Trending', best: 'Best match', popular: 'Most downloaded', updated: 'Recently updated', name: 'Name (A-Z)' },
+		sort: { best: 'Best match', updated: 'Recently updated', name: 'Name (A-Z)' },
 		layout: 'Layout',
 		density: { list: 'List', large: 'Large grid', normal: 'Standard grid', compact: 'Compact grid' },
 		all: 'All',
@@ -256,12 +323,11 @@ export const STORE_EN: StoreDict = {
 		noSavedPorts: 'No saved Mod Ports',
 		browseAll: 'Browse all',
 	},
-	card: { downloads: 'Downloads', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
+	card: { save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
 	clients: { vanilla: 'Vanilla client' },
 	port: { unofficial: 'Unofficial', confirmed: 'Confirmed official' },
 	badges: { 'WASM Sandboxed': 'WASM Sandboxed', 'Safe Native Calx': 'Safe Native Calx', 'Trusted Native': 'Trusted Native', 'Verified CI Build': 'Verified CI Build' },
 	page: {
-		downloads: '{n} downloads',
 		source: 'Source',
 		homepage: 'Homepage',
 		issues: 'Issues',
@@ -283,7 +349,6 @@ export const STORE_EN: StoreDict = {
 		authors: 'Authors',
 		maintainers: 'Port maintainers',
 		license: 'License or permission',
-		commands: 'Commands',
 		releases: 'Releases',
 		releaseDetails: 'Release details',
 		pluginApi: 'Plugin API',
@@ -348,27 +413,6 @@ export const STORE_EN: StoreDict = {
 		prev: 'Previous',
 		nextShort: 'Next',
 		close: 'Close',
-		video: 'Video',
-		play: 'Play {name} video',
-	},
-	player: {
-		label: '{name} video',
-		close: 'Close video',
-		play: 'Play',
-		pause: 'Pause',
-		replay: 'Replay',
-		mute: 'Mute',
-		unmute: 'Unmute',
-		fullscreen: 'Fullscreen',
-		exitFullscreen: 'Exit fullscreen',
-		seek: 'Seek',
-		volume: 'Volume',
-		speed: 'Playback speed',
-		speedNamed: 'Playback speed {rate}',
-		buffering: 'Buffering',
-		unavailable: 'Video unavailable',
-		resume: 'Press play to resume',
-		noFullscreen: 'Fullscreen unavailable',
 	},
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
@@ -498,6 +542,111 @@ export const STORE_EN: StoreDict = {
 			duplicateId: 'Shelf ID {id} is used more than once',
 			title: '{shelf}: the {language} title needs 1 to {n} characters',
 			duplicateItem: '{shelf}: {item} is listed more than once',
+		},
+	},
+	studio: {
+		title: 'Creator studio',
+		nav: 'Creator studio',
+		projects: 'Projects',
+		performance: 'Performance',
+		profile: 'Profile',
+		publishing: 'Publishing & MCP',
+		statuses: { live: 'Live', review: 'In review', approved: 'Approved', rejected: 'Rejected', revoked: 'Revoked', draft: 'Draft' },
+		releaseStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected', published: 'Published', revoked: 'Revoked' },
+		mediaStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected' },
+		all: 'All',
+		filter: 'Filter by state',
+		newProject: 'New project',
+		noProjects: 'No projects',
+		noProject: 'No project with this ID',
+		projectNav: '{name} pages',
+		tabs: { overview: 'Overview', releases: 'Releases', media: 'Media', preview: 'Preview', listing: 'Listing' },
+		bundle: 'Bundle',
+		upload: 'Upload',
+		uploadBundle: 'Upload bundle',
+		uploaded: '{id} {version} uploaded for review',
+		history: 'Release history',
+		releases: 'Releases',
+		noReleases: 'No releases',
+		build: 'Latest build',
+		minecraft: 'Minecraft',
+		none: 'None',
+		storeCard: 'Store card',
+		viewInStore: 'View in store',
+		mediaAfterApproval: 'Media opens once a release of this ID is approved.',
+		icon: 'Icon',
+		gallery: 'Gallery',
+		iconFile: 'Icon image',
+		imageFile: 'Image',
+		alt: 'Alt text',
+		mediaUploaded: 'Uploaded for review',
+		mediaRemoved: 'Removed',
+		moveUp: 'Move image {n} up',
+		moveDown: 'Move image {n} down',
+		fields: {
+			kind: 'Type',
+			id: 'Plugin ID',
+			name: 'Name',
+			category: 'Category',
+			summary: 'Summary',
+			tags: 'Tags',
+			source: 'Source',
+			homepage: 'Homepage',
+			issues: 'Issues',
+			license: 'License',
+			calcite: 'Calcite version',
+			upstream: 'Original mod',
+			projectPage: 'Original project page',
+			permission: 'License or permission',
+			description: 'Description',
+		},
+		problems: {
+			required: '{field} is required',
+			format: '{field} is not valid',
+			long: '{field} is over {n} characters',
+			taken: '{field} is already one of your projects',
+			tags: 'At most {n} tags',
+		},
+		chooseCategory: 'Choose category',
+		tagsPlaceholder: 'Up to {n}, comma separated',
+		authors: 'Original authors',
+		description: 'Description',
+		createDraft: 'Create draft',
+		saveDraft: 'Save draft',
+		draftSaved: 'Draft saved in this browser',
+		downloadFile: 'Download {file}',
+		profileFields: { name: 'Display name', bio: 'Bio', website: 'Website', discord: 'Discord', x: 'X' },
+		saveProfile: 'Save profile',
+		profileSaved: 'Profile saved in this browser',
+		analytics: {
+			project: 'Project',
+			allProjects: 'All projects',
+			period: 'Period',
+			days: '{n} days',
+			compare: 'Compare with the period before',
+			export: 'Export CSV',
+			metric: 'Metric',
+			metrics: { downloads: 'Downloads', uploads: 'Uploads', approvals: 'Approvals', releases: 'Releases published' },
+			notCounted: 'Not counted',
+			change: '{n}%',
+			chart: '{metric}, last {n} days',
+			thisPeriod: 'This period',
+			lastPeriod: 'Period before',
+			downloadsLater: 'The directory does not count downloads yet.',
+			events: 'Published releases',
+			noEvents: 'None in this period',
+			date: 'Date',
+		},
+		publishingTab: {
+			connection: 'Connection',
+			endpoint: 'MCP endpoint',
+			noEndpoint: 'Not available yet',
+			role: 'Role',
+			publisher: 'Publisher',
+			tools: 'Tools',
+			ready: 'Available',
+			later: 'Not yet',
+			history: 'Recent uploads',
 		},
 	},
 };

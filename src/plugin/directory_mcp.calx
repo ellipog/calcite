@@ -1,0 +1,178 @@
+module plugin.directory_mcp
+
+import plugin.directory_handover.{Owner}
+import plugin.directory_listing.{link_problem, long_text, text_problem}
+import plugin.directory_store.{DirectoryStore, StoreError, UploadDraft}
+import plugin.manifest.{id_problem}
+import std.json.{Json, parse}
+
+pub enum Tool {
+    Projects
+    Project(String)
+    Create(String, Json)
+    Update(String, i64, Json)
+    Upload(UploadDraft, String)
+    Releases(String)
+    Release(String)
+    Events(String, i64)
+}
+
+pub enum Result {
+    Data(Json)
+    Error(str)
+}
+
+pub fn field(doc: Json, name: str) -> String {
+    return (doc.get(String(name)) ?? Json.Null).as_str() ?? String()
+}
+
+fn schema(name: str, description: str, properties: String, required: str = "[]") -> String {
+    return #"{"name":"#{name}","description":"#{description}","inputSchema":{"type":"object","additionalProperties":false,"properties":{#{properties}},"required":#{required}}}"#
+}
+
+pub fn tools() -> Json {
+    let id = #""project":{"type":"string","minLength":1,"maxLength":64}"#
+    let rev = #""revision":{"type":"integer","minimum":1,"maximum":2147483647}"#
+    let listing = #""name":{"type":"string"},"summary":{"type":"string"},"description":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"category":{"type":"string"},"repository":{"type":["string","null"]},"upstream":{"type":"string"},"authors":{"type":"string"},"license":{"type":"string"}"#
+    let definitions = [
+        schema("list_projects", "List private project drafts.", String()),
+        schema("get_project", "Read a private project draft.", String(id), #"["project"]"#),
+        schema("create_project", "Create a private draft. Ports require upstream, authors and license.", #"#{id},#{listing},"kind":{"enum":["plugin","port"]}"#, #"["project","kind","name","summary"]"#),
+        schema("update_project", "Edit a private draft at its current revision.", "{id},{rev},{listing}", #"["project","revision"]"#),
+        schema("upload_release", "Submit a built archive for manual review.", #"#{id},#{rev},"bundle":{"type":"string","contentEncoding":"base64"},"notes":{"type":"string","maxLength":2000}"#, #"["project","revision","bundle"]"#),
+        schema("list_releases", "List your submissions, optionally for one project.", String(id)),
+        schema("get_release", "Read your submission and feedback by digest.", #""sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"}"#, #"["sha256"]"#),
+        schema("list_events", "Read up to 100 of your events after an exclusive cursor.", #"#{id},"after":{"type":"integer","minimum":0,"maximum":9007199254740991}"#),
+    ]
+    return parse("[{definitions.join(",")}]")!
+}
+
+pub fn tool(name: String, args: Json) -> Tool? {
+    let Json.Object(values) = args else return none
+    let project = field(args, "project")
+    if args.get(String("project")) != none and id_problem(project.copy()) != none { return none }
+    let revision = (args.get(String("revision")) ?? Json.Null).as_i64() ?? 0
+    match name {
+        "list_projects" => if values.is_empty() { return some(Tool.Projects) },
+        "get_project" => if not project.is_empty() and values.len() == 1 { return some(Tool.Project(project)) },
+        "create_project" => if not project.is_empty() { return some(Tool.Create(project, args.copy())) },
+        "update_project" => if not project.is_empty() and revision > 0 and revision <= 2147483647 and values.len() > 2 {
+            return some(Tool.Update(project, revision, args.copy()))
+        },
+        "upload_release" => {
+            if project.is_empty() or revision < 1 or revision > 2147483647 { return none }
+            for (key, value) in values {
+                match key {
+                    "project" => {},
+                    "revision" => {},
+                    "bundle" => if value.as_str() == none { return none },
+                    "notes" => if value.as_str() == none { return none },
+                    _ => return none,
+                }
+            }
+            let bundle = field(args, "bundle")
+            let notes = field(args, "notes")
+            if bundle.is_empty() or (not notes.is_empty() and not valid_long(notes.copy(), 2000)) { return none }
+            return some(Tool.Upload(UploadDraft { project: project, revision: revision, notes: notes }, bundle))
+        },
+        "list_releases" => if values.len() == (if project.is_empty() { 0 } else { 1 }) { return some(Tool.Releases(project)) },
+        "get_release" => {
+            let digest = field(args, "sha256")
+            if values.len() != 1 or digest.len() != 64 { return none }
+            for ch in digest.runes() {
+                if not ((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f')) { return none }
+            }
+            return some(Tool.Release(digest))
+        },
+        "list_events" => {
+            let cursor = args.get(String("after"))
+            let after = if let x = cursor { x.as_i64() ?? -1 } else { 0 }
+            let expected: usize = (if cursor == none { 0 } else { 1 }) + (if project.is_empty() { 0 } else { 1 })
+            if values.len() == expected and after >= 0 and after <= 9007199254740991 {
+                return some(Tool.Events(project, after))
+            }
+        },
+        _ => {},
+    }
+    return none
+}
+
+fn valid_long(value: String, max: usize) -> bool {
+    if let ok(_) = long_text(value, max) { return true }
+    return false
+}
+
+fn project_listing(current: Json, changes: Json, create: bool) -> Json? {
+    let Json.Object(fields) = changes else return none
+    var out = LinkedMap<String, Json>()
+    if let Json.Object(old) = current { out = old.copy() }
+    for (key, value) in fields {
+        match key {
+            "project" => if not create { continue },
+            "revision" => if not create { continue } else { return none },
+            "kind" => {
+                if not create { return none }
+                let kind = value.as_str() ?? String()
+                if kind != "plugin" and kind != "port" { return none }
+            },
+            "name" | "summary" | "authors" | "license" | "category" => {
+                let value_text = value.as_str() else return none
+                if value_text.len() > 256 or text_problem(value_text.copy()) != none { return none }
+            },
+            "description" => {
+                let description = value.as_str() else return none
+                if not valid_long(description, 20000) { return none }
+            },
+            "repository" | "upstream" => {
+                if key == "repository" and value == Json.Null {
+                    _ = out.remove(key.copy())
+                    continue
+                }
+                let link = value.as_str() else return none
+                if not link.starts_with("https://") or link_problem(link.copy()) != none { return none }
+            },
+            "tags" => {
+                let Json.Array(tags) = value else return none
+                if tags.len() > 5 { return none }
+                for tag in tags {
+                    let label = tag.as_str() else return none
+                    if label.len() > 24 or text_problem(label.copy()) != none { return none }
+                }
+            },
+            _ => return none,
+        }
+        out.insert(key.copy(), value.copy())
+    }
+    _ = out.remove(String("revision"))
+    let result = Json.Object(out)
+    if field(result, "kind").is_empty() or field(result, "name").trim().is_empty() or field(result, "summary").trim().is_empty() {
+        return none
+    }
+    if field(result, "kind") == "port" and (field(result, "authors").trim().is_empty() or field(result, "license").trim().is_empty() or field(result, "upstream").is_empty()) {
+        return none
+    }
+    return some(result)
+}
+
+pub fn projects(store: DirectoryStore, owner: Owner, call: Tool) -> Result ! StoreError {
+    match call {
+        Tool.Projects => return Result.Data(Json.Array(try store.creator_projects(owner, String()))),
+        Tool.Project(id) => {
+            let rows = try store.creator_projects(owner, id)
+            return if rows.is_empty() { Result.Error("project_not_found") } else { Result.Data(rows[0].copy()) }
+        },
+        Tool.Create(id, args) => {
+            let listing = project_listing(Json.Null, args, true) else return Result.Error("invalid_listing")
+            if not (try store.create_creator_project(owner.copy(), id.copy(), listing)) { return Result.Error("project_exists_or_limit") }
+            return try projects(store, owner, Tool.Project(id.copy()))
+        },
+        Tool.Update(id, revision, args) => {
+            let rows = try store.creator_projects(owner.copy(), id.copy())
+            if rows.is_empty() { return Result.Error("project_not_found") }
+            let listing = project_listing(rows[0].copy(), args, false) else return Result.Error("invalid_listing")
+            if not (try store.update_creator_project(owner.copy(), id.copy(), revision, listing)) { return Result.Error("revision_conflict") }
+            return try projects(store, owner, Tool.Project(id.copy()))
+        },
+        _ => return Result.Error("unknown_tool"),
+    }
+}

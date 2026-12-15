@@ -486,9 +486,9 @@ pub struct PluginRegistries {
     client: Shared<ClientFacts>? = none
     /// Why the last call that failed did, for `last_error`.
     pub last_error: String = String()
-    /// How many calls asked to add or number entries once loading was over, which a live
-    /// reload's new version refuses (CAL-1734).
-    pub late: u32 = 0
+    state_definitions: Map<u32, Tag> = Map<u32, Tag>()
+    reload_entries: Set<(u32, u32)>? = none
+    reload_states: Set<u32> = Set<u32>()
 }
 
 impl PluginRegistries {
@@ -650,6 +650,48 @@ impl PluginRegistries {
         return false
     }
 
+    pub fn check_reload(mut self) {
+        self.reload_entries = some(Set<(u32, u32)>())
+    }
+
+    pub fn reload_matches(self, plugin: u32) -> bool {
+        let seen = self.reload_entries else return false
+        for list in self.entries {
+            for e in list {
+                if e.plugin != plugin { continue }
+                if not seen.contains((e.registry, e.id)) { return false }
+                if e.registry == REGISTRY_BLOCK and self.state_definitions.contains(e.id - self.base(REGISTRY_BLOCK)) and not self.reload_states.contains(e.id) { return false }
+            }
+        }
+        return true
+    }
+
+    // A reload declares against the frozen IDs, without rebuilding or renumbering any entry.
+    fn redeclare(mut self, plugin: u32, registry: u32, name: String, definition: List<u8>) -> AbiHandle? {
+        let id = self.resolve(registry, name) else return none
+        let e = self.entry(registry, id) else return none
+        let ok(tag) = read_definition(definition) else return none
+        if e.plugin != plugin or e.definition != tag { return none }
+        let seen = mut self.reload_entries else return none
+        if seen.contains((registry, id)) { return none }
+        seen.insert((registry, id))
+        return some(entry_handle(registry, id))
+    }
+
+    fn redeclare_states(mut self, block: AbiHandle, properties: List<u8>) -> u32? {
+        let (registry, id) = entry_of(block) else return none
+        if registry != REGISTRY_BLOCK or self.reload_states.contains(id) { return none }
+        let declared = if let seen = self.reload_entries { seen.contains((registry, id)) } else { false }
+        if not declared { return none }
+        let e = self.entry(registry, id) else return none
+        let Def.Block(b) = e.def else return none
+        let ok(tag) = read_definition(properties) else return none
+        let same = if let old = self.state_definitions.find(id - self.base(REGISTRY_BLOCK)) { old == tag } else { false }
+        if not same { return none }
+        self.reload_states.insert(id)
+        return some(b.first_state)
+    }
+
     /// Ends loading: a custom block with no states given has one, and nothing more can be added.
     pub fn freeze(mut self) {
         if self.frozen {
@@ -800,8 +842,11 @@ impl PluginRegistries {
     /// A name in `minecraft` or `calcite`, or one of `vanilla`'s entries, is refused: world loading
     /// and lookups by name take each name to be one entry.
     pub fn register_budgeted(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>, left: mut usize, vanilla: Shared<Registries>?, modded: bool = true) -> (i32, AbiHandle) {
-        if self.frozen {
-            self.late += 1
+        if self.frozen or self.reload_entries != none {
+            if self.reload_entries != none {
+                let full = if name.find(":") == none { "{namespace}:{name}" } else { name.copy() }
+                if let h = self.redeclare(plugin, registry, full, definition) { return (STATUS_OK, h) }
+            }
             return self.failed(STATUS_WRONG_PHASE, String("custom entries are added while plugins load"))
         }
         if registry >= REGISTRY_COUNT {
@@ -892,8 +937,8 @@ impl PluginRegistries {
     /// `modded_clients` capability, a state a vanilla client would be shown otherwise than the
     /// server has it is refused, as `register_budgeted` refuses a block's.
     pub fn block_states_budgeted(mut self, block: AbiHandle, properties: List<u8>, left: mut usize, modded: bool = true) -> (i32, u32) {
-        if self.frozen {
-            self.late += 1
+        if self.frozen or self.reload_entries != none {
+            if let first = self.redeclare_states(block, properties) { return (STATUS_OK, first) }
             let (s, _) = self.failed(STATUS_WRONG_PHASE, String("custom blocks' states are given while plugins load"))
             return (s, 0)
         }
@@ -1155,7 +1200,7 @@ impl PluginRegistries {
     }
 
     // Numbers the custom block at `index` from `tag`'s properties, defaults and states.
-    fn number_block(mut self, index: usize, tag: Tag, left: mut usize, modded: bool) -> (i32, u32) {
+    fn number_block(mut self, index: usize, tag: own Tag, left: mut usize, modded: bool) -> (i32, u32) {
         if index + 1 != self.entries[usize(REGISTRY_BLOCK)].len() {
             let (s, _) = self.failed(STATUS_WRONG_PHASE, String("a block's states are given before the next block is registered"))
             return (s, 0)
@@ -1167,7 +1212,9 @@ impl PluginRegistries {
             return (s, 0)
         }
         var def = b
-        var remaining = left
+        let retained = tag_bytes(tag)
+        if retained > left { return (STATUS_BUDGET_EXCEEDED, 0) }
+        var remaining = left - retained
         match read_states(mut def, tag, mut remaining) {
             ok(false) => return (STATUS_BUDGET_EXCEEDED, 0),
             ok(true) => {},
@@ -1186,6 +1233,7 @@ impl PluginRegistries {
         self.states += u32.wrap(def.states.len())
         let first = def.first_state
         e.def = Def.Block(def)
+        self.state_definitions.insert(u32.wrap(index), tag)
         self.entries[usize(REGISTRY_BLOCK)][index] = e
         return (STATUS_OK, first)
     }
