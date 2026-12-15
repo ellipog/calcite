@@ -11,7 +11,7 @@ Block states one at a time and in bulk boxes and chunk sections, and block entit
 
 ## block_get
 
-The block state at a position. Served in `mob_ai` calls, from the world as it is while the call runs: in `sense` as it is before any entity moves this tick, in `act` as it is when the mob's turn begins, with what the turns before it changed, and in `goal` as it is at that point of the mob's turn. Above and below the world it's `minecraft:void_air`, as in vanilla. Returns `out_of_region` for another world or a position outside the calling region, `not_found` where its chunk isn't fully loaded, and `unsupported` outside `mob_ai`.
+The block state at a position. Served in `mob_ai` calls, from the world as it is while the call runs: in `sense` as it is before any entity moves this tick, in `act` as it is when the mob's turn begins, with what the turns before it changed, and in `goal` as it is at that point of the mob's turn. Served too in custom blocks' and entities' callbacks, as the world is when the callback runs. Above and below the world it's `minecraft:void_air`, as in vanilla. Returns `out_of_region` for another world or a position outside the calling region, `not_found` where its chunk isn't fully loaded, and `unsupported` in other calls.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Returns 0 on success.
 
 ## blocks_read
 
-Every block state in a box, in one call. Served in `mob_ai` calls, each block as `block_get` reads it. A box holds at most 4,096 blocks, such as a 16 by 16 by 16 cube; a bigger one, or one with a side the wrong way round, returns `bad_argument`. Returns `out_of_region` for another world or where a chunk the box is in is outside the calling region, `not_found`, with nothing read, where one isn't fully loaded, and `unsupported` outside `mob_ai`.
+Every block state in a box, in one call. Served in `mob_ai` calls and custom blocks' and entities' callbacks, each block as `block_get` reads it. A box holds at most 4,096 blocks, such as a 16 by 16 by 16 cube; a bigger one, or one with a side the wrong way round, returns `bad_argument`. Returns `out_of_region` for another world or where a chunk the box is in is outside the calling region, `not_found`, with nothing read, where one isn't fully loaded, and `unsupported` in other calls.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

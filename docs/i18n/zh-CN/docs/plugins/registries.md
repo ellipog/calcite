@@ -104,7 +104,61 @@ grant = ["registries"]
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`；`fallback`，一个原版参数类型（默认 `brigadier:string`）。 |
 | `REGISTRY_MOB_EFFECT` | `category`，`beneficial`、`harmful` 或 `neutral`；`color`，`0xRRGGBB`；`instant`。 |
 
-条目没有的键取默认值，宿主不认识的键会被保留。方块和实体类型还接受 `callbacks`，但宿主目前还不会为它们调用插件。其他所有注册表（如生物群系、魔咒和伤害类型）按原样保存定义，即该条目的数据包内容；宿主不会检查它。
+条目没有的键取默认值，宿主不认识的键会被保留。方块和实体类型还接受 `callbacks`，即插件为它们处理的方法，见下文。其他所有注册表（如生物群系、魔咒和伤害类型）按原样保存定义，即该条目的数据包内容；宿主不会检查它。
+
+## 回调 {#callbacks}
+
+对于自定义方块或实体类型的 `callbacks` 列出的每个回调，宿主都会以调用种类 `callback` 调用注册它的插件。目标是该类型的注册表条目句柄，输入是回调的位（小端序 `u32`），后接该回调的布局。
+
+| 回调 | 调用时机 | 应答 |
+| --- | --- | --- |
+| 方块的 `neighbor` | 在模板的处理之后，相邻方块变化时。 | 一个延迟，或为空。 |
+| 方块的 `tick` | 在模板的处理之后，为它计划的刻到来时。 | 一个延迟，或为空。 |
+| 方块的 `random_tick` | 在模板的处理之后，受到随机刻时。除非某个状态另有指定，它的状态都会受到随机刻。 | 一个延迟，或为空。 |
+| 方块的 `place` | 在模板的处理之后，被放置时。 | 一个延迟，或为空。 |
+| 方块的 `use` | 在模板的处理之前，玩家使用它时。 | 插件已处理时为 1，此时模板的使用不会运行；或为空。 |
+| 方块的 `break` | 在模板的处理之后，玩家在创造模式以外用能采集它的东西破坏它时（即原版的 `playerDestroy` 运行时）。 | 空。 |
+| 实体的 `tick` | 在它自己的刻之后，回合结束时。 | 空。 |
+| 实体的 `interact` | 在默认处理之前，玩家使用它时。 | 插件已处理时为 1，此时默认处理不会运行；或为空。 |
+
+`physics`、`collide` 和 `hurt` 会被接受，但目前还不会被调用。
+
+延迟是 1 到 72000 刻的小端序 `u32`，到时如果方块仍是同一状态，它会再受到一次刻。其他任何应答都会使调用失败，而失败的调用不会改变任何东西。
+
+这些调用在刻线程上、在方块或实体所在的区域内、使用刻预算运行，并可以用 `block_get`、`blocks_read` 和 `world_top_y` 读取该区域的方块。`use`、`break` 和 `interact` 在玩家操作时运行。方块的其他回调会进入其所在维度的队列，在引起它们的步骤（例如一个计划刻或玩家的一个数据包）结束时按到来的顺序调用，它们引起的调用则排在它们之后。超过 512 次调用的连锁会在那里停止，服务器会在日志中记录跳过的内容。
+
+使用 SDK 时，`@block` 和 `@entity` 为每个回调接受一个 `on_` 参数，指定它调用的函数名，并把该回调加入 `callbacks`：
+
+```calx
+import calcite.{BlockPlaceCall, BlockTickCall, BlockUseCall, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{block}
+
+@block("lamps:lamp", template: "minecraft:redstone_lamp", on_use: "lamp_use", on_place: "lamp_place", on_tick: "lamp_tick")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+// A use on the lamp's top face is the plugin's; any other is the redstone lamp's.
+fn lamp_use(ctx: RegionCtx, call: BlockUseCall) -> bool ! AbiError {
+    if call.face != 1 {
+        return false
+    }
+    try ctx.log(LOG_LEVEL_INFO, "lamp used at {call.x} {call.y} {call.z}")
+    return true
+}
+
+// A placed lamp ticks a second later, and each tick schedules the next.
+fn lamp_place(_ctx: RegionCtx, _call: BlockPlaceCall) -> u32 ! AbiError {
+    return 20
+}
+
+fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "lamp ticked at {call.x} {call.y} {call.z}")
+    return 20
+}
+```
+
+方块的 `on_neighbor`、`on_tick`、`on_random_tick` 和 `on_place` 函数返回一个延迟，没有则返回 0；`on_use` 和实体的 `on_interact` 返回是否处理了这次使用；`on_break` 和实体的 `on_tick` 不返回任何值。
 
 ## 客户端 {#clients}
 

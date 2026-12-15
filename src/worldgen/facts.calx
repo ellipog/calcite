@@ -5,6 +5,7 @@
 module worldgen.facts
 
 import random.source.{position_seed}
+import world.callbacks.{BLOCK_NEIGHBOR}
 import registry.registry.{Registry}
 import world.block_facts.{COLLISION_EMPTY, COLLISION_FACE_SHIFT, COLLISION_FULL_BLOCK, COLLISION_TOP_ANY, FLUID_SOURCE, IGNITED_BY_LAVA, LIQUID, REDSTONE_CONDUCTOR, REPLACEABLE, SOLID, STURDY_CENTER_SHIFT, STURDY_FULL_SHIFT, STURDY_RIGID_SHIFT, analog_classes, block_classes, block_entity_blocks, direct_signal_classes, has_analog_classes, own_signal_classes, signal_classes, signal_source_classes, block_entity_names, block_instruments, class_names, instrument_names, instruments_above, wall_cover, own_suffocation, class_parents, dynamic_shape_blocks, fire_odds, flammable_blocks, outline_differs, liquid_containers, neighbour_classes, place_classes, place_on_classes, poi_states, precipitation_classes, push_reactions, toggle_sound_blocks, toggle_sounds_off, toggle_sounds_on, button_tick_blocks, button_ticks, plate_weight_blocks, plate_weights, unbreakable_blocks, random_tick_classes, removal_classes, shape_classes, small_stack_items, small_stack_sizes, tick_classes, state_facts, state_fluids, state_mirrors_front_back, state_mirrors_left_right, state_occlusion, state_turns, survive_classes, waterloggable_blocks}
 import world.block_flags.{AIR, BLOCK_ENTITY, COLLISION_TOP_FULL, LARGE_COLLISION, LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT, OFFSET, RANDOMLY_TICKING, SOLID_RENDER, state_flags}
@@ -553,6 +554,11 @@ struct Tables {
     // The classes whose `neighborChanged`, `onPlace`, `affectNeighborsAfterRemoval` and `tick`
     // each block runs (D325), `randomTick` (D338) and `handlePrecipitation` (D340).
     neighbours: List<u32>
+    // Whether each block's neighbour updates may be skipped: its `neighborChanged` is
+    // `BlockBehaviour`'s, which does nothing, and nothing outside vanilla hooks them, as a custom
+    // block's `neighbor` callback does (CAL-2160). One row, so the fast neighbour updates read
+    // no more than the class did.
+    plain_neighbours: List<bool>
     places: List<u32>
     removals: List<u32>
     ticks: List<u32>
@@ -600,6 +606,8 @@ struct Tables {
     // What the states whose bottom doesn't cover all of `WallBlock`'s test shapes or none of
     // them cover.
     wall_covers: Map<u32, u32>
+    // Each custom block's callbacks its plugin handles, where it has any (CAL-2160).
+    block_callbacks: Map<u32, u32> = Map<u32, u32>()
     // The states whose suffocation is their block's own, and whether they suffocate (D425).
     own_suffocation: Map<u32, bool>
     entity_names: List<String>
@@ -810,6 +818,8 @@ pub struct ExtraBlockFacts {
     pub sound: String? = none
     pub block_entity: String? = none
     pub states: List<ExtraStateFacts>
+    /// The callbacks its plugin handles for it, `world.callbacks`'s bits (CAL-2160).
+    pub callbacks: u32 = 0
 }
 
 /// One of a custom block's states: the vanilla state whose flags, facts, fluid, occlusion and
@@ -1005,6 +1015,11 @@ impl Facts {
                 break
             }
         }
+        let neighbours = neighbour_classes()
+        var plain_neighbours = List<bool>()
+        for class in neighbours {
+            plain_neighbours.push(class == plain_class)
+        }
         var exp_flags: List<u16> = [0u16; usize(count)]
         for xb in xp_range_blocks() {
             if usize(xb) < exp_flags.len() {
@@ -1128,7 +1143,8 @@ impl Facts {
                 survive: survive_classes(),
                 place_on: place_on_classes(),
                 shapes: shape_classes(),
-                neighbours: neighbour_classes(),
+                neighbours: neighbours,
+                plain_neighbours: plain_neighbours,
                 places: place_classes(),
                 removals: removal_classes(),
                 ticks: tick_classes(),
@@ -1232,6 +1248,9 @@ impl Facts {
             }
             let from = usize(b.template)
             t.templates.push(b.template)
+            if b.callbacks != 0 {
+                t.block_callbacks.insert(count, b.callbacks)
+            }
             let hardness = b.hardness ?? t.hardness[from]
             t.hardness.push(hardness)
             if hardness == -1.0f32 {
@@ -1252,6 +1271,7 @@ impl Facts {
             t.place_on.push(t.place_on[from])
             t.shapes.push(t.shapes[from])
             t.neighbours.push(t.neighbours[from])
+            t.plain_neighbours.push(t.plain_neighbours[from] and b.callbacks & BLOCK_NEIGHBOR == 0)
             t.places.push(t.places[from])
             t.removals.push(t.removals[from])
             t.ticks.push(t.ticks[from])
@@ -1774,6 +1794,15 @@ impl Facts {
         return self.t.value.flag_bits[usize(state)]
     }
 
+    /// The callbacks the plugin of the custom block `block` handles for it, `world.callbacks`'s
+    /// bits; 0 for a vanilla block (CAL-2160).
+    pub fn block_callbacks(self, block: u32) -> u32 {
+        if self.t.value.block_callbacks.is_empty() {
+            return 0
+        }
+        return self.t.value.block_callbacks.get(block) ?? 0
+    }
+
     pub unsafe fn flag_bits_ptr(self) -> *const u32 {
         unsafe { return self.t.value.flag_bits.as_ptr() }
     }
@@ -2157,8 +2186,36 @@ impl Facts {
         return self.t.value.names[usize(self.t.value.neighbours[usize(block)])].copy()
     }
 
+    /// Whether the block's neighbour updates may be skipped: its `neighborChanged` does nothing,
+    /// and nothing hooks them, a custom block's `neighbor` callback or `with_hooked_neighbours`
+    /// (CAL-2160).
     pub fn is_plain_neighbour(self, block: u32) -> bool {
-        return self.t.value.neighbours[usize(block)] == self.t.value.plain_class
+        return self.t.value.plain_neighbours[usize(block)]
+    }
+
+    /// These facts with the neighbour updates of `blocks` hooked, as something outside vanilla
+    /// acts on them though their `neighborChanged` does nothing, so the fast neighbour updates
+    /// never skip them; the class each runs stays its own (CAL-2160). Facts with none newly
+    /// hooked are these. Panics if a block isn't one of these facts'.
+    @track_caller
+    pub fn with_hooked_neighbours(self, blocks: List<u32>) -> Facts {
+        var fresh = false
+        for b in blocks {
+            if b >= self.block_count {
+                panic("block {b} isn't one of the {self.block_count} blocks")
+            }
+            if self.t.value.plain_neighbours[usize(b)] { fresh = true }
+        }
+        if not fresh {
+            return self.copy()
+        }
+        var t = self.t.value.copy()
+        for b in blocks {
+            t.plain_neighbours[usize(b)] = false
+        }
+        var out = self.copy()
+        out.t = Shared(t)
+        return out
     }
 
     /// The class whose `onPlace` the block runs (D325).

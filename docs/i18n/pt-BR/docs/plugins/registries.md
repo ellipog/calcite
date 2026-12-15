@@ -104,7 +104,61 @@ As duas chamadas só funcionam na instância global enquanto o plugin carrega.
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, um tipo de argumento do vanilla (padrão `brigadier:string`). |
 | `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` ou `neutral`; `color`, `0xRRGGBB`; `instant`. |
 
-As chaves que uma entrada não tem ficam com o padrão, e as chaves que o host não conhece são mantidas. Blocos e tipos de entidade também aceitam `callbacks`, mas o host ainda não chama plugins para eles. Todos os outros registros, como biomas, encantamentos e tipos de dano, mantêm a definição como foi dada, que é o conteúdo de data pack da entrada; o host não a verifica.
+As chaves que uma entrada não tem ficam com o padrão, e as chaves que o host não conhece são mantidas. Blocos e tipos de entidade também aceitam `callbacks`, os métodos que o plugin trata por eles, abaixo. Todos os outros registros, como biomas, encantamentos e tipos de dano, mantêm a definição como foi dada, que é o conteúdo de data pack da entrada; o host não a verifica.
+
+## Callbacks {#callbacks}
+
+O host chama o plugin que registrou um bloco ou tipo de entidade personalizado para cada callback que o `callbacks` dele lista, com o tipo de chamada `callback`. O alvo é o handle da entrada de registro do tipo, e a entrada é o bit do callback como `u32` little-endian, seguido do layout dele.
+
+| Callback | Quando é chamado | Resposta |
+| --- | --- | --- |
+| `neighbor` de bloco | Depois do do template, quando um bloco vizinho muda. | Um atraso, ou nada. |
+| `tick` de bloco | Depois do do template, quando chega um tick agendado para ele. | Um atraso, ou nada. |
+| `random_tick` de bloco | Depois do do template, quando recebe um tick aleatório. Os estados dele recebem ticks aleatórios, a menos que um estado diga o contrário. | Um atraso, ou nada. |
+| `place` de bloco | Depois do do template, quando é colocado. | Um atraso, ou nada. |
+| `use` de bloco | Antes do do template, quando um jogador o usa. | 1 quando o plugin tratou o uso, e então o uso do template não roda, ou nada. |
+| `break` de bloco | Depois do do template, quando um jogador o quebra fora do modo criativo com algo que o coleta, onde o `playerDestroy` do vanilla roda. | Nada. |
+| `tick` de entidade | Depois do próprio tick, quando o turno dela termina. | Nada. |
+| `interact` de entidade | Antes do padrão, quando um jogador a usa. | 1 quando o plugin tratou o uso, e então o padrão não roda, ou nada. |
+
+`physics`, `collide` e `hurt` são aceitos, mas ainda não são chamados.
+
+Um atraso é um `u32` little-endian de 1 a 72000 ticks, depois dos quais o bloco recebe outro tick, se ainda estiver no mesmo estado. Qualquer outra resposta faz a chamada falhar, e uma chamada que falha não muda nada.
+
+As chamadas rodam na thread de ticks, na região do bloco ou da entidade, com o orçamento de tick, e podem ler os blocos da região com `block_get`, `blocks_read` e `world_top_y`. `use`, `break` e `interact` rodam quando o jogador age. Os outros callbacks de um bloco entram na fila do nível dele e são chamados quando termina o passo que os causou, como um tick agendado ou um pacote de um jogador, na ordem em que vieram, e as chamadas que eles causam entram na fila atrás deles. Uma cadeia com mais de 512 chamadas para ali, e o servidor registra no log o que pulou.
+
+Com o SDK, `@block` e `@entity` aceitam um argumento `on_` para cada callback, com o nome da função que ele chama, e adicionam o callback a `callbacks`:
+
+```calx
+import calcite.{BlockPlaceCall, BlockTickCall, BlockUseCall, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{block}
+
+@block("lamps:lamp", template: "minecraft:redstone_lamp", on_use: "lamp_use", on_place: "lamp_place", on_tick: "lamp_tick")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+// A use on the lamp's top face is the plugin's; any other is the redstone lamp's.
+fn lamp_use(ctx: RegionCtx, call: BlockUseCall) -> bool ! AbiError {
+    if call.face != 1 {
+        return false
+    }
+    try ctx.log(LOG_LEVEL_INFO, "lamp used at {call.x} {call.y} {call.z}")
+    return true
+}
+
+// A placed lamp ticks a second later, and each tick schedules the next.
+fn lamp_place(_ctx: RegionCtx, _call: BlockPlaceCall) -> u32 ! AbiError {
+    return 20
+}
+
+fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "lamp ticked at {call.x} {call.y} {call.z}")
+    return 20
+}
+```
+
+As funções `on_neighbor`, `on_tick`, `on_random_tick` e `on_place` de um bloco retornam um atraso, 0 para nenhum; `on_use` e o `on_interact` de uma entidade retornam se trataram o uso; `on_break` e o `on_tick` de uma entidade não retornam nada.
 
 ## Clientes {#clients}
 

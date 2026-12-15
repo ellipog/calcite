@@ -1,0 +1,640 @@
+/// Checks custom blocks' and entity types' callbacks on a live server (CAL-2160), natively and on
+/// Wasmtime. A lamp's `place` asks for a tick 2 ticks on and each `tick` for another 5 on, so it
+/// ticks on its own; a block set beside it calls its `neighbor`, by command and with neighbour
+/// updates through both fast paths, though its template's `neighborChanged` does nothing, with
+/// the orientation its update came with where the world has `redstone_experiments`, a lever's,
+/// and with none where it hasn't; and one placed where its `place`
+/// answers past the hour-long cap faults and ticks no more. Its template, a crafting table, doesn't
+/// tick randomly, but its `random_tick` makes it, and reads the block below it. A use on its top
+/// face it takes over, so no crafting menu opens, and one on its side it leaves to the template,
+/// whose use a vanilla client predicts, so the plugin has `modded_clients`. A jelly broken in
+/// survival calls its `break`, and in creative doesn't, as vanilla's `playerDestroy` runs only in
+/// survival. A block with the wisp's ID calls its own `break`. A wisp's `tick` comes each tick,
+/// and its `interact` takes a player's use of it. A spinner whose `place` runs past the tick
+/// budget is stopped and counted as a fault, placed all the same, and at the fault limit the
+/// plugin is disabled, after which nothing is called and the server ticks on. A world with lamps
+/// in two regions, recorded as they tick randomly with a wisp beside each, replays the same on
+/// one worker and on four.
+module test.plugin_block_callbacks
+
+import plugin.abi_v1.{REGISTRY_BLOCK}
+import plugin.isolation.{Fault, FaultKind}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.registries.{Def}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import protocol.ids.{packet_names}
+import protocol.play.{ServerboundInteract, ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.state.{Bound, State}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.network.{Network}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data_for, open_server, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.digging.{START_DESTROY_BLOCK}
+import world.orientation.{Orientation}
+import world.pos.{BlockPos}
+import worldgen.facts.{EAST, NORTH}
+
+const ID: str = "ticker"
+// Where the recording's and the replays' new entities' seeds start.
+const SEEDS: i64 = 7919
+
+const TICKER: str = #"
+import calcite.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockPos, BlockTickCall, BlockUseCall, EntityInteractCall, EntityTickCall, LOG_LEVEL_INFO, RegionCtx, World}
+import calcite.attrs.{block, entity, plugin}
+
+@plugin(id: "ticker", name: "Ticker", version: "1.0.0")
+pub struct Ticker {
+    lamp: Lamp
+    jelly: Jelly
+    spinner: Spinner
+    namesake: Namesake
+    wisp: Wisp
+}
+
+// Placed, it ticks 2 ticks on and then each 5; placed at y 100, it answers past the cap.
+@block("ticker:lamp", template: "minecraft:crafting_table", on_neighbor: "lamp_neighbor", on_tick: "lamp_tick", on_random_tick: "lamp_random", on_use: "lamp_use", on_place: "lamp_place")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+fn lamp_neighbor(ctx: RegionCtx, call: BlockNeighborCall) -> u32 ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "neighbor {call.x} {call.y} {call.z} moved {call.moved} orientation {call.orientation}")
+    return 0
+}
+
+fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "tick {call.x} {call.y} {call.z}")
+    return 5
+}
+
+fn lamp_random(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
+    let below = try ctx.block_get(World { raw: call.world }, BlockPos { x: call.x, y: call.y - 1, z: call.z })
+    try ctx.log(LOG_LEVEL_INFO, "random {call.x} {call.y} {call.z} below {below}")
+    return 0
+}
+
+fn lamp_use(ctx: RegionCtx, call: BlockUseCall) -> bool ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "use {call.x} {call.y} {call.z} face {call.face} hand {call.hand}")
+    return call.face == 1
+}
+
+fn lamp_place(ctx: RegionCtx, call: BlockPlaceCall) -> u32 ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "place {call.x} {call.y} {call.z} old {call.old}")
+    return if call.y == 100 { 72001 } else { 2 }
+}
+
+@block("ticker:jelly", template: "minecraft:slime_block", on_break: "jelly_break")
+pub struct Jelly {}
+
+fn jelly_break(ctx: RegionCtx, call: BlockBreakCall) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "break {call.x} {call.y} {call.z}")
+}
+
+// Its `place` spins far past any budget.
+@block("ticker:spinner", template: "minecraft:stone", on_place: "spinner_place")
+pub struct Spinner {}
+
+fn spinner_place(ctx: RegionCtx, call: BlockPlaceCall) -> u32 ! AbiError {
+    var h = 1u64
+    var n = 0u64
+    while n < 1000000000 {
+        h = (h * 31 + n) % 1000003
+        n += 1
+    }
+    try ctx.log(LOG_LEVEL_INFO, "spun {call.x} {h}")
+    return 0
+}
+
+// A block with the wisp's ID, registered before it, whose calls are its own.
+@block("ticker:wisp", template: "minecraft:slime_block", on_break: "namesake_break")
+pub struct Namesake {}
+
+fn namesake_break(ctx: RegionCtx, call: BlockBreakCall) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "namesake break {call.x} {call.y} {call.z}")
+}
+
+@entity("ticker:wisp", on_tick: "wisp_tick", on_interact: "wisp_interact")
+pub struct Wisp {
+    pub width: f32 = 0.5f32
+    pub height: f32 = 0.5f32
+    pub summonable: bool = true
+}
+
+fn wisp_tick(ctx: RegionCtx, call: EntityTickCall) ! AbiError {
+    if call.ticks % 20 == 0 {
+        try ctx.log(LOG_LEVEL_INFO, "wisp {call.entity} tick {call.ticks}")
+    }
+}
+
+fn wisp_interact(ctx: RegionCtx, call: EntityInteractCall) -> bool ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "interact {call.entity} hand {call.hand} flags {call.flags}")
+    return true
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay {
+        panic(reason)
+    }
+}
+
+fn wasmtime() -> bool {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(_) => true,
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            false
+        },
+    }
+}
+
+// A host for a copy of the plugins in `dir` of its own, `name`, as a native library binds to one
+// host in a process: `tick_ms` a tick, recording or replaying an input log with `inputs`, and
+// replaying one with `replays`. It loads them before the packs, as the server does, so a block's
+// entry is numbered after vanilla's blocks as it's registered, and that's the entry its
+// callbacks name.
+fn host_for(dir: String, name: String, wasm: bool, tick_ms: i32, inputs: bool, replays: bool) -> PluginHost {
+    let plugins = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    // Faults count within an hour, so none ages out before the third on a slow machine.
+    var settings = Settings {
+        dir: plugins, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir.copy(), "universe-{name}"),
+        trusted: [String(ID)], fault_limit: 3, fault_window_seconds: 3600, terrain_inputs: inputs, replays: replays,
+    }
+    settings.budgets.tick_ms = tick_ms
+    if wasm {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    }
+    var host = PluginHost.before_packs(settings)
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// The custom blocks' default states.
+struct States {
+    lamp: u32
+    jelly: u32
+    spinner: u32
+    namesake: u32
+}
+
+fn state_of(host: PluginHost, name: str) -> u32 {
+    let e = host.bindings.custom.value.named(REGISTRY_BLOCK, String(name)) else panic("no {name}")
+    let Def.Block(b) = e.def else panic("{name} isn't a block")
+    return b.first_state + b.default_offset
+}
+
+// What the plugin said since the host was last asked: its lines and its faults.
+struct Said {
+    lines: List<String> = []
+    faults: List<Fault> = []
+}
+
+impl Said {
+    fn shown(self) -> String {
+        var out = "lines [{self.lines.join("; ")}], faults ["
+        for f in self.faults {
+            out.push_str("{f.handler} {f.kind.name()} {f.message} disabled {f.disabled}; ")
+        }
+        out.push_str("]")
+        return out
+    }
+
+    // Its lines that start with `word`.
+    fn starting(self, word: str) -> List<String> {
+        var out = List<String>()
+        for line in self.lines {
+            if line.starts_with(word) { out.push(line.copy()) }
+        }
+        return out
+    }
+}
+
+// The milliseconds a budget fault's `message` names: N in "ran past its N ms budget" and in
+// "S ms / N ms", or the backstop N in "W ms on the wall clock / N ms".
+fn budget_named(message: String) -> i64? {
+    let words = message.split_whitespace()
+    let n = words.len()
+    if n == 6 and words[0] == "ran" and words[5] == "budget" { return i64.parse(words[3].copy()) }
+    if n >= 5 and words[n - 3] == "/" and words[n - 1] == "ms" { return i64.parse(words[n - 2].copy()) }
+    return none
+}
+
+fn said_by(server: mut Network) -> Said {
+    var out = Said {}
+    let d = mut server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        if let Notice.Log(id, _, text) = n {
+            if id == ID { out.lines.push(text.copy()) }
+        }
+        if let Notice.Faulted(f) = n {
+            if f.plugin == ID { out.faults.push(f.copy()) }
+        }
+    }
+    return out
+}
+
+fn said(rig: mut Rig) -> Said {
+    return said_by(mut rig.server)
+}
+
+fn set(rig: mut Rig, x: i32, y: i32, z: i32, state: u32) {
+    check(rig.server.set_block_for_test(0, x, y, z, state), "{state} wasn't set at {x} {y} {z}")
+}
+
+// Has each call into the plugin take `ns` on the host's set clock.
+fn call_time(rig: mut Rig, ns: u64) {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    check(d.host.set_call_time(ID, 0, ns), String("the host's clock isn't set"))
+}
+
+// A use of the block at `pos` on its face `face`, the top or the north side.
+fn use_face(pos: BlockPos, face: i32, sequence: i32) -> List<u8> {
+    let (cx, cy, cz) = if face == 1 { (0.5f32, 1.0f32, 0.5f32) } else { (0.5f32, 0.5f32, 0.0f32) }
+    return packet(ServerboundUseItemOn { hand: 0, pos: pos, direction: face, cursor_x: cx, cursor_y: cy, cursor_z: cz, inside: false, border: false, sequence: sequence }, State.Play)
+}
+
+fn dig(pos: BlockPos, sequence: i32) -> List<u8> {
+    return packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: pos, direction: 1u8, sequence: sequence }, State.Play)
+}
+
+// Whether the client at `at` was sent a `name` since its packets were kept.
+fn was_sent(rig: Rig, at: usize, name: str) -> bool {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes else return false
+    for (packet_id, _) in raw {
+        let i = usize.wrap(packet_id)
+        if i < names.len() and names[i] == name { return true }
+    }
+    return false
+}
+
+// The IDs of the overworld's wisps, in their turns' order.
+fn wisps(server: Network) -> List<i32> {
+    var out = List<i32>()
+    for (p, _, _, _, _) in server.entity_turns(0) {
+        if p.kind == "ticker:wisp" { out.push(p.id) }
+    }
+    return out
+}
+
+// The scene with one player, Steve, on a server with the host `host`, its tick budget short.
+fn live(v: Vanilla, dir: String, host: own PluginHost, s: States, wasm: bool) {
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir.copy(), "world-live"), true)
+    // On a set clock, each call takes only what `call_time` gives it, so the budgets are spent
+    // alike on every machine.
+    var timed = host
+    timed.use_set_clock()
+    server.install_plugins(timed)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0"] {
+        rig.console(String(c))
+    }
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    rig.console(String("op Steve"))
+    rig.console(String("gamemode survival Steve"))
+    rig.tick_n(5)
+    let quiet = said(mut rig)
+    check(quiet.lines.is_empty() and quiet.faults.is_empty(), "before the lamp: {quiet.shown()}")
+
+    // Placed, the lamp asks for a tick 2 ticks on, and each tick for another 5 on.
+    set(mut rig, 2, -60, 2, s.lamp)
+    let placed = said(mut rig)
+    check(placed.lines.join("; ") == "place 2 -60 2 old 0" and placed.faults.is_empty(), "placed: {placed.shown()}")
+    var at = List<i32>()
+    for t in 1..23 {
+        rig.tick()
+        let got = said(mut rig)
+        check(got.faults.is_empty(), "tick {t}: {got.shown()}")
+        for line in got.lines {
+            check(line == "tick 2 -60 2", "tick {t}: {line}")
+            at.push(t)
+        }
+    }
+    check(at == [2, 7, 12, 17, 22], "the lamp ticked at {at}")
+
+    // A block set beside it, in a world without `redstone_experiments`: its update comes with no
+    // orientation.
+    let none_told = "neighbor 2 -60 2 moved 0 orientation {u32.MAX}"
+    rig.console(String("setblock 3 -60 2 minecraft:stone"))
+    let beside = said(mut rig)
+    check(beside.starting("neighbor").join("; ") == none_told and beside.faults.is_empty(), "beside: {beside.shown()}")
+
+    // Blocks set beside it as a player's placing or a plugin's write sets them, with neighbour
+    // updates, flags 3. Its template's `neighborChanged` does nothing, so the fast neighbour
+    // updates would skip it but for its callback. A composter south of it, which has an analog
+    // output, goes through `update_neighbours_at_fast`; stone in its place through
+    // `update_neighbours_and_shapes_fast`.
+    let stone = rig.server.block_state_for_test(0, 3, -60, 2)
+    rig.console(String("setblock 8 -60 8 minecraft:composter"))
+    let composter = rig.server.block_state_for_test(0, 8, -60, 8)
+    rig.console(String("setblock 8 -60 8 minecraft:air"))
+    check(composter != 0 and composter != stone, "the composter's state {composter}")
+    _ = said(mut rig)
+    set(mut rig, 2, -60, 3, composter)
+    let analog = said(mut rig)
+    check(analog.starting("neighbor").join("; ") == none_told and analog.faults.is_empty(), "a composter set beside it: {analog.shown()}")
+    set(mut rig, 2, -60, 3, stone)
+    let shaped = said(mut rig)
+    check(shaped.starting("neighbor").join("; ") == none_told and shaped.faults.is_empty(), "stone set beside it: {shaped.shown()}")
+
+    // With `redstone_experiments`, a lever on the floor west of it pulled tells it twice: as the
+    // lever's state is set, with an orientation `initialOrientation` draws from the level's
+    // random, biased left and turned to face the lamp, east; then from
+    // `LeverBlock.updateNeighbours`, with the lever's own, up its facing, north, and front down,
+    // toward the floor, biased left and turned to face the lamp. Its index is `getIndex`'s. Taken
+    // away without the experiment, the lever's updates come with none.
+    rig.server.set_experimental_redstone_for_test(0, true)
+    rig.console(String("setblock 1 -60 2 minecraft:lever[face=floor,facing=north]"))
+    _ = said(mut rig)
+    rig.send(steve, use_face(BlockPos { x: 1, y: -60, z: 2 }, 1, 1))
+    rig.tick_n(2)
+    let pulled = said(mut rig)
+    let told = pulled.starting("neighbor")
+    check(told.len() == 2 and pulled.faults.is_empty(), "the lever pulled: {pulled.shown()}")
+    var drawn = false
+    for i in 0..48 {
+        let o = Orientation.from_index(i)
+        if told[0] == "neighbor 2 -60 2 moved 0 orientation {i}" and o.front == EAST and o.left { drawn = true }
+    }
+    check(drawn, "the lever set: {told[0]}")
+    let lever = Orientation.of(NORTH, EAST, true).index()
+    check(told[1] == "neighbor 2 -60 2 moved 0 orientation {lever}", "the lever's own update: {told[1]}")
+    rig.server.set_experimental_redstone_for_test(0, false)
+    rig.console(String("setblock 1 -60 2 minecraft:air"))
+    let gone = said(mut rig)
+    let removed = gone.starting("neighbor")
+    check(not removed.is_empty() and gone.faults.is_empty(), "the lever taken away: {gone.shown()}")
+    for line in removed {
+        check(line == none_told, "the lever taken away: {gone.shown()}")
+    }
+
+    // Its random ticks, which its template hasn't, each reading the block below it: stone, as
+    // the grass there would turn to dirt under it as it ticks randomly too.
+    rig.console(String("setblock 2 -61 2 minecraft:stone"))
+    let below = rig.server.block_state_for_test(0, 2, -61, 2)
+    _ = said(mut rig)
+    rig.console(String("gamerule random_tick_speed 4096"))
+    rig.tick_n(10)
+    rig.console(String("gamerule random_tick_speed 0"))
+    let random = said(mut rig)
+    let randoms = random.starting("random")
+    check(not randoms.is_empty() and random.faults.is_empty(), "random ticks: {random.shown()}")
+    for line in randoms {
+        check(line == "random 2 -60 2 below {below}", "random ticks: {random.shown()}")
+    }
+
+    // A use of its top face it takes over; one of its side opens the crafting table's menu.
+    rig.clients[steve].play_bytes = some([])
+    rig.send(steve, use_face(BlockPos { x: 2, y: -60, z: 2 }, 1, 2))
+    rig.tick_n(2)
+    let top = said(mut rig)
+    check(top.starting("use").join("; ") == "use 2 -60 2 face 1 hand 0" and top.faults.is_empty(), "the top face: {top.shown()}")
+    check(not was_sent(rig, steve, "open_screen"), String("the top face's use opened a menu"))
+    rig.send(steve, use_face(BlockPos { x: 2, y: -60, z: 2 }, 2, 3))
+    rig.tick_n(2)
+    let side = said(mut rig)
+    check(side.starting("use").join("; ") == "use 2 -60 2 face 2 hand 0" and side.faults.is_empty(), "the side: {side.shown()}")
+    check(was_sent(rig, steve, "open_screen"), String("the side's use opened no menu"))
+    rig.clients[steve].play_bytes = none
+
+    // A jelly broken in survival, then one broken in creative, where `playerDestroy` doesn't run.
+    set(mut rig, 0, -60, 3, s.jelly)
+    rig.send(steve, dig(BlockPos { x: 0, y: -60, z: 3 }, 4))
+    rig.tick_n(2)
+    let broken = said(mut rig)
+    check(broken.starting("break").join("; ") == "break 0 -60 3" and broken.faults.is_empty(), "broken in survival: {broken.shown()}")
+    check(rig.server.block_state_for_test(0, 0, -60, 3) == 0, String("the jelly wasn't broken in survival"))
+    rig.console(String("gamemode creative Steve"))
+    set(mut rig, -2, -60, 3, s.jelly)
+    rig.send(steve, dig(BlockPos { x: -2, y: -60, z: 3 }, 5))
+    rig.tick_n(2)
+    let creative = said(mut rig)
+    check(creative.starting("break").is_empty() and creative.faults.is_empty(), "broken in creative: {creative.shown()}")
+    check(rig.server.block_state_for_test(0, -2, -60, 3) == 0, String("the jelly wasn't broken in creative"))
+    rig.console(String("gamemode survival Steve"))
+
+    // The block with the wisp's ID, broken, calls its own `break`, not the wisp's.
+    set(mut rig, 1, -60, 3, s.namesake)
+    rig.send(steve, dig(BlockPos { x: 1, y: -60, z: 3 }, 6))
+    rig.tick_n(2)
+    let namesake = said(mut rig)
+    check(namesake.starting("namesake").join("; ") == "namesake break 1 -60 3" and namesake.faults.is_empty(), "the block with the wisp's ID: {namesake.shown()}")
+
+    // A wisp ticks, and takes Steve's use of it.
+    rig.console(String("summon ticker:wisp 0.5 -60 -2.5"))
+    rig.tick_n(45)
+    let ids = wisps(rig.server)
+    check(ids.len() == 1, "wisps {ids}")
+    let ticked = said(mut rig)
+    let wisp_lines = ticked.starting("wisp")
+    check(wisp_lines.len() >= 2 and ticked.faults.is_empty(), "the wisp: {ticked.shown()}")
+    rig.send(steve, packet(ServerboundInteract { entity_id: ids[0], hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick_n(2)
+    let touched = said(mut rig)
+    let uses = touched.starting("interact")
+    check(uses.len() == 1 and uses[0].contains(" hand 0 flags ") and touched.faults.is_empty(), "the wisp's use: {touched.shown()}")
+
+    // One placed at y 100 answers past the cap, which fails its call, so it ticks no more.
+    set(mut rig, 5, 100, 5, s.lamp)
+    rig.tick_n(10)
+    let over = said(mut rig)
+    check(over.faults.len() == 1 and over.faults[0].kind == FaultKind.Failed and over.faults[0].message.contains("answered 4 bytes its callback doesn't take"), "past the cap: {over.shown()}")
+    check(over.starting("tick 5 100 5").is_empty(), "past the cap: {over.shown()}")
+
+    // A spinner's `place` stopped at the tick budget, the spinner placed all the same. On the set
+    // clock its fuel stops it, on Wasmtime too, and it takes the whole tick.
+    call_time(mut rig, 100000000)
+    set(mut rig, -3, -60, -3, s.spinner)
+    call_time(mut rig, 0)
+    let spun = said(mut rig)
+    let stopped_kind = spun.faults.len() == 1 and (spun.faults[0].kind == FaultKind.OutOfFuel or spun.faults[0].kind == FaultKind.OverBudget)
+    check(stopped_kind and not spun.faults[0].disabled and spun.starting("spun").is_empty(), "the spinner: {spun.shown()}")
+    // On the tick's 100 ms, not the load's 5000: the fault names that budget.
+    check((budget_named(spun.faults[0].message.copy()) ?? 0) == 100, "the spinner's budget: {spun.shown()}")
+    check(rig.server.block_state_for_test(0, -3, -60, -3) == s.spinner, String("the spinner wasn't placed"))
+    // The third fault disables it. The rest of the tick the spinner spent, nothing of the plugin's
+    // is called, and the third is the next tick's: natively the next spinner's, and on Wasmtime
+    // its first call's, as the spinner left the instance unusable.
+    set(mut rig, -5, -60, -4, s.spinner)
+    let skipped = said(mut rig)
+    check(skipped.lines.is_empty() and skipped.faults.is_empty(), "the spinner's tick: {skipped.shown()}")
+    rig.tick()
+    set(mut rig, -5, -60, -3, s.spinner)
+    let last = said(mut rig)
+    check(last.faults.len() == 1 and last.faults[0].disabled, "the third fault: {last.shown()}")
+    check(not wasm or last.faults[0].message.contains("unusable until it's reloaded"), "the third fault: {last.shown()}")
+    check(rig.server.block_state_for_test(0, -5, -60, -4) == s.spinner, String("the second spinner wasn't placed"))
+    let time = rig.game_time()
+    rig.console(String("setblock 1 -60 2 minecraft:stone"))
+    rig.tick_n(30)
+    let after = said(mut rig)
+    check(after.lines.is_empty() and after.faults.is_empty(), "disabled: {after.shown()}")
+    check(rig.game_time() >= time + 30, String("the server stopped ticking"))
+    check(rig.server.queue_left == 0, "{rig.server.queue_left} callbacks left queued")
+    stopped(mut rig)
+}
+
+// A world with lamps in two regions, the plugin's, made by a live server and saved.
+fn lamp_world(v: Vanilla, dir: String, host: own PluginHost, s: States) -> String {
+    let folder = join(dir.copy(), "world-lamps")
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), folder.copy(), true)
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "forceload add -16 -16 31 31", "forceload add 1024 1024 1039 1039"] {
+        rig.console(String(c))
+    }
+    rig.tick_n(10)
+    for (x, z) in [(2, 2), (20, 5), (-10, 25), (1030, 1030), (1036, 1027)] {
+        set(mut rig, x, -60, z, s.lamp)
+    }
+    rig.tick_n(5)
+    let made = said(mut rig)
+    check(made.starting("place").len() == 5 and made.faults.is_empty(), "the lamps: {made.shown()}")
+    stopped(mut rig)
+    return folder
+}
+
+// The lamps ticking randomly, with a wisp beside each region's.
+fn lamp_scene(rig: mut Rig) {
+    let commands = [
+        "gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 1024",
+        "forceload add -16 -16 31 31", "forceload add 1024 1024 1039 1039",
+    ]
+    for c in commands {
+        rig.console(String(c))
+    }
+    rig.tick_n(5)
+    rig.console(String("summon ticker:wisp 5.5 -60 5.5"))
+    rig.console(String("summon ticker:wisp 1033.5 -60 1033.5"))
+    rig.tick_n(60)
+}
+
+// The scene recorded on a copy of `world`: what the plugin logged, and the recording.
+fn recorded(v: Vanilla, dir: String, host: own PluginHost, world: String) -> (List<String>, List<u8>) {
+    let folder = join(dir.copy(), "world-recorded")
+    copy_dir_all(world, folder.copy())!
+    let net = Net.new()!
+    var server = open_server_on(v, Link.record(net), folder, false)
+    server.seed_entities_from(SEEDS)
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    lamp_scene(mut rig)
+    let got = said(mut rig)
+    check(got.faults.is_empty(), "recorded: {got.shown()}")
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    stopped(mut rig)
+    return (got.lines, log)
+}
+
+// The recording `log` replayed on `threads` workers: what the plugin logged, and its wisps'
+// regions.
+fn replayed(v: Vanilla, dir: String, host: own PluginHost, log: own List<u8>, threads: usize) -> (List<String>, List<u32?>) {
+    let original = unsafe { workers() }
+    set_workers(threads)
+    var server = open_server_on(v, Link.replay(log)!, join(dir.copy(), "world-replayed-{threads}"), true, false)
+    server.seed_entities_from(SEEDS)
+    server.install_plugins(host)
+    let report = server.replay_all()
+    check(report.same(), "on {threads} workers the replay differs: {report.to_string()}")
+    var regions = List<u32?>()
+    for id in wisps(server) {
+        regions.push(server.entity_region(0, id))
+    }
+    let got = said_by(mut server)
+    check(got.faults.is_empty(), "replayed on {threads} workers: {got.shown()}")
+    set_workers(original)
+    return (got.lines, regions)
+}
+
+fn same_lines(a: List<String>, b: List<String>, what: String) {
+    check(a.len() == b.len(), "{what}: {a.len()} lines against {b.len()}")
+    for i in 0..a.len() {
+        check(a[i] == b[i], "{what}: line {i} differs:\n{a[i]}\n{b[i]}")
+    }
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() {
+        println("no Wasmtime sidecar, skipping live WASM")
+        return
+    }
+    // The world knows the plugin's blocks and entity type as the first host numbers them, as
+    // each host after it does too.
+    let (v, host) = load_vanilla_data_for(host_for(dir.copy(), String("live"), wasm, 100, false, false))
+    check(host.plugins[0].runtime == runtime, "ticker isn't on {runtime}")
+    let s = States { lamp: state_of(host, "ticker:lamp"), jelly: state_of(host, "ticker:jelly"), spinner: state_of(host, "ticker:spinner"), namesake: state_of(host, "ticker:wisp") }
+    live(v.copy(), dir.copy(), host, s, wasm)
+
+    var maker = host_for(dir.copy(), String("lamps"), wasm, 5000, false, false)
+    maker.bind_registries(v.registries.copy())
+    let world = lamp_world(v.copy(), dir.copy(), maker, s)
+    var recorder = host_for(dir.copy(), String("recorded"), wasm, 5000, true, false)
+    recorder.bind_registries(v.registries.copy())
+    let (lines, log) = recorded(v.copy(), dir.copy(), recorder, world)
+    var randoms = List<String>()
+    var ticks = 0
+    for line in lines {
+        if line.starts_with("random ") and not randoms.contains(line.split_whitespace()[1].copy()) { randoms.push(line.split_whitespace()[1].copy()) }
+        if line.starts_with("wisp ") { ticks += 1 }
+    }
+    check(randoms.len() >= 3 and ticks >= 4, "recorded: random ticks at x {randoms}, {ticks} wisp ticks: {lines}")
+    for threads in [1usize, 4] {
+        var replayer = host_for(dir.copy(), "replayed-{threads}", wasm, 5000, true, true)
+        replayer.bind_registries(v.registries.copy())
+        let (again, regions) = replayed(v.copy(), dir.copy(), replayer, log.copy(), threads)
+        same_lines(lines.copy(), again, "replayed on {threads} workers against the recording")
+        check(regions.len() == 2 and regions[0] != none and regions[1] != none and regions[0] != regions[1], "on {threads} workers the wisps are in regions {regions}")
+    }
+    println("{runtime}: placed, ticked, told of a neighbour, ticked randomly, used, broken, a wisp ticked and used, faults counted to the limit, and replayed alike on 1 and 4 workers")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_CALLBACKS_DIR") {
+        exercise(dir, variable("CALCITE_CALLBACKS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_CALLBACKS_FIXTURES")
+    let publish = "CALCITE_BUILD_CALLBACKS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(TICKER), "\"registries\", \"modded_clients\"", runtime == "wasm"), String("building ticker needs calx"))
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files.
+        let child = Command.new(current_exe()).arg("plugin_block_callbacks").env("CALCITE_CALLBACKS_DIR", dir.copy()).env("CALCITE_CALLBACKS_RUNTIME", String(runtime)).output()!
+        check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        print(child.text())
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

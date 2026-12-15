@@ -89,6 +89,9 @@ import world.strict_stack.{warning_unmarked}
 import world.be_components.{no_lock}
 import world.portal.{PortalLevel}
 import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
+import world.blocks.{STATE_COUNT}
+import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_TICK, BlockAsk, NO_ORIENTATION}
+import world.level_queue.{LevelQueue, QueueEntry}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, ReadStamp, facing_steps, lid_grown}
 import world.distance.{DistanceManager, MAX_CHUNK_COORDINATE, Nearby, Ticking}
@@ -2544,6 +2547,9 @@ pub struct Level {
     /// where some are here, for its entities' turns on the server's thread, and takes away as
     /// they end, `end_items`; none otherwise, and always on a worker's view of it (CAL-1853).
     pub plugin_goals: dyn GoalCalls? = none
+    /// What its plugins' calls are owed as it runs, which the network drains as each step ends,
+    /// so it's empty between steps (CAL-2160, D2371).
+    pub queue: LevelQueue = LevelQueue()
 }
 
 /// How many ticks a level may go without a ticket that keeps it ticking before its fight,
@@ -6266,6 +6272,7 @@ impl Level {
             err(thrown) => self.report(thrown.message),
         }
         pop_context()
+        if flags & RANDOMLY_TICKING != 0 { self.ask_block(shared.value.facts, BLOCK_RANDOM_TICK, state, x, y, z, 0, false) }
         return true
     }
 
@@ -6500,9 +6507,10 @@ impl Level {
                         err(thrown) => self.report(thrown.message),
                     }
                     pop_context()
+                    if flags & RANDOMLY_TICKING != 0 { self.ask_block(shared.value.facts, BLOCK_RANDOM_TICK, state, wx, wy, wz, 0, false) }
                 }
             }
-            if self.has_drops() or self.has_events() or self.portal_spawned != none {
+            if self.has_drops() or self.has_events() or self.portal_spawned != none or not self.queue.is_empty() {
                 return (next_sec, next_roll, true, false)
             }
             cur_sec = next_sec
@@ -6701,6 +6709,11 @@ impl Level {
                 match tick_block(shared.value, mut self, t.kind, t.x, t.y, t.z) {
                     ok => {},
                     err(thrown) => self.report(thrown.message),
+                }
+                // A custom block's own `tick`, where it's still there (CAL-2160).
+                if shared.value.facts.block_callbacks(t.kind) & BLOCK_TICK != 0 {
+                    let now = self.read_block(t.x, t.y, t.z) ?? AIR_STATE
+                    if shared.value.facts.block(now) == t.kind { self.ask_block(shared.value.facts, BLOCK_TICK, now, t.x, t.y, t.z, 0, false) }
                 }
                 pop_context()
                 if let (x, y, z) = self.command_due.take() {
@@ -9621,9 +9634,10 @@ impl Level {
     }
 
     // Whether a shrieker heard a vibration or an entity's listener heard a game event, for the
-    // server to have it shriek or tell the entity before the next block entity ticks (CAL-1017).
+    // server to have it shriek or tell the entity before the next block entity ticks (CAL-1017);
+    // or a plugin's call was queued, for the server to make it then (CAL-2160).
     fn hearing_waits(self) -> bool {
-        return not self.shrieks.is_empty() or not self.entity_hearings.is_empty()
+        return not self.shrieks.is_empty() or not self.entity_hearings.is_empty() or not self.queue.is_empty()
     }
 
     // Whether a conduit or potent sulfur pulsed among what's been heard since `had` was,
@@ -10064,6 +10078,12 @@ impl Level {
                     }
                 }
                 self.be_done(be_t0, t.kind, t.pos)
+                // A plugin's call its lit state change queued, made before the next block entity
+                // ticks (CAL-2160).
+                if not self.queue.is_empty() {
+                    self.ticker_at = i
+                    return some((t.pos.x, t.pos.y, t.pos.z))
+                }
                 continue
             }
             if ticker == COOKING_TICKER or ticker == COOLING_TICKER {
@@ -11043,10 +11063,24 @@ impl Level {
     fn neighbour_update(mut self, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation?) {
         let some_env = self.env.copy()
         let shared = some_env else return
+        let orientation = if let told = o { u32.wrap(told.index()) } else { NO_ORIENTATION }
         match on_neighbour_changed(shared.value, mut self, state, x, y, z, source, moved, o) {
             ok => {},
             err(t) => self.report(t.message),
         }
+        self.ask_block(shared.value.facts, BLOCK_NEIGHBOR, state, x, y, z, source, moved, orientation: orientation)
+    }
+
+    // Asks for the callback `bit` of the custom block `state` at x, y, z where its plugin handles
+    // it, after what its template did: `other` is the block whose change told it, or the state it
+    // replaced, and `orientation` the index of the orientation a neighbour update came with. The
+    // network makes the call as the step ends, in the order asked, while the block there is still
+    // `state` (CAL-2160, D2371).
+    fn ask_block(mut self, f: Facts, bit: u32, state: u32, x: i32, y: i32, z: i32, other: u32, moved: bool, orientation: u32 = NO_ORIENTATION) {
+        if state < STATE_COUNT or f.block_callbacks(f.block(state)) & bit == 0 {
+            return
+        }
+        self.queue.push(QueueEntry.Callback(BlockAsk { bit: bit, x: x, y: y, z: z, state: state, other: other, moved: moved, orientation: orientation }))
     }
 
     // `ServerLevel.updateNeighborsAt(pos, block)`: the six around the block at x, y, z told
@@ -17698,6 +17732,7 @@ impl Level {
                 err(thrown) => self.report(thrown.message),
             }
         }
+        if flags & UPDATE_SKIP_ON_PLACE == 0 { self.ask_block(f, BLOCK_PLACE, state, x, y, z, old, moved) }
         if f.has_block_entity(state) and f.block(if hooks_ran { self.block_state(x, y, z) ?? state } else { state }) == block {
             self.make_block_entity(f, k, BlockPos { x: x, y: y, z: z }, state)
             hooks_ran = true
@@ -21469,6 +21504,7 @@ impl BlockLevel for Level {
                 err(thrown) => self.report(thrown.message),
             }
         }
+        if flags & UPDATE_SKIP_ON_PLACE == 0 { self.ask_block(f, BLOCK_PLACE, state, x, y, z, old, moved) }
         if f.has_block_entity(state) and f.block(if hooks_ran { self.block_state(x, y, z) ?? state } else if state == AIR_STATE { AIR_STATE } else { self.columns.live_chunks[li].block(x & 15, y, z & 15) }) == block {
             self.make_block_entity(f, k, BlockPos { x: x, y: y, z: z }, state)
             hooks_ran = true
