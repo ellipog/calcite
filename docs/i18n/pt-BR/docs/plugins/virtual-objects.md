@@ -17,7 +17,7 @@ Um objeto é criado oculto, mostrado aos jogadores um de cada vez e destruído p
 | --- | --- | --- |
 | `virtual_create(kind, spec)` | Cria um objeto de um tipo `VIRTUAL_KIND_*` a partir de um compound NBT, ainda sem mostrá-lo a ninguém. Região ou instância global. | `unsupported` para um tipo que não foi feito, `bad_layout` se `spec` não decodifica, `bad_argument` se quebra as regras do tipo, `denied` além dos 4096 objetos do plugin ou dos 128 MiB que os objetos de todos os plugins dividem. |
 | `virtual_update(object, spec)` | Altera os campos que `spec` traz e reenvia o objeto aos jogadores que o veem. Região ou instância global. | `bad_layout`, `bad_argument`, `denied` além do limite de um jogador ou dos 128 MiB que os objetos de todos os plugins dividem. |
-| `virtual_show(object, player)` | Mostra o objeto a um jogador na região que faz a chamada. Mostrar de novo não faz nada. | `stale_handle` se o jogador saiu, `denied` além do limite dele. |
+| `virtual_show(object, player)` | Mostra o objeto a um jogador na região que faz a chamada. Mostrar de novo não faz nada. | `stale_handle` se o jogador saiu, `denied` além do limite dele ou dos 128 MiB que os objetos de todos os plugins dividem. |
 | `virtual_hide(object, player)` | Oculta o objeto de um jogador na região que faz a chamada. Ocultar de novo não faz nada. | `stale_handle` se o jogador saiu. |
 | `virtual_destroy(object)` | Remove o objeto de todos os jogadores que o veem. Região ou instância global. | |
 
@@ -25,7 +25,7 @@ Toda chamada também falha com `bad_handle` para um handle que não é um dos ob
 
 Uma chamada do plugin (um handler, uma tarefa ou um comando) pode fazer no máximo 16384 mudanças nos seus objetos, e juntas elas podem tocar no máximo 1048576 blocos falsos: os blocos de um spec contam uma vez, e de novo para cada jogador a quem são enviados quando um objeto é mostrado, escondido, mudado ou destruído. Uma mudança além de qualquer um dos dois limites falha com `denied`, exceto a primeira mudança de uma chamada, que é feita não importa quantos blocos toque, então um objeto mostrado a muitos jogadores sempre pode ser mudado ou destruído.
 
-Os objetos de todos os plugins dividem um total de 128 MiB, então os objetos de um plugin podem deixar sem espaço os de outro. Cada bloco falso conta 16 bytes, e cada entidade falsa ou holograma conta os campos dele como um reinício a quente os leva, os mesmos bytes que o limite de 256 KiB dele conta. Uma criação, ou uma atualização que faça um objeto ocupar mais, além do total falha com `denied`, e o servidor registra um aviso com o nome do plugin, no máximo uma vez por minuto para cada plugin. Destruir um objeto, ou uma atualização que o faça ocupar menos, devolve o espaço.
+Os objetos de todos os plugins dividem um total de 128 MiB, então os objetos de um plugin podem deixar sem espaço os de outro. Um objeto conta o que um reinício a quente leva dele: 16 bytes por bloco falso, os campos de uma entidade falsa ou holograma (os mesmos bytes que o limite de 256 KiB dele conta), 16 bytes por jogador a quem é mostrado, e 32 bytes mais os nomes do mundo e do plugin dele. Uma criação, uma exibição ou uma atualização que faça um objeto ocupar mais falha com `denied` se passar do total, e o servidor registra um aviso com o nome do plugin, no máximo uma vez por minuto para cada plugin. Destruir ou esconder um objeto, ou uma atualização que o faça ocupar menos, devolve o espaço.
 
 Ainda não estão no host: `inventory_open_virtual`. Ela retorna `unsupported`.
 
@@ -135,7 +135,7 @@ Só o cliente vê uma entidade falsa. Ela não se move, não cai nem faz sons po
 
 Uma recarga remove os objetos da versão antiga de todo jogador assim que a nova versão carrega, e daí em diante os handles antigos estão vencidos. Se a recarga falhar, a versão antiga mantém os objetos dela. Descarregar um plugin, ou desativá-lo após uma falha, remove os objetos dele.
 
-Um reinício a quente leva cada objeto, o handle dele e quem o vê. Um jogador mantido em jogo continua vendo o que via, e um que passa de novo pela configuração recebe os chunks com os blocos falsos dentro. As entidades falsas são removidas e enviadas de novo quando o jogador é assumido. Se um plugin não carregar no novo processo, os objetos dele são removidos e os blocos reais são enviados de novo. Se o que é levado passar de algum limite, como o total de 128 MiB, os objetos criados por último são removidos do mesmo jeito até que não passe mais.
+Um reinício a quente leva cada objeto, o handle dele e quem o vê. Um jogador mantido em jogo continua vendo o que via, e um que passa de novo pela configuração recebe os chunks com os blocos falsos dentro. As entidades falsas são removidas e enviadas de novo quando o jogador é assumido. Se um plugin não carregar no novo processo, os objetos dele são removidos e os blocos reais são enviados de novo. Se o que é levado passar de algum limite, como o total de 128 MiB, os objetos que não cabem, na ordem em que foram criados, são removidos do mesmo jeito.
 
 Um jogador que sai não vê nada ao voltar. Mostre os objetos a ele de novo.
 

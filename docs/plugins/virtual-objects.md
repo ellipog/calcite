@@ -17,7 +17,7 @@ An object is created hidden, shown to players one at a time, and destroyed for e
 | --- | --- | --- |
 | `virtual_create(kind, spec)` | Creates an object of a `VIRTUAL_KIND_*` kind from an NBT compound, shown to no one yet. Region or global instance. | `unsupported` for a kind that isn't built, `bad_layout` if `spec` doesn't decode, `bad_argument` if it breaks the kind's rules, `denied` past the plugin's 4096 objects or the 128 MiB every plugin's objects share. |
 | `virtual_update(object, spec)` | Changes the fields `spec` gives and resends the object to the players who see it. Region or global instance. | `bad_layout`, `bad_argument`, `denied` past a player's limit or the 128 MiB every plugin's objects share. |
-| `virtual_show(object, player)` | Shows the object to a player in the calling region. Showing it again does nothing. | `stale_handle` if the player left, `denied` past their limit. |
+| `virtual_show(object, player)` | Shows the object to a player in the calling region. Showing it again does nothing. | `stale_handle` if the player left, `denied` past their limit or the 128 MiB every plugin's objects share. |
 | `virtual_hide(object, player)` | Hides the object from a player in the calling region. Hiding it again does nothing. | `stale_handle` if the player left. |
 | `virtual_destroy(object)` | Removes the object from every player who sees it. Region or global instance. | |
 
@@ -25,7 +25,7 @@ Every call also fails with `bad_handle` for a handle that isn't one of the plugi
 
 One invocation (a handler, task or command) may make at most 16384 changes to its objects, and they may touch at most 1048576 fake blocks in all: a spec's blocks count once, and again for each player who's sent them as an object is shown, hidden, changed or destroyed. A change past either fails with `denied`, except an invocation's first change, which goes through however many blocks it touches, so an object shown to many players can always be changed or destroyed.
 
-Every plugin's objects share one total of 128 MiB, so one plugin's objects can leave no room for another's. Each fake block counts 16 bytes, and each fake entity or hologram counts its fields as a hot restart carries them, the same bytes its 256 KiB limit counts. A create, or an update that makes an object take more, past the total fails with `denied`, and the server logs a warning naming the plugin, at most once a minute for each plugin. A destroy, or an update that makes an object take less, gives the room back.
+Every plugin's objects share one total of 128 MiB, so one plugin's objects can leave no room for another's. An object counts what a hot restart carries of it: 16 bytes for each fake block, a fake entity's or hologram's fields (the same bytes its 256 KiB limit counts), 16 bytes for each player it's shown to, and 32 bytes with its world's and plugin's names. A create, a show, or an update that makes an object take more fails with `denied` past the total, and the server logs a warning naming the plugin, at most once a minute for each plugin. A destroy, a hide, or an update that makes an object take less gives the room back.
 
 Not in the host yet: `inventory_open_virtual`. It returns `unsupported`.
 
@@ -135,7 +135,7 @@ Only the client sees a fake entity. It doesn't move, fall or make sounds by itse
 
 A reload removes the old version's objects from every player once the new version has loaded, and the old handles are stale from then. If the reload fails, the old version keeps its objects. Unloading a plugin, or disabling it after a fault, removes its objects.
 
-A hot restart carries every object, its handle and who sees it. A player kept in play goes on seeing what they saw, and one sent through configuration again is sent their chunks with the fake blocks in. Fake entities are removed and sent again as the player is taken over. If a plugin doesn't load in the new process, its objects are removed and the real blocks are sent again. If what's carried is past a limit, such as the 128 MiB total, the objects made last are removed the same way until it isn't.
+A hot restart carries every object, its handle and who sees it. A player kept in play goes on seeing what they saw, and one sent through configuration again is sent their chunks with the fake blocks in. Fake entities are removed and sent again as the player is taken over. If a plugin doesn't load in the new process, its objects are removed and the real blocks are sent again. If what's carried is past a limit, such as the 128 MiB total, the objects that don't fit, in the order they were made, are removed the same way.
 
 A player who leaves sees nothing on rejoining. Show them the objects again.
 
