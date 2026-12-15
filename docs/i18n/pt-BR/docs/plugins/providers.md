@@ -64,7 +64,7 @@ Uma fixação para uma dimensão tem precedência sobre a fixação `*`. Uma fix
 | `goal_move(target, selector, goal, priority, to)` | Nada. Dá à meta a prioridade `to`. | Como `goal_remove`, e `bad_argument` para um `to` menor que 0. |
 | `goal_add(target, selector, priority, flags, every_tick)` | O handle da meta, o alvo das chamadas `goal` dela. `@goal` o cria por você enquanto o plugin carrega. | Como `goal_remove` sem `not_found`, e `bad_argument` para uma prioridade menor que 0 ou flags que não sejam 1, 2, 4 e 8 somados. |
 
-Ainda não está no host: `auth_complete`. Ela retorna `unsupported`.
+Ainda não estão no host: `auth_complete`. Ela retorna `unsupported`.
 
 ## Verificações de permissão {#permission-checks}
 

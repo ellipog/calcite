@@ -64,7 +64,7 @@ La fijación de una dimensión tiene preferencia sobre la fijación `*`. Una fij
 | `goal_move(target, selector, goal, priority, to)` | Nada. Da a la meta la prioridad `to`. | Como `goal_remove`, y `bad_argument` para un `to` menor que 0. |
 | `goal_add(target, selector, priority, flags, every_tick)` | El handle de la meta, el objetivo de sus llamadas `goal`. `@goal` lo crea por ti mientras se carga el plugin. | Como `goal_remove` sin `not_found`, y `bad_argument` para una prioridad menor que 0 o unos flags que no sean 1, 2, 4 y 8 sumados. |
 
-Aún no está en el host: `auth_complete`. Devuelve `unsupported`.
+Aún no están en el host: `auth_complete`. Devuelve `unsupported`.
 
 ## Comprobaciones de permisos {#permission-checks}
 
