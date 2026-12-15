@@ -295,7 +295,7 @@ Quando o plugin é desativado, ou recarregado para uma versão que não faz mais
 
 ## Combate {#combat}
 
-Um provedor de `"combat"` calcula os números de um golpe: o que a armadura, a Resistência, os encantamentos e a resistência de uma bruxa deixam do dano dele, e o que ele faz contra o cooldown de dano da vítima. O alvo é o tipo da entidade atingida, como `minecraft:zombie` ou `minecraft:player`, ou `*` para todos os tipos. A reivindicação de um plugin em um tipo toma o lugar da própria reivindicação `*` dele para esse tipo.
+Um provedor de `"combat"` calcula os números de um golpe: o que a armadura, a Resistência, os encantamentos e a resistência de uma bruxa deixam do dano dele, o que ele faz contra o cooldown de dano da vítima, e como ele empurra a vítima. O alvo é o tipo da entidade atingida, como `minecraft:zombie` ou `minecraft:player`, ou `*` para todos os tipos. A reivindicação de um plugin em um tipo toma o lugar da própria reivindicação `*` dele para esse tipo.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -317,10 +317,11 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 }
 ```
 
-Um golpe pede duas ops:
+Um golpe pede três ops:
 
 - `invulnerability`, a op 2, quando o golpe encontra o cooldown de dano da vítima. Ela responde com um `CooldownOut`: o golpe é ignorado, conta pelo dano além do último golpe, ou conta inteiro e começa um novo cooldown.
 - `damage`, a op 0, quando o golpe conta. Ela responde com o dano que sobra para a absorção e a vida, como um `f32` little-endian.
+- `knockback`, a op 3, cada vez que o golpe empurra a vítima: o empurrão do próprio ferimento, o empurrão extra de um ataque, o de uma varredura, o de um projétil pela arma dele, e o empurrão que um jogador leva de um golpe que o escudo dele bloqueia em parte. Uma explosão também a pede, para cada entidade viva que ela empurra. O `KnockbackIn` da entrada diz qual empurrão é, com que força, quanto a vítima resiste a ele e a direção dele, com qualquer direção que o vanilla sorteia já sorteada. Ela responde com a nova velocidade da vítima, como um `Vec3`.
 
 `attack_strength`, a op 1, pode ser reivindicada, mas ainda não é chamada. A [referência de provedores](../../../../../docs/plugins/api/providers.md#combat) mostra os bytes de entrada e saída de cada op.
 
@@ -328,9 +329,9 @@ Cada op roda a cadeia do tipo atingido: os encapsulamentos dele, no tipo e em `*
 
 As ops rodam na thread do servidor no meio do golpe, e só leem: funções que mudam algo retornam `wrong_phase`, e `service_call` e `event_fire` retornam `denied`. O `EntitySnapshot` da vítima e o `DamageSource` da entrada são os do próprio golpe, ao vivo. As outras leituras de entidades não são ao vivo. `entity_snapshot`, `entities_in_box` e as leituras de jogadores veem o mundo da vítima como estava no início do tick, antes dos pacotes dele, ou, para um golpe em uma tarefa entre ticks, como a de um comando RCON, como estava no início dessa tarefa, ou, para um que mudanças de plugins entre ticks fora de uma tarefa causam, como estava quando essas mudanças são aplicadas. Um atacante que se moveu antes no tick é lido onde estava então, e um projétil não é encontrado. Um atacante que renasceu, mudou de dimensão ou entrou desde então aparece no `DamageSource` com o handle que tem agora, que `entity_snapshot` ainda não conhece, então ele dá `stale_handle`. Depois de uma recarga no tick, as entidades são lidas como estavam ao fim da recarga. As leituras de blocos são ao vivo no momento do golpe, como em [Metas de mobs](#mob-goals). `random_u64` tira valores de um fluxo próprio do plugin, separado dos aleatórios do vanilla, então uma gravação é reproduzida igual.
 
-Quando uma chamada tem uma falha grave, fica sem tempo, retorna um erro ou responde fora do intervalo, esse golpe usa a resposta do vanilla, assim como a op quando o plugin da primeira camada dela foi desativado durante o tick. Quando uma camada posterior falha, a camada que passou a op a ela não recebe resposta, e sim um status: `service_failed` se ela teve uma falha grave, respondeu fora do intervalo ou passou do próprio tempo, `budget_exceeded` se acabou o tempo da camada que passou a op, `stale_handle` se o plugin dela foi desativado durante o tick, ou então o erro que ela retornou. Depois, a camada que passou a op responde ou falha por conta própria. Fora do intervalo é uma resposta de `damage` que não tem 4 bytes, ou é negativa, NaN ou infinita; ou uma resposta de `invulnerability` que não é um `CooldownOut`, tem um resultado desconhecido, é `full` com um cooldown fora de 0 a 1200 ticks, ou é `excess` para um dano não maior que `last_hurt`.
+Quando uma chamada tem uma falha grave, fica sem tempo, retorna um erro ou responde fora do intervalo, esse golpe usa a resposta do vanilla, assim como a op quando o plugin da primeira camada dela foi desativado durante o tick. Quando uma camada posterior falha, a camada que passou a op a ela não recebe resposta, e sim um status: `service_failed` se ela teve uma falha grave, respondeu fora do intervalo ou passou do próprio tempo, `budget_exceeded` se acabou o tempo da camada que passou a op, `stale_handle` se o plugin dela foi desativado durante o tick, ou então o erro que ela retornou. Depois, a camada que passou a op responde ou falha por conta própria. Fora do intervalo é uma resposta de `damage` que não tem 4 bytes, ou é negativa, NaN ou infinita; ou uma resposta de `invulnerability` que não é um `CooldownOut`, tem um resultado desconhecido, é `full` com um cooldown fora de 0 a 1200 ticks, ou é `excess` para um dano não maior que `last_hurt`; ou uma resposta de `knockback` que não é um `Vec3`, ou tem uma parte NaN, infinita ou maior que 10 em qualquer sentido.
 
-Um mob cujo tipo uma reivindicação cobre para `damage` ou `invulnerability` só roda na thread do servidor, nunca em uma thread de trabalho, porque os ferimentos dele chamam o plugin no meio do turno dele. Por isso uma reivindicação `*` que cobre essas ops mantém todos os mobs vivos na thread do servidor, exceto os dos tipos que o plugin dela reivindica à parte sem nenhuma das duas ops, e o servidor registra uma linha no carregamento para cada plugin que faz uma. Reivindique os tipos que você muda, ou limite uma reivindicação `*` com `ops:` a ops que não mantêm mobs ali. Uma reivindicação de `minecraft:player` não mantém nenhum mob ali.
+Um mob cujo tipo uma reivindicação cobre para `damage`, `invulnerability` ou `knockback` só roda na thread do servidor, nunca em uma thread de trabalho, porque os ferimentos dele chamam o plugin no meio do turno dele. Por isso uma reivindicação `*` que cobre essas ops mantém todos os mobs vivos na thread do servidor, exceto os dos tipos que o plugin dela reivindica à parte sem nenhuma dessas ops, e o servidor registra uma linha no carregamento para cada plugin que faz uma. Reivindique os tipos que você muda, ou limite uma reivindicação `*` com `ops:` a ops que não mantêm mobs ali. Uma reivindicação de `minecraft:player` não mantém nenhum mob ali.
 
 Mover mobs para a thread do servidor pode ordenar os efeitos deles, como os IDs e as sementes do que eles derrubam, de outro jeito em relação aos mobs de outras regiões, então os pacotes podem diferir de uma execução sem plugin, mesmo quando cada camada passa cada op sem mudanças e cada golpe recebe a resposta do vanilla. Eles são os mesmos com uma ou várias threads de trabalho e em uma reprodução. As reivindicações de `mob_ai` movem mobs do mesmo jeito.
 
@@ -379,7 +380,7 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A IA de um tipo de mob, em uma fase somente leitura e uma fase de alteração, e as metas que os plugins adicionam. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Buscas de caminho e custos de nós para mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Spawners naturais e especiais. |
-| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability` | Dano, armadura, encantamentos, knockback, ataques de varredura, escudos e o cooldown de dano. Veja [Combate](#combat). |
+| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback` | Dano, armadura, encantamentos, knockback, ataques de varredura, escudos e o cooldown de dano. Veja [Combate](#combat). |
 | `"physics"` | `providers` | 0 `move` | Movimento de entidades, gravidade, arrasto e voo de projéteis. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | O comportamento dos blocos, personalizados e do vanilla. Veja [Regras de blocos](#block-rules). |
 | `"loot"` | `providers` | 0 `roll` | Sorteios de tabelas de loot. |
@@ -391,6 +392,6 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 
 A [referência de provedores](../../../../../docs/plugins/api/providers.md) mostra os bytes de entrada e saída de cada op.
 
-Roteados hoje: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage` e `invulnerability` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed` é chamada.
+Roteados hoje: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed` é chamada.
 
 Referência (em inglês): [provider](../../../../../docs/plugins/api/provider.md), [providers](../../../../../docs/plugins/api/providers.md).

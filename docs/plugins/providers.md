@@ -295,7 +295,7 @@ When the plugin is disabled, or reloaded to a version that no longer makes an ed
 
 ## Combat
 
-A `"combat"` provider works out a hit's numbers: what armor, Resistance, enchantments and a witch's resistance leave of its damage, and what it does against its victim's damage cooldown. The target is the type of the entity hit, such as `minecraft:zombie` or `minecraft:player`, or `*` for every type. A plugin's claim on a type takes the place of its own `*` claim for that type.
+A `"combat"` provider works out a hit's numbers: what armor, Resistance, enchantments and a witch's resistance leave of its damage, what it does against its victim's damage cooldown, and how it pushes its victim. The target is the type of the entity hit, such as `minecraft:zombie` or `minecraft:player`, or `*` for every type. A plugin's claim on a type takes the place of its own `*` claim for that type.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -317,10 +317,11 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 }
 ```
 
-A hit asks two ops:
+A hit asks three ops:
 
 - `invulnerability`, op 2, as the hit meets its victim's damage cooldown. It answers with a `CooldownOut`: the hit is ignored, counts for the damage past the last hit's, or counts whole and starts a new cooldown.
 - `damage`, op 0, once the hit counts. It answers with the damage left for absorption and health, as a little-endian `f32`.
+- `knockback`, op 3, each time the hit pushes its victim: the hurt's own push, an attack's extra push, a sweep's, a projectile's from its weapon, and a player's push from a hit their shield blocks part of. An explosion asks it too, for each living entity it pushes. The input's `KnockbackIn` says which push it is, how hard, what the victim resists of it and its way, with any way vanilla draws at random already drawn. It answers with the victim's new velocity, as a `Vec3`.
 
 `attack_strength`, op 1, can be claimed but isn't called yet. The [provider reference](api/providers.md#combat) gives each op's input and output bytes.
 
@@ -328,9 +329,9 @@ Each op runs the chain of the type hit: its wraps, on the type and on `*`, the h
 
 Ops run on the server's thread in the middle of the hit, and only read: functions that change something return `wrong_phase`, and `service_call` and `event_fire` return `denied`. The victim's `EntitySnapshot` and the `DamageSource` in the input are the hit's own, live. Other entity reads are not live. `entity_snapshot`, `entities_in_box` and the player reads see the victim's level as the tick began, before its packets, or, for a hit in a task between ticks such as an RCON command's, as that task began, or, for one that plugins' changes between ticks outside a task bring about, as those changes are applied. An attacker that moved earlier in the tick is read where it was then, and a projectile isn't found. An attacker who respawned, changed dimension or joined since is named in the `DamageSource` by the handle they have now, which `entity_snapshot` doesn't know yet, so it gives `stale_handle`. After a reload in the tick, entities are read as the reload ended. Block reads are live at the hit, as in [Mob goals](#mob-goals). `random_u64` draws from a stream of the plugin's own, apart from vanilla's randoms, so a recording replays the same.
 
-A call that faults, runs out of time, returns an error or answers out of range gets vanilla's answer for that hit, as does the op when its first layer's plugin was disabled during the tick. Where a later layer fails, the layer that handed it the op gets no answer and a status: `service_failed` where it faulted, answered out of range or ran past its own time, `budget_exceeded` where the handing layer's time ran out, `stale_handle` where its plugin was disabled during the tick, or else the error it returned. The handing layer then answers or fails on its own. Out of range is a `damage` answer that isn't 4 bytes, or is negative, NaN or infinite; or an `invulnerability` answer that isn't a `CooldownOut`, has an unknown outcome, is `full` with a cooldown outside 0 to 1200 ticks, or is `excess` for damage no more than `last_hurt`.
+A call that faults, runs out of time, returns an error or answers out of range gets vanilla's answer for that hit, as does the op when its first layer's plugin was disabled during the tick. Where a later layer fails, the layer that handed it the op gets no answer and a status: `service_failed` where it faulted, answered out of range or ran past its own time, `budget_exceeded` where the handing layer's time ran out, `stale_handle` where its plugin was disabled during the tick, or else the error it returned. The handing layer then answers or fails on its own. Out of range is a `damage` answer that isn't 4 bytes, or is negative, NaN or infinite; or an `invulnerability` answer that isn't a `CooldownOut`, has an unknown outcome, is `full` with a cooldown outside 0 to 1200 ticks, or is `excess` for damage no more than `last_hurt`; or a `knockback` answer that isn't a `Vec3`, or has a part that's NaN, infinite or more than 10 either way.
 
-A mob whose type a claim covers for `damage` or `invulnerability` ticks on the server's thread, never on a worker thread, as its hurts call into the plugin in the middle of its turn. A `*` claim covering those ops therefore keeps every living mob on the server's thread, but for the types its plugin claims on their own for neither op, and the server logs a line at load for each plugin that makes one. Claim the types you change instead, or limit a `*` claim with `ops:` to ops that don't keep mobs there. A `minecraft:player` claim keeps no mob there.
+A mob whose type a claim covers for `damage`, `invulnerability` or `knockback` ticks on the server's thread, never on a worker thread, as its hurts call into the plugin in the middle of its turn. A `*` claim covering those ops therefore keeps every living mob on the server's thread, but for the types its plugin claims on their own for none of those ops, and the server logs a line at load for each plugin that makes one. Claim the types you change instead, or limit a `*` claim with `ops:` to ops that don't keep mobs there. A `minecraft:player` claim keeps no mob there.
 
 Moving mobs to the server's thread can order their effects, such as the IDs and seeds of their drops, differently against mobs in other regions, so the packets can differ from a run with no plugin, even where every layer hands each op on unchanged and each hit gets vanilla's answer. They're the same on one worker or many and on a replay. `mob_ai` claims move mobs in the same way.
 
@@ -379,7 +380,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A mob type's AI, in a read-only phase and a changing phase, and the goals plugins add. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Path searches and node costs for mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Natural and special spawners. |
-| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability` | Damage, armor, enchantments, knockback, sweeps, shields and the damage cooldown. See [Combat](#combat). |
+| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback` | Damage, armor, enchantments, knockback, sweeps, shields and the damage cooldown. See [Combat](#combat). |
 | `"physics"` | `providers` | 0 `move` | Entity movement, gravity, drag and projectile flight. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Block behavior, for custom and vanilla blocks. See [Block rules](#block-rules). |
 | `"loot"` | `providers` | 0 `roll` | Loot table rolls. |
@@ -391,6 +392,6 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 
 The [provider reference](api/providers.md) gives each op's input and output bytes.
 
-Routed today: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage` and `invulnerability` are called. Of the `"block_rules"` ops only `neighbor_changed` is called.
+Routed today: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `invulnerability` and `knockback` are called. Of the `"block_rules"` ops only `neighbor_changed` is called.
 
 Reference: [provider](api/provider.md), [providers](api/providers.md).

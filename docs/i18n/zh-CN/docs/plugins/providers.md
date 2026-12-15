@@ -295,7 +295,7 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 
 ## 战斗 {#combat}
 
-`"combat"` 提供者计算一次攻击的数值：护甲、抗性提升、附魔和女巫自身的抗性让它的伤害剩下多少，以及它在受击者的伤害冷却面前如何处理。目标是被击中实体的类型，如 `minecraft:zombie` 或 `minecraft:player`，或用 `*` 表示所有类型。插件对某个类型的声明，会在该类型上取代它自己的 `*` 声明。
+`"combat"` 提供者计算一次攻击的数值：护甲、抗性提升、附魔和女巫自身的抗性让它的伤害剩下多少、它在受击者的伤害冷却面前如何处理，以及它如何推开受击者。目标是被击中实体的类型，如 `minecraft:zombie` 或 `minecraft:player`，或用 `*` 表示所有类型。插件对某个类型的声明，会在该类型上取代它自己的 `*` 声明。
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -317,10 +317,11 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 }
 ```
 
-一次攻击会询问两个操作：
+一次攻击会询问三个操作：
 
 - `invulnerability`，操作 2，在攻击遇到受击者的伤害冷却时调用。它用 `CooldownOut` 回答：攻击被忽略、只按超出上次攻击的伤害计算，或者完整计算并开始新的冷却。
 - `damage`，操作 0，在攻击生效后调用。它用小端序 `f32` 回答留给伤害吸收和生命值的伤害。
+- `knockback`，操作 3，在攻击每次推开受击者时调用：受伤本身的推开、攻击的额外推开、横扫攻击的推开、弹射物因其武器造成的推开，以及攻击被玩家的盾牌挡下一部分时玩家受到的推开。爆炸也会为它推开的每个活着的实体询问这个操作。输入中的 `KnockbackIn` 说明这是哪种推开、力度多大、受击者能抵抗多少以及推开的方向；原版随机抽取的方向已经抽好。它用 `Vec3` 回答受击者的新速度。
 
 `attack_strength`，即操作 1，可以声明，但目前还不会被调用。[提供者参考](../../../../../docs/plugins/api/providers.md#combat)给出了每个操作的输入和输出字节。
 
@@ -328,9 +329,9 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 操作在攻击中途于服务器线程上运行，并且只读取：会改变内容的函数返回 `wrong_phase`，`service_call` 和 `event_fire` 返回 `denied`。输入中受击者的 `EntitySnapshot` 和 `DamageSource` 是这次攻击自己的实时值。其他实体读取都不是实时的。`entity_snapshot`、`entities_in_box` 和玩家读取看到的是受击者所在世界在游戏刻开始时、处理其数据包之前的样子；如果攻击发生在游戏刻之间的任务中，例如 RCON 命令，则是该任务开始时的样子；如果攻击由插件在游戏刻之间、任务之外所做的更改引起，则是这些更改被应用时的样子。在本游戏刻早些时候移动过的攻击者按它当时的位置读取，弹射物则找不到。此后重生、切换维度或加入的攻击者在 `DamageSource` 中以其现在的句柄出现，而 `entity_snapshot` 还不认识这个句柄，因此返回 `stale_handle`。本游戏刻中发生重载之后，实体按重载结束时的样子读取。方块读取是攻击时的实时值，与[生物 goal](#mob-goals) 中相同。`random_u64` 从插件自己的随机流取值，与原版的随机数分开，因此录制会以相同方式重放。
 
-调用出错、超时、返回错误或回答超出范围时，这次攻击使用原版的回答；操作第一层的插件在本游戏刻中被禁用时，该操作也是如此。如果是后面的层失败，把操作传给它的那一层收不到回答，而是收到一个状态：它出错、回答超出范围或超出自己的时间时为 `service_failed`，传出操作的那一层的时间用完时为 `budget_exceeded`，它的插件在本游戏刻中被禁用时为 `stale_handle`，否则为它返回的错误。然后传出操作的那一层自己回答或失败。超出范围指：`damage` 的回答不是 4 字节，或为负数、NaN 或无穷大；或者 `invulnerability` 的回答不是 `CooldownOut`、结果未知、为 `full` 但冷却不在 0 到 1200 个游戏刻之间，或为 `excess` 但伤害不大于 `last_hurt`。
+调用出错、超时、返回错误或回答超出范围时，这次攻击使用原版的回答；操作第一层的插件在本游戏刻中被禁用时，该操作也是如此。如果是后面的层失败，把操作传给它的那一层收不到回答，而是收到一个状态：它出错、回答超出范围或超出自己的时间时为 `service_failed`，传出操作的那一层的时间用完时为 `budget_exceeded`，它的插件在本游戏刻中被禁用时为 `stale_handle`，否则为它返回的错误。然后传出操作的那一层自己回答或失败。超出范围指：`damage` 的回答不是 4 字节，或为负数、NaN 或无穷大；或者 `invulnerability` 的回答不是 `CooldownOut`、结果未知、为 `full` 但冷却不在 0 到 1200 个游戏刻之间，或为 `excess` 但伤害不大于 `last_hurt`；或者 `knockback` 的回答不是 `Vec3`，或有分量为 NaN、无穷大或在任一方向上超过 10。
 
-如果某个声明为 `damage` 或 `invulnerability` 覆盖了某种生物的类型，这种生物只在服务器线程上运行，从不在工作线程上运行，因为它受到伤害时会在它的回合中途调用插件。因此，覆盖这些操作的 `*` 声明会让所有活着的生物都留在服务器线程上，但其插件单独声明且不含这两个操作的类型除外，服务器会在加载时为每个这样声明的插件记录一行日志。请改为声明你要改变的类型，或用 `ops:` 把 `*` 声明限制在不会让生物留在那里的操作上。`minecraft:player` 声明不会让任何生物留在那里。
+如果某个声明为 `damage`、`invulnerability` 或 `knockback` 覆盖了某种生物的类型，这种生物只在服务器线程上运行，从不在工作线程上运行，因为它受到伤害时会在它的回合中途调用插件。因此，覆盖这些操作的 `*` 声明会让所有活着的生物都留在服务器线程上，但其插件单独声明且不含其中任何操作的类型除外，服务器会在加载时为每个这样声明的插件记录一行日志。请改为声明你要改变的类型，或用 `ops:` 把 `*` 声明限制在不会让生物留在那里的操作上。`minecraft:player` 声明不会让任何生物留在那里。
 
 把生物移到服务器线程上，可能会让它们的效果（例如掉落物的 ID 和种子）相对于其他区域的生物以不同的顺序发生，因此即使每一层都原样传递每个操作、每次攻击都得到原版的回答，数据包也可能与没有插件时不同。无论一个还是多个工作线程，以及重放时，它们都相同。`mob_ai` 声明也以同样方式移动生物。
 
@@ -379,7 +380,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | 某种生物的 AI，分为只读阶段和修改阶段，以及插件添加的 goal。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | 生物的路径搜索和节点代价。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然生成器和特殊生成器。 |
-| `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability` | 伤害、护甲、附魔、击退、横扫攻击、盾牌和伤害冷却。见[战斗](#combat)。 |
+| `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback` | 伤害、护甲、附魔、击退、横扫攻击、盾牌和伤害冷却。见[战斗](#combat)。 |
 | `"physics"` | `providers` | 0 `move` | 实体移动、重力、阻力和弹射物飞行。 |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | 方块行为，适用于自定义方块和原版方块。见[方块规则](#block-rules)。 |
 | `"loot"` | `providers` | 0 `roll` | 战利品表抽取。 |
@@ -391,6 +392,6 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"block_rules"`、`"combat"`、`"mob_ai"`、`"permissions"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage` 和 `invulnerability` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed` 会被调用。
+当前已路由：`"block_rules"`、`"combat"`、`"mob_ai"`、`"permissions"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed` 会被调用。
 
 参考文档（英文）：[provider](../../../../../docs/plugins/api/provider.md)、[providers](../../../../../docs/plugins/api/providers.md)。

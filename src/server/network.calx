@@ -85,11 +85,11 @@ import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED
 import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, entry_handle}
-import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_input, source_of, victim_snapshot}
+import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, op_handler, source_of, victim_snapshot}
 import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
-import plugin.stats.{SLOT_BLOCK_NEIGHBOR, SLOT_COMBAT_COOLDOWN, SLOT_COMBAT_DAMAGE}
+import plugin.stats.{SLOT_BLOCK_NEIGHBOR}
 import plugin.block_rules.{neighbor_input, rule_answer}
-import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, CombatAsks, CombatCalls, HIT_FULL, HIT_IGNORE, Reductions, Victim, armor_step, cooldown_rule, draws_protection, protection_step, resistance_step}
+import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HIT_FULL, HIT_IGNORE, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, knock_motion, protection_step, resistance_step}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
 import plugin.text.{markup as rank_text}
@@ -1544,6 +1544,21 @@ impl CombatCalls for CombatCaller {
         unsafe { _ = turn.into_ptr() }
         return answer
     }
+
+    fn knockback(self, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)? {
+        var turn = unsafe { turn_at(self.at) }
+        var answer: (f64, f64, f64)? = none
+        let entity = mob_handle(victim.id)
+        if let (frame, chain) = turn_chain(turn.value, victim.kind, COMBAT_KNOCKBACK) {
+            let snapshot = victim_snapshot(victim, entity, entry_handle(REGISTRY_ENTITY_TYPE, victim.kind).raw)
+            let input = knockback_input(snapshot, hit_source(frame, d, types), k)
+            let at = CombatAt { lent: self.lent, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
+            turn.value.calls += 1
+            if let out = combat_call(mut turn.value.driver, frame, at, chain, COMBAT_KNOCKBACK, entity, victim.x, victim.z, input) { answer = knockback_answer(out) }
+        }
+        unsafe { _ = turn.into_ptr() }
+        return answer
+    }
 }
 
 // The combat frame lent to `turn` and the chain its op `op` calls for a hit on an entity of the
@@ -1630,9 +1645,8 @@ fn combat_call(dr: mut Driver, frame: CombatFrame, at: CombatAt, chain: List<(us
     dr.host.bindings.region = if let o = frame.owners { o.value.of(at.d, cx, cz) } else { GLOBAL }
     let (first, layers) = combat_layers(dr.host, chain, at.seed, op, entity, at.time, at.n)
     dr.host.bindings.mob = some(MobCall { provider: PROVIDER_COMBAT, op: op, entity: entity, acting: false, seed: first, mobs: frame.mobs.copy(), index: frame.index.copy(), claim: claim, chain: layers })
-    let damage = op == COMBAT_DAMAGE
-    let handler = String(if damage { "combat.damage" } else { "combat.invulnerability" })
-    let out = dr.host.call(i, handler, SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: if damage { SLOT_COMBAT_DAMAGE } else { SLOT_COMBAT_COOLDOWN })
+    let (handler, slot) = op_handler(op)
+    let out = dr.host.call(i, String(handler), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: slot)
     _ = dr.host.take_clock(i)
     var answer: List<u8>? = none
     if out.fault == none and out.status != none and out.code() >= 0 { answer = some(dr.host.output(i)) }
@@ -20847,6 +20861,20 @@ impl Network {
         if es.list.is_mob(id) {
             let l = es.list.mob(id).living
             return some((l.body.random.raw_seed(), l.health(), l.body.x, l.body.vehicle))
+        }
+        return none
+    }
+
+    /// A player's or a mob's place and motion, a player's as the server holds them (CAL-2187).
+    pub fn living_motion(self, d: usize, id: i32) -> (f64, f64, f64, f64, f64, f64)? {
+        if let slot = self.slot_of_entity(id) {
+            let c = self.connections[slot] else return none
+            return some((c.player.x, c.player.y, c.player.z, c.player.vx, c.player.vy, c.player.vz))
+        }
+        let es = self.entities[d] else return none
+        if es.list.is_mob(id) {
+            let b = es.list.mob(id).living.body
+            return some((b.x, b.y, b.z, b.vx, b.vy, b.vz))
         }
         return none
     }
@@ -42246,7 +42274,7 @@ impl Network {
             knock = knock / 2.0f32
             if knock > 0.0f32 {
                 let turn = if frozen != none { blow.turn } else { mob.living.body.y_rot * 0.017453292f32 }
-                self.push_player(mut c, f64(knock), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
+                self.push_player(mut c, f64(knock), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))), KNOCK_ATTACK, blow.source)
                 mob.living.body.vx = mob.living.body.vx * 0.6
                 mob.living.body.vz = mob.living.body.vz * 0.6
             }
@@ -42490,11 +42518,9 @@ impl Network {
                 var heard = List<EntitySound>()
                 if let lent = all.list.lend_mob(target) {
                     var t = lent
-                    if let lf = self.living_facts {
-                        var knocked = source
-                        knocked.aim = aimed
-                        t.living.knockback_from(lf, f64(power), sx, sz, knocked, damage, false, mut heard)
-                    }
+                    var knocked = source
+                    knocked.aim = aimed
+                    self.knock_living(d, mut t.living, f64(power), sx, sz, knocked, damage, false, KNOCK_ATTACK, mut heard)
                     all.list.give_back_mob(t)
                 }
                 for sound in heard {
@@ -42555,7 +42581,7 @@ impl Network {
             mob = self.victim_post_attack(mut con, d, mob, context)
         }
         if power > 0.0f32 {
-            self.push_player(mut con, f64(power), sx, sz)
+            self.push_player(mut con, f64(power), sx, sz, KNOCK_ATTACK, source)
             mob.living.body.vx = mob.living.body.vx * 0.6
             mob.living.body.vz = mob.living.body.vz * 0.6
         }
@@ -42591,10 +42617,8 @@ impl Network {
         let lent = all.list.lend_stand(target) else return (all, false)
         var a = lent
         if power > 0.0 {
-            if let lf = self.living_facts {
-                var heard = List<EntitySound>()
-                a.living.knockback_from(lf, power, x, z, source, damage, false, mut heard)
-            }
+            var heard = List<EntitySound>()
+            self.knock_living(d, mut a.living, power, x, z, source, damage, false, KNOCK_ATTACK, mut heard)
         }
         all.list.give_back_stand(a)
         return (all, true)
@@ -42603,16 +42627,19 @@ impl Network {
     // A goat's ram, `RamTarget.tick` (CAL-207), of the living entity `target` by the goat `id` in
     // level `d`: its attack damage of `mob_attack_no_aggro`, caused and dealt by it from where it
     // is, and where it hurt it, what it wears does to it, `doPostAttackEffects`; then, hurt or not,
-    // knocked back `power` along `wx`, `wz`, as `knockback` pushes a living entity, an armor stand
-    // too, which blocks none of it, `ram_stand` (CAL-1281).
+    // knocked back `power` along `wx`, `wz` by its `mob_attack`, a source of its own (CAL-2187),
+    // as `knockback` pushes a living entity, an armor stand too, which blocks none of it,
+    // `ram_stand` (CAL-1281).
     fn goat_ram(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, power: f64, wx: f64, wz: f64, captured: MobAttack?) -> LevelEntities {
         var all = es
         if not all.list.is_mob(id) {
             return all
         }
         var kind = -1
+        var attack_kind = -1
         if let lf = self.living_facts {
             kind = lf.damage.id("mob_attack_no_aggro")
+            attack_kind = lf.damage.id("mob_attack")
         }
         if kind < 0 {
             return all
@@ -42623,6 +42650,10 @@ impl Network {
         let uuid = n.living.body.uuid
         let this = if let hit = captured { hit.brief.copy() } else { self.mob_brief(d, n) }
         let source = Damage { kind: kind, cause: id, direct: id, at: some(at), living_cause: true, mob: some(uuid), tamed_by: n.wolf_owner(), cause_species: n.species }
+        var pushed_by = source
+        if attack_kind >= 0 {
+            pushed_by.kind = attack_kind
+        }
         if all.list.is_mob(target) {
             // What it holds, whose armor effectiveness the mob's ward takes (CAL-681).
             self.armor_weapon = if let hit = captured { hit.brief.hand.copy() } else { n.living.equipment[0].copy() }
@@ -42638,11 +42669,9 @@ impl Network {
             var heard = List<EntitySound>()
             if let lent = all.list.lend_mob(target) {
                 var t = lent
-                if let lf = self.living_facts {
-                    var knocked = source
-                    knocked.aim = aimed
-                    t.living.knockback_from(lf, power, wx, wz, knocked, damage, false, mut heard)
-                }
+                var knocked = pushed_by
+                knocked.aim = aimed
+                self.knock_living(d, mut t.living, power, wx, wz, knocked, damage, false, KNOCK_ATTACK, mut heard)
                 all.list.give_back_mob(t)
             }
             for sound in heard {
@@ -42683,23 +42712,21 @@ impl Network {
             let context = mob_damage_context(con, self.brief_of(con), if captured != none { this.copy() } else { self.mob_brief_by(con.player.dim, mob, con) }, some(lf.damage.copy()), source.kind)
             mob = self.victim_post_attack(mut con, d, mob, context)
         }
-        // What they block of it again as a mob's attack, `applyItemBlocking`, which halves how far
-        // they're knocked back where it's any.
-        let attack_kind = lf.damage.id("mob_attack")
+        // What they block of it again as the push's own source, `applyItemBlocking`, which halves
+        // how far they're knocked back where it's any.
         var factor = 1.0
         if attack_kind >= 0 {
-            let blocking = Damage { kind: attack_kind, cause: id, direct: id, at: some(at), living_cause: true, mob: some(uuid), tamed_by: mob.wolf_owner(), cause_species: mob.species }
             // The goat lent out as what dealt it, so it's living to `blockUsingItem`: its push
             // where it's not all blocked, `blockedByItem`, and its weapon's disabling (CAL-1068).
             self.lent_mob = some((id, if captured != none { this.copy() } else { self.mob_brief(d, mob) }))
-            let (blocked, _, _) = self.shield_block(mut con, lf, blocking, damage)
+            let (blocked, _, _) = self.shield_block(mut con, lf, pushed_by, damage)
             self.lent_mob = none
             if blocked {
                 factor = 0.5
             }
         }
         self.living_facts = some(lf)
-        self.push_player(mut con, factor * power, wx, wz)
+        self.push_player(mut con, factor * power, wx, wz, KNOCK_ATTACK, pushed_by)
         self.connections[slot] = some(con)
         return self.mob_back(d, mob)
     }
@@ -43396,11 +43423,9 @@ impl Network {
             var heard = List<EntitySound>()
             if let lent = all.list.lend_mob(target) {
                 var t = lent
-                if let lf = self.living_facts {
-                    var knocked = source
-                    knocked.aim = aimed
-                    t.living.knockback_from(lf, f64(knock), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))), knocked, damage, true, mut heard)
-                }
+                var knocked = source
+                knocked.aim = aimed
+                self.knock_living(d, mut t.living, f64(knock), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))), knocked, damage, true, KNOCK_ATTACK, mut heard)
                 all.list.give_back_mob(t)
             }
             for sound in heard {
@@ -43794,7 +43819,7 @@ impl Network {
         self.living_facts = some(lf)
         if s.knocks {
             let (along_x, along_z) = (f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
-            self.push_player(mut con, f64(0.4f32), along_x, along_z)
+            self.push_player(mut con, f64(0.4f32), along_x, along_z, KNOCK_HURT, source)
             mob.living.body.vx = mob.living.body.vx * 0.6
             mob.living.body.vz = mob.living.body.vz * 0.6
             var knock = blow.knock
@@ -43805,7 +43830,7 @@ impl Network {
             }
             knock = knock / 2.0f32
             if knock > 0.0f32 {
-                self.push_player(mut con, f64(knock), along_x, along_z)
+                self.push_player(mut con, f64(knock), along_x, along_z, KNOCK_ATTACK, source)
                 mob.living.body.vx = mob.living.body.vx * 0.6
                 mob.living.body.vz = mob.living.body.vz * 0.6
             }
@@ -44267,9 +44292,7 @@ impl Network {
                     var heard = List<EntitySound>()
                     if let lent = all.list.lend_mob(s.target) {
                         var t = lent
-                        if let lf = self.living_facts {
-                            t.living.knockback_from(lf, f64(power), along_x, along_z, source, damage, second, mut heard)
-                        }
+                        self.knock_living(d, mut t.living, f64(power), along_x, along_z, source, damage, second, if second { KNOCK_ATTACK } else { KNOCK_HURT }, mut heard)
                         all.list.give_back_mob(t)
                     }
                     for sound in heard {
@@ -45190,7 +45213,7 @@ impl Network {
                 if let w = weapon {
                     let knock = self.arrow_enchanted(d, mut all, h, w.copy(), "minecraft:knockback", context, 0.0f32)
                     if f64(knock) > 0.0 {
-                        all = self.arrow_knockback(all, h, f64(knock), avx, avz)
+                        all = self.arrow_knockback(all, d, h, f64(knock), avx, avz, source)
                     }
                 }
             }
@@ -45198,7 +45221,7 @@ impl Network {
             if let w = weapon {
                 let knock = self.arrow_enchanted(d, mut all, h, w.copy(), "minecraft:knockback", context, 0.0f32)
                 if f64(knock) > 0.0 {
-                    all = self.arrow_knockback(all, h, f64(knock), avx, avz)
+                    all = self.arrow_knockback(all, d, h, f64(knock), avx, avz, source)
                 }
             }
             all = self.projectile_post_attack(all, d, id, h, by, weapon, context, none, true)
@@ -49675,11 +49698,13 @@ impl Network {
         return out
     }
 
-    // `AbstractArrow.doKnockback` of what the arrow hit, `h`, by its weapon's knockback `knock`
-    // (CAL-159): along the arrow's way across, `avx`, `avz`, made a unit long, none where it's
-    // shorter than `1.0E-5F`, six tenths of the knockback less what they resist of it,
-    // `KNOCKBACK_RESISTANCE`, they're pushed that way and a tenth up, `push`, where it's anything.
-    fn arrow_knockback(mut self, es: own LevelEntities, h: ArrowHit, knock: f64, avx: f64, avz: f64) -> LevelEntities {
+    // `AbstractArrow.doKnockback` of what the arrow hit, `h`, in the level `d`, by its weapon's
+    // knockback `knock` (CAL-159): along the arrow's way across, `avx`, `avz`, made a unit long,
+    // none where it's shorter than `1.0E-5F`, six tenths of the knockback less what they resist of
+    // it, `KNOCKBACK_RESISTANCE`, they're pushed that way and a tenth up, `push`, where it's
+    // anything. Plugins' `combat` `knockback` op answers a player's or a mob's push where a claim
+    // on its type asks it, `source` the hit (CAL-2187).
+    fn arrow_knockback(mut self, es: own LevelEntities, d: usize, h: ArrowHit, knock: f64, avx: f64, avz: f64, source: Damage) -> LevelEntities {
         var all = es
         let lf = self.living_facts.take() else return all
         let dist = (avx * avx + avz * avz).sqrt()
@@ -49688,24 +49713,19 @@ impl Network {
             if let slot = self.slot_of_entity(h.target) {
                 if let held = self.connections[slot].take() {
                     var con = held
-                    let resisted = (1.0 - con.player.attributes.value(attribute_id(String("knockback_resistance")) ?? 0)).max(0.0)
-                    let scale = knock * 0.6 * resisted
-                    let (mx, mz) = (ux * scale, uz * scale)
-                    if mx * mx + mz * mz > 0.0 {
-                        player_push(mut con, mx, 0.1, mz)
-                    }
+                    let resistance = con.player.attributes.value(attribute_id(String("knockback_resistance")) ?? 0)
+                    let k = Knock { kind: KNOCK_PROJECTILE, strength: knock * 0.6, resistance: resistance, x: avx, z: avz }
+                    let answer = self.player_knock_answer(mut con, source, lf.damage, k)
+                    player_knocked(mut con, k, answer)
                     self.connections[slot] = some(con)
                 }
             }
         } else if all.list.is_mob(h.target) {
             if let lent = all.list.lend_mob(h.target) {
                 var mob = lent
-                let resisted = (1.0 - mob.living.attributes.value(lf.knockback_resistance)).max(0.0)
-                let scale = knock * 0.6 * resisted
-                let (mx, mz) = (ux * scale, uz * scale)
-                if mx * mx + mz * mz > 0.0 {
-                    mob.living.body.push(mx, 0.1, mz)
-                }
+                let knock_turn = not mob.living.body.unpushed and self.lend_knock_turn(d, mob.living)
+                mob.living.arrow_pushed(lf, knock * 0.6, avx, avz, source, self.levels[d])
+                if knock_turn { self.end_goal_turn(d) }
                 all.list.give_back_mob(mob)
             }
         } else if all.list.is_stand(h.target) {
@@ -55115,7 +55135,12 @@ impl Network {
             }
         }
         if all.list.vehicle_of(b.id) == none {
-            let power = knockback_power(b.dist, b.exposure, knockback_multiplier(e, false), b.resistance)
+            // Its resistance as the hurt left it, `hurtEntities` reading it after `hurtServer`.
+            var resisted = b.resistance
+            if let now = all.list.reached(b.id, attribute_id_str("explosion_knockback_resistance") ?? 0u32) {
+                resisted = now.resistance
+            }
+            let power = knockback_power(b.dist, b.exposure, knockback_multiplier(e, false), resisted)
             let (wx, wy, wz) = b.way
             let (kx, ky, kz) = (wx * power, wy * power, wz * power)
             var controller_slot: usize? = none
@@ -55129,13 +55154,43 @@ impl Network {
                     }
                 }
             }
+            // A mob's push as plugins' `combat` `knockback` op answers it where a claim on its
+            // type asks it and the answer isn't vanilla's (CAL-2187): its motion that answer, or,
+            // for one a player steers, whose client moves it, how much the answer changes its
+            // motion sent them in place of the push.
+            var impulse = (kx, ky, kz)
+            var answered = false
+            if all.list.is_mob(b.id) and self.knock_claimed(d, all.list.mob(b.id).living.kind) {
+                if let lent = all.list.lend_mob(b.id) {
+                    var mob = lent
+                    let strength = knockback_power(b.dist, b.exposure, knockback_multiplier(e, false), 0.0)
+                    let k = Knock { kind: KNOCK_EXPLOSION, strength: strength, resistance: resisted, x: wx, y: wy, z: wz }
+                    let knock_turn = self.lend_knock_turn(d, mob.living)
+                    if let lf = self.living_facts {
+                        if let (ax, ay, az) = mob.living.knock_answer(lf, k, source, self.levels[d]) {
+                            impulse = (ax - mob.living.body.vx, ay - mob.living.body.vy, az - mob.living.body.vz)
+                            answered = true
+                            if controller_slot == none {
+                                mob.living.body.vx = ax
+                                mob.living.body.vy = ay
+                                mob.living.body.vz = az
+                                mob.living.body.needs_sync = true
+                                mob.living.body.hold_still()
+                            }
+                        }
+                    }
+                    if knock_turn { self.end_goal_turn(d) }
+                    all.list.give_back_mob(mob)
+                }
+            }
             if let pslot = controller_slot {
                 if let pcon = self.connections[pslot].take() {
                     var c = pcon
-                    self.send(mut c, ClientboundAddEntityMotion { entity_id: b.id, impulse: lp_vec3_bytes(kx, ky, kz) }, State.Play)
+                    let (ix, iy, iz) = impulse
+                    self.send(mut c, ClientboundAddEntityMotion { entity_id: b.id, impulse: lp_vec3_bytes(ix, iy, iz) }, State.Play)
                     self.connections[pslot] = some(c)
                 }
-            } else {
+            } else if not answered {
                 all.list.push_entity(b.id, kx, ky, kz)
             }
         }
@@ -55322,19 +55377,44 @@ impl Network {
         }
         let pushed_ok = not b.flying and con.player.mode != GameType.Spectator and con.player.vehicle == none
         if pushed_ok {
-            let power = knockback_power(b.dist, b.exposure, knockback_multiplier(e, b.flying), b.resistance)
+            // Their resistance as the hurt left it, which can break the armor that gave it,
+            // `hurtEntities` reading it after `hurtServer`.
+            let resisted = con.player.attributes.value(attribute_id_str("explosion_knockback_resistance") ?? 0u32)
+            let power = knockback_power(b.dist, b.exposure, knockback_multiplier(e, b.flying), resisted)
             let (wx, wy, wz) = b.way
             let (kx, ky, kz) = (wx * power, wy * power, wz * power)
             let eid = con.player.entity_id
-            // `ServerExplosion.hurtEntities` (26.4): `Player.getMoveSimulationType()` is
-            // `AUTHORITATIVE_SIDE_AND_SERVER`, so `ServerPlayer.canSimulateMovement()` is `true`
-            // on the server and both `ClientboundAddEntityMotion` and `pushFromExplosion` run.
-            self.send(mut con, ClientboundAddEntityMotion { entity_id: eid, impulse: lp_vec3_bytes(kx, ky, kz) }, State.Play)
-            if not kx.is_nan() and not kx.is_infinite() and not ky.is_nan() and not ky.is_infinite() and not kz.is_nan() and not kz.is_infinite() {
-                con.player.vx = con.player.vx + kx
-                con.player.vy = con.player.vy + ky
-                con.player.vz = con.player.vz + kz
+            // Plugins' `combat` `knockback` op's answer where a claim on players asks it and it
+            // isn't vanilla's (CAL-2187): their motion that answer, and how much it changes their
+            // motion the impulse sent them.
+            let strength = knockback_power(b.dist, b.exposure, knockback_multiplier(e, b.flying), 0.0)
+            let k = Knock { kind: KNOCK_EXPLOSION, strength: strength, resistance: resisted, x: wx, y: wy, z: wz }
+            let was = (con.player.vx, con.player.vy, con.player.vz)
+            var changed: (f64, f64, f64)? = none
+            if let a = self.player_knock_asked(mut con, source, k) {
+                let moved = knock_motion(k, was.0, was.1, was.2, con.player.on_ground)
+                if moved != some(a) and (moved != none or a != was) {
+                    changed = some(a)
+                }
+            }
+            if let (ax, ay, az) = changed {
+                self.send(mut con, ClientboundAddEntityMotion { entity_id: eid, impulse: lp_vec3_bytes(ax - was.0, ay - was.1, az - was.2) }, State.Play)
+                con.player.vx = ax
+                con.player.vy = ay
+                con.player.vz = az
                 con.player.needs_sync = true
+            } else {
+                // `ServerExplosion.hurtEntities` (26.4): `Player.getMoveSimulationType()` is
+                // `AUTHORITATIVE_SIDE_AND_SERVER`, so `ServerPlayer.canSimulateMovement()` is
+                // `true` on the server and both `ClientboundAddEntityMotion` and
+                // `pushFromExplosion` run.
+                self.send(mut con, ClientboundAddEntityMotion { entity_id: eid, impulse: lp_vec3_bytes(kx, ky, kz) }, State.Play)
+                if not kx.is_nan() and not kx.is_infinite() and not ky.is_nan() and not ky.is_infinite() and not kz.is_nan() and not kz.is_infinite() {
+                    con.player.vx = con.player.vx + kx
+                    con.player.vy = con.player.vy + ky
+                    con.player.vz = con.player.vz + kz
+                    con.player.needs_sync = true
+                }
             }
         }
         let d = con.player.dim
@@ -85460,16 +85540,12 @@ impl Network {
                 let (along_x, along_z) = (f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
                 let total = if st.hurts { s.base + s.magic } else { 0.0f32 }
                 var heard = List<EntitySound>()
-                if let lf = self.living_facts {
-                    mob.living.knockback_from(lf, f64(0.4f32), along_x, along_z, s.source, total, false, mut heard)
-                }
+                self.knock_living(d, mut mob.living, f64(0.4f32), along_x, along_z, s.source, total, false, KNOCK_HURT, mut heard)
                 slowed(mut con)
                 self.sync_steered_mob_velocity(mut con, d, id, mut mob, old_motion)
                 let knockback = self.knockback_of(con, d, s, mut mob.living.body, this)
                 if knockback > 0.0f32 {
-                    if let lf = self.living_facts {
-                        mob.living.knockback_from(lf, f64(knockback), along_x, along_z, s.source, total, true, mut heard)
-                    }
+                    self.knock_living(d, mut mob.living, f64(knockback), along_x, along_z, s.source, total, true, KNOCK_ATTACK, mut heard)
                     slowed(mut con)
                     self.sync_steered_mob_velocity(mut con, d, id, mut mob, old_motion)
                 }
@@ -85582,7 +85658,7 @@ impl Network {
         var target = self.connections[t].take() else return
         if knockback > 0.0f32 {
             let turn = con.player.y_rot * 0.017453292f32
-            self.push_player(mut target, f64(knockback), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
+            self.push_player(mut target, f64(knockback), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))), KNOCK_ATTACK, s.source)
             con.player.vx = con.player.vx * 0.6
             con.player.vz = con.player.vz * 0.6
             sprint(mut con.player.attributes, false)
@@ -86209,7 +86285,7 @@ impl Network {
             self.armor_pending = none
             self.living_facts = some(lf)
             if hurt {
-                self.push_player(mut victim, f64(0.4f32), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
+                self.push_player(mut victim, f64(0.4f32), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))), KNOCK_SWEEP, s.source)
             }
             self.connections[p] = some(victim)
             self.grants_due_slots()
@@ -89969,12 +90045,10 @@ impl Network {
         let knockback = self.knockback_of(con, d, s, mut living.body, this)
         if knockback > 0.0f32 {
             var heard = List<EntitySound>()
-            if let lf = self.living_facts {
-                // A sulfur cube's holding a block its own, by the attack's damage, its hit sound
-                // heard (CAL-402).
-                let turn = con.player.y_rot * 0.017453292f32
-                living.knockback_from(lf, f64(knockback), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))), s.source, s.base + s.magic, true, mut heard)
-            }
+            // A sulfur cube's holding a block its own, by the attack's damage, its hit sound heard
+            // (CAL-402).
+            let turn = con.player.y_rot * 0.017453292f32
+            self.knock_living(d, mut living, f64(knockback), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))), s.source, s.base + s.magic, true, KNOCK_ATTACK, mut heard)
             for h in heard {
                 self.play_item_sound(d, h)
             }
@@ -90140,11 +90214,9 @@ impl Network {
         }
         var heard = List<EntitySound>()
         if h.hurt {
-            if let lf2 = self.living_facts {
-                // A sulfur cube's holding a block its own, by the sweep's damage, its hit sound heard
-                // (CAL-1138).
-                m.living.knockback_from(lf2, f64(0.4f32), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))), s.source, amount, false, mut heard)
-            }
+            // A sulfur cube's holding a block its own, by the sweep's damage, its hit sound heard
+            // (CAL-1138).
+            self.knock_living(d, mut m.living, f64(0.4f32), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))), s.source, amount, false, KNOCK_SWEEP, mut heard)
         }
         for sound in heard {
             self.play_item_sound(d, sound)
@@ -118021,7 +118093,7 @@ impl Network {
                 con.player.sync_velocity = true
             }
             if not lf.damage.is(kind, NO_KNOCKBACK) and not (blocked and damage <= 0.0f32) {
-                self.knock_player(mut con, source, not blocked)
+                self.knock_player(mut con, source, lf.damage, not blocked)
             }
         }
         // Their sounds' pitch is 1, `Player.getVoicePitch`, drawn from nothing (D427). Thorns
@@ -125268,7 +125340,7 @@ impl Network {
                     power = power / 2.0f32
                 }
                 if power > 0.0f32 {
-                    self.push_player(mut target, f64(power), along_x, along_z)
+                    self.push_player(mut target, f64(power), along_x, along_z, if i == 0 { KNOCK_HURT } else { KNOCK_ATTACK }, source)
                     con.player.vx = con.player.vx * 0.6
                     con.player.vz = con.player.vz * 0.6
                     sprint(mut con.player.attributes, false)
@@ -125438,15 +125510,11 @@ impl Network {
             let (along_x, along_z) = (f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
             let total = if st.hurts { s.base + s.magic } else { 0.0f32 }
             var heard = List<EntitySound>()
-            if let lf = self.living_facts {
-                living.knockback_from(lf, f64(0.4f32), along_x, along_z, s.source, total, false, mut heard)
-            }
+            self.knock_living(d, mut living, f64(0.4f32), along_x, along_z, s.source, total, false, KNOCK_HURT, mut heard)
             slowed(mut con)
             let knockback = self.knockback_of(con, d, s, mut living.body, this)
             if knockback > 0.0f32 {
-                if let lf = self.living_facts {
-                    living.knockback_from(lf, f64(knockback), along_x, along_z, s.source, total, true, mut heard)
-                }
+                self.knock_living(d, mut living, f64(knockback), along_x, along_z, s.source, total, true, KNOCK_ATTACK, mut heard)
                 slowed(mut con)
             }
             for sound in heard {
@@ -125898,8 +125966,10 @@ impl Network {
     // `needsSync` (CAL-174); then that way, as their client tilts their view from it,
     // `indicateDamage`: its yaw from where they face, `hurtDir`,
     // `ClientboundHurtAnimationPacket`, unless a shield blocked some of it, `indicate` false
-    // (CAL-214). A projectile's knockback goes along its way, `knock` (CAL-159).
-    fn knock_player(mut self, con: mut Connection, source: Damage, indicate: bool) {
+    // (CAL-214). A projectile's knockback goes along its way, `knock` (CAL-159). Plugins'
+    // `combat` `knockback` op answers the push where a claim on players asks it, `source` of
+    // `types` what it came with (CAL-2187).
+    fn knock_player(mut self, con: mut Connection, source: Damage, types: DamageTypes, indicate: bool) {
         var xd = 0.0
         var zd = 0.0
         if let way = source.knock {
@@ -125910,7 +125980,9 @@ impl Network {
             xd = sx - con.player.x
             zd = sz - con.player.z
         }
-        self.push_player(mut con, f64(0.4f32), xd, zd)
+        let k = self.player_knock_way(mut con, f64(0.4f32), xd, zd, KNOCK_HURT)
+        let answer = self.player_knock_answer(mut con, source, types, k)
+        player_knocked(mut con, k, answer)
         if not indicate {
             return
         }
@@ -126047,7 +126119,11 @@ impl Network {
             } else if warded < damage {
                 if let (ax, _, az) = source.at {
                     let (px, pz) = (con.player.x - ax, con.player.z - az)
-                    self.push_player(mut con, 0.5, px, pz)
+                    // Plugins' `combat` `knockback` op asked of it with the types `lf` holds, as
+                    // `knock_player` (CAL-2187).
+                    let k = self.player_knock_way(mut con, 0.5, px, pz, KNOCK_SHIELD)
+                    let answer = self.player_knock_answer(mut con, source, lf.damage, k)
+                    player_knocked(mut con, k, answer)
                 }
             }
             let seconds = self.disabling_seconds(d, source.direct)
@@ -126275,32 +126351,81 @@ impl Network {
     // `LivingEntity.knockback` of the player by `strength` along `xd`, `zd` (D442, CAL-162):
     // less their knockback resistance; a tiny way drawn from their own random where that's next
     // to none; their motion halved less the push away, and up, to at most 0.4, where they're on
-    // the ground; their tracker to send it, `needsSync` (CAL-174).
-    fn push_player(mut self, con: mut Connection, strength: f64, xd: f64, zd: f64) {
+    // the ground, `knock_motion`; their tracker to send it, `needsSync` (CAL-174). Plugins'
+    // `combat` `knockback` op answers the push of the kind `kind` where a claim on players asks
+    // it, `source` what it came with, of the damage types the server's living facts hold
+    // (CAL-2187).
+    fn push_player(mut self, con: mut Connection, strength: f64, xd: f64, zd: f64, kind: u32, source: Damage) {
+        let k = self.player_knock_way(mut con, strength, xd, zd, kind)
+        let answer = self.player_knock_asked(mut con, source, k)
+        player_knocked(mut con, k, answer)
+    }
+
+    // The push `knockback` gives the player of `strength` along `xd`, `zd`, of the kind `kind`:
+    // with their knockback resistance, and where that leaves a push, the way drawn from their own
+    // random where it's too short to tell (CAL-2187).
+    fn player_knock_way(mut self, con: mut Connection, strength: f64, xd: f64, zd: f64, kind: u32) -> Knock {
         let resistance = con.player.attributes.value(attribute_id(String("knockback_resistance")) ?? 0)
-        let power = strength * (1.0 - resistance)
-        if not (power > 0.0) {
-            return
-        }
-        var x = xd
-        var z = zd
-        if x * x + z * z < f64(1.0e-5f32) {
+        var k = Knock { kind: kind, strength: strength, resistance: resistance, x: xd, z: zd }
+        if strength * (1.0 - resistance) > 0.0 and xd * xd + zd * zd < f64(1.0e-5f32) {
             var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
-            while x * x + z * z < f64(1.0e-5f32) {
-                x = (random.next_double() - random.next_double()) * 0.01
-                z = (random.next_double() - random.next_double()) * 0.01
+            while k.x * k.x + k.z * k.z < f64(1.0e-5f32) {
+                k.x = (random.next_double() - random.next_double()) * 0.01
+                k.z = (random.next_double() - random.next_double()) * 0.01
+                k.drawn = true
             }
             con.player.random = some(random)
         }
-        // `Vec3.normalize`, then `scale`.
-        let length = (x * x + z * z).sqrt()
-        let (px, pz) = if length < f64(1.0e-5f32) { (0.0, 0.0) } else { (x / length * power, z / length * power) }
-        con.player.vx = con.player.vx / 2.0 - px
-        if con.player.on_ground {
-            con.player.vy = (con.player.vy / 2.0 + power).min(0.4)
-        }
-        con.player.vz = con.player.vz / 2.0 - pz
-        con.player.needs_sync = true
+        return k
+    }
+
+    // `player_knock_answer` with the damage types the server's living facts hold, `damage_types`,
+    // where a claim on players asks it (CAL-2187).
+    fn player_knock_asked(mut self, con: mut Connection, source: Damage, k: Knock) -> (f64, f64, f64)? {
+        if self.combat_frames.is_empty() { return none }
+        let kind = self.combat_player else return none
+        let d = con.player.dim
+        if d >= self.levels.len() or not self.levels[d].combat_claims.asks(kind, COMBAT_KNOCKBACK) { return none }
+        let types = self.damage_types() else return none
+        return self.player_knock_answer(mut con, source, types, k)
+    }
+
+    // What plugins' `combat` `knockback` op answers of the push `k` of the player `con` that came
+    // with `source` of `types`, none where no claim on players asks it or the plugins can't answer
+    // (CAL-2187).
+    fn player_knock_answer(mut self, con: mut Connection, source: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)? {
+        let (frame, chain) = self.player_chain(con.player.dim, COMBAT_KNOCKBACK) else return none
+        let snapshot = self.player_victim(mut con)
+        if snapshot.entity == 0 { return none }
+        let input = knockback_input(snapshot, hit_source(frame, source, types), k)
+        let out = self.player_combat_call(con, frame, chain, COMBAT_KNOCKBACK, snapshot.entity, input) else return none
+        return knockback_answer(out)
+    }
+
+    // `knockback_from` of `living` in the level `d`, of the kind `kind`, a `KNOCK_*`, with the
+    // server's living facts, none where they're out, and the level lent its `combat` turn for it,
+    // `lend_knock_turn` (CAL-2187).
+    fn knock_living(mut self, d: usize, living: mut Living, power: f64, xd: f64, zd: f64, source: Damage, damage: f32, from_effect: bool, kind: u32, heard: mut List<EntitySound>) {
+        if d >= self.levels.len() { return }
+        let lf = self.living_facts.take() else return
+        let knock_turn = self.lend_knock_turn(d, living)
+        living.knockback_from(lf, power, xd, zd, source, damage, from_effect, kind, self.levels[d], mut heard)
+        if knock_turn { self.end_goal_turn(d) }
+        self.living_facts = some(lf)
+    }
+
+    // Whether the level `d` was lent its `combat` turn, `lend_goal_turn`, for a push of `living`:
+    // only where a claim there asks the `knockback` op of its type, so other pushes cost no more,
+    // and never for an armor stand's, which isn't asked (CAL-2187).
+    fn lend_knock_turn(mut self, d: usize, living: Living) -> bool {
+        if living.stand or not self.knock_claimed(d, living.kind) { return false }
+        return self.lend_goal_turn(d, false)
+    }
+
+    // Whether a claim in the level `d` asks the `combat` `knockback` op of a push of an entity of
+    // the type `kind` (CAL-2187).
+    fn knock_claimed(self, d: usize, kind: u32) -> bool {
+        return not self.combat_frames.is_empty() and d < self.levels.len() and self.levels[d].combat_claims.asks(kind, COMBAT_KNOCKBACK)
     }
 
     // `recheckStatus` of the player's combat tracker, alive or not (D442): where it takes them
@@ -138435,4 +138560,19 @@ fn followers_across_player_turn() {
     assert(cached_after[0].vx == 0.25 and cached_after[0].vz == -0.5)
     assert(server.entities[0]!.list.players_now[0].vx == 0.25 and server.entities[0]!.list.players_now[0].vz == -0.5)
     server.end_items(0)
+}
+
+// The player's motion as the push `k` leaves it, `knock_motion`, or as `answer` has it where that's
+// given and moves them, their tracker to send it (CAL-2187).
+fn player_knocked(con: mut Connection, k: Knock, answer: (f64, f64, f64)?) {
+    let was = (con.player.vx, con.player.vy, con.player.vz)
+    var moved = knock_motion(k, was.0, was.1, was.2, con.player.on_ground)
+    if let a = answer {
+        if moved != none or a != was { moved = some(a) }
+    }
+    let (vx, vy, vz) = moved else return
+    con.player.vx = vx
+    con.player.vy = vy
+    con.player.vz = vz
+    con.player.needs_sync = true
 }
