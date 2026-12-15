@@ -17,6 +17,13 @@ Calcite の正式リリースはまだありません。ナイトリービルド
 - Linux (ARM64): <https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz>
 - macOS (Apple Silicon): <https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz>
 
+上記の x86-64 ビルドには AVX2 対応のプロセッサー（x86-64-v3：2013 年以降の Intel Haswell、2015 年以降の AMD Excavator、およびそれより新しいもの）が必要です。それより古いプロセッサー（Ivy Bridge 世代のノート PC など）では、不正な命令（illegal instruction）ですぐに停止します。その場合は Legacy x86-64-v2 ビルドを使ってください。
+
+- Windows (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-windows-x64-v2.zip>
+- Linux (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-linux-x64-v2.tar.gz>
+
+Linux では、AVX2 のないプロセッサーで `grep -c avx2 /proc/cpuinfo` が `0` を出力します。Legacy のサーバーの `update` と `upgrade` は Legacy ビルドだけをインストールします。
+
 ナイトリービルドは Calcite のテストを通過しているのみなので、既存のワールドを開く前に必ずバックアップを取ってください。各アーカイブを展開すると `calcite` フォルダができ、サーバー本体、`LICENSE`、`NOTICE`、短い readme が入っています。そのフォルダでサーバーを起動するか、サーバーのファイルを置きたいフォルダにコピーして、[起動する](#start-it)へ進んでください。
 
 ダウンロードページでは[事前にサーバーをセットアップ](/ja/download#setup)することもできます。フレンドとのサバイバルやフラットなクリエイティブワールドなどのプリセットを選び、好みに合わせて設定を変更して参加を許可するプレイヤーを指定すると、`server.properties`、`whitelist.json`、`ops.json`、`calcite.properties`、`server-icon.png` を同梱し、サーバー名のフォルダに展開されるアーカイブを作成できます。アーカイブはブラウザ内で生成されます。
