@@ -1,0 +1,164 @@
+/// The media host's addresses and answers (CAL-1954). Listing images are served by a listener
+/// of their own, at an origin other than the directory's, so nothing in an image runs with the
+/// directory's cookies or pages. Nothing here touches the store, the network or the clock.
+///
+/// - `GET /media/<sha256>.<png|jpg>`: an approved image on a listing that's published, kept by
+///   caches for a year, since its name is its hash.
+/// - `GET /preview/<token>/<sha256>.<png|jpg>`: an image waiting for review, for its owner and
+///   the admins, who get `token` with it. Never cached.
+///
+/// Both take `HEAD`. An image streamed from its file also takes a `Range` of one range and
+/// `If-None-Match` with the hash as the `ETag`; one the cache can't keep is sent whole. A
+/// takedown or revoke doesn't reach a copy a cache already keeps: the operator purges its
+/// address. Every answer has `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` that lets
+/// nothing load or run. Anything else is `404`, past the cap on requests waiting for the store
+/// `503` with a `Retry-After`, and another method `405`.
+module directory.media_host
+
+import directory.blobs.{MediaType, media_key}
+import std.http.{Header}
+import std.http.server.{Response}
+
+/// The most requests the media host lets wait for the store at once.
+pub const WAITING_MAX: usize = 32
+/// The length of a preview token: 16 random bytes, in lowercase hex.
+pub const TOKEN_LEN: usize = 32
+
+/// An image someone asked for.
+pub enum ImageRequest {
+    /// An approved image, by its SHA-256 and type.
+    Public(String, MediaType)
+    /// A pending image, by its preview token, SHA-256 and type.
+    Preview(String, String, MediaType)
+}
+
+impl ImageRequest {
+    /// The image's SHA-256.
+    pub fn digest(self) -> String {
+        return match self {
+            ImageRequest.Public(d, _) => d.copy(),
+            ImageRequest.Preview(_, d, _) => d.copy(),
+        }
+    }
+
+    /// The image's type.
+    pub fn ty(self) -> MediaType {
+        return match self {
+            ImageRequest.Public(_, t) => t,
+            ImageRequest.Preview(_, _, t) => t,
+        }
+    }
+
+    /// Whether it's asked for at its public address.
+    pub fn public(self) -> bool {
+        return match self {
+            ImageRequest.Public(_, _) => true,
+            _ => false,
+        }
+    }
+}
+
+/// What a request to the media host asks for.
+pub enum ImageRoute {
+    Image(ImageRequest)
+    WrongMethod
+    Unknown
+}
+
+/// The image `method` and `path` ask for. `path` is decoded, without the query.
+pub fn image_route(method: String, path: String) -> ImageRoute {
+    let asked = image_at(path) else return ImageRoute.Unknown
+    if method != "GET" and method != "HEAD" {
+        return ImageRoute.WrongMethod
+    }
+    return ImageRoute.Image(asked)
+}
+
+// The image at `path`, or none when it names none.
+fn image_at(path: String) -> ImageRequest? {
+    if not path.starts_with("/") {
+        return none
+    }
+    let parts = path[1..].split("/")
+    if parts.len() == 2 and parts[0] == "media" {
+        let (digest, ty) = media_key(parts[1].copy()) else return none
+        return some(ImageRequest.Public(digest, ty))
+    }
+    if parts.len() == 3 and parts[0] == "preview" and token_shaped(parts[1].copy()) {
+        let (digest, ty) = media_key(parts[2].copy()) else return none
+        return some(ImageRequest.Preview(parts[1].copy(), digest, ty))
+    }
+    return none
+}
+
+/// Whether `token` can be a preview token: `TOKEN_LEN` lowercase hex digits.
+pub fn token_shaped(token: String) -> bool {
+    if token.len() != TOKEN_LEN {
+        return false
+    }
+    for b in token.to_bytes() {
+        if not ((b >= 0x30 and b <= 0x39) or (b >= 0x61 and b <= 0x66)) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The headers of the image `digest` of type `ty`: public ones for caches to keep a year, and
+/// those of a preview for no one to keep.
+pub fn image_headers(ty: MediaType, digest: String, public: bool) -> List<Header> {
+    var out = guarded()
+    out.push(Header { name: "Content-Type", value: String(ty.content_type()) })
+    out.push(Header { name: "Content-Disposition", value: String("inline") })
+    out.push(Header { name: "Cross-Origin-Resource-Policy", value: String("cross-origin") })
+    out.push(Header { name: "ETag", value: "\"{digest}\"" })
+    let keep = if public { "public, max-age=31536000, immutable" } else { "private, no-store" }
+    out.push(Header { name: "Cache-Control", value: String(keep) })
+    return out
+}
+
+/// The image's bytes as the answer to a request with `method`, when no file of it could be
+/// streamed: the whole image, or its headers alone for `HEAD`.
+pub fn image_bytes(method: String, ty: MediaType, digest: String, public: bool, bytes: own List<u8>) -> Response {
+    let size = bytes.len()
+    let body = if method == "HEAD" { List<u8>() } else { bytes }
+    var res = Response { status: 200, headers: image_headers(ty, digest, public), body: body }
+    if method == "HEAD" {
+        res = res.with_header(String("Content-Length"), "{size}")
+    }
+    return res
+}
+
+/// The answer to an address that names no image the host serves. Kept by caches a minute, so an
+/// image approved or published after it was asked for shows soon.
+pub fn not_found() -> Response {
+    return plain(404, "not found").with_header(String("Cache-Control"), String("public, max-age=60"))
+}
+
+/// The answer to another method than `GET` or `HEAD`.
+pub fn wrong_method() -> Response {
+    return plain(405, "method not allowed").with_header(String("Allow"), String("GET, HEAD")).with_header(String("Cache-Control"), String("no-store"))
+}
+
+/// The answer past `WAITING_MAX`, or when the store couldn't say.
+pub fn busy() -> Response {
+    return plain(503, "busy").with_header(String("Retry-After"), String("10")).with_header(String("Cache-Control"), String("no-store"))
+}
+
+// A text answer with the headers every answer has.
+fn plain(status: u16, text: str) -> Response {
+    var res = Response.new(status, String("text/plain; charset=utf-8"), String(text).to_bytes())
+    for h in guarded() {
+        res = res.with_header(h.name.copy(), h.value.copy())
+    }
+    return res
+}
+
+// The headers every answer has: nothing in it sniffed, loaded or run, and no referrer sent on.
+fn guarded() -> List<Header> {
+    var out = List<Header>()
+    out.push(Header { name: "X-Content-Type-Options", value: String("nosniff") })
+    out.push(Header { name: "Content-Security-Policy", value: String("default-src 'none'; sandbox") })
+    out.push(Header { name: "Referrer-Policy", value: String("no-referrer") })
+    return out
+}
