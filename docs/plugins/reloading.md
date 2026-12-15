@@ -70,6 +70,8 @@ Each refusal that needs a restart says to use `/restart`, and each that `--casca
 
 Most refusals come before anything of the old version is touched. The server checks the new version's registrations and service exports after its `on_load`, so the old version's `on_unload` has already run. If the new version registers the same custom entries and network hooks, the server keeps the existing registrations, IDs and handles. If they differ or the new version breaks a service caller, the old version runs on with its registrations and services.
 
+The default `plugin-reload-registry-policy=refuse` in `calcite.properties` requires `/restart` for changes to synced registries. Live reconfiguration is not available yet. Setting `reconfigure` prevents the server from starting.
+
 ## Native libraries
 
 A native library can't be unloaded, so each native reload maps a copy of its own, in `cache/plugins/reload/<run>/`. The copy is written beside its name and renamed into place, so a crash leaves no half-written library to map. Each copy is mapped at the end of a tick, as it's put in place, so the library's constructors run there and never off the tick. Old versions stay in memory until the server stops, which is why a native plugin can be reloaded at most 32 times in one run; a version refused once its copy is mapped counts too. A start removes the copies of servers that have stopped, and keeps those of a server still running that shares the cache folder. The host doesn't stop threads a native plugin starts itself: end them in `on_unload`, or they keep running the old version's code.

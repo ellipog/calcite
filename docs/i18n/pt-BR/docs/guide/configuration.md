@@ -103,6 +103,8 @@ A descoberta de releases lê `https://calcitemc.com/api/releases.json` para evit
 
 ## Plugins {#plugins}
 
+O padrão `plugin-reload-registry-policy=refuse` exige `/restart` quando recarregar um plugin alteraria registros sincronizados. A reconfiguração com jogadores conectados ainda não está disponível. Se você definir `reconfigure`, o servidor não inicia.
+
 Os plugins ficam em `plugins/`, ao lado de `server.properties`:
 
 | O quê | Carrega como |
