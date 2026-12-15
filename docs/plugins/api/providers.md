@@ -106,7 +106,7 @@ Entity movement, gravity, drag, fluid pushing and projectile flight.
 
 ## block_rules
 
-Block behavior: neighbor updates, random ticks, redstone, fluid flow and explosion resistance, for custom and vanilla blocks.
+Block behavior, for vanilla and custom blocks. A claim's target is one block's ID, never `*`; a custom block can be claimed before its plugin registers it, and a target that is no block once every plugin's registries are in claims nothing. Each op runs the block's chain where vanilla's own code for it would run: its wraps, the highest priority first, then the first loaded; then the replacement, which `[block_rules]` in `plugins/overrides.toml` picks among plugins; then vanilla. The claims a tick runs are those of the plugins enabled as it starts, or for a task between ticks, as the task starts. This server runs `neighbor_changed`; claims of the other ops are kept and not called. Vanilla's answer runs nothing in the call, and the block's own code runs once the chain returns, so a chain that hands every op on changes nothing. A call that faults, runs out of time, returns an error or answers out of range gets vanilla's answer.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -114,7 +114,7 @@ Block behavior: neighbor updates, random ticks, redstone, fluid flow and explosi
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `neighbor_changed` | 0 | A block's neighbor changed. | The op ID, then an NBT compound: `pos`, `state` and `source`. | Nothing, or the new state as a little-endian `u32`. |
+| `neighbor_changed` | 0 | A block's neighbor changed: vanilla's `neighborChanged`, for every neighbor update. `set` sets the block as `setBlock` does with flags 3. A custom block's template and then its `neighbor` callback run only for `vanilla`; after `keep` or `set`, neither runs. | The op ID as a little-endian `u32`, then a `BlockNeighborCall`. | A `BlockRuleAnswer`. Vanilla's is `vanilla`. An unknown action, or `set` of a state the server doesn't have, is out of range. |
 | `random_tick` | 1 | A block got a random tick. | The op ID, then an NBT compound: `pos` and `state`. | Nothing. |
 | `redstone_power` | 2 | The power a block gives on a face. | The op ID, then an NBT compound: `pos`, `state` and `face`. | The power as a little-endian `i32`. |
 

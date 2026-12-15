@@ -1,0 +1,120 @@
+/// Plugins' `block_rules` ops, as the server hands them over and takes them back (CAL-2203): the
+/// ops' bits and IDs as the ABI has them, `neighbor_changed`'s input laid out as
+/// `BlockNeighborCall`, vanilla's answer from an input alone, and which answers are out of range.
+module test.plugin_block_rules
+
+import plugin.abi_v1.{BLOCK_NEIGHBOR_CALL_SIZE, BLOCK_RULE_ACTION_KEEP, BLOCK_RULE_ACTION_SET, BLOCK_RULE_ACTION_VANILLA, BLOCK_RULE_ANSWER_SIZE, BlockRuleAnswer}
+import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_BLOCK_RULES_OP_RANDOM_TICK, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER}
+import plugin.block_rules.{RULE_NAMED, RULE_OPS, RULE_RUNS, neighbor_input, rule_answer, vanilla_rule_answer}
+import plugin.host.{named_claim_ops}
+import std.bytes.{i32_le, put_u32_le, u32_le, u64_le}
+import world.block_rules.{BlockRules, NeighborAsk, RULE_NEIGHBOR, RULE_POWER, RULE_RANDOM_TICK, RuleAction}
+import world.callbacks.{NO_ORIENTATION}
+import world.orientation.{Orientation}
+
+// The block state count `answers` checks `set` against.
+const STATES: u32 = 100
+
+// The level's op bits are the ABI's op IDs, the server runs `neighbor_changed` alone, and the
+// layouts are the sizes the ABI says.
+fn ids() {
+    assert(u32(RULE_NEIGHBOR) == 1u32 << PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, "neighbor_changed's bit")
+    assert(u32(RULE_RANDOM_TICK) == 1u32 << PROVIDER_BLOCK_RULES_OP_RANDOM_TICK, "random_tick's bit")
+    assert(u32(RULE_POWER) == 1u32 << PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER, "redstone_power's bit")
+    assert(RULE_OPS == 3 and RULE_NAMED == 7 and RULE_RUNS == 1, "ops {RULE_OPS}, named {RULE_NAMED}, run {RULE_RUNS}")
+    assert(named_claim_ops(PROVIDER_BLOCK_RULES) == some(RULE_NAMED), "the ops a claim can be limited to")
+    assert(BLOCK_NEIGHBOR_CALL_SIZE == 40 and BLOCK_RULE_ANSWER_SIZE == 8, "layout sizes")
+}
+
+// The blocks a level's facts hook are those claimed for `neighbor_changed`, with or without other
+// ops, and none with no claim.
+fn hooked() {
+    let rules = BlockRules.of([0u8, RULE_NEIGHBOR, RULE_POWER, RULE_NEIGHBOR | RULE_RANDOM_TICK, RULE_RANDOM_TICK])
+    assert(rules.hooked() == [1u32, 3], "hooked {rules.hooked()}")
+    assert(BlockRules {}.hooked().is_empty() and BlockRules.of([0u8, RULE_POWER]).hooked().is_empty(), "rules with no neighbor_changed claim hook blocks")
+}
+
+// `neighbor_changed`'s input is the op's ID, then each field at its `BlockNeighborCall` offset.
+fn layout() {
+    let o = Orientation.from_index(13)
+    let ask = NeighborAsk { state: 4321, block: 0, x: -7, y: 64, z: 1000000, source: 9, moved: true, o: some(o) }
+    let input = neighbor_input(0x0102030405060708u64, ask, 0x1122334455667788u64)
+    assert(input.len() == 4 + BLOCK_NEIGHBOR_CALL_SIZE, "the input's size: {input.len()}")
+    assert(u32_le(input, 0) == PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, "the op's ID")
+    assert(u64_le(input, 4 + 0) == 0x0102030405060708u64, "world at 0")
+    assert(i32_le(input, 4 + 8) == -7 and i32_le(input, 4 + 12) == 64 and i32_le(input, 4 + 16) == 1000000, "x, y and z at 8, 12 and 16")
+    assert(u32_le(input, 4 + 20) == 4321, "state at 20")
+    assert(u64_le(input, 4 + 24) == 0x1122334455667788u64, "source at 24")
+    assert(u32_le(input, 4 + 32) == 1, "moved at 32")
+    assert(u32_le(input, 4 + 36) == u32.wrap(o.index()) and o.index() == 13, "orientation at 36: {u32_le(input, 4 + 36)}")
+    let plain = neighbor_input(1, NeighborAsk { state: 1, block: 0, x: 0, y: 0, z: 0, source: 0, moved: false, o: none }, 2)
+    assert(u32_le(plain, 4 + 32) == 0 and u32_le(plain, 4 + 36) == NO_ORIENTATION, "not moved, no orientation")
+}
+
+// `input` with its op ID made `op`.
+fn as_op(input: List<u8>, op: u32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, op)
+    out.extend(input[4..input.len()])
+    return out
+}
+
+// Vanilla's answer to `neighbor_changed` is `vanilla` whatever the input holds, and there's none
+// for an input that isn't the op's whole input or for an op the server doesn't run.
+fn vanilla_answers() {
+    let vanilla = BlockRuleAnswer { action: BLOCK_RULE_ACTION_VANILLA }.encode()
+    let asks: List<NeighborAsk> = [
+        NeighborAsk { state: 5, block: 0, x: 1, y: 2, z: 3, source: 0, moved: false, o: none },
+        NeighborAsk { state: 70000, block: 0, x: -30000000, y: -64, z: 29999999, source: 4, moved: true, o: some(Orientation.from_index(47)) },
+    ]
+    for ask in asks {
+        let input = neighbor_input(3, ask, 7)
+        let op = PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED
+        assert(vanilla_rule_answer(op, input.copy()) == some(vanilla.copy()), "vanilla's answer at {ask.x}")
+        assert(vanilla_rule_answer(op, input[0..input.len() - 1]) == none, "a short input")
+        var long = input.copy()
+        long.push(0u8)
+        assert(vanilla_rule_answer(op, long) == none, "a long input")
+        assert(vanilla_rule_answer(PROVIDER_BLOCK_RULES_OP_RANDOM_TICK, input.copy()) == none, "a neighbor_changed input as random_tick's")
+        assert(vanilla_rule_answer(PROVIDER_BLOCK_RULES_OP_RANDOM_TICK, as_op(input.copy(), PROVIDER_BLOCK_RULES_OP_RANDOM_TICK)) == none, "random_tick, which the server doesn't run")
+        assert(vanilla_rule_answer(PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER, as_op(input.copy(), PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER)) == none, "redstone_power, which the server doesn't run")
+    }
+    assert(vanilla_rule_answer(PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, []) == none, "no input")
+}
+
+// `a` as a word, for messages and comparing.
+fn named(a: RuleAction?) -> String {
+    let action = a else return String("none")
+    return match action {
+        RuleAction.Vanilla => String("vanilla"),
+        RuleAction.Keep => String("keep"),
+        RuleAction.Set(s) => "set {s}",
+    }
+}
+
+// Which answers are out of range, and what the others come to.
+fn answers() {
+    let cases: List<(u32, u32, str)> = [
+        (BLOCK_RULE_ACTION_VANILLA, 0, "vanilla"), (BLOCK_RULE_ACTION_VANILLA, 5000, "vanilla"),
+        (BLOCK_RULE_ACTION_KEEP, 3, "keep"), (BLOCK_RULE_ACTION_KEEP, u32.MAX, "keep"),
+        (BLOCK_RULE_ACTION_SET, 0, "set 0"), (BLOCK_RULE_ACTION_SET, STATES - 1, "set 99"),
+        (BLOCK_RULE_ACTION_SET, STATES, "none"), (BLOCK_RULE_ACTION_SET, u32.MAX, "none"),
+        (3, 0, "none"), (u32.MAX, 0, "none"),
+    ]
+    for (action, state, expected) in cases {
+        let got = named(rule_answer(BlockRuleAnswer { action: action, state: state }.encode(), STATES))
+        assert(got == expected, "action {action} with state {state}: {got}, not {expected}")
+    }
+    let short: List<u8> = [0u8, 0, 0, 0, 0, 0, 0]
+    let long: List<u8> = [0u8, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert(named(rule_answer([], STATES)) == "none" and named(rule_answer(short, STATES)) == "none" and named(rule_answer(long, STATES)) == "none", "answers that aren't one record")
+}
+
+pub fn main() {
+    ids()
+    hooked()
+    layout()
+    vanilla_answers()
+    answers()
+    println("ok")
+}
