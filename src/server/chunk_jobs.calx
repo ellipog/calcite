@@ -78,7 +78,7 @@ import worldgen.terrain_tape.{PendingTerrain, biome_snapshot, encode_terrain}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange, RegionChunk}
-import worldgen.scheduler.{Retro, Saved, Scheduler, WholeChunk}
+import worldgen.scheduler.{Carried, Retro, Saved, Scheduler, WholeChunk}
 import worldgen.structures.{Rings, Structures}
 import worldgen.template.{Template, TemplateAsk}
 
@@ -5173,6 +5173,7 @@ struct GenState {
     // jobs and looks didn't bring: started again, it makes again what the chunks the server holds
     // decorated need, so settling again would only start it again to make the same (CAL-1751).
     idle_renewed: bool = false
+    saved_carried: Map<i64, Carried> = Map<i64, Carried>()
     // `--stage-times`: the file, the nanoseconds the workers have spent on each kind of job, by
     // `write_stages`'s order, when they were last written, and whether they've changed since (D287).
     stage_file: String? = none
@@ -5368,10 +5369,22 @@ impl Task for GenThread {
                         }
                     }
                 }
-                if next == none and not s.init_pending and s.settled and can_release_gen(s) {
-                    release_gen_state(mut s)
-                    s.init_pending = true
-                    release_thread_mem()
+                if next == none and not s.init_pending and s.settled {
+                    if can_settle(s) and s.init_held.is_empty() and s.full_unwritten.is_empty() and s.parking.is_empty() and s.parked_failed.is_empty() and s.parked_pending.is_empty() and s.waiting_peeks.is_empty() and s.pending_seq.is_empty() and s.want_queue.is_empty() and s.tasks_out == 0 {
+                        if let g = s.sched.take() {
+                            if g.holds_any() and g.chunk_jobs_out() == 0 {
+                                s.sched = some(renewed(mut s, g, mut out))
+                                forget(mut s)
+                            } else {
+                                s.sched = some(g)
+                            }
+                        }
+                    }
+                    if can_release_gen(s) {
+                        release_gen_state(mut s)
+                        s.init_pending = true
+                        release_thread_mem()
+                    }
                 }
                 if next == none {
                     if let tx = mut dispatch_out {
@@ -7003,6 +7016,10 @@ fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Se
                         sched.refs_saved(pos.x, pos.z)
                     }
                     s.pending_refs_saved.clear()
+                    if not s.saved_carried.is_empty() {
+                        sched.restore_carried(s.saved_carried.copy())
+                        s.saved_carried = Map<i64, Carried>()
+                    }
                     s.sched = some(sched)
                     let shared = Shared(made)
                     s.made = some(shared.copy())
@@ -7076,7 +7093,7 @@ fn can_release_gen(s: GenState) -> bool {
         return false
     }
     if let g = s.sched {
-        if g.chunk_jobs_out() != 0 or g.holds_any() or g.carried_count() != 0 {
+        if g.chunk_jobs_out() != 0 or g.holds_any() {
             return false
         }
     }
@@ -7084,6 +7101,12 @@ fn can_release_gen(s: GenState) -> bool {
 }
 
 fn release_gen_state(s: mut GenState) {
+    if let g = mut s.sched {
+        let c = g.take_carried()
+        if not c.is_empty() {
+            s.saved_carried = c
+        }
+    }
     if let t = s.to_templates {
         var to = t.share()
         to.send(TemplateAsk.Forget)

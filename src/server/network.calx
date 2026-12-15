@@ -374,6 +374,15 @@ import world.spawn.{BORDER_HALF, Candidate, DEFAULT_RESPAWN_RADIUS, SpawnSearch,
 import world.stats.{PlayerStats, stat_ids}
 
 extern "C" fn cx_alloc_idle()
+extern "C" fn cx_alloc_trim() -> usize
+
+fn trim_all_mem() {
+    unsafe {
+        cx_alloc_idle()
+        _ = cx_alloc_trim()
+    }
+    trim_system_malloc()
+}
 
 fn trim_system_malloc() {
     unsafe {
@@ -11256,7 +11265,7 @@ impl Network {
         var saving = self.saving.take() else return
         var done = saving.take_done()
         self.saving = some(saving)
-        if not done.is_empty() {
+        if not done.is_empty() and self.has_active_players() {
             self.note_alloc_activity()
         }
         while let lines = done.pop_first() {
@@ -11295,6 +11304,7 @@ impl Network {
     }
 
     fn maybe_trim_alloc(mut self) {
+        self.saves_done()
         if self.sending.away() == 0 {
             for d in 0..self.levels.len() {
                 if self.levels[d].kept() > 0 {
@@ -11333,8 +11343,7 @@ impl Network {
                     self.levels[d].clear_env()
                 }
             }
-            unsafe { cx_alloc_idle() }
-            trim_system_malloc()
+            trim_all_mem()
             self.alloc_trims += 1
             self.post_trim_idle = 1
         } else if self.post_trim_idle > 0 {
@@ -11342,10 +11351,11 @@ impl Network {
                 self.post_trim_idle = 0
             } else {
                 self.post_trim_idle += 1
-                if self.post_trim_idle == 40 {
-                    unsafe { cx_alloc_idle() }
-                    trim_system_malloc()
-                    self.post_trim_idle = 0
+                if self.post_trim_idle == 40 or self.post_trim_idle == 100 {
+                    trim_all_mem()
+                    if self.post_trim_idle == 100 {
+                        self.post_trim_idle = 0
+                    }
                 }
             }
         }
@@ -11353,8 +11363,7 @@ impl Network {
 
     fn trim_alloc_now(mut self) {
         if self.alloc_trim.try_trim_now(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
-            unsafe { cx_alloc_idle() }
-            trim_system_malloc()
+            trim_all_mem()
             self.alloc_trims += 1
         }
     }
@@ -12244,17 +12253,16 @@ impl Network {
             self.profiler.mark_flag(FLAG_AUTOSAVE)
             self.autosave()
         }
+        // Trim the main thread allocator before the periodic rescue journal heartbeat runs so a
+        // 1-2 s journal snapshot on an empty server does not keep `saves_away()` > 0 and starve
+        // `ALLOC_IDLE_TICKS` (CLX-607, CAL-1508, CAL-1575).
+        self.maybe_trim_alloc()
         // Then the rescue journal's batch, as the tick left everything (CAL-1039).
         if self.journal_every > 0 and self.journal_in <= 1 {
             self.profiler.mark_flag(FLAG_JOURNAL)
         }
         self.journal_tick()
         self.profiler.add_phase_since(PHASE_PERSISTENCE, p_save_0)
-        // Trim the main thread allocator only after chunk/IO activity settles for
-        // `ALLOC_IDLE_TICKS` quiet ticks using `cx_alloc_idle()` (`trim_all(0)`), avoiding
-        // `std.memory.trim()` (`trim_all(1)`) while worker threads are active and avoiding
-        // periodic spikes on hot ticks (CLX-607, CAL-1508, CAL-1575).
-        self.maybe_trim_alloc()
         // Counted, `tallying`, with the time the caller says it took, `tick_took` (CAL-360).
         self.tallied = true
         // Who's sent the next tick's sample, as `endMetricsRecordingTick` asks (CAL-465).
