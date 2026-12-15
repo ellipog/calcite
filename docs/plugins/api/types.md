@@ -384,6 +384,40 @@ The chunk generation stages a worldgen provider can replace or wrap.
 | `features` | 5 | Places features and structure pieces. |
 | `initial_mobs` | 6 | Spawns the chunk's first mobs. |
 
+### PathType
+
+What pathfinding makes of a block, vanilla's `PathType`, in its order. Each value's default malus is given in brackets.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `blocked` | 0 | `BLOCKED`, a block a mob can't pass (-1). |
+| `open` | 1 | `OPEN`, air or a block it can pass through (0). |
+| `walkable` | 2 | `WALKABLE`, an open block it can stand in, over a solid one (0). |
+| `walkable_door` | 3 | `WALKABLE_DOOR` (0). |
+| `drop_down` | 4 | `DROP_DOWN`, a trapdoor, lily pad or big dripleaf (0). |
+| `powder_snow` | 5 | `POWDER_SNOW` (-1). |
+| `on_top_of_powder_snow` | 6 | `ON_TOP_OF_POWDER_SNOW`, an open block over powder snow (0). |
+| `fence` | 7 | `FENCE`, a fence, wall or shut fence gate (-1). |
+| `lava` | 8 | `LAVA` (-1). |
+| `water` | 9 | `WATER` (8). |
+| `water_border` | 10 | `WATER_BORDER`, an open block beside water (8). |
+| `rail` | 11 | `RAIL` (0). |
+| `unpassable_rail` | 12 | `UNPASSABLE_RAIL` (-1). |
+| `fire_in_neighbor` | 13 | `FIRE_IN_NEIGHBOR`, an open block beside fire or lava (8). |
+| `fire` | 14 | `FIRE`, fire, lava, a magma block, a lava cauldron or a lit campfire (16). |
+| `damaging_in_neighbor` | 15 | `DAMAGING_IN_NEIGHBOR`, an open block beside a damaging one (8). |
+| `damaging` | 16 | `DAMAGING`, a cactus or sweet berry bush (-1). |
+| `door_open` | 17 | `DOOR_OPEN` (0). |
+| `door_wood_closed` | 18 | `DOOR_WOOD_CLOSED`, a shut door opened by hand (-1). |
+| `door_iron_closed` | 19 | `DOOR_IRON_CLOSED`, a shut door that isn't (-1). |
+| `breach` | 20 | `BREACH`, air over water that a dolphin may leap through (4). |
+| `leaves` | 21 | `LEAVES` (-1). |
+| `sticky` | 22 | `STICKY`, a honey block (8). |
+| `avoid_in_air` | 23 | `AVOID_IN_AIR`, cocoa (0). |
+| `damage_cautious` | 24 | `DAMAGE_CAUTIOUS`, a wither rose or pointed dripstone (0). |
+| `on_top_of_drop_down` | 25 | `ON_TOP_OF_DROP_DOWN`, an open block over a drop-down one (0). |
+| `big_mobs_close_to_danger` | 26 | `BIG_MOBS_CLOSE_TO_DANGER` (4). |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.

@@ -63,6 +63,8 @@ A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim
 | `goal_remove(target, selector, goal, priority)` | Nothing. Takes a goal out of a mob type's goals, as [Mob goals](#mob-goals) says. | `missing_capability` without `providers`. `not_found` for a name no vanilla goal has. `unsupported` for a type that isn't a goal-driven mob, such as a villager. `bad_argument` for a selector other than 0 or 1, `*` or a target that isn't a namespaced ID, or a priority under -1. `conflict` for a goal an earlier edit covers. `wrong_phase` after load. |
 | `goal_move(target, selector, goal, priority, to)` | Nothing. Gives the goal the priority `to`. | As `goal_remove`, and `bad_argument` for a `to` under 0. |
 | `goal_add(target, selector, priority, flags, every_tick)` | The goal's handle, the target of its `goal` calls. `@goal` makes it for you, while the plugin loads. | As `goal_remove` without `not_found`, and `bad_argument` for a priority under 0 or flags other than 1, 2, 4 and 8 added together. |
+| `path_malus_set(target, path_type, malus)` | Nothing. Sets a mob type's malus for a path type, as [Path costs](#path-costs) says. | `missing_capability` without `providers`. `unsupported` for a type that isn't a mob. `bad_argument` for `*` or a target that isn't a namespaced ID, a path type that isn't one, or a malus that isn't finite or is under -1. `conflict` for a malus an earlier edit set. `wrong_phase` after load. |
+| `path_block_type_set(state, path_type)` | Nothing. Gives a block state a path type. | `missing_capability` without `providers`. `bad_argument` for a state no block has, or a path type a block can't have of itself. `conflict` for a state an earlier edit typed. `wrong_phase` after load. |
 
 Not in the host yet: `auth_complete`. It returns `unsupported`.
 
@@ -245,6 +247,50 @@ The calls run on the server's thread in the middle of the mob's turn, and what t
 A call that faults, runs out of time or returns an error answers no in `can_use` and `can_continue`, and does nothing in the other phases. A `stop` that its plugin can't answer drops the mob's path where the goal holds the move control, and its target where it holds the target control. A plugin disabled during a tick is asked nothing more and answers no until the next tick. Then its edits are undone: removed goals come back, moved goals go back to their priorities, and its own goals are taken out without a `stop` call, a mob one was running in dropping its path and target as above. A type with `"mob_ai"` claims runs its goals, plugin goals included, only where its chain of claims reaches vanilla, as [Wraps](#wraps) says, so never under a replacement that doesn't call vanilla.
 
 A type with a plugin goal ticks on the server's thread only, never on worker threads, as its goals call into the plugin in the middle of each mob's turn. A plugin goal costs tick time: 200 zombies with one that answers at once, beside 400 other mobs, added 3.7 ms a tick in one region and 1.9 ms across four. Removing or moving goals doesn't take a type off worker threads.
+
+## Path costs
+
+A plugin can change what mobs' paths cost without taking over pathfinding. `path_malus_set` sets a mob type's malus for a [path type](api/types.md#pathtype), vanilla's `setPathfindingMalus`, and `path_block_type_set` gives a block state the path type pathfinding gives it. These need the `providers` capability and work only while the plugin loads.
+
+```calx
+import calcite.{AbiError, GlobalCtx, PATH_TYPE_DAMAGING, PATH_TYPE_WATER, REGISTRY_BLOCK, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "thorns")
+pub struct Thorns {
+    paths: Paths
+}
+
+// Zombies keep out of water, and every mob's paths keep a block away from thorns.
+pub struct Paths {}
+
+impl Part for Paths {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.path_malus_set(String("minecraft:zombie"), PATH_TYPE_WATER, -1.0f32)
+        let thorns = try ctx.registry_register(REGISTRY_BLOCK, String("thorns"), try nbt(#"{template: "minecraft:dead_bush"}"#))
+        let state = try ctx.block_states_register(thorns, try nbt(#"{}"#))
+        try ctx.path_block_type_set(state, PATH_TYPE_DAMAGING)
+    }
+}
+
+fn nbt(snbt: str) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(String(snbt)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}
+```
+
+Registering the block also needs the `registries` capability.
+
+- A malus applies to every mob of the type: those made from then on, and those already loaded from the next tick. It holds over the type's own malus and over any change the mob's goals or navigation make to it later, such as a wolf's water malus while it follows its owner. -1 keeps paths out of blocks of that path type, 0 adds nothing, and a greater value adds that much to each step into one.
+- A block state's path type applies to every mob from the next tick. The open blocks around it take their types from it as in vanilla: beside a `damaging` state they're `damaging_in_neighbor`, which costs 8 unless a malus changes it. A state can only be given a type a block can have of itself: `blocked`, `open`, `drop_down`, `powder_snow`, `fence`, `lava`, `water`, `rail`, `fire`, `damaging`, `door_open`, `door_wood_closed`, `door_iron_closed`, `leaves`, `sticky`, `avoid_in_air` or `damage_cautious`.
+- A vanilla state's ID comes from `block_state_resolve`, such as `minecraft:short_grass`, and the IDs of the plugin's own blocks' states from `block_states_register`.
+- A second malus for the same type and path type, or a second path type for the same state, from this plugin or another, returns `conflict`, so the plugin that loaded first keeps it.
+- No path search calls the plugin, so mobs keep searching on worker threads, and a recording replays the same.
+- A mob keeps a path it has already found until it looks for another, so an edit, and its undo, change only the paths mobs find from then on.
+
+When the plugin is disabled, or reloaded to a version that no longer makes an edit, the edit is undone at the next tick: mobs go back to their type's maluses, with any change their goals made, and states to their own path types.
 
 ## Providers
 

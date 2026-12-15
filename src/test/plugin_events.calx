@@ -5,7 +5,7 @@ import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
-import plugin.abi_v1.{AbiHandle, EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_DENIED, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{AbiHandle, EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_STALE_HANDLE}
 import plugin.bundle.{native_ext}
 import plugin.capabilities.{Budgets}
 import plugin.clocks.{CPU_MARK, ClockTape}
@@ -22,7 +22,7 @@ import protocol.frame.{FrameReader, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
 import protocol.login.{ServerboundCustomQueryAnswer, ServerboundHello, ServerboundLoginAcknowledged}
-import protocol.play.{ClientboundCommandSuggestions, ClientboundPlayerPosition, ClientboundStartConfiguration, ClientboundSystemChat, ServerboundAcceptTeleportation, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction}
+import protocol.play.{ClientboundBlockUpdate, ClientboundBundleDelimiter, ClientboundCommandSuggestions, ClientboundLevelChunkWithLight, ClientboundPlayerPosition, ClientboundSetEntityData, ClientboundStartConfiguration, ClientboundSystemChat, ServerboundAcceptTeleportation, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction}
 import protocol.state.{State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
@@ -37,7 +37,8 @@ import std.net.{Event, Ip, Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
-import test.support.hostile.{Rig, check_before, load_vanilla_data, open_server_on, packet, stopped}
+import std.time.{Instant}
+import test.support.hostile.{Rig, check_before, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{case_workers, run_child, run_child_on, system_chats}
 import world.digging.{START_DESTROY_BLOCK}
 import world.pos.{BlockPos}
@@ -676,6 +677,261 @@ fn censor(ctx: NetCtx, data: List<u8>) ! AbiError {
     }
 }
 "#
+
+const HERALD: str = #"
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, ConfigTask, Connection, DIRECTION_CLIENTBOUND, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, Player, REGISTRY_BLOCK, RegionCtx, Subscription, VIRTUAL_KIND_FAKE_BLOCK}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Part, Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "herald")
+pub struct Herald {
+    hooks: Hooks
+    joined: Joined
+    fake: Fake
+}
+
+// Play's clientbound packets in protocol 778.
+const BUNDLE_DELIMITER: u32 = 0
+const BLOCK_UPDATE: u32 = 9
+const KEEP_ALIVE: u32 = 46
+const LEVEL_CHUNK: u32 = 47
+const SET_ENTITY_DATA: u32 = 102
+const SYSTEM_CHAT: u32 = 125
+// Status's.
+const STATUS_RESPONSE: u32 = 0
+// Configuration's.
+const REGISTRY_DATA: u32 = 7
+const UPDATE_TAGS: u32 = 14
+
+// The interceptions, made first and in this order, so their subscriptions' indices. The host
+// numbers subscriptions across all its plugins, and the herald loads alone.
+const CHAT: u64 = 0
+const BLOCK: u64 = 1
+const DATA: u64 = 2
+const CHUNK: u64 = 3
+const STATUS: u64 = 4
+const REGISTRIES: u64 = 5
+const TAGS: u64 = 6
+
+// The current connection, in a net call.
+const CURRENT: u64 = 0x0900000000000000
+
+fn sub(index: u64) -> Subscription {
+    return Subscription { raw: (14u64 << 56) | (1u64 << 32) | index }
+}
+
+fn intercepted(ctx: GlobalCtx, packet: u32, priority: u32) -> i32 {
+    return match ctx.packet_intercept(PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, packet, priority) {
+        ok(_) => 0,
+        err(e) => e.code,
+    }
+}
+
+fn switched(ctx: GlobalCtx, s: Subscription, connection: u64) -> i32 {
+    return match ctx.packet_intercept_for(s, connection, true) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+// A system chat's content as plain text, the way the server writes one: a string tag, its
+// length, the text, then the overlay flag.
+fn plain(text: str) -> List<u8> {
+    let bytes = String(text).to_bytes()
+    var out: List<u8> = [8, 0, u8.wrap(bytes.len())]
+    out.extend(bytes)
+    out.push(0)
+    return out
+}
+
+fn holds(data: List<u8>, word: str) -> bool {
+    let w = String(word).to_bytes()
+    if data.len() < w.len() { return false }
+    for i in 0..data.len() - w.len() + 1 {
+        var same = true
+        for j in 0..w.len() {
+            if data[i + j] != w[j] {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    return false
+}
+
+// System chats, block updates, entity data and chunks the server sends, and configuration's
+// registries and tags, which it can only watch. Block updates and chunks start off for every
+// connection, and each player's join turns them on as `joined` says.
+pub struct Hooks {}
+
+impl Part for Hooks {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let packets: List<u32> = [SYSTEM_CHAT, BLOCK_UPDATE, SET_ENTITY_DATA, LEVEL_CHUNK]
+        for i in 0..packets.len() {
+            let s = try ctx.packet_intercept(PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, packets[i], PRIORITY_NORMAL)
+            if s.raw != sub(u64(i)).raw { try ctx.log(LOG_LEVEL_INFO, "subscription {i} is {s.raw}") }
+        }
+        let listed = try ctx.packet_intercept(PROTOCOL_STATE_STATUS, DIRECTION_CLIENTBOUND, STATUS_RESPONSE, PRIORITY_NORMAL)
+        if listed.raw != sub(STATUS).raw { try ctx.log(LOG_LEVEL_INFO, "the status's subscription is {listed.raw}") }
+        let registries = try ctx.packet_intercept(PROTOCOL_STATE_CONFIGURATION, DIRECTION_CLIENTBOUND, REGISTRY_DATA, PRIORITY_OBSERVE)
+        let tags = try ctx.packet_intercept(PROTOCOL_STATE_CONFIGURATION, DIRECTION_CLIENTBOUND, UPDATE_TAGS, PRIORITY_OBSERVE)
+        if registries.raw != sub(REGISTRIES).raw or tags.raw != sub(TAGS).raw { try ctx.log(LOG_LEVEL_INFO, "the configuration's subscriptions are {registries.raw} {tags.raw}") }
+        try ctx.packet_intercept_for(sub(BLOCK), 0, false)
+        try ctx.packet_intercept_for(sub(CHUNK), 0, false)
+        // The bundle delimiter is the server's alone, and keep_alive can only be watched. A
+        // subscription it doesn't have, and a connection while loading, are refused.
+        let observed = intercepted(ctx, BUNDLE_DELIMITER, PRIORITY_OBSERVE)
+        let kept = intercepted(ctx, KEEP_ALIVE, PRIORITY_NORMAL)
+        let unknown = switched(ctx, sub(9), 0)
+        let current = switched(ctx, sub(CHAT), CURRENT)
+        try ctx.log(LOG_LEVEL_INFO, "declared {observed} {kept} {unknown} {current}")
+        _ = try ctx.config_task_register(String("remap"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        let ctx = NetCtx { token: token }
+        if kind == CALL_KIND_CONFIG_TASK {
+            return match remap(ctx, ConfigTask { raw: target }) {
+                ok => some(0),
+                err(e) => some(e.code),
+            }
+        }
+        if kind != CALL_KIND_PACKET { return none }
+        return match heard(ctx, target & 0xFFFFFFFF, data) {
+            ok => some(0),
+            err(e) => some(e.code),
+        }
+    }
+}
+
+// The first player to configure has their block IDs mapped to themselves, so what the server
+// sends them is put in their own IDs.
+fn remap(ctx: NetCtx, task: ConfigTask) ! AbiError {
+    let current = Connection { raw: CURRENT }
+    if (try ctx.server_players()).is_empty() {
+        let stone: List<u8> = [1, 0, 0, 0, 1, 0, 0, 0]
+        try ctx.registry_remap(current, REGISTRY_BLOCK, stone)
+    }
+    try ctx.config_task_finish(current, task, true, List<u8>())
+}
+
+// A plain chat is logged as `chat` and its text: `spin` runs till its budget's spent, `secret`
+// reads `hidden`, `drop` is dropped and `echo` is followed by `echoed`. A block update is logged
+// with its x and state: at x 5 it's stone, at x 6 its state doesn't read. Entity data that holds
+// `hush` is dropped, and a chunk can't be. The server list's text is `heralded`. Configuration's
+// registries and tags are logged as `config registry` and `config tags`.
+fn heard(ctx: NetCtx, index: u64, data: List<u8>) ! AbiError {
+    if index == CHAT {
+        if data.len() < 4 or data[0] != 8 { return }
+        let n = (usize(data[1]) << 8) | usize(data[2])
+        if data.len() != n + 4 { return }
+        let text = String.from_utf8(data[3..3 + n]) ?? String("?")
+        if text == "spin" {
+            // Work of its own alone, which its fuel counts, till that runs out.
+            var x = 1u64
+            while x != 0 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            }
+            return
+        }
+        try ctx.log(LOG_LEVEL_INFO, "chat {text}")
+        if text == "secret" {
+            try ctx.packet_replace(plain("hidden"))
+        } else if text == "drop" {
+            try ctx.packet_cancel()
+        } else if text == "echo" {
+            try ctx.packet_send(Connection { raw: CURRENT }, PROTOCOL_STATE_PLAY, SYSTEM_CHAT, plain("echoed"))
+        }
+    } else if index == BLOCK {
+        if data.len() < 9 { return }
+        var packed = 0u64
+        for i in 0usize..8 {
+            packed = (packed << 8) | u64(data[i])
+        }
+        let x = i64.wrap(packed) >> 38
+        var state = 0u32
+        var shift = 0u32
+        var at = 8usize
+        while at < data.len() and shift < 35 {
+            state = state | (u32(data[at] & 0x7F) << shift)
+            if (data[at] & 0x80) == 0 { break }
+            shift += 7
+            at += 1
+        }
+        try ctx.log(LOG_LEVEL_INFO, "block {x} {state}")
+        if x == 5 or x == 6 {
+            var body = List<u8>()
+            for i in 0usize..8 {
+                body.push(data[i])
+            }
+            body.push(if x == 5 { 1u8 } else { 200u8 })
+            try ctx.packet_replace(body)
+        }
+    } else if index == DATA {
+        if holds(data, "hush") { try ctx.packet_cancel() }
+    } else if index == CHUNK {
+        let cancelled = match ctx.packet_cancel() {
+            ok => 0,
+            err(e) => e.code,
+        }
+        try ctx.log(LOG_LEVEL_INFO, "chunk {cancelled}")
+    } else if index == STATUS {
+        let json = String("\{\"description\":\"heralded\"\}").to_bytes()
+        var body: List<u8> = [u8.wrap(json.len())]
+        body.extend(json)
+        try ctx.packet_replace(body)
+    } else if index == REGISTRIES {
+        try ctx.log(LOG_LEVEL_INFO, "config registry")
+    } else if index == TAGS {
+        try ctx.log(LOG_LEVEL_INFO, "config tags")
+    }
+}
+
+// Alex hears no chats or entity data through the herald. Everyone else's block updates go
+// through it, and Steve's chunks.
+@on("player_join")
+pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw: u64? = e.get("player")
+    let player = Player { raw: raw ?? 0 }
+    let name = try ctx.player_name(player)
+    let c = try ctx.player_connection(player)
+    if name == "Alex" {
+        try ctx.packet_intercept_for(sub(CHAT), c.raw, false)
+        try ctx.packet_intercept_for(sub(DATA), c.raw, false)
+        return
+    }
+    try ctx.packet_intercept_for(sub(BLOCK), c.raw, true)
+    if name == "Steve" { try ctx.packet_intercept_for(sub(CHUNK), c.raw, true) }
+}
+
+fn faked(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> String ! AbiError {
+    let p = src.player() else fail AbiError { code: -1 }
+    var b = LinkedMap<String, Tag>()
+    b.insert(String("pos"), Tag.IntArray([x, y, z]))
+    b.insert(String("state"), Tag.Int(state))
+    var blocks = List<Tag>()
+    blocks.push(Tag.Compound(b))
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("world"), Tag.String(String("overworld")))
+    m.insert(String("blocks"), Tag.List(blocks))
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_BLOCK, to_bytes(Tag.Compound(m)))
+    try ctx.virtual_show(o, p)
+    try ctx.log(LOG_LEVEL_INFO, "fake {state}")
+    return String("shown")
+}
+
+// A fake block of the state `state` at x y z, shown to whoever asks.
+@command("hfake")
+pub fn fake(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> Text {
+    return match faked(ctx, src, x, y, z, state) {
+        ok(s) => Text.plain(s),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+"#
+
 fn build(dir: String, calx: String, id: str, code: str, deps: str, wasm: bool, caps: str = "\"events\"") {
     let src = join(dir.copy(), String(id))
     make_dir_all(src.copy())!
@@ -910,7 +1166,7 @@ fn gate_host(dir: String, replays: bool) -> PluginHost {
 // What the plugins logged since it was last asked, and which of them faulted.
 fn logged(rig: mut Rig) -> String {
     var lines = List<String>()
-    if let d = mut rig.server.driver {
+    if let d = mut rig.server.driver.value {
         for n in d.host.take_notices() {
             if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
             if let Notice.Faulted(f) = n { lines.push("faulted {f.plugin}") }
@@ -1059,8 +1315,8 @@ fn live(dir: String) {
     let bob = rig.join("Bob")
     let bobs = logged(mut rig)
     assert(bobs == "keeper pre_auth Bob false, porter pre_auth Bob true, observe Bob 127.0.0.1 false true, porter configuration true Bob false, keeper configuration true true, faulted keeper", "Bob: {bobs}")
-    let keeper = rig.server.driver!.host.find(String("keeper"))!
-    assert(not rig.server.driver!.host.plugins[keeper].enabled, "the keeper's still enabled")
+    let keeper = rig.server.driver.value!.host.find(String("keeper"))!
+    assert(not rig.server.driver.value!.host.plugins[keeper].enabled, "the keeper's still enabled")
     // No enabled plugin handles joins now, so Ann's is said as with none: before she's in the
     // tab list.
     _ = rig.server.take_logs()
@@ -1084,7 +1340,7 @@ fn live(dir: String) {
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(dir.copy(), "net.log"), rig.server.take_log())!
-    if let d = mut rig.server.driver { d.host.shutdown() }
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
 }
 
 // The recording `live` made, replayed on `case_workers()` workers: the plugins decide the same.
@@ -1106,9 +1362,9 @@ fn replayed(dir: String) {
     server.install_plugins(gate_host(dir.copy(), true))
     let report = server.replay_all()
     assert(report.same(), "{threads} workers: {report.to_string()}")
-    let (missing, left) = if let d = server.driver { d.host.clocks_unmatched() } else { (0u64, 0usize) }
+    let (missing, left) = if let d = server.driver.value { d.host.clocks_unmatched() } else { (0u64, 0usize) }
     assert(missing == 0 and left == 0, "{threads} workers: of {decisions} clock decisions, {missing} the recording didn't have, {left} it had left")
-    if let d = mut server.driver { d.host.shutdown() }
+    if let d = mut server.driver.value { d.host.shutdown() }
     set_workers(prior)
 }
 
@@ -1195,7 +1451,7 @@ fn login_behind(net: Net, server: mut Network, port: u16, secret: String, name: 
 // What the plugins logged since it was last asked.
 fn plugin_lines(server: mut Network) -> String {
     var lines = List<String>()
-    if let d = mut server.driver {
+    if let d = mut server.driver.value {
         for n in d.host.take_notices() {
             if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
         }
@@ -1229,20 +1485,20 @@ fn velocity(dir: String) {
     assert(ids == [4, 0] and told.contains("No Mallory"), "the proxy got {ids}: {told}")
     let said = plugin_lines(mut server)
     assert(said == "keeper pre_auth Mallory false, porter pre_auth Mallory true, observe Mallory 203.0.113.7 true true", "behind Velocity: {said}")
-    let keeper = server.driver!.host.find(String("keeper"))!
-    if let d = mut server.driver { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
+    let keeper = server.driver.value!.host.find(String("keeper"))!
+    if let d = mut server.driver.value { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
     let (carol, closed) = login_behind(net, mut server, port, secret.copy(), "Carol", "203.0.113.7")
     assert(carol == [4] and closed == none, "Carol, the keeper skipped: {carol} {closed ?? String()}")
     let skipped = plugin_lines(mut server)
     assert(skipped == "porter pre_auth Carol false, observe Carol 203.0.113.7 false true", "Carol, the keeper skipped: {skipped}")
     assert(not forwarded_logged(mut server, "Carol"), "Carol went on unasked")
-    if let d = mut server.driver { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
+    if let d = mut server.driver.value { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
     let (dave, throttled) = login_behind(net, mut server, port, secret.copy(), "Dave", "203.0.113.7")
     let dave_told = throttled ?? String("(open)")
     assert(dave == [4, 0] and dave_told.contains("too soon"), "Dave, from Carol's address: {dave} {dave_told}")
     let daves = plugin_lines(mut server)
     assert(daves == "porter pre_auth Dave false, observe Dave 203.0.113.7 false true", "Dave, the keeper skipped: {daves}")
-    if let d = mut server.driver { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
+    if let d = mut server.driver.value { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
     let (mallory, refused) = login_behind(net, mut server, port, secret.copy(), "Mallory", "203.0.113.8")
     assert(mallory == [4] and refused == none, "Mallory, from another address: {mallory} {refused ?? String()}")
     let mallorys = plugin_lines(mut server)
@@ -1260,7 +1516,7 @@ fn velocity(dir: String) {
     assert(carol_on, "Carol didn't go on with the forwarded profile")
     assert(mallory_told, "Mallory's refusal after her wait isn't logged")
     // Carol's wait over, a login from her address may wait again.
-    if let d = mut server.driver { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
+    if let d = mut server.driver.value { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
     let (erin, ended) = login_behind(net, mut server, port, secret.copy(), "Erin", "203.0.113.7")
     assert(erin == [4] and ended == none, "Erin, after Carol's wait: {erin} {ended ?? String()}")
     let erins = plugin_lines(mut server)
@@ -1269,7 +1525,7 @@ fn velocity(dir: String) {
     let erin_asked = plugin_lines(mut server)
     assert(erin_asked == "keeper pre_auth Erin false, porter pre_auth Erin false, observe Erin 203.0.113.7 false true", "Erin, asked again: {erin_asked}")
     assert(forwarded_logged(mut server, "Erin"), "Erin didn't go on with the forwarded profile")
-    if let d = mut server.driver { d.host.shutdown() }
+    if let d = mut server.driver.value { d.host.shutdown() }
 }
 
 // The usher started, alone.
@@ -1500,7 +1756,7 @@ fn ushered(dir: String) {
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(dir.copy(), "usher.log"), rig.server.take_log())!
-    if let d = mut rig.server.driver { d.host.shutdown() }
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
 }
 
 // The recording `ushered` made, replayed on `case_workers()` workers: the usher decides the same.
@@ -1513,7 +1769,7 @@ fn usher_replayed(dir: String) {
     server.install_plugins(usher_host(dir.copy(), true))
     let report = server.replay_all()
     assert(report.same(), "{threads} workers: {report.to_string()}")
-    if let d = mut server.driver { d.host.shutdown() }
+    if let d = mut server.driver.value { d.host.shutdown() }
     set_workers(prior)
 }
 
@@ -1576,7 +1832,7 @@ fn usher_behind(dir: String) {
         if e.message.starts_with("Disconnecting Wanda") { told = e.message.copy() }
     }
     assert(told.contains("IP address is banned"), "Wanda: {told}")
-    if let d = mut rig.server.driver { d.host.shutdown() }
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
 }
 
 // The warden started alone, trusted, whose faults disable it at the default five.
@@ -1593,7 +1849,7 @@ fn warden_host(dir: String, replays: bool) -> PluginHost {
 // What the plugins logged since it was last asked, a line each, and a line for each fault.
 fn warden_lines(rig: mut Rig) -> List<String> {
     var lines = List<String>()
-    if let d = mut rig.server.driver {
+    if let d = mut rig.server.driver.value {
         for n in d.host.take_notices() {
             if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
             if let Notice.Faulted(f) = n { lines.push("faulted {f.plugin}") }
@@ -1613,7 +1869,7 @@ fn counted(lines: List<String>, prefix: str) -> usize {
 
 // The warden's calls so far, and the nanoseconds they took, by its guard.
 fn warden_spent(rig: Rig) -> (u64, u64) {
-    let d = rig.server.driver else panic("no plugins")
+    let d = rig.server.driver.value else panic("no plugins")
     let i = d.host.find(String("warden"))!
     let m = d.host.plugins[i].guard.metrics()
     return (m.calls, m.busy_ns)
@@ -1621,13 +1877,13 @@ fn warden_spent(rig: Rig) -> (u64, u64) {
 
 // Whether the warden's enabled, and its faults.
 fn warden_faults(rig: Rig) -> (bool, u64) {
-    let d = rig.server.driver else panic("no plugins")
+    let d = rig.server.driver.value else panic("no plugins")
     let i = d.host.find(String("warden"))!
     return (d.host.plugins[i].enabled, d.host.plugins[i].guard.faults)
 }
 
 fn warden_budget(rig: mut Rig, ms: i32) {
-    if let d = mut rig.server.driver {
+    if let d = mut rig.server.driver.value {
         let i = d.host.find(String("warden"))!
         d.host.plugins[i].guard.budgets.tick_ms = ms
     }
@@ -1636,7 +1892,7 @@ fn warden_budget(rig: mut Rig, ms: i32) {
 // After `what`, the warden's enabled, with no fault, and none of its own budget in the tick is
 // spent: each call it made for a client went on the budget for clients.
 fn unharmed(rig: Rig, what: str) {
-    let d = rig.server.driver else panic("no plugins")
+    let d = rig.server.driver.value else panic("no plugins")
     let i = d.host.find(String("warden"))!
     let whole = u64.wrap(d.host.plugins[i].guard.budgets.tick_ms) * 1000000
     let left = d.host.plugins[i].guard.left_ns(Budget.Tick)
@@ -2002,7 +2258,7 @@ fn flooded(dir: String) {
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(dir.copy(), "warden.log"), rig.server.take_log())!
-    if let d = mut rig.server.driver { d.host.shutdown() }
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
 }
 
 // The calls on the clock tape `bytes`, and how many of them were given no time: skipped, as a
@@ -2043,9 +2299,9 @@ fn warden_replayed(dir: String) {
     server.install_plugins(warden_host(dir.copy(), true))
     let report = server.replay_all()
     assert(report.same(), "{threads} workers: {report.to_string()}")
-    let (missing, left) = if let d = server.driver { d.host.clocks_unmatched() } else { (0u64, 0usize) }
+    let (missing, left) = if let d = server.driver.value { d.host.clocks_unmatched() } else { (0u64, 0usize) }
     assert(missing == 0 and left == 0, "{threads} workers: of {calls} taped calls, {skipped} skipped, {missing} the recording didn't have, {left} it had left")
-    if let d = mut server.driver { d.host.shutdown() }
+    if let d = mut server.driver.value { d.host.shutdown() }
     set_workers(prior)
 }
 
@@ -2187,7 +2443,7 @@ fn cried(dir: String) {
     let ann_handle = AbiHandle { raw: u64.parse(handle.copy()) ?? 0 }
     let bob_handle = AbiHandle { raw: u64.parse(to_bob.split(" ")[1].copy()) ?? 0 }
     assert(bob_handle.index() == ann_handle.index() and bob_handle.raw != ann_handle.raw, "Bob's handle {bob_handle.raw} and Ann's {ann_handle.raw}")
-    if let d = mut rig.server.driver { d.host.posts.push(Post.Packet(ann_handle.raw, packet_bytes(u32.wrap(chat), body.copy()))) }
+    if let d = mut rig.server.driver.value { d.host.posts.push(Post.Packet(ann_handle.raw, packet_bytes(u32.wrap(chat), body.copy()))) }
     rig.server.flush_plugin_posts()
     rig.tick()
     assert(not bodies(mut rig, bob, chat).contains(body), "Bob heard a send queued for Ann")
@@ -2195,7 +2451,7 @@ fn cried(dir: String) {
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(dir.copy(), "crier.log"), rig.server.take_log())!
-    if let d = mut rig.server.driver { d.host.shutdown() }
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
 }
 
 // The recording `cried` made, replayed on `case_workers()` workers: the same packets go out.
@@ -2208,7 +2464,7 @@ fn crier_replayed(dir: String) {
     server.install_plugins(crier_host(dir.copy(), true))
     let report = server.replay_all()
     assert(report.same(), "{threads} workers: {report.to_string()}")
-    if let d = mut server.driver { d.host.shutdown() }
+    if let d = mut server.driver.value { d.host.shutdown() }
     set_workers(prior)
 }
 
@@ -2252,7 +2508,7 @@ fn censor_host(dir: String, replays: bool) -> PluginHost {
 // each replacement that didn't read.
 fn censor_lines(rig: mut Rig) -> List<String> {
     var lines = List<String>()
-    if let d = mut rig.server.driver {
+    if let d = mut rig.server.driver.value {
         for n in d.host.take_notices() {
             if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
             if let Notice.Faulted(f) = n { lines.push("faulted {f.plugin}") }
@@ -2282,7 +2538,7 @@ fn ask(rig: mut Rig, c: usize, text: own String) {
 // The censor's calls so far, the nanoseconds they took, whether it's enabled, its faults, and
 // what's left of its own budget in the tick and the whole of it.
 fn censor_guard(rig: Rig) -> (u64, u64, bool, u64, u64, u64) {
-    let d = rig.server.driver else panic("no plugins")
+    let d = rig.server.driver.value else panic("no plugins")
     let i = d.host.find(String("censor"))!
     let m = d.host.plugins[i].guard.metrics()
     let whole = u64.wrap(d.host.plugins[i].guard.budgets.tick_ms) * 1000000
@@ -2333,7 +2589,7 @@ fn censored(dir: String) {
         took.push(busy_after - busy)
     }
     took.sort()
-    if let d = mut rig.server.driver {
+    if let d = mut rig.server.driver.value {
         let i = d.host.find(String("censor"))!
         d.host.plugins[i].guard.budgets.tick_ms = budget_of(took[2])
     }
@@ -2376,7 +2632,7 @@ fn censored(dir: String) {
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(dir.copy(), "censor.log"), rig.server.take_log())!
-    if let d = mut rig.server.driver { d.host.shutdown() }
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
 }
 
 // The recording `censored` made, replayed on `case_workers()` workers: the censor decides the same,
@@ -2390,7 +2646,7 @@ fn censor_replayed(dir: String) {
     server.install_plugins(censor_host(dir.copy(), true))
     let report = server.replay_all()
     assert(report.same(), "{threads} workers: {report.to_string()}")
-    if let d = mut server.driver { d.host.shutdown() }
+    if let d = mut server.driver.value { d.host.shutdown() }
     set_workers(prior)
 }
 
@@ -2418,6 +2674,343 @@ fn censors(prebuilt: String?, publish: String?) {
     }
     remove_dir_all(dir)!
     println("packet interceptions ok")
+}
+
+// The herald on a host of its own, its tick budget `ms`. What it declared as it loaded is checked
+// here, since loading's notices go no further.
+fn herald_host(dir: String, replays: bool, ms: i32) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["herald"], replays: replays }
+    settings.budgets.tick_ms = ms
+    var host = PluginHost.start(settings, [])
+    var said = List<String>()
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+        if let Notice.Log(_, _, text) = n { said.push(text.copy()) }
+    }
+    let declared = "declared {STATUS_DENIED} {STATUS_DENIED} {STATUS_BAD_HANDLE} {STATUS_STALE_HANDLE}"
+    assert(said == [declared], "the herald's load: {said}")
+    return host
+}
+
+// What the herald logged since it was last asked, a line each, and a line for each fault, each
+// replacement that went unsent and each tick it ran out of budget for.
+// The herald's calls so far.
+fn herald_calls(rig: Rig) -> u64 {
+    let d = rig.server.driver.value else panic("no plugins")
+    let i = d.host.find(String("herald"))!
+    return d.host.plugins[i].guard.metrics().calls
+}
+
+fn herald_lines(rig: mut Rig) -> List<String> {
+    var lines = List<String>()
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+            if let Notice.Faulted(f) = n { lines.push("faulted {f.plugin}") }
+            if let Notice.Unsent(id, name, echoed) = n { lines.push("unsent {id} {name} {echoed}") }
+            if let Notice.Spent(id) = n { lines.push("spent {id}") }
+        }
+    }
+    return lines
+}
+
+// The lines in `lines` that start with `prefix`.
+fn starting(lines: List<String>, prefix: str) -> List<String> {
+    var out = List<String>()
+    for line in lines {
+        if line.starts_with(prefix) { out.push(line.copy()) }
+    }
+    return out
+}
+
+// The packets the client at `c` was sent since it was last asked, by ID.
+fn caught(rig: mut Rig, c: usize) -> List<(i32, List<u8>)> {
+    let got = rig.clients[c].play_bytes.take() ?? List<(i32, List<u8>)>()
+    rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    return got
+}
+
+// The bodies in `got` of packets with the ID `id`.
+fn of_kind(got: List<(i32, List<u8>)>, id: i32) -> List<List<u8>> {
+    var out = List<List<u8>>()
+    for (kind, body) in got {
+        if kind == id { out.push(body.copy()) }
+    }
+    return out
+}
+
+fn has_bytes(body: List<u8>, word: str) -> bool {
+    let w = String(word).to_bytes()
+    if body.len() < w.len() { return false }
+    for i in 0..body.len() - w.len() + 1 {
+        if body[i..i + w.len()] == w[..] { return true }
+    }
+    return false
+}
+
+// The block updates in `got` at x `x`, as their states.
+fn updates_at(got: List<(i32, List<u8>)>, x: i32) -> List<i32> {
+    var out = List<i32>()
+    for body in of_kind(got, ClientboundBlockUpdate.id(State.Play)) {
+        var r = Reader.new(body.copy())
+        let u = ClientboundBlockUpdate.read(mut r)!
+        if u.pos.x == x { out.push(u.state) }
+    }
+    return out
+}
+
+// The herald's calls so far, whether it's enabled and its faults.
+fn herald_guard(rig: Rig) -> (u64, bool, u64) {
+    let d = rig.server.driver.value else panic("no plugins")
+    let i = d.host.find(String("herald"))!
+    return (d.host.plugins[i].guard.metrics().calls, d.host.plugins[i].enabled, d.host.plugins[i].guard.faults)
+}
+
+// What `heralded` and its replays compress packets from, under most registries' size, so a
+// client without IDs of its own would be sent those from one copy compressed for every client.
+const HERALD_COMPRESSION: i32 = 64
+
+// The herald on a live server, recorded in `herald.log` for `herald_replayed` (CAL-2072). Each
+// packet the server sends reaches it on the connections it's on for, before the client's own IDs:
+// every registry and tag either player is sent as it configures, with compression on; a chat it
+// replaces or drops reaches Steve so, and what it sends goes after; Alex, whose chats it turned
+// off, hears each as said. Entity data it drops leaves the bundle around it whole. A block update
+// it rewrites reaches Steve rewritten, and one whose state doesn't read reaches him as it was,
+// said once. A fake block is a packet like any other, and a chunk can't be dropped.
+fn heralded(dir: String) {
+    let net = Net.new()!
+    let v = load_vanilla_data()
+    // The registries and tags each player is sent, as it has the core pack.
+    var registries: usize = 0
+    var tags: usize = 0
+    for p in v.configuration.synced {
+        if p[0] == 7 {
+            registries += 1
+        } else if p[0] == 14 {
+            tags += 1
+        }
+    }
+    var server = open_server_on(v, Link.record(net), join(dir.copy(), "world"), true, compression: HERALD_COMPRESSION)
+    server.install_plugins(herald_host(dir.copy(), false, 5000))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    rig.console("op Steve")
+    rig.tick()
+    rig.tick()
+    let joining = herald_lines(mut rig)
+    for line in joining {
+        assert(line.starts_with("chunk ") or line.starts_with("block ") or line.starts_with("config "), "the herald as they joined: {joining}")
+    }
+    // It heard every registry and tag either was sent, Alex, with no IDs of its own, too.
+    let heard_registries = starting(joining, "config registry").len()
+    let heard_tags = starting(joining, "config tags").len()
+    assert(registries > 0 and tags > 0 and heard_registries == 2 * registries and heard_tags == 2 * tags, "the herald heard {heard_registries} registries and {heard_tags} tags, of {registries} and {tags} each player was sent")
+    // The server list's answer reaches it too.
+    let listed = ping(mut rig)
+    assert(listed.contains("heralded"), "the status the herald changed: {listed}")
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[alex].play_bytes = some(List<(i32, List<u8>)>())
+    let said: List<(str, List<String>)> = [("plain", ["plain"]), ("secret", ["hidden"]), ("drop", []), ("echo", ["echo", "echoed"])]
+    for (word, heard) in said {
+        rig.console("tellraw @a \"{word}\"")
+        rig.tick()
+        let to_steve = chats(mut rig, steve)
+        let to_alex = chats(mut rig, alex)
+        let lines = herald_lines(mut rig)
+        assert(to_steve == heard, "{word}: Steve heard {to_steve}")
+        assert(to_alex == [String(word)], "{word}: Alex heard {to_alex}")
+        assert(lines == ["chat {word}"], "{word}: the herald logged {lines}")
+    }
+    // The tick-time monitor's alert to Steve, sent live alone, as the server's loop closes a
+    // tick, goes past the herald, which the replay doesn't call for it.
+    ask(mut rig, steve, String("profile monitor 0"))
+    rig.tick()
+    _ = chats(mut rig, steve)
+    _ = herald_lines(mut rig)
+    let calls = herald_calls(rig)
+    rig.server.tick_took(60000000)
+    assert(herald_calls(rig) == calls, "the herald heard the monitor's alert")
+    rig.tick()
+    let alerts = chats(mut rig, steve)
+    assert(alerts.len() == 1, "Steve's alerts: {alerts}")
+    ask(mut rig, steve, String("profile monitor stop"))
+    _ = chats(mut rig, steve)
+    _ = chats(mut rig, alex)
+    _ = herald_lines(mut rig)
+    // An armor stand named `hush`: its entity data reaches Alex alone, and Steve's bundle stays
+    // whole without it.
+    rig.console("summon minecraft:armor_stand 2 -60 2 \{CustomName:\"hush\",CustomNameVisible:1b\}")
+    rig.tick()
+    rig.tick()
+    let steve_got = caught(mut rig, steve)
+    let alex_got = caught(mut rig, alex)
+    let data = ClientboundSetEntityData.id(State.Play)
+    var hushed = 0
+    for body in of_kind(steve_got, data) {
+        if has_bytes(body, "hush") { hushed += 1 }
+    }
+    var named = 0
+    for body in of_kind(alex_got, data) {
+        if has_bytes(body, "hush") { named += 1 }
+    }
+    let delimiters = of_kind(steve_got, ClientboundBundleDelimiter.id(State.Play)).len()
+    assert(hushed == 0 and named >= 1, "entity data with the name: Steve {hushed}, Alex {named}")
+    assert(delimiters % 2 == 0 and delimiters >= 2, "Steve's bundle delimiters: {delimiters}")
+    _ = herald_lines(mut rig)
+    // A block update at x 5 reaches Steve as stone, and Alex, whose updates it doesn't hear, as
+    // set.
+    rig.console("setblock 5 -60 1 minecraft:gold_block")
+    rig.tick()
+    let at_five = updates_at(caught(mut rig, steve), 5)
+    let alex_five = updates_at(caught(mut rig, alex), 5)
+    assert(at_five == [1] and alex_five.len() == 1 and alex_five[0] != 1, "x 5: Steve {at_five}, Alex {alex_five}")
+    assert(herald_lines(mut rig) == ["block 5 {alex_five[0]}"], "the herald at x 5")
+    // At x 6 the replacement can't be put in Steve's own IDs, so the update goes as it was, said
+    // once for both.
+    rig.console("setblock 6 -60 1 minecraft:gold_block")
+    rig.tick()
+    rig.console("setblock 6 -60 1 minecraft:iron_block")
+    rig.tick()
+    let at_six = updates_at(caught(mut rig, steve), 6)
+    let alex_six = updates_at(caught(mut rig, alex), 6)
+    let six_lines = herald_lines(mut rig)
+    assert(at_six.len() == 2 and at_six == alex_six, "x 6: Steve {at_six}, Alex {alex_six}")
+    assert(six_lines == ["block 6 {at_six[0]}", "unsent herald play/minecraft:block_update false", "block 6 {at_six[1]}"], "the herald at x 6: {six_lines}")
+    // A fake block Steve's shown goes through the herald too.
+    ask(mut rig, steve, "herald:hfake 7 -60 1 {alex_five[0]}")
+    var fake_lines = List<String>()
+    var waited = 0
+    while not fake_lines.contains(String("chat shown")) {
+        assert(waited < 100, "no answer to hfake in {waited} ticks: {fake_lines}")
+        rig.tick()
+        fake_lines.extend(herald_lines(mut rig))
+        waited += 1
+    }
+    for _ in 0..5 {
+        rig.tick()
+    }
+    fake_lines.extend(herald_lines(mut rig))
+    let at_seven = updates_at(caught(mut rig, steve), 7)
+    assert(at_seven.len() == 1, "Steve was shown {at_seven} at x 7, the herald logged {fake_lines}")
+    let shown = at_seven[0]
+    assert(fake_lines.contains("fake {shown}") and fake_lines.contains("block 7 {shown}") and fake_lines.contains(String("chat shown")), "the fake block: {fake_lines}")
+    // Far off, Steve's chunks reach him, each one the herald couldn't drop.
+    rig.console("tp Steve 400 -60 400")
+    rig.accept_pending(steve)
+    // As a client does, acks each batch of chunks, so the server goes on sending them.
+    for _ in 0..10 {
+        rig.send(steve, chunks_received())
+        rig.tick()
+    }
+    let chunks = of_kind(caught(mut rig, steve), ClientboundLevelChunkWithLight.id(State.Play)).len()
+    let refused = starting(herald_lines(mut rig), "chunk ")
+    assert(chunks >= 1 and refused.len() == chunks, "{chunks} chunks reached Steve, {refused.len()} heard")
+    for line in refused {
+        assert(line == "chunk {STATUS_DENIED}", "a chunk dropped: {line}")
+    }
+    rig.tick()
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir.copy(), "herald.log"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+// The recording `heralded` made, replayed on `case_workers()` workers: the same packets go out.
+fn herald_replayed(dir: String) {
+    let threads = case_workers()
+    let prior = unsafe { workers() }
+    set_workers(threads)
+    let log = read(join(dir.copy(), "herald.log"))!
+    var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(dir.copy(), "replay-{threads}"), true, false, compression: HERALD_COMPRESSION)
+    server.install_plugins(herald_host(dir.copy(), true, 5000))
+    let report = server.replay_all()
+    assert(report.same(), "{threads} workers: {report.to_string()}")
+    if let d = mut server.driver.value { d.host.shutdown() }
+    set_workers(prior)
+}
+
+// A chat to 100 players that the herald spins on: in each tick its first call runs out of its
+// budget and faults, and the rest go unheard, so the tick takes one call's fuel, not a hundred,
+// and each player hears the chat. Its fifth fault disables it, and the chat after reaches it no
+// more. Fuel counts the plugin's own work, not the clock, so this debug-built spin can run past
+// the 50 ms; the limit here is far under what a hundred calls would take.
+fn herald_spun(dir: String) {
+    let net = Net.new()!
+    var v = load_vanilla_data()
+    v.world.settings.max_players = 200
+    var server = open_server_on(v, Link.live(net), join(dir.copy(), "spin-world"), true)
+    server.install_plugins(herald_host(dir.copy(), false, 50))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    // A hundred players on one spot would crush each other.
+    rig.console(String("gamerule max_entity_cramming 0"))
+    for i in 0..100 {
+        _ = rig.join("Crowd{i}")
+    }
+    let watched: List<usize> = [0, 50, 99]
+    for c in watched {
+        rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    }
+    rig.tick()
+    let joining = herald_lines(mut rig)
+    assert(starting(joining, "faulted ").is_empty(), "the herald faulted as they joined: {joining}")
+    for c in watched {
+        _ = chats(mut rig, c)
+    }
+    for round in 0..6 {
+        let (calls, _, _) = herald_guard(rig)
+        let start = unsafe { Instant.now() }
+        rig.console("tellraw @a \"spin\"")
+        rig.tick()
+        let took = unsafe { Instant.now() }.secs_since(start)
+        let lines = herald_lines(mut rig)
+        let (after, enabled, faults) = herald_guard(rig)
+        for c in watched {
+            let heard = chats(mut rig, c)
+            assert(heard == ["spin"], "round {round}: Crowd{c} heard {heard}")
+        }
+        assert(took < 10.0, "round {round} took {took} s")
+        println("round {round}: {took:.3} s, {after - calls} calls, {faults} faults")
+        if round < 5 {
+            let spent = if round == 0 { 1usize } else { 0 }
+            assert(after == calls + 1 and faults == u64.wrap(round + 1) and starting(lines, "faulted herald").len() == 1 and starting(lines, "spent herald").len() == spent, "round {round}: {after - calls} calls, {faults} faults, {lines}")
+            assert(enabled == (round < 4), "round {round}: enabled {enabled}")
+        } else {
+            assert(after == calls and not enabled and lines.is_empty(), "once disabled: {after - calls} calls, {lines}")
+        }
+        rig.tick()
+    }
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+// The herald in a folder of its own, native. Recorded once, then replayed on one worker and on
+// four, and spun on by a chat to 100 players.
+fn heralds(prebuilt: String?, publish: String?) {
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = prebuilt {
+        copy_dir_all(join(root.copy(), "herald"), plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
+        make_dir_all(plugins.copy())!
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build(dir.copy(), calx, "herald", HERALD, "protocol = [778]", false, caps: "\"events\", \"raw_packets\", \"modded_clients\", \"commands\", \"virtual\"")
+    }
+    if let root = publish {
+        copy_dir_all(plugins, join(root.copy(), "herald"))!
+        remove_dir_all(dir)!
+        return
+    }
+    run_child("plugin_events", "CALCITE_EVENT_HERALD_DIR", dir.copy(), true)
+    for threads in [1usize, 4] {
+        run_child_on("plugin_events", "CALCITE_EVENT_HERALD_REPLAY_DIR", dir.copy(), threads, true)
+    }
+    run_child("plugin_events", "CALCITE_EVENT_HERALD_SPIN_DIR", dir.copy(), true)
+    remove_dir_all(dir)!
+    println("clientbound interceptions ok")
 }
 // The live run's plugins in a folder of their own: the porter native, the keeper on Wasmtime
 // where it runs here, else native. Recorded once, then replayed on one worker and on four, and
@@ -2504,6 +3097,18 @@ pub fn main() {
         censor_replayed(dir)
         return
     }
+    if let dir = variable("CALCITE_EVENT_HERALD_DIR") {
+        heralded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_HERALD_REPLAY_DIR") {
+        herald_replayed(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_HERALD_SPIN_DIR") {
+        herald_spun(dir)
+        return
+    }
     hook_sets()
     origins()
     client_budget()
@@ -2552,5 +3157,6 @@ pub fn main() {
     wardens(prebuilt.copy(), publish.copy())
     criers(prebuilt.copy(), publish.copy())
     censors(prebuilt.copy(), publish.copy())
+    heralds(prebuilt.copy(), publish.copy())
     println("ok")
 }

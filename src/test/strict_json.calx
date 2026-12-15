@@ -6,7 +6,7 @@
 module test.strict_json
 
 import json.gson.{JsonWriter, int_value, pretty}
-import json.strict.{Unread, parse_strict}
+import json.strict.{Unread, parse_lenient, parse_strict}
 import json.tree.{Json, Member}
 import std.env.{variable}
 import std.fs.{write}
@@ -235,9 +235,12 @@ fn strings(c: mut Cases) {
     c.add("unicode escapes", "\"a{esc("0041")}{esc("00e9")}\"".to_bytes(), String("\"aA\u{e9}\""))
     c.add("uppercase hex", "\"{esc("00E9")}\"".to_bytes(), String("\"\u{e9}\""))
     c.add("a surrogate pair", "\"{esc("d83d")}{esc("de00")}\"".to_bytes(), String("\"\u{1f600}\""))
-    // Half a pair alone is U+FFFD, where Java would keep it.
-    c.add("a lone high surrogate", "\"{esc("d83d")}x\"".to_bytes(), String("\"\u{fffd}x\""))
-    c.add("a lone low surrogate", "\"{esc("de00")}\"".to_bytes(), String("\"\u{fffd}\""))
+    // Half a pair alone is refused in strict mode, as Gson 2.15's validateString does.
+    c.add("a lone high surrogate", "\"{esc("d83d")}x\"".to_bytes(), String("syntax"))
+    c.add("a lone low surrogate", "\"{esc("de00")}\"".to_bytes(), String("syntax"))
+    c.add("a high surrogate then a low after text", "\"{esc("d83d")}x{esc("de00")}\"".to_bytes(), String("syntax"))
+    c.add("two high surrogates", "\"{esc("d83d")}{esc("d83d")}\"".to_bytes(), String("syntax"))
+    c.add("two low surrogates", "\"{esc("de00")}{esc("de00")}\"".to_bytes(), String("syntax"))
     c.add("a bad hex digit", "\"{esc("00g0")}\"".to_bytes(), String("syntax"))
     c.add("a short escape", "\"{esc("00")}\"".to_bytes(), String("syntax"))
     c.reads("\"\\t\\b\\n\\r\\f\\\"\\\\\\/\"", "\"\\t\\b\\n\\r\\f\\\"\\\\/\"")
@@ -415,12 +418,52 @@ fn reads_ints(c: mut Cases) {
     c.int_case(repeat("1", 10001), String("none"))
 }
 
+// The whole message of a syntax error, as Gson gives it.
+fn message(bytes: List<u8>) -> String {
+    return match parse_strict(bytes) {
+        ok(_) => String("ok"),
+        err(Unread.Io) => String("io"),
+        err(Unread.Syntax(m)) => m,
+    }
+}
+
+// Gson's message and place for half a surrogate pair alone in strict mode: just past the
+// string's closing quote, in a value or a name, where Gson's path is `$.` until the name is
+// read. Lenient mode reads it as U+FFFD (D170).
+fn surrogate_messages() {
+    let unpaired = "com.google.gson.stream.MalformedJsonException: Unpaired surrogate characters are not allowed in strict mode at line"
+    let see = "\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
+    check(message("\"{esc("d83d")}x\"".to_bytes()), "{unpaired} 1 column 10 path ${see}", "a lone high surrogate")
+    check(message("\"{esc("de00")}\"".to_bytes()), "{unpaired} 1 column 9 path ${see}", "a lone low surrogate")
+    check(message("\"{esc("d83d")}{esc("d83d")}\"".to_bytes()), "{unpaired} 1 column 15 path ${see}", "two high surrogates")
+    check(message("\{\"{esc("d83d")}\":1\}".to_bytes()), "{unpaired} 1 column 10 path $.{see}", "a lone surrogate in a name")
+    check(message("\{\"a\":\"{esc("de00")}\"\}".to_bytes()), "{unpaired} 1 column 14 path $.a{see}", "a lone surrogate in a member")
+    check(message("[\n\"ab{esc("d83d")}\"]".to_bytes()), "{unpaired} 2 column 11 path $[0]{see}", "a lone surrogate on the second line")
+    let lenient = match parse_lenient("\"{esc("d83d")}x\"") {
+        ok(v) => {
+            var w = JsonWriter.new()
+            w.tree(v)
+            w.into_string()
+        },
+        err(_) => String("refused"),
+    }
+    check(lenient, String("\"\u{fffd}x\""), "a lone high surrogate read leniently")
+}
+
+// Gson's own words for escapes that strict mode refuses, which `read` would only call `syntax`.
+fn escape_messages() {
+    check(message(b("\"\\'\"")), String("com.google.gson.stream.MalformedJsonException: Invalid escaped character \"'\" in strict mode at line 1 column 4 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"), "an escaped apostrophe")
+    check(message(b("\"a\\\nb\"")), String("com.google.gson.stream.MalformedJsonException: Cannot escape a newline character in strict mode at line 1 column 5 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"), "an escaped line end")
+}
+
 pub fn main() {
     var c = Cases { names: List<String>(), inputs: List<List<u8>>(), wants: List<String>(), int_texts: List<String>(), int_wants: List<String>() }
     documents(mut c)
     keywords(mut c)
     numbers(mut c)
     strings(mut c)
+    surrogate_messages()
+    escape_messages()
     objects(mut c)
     nesting(mut c)
     decoding(mut c)

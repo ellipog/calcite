@@ -54,7 +54,9 @@ import plugin.host.{Bindings, EventCall, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalE
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.mob.{species_named}
-import plugin.isolation.{Budget, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table, stalled_clock}
+import world.paths.{PathTable}
+import world.states.{StateCodec}
+import plugin.isolation.{Budget, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table, stalled_clock}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
@@ -63,9 +65,9 @@ import plugin.rpc_methods.{RpcMethod}
 import plugin.abi_v1.{FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
 import plugin.native_v1.{table as native_table}
-import plugin.manifest.{Manifest, Version, id_problem}
+import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
-import plugin.net_hooks.{NetActions, NetPlugins}
+import plugin.net_hooks.{NetActions, NetPlugins, OutCall}
 import plugin.source_compiler.{Request, calx_version, compile}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmModule, WasmPlugin, WasmRuntime, WasmStores}
@@ -177,6 +179,8 @@ pub interface Runtime {
 pub enum Problem {
     /// Its file or manifest can't be read, in words.
     Unreadable(String)
+    /// Its ID, given, is a namespace a plugin can't have: `minecraft` or `calcite`.
+    ReservedId(String)
     /// Its archive no longer matches the manifest and hash from discovery.
     BundleChanged(String)
     BundleTooLarge(String, u64)
@@ -293,6 +297,17 @@ pub enum Notice {
     /// packet was kept (CAL-2071): its ID and the packet, as `packet_name` names it. Once per
     /// interception.
     Unread(String, String)
+    /// A plugin replaced a packet the server sends with bytes that couldn't go in its place, and
+    /// the packet went as it was (CAL-2072): its ID, the packet, as `out_packet_name` names it,
+    /// and whether the bytes changed an ID the client sends back, or else couldn't have the
+    /// client's own registry IDs put in them. Once per interception.
+    Unsent(String, String, bool)
+    /// A plugin's calls for packets the server sends ran past its budget for them in a tick, and
+    /// the packets after went as they were (CAL-2072): its ID. Once per plugin.
+    Spent(String)
+    /// A plugin, by ID, was denied a packet-only object's create, change or show as every
+    /// plugin's objects would take more than `MAX_TOTAL_BYTES`. At most once a minute per plugin.
+    OverTotal(String)
     /// A live reload put a plugin's new version in place (CAL-1734): its ID, the version before,
     /// the version now, its runtime and the microseconds the swap took.
     Reloaded(String, String, String, String, u64)
@@ -761,7 +776,7 @@ impl Plugin {
             account: self.guard.share_stages(), claim: claim, id: self.manifest.id.copy(), runner: runner, terrain_inputs: settings.terrain_inputs,
             features: features, granted: self.granted, budgets: self.guard.budgets,
             limit: settings.fault_limit, seconds: settings.fault_window_seconds, reports: self.guard.reports.copy(),
-            vanilla: b.vanilla, items: b.items, custom: b.custom, worlds: b.worlds, plugin: b.plugin, info: info, seed: seed, targets: targets,
+            vanilla: b.vanilla, items: b.items, states: b.states, custom: b.custom, worlds: b.worlds, plugin: b.plugin, info: info, seed: seed, targets: targets,
         })
     }
 
@@ -816,6 +831,7 @@ pub struct TerrainSlot {
     reports: String
     vanilla: Shared<Registries>?
     items: Shared<ItemCodecs>? = none
+    states: Shared<StateCodec>? = none
     custom: Shared<PluginRegistries>
     worlds: Shared<List<(u64, String)>>?
     plugin: u32
@@ -890,6 +906,7 @@ impl TerrainSlot {
         var bindings = Bindings.empty(none)
         bindings.vanilla = self.vanilla.copy()
         bindings.items = self.items.copy()
+        bindings.states = self.states.copy()
         bindings.custom = self.custom.copy()
         bindings.worlds = self.worlds.copy()
         bindings.plugin = self.plugin
@@ -1942,6 +1959,9 @@ pub struct PluginHost {
     /// or is disabled, which the server reads between ticks to edit its mobs' goals again
     /// (CAL-1853).
     pub goal_version: u64 = 0
+    /// How many times the enabled plugins' path edits have changed, as `goal_version` counts goal
+    /// edits' (CAL-2138).
+    pub path_version: u64 = 0
     // Open replay dimensions have no ChunkJobs to hold their provider plans.
     replay_choices: List<TerrainChoice> = []
     terrain_scratch: TerrainScratch? = none
@@ -2082,6 +2102,7 @@ impl PluginHost {
         }
         custom.freeze()
         self.bindings.custom = Shared(custom)
+        if not self.plugins.is_empty() { self.bindings.prepare_states() }
         var hooks = self.bindings.net_hooks()
         hooks.freeze()
         self.bindings.hooks = Shared(hooks.registered)
@@ -2196,6 +2217,12 @@ impl PluginHost {
             }
             if let p = id_problem(m.id.copy()) {
                 self.notices.push(Notice.Refused(a.path.copy(), Problem.Unreadable(p)))
+                refused += 1
+                continue
+            }
+            // The ID is the namespace of what the plugin registers.
+            if reserved_namespace(m.id.copy()) {
+                self.notices.push(Notice.Refused(m.id.copy(), Problem.ReservedId(m.id.copy())))
                 refused += 1
                 continue
             }
@@ -2434,6 +2461,7 @@ impl PluginHost {
                     if event < PLUGIN_EVENT_BASE { _ = self.hooks.add(event) }
                 }
                 if registration.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }
+                if registration.paths.len() != self.bindings.path_edits.value.len() { self.path_version += 1 }
                 self.bindings.commit(registration)
             }
             self.posts.extend(out.effects.posts)
@@ -2502,7 +2530,7 @@ impl PluginHost {
     // `invoke_backend`'s are charged their wall time too (CAL-1967).
     fn wasm_limits(self, budgets: Budgets) -> WasmLimits {
         let rate = if let c = self.settings.wasm { c.limits.fuel_per_ms } else { WasmLimits {}.fuel_per_ms }
-        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, cpu_floor: wall_floor(self.settings.wall_clock) }
+        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), load_ms: u32.wrap(LOAD_BUDGET_MS), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, cpu_floor: wall_floor(self.settings.wall_clock) }
     }
 
     /// The plugin with ID `id`, by its place, or none.
@@ -2584,6 +2612,24 @@ impl PluginHost {
         var table = GoalTable()
         for (s, e) in goals { table.goals.insert(s, Shared(e.copy())) }
         for (s, e) in targets { table.targets.insert(s, Shared(e.copy())) }
+        return table
+    }
+
+    /// What the enabled plugins change of pathfinding (CAL-2138): each mob type's maluses and each
+    /// block state's path type, in load order, then each plugin's in the order it set them.
+    pub fn path_table(self) -> PathTable {
+        var table = PathTable()
+        for r in self.bindings.path_edits.value {
+            let i = usize(r.plugin)
+            if i >= self.plugins.len() or not self.plugins[i].enabled { continue }
+            if r.block {
+                table.blocks.push((r.state, r.path_type))
+                continue
+            }
+            let species = species_named(r.target) else continue
+            if not table.maluses.contains(species) { table.maluses.insert(species, List<(u8, f32)>()) }
+            table.maluses[species].push((r.path_type, r.malus))
+        }
         return table
     }
 
@@ -2763,6 +2809,7 @@ impl PluginHost {
             var b = Bindings.empty(none)
             b.vanilla = self.bindings.vanilla.copy()
             b.items = self.bindings.items.copy()
+            b.states = self.bindings.states.copy()
             b.custom = self.bindings.custom.copy()
             b.plugin = claim.index()
             b.worlds = directory.copy()
@@ -2907,6 +2954,7 @@ impl PluginHost {
         var b = Bindings.empty(none)
         b.vanilla = self.bindings.vanilla.copy()
         b.items = self.bindings.items.copy()
+        b.states = self.bindings.states.copy()
         b.custom = self.bindings.custom.copy()
         b.plugin = claim.index()
         b.worlds = some(Shared(self.dimensions.copy()))
@@ -2953,10 +3001,12 @@ impl PluginHost {
         // What the clock decides of a call on the tick budget is recorded, and a replay forces it,
         // a `mob_ai` call's too: its own record keeps no fuel, which a replay needs to stop one the
         // clock stopped where the recording's did (CAL-1737). A call for a client is taped the same,
-        // and spends that client's part of the budget for clients, a raw hook's too (CAL-2019).
+        // and spends that client's part of the budget for clients, a raw hook's too (CAL-2019). A
+        // raw hook's call for what the server sends is taped as a tick's is, a skip included, so a
+        // replay sends what the recording did (CAL-2072).
         let for_client = budget == Budget.Client or budget == Budget.Packet
         if for_client { self.plugins[i].guard.client = self.client }
-        let taped = if budget == Budget.Tick or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
+        let taped = if budget == Budget.Tick or budget == Budget.Outbound or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK { out.output = plugin_output(self.plugins[i]) }
         // A callback's answer its callback doesn't take fails it, as a failing status (CAL-2160).
@@ -3020,6 +3070,8 @@ impl PluginHost {
         // Its goal edits end, which the server undoes in its mobs between ticks, never under a
         // goal selector's pass (CAL-1853).
         if self.bindings.drop_goal_edits(u32.wrap(i)) { self.goal_version += 1 }
+        // Its path edits end too, undone between ticks as well (CAL-2138).
+        if self.bindings.drop_path_edits(u32.wrap(i)) { self.path_version += 1 }
         if let Backend.Wasm(_, _) = self.plugins[i].backend { self.plugins[i].backend = Backend.None }
         self.rebuild_hooks()
     }
@@ -3624,9 +3676,9 @@ impl PluginHost {
                 }
                 scheduler.snapshot()
             }
-            let (virtual_next, virtuals) = s.value.virtuals.snapshot()
+            let (virtual_next, virtual_eids, virtuals) = s.value.virtuals.snapshot()
             let (retained, queued) = s.value.post.carry()
-            carried = some(Carried { elapsed: elapsed, sessions: s.value.store.session_records(), tasks: tasks, retained: retained, queued: queued, routed: routed, due: due, streams: s.value.randoms.snapshot(), global_io: s.value.io.serial(), regional_io: s.value.regional_serials(), virtual_next: virtual_next, virtuals: virtuals })
+            carried = some(Carried { elapsed: elapsed, sessions: s.value.store.session_records(), tasks: tasks, retained: retained, queued: queued, routed: routed, due: due, streams: s.value.randoms.snapshot(), global_io: s.value.io.serial(), regional_io: s.value.regional_serials(), virtual_next: virtual_next, virtuals: virtuals, virtual_eids: virtual_eids })
         }
         self.drain_service_logs()
         let c = carried else return none
@@ -3638,7 +3690,7 @@ impl PluginHost {
     fn restore_carried(mut self, services: mut ServiceHost, carried: own Carried) {
         var missed = List<String>()
         services.inherit_work(carried.global_io, carried.regional_io, self.settings.probation)
-        services.virtuals.restore(carried.virtual_next, carried.virtuals, carried.trimmed)
+        services.virtuals.restore(carried.virtual_next, carried.virtual_eids, carried.virtuals, carried.trimmed)
         self.carried_streams = carried.streams
         self.carried_due = carried.due
         if services.store.restore_session_records(carried.sessions) != STATUS_OK {
@@ -3897,13 +3949,17 @@ impl PluginHost {
     // The lines the services logged for plugins, as notices.
     fn drain_service_logs(mut self) {
         var lines = List<(String, u32, String)>()
+        var over = List<String>()
         if let s = mut self.services {
             lines = s.value.logs.copy()
             s.value.logs.clear()
+            over = s.value.over_total.copy()
+            s.value.over_total.clear()
         }
         for (id, level, text) in lines {
             self.notices.push(Notice.Log(id.copy(), level, text.copy()))
         }
+        for id in over { self.notices.push(Notice.OverTotal(id.copy())) }
     }
 
     // Drops what the services keep of plugin `id` as it's disabled or unloads: its commands, nodes,
@@ -3937,9 +3993,10 @@ impl PluginHost {
     }
 
     /// What `who`, a player a hot restart carried, was shown as the old process let go: the
-    /// objects still kept, and the blocks of those whose plugins didn't load again.
-    pub fn carried_virtuals(self, who: Uuid) -> (List<(u64, Spec)>, List<Spec>) {
-        let s = self.services else return ([], [])
+    /// objects still kept, those whose plugins didn't load again, and the fake entity IDs its
+    /// client may still show.
+    pub fn carried_virtuals(self, who: Uuid) -> (List<(u64, Spec)>, List<Spec>, List<i32>) {
+        let s = self.services else return ([], [], [])
         return s.value.virtuals.carried_view(who)
     }
 
@@ -5269,6 +5326,9 @@ impl PluginHost {
         // the first handle, rather than clash with them (CAL-1853).
         let goal_edits = self.bindings.goal_edits.copy()
         let had_goals = self.bindings.drop_goal_edits(u32.wrap(i))
+        // So are its path edits, which the new version sets again without a conflict (CAL-2138).
+        let path_edits = self.bindings.path_edits.copy()
+        let had_paths = self.bindings.drop_path_edits(u32.wrap(i))
 
         // The new version loads at the old one's place.
         var old = self.plugins.remove(i)
@@ -5345,6 +5405,7 @@ impl PluginHost {
             self.bindings.hooks = hooks
             self.bindings.next_subscription = subscription
             self.bindings.goal_edits = goal_edits
+            self.bindings.path_edits = path_edits
             if let s = mut self.services { s.value.put_back(id.copy(), held) }
             self.notices.push(Notice.NotReloaded(id.copy(), from, why))
             if self.plugins[i].guard.disabled {
@@ -5378,9 +5439,12 @@ impl PluginHost {
             // Its mobs' goals are edited again between ticks: a goal the new version adds as the
             // old one did keeps its place, running or not, and its calls go to the new version.
             if had_goals or reg.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }
+            // And its path edits are applied again, the same ones changing nothing (CAL-2138).
+            if had_paths or reg.paths.len() != self.bindings.path_edits.value.len() { self.path_version += 1 }
             self.bindings.commit(reg)
-        } else if had_goals {
-            self.goal_version += 1
+        } else {
+            if had_goals { self.goal_version += 1 }
+            if had_paths { self.path_version += 1 }
         }
         self.posts.extend(out.effects.posts)
         let is_mob = fresh.mob_ai
@@ -5579,6 +5643,9 @@ pub struct Driver {
     pub handoffs: List<(usize, u64, Location)> = []
     pub disabled_during_dispatch: bool = false
     state: u32 = 0
+    // The packet the server sends that the calls are for, or none for what a client sends
+    // (CAL-2072).
+    out: OutCall? = none
 }
 
 impl NetPlugins for Driver {
@@ -5596,18 +5663,41 @@ impl NetPlugins for Driver {
         }
     }
 
+    fn outbound(mut self, out: OutCall?) {
+        self.out = out
+    }
+
+    fn unsent(mut self, plugin: u32, name: String, echoed: bool) {
+        if usize(plugin) < self.host.plugins.len() {
+            self.host.notices.push(Notice.Unsent(self.host.plugins[usize(plugin)].manifest.id.copy(), name.copy(), echoed))
+        }
+    }
+
+    fn spent(mut self, plugin: u32) {
+        if usize(plugin) < self.host.plugins.len() {
+            self.host.notices.push(Notice.Spent(self.host.plugins[usize(plugin)].manifest.id.copy()))
+        }
+    }
+
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
-        self.host.bindings.net = NetCall { connection: connection, state: self.state, kind: kind, target: target }
+        let outbound = self.out != none
+        let (no_cancel, no_replace) = if let o = self.out { (o.no_cancel, o.no_replace) } else { (false, false) }
+        self.host.bindings.net = NetCall { connection: connection, state: self.state, kind: kind, target: target, outbound: outbound, no_cancel: no_cancel, no_replace: no_replace }
         // A net call is for the connection the network set as the host's client, and always
-        // starts: a skipped one would refuse the client or lose what it sent (CAL-2019).
-        let budget = if self.host.client != 0 { Budget.Packet } else { Budget.Tick }
+        // starts: a skipped one would refuse the client or lose what it sent (CAL-2019). One for a
+        // packet the server sends is on the plugin's budget for those, which a skip leaves the
+        // packet as it is on (CAL-2072).
+        let budget = if outbound { Budget.Outbound } else if self.host.client != 0 { Budget.Packet } else { Budget.Tick }
         let out = self.host.call(usize(plugin), String("net"), SCOPE_NET, budget, kind, target, input)
         self.host.bindings.net = NetCall()
         if let fault = out.fault {
             if fault.disabled { self.disabled_during_dispatch = true }
         }
         if out.fault != none or out.status == none or out.code() < 0 {
-            return NetActions { failed: true }
+            // The clock gave a call it ran some time; one it gave none, as the recording's did
+            // replaying, was skipped.
+            let skipped = outbound and out.fault == none and out.status == none and self.enabled(plugin) and self.host.plugins[usize(plugin)].guard.clock().ms <= 0
+            return NetActions { failed: true, skipped: skipped }
         }
         return out.effects.actions
     }

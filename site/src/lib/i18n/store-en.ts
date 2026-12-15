@@ -326,7 +326,7 @@ export const STORE_EN: StoreDict = {
 		console: 'Runs console commands',
 		net_http: 'Makes web requests to the internet',
 		sockets: 'Opens network ports and connections',
-		raw_packets: 'Reads and changes network packets',
+		raw_packets: 'Reads, changes and drops the packets players send and are sent',
 		auth: 'Handles player logins',
 		modded_clients: 'Talks to modded clients',
 	},

@@ -613,7 +613,8 @@ impl DirectoryStore {
     /// The ID's owner may restage bytes another account left pending, or bytes approved for an
     /// owner the ID moved from whose entry isn't signed or revoked yet, and the review becomes
     /// theirs, without the feedback the decision gave the account before. Restaging identical
-    /// bytes repairs staging without resetting a decision.
+    /// bytes repairs staging without resetting a decision. Rejected bytes keep their rejection
+    /// and aren't staged again, and any of them still staged are removed.
     pub fn stage(self, inspected: Inspection, bytes: own List<u8>, uploader: Owner, ci: CiSource?, now: i64, loc: Locale) -> Staged ! StoreError {
         if uploader.problem() != none {
             return Staged.Refused([directory_upload_not_publisher(loc)])
@@ -677,6 +678,16 @@ impl DirectoryStore {
                 return Staged.Refused([why])
             },
         }
+        // Rejected bytes are never published, so they aren't moved into staging, where a stop
+        // before their removal would leave them for good.
+        if let was = try self.review(key.sha256.copy()) {
+            if was.decision == Decision.Rejected {
+                if not was.matches(key) { fail StoreError.InvalidRecord }
+                try remove_file(self.incoming())
+                try self.drop_staged(key.sha256.copy())
+                return Staged.Accepted(was)
+            }
+        }
         try self.keep(key.sha256.copy())
         _ = try self.db.execute(#"
             INSERT INTO reviews(sha256,id,release,provider,account,size,route,ci,draft,staged_at,notes) VALUES(?,?,?,?,?,?,?,?,?,?,?)
@@ -696,6 +707,14 @@ impl DirectoryStore {
 
     fn incoming(self) -> String {
         return "{self.root}/staging/incoming"
+    }
+
+    // Removes the staged bytes of `digest`, if they're there.
+    fn drop_staged(self, digest: String) ! StoreError {
+        let staged = "{self.root}/staging/{digest}.calcite"
+        if try kind(staged.copy()) == some(Kind.File) {
+            try remove_file(staged)
+        }
     }
 
     // Writes `bytes` to staging/incoming, synced.
@@ -893,7 +912,9 @@ impl DirectoryStore {
 
     /// As `decide`, keeping `feedback` with the decision for the uploader and the admins, with
     /// each CR LF as LF, or none when it's empty (CAL-1955). Also changes nothing when
-    /// `feedback_problem` finds one.
+    /// `feedback_problem` finds one. A rejection removes the staged bytes, which can't be
+    /// published. It stands when they can't be removed then: staging the bytes again removes
+    /// them.
     pub fn decide_with_feedback(self, key: Review, decision: Decision, official: bool, feedback: String, admin: Owner, now: i64) -> bool ! StoreError {
         if admin.problem() != none or decision == Decision.Pending {
             return false
@@ -913,6 +934,11 @@ impl DirectoryStore {
                 "#,
                 [Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Int(now), said,
                     Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy())])
+            // The rejection is saved, so failing now would leave the caller unsure of it and its
+            // upload still counted against the uploader's storage.
+            if changed == 1 {
+                if let err(_) = self.drop_staged(key.sha256.copy()) {}
+            }
             return changed == 1
         }
         try self.db.begin()
@@ -1132,6 +1158,18 @@ impl DirectoryStore {
         return count
     }
 
+    /// The sequence the next `sign_index` with `signer` gives the index, without taking it: one
+    /// above the last index this store signed, or the index floor of the key list `signer` was
+    /// loaded against if that's higher.
+    pub fn next_index_sequence(self, signer: OnlineKey) -> i64 ! StoreError {
+        var last: i64 = 0
+        if let state = try self.db.query_one("SELECT sequence FROM index_state WHERE one=1") {
+            let was = state[0].as_int() else fail StoreError.InvalidRecord
+            last = was
+        }
+        return sequence_after(last, signer)
+    }
+
     /// The next index, signed with `signer` at `now`, as the text to serve. It lists every
     /// published release not revoked, by publication order, with its signed entry, and every
     /// published release revoked since as withdrawn. Its sequence is one above the last index
@@ -1164,16 +1202,7 @@ impl DirectoryStore {
         if expires <= issued {
             fail StoreError.Signing("the online key `{signer.key_id()}` stops signing before an index issued at {issued} would start")
         }
-        var sequence = last + 1
-        // A root that drops a key sets the next list's floor above every index signed before it,
-        // and clients refuse an index below it.
-        if let list = signer.key_list() {
-            if let ok(doc) = parse_strict(list) {
-                if let Json.Int(floor) = doc.get(String("index_floor")) ?? Json.Null {
-                    sequence = sequence.max(floor)
-                }
-            }
-        }
+        let sequence = sequence_after(last, signer)
         if sequence > SAFE_INTEGER {
             fail StoreError.Signing(String("the index sequence is past the largest a signed document holds"))
         }
@@ -1598,6 +1627,21 @@ impl DirectoryStore {
 pub struct HandoverRecord {
     pub record: Json
     pub key_list: Json?
+}
+
+// The index sequence after `last`: one above it, or the index floor of the key list `signer` was
+// loaded against if that's higher. A root that drops a key sets the next list's floor above every
+// index signed before it, and clients refuse an index below it.
+fn sequence_after(last: i64, signer: OnlineKey) -> i64 {
+    var sequence = last + 1
+    if let list = signer.key_list() {
+        if let ok(doc) = parse_strict(list) {
+            if let Json.Int(floor) = doc.get(String("index_floor")) ?? Json.Null {
+                sequence = sequence.max(floor)
+            }
+        }
+    }
+    return sequence
 }
 
 // The review in `row`, whose first three columns are its ID, release version and decision.

@@ -33,11 +33,11 @@ pub struct LampItem {
 
 | 属性 | 注册的内容 |
 | --- | --- |
-| `@block(id, template:)` | 一个行为与 `template`（默认 `minecraft:stone`）相同的方块。每个字段是它的一个属性：`bool` 的取值是 `false` 和 `true`，整数的取值来自 `@range(min, max)`，且须在其类型范围内，`String` 的取值来自 `@values("a", "b")`，只用小写字母、数字和 `_`。每个字段的默认值都是字面量，这些默认值构成它的默认状态。一个方块最多有 65,536 个状态。 |
+| `@block(id, template:)` | 一个行为与 `template`（默认 `minecraft:stone`）相同的方块。每个字段是它的一个属性：`bool` 的取值是 `false` 和 `true`，整数的取值来自 `@range(min, max)`，且须在其类型范围内，从 `i32` 范围内开始时不得超过 2,147,483,647，`String` 的取值来自 `@values("a", "b")`，只用小写字母、数字和 `_`。每个字段的默认值都是字面量，这些默认值构成它的默认状态。一个方块最多有 65,536 个状态。 |
 | `@item(id, base:)` | 一个物品，其定义的键就是各字段及其默认值：`max_stack`（`i32`）、`components`（复合标签的 SNBT 文本，`String`，例如 `#"{'minecraft:rarity': 'rare'}"#`）、`block` 和 `base`（`String`）以及 `creative`（`bool`）。`base` 也可以作为参数而不是字段给出。其他名称或类型的字段，或服务器不接受的值（例如不在 1 到 99 之间的 `max_stack`，或不是 ID 的 `block` 或 `base`），会使构建失败。 |
 | `@entity(id)` | 一个实体类型，方式相同，键为 `width`、`height` 和 `eye_height`（`f32`），`category`（`String`），`tracking_range` 和 `update_interval`（`i32`），`fire_immune` 和 `summonable`（`bool`），`data`（数据槽复合标签列表的 SNBT 文本，`String`）以及 `callbacks`（`List<String>`）。`data` 数据槽的 `codec`，以及其 `default` 是否符合它，由服务器在加载插件时检查。 |
 
-字段无法给出的键，例如方块的 `hardness` 或它在某些状态下的光照，要在单独的部件中通过 `registry_register` 和 `block_states_register` 注册。下面是同一盏灯，点亮时发出 12 级光：
+字段无法给出的键，例如方块的 `resistance` 或它在某些状态下的红石信号，要在单独的部件中通过 `registry_register` 和 `block_states_register` 注册。下面是同一盏灯，抗爆性与石头相同，点亮时发出强度 15 的红石信号：
 
 ```calx
 import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT}
@@ -54,8 +54,8 @@ pub struct Content {}
 
 impl Part for Content {
     fn part_load(ctx: GlobalCtx) ! AbiError {
-        let lamp = try ctx.registry_register(REGISTRY_BLOCK, String("lamp"), try nbt(#"{template: "minecraft:redstone_lamp", hardness: 0.3f, item: "lamps:lamp"}"#))
-        _ = try ctx.block_states_register(lamp, try nbt(#"{properties: {lit: ["false", "true"]}, states: [{when: {lit: "true"}, light: 12}]}"#))
+        let lamp = try ctx.registry_register(REGISTRY_BLOCK, String("lamp"), try nbt(#"{template: "minecraft:redstone_lamp", resistance: 6.0f, item: "lamps:lamp"}"#))
+        _ = try ctx.block_states_register(lamp, try nbt(#"{properties: {lit: ["false", "true"]}, states: [{when: {lit: "true"}, weak: 15}]}"#))
         _ = try ctx.registry_register(REGISTRY_ITEM, String("lamp"), try nbt(#"{block: "lamps:lamp", base: "minecraft:redstone_lamp"}"#))
     }
 }
@@ -80,10 +80,10 @@ grant = ["registries"]
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `registry_register(registry, name, definition)` | 向某个 `REGISTRY_*` 注册表添加一个条目并返回其句柄。`name` 位于插件的命名空间（即插件 ID）中：`lamp` 和 `lamps:lamp` 相同。`definition` 是由下列键组成的 NBT 复合标签。 | 没有 `registries` 时返回 `missing_capability`。加载之后调用返回 `wrong_phase`。注册表不存在、名称不是 ID 或位于其他命名空间，定义不是 NBT 复合标签或无法读取，或没有 `modded_clients` 时物品没有 `base`，返回 `bad_argument`。名称已被占用时返回 `conflict`。定义对本次调用而言过大时返回 `budget_exceeded`。 |
-| `block_states_register(block, properties)` | 为自定义方块指定其状态，并返回第一个状态的 ID。其余状态按混合进制顺序排列，属性按名称排序，最后一个属性变化最快。 | `missing_capability`。加载之后、方块的状态已经指定过，或已注册下一个方块时返回 `wrong_phase`。句柄不是自定义方块时返回 `bad_handle`。方块属于其他插件时返回 `denied`。属性无法读取时返回 `bad_argument`。`budget_exceeded`。 |
+| `registry_register(registry, name, definition)` | 向某个 `REGISTRY_*` 注册表添加一个条目并返回其句柄。`name` 位于插件的命名空间（即插件 ID）中：`lamp` 和 `lamps:lamp` 相同。`definition` 是由下列键组成的 NBT 复合标签。 | 没有 `registries` 时返回 `missing_capability`。加载之后调用返回 `wrong_phase`。注册表不存在、名称不是 ID、位于其他命名空间或是保留名称（位于 `minecraft` 或 `calcite` 中，或是原版已有的条目），定义不是 NBT 复合标签或无法读取，没有 `modded_clients` 时物品没有 `base`，方块的 `shown` 不是原版方块状态，或没有 `modded_clients` 时原版客户端对方块的预测与服务器不同，返回 `bad_argument`。名称已被占用时返回 `conflict`。定义对本次调用而言过大时返回 `budget_exceeded`。 |
+| `block_states_register(block, properties)` | 为自定义方块指定其状态，并返回第一个状态的 ID。其余状态按混合进制顺序排列，属性按名称排序，最后一个属性变化最快。 | `missing_capability`。加载之后、方块的状态已经指定过，或已注册下一个方块时返回 `wrong_phase`。句柄不是自定义方块时返回 `bad_handle`。方块属于其他插件时返回 `denied`。属性无法读取、`shown` 不是原版方块状态，或没有 `modded_clients` 时原版客户端对某个状态的预测与服务器不同，返回 `bad_argument`。`budget_exceeded`。 |
 
-`properties` 是一个复合标签，包含：`properties`，每个属性的取值列表；`default`，默认状态的取值；以及 `states`，一个复合标签列表，每项包含 `when`（所匹配的属性值）和这些状态自己的光照、形状和信号等方块键。一个方块最多可以有 65,536 个状态。方块的状态也可以用相同的键写在其定义中。请在注册下一个方块之前指定：没有指定状态的方块只有一个状态。
+`properties` 是一个复合标签，包含：`properties`，每个属性的取值列表；`default`，默认状态的取值；以及 `states`，一个复合标签列表，每项包含 `when`（所匹配的属性值）和这些状态自己的光照、形状和信号等方块键。属性名和取值只能是 ASCII 字母、数字、`_`、`-`、`.` 和 `+`，即命令不加引号就能读取的字符。一个方块最多可以有 65,536 个状态。从某个 `i32` 起逐一递增的取值（如 `0`、`1`、`2`）构成整数属性，其值为 `i32`，因此从 2,147,483,647 或更小的值开始并超过它的连续取值会以 `bad_argument` 被拒绝。方块的状态也可以用相同的键写在其定义中。请在注册下一个方块之前指定：没有指定状态的方块只有一个状态。
 
 `id_resolve` 按名称查找自定义条目，与查找原版条目相同。
 
@@ -91,7 +91,7 @@ grant = ["registries"]
 
 | 注册表 | 定义键 |
 | --- | --- |
-| `REGISTRY_BLOCK` | `template`，提供其行为的原版方块（默认 `minecraft:stone`）；`hardness`、`resistance`、`sound`；`light` 和 `opacity`，0 到 15；`collision` 和 `outline`，以方块的十六分之一为单位的盒子列表 `[x0, y0, z0, x1, y1, z1]`；`weak`、`strong` 和 `conductor`，其红石信号；`replaceable`、`random_ticks`；`block_entity`；`item`；以及其状态。 |
+| `REGISTRY_BLOCK` | `template`，提供其行为的原版方块（默认 `minecraft:stone`）；`shown`，原版客户端在其位置看到的原版状态，例如 `minecraft:oak_slab[type=top]`；`hardness`、`resistance`、`sound`；`light` 和 `opacity`，0 到 15；`collision` 和 `outline`，以方块的十六分之一为单位的盒子列表 `[x0, y0, z0, x1, y1, z1]`；`weak`、`strong` 和 `conductor`，其红石信号；`replaceable`、`random_ticks`；`block_entity`；`item`；以及其状态。 |
 | `REGISTRY_ITEM` | `max_stack`，1 到 99（默认 64）；`components`，每个物品堆叠默认带有的数据组件；`block`，它放置的方块；`base`，原版客户端看到的代替它的原版物品；`creative`，创造模式玩家能否制造它（默认 true）。 |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`、`persistent`、`synced`。 |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`，它可以所在的方块；`ticks`；`sync`，是否将更改发送给该区块的玩家。 |
@@ -164,7 +164,17 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 
 生物群系、维度类型、魔咒和伤害类型是同步注册表：服务器在每个客户端配置时把它们发送给客户端，自定义条目会加入发送的内容中。
 
-其他注册表不会发送。客户端从自己的模组中得知这些注册表的条目，而服务器按数字 ID 发送自定义方块或实体，因此没有添加相同条目的模组的客户端无法显示它们。带有 `base` 的物品是例外（见下文），命令树也是：它们会用自定义参数类型的 `fallback` 代替该类型。对于模组编号方式不同的模组客户端，服务器会通过针对其连接的重映射发送该客户端自己的 ID，[原始数据包和模组客户端](raw-packets.md)介绍了这一点。
+其他注册表不会发送。客户端从自己的模组中得知这些注册表的条目，而服务器按数字 ID 发送自定义实体，因此没有添加相同条目的模组的客户端无法显示它们。方块和带有 `base` 的物品是例外（见下文），命令树也是：它们会用自定义参数类型的 `fallback` 代替该类型。对于模组编号方式不同的模组客户端，服务器会通过针对其连接的重映射发送该客户端自己的 ID，[原始数据包和模组客户端](raw-packets.md)介绍了这一点。
+
+### 原版客户端上的方块 {#blocks-on-vanilla-clients}
+
+自定义方块的每个状态都作为一个原版状态发送：即其 `shown` 指定的状态，或者默认情况下，其模板中在两者共有的属性上取值相同的状态。`shown` 省略的属性，在所显示的方块具有该属性时，取自定义状态的值。自定义类型的方块实体，如果其方块都显示为同一个方块，则作为该方块的原版类型发送，否则不发送。
+
+与模板某个属性同名的属性，会让每个状态具有模板中对应状态的行为：以 `minecraft:redstone_lamp` 为模板并带有 `lit` 属性的方块在点亮时光照为 15，以 `minecraft:oak_door` 为模板并带有门的属性的方块在每个状态下都具有门的形状。模板属性中没有的值取模板的默认值。定义中给出的键优先于模板的。
+
+原版客户端会预测方块的部分行为：碰撞箱和轮廓的形状、光照和不透明度、流体、是否可替换、硬度，以及使用它时的效果。如果方块的状态在其中任何一项上与所显示的状态不同，除非插件拥有 `modded_clients`，服务器会拒绝它，因为原版客户端与它碰撞、照亮、挖掘或使用它的方式会与服务器不同。带有 `use` 回调的方块不能显示为客户端会预测其使用效果的方块，例如箱子或门。保留模板使用效果的方块需要模板的所有属性，且值与模板相同、顺序一致。显示为客户端会按所在位置或其上的东西移动形状的方块（例如花、竹子、脚手架或细雪）也会被拒绝，因为服务器不会移动自定义方块的形状。声音、红石信号、抗爆性和随机刻不会被预测，可以不同。不是原版方块状态的 `shown` 无论有无 `modded_clients` 都会被拒绝。
+
+发送给原版客户端的方块标签和统计信息不包含自定义方块。拥有自己的方块重映射的连接，以及在插件为服务器重映射方块期间的所有连接，会改为收到重映射后的 ID。世界按 ID 保存自定义方块，没有该插件的服务器会把它们读作空气。
 
 ### 原版客户端上的物品 {#items-on-vanilla-clients}
 

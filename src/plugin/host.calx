@@ -8,6 +8,8 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
+import command.block_state.{parse_for_block}
+import command.reader.{Reader}
 import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
@@ -21,8 +23,9 @@ import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG}
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
-import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, packet_bytes, sendable}
+import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
+import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
 import plugin.permissions.{Answer, PermissionProvider}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost}
 import plugin.registries.{Def, PluginRegistries, entry_handle, entry_of, registry_name}
@@ -47,7 +50,8 @@ import world.blocks.{STATE_COUNT}
 import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
 import world.strict_stack.{strict_error}
 import world.modes.{GameType}
-import world.mob.{MobOrder, goal_driven, queue_order, species_named}
+import world.mob.{ENDER_DRAGON, MANNEQUIN, MobOrder, goal_driven, queue_order, species_named}
+import world.states.{ExtraBlock, StateCodec}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
@@ -158,6 +162,28 @@ impl GoalEditReg {
     }
 }
 
+/// A plugin's change to pathfinding, as `path_malus_set` or `path_block_type_set` made it at its
+/// load (CAL-2138): the plugin, by its place among the host's; and where `block`, the path type
+/// `path_type` the block state `state` is given, else the malus `malus` the mob type `target`, by
+/// its entity type ID, has for `path_type`.
+pub struct PathEditReg {
+    pub plugin: u32
+    pub block: bool = false
+    pub target: String = String()
+    pub state: u32 = 0
+    pub path_type: u8
+    pub malus: f32 = 0.0f32
+}
+
+impl PathEditReg {
+    // Whether it sets what `other` sets, so the later of the two is a conflict.
+    fn overlaps(self, other: PathEditReg) -> bool {
+        if self.block != other.block { return false }
+        if self.block { return self.state == other.state }
+        return self.target == other.target and self.path_type == other.path_type
+    }
+}
+
 pub struct Registration {
     pub worldgen: Map<String, Claim> = Map<String, Claim>()
     /// The mob types whose AI it replaces, by entity type ID (CAL-1568).
@@ -165,6 +191,8 @@ pub struct Registration {
     /// The goal edits of every plugin enabled before it, then its own, in the order they were
     /// made (CAL-1853).
     pub goals: List<GoalEditReg> = List<GoalEditReg>()
+    /// The path edits of every plugin enabled before it, then its own, as `goals` (CAL-2138).
+    pub paths: List<PathEditReg> = List<PathEditReg>()
     pub permission_priority: i32? = none
     pub events: Map<u32, u32> = Map<u32, u32>()
     pub custom: PluginRegistries
@@ -177,6 +205,11 @@ pub struct NetCall {
     pub state: u32 = 0
     pub kind: u32 = 0
     pub target: u64 = 0
+    /// A packet call for a packet the server sends, and whether `packet_cancel` or
+    /// `packet_replace` gives `denied` for it (CAL-2072).
+    pub outbound: bool = false
+    pub no_cancel: bool = false
+    pub no_replace: bool = false
 }
 
 impl NetCall {
@@ -436,10 +469,13 @@ fn read_stack(item: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?) {
 
 /// What a region or global call sent a connection, by its `connection` handle, which the network
 /// sends as the next tick starts, in the order the calls made them: a custom payload on a channel,
-/// or a play packet `packet_send` built, its ID and then its body (CAL-2069).
+/// or a play packet `packet_send` built, its ID and then its body (CAL-2069). Or a
+/// `packet_intercept_for` the network applies then: the plugin by number, the subscription, the
+/// connection, 0 for every connection, and on (CAL-2072).
 pub enum Post {
     Payload(u64, String, List<u8>)
     Packet(u64, List<u8>)
+    Intercept(u32, u64, u64, bool)
 }
 
 /// The entity IDs and random seeds a call that may spawn entities draws from (CAL-1592): its
@@ -802,12 +838,17 @@ pub struct Bindings {
     pub before_packs: bool = false
     pub vanilla: Shared<Registries>?
     text_codecs: Shared<ItemCodecs>? = none
+    /// Vanilla's block states and the custom blocks', which `block_state_resolve` and
+    /// `block_state_name` read once loading is over (CAL-2140).
+    pub states: Shared<StateCodec>? = none
     pub custom: Shared<PluginRegistries>
     pub hooks: Shared<Declarations>
     pub next_subscription: u32 = 0
     /// The enabled plugins' goal edits, in load order, then each plugin's in call order
     /// (CAL-1853).
     pub goal_edits: Shared<List<GoalEditReg>> = Shared(List<GoalEditReg>())
+    /// The enabled plugins' path edits, in the same order (CAL-2138).
+    pub path_edits: Shared<List<PathEditReg>> = Shared(List<PathEditReg>())
     pub plugin: u32
     pub net: NetCall = NetCall()
     pub event: EventCall? = none
@@ -932,11 +973,35 @@ impl Bindings {
         self.text_codecs = some(Shared(ItemCodecs.new(regs)))
     }
 
+    /// Shares one codec of vanilla's block states and the custom blocks' across calls, once the
+    /// custom blocks are frozen (CAL-2140).
+    pub fn prepare_states(mut self) {
+        let (_, blocks, _) = self.custom.value.numbered_blocks(true)
+        self.states = some(Shared(vanilla_states(self.vanilla).with_blocks(blocks)))
+    }
+
     pub fn commit(mut self, registration: own Registration) {
         self.custom = Shared(registration.custom)
         self.hooks = Shared(registration.hooks)
         self.next_subscription = registration.next_subscription
         self.goal_edits = Shared(registration.goals)
+        self.path_edits = Shared(registration.paths)
+    }
+
+    /// The path edits of the plugin `plugin` let go, as it's disabled (CAL-2138): whether it had
+    /// any.
+    pub fn drop_path_edits(mut self, plugin: u32) -> bool {
+        var kept = List<PathEditReg>()
+        var dropped = false
+        for r in self.path_edits.value {
+            if r.plugin == plugin {
+                dropped = true
+            } else {
+                kept.push(r.copy())
+            }
+        }
+        if dropped { self.path_edits = Shared(kept) }
+        return dropped
     }
 
     /// The goal edits of the plugin `plugin` let go, as it's disabled (CAL-1853): whether it had
@@ -956,7 +1021,7 @@ impl Bindings {
     }
 
     pub fn net_hooks(self) -> NetHooks {
-        return NetHooks { registered: self.hooks.value.copy(), server_remap: self.custom.value.server_remap.copy() }
+        return NetHooks { registered: self.hooks.value.copy(), server_remap: self.custom.value.server_remap.copy(), block_view: self.custom.value.block_view.copy() }
     }
 }
 
@@ -984,6 +1049,9 @@ pub struct CoreState {
     logs: List<u8> = List<u8>()
     log_bytes: usize = 0
     log_lines: usize = 0
+    // The block states a load's calls read, with how many custom blocks were numbered when it
+    // was made, until the load ends (CAL-2140).
+    load_states: (usize, StateCodec)? = none
 }
 
 impl CoreState {
@@ -1028,6 +1096,7 @@ impl CoreState {
         self.inventory_grants.clear()
         self.kept.clear()
         self.kept_set = false
+        self.load_states = none
     }
 
     fn reserve(mut self, bytes: usize) -> bool {
@@ -1066,7 +1135,7 @@ impl CoreState {
         var e = self.changes()
         if e.value.load == none {
             let b = self.bindings else panic("registration outside plugin dispatch")
-            e.value.load = some(Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription, goals: b.goal_edits.value.copy() })
+            e.value.load = some(Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription, goals: b.goal_edits.value.copy(), paths: b.path_edits.value.copy() })
         }
         return e
     }
@@ -1103,6 +1172,43 @@ impl CoreState {
             2 => some(v.value.world[v.value.find_world(key)!].entries[n].to_string()),
             _ => none,
         }
+    }
+
+    // The block states `block_state_resolve` and `block_state_name` read (CAL-2140): while
+    // loading, vanilla's and the custom blocks numbered so far, with the name of one whose states
+    // aren't yet; else vanilla's and every custom block's.
+    fn block_states(mut self, ctx: CtxToken) -> (StateCodec, String?) {
+        if ctx.in_load() {
+            let (count, _, pending) = self.load_blocks(false)
+            if let kept = self.load_states {
+                if kept.0 == count { return (kept.1.copy(), pending) }
+            }
+            let (_, blocks, _) = self.load_blocks(true)
+            let vanilla = if let b = self.bindings { b.vanilla.copy() } else { none }
+            let codec = vanilla_states(vanilla).with_blocks(blocks)
+            self.load_states = some((count, codec.copy()))
+            return (codec, pending)
+        }
+        let b = self.bindings else return (vanilla_states(none), none)
+        if let shared = b.states {
+            if shared.value.total() == b.custom.value.state_total() { return (shared.value.copy(), none) }
+        }
+        let (_, blocks, _) = b.custom.value.numbered_blocks(true)
+        return (vanilla_states(b.vanilla).with_blocks(blocks), none)
+    }
+
+    // `PluginRegistries.numbered_blocks` of the custom blocks a load sees: its own registration,
+    // else what the plugins before it registered (CAL-2140).
+    fn load_blocks(mut self, list: bool) -> (usize, List<ExtraBlock>, String?) {
+        if self.effects != 0 {
+            let e = self.changes()
+            var found: (usize, List<ExtraBlock>, String?)? = none
+            if let reg = e.value.load { found = some(reg.custom.numbered_blocks(list)) }
+            unsafe { _ = e.into_ptr() }
+            if let f = found { return f }
+        }
+        let b = self.bindings else return (0, List<ExtraBlock>(), none)
+        return b.custom.value.numbered_blocks(list)
     }
 
     fn grant_inventory(mut self, player: u64) -> AbiHandle ! i32 {
@@ -1183,6 +1289,15 @@ impl CoreState {
     }
 }
 
+// Vanilla's block states, from the block registry of `vanilla`, else the built-in one.
+fn vanilla_states(vanilla: Shared<Registries>?) -> StateCodec {
+    if let v = vanilla {
+        if let b = v.value.find_builtin(String("block")) { return StateCodec.new(v.value.builtin[b]) }
+    }
+    let builtin = Registries { builtin: builtin_registries(), synced: [] }
+    return StateCodec.new(builtin.builtin[builtin.find_builtin(String("block"))!])
+}
+
 // The state at `addr`, borrowed from its box, which the caller hands back with `into_ptr`.
 unsafe fn state_at(addr: u64) -> Box<CoreState> {
     let cell: [u64; 1] = [addr]
@@ -1235,6 +1350,7 @@ fn weigh(r: Routed) -> usize {
         bytes += EFFECT_OVERHEAD + match post {
             Post.Payload(_, channel, payload) => channel.len() + payload.len(),
             Post.Packet(_, packet) => packet.len(),
+            Post.Intercept(_, _, _, _) => 0,
         }
     }
     if r.effects.invalidate { bytes += EFFECT_OVERHEAD }
@@ -1279,6 +1395,17 @@ pub struct CoreHost {
 }
 
 impl CoreHost {
+    // Whether `connection`, a connection handle, is an online player's, as a region or the global
+    // instance reaches a connection (CAL-2069): `stale_handle` for the current-connection handle
+    // and a player who has left or is leaving.
+    fn connection_online(self, connection: AbiHandle) -> i32 {
+        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if connection.generation() == 0 { return STATUS_STALE_HANDLE }
+        let p = self.lookup(AbiHandle.make(HANDLE_PLAYER, connection.index(), connection.generation())) else return STATUS_STALE_HANDLE
+        if p.departing { return STATUS_STALE_HANDLE }
+        return STATUS_OK
+    }
+
     // Whether the call is a packet call, for the handshake where `handshake` says so (CAL-2071).
     fn in_packet_call(self, handshake: bool) -> bool {
         let s = unsafe { state_at(self.state) }
@@ -1287,13 +1414,18 @@ impl CoreHost {
         return net.kind == CALL_KIND_PACKET and (not handshake or net.state == PROTOCOL_STATE_HANDSHAKE)
     }
 
-    // `packet_replace`, and `handshake_replace` where `handshake` says so.
+    // `packet_replace`, and `handshake_replace` where `handshake` says so. A packet the server sends
+    // takes a body no longer than one `packet_send` sends (CAL-2072).
     fn replace_packet(self, data: List<u8>, handshake: bool) -> i32 {
         let packet = self.in_packet_call(handshake)
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
         let status = if not packet {
             STATUS_WRONG_PHASE
+        } else if s.value.bindings!.net.no_replace {
+            STATUS_DENIED
+        } else if s.value.bindings!.net.outbound and data.len() > MAX_PAYLOAD {
+            STATUS_BAD_ARGUMENT
         } else if not s.value.reserve(data.len()) {
             STATUS_BUDGET_EXCEEDED
         } else {
@@ -1757,6 +1889,41 @@ impl CoreHost {
         if let reg = mut e.value.load { reg.goals.push(kept) }
         return (leave(s, e, STATUS_OK), given)
     }
+
+    // A path edit kept with the plugin's load registration, `edit` for its plugin's (CAL-2138), as
+    // a goal edit is: a block state's of a state some block has, custom blocks' as numbered so
+    // far.
+    fn path_edit(self, ctx: CtxToken, edit: own PathEditReg) -> i32 {
+        if self.features & (1u64 << FEATURE_PROVIDERS) == 0 { return STATUS_UNSUPPORTED }
+        var s = unsafe { state_at(self.state) }
+        if not ctx.in_load() or s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let plugin = s.value.bindings!.plugin
+        if not s.value.reserve(edit.target.len() + PATH_EDIT_BYTES) { return exhausted(s) }
+        var e = s.value.registration()
+        if edit.block and edit.state >= e.value.load!.custom.state_total() { return leave(s, e, STATUS_BAD_ARGUMENT) }
+        var clash = false
+        for r in e.value.load!.paths {
+            if r.overlaps(edit) { clash = true }
+        }
+        if clash { return leave(s, e, STATUS_CONFLICT) }
+        var kept = edit
+        kept.plugin = plugin
+        if let reg = mut e.value.load { reg.paths.push(kept) }
+        return leave(s, e, STATUS_OK)
+    }
+}
+
+// What a path edit counts against its load's effect budget, besides its type's name (CAL-2138).
+const PATH_EDIT_BYTES: usize = 24
+
+// Whether a block state can have the path type `t` of itself, `getPathTypeFromState`, so a plugin
+// may give it one (CAL-2138).
+fn block_path_type(t: u32) -> bool {
+    let types = [PATH_TYPE_BLOCKED, PATH_TYPE_OPEN, PATH_TYPE_DROP_DOWN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_FENCE, PATH_TYPE_LAVA, PATH_TYPE_WATER, PATH_TYPE_RAIL, PATH_TYPE_FIRE, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_LEAVES, PATH_TYPE_STICKY, PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_DAMAGE_CAUTIOUS]
+    return types.contains(t)
 }
 
 // What an order counts against a call's effect budget, kept or replaced.
@@ -2353,6 +2520,24 @@ impl HostV1 for CoreHost {
         return status
     }
 
+    // Pathfinding as plugins change it at their load (CAL-2138): a mob type's maluses, which hold
+    // over what its goals set, and the path types of block states, the same for every mob, as the
+    // level's path types are kept for all of them. A second change of the same malus or state is
+    // refused, `conflict`, as goal edits are. No search moves the mannequin, which has no AI, or the
+    // dragon, which its phases fly, so neither takes maluses.
+    fn path_malus_set(mut self, ctx: CtxToken, target: String, path_type: u32, malus: f32) -> i32 {
+        if path_type > PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER or not malus.is_finite() or malus < -1.0f32 { return STATUS_BAD_ARGUMENT }
+        if not valid_target(target) or target == "*" { return STATUS_BAD_ARGUMENT }
+        let species = species_named(target) else return STATUS_UNSUPPORTED
+        if species == MANNEQUIN or species == ENDER_DRAGON { return STATUS_UNSUPPORTED }
+        return self.path_edit(ctx, PathEditReg { plugin: 0, target: target.copy(), path_type: u8.wrap(path_type), malus: malus })
+    }
+
+    fn path_block_type_set(mut self, ctx: CtxToken, state: u32, path_type: u32) -> i32 {
+        if not block_path_type(path_type) { return STATUS_BAD_ARGUMENT }
+        return self.path_edit(ctx, PathEditReg { plugin: 0, block: true, state: state, path_type: u8.wrap(path_type) })
+    }
+
     fn permission_invalidate(mut self, ctx: CtxToken) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
         var s = unsafe { state_at(self.state) }
@@ -2745,12 +2930,59 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    // `BlockStateParser.parseForBlock` of `state` with no NBT, which must read all of it, over
+    // vanilla's states and the custom blocks' (CAL-2140): `not_found` for a block there isn't,
+    // `wrong_phase` while loading for a custom block whose states aren't numbered yet, and
+    // `bad_argument` for anything else that doesn't read.
+    fn block_state_resolve(mut self, ctx: CtxToken, state: String, out: mut u32) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let (codec, pending) = s.value.block_states(ctx)
+        unsafe { _ = s.into_ptr() }
+        var r = Reader.new(state.copy())
+        if r.can_read() and r.peek() == '#' { return STATUS_BAD_ARGUMENT }
+        let id = match r.read_identifier() {
+            ok(found) => found,
+            err(_) => return STATUS_BAD_ARGUMENT,
+        }
+        // A name stops at what can't be in one.
+        if r.can_read() and r.peek() != '[' { return STATUS_BAD_ARGUMENT }
+        let name = id.to_string()
+        if let err(_) = codec.blocks.parse(name.copy()) {
+            if let waiting = pending {
+                if waiting == name { return STATUS_WRONG_PHASE }
+            }
+            // An empty path reads only as a block a plugin registered with one, such as `demo:`;
+            // nothing else reads as `minecraft:`.
+            if id.path.is_empty() { return STATUS_BAD_ARGUMENT }
+            return STATUS_NOT_FOUND
+        }
+        var whole = Reader.new(state.copy())
+        let parsed = match parse_for_block(mut whole, codec, false) {
+            ok(b) => b,
+            err(_) => return STATUS_BAD_ARGUMENT,
+        }
+        if whole.can_read() { return STATUS_BAD_ARGUMENT }
+        out = parsed.state
+        return STATUS_OK
+    }
+
+    // `BlockStateParser.serialize` of `state`, `bad_argument` past the last state (CAL-2140).
+    fn block_state_name(mut self, ctx: CtxToken, state: u32, out: mut String) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let (codec, _) = s.value.block_states(ctx)
+        unsafe { _ = s.into_ptr() }
+        if state >= codec.total() { return STATUS_BAD_ARGUMENT }
+        out.push_str(codec.command_text(state))
+        return STATUS_OK
+    }
+
     fn registry_register(mut self, ctx: CtxToken, registry: u32, name: String, definition: List<u8>, out: mut AbiHandle) -> i32 {
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(self.id.len() + name.len() * 2 + definition.len()) { return exhausted(s) }
         var e = s.value.registration()
         let plugin = s.value.bindings!.plugin
-        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, self.id, registry, name, definition, mut s.value.effect_left, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0) } else { panic("no load") }
+        let vanilla = s.value.bindings!.vanilla.copy()
+        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, self.id, registry, name, definition, mut s.value.effect_left, vanilla, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0) } else { panic("no load") }
         if status == STATUS_OK {
             out = s.value.bindings!.handle(registry, h.index())
         }
@@ -2766,7 +2998,7 @@ impl HostV1 for CoreHost {
             if item != none and item!.plugin != s.value.bindings!.plugin {
                 (STATUS_DENIED, 0u32)
             } else {
-                reg.custom.block_states_budgeted(block, properties, mut s.value.effect_left)
+                reg.custom.block_states_budgeted(block, properties, mut s.value.effect_left, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0)
             }
         } else { panic("no load") }
         out = first
@@ -2888,6 +3120,50 @@ impl HostV1 for CoreHost {
         return leave(s, e, status)
     }
 
+    // While loading, how a clientbound interception starts. In a net call, for the call's own
+    // connection or every connection, from when the call returns; elsewhere, for an online
+    // player's connection or every connection, queued for the network to apply as the next tick
+    // starts (CAL-2072).
+    fn packet_intercept_for(mut self, ctx: CtxToken, subscription: AbiHandle, connection: u64, on: bool) -> i32 {
+        if ctx.in_load() {
+            var s = unsafe { state_at(self.state) }
+            if not s.value.reserve(0) { return exhausted(s) }
+            var e = s.value.registration()
+            let plugin = s.value.bindings!.plugin
+            let status = if let reg = mut e.value.load { reg.hooks.start_on(plugin, subscription, connection, on) } else { panic("no load") }
+            return leave(s, e, status)
+        }
+        let (mob, _) = self.mob_phase()
+        if mob { return STATUS_WRONG_PHASE }
+        let net = ctx.scope() == SCOPE_NET
+        let target = AbiHandle { raw: connection }
+        let reached = if net or connection == 0 or target.kind() != HANDLE_CONNECTION { STATUS_OK } else { self.connection_online(target) }
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        var status = STATUS_WRONG_PHASE
+        var plugin = 0u32
+        if let b = s.value.bindings {
+            plugin = b.plugin
+            status = if b.hooks.value.out_hook(b.plugin, subscription) == none or (connection != 0 and target.kind() != HANDLE_CONNECTION) {
+                STATUS_BAD_HANDLE
+            } else if net and connection != 0 {
+                b.net.check(target)
+            } else {
+                reached
+            }
+        }
+        if status == STATUS_OK {
+            if not s.value.reserve(0) {
+                status = STATUS_BUDGET_EXCEEDED
+            } else if net {
+                e.value.actions.settings.push(OutSetting { subscription: subscription.raw, all: connection == 0, on: on })
+            } else {
+                e.value.posts.push(Post.Intercept(plugin, subscription.raw, connection, on))
+            }
+        }
+        return leave(s, e, status)
+    }
+
     // The handshake calls work only in a packet call for a handshake, the packet calls in any.
     fn handshake_read(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         return if self.in_packet_call(true) { self.invocation_input(ctx, mut out) } else { STATUS_WRONG_PHASE }
@@ -2906,14 +3182,15 @@ impl HostV1 for CoreHost {
     }
 
     // Drops the packet a packet call is for (CAL-2071). The handshake can't be, as its connection
-    // would have no state to go on in.
+    // would have no state to go on in, nor a packet the server sends whose `OutRule` says Calcite
+    // keeps what it sent (CAL-2072).
     fn packet_cancel(mut self, ctx: CtxToken) -> i32 {
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
         let net = s.value.bindings!.net
         let status = if net.kind != CALL_KIND_PACKET {
             STATUS_WRONG_PHASE
-        } else if net.state == PROTOCOL_STATE_HANDSHAKE {
+        } else if net.state == PROTOCOL_STATE_HANDSHAKE or net.no_cancel {
             STATUS_DENIED
         } else {
             e.value.actions.cancel()
@@ -2991,10 +3268,9 @@ impl HostV1 for CoreHost {
         if mob { return STATUS_WRONG_PHASE }
         let net = ctx.scope() == SCOPE_NET
         if not net {
-            if state != PROTOCOL_STATE_PLAY or self.directory() == none { return STATUS_WRONG_PHASE }
-            if connection.generation() == 0 { return STATUS_STALE_HANDLE }
-            let p = self.lookup(AbiHandle.make(HANDLE_PLAYER, connection.index(), connection.generation())) else return STATUS_STALE_HANDLE
-            if p.departing { return STATUS_STALE_HANDLE }
+            if state != PROTOCOL_STATE_PLAY { return STATUS_WRONG_PHASE }
+            let reached = self.connection_online(connection)
+            if reached != STATUS_OK { return reached }
         }
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()

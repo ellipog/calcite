@@ -3,11 +3,79 @@
 /// deflated with zlib, or a VarInt 0 then the packet as it is if it's shorter than the threshold.
 module protocol.compression
 
-import protocol.wire.{DecodeError, Reader, Writer}
-import std.zlib.{Format, Error, compress_into, decompress_into}
+import protocol.wire.{DecodeError, Reader}
+import std.zlib.{Format, Error, adler32, compress_into, decompress_into}
+
+extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
 /// The longest a packet can be before compression, in either direction.
 pub const MAX_UNCOMPRESSED: usize = 8388608
+
+pub struct DeflatedTail {
+    header: (u8, u8)
+    raw: List<u8>
+    adler: u32
+    len: usize
+}
+
+pub fn deflate_tail(tail: List<u8>) -> DeflatedTail? {
+    var raw = List<u8>()
+    compress_into(tail, 0, tail.len(), Format.Raw, 6, mut raw)
+    if raw.len() < 6 {
+        return none
+    }
+    let header = (0x78u8, 0x9Cu8)
+    return some(DeflatedTail { header: header, raw: raw, adler: adler32(tail), len: tail.len() })
+}
+
+pub fn adler32_combine(first: u32, second: u32, second_len: usize) -> u32 {
+    let base = 65521u64
+    let first_low = u64(first & 0xFFFFu32)
+    let second_low = u64(second & 0xFFFFu32)
+    let first_high = u64(first >> 16)
+    let second_high = u64(second >> 16)
+    let low = (first_low + second_low + base - 1u64) % base
+    let length = u64(second_len) % base
+    let high = (first_high + second_high + length * ((first_low + base - 1u64) % base)) % base
+    return u32.wrap((high << 16) | low)
+}
+
+pub fn compress_spliced(prefix: List<u8>, tail: DeflatedTail, threshold: i32) -> List<u8>? {
+    if threshold < 0 or prefix.len() > 65535usize or tail.len > MAX_UNCOMPRESSED {
+        return none
+    }
+    let total = prefix.len() + tail.len
+    if total < usize.wrap(threshold) or total > MAX_UNCOMPRESSED {
+        return none
+    }
+    let length = u32.wrap(prefix.len())
+    let inverse = 0xFFFFu32 - length
+    var out = List<u8>()
+    var n = u32.wrap(i32.wrap(total))
+    loop {
+        if (n & 0xFFFFFF80u32) == 0u32 {
+            out.push(u8.wrap(n))
+            break
+        }
+        out.push(u8.wrap((n & 0x7Fu32) | 0x80u32))
+        n >>= 7
+    }
+    out.push(tail.header.0)
+    out.push(tail.header.1)
+    out.push(0u8)
+    out.push(u8.wrap(length))
+    out.push(u8.wrap(length >> 8))
+    out.push(u8.wrap(inverse))
+    out.push(u8.wrap(inverse >> 8))
+    out.extend(prefix)
+    out.extend(tail.raw)
+    let check = adler32_combine(adler32(prefix), tail.adler, tail.len)
+    out.push(u8.wrap(check >> 24))
+    out.push(u8.wrap(check >> 16))
+    out.push(u8.wrap(check >> 8))
+    out.push(u8.wrap(check))
+    return some(out)
+}
 
 /// The packet as a compressed frame's body: deflated at level 6, Java's default, unless it's
 /// shorter than `threshold`. A packet over `MAX_UNCOMPRESSED` fails with vanilla's message.
@@ -17,15 +85,68 @@ pub fn compress(packet: List<u8>, threshold: i32) -> List<u8> ! String {
         fail "Packet too big (is {n}, should be less than 8388608)"
     }
     if threshold > 0 and n < usize.wrap(threshold) {
-        var w = Writer.with_capacity(n + 1)
-        w.varint(0)
-        w.raw(packet)
-        return w.into_bytes()
+        var out = List<u8>()
+        out.reserve(n + 1usize)
+        out.push(0u8)
+        if n > 0usize {
+            unsafe {
+                _ = memcpy(out.as_mut_ptr().add(1usize), packet.as_ptr(), n)
+                out.set_len(n + 1usize)
+            }
+        }
+        return out
     }
-    var w = Writer.with_capacity(5)
-    w.varint(i32.wrap(n))
-    var out = w.into_bytes()
+    var out = List<u8>()
+    var u = u32.wrap(i32.wrap(n))
+    loop {
+        if (u & 0xFFFFFF80u32) == 0u32 {
+            out.push(u8.wrap(u))
+            break
+        }
+        out.push(u8.wrap((u & 0x7Fu32) | 0x80u32))
+        u >>= 7
+    }
     compress_into(packet, 0, n, Format.Zlib, 6, mut out)
+    return out
+}
+
+/// Like `compress`, deflating into `scratch` and returning a right-sized body so cached
+/// compressed packets don't retain `cx_deflate_bound` slack capacity.
+pub fn compress_with_scratch(packet: List<u8>, threshold: i32, scratch: mut List<u8>) -> List<u8> ! String {
+    let n = packet.len()
+    if n > MAX_UNCOMPRESSED {
+        fail "Packet too big (is {n}, should be less than 8388608)"
+    }
+    if threshold > 0 and n < usize.wrap(threshold) {
+        var out = List<u8>()
+        out.reserve(n + 1usize)
+        out.push(0u8)
+        if n > 0usize {
+            unsafe {
+                _ = memcpy(out.as_mut_ptr().add(1usize), packet.as_ptr(), n)
+                out.set_len(n + 1usize)
+            }
+        }
+        return out
+    }
+    scratch.clear()
+    var u = u32.wrap(i32.wrap(n))
+    loop {
+        if (u & 0xFFFFFF80u32) == 0u32 {
+            scratch.push(u8.wrap(u))
+            break
+        }
+        scratch.push(u8.wrap((u & 0x7Fu32) | 0x80u32))
+        u >>= 7
+    }
+    compress_into(packet, 0, n, Format.Zlib, 6, mut scratch)
+    let out_len = scratch.len()
+    var out = List<u8>()
+    out.reserve(out_len)
+    unsafe {
+        _ = memcpy(out.as_mut_ptr(), scratch.as_ptr(), out_len)
+        out.set_len(out_len)
+    }
     return out
 }
 

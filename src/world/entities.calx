@@ -89,7 +89,7 @@ import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets}
 import world.navigation.{MoveControl, NavLevel}
 import world.path_ahead.{PathAhead, PathAsk}
-import world.paths.{PathTypeCache, state_at}
+import world.paths.{PathTable, PathTypeCache, state_at}
 import world.poi.{Pois}
 import world.portal.{free_center}
 import world.pos.{BlockPos, ChunkPos}
@@ -468,6 +468,10 @@ pub const PEARL_TICKET_TICKS: i64 = 40
 /// How long what a removed projectile or thrown item made of game events is kept, `gone_sources`:
 /// longer than any vibration it made, or a sensor's clicking it made, takes to arrive (CAL-781).
 const GONE_SOURCE_TICKS: i64 = 100
+// `find_blast_candidates` splits the entities it looks at into this many parts at once where
+// there are at least `BLAST_PAR_MIN` of them.
+const BLAST_PARTS: usize = 8
+const BLAST_PAR_MIN: usize = 256
 
 /// An entity a nether portal's to take as its next tick handles it, as its level's tick begins
 /// (D578): its ID, where it is, how big, how far it's fallen, and its portal.
@@ -1667,6 +1671,9 @@ pub struct Entities {
     // after each, while nothing changes it (CAL-2060).
     pub path_types: PathTypeCache = PathTypeCache()
     sent_seen: u64 = 0
+    // How many times plugins have changed the path types of block states, after which every path
+    // type the level and its workers kept is read again (CAL-2138).
+    path_epoch: u64 = 0
     // The mobs given searches found ahead of their turns, which let go of them as the next are
     // given (CAL-2038).
     ahead_given: List<i32> = List<i32>()
@@ -2286,8 +2293,9 @@ impl Entities {
         ctx.shown.clear()
         ctx.shown_after.clear()
         ctx.shown_by.clear()
-        if ctx.sent_seen != self.sent_seen {
+        if ctx.sent_seen != self.sent_seen or ctx.path_epoch != self.path_epoch {
             ctx.sent_seen = self.sent_seen
+            ctx.path_epoch = self.path_epoch
             ctx.path_types = PathTypeCache()
         }
         return i
@@ -4560,11 +4568,33 @@ impl Entities {
         }
     }
 
-    /// Whether `held` are the claims on the species `s` the level holds this tick (CAL-1799,
-    /// CAL-1800).
-    pub fn holds_claims(self, s: i32, held: MobClaims) -> bool {
-        let mine = self.mob_claims.find(s) else return false
-        return mine == held
+    /// The maluses plugins pin, `table`'s, in every mob of the types `species`, as the next tick
+    /// starts (CAL-2138): none where the table has none for its type.
+    pub fn pin_mob_maluses(mut self, table: PathTable, species: Set<i32>) {
+        if species.is_empty() {
+            return
+        }
+        var ids = List<i32>()
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(m) = e.value else continue
+            if species.contains(m.species) { ids.push(m.living.body.id) }
+        }
+        for id in ids {
+            if let lent = self.lend_mob(id) {
+                var m = lent
+                let pins = table.pins_of(m.species)
+                m.pin_maluses(pins)
+                self.give_back_mob(m)
+            }
+        }
+    }
+
+    /// Forgets every path type the level and its workers kept, as plugins give block states other
+    /// types between ticks (CAL-2138).
+    pub fn forget_path_types(mut self) {
+        self.path_types = PathTypeCache()
+        self.path_epoch += 1
     }
 
     /// Whether `id` is a mob of a species plugins' `mob_ai` claim this tick, to wrap or replace
@@ -12035,11 +12065,10 @@ impl Entities {
         let x1 = section(b.max_x + 2.0)
         let y1 = section(b.max_y + 0.0)
         let z1 = section(b.max_z + 2.0)
-        let has_thrown = not self.thrown_off.is_empty()
-        let has_players = not self.players_in.is_empty()
         let pos_z0 = if z0 < 0 { 0 } else { z0 }
         let neg_z1 = if z1 >= 0 { -1 } else { z1 }
-        let kinds = 2047 | FALLING | BOATS | CARTS | PLAYERS | PROPS | KNOTS | HANGING
+        var keys = List<i64>()
+        var total: usize = 0
         for sx in x0..=x1 {
             for pass in 0..2 {
                 let zs = if pass == 0 { pos_z0 } else { z0 }
@@ -12059,145 +12088,185 @@ impl Entities {
                             continue
                         }
                         let sec = self.sections.find(key) else continue
-                        for id in sec {
-                            if id == except or (has_thrown and self.thrown_off.contains(id)) {
-                                continue
-                            }
-                            if has_players and self.players_in.contains(id) {
-                                out.push(Reached {
-                                    id: id,
-                                    bounds: Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 },
-                                    x: 0.0,
-                                    y: 0.0,
-                                    z: 0.0,
-                                    eyes: 0.0,
-                                    mover: Mover { y: 0.0, fall: 0.0 },
-                                    kind: 0,
-                                    invisible: false,
-                                    resistance: 0.0,
-                                    idx: 0,
-                                    is_player: true,
-                                })
-                                continue
-                            }
-                            let idx = self.at.get(id) else continue
-                            let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
-                            match e.value! {
-                                Entity.Tnt(p) => {
-                                    let bounds = p.body.bounding_box()
-                                    if not bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                                        continue
-                                    }
-                                    let dx = p.body.x - ex
-                                    let dy = p.body.y - ey
-                                    let dz = p.body.z - ez
-                                    if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
-                                        continue
-                                    }
-                                    out.push(Reached { id: p.body.id, bounds: bounds, x: p.body.x, y: p.body.y, z: p.body.z, eyes: 0.0, mover: p.body.mover(), kind: 1024, invisible: false, resistance: 0.0, idx: idx, is_player: false })
-                                },
-                                Entity.Item(i) => {
-                                    if not affects_blocklike {
-                                        continue
-                                    }
-                                    let bounds = i.body.bounding_box()
-                                    if not bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                                        continue
-                                    }
-                                    let dx = i.body.x - ex
-                                    let dy = i.body.y - ey
-                                    let dz = i.body.z - ez
-                                    if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
-                                        continue
-                                    }
-                                    out.push(Reached { id: i.body.id, bounds: bounds, x: i.body.x, y: i.body.y, z: i.body.z, eyes: f64(i.body.eyes), mover: i.body.mover(), kind: 1, invisible: false, resistance: 0.0, idx: idx, is_player: false })
-                                },
-                                Entity.Mob(m) => {
-                                    if not mob_intersects(m.living.body, b) or m.ignores_explosion() {
-                                        continue
-                                    }
-                                    let dx = m.living.body.x - ex
-                                    let dy = m.living.body.y - ey
-                                    let dz = m.living.body.z - ez
-                                    if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
-                                        continue
-                                    }
-                                    var r = reached_body(m.living.body, 8, false, m.living.attributes.value(resistance))
-                                    r.idx = idx
-                                    out.push(r)
-                                },
-                                _ => {
-                                    let kind = match e.value! {
-                                        Entity.Orb(_) => 2,
-                                        Entity.Stand(_) => 4,
-                                        Entity.Arrow(_) => 16,
-                                        Entity.Thrown(_) => 32,
-                                        Entity.Cloud(_) => 64,
-                                        Entity.Crystal(_) => 128,
-                                        Entity.Eye(_) => 256,
-                                        Entity.Fireball(_) => 512,
-                                        Entity.Falling(_) => FALLING,
-                                        Entity.Boat(_) => BOATS,
-                                        Entity.Cart(_) => CARTS,
-                                        Entity.Knot(_) => 2048,
-                                        Entity.Hanging(_) => HANGING,
-                                        Entity.Fangs(_) => 8192,
-                                        Entity.Bolt(_) => 32768,
-                                        Entity.Omen(_) => OMENS,
-                                        Entity.Prop(_) => PROPS,
-                                        Entity.Custom(_) => PROPS,
-                                        _ => 0,
-                                    }
-                                    if kind & kinds == 0 {
-                                        continue
-                                    }
-                                    let other = box_of(e.value!)
-                                    if not other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                                        continue
-                                    }
-                                    var r = match e.value! {
-                                        Entity.Orb(o) => reached_body(o.body, 2, false, 0.0),
-                                        Entity.Stand(a) => reached_body(a.living.body, 4, a.invisible, a.living.attributes.value(resistance)),
-                                        Entity.Arrow(a) => reached_body(a.body, 16, false, 0.0),
-                                        Entity.Thrown(p) => reached_body(p.body, 32, false, 0.0),
-                                        Entity.Cloud(c) => reached_body(c.body, 64, false, 0.0),
-                                        Entity.Crystal(c) => reached_body(c.body, 128, false, 0.0),
-                                        Entity.Eye(eye) => reached_body(eye.body, 256, false, 0.0),
-                                        Entity.Fireball(fb) => reached_body(fb.body, 512, false, 0.0),
-                                        Entity.Falling(p) => reached_body(p.body, FALLING, false, 0.0),
-                                        Entity.Boat(p) => reached_body(p.body, BOATS, false, 0.0),
-                                        Entity.Cart(p) => reached_body(p.body, CARTS, false, 0.0),
-                                        Entity.Knot(k) => reached_body(k.body, 2048, false, 0.0),
-                                        Entity.Hanging(k) => reached_body(k.body, HANGING, false, 0.0),
-                                        Entity.Prop(k) => reached_body(k.body, PROPS, false, 0.0),
-                                        Entity.Custom(k) => reached_body(k.body, PROPS, false, 0.0),
-                                        _ => continue,
-                                    }
-                                    if (r.kind == 4 or r.kind == 2048 or r.kind == HANGING) and not affects_blocklike {
-                                        continue
-                                    }
-                                    if r.kind == 4 and r.invisible {
-                                        continue
-                                    }
-                                    if (r.kind == 2048 or r.kind == HANGING) and source_wet {
-                                        continue
-                                    }
-                                    let dx = r.x - ex
-                                    let dy = r.y - ey
-                                    let dz = r.z - ez
-                                    if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
-                                        continue
-                                    }
-                                    r.idx = idx
-                                    out.push(r)
-                                },
-                            }
-                        }
+                        keys.push(key)
+                        total += sec.len()
                     }
                 }
             }
         }
+        if total < BLAST_PAR_MIN {
+            self.blast_range(mut out, keys, 0, total, b, except, ex, ey, ez, reach, affects_blocklike, source_wet, resistance)
+            return out
+        }
+        var parts = List<List<Reached>>()
+        for _ in 0usize..BLAST_PARTS {
+            parts.push(List<Reached>())
+        }
+        parallel for k in 0usize..BLAST_PARTS {
+            self.blast_range(mut parts[k], keys, k * total / BLAST_PARTS, (k + 1) * total / BLAST_PARTS, b, except, ex, ey, ez, reach, affects_blocklike, source_wet, resistance)
+        }
+        for p in parts {
+            out.extend(p)
+        }
         return out
+    }
+
+    // `find_blast_candidates`'s finds among the `start`th to the `end`th of the entities in the
+    // sections `keys`, in their order.
+    fn blast_range(self, out: mut List<Reached>, keys: List<i64>, start: usize, end: usize, b: Aabb, except: i32, ex: f64, ey: f64, ez: f64, reach: f64, affects_blocklike: bool, source_wet: bool, resistance: u32) {
+        let has_thrown = not self.thrown_off.is_empty()
+        let has_players = not self.players_in.is_empty()
+        let kinds = 2047 | FALLING | BOATS | CARTS | PLAYERS | PROPS | KNOTS | HANGING
+        var at: usize = 0
+        for key in keys {
+            if at >= end {
+                break
+            }
+            let sec = self.sections.find(key) else continue
+            let n = sec.len()
+            if at + n <= start {
+                at += n
+                continue
+            }
+            let lo = if start > at { start - at } else { 0usize }
+            let hi = if end - at < n { end - at } else { n }
+            at += n
+            for j in lo..hi {
+                let id = sec[j]
+                if id == except or (has_thrown and self.thrown_off.contains(id)) {
+                    continue
+                }
+                if has_players and self.players_in.contains(id) {
+                    out.push(Reached {
+                        id: id,
+                        bounds: Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 },
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                        eyes: 0.0,
+                        mover: Mover { y: 0.0, fall: 0.0 },
+                        kind: 0,
+                        invisible: false,
+                        resistance: 0.0,
+                        idx: 0,
+                        is_player: true,
+                    })
+                    continue
+                }
+                let idx = self.at.get(id) else continue
+                let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
+                match e.value! {
+                    Entity.Tnt(p) => {
+                        let bounds = p.body.bounding_box()
+                        if not bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                            continue
+                        }
+                        let dx = p.body.x - ex
+                        let dy = p.body.y - ey
+                        let dz = p.body.z - ez
+                        if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
+                            continue
+                        }
+                        out.push(Reached { id: p.body.id, bounds: bounds, x: p.body.x, y: p.body.y, z: p.body.z, eyes: 0.0, mover: p.body.mover(), kind: 1024, invisible: false, resistance: 0.0, idx: idx, is_player: false })
+                    },
+                    Entity.Item(i) => {
+                        if not affects_blocklike {
+                            continue
+                        }
+                        let bounds = i.body.bounding_box()
+                        if not bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                            continue
+                        }
+                        let dx = i.body.x - ex
+                        let dy = i.body.y - ey
+                        let dz = i.body.z - ez
+                        if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
+                            continue
+                        }
+                        out.push(Reached { id: i.body.id, bounds: bounds, x: i.body.x, y: i.body.y, z: i.body.z, eyes: f64(i.body.eyes), mover: i.body.mover(), kind: 1, invisible: false, resistance: 0.0, idx: idx, is_player: false })
+                    },
+                    Entity.Mob(m) => {
+                        if not mob_intersects(m.living.body, b) or m.ignores_explosion() {
+                            continue
+                        }
+                        let dx = m.living.body.x - ex
+                        let dy = m.living.body.y - ey
+                        let dz = m.living.body.z - ez
+                        if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
+                            continue
+                        }
+                        var r = reached_body(m.living.body, 8, false, m.living.attributes.value(resistance))
+                        r.idx = idx
+                        out.push(r)
+                    },
+                    _ => {
+                        let kind = match e.value! {
+                            Entity.Orb(_) => 2,
+                            Entity.Stand(_) => 4,
+                            Entity.Arrow(_) => 16,
+                            Entity.Thrown(_) => 32,
+                            Entity.Cloud(_) => 64,
+                            Entity.Crystal(_) => 128,
+                            Entity.Eye(_) => 256,
+                            Entity.Fireball(_) => 512,
+                            Entity.Falling(_) => FALLING,
+                            Entity.Boat(_) => BOATS,
+                            Entity.Cart(_) => CARTS,
+                            Entity.Knot(_) => 2048,
+                            Entity.Hanging(_) => HANGING,
+                            Entity.Fangs(_) => 8192,
+                            Entity.Bolt(_) => 32768,
+                            Entity.Omen(_) => OMENS,
+                            Entity.Prop(_) => PROPS,
+                            Entity.Custom(_) => PROPS,
+                            _ => 0,
+                        }
+                        if kind & kinds == 0 {
+                            continue
+                        }
+                        let other = box_of(e.value!)
+                        if not other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                            continue
+                        }
+                        var r = match e.value! {
+                            Entity.Orb(o) => reached_body(o.body, 2, false, 0.0),
+                            Entity.Stand(a) => reached_body(a.living.body, 4, a.invisible, a.living.attributes.value(resistance)),
+                            Entity.Arrow(a) => reached_body(a.body, 16, false, 0.0),
+                            Entity.Thrown(p) => reached_body(p.body, 32, false, 0.0),
+                            Entity.Cloud(c) => reached_body(c.body, 64, false, 0.0),
+                            Entity.Crystal(c) => reached_body(c.body, 128, false, 0.0),
+                            Entity.Eye(eye) => reached_body(eye.body, 256, false, 0.0),
+                            Entity.Fireball(fb) => reached_body(fb.body, 512, false, 0.0),
+                            Entity.Falling(p) => reached_body(p.body, FALLING, false, 0.0),
+                            Entity.Boat(p) => reached_body(p.body, BOATS, false, 0.0),
+                            Entity.Cart(p) => reached_body(p.body, CARTS, false, 0.0),
+                            Entity.Knot(k) => reached_body(k.body, 2048, false, 0.0),
+                            Entity.Hanging(k) => reached_body(k.body, HANGING, false, 0.0),
+                            Entity.Prop(k) => reached_body(k.body, PROPS, false, 0.0),
+                            Entity.Custom(k) => reached_body(k.body, PROPS, false, 0.0),
+                            _ => continue,
+                        }
+                        if (r.kind == 4 or r.kind == 2048 or r.kind == HANGING) and not affects_blocklike {
+                            continue
+                        }
+                        if r.kind == 4 and r.invisible {
+                            continue
+                        }
+                        if (r.kind == 2048 or r.kind == HANGING) and source_wet {
+                            continue
+                        }
+                        let dx = r.x - ex
+                        let dy = r.y - ey
+                        let dz = r.z - ez
+                        if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
+                            continue
+                        }
+                        r.idx = idx
+                        out.push(r)
+                    },
+                }
+            }
+        }
     }
 
     pub fn hurt_item_in_place<W: Wearing>(mut self, id: i32, types: DamageTypes, items: W, kind: i32, amount: f32, creative: bool, by: EventSource, heard: usize) -> (bool, List<((f64, f64, f64), EventSource)>, List<((f64, f64, f64), List<Tag>)>)? {
@@ -15119,8 +15188,12 @@ impl Entities {
         var c = cart
         self.place_dirty = true
         self.hopper_gen += 1
-        c.body.others.clear()
-        c.near.clear()
+        if not c.body.others.is_empty() {
+            c.body.others.clear()
+        }
+        if not c.near.is_empty() {
+            c.near.clear()
+        }
         if ticked.paused {
             let stopped_id = c.body.id
             self.keep_acted_as(stopped_id, c.body.bounding_box(), true, c.acted, c.acted_after)
@@ -20079,6 +20152,10 @@ impl Entities {
     fn tick_mob_rest_in<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, entered: bool, bred_before: bool, after_squid: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) -> MobPause {
         let id = a.living.body.id
         let brained = a.has_brain()
+        // Its points of interest, which a brain reads here, as do goals that look for them and
+        // waited for an ordered hit or stopped for its level, as they would have as it thought
+        // (CAL-2147).
+        let lends = brained or (a.goes_through_villages() and (a.goals_waiting() or a.goals_stopped()))
         let crossbows = a.species == PIGLIN
         if not after_squid and brained and a.brain_held() {
             for k in 0..a.near.len() {
@@ -20122,7 +20199,7 @@ impl Entities {
         }
         a.level_random = self.level_random.take()
         if not after_squid {
-            if brained {
+            if lends {
                 a.pois = self.pois.take()
             }
             if crossbows {
@@ -20140,7 +20217,7 @@ impl Entities {
             if crossbows {
                 self.crossbow_sounds = a.crossbow_sounds
             }
-            if brained {
+            if lends {
                 self.pois = a.pois.take()
             }
             return MobPause.SquidPush((id, entered, bred_before))
@@ -20149,7 +20226,7 @@ impl Entities {
             if crossbows {
                 self.crossbow_sounds = a.crossbow_sounds
             }
-            if brained {
+            if lends {
                 self.pois = a.pois.take()
             }
         }
@@ -23275,18 +23352,24 @@ impl Entities {
                 }
                 // The boats about it, which it collides with as it moves and is stuck in, `canBeCollidedWith`
                 // (CAL-315).
-                e.body.others = self.boat_boxes_near(e.body)
+                if self.any_boats {
+                    e.body.others = self.boat_boxes_near(e.body)
+                }
                 e.tick_moving(f, m, t, types, codecs, blocks, min_y, fast_lava, mut sounds)
-                e.body.others.clear()
+                if not e.body.others.is_empty() {
+                    e.body.others.clear()
+                }
                 if let landed = e.body.farmland_fall.take() {
                     let (fell, _, _, _) = landed
                     _ = self.farmland_draw(fell)
                 }
                 id = e.body.id
                 into_hopper = went_into_hopper(e.acted)
-                self.keep_acted(id, e.body.bounding_box(), e.acted, e.acted_after)
-                e.acted.clear()
-                e.acted_after.clear()
+                if not e.acted.is_empty() {
+                    self.keep_acted(id, e.body.bounding_box(), e.acted, e.acted_after)
+                    e.acted.clear()
+                    e.acted_after.clear()
+                }
                 key = section_key(e.body.x, e.body.y, e.body.z)
                 due = e.merge_due and e.mergable(codecs.stack_most(e.stack))
                 removed = e.body.removed

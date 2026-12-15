@@ -1,11 +1,11 @@
 ---
 title: Raw packets and modded clients
-description: Intercepting the packets a client sends, custom payload channels, configuration tasks and registry remapping for modded clients.
+description: Intercepting the packets a client sends and is sent, custom payload channels, configuration tasks and registry remapping for modded clients.
 ---
 
 # Raw packets and modded clients
 
-These calls work on a client's connection before and outside the tick: the packets a client sends, custom payloads, configuration tasks that run before a player joins, and the IDs a client is sent. Server-side ports of client mods use them to detect a mod, check its version and sync its registries. Raw packet calls name packets by their number in one protocol version, so a plugin that uses them is pinned to that version. With nothing registered, the network behaves exactly as vanilla's does.
+These calls work on a client's connection before and outside the tick: the packets a client sends and those it's sent, custom payloads, configuration tasks that run before a player joins, and the IDs a client is sent. Server-side ports of client mods use them to detect a mod, check its version and sync its registries. Raw packet calls name packets by their number in one protocol version, so a plugin that uses them is pinned to that version. With nothing registered, the network behaves exactly as vanilla's does.
 
 ## Example
 
@@ -70,13 +70,13 @@ In a net call, the handle `Connection { raw: 0x0900000000000000 }` names the con
 
 Replacements, sends, finished tasks and remappings are gathered during the call and applied to the connection when it returns. If the call returns a negative status or faults, none of them apply, and a configuration task's client is refused.
 
-A net call runs for every packet its client sends. It runs on the plugin's budget for clients rather than its tick budget, and is a fault only if it alone runs past the tick budget. Its time counts toward what that client may take in the tick, and once the client's calls pass that, its other packets wait, in order, for a later tick: see [Floods](events.md#floods).
+A net call runs for every packet its client sends. It runs on the plugin's budget for clients rather than its tick budget, and is a fault only if it alone runs past the tick budget. Its time counts toward what that client may take in the tick, and once the client's calls pass that, its other packets wait, in order, for a later tick: see [Floods](events.md#floods). A call for a packet the server sends has a [budget](#budget) of its own.
 
 ## Capabilities and features
 
 | Calls | Capability | Feature |
 | --- | --- | --- |
-| `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
+| `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
 
 Neither capability is granted on request. A call without its capability fails with `missing_capability`. The host offers the `raw_packets` feature only to a plugin whose `plugin.toml` lists the protocols it's built for, so without that list the raw packet calls fail with `unsupported`.
@@ -93,30 +93,68 @@ The host checks that list at load: a plugin whose list doesn't include 778 is re
 
 ## Intercepting packets
 
-`packet_intercept(state, direction, packet, priority)` subscribes at load to one type of packet a client sends, in one protocol state: the handshake (`PROTOCOL_STATE_HANDSHAKE` and packet 0, whose ID is the same in every version), or a serverbound packet in status, configuration or play, by its ID in this protocol version. Login, where sign-in's packets are, and clientbound packets fail with `unsupported`. Some packets stay Calcite's:
+`packet_intercept(state, direction, packet, priority)` subscribes at load to one type of packet, in one protocol state: the handshake (`PROTOCOL_STATE_HANDSHAKE` and packet 0, whose ID is the same in every version), or a packet a client sends or is sent in status, configuration or play, by its ID in this protocol version. Login, where sign-in's packets are, fails with `unsupported`. The packets the server sends are under [Packets the server sends](#packets-the-server-sends). Some packets a client sends stay Calcite's:
 
 | Packets | Intercepting them |
 | --- | --- |
 | Configuration's `finish_configuration` and play's `configuration_acknowledged` | Fails with `denied`. They move the client to another state, which changes how the rest of what it sends is read. |
 | `keep_alive` and `pong` in configuration and play, and `ping_request` in status and play | Works only at `PRIORITY_OBSERVE`, and fails with `denied` at any other priority. The server times the connection by them. |
 
-Each packet goes to every interception of its type as a `CALL_KIND_PACKET` call in the net scope, whose target is the subscription. The calls run on the network thread, in the order the client sent its packets, before Calcite reads the packet, and in the same order however many region workers the server runs. They run by priority, then in plugin load order, and each sees the packet as the one before left it. A cancel drops the packet: Calcite never reads it, and no interception after sees it. An interception at `PRIORITY_OBSERVE` sees the packet but can't change it. What a call sends goes out once it returns, before Calcite answers the packet.
+Each packet a client sends goes to every interception of its type as a `CALL_KIND_PACKET` call in the net scope, whose target is the subscription. The calls run on the network thread, in the order the client sent its packets, before Calcite reads the packet, and in the same order however many region workers the server runs. They run by priority, then in plugin load order, and each sees the packet as the one before left it. A cancel drops the packet: Calcite never reads it, and no interception after sees it. An interception at `PRIORITY_OBSERVE` sees the packet but can't change it. What a call sends goes out once it returns, before Calcite answers the packet.
 
-A replacement must read as exactly one packet of its type, as Calcite reads it. One that doesn't is ignored, the packet goes on as it was, and the server log says so the first time each interception does it. A play packet Calcite doesn't read yet takes any body.
+A replacement of a packet a client sends must read as exactly one packet of its type, as Calcite reads it. One that doesn't is ignored, the packet goes on as it was, and the server log says so the first time each interception does it. A play packet Calcite doesn't read yet takes any body.
 
 For the handshake, Calcite then splits the host name at NUL bytes, where Forge and NeoForge clients add markers such as `FML3`. Velocity's modern forwarding comes later, in login, and these calls don't touch it.
 
-Interceptions run on the plugin's budget for clients, as every net call does. Their time counts toward what their client may take in the tick, so a slow interception makes that client's later packets wait for a later tick, still in the order it sent them, and leaves other clients' packets alone.
+Interceptions of what a client sends run on the plugin's budget for clients, as every net call for a client does. Their time counts toward what their client may take in the tick, so a slow interception makes that client's later packets wait for a later tick, still in the order it sent them, and leaves other clients' packets alone.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `packet_intercept(state, direction, packet, priority)` | Subscribes to a packet type, at load. Returns the subscription. | `unsupported` for login and clientbound packets. `bad_argument` for a state or direction that doesn't exist, an ID past the state's serverbound packets, or a priority past `PRIORITY_OBSERVE`. `denied` for the packets above. `wrong_phase` after load. |
+| `packet_intercept(state, direction, packet, priority)` | Subscribes to a packet type, at load. Returns the subscription. | `unsupported` in login. `bad_argument` for a state or direction that doesn't exist, an ID past the state's packets going that way, or a priority past `PRIORITY_OBSERVE`. `denied` for the packets above, and the packets the server sends that [stay Calcite's](#what-an-interception-may-change). `wrong_phase` after load. |
+| `packet_intercept_for(subscription, connection, on)` | Turns an interception of a packet the server sends on or off for one connection, or, with `connection` 0, for every connection, which also clears what was set for single connections. At load, only for every connection. | `bad_handle` for a subscription that isn't one of the plugin's interceptions of a packet the server sends, or a key that isn't a connection handle. `stale_handle` for a single connection at load, another connection in a net call, and from a region or the global instance, a connection that isn't an online player's. `wrong_phase` in a mob AI provider's call. |
 | `handshake_read()` | The handshake's body, without its length and ID: the protocol version, the host name, the port and the intention, as the client wrote them or the last interception left them. | `wrong_phase` outside a packet call for the handshake. |
 | `handshake_replace(data)` | Replaces the handshake's body, as a proxy's forwarding does. A body that doesn't read as exactly one handshake is ignored, and so is any replacement at `PRIORITY_OBSERVE`. | `wrong_phase` outside a packet call for the handshake. `budget_exceeded` once the call's queued changes pass 8 MiB. |
-| `packet_read()` | The intercepted packet's body, without its length and ID, as the client wrote it or the last interception left it. | `wrong_phase` outside a packet call. |
-| `packet_replace(data)` | Replaces the intercepted packet's body. A body that doesn't read as exactly one packet of its type is ignored, and so is any replacement at `PRIORITY_OBSERVE`. | `wrong_phase` outside a packet call. `budget_exceeded` once the call's queued changes pass 8 MiB. |
-| `packet_cancel()` | Drops the intercepted packet. Ignored at `PRIORITY_OBSERVE`. | `wrong_phase` outside a packet call. `denied` for the handshake. |
+| `packet_read()` | The intercepted packet's body, without its length and ID, as the client wrote it or Calcite built it, or as the last interception left it. | `wrong_phase` outside a packet call. |
+| `packet_replace(data)` | Replaces the intercepted packet's body. For a packet a client sends, a body that doesn't read as exactly one packet of its type is ignored. Any replacement at `PRIORITY_OBSERVE` is ignored. | `wrong_phase` outside a packet call. `budget_exceeded` once the call's queued changes pass 8 MiB. For a packet the server sends, `bad_argument` for a body over 1 MiB, and `denied` where it [takes no replacement](#what-an-interception-may-change). |
+| `packet_cancel()` | Drops the intercepted packet. Ignored at `PRIORITY_OBSERVE`. | `wrong_phase` outside a packet call. `denied` for the handshake, and for a packet the server sends that [can't be dropped](#what-an-interception-may-change). |
 | `packet_send(connection, state, packet, data)` | Sends a packet the plugin built: see [Sending packets](#sending-packets). | See below. |
+
+## Packets the server sends
+
+An interception of a packet the server sends sees each packet of its type that Calcite sends a connection in status, configuration or play: replies, the world and its chunks, entities, fake blocks, and what Calcite sends again when something is hidden or shown. Only what a plugin sends itself, with `packet_send` or `custom_payload_send`, skips the interceptions.
+
+Each packet goes to every interception of its type that is on for the connection, as a `CALL_KIND_PACKET` call in the net scope for that connection, whose target is the subscription. The calls run on the network thread as the packet is sent, in the order Calcite sends that connection its packets, and in the same order however many region workers the server runs. They run by priority, then in plugin load order, and each sees the packet as the one before left it. A cancel drops the packet, and no interception after sees it. An interception at `PRIORITY_OBSERVE` sees the packet but can't change it. What a call sends goes out right after the packet, or in its place if the call dropped it.
+
+The plugins' fake blocks are laid over a packet first, then the interceptions run, and then the connection's [registry remapping](#registry-remapping) puts in the client's IDs, so an interception reads and writes the server's IDs. A replacement goes out as given, up to 1 MiB. Calcite doesn't read it, so a body the client can't read disconnects that client, as with `packet_send`. On a connection with registry remapping, a replacement the remapping can't read goes out as the packet was before it, and the server log says so the first time each interception does it.
+
+Every interception of a packet the server sends starts on for every connection. `packet_intercept_for` turns it off or on for every connection or for one, so a plugin can intercept only the connections it needs. From a net call the change applies to the packets sent after the call returns, and from a region or the global instance from the start of the next tick. A reload starts each interception again as the new version's load sets it, for every connection.
+
+Calcite prepares chunks on other threads ahead of time, but a connection with an interception of `level_chunk_with_light` on gets its chunks prepared on the network thread as they're sent, so they cost more to send.
+
+### What an interception may change
+
+Some packets the server sends stay Calcite's, or keep the fields Calcite and the client both rely on:
+
+| Packets | Interception |
+| --- | --- |
+| Play's `bundle_delimiter`, `start_configuration`, `chunk_batch_start` and `chunk_batch_finished`, and configuration's `finish_configuration` | `packet_intercept` fails with `denied`. They frame the packets around them, or move the client to another state. |
+| Status's `pong_response`. Configuration's `keep_alive`, `ping`, `registry_data`, `update_tags` and `update_enabled_features`. Play's `keep_alive`, `ping`, `pong_response`, `login`, `respawn`, `player_position`, `set_chunk_cache_center`, `set_chunk_cache_radius`, `forget_level_chunk`, `block_changed_ack`, `set_held_slot`, `player_abilities`, `set_camera`, `commands`, `update_tags`, `game_event`, `player_chat`, `mount_screen_open`, `container_close`, `open_sign_editor`, `set_passengers` and `move_vehicle` | Only at `PRIORITY_OBSERVE`. `packet_intercept` fails with `denied` at any other priority. The server times the connection by them, waits for the client to answer them, or keeps a copy of what they tell the client, which a cancel or change would leave out of step: the level and dimension, the player's place, view, held slot, abilities and camera, block acknowledgements, the command tree, Calcite's own screens and the vehicle. The registries, tags and features say how the client reads every registry ID sent after them, and a change breaks `player_chat`'s signature chain. |
+| Configuration's `select_known_packs` and `code_of_conduct`. Play's `set_cursor_item`, `player_info_update`, `set_time`, `map_item_data`, `set_health`, `set_experience`, `container_set_data`, `player_rotation` and `player_look_at` | `packet_cancel` fails with `denied`. The server waits for the client to answer them, or keeps what they tell it. |
+| Play's `level_chunk_with_light` | No cancel, and a replacement keeps the chunk's coordinates, which the server marks as sent. |
+| Configuration's `resource_pack_push` | No cancel, and a replacement keeps the pack's UUID, which the client answers with. |
+| Play's `open_screen` and `container_set_content` | No cancel, and a replacement keeps its first two fields: the container ID, then the menu type or the state ID. The client sends them back with each click. |
+| Play's `container_set_slot` | No cancel, and a replacement keeps the container ID, the state ID and the slot. |
+| Play's `set_player_inventory` and `player_combat_kill` | No cancel, and a replacement keeps the slot, or the player's entity ID. |
+| Play's `boss_event` | No cancel, and a replacement keeps the bar's UUID and the operation. |
+| Play's `set_player_team` and `set_objective` | No cancel, and a replacement keeps the name and the method. |
+| Play's `add_entity` | A replacement keeps the entity ID, its UUID and its type. |
+| Play's `merchant_offers`, `update_recipes`, `recipe_book_add` and `recipe_book_remove` | `packet_replace` fails with `denied`. The client answers with places in their lists, which the server reads against its own. |
+
+A replacement that changes a field it must keep is ignored, the packet goes on as it was, and the server log says so the first time each interception does it.
+
+### Budget
+
+A plugin's calls for packets the server sends share a budget of their own in each tick, as long as its tick budget (`plugin-tick-budget-ms`), apart from its other calls, so they can't use up its tick handlers' time. It counts CPU time, with the same real-time limit as every budget ([what a budget measures](capabilities-and-budgets.md#what-a-budget-measures)). The call that runs past it is a fault, and the plugin's interceptions are skipped for the rest of the tick, their packets going as they were. The server log says so the first time. However many packets a tick sends, one plugin's interceptions add at most its tick budget, or the real-time limit, and one call to the tick, and enough faults (`plugin-fault-limit`, 5 within 60 seconds by default) disable the plugin, which ends its interceptions. A native call that spends its time in the host's calls is found to have run past it only when it returns ([how a call is stopped](capabilities-and-budgets.md#how-a-call-is-stopped)).
 
 ## Sending packets
 
